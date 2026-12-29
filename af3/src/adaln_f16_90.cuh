@@ -13,6 +13,9 @@
 #ifndef LF_QKV_HAD256
 #define LF_QKV_HAD256 2
 #endif
+#ifndef LF_QKV_HAD256_H2
+#define LF_QKV_HAD256_H2 0
+#endif
 namespace adaf16 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 #define LF_ADAF16_ON 1
@@ -101,7 +104,7 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
     for (int j = 0; j < 4; ++j) {
       const uint32_t cs = j == 0 ? sc.x : j == 1 ? sc.y : j == 2 ? sc.z : sc.w, cb = j == 0 ? sh.x : j == 1 ? sh.y : j == 2 ? sh.z : sh.w;
       a[h][j] = u2(__hfma2(__hmul2(h2(cs), inv2), __hsub2(h2(a[h][j]), mean2), h2(cb)));
-      if constexpr (MODE == 2) { const uint32_t m = a[h][j] & 0x7fff7fffu; asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m)); }   // (as integers: a NaN is the largest)
+      if constexpr (MODE == 2 && !HAD) { const uint32_t m = a[h][j] & 0x7fff7fffu; asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m)); }   // (as integers: a NaN is the largest)
     }
     if (MODE == 0 || (MODE == 2 && out)) {
       uint4 pk = make_uint4(a[h][0], a[h][1], a[h][2], a[h][3]);
@@ -121,6 +124,17 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
 #if LF_QKV_HAD256
     if constexpr (HAD) {
       mx = 0u;
+#if LF_QKV_HAD256_H2
+#pragma unroll
+      for (int h = 0; h < 3; ++h) {
+        qkvWht256Lane8H2(a[h], lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t m = a[h][j] & 0x7fff7fffu;
+          asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
+        }
+      }
+#else
 #pragma unroll
       for (int h = 0; h < 3; ++h) {
         float fv[8];
@@ -137,6 +151,7 @@ gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int l
           asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
         }
       }
+#endif
     }
 #endif
     uint32_t m1 = max(mx >> 16, mx & 0xffffu);
@@ -239,12 +254,24 @@ gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half*
     v[h].y = gaaAdaH2(v[h].y, negMean, invH, sc.y, sh.y);
     v[h].z = gaaAdaH2(v[h].z, negMean, invH, sc.z, sh.z);
     v[h].w = gaaAdaH2(v[h].w, negMean, invH, sc.w, sh.w);
-    const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
-    mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+    if constexpr (!HAD) {
+      const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
+      mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+    }
   }
 #if LF_QKV_HAD256
   if constexpr (HAD) {
     mx = 0u;
+#if LF_QKV_HAD256_H2
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+      uint32_t u[4] = { v[h].x, v[h].y, v[h].z, v[h].w };
+      qkvWht256Lane8H2(u, lane);
+      v[h] = make_uint4(u[0], u[1], u[2], u[3]);
+      const uint32_t a = gaaAbsMaxH2(u[0], u[1]), b = gaaAbsMaxH2(u[2], u[3]);
+      mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
+    }
+#else
 #pragma unroll
     for (int h = 0; h < 3; ++h) {
       const float2 f0 = __half22float2(h2(v[h].x)), f1 = __half22float2(h2(v[h].y));
@@ -258,6 +285,7 @@ gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half*
       const uint32_t a = gaaAbsMaxH2(v[h].x, v[h].y), b = gaaAbsMaxH2(v[h].z, v[h].w);
       mx = gaaAbsMaxH2(mx, gaaAbsMaxH2(a, b));
     }
+#endif
   }
 #endif
   const uint32_t peak = __reduce_max_sync(~0u, max(mx >> 16, mx & 0xffffu));

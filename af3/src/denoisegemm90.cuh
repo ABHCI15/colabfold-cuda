@@ -2044,6 +2044,9 @@ struct QkvHybridP {
 #ifndef LF_QKV_HAD256
 #define LF_QKV_HAD256 2
 #endif
+#ifndef LF_QKV_HAD256_H2
+#define LF_QKV_HAD256_H2 0
+#endif
 #if LF_QKV_HAD256
 // Orthonormal 256-point Walsh-Hadamard transform (H_256 / 16) across one warp,
 // lane in 0..31 holding 8 consecutive channels [lane*8 + 0..7].
@@ -2064,6 +2067,46 @@ __device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] *= 0.0625f;
 }
+#if LF_QKV_HAD256_H2
+__device__ __forceinline__ void qkvWht256Lane8H2(uint32_t (&u)[4], int lane) {
+  auto h2 = [](uint32_t x) -> __half2 { return *reinterpret_cast<const __half2*>(&x); };
+  auto u2 = [](__half2 x) -> uint32_t { return *reinterpret_cast<const uint32_t*>(&x); };
+  auto bf2 = [&](uint32_t& a, uint32_t& b) {
+    const __half2 ha = h2(a), hb = h2(b);
+    a = u2(__hadd2(ha, hb)); b = u2(__hsub2(ha, hb));
+  };
+  const __half2 qtr = h2(0x34003400u);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t sw = __byte_perm(u[j], u[j], 0x1032u);
+    u[j] = u2(__hadd2(h2(u[j] ^ 0x80000000u), h2(sw)));
+  }
+  bf2(u[0], u[1]); bf2(u[2], u[3]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) u[j] = u2(__hmul2(h2(u[j]), qtr));
+  bf2(u[0], u[2]); bf2(u[1], u[3]);
+#pragma unroll
+  for (int mask = 1; mask <= 4; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, u[j], mask);
+      u[j] = u2(__hadd2(h2(o), h2(u[j] ^ sgn)));
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) u[j] = u2(__hmul2(h2(u[j]), qtr));
+#pragma unroll
+  for (int mask = 8; mask <= 16; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, u[j], mask);
+      u[j] = u2(__hadd2(h2(o), h2(u[j] ^ sgn)));
+    }
+  }
+}
+#endif
 #endif
 
 template <bool HAD>
@@ -2077,6 +2120,49 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
 #if LF_QKV_HAD256
   if (HAD && (K & 255) == 0) {
     const uint4* vp = reinterpret_cast<const uint4*>(x + (size_t)row * K);
+#if LF_QKV_HAD256_H2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if (K == 768) {
+      uint32_t u[3][4];
+      uint32_t mx = 0u;
+#pragma unroll
+      for (int h = 0; h < 3; ++h) {
+        const uint4 raw = vp[(h << 5) + lane];
+        u[h][0] = raw.x; u[h][1] = raw.y; u[h][2] = raw.z; u[h][3] = raw.w;
+        qkvWht256Lane8H2(u[h], lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t m = u[h][j] & 0x7fff7fffu;
+          asm("max.u16x2 %0, %0, %1;\n" : "+r"(mx) : "r"(m));
+        }
+      }
+      uint32_t m1 = max(mx >> 16, mx & 0xffffu);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      m1 = __reduce_max_sync(~0u, m1);
+#else
+#pragma unroll
+      for (int o = 16; o; o >>= 1) m1 = max(m1, __shfl_xor_sync(~0u, m1, o));
+#endif
+      const uint16_t p16 = (uint16_t)m1;
+      const float rmax = __half2float(*reinterpret_cast<const half*>(&p16));
+      const float scF = (m1 >= 0x7c00u) ? __uint_as_float(0x7fc00000u) : ((rmax > 1e-6f) ? fminf(416.f / rmax, 65504.f) : 1.f);
+      const __half2 sc2 = __float2half2_rn(scF);
+      const float sc = __half22float2(sc2).x;       // (the scale as the row is multiplied by it: its inverse must undo that one)
+      if (lane == 0) xSc[row] = 1.f / sc;
+      uint2* op8 = reinterpret_cast<uint2*>(x8 + (size_t)row * K);
+      auto q2 = [&](uint32_t a, uint32_t b) -> uint32_t {
+        const __half2 ha = __hmul2(*reinterpret_cast<const __half2*>(&a), sc2);
+        const __half2 hb = __hmul2(*reinterpret_cast<const __half2*>(&b), sc2);
+        uint16_t e0, e1;
+        asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e0) : "r"(*reinterpret_cast<const uint32_t*>(&ha)));
+        asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e1) : "r"(*reinterpret_cast<const uint32_t*>(&hb)));
+        return (uint32_t)e0 | ((uint32_t)e1 << 16);
+      };
+#pragma unroll
+      for (int h = 0; h < 3; ++h)
+        op8[(h << 5) + lane] = make_uint2(q2(u[h][0], u[h][1]), q2(u[h][2], u[h][3]));
+      return;
+    }
+#endif
     uint32_t mxU = 0u;
     for (int k0 = 0; k0 < K; k0 += 256) {
       const uint4 raw = vp[(k0 >> 3) + lane];

@@ -671,6 +671,9 @@ inline void dtCondOffZero() {
 #ifndef LF_QKV_HAD256
 #define LF_QKV_HAD256 2
 #endif
+#ifndef LF_QKV_HAD256_H2
+#define LF_QKV_HAD256_H2 0
+#endif
 // Mode 0 stays unrotated, 1 rotates all models, and 2 follows the current model.
 #if LF_QKV_HAD256 == 2
 inline LF_TLS bool QKV_HAD256_MODEL = false;
@@ -728,6 +731,87 @@ __device__ __forceinline__ void qkvWht256Samples4x2(float (&o)[2][4], int lane) 
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[h][j] *= 0.0625f;
 }
+#if LF_QKV_HAD256_H2
+// Native FP16x2 orthonormal H_256 / 16 (20 SHFLs vs 40, exact 2^-2 scaling twice -> zero overflow up to |x|<=8192).
+__device__ __forceinline__ void qkvWht256Lane8H2(uint32_t (&u)[4], int lane) {
+  auto h2 = [](uint32_t x) -> __half2 { return *reinterpret_cast<const __half2*>(&x); };
+  auto u2 = [](__half2 x) -> uint32_t { return *reinterpret_cast<const uint32_t*>(&x); };
+  auto bf2 = [&](uint32_t& a, uint32_t& b) {
+    const __half2 ha = h2(a), hb = h2(b);
+    a = u2(__hadd2(ha, hb)); b = u2(__hsub2(ha, hb));
+  };
+  const __half2 qtr = h2(0x34003400u);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t sw = __byte_perm(u[j], u[j], 0x1032u);
+    u[j] = u2(__hadd2(h2(u[j] ^ 0x80000000u), h2(sw)));
+  }
+  bf2(u[0], u[1]); bf2(u[2], u[3]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) u[j] = u2(__hmul2(h2(u[j]), qtr));
+  bf2(u[0], u[2]); bf2(u[1], u[3]);
+#pragma unroll
+  for (int mask = 1; mask <= 4; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, u[j], mask);
+      u[j] = u2(__hadd2(h2(o), h2(u[j] ^ sgn)));
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) u[j] = u2(__hmul2(h2(u[j]), qtr));
+#pragma unroll
+  for (int mask = 8; mask <= 16; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, u[j], mask);
+      u[j] = u2(__hadd2(h2(o), h2(u[j] ^ sgn)));
+    }
+  }
+}
+__device__ __forceinline__ void qkvWht256Samples4x2H2(uint2 (&u)[2], int lane) {
+  auto h2 = [](uint32_t x) -> __half2 { return *reinterpret_cast<const __half2*>(&x); };
+  auto u2 = [](__half2 x) -> uint32_t { return *reinterpret_cast<const uint32_t*>(&x); };
+  auto bf2 = [&](uint32_t& a, uint32_t& b) {
+    const __half2 ha = h2(a), hb = h2(b);
+    a = u2(__hadd2(ha, hb)); b = u2(__hsub2(ha, hb));
+  };
+  const __half2 qtr = h2(0x34003400u);
+  uint32_t w[4] = { u[0].x, u[0].y, u[1].x, u[1].y };
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t sw = __byte_perm(w[j], w[j], 0x1032u);
+    w[j] = u2(__hadd2(h2(w[j] ^ 0x80000000u), h2(sw)));
+  }
+  bf2(w[0], w[1]); bf2(w[2], w[3]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) w[j] = u2(__hmul2(h2(w[j]), qtr));
+#pragma unroll
+  for (int mask = 1; mask <= 4; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, w[j], mask);
+      w[j] = u2(__hadd2(h2(o), h2(w[j] ^ sgn)));
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) w[j] = u2(__hmul2(h2(w[j]), qtr));
+#pragma unroll
+  for (int mask = 8; mask <= 16; mask <<= 1) {
+    const uint32_t sgn = (lane & mask) ? 0x80008000u : 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t o = __shfl_xor_sync(~0u, w[j], mask);
+      w[j] = u2(__hadd2(h2(o), h2(w[j] ^ sgn)));
+    }
+  }
+  bf2(w[0], w[2]); bf2(w[1], w[3]);
+  u[0] = make_uint2(w[0], w[1]); u[1] = make_uint2(w[2], w[3]);
+}
+#endif
 #endif
 #if LF_RF3_DIFF_TOK
 // Token-grouped 5-sample dual-output AdaLN for parallel-attention/FFN blocks with FP8 e4m3 second output
@@ -1950,7 +2034,7 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
       const float norm = (v[h][j] - mean) * inv, scv = sigmH(hf(scC[h], j)), sh = hf(shC[h], j);
       if constexpr (MODE == 1) v[h][j] = (scv * norm + sh) * e8;
       else                     v[h][j] = scv * norm + sh;
-      if constexpr (MODE == 2) mxU = max(mxU, __float_as_uint(v[h][j]) & 0x7fffffffu);
+      if constexpr (MODE == 2 && !HAD) mxU = max(mxU, __float_as_uint(v[h][j]) & 0x7fffffffu);
     }
     if (MODE == 0 || (MODE == 2 && out)) {
       uint4 pk;
@@ -1970,6 +2054,39 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
     }
   }
   if constexpr (MODE == 1 || MODE == 2) {
+#if LF_QKV_HAD256 && LF_QKV_HAD256_H2
+    if constexpr (MODE == 2 && HAD) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+      uint32_t u[3][4];
+      uint32_t mxH = 0u;
+#pragma unroll
+      for (int h = 0; h < 3; ++h) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const __half2 p2 = __floats2half2_rn(v[h][2 * j], v[h][2 * j + 1]);
+          u[h][j] = *reinterpret_cast<const uint32_t*>(&p2);
+        }
+        qkvWht256Lane8H2(u[h], lane);
+        mxH = gaaAbsMaxH2(mxH, gaaAbsMaxH2(gaaAbsMaxH2(u[h][0], u[h][1]), gaaAbsMaxH2(u[h][2], u[h][3])));
+      }
+      uint32_t m1 = max(mxH >> 16, mxH & 0xffffu);
+      m1 = __reduce_max_sync(~0u, m1);
+      const uint16_t p16 = (uint16_t)m1;
+      const float rowMax = __half2float(*reinterpret_cast<const half*>(&p16));
+      const __half2 sc2 = __float2half2_rn((m1 >= 0x7c00u) ? NAN : ((rowMax > 1e-6f) ? fminf(416.f / rowMax, 65504.f) : 1.f));
+      if (lane == 0) dualSc[row] = 1.f / __half22float2(sc2).x;       // (the inverse of the scale as the row is multiplied by it)
+#pragma unroll
+      for (int h = 0; h < 3; ++h) {
+        const uint32_t q0 = gaaMulH2(u[h][0], sc2), q1 = gaaMulH2(u[h][1], sc2);
+        const uint32_t q2 = gaaMulH2(u[h][2], sc2), q3 = gaaMulH2(u[h][3], sc2);
+        *reinterpret_cast<uint2*>(dual8 + base + h * 256) =
+            make_uint2((uint32_t)gaaPackE8H2(q0) | ((uint32_t)gaaPackE8H2(q1) << 16),
+                       (uint32_t)gaaPackE8H2(q2) | ((uint32_t)gaaPackE8H2(q3) << 16));
+      }
+      return;
+#endif
+    }
+#endif
     float sc = 1.f;
     if constexpr (MODE == 2) {
 #if LF_QKV_HAD256
@@ -2130,10 +2247,14 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
           const uint32_t o1 = gaaAdaH2(vuH2[sm][h].y, negMean, invH2, scRaw[h].y, shRaw[h].y);
           if (out) { *reinterpret_cast<uint2*>(out + base + h * 128) = make_uint2(o0, o1); }
           vuH2[sm][h] = make_uint2(o0, o1);
-          mxH = gaaAbsMaxH2(mxH, gaaAbsMaxH2(o0, o1));
+          if constexpr (!HAD) mxH = gaaAbsMaxH2(mxH, gaaAbsMaxH2(o0, o1));
         }
 #if LF_QKV_HAD256
         if constexpr (HAD) {
+#if LF_QKV_HAD256_H2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+          qkvWht256Samples4x2H2(vuH2[sm], lane);
+          mxH = gaaAbsMaxH2(gaaAbsMaxH2(vuH2[sm][0].x, vuH2[sm][0].y), gaaAbsMaxH2(vuH2[sm][1].x, vuH2[sm][1].y));
+#else
           float ho[2][4];
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
@@ -2152,6 +2273,7 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
             vuH2[sm][h] = make_uint2(r0, r1);
             mxH = gaaAbsMaxH2(mxH, gaaAbsMaxH2(r0, r1));
           }
+#endif
         }
 #endif
         const uint32_t lo = mxH & 0xffffu, hi = mxH >> 16;
