@@ -3724,21 +3724,37 @@ inline int gridBiasStride(int n) {
 #endif
 // FP8 grid attention's rows in one chunk (they split from 725 tokens): from where it wins. OpenBind-0's trunk, the same bytes: an
 // RTX 5090 at every such length (Azuromalachite, #135); a B200 level at 730, then -2.1% at 800, -3.6% at 1,000, -5.7% at 1,400; an
-// L40S and an RTX PRO 6000 +0.9% at 730, +0.7% at 800, -1.3% at 1,000, -2% at 1,200 and 1,400; an Ada card of 60 SMs -0.8% at 800
-// already, about -0.15% at 730 and -0.13% at 760 (QWEN3, order effect taken out)
+// L40S and an RTX PRO 6000 +0.9% at 730, +0.7% at 800, -1.3% at 1,000, -2% at 1,200 and 1,400 (on sm_120 with >170 SMs in plain
+// --fp8, chaining from 725 also unlocks LF_GRID_LINES_HI_SM12 / f8l128::launchLines which requires whole=true; --approx keeps 900);
+// an Ada card of 60 SMs -0.8% at 800 already, about -0.15% at 730 and -0.13% at 760 (QWEN3, order effect taken out)
 #ifndef LF_GRID_CHAIN_F8_SM89
 #define LF_GRID_CHAIN_F8_SM89 0
+#endif
+#ifndef LF_GRID_CHAIN_F8_HI_SM12
+#define LF_GRID_CHAIN_F8_HI_SM12 1
 #endif
 #if LF_GRID_QG_PACK
 inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
 #endif
 inline bool gridChainF8(int n) {
-  static const int from = [] {
-    if (!LF_GRID_CHAIN_F8 || !fp8Tensor()) return INT_MAX;
-    int dev = 0, sms = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    return ccMajor() == 10 ? 760 : (ccOf() == 120 && sms <= 170) ? 0 : (ccOf() == 89 && sms == 128) ? LF_GRID_CHAIN_F8_SM89 : (ccOf() == 89 && sms <= 70) ? 725 : 900;
-  }();
-  return n >= from;
+  if (!LF_GRID_CHAIN_F8 || !fp8Tensor()) return false;
+  static LF_TLS int devCached = -1, from = INT_MAX, hiSm12Lines = 0;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    int sms = 0; CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const int cc = ccOf();
+    from = ccMajor() == 10 ? 760 : (cc == 120 && sms <= 170) ? 0 : (cc == 89 && sms == 128) ? LF_GRID_CHAIN_F8_SM89 : (cc == 89 && sms <= 70) ? 725 : 900;
+#if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
+    hiSm12Lines = (LF_GRID_CHAIN_F8_HI_SM12 && cc == 120 && sms > 170 && gridQ8Built() && !tc5a::ready()) ? 1 : 0;
+#else
+    hiSm12Lines = 0;
+#endif
+    devCached = dev;
+  }
+  const int thr = (hiSm12Lines && !lfmath::allowApprox()) ? 725 : from;
+  return n >= thr;
 }
 #include "triattn_ada.h"
 #include "triattn_ada_f32.h"
