@@ -1,6 +1,5 @@
-// af2flash16_12_tu.cu - Blackwell (sm_120 / sm_121) D=32 FP16-accum attention for cf-af2.
-// Guarded strictly by #if LF_AF2_FLASH16_12 (empty TU when 0) and device body guarded by
-// __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 so multi-arch builds stay 100% clean.
+// af2flash16_12_tu.cu - D=32 FP16-accum attention for cf-af2.
+// AF2FL16_DEV guards both the device helpers and the kernel body.
 #include "af2flash16_12.h"
 #if LF_AF2_FLASH16_12
 #include <algorithm>
@@ -22,7 +21,7 @@ static_assert((size_t)WARPS * RR_BIAS * 16 * MT * (D + 8) * 2 <= SMEM_BIAS,
 static_assert((size_t)WARPS * RR_NOBIAS * 16 * MT * (D + 8) * 2 <= SMEM_NOBIAS,
               "bias-free output staging must fit in SMEM_NOBIAS");
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || AF2FL16_8X_ARCH(__CUDA_ARCH__))
 #define AF2FL16_DEV 1
 #else
 #define AF2FL16_DEV 0
@@ -445,10 +444,21 @@ static void runChunked(const half* qkvg, const half* bias, int biasStride, OT* o
   }
 }
 
-bool ready() {
+bool ready(int cc) {
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Flash16_12ProbeK) != cudaSuccess) return false;
-  if (attr.ptxVersion != 120 && attr.ptxVersion != 121) return false;
+  const bool sm12 = cc == 120 || cc == 121;
+  // Check the switch in this TU too. An older PTX image can JIT to the right
+  // binary version with an empty body, or a lower minor's cubin can load directly.
+  if (!sm12 && !AF2FL16_8X_ARCH(cc * 10)) return false;
+  const auto err = sm12 ? cudaFuncGetAttributes(&attr, af2Flash16_12ProbeK)
+                        : cudaFuncGetAttributes(&attr, af2Flash16_12K<false, half, false>);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (sm12) {
+    if (attr.ptxVersion != 120 && attr.ptxVersion != 121) return false;
+  } else if (attr.binaryVersion != cc || attr.ptxVersion != cc || attr.numRegs <= 4) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, false>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BIAS) != cudaSuccess) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, true>,
