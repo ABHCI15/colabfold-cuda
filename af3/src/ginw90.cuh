@@ -23,6 +23,9 @@
 #ifndef LF_GINW90_W40K
 #define LF_GINW90_W40K 1
 #endif
+#ifndef LF_GINW90_W40K_ROW
+#define LF_GINW90_W40K_ROW 0
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -2385,6 +2388,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     if (k8q8 && (wave384 || rows >= (C <= 320 ? (size_t)0 : C == 384 ? (size_t)400 * 400 : (size_t)700 * 700))) {
       p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)NQ, 1},
                           {(uint64_t)C, (uint64_t)NQ * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_GINW90_W40K
+      auto useW40K = [&] {
+        if (!pw.w40k && !capturingNow()) {
+          pw.w40k = wpool<uint8_t>(eQ + (size_t)16 * C);
+          launchPackW40KTU(pw.w8, pw.w40k, C, NQ, STREAM);
+        }
+        p.w40k = pw.w40k;
+      };
+#endif
 #if LF_GOUTW_GIN90
       if (fromRow) {
         // PACK writes Q/G through tm_o8, so the unused tm_o can address
@@ -2395,6 +2407,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.rowX = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->x, {z, m, m}, {z, z*m}, {128, 1, 64}, sw);
         p.rowW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->w, {z, z, 1}, {z, z*z}, {128, 128, 1}, sw);
         p.rowAlpha = fromRow->alpha;
+#if LF_GINW90_W40K && LF_GINW90_W40K_ROW
+        if (C == 320 && kvPack) useW40K();
+#endif
         lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
         launchE4_RowTU(C, grid, p, STREAM);
         return true;
@@ -2424,13 +2439,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         lfExit(1);
       }
 #if LF_GINW90_W40K
-      if (kvPack != nullptr && (C == 320 || (C == 448 && LF_GINW90_FAST))) {
-        if (!pw.w40k && !capturingNow()) {
-          pw.w40k = wpool<uint8_t>(eQ + (size_t)16 * C);
-          launchPackW40KTU(pw.w8, pw.w40k, C, NQ, STREAM);
-        }
-        p.w40k = pw.w40k;
-      }
+      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST))) useW40K();
 #endif
       launchE4_ManyTU(C, (unsigned)std::min(t3, sms), kvPack != nullptr, p, STREAM);
       return true;
