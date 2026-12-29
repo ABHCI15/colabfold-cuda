@@ -545,11 +545,9 @@ def pre(files):
 """
         + zstream_header(files)
         + block(c, "#ifndef LF_TLS", "#endif")
-        + block(
-            c,
-            c[c.rindex("#if ", 0, c.index("#define PDL_WAIT()")) : c.index("#define PDL_WAIT()")],
-            "#endif",
-        )
+        # Common device helpers can use the same architecture guard earlier.
+        # Anchor block() to the guard at the PDL macros, since it finds the first match.
+        + block(c[c.rindex("#if ", 0, c.index("#define PDL_WAIT()")) :], "#if ", "#endif")
         + block(f, "namespace fl90 {", "#endif")
         + "extern __device__ unsigned LF_FL_PVOVF;\n}\n"
     )
