@@ -14,7 +14,7 @@
 #endif
 
 #ifndef LF_AF2_OPM16_OPT
-#define LF_AF2_OPM16_OPT 0
+#define LF_AF2_OPM16_OPT 1
 #endif
 
 namespace opm90af2 {
