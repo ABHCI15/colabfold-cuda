@@ -32,11 +32,7 @@ constexpr size_t WIDE_S32_B_BYTES  = (size_t)WIDE_QB * 32 * 2;         //  2,048
 constexpr size_t WIDE_S32_STAGE    = WIDE_S32_KV_BYTES + WIDE_S32_B_BYTES;  // 10,240 B
 constexpr size_t WIDE_S32_SMEM     = 2 * WIDE_S32_STAGE;               // 20,480 B -> 4 CTAs/SM on 100 KB sm_86
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 890)
-#define SG80_S32_DEV 1
-#else
-#define SG80_S32_DEV 0
-#endif
+#define SG80_S32_DEV LF_SPARSE_GRID80_WIDE_DEV
 
 #if SG80_S32_DEV
 __device__ __forceinline__ size_t k_mean_offset(int gh, int NK_BLK, int kb, int d) {
@@ -811,7 +807,7 @@ struct S32TlsState {
 };
 
 static thread_local S32TlsState gTls;
-// Per-device mode shared across threads for --multi/--serve: -1=uninit, 0=off, 1=sm_80, 2=sm_86.
+// Per-device mode shared across threads for --multi/--serve: -1=uninit, 0=off, otherwise the actual cc.
 static std::atomic<int> gDevMode[64];
 static std::once_flag gDevInitOnce;
 
@@ -821,17 +817,13 @@ static void initDevModes() {
   });
 }
 
-static bool archAttrOk(const cudaFuncAttributes& a) {
-  if (a.ptxVersion < 80 || a.numRegs <= 4) return false;
-  if (a.binaryVersion > 0) return a.binaryVersion >= 80 && a.binaryVersion < 89;
-  return a.ptxVersion < 89;
-}
+using sparsegrid80::wideSelectorImage;
 
 template <int NK_T>
 bool checkTopkAttr() {
   cudaFuncAttributes a{};
   return cudaFuncGetAttributes(&a, wide_topk_s32_k<NK_T>) == cudaSuccess &&
-         archAttrOk(a);
+         wideSelectorImage(a);
 }
 
 template <int NK_T>
@@ -839,7 +831,7 @@ bool checkAndSetFlashAttr() {
   cudaFuncAttributes aH{}, aB{};
   if (cudaFuncGetAttributes(&aH, sparseFlash80S32K<half, NK_T, WIDE_HYB_EXP>) != cudaSuccess ||
       cudaFuncGetAttributes(&aB, sparseFlash80S32K<__nv_bfloat16, NK_T, WIDE_HYB_EXP>) != cudaSuccess ||
-      !archAttrOk(aH) || !archAttrOk(aB)) {
+      !wideSelectorImage(aH) || !wideSelectorImage(aB)) {
     return false;
   }
   return cudaFuncSetAttribute(sparseFlash80S32K<half, NK_T, WIDE_HYB_EXP>,
@@ -888,12 +880,11 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   if (gTls.dev == dev && gTls.ok >= 0) return gTls.ok != 0;
   const int cached = gDevMode[dev].load(std::memory_order_acquire);
   if (cached >= 0) {
-    gTls = { dev, (cached == 2) ? 86 : ((cached == 1) ? 80 : 0), cached > 0 ? 1 : 0 };
+    gTls = { dev, cached, cached > 0 ? 1 : 0 };
     return cached > 0;
   }
 
-  const bool ccOk = (cc == 80 || cc == 86);
-  if (!ccOk) {
+  if (!sparsegrid80::wideFixedDevice(cc)) {
     gDevMode[dev].store(0, std::memory_order_release);
     gTls = { dev, cc, 0 };
     return false;
@@ -911,7 +902,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
   bool ok = checkTopkAttr<WIDE_NK_KEEP>();
   if constexpr (LF_SPARSE_GRID80_WIDE_S32 != 2) {
     cudaFuncAttributes aP{};
-    ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess && archAttrOk(aP);
+    ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess && wideSelectorImage(aP);
   }
   if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
     ok = ok && checkTopkAttr<WIDE_NK_LONG>();
@@ -931,7 +922,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
     gTls = { dev, cc, 0 };
     return false;
   }
-  gDevMode[dev].store((cc == 86) ? 2 : 1, std::memory_order_release);
+  gDevMode[dev].store(cc, std::memory_order_release);
   gTls = { dev, cc, 1 };
   return true;
 }
@@ -947,8 +938,8 @@ bool useS32Flash() {
   initDevModes();
   const int mode = gDevMode[dev].load(std::memory_order_acquire);
   if (mode >= 0) {
-    gTls = { dev, (mode == 2) ? 86 : ((mode == 1) ? 80 : 0), mode > 0 ? 1 : 0 };
-    return mode == 2;
+    gTls = { dev, mode, mode > 0 ? 1 : 0 };
+    return mode == 86;
   }
   return false;
 }

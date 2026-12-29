@@ -62,7 +62,7 @@ namespace {
 constexpr float INV_LOG2E = 0.6931471805599453f;
 constexpr float W_BM = 0.35f;
 constexpr float W_LSE = 1.0f;
-#if (!LF_SPARSE_GRID80_ANISO && !LF_SPARSE_GRID80_QB16) || (LF_SPARSE_GRID80_WIDE_SM80 && (__CUDA_ARCH__ < 890))
+#if (!LF_SPARSE_GRID80_ANISO && !LF_SPARSE_GRID80_QB16) || (LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_WIDE_DEV)
 constexpr float C_ENV = 0.45f;
 constexpr float W_PM = 3.0f;
 constexpr float INV_T_PM = 1.0f / 1.25f;
@@ -2709,11 +2709,7 @@ direct_bias_exp2_qb16_k(
 #if LF_SPARSE_GRID80_WIDE_SM80
 namespace {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 890)
-#define SPARSEGRID80_WIDE_DEV 1
-#else
-#define SPARSEGRID80_WIDE_DEV 0
-#endif
+#define SPARSEGRID80_WIDE_DEV LF_SPARSE_GRID80_WIDE_DEV
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
 #define SPARSE_WIDE_MIN_BLOCKS 4
@@ -4732,36 +4728,33 @@ inline bool launchWideImpl(const half* qkvg, const half* bias, int stride, OT* o
 
 bool wideReady() {
 #if LF_SPARSE_GRID80_WIDE_SM80
-#if LF_SPARSE_GRID80_WIDE_S32
   int dev = -1, major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  // A worker can change devices between jobs. Cache both selector modes by device.
+  static thread_local int cachedDev = -1, state = -1;
+  if (cachedDev == dev && state >= 0) return state != 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  static thread_local int cachedDev = -1, cachedState = -1;
-  if (cachedDev == dev && cachedState >= 0) return cachedState != 0;
+  cachedDev = dev;
+  state = 0;
   const int cc = major * 10 + minor;
-  const bool ccOk = (cc == 80 || cc == 86);
-  if (!ccOk) {
-    cachedDev = dev; cachedState = 0;
-    return false;
-  }
-  auto attrArchOk = [](const cudaFuncAttributes& a) {
-    if (a.ptxVersion < 80 || a.numRegs <= 4) return false;
-    if (a.binaryVersion > 0) return a.binaryVersion >= 80 && a.binaryVersion < 89;
-    return a.ptxVersion < 89;
-  };
+  if (!wideFixedDevice(cc)) return false;
+#if LF_SPARSE_GRID80_WIDE_S32
   cudaFuncAttributes aA{};
   bool ok = cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
-            attrArchOk(aA) &&
+            wideSelectorImage(aA) &&
             sparsegrid80_s32::ready(cc, WIDE_NK_KEEP, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP);
 #if LF_SPARSE_GRID80_WIDE_S32 == 2
   cudaFuncAttributes aP{};
-  ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess && attrArchOk(aP);
+  ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess && wideSelectorImage(aP);
 #endif
   if (ok && (cc != 86 || LF_SPARSE_GRID80_WIDE_S32 != 1)) {
     ok = (size_t)maxSmemOptIn >= WIDE_SMEM_BYTES && (size_t)perSm >= 2 * WIDE_SMEM_BYTES;
@@ -4769,13 +4762,13 @@ bool wideReady() {
     ok = ok &&
         cudaFuncGetAttributes(&aH, sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
         cudaFuncGetAttributes(&aB, sparseFlash80K<__nv_bfloat16, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
-        attrArchOk(aH) && attrArchOk(aB);
+        wideSelectorImage(aH) && wideSelectorImage(aB);
     if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
       cudaFuncAttributes aHL{}, aBL{};
       ok = ok &&
           cudaFuncGetAttributes(&aHL, sparseFlash80K<half, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
           cudaFuncGetAttributes(&aBL, sparseFlash80K<__nv_bfloat16, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
-          attrArchOk(aHL) && attrArchOk(aBL);
+          wideSelectorImage(aHL) && wideSelectorImage(aBL);
     }
     if (ok) {
       ok = cudaFuncSetAttribute(sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>,
@@ -4792,28 +4785,10 @@ bool wideReady() {
     }
   }
   if (!ok) (void)cudaGetLastError();
-  cachedDev = dev;
-  cachedState = ok ? 1 : 0;
+  state = ok ? 1 : 0;
   return ok;
 #else
-  static thread_local int state = -1;
-  if (state >= 0) return state != 0;
-  int dev = -1, major = -1, minor = -1, maxSmemOptIn = 0, perSm = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maxSmemOptIn, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    state = 0;
-    return false;
-  }
-  const int cc = major * 10 + minor;
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86) : (cc == 80);
-  if (!ccOk || (size_t)maxSmemOptIn < WIDE_SMEM_BYTES || (size_t)perSm < 2 * WIDE_SMEM_BYTES) {
-    state = 0;
-    return false;
-  }
+  if ((size_t)maxSmemOptIn < WIDE_SMEM_BYTES || (size_t)perSm < 2 * WIDE_SMEM_BYTES) return false;
   cudaFuncAttributes aH{}, aB{}, aP{}, aA{}, aT{};
   bool ok =
       cudaFuncGetAttributes(&aH, sparseFlash80K<half, WIDE_NK_KEEP, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
@@ -4821,24 +4796,18 @@ bool wideReady() {
       cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess &&
       cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
       cudaFuncGetAttributes(&aT, wide_topk_k<WIDE_NK_KEEP>) == cudaSuccess &&
-      aH.ptxVersion >= 80 && aH.ptxVersion < 89 &&
-      aB.ptxVersion >= 80 && aB.ptxVersion < 89 &&
-      aP.ptxVersion >= 80 && aP.ptxVersion < 89 &&
-      aA.ptxVersion >= 80 && aA.ptxVersion < 89 &&
-      aT.ptxVersion >= 80 && aT.ptxVersion < 89;
+      wideImage(aH.ptxVersion) && wideImage(aB.ptxVersion) && wideImage(aP.ptxVersion) &&
+      wideImage(aA.ptxVersion) && wideImage(aT.ptxVersion);
   if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
     cudaFuncAttributes aHL{}, aBL{}, aTL{};
     ok = ok &&
         cudaFuncGetAttributes(&aHL, sparseFlash80K<half, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
         cudaFuncGetAttributes(&aBL, sparseFlash80K<__nv_bfloat16, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP>) == cudaSuccess &&
         cudaFuncGetAttributes(&aTL, wide_topk_k<WIDE_NK_LONG>) == cudaSuccess &&
-        aHL.ptxVersion >= 80 && aHL.ptxVersion < 89 &&
-        aBL.ptxVersion >= 80 && aBL.ptxVersion < 89 &&
-        aTL.ptxVersion >= 80 && aTL.ptxVersion < 89;
+        wideImage(aHL.ptxVersion) && wideImage(aBL.ptxVersion) && wideImage(aTL.ptxVersion);
   }
   if (!ok) {
     (void)cudaGetLastError();
-    state = 0;
     return false;
   }
   bool setOk =
@@ -4855,7 +4824,6 @@ bool wideReady() {
   }
   if (!setOk) {
     (void)cudaGetLastError();
-    state = 0;
     return false;
   }
   state = 1;

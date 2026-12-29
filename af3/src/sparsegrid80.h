@@ -45,6 +45,7 @@
 //                                  multiple of 64 in [64, 256] (default 192)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 (default) opens the wide form on sm_86 too, the same kernel and choice as on sm_80
+//   LF_SPARSE_GRID80_WIDE_SM89   : 1 tries fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx (default 0)
 //   LF_SPARSE_GRID80_WIDE_S32    : 1 enables CuBeans-evolved 4-lane register pooler (4.54x), 4-QB-tiled
 //                                  warp-bsearch top-K (3.35x), and sm_86 20 KB 4-CTA/SM BK_SLAB=32
 //                                  sparseFlash80S32K (1.30x vs 40 KB on 100 KB sm_86) for sm_80/sm_86
@@ -122,6 +123,16 @@
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_SM86
 #define LF_SPARSE_GRID80_WIDE_SM86 1
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_SM89
+#define LF_SPARSE_GRID80_WIDE_SM89 0
+#endif
+// Every device helper and both translation units must agree on which images carry real kernels.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && \
+    (__CUDA_ARCH__ < 890 || (LF_SPARSE_GRID80_WIDE_SM89 && __CUDA_ARCH__ == 890))
+#define LF_SPARSE_GRID80_WIDE_DEV 1
+#else
+#define LF_SPARSE_GRID80_WIDE_DEV 0
 #endif
 // #1302 on sm_80/86. Mode 1 takes all supported stages. Mode 2
 // changes only Top-K. Mode 3 adds the four-lane Q/K pool. Modes 2
@@ -208,6 +219,16 @@ static_assert(LF_SPARSE_GRID80_ADAPT_PEAK_GAP > 0 && LF_SPARSE_GRID80_ADAPT_PEAK
 
 inline constexpr int wideKKeep(int n) { return (n >= WIDE_LONG_MIN_N) ? WIDE_K_LONG : WIDE_K_KEEP; }
 inline constexpr int wideNkKeep(int n) { return wideKKeep(n) / BK; }
+inline constexpr bool wideFixedDevice(int cc) {
+  return cc == 80 || (cc == 86 && (LF_SPARSE_GRID80_WIDE_SM86 || LF_SPARSE_GRID80_WIDE_S32 == 1)) ||
+         (cc == 89 && LF_SPARSE_GRID80_WIDE_SM89);
+}
+inline constexpr bool wideImage(int sm) {
+  return sm >= 80 && (sm < 89 || (sm == 89 && LF_SPARSE_GRID80_WIDE_SM89));
+}
+inline bool wideSelectorImage(const cudaFuncAttributes& a) {
+  return a.ptxVersion >= 80 && a.numRegs > 4 && wideImage(a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion);
+}
 
 inline constexpr size_t align16(size_t bytes) { return (bytes + 15u) & ~size_t(15u); }
 
@@ -262,9 +283,7 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
-  const bool archOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86)
-                    : (LF_SPARSE_GRID80_WIDE_S32 == 1 ? (cc == 80 || cc == 86) : (cc == 80));
-  if (!WIDE_ON || !archOk || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
+  if (!WIDE_ON || !wideFixedDevice(cc) || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
   const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
   const int nkKeep = kKeep / BK;
   if (n < LF_SPARSE_GRID80_WIDE_MIN_N || n <= kKeep + 64) return false;

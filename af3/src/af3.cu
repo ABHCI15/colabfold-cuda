@@ -981,16 +981,23 @@ static int foldMain(int argc, char** argv) {
     const bool wideFixedModel =
         m == "openbind0" || m == "boltz2" || (LF_SPARSE_GRID80_WIDE_RF3 && m == "rosettafold3") ||
         (LF_SPARSE_GRID80_WIDE_PROTENIX2 && m == "protenix2") || (LF_SPARSE_GRID80_WIDE_OPENDDE && m == "opendde");
+#if LF_SPARSE_GRID80_WIDE_SM89
+    // Leave Ada FP8, the FP32 reference and OpenBind-0's separate fitted attention untouched.
+    const bool wideFixed = wideFixedModel && (ccOf() != 89 ||
+        (proc().noFp8 && !proc().f32 && (m == "boltz2" || m == "rosettafold3")));
+#else
+    const bool wideFixed = wideFixedModel;
+#endif
 #if LF_SPARSE_GRID80_ADAPTIVE
     // Keep already-ON fixed K=128 models (OpenBind-0, Boltz-2, RoseTTAFold-3) on their fast fixed-K path;
     // apply Adaptive-K (K in {128, 192, 256, dense}) to the remaining D=32 dense AF3 models under --approx.
     const bool wideAdaptModel = !wideFixedModel &&
         (m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2");
     sparsegrid80::WIDE_ADAPT_ON = lfmath::allowApprox() && wideAdaptModel && sparsegrid80::wideAdaptReady();
-    sparsegrid80::WIDE_ON = (lfmath::allowApprox() && wideFixedModel && sparsegrid80::wideReady()) ||
+    sparsegrid80::WIDE_ON = (lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady()) ||
                             sparsegrid80::WIDE_ADAPT_ON;
 #else
-    sparsegrid80::WIDE_ON = lfmath::allowApprox() && wideFixedModel && sparsegrid80::wideReady();
+    sparsegrid80::WIDE_ON = lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady();
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif

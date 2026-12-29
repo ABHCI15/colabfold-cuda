@@ -12,7 +12,7 @@
 
 namespace sparsegrid80_s32 {
 
-// Checks PTX version (sm_80/sm_86), SMEM attributes, and caches per-device TLS state.
+// Check kernel images and shared memory on SM80, SM86 and optionally SM89. Cache the current device.
 // Must be called outside any CUDA Graph capture (invoked by sparsegrid80::wideReady()).
 bool ready(int cc, int nkKeep, int nkLong, int hybExp);
 
