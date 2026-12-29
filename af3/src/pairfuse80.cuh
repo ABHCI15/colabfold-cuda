@@ -40,7 +40,7 @@
 // Opt-in single-chunk grid.chain on Ampere when gateBias/outBias are present
 // (unlocks toutGin + goutGin fusion on RoseTTAFold-3 N > 724 for both 16-bit and INT8 paths).
 #ifndef LF_RF3_PAIRFUSE80
-#define LF_RF3_PAIRFUSE80 0
+#define LF_RF3_PAIRFUSE80 1
 #endif
 // 16-bit V2 M=128 bridges on Ada sm_89 (toutTin, toutGin, goutTrans; goutGin stays Ampere-only).
 #ifndef LF_PAIRFUSE80_F16_V2_SM89
