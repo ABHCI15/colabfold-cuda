@@ -758,6 +758,15 @@ __global__ void expHeun2K(float* x, const float* noisy, const float* d1, const f
 // (5CAJ, 5 x 200: 1805 -> 917 ms) - and at equal calls one-call 50 beats two-call 25 (backbone bonds 0.042
 // against 0.054 A). --chai-second-order is chai-lab's sampler as written.
 inline LF_TLS bool CHAI_SECOND_ORDER = false;
+#ifndef LF_CHAI_HN8
+#define LF_CHAI_HN8 0            // sampleChai: 8-bit denoiser at tHat >= LF_CHAI_HN8_LEVEL (opt-in until FoldBench)
+#endif
+#ifndef LF_CHAI_HN8_LEVEL
+#define LF_CHAI_HN8_LEVEL 1.0    // (A; 159 of 199 steps at the default schedule)
+#endif
+#ifndef LF_CHAI_HN8_TEST
+#define LF_CHAI_HN8_TEST 0       // graphs swapped, 16 bits kept: md5 must equal LF_CHAI_HN8=0's
+#endif
 // 🔴 AND ITS DEFAULT STEP IS THE EXPONENTIAL ONE (2026-10-17): x' = r^S noisy + (1 - r^S) D, r = sigma / tHat, S = 2 - its
 // one-call step above is Euler at that scale (x = noisy + 2 dt g1) - on its own schedule. Measured with the AF3 lineage's
 // decision run (seven systems x two seeds of bonds, six crystal targets x three seeds) at the page's 25 steps: mainchain
@@ -773,7 +782,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
                                      const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                      const std::function<void(const std::vector<float>&)>& onLevels,
                                      bool geometric = false, bool exponential = true, bool churnOn = true,
-                                     double stepScale = 0) {
+                                     double stepScale = 0, DiffusionFold* dfOpt = nullptr) {
   int ns = (int)seeds.size(), N = steps;
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   std::vector<double> levels(N);
@@ -822,7 +831,28 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
   float* dG = scratch<float>("sample.grad", all3); float* dNoisy = scratch<float>("sample.noisyKeep", all3);
   float* dLevels = scratch<float>("sample.levels", at.size());
   CK(cudaMemcpyAsync(dLevels, at.data(), at.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  // LF_CHAI_HN8 (opt-in, changes results): Chai-1's denoiser in 8 bits at the steps whose tHat >= LF_CHAI_HN8_LEVEL
+  // (A), its own 16 bits below (DENOISER16 is Chai-1's whole-sampler choice: the 8-bit denoiser everywhere cost mean
+  // DockQ -0.014). Each precision keeps its own captured graph, swapped in the DiffusionFold as sample()'s QK window
+  // does, so a replay never runs the other precision's kernels. LF_CHAI_HN8_TEST swaps the graphs and keeps 16 bits:
+  // its bytes must equal LF_CHAI_HN8=0's.
+  const bool hnOn = LF_CHAI_HN8 && dfOpt && DENOISER16 && fp8TriHopper() && !CHAI_SECOND_ORDER;
+  struct HnGraphs {
+    DiffusionFold* fold; bool test; bool swapped = false;
+    cudaGraphExec_t graph = nullptr;
+    const float *input = nullptr, *eager = nullptr, *refusedInput = nullptr;
+    int graphNs = 0, eagerNs = 0, refusedNs = 0; bool graphRefused = false;
+    void select(bool e8) {
+      if (!fold || e8 == swapped) return;
+      std::swap(fold->graph, graph); std::swap(fold->graphInput, input); std::swap(fold->graphNs, graphNs);
+      std::swap(fold->eagerInput, eager); std::swap(fold->eagerNs, eagerNs); std::swap(fold->graphRefused, graphRefused);
+      std::swap(fold->refusedInput, refusedInput); std::swap(fold->refusedNs, refusedNs);
+      swapped = e8; DENOISER16 = test ? true : !e8;
+    }
+    ~HnGraphs() { select(false); if (graph) (void)cudaGraphExecDestroy(graph); }
+  } hnG{hnOn ? dfOpt : nullptr, LF_CHAI_HN8_TEST != 0};
   for (int s = 1; s <= T; ++s) {
+    if (hnOn) hnG.select(tHats[s - 1] >= LF_CHAI_HN8_LEVEL);
     double prev = levels[s - 1], level = levels[s], tHat = tHats[s - 1], dt = level - tHat;
     double injected = 1.003 * std::sqrt(std::max(1e-6, tHat * tHat - prev * prev));
     centroidAugmentNoise(dX, dIn, dMask, dC, dRot + (size_t)(s - 1) * ns * 12, dSeeds, ns, (uint32_t)s, (float)injected, atoms, dNoisy);
@@ -999,7 +1029,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     };
     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
     return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
-                      opt.stepScale);
+                      opt.stepScale, dfOpt);
   }
   if (opt.stepScale > 0) stepScale = opt.stepScale;
   for (int k = 0; k <= steps; ++k)
