@@ -7730,6 +7730,14 @@ C351 (`af3/src/flash90.cuh`, 100% bit-exact):
 2. `#1256` (`streamRows16_4x4K QUAD_Q6`) & `#1256b` (`streamRows8_4x4K SPLIT`): rotate query quartet ownership across row groups on sparse launches (`16a2 L=1000` ABBA `-20.53 ms / -0.544%`, `8a2 L=1000` ABBA `-9.60 ms / -0.358%`).
 3. `#1257` (`streamRows16_4x4 HPAIR`): use rotation period `2 * (quads + triples)` on sparse paired-head launches (`16a2 L=1200` ABBA `-28.45 ms / -0.521%`).
 
+### C352 (`bbae82dd`, 2026-12-29) — sparse confidence head and 16-bit 577-768 4x3 sparse attention
+*8-bit: **3.483×** (+0.006) · 16-bit: **2.564×** (+0.004)*
+
+C352 (`af3/src/af3.cu`, `af3/src/common.cuh`, `af3/src/flash90.cuh`, `af3/src/tricontract.cuh`; credit `@bio-rat`, PR `#1155`):
+1. Sparse confidence head (`AF3_FL_SP_CONF=1`, `AF3_CONF_TCI8=1` in 8-bit, `n >= 769`, slots `96..103`, fresh per-sample masks; `AF3_CONF_TCI8` armed only where sparse confidence runs): paired SXM ABBA `16a2 1000 -5.9 ms`, `1200 -9.6 ms`, `1400 -33.8 ms (cf -24.5)`; `8a2 1200 -12.1 ms`, `1400 -12.0 ms (cf -19.0)`.
+2. 16-bit `577..768` `4x3` sparse attention (`AF3_FL_SP_16_600=1`, `sp16_600LenOk` `last <= 48` guard keeps `625..640 / 689..704 / 753..768` dense, graph-captured, and SHA-256 bit-exact to C351): `16a2 L=600 -20.8 ms` ABBA (`trunk -23.9 ms`); mixed on real kit targets (`~-1.2%` trunk mean across 10 targets, up to `-78 ms` on `7ua2`).
+6-seed assembled DockQ vs stock (85 targets): `8a2 -0.0020 [-0.018, +0.012]`, `16a2 -0.0052 [-0.025, +0.009]`. Rollback: `AF3_FL_SP_16_600=0 AF3_FL_SP_CONF=0 AF3_CONF_TCI8=0` (4/4 bit-exact to C351; `--toma` 4/4 bit-exact).
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
