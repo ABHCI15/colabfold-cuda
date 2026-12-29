@@ -618,7 +618,7 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     fuse80::triProj80K<<<(unsigned)((rows + 127) / 128), 256, fuse80::triProj80Smem(), STREAM>>>(tp);
   } else
 #endif
-  if (m.C == 128 && I2 % 32 == 0 && flash::sm80()) {   // (the fused projection: triProjK)
+  if (m.C == 128 && I2 % 32 == 0 && flash::hasSm80()) {   // (the fused projection: triProjK)
     static bool attr = false;
     if (!attr) { GK(cudaFuncSetAttribute(triProjK<128, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triProjSmem<128, 64>())); attr = true; }
     triProjK<128, 64><<<(unsigned)((rows + 63) / 64), 256, triProjSmem<128, 64>(), STREAM>>>(xn, W, bias,
@@ -1195,7 +1195,7 @@ __global__ void __launch_bounds__(256) opmDopK(const bf* __restrict__ dab, const
   }
 }
 // whether opmDop covers the shape (Cz 128; O even, O O a multiple of 64; 16-byte rows)
-inline bool opmDopFits(int Cz, int O) { return flash::sm80() && Cz == 128 && O % 2 == 0 && O * O % 64 == 0; }
+inline bool opmDopFits(int Cz, int O) { return flash::hasSm80() && Cz == 128 && O % 2 == 0 && O * O % 64 == 0; }
 inline void opmDop(const bf* dab, const bf* wo, bf* do2, int L, int O) {
   constexpr int KC = 128;
   const size_t sm = (64 + 2 * 64) * (KC + 8) * 2;
