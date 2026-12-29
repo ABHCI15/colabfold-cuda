@@ -2466,6 +2466,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ P
 #endif
 }
 
+#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
 inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR3W3;
   static_assert(L::BYTES * 2 <= 232448, "tok90R3Full shared memory");
@@ -2505,6 +2506,7 @@ inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out,
     else           go(std::false_type{}, std::false_type{});
   }
 }
+#endif
 
 struct LayR4W {
   static constexpr int R = 4, THREADS = R * 128;
@@ -3183,6 +3185,7 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
 #endif
 }
 
+#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
 inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR4W;
   static_assert(L::BYTES <= 232448, "tok90R4OneWave shared memory");
@@ -3268,6 +3271,7 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     else                go(std::false_type{}, std::false_type{}, std::false_type{});
   }
 }
+#endif
 
 template <int NST, bool SWZ>
 inline void runR2Single(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
@@ -9051,6 +9055,7 @@ static_assert(LayL112Vt::BYTES <= 232448, "tok90L112Qk8VtK smem");
 // 112-CTA L-shape 3-WG QK8+PV8T token attention for 4-tile lengths (193..208, e.g. L=200):
 // 7 CTAs/head x 16 heads = 112 CTAs (98.2% of 114 SMs), all 4 stages resident (154 KiB SMEM),
 // pre-PDL bias preload, E4M3 Q/K (mmaS8_SS) + E4M3 V^T (mmaO56_E8), full PV(t)/QK(t+1) overlap.
+#if !defined(LF_TOK90_TU) || defined(LF_TOK90_SPLIT_VT8)
 __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const __grid_constant__ VtParams p) {
 #if LF_FL90
   using L = LayL112Vt;
@@ -9286,10 +9291,68 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
 #endif
 }
 #endif
+#endif
 
+#if defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
+void tu_run2x2_vt8(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
+                   float scale, const float* qBias, cudaStream_t stream, bool usePdl);
+void tu_run2x2_e8(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
+                  float scale, const float* qBias, cudaStream_t stream, bool usePdl);
+#endif
+// The lengths the e4m3-value forms take: one test, asked by tok90_tu.cu before it hands a call to tok90_vt8_tu.cu and there again.
+static inline bool tokVt8Takes(int QT, size_t rows, int heads, int sms, bool hacc) {
+  const int r = QT % 6;
+  return !TOK90_BIAS_E8 && TOK90_VT8 && hacc && rows == 5 && heads == 16 && sms >= 114 && (QT > 22 || r == 0 || r == 1 || r == 4);
+}
+template <class F>
+static inline void tok2x2DispatchE8(float e8, F&& f) {
+#if defined(LF_TOK90_SPLIT_E8)
+  (void)e8; f(std::true_type{});
+#elif defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8)
+  (void)e8; f(std::false_type{});
+#else
+  if (e8 > 0.f) f(std::true_type{});
+  else          f(std::false_type{});
+#endif
+}
+
+#if defined(LF_TOK90_TU)
+static inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#else
 inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#endif
   const size_t W = (size_t)heads * D;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  const int QT = (n + BQ - 1) / BQ, QGN2 = (QT + 1) / 2, QGN4 = (QT + 3) / 4;
+  const int origItems = heads * (2 * QGN2 + QGN4);
+  const int last = (n - 1) % BK + 1;
+  static const bool tokPvHaccEnv = true;
+  const int rem6Vt = QT % 6;
+  const bool rem6Ok = (rem6Vt == 0 || rem6Vt == 1 || rem6Vt == 4);
+  const int items5s3 = heads * ((QT + 2) / 3), waves5s3 = (items5s3 + sms - 1) / sms;
+  const bool eff5s3Ok = (items5s3 * 100 >= waves5s3 * sms * 88);
+#ifndef LF_TOK_LONG_HACC
+#define LF_TOK_LONG_HACC 1
+#endif
+  const bool approxOn = tokApproxOn();
+  const int maxHaccN = (LF_TOK_LONG_HACC && approxOn) ? 4096 : 1400;
+#if defined(LF_TOK90_TU)
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && TOK90_ALLOW_HACC;
+#elif defined(LF_EF2_BUILD)
+  const bool usePvHacc = false;
+#else
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
+#if defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
+  if (tokVt8Takes(QT, rows, heads, sms, usePvHacc && approxOn)) {
+    tu_run2x2_vt8(qkvg, bias, stride, out, n, heads, rows, scale, qBias, gStream, gPdl);
+    return;
+  }
+  if (TOK90_E8 > 0.f) {
+    tu_run2x2_e8(qkvg, bias, stride, out, n, heads, rows, scale, qBias, gStream, gPdl);
+    return;
+  }
+#endif
   Params p{};
   const uint64_t pitch = 4 * W;
   const std::array<uint64_t, 3> dims = { pitch, (uint64_t)n, rows };
@@ -9304,34 +9367,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     : tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokBL2p(n));
   p.out = out; p.qBias = qBias; p.outRowStride = (size_t)n * W; p.outPosStride = W;
-  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = tokApproxOn(); TOK90_RAN = true;
-  const int QT = (n + BQ - 1) / BQ, QGN2 = (QT + 1) / 2, QGN4 = (QT + 3) / 4;
-  const int origItems = heads * (2 * QGN2 + QGN4);
-  const int last = (n - 1) % BK + 1;
-  static const bool tokPvHaccEnv = true;
-#ifndef LF_TOK_LONG_HACC
-#define LF_TOK_LONG_HACC 1
-#endif
-  const int maxHaccN = (LF_TOK_LONG_HACC && tokApproxOn()) ? 4096 : 1400;
+  p.n = n; p.heads = heads; p.rows = (int)rows; p.scale = scale; p.e8 = TOK90_E8; p.approx = approxOn; TOK90_RAN = true;
 #if defined(LF_TOK90_TU)
-  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && TOK90_ALLOW_HACC;
   p.pvOvf = usePvHacc ? TOK90_PVOVF : nullptr;
-#elif defined(LF_EF2_BUILD)
-  const bool usePvHacc = false;
-#else
-  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#elif !defined(LF_EF2_BUILD)
   if (usePvHacc) { p.pvOvf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
 #endif
-#if defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)
-  static const int tok5s1qEnv = 1;
-  static const int tok5s2qEnv = 1;
-  static const int tok5s3qEnv = 1;
-  const int rem6Vt = QT % 6;
-  const bool rem6Ok = (rem6Vt == 0 || rem6Vt == 1 || rem6Vt == 4);
-  const int items5s3 = heads * ((QT + 2) / 3), waves5s3 = (items5s3 + sms - 1) / sms;
-  const bool eff5s3Ok = (items5s3 * 100 >= waves5s3 * sms * 88);
-  if (!TOK90_BIAS_E8 && TOK90_VT8 && usePvHacc && p.approx && rows == 5 && heads == 16 && sms >= 114 &&
-      (QT > 22 || rem6Ok)) {
+#if (!defined(LF_TOK90_TU) && !defined(LF_EF2_BUILD)) || defined(LF_TOK90_SPLIT_VT8)
+  if (tokVt8Takes(QT, rows, heads, sms, usePvHacc && p.approx)) {
     const int nT64 = (n + BK - 1) / BK;
     VtParams pv{};
     static_cast<Params&>(pv) = p;
@@ -9496,6 +9539,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     else                 launchVt(std::false_type{}, std::false_type{});
     return;
   }
+#endif
+#if defined(LF_TOK90_SPLIT_VT8)
+  return;
+#else
+#if defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)
+  static const int tok5s1qEnv = 1;
+  static const int tok5s2qEnv = 1;
+  static const int tok5s3qEnv = 1;
   if (usePvHacc && rows == 5 && heads == 16 && sms >= 114) {
     static const bool biasPreH = true;
     static const bool biasPre5sH = true;
@@ -9533,8 +9584,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else if (last <= 48) go(std::integral_constant<int, 48>{});
         else                 go(std::integral_constant<int, 64>{});
       };
-      if (p.e8 > 0.f) { if (useAp) launchM32(std::true_type{}, std::true_type{}); else launchM32(std::true_type{}, std::false_type{}); }
-      else            { if (useAp) launchM32(std::false_type{}, std::true_type{}); else launchM32(std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
+        if (useAp) launchM32(e8Tag, std::true_type{}); else launchM32(e8Tag, std::false_type{});
+      });
       return;
     }
     const bool want5s1q = (tok5s1qEnv >= 2 && QT >= 2) ||
@@ -9557,8 +9609,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else if (last <= 48) go(std::integral_constant<int, 48>{});
         else                 go(std::integral_constant<int, 64>{});
       };
-      if (p.e8 > 0.f) { if (useAp) launch5s1(std::true_type{}, std::true_type{}); else launch5s1(std::true_type{}, std::false_type{}); }
-      else            { if (useAp) launch5s1(std::false_type{}, std::true_type{}); else launch5s1(std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
+        if (useAp) launch5s1(e8Tag, std::true_type{}); else launch5s1(e8Tag, std::false_type{});
+      });
       return;
     }
 #ifndef LF_TOK_5S_OFFGRID_132
@@ -9593,8 +9646,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         if (TOK90_BIAS_E8) goLw(std::true_type{});
         else               goLw(std::false_type{});
       };
-      if (p.e8 > 0.f) { if (useAp) launch5s2(std::true_type{}, std::true_type{}); else launch5s2(std::true_type{}, std::false_type{}); }
-      else            { if (useAp) launch5s2(std::false_type{}, std::true_type{}); else launch5s2(std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
+        if (useAp) launch5s2(e8Tag, std::true_type{}); else launch5s2(e8Tag, std::false_type{});
+      });
       return;
     }
 #ifndef LF_TOK_5S3Q_EXACT
@@ -9636,8 +9690,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           else               go(std::false_type{}, std::false_type{});
         }
       };
-      if (p.e8 > 0.f) { if (useAp) launch5s3(std::true_type{}, std::true_type{}); else launch5s3(std::true_type{}, std::false_type{}); }
-      else            { if (useAp) launch5s3(std::false_type{}, std::true_type{}); else launch5s3(std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
+        if (useAp) launch5s3(e8Tag, std::true_type{}); else launch5s3(e8Tag, std::false_type{});
+      });
       return;
     }
   }
@@ -9670,8 +9725,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       goLw(std::false_type{});
     };
     const bool useAp = usePvHacc && p7.approx && TOK90_V512;
-    if (p7.e8 > 0.f) { if (useAp) launch7(std::true_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch7(std::true_type{}, std::true_type{}, std::false_type{}); else launch7(std::true_type{}, std::false_type{}, std::false_type{}); }
-    else             { if (useAp) launch7(std::false_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch7(std::false_type{}, std::true_type{}, std::false_type{}); else launch7(std::false_type{}, std::false_type{}, std::false_type{}); }
+    tok2x2DispatchE8(p7.e8, [&](auto e8Tag) {
+      if (useAp) launch7(e8Tag, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch7(e8Tag, std::true_type{}, std::false_type{});
+      else launch7(e8Tag, std::false_type{}, std::false_type{});
+    });
     return;
   }
   // 7-WG producerless contiguous covers (QT=19 M7+M7+M5 -> 224 CTAs = 2 waves on 114 SMs; QT=22 M7+M7+M8 -> 256 CTAs).
@@ -9698,8 +9756,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else                 go7c(std::integral_constant<int, 64>{});
       };
       const bool useAp = usePvHacc && p7.approx && TOK90_V512;
-      if (p7.e8 > 0.f) { if (useAp) launch7c(std::true_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch7c(std::true_type{}, std::true_type{}, std::false_type{}); else launch7c(std::true_type{}, std::false_type{}, std::false_type{}); }
-      else             { if (useAp) launch7c(std::false_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch7c(std::false_type{}, std::true_type{}, std::false_type{}); else launch7c(std::false_type{}, std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p7.e8, [&](auto e8Tag) {
+        if (useAp) launch7c(e8Tag, std::true_type{}, std::true_type{});
+        else if (usePvHacc) launch7c(e8Tag, std::true_type{}, std::false_type{});
+        else launch7c(e8Tag, std::false_type{}, std::false_type{});
+      });
       return;
     }
   }
@@ -9766,8 +9827,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         else                 go6(std::integral_constant<int, 64>{});
       };
       const bool useAp = usePvHacc && p6.approx && TOK90_V512;
-      if (p6.e8 > 0.f) { if (useAp) launch6(std::true_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch6(std::true_type{}, std::true_type{}, std::false_type{}); else launch6(std::true_type{}, std::false_type{}, std::false_type{}); }
-      else             { if (useAp) launch6(std::false_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch6(std::false_type{}, std::true_type{}, std::false_type{}); else launch6(std::false_type{}, std::false_type{}, std::false_type{}); }
+      tok2x2DispatchE8(p6.e8, [&](auto e8Tag) {
+        if (useAp) launch6(e8Tag, std::true_type{}, std::true_type{});
+        else if (usePvHacc) launch6(e8Tag, std::true_type{}, std::false_type{});
+        else launch6(e8Tag, std::false_type{}, std::false_type{});
+      });
       return;
     }
   }
@@ -9794,8 +9858,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else               goLw(std::false_type{});
     };
     const bool useAp = usePvHacc && p.approx && TOK90_V512;
-    if (p.e8 > 0.f) { if (useAp) launch5(std::true_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch5(std::true_type{}, std::true_type{}, std::false_type{}); else launch5(std::true_type{}, std::false_type{}, std::false_type{}); }
-    else             { if (useAp) launch5(std::false_type{}, std::true_type{}, std::true_type{}); else if (usePvHacc) launch5(std::false_type{}, std::true_type{}, std::false_type{}); else launch5(std::false_type{}, std::false_type{}, std::false_type{}); }
+    tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
+      if (useAp) launch5(e8Tag, std::true_type{}, std::true_type{});
+      else if (usePvHacc) launch5(e8Tag, std::true_type{}, std::false_type{});
+      else launch5(e8Tag, std::false_type{}, std::false_type{});
+    });
     return;
   }
   p.pack = usePack;
@@ -9837,10 +9904,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     else if (last <= 48) goPipe(std::integral_constant<int, 48>{});
     else                 goPipe(std::integral_constant<int, 64>{});
   };
-  if (p.e8 > 0.f) launch(std::true_type{});
-  else launch(std::false_type{});
+  tok2x2DispatchE8(p.e8, [&](auto e8Tag) { launch(e8Tag); });
+#endif
 }
 
+#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
 template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -9901,6 +9969,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   if (n <= 1024 && rows * heads * ((n + BQ - 1) / BQ) <= (size_t)4 * sms) runR<1, 4, 2, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
   else runR<2, 4, 1, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
+#endif
 // tok90 beats flashGridHalf at every tested shape on both GH200 and H100 PCIe (test_tok90 with run's <2,3,1>:
 // on H100 PCIe 1,024x5 122.7 vs 164.6 us, 1,024x8 180.7 vs 260.6, 1,664x5 329.9 vs 414.0, 2,048x5 470.7 vs 605.5;
 // hopper-sync's slower H100 numbers matched test_tok90's <1,3,1> default, which run() never dispatches)
