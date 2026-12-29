@@ -74,7 +74,29 @@ inline bool prepareSeer16(int n) {
 inline void releaseSeer16() {
   auto& m = seer::metaDev16();
   if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
+#if LF_FL64_SEER != 0
+  auto& md = seer::metaDevD64();
+  if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; md = {}; }
+#endif
 }
+#if LF_FL64_SEER != 0
+inline bool prepareSeerD64(int n) {
+  auto& m = seer::metaDevD64();
+  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
+  const int maxRg4 = (n + 3) / 4;
+  constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * seer::SELECTOR_HEADS * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4};
+  return true;
+}
+#endif
 #endif
 #endif
 #if !defined(LF_FLASH90_TU)
@@ -2706,6 +2728,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           if (q.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { q.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
           const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+          if (haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+              seer::launchD64MeanSelector(qkvg + at * rowS, bias, n, (int)r, GATE_OUT.row0 + (int)at,
+                                          stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM)) {
+            q.spBuf = seer::metaDevD64().spBuf64;
+            q.spPrebuilt = true;
+          }
+#endif
           launchStream64x2x2TU(q, false, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
           continue;
         }
@@ -3189,6 +3219,14 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         q.pvOvf = pvOvf2x2;
 #if !defined(LF_D16_PVOVF) && !defined(LF_FLASH90_TU)
         if (pvOvf2x2) PV_HACC_USED = true;
+#endif
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+        if (canHaccq2x2 && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+            seer::launchD64MeanSelector(qkvg + at * n * 4 * W, bias, n, (int)r, GATE_OUT.row0 + (int)at,
+                                        stride, heads, true, seer::QK_LOGIT_CORR, STREAM)) {
+          q.spBuf = seer::metaDevD64().spBuf64;
+          q.spPrebuilt = true;
+        }
 #endif
         launchStream64x2x2TU(q, true, canHaccq2x2, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;

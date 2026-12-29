@@ -24,7 +24,19 @@
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+#ifndef LF_FL64_SEER
+#define LF_FL64_SEER 0
+#endif
+#ifndef LF_FL64_SEER_MIN_N
+#define LF_FL64_SEER_MIN_N 961
+#endif
+#ifndef LF_FL64_SEER_K
+#define LF_FL64_SEER_K 6
+#endif
+#ifndef LF_FL64_SEER_STRIDE
+#define LF_FL64_SEER_STRIDE 4
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL64_SEER != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -225,6 +237,11 @@ inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL64_SEER != 0
+void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                             int stride, int heads, int topK, uint64_t chainFloor,
+                             bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 
 inline void ckCuda(cudaError_t e) {
@@ -283,6 +300,29 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL64_SEER != 0
+struct MetaBufD64 {
+  float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
+  uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4][MAX_TILES16] u64 (<= 2.1 MiB)
+  int       maxRg4  = 0;
+};
+inline MetaBufD64& metaDevD64() {
+  static LF_TLS MetaBufD64 m{};
+  return m;
+}
+inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                  int stride, int heads, bool f8, float qScale, cudaStream_t stream,
+                                  int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
+  auto& m = metaDevD64();
+  const int rg4 = (rows + 3) / 4;
+  if (!m.spBuf64 || !m.bMax || !qkvg || !bias || heads != SELECTOR_HEADS ||
+      rows < 1 || rg4 > m.maxRg4 || chunkRow0 < 0 || chunkRow0 + rows > n ||
+      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
+                          f8, qScale, m.bMax, m.spBuf64, stream);
+  return true;
+}
+#endif
 #endif
 #endif
 
