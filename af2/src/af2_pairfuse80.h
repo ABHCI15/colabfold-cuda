@@ -12,6 +12,17 @@
 #define LF_AF2_PAIRFUSE80 1
 #endif
 
+// Extra --no-fp8 bridges, independently selectable per architecture.
+//                         Tout->Gin   Gout->Gin   Gout->Trans
+// sm_89                       1           2            4
+// sm_120/121                  8          16           32
+#ifndef LF_AF2_PAIRFUSE80_EXT
+#define LF_AF2_PAIRFUSE80_EXT 0
+#endif
+#if (LF_AF2_PAIRFUSE80_EXT) < 0 || (LF_AF2_PAIRFUSE80_EXT) > 63
+#error "LF_AF2_PAIRFUSE80_EXT must be in [0, 63]"
+#endif
+
 namespace af2pf80 {
 
 constexpr size_t SMEM_TOUT_TIN   = 19456; // 19.0 KB (3 blk/SM on sm_80/86/89/120)
@@ -21,6 +32,9 @@ constexpr size_t SMEM_GOUT_TRANS = 32768; // 32.0 KB = 16 KB Zmid + 2 * 8 KB ReL
 
 #if LF_AF2_PAIRFUSE80
 bool ready();
+#if LF_AF2_PAIRFUSE80_EXT
+int readyExtensions(int cc, int requested);
+#endif
 
 void launchToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                    const half* Woutt, const float* obOut, half* t2, float* pair,
