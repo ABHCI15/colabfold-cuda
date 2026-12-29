@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <cuda.h>      // CUtensorMap (the encoder is reached through the runtime: no -lcuda)
+#include "vsmooth_sm100.h"
 
 namespace tc5a {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -237,7 +238,11 @@ template <int R> __host__ __device__ constexpr int tcWarps() { return TC_PERROW 
 template <int R, bool EMU_EX2 = true>
 __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
-    float scale, const float* __restrict__ qBias, int G) {
+    float scale, const float* __restrict__ qBias, int G
+#if LF_VSMOOTH_SM100
+    , const float* __restrict__ vCorr = nullptr
+#endif
+    ) {
 #if LF_TC5A
   using L = Lay<R>;
   constexpr int D = 32, MW = 4 * R, LW = TC_PERROW ? 5 * R : 4 * R + 1, TS = Cfg<R>::TS, SB = Cfg<R>::SB;
@@ -534,6 +539,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
       ldWait();
       if (q < n && row < rows) {
         const float inv = 1.f / __uint_as_float(sv);
+#if LF_VSMOOTH_SM100
+        const float2* vcP = vCorr ? reinterpret_cast<const float2*>(vCorr + h * D) : nullptr;
+#endif
         half* o = out + ((size_t)row * n + q) * (size_t)W + h * D;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -541,8 +549,14 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             const float2 a = __half22float2(*reinterpret_cast<const half2*>(&(&gv[c].x)[e]));
+#if LF_VSMOOTH_SM100
+            const float2 vc = vcP ? __ldg(vcP + 4 * c + e) : make_float2(0.f, 0.f);
+            const float v0 = fmaf(__uint_as_float(ov[8 * c + 2 * e]), inv, vc.x) / (1.f + ex2f(-a.x * LOG2E)),
+                        v1 = fmaf(__uint_as_float(ov[8 * c + 2 * e + 1]), inv, vc.y) / (1.f + ex2f(-a.y * LOG2E));
+#else
             const float v0 = __uint_as_float(ov[8 * c + 2 * e]) * inv / (1.f + ex2f(-a.x * LOG2E)),
                         v1 = __uint_as_float(ov[8 * c + 2 * e + 1]) * inv / (1.f + ex2f(-a.y * LOG2E));
+#endif
             const half2 hv = __floats2half2_rn(v0, v1);
             res[e] = *reinterpret_cast<const uint32_t*>(&hv);
           }
@@ -929,7 +943,11 @@ constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R>
 inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
-                        int heads, size_t rows, float scale, const float* qBias) {
+                        int heads, size_t rows, float scale, const float* qBias
+#if LF_VSMOOTH_SM100
+                        , const float* vCorr = nullptr
+#endif
+                        ) {
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   if (stride % 8) { fprintf(stderr, "flashTcRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   const CUtensorMap mb = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)n, (uint64_t)n, (uint64_t)heads },
@@ -946,7 +964,11 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
     auto kernel = flashTc<R, EMU>;
     static LF_TLS bool attr = false;
     if (!attr) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES)); attr = true; }
-    kernel<<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP);
+    kernel<<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP
+#if LF_VSMOOTH_SM100
+                                                                                         , vCorr
+#endif
+                                                                                         );
     CK(cudaGetLastError());
   };
   if (lfmath::allowLegacyApprox()) launch(std::true_type{});
@@ -955,9 +977,21 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 // rowsPerBlock: 3 (measured faster than 2 at every length from 256 to 4,096 tokens, test_flash_tc5: 294 against 247
 // TFLOP/s at 1,024, 364 against 311 on a real 4,096-token call) or 2 (test_flash_tc5's arm)
 inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
-                       int heads, size_t rows, float scale, const float* qBias, int rowsPerBlock = 3) {
-  if (rowsPerBlock == 3) flashTcRunR<3>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias);
-  else if (rowsPerBlock == 2) flashTcRunR<2>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias);
+                       int heads, size_t rows, float scale, const float* qBias, int rowsPerBlock = 3
+#if LF_VSMOOTH_SM100
+                       , const float* vCorr = nullptr
+#endif
+                       ) {
+  if (rowsPerBlock == 3) flashTcRunR<3>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_VSMOOTH_SM100
+                                        , vCorr
+#endif
+                                        );
+  else if (rowsPerBlock == 2) flashTcRunR<2>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_VSMOOTH_SM100
+                                             , vCorr
+#endif
+                                             );
   else { fprintf(stderr, "flashTcRun: %d rows a block (2 or 3)\n", rowsPerBlock); lfExit(1); }
 }
 // the diffusion's token attention (flashGridHalf's contract at D 48, no mask, no query range): rows the samples

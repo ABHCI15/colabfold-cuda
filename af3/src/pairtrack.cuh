@@ -3673,6 +3673,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const float* sm89VCorr = (ccOf() == 89 && f8 && !g128I8)
           ? wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd).first : nullptr;
 #endif
+#if LF_VSMOOTH_SM100
+      const float* sm100VCorr = (ccOf() == 100 && f8 && !g128I8 && PAIR16 && !LF_PAIR_FP16 &&
+                                 C == 128 && Wd == 128 && heads == 4 && D == 32 && n >= 240 && tc5a::ready())
+          ? wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd).first : nullptr;
+#endif
       if (fusedGin) {
         // toutGin90K already wrote bias with inline zero-padding to stride
       } else if (lean) {
@@ -3895,6 +3900,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         uint8_t* mlaQ8 = nullptr;
         half* mlaG16 = nullptr;
 #endif
+#if LF_VSMOOTH_SM100
+        const float* sm100VCorrUsed = nullptr;
+#endif
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -3988,11 +3996,27 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         else if (vtTc5G2 && !lean && r0 == (size_t)glo &&
                  tc5grid128::gridInTc2Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
                                              gateBias, qkvgOut, n, 0, pairs, tr, Wh(wb), bias,
-                                             heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs)) {}
+                                             heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs
+#if LF_VSMOOTH_SM100
+                                             , sm100VCorr
+#endif
+                                             )) {
+#if LF_VSMOOTH_SM100
+          sm100VCorrUsed = sm100VCorr;
+#endif
+        }
         else if (vtTc5G2 && !(!lean && r0 == (size_t)glo) &&
                  tc5grid128::gridInTc2Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
                                              gateBias, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr,
-                                             0, 0, false, kv8, vt8, 0, SIZE_MAX)) {}
+                                             0, 0, false, kv8, vt8, 0, SIZE_MAX
+#if LF_VSMOOTH_SM100
+                                             , sm100VCorr
+#endif
+                                             )) {
+#if LF_VSMOOTH_SM100
+          sm100VCorrUsed = sm100VCorr;
+#endif
+        }
 #if !LF_TC5_FP8
         else if (vtTc5G2 && (vtDone = false, vt8 = nullptr, false)) {}
 #endif
@@ -4099,6 +4123,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_VSMOOTH_SM89
               , sm89VCorr
+#endif
+#if LF_VSMOOTH_SM100
+              , sm100VCorrUsed
 #endif
               );
         }

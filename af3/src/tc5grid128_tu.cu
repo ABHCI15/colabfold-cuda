@@ -276,7 +276,11 @@ gridInTc2Vt8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ 
               const half* WqT, const half* WbT,
               half* bias, uint8_t* vt8,
               int n, int NK, int a0, int A, int wa0, int wA, bool tr,
-              int heads, int stride, bool swap, const float* qb) {
+              int heads, int stride, bool swap, const float* qb
+#if LF_VSMOOTH_SM100
+              , const float* vCorr = nullptr
+#endif
+              ) {
 #if LF_TC5G128_DEV
   using L = Grid2Vt8Lay;
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -474,7 +478,18 @@ gridInTc2Vt8K(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ 
           ldWait();
 #pragma unroll
           for (int e = 0; e < 16; ++e) {
+#if LF_VSMOOTH_SM100
+            float v0f = __uint_as_float(x[2 * e]);
+            float v1f = __uint_as_float(x[2 * e + 1]);
+            if (inN && vCorr) {
+              const float2 vc = __ldg(reinterpret_cast<const float2*>(vCorr + 32 * c + 2 * e));
+              v0f -= vc.x;
+              v1f -= vc.y;
+            }
+            const unsigned short ab = inN ? e4m3x2(v0f, v1f) : 0;
+#else
             const unsigned short ab = inN ? e4m3x2(__uint_as_float(x[2 * e]), __uint_as_float(x[2 * e + 1])) : 0;
+#endif
             SG[(32 * c + 2 * e)     * 144 + pk] = (uint8_t)(ab & 0xFF);
             SG[(32 * c + 2 * e + 1) * 144 + pk] = (uint8_t)(ab >> 8);
           }
@@ -825,7 +840,11 @@ void gridInTc2Vt8Launch(const CUtensorMap& mapP, const CUtensorMap& mapO, const 
                         const float* lnScale, const float* lnOffset, const half* WqT, const half* WbT,
                         half* bias, uint8_t* vt8, int n, int NK, int a0, int A, int wa0, int wA,
                         bool tr, int heads, int stride, bool swap, const float* qb,
-                        int sms, cudaStream_t stream) {
+                        int sms, cudaStream_t stream
+#if LF_VSMOOTH_SM100
+                        , const float* vCorr
+#endif
+                        ) {
   const int nbt = (n + TM - 1) / TM;
   const size_t tiles = (size_t)A * (size_t)nbt;
   const size_t pairsTot = (tiles + 1) >> 1;
@@ -845,7 +864,11 @@ void gridInTc2Vt8Launch(const CUtensorMap& mapP, const CUtensorMap& mapO, const 
   cfg.numAttrs = 1;
   ck(cudaLaunchKernelEx(&cfg, gridInTc2Vt8K,
                         mapP, mapO, mapK, lnScale, lnOffset, WqT, WbT, bias, vt8,
-                        n, NK, a0, A, wa0, wA, tr, heads, stride, swap, qb),
+                        n, NK, a0, A, wa0, wA, tr, heads, stride, swap, qb
+#if LF_VSMOOTH_SM100
+                        , vCorr
+#endif
+                        ),
      "gridInTc2Vt8K");
 }
 
@@ -890,7 +913,11 @@ void kMajorExactLaunch(const half*, half*, int, int, cudaStream_t) {}
 void gridInTc2Vt8Launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
                         const float*, const float*, const half*, const half*,
                         half*, uint8_t*, int, int, int, int, int, int,
-                        bool, int, int, bool, const float*, int, cudaStream_t) {}
+                        bool, int, int, bool, const float*, int, cudaStream_t
+#if LF_VSMOOTH_SM100
+                        , const float*
+#endif
+                        ) {}
 
 void gridInTc2F16Launch(const CUtensorMap&, const CUtensorMap&,
                         const float*, const float*, const half*, const half*,

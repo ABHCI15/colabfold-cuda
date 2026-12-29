@@ -6,6 +6,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "vsmooth_sm100.h"
 
 #ifndef LF_TC5_GRID128
 #define LF_TC5_GRID128 1
@@ -21,7 +22,11 @@ void gridInTc2Vt8Launch(const CUtensorMap& mapP, const CUtensorMap& mapO, const 
                         const float* lnScale, const float* lnOffset, const half* WqT, const half* WbT,
                         half* bias, uint8_t* vt8, int n, int NK, int a0, int A, int wa0, int wA,
                         bool tr, int heads, int stride, bool swap, const float* qb,
-                        int sms, cudaStream_t stream);
+                        int sms, cudaStream_t stream
+#if LF_VSMOOTH_SM100
+                        , const float* vCorr = nullptr
+#endif
+                        );
 
 void gridInTc2F16Launch(const CUtensorMap& mapP, const CUtensorMap& mapO,
                         const float* lnScale, const float* lnOffset, const half* WqT, const half* WbT,
