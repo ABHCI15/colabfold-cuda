@@ -4,15 +4,12 @@
 #include "fg2rl2.h"
 #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <type_traits>
 
 #ifndef LF_SPEC_RISE16
 #define LF_SPEC_RISE16 4.f
-#endif
-
-#ifndef LF_TLS
-#define LF_TLS
 #endif
 
 namespace fg2rl2 {
@@ -689,10 +686,26 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #endif
 }
 
-static LF_TLS size_t gLaunchSmem = SMEM;
-
 static size_t launchSmemFor(int cc) {
   return (cc >= 120 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12) ? (3 * STAGE) : (2 * STAGE);
+}
+
+static size_t launchSmemNow() {
+  if constexpr (!(LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12)) return 2 * STAGE;
+  static std::atomic<int> devSmem[64]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 2 * STAGE;
+  if (dev < 64) {
+    const int sm = devSmem[dev].load(std::memory_order_relaxed);
+    if (sm != 0) return (size_t)sm;
+  }
+  int maj = 0, min = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+    return 2 * STAGE;
+  const size_t sm = launchSmemFor(maj * 10 + min);
+  if (dev < 64) devSmem[dev].store((int)sm, std::memory_order_relaxed);
+  return sm;
 }
 
 bool ready(int cc) {
@@ -713,7 +726,6 @@ bool ready(int cc) {
     (void)cudaGetLastError();
     return false;
   }
-  gLaunchSmem = sm;
   return true;
 }
 
@@ -722,11 +734,12 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                        int sw, cudaStream_t stream) {
+  const size_t sm = launchSmemNow();
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR - 1) / RR * heads));
-    flashGrid2RL2Sm12K<OT, NOGATE><<<grid, 32 * WARPS * RR, gLaunchSmem, stream>>>(
+    flashGrid2RL2Sm12K<OT, NOGATE><<<grid, 32 * WARPS * RR, sm, stream>>>(
         qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
         rowStride, posStride, outRowStride, outPosStride, sw);
   }
