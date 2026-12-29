@@ -17,10 +17,15 @@ namespace triprod8w {
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
 #define TP8W12_DEV 1
-static __global__ void __launch_bounds__(32) tp8w12ProbeK() {}
+static __global__ void __launch_bounds__(32) tp8w12ProbeK(int* out) {
+  __shared__ int s[512];
+  s[threadIdx.x & 511] = (int)threadIdx.x;
+  __syncthreads();
+  if (out) *out = s[threadIdx.x & 511];
+}
 #else
 #define TP8W12_DEV 0
-static __global__ void tp8w12ProbeK() {}
+static __global__ void tp8w12ProbeK(int* out) { (void)out; }
 #endif
 
 using B16  = __nv_bfloat16;
@@ -87,7 +92,7 @@ triProd8W12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   constexpr uint32_t B_BYTES = (uint32_t)(BN * BK);
   constexpr uint32_t STG_BYTES = A_BYTES + B_BYTES;
   static_assert((A_BYTES & 511u) == 0 && (B_BYTES & 511u) == 0, "SWIZZLE_64B 512 B align");
-  static_assert((WM % 16) == 0 && (WN % 8) == 0 && (BN % 16) == 0, "MMA/ldsm4 tile");
+  static_assert((WM % 16) == 0 && (WN % 32) == 0 && (BN % 32) == 0, "MMA/ldsm4/butterfly4 tile");
   static_assert((size_t)ST * STG_BYTES + (size_t)ST * 16u + 512u <= (MINB >= 2 ? 50176u : 101376u), "sm_120 SMEM budget");
 
   extern __shared__ __align__(512) uint8_t smraw[];
@@ -243,10 +248,32 @@ static constexpr size_t smemBytesOf() {
   return (size_t)ST * (size_t)(BM + BN) * 64u + (size_t)ST * 16u + 512u;
 }
 
+static lf_tu::TmaEncodeFn lookupTmaEncoderNonFatal() {
+  static std::mutex sTmaMu;
+  static lf_tu::TmaEncodeFn sFn = nullptr;
+  static bool sTried = false;
+  std::lock_guard<std::mutex> lock(sTmaMu);
+  if (sTried) return sFn;
+  sTried = true;
+  void* p = nullptr;
+  cudaDriverEntryPointQueryResult q{};
+#if CUDART_VERSION >= 12050
+  const cudaError_t e = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q);
+#else
+  const cudaError_t e = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q);
+#endif
+  if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || !p) {
+    (void)cudaGetLastError();
+    return nullptr;
+  }
+  sFn = reinterpret_cast<lf_tu::TmaEncodeFn>(p);
+  return sFn;
+}
+
 static bool encodeTma3D(CUtensorMap* out, const uint8_t* ptr,
                         uint64_t D, uint64_t npRows, uint64_t ld, uint64_t B, uint64_t cs,
                         uint32_t boxK, uint32_t boxRows) {
-  auto fn = lf_tu::tmaEncoder();
+  auto fn = lookupTmaEncoderNonFatal();
   if (!fn || !out || !ptr || (((uintptr_t)ptr) & 15u) != 0) return false;
   if (D == 0 || npRows == 0 || ld == 0 || B == 0 || npRows > ld ||
       (D & 15u) != 0 || (ld & 15u) != 0 || (cs & 15u) != 0) return false;
@@ -283,10 +310,6 @@ static int initMaskDev(int dev, cudaStream_t stream) {
   const int cached = sMaskCache[dev].load(std::memory_order_acquire);
   if (cached != 0) return cached > 0 ? cached : 0;
   if (streamCapturing(stream)) return 0;
-  if (!lf_tu::tmaEncoder()) {
-    sMaskCache[dev].store(-1, std::memory_order_release);
-    return 0;
-  }
   int maj = 0, min = 0, sms = 0, l2 = 0, optin = 0;
   if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
@@ -303,15 +326,22 @@ static int initMaskDev(int dev, cudaStream_t stream) {
   }
   cudaFuncAttributes attr{};
   if (cudaFuncGetAttributes(&attr, tp8w12ProbeK) != cudaSuccess ||
+      attr.maxThreadsPerBlock != 32 || attr.sharedSizeBytes < 2048 || attr.numRegs <= 4 ||
       (attr.ptxVersion != 120 && attr.ptxVersion != 121)) {
     (void)cudaGetLastError();
     sMaskCache[dev].store(-1, std::memory_order_release);
     return 0;
   }
-  auto prep = [](auto fn, int nth, size_t sm, int minb) {
+  if (!lookupTmaEncoderNonFatal()) {
+    sMaskCache[dev].store(-1, std::memory_order_release);
+    return 0;
+  }
+  const int targetBin = maj * 10 + min;
+  auto prep = [targetBin](auto fn, int nth, size_t sm, int minb) {
     cudaFuncAttributes a{};
     int blocks = 0;
     if (cudaFuncGetAttributes(&a, fn) == cudaSuccess &&
+        a.numRegs > 4 && a.binaryVersion == targetBin &&
         cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess &&
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, nth, sm) == cudaSuccess &&
         blocks >= minb)
