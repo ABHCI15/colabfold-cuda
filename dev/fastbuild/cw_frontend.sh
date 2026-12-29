@@ -38,7 +38,7 @@
 # the list here - the cicc line that CUDA 12.4, 12.8 and 13.0 print for build.sh's nvcc call - or lacks one of the four
 # numeric options: nothing is left to a default.
 : "${CFW_FE_OPTS=}"
-shopt -u patsub_replacement 2> /dev/null          # (bash 5.2: an & in a path stays an & in ${x//a/b})
+shopt -u patsub_replacement 2> /dev/null || true  # (bash 5.2: an & in a path stays an & in ${x//a/b})
 cw_safe() {
   local s=${1#'"$CICC_PATH/cicc" '} t
   case "$s" in *'$'*|*'`'*|*"'"*) return 1 ;; esac
@@ -70,13 +70,18 @@ cw_stop() {
 cw_count() { local x=${1//"$2"/}; echo $(( (${#1} - ${#x}) / ${#2} )); }          # how often $2 stands in $1
 cw_lineinfo() { case " $1 $2 " in *" -g "*|*" -G"*|*debug_mode*|*device-debug*|*lineinfo*|*line-info*|*line_info*) return 0 ;; esac; return 1; }
 cw_frontend() {
-  local c=$1 arch
-  arch=$(grep -o -E -- ' -arch compute_[0-9a-z]+' <<< "$c" | awk '{print $2}'); [ -n "$arch" ] || return 1
+  local c=$1 arch="" n_arch=0 w
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    arch=$w
+    n_arch=$((n_arch + 1))
+  done < <(grep -o -E -- ' -arch compute_[0-9a-z]+' <<< "$c" | awk '{print $2}')
+  [ "$n_arch" = 1 ] || return 1
   c=$(sed -E 's# -arch compute_[0-9a-z]+##; s# -m64# --m64#; s# --no-version-ident##; s# -ftz=[01]##; s# -prec_div=[01]##; s# -prec_sqrt=[01]##; s# -fmad=[01]##; s# -fast-math##; s# --gen_div_approx_ftz##; s# -split-compile(-extended)?[ =][0-9]+##g; s# -o "[^"]*" *$##' <<< "$c")
   printf '%s\n' "${c%% *} -lgenfe --emit-llvm-bc $CFW_FE_OPTS --nv_arch $arch ${c#* } -o \"$2\""          # (the first word is cicc)
 }
 cw_backend() {
-  local a w i=0 fe="" be="" arch="" n=0 s=${1#'"$CICC_PATH/cicc" '}
+  local a w i=0 fe="" be="" arch="" n_arch=0 n_ftz=0 n_pdiv=0 n_psqrt=0 n_fmad=0 s=${1#'"$CICC_PATH/cicc" '}
   eval "a=( ${s#cicc } )"          # (a line that cw_safe took; without the program's own name)
   while [ $i -lt ${#a[@]} ]; do
     w=${a[$i]}; i=$((i + 1))
@@ -86,17 +91,19 @@ cw_backend() {
       --static-host-stub|--device-hidden-visibility) ;;          # (CUDA 13.0: words of the front end, and they stay on its line)
       # (compute_100 and up: the front end writes LLVM 20 bitcode and the back end is NVVM 20, in CUDA 12.8 and 13.0
       #  alike; cw_kernels.py and the tools it is given read the LLVM 7.0.1 bitcode of compute_75 ... compute_90a)
-      -arch) arch=${a[$i]:-}; i=$((i + 1)); [[ $arch =~ ^compute_[0-9]+[a-z]?$ ]] || { echo "-arch $arch"; return 1; }
+      -arch) arch=${a[$i]:-}; i=$((i + 1)); n_arch=$((n_arch + 1))
+             [[ $arch =~ ^compute_[0-9]+[a-z]?$ ]] || { echo "-arch $arch"; return 1; }
              w=${arch#compute_}; [ "${w%[a-z]}" -lt 100 ] || { echo "-arch $arch (LLVM 20 bitcode; the kernel mode reads LLVM 7.0.1's)"; return 1; } ;;
-      -ftz=[01]) be+=" $w"; n=$((n + 1)) ;;
-      -prec_div=[01]) be+=" -prec-div=${w#*=}"; n=$((n + 1)) ;;
-      -prec_sqrt=[01]) be+=" -prec-sqrt=${w#*=}"; n=$((n + 1)) ;;
-      -fmad=[01]) be+=" -fma=${w#*=}"; n=$((n + 1)) ;;
+      -ftz=[01]) be+=" $w"; n_ftz=$((n_ftz + 1)) ;;
+      -prec_div=[01]) be+=" -prec-div=${w#*=}"; n_pdiv=$((n_pdiv + 1)) ;;
+      -prec_sqrt=[01]) be+=" -prec-sqrt=${w#*=}"; n_psqrt=$((n_psqrt + 1)) ;;
+      -fmad=[01]) be+=" -fma=${w#*=}"; n_fmad=$((n_fmad + 1)) ;;
       -fast-math) be+=" -fast-math" ;;
       --gen_div_approx_ftz) fe="--gen_div_approx_ftz" ;;
       *) echo "$w"; return 1 ;;
     esac
   done
-  [ -n "$arch" ] && [ $n = 4 ] || { echo "not each of -arch, -ftz, -prec_div, -prec_sqrt, -fmad once"; return 1; }
+  [ "$n_arch" = 1 ] && [ "$n_ftz" = 1 ] && [ "$n_pdiv" = 1 ] && [ "$n_psqrt" = 1 ] && [ "$n_fmad" = 1 ] || \
+    { echo "not each of -arch, -ftz, -prec_div, -prec_sqrt, -fmad once"; return 1; }
   printf '%s\n-arch=%s%s\n' "$fe" "$arch" "$be"
 }
