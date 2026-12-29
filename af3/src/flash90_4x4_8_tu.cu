@@ -396,27 +396,47 @@ __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
   const int qCnt = min(64, n - q0), kCnt = min(64, n - k0);
   const size_t hOff = (size_t)h * (size_t)n * (size_t)stride;
   float mx = -1e30f;
+  uint32_t bad = 0u;
   if constexpr (BIAS_T) {
     for (int kl = warp; kl < kCnt; kl += 4) {
       const half* row = bias + hOff + (size_t)(k0 + kl) * (size_t)stride + (size_t)q0;
-      if (lane < qCnt) { const float v = __half2float(row[lane]); if (isfinite(v)) mx = fmaxf(mx, v); }
-      if (lane + 32 < qCnt) { const float v = __half2float(row[lane + 32]); if (isfinite(v)) mx = fmaxf(mx, v); }
+      if (lane < qCnt) {
+        const float v = __half2float(row[lane]);
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = 1u;
+        else if (isfinite(v)) mx = fmaxf(mx, v);
+      }
+      if (lane + 32 < qCnt) {
+        const float v = __half2float(row[lane + 32]);
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = 1u;
+        else if (isfinite(v)) mx = fmaxf(mx, v);
+      }
     }
   } else {
     for (int ql = warp; ql < qCnt; ql += 4) {
       const half* row = bias + hOff + (size_t)(q0 + ql) * (size_t)stride + (size_t)k0;
-      if (lane < kCnt) { const float v = __half2float(row[lane]); if (isfinite(v)) mx = fmaxf(mx, v); }
-      if (lane + 32 < kCnt) { const float v = __half2float(row[lane + 32]); if (isfinite(v)) mx = fmaxf(mx, v); }
+      if (lane < kCnt) {
+        const float v = __half2float(row[lane]);
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = 1u;
+        else if (isfinite(v)) mx = fmaxf(mx, v);
+      }
+      if (lane + 32 < kCnt) {
+        const float v = __half2float(row[lane + 32]);
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = 1u;
+        else if (isfinite(v)) mx = fmaxf(mx, v);
+      }
     }
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  const uint32_t wBad = __any_sync(~0u, bad) ? 1u : 0u;
   __shared__ float sMx[4];
-  if (lane == 0) sMx[warp] = mx;
+  __shared__ uint32_t sBad[4];
+  if (lane == 0) { sMx[warp] = mx; sBad[warp] = wBad; }
   __syncthreads();
   if (tid == 0) {
+    const bool anyBad = (sBad[0] | sBad[1] | sBad[2] | sBad[3]) != 0u;
     const float mAll = fmaxf(fmaxf(sMx[0], sMx[1]), fmaxf(sMx[2], sMx[3]));
-    bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt] = mAll;
+    bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt] = anyBad ? INFINITY : mAll;
   }
 #else
   (void)bias; (void)n; (void)stride; (void)bMax;
@@ -471,7 +491,10 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   };
   for (int qt = wSub; qt < tiles; qt += 2) {
     uint64_t m = 0ull;
-    if (denseGroup || kWant >= tiles) {
+    const bool badRow = __any_sync(0xffffffffu,
+        (lane < tiles && !isfinite(bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + lane])) ||
+        (lane + 32 < tiles && !isfinite(bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + lane + 32])));
+    if (denseGroup || badRow || kWant >= tiles) {
       m = fullM;
     } else {
       float rem0 = scoreTile(qt, lane);
