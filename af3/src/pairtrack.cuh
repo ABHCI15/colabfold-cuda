@@ -3001,7 +3001,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 &&
 #if LF_TI8F_SM89
         ((int8Asked() && smHolds(3, ti8f::smem())) ||
-         (ccOf() == 89 && proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD && smHolds(2, ti8f::smem()))) &&
+         (ccOf() == 89 && !capturingNow() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          pre.compare(0, 11, "confidence.") != 0 && pre.compare(0, 14, "ddeConfidence.") != 0 &&
+          proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD && smHolds(2, ti8f::smem()))) &&
 #else
         int8Asked() && smHolds(3, ti8f::smem()) &&
 #endif
