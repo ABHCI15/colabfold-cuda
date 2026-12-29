@@ -405,7 +405,7 @@ static void checkAf3DropGridBiasAndNoSingle(curandGenerator_t gen) {
   cudaFree(pm); cudaFree(seq);
 }
 
-// 7. Stream-capture safety on STREAM == 0 (--default-stream per-thread) + ltLinear bias alignment keying.
+// 7. Stream-capture safety on STREAM == 0 (--default-stream per-thread) + ltLinear bias alignment.
 static void checkCaptureAndLtAlign() {
   printf("ltSelectAlgo stream-capture (STREAM==0, per-thread) & ltLinear bias alignment\n");
   Scratch sc;
@@ -415,7 +415,7 @@ static void checkCaptureAndLtAlign() {
   // Test ltLinear with 16-byte aligned vs 2-byte aligned bias pointer (offset by 1 bf16 element).
   const int M = 64, K = 64, N = 64;
   std::vector<float> hX((size_t)M * K, 0.25f), hW((size_t)K * N, 0.5f), hB(N + 1, 0.f);
-  for (int i = 0; i < N; ++i) { hB[i] = 1.f; hB[i + 1] = 2.f; }
+  for (int i = 0; i <= N; ++i) hB[i] = (float)(i % 7);
   float *dXf = ARENA.get((size_t)M * K), *dWf = ARENA.get((size_t)K * N), *dBf = ARENA.get(N + 1);
   GK(cudaMemcpy(dXf, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice));
   GK(cudaMemcpy(dWf, hW.data(), hW.size() * 4, cudaMemcpyHostToDevice));
@@ -425,9 +425,25 @@ static void checkCaptureAndLtAlign() {
   const bf* b = toBf(dBf, N + 1);
   bf* y0 = bfGet((size_t)M * N);
   bf* y1 = bfGet((size_t)M * N);
+  // Use the offset bias for selection, then change the pointer on the cached plan.
+  ltLinear(x, w, false, b + 1, false, y1, M, K, N, 0.f);
   ltLinear(x, w, false, b, false, y0, M, K, N, 0.f);
-  ltLinear(x, w, false, b + 1, false, y1, M, K, N, 0.f);   // 2-byte aligned bias!
   GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+  auto checkBias = [&](const bf* y, int offset, const char* phase) {
+    const auto got = hostbf(y, (size_t)M * N);
+    for (size_t i = 0; i < got.size(); ++i) {
+      uint32_t bits = (uint32_t)got[i] << 16;
+      float v;
+      memcpy(&v, &bits, sizeof(v));
+      const float want = K * 0.25f * 0.5f + hB[i % N + offset];
+      if (v != want) {
+        fprintf(stderr, "  FAIL: ltLinear %s bias+%d at %zu got=%g expected=%g\n", phase, offset, i, v, want);
+        ++fails; return;
+      }
+    }
+  };
+  checkBias(y0, 0, "eager");
+  checkBias(y1, 1, "eager");
 
   // Cold shapes under CUDA stream capture on STREAM == 0 (--default-stream per-thread) with DETERMINISTIC=false!
   // Uses shapes not seen earlier in this process (72 x 48 x 64) so ltSelectAlgo is guaranteed to miss cache.
@@ -438,6 +454,7 @@ static void checkCaptureAndLtAlign() {
   bf* bA = bfZeros((size_t)3 * 32 * 32);
   bf* bB = bfZeros((size_t)3 * 32 * 32);
   bf* bC = bfZeros((size_t)3 * 32 * 32);
+  GK(cudaMemsetAsync(y1, 0, (size_t)M * N * sizeof(bf), STREAM));
   GK(cudaStreamSynchronize(STREAM));
 
   cudaGraph_t graph = nullptr;
@@ -455,6 +472,7 @@ static void checkCaptureAndLtAlign() {
 #endif
   mmBf(cA, cB, cC, cm, ck, cn, 0.f);
   bmmBf(false, false, 32, 32, 32, bA, 1024, bB, 1024, bC, 1024, 3, 1.f);
+  ltLinear(x, w, false, b + 1, false, y1, M, K, N, 0.f);
   GK(cudaStreamEndCapture(STREAM, &graph));
   GK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
   GK(cudaGraphLaunch(exec, STREAM));
@@ -466,6 +484,7 @@ static void checkCaptureAndLtAlign() {
   GB(cublasSetStream(BLAS, STREAM));
   GK(cudaStreamDestroy(capStream));
 #endif
+  checkBias(y1, 1, "replay");
 }
 
 int main() {

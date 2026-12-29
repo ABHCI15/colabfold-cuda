@@ -967,6 +967,16 @@ inline void mmATBf(const bf* x, const bf* dy, float* dw, int M, int K, int N, fl
 template <class Y>
 inline void ltLinear(const bf* x, const bf* w, bool trans, const void* bias, bool relu, Y* y, int M, int K, int N,
                      float beta) {
+  // Lt's alignment preferences describe A/B/C/D only. A plan key cannot
+  // stop a candidate from loading the epilogue bias with a vector load.
+  // Keep its aligned copy alive through both selection and the real matmul.
+  Scratch biasScratch;
+  if ((uintptr_t)bias & 15u) {
+    const size_t bytes = (size_t)N * sizeof(Y);  // BIAS_DATA_TYPE is dtype<Y>()
+    void* aligned = ARENA.get((bytes + sizeof(real) - 1) / sizeof(real));
+    GK(cudaMemcpyAsync(aligned, bias, bytes, cudaMemcpyDeviceToDevice, STREAM));
+    bias = aligned;
+  }
 #if LF_GRAD_GEMM80
   static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
   const bool capturing = ltStreamCapturing();
