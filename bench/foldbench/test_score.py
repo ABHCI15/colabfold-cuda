@@ -275,6 +275,78 @@ with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
             self.assertIn("no task has a scored target", r.stderr)
             self.assertEqual((run / "eval" / "lookup.txt").read_text().strip(), "scoring in progress")
 
+    def _ost_dir_portable(self, root: Path) -> Path:
+        if os.name == "nt":
+            py_dir = Path(sys.executable).resolve().parent
+            if (py_dir / "python.exe").is_file():
+                return py_dir
+            self.skipTest("Windows python.exe dir unavailable")
+        ost_dir = root / "ost" / "bin"
+        _make_ost_python(ost_dir)
+        return ost_dir
+
+    def _build_single_sample_layout(self, root: Path, seeds):
+        eval_body = (
+            "import argparse, csv, pathlib\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--evaluation_dir', required=True)\n"
+            "ap.add_argument('--algorithm_name', required=True)\n"
+            "args, _ = ap.parse_known_args()\n"
+            "ev = pathlib.Path(args.evaluation_dir) / args.algorithm_name\n"
+            "raw = ev / 'raw'\n"
+            "raw.mkdir(parents=True, exist_ok=True)\n"
+            "with (ev / 'prediction_reference.csv').open() as f:\n"
+            "    refs = list(csv.DictReader(f))\n"
+            "with (raw / 'monomer_protein_ost.csv').open('w', newline='') as f:\n"
+            "    w = csv.DictWriter(f, fieldnames=['pdb_id', 'chain_id', 'seed', 'sample', 'lddt'])\n"
+            "    w.writeheader()\n"
+            "    for r in refs:\n"
+            "        w.writerow({'pdb_id': r['pdb_id'], 'chain_id': 'A', 'seed': r['seed'], 'sample': r['sample'], 'lddt': '0.9'})\n"
+        )
+        stub, fb, truth, run = self._build_layout(
+            root, eval_body, {"monomer_protein": [{"pdb_id": "T1", "chain_id": "A"}]},
+        )
+        pdir = run / "pred" / "T1"
+        (pdir / "T1_ranking_scores.csv").unlink()
+        (pdir / "T1_sample0.cif").unlink()
+        (pdir / "T1.cif").write_text("V1", encoding="utf-8")
+        (run / "run.json").write_text(json.dumps({"targets": ["T1"], "seeds": seeds}), encoding="utf-8")
+        ost_dir = self._ost_dir_portable(root)
+        env = {**os.environ, "PYTHONPATH": str(stub)}
+        cmd = [sys.executable, str(SCORE_PY), "--run", str(run), "--foldbench", str(fb),
+               "--truth", str(truth), "--ost", str(ost_dir)]
+        return run, cmd, env
+
+    def test_single_sample_seed_normalization(self):
+        cases = [
+            ("42", "42"),
+            (" 42 ", "42"),
+            ("-1", "-1"),
+            (42, "42"),
+            ([42], "42"),
+            ([" -7 "], "-7"),
+            (None, "0"),
+            ("", "0"),
+            ("the input's", "0"),
+        ]
+        for declared, expected in cases:
+            with self.subTest(seeds=declared), tempfile.TemporaryDirectory() as td:
+                run, cmd, env = self._build_single_sample_layout(Path(td), seeds=declared)
+                r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"seeds={declared!r}: {r.stdout}\n{r.stderr}")
+                with (run / "eval" / "run" / "prediction_reference.csv").open() as f:
+                    rows = list(csv.DictReader(f))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["seed"], expected)
+
+    def test_single_sample_rejects_multiple_or_invalid_seeds(self):
+        for bad in ("42,66", [42, 66], [], "abc", "42.5", True):
+            with self.subTest(seeds=bad), tempfile.TemporaryDirectory() as td:
+                _, cmd, env = self._build_single_sample_layout(Path(td), seeds=bad)
+                r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0, f"seeds={bad!r} unexpectedly succeeded")
+                self.assertNotIn("Traceback", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
