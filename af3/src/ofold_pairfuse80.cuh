@@ -20,6 +20,11 @@
 #pragma once
 #include "ofold_net.cuh"
 
+// Wave-8 Move-37: Direct half* MoE bridge (MODE=3 triAttnEnd + masked half* LN + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
+#ifndef LF_OFOLD_HALF_MOE_BRIDGE
+#define LF_OFOLD_HALF_MOE_BRIDGE 0
+#endif
+
 #ifndef LF_OFOLD_PAIRFUSE80_V3
 #define LF_OFOLD_PAIRFUSE80_V3 1
 #endif
@@ -32,6 +37,13 @@
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80_I8
 #define LF_OFOLD_PAIRFUSE80_I8 0
+#endif
+// Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
+#ifndef LF_OFOLD_RHAD64_I8
+#define LF_OFOLD_RHAD64_I8 0
+#endif
+#ifndef LF_OFOLD_PAIRFUSE80_V3_ALLN
+#define LF_OFOLD_PAIRFUSE80_V3_ALLN 0
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80
 #define LF_OFOLD_PAIRFUSE80 (LF_OFOLD_PAIRFUSE80_V3 || LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
@@ -233,11 +245,53 @@ __device__ __forceinline__ void applyLnAffine512(float (&y)[16], const float (&v
 
 // Quantizes 16 elements/lane (512 elements/warp) directly from registers -> (int8_t[512], float scale)
 // with strict Rule-1 NaN/Inf propagation (uMax >= 0x7f800000u -> qNaN scale, zeros in int8).
+// Leaves input y[] unmodified so callers can reuse y[] for fused bias projection afterward.
+#if LF_OFOLD_RHAD64_I8
+static constexpr uint64_t kRHad64MaskPF = 0x8777788878887888ULL;
+__device__ __forceinline__ void pf80_rhad64_8x8(float (&v)[8], int sl8, unsigned mask8) {
+  const uint32_t m8 = (uint32_t)((kRHad64MaskPF >> (sl8 * 8)) & 0xffu);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31));
+  const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+  const float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
+  const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+  const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+  v[0] = b0 + b4; v[1] = b1 + b5; v[2] = b2 + b6; v[3] = b3 + b7;
+  v[4] = b0 - b4; v[5] = b1 - b5; v[6] = b2 - b6; v[7] = b3 - b7;
+#pragma unroll
+  for (int off = 1; off <= 4; off <<= 1) {
+    const bool neg = (sl8 & off) != 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float peer = __shfl_xor_sync(mask8, v[i], off, 8);
+      v[i] = neg ? (peer - v[i]) : (peer + v[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= 0.125f;
+}
+#endif
 __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __restrict__ dstRow,
                                                 float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
+#if LF_OFOLD_RHAD64_I8
+  float r0[8], r1[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { r0[i] = y[i]; r1[i] = y[8 + i]; }
+  const int sl8 = lane & 7;
+  const unsigned mask8 = 0xffu << ((lane >> 3) * 8);
+  pf80_rhad64_8x8(r0, sl8, mask8);
+  pf80_rhad64_8x8(r1, sl8, mask8);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    uMax = max(uMax, __float_as_uint(r0[i]) & 0x7fffffffu);
+    uMax = max(uMax, __float_as_uint(r1[i]) & 0x7fffffffu);
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 16; ++i) uMax = max(uMax, __float_as_uint(y[i]) & 0x7fffffffu);
+#endif
   uMax = warpMaxU32(uMax);
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool tiny = (uMax <= 0x0d800000u);
@@ -246,6 +300,17 @@ __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __
   const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (lane == 0) dstSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
   uint2* __restrict__ dst8 = reinterpret_cast<uint2*>(dstRow);
+#if LF_OFOLD_RHAD64_I8
+  uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
+  if (ok) {
+    q0.x = q4s8FastPF(r0[0], r0[1], r0[2], r0[3], qSc);
+    q0.y = q4s8FastPF(r0[4], r0[5], r0[6], r0[7], qSc);
+    q1.x = q4s8FastPF(r1[0], r1[1], r1[2], r1[3], qSc);
+    q1.y = q4s8FastPF(r1[4], r1[5], r1[6], r1[7], qSc);
+  }
+  dst8[lane] = q0;
+  dst8[32 + lane] = q1;
+#else
 #pragma unroll
   for (int k = 0; k < 2; ++k) {
     uint2 q = make_uint2(0u, 0u);
@@ -256,6 +321,7 @@ __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __
     }
     dst8[k * 32 + lane] = q;
   }
+#endif
 }
 
 // Fused H=4 triangle-attention bias projection directly from normalized register vector y[16].
@@ -1090,6 +1156,118 @@ addTransposedMaskLnBf16Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
   }
 }
 
+#if LF_OFOLD_HALF_MOE_BRIDGE
+// Wave-8 Half-MoE Bridge: single-pass paged z[rowIdx] += updT[a*T + b] + masked LN -> half* hPageH (C=512).
+// Cuts hPage write traffic in HALF (4 B -> 2 B) for direct moeSwigluHalf consumption!
+__global__ void __launch_bounds__(128)
+addTransposedMaskLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
+                                       half* __restrict__ hPageH, const float* __restrict__ valid,
+                                       size_t r0, size_t n, int T,
+                                       const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+  const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (localR >= n) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const size_t rowIdx = r0 + localR;
+  const int b = (int)(rowIdx / (size_t)T);
+  const int a = (int)(rowIdx - (size_t)b * (size_t)T);
+
+  uint4* __restrict__ zr = reinterpret_cast<uint4*>(z + rowIdx * 512u);
+  const uint4* __restrict__ ur = reinterpret_cast<const uint4*>(updT + ((size_t)a * (size_t)T + (size_t)b) * 512u);
+  uint4* __restrict__ hr = reinterpret_cast<uint4*>(hPageH + localR * 512u);
+
+  const bool masked = (valid != nullptr) && (valid[rowIdx] == 0.f);
+  float v[16];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int idx = k * 32 + lane;
+    float zv[8], uv[8];
+    unpackBf16x8(zr[idx], zv);
+    unpackHalfx8(ur[idx], uv);
+#pragma unroll
+    for (int m = 0; m < 8; ++m) zv[m] += uv[m];
+    const uint4 packed = packBf16x8(zv);
+    zr[idx] = packed;
+    if (!masked) {
+      float* vs = v + k * 8;
+      unpackBf16x8(packed, vs);
+      s += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+    }
+  }
+  if (masked) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int c = (k * 32 + lane) * 8;
+      float bv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (nb_) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) bv[m] = __ldg(nb_ + c + m);
+      }
+      hr[k * 32 + lane] = packHalfx8(bv);
+    }
+    return;
+  }
+  const float mu = warpSum32(s) * (1.f / 512.f);
+  float var = 0.f;
+#pragma unroll
+  for (int m = 0; m < 16; ++m) {
+    const float d = v[m] - mu;
+    v[m] = d;
+    var += d * d;
+  }
+  const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+  float yv[16];
+  applyLnAffine512(yv, v, inv, nw, nb_, lane);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(yv + k * 8);
+}
+
+// Wave-8 Half-MoE Bridge: standalone masked BF16 -> Half LN (C=512).
+__global__ void __launch_bounds__(128)
+maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH, const float* __restrict__ valid,
+                     size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (r >= rows) return;
+  const int lane = (int)(threadIdx.x & 31);
+  uint4* __restrict__ yr = reinterpret_cast<uint4*>(yH + r * 512u);
+  if (valid && valid[r] == 0.f) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int c = (k * 32 + lane) * 8;
+      float bv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (nb_) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) bv[m] = __ldg(nb_ + c + m);
+      }
+      yr[k * 32 + lane] = packHalfx8(bv);
+    }
+    return;
+  }
+  const uint4* __restrict__ xr = reinterpret_cast<const uint4*>(x + r * 512u);
+  float v[16];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    unpackBf16x8(xr[k * 32 + lane], v + k * 8);
+    const float* vs = v + k * 8;
+    s += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+  }
+  const float mu = warpSum32(s) * (1.f / 512.f);
+  float var = 0.f;
+#pragma unroll
+  for (int m = 0; m < 16; ++m) {
+    const float d = v[m] - mu;
+    v[m] = d;
+    var += d * d;
+  }
+  const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+  float yv[16];
+  applyLnAffine512(yv, v, inv, nw, nb_, lane);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) yr[k * 32 + lane] = packHalfx8(yv + k * 8);
+}
+#endif
+
 // V2 Kernel 5: Single-pass paged dense-transition bridge: z[rowIdx] += updT[a*T + b] AND LN(z_new) -> half hDenseH!
 __global__ void __launch_bounds__(128)
 addTransposedLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
@@ -1514,8 +1692,23 @@ __device__ __forceinline__ uint32_t pf80_q4s8Perm(float a, float b, float c, flo
 __device__ __forceinline__ void pf80_quantReg512ToI8(const float (&y)[16], int8_t* __restrict__ dstRow,
                                                      float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
+#if LF_OFOLD_RHAD64_I8
+  float r0[8], r1[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { r0[i] = y[i]; r1[i] = y[8 + i]; }
+  const int sl8 = lane & 7;
+  const unsigned mask8 = 0xffu << ((lane >> 3) * 8);
+  pf80_rhad64_8x8(r0, sl8, mask8);
+  pf80_rhad64_8x8(r1, sl8, mask8);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    uMax = max(uMax, __float_as_uint(r0[i]) & 0x7fffffffu);
+    uMax = max(uMax, __float_as_uint(r1[i]) & 0x7fffffffu);
+  }
+#else
 #pragma unroll
   for (int i = 0; i < 16; ++i) uMax = max(uMax, __float_as_uint(y[i]) & 0x7fffffffu);
+#endif
   uMax = warpMaxU32(uMax);
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool tiny = (uMax <= 0x0d800000u);
@@ -1524,6 +1717,17 @@ __device__ __forceinline__ void pf80_quantReg512ToI8(const float (&y)[16], int8_
   const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (lane == 0) dstSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
   uint2* __restrict__ dst8 = reinterpret_cast<uint2*>(dstRow);
+#if LF_OFOLD_RHAD64_I8
+  uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
+  if (ok) {
+    q0.x = pf80_q4s8Perm(r0[0], r0[1], r0[2], r0[3], qSc);
+    q0.y = pf80_q4s8Perm(r0[4], r0[5], r0[6], r0[7], qSc);
+    q1.x = pf80_q4s8Perm(r1[0], r1[1], r1[2], r1[3], qSc);
+    q1.y = pf80_q4s8Perm(r1[4], r1[5], r1[6], r1[7], qSc);
+  }
+  dst8[lane] = q0;
+  dst8[32 + lane] = q1;
+#else
 #pragma unroll
   for (int k = 0; k < 2; ++k) {
     uint2 q = make_uint2(0u, 0u);
@@ -1534,6 +1738,7 @@ __device__ __forceinline__ void pf80_quantReg512ToI8(const float (&y)[16], int8_
     }
     dst8[k * 32 + lane] = q;
   }
+#endif
 }
 __device__ __forceinline__ void pf80_preloadAffine512(float (&wv)[16], float (&bv)[16],
                                                       const float* __restrict__ w, const float* __restrict__ b,
@@ -2238,7 +2443,7 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
     }
   }
 
-  // Phase 2: Transition LayerNorm reading z from L2 cache (MODE 0=masked F32, 1=dense Half, 2=dense I8).
+  // Phase 2: Transition LayerNorm reading z from L2 cache (MODE 0=masked F32, 1=dense Half, 2=dense I8, 3=masked Half).
   float wnReg[16], bnReg[16];
   pf80_preloadAffine512(wnReg, bnReg, nw, nb_, lane);
   for (int s = 0; s < 16; ++s) {
@@ -2256,14 +2461,20 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
       if (localR >= n) break;
     }
     const size_t rowIdx = r0 + localR;
-    if constexpr (MODE == 0) {
+    if constexpr (MODE == 0 || MODE == 3) {
       if (valid != nullptr && valid[rowIdx] == 0.f) {
-        float4* __restrict__ hr = reinterpret_cast<float4*>(hPage + localR * 512u);
+        if constexpr (MODE == 0) {
+          float4* __restrict__ hr = reinterpret_cast<float4*>(hPage + localR * 512u);
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          const int fIdx = (k * 32 + lane) * 2;
-          hr[fIdx + 0] = make_float4(bnReg[k * 8 + 0], bnReg[k * 8 + 1], bnReg[k * 8 + 2], bnReg[k * 8 + 3]);
-          hr[fIdx + 1] = make_float4(bnReg[k * 8 + 4], bnReg[k * 8 + 5], bnReg[k * 8 + 6], bnReg[k * 8 + 7]);
+          for (int k = 0; k < 2; ++k) {
+            const int fIdx = (k * 32 + lane) * 2;
+            hr[fIdx + 0] = make_float4(bnReg[k * 8 + 0], bnReg[k * 8 + 1], bnReg[k * 8 + 2], bnReg[k * 8 + 3]);
+            hr[fIdx + 1] = make_float4(bnReg[k * 8 + 4], bnReg[k * 8 + 5], bnReg[k * 8 + 6], bnReg[k * 8 + 7]);
+          }
+        } else {
+          uint4* __restrict__ hr = reinterpret_cast<uint4*>(hDenseH + localR * 512u);
+#pragma unroll
+          for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(bnReg + k * 8);
         }
         continue;
       }
@@ -2299,7 +2510,7 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
         hr[fIdx + 0] = make_float4(ys[0], ys[1], ys[2], ys[3]);
         hr[fIdx + 1] = make_float4(ys[4], ys[5], ys[6], ys[7]);
       }
-    } else if constexpr (MODE == 1) {
+    } else if constexpr (MODE == 1 || MODE == 3) {
       uint4* __restrict__ hr = reinterpret_cast<uint4*>(hDenseH + localR * 512u);
 #pragma unroll
       for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(v + k * 8);
@@ -2609,7 +2820,8 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;
 #if LF_OFOLD_PAIRFUSE80_V3
-  const bool fuseOutProj = (Hm == 128 && P >= 98304u && ready80() && wOutH != nullptr &&
+  const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const bool fuseOutProj = (Hm == 128 && P >= kV3MinP && ready80() && wOutH != nullptr &&
                             (((uintptr_t)wOutH | (uintptr_t)z | (uintptr_t)ah | (uintptr_t)x) & 15u) == 0);
 #else
   const bool fuseOutProj = false;
@@ -2737,7 +2949,8 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   const size_t page = std::max<size_t>(256, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;
 #if LF_OFOLD_PAIRFUSE80_V3
-  const bool fuseOutProj = (Hm == 128 && P >= 98304u && ready80() && wOutH != nullptr &&
+  const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const bool fuseOutProj = (Hm == 128 && P >= kV3MinP && ready80() && wOutH != nullptr &&
                             (((uintptr_t)wOutH | (uintptr_t)z | (uintptr_t)ah) & 15u) == 0);
 #else
   const bool fuseOutProj = false;
@@ -2973,8 +3186,13 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   (void)oHTransposed; (void)oHOutW;
 #endif
 
-  float* h = preH ? preH : (dense ? nullptr : tmpf(std::min(P, page) * (size_t)C));
-  half* hDenseH = dense ? tmp<half>(std::min(P, page) * (size_t)C) : nullptr;
+#if LF_OFOLD_HALF_MOE_BRIDGE
+  const bool useHalfMoe = (!EXACT && !dense && !preH && ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE));
+#else
+  constexpr bool useHalfMoe = false;
+#endif
+  float* h = preH ? preH : ((dense || useHalfMoe) ? nullptr : tmpf(std::min(P, page) * (size_t)C));
+  half* hDenseH = (dense || useHalfMoe) ? tmp<half>(std::min(P, page) * (size_t)C) : nullptr;
   float* o = tmpf(std::min(P, page) * (size_t)C);
   // Reuse h (or hDenseH) as znPage when fusing pair_attention bias via fallback GEMM: 0 B extra allocation!
   half* znPage = (paBiasL && !fusePaBias) ? (h ? reinterpret_cast<half*>(h) : hDenseH) : nullptr;
@@ -3070,24 +3288,48 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
         }
       }
     } else {
+#if LF_OFOLD_HALF_MOE_BRIDGE
+      if (useHalfMoe) {
 #if LF_OFOLD_PAIRFUSE80_V3
-      if (useFusedOutEnd) {
-        triAttnEndOutProjTransposedBridge512K<0><<<blocks(n, 128), 256, 0, STREAM>>>(
-            oHTransposed, oHOutW, z, h, nullptr, nullptr, nullptr, valid,
-            r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
-      } else
+        if (useFusedOutEnd) {
+          triAttnEndOutProjTransposedBridge512K<3><<<blocks(n, 128), 256, 0, STREAM>>>(
+              oHTransposed, oHOutW, z, nullptr, hDenseH, nullptr, nullptr, valid,
+              r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        } else
 #endif
 #if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
-      if (updTransposed) {
-        addTransposedMaskLnBf16Paged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
-            z, updTransposed, h, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        if (updTransposed) {
+          addTransposedMaskLnBf16ToHalfPaged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+              z, updTransposed, hDenseH, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        } else
+#endif
+        {
+          maskLnBf16ToHalf512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+              zp, hDenseH, valid + r0, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        }
+        moeSwigluHalf(p.sub("feed_forward"), hDenseH, o, n, C, groups + r0, valid + r0);
       } else
 #endif
-      if (!preH) {
-        maskLnBf16ToFloat512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
-            zp, h, valid + r0, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+      {
+#if LF_OFOLD_PAIRFUSE80_V3
+        if (useFusedOutEnd) {
+          triAttnEndOutProjTransposedBridge512K<0><<<blocks(n, 128), 256, 0, STREAM>>>(
+              oHTransposed, oHOutW, z, h, nullptr, nullptr, nullptr, valid,
+              r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        } else
+#endif
+#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+        if (updTransposed) {
+          addTransposedMaskLnBf16Paged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+              z, updTransposed, h, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        } else
+#endif
+        if (!preH) {
+          maskLnBf16ToFloat512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+              zp, h, valid + r0, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+        }
+        moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);
       }
-      moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);
     }
 
 #if LF_OFOLD_PAIRFUSE80_I8
@@ -3296,7 +3538,8 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 #if LF_OFOLD_PAIRFUSE80_V3
     const int innerSa = saAp.dim("query_projection/weight", 0);
     const half* saOutW = saAp("output_projection/weight").h;
-    if (innerSa == 128 && P >= 98304u && ready80() && saOutW != nullptr &&
+    const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+    if (innerSa == 128 && P >= kV3MinP && ready80() && saOutW != nullptr &&
         (((uintptr_t)saOutW | (uintptr_t)z) & 15u) == 0) {
       const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
       const int nSlices = (T + rowsAtMax - 1) / rowsAtMax;
@@ -3349,7 +3592,8 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 #if LF_OFOLD_PAIRFUSE80_V3
   const int innerEa = eaAp.dim("query_projection/weight", 0);
   const half* eaOutW = eaAp("output_projection/weight").h;
-  const bool fuseEaOut = (innerEa == 128 && P >= 98304u && ready80() && eaOutW != nullptr &&
+  const size_t kV3MinPEa = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const bool fuseEaOut = (innerEa == 128 && P >= kV3MinPEa && ready80() && eaOutW != nullptr &&
                           (((uintptr_t)eaOutW | (uintptr_t)z) & 15u) == 0);
 #else
   const half* eaOutW = nullptr;
@@ -3470,7 +3714,8 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
 #if LF_OFOLD_PAIRFUSE80_V3
       const int innerSa = saAp.dim("query_projection/weight", 0);
       const half* saOutW = saAp("output_projection/weight").h;
-      if (innerSa == 128 && P >= 98304u && ready80() && saOutW != nullptr &&
+      const size_t kV3MinPSa = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+      if (innerSa == 128 && P >= kV3MinPSa && ready80() && saOutW != nullptr &&
           (((uintptr_t)saOutW | (uintptr_t)z | (uintptr_t)xEnd) & 15u) == 0) {
         const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
         const int nSlices = (T + rowsAtMax - 1) / rowsAtMax;
@@ -3591,7 +3836,8 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
 #if LF_OFOLD_PAIRFUSE80_V3
       const int innerEa = eaAp.dim("query_projection/weight", 0);
       const half* eaOutWLoc = eaAp("output_projection/weight").h;
-      if (innerEa == 128 && P >= 98304u && ready80() && eaOutWLoc != nullptr &&
+      const size_t kV3MinPEa2 = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+      if (innerEa == 128 && P >= kV3MinPEa2 && ready80() && eaOutWLoc != nullptr &&
           (((uintptr_t)eaOutWLoc | (uintptr_t)z) & 15u) == 0) {
         oHAll = tmp<half>(P * 128u);
         eaOutW = eaOutWLoc;
@@ -3878,6 +4124,55 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
 
 #if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
 namespace pairfuse80_diff {
+
+#if LF_OFOLD_PAIRFUSE80_I8 && LF_OFOLD_RHAD64_I8
+static constexpr uint64_t kRHad64MaskD = 0x8777788878887888ULL;
+__device__ __forceinline__ void rhad64_8x8D(float (&v)[8], int sl8, unsigned mask8) {
+  const uint32_t m8 = (uint32_t)((kRHad64MaskD >> (sl8 * 8)) & 0xffu);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31));
+  const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+  const float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
+  const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+  const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+  v[0] = b0 + b4; v[1] = b1 + b5; v[2] = b2 + b6; v[3] = b3 + b7;
+  v[4] = b0 - b4; v[5] = b1 - b5; v[6] = b2 - b6; v[7] = b3 - b7;
+#pragma unroll
+  for (int off = 1; off <= 4; off <<= 1) {
+    const bool neg = (sl8 & off) != 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float peer = __shfl_xor_sync(mask8, v[i], off, 8);
+      v[i] = neg ? (peer - v[i]) : (peer + v[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= 0.125f;
+}
+__device__ __forceinline__ void rhad64_16x4D(float& v0, float& v1, float& v2, float& v3, int sl16, unsigned mask16) {
+  const uint32_t m4 = (uint32_t)((kRHad64MaskD >> (sl16 * 4)) & 0xfu);
+  v0 = __uint_as_float(__float_as_uint(v0) ^ ((m4 & 1u) << 31));
+  v1 = __uint_as_float(__float_as_uint(v1) ^ ((m4 & 2u) << 30));
+  v2 = __uint_as_float(__float_as_uint(v2) ^ ((m4 & 4u) << 29));
+  v3 = __uint_as_float(__float_as_uint(v3) ^ ((m4 & 8u) << 28));
+  float t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
+  v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
+#pragma unroll
+  for (int off = 1; off <= 8; off <<= 1) {
+    const float p0 = __shfl_xor_sync(mask16, v0, off, 16);
+    const float p1 = __shfl_xor_sync(mask16, v1, off, 16);
+    const float p2 = __shfl_xor_sync(mask16, v2, off, 16);
+    const float p3 = __shfl_xor_sync(mask16, v3, off, 16);
+    const bool neg = (sl16 & off) != 0;
+    v0 = neg ? (p0 - v0) : (p0 + v0);
+    v1 = neg ? (p1 - v1) : (p1 + v1);
+    v2 = neg ? (p2 - v2) : (p2 + v2);
+    v3 = neg ? (p3 - v3) : (p3 + v3);
+  }
+  v0 *= 0.125f; v1 *= 0.125f; v2 *= 0.125f; v3 *= 0.125f;
+}
+#endif
 
 __device__ __forceinline__ float warpSumD(float v) {
 #pragma unroll
@@ -4288,8 +4583,22 @@ template <int K8>
 __device__ __forceinline__ void quantRegVec8ToI8D(const float (&y)[K8 * 8], int8_t* __restrict__ dstRow,
                                                   float* __restrict__ dstSc, uint32_t row, int lane) {
   uint32_t uMax = 0u;
+#if LF_OFOLD_RHAD64_I8
+  float ry[K8][8];
+  const int sl8 = lane & 7;
+  const unsigned mask8 = 0xffu << ((lane >> 3) * 8);
+#pragma unroll
+  for (int k = 0; k < K8; ++k) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ry[k][i] = y[k * 8 + i];
+    rhad64_8x8D(ry[k], sl8, mask8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) uMax = max(uMax, __float_as_uint(ry[k][i]) & 0x7fffffffu);
+  }
+#else
 #pragma unroll
   for (int i = 0; i < K8 * 8; ++i) uMax = max(uMax, __float_as_uint(y[i]) & 0x7fffffffu);
+#endif
   uMax = warpMaxD(uMax);
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool tiny = (uMax <= 0x0d800000u);
@@ -4302,9 +4611,14 @@ __device__ __forceinline__ void quantRegVec8ToI8D(const float (&y)[K8 * 8], int8
   for (int k = 0; k < K8; ++k) {
     uint2 q = make_uint2(0u, 0u);
     if (ok) {
+#if LF_OFOLD_RHAD64_I8
+      q.x = q4s8PermD(ry[k][0], ry[k][1], ry[k][2], ry[k][3], qSc);
+      q.y = q4s8PermD(ry[k][4], ry[k][5], ry[k][6], ry[k][7], qSc);
+#else
       const float* ys = y + k * 8;
       q.x = q4s8PermD(ys[0], ys[1], ys[2], ys[3], qSc);
       q.y = q4s8PermD(ys[4], ys[5], ys[6], ys[7], qSc);
+#endif
     }
     dst8[k * 32 + lane] = q;
   }
@@ -4864,8 +5178,24 @@ template <int K4>
 __device__ __forceinline__ void quantRegVec4ToI8(const float (&y)[K4 * 4], int8_t* __restrict__ dstRow,
                                                  float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
+#if LF_OFOLD_RHAD64_I8
+  float ry[K4 * 4];
+  const int sl16 = lane & 15;
+  const unsigned mask16 = (lane >= 16) ? 0xffff0000u : 0x0000ffffu;
+#pragma unroll
+  for (int k = 0; k < K4; ++k) {
+    float v0 = y[k * 4 + 0], v1 = y[k * 4 + 1], v2 = y[k * 4 + 2], v3 = y[k * 4 + 3];
+    rhad64_16x4D(v0, v1, v2, v3, sl16, mask16);
+    ry[k * 4 + 0] = v0; ry[k * 4 + 1] = v1; ry[k * 4 + 2] = v2; ry[k * 4 + 3] = v3;
+    uMax = max(uMax, __float_as_uint(v0) & 0x7fffffffu);
+    uMax = max(uMax, __float_as_uint(v1) & 0x7fffffffu);
+    uMax = max(uMax, __float_as_uint(v2) & 0x7fffffffu);
+    uMax = max(uMax, __float_as_uint(v3) & 0x7fffffffu);
+  }
+#else
 #pragma unroll
   for (int i = 0; i < K4 * 4; ++i) uMax = max(uMax, __float_as_uint(y[i]) & 0x7fffffffu);
+#endif
   uMax = warpMaxD(uMax);
   const bool nonFin = (uMax >= 0x7f800000u);
   const bool tiny = (uMax <= 0x0d800000u);
@@ -4876,7 +5206,11 @@ __device__ __forceinline__ void quantRegVec4ToI8(const float (&y)[K4 * 4], int8_
   uint32_t* __restrict__ dst4 = reinterpret_cast<uint32_t*>(dstRow);
 #pragma unroll
   for (int k = 0; k < K4; ++k) {
+#if LF_OFOLD_RHAD64_I8
+    dst4[k * 32 + lane] = ok ? q4s8FastD(ry[k * 4 + 0], ry[k * 4 + 1], ry[k * 4 + 2], ry[k * 4 + 3], qSc) : 0u;
+#else
     dst4[k * 32 + lane] = ok ? q4s8FastD(y[k * 4 + 0], y[k * 4 + 1], y[k * 4 + 2], y[k * 4 + 3], qSc) : 0u;
+#endif
   }
 }
 
