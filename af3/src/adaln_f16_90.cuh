@@ -11,7 +11,7 @@
 #define LF_ADALN_F16_MAX 448
 #endif
 #ifndef LF_QKV_HAD256
-#define LF_QKV_HAD256 0
+#define LF_QKV_HAD256 2
 #endif
 namespace adaf16 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900

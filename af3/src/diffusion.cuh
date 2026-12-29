@@ -665,11 +665,11 @@ inline void dtCondOffZero() {
 #ifndef LF_RF3_DIFF_TOK
 #define LF_RF3_DIFF_TOK 1
 #endif
-// Opt-in (default OFF) orthonormal 256-point Walsh-Hadamard rotation (H_256 / 16) on each 256-channel third
+// (On for OpenBind-0, whose ligands lose accuracy in 8 bits: 2 = that model alone, 1 = all, 0 = none) Orthonormal 256-point Walsh-Hadamard rotation (H_256 / 16) on each 256-channel third
 // of the denoiser's per-row e4m3 QKV input (ADALN_DUAL8 / quantRowE4K) and its matching weights (packColW8K).
 // Preserves exact inner products (X H_256)(H_256^T W) = X W while averaging e4m3 rounding error over 256 channels.
 #ifndef LF_QKV_HAD256
-#define LF_QKV_HAD256 0
+#define LF_QKV_HAD256 2
 #endif
 // Mode 0 stays unrotated, 1 rotates all models, and 2 follows the current model.
 #if LF_QKV_HAD256 == 2
