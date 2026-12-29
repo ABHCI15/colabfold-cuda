@@ -4,6 +4,12 @@
 // 114-SM input kernel. Off: --define=LF_EF2_MSA_BF16=0
 #pragma once
 #include "opm90.cuh"
+#ifndef LF_EF2_OPM_DIRECT80
+#define LF_EF2_OPM_DIRECT80 0
+#endif
+#if LF_EF2_OPM_DIRECT80 && defined(LF_EF2_MAIN_TU)
+#include "opm_direct80.cuh"
+#endif
 #ifndef LF_EF2_MSA_BF16
 #define LF_EF2_MSA_BF16 1
 #endif
@@ -166,12 +172,24 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
     opmSplitHV<<<blocks(rows * (Hh >> 2)), 256, 0, STREAM>>>(xh, mask, a, b, rows, Hh);
   }
   const bool direct = T >= 128 && hopperKernels();
-  if (!direct && base != pair) CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
   const size_t per = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;        // a query row's products (and update)
   const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
+#if LF_EF2_OPM_DIRECT80 && defined(LF_EF2_MAIN_TU)
+  // Keep the non-Hopper contraction shapes. Check the actual P address before dropping either temporary or the copy.
   half* P = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
-  half* Pp = direct ? nullptr : scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh);
-  half* X = direct ? nullptr : scratch<half>("msa.opmXh", (size_t)Bi * T * C);
+  const bool candidate = !direct && opm_direct80::eligible(S, T, C, Hh, Bi);
+  const half* w80 = candidate ? Fh(Bn + "output") : nullptr;
+  const float* b80 = candidate ? F(Bn + "outputBias") : nullptr;
+  const bool use80 = candidate && opm_direct80::aligned(P, w80, b80, count, base, pair);
+  const bool separate = !direct && !use80;
+  if (separate && base != pair) CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+#else
+  const bool separate = !direct;
+  if (!direct && base != pair) CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
+  half* P = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
+#endif
+  half* Pp = separate ? scratch<half>("msa.opmPph", (size_t)Bi * T * Hh * Hh) : nullptr;
+  half* X = separate ? scratch<half>("msa.opmXh", (size_t)Bi * T * C) : nullptr;
   const float invS = 1.f / (float)S, scale = (float)S, zero = 0.f;      // (P by 1 / S: O(1) in f16 however deep the alignment)
   for (int i0 = 0; i0 < T; i0 += Bi) {
     const int bi = std::min(Bi, T - i0); const size_t at = (size_t)i0 * T;
@@ -180,6 +198,12 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
                          &zero, P, CUDA_R_16F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (direct) { opm90::run(P, Fh(Bn + "output"), pair + at * C, F(Bn + "outputBias"), count + at, bi, T, scale,
                              base == pair ? nullptr : const_cast<B16*>(base) + at * C); continue; }
+#if LF_EF2_OPM_DIRECT80 && defined(LF_EF2_MAIN_TU)
+    if (use80) {
+      opm_direct80::run(P, w80, b80, count + at, base + at * C, pair + at * C, bi, T, scale);
+      continue;
+    }
+#endif
     opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
     ltGemm(Pp, Fh(Bn + "output"), X, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
     opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale);
