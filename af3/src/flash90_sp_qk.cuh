@@ -146,7 +146,6 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(const __grid_consta
     const bool isP8 = pair8 && it == nItems - 1;
     const int qt0 = (it < quads) ? it * 4 : quads * 4 + (it - quads) * 3;
     const int nq = isP8 ? 2 : (it < quads ? 4 : 3);
-    }
     uint32_t fBase = 0u;
     if (spDiag & 1) {
       for (int q = qt0; q < qt0 + nq && q < tiles; ++q) fBase |= (1u << q);
