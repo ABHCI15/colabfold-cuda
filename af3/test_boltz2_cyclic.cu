@@ -19,6 +19,21 @@
   } while (0)
 
 static void testHostPolicy() {
+  // A crop of residues 2..7 of an eight-residue chain. An internal
+  // bond is now at both visible ends. The original endpoints are gone.
+  {
+    const int n = 6;
+    const std::vector<int> asym(n, 1), res = {2, 3, 4, 5, 6, 7}, lig(n, 0), full(n, 8);
+    std::vector<float> bonds(n * n, 0.f);
+    bonds[n - 1] = 1.f;
+    const auto cropped = [&](const int* period) {
+      return af3::resolveBoltz2CyclicPeriod(n, asym.data(), res.data(), lig.data(), bonds.data(), period, true);
+    };
+    CHECK(cropped(nullptr) == std::vector<float>(n, 0.f));
+    CHECK(cropped(full.data()) == std::vector<float>(n, 8.f));
+    bonds[n - 1] = 0.f;
+    CHECK(cropped(full.data()) == std::vector<float>(n, 8.f));
+  }
   // 1. 12-residue multi-atom-token Boltz-2 peptide with first-to-last bond -> period == 12.
   {
     const int n = 12;

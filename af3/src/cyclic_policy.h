@@ -10,9 +10,11 @@ namespace af3 {
 // for each non-ligand chain with > 2 distinct residues, any intra-chain bond between its first
 // (min residueIndex) and last (max residueIndex) residue marks the chain cyclic with period = res_num.
 // Combined elementwise with any explicit per-token cyclic period via max(explicit, inferred).
+// A cropped batch carries the full-chain period (absent for all-linear input).
+// Its first and last visible residues need not be the chain ends.
 inline std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymId, const int* residueIndex,
                                                     const int* isLigand, const float* bondMatrix,
-                                                    const int* explicitCyclicPeriod) {
+                                                    const int* explicitCyclicPeriod, bool affinityCrop = false) {
   std::vector<float> period(tokens > 0 ? (size_t)tokens : 0, 0.f);
   if (tokens <= 0) return period;
   if (explicitCyclicPeriod) {
@@ -20,7 +22,7 @@ inline std::vector<float> resolveBoltz2CyclicPeriod(int tokens, const int* asymI
       if (explicitCyclicPeriod[t] > 0) period[(size_t)t] = (float)explicitCyclicPeriod[t];
     }
   }
-  if (!bondMatrix || !asymId || !residueIndex) return period;
+  if (affinityCrop || !bondMatrix || !asymId || !residueIndex) return period;
 
   struct ChainInfo {
     bool hasLigand = false;

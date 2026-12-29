@@ -57,7 +57,8 @@ inline const float* boltz2CyclicPeriod() {
   const int* lig = M.has("batch.isLigand") && M.len("batch.isLigand") >= n ? M.i("batch.isLigand") : nullptr;
   const float* bonds = M.has("batch.bondMatrix") && M.len("batch.bondMatrix") == n * n ? M.f("batch.bondMatrix") : nullptr;
   const int* explicitCyc = M.has("batch.features.cyclicPeriod") && M.len("batch.features.cyclicPeriod") >= n ? M.i("batch.features.cyclicPeriod") : nullptr;
-  std::vector<float> period = af3::resolveBoltz2CyclicPeriod(tokens, asym, res, lig, bonds, explicitCyc);
+  std::vector<float> period = af3::resolveBoltz2CyclicPeriod(tokens, asym, res, lig, bonds, explicitCyc,
+                                                              M.has("batch.affinityBinder"));
   if (!af3::hasPositiveCyclicPeriod(period)) { BOLTZ2_CYCLIC_READY = true; return nullptr; }
   if (n > BOLTZ2_CYCLIC_CAP) {
     if (BOLTZ2_CYCLIC_DEV) CK(lfFree(BOLTZ2_CYCLIC_DEV));
