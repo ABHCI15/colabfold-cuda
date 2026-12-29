@@ -20,6 +20,19 @@
 #ifndef LF_MXFP8_TRIIN_1PBIG_SM12
 #define LF_MXFP8_TRIIN_1PBIG_SM12 1   // 1-CTA/SM BN=128 single-pass C in {384, 512} (BM=192/128, ST=3, 0 B spills)
 #endif
+#ifndef LF_MXFP8_TRIIN_1P448_SM12
+#define LF_MXFP8_TRIIN_1P448_SM12 0   // 1-CTA/SM BN=128 WN=64 single-pass C=448 (BM=128 8w / BM=160 10w, ST=3, 0 B spills; default OFF pending Linux ABBA)
+#endif
+#ifndef LF_MXFP8_TRIIN_1P448_MIN_N
+#ifdef LF_MXFP8_TRIIN_1PWIDE_MIN_N
+#define LF_MXFP8_TRIIN_1P448_MIN_N LF_MXFP8_TRIIN_1PWIDE_MIN_N
+#else
+#define LF_MXFP8_TRIIN_1P448_MIN_N 304
+#endif
+#endif
+#ifndef LF_MXFP8_TRIIN_1P448_BIG_MIN_N
+#define LF_MXFP8_TRIIN_1P448_BIG_MIN_N 600
+#endif
 // An explicit common floor still controls all wide kernels (0 always uses one pass).
 // The 384-channel kernel can be tuned separately.
 #ifndef LF_MXFP8_TRIIN_1PWIDE_384_MIN_N
@@ -63,6 +76,14 @@ constexpr size_t SMEM_1P512 = 512u + (size_t)3 * (128u * 64u) + (size_t)8 * (128
 constexpr size_t SMEM_1P384 = 512u + (size_t)3 * (64u * 64u)  + (size_t)6 * (96u * 64u) + 6u * 8u;
 constexpr size_t SMEM_1P512 = 512u + (size_t)2 * (128u * 64u) + (size_t)8 * (64u * 64u) + 4u * 8u;
 #endif
+#endif
+#if LF_MXFP8_TRIIN_1P448_SM12
+// Zero-sEpi single-pass C=448 (BN=128, WN=64, 2 warps across N — reuses stock 32-col packTriInMx8K unchanged):
+//   BM=128 (4x2=8w,  ST=3): 82,480 B <= 101,376 B (1 CTA/SM, used for n in [304, 599])
+//   BM=160 (5x2=10w, ST=3): 96,816 B <= 101,376 B (1 CTA/SM, used for n >= 600)
+constexpr size_t SMEM_1P448_128 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (128u * 64u) + 6u * 8u;
+constexpr size_t SMEM_1P448_160 = 512u + (size_t)3 * (128u * 64u) + (size_t)7 * (160u * 64u) + 6u * 8u;
+constexpr int WIDTH_BIT_448_160 = 1 << 14;
 #endif
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot X8 chunk (<= 16% of RTX 5090 L2)
 
