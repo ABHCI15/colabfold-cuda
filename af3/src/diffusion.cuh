@@ -22,8 +22,9 @@
 #endif
 // Precompute Chai-1's two raw conditioning products independently of the
 // SM12 attention and fork changes. The sampler supplies the levels it calls.
+// On for sm_80 to sm_90, timed on the A100, the L40S and the H100. The B200 (sm_100) has not been timed.
 #ifndef LF_CHAI_PREG
-#define LF_CHAI_PREG 0
+#define LF_CHAI_PREG 1
 #endif
 
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
@@ -8345,7 +8346,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels);
 inline bool chaiPreGOn() {
   if (!(LF_CHAI_PREG || LF_CHAI_DIFF_SM12) || !ADA_RAW || !DIFF_HALF || sh::DLO >= 0) return false;
   const int cc = ccOf();
-  return ((LF_CHAI_PREG && cc >= 80) || (LF_CHAI_DIFF_SM12 && (cc == 120 || cc == 121))) &&
+  return ((LF_CHAI_PREG && cc >= 80 && cc < 100) || (LF_CHAI_DIFF_SM12 && (cc == 120 || cc == 121))) &&
          M.flag("trunk.dialect.chaiSampler");
 }
 // 🔴 asked before the sampler's first step, made before its second: the lever (diff.precompute) is then asked of what
