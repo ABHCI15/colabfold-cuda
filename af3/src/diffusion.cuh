@@ -6028,7 +6028,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       useO8 = (o8on && tokenAttention) || useO8Lt;
       // Chai-1's loader synthesizes a zero gatingQuery. Keep sigmoid(0) in tok90
       // and project just the three live matrices into contiguous rows.
-      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && !rope && grows > 1024 && tri90::smCount() == 114;
+#ifndef LF_CHAI_QKVONLY_114
+#define LF_CHAI_QKVONLY_114 0
+#endif
+      qkvOnly = tokenAttention && ADA_RAW && !kqNorm && !rope && grows > 1024 && tri90::smCount() == 114
+#if LF_CHAI_QKVONLY_114
+                && dgemm90::useF16QkvChai((int)grows, C, 3 * Wd)
+#endif
+                ;
       nr8 = on && noResidual && !tok && !shardedQ && C == 768 && I == 1536 && krows >= 64 && (ldr % 4) == 0 && (ldn % 4) == 0
             && !hasW(B + ".ffwAToB") && upsw90::use((int)krows, C, I);
       if (nr8) { nrTn8 = scratch<uint8_t>("dt.tn8", prows * C); zeroOnce(nrTn8, prows * C); }
@@ -6993,6 +7000,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const int upW192_256 = (upMt * 12 + upSms - 1) / upSms;
         const int upW192_192 = (upMt * 16 + upSms - 1) / upSms;
         const bool up128x256On = up128x256Env >= 2 || (up128x256Env == 1 && 8 * upW128 < 9 * upW192_192 && 8 * upW128 < 12 * upW192_256);
+#if LF_DG16_HYB_R2 && (!defined(LF_DG16_HYB192) || LF_DG16_HYB192)
+        const int upHybWide = (16 * upMt - (upW192_192 - 1) * upSms + 3) / 4;
+        const bool upHybOn = up128x256Env >= 1 && upW192_192 == 3 && (upW192_192 - 1) <= upW192_256 &&
+                             upHybWide >= 1 && upHybWide * 12 <= upSms && upMt > upHybWide;
+#else
+        const bool upHybOn = false;
+#endif
         const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
         const bool down8Off = !(fp8Denoiser() && true);
         if (nr8) {
@@ -7040,7 +7054,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           upSwF16Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    down8Off &&
-                   !up && hopperKernels() && grows > 1536 && up128x256On &&
+                   !up && hopperKernels() && grows > 1536 && (up128x256On || upHybOn) &&
                    (((uintptr_t)at(gated, I) & 15) == 0)) {
           const half* wUp = upsw90::packUpW16(Wh(w1), C, I, 2, true);
           upsw90::runF16_128x256(at(tn, C), wUp, at(gated, I), (int)grows, C, I);
@@ -7141,7 +7155,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else dgemm90::launchF16Ct<1, 152, 5, 1>(at(gated, I), ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, 1.f, dh);
             dDone = true;
           } else if (((dgemm90::dgemmLongOn((int)grows) && grows > 2736) ||
-                      (dgemm90::out1w400On() && grows > 1536 && grows <= 2160) ||
+                      (dgemm90::out1w400On() && grows > (LF_DG16_OUTDOWN_GAPS ? 1368 : 1536) && grows <= dgemm90::out1w400MaxM()) ||
                       (true && grows >= 64 && grows <= 1216)) &&
                      !tok && hopperKernels() && C == 768 && I % 64 == 0 && (((uintptr_t)at(proj, C) & 15) == 0)) {
             if (dgemm90::out16Takes((int)grows, I, C, at(proj, C), 1.f))
