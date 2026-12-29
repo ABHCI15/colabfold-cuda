@@ -52,7 +52,9 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
     if (cc == 89 && n < 512) return false;
     const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
-    if (blks < 256) return false;
+    // Ada already gates on n. A short final chunk can fall below 256 CTAs
+    // and switch BK32 to BK48 on the 4090 solely because the row budget changed.
+    if (cc != 89 && blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
     if (!fitsSmem(fg2rl2::SMEM)) return false;
