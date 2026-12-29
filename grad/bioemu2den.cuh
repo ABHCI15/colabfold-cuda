@@ -365,6 +365,11 @@ __global__ void pTail16BK(const real* dy, const real* p1, const real* cqk, const
 }
 
 // [rows (qa WK + j), H] -> [NW, H, WQ, WK]; [P, H] -> [H, P]; and back
+// Keys are contiguous within a full WQ-row slab per head, even in the last
+// partial query window. Tape uses the same layout for the bias gradient.
+inline size_t windowBiasElements(int N, int H) {
+  return ((size_t)N + WQ - 1) / WQ * H * WQ * WK;
+}
 __global__ void winPermK(const real* x, real* y, int N, int H, bool back) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)N * WK * H) return;
@@ -1132,7 +1137,7 @@ inline Node* conditioned(Graph& g, Node* x, Node* cond, const std::string& p, co
 inline Node* windowBias(Graph& g, Node* p, int l, int N, int H) {
   const std::string ab = "layers/atom_block/transformer_layer/attention/attention_layer/pair_bias_attn/";
   Node* pb = be2Linear(g.t, be2Ln(g.t, p, &g.W.get(SM + ab + "norm_z/weight", l), nullptr), g.W.get(SM + ab + "proj_z/weight", l), nullptr, H);
-  return g.t.custom((size_t)N * WK * H, 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * H), 256, 0, STREAM>>>(pb->v, y->v, N, H, false); },
+  return g.t.custom(windowBiasElements(N, H), 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * H), 256, 0, STREAM>>>(pb->v, y->v, N, H, false); },
                     [=](Node* y) { winPermK<<<blocks((size_t)N * WK * H), 256, 0, STREAM>>>(y->g, pb->g, N, H, true); });
 }
 inline Node* tokenBias(Graph& g, Node* z, int l, int T, int H) {
@@ -1147,7 +1152,7 @@ inline void allPairBiases(Graph& g, Node* src, const std::string& sub, int layer
                           std::vector<Node*>& out) {
   if (layers <= 0) return;
   Tape& t = g.t; Weights& W = g.W;
-  const size_t rows = src->rows, perLayer = win ? (size_t)N_or_T * WK * H : rows * H;
+  const size_t rows = src->rows, perLayer = win ? windowBiasElements(N_or_T, H) : rows * H;
   const int C = (int)src->cols;
   real *xhat = ARENA.get(rows * C), *inv = ARENA.get(rows);
   {

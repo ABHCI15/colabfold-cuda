@@ -100,7 +100,7 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
   for (int i = 0; i < 3; ++i) {
     const std::string lp = IE + "atom_encoder_layers_" + std::to_string(i) + "/transformer_layer/";
     Node* pb = t.linear(t.layerNorm(p, &W.get(lp + a + "norm_z/weight"), nullptr), W.get(lp + a + "proj_z/weight"), nullptr, Ha);
-    Node* bias = t.custom((size_t)N * WK * Ha, 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(pb->v, y->v, N, Ha, false); },
+    Node* bias = t.custom(windowBiasElements(N, Ha), 1, [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(pb->v, y->v, N, Ha, false); },
                           [=](Node* y) { winPermK<<<blocks((size_t)N * WK * Ha), 256, 0, STREAM>>>(y->g, pb->g, N, Ha, true); });
     Node* cond = layerCondition(g, c, lp, -1, 6 * Ca);
     q = conditioned(g, q, cond, lp, a, -1, bias, AttnShape{true, N, Ha, Ca / Ha, WK, b.atomPad});
