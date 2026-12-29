@@ -5,7 +5,7 @@
 // stock origin/faster SASS 100% bit-exact.
 //
 // Scope control (-DLF_MXFP8_WIDE_SM12=<mode>, -DLF_MXFP8_WIDE256_SM12=<mode>):
-//   0 : compiled out (LF_MXFP8_WIDE256_SM12 defaults to 0 until scored on FoldBench)
+//   0 : compiled out (LF_MXFP8_WIDE256_SM12: on for Protenix-2)
 //   1 : active in BOTH `default` (--fp8) AND `--fp8 --approx` on sm_120a / sm_121a
 //   2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
@@ -13,7 +13,7 @@
 #define LF_MXFP8_WIDE_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
 #ifndef LF_MXFP8_WIDE256_SM12
-#define LF_MXFP8_WIDE256_SM12 0   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a; off until FoldBench-scored)
+#define LF_MXFP8_WIDE256_SM12 1   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a. FoldBench, Protenix-2 --fp8, PRO 6000, six seeds, VBIO: DockQ +0.0039 [-0.0096, +0.0161], ligands +3.2 points [0.0, +7.0])
 #endif
 #ifndef LF_MXFP8_WIDE320_1P_SM12
 #define LF_MXFP8_WIDE320_1P_SM12 1  // 1: 2-CTA/SM single-pass zero-scratch C=320 (Mol-1, 0-ULP bit-exact to 2P_L2)
@@ -22,7 +22,7 @@
 #define LF_MXFP8_WIDE256_PROTENIX 1  // (per-model sub-gates under LF_MXFP8_WIDE256_SM12 so Protenix-2 and Chai-1 toggle independently)
 #endif
 #ifndef LF_MXFP8_WIDE256_CHAI
-#define LF_MXFP8_WIDE256_CHAI 1
+#define LF_MXFP8_WIDE256_CHAI 0      // (not scored)
 #endif
 #if LF_MXFP8_WIDE_SM12
 #include <cstdint>
