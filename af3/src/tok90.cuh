@@ -33,6 +33,17 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
 #ifndef LF_TOK_LONG_HACC
 #define LF_TOK_LONG_HACC 1
 #endif
+#ifndef LF_TOK_RF3_HACC_MAX
+#define LF_TOK_RF3_HACC_MAX 3072
+#endif
+static_assert(LF_TOK_RF3_HACC_MAX >= 1400 && LF_TOK_RF3_HACC_MAX <= 4096,
+              "LF_TOK_RF3_HACC_MAX must be in [1400,4096]");
+// Set once per model. A wide sum needs ordinary V, so apply the same
+// length limit to the weight pack and the launch, including captured jobs.
+inline LF_TLS int TOK90_LONG_MAX = 4096;
+inline int tokHaccMaxN() {
+  return (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? TOK90_LONG_MAX : 1400;
+}
 // 385-400 tokens with --approx on a card of 132 SMs or more: tok90r400.cuh's (without --approx run2x2, whose window is 385-448,
 // is 2-3% quicker than the three-tile one-wave form)
 inline bool tokR400Takes(int n, int rows, int heads) {
@@ -42,7 +53,7 @@ inline bool tokR400Takes(int n, int rows, int heads) {
 inline bool vt8Takes(int n, int rows, int heads) {
   if (tokR400Takes(n, rows, heads)) return false;
   static const int minN = 193;
-  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
+  const int maxN = tokHaccMaxN();
   const int QT = (n + 63) / 64, rem6 = QT % 6;
   if (n < 385 && !(n >= 193 && n <= 208 && minN <= 193)) return false;
   return rows == 5 && heads == 16 && n >= minN && n <= maxN && (QT > 22 || rem6 == 0 || rem6 == 1 || rem6 == 4);
@@ -66,7 +77,7 @@ inline bool wantV512(int n, int heads, int D, size_t rows) {
   static const bool tokPvHacc = true;
   static const int tok2x2Pipe = 1;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
+  const int maxN = tokHaccMaxN();
   const bool nOk = (n >= 577 && n <= maxN) ||
                    (n >= 385 && n <= 448 && tok6wgQt7(sms)) ||
                    (n >= 193 && n <= 208 && tokR4HaccOn(sms));
@@ -80,7 +91,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
 #ifdef LF_EF2_BUILD
   const bool allowHacc = false;
 #else
-  const int maxN = (LF_TOK_LONG_HACC && lfmath::allowApprox()) ? 4096 : 1400;
+  const int maxN = tokHaccMaxN();
   const bool allowHacc = !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && n <= maxN;
 #endif
   unsigned* ovf = nullptr;
