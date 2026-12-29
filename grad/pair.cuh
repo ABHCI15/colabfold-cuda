@@ -538,6 +538,27 @@ __global__ void gateOutLdBfK(real* y, const bf* a, const bf* g, size_t rows, int
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] = bfv(a[t]) * bfv(g[(t / C) * P + t % C]);
 }
+#if LF_GRAD_GEMM80
+__global__ void __launch_bounds__(256)
+gateOutLdBf8K(float4* __restrict__ y, const uint4* __restrict__ a, const uint4* __restrict__ g,
+              size_t rows, int C8, int P8) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C8) return;
+  const size_t r = t / (size_t)C8;
+  const int c8 = (int)(t - r * (size_t)C8);
+  const uint4 av = a[t], gv = g[r * (size_t)P8 + c8];
+  const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.x));
+  const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.y));
+  const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.z));
+  const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&av.w));
+  const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.x));
+  const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.y));
+  const float2 g2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.z));
+  const float2 g3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv.w));
+  y[2 * t]     = make_float4(a0.x * g0.x, a0.y * g0.y, a1.x * g1.x, a1.y * g1.y);
+  y[2 * t + 1] = make_float4(a2.x * g2.x, a2.y * g2.y, a3.x * g3.x, a3.y * g3.y);
+}
+#endif
 // out = r.in + drop(a g[r * P + c]): the output gate, the dropout and the residual link in one pass (gateOutLdBfK then
 // dropAddK's arithmetic), four channels a thread
 __global__ void gateResid4K(float4* __restrict__ out, const float4* __restrict__ in, const uint2* __restrict__ a,
@@ -638,14 +659,27 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
     s.center = nullptr;
   }
   bf* po = bfGet(rows * m.C);   // the output projection before its gate, kept (the backward recomputed it)
-  linearFwdBf(m.out, cn, po, rows);
-  if (rs.in && m.C % 4 == 0 && GS % 4 == 0 && ((uintptr_t)out | (uintptr_t)rs.in) % 16 == 0 && (uintptr_t)po % 8 == 0 &&
-      (uintptr_t)(gs + I2) % 8 == 0)
-    gateResid4K<<<blocks(rows * m.C / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(rs.in),
-        reinterpret_cast<const uint2*>(po), gs + I2, rs.keep, L, L, m.C, GS, rs.perRow, rs.rate);
-  else {
-    gateOutLdBfK<<<blocks(rows * m.C), 256, 0, STREAM>>>(out, po, gs + I2, rows, m.C, GS);
-    if (rs.in) residAdd(out, rs, out, L, L, m.C);
+  bool fusedOut = false;
+#if LF_GRAD_GEMM80
+  fusedOut = mm128TriOutGateResid80(m.out, cn, gs + I2, GS, po, rs.in, out, rs.keep, L, L, rs.perRow, rs.rate);
+#endif
+  if (!fusedOut) {
+    linearFwdBf(m.out, cn, po, rows);
+    if (rs.in && m.C % 4 == 0 && GS % 4 == 0 && ((uintptr_t)out | (uintptr_t)rs.in) % 16 == 0 && (uintptr_t)po % 8 == 0 &&
+        (uintptr_t)(gs + I2) % 8 == 0)
+      gateResid4K<<<blocks(rows * m.C / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(rs.in),
+          reinterpret_cast<const uint2*>(po), gs + I2, rs.keep, L, L, m.C, GS, rs.perRow, rs.rate);
+    else {
+#if LF_GRAD_GEMM80
+      if (m.C % 8 == 0 && GS % 8 == 0 && !(((uintptr_t)out | (uintptr_t)po | (uintptr_t)(gs + I2)) & 15))
+        gateOutLdBf8K<<<blocks(rows * (size_t)(m.C / 8)), 256, 0, STREAM>>>(
+            reinterpret_cast<float4*>(out), reinterpret_cast<const uint4*>(po),
+            reinterpret_cast<const uint4*>(gs + I2), rows, m.C / 8, GS / 8);
+      else
+#endif
+        gateOutLdBfK<<<blocks(rows * m.C), 256, 0, STREAM>>>(out, po, gs + I2, rows, m.C, GS);
+      if (rs.in) residAdd(out, rs, out, L, L, m.C);
+    }
   }
   s.xn = reinterpret_cast<real*>(xn); s.proj = reinterpret_cast<real*>(gs); s.gate = reinterpret_cast<real*>(W);
   s.ab = reinterpret_cast<real*>(ab); s.cn = reinterpret_cast<real*>(cn); s.og = reinterpret_cast<real*>(po);
@@ -1165,6 +1199,27 @@ inline void opmProductsBf(const Opm& m, const OpmSave& s, bf* op) {
          reinterpret_cast<const bf*>(s.lm), CUDA_R_16BF, LO, 0.f, o2, CUDA_R_16BF, LO);    // o2 = lm^T rm
   outerToPair(o2, op, L, m.O, false);
 }
+#if LF_GRAD_GEMM80
+// Fused OPM epilogue: pair += (act + bo) / norm (or pair += act / norm + bo) in one vectorized float4 pass.
+template <bool BIAS_AFTER>
+__global__ void __launch_bounds__(256)
+opmBiasDivAdd4K(float4* __restrict__ pair, const float4* __restrict__ act, const float4* __restrict__ bo,
+                const float* __restrict__ norm, size_t rows, int C4) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * (size_t)C4) return;
+  const size_t r = t / (size_t)C4;
+  const int c4 = (int)(t - r * (size_t)C4);
+  const float inv = 1.f / norm[r];
+  const float4 a = act[t], b = bo[c4], p = pair[t];
+  if constexpr (BIAS_AFTER) {
+    pair[t] = make_float4(p.x + (a.x * inv + b.x), p.y + (a.y * inv + b.y),
+                          p.z + (a.z * inv + b.z), p.w + (a.w * inv + b.w));
+  } else {
+    pair[t] = make_float4(p.x + (a.x + b.x) * inv, p.y + (a.y + b.y) * inv,
+                          p.z + (a.z + b.z) * inv, p.w + (a.w + b.w) * inv);
+  }
+}
+#endif
 template <class X>   // (X: real, or bf - a block's bf16 residual chain)
 inline OpmSave opmForwardBf(const Opm& m, const X* msa, const real* msaMask, real* pair, int S, int L) {
   const size_t rows = (size_t)S * L, pr = (size_t)L * L;
@@ -1197,6 +1252,20 @@ inline OpmSave opmForwardBf(const Opm& m, const X* msa, const real* msaMask, rea
     Scratch sc;
     mmBf(op, toBf(m.wo.w, (size_t)OO * m.Cz), act, (int)pr, OO, m.Cz);
   }
+#if LF_GRAD_GEMM80
+  if (m.Cz % 4 == 0 && !(((uintptr_t)pair | (uintptr_t)act | (uintptr_t)m.bo.w) & 15)) {
+    const int C4 = m.Cz / 4;
+    if (m.biasAfterNorm || m.fixedCount > 0)
+      opmBiasDivAdd4K<true><<<blocks(pr * (size_t)C4), 256, 0, STREAM>>>(
+          reinterpret_cast<float4*>(pair), reinterpret_cast<const float4*>(act),
+          reinterpret_cast<const float4*>(m.bo.w), s.norm, pr, C4);
+    else
+      opmBiasDivAdd4K<false><<<blocks(pr * (size_t)C4), 256, 0, STREAM>>>(
+          reinterpret_cast<float4*>(pair), reinterpret_cast<const float4*>(act),
+          reinterpret_cast<const float4*>(m.bo.w), s.norm, pr, C4);
+    return s;
+  }
+#endif
   if (m.biasAfterNorm || m.fixedCount > 0) {
     divRowsK<<<blocks(pr * m.Cz), 256, 0, STREAM>>>(act, s.norm, pr, m.Cz, false, nullptr);
     biasK<<<blocks(pr * m.Cz), 256, 0, STREAM>>>(act, m.bo.w, pr, m.Cz);

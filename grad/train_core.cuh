@@ -2322,6 +2322,28 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         GK(cudaMemcpyAsync(dp, dn, nn * Cn * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
       }
       pairIn(a, nMsa + nPf - 1);
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+      if (!nMix && bf16Trunk && nPf > 0 && !pf[0].parallel) {
+        g::Scratch scPf;
+        g::bf* dpb = g::toBf(dp, nn * Cz);
+        for (int k = nPf; k-- > 0;) {
+          g::Scratch sc;
+          pairReady(a, nMsa + k); pairIn(a, nMsa + k - 1);
+          g::real *op = g::ARENA.get(nn * Cz), *os = g::ARENA.get((size_t)n * Cs);
+          const bool prevBf = g::BF16; g::BF16 = bf16Trunk;
+          std::optional<g::Range> rB_; rB_.emplace("bw.pf.recompute");
+          auto save = ckpt && k < nPf - pfKeep ? g::af3::pairformerForward(pf[k], dl, a.pairs[nMsa + k], a.singles[k], d.pairMask, d.pairMaskT, d.seqMask, nullptr, op, os, n)
+                                               : pfS[k];
+          rB_.reset(); rB_.emplace("bw.pf.backward");
+          g::real* dsi = g::ARENA.zeros((size_t)n * Cs);
+          g::af3::pairformerBackwardRunBf(pf[k], dl, save, d.pairMask, d.pairMaskT, d.seqMask, dpb, dsg, dsi, nullptr);
+          g::BF16 = prevBf;
+          GK(cudaMemcpyAsync(dsg, dsi, (size_t)n * Cs * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
+          if (k == nPf - 1) memPhase("pairformer block, backward");
+        }
+        g::bfToF(dpb, dp, nn * Cz);
+      } else
+#endif
       for (int k = nPf; k-- > 0;) {
         if (nMix && k + 1 == nMix) {   // (Mol-1: through trunkPairIn back to the PairMixer's output)
           g::Scratch sc;

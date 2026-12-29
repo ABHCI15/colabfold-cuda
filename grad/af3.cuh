@@ -126,6 +126,13 @@ inline GtSave gtForwardBf(const GatedTransition& t, const real* x, real* out, si
   bf* g = bfGet(rows * t.F);   // (kept for t2's weight gradient: recomputing it was 0.25 ms of AF3's backward)
   swigluBf(hb, g, rows, t.F);
   s.gb = g;
+  // residIn overrides beta * out, including on the unfused path.
+#if LF_GRAD_GEMM80
+  if (residIn && !t.t2.hasBias) {
+    linearFwdBfAdd(t.t2, g, residIn, out, rows);
+    return s;
+  }
+#endif
   if (residIn) {
     GK(cudaMemcpyAsync(out, residIn, rows * t.C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     linearFwdBf(t.t2, g, out, rows, 1.f);
@@ -273,7 +280,7 @@ inline Sdpa gridSdpa(const GridAttn& g, int n, const real* keyMask, const real* 
 // transposed, [C, HD] otherwise); back: dW [C, 4 HD] (float) added into each role's gradient in its own layout
 __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, const float* w2, const float* w3,
                           float* g0, float* g1, float* g2, float* g3, bool t0, bool t1, bool t2, bool t3, int C,
-                          int HD, bool back) {
+                          int HD, bool back, bool disjoint = false) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)C * 4 * HD) return;
   const int col = (int)(i % (4 * HD)), c = (int)(i / (4 * HD)), r = col / HD, j = col % HD;
@@ -281,14 +288,31 @@ __global__ void packQkvgK(bf* W, float* dW, const float* w0, const float* w1, co
   const size_t at = tr ? (size_t)j * C + c : (size_t)c * HD + j;
   if (back) {
     float* dst = r == 0 ? g0 : r == 1 ? g1 : r == 2 ? g2 : g3;
+#if LF_GRAD_GEMM80
+    if (dst) {
+      if (disjoint) dst[at] += dW[i];
+      else atomicAdd(dst + at, dW[i]);
+    }
+#else
     if (dst) atomicAdd(dst + at, dW[i]);
+#endif
   } else W[i] = __float2bfloat16((r == 0 ? w0 : r == 1 ? w1 : r == 2 ? w2 : w3)[at]);
 }
 inline void packQkvg(const GridAttn& g, bf* W, float* dW, bool back) {
   const int HD = g.H * g.D;
   const Linear* L[4] = {&g.q, &g.k, &g.v, &g.gate};
+  bool disjoint = true;
+#if LF_GRAD_GEMM80
+  if (back) {
+    const uintptr_t bytes = (uintptr_t)g.C * (uintptr_t)HD * sizeof(float);
+    const uintptr_t gs[4] = {(uintptr_t)L[0]->w.g, (uintptr_t)L[1]->w.g, (uintptr_t)L[2]->w.g, (uintptr_t)L[3]->w.g};
+    for (int a = 0; a < 4 && disjoint; ++a)
+      for (int b = a + 1; b < 4 && disjoint; ++b)
+        if (gs[a] && gs[b] && !(gs[a] + bytes <= gs[b] || gs[b] + bytes <= gs[a])) disjoint = false;
+  }
+#endif
   packQkvgK<<<blocks((size_t)g.C * 4 * HD), 256, 0, STREAM>>>(W, dW, L[0]->w.w, L[1]->w.w, L[2]->w.w, L[3]->w.w,
-      L[0]->w.g, L[1]->w.g, L[2]->w.g, L[3]->w.g, L[0]->trans, L[1]->trans, L[2]->trans, L[3]->trans, g.C, HD, back);
+      L[0]->w.g, L[1]->w.g, L[2]->w.g, L[3]->w.g, L[0]->trans, L[1]->trans, L[2]->trans, L[3]->trans, g.C, HD, back, disjoint);
 }
 #ifdef LF_TEST_GRID_BIAS
 inline unsigned gridBiasFwdSeen = 0, gridBiasBwdSeen = 0;   // row bit 0, column bit 1
@@ -353,10 +377,28 @@ inline GridSave gridForwardBf(const GridAttn& g, const Dialect& d, const real* p
   Scratch scratch;
   if (!g.transpose || g.untransposedResidual) {
     if (!rs.in) { linearFwdBf(g.out, og, out, nn, 1.f); return s; }
+#if LF_GRAD_GEMM80
+    if (!rs.keep && !g.out.hasBias) {
+      linearFwdBfAdd(g.out, og, rs.in, out, nn);
+      return s;
+    }
+    if (g.out.K == 128 && g.out.N == 128 &&
+        mm128GridOutResid80(og, g.out.w.w, g.out.trans, g.out.hasBias ? g.out.b.w : nullptr,
+                            rs.in, out, rs.keep, n, n, false, rs.perRow, rs.rate)) {
+      return s;
+    }
+#endif
     linearFwdBf(g.out, og, out, nn);
     residAdd(out, rs, out, n, n, g.C);
     return s;
   }
+#if LF_GRAD_GEMM80
+  if (rs.in && g.out.K == 128 && g.out.N == 128 &&
+      mm128GridOutResid80(og, g.out.w.w, g.out.trans, g.out.hasBias ? g.out.b.w : nullptr,
+                          rs.in, out, rs.keep, n, n, true, rs.perRow, rs.rate)) {
+    return s;
+  }
+#endif
   real* t = ARENA.get(nn * g.C);
   linearFwdBf(g.out, og, t, nn);
   if (rs.in) swapResid(t, out, rs, n, n, g.C);
@@ -595,6 +637,47 @@ __global__ void singlePairLogitsBwdK(const real* __restrict__ dpl, bf* __restric
   const size_t ij = t / H;
   draw[t] = __float2bfloat16(dpl[(size_t)h * nn + ij]);
 }
+#if LF_GRAD_GEMM80
+// 32x16 shared-memory tiled transpose for SingleAttn pair logits (H == 16): coalesced bf162/float on both sides.
+__global__ void __launch_bounds__(256)
+singlePairLogitsFwd16_80K(const bf* __restrict__ raw, const float* __restrict__ extra, float* __restrict__ pl, size_t nn) {
+  __shared__ float tile[16][33];
+  const size_t r0 = (size_t)blockIdx.x * 32;
+  const int tid = threadIdx.x;
+  const int row = tid >> 3, h2 = (tid & 7) << 1;
+  if (r0 + row < nn) {
+    const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(raw + (r0 + row) * 16 + h2);
+    const float2 f = __bfloat1622float2(v);
+    tile[h2][row]     = f.x;
+    tile[h2 + 1][row] = f.y;
+  }
+  __syncthreads();
+  const int lane = tid & 31, warp = tid >> 5;
+  const size_t ij = r0 + lane;
+  if (ij < nn) {
+    const float ex = extra ? extra[ij] : 0.f;
+    pl[(size_t)(warp * 2)     * nn + ij] = tile[warp * 2][lane]     + ex;
+    pl[(size_t)(warp * 2 + 1) * nn + ij] = tile[warp * 2 + 1][lane] + ex;
+  }
+}
+__global__ void __launch_bounds__(256)
+singlePairLogitsBwd16_80K(const float* __restrict__ dpl, bf* __restrict__ draw, size_t nn) {
+  __shared__ float tile[16][33];
+  const size_t r0 = (size_t)blockIdx.x * 32;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const size_t ij = r0 + lane;
+  if (ij < nn) {
+    tile[warp * 2][lane]     = dpl[(size_t)(warp * 2)     * nn + ij];
+    tile[warp * 2 + 1][lane] = dpl[(size_t)(warp * 2 + 1) * nn + ij];
+  }
+  __syncthreads();
+  const int row = tid >> 3, h2 = (tid & 7) << 1;
+  if (r0 + row < nn) {
+    *reinterpret_cast<__nv_bfloat162*>(draw + (r0 + row) * 16 + h2) =
+        __floats2bfloat162_rn(tile[h2][row], tile[h2 + 1][row]);
+  }
+}
+#endif
 __global__ void gateConstSigLdBfK(bf* g, float c, size_t rows, int C, int ld) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) {
@@ -607,14 +690,19 @@ inline SingleSave singleForwardBf(const SingleAttn& a, const real* single, const
   const size_t nn = (size_t)n * n;
   const int HD = a.H * a.D, P = 4 * HD;
   SingleSave s; s.n = n; s.bf = true;
-  bf* pn = bfGet(nn * a.Cz);
-  s.pln = lnForward(a.pairLn, pair, pn, nn, savePairBf);
   s.pl = ARENA.get(nn * a.H);
+  bf* pn = bfGet(nn * a.Cz);
+  s.pln = lnForward(a.pairLn, pair, pn, nn, savePairBf || LF_GRAD_GEMM80);
   {
     Scratch scratch;
     bf* raw = bfGet(nn * a.H);
     linearFwdBf(a.pairProj, pn, raw, nn);
-    singlePairLogitsFwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(raw, extra, s.pl, nn, a.H);
+#if LF_GRAD_GEMM80
+    if (a.H == 16 && !((uintptr_t)raw & 3))
+      singlePairLogitsFwd16_80K<<<(unsigned)((nn + 31) / 32), 256, 0, STREAM>>>(raw, extra, s.pl, nn);
+    else
+#endif
+      singlePairLogitsFwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(raw, extra, s.pl, nn, a.H);
   }
   bf* xn = bfGet((size_t)n * a.C);
   s.ln = lnForward(a.ln, single, xn, n);
@@ -678,7 +766,12 @@ inline void singleBackwardBf(SingleAttn& a, const SingleSave& s, const real* seq
   lnBackward(a.ln, s.ln, dxn, dsingle, n, true);
   if (dextra) for (int h = 0; h < a.H; ++h) add(dextra, dpl + h * nn, nn);
   bf* draw = bfGet(nn * a.H);
-  singlePairLogitsBwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(dpl, draw, nn, a.H);
+#if LF_GRAD_GEMM80
+  if (a.H == 16 && !((uintptr_t)draw & 3))
+    singlePairLogitsBwd16_80K<<<(unsigned)((nn + 31) / 32), 256, 0, STREAM>>>(dpl, draw, nn);
+  else
+#endif
+    singlePairLogitsBwdK<<<blocks(nn * a.H), 256, 0, STREAM>>>(dpl, draw, nn, a.H);
   bf* dpn = bfGet(nn * a.Cz);
   linearBwdBf(a.pairProj, pn, draw, dpn, nn);
   lnBackward(a.pairLn, s.pln, dpn, dpair, nn, true);
@@ -907,7 +1000,10 @@ inline PairformerSave pairformerForward(Pairformer& b, const Dialect& d, const r
       s.p4 = ARENA.get(nn * Cz);
       s.g2 = gridForward(b.grid2, d, s.p3, pairMask, maskT, s.p4, n, link(s.p3, false, DROP3_END));
     }
-#if LF_GRAD_FUSE80 && !defined(GRAD_F64)
+#if (LF_GRAD_FUSE80 || LF_GRAD_GEMM80) && !defined(GRAD_F64)
+#if LF_GRAD_GEMM80
+    if (BF16 && !b.pairTrans.t2.hasBias && gtChunkRows(b.pairTrans, nn) == nn) {
+#else
     const bool singleSavesOwnPair = !b.hasSingle || (b.single.Cz % 32 == 0 && b.single.Cz <= 448);
     if (BF16 && singleSavesOwnPair && gtChunkRows(b.pairTrans, nn) >= nn &&
         b.pairTrans.C == 128 && b.pairTrans.F > 0 && b.pairTrans.F % 32 == 0 &&
@@ -916,8 +1012,10 @@ inline PairformerSave pairformerForward(Pairformer& b, const Dialect& d, const r
         (!b.pairTrans.ln.g.w || !((uintptr_t)b.pairTrans.ln.g.w & 15)) &&
         (!b.pairTrans.ln.b.w || !((uintptr_t)b.pairTrans.ln.b.w & 15)) &&
         fuse80::readyGt80(STREAM)) {
+#endif
+      // The single branch must keep its own input for backward when writing directly to pairOut.
       s.pair5 = nullptr;
-      s.pt = gtForwardBf(b.pairTrans, s.p4, pairOut, nn, 0.f, s.p4);
+      s.pt = gtForwardBf(b.pairTrans, s.p4, pairOut, nn, 1.f, s.p4);
     } else
 #endif
     {
@@ -931,37 +1029,54 @@ inline PairformerSave pairformerForward(Pairformer& b, const Dialect& d, const r
   const int Cs = b.single.C;
   s.s1 = cloneR(single, (size_t)n * Cs);
   s.sa = singleForward(b.single, single, b.parallel ? pair : (s.pair5 ? s.pair5 : pairOut), seqMask, extra, s.s1, n, !b.parallel && !s.pair5);
+#if LF_GRAD_GEMM80 && !defined(GRAD_F64)
+  if (!b.parallel && BF16 && !b.singleTrans.t2.hasBias && gtChunkRows(b.singleTrans, n) == (size_t)n) {
+    s.st = gtForwardBf(b.singleTrans, s.s1, singleOut, n, 1.f, s.s1);
+    return s;
+  }
+#endif
   GK(cudaMemcpyAsync(singleOut, s.s1, (size_t)n * Cs * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   s.st = gtForward(b.singleTrans, b.parallel ? single : s.s1, singleOut, n, 1);
   return s;
 }
+#if (LF_GRAD_FUSE80 || LF_GRAD_GEMM80) && !defined(GRAD_F64)
+// In-place BF16 running pair-gradient backward (used by pairformerBackward and train_core.cuh's 48-block loop).
+inline void pairformerBackwardRunBf(Pairformer& b, const Dialect& d, const PairformerSave& s, const real* pairMask,
+                                    const real* maskT, const real* seqMask, bf* dpb, const real* dsingleOut,
+                                    real* dsingle, real* dextra) {
+  const int n = s.n, Cz = b.triOut.C;
+  const size_t nn = (size_t)n * n;
+  if (b.hasSingle) {
+    Range r_("bw.single");
+    const int Cs = b.single.C;
+    real* ds = cloneR(dsingleOut, (size_t)n * Cs);
+    gtBackward(b.singleTrans, s.st, dsingleOut, ds);
+    { Scratch sc; real* dsa = cloneR(ds, (size_t)n * Cs); singleBackward(b.single, s.sa, seqMask, dsa, ds, dpb, dextra); }
+    GK(cudaMemcpyAsync(dsingle, ds, (size_t)n * Cs * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
+  }
+  { Range r_("bw.pairTrans"); gtBackward(b.pairTrans, s.pt, dpb, dpb); }
+  const float rate = b.dropRate;
+  auto du = [&](bool perRow, int module) -> const bf* { return rate > 0 ? drop3Bf(dpb, n, n, Cz, perRow, rate, b.dropSeed, module, b.dropLines) : dpb; };
+  if (b.hasGrid) {
+    { Range r_("bw.grid2"); Scratch sc; gridBackward(b.grid2, d, s.g2, pairMask, maskT, du(false, DROP3_END), dpb); }
+    { Range r_("bw.grid1"); Scratch sc; gridBackward(b.grid1, d, s.g1, pairMask, maskT, du(true, DROP3_START), dpb); }
+  }
+  { Range r_("bw.triIn"); Scratch sc; triMulBackward(b.triIn, s.tIn, pairMask, du(true, DROP3_TRI_IN), dpb); }
+  { Range r_("bw.triOut"); Scratch sc; triMulBackward(b.triOut, s.tOut, pairMask, du(true, DROP3_TRI_OUT), dpb); }
+}
+#endif
 // dpairOut, dsingleOut -> dpair, dsingle (written; may alias the outputs' gradients); dextra added when not null
 inline void pairformerBackward(Pairformer& b, const Dialect& d, const PairformerSave& s, const real* pairMask,
                                const real* maskT, const real* seqMask, const real* dpairOut, const real* dsingleOut,
                                real* dpair, real* dsingle, real* dextra) {
   const int n = s.n, Cz = b.triOut.C;
   size_t nn = (size_t)n * n;
-#if LF_GRAD_FUSE80 && !defined(GRAD_F64)
-  if (!b.parallel && BF16) {   // skip dead float cloneR(dpairOut) in sequential BF16 mode!
+#if (LF_GRAD_FUSE80 || LF_GRAD_GEMM80) && !defined(GRAD_F64)
+  if (!b.parallel && BF16) {
+    Scratch sc;
     bf* dpb = toBf(dpairOut, nn * Cz);
-    if (b.hasSingle) {
-      Range r_("bw.single");
-      const int Cs = b.single.C;
-      real* ds = cloneR(dsingleOut, (size_t)n * Cs);
-      gtBackward(b.singleTrans, s.st, dsingleOut, ds);
-      { Scratch sc; real* dsa = cloneR(ds, (size_t)n * Cs); singleBackward(b.single, s.sa, seqMask, dsa, ds, dpb, dextra); }
-      GK(cudaMemcpyAsync(dsingle, ds, (size_t)n * Cs * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-    }
-    { Range r_("bw.pairTrans"); gtBackward(b.pairTrans, s.pt, dpb, dpb); }
-    const float rate = b.dropRate;
-    auto du = [&](bool perRow, int module) -> const bf* { return rate > 0 ? drop3Bf(dpb, n, n, Cz, perRow, rate, b.dropSeed, module, b.dropLines) : dpb; };
-    if (b.hasGrid) {
-      { Range r_("bw.grid2"); Scratch sc; gridBackward(b.grid2, d, s.g2, pairMask, maskT, du(false, DROP3_END), dpb); }
-      { Range r_("bw.grid1"); Scratch sc; gridBackward(b.grid1, d, s.g1, pairMask, maskT, du(true, DROP3_START), dpb); }
-    }
-    { Range r_("bw.triIn"); Scratch sc; triMulBackward(b.triIn, s.tIn, pairMask, du(true, DROP3_TRI_IN), dpb); }
-    { Range r_("bw.triOut"); Scratch sc; triMulBackward(b.triOut, s.tOut, pairMask, du(true, DROP3_TRI_OUT), dpb); }
-    bfToFK<<<blocks(nn * Cz), 256, 0, STREAM>>>(dpb, dpair, nn * Cz);
+    pairformerBackwardRunBf(b, d, s, pairMask, maskT, seqMask, dpb, dsingleOut, dsingle, dextra);
+    bfToF(dpb, dpair, nn * Cz);
     return;
   }
 #endif

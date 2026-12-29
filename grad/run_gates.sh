@@ -59,6 +59,8 @@ build grad/test-flash -O1 grad/test_flash.cu
 build grad/test-flash80 -O2 grad/test_flash80.cu
 build grad/test-fuse80 -O2 grad/test_fuse80.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
+build grad/test-bf16-gemm80 -O1 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 grad/test_bf16.cu
+build grad/test-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/test_gemm80.cu
 build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
 build grad/test-af2-block -O2 grad/test_af2_block.cu
@@ -73,6 +75,7 @@ build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
+build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu -lnccl
@@ -143,6 +146,8 @@ run grad/test-flash                                     # the flash attention ag
 run grad/test-flash80                                   # sm_80 BF16 FlashAttention-2 gate (skips when LF_GRAD_FLASH80=0)
 run grad/test-fuse80                                    # sm_80 BF16 Pairformer/TriMul fused kernels gate (skips when LF_GRAD_FUSE80=0)
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
+run grad/test-bf16-gemm80                               # BF16 mode with LF_GRAD_GEMM80=1 against float32, whole blocks
+run grad/test-gemm80                                    # sm_80 fused epilogue GEMM, autotuner capture, lnBwdVec128_80K, dropout/gridBiases gate
 run grad/test-af2-frozen --L=128 --S=64 --blocks=4      # frozen weights, DETERMINISTIC, forwardOnly
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks
 run grad/test-droplines   # (the AF3 lineage's dropout masks: OpenFold's and Boltz-2's shapes)
