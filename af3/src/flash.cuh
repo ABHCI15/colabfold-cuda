@@ -3919,7 +3919,7 @@ inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8
 #endif
                                 ) {
   const int sms = gemm16Sms();
-  const bool smsOk = sms >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_LT128 && sms >= 58 && sms < 128);
+  const bool smsOk = sms >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && sms == 58) || (LF_FLASH8_ADA_BFW_LT128 && sms >= 58 && sms < 128);
   if (ccOf() != 89 || !smsOk || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
 #if LF_FLASH8_ADA_BFW_LT128 && LF_F8_SMALL_SM89
@@ -4197,7 +4197,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   const int sw12 = n >= 3500 ? 4 : 0;
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
-  const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_LT128 && bfwSmsH >= 58 && bfwSmsH < 128);
+  const bool bfwSmsHOk = bfwSmsH >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && bfwSmsH == 58) || (LF_FLASH8_ADA_BFW_LT128 && bfwSmsH >= 58 && bfwSmsH < 128);
   if (ccOf() == 89 && bfwSmsHOk && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
     const int minN = bfwSmsH >= 140 ? 768 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128 : LF_FLASH8_ADA_BFW_MIN_LT128;

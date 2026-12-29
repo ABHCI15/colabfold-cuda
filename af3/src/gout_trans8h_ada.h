@@ -11,7 +11,7 @@
 #define LF_GOUT_TRANS8H_ADA 1
 #endif
 #ifndef LF_GOUT_TRANS8H_ADA_SMS
-#define LF_GOUT_TRANS8H_ADA_SMS 60       // (measured on 142 SMs, and by DAYLIT on an RTX 4070 Ti, 60 SMs: 96 to 1,400 tokens, trunk -2.3 to -5.6%, same bytes)
+#define LF_GOUT_TRANS8H_ADA_SMS 58       // (measured on 142 SMs, DAYLIT RTX 4070 Ti 60 SMs: -2.3 to -5.6%, and NVIDIA L4 58 SMs: 0-ULP bit-exact, trunk -0.75% to -2.25% at L=600..1400)
 #endif
 #if LF_GOUT_TRANS8H_ADA
 #include <cstddef>
