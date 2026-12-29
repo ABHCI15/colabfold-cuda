@@ -823,6 +823,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
 #endif
+#if LF_FL64_SEER != 0
+  bool seerD64Model = false;
+#endif
 #endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
@@ -848,6 +851,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE != 0
     const int wideBit = m == "protenix2" ? 1 : m == "mol1" ? 2 : m == "opendde" ? 4 : 0;
     seer16WideModel = (LF_FL16_SEER_WIDE_MODELS & wideBit) != 0;
+#endif
+#if LF_FL64_SEER != 0
+    seerD64Model = (m == "chai1");
 #endif
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
@@ -1657,9 +1663,19 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool seer16WideJob = false;
 #endif
+#if LF_FL64_SEER != 0
+    const bool seerD64Job = seerD64Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
+        hopperKernels() && flSpLimit > 0 && t.C == 256 &&
+        t.n >= LF_FL64_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        fl90::prepareSeerD64(t.n);
+#else
+    constexpr bool seerD64Job = false;
+#endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob;
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {
@@ -1692,7 +1708,7 @@ static int foldMain(int argc, char** argv) {
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
     }
 #endif
-    const bool seerJob = seer8Job || seer16Job || seer16WideJob;
+    const bool seerJob = seer8Job || seer16Job || seer16WideJob || seerD64Job;
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
