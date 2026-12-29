@@ -7174,6 +7174,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!dDone) diffLinear16F<T>(blk16, at(gated, I), at(proj, C), grows, I, C, B + ".ffwTransition2");
       }
     }
+    side.join();
   }
   // the last block's transition residual
   if (krows) {

@@ -9,34 +9,74 @@
 // bundle carries it in AF3's shapes: a triangle's projection and gate interleave a and b per channel,
 // the transition's widening is [gate | value].
 #pragma once
+#ifndef LF_EF2_BONDS_ONLY
 #include "fused256.cuh"
 #include <functional>
+#endif
+#include <algorithm>
+#include <limits>
+#include <string>
+#include <vector>
 
+#ifndef LF_EF2_BONDS_ONLY
 // relative position bins (residue 66, token 66, same entity 1, chain 6 = 139), one-hot rows summed;
 // computed where it is read (z_init, the diffusion's conditioning, the confidence head), never stored
 struct RelIdx { const int *ri, *asym, *sym, *ent, *ti; const float* Wt; };
+#endif
 // token_bonds as each row's bonded columns: the input's [T, T] is nearly all zeros and stays on the host (Model::hostOnly)
 // - 1.1 GB a GPU at 16,549 tokens. Built per fold (buildBonds), read through bondAt
 struct Bonds { const int* start; const int* col; const float* val; };
 inline Bonds BONDS{};
+#ifndef LF_EF2_BONDS_ONLY
 __device__ __forceinline__ float bondAt(const Bonds& b, int i, int j) {
   for (int k = b.start[i]; k < b.start[i + 1]; ++k) if (b.col[k] == j) return b.val[k];
   return 0.f;
 }
+#endif
 inline void buildBonds(int T) {
   static int* start = nullptr; static int* col = nullptr; static float* val = nullptr;
-  for (void* p : { (void*)start, (void*)col, (void*)val }) if (p) CK(cudaFree(p));
+  if (T < 0) lfFailJob("token_bonds: negative token count");
+  const size_t t = (size_t)T;
+  if (t > 0 && t > std::numeric_limits<size_t>::max() / t)
+    lfFailJob("token_bonds: token count overflow");
+  const size_t need = t * t;
+  if (!M.has("token_bonds")) lfFailJob("model has no token_bonds");
+  const size_t have = M.len("token_bonds");
+  if (have < need)
+    lfFailJob("token_bonds: length " + std::to_string(have) + " is smaller than " +
+              std::to_string(T) + "x" + std::to_string(T));
   const float* d = M.f("token_bonds");
-  std::vector<int> s(T + 1, 0), c; std::vector<float> v;
+  std::vector<int> s(t + 1, 0), c; std::vector<float> v;
   for (int i = 0; i < T; ++i) {
     for (int j = 0; j < T; ++j) if (d[(size_t)i * T + j] != 0.f) { c.push_back(j); v.push_back(d[(size_t)i * T + j]); }
+    if (c.size() > (size_t)std::numeric_limits<int>::max()) lfFailJob("token_bonds: too many non-zero entries");
     s[i + 1] = (int)c.size();
   }
-  CK(keptMalloc(&start, s.size() * 4)); CK(keptMalloc(&col, std::max<size_t>(c.size(), 1) * 4)); CK(keptMalloc(&val, std::max<size_t>(v.size(), 1) * 4));
-  CK(cudaMemcpy(start, s.data(), s.size() * 4, cudaMemcpyHostToDevice));
-  if (!c.empty()) { CK(cudaMemcpy(col, c.data(), c.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(val, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); }
+  for (void* p : { (void*)start, (void*)col, (void*)val }) if (p) CK(cudaFree(p));
+  start = nullptr; col = nullptr; val = nullptr; BONDS = {};
+  int* ns = nullptr; int* nc = nullptr; float* nv = nullptr;
+  const size_t sBytes = s.size() * 4;
+  const size_t cBytes = std::max<size_t>(c.size(), 1) * 4;
+  const size_t vBytes = std::max<size_t>(v.size(), 1) * 4;
+  if (keptMalloc(&ns, sBytes) != cudaSuccess ||
+      keptMalloc(&nc, cBytes) != cudaSuccess ||
+      keptMalloc(&nv, vBytes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (ns) (void)cudaFree(ns);
+    if (nc) (void)cudaFree(nc);
+    if (nv) (void)cudaFree(nv);
+    scratchReportOOM("ef2.bonds", sBytes + cBytes + vBytes);
+    lfFailJob("token_bonds: out of device memory");
+  }
+  start = ns; col = nc; val = nv;
+  CK(cudaMemcpy(start, s.data(), sBytes, cudaMemcpyHostToDevice));
+  if (!c.empty()) {
+    CK(cudaMemcpy(col, c.data(), c.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(val, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+  }
   BONDS = { start, col, val };
 }
+#ifndef LF_EF2_BONDS_ONLY
 inline RelIdx relIdx() {
   return {Idev("residue_index"), Idev("asym_id"), Idev("sym_id"), Idev("entity_id"), Idev("token_index"), F("featuriser/relPos")};
 }
@@ -1589,3 +1629,4 @@ inline void distogram(const float* z, int T, int C, float* logits) {
   gemm(zs, F("distogram/weights"), logits, P, C, Bn);
   addBias(logits, distogramBias(), P, Bn);
 }
+#endif  // LF_EF2_BONDS_ONLY

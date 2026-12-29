@@ -1674,7 +1674,7 @@ static int foldMain(int argc, char** argv) {
     auto retryGroup = [&]() {
       if (!fl90::pvOverflowed()) return false;
       if (mg::WORLD > 1) { fprintf(stderr, "half-precision accumulators overflowed in multi-GPU mode\n"); lfExit(1); }
-      if (pvRedo) { fprintf(stderr, "half-precision accumulators overflowed in a group's second run\n"); lfExit(1); }
+      if (pvRedo) lfFailJob("half-precision accumulators overflowed in a group's second run");
       fprintf(stderr, "warning: seed %llu: half-precision accumulators overflowed; running this seed%s again with "
               "wide-range accumulators (f32 / bf16)\n", (unsigned long long)seedGroups[gi][0], seedGroups[gi].size() > 1 ? "'s group" : "");
       fl90::PV_HACC_OFF = true; ++pvRedone; pvOverflow = true;
@@ -2566,7 +2566,16 @@ static int foldMain(int argc, char** argv) {
         host[(size_t)n * 4 + i] = flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i) ? 0.f : 1.f;
       }
       float* dev = dalloc(host.size());
+      struct AffBufs {
+        float *a = nullptr, *b = nullptr;
+        ~AffBufs() {
+          if (a || b) (void)cudaStreamSynchronize(STREAM);
+          if (a) (void)cudaFree(a);
+          if (b) (void)cudaFree(b);
+        }
+      } affBufs{dev, nullptr};
       float* sAff = dalloc((size_t)n * t.F);
+      affBufs.b = sAff;
       CK(cudaMemcpyAsync(dev, host.data(), host.size() * 4, cudaMemcpyHostToDevice, STREAM));
       CK(cudaMemcpyAsync(sAff, t.targetFeat, (size_t)n * t.F * 4, cudaMemcpyDeviceToDevice, STREAM));
       const std::string TS = "targetFeat.encoder.targetFeatSum.";
@@ -2575,6 +2584,7 @@ static int foldMain(int argc, char** argv) {
         hasW(TS + "dnMsaProfile") ? W(TS + "dnMsaProfile") : nullptr, n, t.F);
       affinityResult = affinityHead(t.pair, sAff, dev, dev + (size_t)n * 3, dev + (size_t)n * 4, n);
       CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(dev)); CK(cudaFree(sAff));
+      affBufs.a = affBufs.b = nullptr;
       affinityDone = true;
     }
     if (lastGroup && !pvOverflow) {      // (the fold's outputs, once its every seed has run)
@@ -2789,6 +2799,11 @@ static int foldMain(int argc, char** argv) {
         fprintf(stderr, "--save-embeddings requires an output path\n"); return 1;
       }
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
+      if (!affinityChain.empty() && M.flag("affinity.absent")) {
+        fprintf(stderr, "this boltz2 blob carries no affinity head: convert one with colabfold-jax's\n"
+                        "  converters.convert --model boltz2 --affinity-checkpoint boltz2_aff.ckpt\n");
+        return 1;
+      }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
       const bool savedTf32 = F32_TF32;

@@ -801,15 +801,14 @@ inline bool ensureAttrForC(int C) {
 //   - Reuses the resident slab in O(1) when the block set is unchanged (0 repacks, 0 allocs).
 //   - Evicts any stale slab BEFORE allocating a new contiguous heldPool() slab so peak VRAM
 //     never holds old and new slabs simultaneously.
-//   - Treats a refused allocation as a fatal OOM error (scratchReportOOM + lfExit(1)) instead
-//     of silently falling back to differently rounded arithmetic.
+//   - Treats a refused allocation as a job-level OOM error (scratchReportOOM + lfFailJob) instead
+//     of silently falling back to differently rounded arithmetic or terminating --serve.
 inline bool prepareTriIn(bool forceRescan = false) {
   CACHE.ensureHook();
   if (CACHE.prepared && !forceRescan) return CACHE.slab != nullptr;
   if (capturingNow()) {
     if (CACHE.slab != nullptr) return true;
-    fprintf(stderr, "triin80: weight slab not prepared before stream capture\n");
-    lfExit(1);
+    lfFailJob("triin80: weight slab not prepared before stream capture");
   }
 
   struct BlockSpec {
@@ -851,10 +850,8 @@ inline bool prepareTriIn(bool forceRescan = false) {
     const half* Wp  = Wh(projName);
     const half* Wg  = Wh(gateName);
     const half* Wgl = Wh(glName);
-    if (!Wp || !Wg || !Wgl) {
-      fprintf(stderr, "triin80: failed to resolve half weights for %s\n", pre.c_str());
-      lfExit(1);
-    }
+    if (!Wp || !Wg || !Wgl)
+      lfFailJob("triin80: failed to resolve half weights for " + pre);
     auto key = std::make_tuple(Wp, Wg, Wgl, C);
     if (seen.insert(key).second) specs.push_back({ Wp, Wg, Wgl, C });
   }
@@ -895,7 +892,7 @@ inline bool prepareTriIn(bool forceRescan = false) {
   bool fromPool = false;
   if (!allocHeldPack(slab, totalBytes, fromPool)) {
     scratchReportOOM("triin80.i8W", totalBytes);
-    lfExit(1);
+    lfFailJob("triin80: out of device memory");
   }
 
   size_t off = 0;
