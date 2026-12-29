@@ -373,7 +373,7 @@ triOutInFused8_16x4_384K(const F8* __restrict__ prodOut, const float* __restrict
           for (int k = 0; k < 12; ++k) v[k] = 0.f;
         }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+        float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
         unsigned char* dstXs = XsIn + dr * (16 * C);
 #pragma unroll
         for (int kk = 0; kk < 3; ++kk) {
@@ -569,7 +569,7 @@ triInFused8_1x128_384K(const float* __restrict__ pair, const float* __restrict__
         for (int k = 0; k < 12; ++k) v[k] = 0.f;
       }
       for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-      float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+      float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
       for (int kk = 0; kk < 3; ++kk) {
         int c = (lane + 32 * kk) * 4;
@@ -1113,7 +1113,7 @@ triOutInFused8_128x1_384K(const F8* __restrict__ prodOut, const float* __restric
           for (int k = 0; k < 12; ++k) v[k] = 0.f;
         }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+        float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
         for (int kk = 0; kk < 3; ++kk) {
           int c = (lane + 32 * kk) * 4;
@@ -1957,7 +1957,7 @@ triOutGridRowIn8_1x128_384K(const F8* __restrict__ prodIn, const float* __restri
           for (int k = 0; k < 12; ++k) v[k] = 0.f;
         }
         for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-        float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+        float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
         for (int kk = 0; kk < 3; ++kk) {
           int c = (lane + 32 * kk) * 4;
@@ -2153,7 +2153,7 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
               for (int kk = 0; kk < 3; ++kk) pw[kk] = make_uint2(0u, 0u);
             }
             for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+            float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
             for (int kk = 0; kk < 3; ++kk) {
               int c = (lane + 32 * kk) * 4;
@@ -2204,7 +2204,7 @@ gridOutRowColIn8_128x1_384K(const F8* __restrict__ g8Row, const F8* __restrict__
               for (int k = 0; k < 12; ++k) v[k] = 0.f;
             }
             for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+            float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
             for (int kk = 0; kk < 3; ++kk) {
               int c = (lane + 32 * kk) * 4;

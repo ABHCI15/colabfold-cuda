@@ -435,7 +435,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
               pw0 = upd(0, pw0); pw1 = upd(1, pw1); pw2 = upd(2, pw2);
             }
             for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+            float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
             auto emitLn = [&](int kk, uint2 pw) {
               int c = (lane + 32 * kk) * 4;
               float2 r0 = w4UnpackBf2(pw.x), r1 = w4UnpackBf2(pw.y);
@@ -486,7 +486,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
               for (int k = 0; k < 12; ++k) v[k] = 0.f;
             }
             for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+            float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
 #pragma unroll
             for (int kk = 0; kk < 3; ++kk) {
               int c = (lane + 32 * kk) * 4;
@@ -851,7 +851,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           }
           for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
           meanOut = s / C;
-          invOut = rsqrtf(fmaxf(ss / C - meanOut * meanOut, 0.f) + 1e-5f);
+          invOut = rsqrtf(varNonNeg(ss / C - meanOut * meanOut) + 1e-5f);
         };
         doRow0(warp,      pwA, meanA, invA);
         doRow0(warp + 16, pwB, meanB, invB);
@@ -918,7 +918,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
             pw0 = upd(0, pwL0, dwL0); pw1 = upd(1, pwL1, dwL1); pw2 = upd(2, pwL2, dwL2);
           }
           for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-          float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+          float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
           auto emitH = [&](int kk, uint2 pw) {
             int c = (lane + 32 * kk) * 4;
             int kc = c >> 6, ck = c & 63;
@@ -1027,7 +1027,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
           }
           if constexpr (DO_NEXT_TRI) {
             for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-            float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+            float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
             auto emitT = [&](int kk, uint2 pw) {
               int c = (lane + 32 * kk) * 4;
               int kc = c >> 6, ck = c & 63;
@@ -1081,7 +1081,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
             pw2 = upd(2, pwL2, dwL2);
           }
           for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-          float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+          float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
           auto emitH = [&](int kk, uint2 pw) {
             int c = (lane + 32 * kk) * 4;
             int kc = c >> 6, ck = c & 63;
@@ -1162,7 +1162,7 @@ fusedPairTransTriIn8_1x128_384K(const F8* __restrict__ g8Col, const F8* __restri
         }
         if constexpr (FUSE_HEADS || DO_NEXT_TRI) {
           for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
-          float mean = s / C, inv = rsqrtf(fmaxf(ss / C - mean * mean, 0.f) + 1e-5f);
+          float mean = s / C, inv = rsqrtf(varNonNeg(ss / C - mean * mean) + 1e-5f);
           if constexpr (FUSE_HEADS) {
 #pragma unroll
             for (int kk = 0; kk < 3; ++kk) {
