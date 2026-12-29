@@ -2909,6 +2909,9 @@ static int foldMain(int argc, char** argv) {
 #if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12) && defined(LF_AF3_MAIN_TU)
         gout_trans8h_ada::FUSE = {};
 #endif
+#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        mx8tr12::GOUT_FUSE = {};
+#endif
 #if LF_GT3_TIN8
         gout90::FUSE_TIN8 = {};
 #endif
