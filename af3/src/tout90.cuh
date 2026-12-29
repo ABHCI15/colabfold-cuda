@@ -1932,33 +1932,35 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
             : (row * 128u + ((n0 ^ (row & 7u)) << 4));
         const uint32_t qB = qA ^ (pkQ16 ? 4096u : 64u);
         const uint32_t ysu = su(Ys);
+        if (!bytes16::storeSplitQ16<EPI_H && KV_RND && !K8 && !QKV_E8 && Round::q == 8>(acc, q16s, ysu, qA, qB)) {
 #pragma unroll
-        for (int np = 0; np < 8; ++np) {
-          const uint32_t addr = ysu + ((((np & 2) ? qB : qA) ^ ((np & 1) ? 32u : 0u)) + ((np & 4) ? 8192u : 0u));
-          uint32_t r0, r1, r2, r3;
-          if constexpr (EPI_H) {
-            auto scH2 = [&](uint32_t w) -> uint32_t {
-              const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
-              return packH(f.x * q16s, f.y * q16s);
-            };
-            r0 = scH2(acc[4 * np]);     r1 = scH2(acc[4 * np + 1]);
-            r2 = scH2(acc[4 * np + 2]); r3 = scH2(acc[4 * np + 3]);
-          } else {
-            const int nb0 = 2 * np, nb1 = nb0 + 1;
-            const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
-            const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
-            const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
-            const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
-            r0 = packH(f0.x * q16s, f0.y * q16s); r1 = packH(f1.x * q16s, f1.y * q16s);
-            r2 = packH(f2.x * q16s, f2.y * q16s); r3 = packH(f3.x * q16s, f3.y * q16s);
+          for (int np = 0; np < 8; ++np) {
+            const uint32_t addr = ysu + ((((np & 2) ? qB : qA) ^ ((np & 1) ? 32u : 0u)) + ((np & 4) ? 8192u : 0u));
+            uint32_t r0, r1, r2, r3;
+            if constexpr (EPI_H) {
+              auto scH2 = [&](uint32_t w) -> uint32_t {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+                return packH(f.x * q16s, f.y * q16s);
+              };
+              r0 = scH2(acc[4 * np]);     r1 = scH2(acc[4 * np + 1]);
+              r2 = scH2(acc[4 * np + 2]); r3 = scH2(acc[4 * np + 3]);
+            } else {
+              const int nb0 = 2 * np, nb1 = nb0 + 1;
+              const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
+              const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
+              const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
+              const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
+              r0 = packH(f0.x * q16s, f0.y * q16s); r1 = packH(f1.x * q16s, f1.y * q16s);
+              r2 = packH(f2.x * q16s, f2.y * q16s); r3 = packH(f3.x * q16s, f3.y * q16s);
+            }
+            // Prescaled Q bypasses the ordinary store below. The byte path already returned.
+            if constexpr (KV_RND && !K8 && !QKV_E8 && Round::q > 0) {
+              r0 = bytes16::roundKV16x2<Round::q>(r0); r1 = bytes16::roundKV16x2<Round::q>(r1);
+              r2 = bytes16::roundKV16x2<Round::q>(r2); r3 = bytes16::roundKV16x2<Round::q>(r3);
+            }
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
           }
-          // Prescaled Q bypasses the ordinary store below. The byte path already returned.
-          if constexpr (KV_RND && !K8 && !QKV_E8 && Round::q > 0) {
-            r0 = bytes16::roundKV16x2<Round::q>(r0); r1 = bytes16::roundKV16x2<Round::q>(r1);
-            r2 = bytes16::roundKV16x2<Round::q>(r2); r3 = bytes16::roundKV16x2<Round::q>(r3);
-          }
-          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1,%2,%3,%4};\n"
-                       :: "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
         }
       } else {
         const bool pack16 = PACKED && (K8 ? (!p.v8t && blk == 2) : (blk != 0 || p.qPk));

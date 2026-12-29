@@ -1727,33 +1727,35 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
             ? (row * 64u + ((n0 ^ ((row >> 1) & 3u)) << 4))
             : (row * 128u + ((n0 ^ (row & 7u)) << 4));
         const uint32_t qB = qA ^ (pkQ16 ? 4096u : 64u);
+        if (!bytes16::storeSplitQ16<HACC && KV_RND && !K8 && !QKV_E8 && Round::q == 8>(acc, q16s, Ysu, qA, qB)) {
 #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-          uint32_t h0, h1, h2, h3;
-          if constexpr (HACC) {
-            auto scH2 = [&](uint32_t w) -> uint32_t {
-              const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
-              return packH(f.x * q16s, f.y * q16s);
-            };
-            h0 = scH2(acc[4 * u]);     h1 = scH2(acc[4 * u + 1]);
-            h2 = scH2(acc[4 * u + 2]); h3 = scH2(acc[4 * u + 3]);
-          } else {
-            const int nb0 = 2 * u, nb1 = nb0 + 1;
-            const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
-            const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
-            const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
-            const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
-            h0 = packH(f0.x * q16s, f0.y * q16s); h1 = packH(f1.x * q16s, f1.y * q16s);
-            h2 = packH(f2.x * q16s, f2.y * q16s); h3 = packH(f3.x * q16s, f3.y * q16s);
+          for (int u = 0; u < 8; ++u) {
+            uint32_t h0, h1, h2, h3;
+            if constexpr (HACC) {
+              auto scH2 = [&](uint32_t w) -> uint32_t {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
+                return packH(f.x * q16s, f.y * q16s);
+              };
+              h0 = scH2(acc[4 * u]);     h1 = scH2(acc[4 * u + 1]);
+              h2 = scH2(acc[4 * u + 2]); h3 = scH2(acc[4 * u + 3]);
+            } else {
+              const int nb0 = 2 * u, nb1 = nb0 + 1;
+              const float2 f0 = __half22float2(__floats2half2_rn(acc[4 * nb0],     acc[4 * nb0 + 1]));
+              const float2 f1 = __half22float2(__floats2half2_rn(acc[4 * nb0 + 2], acc[4 * nb0 + 3]));
+              const float2 f2 = __half22float2(__floats2half2_rn(acc[4 * nb1],     acc[4 * nb1 + 1]));
+              const float2 f3 = __half22float2(__floats2half2_rn(acc[4 * nb1 + 2], acc[4 * nb1 + 3]));
+              h0 = packH(f0.x * q16s, f0.y * q16s); h1 = packH(f1.x * q16s, f1.y * q16s);
+              h2 = packH(f2.x * q16s, f2.y * q16s); h3 = packH(f3.x * q16s, f3.y * q16s);
+            }
+            // Prescaled Q bypasses the ordinary store below. The byte path already returned.
+            if constexpr (KV_RND && !K8 && !QKV_E8 && Round::q > 0) {
+              h0 = bytes16::roundKV16x2<Round::q>(h0); h1 = bytes16::roundKV16x2<Round::q>(h1);
+              h2 = bytes16::roundKV16x2<Round::q>(h2); h3 = bytes16::roundKV16x2<Round::q>(h3);
+            }
+            const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
+                         :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
           }
-          // Prescaled Q bypasses the ordinary store below. The byte path already returned.
-          if constexpr (KV_RND && !K8 && !QKV_E8 && Round::q > 0) {
-            h0 = bytes16::roundKV16x2<Round::q>(h0); h1 = bytes16::roundKV16x2<Round::q>(h1);
-            h2 = bytes16::roundKV16x2<Round::q>(h2); h3 = bytes16::roundKV16x2<Round::q>(h3);
-          }
-          const uint32_t ptr = Ysu + ((((u & 2) ? qB : qA) ^ ((u & 1) ? 32u : 0u)) + ((u & 4) ? 8192u : 0u));
-          asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                       :: "r"(ptr), "r"(h0), "r"(h1), "r"(h2), "r"(h3) : "memory");
         }
       } else {
         const float vs = blk == 2 ? p.vs : 1.f;
