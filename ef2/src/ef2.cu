@@ -677,10 +677,25 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         }
       };
     }
+    // The single-card low-memory path also produces the frame, one chunk of rows at a time.
+    // Snapshot it on STREAM before shardedContactsEf2 releases its dg.* workspace.
+    unsigned char* contactBytes = nullptr;
+    auto tapContacts = [&](const float* p, size_t p0, size_t n) {
+      if (FRAMES_DIR.empty() || mg::WORLD != 1) return;
+      if (!contactBytes) {
+        TAP().reserve(1, P);
+        contactBytes = scratch<unsigned char>("dg.contacts8", P);
+      }
+      quantiseK<<<blocks(n), 256, 0, STREAM>>>(p, contactBytes + p0, n, 1.f / 255);
+      if (p0 + n != P) return;
+      std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
+      TAP().offer({{contactBytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
+    };
     if (EF2_ZS) {
       // A distogram-only run never writes a contact map, even if its input has contact bins.
       contacts = shardedContactsEf2(T, C, bins, haveBins, [&](const float* dg, size_t p0, size_t n, float* out) {
         contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, out, n, bins);
+        tapContacts(out, p0, n);
       }, save);
     } else {
     float* probs = haveBins ? scratch<float>("dg.contacts", P) : nullptr;
@@ -705,14 +720,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       distogram(z, T, C, dg);
       takeLogits(dg, 0, P);
     }
-    if (probs && !FRAMES_DIR.empty()) {
-      TAP().reserve(1, P);
-      unsigned char* bytes = scratch<unsigned char>("dg.contacts8", P);
-      quantiseK<<<blocks(P), 256, 0, STREAM>>>(probs, bytes, P, 1.f / 255);
-      std::string path = FRAMES_DIR + "/contacts-00-of-01.u8";
-      TAP().offer({{bytes, P}}, [path, P](const char* host, const std::vector<size_t>&) { writeWhole(path, host, P); });
-    }
-    if (probs) contacts = download(probs, P);
+      if (probs) {
+        tapContacts(probs, 0, P);
+        contacts = download(probs, P);
+      }
     }
     if (logits) closeNpy(logits, path);
     if (probFile) closeNpy(probFile, probsPath);
