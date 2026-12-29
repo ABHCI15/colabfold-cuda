@@ -767,6 +767,9 @@ struct ParamsTG {
   half* seerQ = nullptr;
   uint16_t* seerK = nullptr;
   int seerT = 0;
+#if LF_FL8_SP_SEER_4K != 0
+  bool seerMean8 = false;
+#endif
 #endif
 };
 
@@ -1805,11 +1808,14 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #if LF_FL_SP_SEER != 0
             if constexpr (SEER) {
 #if LF_FL8_SP_SEER_4K != 0
-              seer::emitK8Mean(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
-              barSync(1 + wg);
-#else
-              seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+              if (p.seerMean8) {
+                seer::emitK8Mean(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+                barSync(1 + wg);
+              } else
 #endif
+              {
+                seer::emitK8(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+              }
             }
 #endif
             return;
@@ -2580,28 +2586,32 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
   // Only the packed TU launches write both pieces of metadata.
 #if LF_FL8_SP_SEER_4K != 0
-  if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
-      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      FUSE_GIN.heads == 4 && L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16 && !useEdge &&
-      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
-    auto& sm = seer::metaDev16();
-    p.seerQ = sm.qMean;
-    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
-    p.seerT = (L + 63) / 64;
-    fl90::SEER_READY = sm.qMean != nullptr;
-  }
+  const bool mean8 = seer::metaDev16().spBuf64 != nullptr;
+  const bool seer8Size = mean8 ? (L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16)
+                              : (L >= LF_FL_SP_MIN_N && L <= seer::MAX_N);
 #else
+  const bool seer8Size = L >= LF_FL_SP_MIN_N && L <= seer::MAX_N;
+#endif
   if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      FUSE_GIN.heads == 4 && L >= LF_FL_SP_MIN_N && L <= seer::MAX_N && !useEdge &&
+      FUSE_GIN.heads == 4 && seer8Size && !useEdge &&
       p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
-    auto& sm = seer::metaDev();
-    p.seerQ = sm.qMean;
-    p.seerK = sm.kBox;
-    p.seerT = (L + 63) / 64;
-    fl90::SEER_READY = true;
-  }
+#if LF_FL8_SP_SEER_4K != 0
+    if (mean8) {
+      auto& sm = seer::metaDev16();
+      p.seerQ = sm.qMean;
+      p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+      p.seerMean8 = true;
+    } else
 #endif
+    {
+      auto& sm = seer::metaDev();
+      p.seerQ = sm.qMean;
+      p.seerK = sm.kBox;
+    }
+    p.seerT = (L + 63) / 64;
+    fl90::SEER_READY = p.seerQ != nullptr;
+  }
 #if LF_FL16_SP_SEER != 0
   else if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
            FUSE_GIN.heads == 4 && !useEdge && p.kvPack && approxAllowed(2) && !fp8Asked90() &&

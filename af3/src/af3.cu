@@ -1506,27 +1506,28 @@ static int foldMain(int argc, char** argv) {
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
+    const bool seer8Base = seer8Model && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
+#if LF_FL_SP_QK
+        !qkJob &&
+#endif
+        !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
 #if LF_FL8_SP_SEER_4K != 0
-    const bool seer8Job = seer8Model && fast && fp8Asked90() && approxAllowed(2) && lfmath::allowApprox() && flSpLimit > 0 &&
-#if LF_FL_SP_QK
-        !qkJob &&
-#endif
-        t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
-        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        fl90::pv8tWillConsume(t.n, 4, 32) && M.has("batch.asymId") &&
-        M.len("batch.asymId") == (size_t)t.n && fl90::prepareSeer16(t.n);
+    const bool wantMean8 = seer8Base && approxAllowed(2) && t.C == 128 &&
+        t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        fl90::pv8tWillConsume(t.n, 4, 32) && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+    const bool seer8MeanJob = wantMean8 && fl90::prepareSeer16(t.n);
 #else
-    const bool seer8Job = seer8Model && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
-#if LF_FL_SP_QK
-        !qkJob &&
+    constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
-                         t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
-                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
-    if (seer8Job) {
+    // Keep the previous selector outside the new policy. On allocation
+    // refusal stay dense instead of trying the old fatal allocation.
+    const bool seer8BoxJob = seer8Base && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
+    const bool seer8Job = seer8MeanJob || seer8BoxJob;
+    if (seer8BoxJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
     }
-#endif
 #if LF_FL16_SP_SEER != 0
     const bool seer16Job = seer16Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         !fp8Asked90() && hopperKernels() && flSpLimit > 0 && t.C == 128 &&
@@ -1538,7 +1539,21 @@ static int foldMain(int argc, char** argv) {
     const bool seer16Job = false;
 #endif
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || (LF_FL8_SP_SEER_4K != 0 && seer8Job);
+    const bool seerMeanJob = seer16Job || seer8MeanJob;
+    // A served job can unwind out of recyclePass. Capture has ended by
+    // then, but the executable and the per-group metadata still belong here.
+    struct SeerGuard {
+      bool active;
+      cudaGraphExec_t& graph;
+      ~SeerGuard() {
+        if (!active) return;
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        CK(cudaDeviceSynchronize());
+        fl90::releaseSeer16();
+        fl90::SEER_READY = fl90::SPARSE_PASS = false;
+        seer::FL16_CHAIN_FLOOR_MASK = 0;
+      }
+    } seerGuard{seerMeanJob, trunkGraph};
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
@@ -1664,7 +1679,7 @@ static int foldMain(int argc, char** argv) {
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
-    if (seerMeanJob) fl90::releaseSeer16();
+    if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)

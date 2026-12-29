@@ -157,6 +157,9 @@ struct ParamsGG {
   half* seerQ = nullptr;
   uint16_t* seerK = nullptr;
   int seerT = 0;
+#if LF_FL8_SP_SEER_4K != 0
+  bool seerMean8 = false;
+#endif
 #endif
   CUtensorMap mv8t;
   uint8_t* kvPack = nullptr;
@@ -1584,11 +1587,14 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
 #if LF_FL_SP_SEER != 0
             if constexpr (SEER) {
 #if LF_FL8_SP_SEER_4K != 0
-              seer::emitK8Mean(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
-              barSync(1 + cw);
-#else
-              seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+              if (p.seerMean8) {
+                seer::emitK8Mean(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+                barSync(1 + cw);
+              } else
 #endif
+              {
+                seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+              }
             }
 #endif
             return;
@@ -2491,30 +2497,33 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if LF_FL_SP_SEER != 0
   // Folded sparse columns take K136. A biased column may also pack explicit LN.
 #if LF_FL8_SP_SEER_4K != 0
-  if (!gg3wg && (ggK136_2 || (!ggFold && biased)) &&
-      fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
-      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && p.tt && p.kvPack != nullptr &&
-      k8 && q8 && p.v8t) {
-    auto& sm = seer::metaDev16();
-    p.seerQ = sm.qMean;
-    p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
-    p.seerT = (n + 63) / 64;
-    fl90::SEER_READY = sm.qMean != nullptr;
-  }
+  const bool mean8 = seer::metaDev16().spBuf64 != nullptr;
+  const bool seer8Size = mean8 ? (n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16)
+                              : (n >= LF_FL_SP_MIN_N && n <= seer::MAX_N);
 #else
+  const bool seer8Size = n >= LF_FL_SP_MIN_N && n <= seer::MAX_N;
+#endif
   if (!gg3wg && (ggK136_2 || (!ggFold && biased)) &&
       fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-      n >= LF_FL_SP_MIN_N && n <= seer::MAX_N && p.tt && p.kvPack != nullptr &&
+      seer8Size && p.tt && p.kvPack != nullptr &&
       k8 && q8 && p.v8t) {
-    auto& sm = seer::metaDev();
-    p.seerQ = sm.qMean;
-    p.seerK = sm.kBox;
-    p.seerT = (n + 63) / 64;
-    fl90::SEER_READY = true;
-  }
+#if LF_FL8_SP_SEER_4K != 0
+    if (mean8) {
+      auto& sm = seer::metaDev16();
+      p.seerQ = sm.qMean;
+      p.seerK = reinterpret_cast<uint16_t*>(sm.kMean);
+      p.seerMean8 = true;
+    } else
 #endif
+    {
+      auto& sm = seer::metaDev();
+      p.seerQ = sm.qMean;
+      p.seerK = sm.kBox;
+    }
+    p.seerT = (n + 63) / 64;
+    fl90::SEER_READY = p.seerQ != nullptr;
+  }
 #if LF_FL16_SP_SEER != 0
   else if (!gg3wg && ggK136_2 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 &&
            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && p.tt && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
