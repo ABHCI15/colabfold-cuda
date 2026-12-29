@@ -53,8 +53,10 @@ bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t strea
 #if LF_GLU90_RES_HACC
   if (form == RES16H) return launchResAny<RES16H>(C, p, sms, stream);
 #endif
-  return form == RES16 ? launchResAny<RES16>(C, p, sms, stream) : form == RES8 ? launchResAny<RES8>(C, p, sms, stream)
-                                                                              : launchResAny<RES8OUT8>(C, p, sms, stream);
+  if (form == RES16) return launchResAny<RES16>(C, p, sms, stream);
+  if (form == RES8) return launchResAny<RES8>(C, p, sms, stream);
+  if (form == RES8OUT8) return launchResAny<RES8OUT8>(C, p, sms, stream);
+  return false;  // An unavailable resident form must use its matching streamed path.
 }
 
 void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream) {

@@ -590,10 +590,19 @@ __global__ void __launch_bounds__(NTHR, 1) glu90ResK(const __grid_constant__ Par
   if (wg && t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
-// false: a launch too small to give every column group a block, the streamed kernel's
+#if LF_GLU90_RES_HACC
+// The main translation unit and this one can have different architecture lists.
+#if LF_GLU90
+static __global__ void __launch_bounds__(32) resHaccProbeK() {}
+#else
+static __global__ void resHaccProbeK() {}
+#endif
+#endif
+// The streamed path covers shapes too small to give every column group a block.
 template <int C, int FORM>
 inline bool launchRes(ParamsR a, int sms, cudaStream_t stream) {
   using L = ResLay<C, FORM>;
+  if (a.I <= 0 || a.I % (L::N / 2) != 0 || sms <= 0) return false;
   a.groups = 2 * a.I / L::N; a.tiles_m = (int)((a.rows + L::M - 1) / L::M);
   a.q = sms / a.groups;
   if (!a.q || a.tiles_m < 4 * a.q) return false;
@@ -601,8 +610,30 @@ inline bool launchRes(ParamsR a, int sms, cudaStream_t stream) {
   a.R1 = a.left ? (int)((long long)a.tiles_m * (a.q * a.groups) / sms) : a.tiles_m;
   a.R1 = std::min(a.tiles_m, (a.R1 + a.q - 1) / a.q * a.q);
   if (a.R1 == a.tiles_m) a.left = 0;
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttrNamed((glu90ResK<C, FORM>), (size_t)L::BYTES, "glu90::glu90ResK"); attr = true; }
+#if LF_GLU90_RES_HACC
+  if constexpr (FORM == RES16H) {
+    static LF_TLS int prepared = -1;
+    if (prepared < 0) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      CK(cudaStreamIsCapturing(stream, &cap));
+      if (cap != cudaStreamCaptureStatusNone) return false;
+      cudaFuncAttributes probe{};
+      int blocks = 0;
+      auto kernel = glu90ResK<C, FORM>;
+      const bool ready = cudaFuncGetAttributes(&probe, resHaccProbeK) == cudaSuccess &&
+          probe.maxThreadsPerBlock == 32 &&
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::BYTES) == cudaSuccess &&
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, NTHR, L::BYTES) == cudaSuccess;
+      if (!ready) (void)cudaGetLastError();
+      prepared = ready && blocks > 0;
+    }
+    if (!prepared) return false;
+  } else
+#endif
+  {
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttrNamed((glu90ResK<C, FORM>), (size_t)L::BYTES, "glu90::glu90ResK"); attr = true; }
+  }
   glu90ResK<C, FORM><<<(unsigned)(a.q * a.groups + a.left), NTHR, L::BYTES, stream>>>(a);
   return true;
 }

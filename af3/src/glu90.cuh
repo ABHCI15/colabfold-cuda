@@ -64,11 +64,7 @@ struct Params {
 };
 
 // The weights held in shared memory (glu90res.cuh), the same bytes
-#if LF_GLU90_RES_HACC
 enum ResForm { RES16 = 0, RES8 = 1, RES8OUT8 = 2, RES16H = 3 };       // bf16 in/out; e4m3 in, bf16/e4m3 out; f16 HACC in, bf16 out
-#else
-enum ResForm { RES16 = 0, RES8 = 1, RES8OUT8 = 2 };                   // bf16 in and out; e4m3 in, bf16 or e4m3 out
-#endif
 struct ParamsR {
   CUtensorMap tm_x, tm_w, tm_o;      // boxes: x {KB, M}, w {KB, 64}, out {64 bf16 or 128 e4m3, 64}; all SW128
   const float2* stats; const float *colsum, *bias;                    // RES16: the folded LayerNorm (Params)
@@ -2068,11 +2064,14 @@ inline void up16HaccBf16(const __nv_bfloat16* x, size_t rows, int C, int I, cons
   else if (C == 384) lnPairF16K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x16, (long long)rows);
   else if (C == 320) lnPairF16K<320><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x16, (long long)rows);
   else               lnPairF16K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x16, (long long)rows);
-#if LF_GLU90_RES_HACC
+#if LF_GLU90_RES_HACC && LF_GLU90_RES && defined(LF_AF3_MAIN_TU)
   static const int smsRes = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if ((((uintptr_t)x16 | (uintptr_t)w.w1 | (uintptr_t)gated) & 15) == 0) {
     ParamsR r{};
-    if (launchHeld(RES16H, x16, w.w1, gated, rows, C, I, r, smsRes)) return;
+    if (launchHeld(RES16H, x16, w.w1, gated, rows, C, I, r, smsRes)) {
+      CK(cudaGetLastError());
+      return;
+    }
   }
 #endif
   Params16H p{};
