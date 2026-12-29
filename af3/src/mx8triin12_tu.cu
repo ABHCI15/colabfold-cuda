@@ -1400,21 +1400,17 @@ static bool prep1PWideOne() {
     (void)cudaGetLastError();
     return false;
   }
-#if LF_MXFP8_TRIIN_1PBIG_SM12
-  if constexpr (C == 384 || C == 512) {
-    // Opting in to dynamic shared memory does not check the register budget
-    // of the native or JIT-selected kernel for this block size.
-    auto fits = [](auto k) {
-      int blocks = 0;
-      return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, WM_W * WN_W * 32, SM) == cudaSuccess &&
-             blocks >= 1;
-    };
-    if (!fits(k0p) || !fits(k1p) || !fits(k0f) || !fits(k1f)) {
-      (void)cudaGetLastError();
-      return false;
-    }
+  // Opting in to dynamic shared memory does not check the register budget
+  // of the native or JIT-selected kernel for this block size.
+  auto fits = [](auto k) {
+    int blocks = 0;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, WM_W * WN_W * 32, SM) == cudaSuccess &&
+           blocks >= 1;
+  };
+  if (!fits(k0p) || !fits(k1p) || !fits(k0f) || !fits(k1f)) {
+    (void)cudaGetLastError();
+    return false;
   }
-#endif
   return true;
 }
 

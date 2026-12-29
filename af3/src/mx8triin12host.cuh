@@ -23,9 +23,9 @@ inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut) {
     state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
-#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
-  // Both widths now share the 128-row map and scales with the two-pass path.
-  if ((C == 384 || C == 512) && !(state & widthBit(C))) shortWide = true;
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+  // Fall back to the two-pass path whenever a wide 1P kernel did not pass prep/occupancy.
+  if ((C == 320 || C == 384 || C == 512) && !(state & widthBit(C))) shortWide = true;
 #endif
   if (!(state & widthBit(C, shortWide)) || !ovf) return false;
   ovfOut = ovf;
@@ -134,8 +134,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
     fl90::PV_HACC_USED = true;
     const bool launched = launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
                                  nullptr, nullptr, 0, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
-#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
-    if (launched && (C == 384 || C == 512)) CK(cudaGetLastError());
+#if LF_MXFP8_TRIIN_1PWIDE_SM12
+    if (launched && (C == 320 || C == 384 || C == 512)) CK(cudaGetLastError());
 #endif
     return launched;
   }

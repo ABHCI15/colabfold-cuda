@@ -2078,26 +2078,22 @@ static LF_TLS bool ready1P384 = false;
 template <int C>
 static bool prep1PWide() {
   constexpr size_t sm = smem1PWide(C);
-  cudaFuncAttributes a{};
-  auto k00 = mx8GridIn1PWideK<C, false, 0>;
-  auto k10 = mx8GridIn1PWideK<C, true, 0>;
-  if (cudaFuncGetAttributes(&a, k00) != cudaSuccess || cudaFuncGetAttributes(&a, k10) != cudaSuccess ||
-      cudaFuncSetAttribute(k00, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k10, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
+  constexpr int NTH = 192;
+  auto prep = [](auto k) {
+    cudaFuncAttributes a{};
+    int blocks = 0;
+    return cudaFuncGetAttributes(&a, k) == cudaSuccess &&
+           cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess &&
+           cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, NTH, sm) == cudaSuccess &&
+           blocks >= 1;
+  };
+  if (!prep(mx8GridIn1PWideK<C, false, 0>) || !prep(mx8GridIn1PWideK<C, true, 0>)) {
     (void)cudaGetLastError();
     return false;
   }
 #if LF_MXFP8_GRID_BIAS_SM12
-  auto k04 = mx8GridIn1PWideK<C, false, 4>;
-  auto k14 = mx8GridIn1PWideK<C, true, 4>;
-  auto k08 = mx8GridIn1PWideK<C, false, 8>;
-  auto k18 = mx8GridIn1PWideK<C, true, 8>;
-  if (cudaFuncGetAttributes(&a, k04) != cudaSuccess || cudaFuncGetAttributes(&a, k14) != cudaSuccess ||
-      cudaFuncGetAttributes(&a, k08) != cudaSuccess || cudaFuncGetAttributes(&a, k18) != cudaSuccess ||
-      cudaFuncSetAttribute(k04, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k14, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k08, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k18, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
+  if (!prep(mx8GridIn1PWideK<C, false, 4>) || !prep(mx8GridIn1PWideK<C, true, 4>) ||
+      !prep(mx8GridIn1PWideK<C, false, 8>) || !prep(mx8GridIn1PWideK<C, true, 8>)) {
     (void)cudaGetLastError();
     return false;
   }
@@ -2111,26 +2107,24 @@ static LF_TLS int ready1PBigMask = 0;
 template <int C>
 static bool prep1PBig() {
   constexpr size_t sm = smem1PBig(C);
-  cudaFuncAttributes a{};
-  auto k00 = mx8GridIn1PBigK<C, false, 0>;
-  auto k10 = mx8GridIn1PBigK<C, true, 0>;
-  if (cudaFuncGetAttributes(&a, k00) != cudaSuccess || cudaFuncGetAttributes(&a, k10) != cudaSuccess ||
-      cudaFuncSetAttribute(k00, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k10, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
+  constexpr int NTH = (C == 512 ? 16 : 12) * 32;
+  // Opting in to dynamic shared memory does not check the register budget of
+  // the native or JIT-selected kernel for this block size.
+  auto prep = [](auto k) {
+    cudaFuncAttributes a{};
+    int blocks = 0;
+    return cudaFuncGetAttributes(&a, k) == cudaSuccess &&
+           cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess &&
+           cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, NTH, sm) == cudaSuccess &&
+           blocks >= 1;
+  };
+  if (!prep(mx8GridIn1PBigK<C, false, 0>) || !prep(mx8GridIn1PBigK<C, true, 0>)) {
     (void)cudaGetLastError();
     return false;
   }
 #if LF_MXFP8_GRID_BIAS_SM12
-  auto k04 = mx8GridIn1PBigK<C, false, 4>;
-  auto k14 = mx8GridIn1PBigK<C, true, 4>;
-  auto k08 = mx8GridIn1PBigK<C, false, 8>;
-  auto k18 = mx8GridIn1PBigK<C, true, 8>;
-  if (cudaFuncGetAttributes(&a, k04) != cudaSuccess || cudaFuncGetAttributes(&a, k14) != cudaSuccess ||
-      cudaFuncGetAttributes(&a, k08) != cudaSuccess || cudaFuncGetAttributes(&a, k18) != cudaSuccess ||
-      cudaFuncSetAttribute(k04, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k14, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k08, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess ||
-      cudaFuncSetAttribute(k18, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
+  if (!prep(mx8GridIn1PBigK<C, false, 4>) || !prep(mx8GridIn1PBigK<C, true, 4>) ||
+      !prep(mx8GridIn1PBigK<C, false, 8>) || !prep(mx8GridIn1PBigK<C, true, 8>)) {
     (void)cudaGetLastError();
     return false;
   }
@@ -2367,7 +2361,7 @@ bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* ln
       mx8GridIn1PWideK<384, false, 0><<<grid, 192, SMEM_1P384, stream>>>(
           *tmW64, pair, lnScale, lnOffset, sfW, gateBias, qkvgOut, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf);
   }
-  return true;
+  return cudaGetLastError() == cudaSuccess;
 }
 #endif
 
@@ -2409,7 +2403,7 @@ bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnS
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return true;
+  return cudaGetLastError() == cudaSuccess;
 }
 #endif
 
@@ -2608,7 +2602,7 @@ bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float
   };
   if (C == 320) go(std::integral_constant<int, 320>{});
   else          go(std::integral_constant<int, 384>{});
-  return true;
+  return cudaGetLastError() == cudaSuccess;
 }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
@@ -2665,7 +2659,7 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
   else               go(std::integral_constant<int, 512>{});
-  return true;
+  return cudaGetLastError() == cudaSuccess;
 }
 #endif
 #endif
