@@ -1363,6 +1363,12 @@ static std::function<void(float*, int)> EF2_PASS_MSA;
 #ifndef LF_EF2_REC90
 #define LF_EF2_REC90 1
 #endif
+#ifndef LF_EF2_RECYCLE80
+#define LF_EF2_RECYCLE80 0
+#endif
+#if LF_EF2_RECYCLE80 && defined(LF_EF2_MAIN_TU)
+#include "recycle80.cuh"
+#endif
 #if defined(LF_EF2_MAIN_TU)                      // (the unit is cf-ef2's: msap and bioemu2, on these headers, do not link it)
 #include "pass90.h"
 #define LF_EF2_PWA90_HERE LF_EF2_PWA90
@@ -1464,6 +1470,13 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         if (EF2_ZI16) pass90::recycle(lmBuf16, EF2_ZI16, sc, of, W, decay, p16Buf, P, STREAM);
         else pass90::recycle(lmBuf16, zInitP, sc, of, W, decay, p16Buf, P, STREAM);
         from = P;
+      }
+#endif
+#if LF_EF2_RECYCLE80 && defined(LF_EF2_MAIN_TU)
+      // Hopper has first refusal. Pass zero still decays the original float noise.
+      if (from == 0 && zLoop && loop > 0 && C == 256 && lmBuf16 != p16Buf) {
+        if (EF2_ZI16 ? recycle80::run(lmBuf16, EF2_ZI16, p16Buf, P)
+                     : recycle80::run(lmBuf16, zInitP, p16Buf, P)) from = P;
       }
 #endif
       for (size_t r0 = from; r0 < P; r0 += chunk) {
