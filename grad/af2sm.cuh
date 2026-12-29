@@ -84,6 +84,7 @@ struct IpaPack6 {
   real* wg[6];
   real* bg[6];
   int off[7];
+  bool trans[6];
 };
 __global__ void packIpaWeightsK(IpaPack6 p, real* __restrict__ W, real* __restrict__ B, int K) {
   int Nt = p.off[6];
@@ -97,7 +98,7 @@ __global__ void packIpaWeightsK(IpaPack6 p, real* __restrict__ W, real* __restri
   int col = (int)(i % Nt), k = (int)(i / Nt), r = 0;
   while (col >= p.off[r + 1]) ++r;
   int j = col - p.off[r], N = p.off[r + 1] - p.off[r];
-  W[i] = p.w[r][(size_t)k * N + j];
+  W[i] = p.w[r][p.trans[r] ? (size_t)j * K + k : (size_t)k * N + j];
 }
 __global__ void unpackIpaGradsK(IpaPack6 p, const real* __restrict__ dW, const real* __restrict__ dB, int K) {
   int Nt = p.off[6];
@@ -111,7 +112,7 @@ __global__ void unpackIpaGradsK(IpaPack6 p, const real* __restrict__ dW, const r
   int col = (int)(i % Nt), k = (int)(i / Nt), r = 0;
   while (col >= p.off[r + 1]) ++r;
   int j = col - p.off[r], N = p.off[r + 1] - p.off[r];
-  if (p.wg[r]) p.wg[r][(size_t)k * N + j] += dW[i];
+  if (p.wg[r]) p.wg[r][p.trans[r] ? (size_t)j * K + k : (size_t)k * N + j] += dW[i];
 }
 
 // ---------------------------------------------------------------- IPA kernels
@@ -260,7 +261,7 @@ __global__ void ipaWeightsTileK(const real* __restrict__ qs, const real* __restr
   __shared__ real sMask[32];
   __shared__ real sRow[4][512];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int h = blockIdx.y, q = blockIdx.x * 4 + warp;
+  const int h = blockIdx.x, q = blockIdx.y * 4 + warp;
   const bool qOk = (q < L);
   real* row = qOk ? attn + ((size_t)q * H + h) * L : nullptr;
   real* sr = (L <= 512) ? sRow[warp] : row;
@@ -343,12 +344,12 @@ __global__ void ipaLogitsBwdTileQK(const real* __restrict__ attn, const real* __
                                    const real* __restrict__ ks, const real* __restrict__ qg,
                                    const real* __restrict__ kg, const real* __restrict__ w,
                                    real* __restrict__ dS, real* __restrict__ db2dT,
-                                   real* __restrict__ dqs, real* __restrict__ dqg, real* __restrict__ dw,
-                                   unsigned long long* dwFx, int L, int H, int Cs, int Pq, bool firstIter) {
+                                   real* __restrict__ dqs, real* __restrict__ dqg, real* __restrict__ dwPart,
+                                   int L, int H, int Cs, int Pq, bool firstIter) {
   __shared__ real sK[32][32];
   __shared__ real sGw[8];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int h = blockIdx.y, q = blockIdx.x * 8 + warp;
+  const int h = blockIdx.x, q = blockIdx.y * 8 + warp;
   const bool qOk = (q < L);
   const real c3 = sqrt((real)1 / 3);
   if (qOk) {
@@ -400,7 +401,7 @@ __global__ void ipaLogitsBwdTileQK(const real* __restrict__ attn, const real* __
   if (tid == 0) {
     real s = 0;
     for (int w0 = 0; w0 < 8; ++w0) s += sGw[w0];
-    addFx(&dw[h], dwFx ? dwFx + h : nullptr, s);
+    dwPart[(size_t)h * gridDim.y + blockIdx.y] = s;
   }
 }
 
@@ -413,7 +414,7 @@ __global__ void ipaLogitsBwdTileKK(const real* __restrict__ dS, const real* __re
   __shared__ real sQ[32][32];
   __shared__ real sDS[32][33];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int h = blockIdx.y, k0 = blockIdx.x * 32;
+  const int h = blockIdx.x, k0 = blockIdx.y * 32;
   const bool isS = (lane < Cs), isP = (lane >= Cs && lane < Cs + 3 * Pq);
   const real wh = w[h];
   real myKp[4], acc[4] = {0, 0, 0, 0};
@@ -453,41 +454,83 @@ __global__ void ipaLogitsBwdTileKK(const real* __restrict__ dS, const real* __re
   }
 }
 
-// general fallback when Cs + 3 Pq > 32
+// general fallback when Cs + 3 Pq > 32 (deterministic per-block floating-point partial reduction for dw)
 __global__ void ipaLogitsBwdGenQK(const real* __restrict__ attn, const real* __restrict__ da,
                                   const real* __restrict__ ks, const real* __restrict__ qg,
                                   const real* __restrict__ kg, const real* __restrict__ w,
                                   real* __restrict__ dS, real* __restrict__ db2dT,
-                                  real* __restrict__ dqs, real* __restrict__ dqg, real* __restrict__ dw,
-                                  unsigned long long* dwFx, int L, int H, int Cs, int Pq, bool firstIter) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)L * H) return;
-  int h = (int)(t % H), q = (int)(t / H);
-  const real c3 = sqrt((real)1 / 3), wh = w[h], qScale = sqrt((real)1 / Cs);
-  const real* ar = attn + ((size_t)q * H + h) * L;
-  const real* dar = da + ((size_t)q * H + h) * L;
-  real dot = 0;
-  for (int k = 0; k < L; ++k) dot += ar[k] * dar[k];
-  real* gq = dqs + ((size_t)h * L + q) * Cs;
-  real* gp = dqg + ((size_t)h * L + q) * (3 * Pq);
-  for (int c = 0; c < Cs; ++c) gq[c] = 0;
-  for (int j = 0; j < 3 * Pq; ++j) gp[j] = 0;
+                                  real* __restrict__ dqs, real* __restrict__ dqg, real* __restrict__ dwPart,
+                                  int L, int H, int Cs, int Pq, bool firstIter) {
+  __shared__ real sGw[128];
+  const int tid = threadIdx.x, h = blockIdx.x, q = blockIdx.y * 128 + tid;
   real gw = 0;
-  for (int k = 0; k < L; ++k) {
-    real s = ar[k] * (dar[k] - dot) * c3;
-    dS[((size_t)h * L + q) * L + k] = s;
-    real& db = db2dT[((size_t)h * L + q) * L + k];
-    db = firstIter ? s : db + s;
-    const real* kk = ks + ((size_t)h * L + k) * Cs;
-    for (int c = 0; c < Cs; ++c) gq[c] += s * kk[c];
-    const real* a = qg + ((size_t)h * L + q) * (3 * Pq);
-    const real* b = kg + ((size_t)h * L + k) * (3 * Pq);
-    real d2 = 0;
-    for (int j = 0; j < 3 * Pq; ++j) { real d = a[j] - b[j]; d2 += d * d; gp[j] -= s * wh * d; }
-    gw -= (real)0.5 * s * d2;
+  if (q < L) {
+    const real c3 = sqrt((real)1 / 3), wh = w[h], qScale = sqrt((real)1 / Cs);
+    const real* ar = attn + ((size_t)q * H + h) * L;
+    const real* dar = da + ((size_t)q * H + h) * L;
+    real dot = 0;
+    for (int k = 0; k < L; ++k) dot += ar[k] * dar[k];
+    real* gq = dqs + ((size_t)h * L + q) * Cs;
+    real* gp = dqg + ((size_t)h * L + q) * (3 * Pq);
+    for (int c = 0; c < Cs; ++c) gq[c] = 0;
+    for (int j = 0; j < 3 * Pq; ++j) gp[j] = 0;
+    for (int k = 0; k < L; ++k) {
+      real s = ar[k] * (dar[k] - dot) * c3;
+      dS[((size_t)h * L + q) * L + k] = s;
+      real& db = db2dT[((size_t)h * L + q) * L + k];
+      db = firstIter ? s : db + s;
+      const real* kk = ks + ((size_t)h * L + k) * Cs;
+      for (int c = 0; c < Cs; ++c) gq[c] += s * kk[c];
+      const real* a = qg + ((size_t)h * L + q) * (3 * Pq);
+      const real* b = kg + ((size_t)h * L + k) * (3 * Pq);
+      real d2 = 0;
+      for (int j = 0; j < 3 * Pq; ++j) { real d = a[j] - b[j]; d2 += d * d; gp[j] -= s * wh * d; }
+      gw -= (real)0.5 * s * d2;
+    }
+    for (int c = 0; c < Cs; ++c) gq[c] *= qScale;
   }
-  for (int c = 0; c < Cs; ++c) gq[c] *= qScale;
-  addFx(&dw[h], dwFx ? dwFx + h : nullptr, gw);
+  sGw[tid] = gw;
+  __syncthreads();
+  for (int off = 64; off > 0; off >>= 1) {
+    if (tid < off) sGw[tid] += sGw[tid + off];
+    __syncthreads();
+  }
+  if (tid == 0) dwPart[(size_t)h * gridDim.y + blockIdx.y] = sGw[0];
+}
+__global__ void smReduceDwK(const real* __restrict__ part, real* __restrict__ dw, int N, int H, int qBlocks) {
+  int h = blockIdx.x * blockDim.x + threadIdx.x;
+  if (h >= H) return;
+  real acc = 0;
+  for (int k = 0; k < N; ++k) {
+    const real* p = part + ((size_t)k * H + h) * qBlocks;
+    for (int qb = 0; qb < qBlocks; ++qb) acc += p[qb];
+  }
+  dw[h] = acc;
+}
+__global__ void smColSumPartK(const real* __restrict__ d, real* __restrict__ part, size_t rows, int C, int G) {
+  int c = blockIdx.x * 32 + threadIdx.x;
+  if (c >= C) return;
+  int g = blockIdx.y;
+  size_t r0 = (rows * (size_t)g) / (size_t)G;
+  size_t r1 = (rows * (size_t)(g + 1)) / (size_t)G;
+  real acc = 0;
+  for (size_t r = r0; r < r1; ++r) acc += d[r * C + c];
+  part[(size_t)g * C + c] = acc;
+}
+__global__ void smReducePartsAddK(real* __restrict__ dst, const real* __restrict__ part, int G, int C) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= C) return;
+  real acc = 0;
+  for (int g = 0; g < G; ++g) acc += part[(size_t)g * C + c];
+  dst[c] += acc;
+}
+inline void smColSumDet(real* g, const real* d, size_t rows, int C) {
+  if (!rows || !g || !C) return;
+  Scratch sc;
+  int G = (int)std::min<size_t>(std::max<size_t>(1, (rows + 127) / 128), 256);
+  real* part = ARENA.get((size_t)G * C);
+  smColSumPartK<<<dim3(blocks(C, 32), (unsigned)G), 32, 0, STREAM>>>(d, part, rows, C, G);
+  smReducePartsAddK<<<blocks(C, 32), 32, 0, STREAM>>>(g, part, G, C);
 }
 __global__ void ipaLogitsBwdGenKK(const real* __restrict__ dS, const real* __restrict__ qs,
                                   const real* __restrict__ qg, const real* __restrict__ kg,
@@ -635,11 +678,11 @@ __global__ void smDropK(real* x, size_t n, float rate, unsigned long long seed) 
   x[t] = smApplyDrop(x[t], t, rate, seed);
 }
 
-// one warp a row: x[r] = drop((x[r] + bias) + res[r]), then y[r] = LayerNorm(x[r]), mean[r], rstd[r]
+// one warp a row: addBiasFirst ? res + (x + bias) : (res + x) + bias, dropout, then LayerNorm
 __global__ void biasResidDropLnFwdK(real* __restrict__ x, const real* __restrict__ bias, const real* __restrict__ res,
                                     const real* __restrict__ g, const real* __restrict__ b, real* __restrict__ y,
                                     real* __restrict__ mean, real* __restrict__ rstd, size_t rows, int C, real eps,
-                                    float dropRate, unsigned long long dropSeed) {
+                                    float dropRate, unsigned long long dropSeed, bool addBiasFirst) {
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -651,7 +694,8 @@ __global__ void biasResidDropLnFwdK(real* __restrict__ x, const real* __restrict
 #pragma unroll
     for (int k = 0; k < 12; ++k) {
       int c = lane + 32 * k;
-      real val = smApplyDrop(rr[c] + (xr[c] + bias[c]), r * 384 + c, dropRate, dropSeed);
+      real sum = addBiasFirst ? rr[c] + (xr[c] + bias[c]) : (rr[c] + xr[c]) + bias[c];
+      real val = smApplyDrop(sum, r * 384 + c, dropRate, dropSeed);
       xr[c] = val; xv[k] = val; s += val;
     }
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
@@ -670,7 +714,8 @@ __global__ void biasResidDropLnFwdK(real* __restrict__ x, const real* __restrict
   }
   real s = 0;
   for (int c = lane; c < C; c += 32) {
-    real val = smApplyDrop(rr[c] + (xr[c] + bias[c]), r * C + c, dropRate, dropSeed);
+    real sum = addBiasFirst ? rr[c] + (xr[c] + bias[c]) : (rr[c] + xr[c]) + bias[c];
+    real val = smApplyDrop(sum, r * C + c, dropRate, dropSeed);
     xr[c] = val; s += val;
   }
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
@@ -682,31 +727,59 @@ __global__ void biasResidDropLnFwdK(real* __restrict__ x, const real* __restrict
   if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
 }
 
-__global__ void smBiasReluK(real* __restrict__ y, const real* __restrict__ b, size_t rows, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) y[t] = fmax(y[t] + b[t % C], (real)0);
+// ReLU with 1-bit pass mask matching reluBwdK (!(pre <= 0), so NaN passes backward)
+__global__ void smBiasReluMaskK(real* __restrict__ y, const real* __restrict__ b,
+                                uint32_t* __restrict__ passMask, size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n = rows * C;
+  real s = t < n ? y[t] + b[t % C] : (real)0;
+  bool pass = t < n && !(s <= (real)0);
+  if (t < n) y[t] = fmax(s, (real)0);
+  unsigned m = __ballot_sync(~0u, pass);
+  if ((threadIdx.x & 31) == 0 && (t >> 5) < ((n + 31) >> 5)) passMask[t >> 5] = m;
 }
-__global__ void smAddBiasBroadcastReluK(real* __restrict__ sc, const real* __restrict__ b0,
-                                        const real* __restrict__ projRi, real* __restrict__ sb0,
-                                        int N, int L, int Csc) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)N * L * Csc) return;
-  int c = (int)(t % Csc), i = (int)((t / Csc) % L);
-  real s = (sc[t] + b0[c]) + projRi[(size_t)i * Csc + c];
-  sc[t] = s;
-  sb0[t] = fmax(s, (real)0);
+__global__ void smAddBiasBroadcastReluMaskK(real* __restrict__ sc, const real* __restrict__ b0,
+                                            const real* __restrict__ projRi, const real* __restrict__ b1,
+                                            real* __restrict__ sb0, uint32_t* __restrict__ passMask,
+                                            int N, int L, int Csc) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n = (size_t)N * L * Csc;
+  real s = (real)0;
+  if (t < n) {
+    int c = (int)(t % Csc), i = (int)((t / Csc) % L);
+    s = ((sc[t] + b0[c]) + projRi[(size_t)i * Csc + c]) + b1[c];
+    sc[t] = s;
+    sb0[t] = fmax(s, (real)0);
+  }
+  bool pass = t < n && !(s <= (real)0);
+  unsigned m = __ballot_sync(~0u, pass);
+  if ((threadIdx.x & 31) == 0 && (t >> 5) < ((n + 31) >> 5)) passMask[t >> 5] = m;
 }
-__global__ void smResidBiasReluK(real* __restrict__ sc, real* __restrict__ y, const real* __restrict__ b,
-                                 size_t rows, int C, bool keepSc) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * C) return;
-  real s = (sc[t] + y[t]) + b[t % C];
-  if (keepSc) sc[t] = s;
-  y[t] = fmax(s, (real)0);
+__global__ void smResidBiasReluMaskK(real* __restrict__ sc, real* __restrict__ y, const real* __restrict__ b,
+                                     uint32_t* __restrict__ passMask, size_t rows, int C, bool keepSc) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n = rows * C;
+  real s = (real)0;
+  if (t < n) {
+    s = (sc[t] + y[t]) + b[t % C];
+    if (keepSc) sc[t] = s;
+    y[t] = fmax(s, (real)0);
+  }
+  bool pass = t < n && !(s <= (real)0);
+  unsigned m = __ballot_sync(~0u, pass);
+  if ((threadIdx.x & 31) == 0 && (t >> 5) < ((n + 31) >> 5)) passMask[t >> 5] = m;
 }
-__global__ void smReluBwdAddK(real* __restrict__ dst, const real* __restrict__ d, const real* __restrict__ gate, size_t n) {
+__global__ void smMaskReluBwdK(real* __restrict__ d, const uint32_t* __restrict__ passMask, size_t bitOff, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n && gate[t] > (real)0) dst[t] += d[t];
+  if (t < n) {
+    size_t bit = bitOff + t;
+    if (!(passMask[bit >> 5] & (1u << (bit & 31)))) d[t] = (real)0;
+  }
+}
+__global__ void smMaskReluBwdAddK(real* __restrict__ dst, const real* __restrict__ d,
+                                  const uint32_t* __restrict__ passMask, size_t bitOff, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) {
+    size_t bit = bitOff + t;
+    if (passMask[bit >> 5] & (1u << (bit & 31))) dst[t] += d[t];
+  }
 }
 __global__ void smSumSlicesK(const real* __restrict__ in, real* __restrict__ out, int N, size_t sliceLen) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -958,8 +1031,22 @@ inline IpaPack6 ipaPack6(StructureModule& m) {
   for (int r = 0; r < 6; ++r) {
     p.w[r] = ls[r]->w.w; p.b[r] = ls[r]->b.w; p.wg[r] = ls[r]->w.g; p.bg[r] = ls[r]->b.g;
     p.off[r + 1] = p.off[r] + ls[r]->N;
+    p.trans[r] = ls[r]->trans;
   }
   return p;
+}
+inline void smMm(const real* x, const Linear& l, real* y, int M) {
+  if (l.trans) mmBT(x, l.w.w, y, M, l.N, l.K);
+  else mm(x, l.w.w, y, M, l.K, l.N);
+}
+inline void smMmDx(const real* dy, const Linear& l, real* dx, int M, real beta = 0) {
+  if (l.trans) mm(dy, l.w.w, dx, M, l.N, l.K, beta);
+  else mmBT(dy, l.w.w, dx, M, l.K, l.N, beta);
+}
+inline void smMmDw(const real* x, const real* dy, const Linear& l, int M) {
+  if (!l.w.g) return;
+  if (l.trans) mmAT(dy, x, l.w.g, M, l.N, l.K, 1);
+  else mmAT(x, dy, l.w.g, M, l.K, l.N, 1);
 }
 inline void forEachParam(StructureModule& m, const std::function<void(const std::string&, Param&, size_t)>& f) {
   const std::string S = "structure_module/", F = S + "fold_iteration/", I = F + "invariant_point_attention/",
@@ -1005,35 +1092,43 @@ struct SmRun {
   real *ptsAll, *qsAll, *ksAll, *qgAll, *kgAll, *vAll, *oAll, *attnAll;
   real *finAll, *x1All, *laMean, *laRstd, *t1All, *r0All, *r1All, *x2All, *ltMean, *ltRstd, *uAll;
   real *scRa, *scSb[3], *scR1[2];
+  uint32_t *r0Mask, *r1Mask, *scSbMask[3], *scR1Mask[2];
+  size_t rMaskWords;
   int L = 0;
 };
 inline void smDrop(const StructureModule& m, real* x, size_t n, int iter, int which) {
   if (m.dropRate > 0) smDropK<<<blocks(n), 256, 0, STREAM>>>(x, n, m.dropRate, m.dropKey(iter, which));
 }
 
-// MultiRigidSidechain across all N * L iteration rows in one pass (projRi = scIn1(ri) broadcast across the N slices)
+// MultiRigidSidechain across all N * L iteration rows in one pass (projRi = scIn1.w(ri) broadcast across the N slices)
 inline void scForwardBatched(StructureModule& m, SmRun& r, int L) {
   const int C = m.C, S = m.Csc, N = m.iterations, NL = N * L;
+  const size_t mw = ((size_t)NL * S + 31) / 32;
   const real* actsOut = r.acts[1];
   r.scRa = ARENA.get((size_t)NL * C);
   r.scSb[0] = ARENA.get((size_t)NL * S);
+  r.scSbMask[0] = reinterpret_cast<uint32_t*>(ARENA.get((mw * sizeof(uint32_t) + sizeof(real) - 1) / sizeof(real)));
   for (int b = 0; b < 2; ++b) {
     r.scR1[b] = ARENA.get((size_t)NL * S);
     r.scSb[b + 1] = ARENA.get((size_t)NL * S);
+    r.scR1Mask[b] = reinterpret_cast<uint32_t*>(ARENA.get((mw * sizeof(uint32_t) + sizeof(real) - 1) / sizeof(real)));
+    r.scSbMask[b + 1] = reinterpret_cast<uint32_t*>(ARENA.get((mw * sizeof(uint32_t) + sizeof(real) - 1) / sizeof(real)));
   }
   {
     Scratch scratch;
     reluK<<<blocks((size_t)NL * C), 256, 0, STREAM>>>(r.scRa, actsOut, (size_t)NL * C);
     real* projRi = ARENA.get((size_t)L * S);
-    m.scIn1.forward(r.ri, projRi, L);
+    smMm(r.ri, m.scIn1, projRi, L);
     real* sc = ARENA.get((size_t)NL * S);
-    mm(r.scRa, m.scIn.w.w, sc, NL, C, S);
-    smAddBiasBroadcastReluK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(sc, m.scIn.b.w, projRi, r.scSb[0], N, L, S);
+    smMm(r.scRa, m.scIn, sc, NL);
+    smAddBiasBroadcastReluMaskK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(
+        sc, m.scIn.b.w, projRi, m.scIn1.b.w, r.scSb[0], r.scSbMask[0], N, L, S);
     for (int b = 0; b < 2; ++b) {
-      mm(r.scSb[b], m.res1[b].w.w, r.scR1[b], NL, S, S);
-      smBiasReluK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(r.scR1[b], m.res1[b].b.w, NL, S);
-      mm(r.scR1[b], m.res2[b].w.w, r.scSb[b + 1], NL, S, S);
-      smResidBiasReluK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(sc, r.scSb[b + 1], m.res2[b].b.w, NL, S, b == 0);
+      smMm(r.scSb[b], m.res1[b], r.scR1[b], NL);
+      smBiasReluMaskK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(r.scR1[b], m.res1[b].b.w, r.scR1Mask[b], NL, S);
+      smMm(r.scR1[b], m.res2[b], r.scSb[b + 1], NL);
+      smResidBiasReluMaskK<<<blocks((size_t)NL * S), 256, 0, STREAM>>>(
+          sc, r.scSb[b + 1], m.res2[b].b.w, r.scSbMask[b + 1], NL, S, b == 0);
     }
   }
   m.angles.forward(r.scSb[2], r.unAll, NL);
@@ -1046,12 +1141,12 @@ inline void scBackwardBatched(StructureModule& m, const SmRun& r, const real* du
   const size_t offC = (size_t)k0 * L * C, offS = (size_t)k0 * L * S;
   real *dsc = ARENA.get((size_t)M * S), *dr1 = ARENA.get((size_t)M * S), *dsb = ARENA.get((size_t)M * S);
   m.angles.backward(r.scSb[2] + offS, dun, dsc, M);
-  reluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, r.scSb[2] + offS, (size_t)M * S);
+  smMaskReluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, r.scSbMask[2], offS, (size_t)M * S);
   for (int b = 1; b >= 0; --b) {
     m.res2[b].backward(r.scR1[b] + offS, dsc, dr1, M);
-    reluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dr1, r.scR1[b] + offS, (size_t)M * S);
+    smMaskReluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dr1, r.scR1Mask[b], offS, (size_t)M * S);
     m.res1[b].backward(r.scSb[b] + offS, dr1, dsb, M);
-    smReluBwdAddK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, dsb, r.scSb[b] + offS, (size_t)M * S);
+    smMaskReluBwdAddK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, dsb, r.scSbMask[b], offS, (size_t)M * S);
   }
   m.scIn.backward(r.scRa + offC, dsc, dactSc, M);
   reluBwdK<<<blocks((size_t)M * C), 256, 0, STREAM>>>(dactSc, r.acts[1] + offC, (size_t)M * C);
@@ -1081,26 +1176,26 @@ inline void iterForwardInto(StructureModule& m, SmRun& r, real* projTmp, const r
   mm(act, r.wIpa, projTmp, L, C, Wipa);
   ipaUnpackToGlobalK<<<(unsigned)L, 128, 0, STREAM>>>(projTmp, r.bIpa, rig, qs, ks, qg, kg, V, pts, L, H, Cs, Pq, Pv);
   if (Cs <= 16 && Pq <= 4)
-    ipaWeightsTileK<<<dim3((unsigned)((L + 3) / 4), (unsigned)H), 128, 0, STREAM>>>(qs, ks, qg, kg, r.b2dT, r.w, mask, attn, L, H, Cs, Pq);
+    ipaWeightsTileK<<<dim3((unsigned)H, (unsigned)((L + 3) / 4)), 128, 0, STREAM>>>(qs, ks, qg, kg, r.b2dT, r.w, mask, attn, L, H, Cs, Pq);
   else
     ipaWeightsGenK<<<blocks((size_t)L * H, 8), 256, 0, STREAM>>>(qs, ks, qg, kg, r.b2dT, r.w, mask, attn, L, H, Cs, Pq);
   ipaAttnVFwd(attn, V, O, L, H, J);
   bmm(false, false, H, m.C2, L, attn, (long long)H * L, r.act2d, (long long)L * m.C2, fin + o2dOff, (long long)Fw, L);
   ipaFinalPtsK<<<(unsigned)L, 128, 0, STREAM>>>(O, rig, fin, L, H, Cs, Pv, m.C2);
 
-  mm(fin, m.out.w.w, x1, L, Fw, C);
+  smMm(fin, m.out, x1, L);
   biasResidDropLnFwdK<<<blocks(L, 8), 256, 0, STREAM>>>(x1, m.out.b.w, act, m.attnLn.g.w, m.attnLn.b.w, t1,
                                                         r.laMean + (size_t)k * L, r.laRstd + (size_t)k * L, L, C,
-                                                        m.attnLn.eps, m.dropRate, m.dropKey(k, 0));
-  mm(t1, m.tr0.w.w, r0, L, C, C);
-  smBiasReluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r0, m.tr0.b.w, L, C);
-  mm(r0, m.tr1.w.w, r1, L, C, C);
-  smBiasReluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r1, m.tr1.b.w, L, C);
-  mm(r1, m.tr2.w.w, x2, L, C, C);
+                                                        m.attnLn.eps, m.dropRate, m.dropKey(k, 0), true);
+  smMm(t1, m.tr0, r0, L);
+  smBiasReluMaskK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r0, m.tr0.b.w, r.r0Mask + (size_t)k * r.rMaskWords, L, C);
+  smMm(r0, m.tr1, r1, L);
+  smBiasReluMaskK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r1, m.tr1.b.w, r.r1Mask + (size_t)k * r.rMaskWords, L, C);
+  smMm(r1, m.tr2, x2, L);
   biasResidDropLnFwdK<<<blocks(L, 8), 256, 0, STREAM>>>(x2, m.tr2.b.w, t1, m.transLn.g.w, m.transLn.b.w, r.acts[k + 1],
                                                         r.ltMean + (size_t)k * L, r.ltRstd + (size_t)k * L, L, C,
-                                                        m.transLn.eps, m.dropRate, m.dropKey(k, 1));
-  mm(r.acts[k + 1], m.quat.w.w, u, L, C, 6);
+                                                        m.transLn.eps, m.dropRate, m.dropKey(k, 1), false);
+  smMm(r.acts[k + 1], m.quat, u, L);
   rigidUpdateTrajK<<<blocks(L, 128), 128, 0, STREAM>>>(rig, u, m.quat.b.w, r.rigs[k + 1], r.traj + (size_t)k * L * 12,
                                                        m.positionScale, L);
 }
@@ -1141,6 +1236,10 @@ inline void smForward(StructureModule& m, SmRun& r, const real* single, const re
   r.attnAll = ARENA.get((size_t)NL * H * L); r.finAll = ARENA.get((size_t)NL * Fw);
   r.x1All = ARENA.get((size_t)NL * C); r.laMean = ARENA.get(NL); r.laRstd = ARENA.get(NL);
   r.t1All = ARENA.get((size_t)NL * C); r.r0All = ARENA.get((size_t)NL * C); r.r1All = ARENA.get((size_t)NL * C);
+  r.rMaskWords = ((size_t)L * C + 31) / 32;
+  const size_t rMaskReals = ((size_t)N * r.rMaskWords * sizeof(uint32_t) + sizeof(real) - 1) / sizeof(real);
+  r.r0Mask = reinterpret_cast<uint32_t*>(ARENA.get(rMaskReals));
+  r.r1Mask = reinterpret_cast<uint32_t*>(ARENA.get(rMaskReals));
   r.x2All = ARENA.get((size_t)NL * C); r.ltMean = ARENA.get(NL); r.ltRstd = ARENA.get(NL);
   r.uAll = ARENA.get((size_t)NL * 6);
   {
@@ -1189,7 +1288,10 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
 
   real* dact = dactLast ? cloneR(dactLast, (size_t)L * C) : ARENA.zeros((size_t)L * C);
   real *dactPrev = ARENA.get((size_t)L * C), *drigPrev = ARENA.get((size_t)L * 12);
-  real *dact2d = ARENA.get(pairs * m.C2), *db2dT = ARENA.get(pairs * H), *dw = ARENA.zeros(H);
+  const bool tiled = (Cs + 3 * Pq <= 32);
+  const int qBlocks = tiled ? (L + 7) / 8 : (L + 127) / 128;
+  real *dact2d = ARENA.get(pairs * m.C2), *db2dT = ARENA.get(pairs * H), *dw = ARENA.get(H);
+  real *dwPart = ARENA.get((size_t)N * H * qBlocks);
   real *duAll = ARENA.get((size_t)NL * 6), *dx2All = ARENA.get((size_t)NL * C);
   real *dr1All = ARENA.get((size_t)NL * C), *dr0All = ARENA.get((size_t)NL * C);
   real *dx1All = ARENA.get((size_t)NL * C), *dprojAll = ARENA.get((size_t)NL * Wipa);
@@ -1200,7 +1302,6 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
   real *dqs = ARENA.get((size_t)H * L * Cs), *dks = ARENA.get((size_t)H * L * Cs);
   real *dqg = ARENA.get((size_t)H * L * 3 * Pq), *dkg = ARENA.get((size_t)H * L * 3 * Pq);
 
-  FixedSum fdw(dw, H);
   for (int k = N; k-- > 0;) {
     const bool firstIter = (k == N - 1);
     if (allSc) add(dact, dactScAll + (size_t)k * L * C, (size_t)L * C);
@@ -1213,24 +1314,24 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
     rigidUpdateTrajBwdK<<<blocks(L, 128), 128, 0, STREAM>>>(r.rigs[k], r.uAll + (size_t)k * L * 6, drig,
                                                             dtraj ? dtraj + (size_t)k * L * 12 : nullptr,
                                                             m.positionScale, drigPrev, du, L);
-    mmBT(du, m.quat.w.w, dact, L, C, 6, 1.f);
+    smMmDx(du, m.quat, dact, L, 1);
 
     LnSave lt{r.x2All + (size_t)k * L * C, r.ltMean + (size_t)k * L, r.ltRstd + (size_t)k * L};
     lnBackward(m.transLn, lt, dact, dx2, L, false);
     smDrop(m, dx2, (size_t)L * C, k, 1);
 
-    mmBT(dx2, m.tr2.w.w, dr1, L, C, C);
-    reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dr1, r.r1All + (size_t)k * L * C, (size_t)L * C);
-    mmBT(dr1, m.tr1.w.w, dr0, L, C, C);
-    reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dr0, r.r0All + (size_t)k * L * C, (size_t)L * C);
-    mmBT(dr0, m.tr0.w.w, dt1, L, C, C);
+    smMmDx(dx2, m.tr2, dr1, L);
+    smMaskReluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dr1, r.r1Mask + (size_t)k * r.rMaskWords, 0, (size_t)L * C);
+    smMmDx(dr1, m.tr1, dr0, L);
+    smMaskReluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dr0, r.r0Mask + (size_t)k * r.rMaskWords, 0, (size_t)L * C);
+    smMmDx(dr0, m.tr0, dt1, L);
     add(dt1, dx2, (size_t)L * C);
 
     LnSave la{r.x1All + (size_t)k * L * C, r.laMean + (size_t)k * L, r.laRstd + (size_t)k * L};
     lnBackward(m.attnLn, la, dt1, dx1, L, false);
     smDrop(m, dx1, (size_t)L * C, k, 0);
 
-    mmBT(dx1, m.out.w.w, dfin, L, Fw, C);
+    smMmDx(dx1, m.out, dfin, L);
     const real* O = r.oAll + (size_t)k * H * L * J;
     const real* V = r.vAll + (size_t)k * H * L * J;
     const real* attn = r.attnAll + (size_t)k * L * H * L;
@@ -1243,14 +1344,15 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
 
     const real *qs = r.qsAll + (size_t)k * H * L * Cs, *ks = r.ksAll + (size_t)k * H * L * Cs;
     const real *qg = r.qgAll + (size_t)k * H * L * 3 * Pq, *kg = r.kgAll + (size_t)k * H * L * 3 * Pq;
-    if (Cs + 3 * Pq <= 32) {
-      ipaLogitsBwdTileQK<<<dim3((unsigned)((L + 7) / 8), (unsigned)H), 256, 0, STREAM>>>(
-          attn, da, ks, qg, kg, r.w, dS, db2dT, dqs, dqg, dw, fdw.fx(), L, H, Cs, Pq, firstIter);
-      ipaLogitsBwdTileKK<<<dim3((unsigned)((L + 31) / 32), (unsigned)H), 256, 0, STREAM>>>(
+    real* dwPartK = dwPart + (size_t)k * H * qBlocks;
+    if (tiled) {
+      ipaLogitsBwdTileQK<<<dim3((unsigned)H, (unsigned)qBlocks), 256, 0, STREAM>>>(
+          attn, da, ks, qg, kg, r.w, dS, db2dT, dqs, dqg, dwPartK, L, H, Cs, Pq, firstIter);
+      ipaLogitsBwdTileKK<<<dim3((unsigned)H, (unsigned)((L + 31) / 32)), 256, 0, STREAM>>>(
           dS, qs, qg, kg, r.w, dks, dkg, L, H, Cs, Pq);
     } else {
-      ipaLogitsBwdGenQK<<<blocks((size_t)L * H, 128), 128, 0, STREAM>>>(
-          attn, da, ks, qg, kg, r.w, dS, db2dT, dqs, dqg, dw, fdw.fx(), L, H, Cs, Pq, firstIter);
+      ipaLogitsBwdGenQK<<<dim3((unsigned)H, (unsigned)qBlocks), 128, 0, STREAM>>>(
+          attn, da, ks, qg, kg, r.w, dS, db2dT, dqs, dqg, dwPartK, L, H, Cs, Pq, firstIter);
       ipaLogitsBwdGenKK<<<blocks((size_t)L * H, 128), 128, 0, STREAM>>>(
           dS, qs, qg, kg, r.w, dks, dkg, L, H, Cs, Pq);
     }
@@ -1262,18 +1364,18 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
     std::swap(dact, dactPrev);
     std::swap(drig, drigPrev);
   }
-  fdw.finish();
+  smReduceDwK<<<blocks(H, 32), 32, 0, STREAM>>>(dwPart, dw, N, H, qBlocks);
 
   // batched parameter gradients across all N * L rows at once
-  if (m.quat.w.g) mmAT(r.acts[1], duAll, m.quat.w.g, NL, C, 6, 1.f);
-  if (m.quat.b.g) colSum(m.quat.b.g, duAll, NL, 6);
-  if (m.tr2.w.g)  mmAT(r.r1All, dx2All, m.tr2.w.g, NL, C, C, 1.f);
+  smMmDw(r.acts[1], duAll, m.quat, NL);
+  if (m.quat.b.g) smColSumDet(m.quat.b.g, duAll, NL, 6);
+  smMmDw(r.r1All, dx2All, m.tr2, NL);
   if (m.tr2.b.g)  colSum(m.tr2.b.g, dx2All, NL, C);
-  if (m.tr1.w.g)  mmAT(r.r0All, dr1All, m.tr1.w.g, NL, C, C, 1.f);
+  smMmDw(r.r0All, dr1All, m.tr1, NL);
   if (m.tr1.b.g)  colSum(m.tr1.b.g, dr1All, NL, C);
-  if (m.tr0.w.g)  mmAT(r.t1All, dr0All, m.tr0.w.g, NL, C, C, 1.f);
+  smMmDw(r.t1All, dr0All, m.tr0, NL);
   if (m.tr0.b.g)  colSum(m.tr0.b.g, dr0All, NL, C);
-  if (m.out.w.g)  mmAT(r.finAll, dx1All, m.out.w.g, NL, Fw, C, 1.f);
+  smMmDw(r.finAll, dx1All, m.out, NL);
   if (m.out.b.g)  colSum(m.out.b.g, dx1All, NL, C);
   {
     IpaPack6 ip = ipaPack6(m);
