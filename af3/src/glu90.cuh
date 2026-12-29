@@ -20,6 +20,10 @@
 // Opt in until H100 scoring checks the change in W2 reduction order.
 #define LF_GLU90_FUSED8 0
 #endif
+#ifndef LF_GOUTW_GLU90
+// Whole column attention output + residual + FP8 pair transition on Hopper.
+#define LF_GOUTW_GLU90 0
+#endif
 #ifndef LF_GLU90_OPT
 #define LF_GLU90_OPT 1
 #endif
@@ -1373,6 +1377,39 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   r.inv1 = p.inv1;
   if (!launchHeld(RES8, x8, w.w1, gated, rows, C, I, r, sms)) launchFp8Up<false>(p, C, rows, sms);
 }
+
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bfloat16* dst,
+                    size_t rows, int C, int I, const float* gamma, const float* beta,
+                    const uint8_t* w1, const uint8_t* w2, float inv1, float hsc, float inv2,
+                    cudaStream_t stream);
+
+// Optional argument of the column pass. Only the owner can skip transition().
+struct ColumnTransition {
+  const std::string& block;
+  bool done = false;
+};
+inline bool tryGout8(const std::string& pre, const uint8_t* gx, const uint8_t* gw, float alpha,
+                     __nv_bfloat16* dst, size_t rows, int C) {
+  if (isDeadTransition(pre) || lastTrunkTransition(pre) || !hasW(pre + ".transition1") ||
+      !hasW(pre + ".transition2") || hasW(pre + ".transition1a") ||
+      hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias")) return false;
+  const size_t len = lenW(pre + ".transition1");
+  if (!len || len % (2 * C) || len / (2 * C) > 32768 || lenW(pre + ".transition2") != len / 2) return false;
+  const int I = (int)(len / (2 * C));
+  if (!use8(C, I, rows) || !down8On(C)) return false;
+  const Packed8 w = packed8(pre, C, I, true, capturingNow());
+  if (!w.w1 || !w.w2) return false;
+  const float* gamma = W(pre + ".inputLayerNormScale");
+  const float* beta = W(pre + ".inputLayerNormOffset");
+  if (!gx || !gw || !dst || !gamma || !beta ||
+      (((uintptr_t)gx | (uintptr_t)gw | (uintptr_t)dst | (uintptr_t)gamma |
+        (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15)) return false;
+  constexpr float hsc = 2.f;
+  return tu_launchGout8(gx, gw, alpha, dst, rows, C, I, gamma, beta, w.w1, w.w2,
+                        1.f / (F8_XSC * w.s1), hsc, 1.f / (hsc * w.s2), STREAM);
+}
+#endif
 
 #if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
 bool tu_launchFused8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I,

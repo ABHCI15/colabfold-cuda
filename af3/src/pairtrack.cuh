@@ -3808,7 +3808,11 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
 
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
-                   const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false) {
+                   const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+                   , glu90::ColumnTransition* column = nullptr
+#endif
+                   ) {
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
   //
@@ -5378,6 +5382,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             w8.first = poolAllocT<uint8_t>(e);
             glu90::packW2e4K<<<(unsigned)((e + 255) / 256), 256, 0, STREAM>>>(wo, w8.first, w8.second, Wd, C);
           }
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+          // The transposed gather has put every pair back in its physical row.
+          // Partial planes still use the strided projection and a separate transition.
+          if constexpr (std::is_same_v<T, half>) {
+            if (column && trOutWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !mg::splitting(pair) &&
+                Wd == C && (C == 320 || C == 448) && hopperKernels() && lfmath::allowApprox() && haccAllowed() &&
+                glu90::tryGout8(column->block + ".pairTransition", g8, w8.first, 1.f / (gridOut8Sc * w8.second),
+                                reinterpret_cast<__nv_bfloat16*>(pair), prs, C)) {
+              column->done = true;
+              continue;
+            }
+          }
+#endif
           // GENIE: the width-generic form of gout90K (goutw90.cuh). One kernel reads the gathered
           // rows and the pair block, does the output projection on wgmma and adds the residual in
           // place, replacing the cuBLAS e4m3 GEMM below.
@@ -6321,7 +6338,14 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+    glu90::ColumnTransition column{pre};
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg,
+                     releaseBetween ? nullptr : &column);
+    stage("grid.col");
+#else
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg); stage("grid.col");
+#endif
 #if LF_GT3_TIN8
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (!gout90::FUSE_TIN8.done) gout90::FUSE_TIN8 = {};
@@ -6332,6 +6356,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     goutgin12::FUSE = {};
 #endif
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
+#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+    transDone = transDone || column.done;
+#endif
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};
     const bool transDone80 = pairfuse80::FUSE_TRANS.doneRows == (size_t)n * n;
