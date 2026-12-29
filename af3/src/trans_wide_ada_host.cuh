@@ -86,6 +86,8 @@ inline void prepareModel() {
     if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) continue;
     if (!hasW(pre + ".transition2") || !hasW(pre + ".inputLayerNormScale")) continue;
     const int C = (int)lenW(pre + ".inputLayerNormScale");
+    // Same exclusion as eligible(): do not spend packed bytes on a head the kernel will decline.
+    if (C == 256 && pre.compare(0, 9, "affinity.") == 0) continue;
     if (!supportedC(C) || !fitsSmem(smemFor(C))) continue;
     const size_t w1Len = lenW(pre + ".transition1");
     if (w1Len == 0 || (w1Len % (2 * (size_t)C)) != 0) continue;
@@ -167,6 +169,9 @@ inline bool eligible(bool pair16, int cc, bool fp8Ok, bool approx,
   if (pvOff || pvHold) return false;
   // Keep confidence heads exact 16-bit.
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
+  // ...and the affinity head, as the sm_120 sibling does (mx8wide12host.cuh, LF_MXFP8_WIDE256_SM12):
+  // it is a separate head at C = 256 and was never meant to take an 8-bit transition here either.
+  if (C == 256 && pre.compare(0, 9, "affinity.") == 0) return false;
   if (!supportedC(C) || I <= 0 || (I & 31) != 0) return false;
   if (rows < minRows || !x || !dst) return false;
   if ((((uintptr_t)x | (uintptr_t)dst) & 15u) != 0) return false;

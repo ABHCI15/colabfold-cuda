@@ -32,7 +32,14 @@ struct RectDesc {
   size_t stride = 0;
 };
 
-constexpr size_t CHUNK_X8_BYTES = 16ull << 20;  // 16 MB L2-hot x8 chunk (<= 33% of L40/L40S 48 MB L2)
+// 16 MB L2-hot x8 chunk. The "33% of a 48 MB L2" this once aimed at was the wrong figure: the L40, L40S and
+// RTX 6000 Ada all report l2CacheSize = 100,663,296 B (96 MB), so 16 MB is about 17% of it, and
+// gridin_wide_ada.h sizes its own chunk against the real 100 MB. Raising it to 32 MB was measured on an
+// RTX 6000 Ada (142 SM) and is NOT worth it: Protenix-2 --fp8 --approx, warm trunk against this 16 MB,
+// 32 MB lost 0.4-0.7 points at 400 tokens and 0.3-0.6 at 1,000 in both run orders, and was level at 200,
+// while the output stayed byte-identical and triInGemmAdaK launches halved at 1,000 tokens.
+// Keep 16 MB unless a card says otherwise.
+constexpr size_t CHUNK_X8_BYTES = 16ull << 20;
 constexpr uint32_t IN_A_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_B_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_STG_BYTES = IN_A_BYTES + IN_B_BYTES;  // 16,384 B
