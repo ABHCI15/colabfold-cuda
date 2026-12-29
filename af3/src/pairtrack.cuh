@@ -2369,6 +2369,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
           // f16 path finds it at its own size)
           const int K = live::planes(pre, C);
+#if LF_MX8TRI_LIVE_SM12
+          const int rawProd = (CC >= 256 && C == CC && K < C && (ccOf() == 120 || ccOf() == 121))
+                                  ? live::products(pre, C) : K;
+          const int prodLim = (rawProd >= 0 && rawProd < K) ? rawProd : K;
+#else
+          const int prodLim = K;
+#endif
           const bool t28 = !skipTinG8 && !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
@@ -2405,7 +2412,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool inMx12 = skipMx12 || (!tcIn && !tcWide && !in8 && !in90 && CC >= 256 && C == CC &&
             mx8ti12::run(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
-                         a8, b8, t2, n, np8, cs8, C, K, !outgoing));
+                         a8, b8, t2, n, np8, cs8, C, K, !outgoing, prodLim));
 #else
           constexpr bool inMx12 = false;
 #endif
@@ -2481,11 +2488,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
             triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
-          else if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+          else if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, prodLim);
 #else
-          if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8);
-          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8);
+          if (outgoing && !fuseTinG8 && !fuseMx12) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
+          else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, prodLim);
 #endif
           if (fuseTinG8) {
             f8a::toutTinG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, a8, b8, n, np8);
@@ -2508,9 +2515,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
           } else if (in8 || inAda) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                                        Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K);
+                                                                        Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
         });
         return;
       }

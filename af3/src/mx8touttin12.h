@@ -13,6 +13,9 @@
 #ifndef LF_MXFP8_TOUT_TIN_SM12
 #define LF_MXFP8_TOUT_TIN_SM12 0
 #endif
+#if LF_MX8TRI_LIVE_SM12 && LF_MXFP8_TOUT_TIN_SM12
+#error "LF_MXFP8_TOUT_TIN_SM12's joined kernel reads every product plane; LF_MX8TRI_LIVE_SM12 leaves the dead ones unwritten"
+#endif
 #ifndef LF_MXFP8_TOUT_TIN_SM12_MIN
 #define LF_MXFP8_TOUT_TIN_SM12_MIN 600
 #endif

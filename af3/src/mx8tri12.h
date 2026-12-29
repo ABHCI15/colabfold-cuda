@@ -7,6 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef LF_MX8TRI_LIVE_SM12
+#define LF_MX8TRI_LIVE_SM12 0
+#endif
 #ifndef LF_MX8TRI12
 #define LF_MX8TRI12 1
 #endif

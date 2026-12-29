@@ -101,7 +101,7 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
                 const float* lnScale, const float* lnOffset,
                 const half* Wp, const half* Wgate, const half* Wgl,
                 __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
-                int n, int np, size_t cs, int C, int K, bool tr) {
+                int n, int np, size_t cs, int C, int K, bool tr, int prodLim = -1) {
   if (!fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
@@ -159,7 +159,12 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
 #endif
       false;
   if (use1P) {
+#if LF_MX8TRI_LIVE_SM12
+    const int abPlanes = (K < C && prodLim >= 0 && prodLim < K) ? prodLim : K;
+    const int liveAb = (C == 256) ? (abPlanes + 15) / 16 : (abPlanes + 31) / 32;
+#else
     const int liveAb = (K + 31) / 32;
+#endif
     int rChunk1P = 0;
 #if LF_MXFP8_TRIIN_1P448_SM12
     if (C == 448) {
@@ -184,7 +189,13 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
   uint16_t* sfX = scratch<uint16_t>("tri.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if (!x8 || !sfX || (((uintptr_t)x8) & 15) != 0) return false;
 
+#if LF_MX8TRI_LIVE_SM12
+  const int abPlanes = (K < C && prodLim >= 0 && prodLim < K) ? prodLim : K;
+  const int liveAb = (abPlanes + 31) / 32;
+#else
+  (void)prodLim;
   const int liveAb = (K + 31) / 32;
+#endif
   fl90::PV_HACC_USED = true;
   const CUtensorMap* tmW = &p->tmW;
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12

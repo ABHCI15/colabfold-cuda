@@ -777,35 +777,52 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
          ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
 }
 #endif
-inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
+inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
+#if LF_MX8TRI_LIVE_SM12
+  const int batch = (prodLim >= 0 && prodLim < C) ? prodLim : C;
+#else
+  (void)prodLim;
+  const int batch = C;
+#endif
   if (!fp8) {
+#if LF_MX8TRI_LIVE_SM12
+    if (batch <= 0) return;
+#endif
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
-    if (ctrpp::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
-    if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
-    if (ctr4s::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
-    if (bf16ContractLt(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
-    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, C);
+    if (ctrpp::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
+    if (tc16::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
+    if (ctr4s::contract(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
+    if (bf16ContractLt(np, ldA, csA, ldC, csC, batch, alpha, x, y, p)) return;
+    bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, y, ldA, csA, x, ldA, csA, p, ldC, csC, batch);
     return;
   }
   if (!capturingNow()) fp8LtHold();
-  if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
+#if LF_MX8TRI_LIVE_SM12
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
   mx8tri12::warm();
-  if (mx8tri12::launch(np, ldA, csA, ldC, csC, C, alpha, a, b, p, STREAM)) {
+#endif
+  if (batch <= 0) return;
+#endif
+  if (tc8::contract(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, L)) return;
+#if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
+#if !LF_MX8TRI_LIVE_SM12
+  mx8tri12::warm();
+#endif
+  if (mx8tri12::launch(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, STREAM)) {
     CK(cudaGetLastError());
     return;
   }
 #endif
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
   if (triProd8Takes(np, ldA, csA, ldC, csC, C, a, b, p)) {
-    CK(f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, C, alpha, STREAM));
+    CK(f8a::launchTriProd8((const __nv_fp8_e4m3*)a, (const __nv_fp8_e4m3*)b, p, np, ldA, csA, ldC, csC, batch, alpha, STREAM));
     return;
   }
 #endif
-  fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
+  fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, batch);
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
-  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L);
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
+  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L, prodLim);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p,
                            cudaDataType ct = CUDA_R_8F_E4M3, const float* dScalePtr = nullptr) {

@@ -88,7 +88,7 @@ inline const Packed* packedWeights(const half* Wout, int C, unsigned* ovf) {
 template <int C>
 inline bool run(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                 const half* Wout, const half* t2, float* pair,
-                int L, int Lp, RectMap rm, int K) {
+                int L, int Lp, RectMap rm, int K, int prodLim = -1) {
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_TRIOUT_SM12 == 2
@@ -113,11 +113,17 @@ inline bool run(const __nv_bfloat16* prod, const float* cnScale, const float* cn
   const Packed* p = packedWeights(Wout, C, ovf);
   if (!p) return false;
 
+#if LF_MX8TRI_LIVE_SM12
+  const int pLim = (prodLim >= 0 && prodLim < K) ? prodLim : K;
+#else
+  (void)prodLim;
+  const int pLim = K;
+#endif
   // 3-card Gate-0 consensus: 8-warp R=128 on sm_120 for C >= 448; 4-warp R=64 on sm_120 C <= 384 and all sm_121.
   const bool use8W = (ccOf() == 120 && C >= 448);
   const RectDesc rd{rm.i0, rm.J, rm.j0, rm.size, rm.stride};
   fl90::PV_HACC_USED = true;
-  launch(C, use8W, &p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K, ovf, STREAM);
+  launch(C, use8W, &p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K, pLim, ovf, STREAM);
   return true;
 }
 

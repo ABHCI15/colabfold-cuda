@@ -1797,7 +1797,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC, bool m8 = f
 template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>
 void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                     int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr, bool tc = true,
-                    int K = C, bool wtM8 = false) {   // K: live output columns (LIVE only, else C); wtM8: the wtIn tile is the m8 [col][k] layout (fast.cuh's prepack says so)
+                    int K = C, bool wtM8 = false, int prodLim = -1) {   // K: live output columns (LIVE only, else C); wtM8: the wtIn tile is the m8 [col][k] layout (fast.cuh's prepack says so)
   // (a B200: pair_tc5.cuh; tc false: the mma.sync forms there too - test_pair_tc5 compares the two)
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
@@ -1842,9 +1842,17 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
 #endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
-                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
+                std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive) &&
-        mx8to12::run<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K)) return;
+        mx8to12::run<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, prodLim)) return;
+  }
+#endif
+  (void)prodLim;
+#if LF_MX8TRI_LIVE_SM12
+  if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
+    if (prodLim >= 0 && prodLim < K)
+      toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
+  }
 #endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if constexpr ((C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&

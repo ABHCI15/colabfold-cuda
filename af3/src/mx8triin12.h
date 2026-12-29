@@ -7,6 +7,9 @@
 //   -DLF_MXFP8_TRIIN_SM12=1 : active on sm_120a / sm_121a in `default` and `--fp8 --approx` (fp8Tensor()) for wide C >= 256;
 //                             leaves C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
+#ifndef LF_MX8TRI_LIVE_SM12
+#define LF_MX8TRI_LIVE_SM12 0
+#endif
 #ifndef LF_MXFP8_TRIIN_SM12
 #define LF_MXFP8_TRIIN_SM12 1      // (FoldBench, RTX PRO 6000, five wide models, seeds 42 and 43: share acceptable +0.29 [-0.78, +1.30] points)
 #endif

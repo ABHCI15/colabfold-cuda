@@ -11,6 +11,9 @@
 //                              excludes confidence., ddeConfidence., C == 256 full (K == 256), --no-fp8*, --f32.
 //   -DLF_MXFP8_TRIOUT_SM12=2 : active ONLY in `--fp8 --approx` (keeps `default` bit-exact)
 #pragma once
+#ifndef LF_MX8TRI_LIVE_SM12
+#define LF_MX8TRI_LIVE_SM12 0
+#endif
 #ifndef LF_MXFP8_TRIOUT_SM12
 #define LF_MXFP8_TRIOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
@@ -55,7 +58,7 @@ void launch(int C, bool use8W,
             const CUtensorMap* tmW, const uint4* sfW,
             const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
             const half* t2, void* pair,
-            int L, int Lp, RectDesc rm, int K, unsigned* ovf, cudaStream_t stream);
+            int L, int Lp, RectDesc rm, int K, int prodLim, unsigned* ovf, cudaStream_t stream);
 
 }  // namespace mx8to12
 #endif

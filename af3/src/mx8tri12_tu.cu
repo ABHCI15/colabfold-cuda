@@ -312,10 +312,17 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
     const int init = initMask();
     mask = init ? init : -1;
   }
+#if LF_MX8TRI_LIVE_SM12
+  if (mask < 0 || np <= 512 || C < 0 || C > 65535 || ldA < np || ldC < np) return false;
+#else
   if (mask < 0 || np <= 512 || C <= 0 || C > 65535 || ldA < np || ldC < np) return false;
+#endif
   // Require 16 B alignment on FP8 rows/strides and BF16 rows/strides (N%8==0 for uint4 epilogue)
   if ((np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7)) return false;
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return false;
+#if LF_MX8TRI_LIVE_SM12
+  if (C == 0) return (np > 640 && (mask & READY_72K)) || (mask & READY_48K);
+#endif
 
   // Deterministic tile selection (np > 512 crossover avoids small-shape regression at np <= 400):
   //   Form B (128x256, 1 CTA/SM) for np > 640
