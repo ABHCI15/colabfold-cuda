@@ -4902,13 +4902,13 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   const int cc = ccOf();
   const bool goutWide256Heads =
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && LF_GOUT_MX8WIDE_HEADS_SM12 && defined(LF_AF3_MAIN_TU)
-      C == 256 && (cc == 120 || cc == 121) && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && fp8Tensor() &&
-      (size_t)n * (size_t)n >= mx8w12::MIN_ROWS_GOUT_256;
+      C == 256 && cc == 120 && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && fp8Tensor() &&
+      (size_t)n * (size_t)n >= mx8w12::MIN_ROWS_GOUT_WIDE;
 #else
       false;
 #endif
   const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C) || goutWide256Heads) && !extraBias && !STAGES && (ada384On(C) || !shortPair((size_t)n * n, C)) &&
-                       (cc == 120 || (goutWide256Heads && cc == 121) || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
+                       (cc == 120 || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
                        !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
   TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)
   if (heads12) {
