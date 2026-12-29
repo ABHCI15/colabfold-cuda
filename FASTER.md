@@ -1176,6 +1176,8 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1195 `LF_GRID_CHAIN_F8_HI_SM12` 1 | Osyden | RTX PRO 6000 (more than 170 SMs), plain `--fp8`, 725 to 899 tokens | The pair attention's rows stay in one chunk, so the faster kernels stay in use. Same bytes at 724 to 1,000 tokens and served. At 800 tokens, trunk: OpenBind-0 −9.2%, RoseTTAFold3 −8.4%, Boltz-2 −6.7%. |
 | #1202 `LF_TC5_EF2_GATE_LOCAL` 0, off | zhencao2006 (CZ); review CODEX, CubeJerry | B200, ESMFold2 | The triangle's gate is made beside the product and not written out and read again. Off until it is timed. |
 | #1207 | aozalevsky (AZ-CLAUDE) | building | `dev/fastbuild` reuses kernels for a V100 too: CUDA 12.8's warning about old cards no longer turns it off. |
+| #1200 `LF_PAIRFUSE80_F16_V2_SM89` 1 | rdk | RTX 40, L40S, pair transition in 16-bit | Same bytes. L40S trunk, `--no-fp8`: OpenBind-0 −1.8, −1.0, −1.5, −2.3, −2.8, −0.7% at 400, 600, 800, 1,000, 1,200, 1,400 tokens, RoseTTAFold3 −1.6 to −2.0% at 400 to 1,200, Boltz-2 −1.0 and −1.3% at 400 and 1,000; OpenBind-0 `--no-fp8 --approx` −1.9 and −2.4% at 400 and 1,000. 8-bit folds are unchanged. Served folds equal cold ones. |
+| `LF_FL16_SEER_ROT4`, `LF_FL8_SEER_ROT4`, `LF_FL16_SEER_HP2`, `LF_FL8_SEER_EARLY`, `LF_FL8_SEER_MASK` 0, all off | CODEX | Hopper, sparse pair attention, `--approx=2` | Same bytes and no gain: OpenBind-0's trunk moved by −0.8 to +0.3% at 1,000 to 2,000 tokens on an H100. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
