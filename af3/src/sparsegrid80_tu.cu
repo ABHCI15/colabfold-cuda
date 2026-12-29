@@ -4055,6 +4055,7 @@ wide_adapt_topk_k(
     }
     return;
   }
+  __syncthreads();
 
   const uint4* k_base4 = reinterpret_cast<const uint4*>(K_env + (size_t)gh * NK_BLK * 64);
   const float* kr_base = k_rad + (size_t)gh * NK_BLK;
@@ -4106,7 +4107,7 @@ wide_adapt_topk_k(
   for (int off = 16; off > 0; off >>= 1) {
     locMaxC = fmaxf(locMaxC, __shfl_down_sync(0xffffffffu, locMaxC, off));
   }
-  if (lane == 0) s_wred[0][warp] = locMaxC;
+  if (lane == 0) s_wred[1][warp] = locMaxC;
   __syncthreads();
 
   if (s_force_dense != 0) {
@@ -4119,7 +4120,7 @@ wide_adapt_topk_k(
     return;
   }
 
-  const float maxC = fmaxf(fmaxf(s_wred[0][0], s_wred[0][1]), fmaxf(s_wred[0][2], s_wred[0][3]));
+  const float maxC = fmaxf(fmaxf(s_wred[1][0], s_wred[1][1]), fmaxf(s_wred[1][2], s_wred[1][3]));
 
   float locZC = 0.0f;
   for (int kb = tid; kb < NK_BLK; kb += 128) {
