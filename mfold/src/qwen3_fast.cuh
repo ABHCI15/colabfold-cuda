@@ -12,7 +12,7 @@
 //   4. CTA-uniform flashGqa4TreeBf16K packs 4 query rows x 4 GQA heads = M16 BF16 Tensor-Core
 //      tiles on sm_80+. Handles P % 16 != 0 without barrier divergence and handles own = -1 on
 //      row P - 1 explicitly.
-//   5. Exact FP32 finalNorm -> lmHead -> gatherLogSoftmaxK readout avoids BF16 tie quantization.
+//   5. FP32 finalNorm -> lmHead -> gatherLogSoftmaxK readout (shared cuBLAS handle allows TF32 on lmHead, matching baseline) avoids BF16 tie quantization.
 #pragma once
 
 #ifndef LF_MFOLD_FAST
@@ -358,8 +358,10 @@ __global__ void addRmsNormBf16K(bf16* __restrict__ x, const bf16* __restrict__ d
   float sum = 0.f;
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     float v = __bfloat162float(xr[c]) + __bfloat162float(dr[c]);
-    xr[c] = __float2bfloat16_rn(v);
-    sum = fmaf(v, v, sum);
+    bf16 b = __float2bfloat16_rn(v);
+    xr[c] = b;
+    float bf = __bfloat162float(b);
+    sum = fmaf(bf, bf, sum);
   }
   __shared__ float red[32];
   for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
@@ -379,7 +381,7 @@ __global__ void addRmsNormBf16K(bf16* __restrict__ x, const bf16* __restrict__ d
 #endif
 }
 
-// Final residual add + RMSNorm writing FP32 for exact lmHead GEMM.
+// Final residual add + RMSNorm writing FP32 for FP32-output lmHead GEMM (TF32 permitted on shared handle, matching baseline).
 __global__ void addRmsNormToF32K(bf16* __restrict__ x, const bf16* __restrict__ d, float* __restrict__ y,
                                  const float* __restrict__ scale, int rows, int C, float eps) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -391,8 +393,10 @@ __global__ void addRmsNormToF32K(bf16* __restrict__ x, const bf16* __restrict__ 
   float sum = 0.f;
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     float v = __bfloat162float(xr[c]) + __bfloat162float(dr[c]);
-    xr[c] = __float2bfloat16_rn(v);
-    sum = fmaf(v, v, sum);
+    bf16 b = __float2bfloat16_rn(v);
+    xr[c] = b;
+    float bf = __bfloat162float(b);
+    sum = fmaf(bf, bf, sum);
   }
   __shared__ float red[32];
   for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
@@ -734,7 +738,7 @@ flashGqa4TreeBf16K(const bf16* __restrict__ qkv, const bf16* __restrict__ K, con
 // ----------------------------------------------------------------------------- batched joint forward
 // Runs B independent realisations (each cacheRows = P + L tokens) through all layers.
 // The final layer drops prefix rows [0, P - 2] per batch element and returns FP32 logits
-// [B][L + 1][vocab] so gatherLogSoftmaxK stays exact FP32.
+// [B][L + 1][vocab] (lmHead uses the shared cuBLAS handle with TF32 permitted, matching baseline) for FP32 gatherLogSoftmaxK.
 inline void forwardBatch(const mfold::Config& c, const int* ids, int B, int P, int L, float* logitsOut) {
   State& s = st();
   const int C = c.hidden, D = c.headDim, qkvCols = (c.heads + 2 * c.kvHeads) * D;

@@ -247,7 +247,7 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   int cacheRows = P + L;             // the prefix's slots, then one a row of the step
 #if LF_MFOLD_FAST
   const bool fastBf16 = fastBf16Enabled() && mfold_fast::st().ready;
-  int effB = fastBf16 ? std::max(1, std::min(batchMax, ensemble)) : 1;
+  int effB = fastBf16 ? std::max(1, std::min(std::min(batchMax, ensemble), 65535)) : 1;
   if (fastBf16) {
     // Deterministic total-card budget cap (independent of fluctuating free VRAM; cf-mfold has no --memory= flag).
     size_t f = 0, t = 0; deviceMemInfo(&f, &t);
