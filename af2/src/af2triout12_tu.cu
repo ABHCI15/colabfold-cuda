@@ -1,5 +1,5 @@
-// af2triout12_tu.cu - Separate TU for Blackwell (sm_120 / sm_121) 4-CTA/SM NC=32 VST C=128 triangleOut (cf-af2).
-//   - Native on sm_120/sm_120a/sm_121/sm_121a; empty stub on sm_75..sm_100a.
+// af2triout12_tu.cu - Separate TU for 4-CTA/SM NC=32 VST C=128 triangleOut (cf-af2).
+//   - Native on sm_120/sm_121 and selected 8.x targets. Keep the 32-thread probe exclusive to sm_12x.
 //   - Zero pointer aliasing hints (__restrict__), zero libcuda linkage, <= 128 regs, 0 B stack/spills on -O1 & -O2 --use_fast_math.
 //   - Register-exchanged 32-column epilogue (VST) with AF2 output bias (ob) and both E4M3 (--fp8) & FP16 (--no-fp8) gates.
 //   - Conflict-free 8-lane FP32 LayerNorm with warp-uniform in-place 0x1p-72f cold overflow guard (FTZ-free, NaN-preserving).
@@ -15,7 +15,11 @@ namespace af2triout12 {
 #define AF2TRIOUT12_DEV 1
 static __global__ void __launch_bounds__(32) af2TriOut12ProbeK() {}
 #else
+#if defined(__CUDA_ARCH__) && AF2TRIOUT12_8X_ARCH(__CUDA_ARCH__)
+#define AF2TRIOUT12_DEV 1
+#else
 #define AF2TRIOUT12_DEV 0
+#endif
 static __global__ void af2TriOut12ProbeK() {}
 #endif
 
@@ -96,6 +100,10 @@ af2TriOut12K(const B16* prod, const float* cnScale, const float* cnOffset,
              const half* Wout32, const T2* t2, B16* pair,
              int L, int Lp, const float* ob) {
 #if AF2TRIOUT12_DEV
+#if __CUDA_ARCH__ < 890
+  // No E4M3 gate on Ampere. Keep its entry a stub even in a mixed fatbin.
+  if constexpr (std::is_same_v<T2, F8>) return;
+#endif
   constexpr int C = 128, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8;
   constexpr size_t STAGE = (size_t)C * NC * 2;
   constexpr size_t PS = (size_t)C * LDP * 2;
@@ -316,6 +324,36 @@ af2TriOut12K(const B16* prod, const float* cnScale, const float* cnOffset,
   (void)prod; (void)cnScale; (void)cnOffset; (void)Wout32; (void)t2; (void)pair; (void)L; (void)Lp; (void)ob;
 #endif
 }
+
+#if LF_AF2_TRIOUT12_8X
+static bool probeOk(cudaError_t err) {
+  if (err == cudaSuccess) return true;
+  if ((err == cudaErrorInvalidValue || err == cudaErrorInvalidDeviceFunction ||
+       err == cudaErrorNoKernelImageForDevice || err == cudaErrorNotSupported) &&
+      cudaPeekAtLastError() == err) (void)cudaGetLastError();
+  return false;
+}
+
+bool ready8x(int dev, int cc) {
+  if (!AF2TRIOUT12_8X_ARCH(cc * 10) || cudaPeekAtLastError() != cudaSuccess) return false;
+  int major, minor, limit;
+  if (!probeOk(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev)) ||
+      !probeOk(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev)) ||
+      major * 10 + minor != cc ||
+      !probeOk(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
+      limit < (int)SMEM) return false;
+  // The launch fits the ordinary dynamic limit. Check each loaded entry, including
+  // its virtual architecture, without changing any function attributes.
+  auto native = [&](auto kernel) {
+    cudaFuncAttributes a{};
+    return probeOk(cudaFuncGetAttributes(&a, kernel)) &&
+           a.binaryVersion == cc && a.ptxVersion == cc && a.numRegs > 4 && a.numRegs <= 128 &&
+           a.maxThreadsPerBlock >= 128 && a.maxDynamicSharedSizeBytes >= (int)SMEM &&
+           a.sharedSizeBytes + SMEM <= (size_t)limit;
+  };
+  return native(af2TriOut12K<half>) && (cc != 89 || native(af2TriOut12K<F8>));
+}
+#endif
 
 bool ready() {
   RelaxedCaptureGuard guard;
