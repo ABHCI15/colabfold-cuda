@@ -6067,7 +6067,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
       const std::vector<DiffQkvMcPackedW>* slab = diffQkvMcPrepareSlab(wPtrs, C, mcNOut, 4 * Wd, scB);
       if (slab && (int)slab->size() == tc.nblocks) {
-        if (capturingNow() || roomFor(scB, { "dt.qkvmc" })) {
+        const std::string qkvKey = SCRATCH_NS ? (std::string(SCRATCH_NS) + "dt.qkvmc") : std::string("dt.qkvmc");
+        const auto itWork = SCRATCH.find(qkvKey);
+        const bool workReady = capturingNow()
+            ? (itWork != SCRATCH.end() && itWork->second.first != nullptr && itWork->second.second >= scB)
+            : roomFor(scB, { "dt.qkvmc" });
+        if (workReady) {
           unsigned char* work = scratch<unsigned char>("dt.qkvmc", scB, false);
           if (work) {
             mcQkvSlab = slab;
