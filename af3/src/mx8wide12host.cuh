@@ -174,7 +174,7 @@ inline bool ensureReadyBM96(int bit, unsigned*& ovfOut) {
   return true;
 }
 
-inline size_t smemBM96For(int C, bool withHeads) {
+inline size_t smemBM96For(int C, bool withHeads, bool fuseGout = false) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return withHeads ? SMEM_BM96_256_HEADS : SMEM_BM96_256;
 #endif
@@ -182,9 +182,9 @@ inline size_t smemBM96For(int C, bool withHeads) {
   if (C == 320) return SMEM_BM96_320;
 #endif
 #if LF_MXFP8_WIDE_BM96_384_SM12
-  if (C == 384) return SMEM_BM96_384;
+  if (C == 384) return fuseGout ? SMEM_BM96_384_GOUT : SMEM_BM96_384;
 #endif
-  (void)withHeads;
+  (void)withHeads; (void)fuseGout;
   return SIZE_MAX;
 }
 
@@ -260,9 +260,18 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   const float* of = W(pre + ".inputLayerNormOffset");
 
 #if LF_MXFP8_WIDE_BM96_384_SM12 && LF_MXFP8_WIDE_BM96_SM12
-  if (C == 384 && (I <= 768 || rows >= MIN_ROWS_BM96_384_WIDE) && canBM96(rows, 384)) {
+  if (C == 384 && (I <= 768 || rows >= MIN_ROWS_BM96_384_WIDE) && canBM96(rows, 384) &&
+      sc && of && (((uintptr_t)sc | (uintptr_t)of) & 15u) == 0 &&
+      rows <= SIZE_MAX / ((size_t)C * sizeof(P16))) {
+    bool overlapOk = true;
+    if (x != dst) {
+      const size_t bytes = rows * (size_t)C * sizeof(P16);
+      const uintptr_t x0 = reinterpret_cast<uintptr_t>(x), x1 = x0 + bytes;
+      const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst), d1 = d0 + bytes;
+      overlapOk = !(x1 < x0 || d1 < d0 || (x0 < d1 && d0 < x1));
+    }
     unsigned* ovfB = nullptr;
-    if (ensureReadyBM96(BM96_1P_384_BIT, ovfB)) {
+    if (overlapOk && ensureReadyBM96(BM96_1P_384_BIT, ovfB)) {
       const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovfB);
       if (p && launch1PBM96(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, rows, C, I, ovfB, STREAM)) {
         CK(cudaGetLastError());
@@ -363,7 +372,7 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
       rows > (size_t)UINT32_MAX) return false;
   if (!canBM96(rows, C)) return false;
   const bool needHeadsSmem = (C == 256) && (LF_GOUT_MX8WIDE_HEADS_SM12 != 0);
-  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(smemBM96For(C, needHeadsSmem))) return false;
+  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(smemBM96For(C, needHeadsSmem, true))) return false;
   if (lenW(attPre + ".outputProjection") != (size_t)C * (size_t)C) return false;
   if (lenW(trPre + ".transition1") != (size_t)C * 2 * (size_t)I ||
       lenW(trPre + ".transition2") != (size_t)I * (size_t)C ||

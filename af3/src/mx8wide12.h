@@ -65,6 +65,7 @@ inline constexpr size_t SMEM_BM96_320       = 63200; // BM=96, 6x2=12w, NST=3 (1
 #endif
 #if LF_MXFP8_WIDE_BM96_384_SM12 && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
 inline constexpr size_t SMEM_BM96_384          = 81824;  // BM=96, 6x2=12w, NST=3, 2-tile bank-free sAcc stash (1 CTA/SM, 0 B spills)
+inline constexpr size_t SMEM_BM96_384_GOUT     = 94112;  // FUSE_GOUT=true: 4-tile sAcc stash (-8 regs headroom for CUDA 12.9/13.5 0 B spills)
 inline constexpr size_t MIN_ROWS_BM96_384_WIDE = 144000; // n >= 380 for C=384 I > 768 (avoids flat L=300 vs 2P; wins 9-10/10 at L>=400)
 #endif
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)

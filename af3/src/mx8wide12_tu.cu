@@ -2602,12 +2602,15 @@ mx8WideBM96K(const __grid_constant__ CUtensorMap tmWout,
 
 #if LF_MXFP8_WIDE_BM96_384_SM12
 // 1-CTA/SM BM=96 NW=12 (384 th) single-pass + optional fused GridCol Out for C=384 (OpenDDE trunk & refiner).
-// Keeps 22 of 24 W2 accumulator tiles in registers (88 regs) and stashes the last 2 tiles in bank-conflict-free
-// SMEM sAcc (12,288 B) so both standalone and FUSE_GOUT compile at 0 B stack / 0 B spills (168 regs, 81,824 B SMEM).
+// Keeps 22 (standalone) or 20 (FUSE_GOUT) of 24 W2 accumulator tiles in registers and stashes the tail tiles in
+// bank-conflict-free SMEM sAcc (12,288 B / 24,576 B) so both variants compile at 0 B stack / 0 B spills with
+// comfortable register headroom across CUDA 12.9 and CUDA 13.5 (81,824 B / 94,112 B SMEM <= 101,376 B).
+template <bool FUSE_GOUT>
 struct CfgBM96_384 {
   static constexpr int C = 384, BM = 96, WM_W = 6, NW = 12, NTH = 384, RM = 16, NST = 3;
   static constexpr int KC = 6, K32 = 12, N8 = 48;
-  static constexpr int W1_STG = 4096, W2_STG = 8192, W2_NTILES = 3, NT_W2 = 24, STASH_WT = 2, NT_REG = 22;
+  static constexpr int W1_STG = 4096, W2_STG = 8192, W2_NTILES = 3, NT_W2 = 24;
+  static constexpr int STASH_WT = FUSE_GOUT ? 4 : 2, NT_REG = NT_W2 - STASH_WT;
   static constexpr int TILES_PER_CH = KC + W2_NTILES;
   static constexpr size_t OFF_W    = 0;
   static constexpr size_t OFF_SX   = (size_t)NST * W2_STG;                               // 24,576
@@ -2617,13 +2620,14 @@ struct CfgBM96_384 {
   static constexpr size_t OFF_B1   = (OFF_SFH + (size_t)BM * 2 + 15u) & ~size_t(15);     // 68,928
   static constexpr size_t OFF_B2   = OFF_B1 + (size_t)(2 * NST) * 8u;                    // 68,976
   static constexpr size_t OFF_SACC = (OFF_B2 + (size_t)(2 * NST) * 8u + 15u) & ~size_t(15); // 69,024
-  static constexpr size_t SACC_BYTES = (size_t)STASH_WT * 4u * (size_t)NTH * sizeof(float); // 12,288
-  static constexpr size_t SMEM     = OFF_SACC + SACC_BYTES + 512u;                       // 81,824
+  static constexpr size_t SACC_BYTES = (size_t)STASH_WT * 4u * (size_t)NTH * sizeof(float); // 12,288 / 24,576
+  static constexpr size_t SMEM     = OFF_SACC + SACC_BYTES + 512u;                       // 81,824 / 94,112
   static_assert((OFF_W & 511u) == 0 && (W2_STG & 511u) == 0 && (OFF_SX & 511u) == 0, "SWIZZLE_64B 512B alignment");
   static_assert((size_t)NW * 16 * 32 * 4 <= OFF_SX, "Ys epilogue fits in dead sW");
   static_assert((size_t)WM_W * K32 * 32 * 16 == OFF_SH - OFF_SX, "Phase 1 xaSm fits sX");
   static_assert((size_t)WM_W * KC * 32 * 2 <= OFF_SFX - OFF_SH, "Phase 1 sfaSm fits sH");
-  static_assert(SMEM == SMEM_BM96_384 && SMEM <= 101376u, "SMEM_BM96_384 mismatch");
+  static_assert((STASH_WT & 1) == 0 && NT_REG > 0 && NT_REG < NT_W2, "even STASH_WT keeps tile pairs aligned");
+  static_assert(SMEM == (FUSE_GOUT ? SMEM_BM96_384_GOUT : SMEM_BM96_384) && SMEM <= 101376u, "SMEM_BM96_384 mismatch");
 };
 
 template <bool FUSE_GOUT>
@@ -2638,7 +2642,7 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
                  const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                  size_t rows, int I, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
-  using G = CfgBM96_384;
+  using G = CfgBM96_384<FUSE_GOUT>;
   constexpr int C = G::C, BM = G::BM, KC = G::KC, K32 = G::K32, N8 = G::N8;
   constexpr int NW = G::NW, NTH = G::NTH, RM = G::RM, NST = G::NST;
   constexpr int W1_STG = G::W1_STG, W2_STG = G::W2_STG, W2_NTILES = G::W2_NTILES;
@@ -2647,10 +2651,9 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
 
   extern __shared__ __align__(1024) uint8_t smraw[];
   const uint32_t s0 = su(smraw), pad = (512u - (s0 & 511u)) & 511u, sbase = s0 + pad;
-  uint8_t* sg = smraw + pad;
-  const uint32_t bars2 = sbase + (uint32_t)G::OFF_B2;
 
   if (threadIdx.x == 0) {
+    const uint32_t b2 = sbase + (uint32_t)G::OFF_B2;
 #pragma unroll
     for (int s = 0; s < NST; ++s) {
       if constexpr (FUSE_GOUT) {
@@ -2658,8 +2661,8 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
         mb_init(b1 + 8u * s, 1);
         mb_init(b1 + 8u * (NST + s), NW);
       }
-      mb_init(bars2 + 8u * s, 1);
-      mb_init(bars2 + 8u * (NST + s), NW);
+      mb_init(b2 + 8u * s, 1);
+      mb_init(b2 + 8u * (NST + s), NW);
     }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
@@ -2672,6 +2675,7 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
   };
 
   if constexpr (FUSE_GOUT) {
+    uint8_t* sg = smraw + ((512u - (su(smraw) & 511u)) & 511u);
     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int wm = warp >> 1, wn = warp & 1;
     const size_t row0 = (size_t)blockIdx.x * (size_t)BM;
@@ -2806,12 +2810,14 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
 
   // Phase 1.5: LN + quant (isolated scope so LN params/values die before Phase 2 acc!)
   {
+    uint8_t* sg = smraw + ((512u - (su(smraw) & 511u)) & 511u);
     const int nch = I / 64, totalTiles2 = nch * TILES_PER_CH;
     if (threadIdx.x == 0) {
+      const uint32_t b2 = sbase + (uint32_t)G::OFF_B2;
 #pragma unroll
       for (int s = 0; s < NST; ++s) {
         if (s < totalTiles2) {
-          const uint32_t d = sbase + (uint32_t)(s * W2_STG), fb = bars2 + (uint32_t)(8 * s);
+          const uint32_t d = sbase + (uint32_t)(s * W2_STG), fb = b2 + (uint32_t)(8 * s);
           mb_expect(fb, (uint32_t)W2_STG);
           tma2(d, &tmW1, fb, s * 64, 0);
         }
@@ -2916,37 +2922,37 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
   for (int nt = 0; nt < NT_REG; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
 
   int step = 0;
-  const int nch = I / 64;
   auto stepWait = [&]() -> int {
+    const uint32_t b2 = sbase + (uint32_t)G::OFF_B2;
     const int curS = step % NST;
     const uint32_t curPar = (uint32_t)((step / NST) & 1);
     if (threadIdx.x == 0 && step >= 1) {
       const int issStep = step - 1 + NST;
       const int issJ = issStep / TILES_PER_CH;
-      if (issJ < nch) {
+      if (issJ < (I >> 6)) {
         const int issSub = issStep - issJ * TILES_PER_CH;
         const int prvS = (step - 1) % NST;
         const uint32_t prvPar = (uint32_t)(((step - 1) / NST) & 1);
-        mb_wait(bars2 + 8u * (NST + prvS), prvPar);
-        const uint32_t d = sbase + (uint32_t)(prvS * W2_STG), fb = bars2 + (uint32_t)(8 * prvS);
+        mb_wait(b2 + 8u * (NST + prvS), prvPar);
+        const uint32_t d = sbase + (uint32_t)(prvS * W2_STG), fb = b2 + (uint32_t)(8 * prvS);
         mb_expect(fb, (uint32_t)W2_STG);
         if (issSub < KC) tma2(d, &tmW1, fb, issSub * 64, issJ * 128);
         else             tma2(d, &tmW2, fb, issJ * 64, (issSub - KC) * 128);
       }
     }
     __syncwarp();
-    mb_wait(bars2 + 8u * curS, curPar);
+    mb_wait(b2 + 8u * curS, curPar);
     return curS;
   };
   auto stepRel = [&](int s) {
     fence_async_smem();
     __syncwarp();
-    if ((threadIdx.x & 31) == 0) mb_arrive(bars2 + 8u * (NST + s));
+    if ((threadIdx.x & 31) == 0) mb_arrive(sbase + (uint32_t)G::OFF_B2 + 8u * (NST + s));
     ++step;
   };
 
 #pragma unroll 1
-  for (int j = 0; j < nch; ++j) {
+  for (int j = 0; j < (I >> 6); ++j) {
     const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
     const int wm = warp >> 1, wn = warp & 1, g = lane >> 2;
     const int rA_sf = wm * RM + g + ((lane & 1) << 3);
@@ -2969,7 +2975,11 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
         const uint32_t wT = sbase + (uint32_t)(s * W2_STG);
         const uint32_t xT = sbase + (uint32_t)G::OFF_SX + (uint32_t)(kc * BM * 64);
         const uint4 sw1 = __ldg(sfW1 + ((j * KC + kc) * 2 + wn) * 8 + g);
-        const uint32_t sA0 = (uint32_t)reinterpret_cast<const uint16_t*>(sg + G::OFF_SFX)[kc * BM + rA_sf];
+        uint32_t sA0;
+        {
+          const uint32_t sfAddr = sbase + (uint32_t)G::OFF_SFX + (uint32_t)((kc * BM + rA_sf) * 2);
+          asm volatile("ld.shared.u16 %0, [%1];\n" : "=r"(sA0) : "r"(sfAddr));
+        }
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
           uint32_t aReg[4], b[4];
@@ -2990,6 +3000,7 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
         stepRel(s);
       }
 
+      uint8_t* sg = smraw + ((512u - (su(smraw) & 511u)) & 511u);
       uint8_t*  sH_p = sg + G::OFF_SH;
       uint16_t* sSfH = reinterpret_cast<uint16_t*>(sg + G::OFF_SFH);
       const int rl0 = wm * RM + g, rl1 = rl0 + 8, t = lane & 3;
@@ -3047,8 +3058,11 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
       else              asm volatile("barrier.cta.sync 6, 64;\n" ::: "memory");
     };
     pairBar();
-    uint32_t hReg0[4], hReg1[4];
-    const uint32_t sH_sf0 = (uint32_t)reinterpret_cast<const uint16_t*>(sg + G::OFF_SFH)[rA_sf];
+    uint32_t hReg0[4], hReg1[4], sH_sf0;
+    {
+      const uint32_t sfAddr = sbase + (uint32_t)G::OFF_SFH + (uint32_t)(rA_sf * 2);
+      asm volatile("ld.shared.u16 %0, [%1];\n" : "=r"(sH_sf0) : "r"(sfAddr));
+    }
     const uint32_t sH_u = sbase + (uint32_t)G::OFF_SH;
     ldsm4(hReg0, sH_u + offA(0));
     ldsm4(hReg1, sH_u + offA(1));
@@ -3067,6 +3081,7 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
         ldsm4(b0, wT + offB(wn * 64 + p * 16, 0, lane));
         ldsm4(b1, wT + offB(wn * 64 + p * 16, 1, lane));
         if (nt0 >= NT_REG) {
+          uint8_t* sg = smraw + ((512u - (su(smraw) & 511u)) & 511u);
           float* sAcc = reinterpret_cast<float*>(sg + G::OFF_SACC);
           const int tid = (int)threadIdx.x;
           const int st = nt0 - NT_REG;
@@ -3096,6 +3111,7 @@ mx8WideBM96_384K(const __grid_constant__ CUtensorMap tmWout,
 
   // Phase 3: Residual epilogue (Ys in dead sW [0..24,576))
   __syncthreads();
+  uint8_t* sg = smraw + ((512u - (su(smraw) & 511u)) & 511u);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wm = warp >> 1, wn = warp & 1;
   const size_t row0 = (size_t)blockIdx.x * (size_t)BM;
@@ -3162,11 +3178,11 @@ int readyBM96Mask() {
   if (cudaGetDevice(&dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-      maj != 12 || (min != 0 && min != 1) || maxSmem <= 0) {
+      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return 0;
   }
+  if (maj != 12 || (min != 0 && min != 1) || maxSmem <= 0) return 0;
   int mask = 0;
 #if LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12
   if (min == 0) {
@@ -3209,10 +3225,12 @@ int readyBM96Mask() {
     auto prepHard = [&](auto k, size_t bytes) -> bool {
       if (bytes > maxSm) return false;
       cudaFuncAttributes a{};
-      if (cudaFuncGetAttributes(&a, k) != cudaSuccess ||
-          a.binaryVersion != targetBin || a.ptxVersion < 120 || a.numRegs <= 4 ||
-          a.maxThreadsPerBlock < 384 || (size_t)a.sharedSizeBytes + bytes > maxSm) {
+      if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
         (void)cudaGetLastError();
+        return false;
+      }
+      if (a.binaryVersion != targetBin || a.ptxVersion < 120 || a.numRegs <= 4 ||
+          a.maxThreadsPerBlock < 384 || (size_t)a.sharedSizeBytes + bytes > maxSm) {
         return false;
       }
       {
@@ -3224,17 +3242,17 @@ int readyBM96Mask() {
         }
       }
       int resident = 0;
-      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, k, 384, bytes) != cudaSuccess || resident < 1) {
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, k, 384, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
       }
-      return true;
+      return resident >= 1;
     };
 #if LF_MXFP8_WIDE_BM96_SM12
     if (prepHard(mx8WideBM96_384K<false>, SMEM_BM96_384)) mask |= BM96_1P_384_BIT;
 #endif
 #if LF_GOUT_MX8WIDE_SM12
-    if (prepHard(mx8WideBM96_384K<true>, SMEM_BM96_384)) mask |= BM96_GOUT_384_BIT;
+    if (prepHard(mx8WideBM96_384K<true>, SMEM_BM96_384_GOUT)) mask |= BM96_GOUT_384_BIT;
 #endif
   }
 #endif
@@ -3378,7 +3396,7 @@ bool launchGoutWide(int C, const CUtensorMap* tmWout, const uint4* sfWout,
 #endif
 #if LF_MXFP8_WIDE_BM96_384_SM12
   if (C == 384) {
-    mx8WideBM96_384K<true><<<(unsigned)blocks, 384, SMEM_BM96_384, stream>>>(
+    mx8WideBM96_384K<true><<<(unsigned)blocks, 384, SMEM_BM96_384_GOUT, stream>>>(
         *tmWout, tmW1, tmW2, sfWout, sf1, sf2, gp, pp, pp, lnScale, lnOffset,
         rows, I, ovf);
     return true;
