@@ -10,6 +10,8 @@
 
 namespace triattn128sm12 {
 
+static bool MODEL = false;   // (the job's model is in LF_TRIATTN128_SM12; af3.cu sets it by the model's own name)
+
 inline bool isExcludedPrefix(const std::string& pre) {
   return pre.compare(0, 11, "confidence.") == 0 ||
          pre.compare(0, 14, "ddeConfidence.") == 0 ||
@@ -94,7 +96,7 @@ inline const Packed* getPacked(
 inline bool canTryFused(const std::string& pre, int n) {
   if (!PAIR16 || LF_PAIR_FP16 || n < 256 || n > 16383 || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Tensor() || !fp8Attn()) return false;
-  return fusedAllowed(lfmath::allowApprox(), MXFP8_MODEL) && !isExcludedPrefix(pre) && fitsSmem(SMEM_ATTN);
+  return MODEL && fusedAllowed(lfmath::allowApprox(), MXFP8_MODEL) && !isExcludedPrefix(pre) && fitsSmem(SMEM_ATTN);
 }
 
 inline bool runFused(
