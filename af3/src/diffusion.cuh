@@ -4663,6 +4663,11 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 #ifndef LF_TOKW8_OB0_B78
 #define LF_TOKW8_OB0_B78 0
 #endif
+// Mol-1's denoiser with --approx on Hopper, after ZUGO's list, off until scored: 1 the 256-channel rotation of the QKV input,
+// 2 the all-byte token attention (tokw8), 4 16-bit Q and K in the middle of the noise schedule (blocks 7 and 8 beside 2, else 6 to 11).
+#ifndef LF_MOL1_DIFF
+#define LF_MOL1_DIFF 0
+#endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
 namespace diffqk {
 inline LF_TLS bool model = false;

@@ -832,19 +832,20 @@ static int foldMain(int argc, char** argv) {
 #define LF_IF2_HACC 0
 #endif
     tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
-    tokw8::MODEL_ON = m == "protenix2" || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
+    tokw8::MODEL_ON = m == "protenix2" || ((LF_MOL1_DIFF & 2) && m == "mol1") || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
 #if LF_QKV_HAD256 == 2
-    QKV_HAD256_MODEL = m == "openbind0";
+    QKV_HAD256_MODEL = m == "openbind0" || ((LF_MOL1_DIFF & 1) && m == "mol1" && lfmath::allowApprox());
 #endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-    diffqk::ob0Tokw8 = LF_TOKW8_OB0_B78 && LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 &&
-                        CUDART_VERSION >= 12040 && m == "openbind0";
+    diffqk::ob0Tokw8 = LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 && CUDART_VERSION >= 12040 &&
+                       ((LF_TOKW8_OB0_B78 && m == "openbind0") || ((LF_MOL1_DIFF & 6) == 6 && m == "mol1"));
     tokw8::MODEL_ON = tokw8::MODEL_ON || diffqk::ob0Tokw8;
     diffqk::model = diffqk::ob0Tokw8 ||
                     ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
-                    ((LF_DIFF_QK16_WIN & 2) && m == "openbind0" && lfmath::allowApprox());
-    diffqk::blkLo = (m == "openbind0") ? 7 : 6;
-    diffqk::blkHi = (m == "openbind0") ? 9 : 12;
+                    ((LF_DIFF_QK16_WIN & 2) && m == "openbind0" && lfmath::allowApprox()) ||
+                    ((LF_MOL1_DIFF & 6) == 4 && m == "mol1" && lfmath::allowApprox());
+    diffqk::blkLo = (m == "openbind0" || diffqk::ob0Tokw8) ? 7 : 6;
+    diffqk::blkHi = (m == "openbind0" || diffqk::ob0Tokw8) ? 9 : 12;
 #endif
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
