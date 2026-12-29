@@ -40,8 +40,12 @@ inline void validateJobInputs(int T, int N) {
 }
 
 inline void validateMsaInputs(int T, int S, int nValidRows) {
-  if (T <= 0 || S <= 0 || S > INT_MAX / 32 || nValidRows <= 0 || nValidRows > S ||
-      (size_t)S > SIZE_MAX / (size_t)T || (size_t)S * (size_t)T > (size_t)INT_MAX / 128) {
+  if (T <= 0 || T > INT_MAX / 32 || S <= 0 || S > INT_MAX / 32 || nValidRows <= 0 || nValidRows > S) {
+    lfFailJob("BioEmu2: invalid MSA geometry (T=" + std::to_string(T) + " S=" + std::to_string(S) +
+              " n_valid_rows=" + std::to_string(nValidRows) + ")");
+  }
+  const size_t Tp = ((size_t)T + 7u) & ~size_t(7u);
+  if ((size_t)S > (size_t)INT_MAX / Tp) {
     lfFailJob("BioEmu2: invalid MSA geometry (T=" + std::to_string(T) + " S=" + std::to_string(S) +
               " n_valid_rows=" + std::to_string(nValidRows) + ")");
   }
@@ -56,14 +60,19 @@ inline void validateMsaInputs(int T, int S, int nValidRows) {
   checkEntry("has_deletion", 'i');
   checkEntry("msa_paired", 'i');
   checkEntry("deletion_value", 't');
+  const int* msa = M.i("msa");
+  for (size_t k = 0; k < st; ++k) {
+    if (msa[k] < 0 || msa[k] >= 33)
+      lfFailJob("BioEmu2: msa[" + std::to_string(k) + "]=" + std::to_string(msa[k]) + " is outside [0, 33)");
+  }
 }
 
 // the row maps of `samples` stacked samples: each atom to its token's conditioning row (padding to zero row T), each
 // token to its own
-struct RowMaps { int samples = 0; int* atomTok = nullptr; int* tok = nullptr; bool canonicalAtomTok = false; };
+struct RowMaps { int samples = 0; int T = 0; int N = 0; int* atomTok = nullptr; int* tok = nullptr; bool canonicalAtomTok = false; };
 inline RowMaps ROW_MAPS;
 inline const RowMaps& rowMaps(int samples, int T, int N) {
-  if (ROW_MAPS.samples == samples && ROW_MAPS.atomTok) return ROW_MAPS;
+  if (ROW_MAPS.samples == samples && ROW_MAPS.T == T && ROW_MAPS.N == N && ROW_MAPS.atomTok) return ROW_MAPS;
   validateJobInputs(T, N);
   const int* tok = M.i("token_idx_at_atom");
   const int* pad = M.i("atom_pad_mask");
@@ -89,7 +98,7 @@ inline const RowMaps& rowMaps(int samples, int T, int N) {
     CK(cudaFree(oldA));
     CK(cudaFree(oldT));
   }
-  ROW_MAPS = {samples, upload(a.data(), a.size()), upload(t.data(), t.size()), canonical};
+  ROW_MAPS = {samples, T, N, upload(a.data(), a.size()), upload(t.data(), t.size()), canonical};
   return ROW_MAPS;
 }
 inline void forgetRowMaps() {

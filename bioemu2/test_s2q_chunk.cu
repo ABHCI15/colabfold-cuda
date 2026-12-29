@@ -388,7 +388,7 @@ static bool runTestCase(const TestCfg& cfg) {
 }
 
 template <class Fn>
-static bool expectJobFail(const char* label, Fn&& fn) {
+static bool expectJobFail(const char* label, Fn&& fn, const char* expectSubstr = nullptr) {
   struct ThrowGuard {
     bool prev;
     ThrowGuard() : prev(lfdone::failThrows) { lfdone::failThrows = true; }
@@ -398,7 +398,12 @@ static bool expectJobFail(const char* label, Fn&& fn) {
     fn();
     printf("FAIL negative test did not throw JobFailure: %s\n", label);
     return false;
-  } catch (const JobFailure&) {
+  } catch (const JobFailure& e) {
+    if (expectSubstr && std::strstr(e.what(), expectSubstr) == nullptr) {
+      printf("FAIL negative test wrong JobFailure message (%s): got '%s', want '%s'\n",
+             label, e.what(), expectSubstr);
+      return false;
+    }
     return true;
   }
 }
@@ -560,25 +565,29 @@ int main() {
     });
     // validateJobInputs checks (B1/M3/M4/m3): integer inputs have kind=='i' (matching bioemu2_export.h).
     // Supply full N=33 entries so ONLY 33 % WQ != 0 fails the alignment test!
-    const int Ncap = 33, Nvalid = 32, Tbad = 4;
-    std::vector<int> hIdx(Ncap * 3 + Tbad * 2);
+    const int Ncap = 33, Nvalid = 32, Tbad = 4, Smsa = 6;
+    const size_t stLen = (size_t)Smsa * (size_t)Tbad;
+    std::vector<int> hIdx(Ncap * 3 + Tbad * 2 + stLen);
     int* tok = hIdx.data();
     int* pad = tok + Ncap;
     int* amask = pad + Ncap;
     int* cen = amask + Ncap;
     int* tpad = cen + Tbad;
+    int* msaArr = tpad + Tbad;
     for (int i = 0; i < Ncap; ++i) { tok[i] = i % Tbad; pad[i] = 1; amask[i] = 1; }
     for (int t = 0; t < Tbad; ++t) { cen[t] = t; tpad[t] = 1; }
+    for (size_t k = 0; k < stLen; ++k) msaArr[k] = (int)(k % 33);
+    msaArr[stLen - 1] = 32;  // max valid MSA residue class [0, 33)
     Segment iseg{};
     iseg.data = reinterpret_cast<const float*>(hIdx.data());
     iseg.bytes = hIdx.size() * sizeof(int);
     const int segId = (int)M.segs.size();
     M.segs.push_back(std::move(iseg));
     M.index["token_idx_at_atom"] = Entry{'i', 0, (size_t)Ncap, 0.0, segId, 0, -1};
-    M.index["atom_pad_mask"] = Entry{'i', (size_t)Ncap, (size_t)Ncap, 0.0, segId, (size_t)Ncap * 4, -1};
-    M.index["atom_mask"] = Entry{'i', (size_t)2 * Ncap, (size_t)Ncap, 0.0, segId, (size_t)2 * Ncap * 4, -1};
-    M.index["token_center_atom_index"] = Entry{'i', (size_t)3 * Ncap, (size_t)Tbad, 0.0, segId, (size_t)3 * Ncap * 4, -1};
-    M.index["token_pad_mask"] = Entry{'i', (size_t)3 * Ncap + Tbad, (size_t)Tbad, 0.0, segId, ((size_t)3 * Ncap + Tbad) * 4, -1};
+    M.index["atom_pad_mask"] = Entry{'i', (size_t)Ncap, (size_t)Ncap, 0.0, segId, (size_t)Ncap, -1};
+    M.index["atom_mask"] = Entry{'i', (size_t)2 * Ncap, (size_t)Ncap, 0.0, segId, (size_t)2 * Ncap, -1};
+    M.index["token_center_atom_index"] = Entry{'i', (size_t)3 * Ncap, (size_t)Tbad, 0.0, segId, (size_t)3 * Ncap, -1};
+    M.index["token_pad_mask"] = Entry{'i', (size_t)3 * Ncap + Tbad, (size_t)Tbad, 0.0, segId, (size_t)3 * Ncap + Tbad, -1};
     validateJobInputs(Tbad, Nvalid);  // valid baseline
     M.index["token_idx_at_atom"].kind = 't';
     negOk &= expectJobFail("wrong kind 't' on integer token_idx_at_atom", [&] { validateJobInputs(Tbad, Nvalid); });
@@ -599,19 +608,57 @@ int main() {
     cen[0] = 0; pad[0] = 0;
     negOk &= expectJobFail("padding centre", [&] { validateJobInputs(Tbad, Nvalid); });
     pad[0] = 1;
-    // M4: validateMsaInputs positive & negative checks
-    const int Smsa = 6;
-    const size_t stLen = (size_t)Smsa * (size_t)Tbad;
-    M.index["msa"] = Entry{'i', 0, stLen, 0.0, segId, 0, -1};
+    // RowMaps (samples, T, N) cache invalidation check
+    {
+      forgetRowMaps();
+      const RowMaps& rm1 = rowMaps(1, Tbad, Nvalid);
+      negOk &= (rm1.samples == 1 && rm1.T == Tbad && rm1.N == Nvalid && rm1.atomTok != nullptr);
+      // Rebuild with a smaller T (same samples=1 and N=Nvalid) must invalidate the cached RowMaps
+      for (int i = 0; i < Nvalid; ++i) tok[i] = i % 2;
+      const RowMaps& rm2 = rowMaps(1, 2, Nvalid);
+      negOk &= (rm2.samples == 1 && rm2.T == 2 && rm2.N == Nvalid && rm2.atomTok != nullptr);
+      for (int i = 0; i < Ncap; ++i) tok[i] = i % Tbad;
+      forgetRowMaps();
+    }
+    // M4: validateMsaInputs positive & negative checks (including msa element range [0, 33) and S*Tp <= INT_MAX bound)
+    const size_t msaOff = (size_t)(Ncap * 3 + Tbad * 2);
+    M.index["msa"] = Entry{'i', msaOff, stLen, 0.0, segId, msaOff, -1};
     M.index["has_deletion"] = Entry{'i', 0, stLen, 0.0, segId, 0, -1};
     M.index["msa_paired"] = Entry{'i', 0, stLen, 0.0, segId, 0, -1};
     M.index["deletion_value"] = Entry{'t', 0, stLen, 0.0, segId, 0, -1};
-    validateMsaInputs(Tbad, Smsa, 4);  // valid baseline
-    negOk &= expectJobFail("MSA S <= 0", [&] { validateMsaInputs(Tbad, 0, 1); });
-    negOk &= expectJobFail("MSA S > INT_MAX/32", [&] { validateMsaInputs(1, INT_MAX / 32 + 1, 1); });
-    negOk &= expectJobFail("MSA nValidRows <= 0", [&] { validateMsaInputs(Tbad, Smsa, 0); });
-    negOk &= expectJobFail("MSA nValidRows > S", [&] { validateMsaInputs(Tbad, Smsa, Smsa + 1); });
-    negOk &= expectJobFail("MSA S*T > INT_MAX/128", [&] { validateMsaInputs(1024, (INT_MAX / 128) / 1024 + 1, 1); });
+    validateMsaInputs(Tbad, Smsa, 4);  // valid baseline (includes class 32)
+    msaArr[0] = -1;
+    negOk &= expectJobFail("MSA element < 0", [&] { validateMsaInputs(Tbad, Smsa, 4); }, "outside [0, 33)");
+    msaArr[0] = 33;
+    negOk &= expectJobFail("MSA element >= 33", [&] { validateMsaInputs(Tbad, Smsa, 4); }, "outside [0, 33)");
+    msaArr[0] = 0;
+    negOk &= expectJobFail("MSA S <= 0", [&] { validateMsaInputs(Tbad, 0, 1); }, "invalid MSA geometry");
+    negOk &= expectJobFail("MSA T > INT_MAX/32", [&] { validateMsaInputs(INT_MAX / 32 + 1, 1, 1); }, "invalid MSA geometry");
+    negOk &= expectJobFail("MSA S > INT_MAX/32", [&] { validateMsaInputs(1, INT_MAX / 32 + 1, 1); }, "invalid MSA geometry");
+    negOk &= expectJobFail("MSA nValidRows <= 0", [&] { validateMsaInputs(Tbad, Smsa, 0); }, "invalid MSA geometry");
+    negOk &= expectJobFail("MSA nValidRows > S", [&] { validateMsaInputs(Tbad, Smsa, Smsa + 1); }, "invalid MSA geometry");
+    negOk &= expectJobFail("MSA S*Tp > INT_MAX (padded)", [&] { validateMsaInputs(1025, INT_MAX / 1032 + 1, 1); }, "invalid MSA geometry");
+    // Deep valid MSA (S=12285, T=1366 -> S*T=16,781,310 > INT_MAX/128, S*Tp=16,805,880 <= INT_MAX) must pass!
+    {
+      const int Tdeep = 1366, Sdeep = 12285;
+      const size_t deepLen = (size_t)Sdeep * (size_t)Tdeep;
+      std::vector<int> hDeep(deepLen, 0);
+      Segment dseg{};
+      dseg.data = reinterpret_cast<const float*>(hDeep.data());
+      dseg.bytes = hDeep.size() * sizeof(int);
+      const int dSegId = (int)M.segs.size();
+      M.segs.push_back(std::move(dseg));
+      M.index["msa"] = Entry{'i', 0, deepLen, 0.0, dSegId, 0, -1};
+      M.index["has_deletion"] = Entry{'i', 0, deepLen, 0.0, dSegId, 0, -1};
+      M.index["msa_paired"] = Entry{'i', 0, deepLen, 0.0, dSegId, 0, -1};
+      M.index["deletion_value"] = Entry{'t', 0, deepLen, 0.0, dSegId, 0, -1};
+      validateMsaInputs(Tdeep, Sdeep, Sdeep);
+      M.segs.pop_back();
+      M.index["msa"] = Entry{'i', msaOff, stLen, 0.0, segId, msaOff, -1};
+      M.index["has_deletion"] = Entry{'i', 0, stLen, 0.0, segId, 0, -1};
+      M.index["msa_paired"] = Entry{'i', 0, stLen, 0.0, segId, 0, -1};
+      M.index["deletion_value"] = Entry{'t', 0, stLen, 0.0, segId, 0, -1};
+    }
     M.index["msa"].kind = 't';
     negOk &= expectJobFail("MSA wrong kind on msa", [&] { validateMsaInputs(Tbad, Smsa, 4); });
     M.index["msa"].kind = 'i';
