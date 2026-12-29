@@ -3168,6 +3168,9 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_TIN8 = {};
         tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
+#if LF_TOUTW90_TIN8
+        toutw90::FUSE_TIN8 = {};
+#endif
         toutw90::WIDE_T2_E8_PTR = nullptr;
         tin90::LNH = {};
         SLOT_CAPTURED.clear();

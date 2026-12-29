@@ -6027,8 +6027,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
 #endif
         if (liveIn > 0 && liveIn <= C && (liveIn & 31) == 0) {
-          const half* wTilesIn = triInGemmWeights(inPre, C);
           const bool okAlloc = !capturingNow();
+          // getPackedW40K checks the cache first. A capture miss must not
+          // allocate the source tiles just to decline the fused launch.
+          const half* wTilesIn = okAlloc ? triInGemmWeights(inPre, C) : nullptr;
           const auto w40In = tinw90::getPackedW40K<320>(wTilesIn, inPre, okAlloc);
           if (w40In.first && w40In.second) {
             toutw90::FUSE_TIN8 = { true, false, C, n, np8, liveIn, slotsIn,
