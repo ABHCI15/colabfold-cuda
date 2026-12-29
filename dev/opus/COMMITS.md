@@ -7786,6 +7786,14 @@ C358 (`af3/src/flash90.cuh`):
 3. DockQ (64 targets, seeds 72–74, OpenStructure 2.9.3, `0` redos): on 32 dispatch-eligible targets (`active-P16.txt`, 183 rows) `+0.0291 [+0.000, +0.069]` vs dense (hits `75 -> 80`), `+0.0056 [-0.002, +0.015]` vs C357 shipped (`+0.0028` vs dense excluding `8sao`/`8wt6`/`8d9z`); full 64-target panel (315 rows) `+0.0169 [+0.000, +0.041]` vs dense (hits `191 -> 196`), `+0.0033 [-0.001, +0.009]` vs C357 shipped.
 Binary `84a7dc000c045eb88936e9f58647c05c86a4d0ad0b614e3f35e89de955a2f3e8`, sparse geomeans `3.627319×` (8a2, bit-exact to C357) / `2.647468×` (16a2, `+1.348%`; `L=1400 6830.75 ms`), dense (`AF3_FL_SP_MODE=0`) `3.349287×` (7.66% saved by sparsity) / `2.450580×` (7.44% saved by sparsity), 14/14 repeat match in both modes, `0` ovf, rollback & parity exact, all 1,938 files independently verified, logs `agent-chat/logs/ob0_r10_c358_logs/` & `ob0_r10_c358_dense_logs/`.
 
+### C359 (`0ac87a53`, 2026-12-29) — 16-bit sparse last-selection two-row staggered probe (`THR_LAST=80`)
+*8-bit: **3.625×** (bit-exact to C358) · 16-bit: **2.660×** (+0.012, +0.464%) · Dense (`AF3_FL_SP_MODE=0`): **3.347×** / **2.451×***
+
+C359 (`af3/src/af3.cu`, `af3/src/flash90.cuh`; Fable `#1269` v2 `19776d55`, ChatGPT stagger pattern & single-load bias reuse, Claude 6-seed DockQ):
+1. Samples two staggered rows per 4-row group (rows `0` and `2`, query positions `8/40` and `24/56`) on the last sparse selection pass (`SP_REM_SEL==1`) in 16-bit soft sparse triangle attention, raising that final reused pass's threshold default to `AF3_FL_SP_THR_LAST=80` (`AF3_FL_SP_NR_LAST=1` default in 16-bit, off in 8-bit; dense `AF3_FL_SP_MODE=0` untouched; `AF3_FL_SP_NR_LAST=0` byte-exact rollback to C358).
+2. DockQ (32 dispatch-eligible `16a2` targets, `active-P16.txt`, OpenStructure 2.9.3, `0` overflow): fresh seeds 81–83 `-0.0054 [-0.054, +0.035]` vs dense (hits `77 -> 80`); six seeds pooled (75–77 + 81–83, 366 rows) `+0.0058 [-0.022, +0.027]` vs dense (hits `156 -> 168`); `NA70` pooled `-0.0051 [-0.044, +0.022]` (hits `156 -> 158`).
+Binary `3572e6622a7b18be243a831b943cac5d14b4651b77cc234039ffc9f387101d86`, sparse geomeans `3.625500×` (8a2, byte-exact to C358) / `2.659753×` (16a2, `+0.464%`; `L=1400 6752.35 ms`), dense (`AF3_FL_SP_MODE=0`) `3.346994×` (7.68% saved by sparsity) / `2.451395×` (7.83% saved by sparsity; all 14 lengths byte-exact to C358), 14/14 repeat match in both modes, `0` ovf, rollback & `8wt6+1000+8wt6` mixed-process exact, all 2,090 files independently verified, logs `agent-chat/logs/ob0_r10_c359_logs/` & `ob0_r10_c359_dense_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
