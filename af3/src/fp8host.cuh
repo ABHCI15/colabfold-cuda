@@ -119,9 +119,32 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
 }
 // the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
 // (whole block, RTX PRO 4000: +0.9% at 208 to 224 tokens, level at 232 and 240, -0.7% at 256, -1.7% at 263, -2.4% at 400, -2.9% at 1,000)
+inline size_t deviceL2Bytes() {
+  static LF_TLS size_t l2 = 0;
+  if (!l2) {
+    int dev = 0, sz = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sz, cudaDevAttrL2CacheSize, dev) == cudaSuccess && sz > 0)
+      l2 = (size_t)sz;
+    else
+      l2 = 64u << 20;
+  }
+  return l2;
+}
+inline bool triOutG8CardOk() {
+  const int cc = ccOf();
+  return (cc == 120 && (gemm16Sms() < 114 || (LF_TRIOUT_G8_HI_SM12 && gemm16Sms() >= 170))) ||
+         (LF_TRIOUT_G8_SM89 && cc == 89);
+}
+inline bool triOutG8SizeOk(int np) {
+  if (np < 240 || (np % 16) != 0) return false;
+  // On high-SM sm_120 (170/188 SMs, 96-128 MiB L2), skip L2-resident sizes where cached t2 is cheaper than recomputing the gate.
+  if (LF_TRIOUT_G8_HI_SM12 && ccOf() == 120 && gemm16Sms() >= 170)
+    return (size_t)np * (size_t)np * 896u > deviceL2Bytes();
+  return true;
+}
 #if LF_TRI_WHOLE_FIT_FIX
 inline bool triOutG8Ready() {
-  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !((ccOf() == 120 && gemm16Sms() < 114) || (LF_TRIOUT_G8_SM89 && ccOf() == 89)) ||
+  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !triOutG8CardOk() ||
       !fitsSmem(triOutG8Smem())) return false;
   static LF_TLS int ready = -1;
   if (ready < 0) {
@@ -131,7 +154,7 @@ inline bool triOutG8Ready() {
   return ready == 1;
 }
 inline bool triOutG8CanRun(const void* pair, int np, int C) {
-  return C == 128 && np >= 240 && (np % 16) == 0 && triIn8Applies(C) &&
+  return C == 128 && triOutG8SizeOk(np) && triIn8Applies(C) &&
          (((uintptr_t)pair) & 15) == 0 && triOutG8Ready();
 }
 inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
@@ -139,7 +162,7 @@ inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
 }
 #else
 inline bool triOutG8Takes(const void* prod, const void* pair, int np, int C) {
-  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !((ccOf() == 120 && gemm16Sms() < 114) || (LF_TRIOUT_G8_SM89 && ccOf() == 89)) || C != 128 || np < 240 || np % 16 || !triIn8Applies(C) ||
+  if (!LF_TRIOUT_G8 || LF_PAIR_FP16 || !PAIR16 || !triOutG8CardOk() || C != 128 || !triOutG8SizeOk(np) || !triIn8Applies(C) ||
       !fitsSmem(triOutG8Smem()) || (((uintptr_t)prod | (uintptr_t)pair) & 15)) return false;
   static LF_TLS int ready = -1;
   if (ready < 0) {
@@ -167,17 +190,6 @@ struct FuseTinG8 {
   int n = 0, np = 0;
 };
 inline LF_TLS FuseTinG8 FUSE_TIN_G8;
-inline size_t deviceL2Bytes() {
-  static LF_TLS size_t l2 = 0;
-  if (!l2) {
-    int dev = 0, sz = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&sz, cudaDevAttrL2CacheSize, dev) == cudaSuccess && sz > 0)
-      l2 = (size_t)sz;
-    else
-      l2 = 64u << 20;
-  }
-  return l2;
-}
 inline bool toutTinG8SizeOk(int n) {
   // Fuse once 2x pair exceeds L2 (avoids L2-resident small-L overhead where unfused triIn8K already hits L2)
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
