@@ -87,6 +87,7 @@ inline void expandColumns(const signed char* q, const float* scale, __half* w, i
   }
   expandColumnsK<<<dim3((unsigned)((out + 255) / 256), (unsigned)rows), 256, 0, STREAM>>>(q, scale, w, out, g, ld, col0);
 }
+template<bool MASKED = false>
 __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x,
                        int rows, int C, float scale) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -96,14 +97,18 @@ __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ ta
     const size_t n4 = (size_t)rows * c4;
     if (t < n4) {
       const size_t r = t / c4; const int c = (int)(t - r * c4);
-      const float4 v = __ldg(reinterpret_cast<const float4*>(table + (size_t)ids[r] * C) + c);
+      const float4 v = MASKED && ids[r] == 32 ? make_float4(0, 0, 0, 0)
+          : __ldg(reinterpret_cast<const float4*>(table + (size_t)ids[r] * C) + c);
       reinterpret_cast<float4*>(x)[t] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
     }
     return;
   }
 #endif
   const size_t total = (size_t)rows * C, stride = (size_t)gridDim.x * blockDim.x;
-  for (size_t i = t; i < total; i += stride) x[i] = table[(size_t)ids[i / C] * C + i % C] * scale;
+  for (size_t i = t; i < total; i += stride) {
+    int id = ids[i / C];
+    x[i] = MASKED && id == 32 ? 0.f : table[(size_t)id * C + i % C] * scale;
+  }
 }
 __device__ __forceinline__ void storeNorm4(float* yr, int c, float a, float b, float d, float e) {
   *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, d, e);
@@ -856,8 +861,11 @@ inline void releaseHalfStorage(bool preserveAdmit) {
 // state in 0..layers-1, the residual stream after that many blocks (0 the embedding), no block past it run (cf-plm --layer)
 // earlier receives the residue rows for each preceding state before the next block overwrites them.
 inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* out, int state = -1,
-                       const std::function<void(int, const float*)>& earlier = {}, int chains = 1) {
+                       const std::function<void(int, const float*)>& earlier = {}, int chains = 1, bool oneMask = false) {
   const int N = n + 2, R = N * chains, C = t.C;
+  // Masked copies can share one projection GEMM. Ordinary FASTA records keep
+  // their single-chain GEMM dimensions for byte parity with --sequence.
+  const int groups = oneMask ? 1 : chains;
 #if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
   // Start beyond runSoftmax's warp path. h is idle until FC1 and must
   // hold one [N, 4C] half pack. biasRopeK uses a signed index per pair.
@@ -918,11 +926,12 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   esm2RopeTableK<<<blocks((size_t)N * 32), 256, 0, STREAM>>>(cosSin, N);
   const size_t rcVec = (C & 3) == 0 ? (size_t)R * (C >> 2) : (size_t)R * C;
   const size_t rFfnVec = (t.ffn & 3) == 0 ? (size_t)R * (t.ffn >> 2) : (size_t)R * t.ffn;
-#if PLM_ESM2_OPT
-  embedK<<<blocks(rcVec), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
-#else
-  embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
-#endif
+  // ESM2 token dropout zeros the mask and corrects for its observed fraction, counting BOS and EOS.
+  unsigned grid = blocks(PLM_ESM2_OPT ? rcVec : (size_t)R * C);
+  if (oneMask)
+    embedK<true><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale / (1.f - 1.f / N));
+  else
+    embedK<false><<<grid, 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
   const float one = 1.f, zero = 0.f;
   auto stateOut = [&] {      // (the residues' rows, BOS and EOS dropped)
     for (int i = 0; i < chains; ++i)
@@ -951,7 +960,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
 #line 789
     if (!attnNormReady) runLayerNorm(x, xh, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
     attnNormReady = false;
-    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
+    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, groups);
 #if LF_ESM2_FP8_ENABLED
     };
     auto attend = [&](const Fp8Layer* p, const float* sx) {
@@ -1031,11 +1040,11 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
 #endif
 #line 824
     if (!useFlash) toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
-    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
+    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, groups);
     runLayerNorm(x, xh, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")), Wf(weight("attn_out", "bias")));
-    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
+    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, groups);
     biasGeluToHalfK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), xh, R, t.ffn);
-    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
+    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, groups);
     const float* fc2Bias = Wf(weight("fc2", "bias"));
     if (l + 1 == state) {
       biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, fc2Bias, R, C);
@@ -1058,7 +1067,7 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     const size_t r3cVec = (C & 3) == 0 ? (size_t)R * 3 * (C >> 2) : (size_t)R * 3 * C;
     layerNormK<float><<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("attn_norm", "scale")), Wf(weight("attn_norm", "offset")));
     toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(xn, xh, (size_t)R * C);
-    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, chains);
+    gemmPre(xh, { weight("q", "weights"), weight("k", "weights"), weight("v", "weights") }, qkv, R, C, 3 * C, 0.f, groups);
     biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, t.layers, C), R, 3 * C);
     for (int i = 0; i < chains; ++i) {
       float* qkvChain = qkv + (size_t)i * N * 3 * C;
@@ -1074,14 +1083,14 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
       }
     }
     toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(ctx, xh, (size_t)R * C);
-    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, chains);
+    gemmPre(xh, { weight("attn_out", "weights") }, x, R, C, C, 1.f, groups);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("attn_out", "bias")), R, C);
     layerNormK<float><<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(weight("ffn_norm", "scale")), Wf(weight("ffn_norm", "offset")));
     toHalfRowsK<<<blocks(rcVec), 256, 0, STREAM>>>(xn, xh, (size_t)R * C);
-    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, chains);
+    gemmPre(xh, { weight("fc1", "weights") }, h, R, C, t.ffn, 0.f, groups);
     biasGeluK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, Wf(weight("fc1", "bias")), R, t.ffn);
     toHalfRowsK<<<blocks(rFfnVec), 256, 0, STREAM>>>(h, xh, (size_t)R * t.ffn);
-    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, chains);
+    gemmPre(xh, { weight("fc2", "weights") }, x, R, t.ffn, C, 1.f, groups);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(weight("fc2", "bias")), R, C);
     if (l + 1 == state) { stateOut(); return; }
 #endif

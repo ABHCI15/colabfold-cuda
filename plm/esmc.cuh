@@ -74,7 +74,6 @@ __global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
   fastSincosD((double)row * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
-#if LF_PLM_ESMC_SLAB_DIRECT
 __global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __restrict__ pos, int rows) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 32) return;
@@ -83,7 +82,6 @@ __global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __rest
   fastSincosD((double)pos[row] * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
-#endif
 // Fused LayerNorm(q; q_norm) + LayerNorm(k; k_norm) + RoPE(q, k) over C = heads * 64 (MAX_K = 2 * heads).
 // Lane d = 0..31 owns both h * 64 + d (step 2*h) and h * 64 + 32 + d (step 2*h + 1), so RoPE pairs stay in-lane.
 // PACK: flash's f16 row [q | k | v | gate] of 4C a position instead (packed, as esmcPackQkvgK would make it): a third
@@ -1416,13 +1414,11 @@ struct EsmcChainBatch { size_t start; int len; size_t count; };
 inline bool esmcFlash2R() {
   return !flashRegStaged() && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>());
 }
-#if LF_PLM_ESMC_SLAB_DIRECT
 inline bool esmcChainFlashReady(size_t rows, int heads, int model) {
   if (heads <= 0 || heads > 65535 || rows > (size_t)(INT32_MAX / 32u / heads)) return false;
   if (model != heads * 64 || FLASH_QLO || FLASH_QHI) return false;
   return esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
 }
-#endif
 
 // Only distinct runs partition the keys exactly as softmaxSeq does. Plan once for the whole tower.
 inline std::vector<EsmcChainBatch> esmcChainBatches(const std::vector<int>& seq, const Esmc& e) {
@@ -1491,18 +1487,14 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 #else
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false,
-                      const std::vector<EsmcChainBatch>* chainRuns = nullptr) {
+                      const std::vector<EsmcChainBatch>* chainRuns = nullptr, bool forceChainFlash = false) {
 #endif
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   if (R == 0) return;
   bool useHalf = FAST && !bf16;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
-#if LF_PLM_ESMC_SLAB_DIRECT
   const bool segmented = (LF_ESMC_CHAIN_FLASH || forceChainFlash) && chainRuns && !chainRuns->empty();
-#else
-  const bool segmented = LF_ESMC_CHAIN_FLASH && chainRuns && !chainRuns->empty();
-#endif
   const bool flashFits = esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
   const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
                          !FLASH_QLO && !FLASH_QHI && flashFits && e.heads > 0 && e.heads <= 65535 &&
@@ -1731,7 +1723,6 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 // onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm. lastState
 // below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
 // cf-plm requests EF2's fused LayerNorm rounding without writing the unused shim output.
-#if LF_PLM_ESMC_SLAB_DIRECT
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       int lastState = -1, bool singleChain = false, bool matchFold = false,
@@ -1761,6 +1752,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   if (pos) esmcRopeTablePosK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, pos, (int)R);
   else esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   const bool foldNorm = shimXn || matchFold;
+#if LF_PLM_ESMC_SLAB_DIRECT
   const bool useFc2Fuse = fp8 && (LF_ESMC_FC2_LN_FUSE != 0);
   EsmcPending pend{};
   for (int l = 0; l < e.layers; ++l) {
@@ -1801,31 +1793,6 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   }
   flushEsmcPending(pend, x);
 #else
-inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
-                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
-                      int lastState = -1, bool singleChain = false, bool matchFold = false) {
-  size_t R = e.rows; int C = e.model;
-  std::vector<EsmcChainBatch> chainRuns;
-  ESMC_ONE_CHAIN = singleChain;
-  if (!singleChain) {
-    cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
-    if (capturing == cudaStreamCaptureStatusNone && R > 0) {
-      std::vector<int> h(R);
-      CK(cudaMemcpyAsync(h.data(), seq, R * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
-      CK(cudaStreamSynchronize(STREAM));
-      ESMC_ONE_CHAIN = std::all_of(h.begin(), h.end(), [&](int v) { return v == h[0]; });
-      if (LF_ESMC_CHAIN_FLASH && !ESMC_ONE_CHAIN && FAST) chainRuns = esmcChainBatches(h, e);
-    }
-  }
-  float* x = scratch<float>("esmc.x", R * C);
-  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
-  if (!shimXn && lastState == 0) { onState(0, x); return; }
-  bool useHalf = FAST;
-  towerFp8Decide(e.layers, C, e.ffn, lastState);
-  const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
-  float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
-  esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
-  const bool foldNorm = shimXn || matchFold;
   for (int l = 0; l < e.layers; ++l) {
     if (shimXn || (matchFold && l != lastState)) {
       std::string B = "blocks/" + std::to_string(l) + "/";
@@ -1851,7 +1818,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
     onState(l, x);
     if (l == lastState) return;
-    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, &chainRuns);
+    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, useExt);
   }
 #endif
   float* last = scratch<float>("esmc.last", R * C);
