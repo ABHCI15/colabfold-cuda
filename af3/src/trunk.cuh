@@ -14,6 +14,7 @@
 #include "constraints.cuh"
 #include "opmhad64_i8.cuh"
 #include "../../cpp/featurise/msa_draw.h"
+#include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
@@ -414,8 +415,7 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
   msa[t] = v + fromTarget[(size_t)token * C + c];
 }
 
-// chai-1's rows a pass: its whole alignment, to chai-lab's FULL_DEPTH (data/dataset/msas/preprocess.py)
-constexpr int CHAI_MSA_DEPTH = 16384;
+// CHAI_MSA_DEPTH is defined in deep_msa_plan.h.
 struct Trunk {
   int n, S;                 // tokens, MSA rows used
   int C, Cs, Cm, F;         // pair, single, msa channels, target-feature width
@@ -643,31 +643,62 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
 // none: Mol-1's 16,384 rows at 762 tokens hold 9.7 GB to the fold's end, nine times its f32 pair. Beside the rows and the
 // outer product's two operands, the ordinary paths need this many times the f32 pair - more for Mol-1, whose
 // width has no fused triangle (measured on an H100)
-constexpr double DEEP_MSA_TIMES = 6, MOL1_DEEP_MSA_TIMES = 11;
+// DEEP_MSA_TIMES and MOL1_DEEP_MSA_TIMES are defined in deep_msa_plan.h.
 inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, asked for first, leave for that: msaBlock)
-inline bool deepMsaFits(int n, int C, bool fast) {
+inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false) {
   DEEP_MSA_FLOOR = 0;
   const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
-  const int rows = (int)M.meta("batch.sequences");
-  if (!(chai || M.flag("trunk.dialect.msaNativeSample")) || M.meta("batch.numMsa", 0) < 1024 || rows <= 1024) return true;
-  const double pair = (double)n * n * C * 4, msa = (double)rows * n * (M.meta("trunk.embedder.msaChannels") + 3) * 4;
-  const double operands = 2.0 * rows * n * M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels") * (fast && !chai ? 2 : 4);
+  const bool native = !chai && M.flag("trunk.dialect.msaNativeSample") && MSA_DRAW != "prefix";
+  const int rawRows = (int)M.meta("batch.sequences");
+  const int numMsa = (int)M.meta("batch.numMsa", 0);
+  const int rows = chai ? std::min(rawRows, CHAI_MSA_DEPTH) : rawRows;
+  if (!(chai || native) || numMsa < 1024 || rows <= 1024) return true;
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
+  DeepMsaInputs in;
+  in.n = n; in.C = C;
+  in.Cm = (int)M.meta("trunk.embedder.msaChannels");
+  in.hasMsaBlocks = !M.flag("trunk.dialect.msaFree") && M.has("trunk.msaBlocks.0.pairChannels");
+  in.outerCh = in.hasMsaBlocks ? (int)M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels") : 0;
+  in.rawRows = rawRows; in.numMsa = numMsa;
+  in.chai = chai; in.native = native; in.pairMixer = M.flag("trunk.dialect.pairMixer");
+  in.msaPairedBits = M.meta("batch.msaPairedBits", 0) > 0;
+  in.fast = fast; in.pair16 = pair16;
+  in.hasProjBias = in.hasMsaBlocks && (hasW("trunk.msaBlocks.0.outerProductMean.leftProjectionBias") ||
+                                       hasW("trunk.msaBlocks.0.outerProductMean.rightProjectionBias"));
+  in.ccMajor = ccMajor(); in.cc = ccOf();
+  in.hopperKernels = hopperKernels(); in.fp8TriHopper = fp8TriHopper();
+  in.fp8Tensor = fp8Tensor(); in.allowApprox = lfmath::allowApprox();
+  in.fitsOpmOut80Smem = fitsSmem(OPM_OUT80_SMEM);
+#if LF_OPM_FUSED_SM12 && defined(LF_AF3_MAIN_TU)
+  if (in.hasMsaBlocks && in.cc == 120 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      lenW("trunk.msaBlocks.0.outerProductMean.outputW") == (size_t)32 * 32 * 128 &&
+      lenW("trunk.msaBlocks.0.outerProductMean.outputB") == 128) {
+    in.opm12Mx8 = MXFP8_MODEL && in.fp8Tensor && (LF_OPM_FUSED_SM12 == 1 || in.allowApprox) && fitsSmem(OPM12_MX_SMEM);
+    in.opm12H16 = LF_OPM_H16_SM12 && !in.fp8Tensor && in.allowApprox && fitsSmem(OPM12_H16_SMEM);
+  }
+#endif
+  in.chunkElems = CHUNK;
+  in.lastPass = lastPass; in.seeds = seeds;
   // This check runs only before buildTargetFeat uploads the input. Those same bytes stay
   // live alongside the full alignment. Subtract as double so a shortfall stays negative.
-  const double pending = LF_FOLD_FITS_V2 ? (double)M.pendingInputBytes() : 0;
-  // (refused only on what every path must still allocate: a drawn count's operands may be small, so are a short input's
-  // chunks, and a server already holds the weight caches)
-  const double need = pending + msa + (chai ? operands : 0) + pair + std::min<double>(4 * pair, spareKept(t, 20));
-  if (need > f) {
+  in.pendingBytes = LF_FOLD_FITS_V2 ? (double)M.pendingInputBytes() : 0;
+  in.freeBytes = (double)f; in.spareKeptBytes = (double)spareKept(t, 20);
+  in.shortPairRoom = (double)shortPairRoomHere(); in.pendingCache = (double)pendingCacheBytes();
+  const DeepMsaPlan plan = computeDeepMsaPlan(in);
+  if (!plan.fits) {
     fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
-            "give it a shallower alignment, or a --max-msa below 1024\n", n, rows, need / 1e9, f / 1e9);
+            "give it a shallower alignment, or a --max-msa below 1024\n", n, plan.rows, plan.needBytes / 1e9, f / 1e9);
     return false;
   }
-  const double left = shortPairRoomHere() - pending - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
-  const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
-  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + pendingCacheBytes();
+  if (plan.clampShortPair) {
+    SHORT_PAIR_OWN = SHORT_PAIR_OWN ? std::min(SHORT_PAIR_OWN, plan.clampRem) : plan.clampRem;
+    if (proc().mem)
+      fprintf(stderr, "  deep MSA leaves %.2f GB for the pair track (< %.2f GB ordinary); short-of-room paths\n",
+              std::max(0.0, plan.leftBytes) / 1e9, plan.ordinaryBytes / 1e9);
+  } else {
+    DEEP_MSA_FLOOR = plan.deepMsaFloor;
+  }
   return true;
 }
 // ---------------------------------------------------------------- the fold's pair in bf16
@@ -2099,7 +2130,7 @@ __global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n) {
     out[t] = *reinterpret_cast<const uint8_t*>(&e);
   }
 }
-constexpr int OPM_SHALLOW = 128;
+// OPM_SHALLOW is defined in deep_msa_plan.h.
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 #include "gopmin.cuh"
@@ -3679,6 +3710,14 @@ void msaBlock(Trunk& t, int k, bool last) {
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
                         lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt);
+    if (shortPair((size_t)t.n * t.n, t.C) && (sharded(t) || t.Smax > 1024)) {
+      releaseScratch({ "opm."
+#if LF_OPM_HAD64_I8
+                       , opmhad64_i8::workKey
+#endif
+                     });
+      t.opmNormPass = -1;
+    }
     stage("msa.opm");
   }
   // Preserve the outer product's input and normalization path. In
@@ -3721,9 +3760,17 @@ void msaBlock(Trunk& t, int k, bool last) {
   }
   LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
-  // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
-  // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
-  if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
+  // (short of room, sharded or deep single-GPU MSA: the MSA side's scratch given back before the pair's updates - held
+  // into the triangle it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; narrow to Smax > 1024 on
+  // single GPU so shallow short-of-room folds pay no extra sync)
+  if (shortPair((size_t)t.n * t.n, t.C) && (sharded(t) || t.Smax > 1024)) {
+    releaseScratch({ "msaatt.", "opm."
+#if LF_OPM_HAD64_I8
+                     , opmhad64_i8::workKey
+#endif
+                   });
+    t.opmNormPass = -1;
+  }
   if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
   else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
   PAIR16 = false;
