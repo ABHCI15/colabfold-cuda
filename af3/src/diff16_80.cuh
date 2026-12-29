@@ -662,7 +662,7 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
   float s = sum4(v[0]) + sum4(v[1]);
 #pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-  __shared__ float redMean[3], redVar[3], redVar2[3];
+  __shared__ float redMean[3], redMean2[3], redVar[3], redVar2[3];
   if (!lane) redMean[warp] = s;
   __syncthreads();
   const float mean = __fdiv_rn(redMean[0] + redMean[1] + redMean[2], 768.f);
@@ -676,13 +676,22 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
   if (!lane) redVar[warp] = ss;
   __syncthreads();
   const float varSum = redVar[0] + redVar[1] + redVar[2];
-  float inv;
-  if (__builtin_expect(isfinite(varSum), 1)) {
+  float mu = mean, inv;
+  if (__builtin_expect(isfinite(mean) && isfinite(varSum), 1)) {
     inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
   } else {
     constexpr float S = 0x1p-72f;
-    auto sqS4 = [mean](float4 x) {
-      const float d0 = (x.x - mean) * S, d1 = (x.y - mean) * S, d2 = (x.z - mean) * S, d3 = (x.w - mean) * S;
+    v[0] = make_float4(v[0].x * S, v[0].y * S, v[0].z * S, v[0].w * S);
+    v[1] = make_float4(v[1].x * S, v[1].y * S, v[1].z * S, v[1].w * S);
+    float s2 = sum4(v[0]) + sum4(v[1]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+    if (!lane) redMean2[warp] = s2;
+    __syncthreads();
+    const float m2a = redMean2[0], m2b = redMean2[1], m2c = redMean2[2];
+    mu = (m2a == m2b && m2b == m2c) ? (m2a * 0x1p-8f) : __fdiv_rn(m2a + m2b + m2c, 768.f);
+    auto sqS4 = [mu](float4 x) {
+      const float d0 = x.x - mu, d1 = x.y - mu, d2 = x.z - mu, d3 = x.w - mu;
       return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
     };
     float ss2 = sqS4(v[0]) + sqS4(v[1]);
@@ -690,7 +699,8 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
     if (!lane) redVar2[warp] = ss2;
     __syncthreads();
-    inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
+    const float vS = __fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f);
+    inv = (vS == 0.f && isfinite(mu)) ? 0.f : rsqrtf(vS);
   }
   uint32_t bad = 0;
 #pragma unroll
@@ -699,10 +709,10 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     const half* shh = reinterpret_cast<const half*>(&sh2[h]);
     auto fsc = [&](int idx) { const float sv = __half2float(sch[idx]); return RAW ? sv : sigmH(sv); };
     uint2 packed;
-    packed.x = packH2(fsc(0) * ((v[h].x - mean) * inv) + __half2float(shh[0]),
-                      fsc(1) * ((v[h].y - mean) * inv) + __half2float(shh[1]));
-    packed.y = packH2(fsc(2) * ((v[h].z - mean) * inv) + __half2float(shh[2]),
-                      fsc(3) * ((v[h].w - mean) * inv) + __half2float(shh[3]));
+    packed.x = packH2(fsc(0) * ((v[h].x - mu) * inv) + __half2float(shh[0]),
+                      fsc(1) * ((v[h].y - mu) * inv) + __half2float(shh[1]));
+    packed.y = packH2(fsc(2) * ((v[h].z - mu) * inv) + __half2float(shh[2]),
+                      fsc(3) * ((v[h].w - mu) * inv) + __half2float(shh[3]));
     if constexpr (LF_DIFF16_GA_W8_SM80 != 0) bad |= w8ExponentCarry(packed.x) | w8ExponentCarry(packed.y);
     *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
   }
