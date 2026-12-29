@@ -501,6 +501,10 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #endif
 // Same-arithmetic Hopper 2Q x 2R overlapped D=64 attention (Chai-1, all 4 modes: 16b, 16b+ap, 8b, 8b+ap; unscaled FP16 V,
 // RS-mode Q, wait_group 1 QK/PV overlap, TMA-prefetched gate, coalesced uint4 stores). Off with LF_FL64_2X2=0.
+// (outside the kernel units too: af3.cu asks both before it plans sparse passes)
+#ifndef LF_FLASH64_PVHACC
+#define LF_FLASH64_PVHACC 1
+#endif
 #ifndef LF_FL64_2X2
 #define LF_FL64_2X2 1
 #endif
@@ -1563,9 +1567,6 @@ inline void balancedQueries(const Params& p, int sms) {
 
 // D=64 four-warpgroup streaming (setmaxnreg 32/112): paired CTAs run 2Q x 2R (4s 8-bit / 3s 16-bit) and
 // singleton CTAs cover an odd final query tile as 1Q x 4R (3s 8-bit / 2s 16-bit) in one launch, zero wasted QTs.
-#ifndef LF_FLASH64_PVHACC
-#define LF_FLASH64_PVHACC 1
-#endif
 template <bool E8, class OT, int LAST>
 inline void mixedStream64(const Params& p, int sms) {
   constexpr int NST = E8 ? 4 : 3;
