@@ -6694,21 +6694,26 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
 }
 
 // 5-sample x 3-Q-tile SW128 KV + compact SW32 Q token attention (QT=16 -> 96 CTAs, QT=19 -> 112 CTAs, QT=22 -> 128 CTAs).
+// WARP's 5s3q schedule. Bit 0 seeds both guaranteed query tiles before PDL.
+// Bit 1 gives E4M3 bias four slots. No change to the register prefetch in LF_TOK_5S_B8_PRE.
+#ifndef LF_TOK_5S3Q_RING
+#define LF_TOK_5S3Q_RING 0
+#endif
 template <bool BIAS_E8 = false>
 struct Lay5s3q_T {
-  static constexpr int NB = BIAS_E8 ? 3 : 2;
+  static constexpr int NB = BIAS_E8 ? ((LF_TOK_5S3Q_RING & 2) ? 4 : 3) : 2;
   static constexpr int NKV = 3;
   static constexpr int PLANE128 = 8192;
   static constexpr int QCHUNK = 5 * 2048;                               // 10,240 B (5 planes x 16 cols SW32)
   static constexpr int BIAS_SLOT = BIAS_E8 ? 4096 : BIAS_B;
-  static constexpr int BIAS_RING = NB * BIAS_SLOT;                      // 16,384 B (f16) or 12,288 B (e4m3, 3 slots)
+  static constexpr int BIAS_RING = NB * BIAS_SLOT;                      // 16,384 B (f16) or 12,288/16,384 B (e4m3)
   static constexpr int KV_SLOT = 5 * PLANE128;                          // 40,960 B (1024-aligned)
   static constexpr int KV_TX = 5 * KV_B;                                // 30,720 B
   static constexpr int KV_OFF = BIAS_RING;                              // 1024-aligned
   static constexpr int Q_OFF = KV_OFF + NKV * KV_SLOT;
   static constexpr int QONLY = 9 * QCHUNK;                              // 92,160 B (3 Qs x 3 SW32 chunks)
   static constexpr int BARS = Q_OFF + QONLY;
-  static constexpr int BYTES = BARS + (2 * NB + 2 * NKV + 4) * 8 + 896; // <= 232,448 B
+  static constexpr int BYTES = BARS + (2 * NB + 2 * NKV + 4) * 8 + (NB == 4 ? 128 : 896); // <= 232,448 B
   static constexpr int THREADS = 6 * 128;
 };
 using Lay5s3q = Lay5s3q_T<false>;
@@ -6726,8 +6731,14 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   constexpr int NB = L::NB, NKV = L::NKV;
   constexpr uint32_t BIAS_TX = (uint32_t)L::BIAS_SLOT;
   constexpr bool MAT_L = PV_HACC && APPROX;
+#if LF_TOK_5S3Q_RING & 2
+  // A fourth slot with the old 896-byte alignment reserve would exceed the limit by 16 bytes.
+  extern __shared__ __align__(1024) uint8_t smem_raw_5s3q[];
+  uint8_t* smem = smem_raw_5s3q;
+#else
   extern __shared__ __align__(128) uint8_t smem_raw_5s3q[];
   uint8_t* smem = smem_raw_5s3q + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw_5s3q) & 1023u)) & 1023u);
+#endif
   uint64_t* bFull   = reinterpret_cast<uint64_t*>(smem + L::BARS);
   uint64_t* bEmpty  = bFull + NB;
   uint64_t* kvFull  = bEmpty + NB;
@@ -6765,6 +6776,10 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   if (p.biasPre && tid == 640) {
     barExpect(bFull + 0, BIAS_TX);
     tma3(su(smem) + 0u, &p.mb, bFull + 0, 0, qt0 * BQ, h);
+    if constexpr (LF_TOK_5S3Q_RING & 1) {
+      barExpect(bFull + 1, BIAS_TX);
+      tma3(su(smem) + BIAS_TX, &p.mb, bFull + 1, 0, (qt0 + 1) * BQ, h);
+    }
   }
   PDL_WAIT(); PDL_TRIGGER();
 
@@ -6803,9 +6818,11 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
           advPB();
         }
         {
-          if (bu >= (uint32_t)NB) barWait(bEmpty + pbs, pbph ^ 1u);
-          barExpect(bFull + pbs, BIAS_TX);
-          tma3(su(smem) + (uint32_t)pbs * BIAS_TX, &p.mb, bFull + pbs, t * BK, (qt0 + 1) * BQ, h);
+          if (!(LF_TOK_5S3Q_RING & 1) || t > 0 || !p.biasPre) {
+            if (bu >= (uint32_t)NB) barWait(bEmpty + pbs, pbph ^ 1u);
+            barExpect(bFull + pbs, BIAS_TX);
+            tma3(su(smem) + (uint32_t)pbs * BIAS_TX, &p.mb, bFull + pbs, t * BK, (qt0 + 1) * BQ, h);
+          }
           advPB();
         }
         if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
