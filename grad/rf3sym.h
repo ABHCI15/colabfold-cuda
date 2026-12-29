@@ -1322,11 +1322,17 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
           const auto& nc = ec.natC[pairIdx];
           const auto& pc = ec.predC[pairIdx];
           const double d0 = nc[0] - mm0, d1 = nc[1] - mm1, d2 = nc[2] - mm2;
-          const double m0 = ((mf0 + d0 * r00) + d1 * r10) + d2 * r20;
-          const double m1 = ((mf1 + d0 * r01) + d1 * r11) + d2 * r21;
-          const double m2 = ((mf2 + d0 * r02) + d1 * r12) + d2 * r22;
+          // Preserve the individual updates from the original transform and distance loops.
+          double m0 = mf0, m1 = mf1, m2 = mf2;
+          m0 += d0 * r00; m0 += d1 * r10; m0 += d2 * r20;
+          m1 += d0 * r01; m1 += d1 * r11; m1 += d2 * r21;
+          m2 += d0 * r02; m2 += d1 * r12; m2 += d2 * r22;
           const double e0 = pc[0] - m0, e1 = pc[1] - m1, e2 = pc[2] - m2;
-          const double d = std::sqrt((e0 * e0 + e1 * e1) + e2 * e2);
+          double sum = 0;
+          sum += e0 * e0;
+          sum += e1 * e1;
+          sum += e2 * e2;
+          const double d = std::sqrt(sum);
           const double val = std::isfinite(d) ? d : unavailable;
           w[pairIdx] = val;
           if (val < rBest) { rBest = val; rCol = b; }

@@ -21,25 +21,15 @@
 #pragma once
 #include <algorithm>
 #include <array>
-#include <cfenv>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
 #include <string>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
-
-#if !defined(__CUDACC__)
-#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE2__)
-#include <emmintrin.h>
-#include <immintrin.h>
-#endif
-#endif
 
 namespace of3 {
 
@@ -120,232 +110,7 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   return u;
 }
 
-#if !defined(__CUDACC__) && (defined(__AVX512F__) || defined(__AVX2__)) && \
-    ((defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))) || defined(__APPLE__))
-#define OF3_HAVE_ZIV_EXP 1
-#else
-#define OF3_HAVE_ZIV_EXP 0
-#endif
-
-static inline bool canUseFastExp() noexcept {
-#if OF3_HAVE_ZIV_EXP
-  return std::fegetround() == FE_TONEAREST;
-#else
-  return false;
-#endif
-}
-
-// K=64 table + degree-6 Taylor + Ziv rounding check -> strictly 0-ULP vs glibc>=2.27 & Apple libm in FE_TONEAREST.
-// Domain |x| <= 707.0 keeps n in [-1020, 1019] and s * 2^n strictly normal (no subnormals/overflow/underflow).
-#if OF3_HAVE_ZIV_EXP
-static constexpr double kInvLn2_64 = 92.33248261689366;
-static constexpr double kLn2_64_Hi = 0.010830424695996044;
-static constexpr double kLn2_64_Lo = 2.5310172166650877e-13;
-static constexpr double kExpC2 = 0.5;
-static constexpr double kExpC3 = 0.16666666666666666;
-static constexpr double kExpC4 = 0.041666666666666664;
-static constexpr double kExpC5 = 0.008333333333333333;
-static constexpr double kExpC6 = 0.001388888888888889;
-static constexpr double kExpDom = 707.0;
-static constexpr double kExpTiny = 0x1p-64;
-static constexpr double kExpErr = 0x1p-58;  // >4x conservative margin over worst-case rounding + truncation error
-
-alignas(64) static constexpr double kExpTabHi[64] = {
-  1.0, 1.0108892860517005, 1.0218971486541166, 1.0330248790212284,
-  1.0442737824274138, 1.0556451783605572, 1.0671404006768237, 1.0787607977571199,
-  1.0905077326652577, 1.102382583307841, 1.1143867425958924, 1.1265216186082418,
-  1.1387886347566916, 1.1511892299529827, 1.1637248587775775, 1.1763969916502812,
-  1.189207115002721, 1.202156731452703, 1.215247359980469, 1.22848053610687,
-  1.241857812073484, 1.255380757024691, 1.2690509571917332, 1.2828700160787783,
-  1.2968395546510096, 1.3109612115247644, 1.3252366431597413, 1.339667524053303,
-  1.3542555469368927, 1.3690024229745905, 1.383909881963832, 1.3989796725383112,
-  1.4142135623730951, 1.42961333839197, 1.4451808069770467, 1.460917794180647,
-  1.4768261459394993, 1.4929077282912648, 1.5091644275934228, 1.5255981507445384,
-  1.5422108254079407, 1.559004400237837, 1.5759808451078865, 1.593142151342267,
-  1.6104903319492543, 1.6280274218573478, 1.645755478153965, 1.6636765803267364,
-  1.681792830507429, 1.7001063537185235, 1.718619298122478, 1.7373338352737062,
-  1.7562521603732995, 1.7753764925265212, 1.7947090750031072, 1.8142521755003989,
-  1.8340080864093424, 1.8539791250833855, 1.8741676341103, 1.8945759815869656,
-  1.9152065613971474, 1.9360617934922943, 1.9571441241754002, 1.978456026387951,
-};
-alignas(64) static constexpr double kExpTabLo[64] = {
-  0.0, -1.5234778603368577e-17, 5.109225028973444e-17, 7.600838874027088e-18,
-  8.551889705537965e-17, 1.759325738772092e-18, -7.899853966841582e-17, -6.656660436056593e-17,
-  -3.046782079812471e-17, 5.2660368715706944e-17, 1.0410278456845571e-16, 5.165856758795457e-17,
-  8.912812676025408e-17, 3.250710218863827e-17, 3.8292048369240935e-17, 5.554203254218079e-17,
-  3.982015231465646e-17, 6.644981499252301e-17, -7.712630692681488e-17, -1.89878163130253e-17,
-  4.658027591836937e-17, -6.7113898212968784e-18, 2.667932131342186e-18, 1.713594918243561e-17,
-  2.5382502794888315e-17, -7.181536135519454e-17, -2.8587312100388614e-17, 8.927282594831732e-17,
-  7.70094837980299e-17, 9.593797919118849e-17, -6.770511658794786e-17, -9.614213209051323e-17,
-  -9.667293313452913e-17, -1.2031642489053655e-17, -3.0237581349939873e-17, -5.600377186075216e-17,
-  -3.483994556892796e-17, 1.4192920154284036e-17, -1.016455327754295e-16, -1.1024941712342561e-16,
-  7.949834809697621e-17, 3.7812070533575275e-17, -1.0136916471278304e-17, -1.0094406542311964e-16,
-  2.4707192569797888e-17, -6.712955084707084e-17, -1.0125679913674773e-16, 5.8909926967131e-17,
-  8.199010020581497e-17, -8.0237193703977e-18, -1.851380418263111e-17, 3.164389299292957e-17,
-  2.960140695448873e-17, 6.429731796556572e-17, 1.8227458427912087e-17, -9.969531538920349e-17,
-  3.283107224245627e-17, 9.761887490727594e-17, -6.122763413004143e-17, 3.4034035352165297e-17,
-  -1.0619946056195963e-16, 1.0332385960676326e-16, 8.960767791036668e-17, 4.0388753109278167e-17,
-};
-
-#if defined(__AVX512F__) && !defined(__CUDACC__)
-// Pure AVX-512F (no DQ/BW/VL): 8-wide 0-ULP Ziv-filtered exp(double).
-static inline __m512d expZiv8(__m512d x) noexcept {
-  const __m512d absX = _mm512_abs_pd(x);
-  const __mmask8 inDom = _mm512_cmp_pd_mask(absX, _mm512_set1_pd(kExpDom), _CMP_LE_OQ);
-  const __mmask8 tiny = _mm512_cmp_pd_mask(absX, _mm512_set1_pd(kExpTiny), _CMP_LT_OQ);
-  const __m512d xs = _mm512_mask_blend_pd(inDom & ~tiny, _mm512_setzero_pd(), x);
-  const __m512d md = _mm512_roundscale_pd(_mm512_mul_pd(xs, _mm512_set1_pd(kInvLn2_64)),
-                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  const __m512i mi = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(md));
-  const __m512i j = _mm512_and_epi64(mi, _mm512_set1_epi64(63));
-  const __m512i n = _mm512_srai_epi64(mi, 6);
-  const __m512d pow2n = _mm512_castsi512_pd(_mm512_slli_epi64(_mm512_add_epi64(n, _mm512_set1_epi64(1023)), 52));
-  const __m512d t1 = _mm512_sub_pd(xs, _mm512_mul_pd(md, _mm512_set1_pd(kLn2_64_Hi)));
-  const __m512d r = _mm512_sub_pd(t1, _mm512_mul_pd(md, _mm512_set1_pd(kLn2_64_Lo)));
-  __m512d poly = _mm512_add_pd(_mm512_mul_pd(_mm512_set1_pd(kExpC6), r), _mm512_set1_pd(kExpC5));
-  poly = _mm512_add_pd(_mm512_mul_pd(poly, r), _mm512_set1_pd(kExpC4));
-  poly = _mm512_add_pd(_mm512_mul_pd(poly, r), _mm512_set1_pd(kExpC3));
-  poly = _mm512_add_pd(_mm512_mul_pd(poly, r), _mm512_set1_pd(kExpC2));
-  const __m512d r2 = _mm512_mul_pd(r, r);
-  const __m512d p = _mm512_add_pd(r, _mm512_mul_pd(r2, poly));
-  const __m512d th = _mm512_i64gather_pd(j, kExpTabHi, 8);
-  const __m512d tl = _mm512_i64gather_pd(j, kExpTabLo, 8);
-  const __m512d slo = _mm512_add_pd(tl, _mm512_mul_pd(th, p));
-  const __m512d err = _mm512_mul_pd(th, _mm512_set1_pd(kExpErr));
-  const __m512d zlo = _mm512_add_pd(th, _mm512_sub_pd(slo, err));
-  const __m512d zhi = _mm512_add_pd(th, _mm512_add_pd(slo, err));
-  const __mmask8 ok = inDom & _mm512_cmp_pd_mask(zlo, zhi, _CMP_EQ_OQ);
-  __m512d out = _mm512_mul_pd(zlo, pow2n);
-  if (ok != 0xffu) {
-    alignas(64) double xv[8], ov[8];
-    _mm512_store_pd(xv, x);
-    _mm512_store_pd(ov, out);
-    for (int lane = 0; lane < 8; ++lane) {
-      if (!(ok & (1u << lane))) ov[lane] = std::exp(xv[lane]);
-    }
-    out = _mm512_load_pd(ov);
-  }
-  return out;
-}
-#endif
-
-#if defined(__AVX2__) && !defined(__CUDACC__)
-// Pure AVX2 (no FMA required): 4-wide 0-ULP Ziv-filtered exp(double).
-static inline __m256d expZiv4(__m256d x) noexcept {
-  const __m256d absX = _mm256_andnot_pd(_mm256_set1_pd(-0.0), x);
-  const __m256d inDom = _mm256_cmp_pd(absX, _mm256_set1_pd(kExpDom), _CMP_LE_OQ);
-  const __m256d tiny = _mm256_cmp_pd(absX, _mm256_set1_pd(kExpTiny), _CMP_LT_OQ);
-  const __m256d xs = _mm256_and_pd(_mm256_andnot_pd(tiny, inDom), x);
-  const __m256d md = _mm256_round_pd(_mm256_mul_pd(xs, _mm256_set1_pd(kInvLn2_64)),
-                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  const __m256i mi = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(md));
-  const __m256i j = _mm256_and_si256(mi, _mm256_set1_epi64x(63));
-  alignas(32) int64_t mv[4];
-  _mm256_store_si256(reinterpret_cast<__m256i*>(mv), mi);
-  alignas(32) int64_t p2v[4];
-  for (int lane = 0; lane < 4; ++lane) p2v[lane] = ((mv[lane] >> 6) + 1023) << 52;
-  const __m256d pow2n = _mm256_castsi256_pd(_mm256_load_si256(reinterpret_cast<const __m256i*>(p2v)));
-  const __m256d t1 = _mm256_sub_pd(xs, _mm256_mul_pd(md, _mm256_set1_pd(kLn2_64_Hi)));
-  const __m256d r = _mm256_sub_pd(t1, _mm256_mul_pd(md, _mm256_set1_pd(kLn2_64_Lo)));
-  __m256d poly = _mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(kExpC6), r), _mm256_set1_pd(kExpC5));
-  poly = _mm256_add_pd(_mm256_mul_pd(poly, r), _mm256_set1_pd(kExpC4));
-  poly = _mm256_add_pd(_mm256_mul_pd(poly, r), _mm256_set1_pd(kExpC3));
-  poly = _mm256_add_pd(_mm256_mul_pd(poly, r), _mm256_set1_pd(kExpC2));
-  const __m256d r2 = _mm256_mul_pd(r, r);
-  const __m256d p = _mm256_add_pd(r, _mm256_mul_pd(r2, poly));
-  const __m256d th = _mm256_i64gather_pd(kExpTabHi, j, 8);
-  const __m256d tl = _mm256_i64gather_pd(kExpTabLo, j, 8);
-  const __m256d slo = _mm256_add_pd(tl, _mm256_mul_pd(th, p));
-  const __m256d err = _mm256_mul_pd(th, _mm256_set1_pd(kExpErr));
-  const __m256d zlo = _mm256_add_pd(th, _mm256_sub_pd(slo, err));
-  const __m256d zhi = _mm256_add_pd(th, _mm256_add_pd(slo, err));
-  const int okMask = _mm256_movemask_pd(_mm256_and_pd(inDom, _mm256_cmp_pd(zlo, zhi, _CMP_EQ_OQ)));
-  __m256d out = _mm256_mul_pd(zlo, pow2n);
-  if (okMask != 0xf) {
-    alignas(32) double xv[4], ov[4];
-    _mm256_store_pd(xv, x);
-    _mm256_store_pd(ov, out);
-    for (int lane = 0; lane < 4; ++lane) {
-      if (!(okMask & (1 << lane))) ov[lane] = std::exp(xv[lane]);
-    }
-    out = _mm256_load_pd(ov);
-  }
-  return out;
-}
-#endif
-
-// Load K values of float/double, subtract mx, and store 0-ULP exp(lg[k] - mx) into ex[k] with no diff[] buffer.
-template <class R>
-static inline void expSubArrayFast(const R* lg, double mx, double* ex, int count) noexcept {
-  int k = 0;
-#if defined(__AVX512F__) && !defined(__CUDACC__)
-  const __m512d vmx8 = _mm512_set1_pd(mx);
-  for (; k + 8 <= count; k += 8) {
-    __m512d v;
-    if constexpr (std::is_same_v<R, float>) {
-      v = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
-    } else {
-      v = _mm512_loadu_pd(lg + k);
-    }
-    _mm512_storeu_pd(ex + k, expZiv8(_mm512_sub_pd(v, vmx8)));
-  }
-#endif
-#if defined(__AVX2__) && !defined(__CUDACC__)
-  const __m256d vmx4 = _mm256_set1_pd(mx);
-  for (; k + 4 <= count; k += 4) {
-    __m256d v;
-    if constexpr (std::is_same_v<R, float>) {
-      v = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
-    } else {
-      v = _mm256_loadu_pd(lg + k);
-    }
-    _mm256_storeu_pd(ex + k, expZiv4(_mm256_sub_pd(v, vmx4)));
-  }
-#endif
-  for (; k < count; ++k) ex[k] = std::exp((double)lg[k] - mx);
-}
-
-// Vectorized 0-ULP exp(src[0..count)) -> dst[0..count) when canUseFastExp() is true.
-static inline void expArrayFast(const double* src, double* dst, int count) noexcept {
-  expSubArrayFast(src, 0.0, dst, count);
-}
-
-// Compute 4-threshold smooth-LDDT sigmoids for c = {0.5, 1.0, 2.0, 4.0} with 0-ULP parity.
-static inline void evalLddt4(double del, double& eOut, double& deOut, bool fastExp) noexcept {
-  double s[4];
-#if defined(__AVX2__) && !defined(__CUDACC__)
-  if (fastExp) {
-    const double args[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};
-    const __m256d ex = expZiv4(_mm256_loadu_pd(args));
-    const __m256d one = _mm256_set1_pd(1.0);
-    _mm256_storeu_pd(s, _mm256_div_pd(one, _mm256_add_pd(one, ex)));
-  } else
-#else
-  (void)fastExp;
-#endif
-  {
-    s[0] = 1.0 / (1.0 + std::exp(-(0.5 - del)));
-    s[1] = 1.0 / (1.0 + std::exp(-(1.0 - del)));
-    s[2] = 1.0 / (1.0 + std::exp(-(2.0 - del)));
-    s[3] = 1.0 / (1.0 + std::exp(-(4.0 - del)));
-  }
-  double e = 0.0, de = 0.0;
-  for (int i = 0; i < 4; ++i) {
-    e += s[i] / 4.0;
-    de -= s[i] * (1.0 - s[i]) / 4.0;
-  }
-  eOut = e;
-  deOut = de;
-}
-#else
-template <class R>
-static inline void expSubArrayFast(const R* lg, double mx, double* ex, int count) noexcept {
-  for (int k = 0; k < count; ++k) ex[k] = std::exp((double)lg[k] - mx);
-}
-static inline void expArrayFast(const double* src, double* dst, int count) noexcept {
-  for (int k = 0; k < count; ++k) dst[k] = std::exp(src[k]);
-}
-static inline void evalLddt4(double del, double& eOut, double& deOut, bool) noexcept {
+static inline void evalLddt4(double del, double& eOut, double& deOut) noexcept {
   double e = 0.0, de = 0.0;
   for (double c : {0.5, 1.0, 2.0, 4.0}) {
     const double s = 1.0 / (1.0 + std::exp(-(c - del)));
@@ -355,7 +120,6 @@ static inline void evalLddt4(double del, double& eOut, double& deOut, bool) noex
   eOut = e;
   deOut = de;
 }
-#endif
 
 static inline uint64_t hashVoxel(int64_t x, int64_t y, int64_t z) noexcept {
   uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ull;
@@ -707,10 +471,10 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
 
     struct LddtTerm { size_t l, m; double e, g; };
     const double sh = W.rf3Lddt ? 1e-6 : 0.0;
-    auto evalPair = [&](size_t l, size_t mm, double dg, bool fastExp, LddtTerm& out) {
+    auto evalPair = [&](size_t l, size_t mm, double dg, LddtTerm& out) {
       const double dp = dist(x, l, mm), del = std::fabs(dp - dg + sh);
       double e = 0, de = 0;
-      detail::evalLddt4(del, e, de, fastExp);
+      detail::evalLddt4(del, e, de);
       out.l = l;
       out.m = mm;
       out.e = e;
@@ -718,7 +482,6 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
     };
 
     if (!gridSafe) {
-      const bool fastExp = detail::canUseFastExp();
       double num = 0, den = 0;
       struct T { size_t l, m; double g; };
       std::vector<T> terms;
@@ -735,7 +498,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           const double dg = dist(xt, l, mm);
           if (!(dg < cut)) continue;
           LddtTerm lt{};
-          evalPair(l, mm, dg, fastExp, lt);
+          evalPair(l, mm, dg, lt);
           num += lt.e; den += 1;
           if (dx) terms.push_back({l, mm, lt.g});
         }
@@ -801,7 +564,6 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
       int usedT = 0;
       const bool wantGrad = (dx != nullptr);
       detail::parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
-        const bool fastExp = detail::canUseFastExp();
         auto& es = chunkEs[(size_t)tid];
         auto& out = chunkGrads[(size_t)tid];
         es.reserve((a1 - a0) * 48);
@@ -855,7 +617,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           if (wantGrad) out.resize(base + hits.size());
           for (size_t h = 0; h < hits.size(); ++h) {
             LddtTerm lt{};
-            evalPair(l, live[hits[h].first], hits[h].second, fastExp, lt);
+            evalPair(l, live[hits[h].first], hits[h].second, lt);
             es[base + h] = lt.e;
             if (wantGrad) out[base + h] = {(uint32_t)a, hits[h].first, lt.g};
           }
@@ -1040,8 +802,8 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
   return totDen > 0 ? (0.25 * (double)totQ4) / (double)totDen : 0;
 }
 
-namespace detail {
-template <class R> inline double crossEntropyImpl(const R* lg, int K, int bin, double scale, double* g, bool fastExp) {
+// cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
+template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   double mx = (double)lg[0];
   for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
@@ -1050,44 +812,21 @@ template <class R> inline double crossEntropyImpl(const R* lg, int K, int bin, d
     alignas(64) double ex[128];
     const double target = (double)lg[bin] - mx;
     double other = 0;
-    if (fastExp) {
-      expSubArrayFast(lg, mx, ex, K);
-      for (int k = 0; k < bin; ++k) other += ex[k];
-      for (int k = bin + 1; k < K; ++k) other += ex[k];
-    } else {
-      for (int k = 0; k < bin; ++k) {
-        const double e = std::exp((double)lg[k] - mx);
-        ex[k] = e;
-        other += e;
-      }
-      for (int k = bin + 1; k < K; ++k) {
-        const double e = std::exp((double)lg[k] - mx);
-        ex[k] = e;
-        other += e;
-      }
-      if (target != 0) ex[bin] = std::exp(target);
+    for (int k = 0; k < bin; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
     }
+    for (int k = bin + 1; k < K; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    if (target != 0) ex[bin] = std::exp(target);
     const double z = (target == 0 ? 1.0 : ex[bin]) + other;
     if (g) {
       // Store -other in ex[bin] before the branchless loop: preserves cancellation precision
       // and avoids compilers rewriting g[bin] + scale * (-other / z) to g[bin] - scale * (other / z) in RU/RD.
       ex[bin] = -other;
-      int k = 0;
-#if defined(__AVX512F__) && !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
-      if (fastExp) {
-        // Keep 512-bit ZMM width matching expZiv8 to avoid GCC -mtune=sapphirerapids YMM<->ZMM vzeroupper stalls;
-        // GCC/Clang vector operators honor both -O3 (FMA) and -ffp-contract=off (unfused) identically to scalar.
-        using v8d = double __attribute__((vector_size(64)));
-        const v8d vz = (v8d)_mm512_set1_pd(z);
-        const v8d vs = (v8d)_mm512_set1_pd(scale);
-        for (; k + 8 <= K; k += 8) {
-          const v8d ek = (v8d)_mm512_load_pd(ex + k);
-          const v8d gk = (v8d)_mm512_loadu_pd(g + k);
-          _mm512_storeu_pd(g + k, (__m512d)(gk + vs * (ek / vz)));
-        }
-      }
-#endif
-      for (; k < K; ++k) g[k] += scale * (ex[k] / z);
+      for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
     }
     return target == 0 ? std::log1p(other) : std::log(z) - target;
   }
@@ -1097,12 +836,6 @@ template <class R> inline double crossEntropyImpl(const R* lg, int K, int bin, d
   if (g) for (int k = 0; k < K; ++k)
     g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
   return target == 0 ? std::log1p(other) : std::log(z) - target;
-}
-}  // namespace detail
-
-// cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
-template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
-  return detail::crossEntropyImpl(lg, K, bin, scale, g, detail::canUseFastExp());
 }
 // the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
 inline int nearestBin(double v, double lo, double hi, int K) {
@@ -1160,7 +893,6 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
   }
   const double sc = scale / den32(cnt);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
-    const bool fastExp = detail::canUseFastExp();
     double part = 0;
     for (int i = (int)i0; i < (int)i1; ++i) {
       if (!ok[i]) continue;
@@ -1173,7 +905,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
         const int bin = nearestBin(std::sqrt(d2), 2, 22, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr, fastExp);
+        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -1340,7 +1072,6 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
   g30.build(nucRefs, xt, 8.0 / 241.0, 30.0);
 
   const double sum = rowsInParallel(live.size(), [&](size_t k0, size_t k1) {
-    const bool fastExp = detail::canUseFastExp();
     double part = 0;
     for (size_t k = k0; k < k1; ++k) {
       const size_t l = live[k];
@@ -1350,7 +1081,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
       const double lddtVal = (0.25 * (double)q4) / den32((double)cntI);
       const int bin = nearestBin(lddtVal, 0, 1, K);
       if (bin < 0) continue;
-      part += detail::crossEntropyImpl(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr, fastExp);
+      part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
     }
     return part;
   });
@@ -1379,7 +1110,6 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
   }
   const double sc = scale / den32(cnt);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
-    const bool fastExp = detail::canUseFastExp();
     double part = 0;
     for (int i = (int)i0; i < (int)i1; ++i) {
       if (!ok[i]) continue;
@@ -1397,7 +1127,7 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
         const int bin = nearestBin(std::fabs(dp - dg), 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr, fastExp);
+        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -1528,7 +1258,6 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
   }
   const double sc = scale / (cnt + EPS);
   const double sum = rowsInParallel((size_t)L.n, [&](size_t i0, size_t i1) {
-    const bool fastExp = detail::canUseFastExp();
     double part = 0;
     for (int i = (int)i0; i < (int)i1; ++i) {
       if (!vp[i] || !vg[i]) continue;
@@ -1546,7 +1275,7 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
         const int bin = nearestBin(e, 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr, fastExp);
+        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;

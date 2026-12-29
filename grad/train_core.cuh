@@ -907,7 +907,11 @@ static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int b
     if (centres.empty()) { fprintf(stderr, "%s: no resolved token centre atoms\n", e.input.c_str()); exit(1); }
     auto d2 = [&](int s, int t) {
       const double dx = cx[s] - cx[t], dy = cy[s] - cy[t], dz = cz[s] - cz[t];
-      return ((dx * dx) + (dy * dy)) + (dz * dz);
+      double v = 0;
+      v += dx * dx;
+      v += dy * dy;
+      v += dz * dz;
+      return v;
     };
     std::unordered_set<int> prefSet;
     const bool usePrefSet = e.preferred.size() > 8;
@@ -1010,7 +1014,11 @@ static std::vector<int> chainCrop(const Example& e, const of3::Layout& L, std::m
   }
   auto d2 = [&](int s, int t) {
     const double dx = cx[s] - cx[t], dy = cy[s] - cy[t], dz = cz[s] - cz[t];
-    return ((dx * dx) + (dy * dy)) + (dz * dz);
+    double v = 0;
+    v += dx * dx;
+    v += dy * dy;
+    v += dz * dz;
+    return v;
   };
   std::unordered_set<int> prefSet;
   const bool usePrefSet = e.preferred.size() > 8;
@@ -1089,7 +1097,11 @@ static std::vector<int> chainCrop(const Example& e, const of3::Layout& L, std::m
             const double dx = ax - e.xt[(size_t)j * 3 + 0];
             const double dy = ay - e.xt[(size_t)j * 3 + 1];
             const double dz = az - e.xt[(size_t)j * 3 + 2];
-            return ((dx * dx) + (dy * dy)) + (dz * dz) <= 25.0;
+            double v = 0;
+            v += dx * dx;
+            v += dy * dy;
+            v += dz * dz;
+            return v <= 25.0;
           });
         }
       }

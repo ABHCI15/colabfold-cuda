@@ -15,6 +15,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -24,7 +25,10 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef __linux__
 #include <sched.h>
@@ -74,9 +78,18 @@ struct TeamPool {
   void* ctx = nullptr;
   std::vector<std::exception_ptr> errors;
 
-  explicit TeamPool(int nWorkers) {
+  // Delegate so ~TeamPool joins any started workers if construction unwinds.
+  TeamPool() = default;
+  explicit TeamPool(int nWorkers) : TeamPool() {
     workers.reserve((size_t)nWorkers);
-    for (int k = 0; k < nWorkers; ++k) workers.emplace_back([this, k] { workerLoop(k + 1); });
+    for (int k = 0; k < nWorkers; ++k) {
+      try {
+        workers.emplace_back([this, k] { workerLoop(k + 1); });
+      } catch (const std::system_error&) {
+        // run() distributes all logical IDs over the workers we actually got.
+        break;
+      }
+    }
   }
   ~TeamPool() {
     {
@@ -129,7 +142,8 @@ struct TeamPool {
   template <class Fn>
   void run(int P, Fn&& fn) {
     bool& inPool = threadInPool();
-    if (P <= 1 || workers.empty() || inPool) {
+    std::fenv_t env;
+    if (P <= 1 || workers.empty() || inPool || std::fegetenv(&env) != 0) {
       for (int t = 0; t < P; ++t) fn(t);
       return;
     }
@@ -137,13 +151,17 @@ struct TeamPool {
     InPoolGuard guard(inPool);
     const int launch = std::min(P, (int)workers.size() + 1);
     struct State {
-      Fn* fn;
+      Fn& fn;
+      const std::fenv_t& env;
       int P;
       int launch;
-    } st{&fn, P, launch};
+    } st{fn, env, P, launch};
     auto call = [](void* p, int tid) {
       auto* s = static_cast<State*>(p);
-      for (int t = tid; t < s->P; t += s->launch) (*s->fn)(t);
+      // Match a fresh worker's floating-point environment on every dispatch.
+      if (tid && std::fesetenv(&s->env) != 0)
+        throw std::runtime_error("AF2 worker could not set the floating-point environment");
+      for (int t = tid; t < s->P; t += s->launch) s->fn(t);
     };
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -163,10 +181,14 @@ struct TeamPool {
     {
       std::unique_lock<std::mutex> lk(mu);
       cvDone.wait(lk, [&] { return remainingWorkers.load(std::memory_order_acquire) == 0; });
+      activeWorkers = 0;
+      ctx = nullptr;
+      thunk = nullptr;
     }
-    for (auto& e : errors) {
-      if (e) std::rethrow_exception(e);
-    }
+    std::exception_ptr first;
+    for (const auto& e : errors) if (e) { first = e; break; }
+    errors.clear();
+    if (first) std::rethrow_exception(first);
   }
 };
 
@@ -177,6 +199,10 @@ inline TeamPool& globalTeamPool() {
 
 template <class Fn>
 inline void runTeam(int P, Fn&& fn) {
+  if (P <= 1) {
+    if (P == 1) fn(0);
+    return;
+  }
   globalTeamPool().run(P, std::forward<Fn>(fn));
 }
 

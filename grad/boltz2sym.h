@@ -674,7 +674,8 @@ inline void prepareTileBands(PairTile& tile) {
   if (lvl >= 2) { prepareTileBandsAvx512(tile); return; }
   if (lvl == 1) { prepareTileBandsAvx2(tile); return; }
 #endif
-  (void)tile;  // Scalar scoreTileFull is branchless over tile.dt directly.
+  // The partial scorer copies both bands even when the full scalar path uses dt.
+  tile.prepareBandsScalar(0);
 }
 
 inline void scoreTileFull(const PairTile& tile, const double* xp1X, const double* xp1Y, const double* xp1Z,

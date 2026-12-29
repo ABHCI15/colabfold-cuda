@@ -234,7 +234,21 @@ __global__ void attnBKV(AttnShape a, const real* qkv, const real* qb, const real
 class Tape {
  public:
   std::deque<Node> nodes;
-  std::vector<std::function<void()>> backs;
+  Tape() = default;
+  Tape(const Tape&) = delete;
+  Tape& operator=(const Tape&) = delete;
+  // The op stream points into nodes. Transfer the entire stream and leave a fresh tape.
+  Tape(Tape&& other) : Tape() { swap(other); }
+  Tape& operator=(Tape&& other) {
+    if (this != &other) {
+      Tape tmp(std::move(other));
+      swap(tmp);
+    }
+    return *this;
+  }
+
+  // Marks refer to callback counts, so callbacks can only be appended.
+  void append(std::function<void()> callback) { backs.push_back(std::move(callback)); }
 
   Node* leaf(const real* data, size_t rows, size_t cols) {
     Node& n = make(rows, cols);
@@ -243,7 +257,7 @@ class Tape {
   }
   Node* zeros(size_t rows, size_t cols) { Node& n = make(rows, cols); GK(cudaMemsetAsync(n.v, 0, n.n() * sizeof(real), STREAM)); return &n; }
   real* grad(Node* x) { return x->g; }
-  // the seed into out's gradient, every backward in reverse (exact interleaving with external backs.push_back)
+  // the seed into out's gradient, every backward in reverse (interleaved with appended callbacks)
   void backward(Node* out, const real* seed) {
     accK<<<blocks(out->n()), 256, 0, STREAM>>>(out->g, seed, out->n());
     size_t bEnd = backs.size();
@@ -266,7 +280,7 @@ class Tape {
     mmBT(x->v, W.w, y->v, (int)rows, out, in);
     if (b) biasK<<<blocks(rows * out), 256, 0, STREAM>>>(y->v, b->w, rows, out);
     Op op{}; op.kind = OpLinear; op.i0 = out; op.a = x; op.y = y;
-    op.d.lin = {&W, b, in};
+    op.d.lin = {&W, b, in, rows};
     record(op);
     return y;
   }
@@ -323,7 +337,7 @@ class Tape {
   Node* gather(Node* x, const int* index, size_t rows) {
     Node* y = &make(rows, x->cols);
     gatherK2<<<blocks(y->n()), 256, 0, STREAM>>>(x->v, y->v, index, rows, (int)x->cols);
-    Op op{}; op.kind = OpGather; op.a = x; op.y = y; op.d.iptr = index; record(op);
+    Op op{}; op.kind = OpGather; op.a = x; op.y = y; op.d.gather = {index, rows}; record(op);
     return y;
   }
   Node* concat(Node* a, Node* b) {
@@ -331,7 +345,7 @@ class Tape {
     Node* y = &make(a->rows, c);
     copyColsK2<<<blocks(a->n()), 256, 0, STREAM>>>(a->v, ca, 0, y->v, c, 0, a->rows, ca);
     copyColsK2<<<blocks(b->n()), 256, 0, STREAM>>>(b->v, cb, 0, y->v, c, ca, b->rows, cb);
-    Op op{}; op.kind = OpConcat; op.a = a; op.y = y; op.d.bin = {b, nullptr, 0}; record(op);
+    Op op{}; op.kind = OpConcat; op.i0 = ca; op.a = a; op.y = y; op.d.bin = {b, nullptr, cb}; record(op);
     return y;
   }
   Node* adaLn(Node* x, Node* cond, int oa, int ob) {
@@ -370,11 +384,22 @@ class Tape {
   Node* custom(size_t rows, size_t cols, const std::function<void(Node*)>& fwd, const std::function<void(Node*)>& bwd) {
     Node* y = &make(rows, cols);
     fwd(y);
-    backs.push_back([=] { bwd(y); });
+    append([=] { bwd(y); });
     return y;
   }
 
  private:
+  std::vector<std::function<void()>> backs;
+
+  void swap(Tape& other) noexcept {
+    nodes.swap(other.nodes);
+    backs.swap(other.backs);
+    ops_.swap(other.ops_);
+    std::swap(opCount_, other.opCount_);
+    attns_.swap(other.attns_);
+    bMarks_.swap(other.bMarks_);
+  }
+
   enum OpKind : uint8_t {
     OpLinear, OpLayerNorm, OpSilu, OpSigmoid, OpRelu, OpAdd, OpAddParam,
     OpMul, OpScale, OpMaskRows, OpGather, OpConcat, OpAdaLn, OpGatedAdd, OpAttention
@@ -384,11 +409,12 @@ class Tape {
     int i0;
     Node *a, *y;
     union {
-      struct { Param *p0, *p1; int i1; } lin;
+      struct { Param *p0, *p1; int i1; size_t rows; } lin;
       struct { Param *p0, *p1; real *aux0, *aux1; } ln;
       struct { Node *b, *c; int i1; } bin;
       struct { Node *b; real *aux0, *aux1; int i1, i2; } ada;
       struct { Node *b; Param *p0; real *aux0; } attn;
+      struct { const int* index; size_t rows; } gather;
       const int* iptr;
       real scalar;
     } d;
@@ -399,18 +425,19 @@ class Tape {
   std::vector<std::pair<size_t, size_t>> bMarks_;
 
   void record(const Op& op) {
-    const size_t k = opCount_++;
+    const size_t k = opCount_;
+    // Publish the count only after both allocations have succeeded.
+    if ((k >> 6) == ops_.size()) ops_.emplace_back();
     const size_t bs = backs.size();
     if (bMarks_.empty() ? bs != 0 : bMarks_.back().second != bs) bMarks_.push_back({k, bs});
-    const size_t slot = k & 63;
-    if (!slot) ops_.emplace_back();
-    ops_.back()[slot] = op;
+    ops_.back()[k & 63] = op;
+    ++opCount_;
   }
 
   void runOp(const Op& op) {
     switch (op.kind) {
       case OpLinear: {
-        const size_t rows = op.a->rows;
+        const size_t rows = op.d.lin.rows;
         const int out = op.i0, in = op.d.lin.i1;
         mmAT(op.y->g, op.a->v, op.d.lin.p0->g, (int)rows, out, in, 1);
         if (op.d.lin.p1) colSumAccK<<<blocks(out, 64), 64, 0, STREAM>>>(op.d.lin.p1->g, op.y->g, rows, out);
@@ -451,12 +478,12 @@ class Tape {
         break;
       case OpGather: {
         const FixedSum fs(op.a->g, op.a->n());
-        scatterBK<<<blocks(op.y->n()), 256, 0, STREAM>>>(op.a->g, op.y->g, op.d.iptr, op.y->rows, (int)op.a->cols, fs.fx());
+        scatterBK<<<blocks(op.y->n()), 256, 0, STREAM>>>(op.a->g, op.y->g, op.d.gather.index, op.d.gather.rows, (int)op.a->cols, fs.fx());
         fs.finish();
         break;
       }
       case OpConcat: {
-        const int ca = (int)op.a->cols, cb = (int)op.d.bin.b->cols, c = ca + cb;
+        const int ca = op.i0, cb = op.d.bin.i1, c = ca + cb;
         accColsK2<<<blocks(op.a->n()), 256, 0, STREAM>>>(op.a->g, ca, 0, op.y->g, c, 0, op.a->rows, ca);
         accColsK2<<<blocks(op.d.bin.b->n()), 256, 0, STREAM>>>(op.d.bin.b->g, cb, 0, op.y->g, c, ca, op.d.bin.b->rows, cb);
         break;
