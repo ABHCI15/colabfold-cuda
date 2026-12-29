@@ -4903,7 +4903,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   const bool goutWide256Heads =
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && LF_GOUT_MX8WIDE_HEADS_SM12 && defined(LF_AF3_MAIN_TU)
       C == 256 && (cc == 120 || cc == 121) && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && fp8Tensor() &&
-      (size_t)n * (size_t)n >= mx8w12::MIN_ROWS_GOUT_256;
+      (size_t)n * (size_t)n >= mx8w12::MIN_ROWS_GOUT_WIDE;
 #else
       false;
 #endif
