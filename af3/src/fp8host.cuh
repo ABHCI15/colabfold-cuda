@@ -13,10 +13,16 @@ inline unsigned* pvHaccAcquire();   // defined in pairtrack.cuh right after flas
 #endif
 struct E4 { const F8* wt = nullptr; float inv = 1.f; };   // (not "W": the weight accessor W(name) is called below)
 __global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 // an f16 [in][out] weight -> e4m3 [out][in] (K-contiguous) at scale s
 __global__ void f8aToF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s) {
@@ -40,6 +46,7 @@ inline float scaleOf(const half* w, size_t n, float& inv) {
   unsigned hm = 0;
   CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
+  if ((hm & 0x7F800000u) == 0x7F800000u) { inv = std::nanf(""); return std::nanf(""); }
   float mx; memcpy(&mx, &hm, 4);
   int k = 0;
   if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }

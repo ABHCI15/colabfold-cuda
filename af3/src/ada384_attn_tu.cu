@@ -1032,11 +1032,16 @@ __device__ __forceinline__ int sw64b(int r, int cBytes)  { return (r << 6) + (((
 // ============================================================================
 
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
-    m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 
 __global__ void packWeight8_128x64K(const half* __restrict__ W, F8* __restrict__ out, int K, int N, float s) {
@@ -1235,26 +1240,35 @@ __global__ void packBiasW8PerHeadK(const half* __restrict__ W, F8* __restrict__ 
                                    float* __restrict__ invScale, int C) {
   int h = (int)blockIdx.x;  // 0..15
   int tid = (int)threadIdx.x;
-  float m = 0.f;
-  for (int k = tid; k < C; k += blockDim.x) m = fmaxf(m, fabsf(__half2float(W[(size_t)k * 16 + h])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  __shared__ float sm[8];
-  if ((tid & 31) == 0) sm[tid >> 5] = m;
+  unsigned m = 0u;
+  for (int k = tid; k < C; k += blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(W[(size_t)k * 16 + h])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  __shared__ unsigned sm[8];
+  if ((tid & 31) == 0) sm[tid >> 5] = m > 0x7F800000u ? 0x7FC00000u : m;
   __syncthreads();
   if (tid == 0) {
-    float v = 0.f;
+    unsigned v = 0u;
     int nw = blockDim.x >> 5;
-    for (int i = 0; i < nw; ++i) v = fmaxf(v, sm[i]);
+    for (int i = 0; i < nw; ++i) if (sm[i] > v) v = sm[i];
     sm[0] = v;
   }
   __syncthreads();
-  float mx = sm[0];
+  const unsigned mxBits = sm[0];
+  const bool bad = (mxBits >= 0x7F800000u);
+  const float mx = __uint_as_float(mxBits);
   int e = 0;
-  if (mx > 0.f && isfinite(mx)) {
+  if (!bad && mxBits != 0u) {
     while (e < 120 && mx * ldexpf(1.f, e + 1) <= 128.f) ++e;
     while (e > -120 && mx * ldexpf(1.f, e) > 128.f) --e;
   }
-  float s = isfinite(mx) ? ldexpf(1.f, e) : NAN, inv = ldexpf(1.f, -e);      // (a weight that is not finite stays so: F8 would clamp it)
+  const float s = bad ? __uint_as_float(0x7FC00000u) : ldexpf(1.f, e);      // (non-finite weight poisons both scale and invScale)
+  const float inv = bad ? __uint_as_float(0x7FC00000u) : ldexpf(1.f, -e);
   if (tid == 0) invScale[h] = inv;
   for (int k = tid; k < C; k += blockDim.x) {
     int kc = k >> 6, lk = k & 63;
