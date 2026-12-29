@@ -1708,6 +1708,28 @@ inline int trianglePlaneM(int n) {
 inline bool hopperTriangle16(int n) {
   return PAIR16 && !fp8TriHopper() && tri90::use(n) && tri90::smCount() >= 114;
 }
+// ESMFold2's fused outgoing triangle output + incoming triangle input (ef2/src/trioutin16_tu.cu, NEON e1fd127f), on
+// AF3's 256-wide 16-bit Hopper path: the outgoing update's gated output writes the pair and, from the same tile in shared
+// memory, the incoming update's input planes, so the incoming update skips its pair read and its triIn launch.
+// Same bytes as triOutGated + triIn. Sequential blocks only (Chai-1's parallel ones read the block's input:
+// triangle256DualBf16). --define=LF_AF3_OUTIN16=0 for the two kernels.
+#ifndef LF_AF3_OUTIN16
+#define LF_AF3_OUTIN16 1
+#endif
+#if LF_AF3_OUTIN16 && LF_EF2_OUTIN16 && defined(LF_AF3_MAIN_TU)
+namespace tri90 {
+void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                         const half* wOut, const half* wIn,
+                         const float* gi, const float* bi, const float* go, const float* bo,
+                         const float* gin, const float* bin,
+                         int L, int Lp, int sms, cudaStream_t s);
+}
+#define AF3_OUTIN16 1
+struct OutIn16 { bool armed = false, done = false; std::string inPre; const void* ab = nullptr; int n = 0, np = 0; };
+inline OutIn16 OUTIN16;
+#else
+#define AF3_OUTIN16 0
+#endif
 inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
                             bool outgoing, float alpha, float* residual, float* output = nullptr) {
   constexpr int C = tri90::CZ;
@@ -1718,6 +1740,45 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
   auto* b = a + plane * C;
   auto* prod = scratch<__nv_bfloat16>("tri.pbf", plane * C);
   const bool transpose = !outgoing && np != n;
+#if AF3_OUTIN16
+  // (the planes are flat when np == n and 8 | n, as the fused kernel's flat branch lays them; otherwise square and
+  // transposed for the incoming update, AF3's own transpose = np != n, with the outgoing product transposed to match)
+  const bool oiShape = np != n || (n & 7) == 0;
+  bool oiSkip = false;
+  if (!outgoing && OUTIN16.done) {
+    if (!(OUTIN16.ab == a && OUTIN16.n == n && OUTIN16.np == np && OUTIN16.inPre == pre)) {
+      fprintf(stderr, "triangle256Bf16: fused incoming planes do not match this update\n"); lfExit(1);
+    }
+    OUTIN16 = {};
+    oiSkip = true;
+  }
+  const bool oiFuse = outgoing && OUTIN16.armed && oiShape && residual == pair && !output && MASK_ALL_ONES &&
+                      tri90::outputMode(n) == 0 && n >= LF_EF2_OUTIN16_MINL;
+  if (outgoing) OUTIN16.armed = false;
+  if (oiFuse) {
+    tri90::triIn(pair, nullptr, pre + ".", a, nullptr, n, np, false, false, 0, 16.f, (n + 7) / 8 * 8);
+    const int le = (n + 7) / 8 * 8;
+    if (np == n) triContractBf16(true, np, plane, K, alpha, a, b, prod);
+    else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, a, np, plane, b, np, plane, prod, np, plane, K);
+    toutw90::zeroPlanes(prod, plane, K, C);
+    if (np > n) {   // (the kernel writes rows [0, n) of the incoming planes; the padded contraction reads zeros below)
+      const size_t rowB = (size_t)np * sizeof(__nv_bfloat16);
+      CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(a) + (size_t)n * rowB, plane * sizeof(__nv_bfloat16), 0,
+                           (size_t)(np - n) * rowB, (size_t)2 * C, STREAM));
+    }
+    const std::string oN = pre + ".", iN = OUTIN16.inPre + ".";
+    const tri90::TriOutW& ow = tri90::getTriOutW(oN, false);
+    half* wIn = tri90::getTriInW16(iN);
+    tri90::tu_triOutIn16Launch(prod, pair, a, ow.wp, wIn,
+                               TRI90_F(oN + "leftNormInputScale"), TRI90_F(oN + "leftNormInputOffset"),
+                               TRI90_F(oN + "centerNormScale"), TRI90_F(oN + "centerNormOffset"),
+                               TRI90_F(iN + "leftNormInputScale"), TRI90_F(iN + "leftNormInputOffset"),
+                               n, np, tri90::smCount(), STREAM);
+    OUTIN16.done = true; OUTIN16.ab = a; OUTIN16.n = n; OUTIN16.np = np;
+    return;
+  }
+  if (!oiSkip)
+#endif
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", a, nullptr, n, np, transpose, false, 0, 16.f, (n + 7) / 8 * 8);
   if (np == n) {
     triContractBf16(outgoing, np, plane, K, alpha, a, b, prod);
@@ -5287,6 +5348,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
   }
+#if AF3_OUTIN16
+  OUTIN16 = {};
+  if (C == tri90::CZ && hopperTriangle16(n) && MASK_ALL_ONES && n >= LF_EF2_OUTIN16_MINL && !mg::splitting(pair) &&
+      !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !TIGHT_STACK &&
+      !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
+      !triangleBiased(pre + ".triangleMultiplicationOutgoing") && !triangleBiased(pre + ".triangleMultiplicationIncoming")) {
+    OUTIN16.armed = true;
+    OUTIN16.inPre = pre + ".triangleMultiplicationIncoming";
+  }
+#endif
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
   if (tin90::LNH.deferMode == 1) tin90::lnhFlushDeferred();
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
@@ -5450,6 +5521,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+#if AF3_OUTIN16
+  if (OUTIN16.done) { fprintf(stderr, "triangle256Bf16: fused incoming planes were never read\n"); lfExit(1); }
+  OUTIN16 = {};
+#endif
   if (tin90::LNH.deferMode == 2) tin90::lnhFlushDeferred();
   tout90::FUSE_TIN16 = {};
   tout90::FUSE_TIN8 = {};
