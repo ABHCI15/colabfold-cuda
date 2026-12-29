@@ -404,6 +404,9 @@ inline void unparkShareEf2(int T, int C, bool kept) {
 #ifndef LF_EF2_PAE_SLAB
 #define LF_EF2_PAE_SLAB 0   // rank 0 reads contiguous PAE rows from each device
 #endif
+#ifndef LF_EF2_CONTACT_SLAB
+#define LF_EF2_CONTACT_SLAB 0   // gather the contact map on the writer only
+#endif
 // Every rank writes its own real rows starting at offset zero. Keep all slabs live and
 // unchanged until the writer has completed the blocking host copies, also between samples.
 inline void readPairSlabsEf2(const mg::Shared& slab, int T, std::vector<float>& out) {
@@ -427,7 +430,7 @@ __global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT
   out[t] = __bfloat162float(z[p0 * C + t]) + __bfloat162float(zT[p0 * C + t]);
 }
 // the contact probabilities of every pair (rank 0's; the others return nothing): each rank's rows off its rows of z and
-// of z^T (a transposed share made for this and given back), the rows all-gathered
+// of z^T (a transposed share made for this and given back), in contiguous slabs or via the padded all-gather
 template <class ContactsK>
 inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needContacts, ContactsK contacts,
                                              const std::function<void(const float*, size_t)>& save) {
@@ -440,7 +443,8 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
   const B16* zb = (const B16*)EF2_ZS->local - p0 * C; const B16* zTb = (const B16*)zTS.local - p0 * C;
   // (rows padded to 4 floats in the gathered buffer: allGather moves 16-byte pieces)
   const int rowsHere = sh::storedRows(T, mg::RANK), Tp = (T + 3) / 4 * 4;
-  mg::Shared* probsS = needContacts ? &mg::shared("ef2.contacts", (size_t)T * Tp * 4) : nullptr;
+  const size_t count = LF_EF2_CONTACT_SLAB ? (size_t)sh::maxStored(T) * T : (size_t)T * Tp;
+  mg::Shared* probsS = needContacts ? &mg::shared("ef2.contacts", count * sizeof(float)) : nullptr;
   float* probs = probsS ? (float*)probsS->local : nullptr;
   const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * std::max(C, bins)));    // token rows a chunk
   // Once symmetrised, these rows of z^T are dead. The logits (64 or 128 floats) fit in their 256 bf16
@@ -448,7 +452,7 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
   if (save && bins * 2 > C) { fprintf(stderr, "the distogram logits do not fit the transposed pair\n"); lfExit(1); }
   float* zs = scratch<float>("dg.symRows", (size_t)rb * T * C);
   float* block = save ? nullptr : scratch<float>("dg.logitRows", (size_t)rb * T * bins);
-  float* pr = probs ? scratch<float>("dg.probRows", (size_t)rb * T) : nullptr;
+  float* pr = probs && !LF_EF2_CONTACT_SLAB ? scratch<float>("dg.probRows", (size_t)rb * T) : nullptr;
   for (int i0 = lo; i0 < lo + rowsHere; i0 += rb) {
     const int b = std::min(rb, lo + rowsHere - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T;
     symmetriseShareK<<<blocks(n * C), 256, 0, STREAM>>>(zb, zTb, zs, q0, n, C);
@@ -456,17 +460,21 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
     gemm(zs, F("distogram/weights"), dg, n, C, bins);
     addBias(dg, distogramBias(), n, bins);
     if (!probs) continue;
-    contacts(dg, q0, n, pr);
-    CK(cudaMemcpy2DAsync(probs + (size_t)i0 * Tp, (size_t)Tp * 4, pr, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
+    if (LF_EF2_CONTACT_SLAB) contacts(dg, q0, n, probs + (q0 - p0));
+    else {
+      contacts(dg, q0, n, pr);
+      CK(cudaMemcpy2DAsync(probs + (size_t)i0 * Tp, (size_t)Tp * 4, pr, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
+    }
   }
-  if (probsS) mg::allGather(*probsS, (size_t)lo * Tp * 4, (size_t)rowsHere * Tp * 4);
+  if (probsS && !LF_EF2_CONTACT_SLAB) mg::allGather(*probsS, (size_t)lo * Tp * 4, (size_t)rowsHere * Tp * 4);
   if (save) {
     mg::hostFence();
     if (mg::RANK == 0)
       for (int r = 0; r < mg::WORLD; ++r) save(zTS.at<float>(r), (size_t)sh::storedRows(T, r) * T);
   }
   std::vector<float> out;
-  if (probs && mg::RANK == 0) {
+  if (probsS && LF_EF2_CONTACT_SLAB) readPairSlabsEf2(*probsS, T, out);
+  else if (probs && mg::RANK == 0) {
     out.resize(P);
     CK(cudaMemcpy2D(out.data(), (size_t)T * 4, probs, (size_t)Tp * 4, (size_t)T * 4, T, cudaMemcpyDeviceToHost));
   }
