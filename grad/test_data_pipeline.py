@@ -130,8 +130,9 @@ if bundle:
     base = [os.path.join(HERE, "train-of3"), f"--bundle={bundle}", "--family=openbind0", f"--examples={mix}", "--samples=2",
             "--lr=1e-5", "--warmup=1", "--batch=1"]
     drawn = lambda out: [m.split("/")[-2] for m in re.findall(r"^  (/\S+/input):", out, re.M)]
-    r1 = subprocess.run(base + ["--steps=8", f"--save={ck}"], capture_output=True, text=True)
+    r1 = subprocess.run(base + ["--steps=8", "--save-every=8", f"--save={ck}"], capture_output=True, text=True)
     first = drawn(r1.stdout)
+    check("write final checkpoint once", r1.stdout.count(f"saved {ck} (step 8)") == 1, r1.stdout[-240:])
     mono = [x for x in first if x.startswith("d-monomer")]
     alternate = all(mono[i] == ("d-monomer" if i % 2 == 0 else "d-monomer2") for i in range(len(mono)))
     check("monomer lines in order", r1.returncode == 0 and len(mono) >= 2 and alternate, " ".join(first))

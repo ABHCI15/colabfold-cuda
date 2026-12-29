@@ -20,6 +20,13 @@ int main() {
   ok &= check("step_long_max", validCheckpointSteps(LONG_MAX, 0), false);
   ok &= check("step_int64_max", validCheckpointSteps(INT64_MAX, 0), false);
   ok &= check("both_int64_max", validCheckpointSteps(INT64_MAX, INT64_MAX), false);
+  using grad::validCheckpointRun;
+  ok &= check("last_readable", validCheckpointRun(maxValid, 0), true);
+  ok &= check("last_update", validCheckpointRun(maxValid - 1, 1), true);
+  ok &= check("no_successor", validCheckpointRun(maxValid, 1), false);
+  ok &= check("overrun", validCheckpointRun(maxValid - 2, 3), false);
+  ok &= check("neg_updates", validCheckpointRun(0, -1), false);
+  ok &= check("extreme", validCheckpointRun(INT64_MIN, INT64_MAX), false);
   if (!ok) return 1;
   std::printf("PASS checkpoint_steps_test\n");
   return 0;

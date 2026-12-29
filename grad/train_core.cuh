@@ -2923,10 +2923,15 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::vector<double> stepTotals;   // (each step's training loss: a recipe's smoke may judge these - smokeOnTraining)
   prof::Window trace;
   if (profileStep) prof::init();
-  steps *= batch;   // (--steps counts optimiser steps; the loop below, examples)
+  if (!g::validCheckpointRun(opt.step, steps)) {
+    fprintf(stderr, "%s: cannot run %d optimizer steps from step %ld\n", PROG, steps, opt.step);
+    return 1;
+  }
+  const long long draws = (long long)steps * batch;  // --steps counts updates, the loop counts examples.
+  long savedStep = -1;
   cudaEvent_t e0, e1; GK(cudaEventCreate(&e0)); GK(cudaEventCreate(&e1));      // (one pair for the run: every example ends in a sync)
-  for (int step = 0; step < steps; ++step) {
-    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.start(); }
+  for (long long step = 0; step < draws; ++step) {
+    if (profileStep && step == draws - 1) { CK(cudaDeviceSynchronize()); trace.start(); }
     stepIndex = (uint64_t)opt.step * (uint64_t)batch + inBatch;
     GK(cudaEventRecord(e0, STREAM));
     const double us = std::uniform_real_distribution<double>(0, setCum.back())(rng);
@@ -2964,19 +2969,22 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     GK(cudaEventRecord(e1, STREAM)); CK(cudaStreamSynchronize(STREAM));
     float ms; GK(cudaEventElapsedTime(&ms, e0, e1));
     stepTotals.push_back(L.total);
-    printf("step %4d  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
+    printf("step %4lld  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
            L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off",
            rec.logExtra(L).c_str(), norm,
            stepped ? (std::string("  lr ") + std::to_string(opt.lastLr).substr(0, 8)).c_str() : "", ms);
-    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.stop(45); }
+    if (profileStep && step == draws - 1) { CK(cudaDeviceSynchronize()); trace.stop(45); }
     if (!savePath.empty() && saveEvery > 0 && stepped && opt.step % saveEvery == 0) {
       if (rank == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
       saveOrder(savePath);
+      savedStep = opt.step;
     }
     if (rank == 0 && !valExamples.empty() && valEvery > 0 && stepped && opt.step % valEvery == 0) validate(opt.step);
   }
-  if (rank == 0 && !savePath.empty()) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
-  if (!savePath.empty()) saveOrder(savePath);
+  if (!savePath.empty() && savedStep != opt.step) {
+    if (rank == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
+    saveOrder(savePath);
+  }
   if (rank == 0 && !valExamples.empty() && (valEvery == 0 || opt.step % valEvery != 0)) validate(opt.step);
   if (world > 1) {
     // the ranks' weights must be one set: a checksum of every weight, every rank's, compared through the same exchange

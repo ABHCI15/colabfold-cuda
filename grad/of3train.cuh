@@ -176,9 +176,9 @@ struct Of3Optimizer {
   }
   // the optimiser step over the accumulated examples, then the EMA; the accumulator cleared
   void apply(Params& ps, Comm* comm = nullptr) {
-    if (step < 0 || step == LONG_MAX) { fprintf(stderr, "optimizer step limit reached\n"); exit(1); }
+    if (!validCheckpointRun(step, 1)) { fprintf(stderr, "optimizer step limit reached\n"); exit(1); }
     for (size_t i = 0; i < ps.all.size(); ++i) {
-      if (paramStep[i] < 0 || paramStep[i] == LONG_MAX) { fprintf(stderr, "optimizer step limit reached\n"); exit(1); }
+      if (!validCheckpointSteps(step, paramStep[i])) { fprintf(stderr, "optimizer step limit reached\n"); exit(1); }
     }
     // (data-parallel: every rank's accumulators and participation counts summed first - the same global average, the
     // same step, on every rank; the slab's alignment padding is zero on every rank, so it sums to zero)
