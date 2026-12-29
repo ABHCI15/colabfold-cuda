@@ -562,6 +562,7 @@ static int foldMain(int argc, char** argv) {
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
     DIFF_E8_ADA_MODEL = m == "protenix2";
     DIFF_I8_ADA_APPROX = m == "boltz2";
+    DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
 #if LF_DIFFGLU80_SLAB_SM80
     diffglu80::setSlabModel(m);
 #endif

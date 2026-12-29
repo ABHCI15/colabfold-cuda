@@ -3364,7 +3364,14 @@ inline bool adaTokGrid(bool a16) {
 #ifndef LF_DIFF_E8
 #define LF_DIFF_E8 1
 #endif
-inline bool diffE8Lt() { return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox(); }
+// (OpenBind-0 on an RTX 40 or L40S keeps them f16: e4m3 there cost it ligands, which mean DockQ does not show. L40, FoldBench, six seeds, --fp8
+// --approx: ligand success 59.7% -> 79.0% (--no-fp8 78.5%), mean DockQ against --no-fp8 -0.017 -> +0.002. --define=LF_DIFF_E8_OB0_SM89=1: e4m3)
+#ifndef LF_DIFF_E8_OB0_SM89
+#define LF_DIFF_E8_OB0_SM89 0
+#endif
+inline bool diffE8Lt() {
+  return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
+}
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
