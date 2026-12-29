@@ -121,7 +121,7 @@ inline bool run(const B16* lm, const TI* zi, B16* z, size_t rows) {
     if (cc != 80 && cc != 86 && cc != 89) return false;
     cudaFuncAttributes a;
     if (cudaFuncGetAttributes(&a, recycle80K<TI>) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    return a.ptxVersion == cc && a.binaryVersion == cc;
+    return a.binaryVersion == cc && a.ptxVersion >= cc && a.numRegs > 4;
   }();
   if (!native || !rows || rows > (size_t)0x7fffffff * BM) return false;
   const uintptr_t l = (uintptr_t)lm, p = (uintptr_t)z;

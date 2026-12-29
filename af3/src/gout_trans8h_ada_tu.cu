@@ -383,7 +383,7 @@ bool ready() {
 #if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, goutTrans8hAdaK) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (a.ptxVersion == 89 &&
+  if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
       cudaFuncSetAttribute(goutTrans8hAdaK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess)
     return true;
   (void)cudaGetLastError();

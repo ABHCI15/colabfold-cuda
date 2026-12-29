@@ -316,7 +316,7 @@ bool ready() {
   RelaxedCaptureGuard cg;
   auto cfg = [](auto fn, size_t sm) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.ptxVersion != 89) return false;
+    if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89 || a.numRegs <= 4) return false;
     return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess &&
            cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) == cudaSuccess;
   };

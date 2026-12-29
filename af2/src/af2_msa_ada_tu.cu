@@ -1338,7 +1338,7 @@ bool ready() {
   if (major != 8 || minor != 9 || (size_t)maxSmem < SMEM_TRANS) return false;
   cudaFuncAttributes attr{};
   if (cudaFuncGetAttributes(&attr, probeSm89K) != cudaSuccess ||
-      attr.maxThreadsPerBlock != 32 || attr.ptxVersion != 89) {
+      attr.maxThreadsPerBlock != 32 || attr.binaryVersion != 89 || attr.ptxVersion < 89) {
     (void)cudaGetLastError();
     return false;
   }

@@ -4881,7 +4881,7 @@ bool ready() {
   // A later Ampere device can load an SM80 cubin. Only select this tile
   // on the device family it was measured on. ready() runs before capture.
   int dev = -1, major = -1, minor = -1;
-  fixed80 = a.binaryVersion == 80 && a.ptxVersion == 80 &&
+  fixed80 = a.binaryVersion == 80 && a.ptxVersion >= 80 && a.numRegs > 4 &&
             cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&

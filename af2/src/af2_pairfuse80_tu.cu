@@ -1298,7 +1298,7 @@ static bool probeOk(cudaError_t err) {
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaFuncGetAttributes(&a, af2ToutTin80K))) return false;
-  return a.ptxVersion >= 80 && a.ptxVersion != 90 && a.ptxVersion != 100;
+  return a.binaryVersion >= 80 && a.binaryVersion != 90 && a.binaryVersion != 100 && a.ptxVersion >= 80 && a.numRegs > 4;
 }
 
 #if LF_AF2_PAIRFUSE80_EXT
@@ -1306,7 +1306,7 @@ template<class Kernel>
 static bool nativeBridge(Kernel kernel, int cc, size_t bytes) {
   cudaFuncAttributes a{};
   if (cudaPeekAtLastError() != cudaSuccess || !probeOk(cudaFuncGetAttributes(&a, kernel))) return false;
-  if (a.binaryVersion != cc || a.ptxVersion != cc || a.numRegs <= 4 || a.maxThreadsPerBlock < 128) return false;
+  if (a.binaryVersion != cc || a.ptxVersion < cc || a.numRegs <= 4 || a.maxThreadsPerBlock < 128) return false;
   // Normally 32 KiB fits without opt-in. Configure only on a cold, uncaptured probe.
   return a.maxDynamicSharedSizeBytes >= (int)bytes ||
          probeOk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));

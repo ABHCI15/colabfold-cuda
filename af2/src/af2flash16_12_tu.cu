@@ -458,7 +458,7 @@ bool ready(int cc) {
   }
   if (sm12) {
     if (attr.ptxVersion != 120 && attr.ptxVersion != 121) return false;
-  } else if (attr.binaryVersion != cc || attr.ptxVersion != cc || attr.numRegs <= 4) return false;
+  } else if (attr.binaryVersion != cc || attr.ptxVersion < cc || attr.numRegs <= 4) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, false>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BIAS) != cudaSuccess) return false;
   if (cudaFuncSetAttribute(af2Flash16_12K<false, half, true>,

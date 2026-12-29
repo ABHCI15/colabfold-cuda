@@ -11,11 +11,11 @@ namespace diff_ada_fp8 {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #define DA8_DEV 1
+static __global__ void __launch_bounds__(32) probeF32K() {}
 #else
 #define DA8_DEV 0
+static __global__ void probeF32K() {}
 #endif
-
-static __global__ void __launch_bounds__(32) probeF32K() {}
 
 __device__ __forceinline__ uint32_t su32(const void* p) {
   return (uint32_t)__cvta_generic_to_shared(p);
@@ -759,7 +759,7 @@ diffAdaUpSwiglu3E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, probeF32K) != cudaSuccess) { cudaGetLastError(); return false; }
-  return a.ptxVersion == 89;
+  return a.maxThreadsPerBlock == 32 && a.binaryVersion == 89 && a.ptxVersion >= 89;
 }
 
 void packLinear(const half* W, uint8_t* w8, float* wSc, int K, int N, unsigned* ovf, cudaStream_t stream) {

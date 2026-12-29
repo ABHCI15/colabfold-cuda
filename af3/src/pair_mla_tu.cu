@@ -1700,8 +1700,8 @@ int readyMask(int cc) {
 #if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208
   if (cc == 89) {
     cudaFuncAttributes a1{}, a2{};
-    const bool ok8 = (cudaFuncGetAttributes(&a1, gridInP16Q8MlaK) == cudaSuccess && a1.ptxVersion == 89) &&
-                     (cudaFuncGetAttributes(&a2, flash8hBfwDqK16K) == cudaSuccess && a2.ptxVersion == 89) &&
+    const bool ok8 = (cudaFuncGetAttributes(&a1, gridInP16Q8MlaK) == cudaSuccess && a1.binaryVersion == 89 && a1.ptxVersion >= 89 && a1.numRegs > 4) &&
+                     (cudaFuncGetAttributes(&a2, flash8hBfwDqK16K) == cudaSuccess && a2.binaryVersion == 89 && a2.ptxVersion >= 89 && a2.numRegs > 4) &&
                      (cudaFuncSetAttribute(gridInP16Q8MlaK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_GRIDIN_MLA) == cudaSuccess) &&
                      (cudaFuncSetAttribute(flash8hBfwDqK16K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_FLASH8_DQK16) == cudaSuccess);
     if (ok8) mask |= 2;

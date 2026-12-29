@@ -170,7 +170,7 @@ inline bool ready() {
     (void)cudaGetLastError();
     return false;
   }
-  if (a.binaryVersion != cc || a.ptxVersion != cc || a.maxThreadsPerBlock < 256 ||
+  if (a.binaryVersion != cc || a.ptxVersion < cc || a.numRegs <= 4 || a.maxThreadsPerBlock < 256 ||
       a.sharedSizeBytes + 148 * 1024 > (size_t)limit) return false;
   if (cudaFuncSetAttribute(projectK, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes) != cudaSuccess) {
     (void)cudaGetLastError();

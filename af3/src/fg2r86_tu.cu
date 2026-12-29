@@ -442,10 +442,10 @@ static bool probeAndConfigure(int dev) {
   }
   cudaFuncAttributes a0{}, a1{}, a2{}, a3{};
   const bool ok =
-      cudaFuncGetAttributes(&a0, flashGrid2RSm86K<half, false>) == cudaSuccess && a0.ptxVersion == 86 &&
-      cudaFuncGetAttributes(&a1, flashGrid2RSm86K<half, true>) == cudaSuccess && a1.ptxVersion == 86 &&
-      cudaFuncGetAttributes(&a2, flashGrid2RSm86K<__nv_bfloat16, false>) == cudaSuccess && a2.ptxVersion == 86 &&
-      cudaFuncGetAttributes(&a3, flashGrid2RSm86K<__nv_bfloat16, true>) == cudaSuccess && a3.ptxVersion == 86;
+      cudaFuncGetAttributes(&a0, flashGrid2RSm86K<half, false>) == cudaSuccess && a0.binaryVersion == 86 && a0.ptxVersion >= 86 && a0.numRegs > 4 &&
+      cudaFuncGetAttributes(&a1, flashGrid2RSm86K<half, true>) == cudaSuccess && a1.binaryVersion == 86 && a1.ptxVersion >= 86 && a1.numRegs > 4 &&
+      cudaFuncGetAttributes(&a2, flashGrid2RSm86K<__nv_bfloat16, false>) == cudaSuccess && a2.binaryVersion == 86 && a2.ptxVersion >= 86 && a2.numRegs > 4 &&
+      cudaFuncGetAttributes(&a3, flashGrid2RSm86K<__nv_bfloat16, true>) == cudaSuccess && a3.binaryVersion == 86 && a3.ptxVersion >= 86 && a3.numRegs > 4;
   if (!ok) {
     (void)cudaGetLastError();
     return false;

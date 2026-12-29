@@ -2795,7 +2795,7 @@ inline bool flash2RA16() {
         // Require native sm_89 compilation target (ptxVersion == 89), not compute_80 JIT PTX without fitBlocks.
         cudaFuncAttributes attr;
         CK(cudaFuncGetAttributes(&attr, flashGrid2R<32, 2, 48, 2, 2, false, false, half, true, true>));
-        return attr.ptxVersion == 89;
+        return attr.binaryVersion == 89 && attr.ptxVersion >= 89;
       }
     }
     if constexpr (LF_FA2_A16_SM12 != 0) {

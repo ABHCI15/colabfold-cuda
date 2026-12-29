@@ -1275,7 +1275,7 @@ static std::atomic<int> s_mask[MAX_DEVS] = {
 template <class Fn>
 static bool cfgKernel(Fn fn, size_t smem) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.ptxVersion != 89) {
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89 || a.numRegs <= 4) {
     (void)cudaGetLastError();
     return false;
   }

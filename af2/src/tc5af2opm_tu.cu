@@ -246,7 +246,7 @@ bool configure(int dev) {
   // Plain compute_100 PTX can JIT with both versions equal to 100. Only
   // the native body has the static barriers and TMEM allocation result.
   if (cudaFuncGetAttributes(&a, fusedOpmK) != cudaSuccess || a.binaryVersion != 100 ||
-      a.ptxVersion != 100 || a.sharedSizeBytes < sizeof(Control) || a.numRegs <= 4 ||
+      a.ptxVersion < 100 || a.sharedSizeBytes < sizeof(Control) || a.numRegs <= 4 ||
       cudaFuncSetAttribute(fusedOpmK, cudaFuncAttributeMaxDynamicSharedMemorySize, smemBytes) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;

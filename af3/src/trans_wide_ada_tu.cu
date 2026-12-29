@@ -23,11 +23,11 @@ namespace trans_wide_ada {
 // mma.sync.m16n8k32.row.col.f32.e4m3.e4m3.f32 is native on sm_89 in CUDA 12.0+ (works on CUDA 12.4 and 12.8).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #define TWA_F32_DEV 1
+static __global__ void __launch_bounds__(32) probeF32K() {}
 #else
 #define TWA_F32_DEV 0
+static __global__ void probeF32K() {}
 #endif
-
-static __global__ void __launch_bounds__(32) probeF32K() {}
 
 // Bank-conflict-free swizzles for 1-byte E4M3 SMEM tiles:
 //   - [row, 64] (4 chunks of 16B): 8 consecutive rows map to all 32 banks cleanly.
@@ -545,7 +545,7 @@ transWideAdaK(const P16* x, P16* dst,
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, probeF32K) != cudaSuccess) { cudaGetLastError(); return false; }
-  return a.ptxVersion == 89;
+  return a.maxThreadsPerBlock == 32 && a.binaryVersion == 89 && a.ptxVersion >= 89;
 }
 
 void packWeights(const half* W1, const half* W2,
