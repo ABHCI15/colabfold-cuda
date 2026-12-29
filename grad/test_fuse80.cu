@@ -197,9 +197,13 @@ static void testSwigluSubnormalInf(bool sm80Ready) {
     const int C = 128, F = 32;
     // Row 0 of x: x[0,0]=+1, x[0,1]=-1 -> xn[0,0]=+8, xn[0,1]=-8 (isolated finite b=2^126 case).
     // Row 1 of x: x[1,2]=+1, x[1,3]=-1 -> xn[1,2]=+8, xn[1,3]=-8 (isolated b=+Inf case; avoids Inf*0 in row 0).
+    // Rows 2..rows-1: non-zero variance on unused cols 4,5 so eps=0 stays finite (zero rows give 0*rsqrt(0)=NaN).
     std::vector<float> xH(rows * C, 0.f);
     xH[0 * C + 0] = 1.f; xH[0 * C + 1] = -1.f;
     xH[1 * C + 2] = 1.f; xH[1 * C + 3] = -1.f;
+    for (size_t r = 2; r < rows; ++r) {
+      xH[r * C + 4] = 1.f; xH[r * C + 5] = -1.f;
+    }
     // Row 0 uses k=0 -> f=0: ha[0]=-88, hb[0]=8*2^123=2^126.
     // Row 1 uses k=2 -> f=1: ha[1]=-88, hb[1]=8*2^126=+Inf (no 0*Inf in W1 MMA or W2 MMA col 1).
     std::vector<float> w1H((size_t)C * 2 * F, 0.f);
@@ -214,7 +218,8 @@ static void testSwigluSubnormalInf(bool sm80Ready) {
 
     af3::GatedTransition gt;
     gt.C = C; gt.F = F; gt.ln.C = C; gt.ln.eps = 0.f;
-    gt.t1.K = C; gt.t1.N = 2 * F; gt.t2.K = F; gt.t2.N = C;
+    gt.t1.K = C; gt.t1.N = 2 * F; gt.t1.hasBias = false;
+    gt.t2.K = F; gt.t2.N = C; gt.t2.hasBias = false;
     gt.ln.g.w = ARENA.get(C); gt.ln.b.w = ARENA.get(C);
     gt.t1.w.w = ARENA.get((size_t)C * 2 * F); gt.t2.w.w = ARENA.get((size_t)F * C);
     gt.t1.w.g = ARENA.zeros((size_t)C * 2 * F); gt.t2.w.g = ARENA.zeros((size_t)F * C);
@@ -272,7 +277,9 @@ static void testGtMisalignedAndFloatAndFixedSum(bool sm80Ready) {
   const int C = 128, F = 128;
 
   af3::GatedTransition gt;
-  gt.C = C; gt.F = F; gt.ln.C = C; gt.t1.K = C; gt.t1.N = 2 * F; gt.t2.K = F; gt.t2.N = C;
+  gt.C = C; gt.F = F; gt.ln.C = C;
+  gt.t1.K = C; gt.t1.N = 2 * F; gt.t1.hasBias = false;
+  gt.t2.K = F; gt.t2.N = C; gt.t2.hasBias = false;
   Params ps;
   auto initP = [&](const char* nm, Param& p, size_t n, float sd, bool ones = false) {
     p.name = nm; p.n = n;
@@ -386,7 +393,8 @@ static void testGtMisalignedAndFloatAndFixedSum(bool sm80Ready) {
   {
     ARENA.reset(); ps.zeroGrad();
     std::vector<float> bigDout(rows * C, 128.f);
-    float* bigDoutD = ARENA.get(rows * C);
+    float* bigDoutD = nullptr;
+    GK(cudaMalloc(&bigDoutD, bigDout.size() * 4));
     GK(cudaMemcpy(bigDoutD, bigDout.data(), bigDout.size() * 4, cudaMemcpyHostToDevice));
     float* outBig = ARENA.zeros(rows * C);
     float* dxBig  = ARENA.zeros(rows * C);
@@ -405,6 +413,7 @@ static void testGtMisalignedAndFloatAndFixedSum(bool sm80Ready) {
     GK(cudaStreamSynchronize(STREAM));
     checkBar("large-grad FixedSum lnDg (no 2^23 wrap)", relRms(dgFused, hostF32(gt.ln.g.g, C)), 3e-2);
     checkBar("large-grad FixedSum lnDb (no 2^23 wrap)", relRms(dbFused, hostF32(gt.ln.b.g, C)), 3e-2);
+    GK(cudaFree(bigDoutD));
     setBf16(true);
   }
 
@@ -684,7 +693,9 @@ static void testCudaGraphCapture() {
   const size_t rows = 1024;
   const int C = 128, F = 128;
   af3::GatedTransition gt;
-  gt.C = C; gt.F = F; gt.ln.C = C; gt.t1.K = C; gt.t1.N = 2 * F; gt.t2.K = F; gt.t2.N = C;
+  gt.C = C; gt.F = F; gt.ln.C = C;
+  gt.t1.K = C; gt.t1.N = 2 * F; gt.t1.hasBias = false;
+  gt.t2.K = F; gt.t2.N = C; gt.t2.hasBias = false;
   Params ps;
   auto initP = [&](const char* nm, Param& p, size_t n, float sd) {
     p.name = nm; p.n = n; p.w = randnDev(n, sd); GK(cudaMalloc(&p.g, n * 4)); ps.add(p);
