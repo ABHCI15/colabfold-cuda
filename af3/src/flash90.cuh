@@ -5958,10 +5958,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       int q0, row0, h; bool isPair;
       const uint32_t qDst = su(smem) + O_Q;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         uint32_t spRem = 0u;
+        if constexpr (SPARSE) { spRem = getItemMask(q0, row0, h, isPair); }     // (fable #1255: read the mask before the wait for the query slot)
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         if constexpr (SPARSE) {
-          spRem = getItemMask(q0, row0, h, isPair);
           wrSpMeta(0, ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u));
         }
         const int qC0 = QPK ? 0 : h * D, qR0 = QPK ? (row0 + h * p.qHp) : row0;
@@ -6834,7 +6834,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if (item >= p.items) return false;
         const uint32_t grp = (uint32_t)(item >> 2);
         const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
-        h = (int)grp - rg * heads; row0 = rg * 4; q0 = (item & 3) * (4 * BQ); isPair = false;
+        // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4 here, so item & 3 gave every CTA ONE query quarter for the whole
+        //  launch; with sparse masks the quarters cost unequal work. Rotate the quartet by its row group: same items, same bytes,
+        //  other owners. Sparse forms only)
+        h = (int)grp - rg * heads; row0 = rg * 4; q0 = ((SPARSE ? (item - rg) : item) & 3) * (4 * BQ); isPair = false;
         return true;
       }
       return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
@@ -8616,7 +8619,10 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
   }
 #endif
   fillTailBal(ps, sms, 3, nTrip + nPair, nTrip);
-  fillItemDiv(ps, sms, nTrip + nPair, nTrip, nPair, (ps.rows + 3) / 4, nPair == 0 ? 1 : (nTrip + nPair));
+  // (#1257, ChatGPT's rule + fable's test: with paired heads the (query group, head of the pair) pattern repeats every 2 qtp items, so a
+  //  wave shift coprime to qtp alone can leave every CTA on one head of the pair for all its full waves; with sparse masks the two heads
+  //  cost unequal work. Sparse launches ask for 2 qtp. Same items, same bytes, other owners; the tail plan and denQ are unchanged)
+  fillItemDiv(ps, sms, nTrip + nPair, nTrip, nPair, (ps.rows + 3) / 4, nPair == 0 ? 1 : ((hPair && ps.qBias != nullptr) ? 2 : 1) * (nTrip + nPair));
   auto go = [&](auto rhTag, auto efTag) {
     constexpr int EF = decltype(efTag)::value;
     constexpr bool IS_EF24 = (EF == 24 || EF == 28);
@@ -9976,6 +9982,13 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int g = row0 + h;
         const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
         h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
+      }
+      if constexpr (SPARSE) {
+        // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4, so every CTA kept ONE query quarter for all its full quartets; with
+        //  sparse masks the quarters cost unequal work. Rotate the full quartets by their row group; lone quads and triples keep their
+        //  place. Same items, same bytes, other owners)
+        if (!isPair && (k < p.tailP || (k == p.tailP && c < p.tailE)) && (k * G + c) < p.tailHA)
+          q0 = (((q0 / (4 * BQ)) - (row0 >> 2)) & 3) * (4 * BQ);
       }
       return true;
     }
