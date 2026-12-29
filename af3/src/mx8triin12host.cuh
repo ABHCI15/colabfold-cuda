@@ -84,12 +84,14 @@ inline const Packed* packedWeights(const std::string& key, const half* Wp, const
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
     packWeights(Wp, Wgate, Wgl, p.w8, p.sfW, C, ovf, STREAM);
+    CK(cudaGetLastError());
     pdlMarkPack();
   } else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     packWeights(Wp, Wgate, Wgl, p.w8, p.sfW, C, ovf, side);
+    CK(cudaGetLastError());
     CK(cudaStreamSynchronize(side));
   }
   return &(cache[key] = p);
