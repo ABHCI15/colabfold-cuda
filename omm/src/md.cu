@@ -17,6 +17,7 @@
 #include "nonbonded.cuh"
 #include "bonded.cuh"
 #include "integrate.cuh"
+#include "omm_safety.h"
 #include <chrono>
 #include <cstring>
 #include <random>
@@ -32,29 +33,28 @@ static int run(int argc, char** argv) {
     int ovCap = 0;
     long long steps = 10000; int K = 50, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
     for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
+        std::string a = argv[i], v;
         if (a == "--help" || a == "-h") { printf("usage: omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]\n"
                "              [--report=1000] [--graph=50] [--tolerance=1e-5] [--check]\n"
                "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --sorted; see omm/README.md)\n"); return 0; }
-        if (!val("--system=").empty()) sys_path = val("--system=");
-        else if (!val("--steps=").empty()) steps = std::stoll(val("--steps="));
-        else if (!val("--dt=").empty()) dt = std::stod(val("--dt="));
-        else if (!val("--temperature=").empty()) T = std::stod(val("--temperature="));
-        else if (!val("--friction=").empty()) gamma = std::stod(val("--friction="));
-        else if (!val("--seed=").empty()) seed = std::stoul(val("--seed="));
-        else if (!val("--graph=").empty()) K = std::stoi(val("--graph="));
-        else if (!val("--report=").empty()) report = std::stoi(val("--report="));
-        else if (!val("--tolerance=").empty()) tol = std::stod(val("--tolerance="));
+        if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: omm-md: --system requires a path (--help)\n"); return 1; } sys_path = v; }
+        else if (matchFlag(a, "--steps=", v)) { if (!parseLL("omm-md", "--steps", v, 0, steps)) return 1; }
+        else if (matchFlag(a, "--dt=", v)) { if (!parseDouble("omm-md", "--dt", v, 0.0, true, dt)) return 1; }
+        else if (matchFlag(a, "--temperature=", v)) { if (!parseDouble("omm-md", "--temperature", v, 0.0, false, T)) return 1; }
+        else if (matchFlag(a, "--friction=", v)) { if (!parseDouble("omm-md", "--friction", v, 0.0, false, gamma)) return 1; }
+        else if (matchFlag(a, "--seed=", v)) { if (!parseUint("omm-md", "--seed", v, seed)) return 1; }
+        else if (matchFlag(a, "--graph=", v)) { if (!parseInt("omm-md", "--graph", v, 2, INT_MAX, K)) return 1; }
+        else if (matchFlag(a, "--report=", v)) { if (!parseInt("omm-md", "--report", v, 1, INT_MAX, report)) return 1; }
+        else if (matchFlag(a, "--tolerance=", v)) { if (!parseDouble("omm-md", "--tolerance", v, 0.0, true, tol)) return 1; }
         else if (a == "--check") check = true;
-        else if (!val("--skin=").empty()) { prm.skin = std::stod(val("--skin=")); autoSkin = false; }
-        else if (!val("--skin-h=").empty()) { prm.skinH = std::stod(val("--skin-h=")); autoSkin = false; }
-        else if (!val("--overflow=").empty()) { ovCap = std::stoi(val("--overflow=")); autoCap = false; }
-        else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
-        else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
-        else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
-        else if (!val("--col=").empty()) prm.colw = std::stod(val("--col="));
-        else if (!val("--nf=").empty()) prm.nf = std::stoi(val("--nf="));
+        else if (matchFlag(a, "--skin=", v)) { if (!parseDouble("omm-md", "--skin", v, 0.0, false, prm.skin)) return 1; autoSkin = false; }
+        else if (matchFlag(a, "--skin-h=", v)) { if (!parseDouble("omm-md", "--skin-h", v, 0.0, false, prm.skinH)) return 1; autoSkin = false; }
+        else if (matchFlag(a, "--overflow=", v)) { if (!parseInt("omm-md", "--overflow", v, 0, EXCAP, ovCap)) return 1; autoCap = false; }
+        else if (matchFlag(a, "--c=", v)) { if (!parseDouble("omm-md", "--c", v, 0.0, true, prm.c)) return 1; }
+        else if (matchFlag(a, "--P=", v)) { if (!parseInt("omm-md", "--P", v, 1, INT_MAX, prm.P)) return 1; }
+        else if (matchFlag(a, "--c1=", v)) { if (!parseDouble("omm-md", "--c1", v, 0.0, true, prm.c1)) return 1; }
+        else if (matchFlag(a, "--col=", v)) { if (!parseDouble("omm-md", "--col", v, 0.0, true, prm.colw)) return 1; }
+        else if (matchFlag(a, "--nf=", v)) { if (!parseInt("omm-md", "--nf", v, 0, INT_MAX, prm.nf)) return 1; }
         else if (a == "--sorted") prm.sorted = true;
         else { fprintf(stderr, "Error: unknown argument %s (--help)\n", a.c_str()); return 1; }
     }
@@ -97,54 +97,14 @@ static int run(int argc, char** argv) {
     TermSet tsAll, tsDyn; tsAll.build(n, hb, ha, ht, hxAll); tsDyn.build(n, hb, ha, ht, hxFree);
     nb.exceptionsHere = false;
 
-    // constraint clusters: connected components of the constraint graph
-    std::vector<int> parent(n); std::iota(parent.begin(), parent.end(), 0);
-    std::function<int(int)> root = [&](int a) { while (parent[a] != a) a = parent[a] = parent[parent[a]]; return a; };
-    for (size_t k = 0; k < hs.ci.size(); k++) parent[root(hs.ci[k])] = root(hs.cj[k]);
-    std::vector<int> clusterOf(n, -1); std::vector<Cluster> hc;
-    for (size_t k = 0; k < hs.ci.size(); k++) {
-        int r = root(hs.ci[k]);
-        if (clusterOf[r] < 0) { clusterOf[r] = hc.size(); Cluster C{}; C.na = 0; C.nc = 0; hc.push_back(C); }
-        Cluster& C = hc[clusterOf[r]];
-        auto local = [&](int a) { for (int t = 0; t < C.na; t++) if (C.atom[t] == a) return t;
-                                  if (C.na == 4) { fprintf(stderr, "a constraint cluster of more than 4 atoms (atom %d)\n", a); exit(1); }
-                                  C.atom[C.na] = a; return C.na++; };
-        if (C.nc == 3) { fprintf(stderr, "a constraint cluster of more than 3 constraints (atoms %d, %d)\n", hs.ci[k], hs.cj[k]); exit(1); }
-        int p = local(hs.ci[k]), q = local(hs.cj[k]);
-        C.ca[C.nc] = p; C.cb[C.nc] = q; C.d2[C.nc] = hs.cd[k] * hs.cd[k]; C.nc++;
-    }
-    // waters: three atoms, three constraints, two of one length meeting at the oxygen - SETTLE
-    for (Cluster& C : hc) {
-        C.water = 0;
-        if (C.na != 3 || C.nc != 3) continue;
-        int deg[3] = {0, 0, 0}; for (int k = 0; k < 3; k++) { deg[C.ca[k]]++; deg[C.cb[k]]++; }
-        int o = -1; for (int t = 0; t < 3; t++) if (hs.mass[C.atom[t]] > 10) o = t;
-        if (o < 0) continue;
-        double dOH = -1, dHH = -1; bool ok = true;
-        for (int k = 0; k < 3; k++) {
-            double d = std::sqrt(C.d2[k]);
-            if (C.ca[k] == o || C.cb[k] == o) { if (dOH < 0) dOH = d; else if (std::fabs(d - dOH) > 1e-9) ok = false; }
-            else dHH = d;
+    // constraint clusters: connected components of the constraint graph (waters by SETTLE, else X-H stars)
+    std::vector<Cluster> hc;
+    {
+        std::string cerrMsg;
+        if (!buildConstraintClusters(n, hs.mass, hs.ci, hs.cj, hs.cd, hc, cerrMsg)) {
+            fprintf(stderr, "%s\n", cerrMsg.c_str());
+            return 1;
         }
-        int h1 = (o + 1) % 3, h2 = (o + 2) % 3;
-        if (!ok || dHH < 0 || std::fabs(hs.mass[C.atom[h1]] - hs.mass[C.atom[h2]]) > 1e-9) continue;
-        int at[3] = {C.atom[o], C.atom[h1], C.atom[h2]};
-        // re-index the constraints for the new atom order
-        for (int k = 0; k < 3; k++) { auto rm = [&](int t) { return t == o ? 0 : (t == h1 ? 1 : 2); }; C.ca[k] = rm(C.ca[k]); C.cb[k] = rm(C.cb[k]); }
-        C.atom[0] = at[0]; C.atom[1] = at[1]; C.atom[2] = at[2];
-        C.water = 1; C.dOH = dOH; C.dHH = dHH;
-    }
-    // every other cluster must be a STAR: one atom in all its bonds, local 0, bond k = (0, k+1) - the integrator's shapes
-    for (Cluster& C : hc) {
-        if (C.water) continue;
-        int centre = -1;
-        for (int t = 0; t < C.na && centre < 0; t++) { bool all = true; for (int k = 0; k < C.nc; k++) all &= (C.ca[k] == t || C.cb[k] == t); if (all) centre = t; }
-        if (centre < 0 || C.na != C.nc + 1) { fprintf(stderr, "a constraint cluster that is neither a water nor a star (atom %d): omm-md's integrator takes those two shapes\n", C.atom[0]); return 1; }
-        Cluster S = C; int at[4]; float d2[3]; at[0] = C.atom[centre];
-        for (int k = 0; k < C.nc; k++) { int other = C.ca[k] == centre ? C.cb[k] : C.ca[k]; at[k + 1] = C.atom[other]; d2[k] = C.d2[k]; }
-        for (int t = 0; t < C.na; t++) S.atom[t] = at[t];
-        for (int k = 0; k < C.nc; k++) { S.ca[k] = 0; S.cb[k] = k + 1; S.d2[k] = d2[k]; }
-        C = S;
     }
     const int nCl = hc.size();
     int nWater = 0; for (auto& C : hc) nWater += C.water;
@@ -167,14 +127,13 @@ static int run(int argc, char** argv) {
     Cluster* dC; CK(cudaMalloc(&dC, std::max(1, nCl) * sizeof(Cluster))); CK(cudaMemcpy(dC, hc.data(), nCl * sizeof(Cluster), cudaMemcpyHostToDevice));
 
     // state
-    std::vector<double> invm(n), totalMass(1, 0);
-    for (int i = 0; i < n; i++) { invm[i] = hs.mass[i] > 0 ? 1 / hs.mass[i] : 0; totalMass[0] += hs.mass[i]; }
+    std::vector<double> invm(n);
+    for (int i = 0; i < n; i++) invm[i] = hs.mass[i] > 0 ? 1 / hs.mass[i] : 0;
     const double kB = 0.00831446261815324;     // kJ/mol/K
     std::vector<double3> hv(n);
-    { std::mt19937_64 rng(seed); std::normal_distribution<double> N(0, 1); double px = 0, py = 0, pz = 0;
-      for (int i = 0; i < n; i++) { double s = invm[i] > 0 ? std::sqrt(kB * T * invm[i]) : 0; hv[i] = make_double3(s * N(rng), s * N(rng), s * N(rng));
-                                    px += hs.mass[i] * hv[i].x; py += hs.mass[i] * hv[i].y; pz += hs.mass[i] * hv[i].z; }
-      for (int i = 0; i < n; i++) { hv[i].x -= px / totalMass[0]; hv[i].y -= py / totalMass[0]; hv[i].z -= pz / totalMass[0]; } }
+    { std::mt19937_64 rng(seed); std::normal_distribution<double> N(0, 1);
+      for (int i = 0; i < n; i++) { double s = invm[i] > 0 ? std::sqrt(kB * T * invm[i]) : 0; hv[i] = make_double3(s * N(rng), s * N(rng), s * N(rng)); } }
+    const double totalMass = computeTotalMassAndRemoveCom(n, hs.mass.data(), hv.data());
     double3 *x, *xp, *xu, *v; double *dinvm, *dmass, *dq, *mom, *ke, *P; float4 *posq, *f; unsigned long long* step;
     CK(cudaMalloc(&x, n * sizeof(double3))); CK(cudaMalloc(&xp, n * sizeof(double3))); CK(cudaMalloc(&xu, n * sizeof(double3))); CK(cudaMalloc(&v, n * sizeof(double3)));
     CK(cudaMalloc(&dinvm, n * 8)); CK(cudaMalloc(&dmass, n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&mom, 3 * 8)); CK(cudaMalloc(&P, (3 + 4 * PBINS) * 8)); CK(cudaMemset(P, 0, (3 + 4 * PBINS) * 8)); CK(cudaMalloc(&ke, 8));   // (P: the momentum's total, then the bins a step adds into)
@@ -236,8 +195,8 @@ static int run(int argc, char** argv) {
                 double rb = r[k] - hs.ref_force[3 * i + k]; b1 += (gb[k] - rb) * (gb[k] - rb); b2 += rb * rb;
             }
         }
-        printf("bonded (by term) vs OpenMM: force rel RMS %.2e\n", std::sqrt(b1 / b2));
-        printf("all forces vs OpenMM: energy %.3f vs %.3f kJ/mol (diff %+.3f), force rel RMS %.2e\n", en + eb, hs.all_energy, en + eb - hs.all_energy, std::sqrt(s1 / s2));
+        printf("bonded (by term) vs OpenMM: force rel RMS %.2e\n", relRms(b1, b2));
+        printf("all forces vs OpenMM: energy %.3f vs %.3f kJ/mol (diff %+.3f), force rel RMS %.2e\n", en + eb, hs.all_energy, en + eb - hs.all_energy, relRms(s1, s2));
         checkDynamics = true;
     }
 
@@ -270,7 +229,7 @@ static int run(int argc, char** argv) {
         nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
-        StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
+        StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, totalMass > 0.0 ? 1.0 / totalMass : 0.0, step,
                     nb.sortRef, nb.driftBits, nb.ovCap};
         sa.blown = nb.blown; { const double w = std::min({nb.width(0), nb.width(1), nb.width(2)}); sa.far2 = (float)(0.25 * w * w); }
         stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
@@ -308,7 +267,7 @@ static int run(int argc, char** argv) {
         nb.rebuild(posq, st); nonbondedOnly(nullptr, b);
         double s1 = 0, s2 = 0;
         for (int i = 0; i < n; i++) { double d[3] = {a[i].x - b[i].x, a[i].y - b[i].y, a[i].z - b[i].z}; s1 += d[0] * d[0] + d[1] * d[1] + d[2] * d[2]; s2 += (double)b[i].x * b[i].x + (double)b[i].y * b[i].y + (double)b[i].z * b[i].z; }
-        printf("overflow atoms vs a fresh list (%d atoms past their half skin, after %d graphs): nonbonded force rel RMS %.2e\n", hf[1], runs, std::sqrt(s1 / s2));
+        printf("overflow atoms vs a fresh list (%d atoms past their half skin, after %d graphs): nonbonded force rel RMS %.2e\n", hf[1], runs, relRms(s1, s2));
         return 0;
     }
     // the skins, chosen by timing: the cost of a step is the pair kernel's (growing with the skin) and the list's rebuilds
@@ -348,17 +307,17 @@ static int run(int argc, char** argv) {
         printf("list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step in the trials\n", sk, skH, nb.ovCap, best * 1e6);
         CK(cudaMemset(nrebuild, 0, 8));
     }
-    auto measure = [&](double& pe, double& temp) {
+    auto measure = [&](double& pe, double& temp, double& kin) {
         forcesAll(true, bondedE);
         CK(cudaMemsetAsync(ke, 0, 8, st)); kinetic<<<gN, B, 0, st>>>(n, v, dmass, ke);
         CK(cudaStreamSynchronize(st)); nb.checkFlags("run");
         double en, eb, k; CK(cudaMemcpy(&en, nb.energy, 8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&eb, bondedE, 8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&k, ke, 8, cudaMemcpyDeviceToHost));
-        pe = en + nb.eSelf + nb.eBg + eb + hs.disp / (nb.box[0] * nb.box[1] * nb.box[2]); temp = 2 * k / (dof * kB);   // (+ the dispersion correction; the
+        pe = en + nb.eSelf + nb.eBg + eb + hs.disp / (nb.box[0] * nb.box[1] * nb.box[2]); kin = k; temp = kineticTemperature(k, dof, kB);   // (+ the dispersion correction; the
         // kinetic energy from the integrator's half-step velocities, as OpenMM reports its LangevinMiddleIntegrator's)
     };
     // warm up one report interval, then time the rest
     long long done = 0; double sumPE = 0, sumT = 0; int nrep = 0;
-    { double pe, temp; measure(pe, temp); printf("step 0  potential %.1f kJ/mol  temperature %.2f K\n", pe, temp); }
+    { double pe, temp, kin; measure(pe, temp, kin); printf("step 0  potential %.1f kJ/mol  temperature %.2f K\n", pe, temp); }
     for (int r = 0; r < report / K; r++) CK(cudaGraphLaunch(ge, st));
     CK(cudaStreamSynchronize(st)); nb.checkFlags("warm-up"); done += report;
     auto t0 = std::chrono::steady_clock::now(); double tMeasure = 0;
@@ -366,13 +325,13 @@ static int run(int argc, char** argv) {
         for (int r = 0; r < report / K; r++) CK(cudaGraphLaunch(ge, st));
         CK(cudaStreamSynchronize(st));
         auto m0 = std::chrono::steady_clock::now();
-        double pe, temp; measure(pe, temp); done += report;
+        double pe, temp, kin; measure(pe, temp, kin); done += report;
         tMeasure += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
         sumPE += pe; sumT += temp; nrep++;
         unsigned* cerr; static unsigned* cerrd = nullptr; if (!cerrd) CK(cudaMalloc(&cerrd, 4)); cerr = cerrd;
         CK(cudaMemset(cerr, 0, 4)); if (gC > 0) constraintError<<<gC, B>>>(nCl, dC, x, cerr); unsigned ce; CK(cudaMemcpy(&ce, cerr, 4, cudaMemcpyDeviceToHost));
         float cef; memcpy(&cef, &ce, 4);
-        printf("step %lld  t %.1f ps  potential %.1f kJ/mol  temperature %.2f K  total %.1f kJ/mol  worst constraint %.1e\n", done, done * dt, pe, temp, pe + 0.5 * dof * kB * temp, cef);
+        printf("step %lld  t %.1f ps  potential %.1f kJ/mol  temperature %.2f K  total %.1f kJ/mol  worst constraint %.1e\n", done, done * dt, pe, temp, pe + kin, cef);
         fflush(stdout);
     }
     double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() - tMeasure;

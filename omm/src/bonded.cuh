@@ -3,6 +3,7 @@
 // forces added atomically. Held to OpenMM's own bonded forces (omm-md --check).
 #pragma once
 #include "shortrange.cuh"   // PC (the box), wrap
+#include "omm_safety.h"
 #include <functional>
 #include <vector>
 
@@ -33,20 +34,22 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
         BondTerm b = bonds[t];
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
         if (ENERGY) e = 0.5f * b.k * dr * dr;
-        float s = -b.k * dr / r;
+        float s = safeBondScale(b.k, r, b.r0);
         addf(f, b.i, s * d.x, s * d.y, s * d.z); addf(f, b.j, -s * d.x, -s * d.y, -s * d.z);
     } else if (t < nb + na) {
         AngleTerm a = angles[t - nb];
         float3 v1 = dvec(x, a.i, a.j), v2 = dvec(x, a.k, a.j);
         float l1 = sqrtf(dot3(v1, v1)), l2 = sqrtf(dot3(v2, v2));
-        float c = fminf(1.f, fmaxf(-1.f, dot3(v1, v2) / (l1 * l2)));
-        float th = acosf(c), s = sqrtf(fmaxf(1e-12f, 1.f - c * c)), dE = a.kk * (th - a.t0);
-        if (ENERGY) e = 0.5f * a.kk * (th - a.t0) * (th - a.t0);
-        // F_i = dE/(l1 sin) (v2/l2 - c v1/l1), F_k = dE/(l2 sin) (v1/l1 - c v2/l2), F_j = -(F_i + F_k)
-        float gi = dE / (l1 * s), gk = dE / (l2 * s);
-        float3 fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
-        float3 fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
-        addf(f, a.i, fi.x, fi.y, fi.z); addf(f, a.k, fk.x, fk.y, fk.z); addf(f, a.j, -fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z);
+        if (l1 != 0.f && l2 != 0.f) {
+            float c = fminf(1.f, fmaxf(-1.f, dot3(v1, v2) / (l1 * l2)));
+            float th = acosf(c), s = sqrtf(fmaxf(1e-12f, 1.f - c * c)), dE = a.kk * (th - a.t0);
+            if (ENERGY) e = 0.5f * a.kk * (th - a.t0) * (th - a.t0);
+            // F_i = dE/(l1 sin) (v2/l2 - c v1/l1), F_k = dE/(l2 sin) (v1/l1 - c v2/l2), F_j = -(F_i + F_k)
+            float gi = dE / (l1 * s), gk = dE / (l2 * s);
+            float3 fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
+            float3 fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
+            addf(f, a.i, fi.x, fi.y, fi.z); addf(f, a.k, fk.x, fk.y, fk.z); addf(f, a.j, -fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z);
+        }
     } else if (t < nb + na + nt) {
         TorsionTerm q = tors[t - nb - na];
         // GROMACS's form (do_dih_fup): r_ij = x_i - x_j, r_kj = x_k - x_j, r_kl = x_k - x_l, m = r_ij x r_kj, n = r_kj x r_kl
@@ -57,9 +60,9 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
         float arg = q.n * phi - q.phase;
         if (ENERGY) e = q.kk * (1.f + cosf(arg));
         float dE = -q.kk * q.n * sinf(arg);                     // dE/dphi
-        float im = dE * lkj / dot3(m, m), in_ = dE * lkj / dot3(nn, nn);
+        float im, in_, p, r;
+        safeTorsionCoefs(dE, lkj2, lkj, dot3(m, m), dot3(nn, nn), dot3(rij, rkj), dot3(rkl, rkj), im, in_, p, r);
         float3 fi = make_float3(-im * m.x, -im * m.y, -im * m.z), fl = make_float3(in_ * nn.x, in_ * nn.y, in_ * nn.z);
-        float p = dot3(rij, rkj) / lkj2, r = dot3(rkl, rkj) / lkj2;
         float3 sv = make_float3(p * fi.x - r * fl.x, p * fi.y - r * fl.y, p * fi.z - r * fl.z);
         float3 fj = make_float3(-(fi.x - sv.x), -(fi.y - sv.y), -(fi.z - sv.z));
         float3 fk = make_float3(-(fl.x + sv.x), -(fl.y + sv.y), -(fl.z + sv.z));
@@ -133,19 +136,22 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         BondTerm b = bonds[t];
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
         if (ENERGY) e = 0.5f * b.k * dr * dr;
-        float s = -b.k * dr / r;
+        float s = safeBondScale(b.k, r, b.r0);
         const int o0 = tslot[2 * t], o1 = tslot[2 * t + 1];   // (loaded before the stores: the compiler cannot tell the two arrays apart)
         slot[o0] = make_float4(s * d.x, s * d.y, s * d.z, __int_as_float(b.i)); slot[o1] = make_float4(-s * d.x, -s * d.y, -s * d.z, __int_as_float(b.j));
     } else if ((t -= T.nb) < T.na) {
         AngleTerm a = angles[t];
         float3 v1 = dvec(x, a.i, a.j), v2 = dvec(x, a.k, a.j);
         float l1 = sqrtf(dot3(v1, v1)), l2 = sqrtf(dot3(v2, v2));
-        float c = fminf(1.f, fmaxf(-1.f, dot3(v1, v2) / (l1 * l2)));
-        float th = acosf(c), sn = sqrtf(fmaxf(1e-12f, 1.f - c * c)), dE = a.kk * (th - a.t0);
-        if (ENERGY) e = 0.5f * a.kk * (th - a.t0) * (th - a.t0);
-        float gi = dE / (l1 * sn), gk = dE / (l2 * sn);
-        float3 fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
-        float3 fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
+        float3 fi = make_float3(0.f, 0.f, 0.f), fk = make_float3(0.f, 0.f, 0.f);
+        if (l1 != 0.f && l2 != 0.f) {
+            float c = fminf(1.f, fmaxf(-1.f, dot3(v1, v2) / (l1 * l2)));
+            float th = acosf(c), sn = sqrtf(fmaxf(1e-12f, 1.f - c * c)), dE = a.kk * (th - a.t0);
+            if (ENERGY) e = 0.5f * a.kk * (th - a.t0) * (th - a.t0);
+            float gi = dE / (l1 * sn), gk = dE / (l2 * sn);
+            fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
+            fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
+        }
         const int* o = tslot + 2 * T.nb + 3 * t; const int o0 = o[0], o1 = o[1], o2 = o[2];
         slot[o0] = make_float4(fi.x, fi.y, fi.z, __int_as_float(a.i)); slot[o1] = make_float4(-fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z, __int_as_float(a.j)); slot[o2] = make_float4(fk.x, fk.y, fk.z, __int_as_float(a.k));
     } else if ((t -= T.na) < T.nt) {
@@ -157,9 +163,9 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float arg = q.n * phi - q.phase;
         if (ENERGY) e = q.kk * (1.f + cosf(arg));
         float dE = -q.kk * q.n * sinf(arg);
-        float im = dE * lkj / dot3(m, m), in_ = dE * lkj / dot3(nn, nn);
+        float im, in_, p, rr;
+        safeTorsionCoefs(dE, lkj2, lkj, dot3(m, m), dot3(nn, nn), dot3(rij, rkj), dot3(rkl, rkj), im, in_, p, rr);
         float3 fi = make_float3(-im * m.x, -im * m.y, -im * m.z), fl = make_float3(in_ * nn.x, in_ * nn.y, in_ * nn.z);
-        float p = dot3(rij, rkj) / lkj2, rr = dot3(rkl, rkj) / lkj2;
         float3 sv = make_float3(p * fi.x - rr * fl.x, p * fi.y - rr * fl.y, p * fi.z - rr * fl.z);
         const int* o = tslot + 2 * T.nb + 3 * T.na + 4 * t; const int o0 = o[0], o1 = o[1], o2 = o[2], o3 = o[3];
         slot[o0] = make_float4(fi.x, fi.y, fi.z, __int_as_float(q.i));
@@ -169,7 +175,7 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
     } else if ((t -= T.nt) < T.nx) {
         ExceptionTerm q = exc[t];
         float3 d = dvec(x, q.i, q.j);
-        float r2 = dot3(d, d), ir = rsqrtf(r2), ir2 = ir * ir;
+        float r2 = dot3(d, d), ir = r2 == 0.f ? 0.f : rsqrtf(r2), ir2 = ir * ir;
         float qm = PC.k_coul * x[q.i].w * x[q.j].w, qe = PC.k_coul * q.qq;
         float fr = qe * ir * ir2, ee = qe * ir;
         if (r2 < PC.rc2) {
@@ -207,19 +213,21 @@ struct CmapTerm { int map; int a[8]; };
 struct CmapMap { int offset, size; };   // (offset: the map's first coefficient)
 __device__ __forceinline__ float cmapAngle(float3 v0, float3 v1, float3 v2, float3& cp0, float3& cp1) {
     cp0 = cross3(v0, v1); cp1 = cross3(v1, v2);
-    const float n0 = dot3(cp0, cp0), n1 = dot3(cp1, cp1), cosang = dot3(cp0, cp1) * rsqrtf(n0 * n1);
+    const float n0 = dot3(cp0, cp0), n1 = dot3(cp1, cp1), n01 = n0 * n1;
+    if (n01 == 0.f) return 0.f;
+    const float cosang = dot3(cp0, cp1) * rsqrtf(n01);
     float ang;
     if (cosang > 0.99f || cosang < -0.99f) {   // (near the singularity: by the cross product)
         const float3 cr = cross3(cp0, cp1);
-        ang = asinf(fminf(1.f, sqrtf(dot3(cr, cr) / (n0 * n1))));
+        ang = asinf(fminf(1.f, sqrtf(dot3(cr, cr) / n01)));
         if (cosang < 0) ang = 3.14159265358979f - ang;
     } else ang = acosf(cosang);
     ang = dot3(v0, cp1) >= 0 ? ang : -ang;
     return fmodf(ang + 6.28318530717959f, 6.28318530717959f);
 }
 __device__ __forceinline__ void cmapApply(float dE, float3 v0, float3 v1, float3 v2, float3 cp0, float3 cp1, const int* a, float4* f) {
-    const float nc1 = dot3(cp0, cp0), nbc2 = dot3(v1, v1), nbc = sqrtf(nbc2), nc2 = dot3(cp1, cp1), dp = 1.f / nbc2;
-    const float fx = -dE * nbc / nc1, fy = dot3(v0, v1) * dp, fz = dot3(v2, v1) * dp, fw = dE * nbc / nc2;
+    const float nc1 = dot3(cp0, cp0), nbc2 = dot3(v1, v1), nbc = sqrtf(nbc2), nc2 = dot3(cp1, cp1), dp = nbc2 == 0.f ? 0.f : 1.f / nbc2;
+    const float fx = nc1 == 0.f ? 0.f : -dE * nbc / nc1, fy = dot3(v0, v1) * dp, fz = dot3(v2, v1) * dp, fw = nc2 == 0.f ? 0.f : dE * nbc / nc2;
     const float3 f1 = make_float3(fx * cp0.x, fx * cp0.y, fx * cp0.z), f4 = make_float3(fw * cp1.x, fw * cp1.y, fw * cp1.z);
     const float3 d = make_float3(fy * f1.x - fz * f4.x, fy * f1.y - fz * f4.y, fy * f1.z - fz * f4.z);
     addf(f, a[0], f1.x, f1.y, f1.z); addf(f, a[1], d.x - f1.x, d.y - f1.y, d.z - f1.z);

@@ -26,6 +26,7 @@ public:
     OmmCalcCustomGBKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
         : CalcCustomGBForceKernel(name, platform), cu(cu), context(context) {}
     ~OmmCalcCustomGBKernel() {
+        if (shared && regForce) shared->deviceForces.erase(regForce);
         ctxGuard.enter(cu);
         for (void* p : bufs) cudaFree(p);
     }
@@ -120,7 +121,9 @@ public:
         copyParameters(f);
         for (int k = 0; k < ng; k++) gname.push_back(gn[k]);
         hgl.assign(std::max(ng, 1), std::nanf(""));
-        ommSharedOf(cu).deviceForces.insert(&f);
+        shared = ommSharedOf(cu);
+        shared->deviceForces.insert(&f);
+        regForce = &f;
         fprintf(stderr, "OmmCustomGB: the System's CustomGBForce in omm's own kernels (%d atoms, %d values, %s)\n", n, nval, cutoff ? "a cutoff without images" : "every pair");   // (once a context)
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
@@ -162,6 +165,7 @@ public:
     }
 private:
     CudaContext& cu; ContextImpl& context;
+    std::shared_ptr<OmmShared> shared; const void* regForce = nullptr;
     std::unique_ptr<CalcCustomGBForceKernel> inner;   // (OpenMM's own, for a shape this one does not take)
     int n = 0, npar = 0, nval = 0, ng = 0; bool cutoff = false; double rc = 0;
     CUfunction kValue = nullptr, kAtom = nullptr, kPairE = nullptr, kChain = nullptr, kPairF = nullptr;
@@ -342,6 +346,9 @@ class OmmCalcGBSAOBCKernel : public CalcGBSAOBCForceKernel {
 public:
     OmmCalcGBSAOBCKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
         : CalcGBSAOBCForceKernel(name, platform), cu(cu), context(context) {}
+    ~OmmCalcGBSAOBCKernel() {
+        if (shared && regForce) shared->deviceForces.erase(regForce);
+    }
     void initialize(const System& sys, const GBSAOBCForce& f) override {
         const char* why = f.getNonbondedMethod() == GBSAOBCForce::CutoffPeriodic ? "a periodic cutoff" : cu.getUseDoublePrecision() ? "double precision" : nullptr;
         if (why) {
@@ -353,7 +360,9 @@ public:
         custom = asCustom(f);
         gb = std::make_unique<OmmCalcCustomGBKernel>(CalcCustomGBForceKernel::Name(), getPlatform(), cu, context);
         gb->initialize(sys, *custom);
-        ommSharedOf(cu).deviceForces.insert(&f);   // (the System's force: omm's integrator asks by it)
+        shared = ommSharedOf(cu);
+        shared->deviceForces.insert(&f);   // (the System's force: omm's integrator asks by it)
+        regForce = &f;
     }
     double execute(ContextImpl& c, bool includeForces, bool includeEnergy) override { return own ? own->execute(c, includeForces, includeEnergy) : gb->execute(c, includeForces, includeEnergy); }
     void copyParametersToContext(ContextImpl& c, const GBSAOBCForce& f) override {
@@ -362,6 +371,7 @@ public:
     }
 private:
     CudaContext& cu; ContextImpl& context;
+    std::shared_ptr<OmmShared> shared; const void* regForce = nullptr;
     std::unique_ptr<CalcGBSAOBCForceKernel> own; std::unique_ptr<OmmCalcCustomGBKernel> gb; std::unique_ptr<CustomGBForce> custom;
     static std::unique_ptr<CustomGBForce> asCustom(const GBSAOBCForce& f) {
         auto c = std::make_unique<CustomGBForce>();

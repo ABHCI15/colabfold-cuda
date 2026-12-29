@@ -1053,7 +1053,8 @@ public:
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
         if (!baroS) return false;
-        cu.pushAsCurrent(); CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost)); cu.popAsCurrent();
+        OmmBaroState h;
+        { ContextSelector selector(cu); CK(cudaStreamSynchronize(gs)); CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost)); }
         out[0] = (double)h.nTried; out[1] = (double)h.nAccepted; out[2] = (double)h.nTight; out[3] = h.accept; out[4] = h.axis; out[5] = h.dV; out[6] = h.dA; out[7] = h.eOld; out[8] = h.eNew; out[9] = h.eVol;
         for (int k = 0; k < 6; k++) { out[10 + k] = h.old[k]; out[16 + k] = h.box[k]; }
         for (int k = 0; k < 3; k++) { out[22 + k] = h.volScale[k]; out[25 + k] = h.scale[k]; }
@@ -1064,7 +1065,7 @@ public:
 private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured, bool move = false, int next = 0);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
-    CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
+    CudaContext& cu; std::shared_ptr<OmmShared> shared = ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int intGroups = -1;   // (the integration's force groups: a force outside them is no part of the step)
     // a CustomNonbondedForce omm-md's loop can take: periodic with a cutoff within the omm force's, its exclusions the omm
     // force's exceptions (the engine's list leaves those pairs out), 64 interaction groups at most
@@ -3138,12 +3139,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
 }
 
 double IntegrateOmmLangevinMiddleKernel::kineticEnergy() {
-    cu.pushAsCurrent();
+    ContextSelector selector(cu);
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     CK(cudaMemsetAsync(ke, 0, 8, st));
     ommKinetic<<<(n + 255) / 256, 256, 0, st>>>(n, (const double4*)cu.getVelm().getDevicePointer(), ke);
     double e; CK(cudaMemcpyAsync(&e, ke, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
-    cu.popAsCurrent();
     return e;
 }
 

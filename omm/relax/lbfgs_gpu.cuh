@@ -105,13 +105,13 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
         }
         __syncthreads();
         if (threadIdx.x == 0) {
-            // (the entries with t or u = 0 read here are block 0's to rewrite below, possibly mid-write: every one of them is
-            // overwritten from this pass's sums before use)
-            double SY[LBM][LBM], YY[LBM][LBM], sg[LBM], yg[LBM], ys[LBM], al[LBM], c[LBM];   // (by t; unrolled: registers)
+            // (only t > 0 && u > 0 read from L.sy/L.yy: entries with t or u == 0 are slot e, which block 0 writes below,
+            // so reading only older slots avoids any cross-block data race and fills row/col 0 from this pass's sums)
+            double SY[LBM][LBM], YY[LBM][LBM], sg[LBM], yg[LBM], ys[LBM];   // (by t; unrolled: registers)
             #pragma unroll
             for (int t = 0; t < LBM; t++) {
                 #pragma unroll
-                for (int u = 0; u < LBM; u++) { const bool on = t < bound && u < bound; SY[t][u] = on ? L.sy[slot[t] * m + slot[u]] : 0; YY[t][u] = on ? L.yy[slot[t] * m + slot[u]] : 0; }
+                for (int u = 0; u < LBM; u++) { const bool on = t > 0 && u > 0 && t < bound && u < bound; SY[t][u] = on ? L.sy[slot[t] * m + slot[u]] : 0; YY[t][u] = on ? L.yy[slot[t] * m + slot[u]] : 0; }
             }
             ys[0] = sum[2]; SY[0][0] = sum[2]; YY[0][0] = sum[3]; sg[0] = sum[4]; yg[0] = sum[5];
             #pragma unroll
@@ -119,27 +119,7 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
                 const double* a = sum + 6 + 5 * (t - 1); const bool on = t < bound;
                 SY[0][t] = on ? a[0] : 0; SY[t][0] = on ? a[1] : 0; YY[0][t] = YY[t][0] = on ? a[2] : 0; sg[t] = on ? a[3] : 0; yg[t] = on ? a[4] : 0; ys[t] = on ? L.ys[slot[t]] : 1;
             }
-            #pragma unroll
-            for (int t = 0; t < LBM; t++) {
-                double v = -sg[t];
-                #pragma unroll
-                for (int u = 0; u < t; u++) v -= al[u] * SY[t][u];
-                al[t] = t < bound ? v / ys[t] : 0;
-            }
-            const double gamma = sum[2] / sum[3];
-            #pragma unroll
-            for (int t = LBM - 1; t >= 0; t--) {
-                double v = -yg[t];
-                #pragma unroll
-                for (int u = 0; u < LBM; u++) v -= al[u] * YY[t][u];
-                v *= gamma;
-                #pragma unroll
-                for (int u = t + 1; u < LBM; u++) v += c[u] * SY[u][t];
-                c[t] = t < bound ? al[t] - v / ys[t] : 0;
-            }
-            #pragma unroll
-            for (int t = 0; t < LBM; t++) { coef[t] = c[t]; coef[LBM + t] = -gamma * al[t]; }
-            coef[2 * LBM] = gamma;
+            omm::lbfgsCompactCoefs<LBM>(bound, SY, YY, sg, yg, ys, coef);
             if (blockIdx.x == 0) {   // (the newest pair's Gram entries and y.s for later iterations; the norms to the host)
                 L.ys[e] = sum[2]; L.sy[e * m + e] = sum[2]; L.yy[e * m + e] = sum[3];
                 #pragma unroll
