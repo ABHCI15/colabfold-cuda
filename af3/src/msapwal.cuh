@@ -11,6 +11,9 @@
 // weights' rows of each head and the rows' 64 channels by cp.async, the rows read by ldmatrix.trans), then the three
 // projections on the tensor cores out of shared memory, their weights read from the device in fragment order (pack).
 #pragma once
+#ifndef LF_MSAPWAL_SM12
+#define LF_MSAPWAL_SM12 0
+#endif
 namespace pwal {
 // whether an SM holds this many blocks of this much shared memory (the donor's common.cuh smHolds)
 inline bool smHolds(int blocksAnSm, size_t bytes) {
@@ -178,7 +181,12 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
 inline bool has(int Cm, int heads, int d, int n) {
   // (and to 512 tokens: against msapwa.cuh's chain its time a block goes as -0.39 n + 6.7e-4 n^2 us on an A100 at 7,721 rows -
   // Boltz-2's trunk -56 ms at 261 tokens, -21 at 522, +374 at 1,044: the doubled products overtake the bytes saved near 580)
+#if LF_MSAPWAL_SM12
+  const int ccM = ccMajor();
+  if ((ccM != 8 && !(ccM == 12 && d == 32)) || hopperKernels() || Cm != CM || heads != HW || (d != 32 && d != 64) || n > 512) return false;
+#else
   if (ccMajor() != 8 || hopperKernels() || Cm != CM || heads != HW || (d != 32 && d != 64) || n > 512) return false;
+#endif
   return smHolds(2, d == 32 ? Geo<32>::smem() : Geo<64>::smem());
 }
 template <int D>
