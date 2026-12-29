@@ -2,6 +2,7 @@
 // with an optional clip by the global gradient norm, computed on the device and read back once a step.
 // Float32 moments; 8 bytes a parameter beside the 8 of value and gradient.
 #pragma once
+#include <climits>
 #include "core.cuh"
 
 namespace grad {
@@ -29,7 +30,7 @@ __global__ void adamwK(real* __restrict__ w, const real* __restrict__ g, real* _
   real gt = g[t] * gscale;
   real mt = b1 * m[t] + (1.f - b1) * gt, vt = b2 * v[t] + (1.f - b2) * gt * gt;
   m[t] = mt; v[t] = vt;
-  w[t] -= lr * ((mt / c1) / (sqrt(vt / c2) + eps) + wd * w[t]);
+  w[t] -= lr * ((mt / c1) / (sqrt(vt) / sqrt(c2) + eps) + wd * w[t]);
 }
 
 struct AdamW {
@@ -41,29 +42,37 @@ struct AdamW {
   void init(const Params& ps) {
     for (auto* p : ps.all) {
       real *a, *b;
-      GK(cudaMalloc(&a, p->n * sizeof(real))); GK(cudaMalloc(&b, p->n * sizeof(real)));
-      GK(cudaMemset(a, 0, p->n * sizeof(real))); GK(cudaMemset(b, 0, p->n * sizeof(real)));
+      const size_t bytes = std::max<size_t>(p->n, 1) * sizeof(real);
+      GK(cudaMalloc(&a, bytes)); GK(cudaMalloc(&b, bytes));
+      GK(cudaMemset(a, 0, bytes)); GK(cudaMemset(b, 0, bytes));
       m.push_back(a); v.push_back(b);
     }
-    GK(cudaMalloc(&norm, sizeof(double)));
+    if (!norm) GK(cudaMalloc(&norm, sizeof(double)));
   }
   // the global norm of the gradients (before clipping)
   double gradNorm(const Params& ps) {
+    if (!norm) GK(cudaMalloc(&norm, sizeof(double)));
     GK(cudaMemsetAsync(norm, 0, sizeof(double), STREAM));
-    for (auto* p : ps.all) sqSumK<<<(unsigned)std::min<size_t>(blocks(p->n), 1024), 256, 0, STREAM>>>(p->g, p->n, norm);
+    for (auto* p : ps.all) if (p->n) { sqSumK<<<(unsigned)std::min<size_t>(blocks(p->n), 1024), 256, 0, STREAM>>>(p->g, p->n, norm); GK(cudaGetLastError()); }
     double h; GK(cudaMemcpyAsync(&h, norm, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
     GK(cudaStreamSynchronize(STREAM));
     return std::sqrt(h);
   }
   void update(Params& ps) {
-    if (m.empty()) init(ps);
+    if (step < 0 || step == LONG_MAX) {
+      fprintf(stderr, "optimizer step limit reached\n");
+      exit(1);
+    }
+    if (m.empty() && !ps.all.empty()) init(ps);
     ++step;
     real scale = 1.f;
     if (clip > 0) { lastNorm = gradNorm(ps); if (lastNorm > clip) scale = (real)(clip / lastNorm); }
     real c1 = 1.f - pow(b1, (real)step), c2 = 1.f - pow(b2, (real)step);
     for (size_t i = 0; i < ps.all.size(); ++i) {
       Param* p = ps.all[i];
+      if (!p->n) continue;
       adamwK<<<blocks(p->n), 256, 0, STREAM>>>(p->w, p->g, m[i], v[i], p->n, lr, b1, b2, eps, wd, c1, c2, scale);
+      GK(cudaGetLastError());
     }
   }
 };

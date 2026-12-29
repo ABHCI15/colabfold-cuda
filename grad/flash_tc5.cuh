@@ -52,10 +52,16 @@ __device__ __forceinline__ void commit(uint64_t* m) {
   asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(sa(m)) : "memory");
 #endif
 }
-__device__ __forceinline__ void barInit(uint64_t* m) { asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sa(m)) : "memory"); }
+__device__ __forceinline__ void barInit(uint64_t* m) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sa(m)) : "memory");
+#endif
+}
 __device__ __forceinline__ void barWait(uint64_t* m, uint32_t parity) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   asm volatile("{\n\t.reg .pred p;\n\tW: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n\t@!p bra W;\n\t}\n"
                :: "r"(sa(m)), "r"(parity) : "memory");
+#endif
 }
 __device__ __forceinline__ void fenceBefore() {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -67,8 +73,16 @@ __device__ __forceinline__ void fenceAfter() {
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 #endif
 }
-__device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
-__device__ __forceinline__ void fenceProxy() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void cpWait0() {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void fenceProxy() {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
 // 32 consecutive columns of this warp's 32 lanes (a thread its lane's), and back
 __device__ __forceinline__ void ld32nw(uint32_t addr, uint32_t* r) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -148,10 +162,22 @@ inline bool ready() {
   return ok;
 }
 
-__device__ __forceinline__ void barInitN(uint64_t* m, int n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sa(m)), "r"(n) : "memory"); }
-__device__ __forceinline__ void barArrive(uint64_t* m) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sa(m)) : "memory"); }
+__device__ __forceinline__ void barInitN(uint64_t* m, int n) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sa(m)), "r"(n) : "memory");
+#endif
+}
+__device__ __forceinline__ void barArrive(uint64_t* m) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sa(m)) : "memory");
+#endif
+}
 // the calling thread's cp.async copies so far, arriving on m once they land (the barrier's count holds the arrival)
-__device__ __forceinline__ void cpArrive(uint64_t* m) { asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" :: "r"(sa(m)) : "memory"); }
+__device__ __forceinline__ void cpArrive(uint64_t* m) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" :: "r"(sa(m)) : "memory");
+#endif
+}
 }  // namespace tc5
 
 // A block: one (row b, head h, 256 queries) in two query tiles of 128, ten warps with a role each - warps 0-3 and 4-7

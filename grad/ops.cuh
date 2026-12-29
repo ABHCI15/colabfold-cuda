@@ -1187,7 +1187,7 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
   Sdpa ad = a;
   size_t bext[2] = {0, 0};
 #ifndef GRAD_F64
-  if (DETERMINISTIC)
+  if (DETERMINISTIC || a.deterministic)
     for (int j = 0; j < 2; ++j)
       if (a.bias[j].grad) {
         bext[j] = flash::biasExtent(a, j);
@@ -1947,12 +1947,35 @@ __global__ void colSumBf8K(float* g, const uint4* __restrict__ d, size_t rows, i
     addFx(&g[c], fx ? fx + c : nullptr, t);
   }
 }
-inline void colSumBf(float* g, const bf* d, size_t rows, int C, int ld) {   // (C, ld even; d 4-byte aligned)
-  if (!g) return;   // (a frozen parameter)
-  if (C % 8 == 0 && ld % 8 == 0 && ((uintptr_t)d & 15) == 0 && 256 % (C / 8) == 0) {
+// scalar fallback for odd C, odd ld, or unaligned d: one column a thread, 8 row lanes
+__global__ void colSumBf1K(float* g, const bf* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
+  __shared__ float part[8][32];
+  const int c = blockIdx.x * 32 + threadIdx.x;
+  float s = 0.f;
+  if (c < C)
+    for (size_t r = blockIdx.y * blockDim.y + threadIdx.y; r < rows; r += (size_t)gridDim.y * blockDim.y)
+      s += bfv(d[r * ld + c]);
+  part[threadIdx.y][threadIdx.x] = s;
+  __syncthreads();
+  if (threadIdx.y || c >= C) return;
+  for (int y = 1; y < 8; ++y) s += part[y][threadIdx.x];
+  addFx(&g[c], fx ? fx + c : nullptr, s);
+}
+inline void colSumBf(float* g, const bf* d, size_t rows, int C, int ld) {
+  if (!g || rows == 0 || C <= 0) return;   // (a frozen parameter or empty slice)
+  if (ld < C) { fprintf(stderr, "colSumBf: invalid ld %d < C %d\n", ld, C); exit(1); }
+  if (C >= 8 && C % 8 == 0 && ld % 8 == 0 && ((uintptr_t)d & 15) == 0 && 256 % (C / 8) == 0) {
     const int C8 = C / 8;
     const FixedSum fs(g, C);
     colSumBf8K<<<432, 256, 256 / C8 * C * sizeof(float), STREAM>>>(g, reinterpret_cast<const uint4*>(d), rows, C8, ld / 8, fs.fx());
+    fs.finish();
+    return;
+  }
+  if ((C & 1) || (ld & 1) || ((uintptr_t)d & 3) != 0) {
+    const unsigned xb = (C + 31) / 32;
+    dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
+    const FixedSum fs(g, C);
+    colSumBf1K<<<gr, b, 0, STREAM>>>(g, d, rows, C, ld, fs.fx());
     fs.finish();
     return;
   }

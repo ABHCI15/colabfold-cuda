@@ -70,8 +70,8 @@ int main(int argc, char** argv) {
   std::vector<double> dx(A * 3, 0);
   auto D = b2::diffusionLoss(B, x, xt, gm, sigma, W, &dx);
   {
-    // the trainer's smooth LDDT, on the device with OpenFold3's eps, against Boltz-2's own
-    of3dev::SmoothLddt sl; sl.init(L, xt, gm);
+    // the trainer's smooth LDDT, on the device with OpenFold3's eps (direct ratio), against Boltz-2's own
+    of3dev::SmoothLddt sl; sl.init(L, xt, gm, false);
     std::vector<double> dx2(A * 3, 0);
     auto D2 = b2::diffusionLoss(B, x, xt, gm, sigma, W, &dx2, 1, [&](double sc, std::vector<double>* g) { return sl.run(x, sc, g, 0); });
     double num = 0, den = 0; for (size_t i = 0; i < A * 3; ++i) { num += (dx2[i] - dx[i]) * (dx2[i] - dx[i]); den += dx[i] * dx[i]; }

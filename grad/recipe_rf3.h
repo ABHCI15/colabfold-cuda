@@ -51,8 +51,8 @@ struct Rf3Recipe : Of3Recipe {
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     // (a test's arms: the draw-time probabilities, RF3's 0.02 each, raised so a short run reaches both paths)
-    if (!strncmp(a, "--mirror-prob=", 14)) { mirrorP = atof(a + 14); return true; }
-    if (!strncmp(a, "--atomize-prob=", 15)) { atomizeP = atof(a + 15); return true; }
+    if (!strncmp(a, "--mirror-prob=", 14)) { mirrorP = prob(a, a + 14); return true; }
+    if (!strncmp(a, "--atomize-prob=", 15)) { atomizeP = prob(a, a + 15); return true; }
     return false;
   }
   bool confidence = false;

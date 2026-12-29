@@ -807,6 +807,14 @@ static std::vector<int> chainCrop(const Example& e, const of3::Layout& L, std::m
   auto centre = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
   std::vector<int> centres;
   for (int t = 0; t < e.n; ++t) { const int a = centre(t); if (a >= 0 && e.gm[a] > 0) centres.push_back(t); }
+  if (centres.empty()) {
+    std::set<int> keepChains;
+    for (int c : poly) { if ((int)keepChains.size() >= nChains) break; keepChains.insert(c); }
+    for (int c : e.preferred) keepChains.insert(c);
+    std::vector<int> out;
+    for (int t = 0; t < e.n; ++t) if (keepChains.count(e.asym[t])) out.push_back(t);
+    return out.empty() ? all : out;
+  }
   auto d2 = [&](int s, int t) { double v = 0; for (int q = 0; q < 3; ++q) { double x = e.xt[centre(s) * 3 + q] - e.xt[centre(t) * 3 + q]; v += x * x; } return v; };
   std::vector<int> pref;
   for (int t : centres) if (e.preferred.empty() || std::count(e.preferred.begin(), e.preferred.end(), e.asym[t])) pref.push_back(t);
@@ -1805,7 +1813,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     }
     dropBase = base; seedCycle(0);
   };
-  long stepIndex = 0;   // (an example's index in the run, all ranks alike: the synced recycle draw's key)
+  uint64_t stepIndex = 0;   // (an example's index in the run, all ranks alike: the synced recycle draw's key)
   // pinned host buffers that grow to the largest call's (the confidence logits and their gradients), and the event their
   // losses' thread waits on
   struct Pinned {
@@ -2919,7 +2927,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   cudaEvent_t e0, e1; GK(cudaEventCreate(&e0)); GK(cudaEventCreate(&e1));      // (one pair for the run: every example ends in a sync)
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.start(); }
-    stepIndex = opt.step * batch + inBatch;
+    stepIndex = (uint64_t)opt.step * (uint64_t)batch + inBatch;
     GK(cudaEventRecord(e0, STREAM));
     const double us = std::uniform_real_distribution<double>(0, setCum.back())(rng);
     const std::string& set = sets[std::min(sets.size() - 1, (size_t)(std::lower_bound(setCum.begin(), setCum.end(), us) - setCum.begin()))];

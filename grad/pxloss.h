@@ -443,16 +443,16 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
     const int uidId = uidMap.find(uid[b]);
     if (uidId < 0 || uidCount[(size_t)uidId] < 3 || !finitePos((size_t)b)) continue;
 
-    // (the KD-tree's three nearest to b's reference position: b itself first)
-    // Zero-allocation O(|g|) top-3 (s2, i) selection matching std::partial_sort on (double, int) pairs.
+    // (the KD-tree's two nearest distinct neighbours to b's reference position)
+    // Zero-allocation O(|g|) top-2 (s2, i) selection matching std::partial_sort on (double, int) pairs.
     std::pair<double, int> top0{std::numeric_limits<double>::infinity(), INT32_MAX};
-    std::pair<double, int> top1 = top0, top2 = top0;
+    std::pair<double, int> top1 = top0;
     int finCnt = 0;
     const int gBeg = uidStart[(size_t)uidId], gEnd = gBeg + uidCount[(size_t)uidId];
     const double bx = (double)refPos[(size_t)b * 3], by = (double)refPos[(size_t)b * 3 + 1], bz = (double)refPos[(size_t)b * 3 + 2];
     for (int p = gBeg; p < gEnd; ++p) {
       const int i = spaceAtoms[(size_t)p];
-      if (!finitePos((size_t)i)) continue;
+      if (i == b || !finitePos((size_t)i)) continue;
       ++finCnt;
       const double ev[3] = {(double)refPos[(size_t)i * 3] - bx,
                             (double)refPos[(size_t)i * 3 + 1] - by,
@@ -460,12 +460,11 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
       double s2 = 0;
       for (int q = 0; q < 3; ++q) s2 += ev[q] * ev[q];
       const std::pair<double, int> cur{s2, i};
-      if (cur < top0) { top2 = top1; top1 = top0; top0 = cur; }
-      else if (cur < top1) { top2 = top1; top1 = cur; }
-      else if (cur < top2) { top2 = cur; }
+      if (cur < top0) { top1 = top0; top0 = cur; }
+      else if (cur < top1) { top1 = cur; }
     }
-    if (finCnt < 3) continue;
-    const std::array<int, 3> fr = {top1.second, b, top2.second};
+    if (finCnt < 2) continue;
+    const std::array<int, 3> fr = {top0.second, b, top1.second};
     F.f[t] = fr;
     if (!(refMask[fr[0]] > 0 && refMask[fr[1]] > 0 && refMask[fr[2]] > 0)) continue;
     double u[3], v[3], uu = 0, vv = 0, uv = 0;

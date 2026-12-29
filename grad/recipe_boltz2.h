@@ -15,6 +15,7 @@
 // weight decay by Boltz-2's names. The crop is Boltz-2's (boltz2crop.h, BoltzCropper: no chain crop, a neighbourhood of
 // 0-40, at most --crop tokens - 384, its max_tokens - and --crop-atoms atoms, 3,456); the data mix is not ported.
 #pragma once
+#include "cli.h"
 #include "boltz2loss.h"
 #include "boltz2sym.h"
 #include "boltz2crop.h"
@@ -56,7 +57,7 @@ struct Boltz2Recipe {
   bool pocketSet = false, contactSet = false;
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
-    if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = atoi(a + 13); return true; }
+    if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = grad::cli::count(a, a + 13); return true; }
     if (!strcmp(a, "--templates")) { useTemplates = true; return true; }
     // (structurev2.yaml's binder_pocket_conditioned_prop and contact_conditioned_prop, 0.15 each)
     // (each a "while random() < prop" loop, Boltz's own: at 1 or more it never ends)
@@ -67,8 +68,8 @@ struct Boltz2Recipe {
     return false;
   }
   static double prop(const char* a, const char* v) {
-    const double p = atof(v);
-    if (!(p >= 0 && p < 1)) { fprintf(stderr, "%s: %s: a conditioning proportion is in [0, 1) - Boltz draws another constraint while random() < it, so 1 never stops\n", prog, a); exit(1); }
+    const double p = grad::cli::number(a, v);
+    if (!(p >= 0 && p < 1)) { fprintf(stderr, "%s: %s: a conditioning proportion is in [0, 1) - Boltz draws another constraint while random() < it, so 1 never stops\n", prog, a); exit(2); }
     return p;
   }
   bool configure(const std::string& family, bool hasSource) {

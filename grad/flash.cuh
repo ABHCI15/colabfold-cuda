@@ -10,7 +10,9 @@
 // product is three of them - the operands split into a tf32 head and a tf32 tail, hi*hi + hi*lo + lo*hi - which is
 // float32's accuracy (the dropped lo*lo is 2^-22 of the product) at well past the SIMT throughput.
 #pragma once
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 #ifndef LF_GRAD_FLASH80
@@ -24,16 +26,25 @@ constexpr int BR = 64, BC = 64, THREADS = 128;   // 4 warps, 16 rows each
 constexpr int PADK = 4;                          // smem row pad: conflict-free for the [g][t] fragment reads
 
 __device__ __forceinline__ uint32_t tf32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint32_t r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
   return r;
+#else
+  uint32_t u = __float_as_uint(x);
+  return (u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : ((u + 0x1000u) & ~0x1fffu);
+#endif
 }
 __device__ __forceinline__ void mmaTf32(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                "{%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  __trap();
+#endif
 }
 // an A fragment (g, t) (g + 8, t) (g, t + 4) (g + 8, t + 4) as tf32, and with SPLIT its tail: split once per k-step
 // and reused across the n-tiles it multiplies
@@ -41,23 +52,41 @@ __device__ __forceinline__ void mmaTf32(float* c, uint32_t a0, uint32_t a1, uint
 // thread's k pair as 2t, 2t + 1 where tf32's holds t, t + 4 - the same pairing in A and B, and k is summed, so the
 // tf32 fragment loads feed it unchanged, packed in twos
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint32_t r;
   asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
   return r;
+#else
+  auto toBf = [](float f) -> uint16_t {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+  };
+  return (uint32_t)toBf(lo) | ((uint32_t)toBf(hi) << 16);
+#endif
 }
 __device__ __forceinline__ void mmaBf16(float* c, uint32_t a0, uint32_t a1, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
+#else
+  __trap();
+#endif
 }
 template <int MODE>
 struct AFrag {
   uint32_t h[4], l[MODE == 1 ? 4 : 1];
   __device__ __forceinline__ explicit AFrag(const float* a) {
-    if (MODE == 2) { h[0] = bf2(a[0], a[2]); h[1] = bf2(a[1], a[3]); return; }
+    if constexpr (MODE == 2) {
+      h[0] = bf2(a[0], a[2]);
+      h[1] = bf2(a[1], a[3]);
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      h[i] = tf32(a[i]);
-      if (MODE == 1) l[i] = tf32(a[i] - __uint_as_float(h[i]));
+      for (int i = 0; i < 4; ++i) {
+        h[i] = tf32(a[i]);
+        if constexpr (MODE == 1) l[i] = tf32(a[i] - __uint_as_float(h[i]));
+      }
     }
   }
 };
@@ -514,7 +543,7 @@ __global__ void __launch_bounds__(THREADS, MODE == 1 ? 2 : 3) bwdK(Sdpa a, const
       for (int i = threadIdx.x; i < BR * BC; i += THREADS) {
         int ql = i / BC, kl = i % BC;
         float ds = T[ql * LT + kl];
-        if (ds != 0.f) {
+        if (ds != 0.f && q0 + ql < a.Q && k0 + kl < a.K) {
           long long qq = q0 + ql;
           if (g0) { float* p = g0 + qq * a.bias[0].sq + kl; gradAdd(p, a.biasFx[0] ? a.biasFx[0] + (p - a.bias[0].grad) : nullptr, ds); }
           if (g1) { float* p = g1 + qq * a.bias[1].sq + kl; gradAdd(p, a.biasFx[1] ? a.biasFx[1] + (p - a.bias[1].grad) : nullptr, ds); }
@@ -575,33 +604,67 @@ __global__ void __launch_bounds__(THREADS, MODE == 1 ? 2 : 3) bwdK(Sdpa a, const
 // never touches shared memory; a B operand contracted over a tile's rows is read with ldmatrix.trans from the one
 // [row][D] copy. Shared memory is what decides three CTAs an SM or two, and two cannot hide the MMA latency.
 __device__ __forceinline__ void mma16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                "{%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  __trap();
+#endif
 }
 __device__ __forceinline__ uint32_t word(const uint16_t* s, int i) { return *reinterpret_cast<const uint32_t*>(s + i); }
 // the B fragment of rows k .. k + 15 and columns n .. n + 7 of a row-major bf16 tile (row stride ld): ldmatrix.trans
 __device__ __forceinline__ void ldT(uint32_t& b0, uint32_t& b1, const uint16_t* s, int k, int n, int ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(s + (k + (threadIdx.x & 15)) * ld + n);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(a));
+#else
+  b0 = b1 = 0;
+  __trap();
+#endif
 }
 // four 8 x 8 bf16 tiles transposed (lane l addresses row l % 8 of tile l / 8; tile j lands in r[j])
 __device__ __forceinline__ void ldT4(uint32_t* r, const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+  r[0] = r[1] = r[2] = r[3] = 0;
+  __trap();
+#endif
 }
 __device__ __forceinline__ void cp16(void* d, const void* s, bool on) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(d);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s), "r"(on ? 16 : 0));
+#else
+  __trap();
+#endif
 }
 __device__ __forceinline__ void cp4(void* d, const void* s, bool on) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(d);
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(s), "r"(on ? 4 : 0));
+#else
+  __trap();
+#endif
 }
-__device__ __forceinline__ void cpCommit() { asm volatile("cp.async.commit_group;"); }
-__device__ __forceinline__ void cpWait1() { asm volatile("cp.async.wait_group 1;"); }
+__device__ __forceinline__ void cpCommit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;");
+#else
+  __trap();
+#endif
+}
+__device__ __forceinline__ void cpWait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.wait_group 1;");
+#else
+  __trap();
+#endif
+}
 // two accumulator n-tiles (8 columns each) as one A fragment over their 16 columns
 __device__ __forceinline__ void cToA(uint32_t* f, const float* c0, const float* c1) {
   f[0] = bf2(c0[0], c0[1]); f[1] = bf2(c0[2], c0[3]); f[2] = bf2(c1[0], c1[1]); f[3] = bf2(c1[2], c1[3]);
@@ -1139,7 +1202,7 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
       // the bias gradients straight from the registers, together (a warp's atomic covers four rows' 32-byte
       // sectors whole). Unconditional in a full tile: a masked element's dS is exactly 0 (a branch an element was a
       // fifth of the issue)
-      // (offsets in 32 bits from the slab's (query 0, key k0): within one (b, h) slab, Q sq < 2^31)
+      // (offsets in 64 bits from the slab's (query 0, key k0): Q * sq can exceed 2^31)
       const int qb = q0 + hq * 32 + 2 * t;
       const bool full = qb - 2 * t + 32 <= a.Q && k0 + BC <= a.K;   // (the whole half-tile in range: no checks)
       // (sm_90 on: a full tile's float gradients 4 keys a thread, by red.v4, where every row of them is 16-byte aligned)
@@ -1166,16 +1229,16 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
             }
           }
           const int qo = jj * 8 + (g & 1), ko = kl0 + 4 * (g >> 2) + 8 * ((g >> 1) & 1);
-          if (g0) redV4(g0 + (qb + qo) * (int)a.bias[0].sq + ko, w[0], w[1], w[2], w[3]);
-          if (g1) redV4(g1 + (qb + qo) * (int)a.bias[1].sq + ko, w[0], w[1], w[2], w[3]);
+          if (g0) redV4(g0 + (long long)(qb + qo) * a.bias[0].sq + ko, w[0], w[1], w[2], w[3]);
+          if (g1) redV4(g1 + (long long)(qb + qo) * a.bias[1].sq + ko, w[0], w[1], w[2], w[3]);
           return;
         }
-        auto add = [&](auto* gp, int sq) {
-          const int base = qb * sq + kl0 + g;
+        auto add = [&](auto* gp, long long sq) {
+          const long long base = (long long)qb * sq + kl0 + g;
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
             const int qo = jj * 8 + (e & 1), ko = (e >> 1) * 8;
-            const int o = base + qo * sq + ko;
+            const long long o = base + (long long)qo * sq + ko;
             // (predicated, not redirected: pointing every out-of-range element at one address serialised a
             // partial key block's atomics on it - 7x the kernel at a length 522, 10 keys past a multiple of 64)
             if (!full && !(qb + qo < a.Q && k0 + kl0 + g + ko < a.K)) continue;
@@ -1185,8 +1248,8 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
               atomicAdd(gp + o, v[e]);
           }
         };
-        if (f0) add(f0, (int)a.bias[0].sq); else if (g0) add(g0, (int)a.bias[0].sq);
-        if (f1) add(f1, (int)a.bias[1].sq); else if (g1) add(g1, (int)a.bias[1].sq);
+        if (f0) add(f0, a.bias[0].sq); else if (g0) add(g0, a.bias[0].sq);
+        if (f1) add(f1, a.bias[1].sq); else if (g1) add(g1, a.bias[1].sq);
       };
       // CR > 1: each CTA sends the groups jj another rank owns (jj % CR) to that rank, and adds the cluster's sum of
       // its own after the products below (the barrier's arrive here, its wait there)
@@ -1369,12 +1432,22 @@ inline void forwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, c
 // gate passes inside, against 2.0 for the three kernels; float scores as before (the logits' roundings move by an
 // ulp: the scale folded into one FMA). Needs: no chain ids, no clip, the [q][k] bias the same for every row (sb 0).
 __device__ __forceinline__ void ldsm2(uint32_t* r, const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+#else
+  r[0] = r[1] = 0;
+  __trap();
+#endif
 }
 __device__ __forceinline__ void ldsm4(uint32_t* r, const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#else
+  r[0] = r[1] = r[2] = r[3] = 0;
+  __trap();
+#endif
 }
 template <int D, int GR, int WQ>
 inline size_t gridFwdSmem() { return 2 * ((size_t)2 * GR * BC * ldBf<D>() * 2 + (size_t)16 * WQ * LB * 2 + GR * BC * 4); }
@@ -1433,12 +1506,13 @@ __global__ void __launch_bounds__(32 * GR * WQ, 512 / (32 * GR * WQ)) gridFwdBf(
         cp16(Vs(st, g2) + off, on ? vp[g2][j] + (long long)k0 * vs_.sN : vs_.p, on);
       }
     if (tp) {
-      uint16_t* T = Ts(st) + (threadIdx.x / (BC / 8)) * LB + (threadIdx.x % (BC / 8)) * 8;
+      const int br0 = threadIdx.x / (BC / 8);
+      uint16_t* T = Ts(st) + br0 * LB + (threadIdx.x % (BC / 8)) * 8;
 #pragma unroll
       for (int j = 0; j < GQ * BC / 8 / NT; ++j) {
-        // Bias is padded to 64 queries. A 128-row CTA can extend beyond that padding.
+        // A 128-row CTA can extend beyond the 64-row bias padding.
         const int r = j * (NT / (BC / 8));
-        const bool on = GQ <= 64 || q0 + r + (int)threadIdx.x / (BC / 8) < a.Q;
+        const bool on = q0 + br0 + r < a.Q;
         cp16(T + r * LB, on ? bsrc + (size_t)r * bt.ld + k0 : bt.p, on);
       }
     }
@@ -1596,10 +1670,40 @@ namespace flash {
 // tc: on a B200 (a binary with sm_100a code) gridFwdTc's tcgen05 form instead, at head dim 32 - off by default until it
 // is the faster: 1.82 ms a call at 768 tokens against gridFwdBf's 1.50 (its tile's chain - S, its softmax, P, O - runs
 // in turn; the overlap is what is left), the same outputs to a bf16 rounding (test_tc5_attn)
+// whether this binary carries sm_80+ code for the current device: graph-safe metadata check (no stream-0 work)
+__global__ void sm80ProbeK(int* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ uint32_t s[4];
+  s[threadIdx.x & 3] = threadIdx.x;
+  __syncthreads();
+  if (out) *out = (int)s[(threadIdx.x + 1) & 3];
+#else
+  (void)out;
+#endif
+}
+// whether both the running device and compiled binary support sm_80+ (Ampere or newer, required for mma.sync tf32/bf16 and cp.async)
+inline bool sm80() {
+  static std::mutex mu;
+  static std::array<int8_t, 64> cache{};   // 0: uninit, 1: ok, -1: unavailable
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return false; }
+  std::lock_guard<std::mutex> hold(mu);
+  if (dev < (int)cache.size() && cache[dev] != 0) return cache[dev] > 0;
+  int major = 0;
+  cudaFuncAttributes fa{};
+  const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  major >= 8 &&
+                  cudaFuncGetAttributes(&fa, sm80ProbeK) == cudaSuccess &&
+                  fa.binaryVersion >= 80 && fa.sharedSizeBytes > 0;
+  if (!ok) cudaGetLastError();
+  if (dev < (int)cache.size()) cache[dev] = ok ? 1 : -1;
+  return ok;
+}
 inline bool gridForwardBf(const Sdpa& a, const __nv_bfloat16* q, int ldq, const __nv_bfloat16* k, int ldk,
                           const __nv_bfloat16* v, int ldv, __nv_bfloat16* o, int ldo, float* lse,
                           __nv_bfloat16* gate = nullptr, int ldg = 0, __nv_bfloat16* og = nullptr, int ldog = 0,
                           bool tc = false) {
+  if (!sm80()) return false;
   if (a.seqQ || a.seqK || a.clip || (a.D != 16 && a.D != 32) || a.bias[1].p) return false;
   if (a.bias[0].p && (a.bias[0].sb != 0 || a.bias[0].sq == 0)) return false;
   if (ldo % 2 || (gate && (ldg % 2 || ldog % 2))) return false;
@@ -1907,14 +2011,14 @@ __global__ void __launch_bounds__(THREADS, 2) fwdT(Sdpa a, const float* __restri
       rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(~0u, rmax[r], 1));
       rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(~0u, rmax[r], 2));
       nm[r] = fmaxf(mx[r], rmax[r]);
-      alpha[r] = ex2((mx[r] - nm[r]) * LOG2E);   // (the first tile: ex2(-inf) = 0, onto zeros)
+      alpha[r] = nm[r] == -INFINITY ? 1.f : ex2((mx[r] - nm[r]) * LOG2E);   // (all-masked: 1 onto zeros; first live tile: ex2(-inf) = 0)
       mx[r] = nm[r];
     }
 #pragma unroll
     for (int j = 0; j < BC / 8; ++j)
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
-        sacc[j][e] = ex2((sacc[j][e] - nm[e >> 1]) * LOG2E);
+        sacc[j][e] = sacc[j][e] == -INFINITY ? 0.f : ex2((sacc[j][e] - nm[e >> 1]) * LOG2E);
         rs[e >> 1] += sacc[j][e];
       }
 #pragma unroll
@@ -1957,7 +2061,7 @@ inline bool forwardT(const Sdpa& a, const float* q, int ldq, const float* k, int
   const Bias& bi = a.bias[0];
   auto al = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
   if (a.clip || a.seqQ || a.seqK || a.bias[1].p || !bi.p || D % 8 || a.K % 4 || bi.sq % 4 || bi.sb % 4 || bi.sh % 4 ||
-      ldq % 4 || ldk % 4 || ldv % 4 || ldo % 2 || !al(bi.p) || !al(k) || !al(v))
+      ldq % 4 || ldk % 4 || ldv % 4 || ldo % 2 || !al(bi.p) || !al(k) || !al(v) || ((uintptr_t)o & 7))
     return false;
   constexpr size_t smem = sizeof(float) * (2 * (2 * BC * (D + PADK) + BC) + BR * (BC + 8));
   static bool attr = false;
@@ -2102,7 +2206,10 @@ __global__ void __launch_bounds__(THREADS, 2) bwdT(Sdpa a, const float* __restri
         const int hk = e >> 1, par = e & 1;
         float* tp = Ts + (ql + par) * LT + kl0 + g + hk * 8;
         const float x = fmaf(st[jj][e], sc, kmR[hk] + *tp);
-        const float p = ex2(fmaf(x - (par ? L.y : L.x), LOG2E, -LOG2E * (par ? Lg.y : Lg.x)));
+        const float Lv = par ? L.y : L.x;
+        const float p = (q0 + ql + par < a.Q && Lv != -INFINITY)
+                            ? ex2(fmaf(x - Lv, LOG2E, -LOG2E * (par ? Lg.y : Lg.x)))
+                            : 0.f;
         const float ds = p * (dpt[jj][e] - (par ? Dq.y : Dq.x));
         st[jj][e] = p;
         dpt[jj][e] = ds;
@@ -2126,7 +2233,7 @@ __global__ void __launch_bounds__(THREADS, 2) bwdT(Sdpa a, const float* __restri
       for (int i = threadIdx.x; i < QT * BC; i += THREADS) {
         const int ql = i / BC, kl = i % BC;
         const float ds = Ts[ql * LT + kl];
-        if (ds != 0.f && q0 + ql < a.Q) {
+        if (ds != 0.f && q0 + ql < a.Q && k0 + kl < a.K) {
           float* p = g0 + (long long)(q0 + ql) * a.bias[0].sq + kl;
           gradAdd(p, a.biasFx[0] ? a.biasFx[0] + (p - a.bias[0].grad) : nullptr, ds);
         }
@@ -2189,7 +2296,7 @@ inline bool backwardT(const Sdpa& a, const float* q, int ldq, const float* k, in
   const Bias& bi = a.bias[0];
   auto al = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
   if (a.clip || a.seqQ || a.seqK || a.bias[1].p || !bi.p || D % 8 || a.K % 4 || bi.sq % 4 || bi.sb % 4 || bi.sh % 4 ||
-      ldq % 4 || lddo % 4 || !al(bi.p) || !al(q) || !al(dO))
+      ldq % 4 || ldk % 4 || lddo % 4 || !al(bi.p) || !al(q) || !al(k) || !al(dO))
     return false;
   constexpr size_t smem = sizeof(float) * (2 * (2 * 32 * (D + PADK) + 32 * (BC + PADK) + 3 * 32) + BC * (D + PADK));
   static bool attr = false;
@@ -2218,7 +2325,6 @@ template <int D, int MODE>
 inline void backward(const Sdpa& a, const float* q, int ldq, const float* k, int ldk, const float* v, int ldv,
                      const float* dO, int lddo, const float* lse, const float* Di, float* dq, int lddq, float* dk,
                      int lddk, float* dv, int lddv, bool accK, bool accV) {
-  constexpr bool SPLIT = MODE == 1;
   static bool attr = false;
   size_t smem = bwdSmem<D, MODE>();
   if (!attr) {
@@ -2251,6 +2357,7 @@ inline int smemOptin() {
 // and 64 take 84-140 KB, past the 99 KB of an sm_120 (an RTX PRO 6000) or an sm_89 - the bmm path there (the
 // TF32 fallbacks take at most 70 KB, the bf16 kernels less)
 inline bool supported(int D) {
+  if (!sm80()) return false;
   if (!(D == 8 || D == 16 || D == 24 || D == 32 || D == 48 || D == 64)) return false;
   if (BF16) return true;
   auto need = [](auto Dc) {
@@ -2270,6 +2377,7 @@ inline bool supported(int D) {
 }
 inline bool runForward(const Sdpa& a, const float* q, int ldq, const float* k, int ldk, const float* v, int ldv,
                        float* o, int ldo, float* lse) {
+  if (!sm80()) return false;
   if (BF16 && a.D == 8) { forward<8, 2>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse); return true; }   // (m16n8k8 fits D 8 unpadded)
   if (BF16) { FLASH_DISPATCH(a.D, (forwardBf<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse))) }
   else if (TF32) { FLASH_DISPATCH(a.D, (forwardT<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse) || (forward<DD, 0>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse), true))) }
@@ -2278,6 +2386,7 @@ inline bool runForward(const Sdpa& a, const float* q, int ldq, const float* k, i
 inline bool runBackward(const Sdpa& a, const float* q, int ldq, const float* k, int ldk, const float* v, int ldv,
                         const float* dO, int lddo, const float* lse, const float* Di, float* dq, int lddq, float* dk,
                         int lddk, float* dv, int lddv, bool accK, bool accV) {
+  if (!sm80()) return false;
   if (BF16 && a.D == 8) { backward<8, 2>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV); return true; }
   if (BF16) { FLASH_DISPATCH(a.D, (backwardBf<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV))) }
   else if (TF32) { FLASH_DISPATCH(a.D, (backwardT<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV) || (backward<DD, 0>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV), true))) }
@@ -2287,6 +2396,7 @@ inline bool runBackward(const Sdpa& a, const float* q, int ldq, const float* k, 
 template <class OT>
 inline bool runForwardBfIn(const Sdpa& a, const __nv_bfloat16* q, int ldq, const __nv_bfloat16* k, int ldk,
                            const __nv_bfloat16* v, int ldv, OT* o, int ldo, float* lse) {
+  if (!sm80()) return false;
   FLASH_DISPATCH(a.D, (forwardBf<DD>(a, q, ldq, k, ldk, v, ldv, o, ldo, lse)))
 }
 template <class DKV, class DOT>
@@ -2294,6 +2404,7 @@ inline bool runBackwardBfIn(const Sdpa& a, const __nv_bfloat16* q, int ldq, cons
                             const __nv_bfloat16* v, int ldv, const DOT* dO, int lddo, const float* lse,
                             const float* Di, float* dq, int lddq, DKV* dk, int lddk, DKV* dv, int lddv, bool accK,
                             bool accV, __nv_bfloat16* dqo = nullptr, int ldqo = 0) {
+  if (!sm80()) return false;
   FLASH_DISPATCH(a.D, (backwardBf<DD>(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV, dqo, ldqo)))
 }
 #undef FLASH_DISPATCH
