@@ -72,6 +72,7 @@ __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, co
   z[t] += relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + rows[(size_t)i * C + c] + cols[(size_t)j * C + c];
 }
 // Fused LayerNorm(zTrunk; zNorm) + confZK / confZRowsK for C == 256, a warp per pair row
+template <bool ROUND_SCALE = false>
 __global__ void __launch_bounds__(256, 2)
 confZNorm256K(const float* __restrict__ zIn, float* __restrict__ zOut,
               const float* __restrict__ scale, const float* __restrict__ offset,
@@ -123,7 +124,10 @@ confZNorm256K(const float* __restrict__ zIn, float* __restrict__ zOut,
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    float n = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
+    const float norm = (xv[k] - mean) * inv;
+    float n;
+    if constexpr (ROUND_SCALE) n = __fmul_rn(norm, __ldg(scale + c)) + __ldg(offset + c);
+    else n = norm * __ldg(scale + c) + __ldg(offset + c);
     float rp = __ldg(w0 + c) + __ldg(w1 + c) + __ldg(w3 + c);
     if (sameEnt) rp += __ldg(w2 + c);
     yr[c] = n + (rp + bond * __ldg(wBond + c) + __ldg(riRow + c) + __ldg(cjRow + c));

@@ -487,7 +487,7 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, bool needCo
 }
 
 #ifndef LF_EF2_SHARD_NORM
-#define LF_EF2_SHARD_NORM 0    // use the one-device confidence kernel on a rank's contiguous pair rows
+#define LF_EF2_SHARD_NORM 2    // 1: fused C=256, 2: the scale product rounded before the offset is added, the ordinary norm's bytes
 #endif
 
 // The confidence head across the ranks (confidence.cuh's, its EF2_Z16 form sharded): each rank builds the head's pair
@@ -535,9 +535,34 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   const bool fuseNorm = LF_EF2_SHARD_NORM && C == 256;
   auto buildRows = [&](const B16* src, size_t n, size_t q0, float* zc, float* prodc) {
     if (fuseNorm) {
-      confZNorm256K<<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
+      confZNorm256K<(LF_EF2_SHARD_NORM == 2)><<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
           reinterpret_cast<const float*>(src), zc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
           relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, true);
+#if defined(LF_EF2_SHARD_NORM_CHECK) && LF_EF2_SHARD_NORM_CHECK
+      // Diagnostic only. Keep zc for the actual fold. prodc is dead until outerProductK.
+      // The ordinary C=256 norm loads each lane's eight inputs before any stores to the same row.
+      ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, prodc, n * C);
+      layerNorm(prodc, prodc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
+      confZRowsK<<<blocks(n * C), 256, 0, STREAM>>>(prodc, relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, C);
+      const auto ref = download(prodc, n * C);
+      auto compare = [&](const char* mode, const float* got) {
+        const auto a = download(got, n * C);
+        size_t mismatches = 0, first = 0;
+        for (size_t t = 0; t < a.size(); ++t) {
+          if (!std::memcmp(&a[t], &ref[t], sizeof(float))) continue;
+          if (mismatches == 0) first = t;
+          ++mismatches;
+        }
+        if (mismatches == 0) fprintf(stderr, "EF2 norm rank %d %s q0=%zu matched all %zu\n", mg::RANK, mode, q0, a.size());
+        else fprintf(stderr, "EF2 norm rank %d %s q0=%zu differences=%zu/%zu first=(%zu,%zu) ref=%.9g got=%.9g\n",
+                     mg::RANK, mode, q0, mismatches, a.size(), q0 + first / C, first % C, ref[first], a[first]);
+      };
+      compare(LF_EF2_SHARD_NORM == 2 ? "rounded" : "fused", zc);
+      confZNorm256K<(LF_EF2_SHARD_NORM != 2)><<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(
+          reinterpret_cast<const float*>(src), prodc, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"),
+          relIdx(), BONDS, F("featuriser/tokenBonds"), r, c, q0, n, T, true);
+      compare(LF_EF2_SHARD_NORM == 2 ? "fused" : "rounded", prodc);
+#endif
     } else {
       ef2FromBf16K<<<ef2Vec4Blocks(n * C), 256, 0, STREAM>>>(src, prodc, n * C);
       layerNorm(prodc, zc, n, C, F("confidence/zNorm/scale"), F("confidence/zNorm/offset"));
