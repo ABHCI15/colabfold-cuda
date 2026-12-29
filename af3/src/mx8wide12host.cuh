@@ -1,6 +1,7 @@
 // mx8wide12host.cuh - host dispatcher, weight caches, and wave-aware L2 scratch management for mx8wide12_tu.cu.
 // Included inside pairtrack.cuh ONLY when LF_MXFP8_WIDE_SM12 != 0 && defined(LF_AF3_MAIN_TU).
 #pragma once
+#include "mx8hyb12.h"
 #include "mx8wide12.h"
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mx8w12 {
@@ -152,6 +153,53 @@ inline size_t chunkRows2P(size_t rows, int C, int I) {
   return std::min(rows, std::max<size_t>(128, chunk));
 }
 
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
+inline bool ensureReadyBM96(int bit, unsigned*& ovfOut) {
+  static LF_TLS int devCached = -1;
+  static LF_TLS int mask = 0;
+  static LF_TLS unsigned* ovf = nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    mask = readyBM96Mask();
+    if (mask) {
+      ovf = fl90::pvOvfDev();
+      if (!ovf) mask = 0;
+    }
+    devCached = dev;
+  }
+  if (!(mask & bit) || !ovf) return false;
+  ovfOut = ovf;
+  return true;
+}
+
+inline size_t smemBM96For(int C, bool withHeads) {
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) return withHeads ? SMEM_BM96_256_HEADS : SMEM_BM96_256;
+#endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320) return SMEM_BM96_320;
+#endif
+  (void)withHeads;
+  return SIZE_MAX;
+}
+
+inline bool canBM96(size_t rows, int C) {
+  if (ccOf() != 120 || rows < MIN_ROWS_BM96) return false;
+  bool okC = false;
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) okC = true;
+#endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320) okC = true;
+#endif
+  if (!okC || !fitsSmem(smemBM96For(C, false))) return false;
+  const int sms = gemm16Sms();
+  return sms > 0 && ((rows + 95u) / 96u) >= (size_t)sms * 4u;
+}
+#endif
+
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_WIDE_SM12 == 2
@@ -204,6 +252,15 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
     const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovf);
     if (!p) return false;
     fl90::PV_HACC_USED = true;
+#if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_MXFP8_WIDE_BM96_SM12
+    if (canBM96(rows, C)) {
+      unsigned* ovfB = nullptr;
+      const int bmBit = (C == 256) ? BM96_1P_256_BIT : BM96_1P_320_BIT;
+      if (ensureReadyBM96(bmBit, ovfB) &&
+          launch1PBM96(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, rows, C, I, ovf, STREAM))
+        return true;
+    }
+#endif
     return launch1P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, rows, C, I, ovf, STREAM);
   }
 
@@ -218,6 +275,117 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   fl90::PV_HACC_USED = true;
   return launch2P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, X8, sfX, G8, sfG, rows, chunk, C, I, ovf, STREAM);
 }
+
+#if LF_MXFP8_GOUT_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12
+struct FuseGout {
+  bool want = false;
+  bool done = false;
+  P16* pair = nullptr;
+  size_t rows = 0;
+  int C = 0;
+  int I = 0;
+  std::string trPre;
+};
+inline LF_TLS FuseGout FUSE_GOUT;
+
+inline bool canArmGout(const std::string& attPre, const std::string& trPre,
+                       const void* pair, size_t rows, int C, int I) {
+  if (!PAIR16 || !MXFP8_GOUT_MODEL || !MXFP8_WIDE_MODEL || !fp8Tensor() || ccOf() != 120)
+    return false;
+#if LF_MXFP8_GOUT_SM12 == 2 || LF_MXFP8_WIDE_SM12 == 2
+  if (!lfmath::allowApprox()) return false;
+#endif
+#if LF_MXFP8_WIDE256_SM12 == 2
+  if (C == 256 && !lfmath::allowApprox()) return false;
+#endif
+#if LF_MX8_HYBTRANS12 == 1
+  return false;
+#elif LF_MX8_HYBTRANS12 == 2
+  if (lfmath::allowApprox()) return false;
+#endif
+  bool okC = false;
+#if LF_MXFP8_WIDE256_SM12
+  if (C == 256) {
+    const bool isChai = M.flag("trunk.dialect.chaiMsaFeatures");
+    if (isChai && !LF_MXFP8_WIDE256_CHAI) return false;
+    if (!isChai && !LF_MXFP8_WIDE256_PROTENIX) return false;
+    okC = true;
+  }
+#endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  if (C == 320) okC = true;
+#endif
+  if (!okC || C < LF_MXFP8_GOUT_MIN_C || I <= 0 || (I % 64) != 0 || !pair) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (mx8go12::isExcludedPrefix(attPre) || mx8go12::isExcludedPrefix(trPre)) return false;
+  if (rows < MIN_ROWS_GOUT_WIDE || rows < (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS ||
+      rows > (size_t)UINT32_MAX) return false;
+  if (!canBM96(rows, C)) return false;
+  const bool needHeadsSmem = (C == 256) && (LF_GOUT_MX8WIDE_HEADS_SM12 != 0);
+  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(smemBM96For(C, needHeadsSmem))) return false;
+  if (lenW(attPre + ".outputProjection") != (size_t)C * (size_t)C) return false;
+  if (lenW(trPre + ".transition1") != (size_t)C * 2 * (size_t)I ||
+      lenW(trPre + ".transition2") != (size_t)I * (size_t)C ||
+      lenW(trPre + ".inputLayerNormScale") != (size_t)C ||
+      lenW(trPre + ".inputLayerNormOffset") != (size_t)C)
+    return false;
+  unsigned* ovf = nullptr;
+  return ensureReadyBM96(C == 256 ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT, ovf);
+}
+
+inline bool tryRunGout(const std::string& attPre, const P16* g16, P16* pairDst,
+                       size_t prs, int Wd, int C) {
+  if (!FUSE_GOUT.want || FUSE_GOUT.done) return false;
+  if (Wd != C || C != FUSE_GOUT.C || prs != FUSE_GOUT.rows || pairDst != FUSE_GOUT.pair) return false;
+  if (!g16 || !pairDst || (((uintptr_t)g16 | (uintptr_t)pairDst) & 15u) != 0) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  unsigned* ovf = nullptr;
+  if (!ensureReadyBM96(C == 256 ? BM96_GOUT_256_BIT : BM96_GOUT_320_BIT, ovf)) return false;
+
+  const float* WoutF32 = W(attPre + ".outputProjection");
+  if (!WoutF32) return false;
+  const mx8go12::Packed* po = mx8go12::packedWeights(attPre + ".mx8go12", WoutF32, C, C, ovf);
+  if (!po) return false;
+
+  const std::string& trPre = FUSE_GOUT.trPre;
+  const int I = FUSE_GOUT.I;
+  const half* W1 = Wh(trPre + ".transition1");
+  const half* W2 = Wh(trPre + ".transition2");
+  const float* sc = W(trPre + ".inputLayerNormScale");
+  const float* of = W(trPre + ".inputLayerNormOffset");
+  if (!W1 || !W2 || !sc || !of || (((uintptr_t)sc | (uintptr_t)of) & 15u) != 0) return false;
+  const Packed1P* pw = weights1P(trPre + ".mx8w12.1p", W1, W2, C, I, ovf);
+  if (!pw) return false;
+
+  const float* hSc = nullptr;
+  const float* hOf = nullptr;
+  const half*  hW  = nullptr;
+  float*       hOut = nullptr;
+#if LF_TRANS_HEADS && LF_GOUT_MX8WIDE_HEADS_SM12
+  if (C == 256 && PAIR16 && TRANS_HEADS.arm && prs == TRANS_HEADS.rows && !TRANS_HEADS.made) {
+    TRANS_HEADS.arm();
+    if (TRANS_HEADS.scale && TRANS_HEADS.offset && TRANS_HEADS.w && TRANS_HEADS.out &&
+        (((uintptr_t)TRANS_HEADS.scale | (uintptr_t)TRANS_HEADS.offset | (uintptr_t)TRANS_HEADS.w) & 15u) == 0 &&
+        (((uintptr_t)TRANS_HEADS.out) & 3u) == 0) {
+      hSc = TRANS_HEADS.scale;
+      hOf = TRANS_HEADS.offset;
+      hW  = TRANS_HEADS.w;
+      hOut = TRANS_HEADS.out;
+    }
+  }
+#endif
+  const bool ok = launchGoutWide(C, &po->tmW, reinterpret_cast<const uint4*>(po->sfW),
+                                 pw->w1_8, pw->sf1, pw->w2_8, pw->sf2,
+                                 g16, pairDst, sc, of, prs, I, ovf, STREAM,
+                                 hSc, hOf, hW, hOut);
+  if (ok) {
+    fl90::PV_HACC_USED = true;
+    FUSE_GOUT.done = true;
+    if (hOut) TRANS_HEADS.made = true;
+  }
+  return ok;
+}
+#endif
 
 }  // namespace mx8w12
 #endif
