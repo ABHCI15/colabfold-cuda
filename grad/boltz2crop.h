@@ -139,8 +139,9 @@ struct ResTok {
   int tokIdx;
 };
 
-// Exact non-FMA SIMD contact test between two contiguous SoA atom ranges [s1, e1) and [s2, e2):
-// returns true iff exists (i, j) with ((dx*dx + dy*dy) + dz*dz) <= r2 (bit-identical to squaredDistance with e == 0).
+// Exact SIMD contact test between two contiguous SoA atom ranges [s1, e1) and [s2, e2):
+// returns true iff exists (i, j) with squared distance <= r2 (bit-identical to squaredDistance with e == 0
+// under both contracted FMA and -ffp-contract=off).
 inline bool hasContactSoA(const double* cx, const double* cy, const double* cz,
                           int s1, int e1, int s2, int e2, double r2, int e) noexcept {
   if (e == 0) {
@@ -163,8 +164,16 @@ inline bool hasContactSoA(const double* cx, const double* cy, const double* cz,
         const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(bx + j));
         const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(by + j));
         const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(bz + j));
+#if defined(__GNUC__) || defined(__clang__)
+        using v8d = double __attribute__((vector_size(64)));
+        v8d vd2 = (v8d)dx * (v8d)dx;
+        vd2 += (v8d)dy * (v8d)dy;
+        vd2 += (v8d)dz * (v8d)dz;
+        const __m512d d2 = (__m512d)vd2;
+#else
         const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
                                          _mm512_mul_pd(dz, dz));
+#endif
         if (_mm512_cmp_pd_mask(d2, vr2, _CMP_LE_OQ) != 0) return true;
       }
 #elif !defined(__CUDACC__) && defined(__AVX2__)
@@ -174,8 +183,16 @@ inline bool hasContactSoA(const double* cx, const double* cy, const double* cz,
         const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + j));
         const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(by + j));
         const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + j));
+#if defined(__GNUC__) || defined(__clang__)
+        using v4d = double __attribute__((vector_size(32)));
+        v4d vd2 = (v4d)dx * (v4d)dx;
+        vd2 += (v4d)dy * (v4d)dy;
+        vd2 += (v4d)dz * (v4d)dz;
+        const __m256d d2 = (__m256d)vd2;
+#else
         const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
                                          _mm256_mul_pd(dz, dz));
+#endif
         if (_mm256_movemask_pd(_mm256_cmp_pd(d2, vr2, _CMP_LE_OQ)) != 0) return true;
       }
 #elif !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
@@ -185,14 +202,25 @@ inline bool hasContactSoA(const double* cx, const double* cy, const double* cz,
         const float64x2_t dx = vsubq_f64(vx, vld1q_f64(bx + j));
         const float64x2_t dy = vsubq_f64(vy, vld1q_f64(by + j));
         const float64x2_t dz = vsubq_f64(vz, vld1q_f64(bz + j));
+#if defined(__GNUC__) || defined(__clang__)
+        using v2d = double __attribute__((vector_size(16)));
+        v2d vd2 = (v2d)dx * (v2d)dx;
+        vd2 += (v2d)dy * (v2d)dy;
+        vd2 += (v2d)dz * (v2d)dz;
+        const float64x2_t d2 = (float64x2_t)vd2;
+#else
         const float64x2_t d2 = vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
+#endif
         const uint64x2_t cmp = vcleq_f64(d2, vr2);
         if ((vgetq_lane_u64(cmp, 0) | vgetq_lane_u64(cmp, 1)) != 0ull) return true;
       }
 #endif
       for (; j < n2; ++j) {
         const double dx = px - bx[j], dy = py - by[j], dz = pz - bz[j];
-        if ((dx * dx + dy * dy) + dz * dz <= r2) return true;
+        double d2 = dx * dx;
+        d2 += dy * dy;
+        d2 += dz * dz;
+        if (d2 <= r2) return true;
       }
     }
     return false;
@@ -960,7 +988,9 @@ inline std::vector<int> crop(const Entry& E,
     // Exact 15 A / 20 A check avoiding std::sqrt except in the 1-ULP strip below 225.0 / 400.0.
     auto checkPairFast = [&](size_t ia, const std::array<double, 3>& pa, size_t jb, const std::array<double, 3>& pb) noexcept {
       const double dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
-      const double d2 = (dx * dx + dy * dy) + dz * dz;
+      double d2 = dx * dx;
+      d2 += dy * dy;
+      d2 += dz * dz;
       if (d2 < 224.999999999999 || (d2 <= 225.0 && std::sqrt(d2) < 15.0)) {
         hit15A[ia] = 1; hit15B[jb] = 1; any15 = true;
       } else if (!any15 && (d2 < 399.999999999999 || (d2 <= 400.0 && std::sqrt(d2) < 20.0))) {
@@ -1186,7 +1216,7 @@ inline std::vector<int> crop(const Entry& E,
   {
     const __m512d vqx = _mm512_set1_pd(qx), vqy = _mm512_set1_pd(qy), vqz = _mm512_set1_pd(qz);
     const __m512d vLo = _mm512_set1_pd(0x1p-511), vHi = _mm512_set1_pd(0x1p510), vZero = _mm512_setzero_pd();
-    const __m512d vAbsMask = _mm512_castsi512_pd(_mm512_set1_epi64(0x7fffffffffffffffll));
+    const __m512i vAbsMask = _mm512_set1_epi64(0x7fffffffffffffffll);
     for (; vi + 8 <= nValid; vi += 8) {
       const int t0 = vPtr[vi], t1 = vPtr[vi + 1], t2 = vPtr[vi + 2], t3 = vPtr[vi + 3];
       const int t4 = vPtr[vi + 4], t5 = vPtr[vi + 5], t6 = vPtr[vi + 6], t7 = vPtr[vi + 7];
@@ -1197,15 +1227,22 @@ inline std::vector<int> crop(const Entry& E,
       const __m512d vz = _mm512_set_pd(tPtr[t7].c[2], tPtr[t6].c[2], tPtr[t5].c[2], tPtr[t4].c[2],
                                        tPtr[t3].c[2], tPtr[t2].c[2], tPtr[t1].c[2], tPtr[t0].c[2]);
       const __m512d dx = _mm512_sub_pd(vx, vqx), dy = _mm512_sub_pd(vy, vqy), dz = _mm512_sub_pd(vz, vqz);
-      const __m512d ax = _mm512_and_pd(dx, vAbsMask), ay = _mm512_and_pd(dy, vAbsMask), az = _mm512_and_pd(dz, vAbsMask);
+      const __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dx), vAbsMask));
+      const __m512d ay = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dy), vAbsMask));
+      const __m512d az = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dz), vAbsMask));
       const __m512d lg = _mm512_max_pd(ax, _mm512_max_pd(ay, az));
       const __mmask8 okZero = _mm512_cmp_pd_mask(lg, vZero, _CMP_EQ_OQ);
       const __mmask8 okRange = _mm512_cmp_pd_mask(lg, vLo, _CMP_GE_OQ) & _mm512_cmp_pd_mask(lg, vHi, _CMP_LE_OQ);
       const __mmask8 nanM = _mm512_cmp_pd_mask(dx, dx, _CMP_UNORD_Q) | _mm512_cmp_pd_mask(dy, dy, _CMP_UNORD_Q) |
                             _mm512_cmp_pd_mask(dz, dz, _CMP_UNORD_Q);
       if (((okZero | okRange) & ~nanM) == 0xff) {
+#if defined(__GNUC__) || defined(__clang__)
+        using v8d = double __attribute__((vector_size(64)));
+        const __m512d d2 = (__m512d)((v8d)dx * (v8d)dx + (v8d)dy * (v8d)dy + (v8d)dz * (v8d)dz);
+#else
         const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
                                          _mm512_mul_pd(dz, dz));
+#endif
         const __m512d vd = _mm512_sqrt_pd(d2);
         alignas(64) double ds[8];
         _mm512_store_pd(ds, vd);
@@ -1240,8 +1277,13 @@ inline std::vector<int> crop(const Entry& E,
                        _mm256_movemask_pd(_mm256_cmp_pd(dy, dy, _CMP_UNORD_Q)) |
                        _mm256_movemask_pd(_mm256_cmp_pd(dz, dz, _CMP_UNORD_Q));
       if (((okZero | okRange) & ~nanM) == 0xf) {
+#if defined(__GNUC__) || defined(__clang__)
+        using v4d = double __attribute__((vector_size(32)));
+        const __m256d d2 = (__m256d)((v4d)dx * (v4d)dx + (v4d)dy * (v4d)dy + (v4d)dz * (v4d)dz);
+#else
         const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
                                          _mm256_mul_pd(dz, dz));
+#endif
         const __m256d vd = _mm256_sqrt_pd(d2);
         alignas(32) double ds[4];
         _mm256_store_pd(ds, vd);
@@ -1275,7 +1317,12 @@ inline std::vector<int> crop(const Entry& E,
       const uint64x2_t finM = vandq_u64(vceqq_f64(dx, dx), vandq_u64(vceqq_f64(dy, dy), vceqq_f64(dz, dz)));
       const uint64x2_t ok = vandq_u64(vorrq_u64(okZ, okR), finM);
       if ((vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) != 0ull) {
+#if defined(__GNUC__) || defined(__clang__)
+        using v2d = double __attribute__((vector_size(16)));
+        const float64x2_t d2 = (float64x2_t)((v2d)dx * (v2d)dx + (v2d)dy * (v2d)dy + (v2d)dz * (v2d)dz);
+#else
         const float64x2_t d2 = vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
+#endif
         const float64x2_t vd = vsqrtq_f64(d2);
         order[vi] = {vgetq_lane_f64(vd, 0), t0};
         order[vi + 1] = {vgetq_lane_f64(vd, 1), t1};
