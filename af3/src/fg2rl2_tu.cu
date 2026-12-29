@@ -689,7 +689,7 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 #endif
 }
 
-static LF_TLS size_t gLaunchSmem = SMEM;
+static thread_local size_t gLaunchSmem = SMEM;     // (a GPU a thread: an Ada beside a Blackwell must not set its size)
 
 static size_t launchSmemFor(int cc) {
   return (cc >= 120 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12) ? (3 * STAGE) : (2 * STAGE);
