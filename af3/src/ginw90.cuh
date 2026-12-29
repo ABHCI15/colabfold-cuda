@@ -5,11 +5,11 @@
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
 #ifndef LF_GOUTW_GIN90
-#define LF_GOUTW_GIN90 0
+#define LF_GOUTW_GIN90 1
 #endif
 #ifndef LF_GOUTW_LN90
 // Column output, BF16 residual and the next transition's LayerNorm.
-#define LF_GOUTW_LN90 0
+#define LF_GOUTW_LN90 1
 #endif
 #ifndef LF_GOUTW_LN90_MIN
 #define LF_GOUTW_LN90_MIN 321
