@@ -1,4 +1,4 @@
-// Host cache, --serve-safe OOM fallback, and gating for Ampere (sm_80..sm_88) INT8 IMMA + RHad64 PairTransition.
+// Host cache, --serve-safe OOM fallback, and explicit --fp8 gating for Ampere (sm_80..sm_88) INT8 IMMA + RHad64 PairTransition.
 #pragma once
 #include "pairtrans_i8_80.h"
 #include <map>
@@ -13,7 +13,7 @@ inline bool transitionI8_80() {
     hwOk = (ccOf() >= 80 && ccOf() < 89 && loadedArch() >= 80 && loadedArch() < 89 &&
             trans_i8_80::kernelReady()) ? 1 : 0;
   }
-  return hwOk == 1 && !proc().noFp8 && !proc().f32 && F32_TF32;
+  return hwOk == 1 && !INT8_HELD && proc().fp8Asked && !proc().noFp8 && !proc().f32 && F32_TF32;
 #else
   return false;
 #endif
