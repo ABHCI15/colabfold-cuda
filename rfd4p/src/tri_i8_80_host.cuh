@@ -1,0 +1,112 @@
+// Host cache, --serve-safe OOM fallback, and explicit --fp8 gating for Ampere (sm_80..sm_88) INT8 IMMA + RHad64 Triangle Input.
+#pragma once
+#include "tri_i8_80.h"
+#include <map>
+#include <string>
+
+namespace rfd4p {
+
+inline bool triInI8_80Available(int C, int H) {
+#if LF_RFD4P_I8_TRI80
+  static LF_TLS int hwOk = -1;
+  if (hwOk < 0) {
+    hwOk = (ccOf() >= 80 && ccOf() < 89 && loadedArch() >= 80 && loadedArch() < 89 &&
+            tri_i8_80::triInKernelReady()) ? 1 : 0;
+  }
+  return hwOk == 1 && !INT8_HELD && proc().fp8Asked && !proc().noFp8 && !proc().f32 && F32_TF32 &&
+         C == tri_i8_80::TRI_C && H == tri_i8_80::TRI_H;
+#else
+  (void)C;
+  (void)H;
+  return false;
+#endif
+}
+
+#if LF_RFD4P_I8_TRI80
+inline const uint8_t* triInI8_80Pack(const std::string& pre) {
+  static LF_TLS std::map<std::string, uint8_t*> cache;
+  static LF_TLS cudaStream_t packSide = nullptr;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (!cache.empty()) {
+        for (auto& [k, ptr] : cache) {
+          if (ptr) CK(lfFree(ptr));
+        }
+        cache.clear();
+        ++MEM_GEN;
+      }
+      if (packSide) {
+        CK(cudaStreamDestroy(packSide));
+        packSide = nullptr;
+      }
+    });
+    hooked = true;
+  }
+  auto it = cache.find(pre);
+  if (it != cache.end()) return it->second;
+  const std::string apn = "w/" + pre + ".linear_a_p.weight";
+  const std::string agn = "w/" + pre + ".linear_a_g.weight";
+  const std::string bpn = "w/" + pre + ".linear_b_p.weight";
+  const std::string bgn = "w/" + pre + ".linear_b_g.weight";
+  const std::string gln = "w/" + pre + ".linear_g.weight";
+  constexpr size_t wantAB = (size_t)tri_i8_80::TRI_H * tri_i8_80::TRI_C;
+  constexpr size_t wantG  = (size_t)tri_i8_80::TRI_C * tri_i8_80::TRI_C;
+  if (lenW(apn) != wantAB || lenW(agn) != wantAB || lenW(bpn) != wantAB || lenW(bgn) != wantAB || lenW(gln) != wantG) {
+    return nullptr;
+  }
+  uint8_t* slab = nullptr;
+  if (keptMalloc(&slab, tri_i8_80::TRI_IN_PACKED_BYTES) != cudaSuccess || !slab) {
+    cudaGetLastError();
+    return nullptr;  // --serve safe: decline cleanly to 16-bit triInK rather than killing server
+  }
+  tri_i8_80::TriInPackParams pp{};
+  pp.ap = W(apn);
+  pp.ag = W(agn);
+  pp.bp = W(bpn);
+  pp.bg = W(bgn);
+  pp.gl = W(gln);
+  pp.packed = slab;
+  if (capturingNow()) {
+    CaptureRelaxed scope;
+    if (!packSide && cudaStreamCreateWithFlags(&packSide, cudaStreamNonBlocking) != cudaSuccess) {
+      cudaGetLastError();
+      CK(lfFree(slab));
+      ++MEM_GEN;
+      return nullptr;
+    }
+    tri_i8_80::packTriInWeights(pp, packSide);
+    CK(cudaStreamSynchronize(packSide));
+  } else {
+    tri_i8_80::packTriInWeights(pp, STREAM);
+  }
+  return cache.emplace(pre, slab).first->second;
+}
+
+inline bool triInI8_80Run(const half* X, const float* mask, const std::string& pre, half* a, half* b, half* t2,
+                          size_t pairs, size_t cs, const float2* stats, unsigned gn, unsigned gnp) {
+  if (pairs < tri_i8_80::TRI_IN_MIN_PAIRS || (gn != 0u && gn < (unsigned)tri_i8_80::TRI_IN_MIN_N)) return false;
+  if (cs < pairs || (cs & 7u) != 0) return false;
+  if ((((uintptr_t)X | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0u) return false;
+  const uint8_t* packed = triInI8_80Pack(pre);
+  if (!packed) return false;
+  tri_i8_80::TriInRunParams rp{};
+  rp.X = X;
+  rp.mask = mask;
+  rp.stats = stats;
+  rp.lnW = stats ? W("w/" + pre + ".layer_norm_in.weight") : nullptr;
+  rp.lnB = (stats && hasW("w/" + pre + ".layer_norm_in.bias")) ? W("w/" + pre + ".layer_norm_in.bias") : nullptr;
+  rp.packed = packed;
+  rp.a = a;
+  rp.b = b;
+  rp.t2 = t2;
+  rp.pp = pairs;
+  rp.cs = cs;
+  rp.gn = gn;
+  rp.gnp = gnp;
+  rp.nGroups = 0;  // auto wave-fill grouping
+  return tri_i8_80::launchTriIn(rp, STREAM);
+}
+#endif
+
+}  // namespace rfd4p
