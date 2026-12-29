@@ -8,6 +8,7 @@
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
+#include "trimul_chroute_q4.h"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -767,6 +768,23 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
+#if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
+    if (lfmath::allowApprox() && trimul_chroute_q4::eligible(ccOf(), np, ldA, csA, ldC, csC, C)) {
+      static LF_TLS int q4Ready = -1;
+      if (q4Ready < 0) {
+        CaptureRelaxed scope;
+        q4Ready = trimul_chroute_q4::ready() ? 1 : 0;
+      }
+      if (q4Ready > 0) {
+        const size_t q4Bytes = trimul_chroute_q4::scratchBytes(np, C);
+        if (leverForScratch("tri.chq4", { {"tri.chq4", q4Bytes} })) {
+          unsigned char* q4Buf = scratch<unsigned char>("tri.chq4", q4Bytes);
+          CB(trimul_chroute_q4::run(H, STREAM, true, np, ldA, csA, ldC, csC, C, alpha, x, y, p, q4Buf));
+          return;
+        }
+      }
+    }
+#endif
     if (ctrpp::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     if (tc16::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
     if (ctr4s::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
@@ -802,6 +820,24 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   const bool bf16ab = (abd == CUDA_R_16BF);
   const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
   __nv_bfloat16* p16 = (__nv_bfloat16*)p;
+#if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
+  if (bf16ab && cd == CUDA_R_16BF && lfmath::allowApprox() &&
+      trimul_chroute_q4::eligible(ccOf(), np, np, cs, np, cs, C)) {
+    static LF_TLS int q4Ready = -1;
+    if (q4Ready < 0) {
+      CaptureRelaxed scope;
+      q4Ready = trimul_chroute_q4::ready() ? 1 : 0;
+    }
+    if (q4Ready > 0) {
+      const size_t q4Bytes = trimul_chroute_q4::scratchBytes(np, C);
+      if (leverForScratch("tri.chq4", { {"tri.chq4", q4Bytes} })) {
+        unsigned char* q4Buf = scratch<unsigned char>("tri.chq4", q4Bytes);
+        CB(trimul_chroute_q4::run(H, STREAM, outgoing, np, np, cs, np, cs, C, alpha, a16, b16, p16, q4Buf));
+        return;
+      }
+    }
+  }
+#endif
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
   if (bf16ab && lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
     static LF_TLS int mxReady = -1;
