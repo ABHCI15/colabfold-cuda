@@ -11,7 +11,7 @@ template <int C, int NW = 3> struct LayMany {
   static constexpr int KC = (C + 127) / 128, NAB = C / 32, NT = NAB + KC, NTH = 128 * (NW + 1), SLOT = 16384, SLAB = NW * 8192;
   static constexpr int X = KC * SLAB, OUT = NW * 4096;
   static constexpr int NSL = (232448 - 1024 - 256 - X - OUT) / SLOT < 8 ? (232448 - 1024 - 256 - X - OUT) / SLOT : 8;
-  static constexpr int SMEM = 1024 + X + NSL * SLOT + OUT + 256;
+  static constexpr int SMEM = 1024 + X + NSL * SLOT + OUT + 256 + 2 * C * (int)sizeof(float);
   static_assert(NSL >= 3 && SMEM <= 232448, "tinw90ManyK shared memory");
 };
 
@@ -32,6 +32,9 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
   const int tid = threadIdx.x, group = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int items = (p.rowTiles + NW - 1) / NW;
   const int count = items > (int)blockIdx.x ? (items - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
+  // the LayerNorm's scale and bias, read once a block and not once a row tile (Danialgharaie)
+  float* scC = reinterpret_cast<float*>(wFull + 32), *ofC = scC + C;
+  for (int i = tid; i < C; i += L::NTH) { scC[i] = p.lnSc[i]; ofC[i] = p.lnOf[i]; }
   if (tid == 0) {
     for (int s = 0; s < NSL; ++s) { barInit(wFull + s, 1); barInit(wEmpty + s, 4 * NW); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -135,10 +138,10 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
       // Rejoin after one validity check so all lanes store, including padding.
       uint2 packed[NSL64] = {};
       if (ok) {
-        const float4* scale = reinterpret_cast<const float4*>(p.lnSc) + 2 * sub;
-        const float4* bias = reinterpret_cast<const float4*>(p.lnOf) + 2 * sub;
+        const float4* scale = reinterpret_cast<const float4*>(scC) + 2 * sub;
+        const float4* bias = reinterpret_cast<const float4*>(ofC) + 2 * sub;
         auto quant4 = [&](uint32_t x, uint32_t y, int k) {
-          const float4 sc = __ldg(scale + k), of = __ldg(bias + k);
+          const float4 sc = scale[k], of = bias[k];
           auto q2 = [&](uint32_t bf, float ga, float gb, float ba, float bb) {
             return e8x2(fmaf(fmaf(bflo(bf), rstd, nmr), ga, ba) * 16.f,
                         fmaf(fmaf(bfhi(bf), rstd, nmr), gb, bb) * 16.f);
