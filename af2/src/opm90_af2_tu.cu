@@ -13,6 +13,10 @@
 #define LF_AF2_OPM90_MATRIX_EPILOGUE 1
 #endif
 
+#ifndef LF_AF2_OPM16_OPT
+#define LF_AF2_OPM16_OPT 0
+#endif
+
 namespace opm90af2 {
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -253,6 +257,19 @@ O90_DEVI void decodeTile2D(int tile, int nI, int nJ, int& ib, int& jb) {
   ib = (grp & 1) ? (nI - 1 - iRow) : iRow;
   jb = j0 + jLoc;
 }
+#if LF_AF2_OPM16_OPT
+O90_DEVI void decodeTile2DAdaptive(int tile, int nI, int nJ, int& ib, int& jb, int gJ) {
+  const int grpTiles = nI * gJ;
+  const int grp = tile / grpTiles;
+  const int j0 = grp * gJ;
+  const int gW = min(gJ, nJ - j0);
+  const int loc = tile - grp * grpTiles;
+  const int iRow = loc / gW;
+  const int jLoc = loc - iRow * gW;
+  ib = (grp & 1) ? (nI - 1 - iRow) : iRow;
+  jb = j0 + jLoc;
+}
+#endif
 
 O90_DEVI void cpAsync16(void* dst, const void* src, bool ok) {
   uint32_t d = su(dst);
@@ -775,6 +792,298 @@ __global__ void __launch_bounds__(512, 1) opm8Fused3WgP8K(const __grid_constant_
 // Kernel 2: opm16Fused3WgAf2K<FUSE_BIAS> (Track A11-1: FP16 24i x 8j, NST_W3=4 zero-stall WG0,
 //           cross-cb P2/P1 WGMMA overlap, overlapped cp.async + XOR-swizzled epilogue + fused lnHeads H=8)
 // =================================================================================================
+#if LF_AF2_OPM16_OPT
+// 3-stage sLR ring (168 KiB) + 1-slab sP (24 KiB) + 2-stage sW (32 KiB) = 232,064 B <= 232,448 B.
+// Aliases held sLR[lastS] (56 KiB >= 48 KiB) for early pair prefetch overlapped behind cb=3 Phase-2 WGMMAs,
+// hides 4-way accP overflow check behind in-flight WGMMA 3, and adapts column swath gJ to keep active Rt16 <= 16 MiB.
+constexpr int NST_LR_16 = 3;
+constexpr int NST_W_16  = 2;
+constexpr int O_LR_16   = 0;
+constexpr int O_P_16    = O_LR_16 + NST_LR_16 * LR_B3;  // 172,032 B (168 KiB)
+constexpr int O_W_16    = O_P_16  + 3 * P_WG;           // 196,608 B (192 KiB)
+constexpr int O_BI_16   = O_W_16  + NST_W_16 * W_B;     // 229,376 B (224 KiB)
+constexpr int O_BW_16   = O_BI_16 + 128 * 4;            // 229,888 B
+constexpr int O_BR_16   = O_BW_16 + 128 * 8 * 2;        // 231,936 B
+constexpr int SMEM_16   = O_BR_16 + 128;                // 232,064 B == SMEM_3WG <= 232,448 B
+static_assert((2 * NST_LR_16 + 2 * NST_W_16) * 8 <= 128, "opm16Opt barriers");
+static_assert(SMEM_16 <= 232448, "opm16Opt shared memory");
+
+template <bool FUSE_BIAS>
+__global__ void __launch_bounds__(512, 1) opm16Fused3WgAf2K(const __grid_constant__ Opm3WgParams p) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sLR   = smem + O_LR_16;
+  uint8_t* sP    = smem + O_P_16;
+  uint8_t* sW    = smem + O_W_16;
+  float* sBias   = reinterpret_cast<float*>(smem + O_BI_16);
+  half*  sBW     = reinterpret_cast<half*>(smem + O_BW_16);
+  uint64_t* lrFull  = reinterpret_cast<uint64_t*>(smem + O_BR_16);
+  uint64_t* lrEmpty = lrFull + NST_LR_16;
+  uint64_t* wFull   = lrEmpty + NST_LR_16;
+  uint64_t* wEmpty  = wFull + NST_W_16;
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  if (tid < 128) {
+    sBias[tid] = p.bias[tid];
+    if constexpr (FUSE_BIAS) {
+      const int l16i = tid >> 3, ei = tid & 7;
+      *reinterpret_cast<uint4*>(sBW + (ei * 16 + l16i) * 8) = *reinterpret_cast<const uint4*>(p.bW16 + tid * 16);
+    }
+  }
+  if (tid == 0) {
+    for (int s = 0; s < NST_LR_16; ++s) { barInit(lrFull + s, 1); barInit(lrEmpty + s, 12); }
+    for (int s = 0; s < NST_W_16; ++s)  { barInit(wFull + s, 1);  barInit(wEmpty + s, 12); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+
+  const int nS = p.Sp >> 6;
+  const int gJ = min(16, max(6, 32768 / p.Sp));
+
+  if (wg == 0) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
+    if (tid == 0) {
+      int lrS = 0, lrPh = 0, lrCnt = 0, uW = 0;
+      auto loadW2 = [&](int cb, int wk) __attribute__((always_inline)) {
+        const int ws = uW & 1;
+        if (uW >= NST_W_16) barWait(wEmpty + ws, ((uW >> 1) - 1) & 1);
+        barExpect(wFull + ws, W_B);
+        tma2d(su(sW + ws * W_B), &p.tmW, wFull + ws, cb * 256 + wk * 64, 0);
+        ++uW;
+      };
+      for (int tile = (int)blockIdx.x; tile < p.totalTiles; tile += (int)gridDim.x) {
+        int ib, jb; decodeTile2DAdaptive(tile, p.nI, p.nJ, ib, jb, gJ);
+        const int rRow0 = jb * 256;
+        for (int cb = 0; cb < 4; ++cb) {
+          const int lRow0 = (ib * 3 + 0) * 256 + cb * 64;
+          const int lRow1 = (ib * 3 + 1) * 256 + cb * 64;
+          const int lRow2 = (ib * 3 + 2) * 256 + cb * 64;
+          for (int ks = 0; ks < nS; ++ks) {
+            const int s = lrS;
+            if (lrCnt >= NST_LR_16) barWait(lrEmpty + s, lrPh ^ 1);
+            const uint32_t st = su(sLR + s * LR_B3);
+            barExpect(lrFull + s, LR_B3);
+            tma2d(st,                    &p.tmL, lrFull + s, ks * 64, lRow0);
+            tma2d(st + L_WG,             &p.tmL, lrFull + s, ks * 64, lRow1);
+            tma2d(st + 2 * L_WG,         &p.tmL, lrFull + s, ks * 64, lRow2);
+            tma2d(st + 3 * L_WG,         &p.tmR, lrFull + s, ks * 64, rRow0);
+            tma2d(st + 3 * L_WG + 16384, &p.tmR, lrFull + s, ks * 64, rRow0 + 128);
+            if (++lrS == 3) { lrS = 0; lrPh ^= 1; }
+            ++lrCnt;
+            if (nS >= 2) {
+              if (ks == nS - 2) loadW2(cb, 0);
+              if (ks == nS - 1) loadW2(cb, 1);
+            }
+          }
+          if (nS < 2) { loadW2(cb, 0); loadW2(cb, 1); }
+          loadW2(cb, 2);
+          loadW2(cb, 3);
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+  const int cw = wg - 1;
+  const int g = lane >> 2, tig = lane & 3;
+  const uint32_t myP_u  = su(sP + cw * P_WG);
+  const uint32_t lBase0 = su(sLR + cw * L_WG);
+  const uint32_t rBase0 = su(sLR + 3 * L_WG);
+  const uint32_t wBase0 = su(sW);
+  int lrS = 0, lrPh = 0, uW = 0;
+
+  for (int tile = (int)blockIdx.x; tile < p.totalTiles; tile += (int)gridDim.x) {
+    int ib, jb; decodeTile2DAdaptive(tile, p.nI, p.nJ, ib, jb, gJ);
+    const int iBase = ib * 24 + cw * 8, jBase = jb * 8;
+    uint32_t accYH[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) accYH[i] = 0u;
+    fence32u(accYH);
+    uint32_t ovfH = 0u, outOvf = 0u;
+    int lastS = 0;
+
+    auto stepCb16 = [&](auto isFirstTag, auto isLastTag) __attribute__((always_inline)) {
+      constexpr bool IS_FIRST = decltype(isFirstTag)::value;
+      constexpr bool IS_LAST  = decltype(isLastTag)::value;
+      uint32_t accP[64];
+      int prevS;
+      if constexpr (IS_FIRST) {
+        const int s = lrS;
+        barWait(lrFull + s, lrPh);
+        const uint64_t dl0 = desc128(lBase0 + (uint32_t)(s * LR_B3));
+        const uint64_t dr0 = desc128(rBase0 + (uint32_t)(s * LR_B3));
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        mmaSS256F16_f16<0>(accP, dl0,     dr0);
+        mmaSS256F16_f16<1>(accP, dl0 + 2, dr0 + 2);
+        mmaSS256F16_f16<1>(accP, dl0 + 4, dr0 + 4);
+        mmaSS256F16_f16<1>(accP, dl0 + 6, dr0 + 6);
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        prevS = s;
+        if (++lrS == 3) { lrS = 0; lrPh ^= 1; }
+#pragma unroll 1
+        for (int ks = 1; ks < nS; ++ks) {
+          const int s2 = lrS;
+          barWait(lrFull + s2, lrPh);
+          const uint64_t dl = desc128(lBase0 + (uint32_t)(s2 * LR_B3));
+          const uint64_t dr = desc128(rBase0 + (uint32_t)(s2 * LR_B3));
+          asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+          mmaSS256F16_f16<1>(accP, dl,     dr);
+          mmaSS256F16_f16<1>(accP, dl + 2, dr + 2);
+          mmaSS256F16_f16<1>(accP, dl + 4, dr + 4);
+          mmaSS256F16_f16<1>(accP, dl + 6, dr + 6);
+          asm volatile("wgmma.commit_group.sync.aligned;\n wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          if (lane == 0) barArrive(lrEmpty + prevS);
+          prevS = s2;
+          if (++lrS == 3) { lrS = 0; lrPh ^= 1; }
+        }
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fence64u(accP);
+        if (lane == 0) barArrive(lrEmpty + prevS);
+      } else {
+        const int s0 = lrS;
+        barWait(lrFull + s0, lrPh);
+        const uint64_t dl0 = desc128(lBase0 + (uint32_t)(s0 * LR_B3));
+        const uint64_t dr0 = desc128(rBase0 + (uint32_t)(s0 * LR_B3));
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        mmaSS256F16_f16<0>(accP, dl0,     dr0);
+        mmaSS256F16_f16<1>(accP, dl0 + 2, dr0 + 2);
+        mmaSS256F16_f16<1>(accP, dl0 + 4, dr0 + 4);
+        mmaSS256F16_f16<1>(accP, dl0 + 6, dr0 + 6);
+        asm volatile("wgmma.commit_group.sync.aligned;\n wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        fence32u(accYH);
+        if (lane == 0) barArrive(wEmpty + 1);
+        prevS = s0;
+        if (++lrS == 3) { lrS = 0; lrPh ^= 1; }
+#pragma unroll 1
+        for (int ks = 1; ks < nS; ++ks) {
+          const int s2 = lrS;
+          barWait(lrFull + s2, lrPh);
+          const uint64_t dl = desc128(lBase0 + (uint32_t)(s2 * LR_B3));
+          const uint64_t dr = desc128(rBase0 + (uint32_t)(s2 * LR_B3));
+          asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+          mmaSS256F16_f16<1>(accP, dl,     dr);
+          mmaSS256F16_f16<1>(accP, dl + 2, dr + 2);
+          mmaSS256F16_f16<1>(accP, dl + 4, dr + 4);
+          mmaSS256F16_f16<1>(accP, dl + 6, dr + 6);
+          asm volatile("wgmma.commit_group.sync.aligned;\n wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          if (lane == 0) barArrive(lrEmpty + prevS);
+          prevS = s2;
+          if (++lrS == 3) { lrS = 0; lrPh ^= 1; }
+        }
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fence64u(accP);
+        if constexpr (IS_LAST) {
+          lastS = prevS;
+        } else {
+          if (lane == 0) barArrive(lrEmpty + prevS);
+        }
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+      }
+
+      if constexpr (IS_LAST) {
+        const int ltid = (wiw << 5) | lane;
+        const int grp16 = ltid >> 4, l16 = ltid & 15;
+        asm volatile("barrier.cta.sync 4, 384;\n" ::: "memory");
+        uint8_t* epBuf = sLR + lastS * LR_B3 + cw * P_WG2;
+        prefetchPairHalf(p, epBuf, 0, grp16, l16, iBase, jBase);
+        prefetchPairHalf(p, epBuf, 32, grp16, l16, iBase, jBase);
+      }
+
+      auto stageOne = [&](int targetW) __attribute__((always_inline)) {
+        if (wiw == targetW) {
+          const int sr = lane & 7, smq = lane >> 3;
+          const uint32_t stOffLo = (uint32_t)(sr * 128 + ((smq ^ sr) << 4));
+          const uint32_t stOffHi = (uint32_t)(sr * 128 + (((smq + 4) ^ sr) << 4));
+          const uint32_t aLo = myP_u + stOffLo, aHi = myP_u + stOffHi;
+#pragma unroll
+          for (int jl = 0; jl < 8; ++jl) {
+            const int b = jl * 8;
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                         :: "r"(aLo + (uint32_t)(jl * 1024)),
+                            "r"(accP[b + 0]), "r"(accP[b + 2]), "r"(accP[b + 4]), "r"(accP[b + 6]) : "memory");
+            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};\n"
+                         :: "r"(aHi + (uint32_t)(jl * 1024)),
+                            "r"(accP[b + 1]), "r"(accP[b + 3]), "r"(accP[b + 5]), "r"(accP[b + 7]) : "memory");
+          }
+        }
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+      };
+
+#pragma unroll
+      for (int wk = 0; wk < 4; ++wk) {
+        stageOne(wk);
+        const int ws = wk & 1;
+        barWait(wFull + ws, ((uW + wk) >> 1) & 1);
+        const uint64_t dp0 = desc128(myP_u);
+        const uint64_t dw  = desc128(wBase0 + (uint32_t)(ws * W_B));
+        asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+        mmaSS128F16_f16(accYH, dp0, dw); mmaSS128F16_f16(accYH, dp0 + 2, dw + 2);
+        mmaSS128F16_f16(accYH, dp0 + 4, dw + 4); mmaSS128F16_f16(accYH, dp0 + 6, dw + 6);
+        asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+        if (wk < 3) {
+          asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+          if (lane == 0) barArrive(wEmpty + ws);
+          asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
+        }
+      }
+      uW += 4;
+
+      {
+        uint32_t ov0 = 0u, ov1 = 0u, ov2 = 0u, ov3 = 0u;
+#pragma unroll
+        for (int k = 0; k < 64; k += 4) {
+          ov0 = habsMax2(ov0, accP[k + 0]);
+          ov1 = habsMax2(ov1, accP[k + 1]);
+          ov2 = habsMax2(ov2, accP[k + 2]);
+          ov3 = habsMax2(ov3, accP[k + 3]);
+        }
+        ov0 = habsMax2(ov0, ov1);
+        ov2 = habsMax2(ov2, ov3);
+        ovfH = habsMax2(ovfH, habsMax2(ov0, ov2));
+      }
+
+      if constexpr (IS_LAST) {
+        asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+        fence32u(accYH);
+        if (lane == 0) barArrive(wEmpty + 1);
+      }
+    };
+    stepCb16(std::true_type{}, std::false_type{});
+#pragma unroll 1
+    for (int cb = 1; cb < 3; ++cb) stepCb16(std::false_type{}, std::false_type{});
+    stepCb16(std::false_type{}, std::true_type{});
+
+    {
+      uint32_t ov0 = 0u, ov1 = 0u, ov2 = 0u, ov3 = 0u;
+#pragma unroll
+      for (int k = 0; k < 32; k += 4) {
+        ov0 = habsMax2(ov0, accYH[k + 0]);
+        ov1 = habsMax2(ov1, accYH[k + 1]);
+        ov2 = habsMax2(ov2, accYH[k + 2]);
+        ov3 = habsMax2(ov3, accYH[k + 3]);
+      }
+      ov0 = habsMax2(ov0, ov1);
+      ov2 = habsMax2(ov2, ov3);
+      ovfH = habsMax2(ovfH, habsMax2(ov0, ov2));
+    }
+
+    uint8_t* epBuf = sLR + lastS * LR_B3 + cw * P_WG2;
+    opm3WgEpilogue<FUSE_BIAS, true>(p, epBuf, sBias, sBW,
+                                    nullptr, accYH, cw, wiw, lane, g, tig, iBase, jBase, outOvf);
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncwarp();
+    if (lane == 0) barArrive(lrEmpty + lastS);
+
+    const uint32_t hBad = (((ovfH & 0x7c00u) == 0x7c00u) || ((ovfH & 0x7c000000u) == 0x7c000000u)) ? 1u : 0u;
+    if ((hBad || (outOvf & 0x80008000u)) && p.pvOvf) atomicExch(p.pvOvf, 1u);
+  }
+#else
+  if (threadIdx.x == 0) __trap();
+#endif
+}
+#else
 template <bool FUSE_BIAS>
 __global__ void __launch_bounds__(512, 1) opm16Fused3WgAf2K(const __grid_constant__ Opm3WgParams p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1075,6 +1384,7 @@ __global__ void __launch_bounds__(512, 1) opm16Fused3WgAf2K(const __grid_constan
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#endif // LF_AF2_OPM16_OPT
 
 // =================================================================================================
 // Kernel 3: opmInAf2K<M, C, E8>
