@@ -78,6 +78,10 @@ __device__ __forceinline__ uint32_t roundKV16x2(uint32_t u) {
 #ifndef LF_O16_BYTES
 #define LF_O16_BYTES 1
 #endif
+// Column attention's output O (128 channels, 4x3 packed -> goutTrans3F16K<X8=true>); off by default until FoldBench clears it.
+#ifndef LF_GT3_O8
+#define LF_GT3_O8 0
+#endif
 
 #ifndef LF_Q16_SPLIT
 #define LF_Q16_SPLIT 1

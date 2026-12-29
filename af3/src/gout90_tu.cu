@@ -142,7 +142,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       p3.narrow = gt3Narrow(p.tiles, sms);
       trim16::dispatch([&](auto trimTag) {
         constexpr bool RF3 = decltype(trimTag)::value;
-#if LF_O16_BYTES
+#if LF_O16_BYTES && LF_GT3_O8
         if (gatherE8) {
           static LF_TLS bool a3fh_pp_x8 = false;
           lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, true>), a3fh_pp_x8, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP,X8>");
@@ -151,8 +151,8 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
         }
 #endif
         static LF_TLS bool a3fh_pp = false;
-        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, false>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
-        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3>), a3fh_pp, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>");
+        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
       });
       return;
     }

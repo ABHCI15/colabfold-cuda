@@ -1473,7 +1473,7 @@ struct PVAcc4x3 {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     return asU32(__floats2half2_rn(fv.x * iv, fv.y * iv));
   }
-#if LF_FL90
+#if LF_FL90 && LF_O16_BYTES && LF_GT3_O8
   FL90_DEVI uint16_t packOutE8(int et, int side, float iv) const {
     const float2 fv = __half22float2(asH2(o[2 * et + side]));
     uint16_t e;
@@ -1653,7 +1653,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       for (int side = 0; side < 2; ++side) {
         const float inv = side ? inv1 : inv0;
         const int i = qOff + warp * 16 + side * 8 + g;
-#if LF_O16_BYTES != 0
+#if LF_O16_BYTES != 0 && LF_GT3_O8 != 0
         if constexpr (EXP_FMA != 0) {
           if (p.out8) {
             const uint32_t e0 = acc.packOutE8(0, side, inv);
@@ -1859,8 +1859,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 template <int LAST>
 static bool run16_4x3(const Params& p, int sms, bool useRh, int mode, int peakShift, cudaStream_t stream, bool usePdl) {
   constexpr size_t SMEM = 223296;
-  if (p.out8 && (!LF_O16_BYTES || !p.approx || p.outSc < 16.f)) {
-    fprintf(stderr, "flash90_4x3: p.out8 requires LF_O16_BYTES && approx && outSc >= 16 (n=%d, outSc=%g)\n", p.n, p.outSc);
+  if (p.out8 && (!LF_O16_BYTES || !LF_GT3_O8 || !p.approx || p.outSc < 16.f)) {
+    fprintf(stderr, "flash90_4x3: p.out8 requires LF_O16_BYTES && LF_GT3_O8 && approx && outSc >= 16 (n=%d, outSc=%g)\n", p.n, p.outSc);
     exit(1);
   }
 #if LF_FLASH90_LONG_RCP

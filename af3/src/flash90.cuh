@@ -1907,7 +1907,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                 const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                 p.items = qtp3 * rg4 * heads;
-#if LF_O16_BYTES
+#if LF_O16_BYTES && LF_GT3_O8
                 const bool doGatherE8_16 = GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f &&
                                            (rows == (size_t)n) &&
                                            (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8);

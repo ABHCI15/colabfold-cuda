@@ -4507,9 +4507,16 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __gri
 
 // ---- goutTrans3F16K (NEON): pure-16-bit WPACK+FOLD on THREE consumer warpgroups (192 rows/CTA, -33% weight reads & waves).
 // Uses chainRS64h (m64n64k16.f16, 16 regs) for W1 gate/up and either f32 (64 regs, byte-exact to goutTrans90K WF) or f16 (32 regs, HACC_W2) for W2.
+#if LF_GT3_O8
 template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool RF3_TRIM = false, bool X8 = false>
+#else
+template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool RF3_TRIM = false>
+#endif
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if !LF_GT3_O8
+  constexpr bool X8 = false;
+#endif
   using namespace tr90;
   using L = LayT3;
   constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
@@ -5444,7 +5451,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       tu_launchGoutTrans(true, true, false, false, false, 3, nullptr, &p, sms, STREAM, usePdl(), false);
 #endif
     } else {
-      const bool useGt3F16X8 = LF_O16_BYTES && go.gatherE8 && !e8 && !biased && gtFold && p.hacc &&
+      const bool useGt3F16X8 = LF_O16_BYTES && LF_GT3_O8 && go.gatherE8 && !e8 && !biased && gtFold && p.hacc &&
                                (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500));
       if (go.gatherE8 && !useGt3F16X8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K/3F16K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
@@ -5488,14 +5495,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
         trim16::dispatch([&](auto trimTag) {
           constexpr bool RF3 = decltype(trimTag)::value;
           p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-          if (LF_O16_BYTES && go.gatherE8) {
+#if LF_O16_BYTES && LF_GT3_O8
+          if (go.gatherE8) {
             static LF_TLS bool attr3FEX8 = false;
             if (!attr3FEX8) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, RF3, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H,PP,X8>"); attr3FEX8 = true; }
             trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, true, true, false, RF3, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
-          } else {
+          } else
+#endif
+          {
             static LF_TLS bool attr3FE = false;
-            if (!attr3FE) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, RF3, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H,PP>"); attr3FE = true; }
-            trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, true, true, false, RF3, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+            if (!attr3FE) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, RF3>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H,PP>"); attr3FE = true; }
+            trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, true, true, false, RF3>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
           }
         });
       } else {
@@ -5587,7 +5597,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       tu_launchGoutTrans(false, true, false, false, false, 3, &p, nullptr, sms, STREAM, usePdl(), false);
 #endif
     } else {
-      const bool useGt3F16X8 = LF_O16_BYTES && go.gatherE8 && !e8 && !biased && gtFold && p.hacc &&
+      const bool useGt3F16X8 = LF_O16_BYTES && LF_GT3_O8 && go.gatherE8 && !e8 && !biased && gtFold && p.hacc &&
                                (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500));
       if (go.gatherE8 && !useGt3F16X8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K/3F16K\n"); lfExit(1); }
       const int kind = e8 ? (gtOpt ? 1 : 0) : (ft.relu ? 2 : (gtFold ? 3 : (gtWpack ? 4 : (gtOpt ? 5 : 6))));
@@ -5632,14 +5642,17 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       trim16::dispatch([&](auto trimTag) {
         constexpr bool RF3 = decltype(trimTag)::value;
         p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
-        if (LF_O16_BYTES && go.gatherE8) {
+#if LF_O16_BYTES && LF_GT3_O8
+        if (go.gatherE8) {
           static LF_TLS bool attr3FX8 = false;
           if (!attr3FX8) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, RF3, true>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP,X8>"); attr3FX8 = true; }
           trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, true, true, false, RF3, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
-        } else {
+        } else
+#endif
+        {
           static LF_TLS bool attr3F = false;
-          if (!attr3F) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, RF3, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>"); attr3F = true; }
-          trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, true, true, false, RF3, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
+          if (!attr3F) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, RF3>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>"); attr3F = true; }
+          trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, true, true, false, RF3>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
         }
       });
     } else {
@@ -5680,7 +5693,7 @@ inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
   if (!tr) {
     return FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 && fl90::kv16PackWillConsume(n, 4, 32);
   }
-  if (!GT_ALU || fp8Asked90() || !fl90::trunkHacc16() || n < 256 || n < h90Min()) return false;
+  if (!LF_GT3_O8 || !GT_ALU || fp8Asked90() || !fl90::trunkHacc16() || n < 256 || n < h90Min()) return false;
   const FuseTrans& ft = FUSE_TRANS;
   if (!ft.want || ft.relu || ft.b1 || ft.b2) return false;
   const fl90::PvHaccPlan pl16 = fl90::pvHaccPlan(n, 4, 32, false, false);
