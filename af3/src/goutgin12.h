@@ -2,7 +2,7 @@
 // for high-SM Blackwell (sm_120, sms >= 170) plain --fp8 (OpenBind-0, Boltz-2, RoseTTAFold3).
 #pragma once
 #ifndef LF_GOUT_GIN_SM12
-#define LF_GOUT_GIN_SM12 0       // 1: opt-in 0-ULP 1-CTA/SM 16x16 fused GridRow Out + GridCol In on sm_120 plain --fp8
+#define LF_GOUT_GIN_SM12 1       // 1: 0-ULP 1-CTA/SM 16x16 fused GridRow Out + GridCol In on sm_120 plain --fp8
 #endif
 #ifndef LF_GOUT_GIN_SM12_MIN
 #define LF_GOUT_GIN_SM12_MIN 725 // matches LF_GRID_CHAIN_F8_HI_SM12_FROM (pair >= 134 MB > 128 MB L2)
