@@ -932,6 +932,10 @@ static int foldMain(int argc, char** argv) {
 #ifndef LF_MOL1_PV8_E5
 #define LF_MOL1_PV8_E5 0      // Mol-1's 8-bit pair attention with --approx: weights with five exponent bits, off until scored
 #endif
+#ifndef LF_MOL1_PV8_E5_MIN_N
+#define LF_MOL1_PV8_E5_MIN_N 769      // (H100: no gain at 400 and 600 tokens over two timings)
+#endif
+    fl90::PV8_E5_FROM = m == "mol1" ? LF_MOL1_PV8_E5_MIN_N : 0;
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3" || (LF_MOL1_PV8_E5 && m == "mol1")) && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
