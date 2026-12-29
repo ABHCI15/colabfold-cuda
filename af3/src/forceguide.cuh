@@ -162,14 +162,17 @@ struct ModelGuidance {
   // its shipped list is configuration rather than code, so its weight is left at zero here.
   double comWeight;
   int comInterval;
+  // boltz2's PlanarBondPotential: two impropers a planar double bond, |phi| held under the buffer.
+  double planarWeight, planarBuffer;
+  int planarInterval;
 };
 
 inline constexpr ModelGuidance BOLTZ2_GUIDANCE = {
     0.15, LF_PHYS_GUIDE_BUFFER, 0.10, 0.52360, 0.05, 0.52360, 0.125, 0.225, 1.0, 1, 1, 1, 5, false, false, true, false, false,
-    0.01, 0.125, 0.125, 0.10, 1, false, 0.5, 4};
+    0.01, 0.125, 0.125, 0.10, 1, false, 0.5, 4, 0.05, 0.26180, 1};
 inline constexpr ModelGuidance PROTENIX2_GUIDANCE = {
     0.15, 2.0, 0.00, 0.6155,  0.25, 0.52360, 0.1,   0.225, 0.1, 1, 1, 1, 1, true, true, false, true, true,
-    0.5,  0.0,   0.0,   0.0,  1, true,  0.0, 1};
+    0.5,  0.0,   0.0,   0.0,  1, true,  0.0, 1, 0.00, 0.26180, 1};
 static_assert(!BOLTZ2_GUIDANCE.chiralProject && !BOLTZ2_GUIDANCE.vdwVina && BOLTZ2_GUIDANCE.vdwScheduled &&
               !BOLTZ2_GUIDANCE.lastStep && !BOLTZ2_GUIDANCE.stereoAtan2 && BOLTZ2_GUIDANCE.mu == 1.0);
 static_assert(PROTENIX2_GUIDANCE.chiralProject && PROTENIX2_GUIDANCE.vdwVina && !PROTENIX2_GUIDANCE.vdwScheduled &&
@@ -182,6 +185,9 @@ static_assert(!BOLTZ2_GUIDANCE.pairQuadratic && BOLTZ2_GUIDANCE.pairWeight == 0.
 static_assert(PROTENIX2_GUIDANCE.pairQuadratic && PROTENIX2_GUIDANCE.pairWeight == 0.5 &&
               PROTENIX2_GUIDANCE.pairBondBuffer == 0.0 && PROTENIX2_GUIDANCE.pairAngleBuffer == 0.0 &&
               PROTENIX2_GUIDANCE.pairClashBuffer == 0.0 && PROTENIX2_GUIDANCE.pairInterval == 1);
+static_assert(BOLTZ2_GUIDANCE.comWeight == 0.5 && BOLTZ2_GUIDANCE.comInterval == 4 &&
+              BOLTZ2_GUIDANCE.planarWeight == 0.05 && BOLTZ2_GUIDANCE.planarInterval == 1);
+static_assert(PROTENIX2_GUIDANCE.comWeight == 0.0 && PROTENIX2_GUIDANCE.planarWeight == 0.0);
 
 // Which model's column to use. The batch says so, because one program folds for either and a
 // build switch would have made it use one model's constants for the other.
@@ -660,6 +666,50 @@ inline const SymChains& symChains() {
   return held;
 }
 
+// ---------------------------------------------------------------- planar double bonds
+// boltz2's PlanarBondPotential. The export carries six atoms a bond; the potential builds two
+// impropers from them by index - [1,2,3,0] and [4,5,0,3] - and holds each |dihedral| under the
+// buffer (0.26180 rad, 15 degrees). The order of the six is part of the constraint: see
+// planarGuidance in cpp/featurise/af3_export.h for how it is reproduced without a SMARTS engine.
+struct Planars { std::vector<int> q; bool any = false; };   // four atoms an improper, two a bond
+
+inline bool planarActive() {
+  return LF_PHYS_GUIDE && guide().planarWeight > 0 && M.has("batch.planarIndex") &&
+         M.len("batch.planarIndex") >= 6;
+}
+
+inline const Planars& planars() {
+  static const Planars NONE;
+  if (!planarActive()) return NONE;
+  static LF_TLS long seen = -1;
+  static LF_TLS Planars held;
+  const long id = M.segs[M.at("batch.planarIndex").seg].id;
+  if (seen == id) return held;
+  seen = -1;
+  held = Planars{};
+  const size_t count = M.len("batch.planarIndex");
+  if (count % 6) lfFailJob("planar bonds require a [6, N] index");
+  const float* idx = M.f("batch.planarIndex");
+  // the two impropers Boltz takes from each match, by position within the six
+  static constexpr int IMPROPER[2][4] = {{1, 2, 3, 0}, {4, 5, 0, 3}};
+  for (size_t k = 0; k < count; k += 6) {
+    int six[6];
+    for (int p = 0; p < 6; ++p) {
+      const float v = idx[k + (size_t)p];
+      if (v < 0 || v != std::floor(v)) lfFailJob("planar bonds name a slot that is not an atom");
+      six[p] = (int)v;
+    }
+    for (const auto& imp : IMPROPER)
+      for (int v = 0; v < 4; ++v) held.q.push_back(six[imp[v]]);
+  }
+  held.any = !held.q.empty();
+  if (held.any)
+    printf("planar bonds: %zu bond(s), %zu improper(s), buffer %.5f rad, weight %.3f, every %d iterations\n",
+           count / 6, held.q.size() / 4, guide().planarBuffer, guide().planarWeight, guide().planarInterval);
+  seen = id;
+  return held;
+}
+
 // Both models restrain these bounds, so the export carries them for either; the weight says which
 // asked. Only Protenix projects, so the layout below is built for it alone.
 inline bool pairwiseActive() {
@@ -724,7 +774,7 @@ inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
 // (whether the job has anything for guideContacts to do: the sampler's captured loop cannot stop for it)
 inline bool guided() {
 #if LF_PHYS_GUIDE
-  if (pairwiseActive() || comActive()) return true;
+  if (pairwiseActive() || comActive() || planarActive()) return true;
 #endif
   return active() || connActive() || chiralActive() || stereoActive() || vdwActive();
 }
@@ -746,9 +796,12 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const Vdw& vd = vdw();
 #if LF_PHYS_GUIDE
   const SymChains& sy = symChains();
+  const Planars& pl = planars();
   const bool doCom = sy.any;
+  const bool doPlanar = pl.any;
 #else
   constexpr bool doCom = false;
+  constexpr bool doPlanar = false;
 #endif
 #if LF_PHYS_GUIDE
   const auto& layout = pw ? pw->projection : ch.projection;
@@ -759,7 +812,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
   const bool doContacts = p.any && w > 0;
   const double wVdw = vdwWeight(t);
   const bool doVdw = vd.any && wVdw > 0;
-  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs && !doCom) return d;
+  if (!doContacts && !c.any && !ch.any && !st.any && !doVdw && !doPairs && !doCom && !doPlanar) return d;
   for (size_t k = 0; k < ch.q.size(); ++k)
     if ((size_t)ch.q[k] >= atoms) lfFailJob("chirality: a centre lies outside the sampler's atoms");
   for (size_t k = 0; k < st.q.size(); ++k)
@@ -815,7 +868,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       const bool vdwIt = doVdw && (it % G.vdwInterval) == 0;
       const bool pairIt = doPairs && (it % G.pairInterval) == 0;
       const bool comIt = doCom && (it % G.comInterval) == 0;
-      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt && !comIt) continue;
+      const bool planarIt = doPlanar && (it % G.planarInterval) == 0;
+      if (!contactIt && !connIt && !chiralIt && !stereoIt && !vdwIt && !pairIt && !comIt && !planarIt) continue;
       std::fill(grad.begin(), grad.end(), 0.0);
 #if LF_PHYS_GUIDE
       // the symmetric chains: their centroids held apart, the gradient gathered back to the atoms
