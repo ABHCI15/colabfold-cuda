@@ -209,6 +209,95 @@ __device__ __forceinline__ void emitK8(const uint8_t* Ys, uint16_t* seerK, int r
   seerK[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
       (uint16_t)bMn | ((uint16_t)bMx << 8);
 }
+template <bool Enabled>
+__device__ __forceinline__ void emitK8Hot(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (Enabled) {
+    const int h = c >> 5, lane = c & 31;
+    const int d4 = (lane & 7) << 2, rGrp = lane >> 3;
+    if (n - j0 < 64) return emitK8(Ys, seerK, row, j0, n, T, c);
+    constexpr int tLen = 64;
+    const uint8_t* base = Ys + (h << 11);
+    auto ordered = [&](int r) {
+      const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 5) + (d4 ^ (((r >> 2) & 1) << 4)));
+      uint32_t sign;
+      asm("prmt.b32 %0, %1, %1, 0xba98;" : "=r"(sign) : "r"(w));
+      return w ^ (sign | 0x80808080u);
+    };
+    // Lanes 0/2 and 1/3 are independent pairs of unsigned 16-bit values.
+    uint32_t lo02 = 0xffffffffu, lo13 = 0xffffffffu, hi02 = 0, hi13 = 0;
+    // Each u16 selects its high byte regardless of the low-byte tie breaker.
+  #pragma unroll 8
+    for (int r = rGrp; r < tLen; r += 8) {
+      const uint32_t a = ordered(r);
+      const uint32_t b = ordered(r + 4);
+      lo02 = __vimin3_u16x2(lo02, a << 8, b << 8);
+      lo13 = __vimin3_u16x2(lo13, a, b);
+      hi02 = __vimax3_u16x2(hi02, a << 8, b << 8);
+      hi13 = __vimax3_u16x2(hi13, a, b);
+    }
+    uint32_t mn = __byte_perm(lo02, lo13, 0x7351), mx = __byte_perm(hi02, hi13, 0x7351);
+  #pragma unroll
+    for (int o = 8; o <= 16; o <<= 1) {
+      mn = __vminu4(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+      mx = __vmaxu4(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    }
+    auto invOrd4 = [](uint32_t ord) __attribute__((always_inline)) -> uint32_t {
+      const uint32_t neg = (~ord) & 0x80808080u;
+      const uint32_t m = neg - (neg >> 7);
+      return ord ^ (m | 0x80808080u);
+    };
+    const uint32_t bMn4 = invOrd4(mn), bMx4 = invOrd4(mx);
+    const uint32_t sh = (uint32_t)(rGrp << 3);
+    const uint8_t bMn = (uint8_t)((bMn4 >> sh) & 0xffu);
+    const uint8_t bMx = (uint8_t)((bMx4 >> sh) & 0xffu);
+    seerK[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+        (uint16_t)bMn | ((uint16_t)bMx << 8);
+    return;
+  }
+#endif
+  emitK8(Ys, seerK, row, j0, n, T, c);
+}
+template <bool Enabled>
+__device__ __forceinline__ void emitQ8Hot(const uint8_t* Ys, half* seerQ, int row, int j0, int n, int T, int c, bool pkQ = true) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if constexpr (Enabled) {
+    const int h = c >> 5, lane = c & 31;
+    const int d4 = (lane & 7) << 2, rGrp = lane >> 3;
+    const int tLen = min(64, n - j0);
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    if (pkQ) {
+      const uint8_t* base = Ys + (h << 11);
+  #pragma unroll 4
+      for (int r = rGrp; r < tLen; r += 4) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 5) + (d4 ^ (((r >> 2) & 1) << 4)));
+        float f0, f1, f2, f3;
+        unpackE4m3x4ToF(w, f0, f1, f2, f3);
+        s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+      }
+    } else {
+      const int c4 = (h << 5) + d4;
+  #pragma unroll 4
+      for (int r = rGrp; r < tLen; r += 4) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(Ys + (r << 7) + (c4 ^ ((r & 7) << 4)));
+        float f0, f1, f2, f3;
+        unpackE4m3x4ToF(w, f0, f1, f2, f3);
+        s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+      }
+    }
+    // A lane needs one of the four channel sums. Send the other lane its two partials first.
+    const bool odd = rGrp & 1;
+    const float a = (odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, odd ? s0 : s1, 8);
+    const float b = (odd ? s3 : s2) + __shfl_xor_sync(0xffffffffu, odd ? s2 : s3, 8);
+    const float sv = (rGrp < 2 ? a : b) + __shfl_xor_sync(0xffffffffu, rGrp < 2 ? b : a, 16);
+    seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+        __float2half_rn(sv / fmaxf((float)tLen, 1.f));
+    return;
+  }
+#endif
+  emitQ8(Ys, seerQ, row, j0, n, T, c, pkQ);
+}
+
 #if LF_FL8_SP_SEER_4K != 0
 // 8-bit Fused producer helper 2b: FP8 SW32 Ys [4h][64][32B] -> 256B coalesced FP16 tile-mean k_mean (stored in seerK buffer).
 __device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c) {
