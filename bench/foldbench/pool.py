@@ -130,14 +130,14 @@ def seed_ids(run, wanted):
         found = {integer_id(r, "seed") for r in selected(csv.DictReader(fp), wanted)}
     try:
         with open(os.path.join(run, "run.json"), encoding="utf-8") as fp:
-            declared = json.load(fp).get("seeds")
+            declared = json.load(fp, parse_float=str).get("seeds")
     except FileNotFoundError:
         return found
     if declared in (None, "", "the input's"):
         return found
     # A seed can lose every selected prediction. It still belongs to the run.
     ids = declared if isinstance(declared, list) else str(declared).split(",")
-    requested = {integer_id({"pdb_id": run, "seed": s}, "seed") for s in ids}
+    requested = {integer_id({"pdb_id": run, "seed": str(s)}, "seed") for s in ids}
     if unexpected := found - requested:
         sys.exit(f"{run}: prediction seeds {sorted(unexpected)} absent from run.json seeds {sorted(requested)}")
     return requested

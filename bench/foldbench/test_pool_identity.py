@@ -157,6 +157,31 @@ class PoolIdentityTests(unittest.TestCase):
         meta.write_text(json.dumps({"seeds": [41, 42]}), encoding="utf-8")
         self.assertEqual(pool.seed_ids(str(run), {"a"}), {41, 42})
 
+    def test_seed_ids_rejects_bool_and_preserves_json_float_precision(self):
+        run = self.root / "seedjson"
+        folder = run / "eval" / "run"
+        folder.mkdir(parents=True)
+        (folder / "prediction_reference.csv").write_text(
+            "pdb_id,seed\nhi,9007199254740993\nlo,9007199254740992\n",
+            encoding="utf-8",
+        )
+        meta = run / "run.json"
+        for bad in (
+            '{"seeds": [true]}',
+            '{"seeds": [false]}',
+            '{"seeds": 1.0000000000000001}',
+            '{"seeds": [1.0000000000000001]}',
+        ):
+            with self.subTest(raw_json=bad):
+                meta.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "seed"):
+                    pool.seed_ids(str(run), {"hi"})
+
+        meta.write_text('{"seeds": [9007199254740993.0]}', encoding="utf-8")
+        self.assertEqual(pool.seed_ids(str(run), {"hi"}), {9007199254740993})
+        with self.assertRaisesRegex(SystemExit, "run.json"):
+            pool.seed_ids(str(run), {"lo"})
+
 
 if __name__ == "__main__":
     unittest.main()
