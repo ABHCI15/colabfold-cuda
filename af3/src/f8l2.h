@@ -14,6 +14,9 @@
 #ifndef LF_FLASH8_L2_SM12
 #define LF_FLASH8_L2_SM12 1
 #endif
+#ifndef LF_F8L2_HOIST_SM12
+#define LF_F8L2_HOIST_SM12 1         // 1: hoisted cp.async, peeled last tile, 0-spill epilogue recompute; 0: stock f8l2 SASS
+#endif
 #if LF_FLASH8_L2_SM12
 #include <cstddef>
 #include <cstdint>
