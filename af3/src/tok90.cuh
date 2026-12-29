@@ -274,6 +274,34 @@ inline unsigned* tokShortOvfPtr(bool useApprox) {
 #endif
 }
 
+// A specialization owns both the launch and the first shared-memory opt-in for its kernel.
+// The stream and PDL flag are local to the dispatch unit. Pass both through to the owner.
+#if defined(LF_TOK90_TU)
+#include "tok90_hot.h"
+#define TOK90_STREAM_PDL gStream, gPdl
+#else
+#define TOK90_STREAM_PDL cudaStream_t{}, false
+#endif
+template <class K, class P>
+void tokLaunchForm(dim3 grid, dim3 block, size_t bytes, const P& p, cudaStream_t s, bool pdl) {
+  static LF_TLS bool ready = false;
+  if (!ready) {
+    CK(cudaFuncSetAttribute(K::k(), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
+    ready = true;
+  }
+#if defined(LF_TOK90_TU)
+  lf_tu::launchPdl(K::k(), grid, block, bytes, s, pdl, p);
+#else
+  (void)s; (void)pdl;
+  pdlLaunch(K::k(), grid, block, bytes, p);
+#endif
+}
+#if defined(LF_TOK90_TU) && !defined(LF_TOK90_HOT_UNIT)
+#define TOK90_HOT_DECLARE(LIST) LIST(TOK90_HOT_EXTERN)
+#else
+#define TOK90_HOT_DECLARE(LIST)
+#endif
+
 #if LF_FL90
 FL90_DEVI void wgWait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 FL90_DEVI uint16_t pack_e4m3x2(float a, float b) {
@@ -2111,6 +2139,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
 }
 
 #include "tok90r400.cuh"
+template <bool E8> struct KR400 { static auto k() { return r400::tok90R400_128ctaK<E8>; } };
+TOK90_HOT_DECLARE(TOK90_HOT_R400)
 template <int NTILES = 9>
 inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR3W;
@@ -2147,10 +2177,8 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
       pt.mq48  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       pt.mq48T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       auto launch400 = [&](auto e8Tag) {
-        auto k = r400::tok90R400_128ctaK<decltype(e8Tag)::value>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)r400::LayR400_128::BYTES)); ready = true; }
-        pdlLaunch(k, dim3(16u, 8u, 1u), dim3(r400::LayR400_128::THREADS), (size_t)r400::LayR400_128::BYTES, pt);
+        tokLaunchForm<KR400<decltype(e8Tag)::value>>(dim3(16u, 8u, 1u), dim3(r400::LayR400_128::THREADS),
+                                                     (size_t)r400::LayR400_128::BYTES, pt, TOK90_STREAM_PDL);
       };
       if (p.e8 > 0.f) launch400(std::true_type{}); else launch400(std::false_type{});
       return;
@@ -2466,7 +2494,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ P
 #endif
 }
 
-#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
+#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8) && !defined(LF_TOK90_HOT_UNIT)
 inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR3W3;
   static_assert(L::BYTES * 2 <= 232448, "tok90R3Full shared memory");
@@ -3185,7 +3213,9 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
 #endif
 }
 
-#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
+template <bool E8, bool HA, bool AP, bool FT> struct KL112 { static auto k() { return tok90L112K<E8, HA, AP, FT>; } };
+TOK90_HOT_DECLARE(TOK90_HOT_L112)
+#if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8) && !defined(LF_TOK90_HOT_UNIT)
 inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   using L = LayR4W;
   static_assert(L::BYTES <= 232448, "tok90R4OneWave shared memory");
@@ -3232,21 +3262,14 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
     constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haTag)::value, AP = decltype(apTag)::value;
     if (useL112 && n > 208) {
       static_assert(LayL112T<true>::BYTES <= 232448, "tok90L112K shared memory, the last key tile whole");
-      auto k = tok90L112K<E8, HA, AP, true>;
-      static LF_TLS bool readyFull = false;
-      if (!readyFull) { CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayL112T<true>::BYTES)); readyFull = true; }
-      pdlLaunch(k, dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS), (size_t)LayL112T<true>::BYTES, pt);
+      tokLaunchForm<KL112<E8, HA, AP, true>>(dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS),
+                                             (size_t)LayL112T<true>::BYTES, pt, TOK90_STREAM_PDL);
       return;
     }
     if (useL112) {
       static_assert(LayL112::BYTES <= 232448, "tok90L112K shared memory");
-      auto k = tok90L112K<E8, HA, AP>;
-      static LF_TLS bool ready112 = false;
-      if (!ready112) {
-        CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayL112::BYTES));
-        ready112 = true;
-      }
-      pdlLaunch(k, dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS), (size_t)LayL112::BYTES, pt);
+      tokLaunchForm<KL112<E8, HA, AP, false>>(dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS),
+                                              (size_t)LayL112::BYTES, pt, TOK90_STREAM_PDL);
       return;
     }
     auto k = tok90R4OneWaveK<E8, HA, AP>;
@@ -9291,7 +9314,17 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
 #endif
 }
 #endif
+template <bool E8, int LW, bool AP> struct KM32 { static auto k() { return tok90_m32K<E8, LW, true, AP>; } };
+template <bool E8, int LW, bool AP, bool BE8> struct K5s2q { static auto k() { return tok90_5s2qK<E8, LW, true, AP, BE8>; } };
+template <bool E8, bool AP, bool BE8, bool SL> struct K5s3q { static auto k() { return tok90_5s3qK<E8, 64, true, AP, BE8, SL>; } };
+template <bool E8, int LW, bool QK8, bool SL> struct K5s3qVt { static auto k() { return tok90_5s3q_pv8tK<E8, LW, QK8, false, SL>; } };
+template <bool E8, int LW, bool QK8> struct K6wgVt { static auto k() { return tok90_6wg_pv8tK<E8, LW, QK8, false>; } };
+TOK90_HOT_DECLARE(TOK90_HOT_VT8)
 #endif
+template <bool E8, int LW, bool HA, bool AP, bool BE8> struct K7wg600 { static auto k() { return tok90_7wg600K<E8, LW, HA, AP, BE8>; } };
+TOK90_HOT_DECLARE(TOK90_HOT_RUN2X2)
+
+#ifndef LF_TOK90_HOT_UNIT
 
 #if defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
 void tu_run2x2_vt8(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
@@ -9498,10 +9531,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       auto launch = [&](auto e8Tag, auto qk8Tag) {
         constexpr bool E8 = decltype(e8Tag)::value, QK8 = decltype(qk8Tag)::value;
         auto go = [&](auto lwTag, auto slTag) {
-          auto kernel = tok90_5s3q_pv8tK<E8, decltype(lwTag)::value, QK8, false, decltype(slTag)::value>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3qVT_T<QK8>::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s3qVT_T<QK8>::THREADS), (size_t)Lay5s3qVT_T<QK8>::BYTES, pv);
+          tokLaunchForm<K5s3qVt<E8, decltype(lwTag)::value, QK8, decltype(slTag)::value>>(
+              dim3((unsigned)pv.items), dim3(Lay5s3qVT_T<QK8>::THREADS), (size_t)Lay5s3qVT_T<QK8>::BYTES, pv, TOK90_STREAM_PDL);
         };
         if (last <= 16)      go(std::integral_constant<int, 16>{}, std::false_type{});
         else if (last <= 32) go(std::integral_constant<int, 48>{}, std::true_type{});
@@ -9524,10 +9555,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     auto launchVt = [&](auto e8Tag, auto qk8Tag) {
       constexpr bool E8 = decltype(e8Tag)::value, QK8 = decltype(qk8Tag)::value;
       auto goVt = [&](auto lwTag) {
-        auto kernel = tok90_6wg_pv8tK<E8, decltype(lwTag)::value, QK8, false>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6WgVT_T<QK8>::BYTES)); ready = true; }
-        pdlLaunch(kernel, dim3(gridVt), dim3(Lay6WgVT_T<QK8>::THREADS), (size_t)Lay6WgVT_T<QK8>::BYTES, pv);
+        tokLaunchForm<K6wgVt<E8, decltype(lwTag)::value, QK8>>(
+            dim3(gridVt), dim3(Lay6WgVT_T<QK8>::THREADS), (size_t)Lay6WgVT_T<QK8>::BYTES, pv, TOK90_STREAM_PDL);
       };
       if (last <= 16)      goVt(std::integral_constant<int, 16>{});
       else if (last <= 32) goVt(std::integral_constant<int, 32>{});
@@ -9574,10 +9603,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       auto launchM32 = [&](auto e8Tag, auto apTag) {
         constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
         auto go = [&](auto lwTag) {
-          auto kernel = tok90_m32K<E8, decltype(lwTag)::value, true, AP>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5sM32::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)pm.items), dim3(Lay5sM32::THREADS), (size_t)Lay5sM32::BYTES, pm);
+          tokLaunchForm<KM32<E8, decltype(lwTag)::value, AP>>(dim3((unsigned)pm.items), dim3(Lay5sM32::THREADS),
+                                                              (size_t)Lay5sM32::BYTES, pm, TOK90_STREAM_PDL);
         };
         if (last <= 16)      go(std::integral_constant<int, 16>{});
         else if (last <= 32) go(std::integral_constant<int, 32>{});
@@ -9629,10 +9656,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
         auto go = [&](auto lwTag, auto be8Tag) {
           constexpr bool BE8 = decltype(be8Tag)::value;
-          auto kernel = tok90_5s2qK<E8, decltype(lwTag)::value, true, AP, BE8>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2q::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s2q::THREADS), (size_t)Lay5s2q::BYTES, p);
+          tokLaunchForm<K5s2q<E8, decltype(lwTag)::value, AP, BE8>>(dim3((unsigned)p.items), dim3(Lay5s2q::THREADS),
+                                                                    (size_t)Lay5s2q::BYTES, p, TOK90_STREAM_PDL);
         };
         auto goLw = [&](auto be8Tag) {
           if constexpr (AP) {
@@ -9677,10 +9702,8 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
         auto go = [&](auto be8Tag, auto slTag) {
           constexpr bool BE8 = decltype(be8Tag)::value, SL = decltype(slTag)::value;
-          auto kernel = tok90_5s3qK<E8, 64, true, AP, BE8, SL>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s3q_T<BE8>::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s3q_T<BE8>::THREADS), (size_t)Lay5s3q_T<BE8>::BYTES, p);
+          tokLaunchForm<K5s3q<E8, AP, BE8, SL>>(dim3((unsigned)p.items), dim3(Lay5s3q_T<BE8>::THREADS),
+                                                (size_t)Lay5s3q_T<BE8>::BYTES, p, TOK90_STREAM_PDL);
         };
         if (TOK90_BIAS_E8) {
           if (shortLast5s3q) go(std::true_type{}, std::true_type{});
@@ -9708,10 +9731,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       auto go7 = [&](auto lwTag, auto be8Tag) {
         constexpr int LW = decltype(lwTag)::value;
         constexpr bool BE8 = decltype(be8Tag)::value;
-        auto kernel = tok90_7wg600K<E8, LW, HA, AP, BE8>;
-        static LF_TLS bool ready = false;
-        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7Wg::BYTES)); ready = true; }
-        pdlLaunch(kernel, dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7);
+        tokLaunchForm<K7wg600<E8, LW, HA, AP, BE8>>(dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7, TOK90_STREAM_PDL);
       };
       auto goLw = [&](auto be8Tag) {
         if (last <= 16)      go7(std::integral_constant<int, 16>{}, be8Tag);
@@ -9970,6 +9990,9 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   else runR<2, 4, 1, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
 }
 #endif
+#endif  // !LF_TOK90_HOT_UNIT
+#undef TOK90_HOT_DECLARE
+#undef TOK90_STREAM_PDL
 // tok90 beats flashGridHalf at every tested shape on both GH200 and H100 PCIe (test_tok90 with run's <2,3,1>:
 // on H100 PCIe 1,024x5 122.7 vs 164.6 us, 1,024x8 180.7 vs 260.6, 1,664x5 329.9 vs 414.0, 2,048x5 470.7 vs 605.5;
 // hopper-sync's slower H100 numbers matched test_tok90's <1,3,1> default, which run() never dispatches)
