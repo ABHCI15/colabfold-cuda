@@ -16,7 +16,7 @@
 
 // Optional Hopper SwiGLU geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
 #ifndef LF_DG16_HYB_R2
-#define LF_DG16_HYB_R2 0
+#define LF_DG16_HYB_R2 1
 #endif
 #ifndef LF_UP_E8_WRES_1W
 #define LF_UP_E8_WRES_1W 0

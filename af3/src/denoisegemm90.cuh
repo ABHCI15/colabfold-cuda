@@ -13,16 +13,16 @@
 
 // Optional Hopper denoiser GEMM geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
 #ifndef LF_DG16_HYB_R2
-#define LF_DG16_HYB_R2 0
+#define LF_DG16_HYB_R2 1
 #endif
 #ifndef LF_DG16_NO_EXACT144_132
 #define LF_DG16_NO_EXACT144_132 0
 #endif
 #ifndef LF_DG16_OUTDOWN_GAPS
-#define LF_DG16_OUTDOWN_GAPS 0
+#define LF_DG16_OUTDOWN_GAPS 1
 #endif
 #ifndef LF_DG16_CHAI_ADARAW_OUT
-#define LF_DG16_CHAI_ADARAW_OUT 0
+#define LF_DG16_CHAI_ADARAW_OUT 1
 #endif
 #ifndef LF_ZY8_QKV_114
 #define LF_ZY8_QKV_114 0
@@ -31,7 +31,7 @@
 #define LF_ZY16_QKV_114 0
 #endif
 #ifndef LF_DG_BOUNDS_CLIFF
-#define LF_DG_BOUNDS_CLIFF 0
+#define LF_DG_BOUNDS_CLIFF 1
 #endif
 
 // two f32 to e4m3, saturating (an instruction from sm_89 on; an older card's build of this unit has the kernels, never launched)
