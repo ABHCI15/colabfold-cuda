@@ -206,8 +206,6 @@ __global__ void rmsNormInGenericK(const TI* __restrict__ x, TO* __restrict__ y, 
 
 // Dispatch on the width; fast register kernels for common widths and a generic warp fallback for any C.
 #if LF_RFD4P_GRAPH80
-// the lanes of the caller's own half of its warp: the other half, past the last row, may have returned
-__device__ __forceinline__ uint32_t halfWarpMask() { return (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu; }
 // 16 lanes/row (half-warp), 16 rows/CTA: 3x uint4 LDG.128 (half) -> 6x float4 STG.128 (float) for C=384.
 __global__ void __launch_bounds__(256, 4)
 rmsNormIn80K(const __half* __restrict__ x, float* __restrict__ y, size_t rows,
@@ -233,7 +231,7 @@ rmsNormIn80K(const __half* __restrict__ x, float* __restrict__ y, size_t rows,
          (f2.x * f2.x + f2.y * f2.y) + (f3.x * f3.x + f3.y * f3.y);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(halfWarpMask(), v, o);
+  for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   const float inv = rsqrtf(v * (1.f / 384.f) + eps);
   #pragma unroll
   for (int q = 0; q < 3; ++q) {
@@ -782,7 +780,7 @@ hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict_
       sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
     }
     #pragma unroll
-    for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(halfWarpMask(), sum, o);
+    for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
     const float mean = sum * (1.f / 384.f);
     float var = 0.f;
     #pragma unroll
@@ -796,7 +794,7 @@ hadamardThenStatsTile80K(const float* __restrict__ pij, const float* __restrict_
       var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
     }
     #pragma unroll
-    for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(halfWarpMask(), var, o);
+    for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
     if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
   }
 }
@@ -864,7 +862,7 @@ hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__
     sum += (f0.x + f0.y) + (f1.x + f1.y) + (f2.x + f2.y) + (f3.x + f3.y);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(halfWarpMask(), sum, o);
+  for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   const float mean = sum * (1.f / 384.f);
   float var = 0.f;
   #pragma unroll
@@ -878,7 +876,7 @@ hadamardThenStatsRow80K(const float* __restrict__ pij, const float* __restrict__
     var += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3) + (d4 * d4 + d5 * d5) + (d6 * d6 + d7 * d7);
   }
   #pragma unroll
-  for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(halfWarpMask(), var, o);
+  for (int o = 8; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   if (lane == 0) statsOut[row] = make_float2(mean, rsqrtf(var * (1.f / 384.f) + 1e-5f));
 }
 #endif
