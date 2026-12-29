@@ -3337,10 +3337,18 @@ inline bool adaTokGrid(bool a16) {
 }
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
+#include "mx8diff2_12.h"
+inline bool mx8df2ApproxOn() {
+#if LF_MX8DF2_APPROX_SM12 && LF_MXFP8_DIFF2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  return mx8df2::approxMode();
+#else
+  return false;
+#endif
+}
 #ifndef LF_DIFF_E8
 #define LF_DIFF_E8 1
 #endif
-inline bool diffE8Lt() { return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox(); }
+inline bool diffE8Lt() { return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !mx8df2ApproxOn(); }
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
@@ -5699,6 +5707,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   // (not on Ampere: its fused norms - gatedAddAdaLnSamples80K, and ..80I8K with the INT8 input written by the norm itself - keep the state in
   //  f32, so --approx fell to the general kernel and a separate quantization: the INT8 denoiser at 400 tokens +3 to 4% on an A100. KITE, CODEX)
   const bool useAct16 = std::is_same_v<T, half> && DT_DEFER_LAST && !tok && !noResidual && !ADA_RAW && C == 768 && dtAct16On() &&
+                        !mx8df2ApproxOn() &&
                         (LF_ACTBF_SM8X || !LF_ACT16_NOT_SM80 || ccOf() > 88 || (ccOf() == 80 && n >= 800));  // (A100: -3% at 400, but +2.5% at 1,000 tokens)
   __nv_bfloat16* actBf = useAct16 ? scratch<__nv_bfloat16>("dt.actBf", rows * C) : nullptr;
   // (the residual as f16 / 64: every block's two norms take gatedAddAdaLnF16K, the first block seeds it, decoderNorm reads it last)

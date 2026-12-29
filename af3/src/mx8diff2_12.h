@@ -7,8 +7,8 @@
 //
 // Strictly excludes Chai-1 (!DENOISER16), HelixFold-3 (!seqIndexRope && !confidence.hf3), Boltz-2
 // (!anyUp — stays bit-exact on stock FoldBench-cleared mx8diff12 for affinity-head precision),
-// --fp8 --approx, --no-fp8, --no-fp8 --approx, --f32, and Q+K MXFP8 quantization (Q+K stay exact
-// FP16-F32 via Hybrid QKV).
+// --no-fp8, --no-fp8 --approx, --f32, and Q+K MXFP8 quantization (Q+K stay exact FP16-F32 via
+// Hybrid QKV); --fp8 --approx is off by default and opted in with -DLF_MX8DF2_APPROX_SM12=1 (or =2).
 //
 // Compile-time scope bitmask (-DLF_MXFP8_DIFF2_SM12=<mask>):
 //   0 : compiled out
@@ -33,6 +33,9 @@
 #ifndef LF_MX8DF2_WAVES_SM12
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
+#ifndef LF_MX8DF2_APPROX_SM12
+#define LF_MX8DF2_APPROX_SM12 0   // 0: --approx uses diffE8Lt; 1: keep mx8df2 (+ adamx2_12) on >=114-SM sm_120/121; 2: all sm_120/121
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +53,41 @@ inline LF_TLS bool MODEL_ON = false;
 // resolves cuTensorMapEncodeTiled via cudaGetDriverEntryPointByVersion (zero -lcuda), and raises
 // dynamic shared memory for all TMA MXFP8 kernels (capture-safe via RelaxedCaptureGuard).
 bool ready();
+
+#if defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+inline bool ensureReady(unsigned*& ovfOut) {
+  static LF_TLS int state = -1;
+  static LF_TLS unsigned* ovf = nullptr;
+  if (state < 0) {
+    if (capturingNow()) return false;
+    state = ready() ? 1 : 0;
+    if (state) {
+      ovf = fl90::pvOvfDev();
+      if (!ovf) state = 0;
+    }
+  }
+  if (!state || !ovf) return false;
+  ovfOut = ovf;
+  return true;
+}
+
+// True when mx8df2 owns the denoiser projections under --fp8 --approx on Blackwell sm_120/sm_121
+// (suppressing global-scale cuBLASLt diffE8Lt and BF16 dt.actBf so adamx2_12 + mx8df2 run cleanly;
+// independent of PV_HACC_OFF/PV_HACC_HOLD so overflow retries fall back to exact FP16-F32, not diffE8Lt).
+inline bool approxMode() {
+#if LF_MX8DF2_APPROX_SM12
+  if (!MODEL_ON || !fp8Tensor() || !lfmath::allowApprox() || DENOISER16) return false;
+  if (ccOf() != 120 && ccOf() != 121) return false;
+  if (LF_MX8DF2_APPROX_SM12 < 2 && gemm16Sms() < 114) return false;
+  if (M.flag("trunk.dialect.seqIndexRope") || M.flag("confidence.hf3")) return false;
+  if (!fitsSmem(49712u)) return false;
+  unsigned* ovf = nullptr;
+  return ensureReady(ovf);
+#else
+  return false;
+#endif
+}
+#endif
 
 // Quantizes row-major f16 [rows, K] (K%128==0) -> e4m3 [rows, K] + sf [K/128][rows_pad] uint32
 // (padding rows [rows, rows_pad) -> 0x7F7F7F7F). Uses 128-bit vectorized loads when K%256==0 and
