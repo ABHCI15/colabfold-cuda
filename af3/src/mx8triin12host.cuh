@@ -19,7 +19,7 @@ inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut
 #if LF_MXFP8_TRIIN_1P448_SM12
                         , bool* big448Ready = nullptr
 #endif
-) {
+                        , bool* deepOk = nullptr) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (state < 0) {
@@ -27,15 +27,21 @@ inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut
     state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
+  const bool wantOnePass = !shortWide;
+  bool deepReady = false;
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12 && LF_MXFP8_TRIIN_1PDEEP_SM12
+  deepReady = wantOnePass && (C == 512) && fitsSmem(SMEM_1P512D) && ((state & deepBit(512)) != 0);
+#endif
+  if (deepOk) *deepOk = deepReady;
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
   // Fall back to the two-pass path whenever a wide 1P kernel did not pass prep/occupancy.
-  if ((C == 320 || C == 384 || C == 512) && !(state & widthBit(C))) shortWide = true;
+  if ((C == 320 || C == 384 || C == 512) && !deepReady && !(state & widthBit(C))) shortWide = true;
 #endif
 #if LF_MXFP8_TRIIN_1P448_SM12
   if (C == 448 && !(state & widthBit(448))) shortWide = true;
   if (big448Ready) *big448Ready = ((state & WIDTH_BIT_448_160) != 0);
 #endif
-  if (!(state & widthBit(C, shortWide)) || !ovf) return false;
+  if ((!deepReady && !(state & widthBit(C, shortWide))) || !ovf) return false;
   ovfOut = ovf;
   return true;
 }
@@ -126,7 +132,9 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
 #if LF_MXFP8_TRIIN_1P448_SM12
       (C == 448) ? fitsSmem(SMEM_1P448_128) :
 #endif
-#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12 && LF_MXFP8_TRIIN_1PDEEP_SM12
+      (C == 384 ? fitsSmem(SMEM_1P384) : (C == 512 ? (fitsSmem(SMEM_1P512) || fitsSmem(SMEM_1P512D)) : true));
+#elif LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
       (C == 384 ? fitsSmem(SMEM_1P384) : (C == 512 ? fitsSmem(SMEM_1P512) : true));
 #else
       true;
@@ -137,11 +145,12 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
                    || ((n < minWide || !bigSmemOk) && C == 448)
 #endif
       ;
+  bool deepOk = false;
 #if LF_MXFP8_TRIIN_1P448_SM12
   bool big448Ready = false;
-  if (!ensureReady(C, shortWide, ovf, &big448Ready)) return false;
+  if (!ensureReady(C, shortWide, ovf, &big448Ready, &deepOk)) return false;
 #else
-  if (!ensureReady(C, shortWide, ovf)) return false;
+  if (!ensureReady(C, shortWide, ovf, &deepOk)) return false;
 #endif
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
   if (!p) return false;
@@ -174,8 +183,14 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
     }
 #endif
     fl90::PV_HACC_USED = true;
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12 && LF_MXFP8_TRIIN_1PDEEP_SM12
+    const bool useDeep = (C == 512) && deepOk && fitsSmem(SMEM_1P512D);
+#else
+    const bool useDeep = false;
+    (void)deepOk;
+#endif
     const bool launched = launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
-                                 nullptr, nullptr, rChunk1P, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM);
+                                 nullptr, nullptr, rChunk1P, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM, useDeep);
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 || LF_MXFP8_TRIIN_1P448_SM12
     if (launched && (C == 320 || C == 384 || C == 448 || C == 512)) CK(cudaGetLastError());
 #endif
