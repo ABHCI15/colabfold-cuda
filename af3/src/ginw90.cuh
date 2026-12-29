@@ -17,6 +17,12 @@
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
+#ifndef LF_GINW90_FAST
+#define LF_GINW90_FAST 1
+#endif
+#ifndef LF_GINW90_W40K
+#define LF_GINW90_W40K 1
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -118,6 +124,9 @@ struct Params {
   const float2* statsIn = nullptr;
   bool statsSwap = false;               // VERIFY fault injection only (LF_GIN_SWAP_ROW)
   unsigned long long* vcnt = nullptr;   // VERIFY arm only (LF_GIN_VERIFY)
+#if LF_GINW90_W40K
+  const uint8_t* w40k = nullptr;
+#endif
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -125,6 +134,10 @@ struct Params {
 GW90_DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 GW90_DEVI uint32_t swz128(uint32_t r, uint32_t cb) { return r * 128u + (cb ^ ((r & 7u) << 4)); }
 GW90_DEVI uint64_t smem_desc128(uint32_t s) { return ((uint64_t)(s >> 4) & 0x3fffULL) | (64ULL << 32) | (1ULL << 62); }
+#if LF_GINW90_W40K
+GW90_DEVI uint32_t swz64(uint32_t r, uint32_t cb) { return r * 64u + ((cb & ~15u) ^ (((r >> 1) & 3u) << 4)) + (cb & 15u); }
+GW90_DEVI uint64_t smem_desc64(uint32_t s) { return ((uint64_t)(s >> 4) & 0x3fffULL) | (32ULL << 32) | (2ULL << 62); }
+#endif
 GW90_DEVI float bflo(uint32_t u) { return __uint_as_float(u << 16); }
 GW90_DEVI float bfhi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 GW90_DEVI uint32_t pack_h2(float a, float b) { __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<uint32_t*>(&h); }
@@ -365,6 +378,14 @@ GW90_DEVI void chunk16s8(float (&acc)[8], uint64_t da, uint64_t db) {
   mma16s8<64, 64, 1>(acc, alo, ahi, blo, bhi);
   mma16s8<96, 96, 1>(acc, alo, ahi, blo, bhi);
 }
+#if LF_GINW90_W40K
+GW90_DEVI void chunk16s8Half(float (&acc)[8], uint64_t da, uint64_t db) {
+  const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+  const uint32_t blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+  mma16s8<0,  0, 1>(acc, alo, ahi, blo, bhi);
+  mma16s8<32, 32, 1>(acc, alo, ahi, blo, bhi);
+}
+#endif
 template <int OA, int OB, int SD>
 GW90_DEVI void mma128f16(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
   if constexpr (SD == 0) {
@@ -1989,6 +2010,47 @@ __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restri
   }
 }
 
+#if LF_GINW90_W40K
+// Pre-swizzle [NQ][C] (C % 128 == 64) into contiguous [NB][128 * C] blocks:
+// K_FULL x 16 KiB SWIZZLE_128B slabs + 1 x 8 KiB SWIZZLE_64B tail slab (40 KiB at C=320, 56 KiB at C=448),
+// plus [16][C] bias block (K_FULL x 2 KiB SWIZZLE_128B + 1 KiB SWIZZLE_64B) for 1-op cp.async.bulk loads.
+__global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict__ w40k, int C, int NQ) {
+  const size_t tot = (size_t)NQ * C;
+  const int kFull = C >> 7;
+  const size_t blkBytes = (size_t)128 * C;
+  for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < tot; idx += (size_t)gridDim.x * blockDim.x) {
+    const int n = (int)(idx / C), k = (int)(idx - (size_t)n * C);
+    const int b = n >> 7, r = n & 127, kc = k >> 7;
+    uint32_t off;
+    if (kc < kFull) {
+      const uint32_t kl = (uint32_t)(k & 127);
+      off = (uint32_t)(kc * 16384) + (uint32_t)r * 128u + ((kl & ~15u) ^ (((uint32_t)r & 7u) << 4)) + (kl & 15u);
+    } else {
+      const uint32_t kl = (uint32_t)(k & 63);
+      off = (uint32_t)(kFull * 16384) + (uint32_t)r * 64u + ((kl & ~15u) ^ ((((uint32_t)r >> 1) & 3u) << 4)) + (kl & 15u);
+    }
+    w40k[(size_t)b * blkBytes + off] = w8[idx];
+  }
+}
+
+__global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __restrict__ w40kb, int C) {
+  const int tot = 16 * C;
+  const int kFull = C >> 7;
+  for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < tot; idx += (int)(gridDim.x * blockDim.x)) {
+    const int r = idx / C, k = idx - r * C, kc = k >> 7;
+    uint32_t off;
+    if (kc < kFull) {
+      const uint32_t kl = (uint32_t)(k & 127);
+      off = (uint32_t)(kc * 2048) + (uint32_t)r * 128u + ((kl & ~15u) ^ (((uint32_t)r & 7u) << 4)) + (kl & 15u);
+    } else {
+      const uint32_t kl = (uint32_t)(k & 63);
+      off = (uint32_t)(kFull * 2048) + (uint32_t)r * 64u + ((kl & ~15u) ^ ((((uint32_t)r >> 1) & 3u) << 4)) + (kl & 15u);
+    }
+    w40kb[off] = w8b[idx];
+  }
+}
+#endif
+
 #if defined(LF_GINW90_TU)
 #define GW90_API
 #else
@@ -2008,6 +2070,13 @@ GW90_API void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsign
   packTransposeE4K<<<std::min<unsigned>(512u, (unsigned)((eQp + 255) / 256)), 256, 0, stream>>>(Wq, w8, C, NQ, mx, k8q8, secPad);
   packTransposeE4K<<<std::min<unsigned>(64u, (unsigned)((eB + 255) / 256)), 256, 0, stream>>>(Wb, w8 + eQp, C, heads, mx + 1, false, 0);
 }
+#if LF_GINW90_W40K
+GW90_API void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, cudaStream_t stream) {
+  const size_t eQ = (size_t)NQ * C;
+  packSwz40KK<<<std::min<unsigned>(512u, (unsigned)((eQ + 255) / 256)), 256, 0, stream>>>(w8, w40k, C, NQ);
+  packSwz40KBiasK<<<std::min<unsigned>(64u, (unsigned)((16 * C + 255) / 256)), 256, 0, stream>>>(w8 + eQ, w40k + eQ, C);
+}
+#endif
 
 GW90_API void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream) {
   auto go = [&](auto cTag) {
@@ -2110,6 +2179,9 @@ GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, c
 #else
 void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream);
 void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
+#if LF_GINW90_W40K
+void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, cudaStream_t stream);
+#endif
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
@@ -2139,6 +2211,9 @@ void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream
 struct PackedW {
   uint8_t* w8 = nullptr;
   unsigned* mx = nullptr; // [0] = mxQ, [1] = mxB
+#if LF_GINW90_W40K
+  uint8_t* w40k = nullptr;
+#endif
 };
 
 inline int mode16() {
@@ -2348,6 +2423,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         fprintf(stderr, "ginw90: LF_GIN_VERIFY=1 but the compare counter could not be allocated; refusing to run the unverified arm\n");
         lfExit(1);
       }
+#if LF_GINW90_W40K
+      if (kvPack != nullptr && (C == 320 || (C == 448 && LF_GINW90_FAST))) {
+        if (!pw.w40k && !capturingNow()) {
+          pw.w40k = wpool<uint8_t>(eQ + (size_t)16 * C);
+          launchPackW40KTU(pw.w8, pw.w40k, C, NQ, STREAM);
+        }
+        p.w40k = pw.w40k;
+      }
+#endif
       launchE4_ManyTU(C, (unsigned)std::min(t3, sms), kvPack != nullptr, p, STREAM);
       return true;
     }

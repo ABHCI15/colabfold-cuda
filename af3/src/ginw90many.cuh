@@ -14,26 +14,40 @@
 #endif
 
 namespace ginw90 {
+#if LF_GINW90_W40K
+template <int C, int NW, bool PACK_E8 = false, bool JOIN = false, bool W40K = false> struct LayMany {
+  static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1);
+  static constexpr int X = W40K ? (ROWS * C) : (ROWS * CP);
+  static constexpr int SLOT_B = W40K ? (128 * C) : 16384;
+#else
 template <int C, int NW, bool PACK_E8 = false, bool JOIN = false> struct LayMany {
   static constexpr int CP = (C + 127) & ~127, ROWS = 64 * NW, NTH = 128 * (NW + 1), X = ROWS * CP;
+  static constexpr int SLOT_B = 16384;
+#endif
   static constexpr int STG_HALF = (LF_GINW90_FAST && PACK_E8) ? 4096 : STG_BUF;
   static constexpr int STG_PING = (LF_GINW90_FAST && PACK_E8 && C <= 384) ? 2 : 1;
   // Joined blocks hold the BF16 pair until LayerNorm has consumed it.
   // Reuse each group's own space for its Q/K/V/G staging buffers.
   static constexpr int GROUP = JOIN ? C * 128 : STG_PING * 2 * STG_HALF;
   static constexpr int STG = NW * GROUP, AUX = 256 + (JOIN ? ROWS * sizeof(float2) : 0);
+#if LF_GINW90_W40K
+  static constexpr int room = (232448 - AUX - X - STG - (W40K && LF_GINW90_COEFF_SMEM ? 3 * C * 4 : 0)) / SLOT_B;
+  static constexpr int NSL = W40K ? (room < 2 ? room : 2) : (room < 6 ? room : 6);
+  static_assert(!W40K || (NSL == 2 && (X % 1024) == 0 && (SLOT_B % 1024) == 0), "ginw90 W40K layout");
+#else
   static constexpr int room = (232448 - AUX - X - STG) / 16384;
   static constexpr int NSL = room < 6 ? room : 6;
+#endif
   static_assert(!JOIN || (NSL >= 2 && STG_PING * 2 * STG_HALF <= GROUP));
 #if LF_GINW90_COEFF_SMEM
   // Cache the target widths without shrinking the weight ring; compact 4 KB e4m3 staging frees 24 KiB at 448/512.
   static constexpr bool CACHE_COEFF = NW == 3 && (C == 320 || C == 384 || (LF_GINW90_FAST && PACK_E8 && (C == 448 || C == 512)));
-  static constexpr int COEFF_O = X + NSL * 16384 + STG + AUX;
+  static constexpr int COEFF_O = X + NSL * SLOT_B + STG + AUX;
   static constexpr int SMEM = COEFF_O + (CACHE_COEFF ? 3 * C * 4 : 0);
   static_assert(!CACHE_COEFF || (COEFF_O > 232448 / 2 && SMEM <= 232448), "ginw90 coefficient cache: one CTA/SM");
   static_assert(!CACHE_COEFF || (COEFF_O % 16 == 0 && (C % 4) == 0), "ginw90 coefficient cache: 16B alignment");
 #else
-  static constexpr int SMEM = X + NSL * 16384 + STG + AUX;
+  static constexpr int SMEM = X + NSL * SLOT_B + STG + AUX;
 #endif
 };
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -71,21 +85,34 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
+#if LF_GINW90_W40K
+template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false, bool JOIN = false, bool COLUMN = false, bool W40K = false>
+__global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN, W40K>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
+#else
 template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false, bool JOIN = false, bool COLUMN = false>
 __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
+#endif
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if LF_GINW90_W40K
+  using LY = LayMany<C, NW, K8Q8 && PACK, JOIN, W40K>;
+#else
   using LY = LayMany<C, NW, K8Q8 && PACK, JOIN>;
+  constexpr bool W40K = false;
+#endif
   constexpr bool PACK_E8 = K8Q8 && PACK;
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
   constexpr int KC = CP / 128;
+#if LF_GINW90_W40K
+  constexpr int K_FULL = C / 128;
+#endif
   constexpr int NSL64 = C / 64;         // 5, 6, 7, or 8
-  constexpr int NB = (4 * C) / 128, NSL = LY::NSL, SLOT = 16384, ROWS = LY::ROWS;
+  constexpr int NB = (4 * C) / 128, NSL = LY::NSL, SLOT = LY::SLOT_B, ROWS = LY::ROWS;
   constexpr int STG_HALF = LY::STG_HALF, STG_PING = LY::STG_PING;
   constexpr uint32_t SLAB = ROWS * 128u;
   extern __shared__ __align__(1024) uint8_t smem[];
-  uint8_t* sX = smem;                             // ROWS rows of CP e4m3, 128 columns after 128 columns
-  uint8_t* sW = sX + ROWS * CP;                   // weight slots, 128 x 128 each
+  uint8_t* sX = smem;                             // ROWS rows of CP (or C when W40K) e4m3
+  uint8_t* sW = sX + LY::X;                       // weight slots
   uint8_t* sStage = sW + NSL * SLOT;              // two halves of a block (x STG_PING) a warpgroup
   uint64_t* bars = reinterpret_cast<uint64_t*>(sStage + LY::STG);
   uint64_t *wFull = bars, *wEmpty = bars + NSL;
@@ -118,9 +145,9 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     } else
 #endif
     {
-      prefetch_map(&p.tm_w);
+      if constexpr (!W40K) { prefetch_map(&p.tm_w); }
       if constexpr (K8Q8) { prefetch_map(&p.tm_o8); }
-      if (p.bias) { prefetch_map(&p.tm_wb); }
+      if constexpr (!W40K) { if (p.bias) { prefetch_map(&p.tm_wb); } }
       if constexpr (PACK) { prefetch_map(&p.tm_vt); }
     }
   }
@@ -144,6 +171,37 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
         tma_load_3d(dst, tm, bar, c0, c1, 0);
       };
 #endif
+#if LF_GINW90_W40K
+      if constexpr (W40K) {
+        auto bulkLoadW = [&](void* dst, const void* src, uint64_t* bar, uint32_t bytes) {
+#if LF_GINW90_FAST
+          asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n"
+                       :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(polLast) : "memory");
+#else
+          asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+                       :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+#endif
+        };
+        uint32_t w = 0;
+        for (int t = 0; t < nIter; ++t) {
+          const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
+          const int b0 = (row0 < p.wRows ? 0 : NB), b1 = p.bias ? NB + 1 : NB;
+          for (int b = b0; b < b1; ++b, ++w) {
+            const int s = (int)(w & 1u);
+            const uint32_t u = w >> 1;
+            if (u > 0) { mbar_wait(wEmpty + s, (u - 1) & 1); }
+            if (b == NB) {
+              mbar_expect(wFull + s, (uint32_t)(16 * C));
+              bulkLoadW(sW + s * SLOT, p.w40k + (size_t)4 * C * C, wFull + s, (uint32_t)(16 * C));
+            } else {
+              mbar_expect(wFull + s, (uint32_t)SLOT);
+              bulkLoadW(sW + s * SLOT, p.w40k + (size_t)b * SLOT, wFull + s, (uint32_t)SLOT);
+            }
+          }
+        }
+      } else
+#endif
+      {
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
@@ -168,6 +226,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
             }
           }
         }
+      }
       }
     }
     __syncwarp();
@@ -524,12 +583,28 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
           const uint32_t w1 = cvt_e4x2(fmaf(fmaf(bflo(raw[sl].z), r, nmr), g1.x, b1.x) * 16.f, fmaf(fmaf(bfhi(raw[sl].z), r, nmr), g1.y, b1.y) * 16.f) |
                               (cvt_e4x2(fmaf(fmaf(bflo(raw[sl].w), r, nmr), g1.z, b1.z) * 16.f, fmaf(fmaf(bfhi(raw[sl].w), r, nmr), g1.w, b1.w) * 16.f) << 16);
           const uint32_t s128 = (uint32_t)(sl >> 1), h64 = (uint32_t)(sl & 1);
-          const uint32_t cb = h64 * 64u + (uint32_t)(slane << 3);
-          const uint32_t off = swz128(trow, cb & ~15u) + (cb & 15u);
-          asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
-                       :: "r"(sX_u + s128 * SLAB + off), "r"(w0), "r"(w1) : "memory");
+#if LF_GINW90_W40K
+          if constexpr (W40K) {
+            if (sl < 2 * K_FULL) {
+              const uint32_t cb = h64 * 64u + (uint32_t)(slane << 3);
+              const uint32_t off = swz128(trow, cb & ~15u) + (cb & 15u);
+              asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
+                           :: "r"(sX_u + s128 * SLAB + off), "r"(w0), "r"(w1) : "memory");
+            } else {
+              const uint32_t off = swz64(trow, (uint32_t)(slane << 3));
+              asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
+                           :: "r"(sX_u + (uint32_t)K_FULL * SLAB + off), "r"(w0), "r"(w1) : "memory");
+            }
+          } else
+#endif
+          {
+            const uint32_t cb = h64 * 64u + (uint32_t)(slane << 3);
+            const uint32_t off = swz128(trow, cb & ~15u) + (cb & 15u);
+            asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
+                         :: "r"(sX_u + s128 * SLAB + off), "r"(w0), "r"(w1) : "memory");
+          }
         }
-        if constexpr (C == 320 || C == 448) {
+        if constexpr (!W40K && (C == 320 || C == 448)) {
           const uint32_t cbz = 64u + (uint32_t)(slane << 3);
           const uint32_t offz = swz128(trow, cbz & ~15u) + (cbz & 15u);
           asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
@@ -709,7 +784,40 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
     if (row0 < p.wRows) {
       float acc[64];
-      
+#if LF_GINW90_W40K
+      if constexpr (W40K) {
+        auto issue40 = [&]() {
+          const int s = (int)(w & 1u);
+          mbar_wait(wFull + s, (w >> 1) & 1u);
+          wgmma_fence();
+#pragma unroll
+          for (int kc = 0; kc < K_FULL; ++kc) {
+            const uint64_t dx = smem_desc128(sX_u + (uint32_t)kc * SLAB + (uint32_t)(cw * 8192));
+            const uint64_t dw = smem_desc128(sW_u + (uint32_t)(s * SLOT + kc * 16384));
+            if (kc == 0) chunk128s8z(acc, dx, dw);
+            else chunk128s8<0>(acc, dx, dw);
+          }
+          {
+            const uint64_t dx = smem_desc64(sX_u + (uint32_t)K_FULL * SLAB + (uint32_t)(cw * 4096));
+            const uint64_t dw = smem_desc64(sW_u + (uint32_t)(s * SLOT + K_FULL * 16384));
+            chunk128s8Half(acc, dx, dw);
+          }
+          wgmma_commit();
+          ++w;
+        };
+        auto retire40 = [&]() {
+          wgmma_wait0();
+          __syncwarp();
+          if (lane == 0) { mbar_arrive(wEmpty + ((w - 1) & 1u)); }
+        };
+        issue40();
+        retire40();
+#pragma unroll 1
+        for (int b = 0; b < NB - 1; ++b) epilogue128(acc, b, issue40, retire40);
+        epilogue128(acc, NB - 1, [] {}, [] {});
+      } else
+#endif
+      {
       auto issue = [&]() {
 #pragma unroll
         for (int kc = 0; kc < KC; ++kc, ++w) {
@@ -748,10 +856,37 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
           epilogue128(acc, b, [] {}, [] {});
         }
       }
+      }
     }
     if (p.bias) {
       float acc[8];
-      products([&](int kc, uint64_t dx, uint64_t dw) { if (kc == 0) chunk16s8<1>(acc, dx, dw); else chunk16s8<0>(acc, dx, dw); });
+#if LF_GINW90_W40K
+      if constexpr (W40K) {
+        const int s = (int)(w & 1u);
+        mbar_wait(wFull + s, (w >> 1) & 1u);
+        wgmma_fence();
+#pragma unroll
+        for (int kc = 0; kc < K_FULL; ++kc) {
+          const uint64_t dx = smem_desc128(sX_u + (uint32_t)kc * SLAB + (uint32_t)(cw * 8192));
+          const uint64_t dw = smem_desc128(sW_u + (uint32_t)(s * SLOT + kc * 2048));
+          if (kc == 0) chunk16s8<1>(acc, dx, dw);
+          else chunk16s8<0>(acc, dx, dw);
+        }
+        {
+          const uint64_t dx = smem_desc64(sX_u + (uint32_t)K_FULL * SLAB + (uint32_t)(cw * 4096));
+          const uint64_t dw = smem_desc64(sW_u + (uint32_t)(s * SLOT + K_FULL * 2048));
+          chunk16s8Half(acc, dx, dw);
+        }
+        wgmma_commit();
+        wgmma_wait0();
+        __syncwarp();
+        if (lane == 0) { mbar_arrive(wEmpty + s); }
+        ++w;
+      } else
+#endif
+      {
+        products([&](int kc, uint64_t dx, uint64_t dw) { if (kc == 0) chunk16s8<1>(acc, dx, dw); else chunk16s8<0>(acc, dx, dw); });
+      }
       storeBias16(acc);
     }
   }
@@ -800,6 +935,34 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
   auto go = [&](auto c) {
     constexpr int CC = decltype(c)::value;
     if (pack) {
+#if LF_GINW90_W40K
+      if constexpr (CC == 320 || (CC == 448 && LF_GINW90_FAST)) {
+        if (p.w40k) {
+          using LW = LayMany<CC, 3, true, false, true>;
+          dispatchPackV(p, [&](auto tag) {
+            constexpr bool VBIAS = decltype(tag)::value;
+            if constexpr (ginmoments::at(CC)) {
+              if (p.statsIn && p.vcnt) {
+                static LF_TLS bool av = false;
+                lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS, false, false, true>), av, (size_t)LW::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY,W40K>");
+                ginw90ManyK<CC, 3, true, true, false, true, VBIAS, false, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
+                return;
+              }
+              if (p.statsIn) {
+                static LF_TLS bool as = false;
+                lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS, false, false, true>), as, (size_t)LW::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN,W40K>");
+                ginw90ManyK<CC, 3, true, true, true, false, VBIAS, false, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
+                return;
+              }
+            }
+            static LF_TLS bool a = false;
+            lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, false, VBIAS, false, false, true>), a, (size_t)LW::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,W40K>");
+            ginw90ManyK<CC, 3, true, true, false, false, VBIAS, false, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
+          });
+          return;
+        }
+      }
+#endif
       using LP = LayMany<CC, 3, true>;
       dispatchPackV(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
