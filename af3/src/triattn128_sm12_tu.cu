@@ -346,7 +346,7 @@ static __global__ void __launch_bounds__(256, 2) kvBias128Mx8K(
     int n, int n_pad, int stride, bool tr, bool swapBias, unsigned* __restrict__ ovf) {
 #if TA128_MX8_DEV
   constexpr int R = 128, NTH = 256, STG = 32 * 128 + 128, STG_STRIDE = (STG + 127) & ~127;
-  constexpr int YS_OFF = 2 * STG_STRIDE;  // 8,704 B; + 8 * 512 = 12,800 B <= 17,408 B
+  constexpr int YS_OFF = 2 * STG_STRIDE;
   extern __shared__ __align__(128) unsigned char smem[];
   const uint32_t sb = su(smem);
   uint32_t* Xs8 = reinterpret_cast<uint32_t*>(smem);
@@ -571,7 +571,7 @@ struct TmaParams {
 // Pass 2A (n < 512): BQ=64, RR=3, 416t (12 compute + 1 TMA warp), 2-stage TMA, standard FP32-PV.
 // Warp-private Osc layout inside each warp's own sg_src slice (zero cross-warp aliasing, 100% deterministic).
 static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
-    const bf16* __restrict__ pair_in, bf16* __restrict__ pair_out,
+    const bf16* pair_in, bf16* pair_out,
     const float* __restrict__ ln_s, const float* __restrict__ ln_o,
     const uint8_t* __restrict__ qgImg, const float* __restrict__ gb,
     const uint8_t* __restrict__ woImg, const float* __restrict__ ob,
@@ -588,7 +588,7 @@ static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
   constexpr int STAGE_BYTES = 8192 + 2 * RR * 2048;        // 20,480 B
   constexpr int BAR_OFF = QSG_BYTES + NST * STAGE_BYTES;   // 90,112 B
   constexpr int STG_QG = 32 * 128 + 128;                   //  4,224 B
-  constexpr int STG_QG_STRIDE = (STG_QG + 127) & ~127;     //  4,352 B
+  constexpr int STG_QG_STRIDE = (STG_QG + 127) & ~127;     //  4,224 B
   constexpr int STG_WO = 32 * 128 + 128;                   //  4,224 B
 
   extern __shared__ __align__(1024) char smem_raw[];
@@ -1089,7 +1089,7 @@ static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
 // Halves K/V TMA traffic vs BQ=64, keeps Q[4][4] directly in registers (0 SMEM Q traffic),
 // dedicated Osc region (zero cross-warp aliasing, 100% deterministic), 84,096 B SMEM, STACK=0.
 static __global__ void __launch_bounds__(512, 1) fusedTriAttn128Tma128K(
-    const bf16* __restrict__ pair_in, bf16* __restrict__ pair_out,
+    const bf16* pair_in, bf16* pair_out,
     const float* __restrict__ ln_s, const float* __restrict__ ln_o,
     const uint8_t* __restrict__ qgImg, const float* __restrict__ gb,
     const uint8_t* __restrict__ woImg, const float* __restrict__ ob,
@@ -1107,7 +1107,7 @@ static __global__ void __launch_bounds__(512, 1) fusedTriAttn128Tma128K(
   constexpr int STAGE_BYTES = 16384 + 2 * RR * 2048;         // 24,576 B (2*B + 2*K + 2*V; 24 * 1024)
   constexpr int BAR_OFF = STAGE0_OFF + NST * STAGE_BYTES;    // 83,968 B
   constexpr int STG_QG = 32 * 128 + 128;                     //  4,224 B
-  constexpr int STG_QG_STRIDE = (STG_QG + 127) & ~127;       //  4,352 B
+  constexpr int STG_QG_STRIDE = (STG_QG + 127) & ~127;       //  4,224 B
   constexpr int STG_WO = 32 * 128 + 128;                     //  4,224 B
   static_assert(BAR_OFF + 128 == SMEM_ATTN128, "smem layout");
 

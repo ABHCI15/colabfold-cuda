@@ -86,6 +86,13 @@ inline const Packed* getPacked(
   return &(cache[key] = pk);
 }
 
+// Run before evaluating Wh arguments, which can allocate or convert weights on a miss.
+inline bool canTryFused(const std::string& pre, int n) {
+  if (!PAIR16 || LF_PAIR_FP16 || n < 256 || n > 16383 || (ccOf() != 120 && ccOf() != 121)) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Tensor() || !fp8Attn()) return false;
+  return fusedAllowed(lfmath::allowApprox(), MXFP8_MODEL) && !isExcludedPrefix(pre) && fitsSmem(SMEM_ATTN);
+}
+
 inline bool runFused(
     const std::string& pre,
     const void* pair_in, void* pair_out,
@@ -93,11 +100,8 @@ inline bool runFused(
     const half* wq, const half* wk, const half* wv, const half* wg, const float* gb,
     const half* wb, const half* wo, const float* ob,
     int n, bool tr, bool outTr, bool swapBias) {
-  if (!PAIR16 || LF_PAIR_FP16 || !fp8Tensor() || !fp8Attn() || (ccOf() != 120 && ccOf() != 121)) return false;
-  const bool isApprox = lfmath::allowApprox();
-  if (!fusedAllowed(isApprox, MXFP8_MODEL) || isExcludedPrefix(pre)) return false;
-  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
-  if (n < 256 || n > 16383 || !fitsSmem(SMEM_ATTN)) return false;
+  // The normal in-place update must preserve the input orientation.
+  if (pair_in == pair_out && tr != outTr) return false;
   if (!pair_in || !pair_out || !ln_s || !ln_o || !wq || !wk || !wv || !wg || !wb || !wo) return false;
   if ((((uintptr_t)pair_in | (uintptr_t)pair_out) & 15u) != 0) return false;
   if ((((uintptr_t)ln_s | (uintptr_t)ln_o) & 15u) != 0) return false;

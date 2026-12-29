@@ -24,6 +24,13 @@
 #ifndef LF_TRIATTN128_SM12
 #define LF_TRIATTN128_SM12 1
 #endif
+// Independent controls for the projected attention path and the wider flash fallback.
+#ifndef LF_TA128_FUSED
+#define LF_TA128_FUSED 1
+#endif
+#ifndef LF_TA128_BFW
+#define LF_TA128_BFW 1
+#endif
 #if LF_TRIATTN128_SM12
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -3719,8 +3719,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (isDeadGridAttention(pre)) return;
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
-#if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED && defined(LF_AF3_MAIN_TU)
     if (C == 128 && Wd == 128 && heads == 4 && D == 32 &&
+        triattn128sm12::canTryFused(pre, n) &&
         !M.flag("trunk.dialect.bf16TriAttBias") && !GRID_JOIN.want && !hopperKernels() &&
         (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && !shortPair(pairs, C) &&
         (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&

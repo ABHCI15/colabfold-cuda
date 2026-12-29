@@ -4353,7 +4353,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   fl90::PV_HACC_USED = true;
   dim3 g12((n + BQ12 - 1) / BQ12, (unsigned)((rows + RR12 - 1) / RR12 * heads));
   const int sw12 = n >= 3500 ? 4 : 0;
-#if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_TRIATTN128_SM12 && LF_TA128_BFW && defined(LF_AF3_MAIN_TU)
   if ((ccOf() == 120 || ccOf() == 121) && triattn128sm12::bfwAllowedH16(n, gemm16Sms()) &&
       (NK & 63) == 0 && fitsSmem(triattn128sm12::BFW_SMEM_H16) &&
       (!qBias || (((uintptr_t)qBias) & 15) == 0) &&
