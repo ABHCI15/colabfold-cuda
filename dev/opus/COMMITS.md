@@ -7640,9 +7640,8 @@ Accuracy (FoldBench OpenBind-0, 88 targets / 85 scored / 792 pairs, seeds
   - **Unprofiled vs CUPTI `--profile` short-length trap (`L=200/400`):** CUPTI `--profile` adds `+125–143 ms` of launch overhead at `L=200/400` (making `L=200` look `53–76%` busy); unprofiled `C342` warm `L=200` is `290.0 ms` (`8a2`) / `345.1 ms` (`16a2`) and `L=400` is `618.4 ms` (`8a2`) / `815.8 ms` (`16a2`). Always validate short-length scheduling hypotheses on unprofiled timings.
   - **Fast local `p0.o`-only rebuild recipe (`~5.5 min` vs full split `~10–15 min`):** For host + new non-template `__global__` kernel prototypes that don't touch side-part templates in `p1..p11`, compile only `p0.o` locally with `-DSP_LIST='"/tmp/bin-c342/.sp/part0.inc"'`, apply `objcopy --localize-symbols=/tmp/bin-c342/.sp/p0.loc`, and link against `/tmp/bin-c342/.sp/p{1..11}.o`, `fp8pair.o`, and `standalone.o`. For single-kernel edits in side-part dispatchers, `warp-quick.py --relink /tmp/bin-c342 --dispatcher <d> --new-only --gold --focus "<spec>"` stays `7–10 s`.
 
-## Latest Scored Commits (Post-CSV — Continuing Here)
-
-### `200b16cf` (2026-12-29) — turn off merged confidence head (#1222) by default under --toma
+### C343 (`200b16cf`, 2026-12-29) — turn off merged confidence head (#1222) by default under --toma
+*8-bit: 3.316× (+0.002) · 16-bit: **2.440×** (+0.003) · `--toma`: 3.383× / 2.501×* *(restored from git history)*
 
 Pure af3/src/common.cuh default change on f29802cc (parent score commit C342 f223b2ed;
 patch patches/fable-1222-default-off-on-c342-f223b2ed.patch sha256 4d672b204531ad4b):
