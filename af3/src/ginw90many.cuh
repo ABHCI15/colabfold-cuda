@@ -491,7 +491,9 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       const int ping = (STG_PING == 2) ? (b & 1) : 0;
       const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
       [[maybe_unused]] const uint32_t sw128 = (uint32_t)(srow & 7);
-      const uint32_t sb_u = smem_u32(sStage) + (uint32_t)(cw * LY::GROUP + ping * 2 * STG_HALF);
+      // TMA and bulk stores must read the very stage that the lanes wrote.
+      uint8_t* const stage = residual + ping * 2 * STG_HALF;
+      const uint32_t sb_u = smem_u32(stage);
       const bool wide = prow < n;
       auto secOf = [&](int h) { return (128 * b + 64 * h) / C; };
       uint32_t o[2][PACK_E8 ? 8 : 16];
@@ -598,7 +600,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
         for (int h = 0; h < 2; ++h) {
           const int col0 = 128 * b + 64 * h, sec = secOf(h), loc0 = col0 - sec * C;
           [[maybe_unused]] const uint32_t sb = sb_u + (uint32_t)(h * STG_HALF);
-          const void* sp = sStage + ((cw * STG_PING + ping) * 2 + h) * STG_HALF;
+          const void* sp = stage + h * STG_HALF;
           if constexpr (PACK) {
             if (sec == 1) {
               const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 2) * KT + kt) * p.heads + (loc0 >> 5)) * 16384u + (prow & 3u) * 2048u);
