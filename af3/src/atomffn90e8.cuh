@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
       if constexpr (FULL) return true;
       else return warpOk ? (idx0 < p.A) : ((idx0 + r) < p.A);
     };
-    float4 qs5[C16 ? 1 : NC], qh5[C16 ? 1 : NC], ks5[C16 ? 1 : NC], kh5[C16 ? 1 : NC];
+    float4 qs5[(!S5 || C16) ? 1 : NC], qh5[(!S5 || C16) ? 1 : NC], ks5[(!S5 || C16) ? 1 : NC], kh5[(!S5 || C16) ? 1 : NC];
     uint2 qs5h[C16 ? NC : 1], qh5b[C16 ? NC : 1], ks5h[C16 ? NC : 1], kh5b[C16 ? NC : 1];
     const int Q = p.q1;
     if constexpr (S5) {
@@ -327,20 +327,6 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
           } else {
             qs5[c] = qh5[c] = ks5[c] = kh5[c] = make_float4(0.f, 0.f, 0.f, 0.f);
           }
-        }
-      }
-    } else {
-#pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int row = idx0 + r;
-        if (FULL || row < p.A) {
-          const int pr = fastMod(row, Q, p.invQ);
-          qs5[r] = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
-          qh5[r] = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
-          ks5[r] = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
-          kh5[r] = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
-        } else {
-          qs5[r] = qh5[r] = ks5[r] = kh5[r] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
       }
     }
@@ -377,7 +363,13 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
         const float mi = -mean * inv;
         const float n0 = fmaf(v.x, inv, mi), n1 = fmaf(v.y, inv, mi), n2 = fmaf(v.z, inv, mi), n3 = fmaf(v.w, inv, mi);
         float4 qs, qh, ks, kh;
-        if constexpr (C16) {
+        if constexpr (!S5) {
+          const int pr = fastMod(idx0 + r, Q, p.invQ);
+          qs = __ldca(reinterpret_cast<const float4*>(p.qScale + (size_t)pr * 128) + lane);
+          qh = __ldca(reinterpret_cast<const float4*>(p.qShift + (size_t)pr * 128) + lane);
+          ks = __ldca(reinterpret_cast<const float4*>(p.kScale + (size_t)pr * 128) + lane);
+          kh = __ldca(reinterpret_cast<const float4*>(p.kShift + (size_t)pr * 128) + lane);
+        } else if constexpr (C16) {
           qs = u2f4(selU2<NC>(qs5h, c)); qh = bf2f4(selU2<NC>(qh5b, c));
           ks = u2f4(selU2<NC>(ks5h, c)); kh = bf2f4(selU2<NC>(kh5b, c));
         } else {
@@ -585,7 +577,7 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
     if constexpr (FULL) return true;
     else return warpOk ? (idx0 < p.A) : ((idx0 + r) < p.A);
   };
-  float4 gPre[C16 ? 1 : NC], scPre[C16 ? 1 : NC], shPre[C16 ? 1 : NC];
+  float4 gPre[(!S5 || C16) ? 1 : NC], scPre[(!S5 || C16) ? 1 : NC], shPre[(!S5 || C16) ? 1 : NC];
   uint2 gPreH[C16 ? NC : 1], scPreH[C16 ? NC : 1], shPreB[C16 ? NC : 1];
   uint2 aRegB[L::ACT_REG ? RW : 1];
   const int Q = p.q1;
@@ -630,17 +622,6 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
             shPre[c] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
           } else { gPre[c] = scPre[c] = shPre[c] = make_float4(0.f, 0.f, 0.f, 0.f); }
         }
-      }
-    } else {
-#pragma unroll
-      for (int r = 0; r < RW; ++r) {
-        const int row = idx0 + r;
-        if (FULL || row < p.A) {
-          const int pr = fastMod(row, Q, p.invQ);
-          gPre[r]  = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
-          scPre[r] = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
-          shPre[r] = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
-        } else { gPre[r] = scPre[r] = shPre[r] = make_float4(0.f, 0.f, 0.f, 0.f); }
       }
     }
   }
@@ -708,7 +689,12 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
         const float4 dvRaw = u2f4(*reinterpret_cast<const uint2*>(sAtt + srow * L::ATT_STR + lane * 8));
         const int c = ci(r);
         float4 gv, sc, sh;
-        if constexpr (C16) {
+        if constexpr (!S5) {
+          const int pr = fastMod(idx0 + r, Q, p.invQ);
+          gv = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
+          sc = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          sh = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        } else if constexpr (C16) {
           gv = u2f4(selU2<NC>(gPreH, c)); sc = u2f4(selU2<NC>(scPreH, c)); sh = bf2f4(selU2<NC>(shPreB, c));
         } else {
           gv = selF4<NC>(gPre, c); sc = selF4<NC>(scPre, c); sh = selF4<NC>(shPre, c);
@@ -746,7 +732,12 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
         const float4 dv = u2f4(yR[r]);
         const int c = ci(r);
         float4 gv, sc, sh;
-        if constexpr (C16) {
+        if constexpr (!S5) {
+          const int pr = fastMod(idx0 + r, Q, p.invQ);
+          gv = __ldca(reinterpret_cast<const float4*>(p.gate  + (size_t)pr * 128) + lane);
+          sc = __ldca(reinterpret_cast<const float4*>(p.scale + (size_t)pr * 128) + lane);
+          sh = __ldca(reinterpret_cast<const float4*>(p.shift + (size_t)pr * 128) + lane);
+        } else if constexpr (C16) {
           gv = u2f4(selU2<NC>(gPreH, c)); sc = u2f4(selU2<NC>(scPreH, c)); sh = bf2f4(selU2<NC>(shPreB, c));
         } else {
           gv = selF4<NC>(gPre, c); sc = selF4<NC>(scPre, c); sh = selF4<NC>(shPre, c);
