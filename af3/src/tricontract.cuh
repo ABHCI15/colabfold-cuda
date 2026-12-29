@@ -813,7 +813,7 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
   __nv_bfloat16* p16 = (__nv_bfloat16*)p;
 #if LF_TRI_PURE32_I8 && defined(LF_AF3_MAIN_TU)
-  if (trimul_pure32_i8::foldOn && bf16ab && (cd == CUDA_R_16BF) && lfmath::allowApprox() && int8Asked() &&
+  if (trimul_pure32_i8::foldOn && !SCRATCH_NS && bf16ab && (cd == CUDA_R_16BF) && lfmath::allowApprox() && int8Asked() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && trimul_pure32_i8::eligible(ccOf(), np, cs, C)) {
     const size_t p32Bytes = trimul_pure32_i8::scratchBytes(np, C);
     unsigned char* p32Buf = scratch<unsigned char>(trimul_pure32_i8::workKey, p32Bytes);   // (trunkRoom has asked for it already)

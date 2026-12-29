@@ -127,6 +127,7 @@ __device__ __forceinline__ void warp_strided_rhad_quant_h2(
   const half2 hHalf = __float2half2_rn(0.5f);
   const half2 hQtr  = __float2half2_rn(0.25f);
 
+  __syncwarp();  // ensure prior lane-strided staging into wBuf is visible before cross-lane reads
   float amax = 0.f;
   for (int st = 0; st < nSteps; ++st) {
     int k = -1;
