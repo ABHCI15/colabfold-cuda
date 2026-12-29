@@ -4501,7 +4501,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
                  && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !mg::splitting(pair) &&
                  tribg16::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
-          char* tbWork = scratch<char>("grid.tribg16", tribg16::workspaceBytes(n, rows), false);
+          char* tbWork = scratch<char>("grid.tribg16", tribg16::workspaceBytes(n, rows));
           if (tribg16::launch(qkvgOut, bias, stride, gathered, n, r0, rows, scale, tbWork, STREAM)) {
             CK(cudaGetLastError());
           } else {

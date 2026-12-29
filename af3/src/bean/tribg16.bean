@@ -14,7 +14,7 @@
 //       r_K[r, h, kb]      = max_{j} ||K[r, h, kb*16 + j] - K_bar[r, h, kb]||_2
 //       Q_bar[r, h, qb]    = mean_{q in qb} Q[r, h, q]
 //       r_Q[r, h, qb]      = max_{q in qb} ||Q[r, h, q] - Q_bar[r, h, qb]||_2
-//   - Shift-invariant adaptive tile selector (with linear Cauchy-Schwarz cross-terms):
+//   - Adaptive tile selector (threshold tracks a uniform shift of selector scores):
 //       S_sel(qb, kb)      = B_tile[qb, kb] + scale * (dot(Q_bar, K_bar) + r_Q * r_K
 //                              + 0.25 * (||Q_bar||_2 * r_K + r_Q * ||K_bar||_2))
 //       T_thr(qb)          = mean(S_sel) + c3 * log1p(max(S_sel) - mean(S_sel))   (c3 = 0.25)

@@ -81,17 +81,30 @@ __global__ void __launch_bounds__(128) tribg16BiasWeightsK(
 
   if (tid < 16) {
     float mx = -1e30f;
+    int anyNan = 0;
     for (int j = 0; j < 16; ++j) {
-      if (kb * BK + j < n) mx = fmaxf(mx, sSum[0][j]);
+      if (kb * BK + j < n) {
+        float v = sSum[0][j];
+        if (isnan(v) || (isinf(v) && v > 0.f)) anyNan = 1;
+        else mx = fmaxf(mx, v);
+      }
     }
-    sSum[1][tid] = (k < n) ? expf(sSum[0][tid] - mx) : 0.f;
+    sBad[0][tid] = anyNan;
+    sSum[1][tid] = (k < n) ? (anyNan ? NAN : expf(sSum[0][tid] - mx)) : 0.f;
   }
   __syncthreads();
 
   if (tid < 16) {
+    const int anyNan = sBad[0][tid];
     float denom = 0.f;
     for (int j = 0; j < 16; ++j) denom += sSum[1][j];
-    float w = (k < n && denom > 0.f) ? (sSum[1][tid] / denom) : 0.f;
+    const int kcnt = min(BK, n - kb * BK);
+    float w = 0.f;
+    if (k < n) {
+      if (anyNan || !isfinite(denom)) w = NAN;
+      else if (denom > 0.f) w = sSum[1][tid] / denom;
+      else w = 1.f / (float)kcnt;
+    }
     wBm[((size_t)h * nk16 + kb) * 16 + tid] = w;
   }
 }
