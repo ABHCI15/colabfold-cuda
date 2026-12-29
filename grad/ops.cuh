@@ -803,19 +803,25 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
 #endif
 }
 #ifndef GRAD_F64
-// the same with q, k, v in bf16 (a module on bf16 storage): the flash kernels read them as they are; without flash
-// they are widened to float for the bmm path
-__global__ void narrowColsK(const float* x, bf* y, int ld, size_t rows, int C) {   // y[r, 0:C] = x[r, 0:C]
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) { size_t i = (t / C) * ld + t % C; y[i] = __float2bfloat16(x[i]); }
+// Flash reads strided BF16 views directly. For bmm, stage just the active columns in dense float rows.
+// A key or value pointer can start partway through packed QKV, so rows * ld would cross the last row.
+__global__ void narrowColsK(const float* x, bf* y, int ld, size_t rows, int C) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C) y[(t / C) * ld + t % C] = __float2bfloat16(x[t]);
+}
+__global__ void widenColsK(const bf* x, float* y, int ld, size_t rows, int C) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C) y[t] = __bfloat162float(x[(t / C) * ld + t % C]);
 }
 __global__ void bfToFK(const bf* x, float* y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __bfloat162float(x[t]);
 }
-inline float* widen(const bf* x, size_t n) {
+inline float* widenCols(const bf* x, int ld, size_t rows, int C) {
+  const size_t n = rows * C;
   float* y = ARENA.get(n);
-  bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n);
+  if (ld == C) bfToFK<<<blocks(n), 256, 0, STREAM>>>(x, y, n);
+  else widenColsK<<<blocks(n), 256, 0, STREAM>>>(x, y, ld, rows, C);
   return y;
 }
 template <class OT>   // (o float, or bf16 for a module that keeps it so)
@@ -823,11 +829,13 @@ inline void sdpaForwardBf(const Sdpa& a, const bf* q, int ldq, const bf* k, int 
                           int ldo, float* lse) {
   if (FLASH && flash::supported(a.D)) { flash::runForwardBfIn(a, q, ldq, k, ldk, v, ldv, o, ldo, lse); return; }
   Scratch scratch;
+  const int HD = a.H * a.D;
+  const size_t nq = (size_t)a.B * a.Q, nk = (size_t)a.B * a.K;
   float* of;
-  if constexpr (sizeof(OT) == 2) of = ARENA.get((size_t)a.B * a.Q * ldo); else of = o;
-  sdpaForward(a, widen(q, (size_t)a.B * a.Q * ldq), ldq, widen(k, (size_t)a.B * a.K * ldk), ldk,
-              widen(v, (size_t)a.B * a.K * ldv), ldv, of, ldo, lse);
-  if constexpr (sizeof(OT) == 2) narrowColsK<<<blocks((size_t)a.B * a.Q * a.H * a.D), 256, 0, STREAM>>>(of, o, ldo, (size_t)a.B * a.Q, a.H * a.D);
+  if constexpr (sizeof(OT) == 2) of = ARENA.get(nq * HD); else of = o;
+  sdpaForward(a, widenCols(q, ldq, nq, HD), HD, widenCols(k, ldk, nk, HD), HD,
+              widenCols(v, ldv, nk, HD), HD, of, sizeof(OT) == 2 ? HD : ldo, lse);
+  if constexpr (sizeof(OT) == 2) narrowColsK<<<blocks(nq * HD), 256, 0, STREAM>>>(of, o, ldo, nq, HD);
 }
 template <class DKV, class DOT>   // (dk, dv in bf16 for a module whose projections consume them so; dq is float, its
                                   // atomics'; dO float or bf16 - bf16 needs the row term DiIn formed by the caller)
@@ -853,17 +861,19 @@ inline void sdpaBackwardBf(const Sdpa& a, const bf* q, int ldq, const bf* k, int
     if (fx.dq && dqOut) flash::narrowDqK<<<blocks((size_t)a.B * Q * H * D), 256, 0, STREAM>>>(dq, lddq, dqOut, ldqOut, H * D, (size_t)a.B * Q);
     return;
   }
+  const int HD = H * D;
+  const size_t nq = (size_t)a.B * Q, nk = (size_t)a.B * a.K;
   const float* dOf;
-  if constexpr (sizeof(DOT) == 2) dOf = widen(dO, (size_t)a.B * a.Q * lddo); else dOf = dO;
+  if constexpr (sizeof(DOT) == 2) { dOf = widenCols(dO, lddo, nq, HD); lddo = HD; }
+  else dOf = dO;
+  const float *qf = widenCols(q, ldq, nq, HD), *kf = widenCols(k, ldk, nk, HD), *vf = widenCols(v, ldv, nk, HD);
   if constexpr (sizeof(DKV) == 4) {
-    sdpaBackward(a, widen(q, (size_t)a.B * a.Q * ldq), ldq, widen(k, (size_t)a.B * a.K * ldk), ldk,
-                 widen(v, (size_t)a.B * a.K * ldv), ldv, dOf, lddo, dq, lddq, dk, lddk, dv, lddv);
-  } else {   // the bmm path writes float: dk, dv through a float copy at the same leading dimensions
-    float *fk = ARENA.get((size_t)a.B * a.K * lddk), *fv = ARENA.get((size_t)a.B * a.K * lddv);
-    sdpaBackward(a, widen(q, (size_t)a.B * a.Q * ldq), ldq, widen(k, (size_t)a.B * a.K * ldk), ldk,
-                 widen(v, (size_t)a.B * a.K * ldv), ldv, dOf, lddo, dq, lddq, fk, lddk, fv, lddv);
-    narrowColsK<<<blocks((size_t)a.B * a.K * a.H * a.D), 256, 0, STREAM>>>(fk, dk, lddk, (size_t)a.B * a.K, a.H * a.D);
-    narrowColsK<<<blocks((size_t)a.B * a.K * a.H * a.D), 256, 0, STREAM>>>(fv, dv, lddv, (size_t)a.B * a.K, a.H * a.D);
+    sdpaBackward(a, qf, HD, kf, HD, vf, HD, dOf, lddo, dq, lddq, dk, lddk, dv, lddv);
+  } else {
+    float *fk = ARENA.get(nk * HD), *fv = ARENA.get(nk * HD);
+    sdpaBackward(a, qf, HD, kf, HD, vf, HD, dOf, lddo, dq, lddq, fk, HD, fv, HD);
+    narrowColsK<<<blocks(nk * HD), 256, 0, STREAM>>>(fk, dk, lddk, nk, HD);
+    narrowColsK<<<blocks(nk * HD), 256, 0, STREAM>>>(fv, dv, lddv, nk, HD);
   }
   if (dqOut) flash::narrowDqK<<<blocks((size_t)a.B * a.Q * H * D), 256, 0, STREAM>>>(dq, lddq, dqOut, ldqOut, H * D, (size_t)a.B * a.Q);
 }
@@ -949,6 +959,7 @@ __global__ void packRolesK(real* W, const real* w0, const real* w1, const real* 
   if (t >= (size_t)C * roles * HD) return;
   int j = t % HD; size_t r = t / HD; int role = r % roles; int c = (int)(r / roles);
   const real* src[4] = {w0, w1, w2, w3};
+  if (back && !src[role]) return;   // weights may be frozen independently
   real* x = (real*)src[role] + (size_t)c * HD + j;
   if (back) *x += W[t]; else W[t] = *x;
 }
@@ -1154,7 +1165,7 @@ inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, co
                    dq, HD, dqb + HD, P, dqb + 2 * HD, P, nullptr, HD, s.lse, Di, dqb, P);
   }
   if (a.gating && !gateSummed) colSumBf(a.bg.g, dqb + 3 * HD, rows, HD, P);
-  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+  if (a.wq.g || a.wk.g || a.wv.g || (a.gating && a.wg.g)) {
     real* dW = ARENA.get((size_t)a.C * P);
     mmATBf(xb, dqb, dW, (int)rows, a.C, P, 0.f);
     packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
@@ -1214,7 +1225,7 @@ inline void attnBackward(Attention& a, const AttnSave& s, const real* mask, cons
   else GK(cudaMemcpyAsync(dO, dog, rows * HD * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   sdpaBackward(af2Sdpa(a, B, Q, mask, nb, dnb), s.qkvg, P, s.qkvg + HD, P, s.qkvg + 2 * HD, P, dO, HD,
                dqkvg, P, dqkvg + HD, P, dqkvg + 2 * HD, P, false, false, false, s.o, HD, s.lse);
-  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+  if (a.wq.g || a.wk.g || a.wv.g || (a.gating && a.wg.g)) {
     real* dW = ARENA.get((size_t)a.C * P);
     mmAT(s.x, dqkvg, dW, (int)rows, a.C, P, 0.f);
     packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
