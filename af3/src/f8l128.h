@@ -9,6 +9,14 @@
 #ifndef LF_F8L128_SM12
 #define LF_F8L128_SM12 1
 #endif
+// Opt-in 1-CTA/SM RR=4 (512 threads = 16 warps/SM, 64 KB SMEM, 0 B spills, 0-ULP bit-exact):
+// halves Bias reads (16 KB shared across 4 rows vs 2) and cuts cp.async issue count 6 -> 4/thread.
+#ifndef LF_F8L128_RR4_SM12
+#define LF_F8L128_RR4_SM12 0
+#endif
+#ifndef LF_F8L128_RR4_MIN_N
+#define LF_F8L128_RR4_MIN_N 500
+#endif
 #ifndef LF_F8L128_SM89
 #define LF_F8L128_SM89 1
 #endif
@@ -42,5 +50,22 @@ void launchLines(bool spec, const half* q, const uint8_t* K8, const uint8_t* Vt8
 void launchGrid(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                 const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
                 int sw, bool qgPack, cudaStream_t stream);
+#if LF_F8L128_SM12 && LF_F8L128_RR4_SM12
+constexpr int RR4 = 4;
+constexpr size_t STAGE_RR4 = (size_t)RR4 * (BK * 32 + 32 * BK) + (size_t)BQ * LDB * 2;  // 32,768 B
+constexpr size_t SMEM_RR4 = 2 * STAGE_RR4;                                               // 65,536 B (1 CTA/SM)
+static_assert(SMEM_RR4 == 65536 && SMEM_RR4 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS * RR4 * 16 * (32 * 4 + 32) <= SMEM_RR4, "epilogue Es fits stages");
+
+bool readyRR4();
+
+void launchLinesRR4(bool spec, const half* q, const uint8_t* K8, const uint8_t* Vt8, const half* bias,
+                    int biasStride, half* out, int n, int NK, int heads, size_t rows, int sw,
+                    cudaStream_t stream);
+
+void launchGridRR4(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+                   const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
+                   int sw, bool qgPack, cudaStream_t stream);
+#endif
 }  // namespace f8l128
 #endif
