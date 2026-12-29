@@ -1426,8 +1426,21 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
       }
       const uint2 out2 = lanes4x4(tig, e[0] | (e[1] << 16), e[2] | (e[3] << 16));
       if (on) {
-        *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
-                                  + (size_t)i * p.outPosStride + h * 32 + tig * 8) = out2;
+#ifndef LF_FL8_OUT_L2LAST
+#define LF_FL8_OUT_L2LAST 0
+#endif
+        uint2* outPtr = reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(p.out) + (size_t)(row0 + wg) * p.outRowStride
+                                                 + (size_t)i * p.outPosStride + h * 32 + tig * 8);
+#if LF_FL8_OUT_L2LAST && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        {
+          uint64_t outPol;
+          asm("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;\n" : "=l"(outPol));
+          asm volatile("st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1, %2}, %3;\n"
+                       :: "l"(outPtr), "r"(out2.x), "r"(out2.y), "l"(outPol) : "memory");
+        }
+#else
+        *outPtr = out2;
+#endif
         const uint32_t ao[4] = { acc.o[side], acc.o[2 + side], acc.o[4 + side], acc.o[6 + side] };
         bad |= expCarry2_4(acc.sideMax(ao, side));
         if (!isfinite(inv)) bad |= 0x80008000u;
