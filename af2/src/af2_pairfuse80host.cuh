@@ -107,7 +107,10 @@ inline bool ensureReady(int bridge = 0) {
 #endif
   }
   if (st != 1) return false;
-  if (!bridge || isAmpere() || (bridge == 1 && LF_AF2_PAIRFUSE80_SM89_GIN && ccOf() == 89)) return true;
+  if (!bridge || isAmpere()) return true;
+  // A requested extension must pass its own native-code and retry gates,
+  // even if this build also enables the older Ada Tout -> Gin switch.
+  if (bridge == 1 && LF_AF2_PAIRFUSE80_SM89_GIN && !((LF_AF2_PAIRFUSE80_EXT) & 1) && ccOf() == 89) return true;
 #if LF_AF2_PAIRFUSE80_EXT
   // Keep the retry and held-precision passes on their original path.
   return (state.extra & bridge) && FAST && proc().noFp8 && !proc().f32 && !fp8Tensor() && !fp8Attn() &&
@@ -145,6 +148,7 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
   launchToutTin(prod, cnScale, cnOffset, woutt, obOut, t2, pair, FUSE_TIN.mask,
                 FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, FUSE_TIN.WtIn, FUSE_TIN.biasIn,
                 aIn, bIn, n, np, cs, STREAM);
+  CK(cudaGetLastError());
   FUSE_TIN.done = true;
   FUSE_TIN.a = aIn;
   FUSE_TIN.b = bIn;
@@ -178,6 +182,7 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
   launchToutGin(prod, cnScale, cnOffset, woutt, obOut, t2In, pair,
                 FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb, FUSE_GIN.qb,
                 qkvg, bias, n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, STREAM);
+  CK(cudaGetLastError());
   FUSE_GIN.done = true;
   return true;
 #else
@@ -195,6 +200,7 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
                 FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
                 FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,
                 qkvgCol, biasCol, n, heads, stride, FUSE_GOUT_GIN.swapBias, STREAM);
+  CK(cudaGetLastError());
   FUSE_GOUT_GIN.done = true;
   FUSE_GOUT_GIN.out = qkvgCol;
   FUSE_GOUT_GIN.bias = biasCol;
@@ -218,6 +224,7 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
                   FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
                   W1t, FUSE_TRANS.b1, FUSE_TRANS.W2, FUSE_TRANS.b2,
                   n, r0Chunk, rowsChunk, FUSE_TRANS.I, STREAM);
+  CK(cudaGetLastError());
   FUSE_TRANS.doneRows += rowsChunk * (size_t)n;
   return true;
 #else
