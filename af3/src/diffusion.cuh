@@ -124,6 +124,11 @@ __global__ void baseplusK(const float* __restrict__ base, const float* __restric
   int c = (int)(t % C); size_t si = t / C; int s = (int)(si / n), i = (int)(si % n);
   out[t] = base[(size_t)i * C + c] + v[(size_t)s * C + c];
 }
+// (a thread takes four channels where the kernel's own test lets it, so a quarter of the blocks: three in four came up only to leave. AVERAGE)
+inline void basePlus(const float* base, const float* v, float* out, int S, int n, int C) {
+  const bool by4 = (C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0;
+  baseplusK<<<blocks((size_t)S * n * (by4 ? C >> 2 : C)), 256, 0, STREAM>>>(base, v, out, S, n, C);
+}
 inline void setNoise(float noiseLevel) {
   static LF_TLS float* pinned = nullptr;
   if (!noiseParams) { noiseParams = dalloc(4); CK(cudaMallocHost(&pinned, 16)); }
@@ -439,7 +444,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
   float* proj = scratch<float>("dc.noiseproj", Cs);
   linear<float, float>(en, proj, 1, (int)nc, Cs, P + ".noiseEmbeddingInitialProjection");
   float* single = scratch<float>("dc.single", (size_t)n * Cs);
-  baseplusK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, single, 1, n, Cs);
+  basePlus(DCACHE.singleBase, proj, single, 1, n, Cs);
   for (int k = 0; k < 2; ++k) plainTransition(single, n, Cs, 2, P + ".singleTransitions." + std::to_string(k));
   singleFinalNorm(single, n);
   return { single, DCACHE.pair };
@@ -8117,7 +8122,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   size_t rows = (size_t)S * n;
   f.preSingle = scratch<float>("pre.single", rows * Cs);
   f.preSnProj = scratch<float>("pre.snProj", rows * perToken);
-  baseplusK<<<blocks(rows * Cs), 256, 0, STREAM>>>(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
+  basePlus(DCACHE.singleBase, proj, f.preSingle, S, n, Cs);
   const auto [af3OwnPre, af3OrOb0Pre] = preDialectAllow();
   (void)af3OwnPre;
   static const int preCondF16Env = -1;
