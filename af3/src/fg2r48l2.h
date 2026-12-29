@@ -56,6 +56,9 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
 #ifndef LF_TOK_PACK_SM89
 #define LF_TOK_PACK_SM89 1
 #endif
+#ifndef LF_TOK_PACK12_HI_SM12
+#define LF_TOK_PACK12_HI_SM12 1  // 1: enable fg2r48l2 PACK on high-SM sm_120 (sms >= 170) when packed takes fewer waves
+#endif
 #if LF_TOK_PACK12
 // the packed form (fg2r48K's PACK): one pair of K, V stages for each of two (head, sample) pairs, one bias stage: 48 KB, two blocks an SM
 constexpr size_t PACK_SMEM = 8 * KV_BYTES + (size_t)BQ * BK * 2;
