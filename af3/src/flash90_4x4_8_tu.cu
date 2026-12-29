@@ -644,7 +644,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_spSelK(const __grid_consta
 // X85/X114/X120: 8-bit (E4M3 Q/K, FP16 V/Bias or PV8T E4M3 V^T or packed 16 KiB K8+V8T) R=4 rows x TQ=4 query tiles.
 // When QWG=true (V8T>0), quads assign 1 query tile per WG across 4 rows, holding 8 bias words in registers and preserving fused PV + next QK overlap.
 #ifndef LF_FL8_BAL_APPROX
-#define LF_FL8_BAL_APPROX 2   // --approx: items of four and three query tiles dealt evenly over the blocks. 0 round robin, 1 up to 448 tokens, 2 every length
+#define LF_FL8_BAL_APPROX 1   // --approx: items of four and three query tiles dealt evenly over the blocks. 0 round robin, 1 up to 448 tokens, 2 every length
 #endif
 #ifndef LF_FL_SP_DYN
 #define LF_FL_SP_DYN 1   // sparse launches claim items by an atomic ticket (BalSched::ticket, zeroed per launch)
@@ -2021,7 +2021,7 @@ static void run8_4x4(const Params& p, int sms, bool useRh, bool gatherE8, cudaSt
   }
 #endif
   // (CODEX: the even deal was worked out for --approx up to 448 tokens and never read. 400 tokens on 132 SMs: 25 query tiles on the
-  //  busiest block, 22 with it; other lengths with items of three query tiles 1 to 3% fewer.)
+  //  busiest block, 22 with it. Longer inputs have 1 to 3% to gain on that block, and nothing showed in the time.)
   if (LF_FL8_BAL_APPROX && useApprox && !usePair8) {
     const int kvfSaved = bal.kvFirst;
     if (LF_FL8_BAL_APPROX > 1 && !balOn) bal = computeBalSched(p.n, p.items, grid);
