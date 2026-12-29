@@ -1,7 +1,7 @@
 // sparsegrid80_s32_tu.cu - Standalone TU for CuBeans-evolved sm_86 4-CTA/SM Wide Sparse Grid Attention
 // and register-only 4-lane Q/K pooler + 4-QB-tiled warp-bsearch Top-K selector.
 //
-// Gated strictly behind LF_SPARSE_GRID80_WIDE_S32 (default 0: compiles to empty stubs when off).
+// Gated strictly behind LF_SPARSE_GRID80_WIDE_S32 (3 by default: 0 compiles to empty stubs).
 // Bean v0.5.3 spec: af3/src/bean/sg80_wide_s32.bean
 
 #include "sparsegrid80.h"
@@ -892,7 +892,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
     return cached > 0;
   }
 
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80 || cc == 86);
+  const bool ccOk = (cc == 80 || cc == 86);
   if (!ccOk) {
     gDevMode[dev].store(0, std::memory_order_release);
     gTls = { dev, cc, 0 };

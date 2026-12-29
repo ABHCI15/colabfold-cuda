@@ -4745,7 +4745,7 @@ bool wideReady() {
   static thread_local int cachedDev = -1, cachedState = -1;
   if (cachedDev == dev && cachedState >= 0) return cachedState != 0;
   const int cc = major * 10 + minor;
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80 || cc == 86);
+  const bool ccOk = (cc == 80 || cc == 86);
   if (!ccOk) {
     cachedDev = dev; cachedState = 0;
     return false;
@@ -4809,7 +4809,7 @@ bool wideReady() {
     return false;
   }
   const int cc = major * 10 + minor;
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80);
+  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86) : (cc == 80);
   if (!ccOk || (size_t)maxSmemOptIn < WIDE_SMEM_BYTES || (size_t)perSm < 2 * WIDE_SMEM_BYTES) {
     state = 0;
     return false;
@@ -4892,7 +4892,7 @@ bool wideAdaptReady() {
     return false;
   }
   const int cc = major * 10 + minor;
-  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80);
+  const bool ccOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc == 80 || cc == 86) : (cc == 80);
   if (!ccOk || (size_t)maxSmemOptIn < WIDE_SMEM_BYTES || (size_t)perSm < 2 * WIDE_SMEM_BYTES) {
     if (dev < 64) devState[dev].store(0, std::memory_order_release);
     return false;
