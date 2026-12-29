@@ -19,6 +19,15 @@
 #ifndef LF_DIFF_QKV_MC_I8_MIN_N
 #define LF_DIFF_QKV_MC_I8_MIN_N 256
 #endif
+// Fewer samples do not pay for the per-sample means: on an L40S one sample costs OpenBind-0's diffusion +16% at 400 tokens and
+// +4% at 1,000, five samples save 10% at 1,000.
+#ifndef LF_DIFF_QKV_MC_I8_MIN_NS
+#define LF_DIFF_QKV_MC_I8_MIN_NS 5
+#endif
+// Ampere stays on its own kernels: an A100's diffusion was 8 to 14% slower at 400 to 1,400 tokens.
+#ifndef LF_DIFF_QKV_MC_I8_AMPERE
+#define LF_DIFF_QKV_MC_I8_AMPERE 0
+#endif
 
 namespace diff_qkv_mc_i8 {
 
@@ -683,8 +692,8 @@ bool ready(int cc) {
 
 bool eligible(int cc, int ns, int nTok, int C, int N_out, int ldW, int ldY) {
 #if LF_DIFF_QKV_MC_I8
-  if (cc != 80 && cc != 86 && cc != 87 && cc != 89) return false;
-  if (ns < 1 || ns > 65535 || nTok < 1 || nTok < LF_DIFF_QKV_MC_I8_MIN_N) return false;
+  if (cc != 89 && !(LF_DIFF_QKV_MC_I8_AMPERE && (cc == 80 || cc == 86 || cc == 87))) return false;
+  if (ns < 1 || ns < LF_DIFF_QKV_MC_I8_MIN_NS || ns > 65535 || nTok < 1 || nTok < LF_DIFF_QKV_MC_I8_MIN_N) return false;
   // Both the sample grid and the grouped tile grid must fit. The latter
   // also flattens its CTAs into a signed int in the kernel.
   const size_t rows = (size_t)ns * nTok;
