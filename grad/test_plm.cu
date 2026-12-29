@@ -1,13 +1,15 @@
-// The language-model towers' training graph (grad/plm.cuh), two ways:
+// The language-model tower training graph (grad/plm.cuh), three ways
 //   1. its float32 forward against plm's own esmcTower on the same bundle (the inference port the page and
 //      ESMFold2 run), every layer: the conventions - norms, RoPE, the chain mask, the residual scale - are the port's;
 //   2. (-DGRAD_F64) its backward against central differences of its own forward (gradcheck.cuh): ESM-C's blocks
 //      and a randomly initialised sequence head with the masked-LM cross entropy, and an ESM2-shaped tower (biases,
 //      GELU, no q/k norms, embedding scale, tied embedding and decoder).
+//   3. --bf16 compares random towers against the same weights in FP32, with no bundle.
 //
 //   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-plm grad/test_plm.cu -lcublas -lcublasLt -ldl -lcurand
 //   nvcc ... -DGRAD_F64 -o grad/test-plm-f64 ...
 //   grad/test-plm [--bundle=model-esmc-600m-f32] [--rows=67]
+//   grad/test-plm --bf16 [--seeds=3] [--rows=67]
 #include "../plm/esmc.cuh"
 #include "cli.h"
 #include "gradcheck.cuh"
@@ -120,13 +122,179 @@ static void adapters(g::plm::Tower& t) {
 }
 #endif
 
+#ifndef GRAD_F64
+static int checkLoraMask() {
+  g::Scratch scratch;
+  const auto check = [](int rows, int K, int offset, int maskOffset) {
+    const int n = rows * K;
+    std::vector<g::bf> x(n), y(n);
+    std::vector<unsigned char> keep(n);
+    for (int i = 0; i < n; ++i) { x[i] = __float2bfloat16(i + 1.f); keep[i] = i % 3 != 0; }
+    auto* src = g::bfGet(n + offset) + offset;
+    auto* mask = reinterpret_cast<unsigned char*>(g::ARENA.get((n + maskOffset + 3) / 4)) + maskOffset;
+    CK(cudaMemcpy(src, x.data(), n * sizeof(g::bf), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(mask, keep.data(), n, cudaMemcpyHostToDevice));
+    const auto* dst = g::plm::LoraSave{}.masked(src, mask, rows, K, 0.5f);
+    CK(cudaMemcpy(y.data(), dst, n * sizeof(g::bf), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i)
+      if (__bfloat162float(y[i]) != (keep[i] ? 2.f * (i + 1) : 0.f)) return false;
+    return true;
+  };
+  bool ok = check(1, 3, 0, 0) && check(2, 9, 0, 0) && check(2, 8, 1, 0) &&
+            check(2, 8, 0, 1) && check(2, 8, 0, 0);
+  printf("LoRA BF16 dropout, short rows, tails and alignment %s\n", ok ? "PASS" : "FAIL");
+  return !ok;
+}
+
+// Alternating signs give unit variance and dy orthogonal to both 1 and x, so dx = dy.
+static int checkWideNorm() {
+  g::Scratch scratch;
+  constexpr int C = 5120, R = 9, n = R * C;
+  g::LayerNorm ln;
+  ln.C = C; ln.eps = 0;
+  std::vector<float> x(n), dy(n), dg(C), db(C);
+  for (int i = 0; i < n; ++i) {
+    x[i] = i & 1 ? -1 : 1;
+    dy[i] = (i & 2 ? -1 : 1) * (1 + i / C);
+    dg[i % C] += dy[i] * x[i]; db[i % C] += dy[i];
+  }
+  float *src = g::ARENA.get(n), *d = g::ARENA.get(n), *dx = g::ARENA.get(n);
+  CK(cudaMemcpy(src, x.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d, dy.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+  auto save = g::lnForward(ln, src, g::ARENA.get(n), R);
+  const bool fixed = g::DETERMINISTIC;
+  bool ok = true;
+  for (bool deterministic : {false, true}) for (bool frozen : {false, true}) {
+    g::setDeterministic(deterministic);
+    ln.g.g = frozen ? nullptr : g::ARENA.get(C);
+    ln.b.g = frozen ? nullptr : g::ARENA.get(C);
+    if (!frozen) {
+      CK(cudaMemsetAsync(ln.g.g, 0, C * sizeof(float), g::STREAM));
+      CK(cudaMemsetAsync(ln.b.g, 0, C * sizeof(float), g::STREAM));
+    }
+    g::lnBackward(ln, save, d, dx, R, false);
+    ok &= g::host(dx, n) == dy;
+    if (!frozen) ok &= g::host(ln.g.g, C) == dg && g::host(ln.b.g, C) == db;
+  }
+  g::setDeterministic(fixed);
+  printf("LayerNorm C=%d, frozen and trainable, float and fixed sums %s\n", C, ok ? "PASS" : "FAIL");
+  return !ok;
+}
+
+// Use the same random parameters and inputs in both arms. The 480-wide Q/K case
+// deliberately misses the fused head shape and requests compact norm saves.
+static int compareBfTower(int R, const std::vector<int>& ids, const std::vector<int>& seq,
+                          bool esm2, int width, int seeds) {
+  g::plm::Tower t;
+  auto& c = t.cfg;
+  c.C = width; c.D = width == 480 ? 24 : 64; c.H = width / c.D;
+  c.F = 2 * width; c.layers = 2; c.vocab = 33;
+  c.swiglu = c.qkNorm = !esm2; c.bias = c.finalOffset = esm2;
+  c.embedScale = esm2 ? 0.88f : 1.f; c.residual = esm2 ? 1.f : 0.9f;
+  t.head.present = true;
+  g::plm::allocTower(t);
+  const bool compact = !esm2 && width == 480;
+  t.head.ln.saveBf = t.final.saveBf = compact;
+  for (auto& b : t.blocks) b.qn.saveBf = b.kn.saveBf = compact;
+
+  std::vector<int> target(R, -1);
+  int count = 0;
+  for (int r = 0; r < R; r += 3) { target[r] = (ids[r] * 7 + 3) % c.vocab; ++count; }
+  int *dIds = upInts(ids), *dSeq = upInts(seq), *dTarget = upInts(target);
+  const size_t n = (size_t)R * width;
+  float* dout;
+  CK(cudaMalloc(&dout, n * sizeof(float)));
+  g::plm::Run run;
+  const bool flash = g::FLASH, fixed = g::DETERMINISTIC, bf = g::BF16, tf = g::TF32;
+  g::setTf32(false);
+  g::setDeterministic(compact);
+  struct Result {
+    double loss;
+    std::vector<float> out, dhead, gradients;
+  };
+  int failed = 0;
+  auto evaluate = [&](bool useBf) {
+    g::setBf16(useBf);
+    g::FLASH = useBf && flash;
+    g::ARENA.reset();
+    t.params.zeroGrad();
+    g::plm::towerForward(t, run, dIds, dSeq, nullptr, R);
+    if (run.finalSave.x != run.xs.back() || run.finalSave.mean != run.finalMean || run.finalSave.rstd != run.finalRstd) {
+      fprintf(stderr, "Final norm lost the caller's saved statistics\n");
+      ++failed;
+    }
+    Result result;
+    result.out = g::host(run.out, n);
+    result.loss = g::plm::headLoss(t, run.out, dTarget, count, dout, R);
+    result.dhead = g::host(dout, n);
+    g::plm::towerBackward(t, run, dout, dIds, dSeq, nullptr);
+    result.gradients.reserve(t.params.count());
+    for (const auto* p : t.params.all) {
+      auto grad = g::host(p->g, p->n);
+      result.gradients.insert(result.gradients.end(), grad.begin(), grad.end());
+    }
+    return result;
+  };
+  for (int i = 0; i < seeds; ++i) {
+    const unsigned seed = 1u + (unsigned)i;
+    randomise(t.params, seed, 0.55 / std::sqrt((double)width));
+    const auto ref = evaluate(false);
+    const auto got = evaluate(true);
+    const double errY = g::relRms(got.out, ref.out), errD = g::relRms(got.dhead, ref.dhead);
+    const double errG = g::relRms(got.gradients, ref.gradients);
+    const double errL = std::abs(got.loss - ref.loss) / std::max(1.0, std::abs(ref.loss));
+    const bool ok = errY <= 0.03 && errL <= 0.03 && errD <= 0.03 && errG <= 0.04;
+    printf("%s C=%d D=%d seed=%u BF16 vs FP32 loss %.6g/%.6g relRMS out %.3g head-grad %.3g params %.3g %s\n",
+           esm2 ? "ESM2" : "ESM-C", width, c.D, seed, got.loss, ref.loss, errY, errD, errG, ok ? "PASS" : "FAIL");
+    if (!ok) ++failed;
+  }
+  if (esm2 && width == 128) {
+    // The trainer uses (out, in) matrices. Freezing just fc1.weight must leave its bias gradient intact.
+    auto b = t.blocks.back();
+    b.qkv.trans = b.out.trans = b.fc1.trans = b.fc2.trans = true;
+    auto biasGrad = [&]() {
+      g::ARENA.reset();
+      t.params.zeroGrad();
+      auto sd = g::plm::towerSdpa(c, R, dSeq);
+      auto* cs = g::plm::ropeTable(R, c.D, nullptr, c.ropeBase);
+      auto s = g::plm::blockForward(c, b, run.xs.front(), nullptr, R, sd, cs);
+      g::plm::blockBackward(c, b, s, dout, g::ARENA.get(n), R, sd);
+      return g::host(b.fc1.b.g, b.fc1.N);
+    };
+    g::setDeterministic(true);
+    const auto ref = biasGrad();
+    b.fc1.w.g = nullptr;
+    const auto got = biasGrad();
+    bool ok = ref == got && std::any_of(ref.begin(), ref.end(), [](float v) { return v != 0; });
+    printf("ESM2 BF16 fc1 bias gradient with frozen weight %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) ++failed;
+  }
+  g::FLASH = flash;
+  g::setTf32(tf); g::setBf16(bf); g::setDeterministic(fixed);
+  g::ARENA.reset();
+  for (auto* p : t.params.all) { CK(cudaFree(p->w)); CK(cudaFree(p->g)); }
+  for (float* p : run.xs) CK(cudaFree(p));
+  CK(cudaFree(run.out)); CK(cudaFree(run.finalMean)); CK(cudaFree(run.finalRstd));
+  CK(cudaFree(dout)); CK(cudaFree(dIds)); CK(cudaFree(dSeq)); CK(cudaFree(dTarget));
+  return failed;
+}
+#endif
+
 int main(int argc, char** argv) {
   std::string bundle = "model-esmc-600m-f32";
   int R = 67;
+#ifndef GRAD_F64
+  bool bfTest = false;
+  int seeds = 3;
+#endif
   for (int i = 1; i < argc; ++i) {
     const char* a = argv[i];
     if (auto v = g::cli::value(a, "--bundle")) bundle = g::cli::path(a, v);
     else if (auto v = g::cli::value(a, "--rows")) R = g::cli::count(a, v);
+#ifndef GRAD_F64
+    else if (!strcmp(a, "--bf16")) bfTest = true;
+    else if (auto v = g::cli::value(a, "--seeds")) seeds = g::cli::count(a, v);
+#endif
     else g::cli::unknown(a);
   }
   if (R < 4) g::cli::refuse("--rows", "need a start and end token for each of two chains");
@@ -134,13 +302,22 @@ int main(int argc, char** argv) {
   g::STREAM = STREAM;
   g::init();
   int failed = 0;
-  // Keep two complete chains even on short inputs.
-  int split = R >= 42 ? 40 : R / 2;
+  // Keep the original split for the default input and a valid pair of chains for shorter ones.
+  const int split = R >= 42 ? 40 : R / 2;
   std::vector<int> ids(R), seq(R);
   for (int r = 0; r < R; ++r) { ids[r] = 4 + (r % 20 * 13 + 5) % 20; seq[r] = r < split ? 0 : 1; }
   ids[0] = 0; ids[split - 1] = 2; ids[split] = 0; ids[R - 1] = 2;
 
 #ifndef GRAD_F64
+  if (bfTest) {
+    if (seeds < 1) { fprintf(stderr, "Need at least one seed\n"); return 2; }
+    failed += checkLoraMask();
+    failed += checkWideNorm();
+    for (int width : {128, 480}) for (bool esm2 : {false, true})
+      failed += compareBfTower(R, ids, seq, esm2, width, seeds);
+    printf("BF16 paired comparisons failed %d checks\n", failed);
+    return failed ? 1 : 0;
+  }
   // ---- 1. the forward against plm's esmcTower
   M.loadBundle(bundle, "c");
   int layers = 0;

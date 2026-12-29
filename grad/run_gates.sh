@@ -27,7 +27,7 @@ NV=(nvcc -std=c++17 "-arch=sm_$SM" ${DEFS[@]+"${DEFS[@]}"})
 fail=0
 run() {
   echo "== $*"
-  "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst|HELD|DIFFER"
+  "$@" 2>&1 | grep -E "PASS|FAIL|SKIP|ABOVE|against|gradcheck:|worst|HELD|DIFFER"
   # A successful gate may print no matching lines. Check the gate's status directly.
   [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
 }
@@ -59,8 +59,8 @@ built() {   # every build finished, its errors printed
   rm -rf "$BL"
 }
 build grad/test-flash -O1 grad/test_flash.cu
-build grad/test-flash80 -O2 grad/test_flash80.cu
-build grad/test-fuse80 -O2 grad/test_fuse80.cu
+build grad/test-flash80 -O2 -ULF_GRAD_FLASH80 -DLF_GRAD_FLASH80=1 grad/test_flash80.cu
+build grad/test-fuse80 -O2 -ULF_GRAD_FUSE80 -DLF_GRAD_FUSE80=1 grad/test_fuse80.cu
 build grad/test-bf16 -O1 grad/test_bf16.cu
 build grad/test-bf16-gemm80 -O1 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 grad/test_bf16.cu
 build grad/test-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/test_gemm80.cu
@@ -147,8 +147,8 @@ built
 # single blocks. (The three-block stack in float32 holds ~2.7M ReLU inputs, and a tie among them is a coin toss on
 # the arithmetic's last bit, not a defect: it moved with an unrelated change of rounding, see README.)
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
-run grad/test-flash80                                   # sm_80 BF16 FlashAttention-2 gate (skips when LF_GRAD_FLASH80=0)
-run grad/test-fuse80                                    # sm_80 BF16 Pairformer/TriMul fused kernels gate (skips when LF_GRAD_FUSE80=0)
+run grad/test-flash80                                   # sm_80 BF16 FlashAttention-2 gate, built with LF_GRAD_FLASH80=1
+run grad/test-fuse80                                    # sm_80 BF16 Pairformer/TriMul fused kernels gate, built with LF_GRAD_FUSE80=1
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
 run grad/test-bf16-gemm80                               # BF16 mode with LF_GRAD_GEMM80=1 against float32, whole blocks
 run grad/test-gemm80                                    # sm_80 fused epilogue GEMM, autotuner capture, lnBwdVec128_80K, dropout/gridBiases gate
@@ -184,6 +184,7 @@ run grad/test-af2tmpl-f64
 run grad/test-af2tmpl --weights=af2/weights-model_1_ptm --input=af2/data-5caj-t     # the monomer's
 run grad/test-af2tmpl-f64 --weights=af2/weights-model_1_ptm --input=af2/data-5caj-t
 run grad/test-plm
+run grad/test-plm --bf16
 run grad/test-plm-f64
 run python3 grad/test_train_plm.py
 run grad/test-af3-f64

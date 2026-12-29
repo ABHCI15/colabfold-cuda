@@ -52,13 +52,16 @@ struct LoraSave {
 
   template<class T>
   const T* masked(const T* x, const unsigned char* keep, int rows, int K, float rate) const {
-    if (!keep) return x;
+    if (!keep || !rows || !K) return x;
     const size_t n = (size_t)rows * K;
 #ifndef GRAD_F64
     if constexpr (sizeof(T) == 2) {
       bf* dst = bfGet(n);
-      dropCopyBf8K<<<blocks(n / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(x),
-          reinterpret_cast<uint4*>(dst), keep, 1, rows, K, true, rate);
+      if (K % 8 == 0 && !(((uintptr_t)x | (uintptr_t)dst) & 15) && !((uintptr_t)keep & 7))
+        dropCopyBf8K<<<blocks(n / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(x),
+            reinterpret_cast<uint4*>(dst), keep, 1, rows, K, true, rate);
+      else
+        dropCopyBfK<<<blocks(n), 256, 0, STREAM>>>(x, dst, keep, 1, rows, K, true, rate);
       return dst;
     } else
 #endif

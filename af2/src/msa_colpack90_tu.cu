@@ -19,6 +19,9 @@
 // ----------------------------------------------------------------------------
 #define LF_TLS thread_local
 #define LF_COLPACK90_TU 1
+#ifndef LF_AF2_COLPACK90_NOSPILL
+#define LF_AF2_COLPACK90_NOSPILL 1  // (eliminate msaColFlash90F16PackK<1,1> register spill on sm_90a; same bytes)
+#endif
 #include "../../af3/src/tu_common.cuh"
 #include "msa_colpack90.h"
 #include <algorithm>
@@ -1206,8 +1209,13 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
+#if LF_AF2_COLPACK90_NOSPILL
+  const int stride = AHEAD ? 0 : (int)gridDim.x, first = AHEAD ? 0 : (int)blockIdx.x;
+  const int nItems = AHEAD ? 0 : (first < p.items ? (p.items - first + stride - 1) / stride : 0);
+#else
   const int stride = (int)gridDim.x, first = (int)blockIdx.x;
   const int nItems = first < p.items ? (p.items - first + stride - 1) / stride : 0;
+#endif
 
   const uint32_t onesH2 = asU32(__float2half2_rn(1.f / p.outScale));
   if (tid < 512) reinterpret_cast<uint32_t*>(smem + L::ONES_O)[tid] = onesH2;
@@ -1222,13 +1230,27 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
   if (wg == L::NCWG) {
     regsDec<24>();
     if ((warp & 3) == 0 && lane == 0) {
-      for (int it = 0; it < nItems; ++it) {
-        const int s = it & 1;
-        if (it >= L::NST) barWait(slotEmpty + s, ((it >> 1) - 1) & 1);
-        const int item = first + it * stride;
-        const uint8_t* src = p.qkvPack + (size_t)item * (size_t)p.itemBytes;
-        barExpect(slotFull + s, (uint32_t)p.itemBytes);
-        tmaBulk1D(su(sSlot + s * L::SLOT_B), src, (uint32_t)p.itemBytes, slotFull + s);
+#if LF_AF2_COLPACK90_NOSPILL
+      if constexpr (AHEAD) {
+        const int st = (int)gridDim.x;
+        for (int it = 0, item = (int)blockIdx.x; item < p.items; ++it, item += st) {
+          const int s = it & 1;
+          if (it >= L::NST) barWait(slotEmpty + s, ((it >> 1) - 1) & 1);
+          const uint8_t* src = p.qkvPack + (size_t)item * (size_t)p.itemBytes;
+          barExpect(slotFull + s, (uint32_t)p.itemBytes);
+          tmaBulk1D(su(sSlot + s * L::SLOT_B), src, (uint32_t)p.itemBytes, slotFull + s);
+        }
+      } else
+#endif
+      {
+        for (int it = 0; it < nItems; ++it) {
+          const int s = it & 1;
+          if (it >= L::NST) barWait(slotEmpty + s, ((it >> 1) - 1) & 1);
+          const int item = first + it * stride;
+          const uint8_t* src = p.qkvPack + (size_t)item * (size_t)p.itemBytes;
+          barExpect(slotFull + s, (uint32_t)p.itemBytes);
+          tmaBulk1D(su(sSlot + s * L::SLOT_B), src, (uint32_t)p.itemBytes, slotFull + s);
+        }
       }
     }
     __syncwarp();
@@ -1241,8 +1263,20 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
   const int qTile0 = 2 * cw, qTile1 = 2 * cw + 1;
   const bool hasQ0 = (qTile0 < p.KT), hasQ1 = (qTile1 < p.KT);
   const int r0_0 = qTile0 * 64 + wiw * 16 + g, r0_1 = qTile1 * 64 + wiw * 16 + g;
+#if LF_AF2_COLPACK90_NOSPILL
+  uint32_t vMask = (uint32_t)(r0_0 < p.N)
+                 | ((uint32_t)(r0_0 + 8 < p.N) << 1)
+                 | ((uint32_t)(hasQ1 && (r0_1 < p.N)) << 2)
+                 | ((uint32_t)(hasQ1 && (r0_1 + 8 < p.N)) << 3);
+  if constexpr (AHEAD) { asm("" : "+r"(vMask)); }
+  const bool v0_0 = AHEAD ? ((vMask & 1u) != 0u) : (r0_0 < p.N);
+  const bool v1_0 = AHEAD ? ((vMask & 2u) != 0u) : (r0_0 + 8 < p.N);
+  const bool v0_1 = AHEAD ? ((vMask & 4u) != 0u) : (hasQ1 && (r0_1 < p.N));
+  const bool v1_1 = AHEAD ? ((vMask & 8u) != 0u) : (hasQ1 && (r0_1 + 8 < p.N));
+#else
   const bool v0_0 = (r0_0 < p.N), v1_0 = (r0_0 + 8 < p.N);
   const bool v0_1 = hasQ1 && (r0_1 < p.N), v1_1 = hasQ1 && (r0_1 + 8 < p.N);
+#endif
   const uint32_t onesU = su(smem + L::ONES_O);
   uint32_t ovfH = 0u, ovfBad = 0u;
 
@@ -1275,7 +1309,13 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
       const __half2 pOld = peaks;
       both = __hmax2_nan(both, pOld);
       const float2 nf = __half22float2(both);
+#if LF_AF2_COLPACK90_NOSPILL
+      if ((v0 && !(nf.x <= 65472.f)) || (v1 && !(nf.y <= 65472.f))) {
+        if constexpr (AHEAD) { ovfH = 0x7e007e00u; } else { ovfBad = 1u; }
+      }
+#else
       if ((v0 && !(nf.x <= 65472.f)) || (v1 && !(nf.y <= 65472.f))) ovfBad = 1u;
+#endif
       if (!isFirst) {
         const float2 of = __half22float2(pOld);
         const uint32_t c0h = packH(ex2f(of.x - nf.x), ex2f(of.x - nf.x));
@@ -1290,11 +1330,22 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
       }
       peaks = both;
       thresh = __halves2half2(__float2half_rd(nf.x + 7.f), __float2half_rd(nf.y + 7.f));
+#if LF_AF2_COLPACK90_NOSPILL
+      if constexpr (APPROX && !AHEAD) { bFold = foldB192s(asU32(peaks)); }
+#else
       if constexpr (APPROX) bFold = foldB192s(asU32(peaks));
+#endif
     }
+#if LF_AF2_COLPACK90_NOSPILL
+    const uint32_t start = AHEAD ? vAddr : ((vAddr >> 4) + ((onesU - vAddr) << 12));
+    const uint32_t bfSrc = (APPROX && AHEAD) ? foldB192s(asU32(peaks)) : bFold;
+    const uint32_t bf0 = APPROX ? __byte_perm(bfSrc, bfSrc, 0x1010) : 0u;
+    const uint32_t bf1 = APPROX ? __byte_perm(bfSrc, bfSrc, 0x3232) : 0u;
+#else
     const uint32_t start = (vAddr >> 4) + ((onesU - vAddr) << 12);
     const uint32_t bf0 = APPROX ? __byte_perm(bFold, bFold, 0x1010) : 0u;
     const uint32_t bf1 = APPROX ? __byte_perm(bFold, bFold, 0x3232) : 0u;
+#endif
     const float2 pf = APPROX ? make_float2(0.f, 0.f) : __half22float2(peaks);
     fenceR(o); fenceR(l);
 #pragma unroll
@@ -1320,10 +1371,17 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     wgCommit();
   };
 
+#if LF_AF2_COLPACK90_NOSPILL
+  for (int it = 0; AHEAD ? (it * (int)gridDim.x < p.items - (int)blockIdx.x) : (it < nItems); ++it) {
+    const int s = it & 1;
+    const int item0 = AHEAD ? 0 : (first + it * stride);
+    const int col0 = item0 >> 3, h0 = item0 & 7;
+#else
   for (int it = 0; it < nItems; ++it) {
     const int s = it & 1;
     const int item = first + it * stride;
     const int col = item >> 3, h = item & 7;
+#endif
     if (!hasQ0) {      // (idle for the block's whole life: one thread keeps the slots moving, the others never wait - a warp two laps late would hang, CODEX)
       if (elect) { barWait(slotFull + s, (it >> 1) & 1); barArrive(slotEmpty + s); }
       continue;
@@ -1352,6 +1410,9 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         wgFence(); mmaS_F16_SS_h<0>(S, dq, dk); mmaS_F16_SS_h<1>(S, dq + 2ull, dk + 2ull); wgCommit();
       };
       scores(sb[0], 0);
+#if LF_AF2_COLPACK90_NOSPILL
+      const uint32_t vStart0 = (vBaseA >> 4) + ((onesU - vBaseA) << 12);
+#endif
 #pragma unroll
       for (int t = 0; t < 16; ++t) {
         const int kt = t >> 1;
@@ -1362,7 +1423,11 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
         if (t < 15) scores(sb[(t + 1) % 3], t + 1);
         if (t == 0 || t == 15) wgWait1(); else wgWait2();            // (step t's scores)
         fenceR(sb[t % 3]);
+#if LF_AF2_COLPACK90_NOSPILL
+        const uint32_t vAddr = vStart0 + (uint32_t)kt * (256u - (4096u << 12));
+#else
         const uint32_t vAddr = vBaseA + (uint32_t)kt * 4096u;
+#endif
         if (t & 1) doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, v0_1, v1_1, peaks1, thresh1, bFold1, o1, l1, vAddr);
         else       doSoftmaxF16(sb[t % 3], kt, kt == 7, kt == 0, v0_0, v1_0, peaks0, thresh0, bFold0, o0, l0, vAddr);
       }
@@ -1373,6 +1438,9 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
       }
       const int ltid = (wiw << 5) | lane;
       const uint32_t myOstgU = su(smem + L::OSTG_O + cw * L::O_STG_WG);
+#if LF_AF2_COLPACK90_NOSPILL
+      const int item = (int)blockIdx.x + it * (int)gridDim.x;
+#endif
       const uint8_t* gItemB = p.gPack + (size_t)item * (size_t)p.gSecBytes;
 #if LF_AF2_COLPACK_G8
       const uint8_t* g0Src = gItemB + (size_t)qTile0 * 2048u + (size_t)ltid * 16u;
@@ -1425,7 +1493,11 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
           }
           const int ltid = (wiw << 5) | lane;
           const uint32_t myOstgU = su(smem + L::OSTG_O + cw * L::O_STG_WG);
+#if LF_AF2_COLPACK90_NOSPILL
+          const uint8_t* gItemB = p.gPack + (size_t)item0 * (size_t)p.gSecBytes;
+#else
           const uint8_t* gItemB = p.gPack + (size_t)item * (size_t)p.gSecBytes;
+#endif
 #if LF_AF2_COLPACK_G8
           const uint8_t* g0Src = gItemB + (size_t)qTile0 * 2048u + (size_t)ltid * 16u;
           const uint8_t* g1Src = gItemB + (size_t)qTile1 * 2048u + (size_t)ltid * 16u;
@@ -1458,7 +1530,11 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
           }
           const int ltid = (wiw << 5) | lane;
           const uint32_t myOstgU = su(smem + L::OSTG_O + cw * L::O_STG_WG);
+#if LF_AF2_COLPACK90_NOSPILL
+          const uint8_t* gItemB = p.gPack + (size_t)item0 * (size_t)p.gSecBytes;
+#else
           const uint8_t* gItemB = p.gPack + (size_t)item * (size_t)p.gSecBytes;
+#endif
 #if LF_AF2_COLPACK_G8
           const uint8_t* g0Src = gItemB + (size_t)qTile0 * 2048u + (size_t)ltid * 16u;
           asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(myOstgU + (uint32_t)ltid * 16u), "l"(g0Src) : "memory");
@@ -1500,7 +1576,13 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 #if LF_AF2_COLPACK_G8
       const float inv0 = (1.f / 255.f) / __low2float(asH2(l[0]));
       const float inv1 = (1.f / 255.f) / __low2float(asH2(l[1]));
-      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) ovfBad = 1u;
+      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) {
+#if LF_AF2_COLPACK90_NOSPILL
+        if constexpr (AHEAD) { ovfH = 0x7e007e00u; } else { ovfBad = 1u; }
+#else
+        ovfBad = 1u;
+#endif
+      }
       const uint2 gwS0 = *reinterpret_cast<const uint2*>(tileBuf + (size_t)(wiw * 16 + g)     * 32u + (size_t)tig * 8u);
       const uint2 gwS1 = *reinterpret_cast<const uint2*>(tileBuf + (size_t)(wiw * 16 + 8 + g) * 32u + (size_t)tig * 8u);
       asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
@@ -1527,7 +1609,13 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 #else
       const float inv0 = 1.f / __low2float(asH2(l[0]));
       const float inv1 = 1.f / __low2float(asH2(l[1]));
-      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) ovfBad = 1u;
+      if ((v0 && !isfinite(inv0)) || (v1 && !isfinite(inv1))) {
+#if LF_AF2_COLPACK90_NOSPILL
+        if constexpr (AHEAD) { ovfH = 0x7e007e00u; } else { ovfBad = 1u; }
+#else
+        ovfBad = 1u;
+#endif
+      }
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
         const int lr = wiw * 16 + side * 8 + g;
@@ -1561,6 +1649,10 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + cw) : "memory");
     if (elect) {
+#if LF_AF2_COLPACK90_NOSPILL
+      const int item = AHEAD ? ((int)blockIdx.x + it * (int)gridDim.x) : item0;
+      const int col = AHEAD ? (item >> 3) : col0, h = AHEAD ? (item & 7) : h0;
+#endif
       asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
                    :: "l"(&p.mo), "r"(myOstgU), "r"(h * 32), "r"(col), "r"(qTile0 * 64) : "memory");
       if (hasQ1)

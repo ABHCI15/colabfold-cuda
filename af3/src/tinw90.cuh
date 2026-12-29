@@ -15,8 +15,12 @@
 #ifndef LF_TINW90_FAST // (tinw90Fp8K256PP: SMEM lnSc/lnOf cache, ping-pong sOa (1 barSync/store), L2::evict_first on pair/a/b/t2, L2::evict_last on mw)
 #define LF_TINW90_FAST 1
 #endif
+#ifndef LF_TINW90_F16_C512
+#define LF_TINW90_F16_C512 1
+#endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
+#include "wide_hacc90.cuh"
 #if !defined(LF_TINW90_TU)
 #include "gin90.cuh"
 #endif
@@ -49,6 +53,7 @@ struct Params {
 struct PlaneParams : Params {
   CUtensorMap ma, mb;
   bool t2b = false;      // (t2bytes16.h: t2's rows C bytes of e4m3)
+  unsigned* pvOvf = nullptr;
 };
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -66,14 +71,21 @@ __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, 
 }
 // the largest power of two that keeps the weights inside e4m3 (448), from their largest magnitude
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
-  const float mx = __uint_as_float(__ldg(mxBits));
-  return mx > 0.f ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+  const unsigned b = __ldg(mxBits);
+  if (b >= 0x7F800000u) return __uint_as_float(0x7FC00000u);
+  return b != 0u ? exp2f(floorf(log2f(448.f / __uint_as_float(b)))) : 1.f;
 }
 __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e) {
-  float m = 0.f;
-  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
-  if ((threadIdx.x & 31) == 0) atomicMax(mxBits, __float_as_uint(m));
+  unsigned m = 0u;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
+    if (a > m) m = a;
+  }
+  for (int o = 16; o; o >>= 1) {
+    const unsigned v = __shfl_xor_sync(~0u, m, o);
+    if (v > m) m = v;
+  }
+  if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(mxBits, m > 0x7F800000u ? 0x7FC00000u : m);
 }
 // triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
 __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false) {
@@ -380,6 +392,13 @@ __device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&
   using namespace tr90;
   constexpr int NAB = C / 32;
   const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
+  const int q = row0 + 16 * warp + (lane >> 2);
+  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
+  // A/B use the whole fragment. At 320 and 448 the last T2 panel has just 64 live columns.
+  if (C % 128 == 64 && t == NAB + C / 128)
+    reportWideHacc<16>(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
+  else
+    reportWideHacc(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
   if (t < NAB) {
     const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
     if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -1105,6 +1124,34 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         const int t = tt < LIVE ? tt : tt + p.idle;
         const int idx0 = seq + 2 + 2 * tt, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
+#if LF_TINW90_F16_C512
+        if constexpr (C == 512 && HACC) {
+          uint32_t accH[32];
+          if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
+          barWait(full + k0s, (idx0 / NSLOT) & 1);
+#pragma unroll
+          for (int k = 0; k < K0; ++k) { fenceR4(a[k]); }
+          wgFence();
+          product16H<0, 0, K16>(accH, a, desc(su(smem) + (uint32_t)(k0s * SLOT)), std::make_integer_sequence<int, K0>{});
+          wgCommit();
+          barWait(full + k1s, (idx1 / NSLOT) & 1);
+#pragma unroll
+          for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
+          wgFence();
+          product16H<1, K0, K16>(accH, a, desc(su(smem) + (uint32_t)(k1s * SLOT)), std::make_integer_sequence<int, K1>{});
+          wgCommit();
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          arriveEmpty(k0s);
+          wgWait0();
+          fenceH32(accH);
+#pragma unroll
+          for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
+          arriveEmpty(k1s);
+          if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          continue;
+        }
+#endif
         float acc[64];
         if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
         barWait(full + k0s, (idx0 / NSLOT) & 1);
@@ -1145,8 +1192,13 @@ inline bool enabled16() {
 
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
-                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C, bool t2b = false) {
+                  const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C, bool t2b = false,
+                  unsigned* pvOvf = nullptr) {
+#if LF_TINW90_F16_C512
+  static_assert(C == 320 || C == 384 || C == 448 || C == 512, "tinw90::run16 supports C=320/384/448/512");
+#else
   static_assert(C == 320 || C == 384 || C == 448, "tinw90::run16 supports C=320/384/448");
+#endif
   using L = Lay16<C>;
   const size_t pp = (size_t)np * np;
   PlaneParams d{};
@@ -1161,6 +1213,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
   if (x) d.mx = input(x, pp);
   d.mw = input(w, (size_t)L::NT * 128);
   d.ma = plane(a); d.mb = plane(b);
+  d.pvOvf = pvOvf;
   d.pair = pairBf; d.lnSc = lnSc; d.lnOf = lnOf; d.idle = (C - live) / 32;
   d.mask = mask; d.t2 = t2; d.n = n; d.np = np; d.pp = pp; d.T = tr; d.rowTiles = (int)((pp + 127) / 128); d.t2b = t2b;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -1169,10 +1222,15 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 #define LF_TINW_PP_MOL1 1
 #endif
     static const int ppEnv = -1;
-    static const bool hacc = haccAllowed();
+    const bool hacc = pvOvf != nullptr;
     static const int cl2Mode = 2;
+#if LF_TINW90_F16_C512
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512);
+    const bool useCl2 = (C == 384 || C == 512);
+#else
     const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384));
     const bool useCl2 = (C == 384);
+#endif
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
       if (ok < 0) { int dev = 0, cl = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev)); ok = cl ? 1 : 0; }
@@ -1199,6 +1257,31 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
           if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
           CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
         }
+#if LF_TINW90_F16_C512
+      } else if constexpr (C == 512) {
+        if (!hacc && cl2Mode >= 1 && cl2OkFn()) {
+          const int clTiles = (d.rowTiles + 1) / 2;
+          const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
+          cudaLaunchConfig_t cfg{};
+          cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384);
+          cfg.dynamicSmemBytes = LP::SMEM; cfg.stream = STREAM;
+          cudaLaunchAttribute attr[1]{};
+          attr[0].id = cudaLaunchAttributeClusterDimension;
+          attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+          cfg.attrs = attr; cfg.numAttrs = 1;
+          static LF_TLS bool a512 = false;
+          if (!a512) { smemAttrNamed((tinw90F16PPK<C, false, true, true>), LP::SMEM, "tinw90F16PPK_CL2_ORD"); a512 = true; }
+          CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, false, true, true>), d));
+        } else if (hacc) {
+          static LF_TLS bool attrPPH = false;
+          if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
+          tinw90F16PPK<C, true, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        } else {
+          static LF_TLS bool attrPP = false;
+          if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false, false, true>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
+          tinw90F16PPK<C, false, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
+        }
+#endif
       } else if (hacc) {
         static LF_TLS bool attrPPH = false;
         if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
@@ -2389,7 +2472,7 @@ void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, boo
 void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
-              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, cudaStream_t stream);
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, unsigned* pvOvf, cudaStream_t stream);
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8Asked90();
   return on;
@@ -2397,9 +2480,13 @@ inline bool enabled16() {
 template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
-  const bool t2b = LF_T2_BYTES16 && toutw90::willUseBytes16() && (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
+  // The separate LN path writes half gates even when its output uses half sums.
+  unsigned* pvOvf = pairBf && (C != 512 || LF_TRI512_F16_HACC) ? tr90::wideHaccFlag() : nullptr;
+  const bool t2b = pvOvf && C <= 448 && toutw90::willUseBytes16() &&
+                   (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
   toutw90::WIDE_T2_E8_PTR = t2b ? static_cast<const void*>(t2) : nullptr;
-  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, STREAM);
+  tu_run16(C, x, w, mask, a, b, t2, n, np, tr, pairBf, lnSc, lnOf, live, t2b, pvOvf, STREAM);
+  CK(cudaGetLastError());
 }
 #endif
 

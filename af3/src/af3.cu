@@ -559,7 +559,7 @@ static int foldMain(int argc, char** argv) {
   {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde";
-    DIFF_E8_ADA_MODEL = m == "protenix2";
+    DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
     DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
     DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
 #if LF_DIFFGLU80_SLAB_SM80
@@ -654,6 +654,9 @@ static int foldMain(int argc, char** argv) {
     LEVERS.clear();
     ROOM_ANSWERED.clear();
     diffi8::resetFold();
+#if LF_TRI_PURE32_I8
+    trimul_pure32_i8::foldOn = false;
+#endif
     MEM_PHASE = "setup";
     ST_EAGER_LOOP = false;
     DEEP_MSA_FLOOR = 0;
@@ -805,6 +808,10 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRI_PURE32_I8
+    trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&
+        lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86);
+#endif
 #if LF_TRI_CHROUTE_Q4
     trimul_chroute_q4::modelOn = (LF_TRI_CHROUTE_Q4 == 2 || m == "openbind0") && lfmath::allowApprox() &&
         !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
@@ -857,6 +864,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FG2R64_ADA
     { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
+#endif
+#if LF_FG2R64_SM12
+    fg2r64_sm12::warm();
 #endif
 #if LF_GRIDIN16_80_ANY
     grid16_80::warm();
@@ -928,7 +938,7 @@ static int foldMain(int argc, char** argv) {
 #define LF_SPARSE_GRID80_WIDE_PROTENIX2 1      // (FoldBench, six fresh seeds: mean DockQ x100 -0.40 [-1.08, +0.30], ligand success +0.5 [-1.6, +3.2])
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_OPENDDE
-#define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (the same: too few seeds)
+#define LF_SPARSE_GRID80_WIDE_OPENDDE 0        // (six fresh seeds: -0.51 [-4.49, +1.98], a miss)
 #endif
     // Keep the fixed-K model choices above, including the eight-seed RF3 result.
     const bool wideFixedModel =
@@ -1473,10 +1483,28 @@ static int foldMain(int argc, char** argv) {
     auto trunkRoom = [&] {     // (after trunkMsa where there is a trunk: the room is what its MSA leaves)
       LEVERS.clear(); MEM_PHASE = "trunk";
       TRANS_HEADS = {};      // (a served job that threw inside a block leaves it armed with its own buffers)
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+      mx8w12::FUSE_GOUT256 = {};
+#endif
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
       diffi8::resetFold();
+#if LF_TRI_PURE32_I8
+      {
+        // One decision per fold, from length and total card memory alone (never live free memory):
+        // every triangle contraction in the fold takes the same path and served jobs match cold ones.
+        const int npFold = (t.n + 15) / 16 * 16;
+        const size_t need = trimul_pure32_i8::scratchBytes(npFold, t.C);
+        trimul_pure32_i8::foldOn = trimul_pure32_i8::modelOn && int8Asked() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            trimul_pure32_i8::eligible(ccOf(), npFold, (size_t)npFold * npFold, t.C) &&
+            need <= cardBytes() / LF_TRI_PURE32_MEM_DIV &&
+            trimul_pure32_i8::ready();
+        // The buffer and the overflow flag exist before anything is recorded as a graph.
+        if (trimul_pure32_i8::foldOn) { (void)scratch<unsigned char>(trimul_pure32_i8::workKey, need); (void)fl90::pvOvfDev(); }
+      }
+#endif
     };
     if (loadEmbeddings) {
       trunkRoom();
@@ -1690,6 +1718,12 @@ static int foldMain(int argc, char** argv) {
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
+#if LF_TRI_PURE32_I8
+    if (trimul_pure32_i8::foldOn) {
+      SCRATCH_ASKED.erase(trimul_pure32_i8::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_pure32_i8::workKey });
+    }
+#endif
 #if LF_TRI_CHROUTE_Q4
     if (LEVERS.erase(trimul_chroute_q4::workKey)) {
       SCRATCH_ASKED.erase(trimul_chroute_q4::workKey);
@@ -2958,6 +2992,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         mx8tr12::GOUT_FUSE = {};
+#endif
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+        mx8w12::FUSE_GOUT256 = {};
 #endif
 #if LF_GT3_TIN8
         gout90::FUSE_TIN8 = {};

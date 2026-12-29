@@ -33,7 +33,9 @@ inline std::map<std::string, W8>& packs() {
 // the power of two that brings the largest weight to at most `most`; NaN where one is infinite (E4M3 would clamp it)
 inline float scaleFor(float top, float most, float& inv) {
   inv = 1.f;
-  if (!std::isfinite(top)) return NAN;
+  unsigned topBits = 0u;
+  memcpy(&topBits, &top, 4);
+  if ((topBits & 0x7F800000u) == 0x7F800000u) { inv = std::nanf(""); return std::nanf(""); }
   if (!(top > 0.f)) return 1.f;
   int k = (int)std::floor(std::log2(most / top));
   while (std::ldexp(top, k + 1) <= most) ++k;

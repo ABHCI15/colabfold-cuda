@@ -76,7 +76,7 @@ struct Adapter {
     auto cfg = Weights::json(in, size, file);
     auto field = [&](const string& k) -> const lf::Json& { return Weights::field(cfg, k); };
     require(field("peft_type").s == "LORA", "expected a PEFT LoRA adapter");
-    if (auto* b = cfg.get("bias")) require(b->s == "none", "LoRA bias is unsupported");
+    if (auto* b = cfg.get("bias"); !lf::Json::absent(b)) require(b->s == "none", "LoRA bias is unsupported");
     for (const char* k : {"use_rslora", "use_dora", "use_qalora", "fan_in_fan_out", "lora_bias", "use_bdlora",
                           "rank_pattern", "alpha_pattern", "exclude_modules", "modules_to_save", "layer_replication",
                           "target_parameters", "trainable_token_indices", "alora_invocation_tokens", "arrow_config",
@@ -91,7 +91,7 @@ struct Adapter {
     require(field("lora_alpha").isNumber(), "invalid adapter alpha");
     alpha = field("lora_alpha").n;
     require(alpha > 0, "invalid adapter alpha");
-    if (auto* p = cfg.get("lora_dropout")) {
+    if (auto* p = cfg.get("lora_dropout"); !lf::Json::absent(p)) {
       require(p->isNumber(), "invalid adapter dropout");
       dropout = p->n;
       require(dropout >= 0 && dropout < 1, "invalid adapter dropout");

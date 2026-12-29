@@ -252,7 +252,7 @@ __global__ void shimMixBwdBfK(const float* const* __restrict__ states, const flo
     for (int c = threadIdx.x; c < C; c += blockDim.x) atomicAdd(&dg[c], dgSh[c]);
   }
 }
-__global__ void pairJoinBfK(const float* __restrict__ s, bf* __restrict__ out, int T, int i0, int b, int C) {
+__global__ void trunkJoinBfK(const float* __restrict__ s, bf* __restrict__ out, int T, int i0, int b, int C) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)b * T * C) return;
   const int c = (int)(t % C); const size_t ij = t / C;
@@ -354,7 +354,7 @@ inline ShimSave shimForwardBf(Shim& m, const std::vector<const real*>& states, i
     const int b = std::min(bi, T - i0);
     const size_t cells = (size_t)b * T;
     bf* join = bfGet(cells * 2 * P);
-    pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
+    trunkJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
     real* pre = ARENA.get(cells * P);
     linearFwdBf(m.mlp1, join, pre, cells);
     bf* h = bfGet(cells * P);
@@ -379,7 +379,7 @@ inline void shimBackwardBf(Shim& m, const ShimSave& s, const real* dlmZ, const r
       const int b = std::min(bi, T - i0);
       const size_t cells = (size_t)b * T;
       bf* join = bfGet(cells * 2 * P);
-      pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
+      trunkJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
       real* pre = ARENA.get(cells * P);
       linearFwdBf(m.mlp1, join, pre, cells);
       bf* h = bfGet(cells * P);

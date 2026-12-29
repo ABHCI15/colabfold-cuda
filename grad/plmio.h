@@ -234,24 +234,25 @@ struct Weights {
     auto cfg = json(in, size, file);
     auto check = [&](const string& key, bool ok) { require(ok, file + ": " + key + " differs from --model"); };
     auto number = [&](const string& key, double expected) {
-      if (auto* v = cfg.get(key)) check(key, v->isNumber() && v->n == expected);
+      if (auto* v = cfg.get(key); !lf::Json::absent(v)) check(key, v->isNumber() && v->n == expected);
     };
     auto flag = [&](const string& key, bool expected) {
-      if (auto* v = cfg.get(key)) check(key, v->kind == lf::Json::Bool && v->b == expected);
+      if (auto* v = cfg.get(key); !lf::Json::absent(v)) check(key, v->kind == lf::Json::Bool && v->b == expected);
     };
-    if (auto* v = cfg.get("model_type")) check("model_type", v->s == (c.tied ? "esm" : "esmc"));
+    if (auto* v = cfg.get("model_type"); !lf::Json::absent(v)) check("model_type", v->s == (c.tied ? "esm" : "esmc"));
     number("hidden_size", c.C); number("intermediate_size", c.F); number("num_hidden_layers", c.layers);
     number("num_attention_heads", c.H); number("num_key_value_heads", c.H); number("head_dim", c.D);
     number("vocab_size", c.vocab); number("mask_token_id", 32); number("pad_token_id", 1);
     number("layer_norm_eps", 1e-5); number("rope_theta", c.ropeBase);
-    if (auto* rope = cfg.get("rope_parameters")) {
-      if (auto* v = rope->get("rope_theta")) check("rope_theta", v->n == c.ropeBase);
-      if (auto* v = rope->get("rope_type")) check("rope_type", v->s == "default");
+    if (auto* rope = cfg.get("rope_parameters"); !lf::Json::absent(rope)) {
+      check("rope_parameters", rope->isObject());
+      if (auto* v = rope->get("rope_theta"); !lf::Json::absent(v)) check("rope_theta", v->isNumber() && v->n == c.ropeBase);
+      if (auto* v = rope->get("rope_type"); !lf::Json::absent(v)) check("rope_type", v->s == "default");
     }
     flag("tie_word_embeddings", c.tied);
     if (c.tied) {
       flag("token_dropout", true);
-      if (auto* v = cfg.get("position_embedding_type")) check("position_embedding_type", v->s == "rotary");
+      if (auto* v = cfg.get("position_embedding_type"); !lf::Json::absent(v)) check("position_embedding_type", v->s == "rotary");
     }
   }
   static constexpr size_t chunk = 1 << 21;   // float32 elements

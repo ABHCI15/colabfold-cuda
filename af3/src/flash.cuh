@@ -40,6 +40,35 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
   return true;
 }
 #endif
+#if LF_F8L128_SM89 && defined(LF_AF3_MAIN_TU)
+inline bool flash8L128Sm89Ready() {
+  if (ccOf() != 89 || !fitsSmem(f8l128::SMEM)) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = f8l128::readySm89() ? 1 : -1;
+  }
+  return state[dev] > 0;
+}
+inline bool flash8L128Sm89Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
+                              const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
+                              int heads, size_t rows, int sw, bool qgPack) {
+  if (ccOf() != 89 || rows == 0 || n <= 0 || heads <= 0 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
+  if ((stride & 7) != 0) return false;
+  if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+  const size_t blks = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) * ((rows + f8l128::RR - 1) / f8l128::RR) * (size_t)heads;
+  if (blks < (size_t)5 * (size_t)gemm16Sms()) return false;
+  if (!flash8L128Sm89Ready()) return false;
+  if (lines) f8l128::launchLines(spec, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
+  else       f8l128::launchGrid(spec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, qgPack, STREAM);
+  return true;
+}
+#endif
 
 constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
@@ -4195,6 +4224,33 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     }
   }
 #endif
+#if LF_F8L128_SM89 && defined(LF_AF3_MAIN_TU)
+  {
+    const bool useSpec = flash8Spec(spec, n);
+#if LF_GATE_OUT_SM12
+    const bool nogate = go12::GATE_OUT12.in;
+#else
+    const bool nogate = false;
+#endif
+#if LF_GRID_QG_PACK
+    const bool pack = qgPack;
+#else
+    const bool pack = false;
+#endif
+#if LF_VSMOOTH_SM89
+    const bool noVCorr = (vCorr == nullptr);
+#else
+    const bool noVCorr = true;
+#endif
+    if (q8 && !qBias && noVCorr &&
+        flash8L128Sm89Try(false, useSpec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, pack)) {
+#if LF_GATE_OUT_SM12
+      if (nogate) go12::GATE_OUT12.att = true;
+#endif
+      return;
+    }
+  }
+#endif
   // the block's 64 rows as four warps of one tile, or two warps of two (MAIZE: an L40S's OpenBind-0 trunk -1.8% at 1,200
   // tokens, -3.3% at 2,000 and -3.1% at 4,000): the same bytes, each tile rescaling on its own rows' maxima alone
   auto go = [&](auto warps) {
@@ -5053,6 +5109,36 @@ inline bool flashGrid2R64AdaTry(const half* qkvg, const half* bias, int stride, 
   }
 }
 #endif
+#include "fg2r64_sm12.h"
+#if LF_FG2R64_SM12 && defined(LF_AF3_MAIN_TU)
+template <class OT>
+inline bool flashGrid2R64Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                 int n, int heads, size_t rows, float scale, const float* qBias,
+                                 size_t rs, size_t ps, size_t ors, size_t ops,
+                                 bool spec, bool allowBk32) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) {
+    return false;
+  } else {
+    const int cc = ccOf();
+    if ((cc != 120 && cc != 121) || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) {
+      return false;
+    }
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) { return false; }
+    if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) { return false; }
+    if (qBias && (((uintptr_t)qBias & 3u) != 0)) { return false; }
+    const size_t needSmem = (spec && allowBk32 && n >= fg2r64_sm12::BK32_MIN_N) ? fg2r64_sm12::BK32_SMEM : fg2r64_sm12::BK48_SMEM;
+    if (!fitsSmem(needSmem) || !fg2r64_sm12::ready(capturingNow())) { return false; }
+    const int sw = (n >= 3500) ? 4 : FA2_SW_SMALL;
+    if constexpr (std::is_same_v<OT, half>) {
+      fg2r64_sm12::launchHalf(spec, allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    } else {
+      fg2r64_sm12::launchBf16(allowBk32, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    }
+    CK(cudaGetLastError());
+    return true;
+  }
+}
+#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -5237,6 +5323,15 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
             break;
         }
 #endif
+#if LF_FG2R64_SM12 && defined(LF_AF3_MAIN_TU)
+        if (!flashRegStaged() && !mask && !FLASH_QHI) {
+          const size_t W = (size_t)heads * 64;
+          if (flashGrid2R64Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                         (size_t)n * 4 * W, 4 * W, (size_t)n * W, W, false, false)) {
+            break;
+          }
+        }
+#endif
         if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
@@ -5359,6 +5454,12 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   if (D == 64 && flashGrid2R64AdaTry<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                         rs, ps, ors, ops))
     return true;
+#endif
+#if LF_FG2R64_SM12 && defined(LF_AF3_MAIN_TU)
+  if (D == 64 && flashGrid2R64Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                          rs, ps, ors, ops, true, true)) {
+    return true;
+  }
 #endif
   // (64 wide - Chai-1, IntelliFold-2: two query tiles a warp over 32-key tiles. Chai-1's trunk against <4, 48, 1, 1>: 378.1 ->
   // 375.9 ms at 256 tokens, 1452 -> 1427 at 512, 7227 -> 6944 at 1,024; <4, 48, 2, 1> 1440 and 7054, <4, 32, 1, 1> 1447 and

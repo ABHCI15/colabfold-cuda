@@ -295,6 +295,8 @@ static double pass(Tower& t, const Batch& batch, int stepTargets, int first, boo
   Sdpa sd = towerSdpa(c, batch.length, nullptr);
   sd.B = batch.count;
   sd.keyMask = upload(batch.valid);
+  float* cs = ARENA.get((size_t)R * c.D);
+  rowsK<false><<<blocks((size_t)R * c.D), 256, 0, STREAM>>>(c.angles, cs, pos, (size_t)R * c.D, c.D);
   float* x = ARENA.get(n);
   tokensK<false><<<blocks(n), 256, 0, STREAM>>>(t.embed.w, x, ids, scale, n, C);
   if (!train) first = c.layers;
@@ -305,8 +307,8 @@ static double pass(Tower& t, const Batch& batch, int stepTargets, int first, boo
     if (l < first || remat) {
       Scratch scratch;
       saves[l].x0 = x;
-      blockForward(c, t.blocks[l], x, y, R, sd, pos);
-    } else saves[l] = blockForward(c, t.blocks[l], x, y, R, sd, pos);
+      blockForward(c, t.blocks[l], x, y, R, sd, cs, false);
+    } else saves[l] = blockForward(c, t.blocks[l], x, y, R, sd, cs);
     if (l < first) temp = x;
     x = y;
   }
@@ -325,8 +327,8 @@ static double pass(Tower& t, const Batch& batch, int stepTargets, int first, boo
   for (int l = c.layers; l-- > first;) {
     Scratch scratch;
     if (adam) adam->clear(1 + l - first);
-    if (remat) saves[l] = blockForward(c, t.blocks[l], saves[l].x0, temp, R, sd, pos);
-    blockBackward(c, t.blocks[l], saves[l], dx, dx, R, sd, pos);
+    if (remat) saves[l] = blockForward(c, t.blocks[l], saves[l].x0, nullptr, R, sd, cs);
+    blockBackward(c, t.blocks[l], saves[l], dx, dx, R, sd);
     if (adam) adam->finishGroup(1 + l - first);
   }
   if (t.embed.g) tokensK<true><<<blocks(n), 256, 0, STREAM>>>(t.embed.g, dx, ids, scale, n, C);

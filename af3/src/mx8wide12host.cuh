@@ -219,5 +219,122 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   return launch2P(x, dst, sc, of, p->w1_8, p->sf1, p->w2_8, p->sf2, X8, sfX, G8, sfG, rows, chunk, C, I, ovf, STREAM);
 }
 
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12
+struct FuseGout256 {
+  bool want = false;
+  bool done = false;
+  P16* pair = nullptr;
+  size_t rows = 0;
+  int I = 0;
+  std::string trPre;
+};
+inline LF_TLS FuseGout256 FUSE_GOUT256;
+
+inline bool ensureReadyGout256(unsigned*& ovfOut) {
+  static LF_TLS int devCached = -1;
+  static LF_TLS int state = 0;
+  static LF_TLS unsigned* ovf = nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    state = readyGout256() ? 1 : 0;
+    if (state) {
+      ovf = fl90::pvOvfDev();
+      if (!ovf) state = 0;
+    }
+    devCached = dev;
+  }
+  if (!state || !ovf) return false;
+  ovfOut = ovf;
+  return true;
+}
+
+inline bool canArmGout256(const std::string& attPre, const std::string& trPre,
+                          const void* pair, size_t rows, int C, int I) {
+  if (!PAIR16 || !MXFP8_GOUT_MODEL || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121))
+    return false;
+#if LF_MXFP8_GOUT_SM12 == 2 || LF_MXFP8_WIDE_SM12 == 2 || LF_MXFP8_WIDE256_SM12 == 2
+  if (!lfmath::allowApprox()) return false;
+#endif
+#if LF_MX8_HYBTRANS12 == 1
+  return false;
+#elif LF_MX8_HYBTRANS12 == 2
+  if (lfmath::allowApprox()) return false;
+#endif
+  if (C != 256 || 256 < LF_MXFP8_GOUT_MIN_C || I <= 0 || (I % 64) != 0 || !pair) return false;
+  const bool isChai = M.flag("trunk.dialect.chaiMsaFeatures");
+  if (isChai && !LF_MXFP8_WIDE256_CHAI) return false;
+  if (!isChai && !LF_MXFP8_WIDE256_PROTENIX) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (mx8go12::isExcludedPrefix(attPre) || mx8go12::isExcludedPrefix(trPre)) return false;
+  if (rows < MIN_ROWS_GOUT_256 || rows < (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS ||
+      rows > (size_t)UINT32_MAX) return false;
+  if (((uintptr_t)pair & 15u) != 0 || !fitsSmem(SMEM_GOUT_1P_256)) return false;
+  if (lenW(attPre + ".outputProjection") != (size_t)256 * 256u) return false;
+  if (lenW(trPre + ".transition1") != (size_t)256 * 2 * (size_t)I ||
+      lenW(trPre + ".transition2") != (size_t)I * 256u ||
+      lenW(trPre + ".inputLayerNormScale") != 256u ||
+      lenW(trPre + ".inputLayerNormOffset") != 256u)
+    return false;
+  unsigned* ovf = nullptr;
+  return ensureReadyGout256(ovf);
+}
+
+inline bool tryRunGout256(const std::string& attPre, const P16* g16, P16* pairDst,
+                          size_t prs, int Wd, int C) {
+  if (!FUSE_GOUT256.want || FUSE_GOUT256.done) return false;
+  if (Wd != 256 || C != 256 || prs != FUSE_GOUT256.rows || pairDst != FUSE_GOUT256.pair) return false;
+  if (!g16 || !pairDst || (((uintptr_t)g16 | (uintptr_t)pairDst) & 15u) != 0) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  unsigned* ovf = nullptr;
+  if (!ensureReadyGout256(ovf)) return false;
+
+  const float* WoutF32 = W(attPre + ".outputProjection");
+  if (!WoutF32) return false;
+  const mx8go12::Packed* po = mx8go12::packedWeights(attPre + ".mx8go12", WoutF32, 256, 256, ovf);
+  if (!po) return false;
+
+  const std::string& trPre = FUSE_GOUT256.trPre;
+  const int I = FUSE_GOUT256.I;
+  const half* W1 = Wh(trPre + ".transition1");
+  const half* W2 = Wh(trPre + ".transition2");
+  const float* sc = W(trPre + ".inputLayerNormScale");
+  const float* of = W(trPre + ".inputLayerNormOffset");
+  if (!W1 || !W2 || !sc || !of || (((uintptr_t)sc | (uintptr_t)of) & 15u) != 0) return false;
+  const Packed1P* pw = weights1P(trPre + ".mx8w12.1p", W1, W2, 256, I, ovf);
+  if (!pw) return false;
+
+  const float* hSc = nullptr;
+  const float* hOf = nullptr;
+  const half*  hW  = nullptr;
+  float*       hOut = nullptr;
+#if LF_TRANS_HEADS && LF_GOUT_MX8WIDE_HEADS_SM12
+  if (PAIR16 && TRANS_HEADS.arm && prs == TRANS_HEADS.rows && !TRANS_HEADS.made) {
+    TRANS_HEADS.arm();
+    if (TRANS_HEADS.scale && TRANS_HEADS.offset && TRANS_HEADS.w && TRANS_HEADS.out &&
+        (((uintptr_t)TRANS_HEADS.scale | (uintptr_t)TRANS_HEADS.offset | (uintptr_t)TRANS_HEADS.w) & 15u) == 0 &&
+        (((uintptr_t)TRANS_HEADS.out) & 3u) == 0) {
+      hSc = TRANS_HEADS.scale;
+      hOf = TRANS_HEADS.offset;
+      hW  = TRANS_HEADS.w;
+      hOut = TRANS_HEADS.out;
+    }
+  }
+#endif
+  const bool ok = launchGout256(&po->tmW, reinterpret_cast<const uint4*>(po->sfW),
+                                pw->w1_8, pw->sf1, pw->w2_8, pw->sf2,
+                                g16, pairDst, sc, of, prs, I, ovf, STREAM,
+                                hSc, hOf, hW, hOut);
+  if (ok) {
+    CK(cudaGetLastError());
+    fl90::PV_HACC_USED = true;
+    FUSE_GOUT256.done = true;
+    if (hOut) TRANS_HEADS.made = true;
+  }
+  return ok;
+}
+#endif
+
 }  // namespace mx8w12
 #endif

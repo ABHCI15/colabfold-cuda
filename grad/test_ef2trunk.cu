@@ -26,6 +26,7 @@
 #include "../ef2/src/atoms.cuh"
 #include "../ef2/src/trunk.cuh"
 #include "../ef2/src/msa.cuh"
+#include "../ef2/src/sampler.cuh"
 #include "../ef2/src/confidence.cuh"
 #include "ef2conf.cuh"
 #include "gradcheck.cuh"

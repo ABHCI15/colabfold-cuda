@@ -41,19 +41,316 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
   return v;
 }
 static g::af3::Gather gatherG(const ::Gather& q) { return g::af3::Gather{q.idx, devReal(q.mask, q.count), q.count}; }
+static int* devInt(const std::vector<int>& h) {
+  int* d; GK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(int)));
+  GK(cudaMemcpy(d, h.data(), h.size() * sizeof(int), cudaMemcpyHostToDevice));
+  return d;
+}
+static unsigned char* devU8(const std::vector<unsigned char>& h) {
+  unsigned char* d; GK(cudaMalloc(&d, std::max<size_t>(h.size(), 1)));
+  GK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
+  return d;
+}
+
+#ifndef GRAD_F64
+template <class RunFn>
+static int checkFrozen(const char* label, g::Params& ps, RunFn run) {
+  int bad = 0;
+  const bool prevDet = g::DETERMINISTIC;
+  g::setDeterministic(true);
+  std::vector<g::real*> dst;
+  for (g::Param* p : ps.all) dst.push_back(p->g);
+  std::vector<std::vector<g::real>> ref(ps.all.size());
+  double worst = 0;
+  for (int mode = 0; mode < 3; ++mode) {
+    g::ARENA.reset(); ps.zeroGrad();
+    auto frozen = [mode](size_t i) { return mode == 1 + (int)(i % 2); };
+    for (size_t i = 0; i < ps.all.size(); ++i) if (frozen(i)) ps.all[i]->g = nullptr;
+    run();
+    GK(cudaStreamSynchronize(g::STREAM)); GK(cudaGetLastError());
+    for (size_t i = 0; i < ps.all.size(); ++i) {
+      g::Param& p = *ps.all[i];
+      p.g = dst[i];
+      auto v = g::host(p.g, p.n);
+      if (!mode) ref[i] = std::move(v);
+      else if (frozen(i)) {
+        for (float x : v) if (x != 0.f) { fprintf(stderr, "  [%s] wrote frozen %s\n", label, p.name.c_str()); ++bad; break; }
+      } else {
+        const double e = g::relRms(v, ref[i]);
+        if (!(e <= 1e-6)) { fprintf(stderr, "  [%s] retained %s changed %.2e\n", label, p.name.c_str(), e); ++bad; }
+        worst = std::max(worst, e);
+      }
+    }
+  }
+  printf("  %-36s worst retained %.2e%s\n", label, worst, bad ? "  <-- FAIL" : "");
+  g::setDeterministic(prevDet);
+  return bad;
+}
+#endif
+
+// Synthetic coverage of every TrunkEmbedder + DistogramHead switch without needing an external bundle:
+// AF3, Boltz-2 (bond types, per-cell pairedRow, dnMsa), OpenDDE (fromSingle), Chai-1 pass 0 & recycle + MLP distogram.
+static int runSynthetic() {
+  int failed = 0;
+#ifndef GRAD_F64
+  g::ARENA.growable();
+#endif
+  struct Case {
+    const char* name;
+    bool fromSingle, hasBond, hasBondType, pairedQuery, usePairedRow, useDn, chai, firstPass, mlp;
+  };
+  const Case cases[] = {
+    {"af3", false, true, false, true, false, false, false, true, false},
+    {"boltz2", false, true, true, false, true, true, false, true, false},
+    {"opendde-fromSingle", true, true, true, false, false, false, false, true, false},
+    {"chai-pass0-mlp", false, true, true, false, false, false, true, true, true},
+    {"chai-recycle-mlp", false, false, false, false, false, false, true, false, true},
+  };
+#ifdef GRAD_F64
+  const int n = 6, S = 4, C = 16, Cs = 24, Cm = 16, F = 20, bins = 12, Hd = 16;
+#else
+  const int n = 24, S = 16, C = 64, Cs = 96, Cm = 64, F = 80, bins = 32, Hd = 64;
+#endif
+  const size_t nn = (size_t)n * n, rows = (size_t)S * n;
+  std::vector<int> riH(n), tiH(n), asymH(n), entH(n), symH(n), isDnaH(n), msaRowsH(rows);
+  std::vector<unsigned char> pairedH(rows);
+  for (int i = 0; i < n; ++i) {
+    riH[i] = i / 2; tiH[i] = i; asymH[i] = i / (n / 3 + 1);
+    entH[i] = i < (2 * n) / 3 ? 0 : 1; symH[i] = (i / (n / 3 + 1)) % 2; isDnaH[i] = (i % 3 == 0) ? 1 : 0;
+  }
+  for (size_t r = 0; r < rows; ++r) { msaRowsH[r] = (r % 5 == 0) ? 30 : (int)((r * 7 + 3) % 32); pairedH[r] = (r % 3 == 0) ? 1 : 0; }
+  std::vector<double> bondsH(nn, 0), ordersH(nn, 0), declH(nn, 0);
+  const int ordVals[7] = {0, 1, 2, 3, 12, 16, 99};
+  for (size_t ij = 0; ij < nn; ++ij) {
+    bondsH[ij] = (ij % 5 == 0) ? 1.0 : 0.0;
+    ordersH[ij] = (double)ordVals[ij % 7];
+    declH[ij] = (ij % 7 == 0) ? 1.0 : 0.0;
+  }
+  int *ri = devInt(riH), *ti = devInt(tiH), *asym = devInt(asymH), *ent = devInt(entH), *sym = devInt(symH),
+      *isDna = devInt(isDnaH), *msaRows = devInt(msaRowsH);
+  unsigned char* pairedRow = devU8(pairedH);
+  g::real *bonds = devReal(bondsH), *orders = devReal(ordersH), *decl = devReal(declH),
+          *del = devReal(gauss(rows, 11, 1.5)), *chaiMsa = devReal(gauss(rows * 41, 12, 0.5));
+  std::vector<float> dnH(Cm); for (int c = 0; c < Cm; ++c) dnH[c] = 0.05f * (c + 1);
+  float* dnDev; GK(cudaMalloc(&dnDev, Cm * sizeof(float))); GK(cudaMemcpy(dnDev, dnH.data(), Cm * sizeof(float), cudaMemcpyHostToDevice));
+
+  for (int ci = 0; ci < 5; ++ci) {
+    const Case& tc = cases[ci];
+    g::af3::TrunkEmbedder te;
+    te.C = C; te.Cs = Cs; te.Cm = Cm; te.F = F;
+    te.fromSingle = tc.fromSingle; te.pairedQuery = tc.pairedQuery;
+    te.msaWidth = (tc.pairedQuery || tc.usePairedRow) ? 35 : 34;
+    te.chai = tc.chai;
+    if (tc.useDn) te.dnMsa = dnDev;
+    auto has = [&](const std::string& k) {
+      if (k == "trunk.embedder.bondEmbedding") return tc.hasBond;
+      if (k == "trunk.embedder.tokenBondsTypeEmbed") return tc.hasBondType;
+      if (k == "trunk.embedder.chaiChainEntity" || k == "trunk.embedder.chaiBondTrunk") return tc.chai;
+      if (k == "trunk.distogram.hidden") return tc.mlp;
+      if (k == "trunk.distogram.halfLogitsBias") return true;
+      return k.size() >= 6 && k.substr(k.size() - 6) == "Offset";
+    };
+    g::Params ps;
+    unsigned pseed = 100 + ci * 37;
+    auto load = [&](const std::string& nm, g::Param& p, size_t len) {
+      g::allocParam(p, nm, len); ps.add(p);
+      auto v = gauss(len, ++pseed, 0.2);
+      std::vector<g::real> r(v.begin(), v.end());
+      GK(cudaMemcpy(p.w, r.data(), len * sizeof(g::real), cudaMemcpyHostToDevice));
+    };
+    g::af3::forEachParam(te, has, load);
+    g::af3::DistogramHead dh; dh.C = C; dh.bins = bins; dh.Hd = Hd; dh.scale = tc.mlp ? (g::real)0.5 : (g::real)1;
+    g::af3::forEachParam(dh, has, load);
+
+    g::af3::EmbedBatch eb{ri, ti, asym, ent, sym, tc.hasBond ? bonds : nullptr, tc.hasBondType ? orders : nullptr,
+                          msaRows, del, n, S};
+    eb.declaredBonds = tc.chai ? decl : nullptr;
+    eb.chaiMsa = tc.chai ? chaiMsa : nullptr;
+    eb.firstPass = tc.firstPass;
+    eb.pairedRow = tc.usePairedRow ? pairedRow : nullptr;
+    eb.isDna = tc.useDn ? isDna : nullptr;
+
+    g::real *tf = devReal(gauss((size_t)n * F, 201 + ci, 1.0)),
+            *pp = devReal(gauss(nn * C, 211 + ci, 1.0)),
+            *pss = devReal(gauss((size_t)n * Cs, 221 + ci, 1.0));
+    g::real *ctP = devReal(gauss(nn * C, 231 + ci, 1.0)),
+            *ctS = devReal(gauss((size_t)n * Cs, 241 + ci, 1.0)),
+            *ctM = devReal(gauss(rows * Cm, 251 + ci, 1.0)),
+            *ctD = devReal(gauss(nn * bins, 261 + ci, 1.0));
+    g::real *pair, *single, *msa, *logits, *dtf, *dpp, *dps;
+    GK(cudaMalloc(&pair, nn * C * sizeof(g::real)));
+    GK(cudaMalloc(&single, (size_t)n * Cs * sizeof(g::real)));
+    GK(cudaMalloc(&msa, rows * Cm * sizeof(g::real)));
+    GK(cudaMalloc(&logits, nn * bins * sizeof(g::real)));
+    GK(cudaMalloc(&dtf, (size_t)n * F * sizeof(g::real)));
+    GK(cudaMalloc(&dpp, nn * C * sizeof(g::real)));
+    GK(cudaMalloc(&dps, (size_t)n * Cs * sizeof(g::real)));
+
+    auto step = [&] {
+      GK(cudaMemsetAsync(dtf, 0, (size_t)n * F * sizeof(g::real), g::STREAM));
+      GK(cudaMemsetAsync(dpp, 0, nn * C * sizeof(g::real), g::STREAM));
+      GK(cudaMemsetAsync(dps, 0, (size_t)n * Cs * sizeof(g::real), g::STREAM));
+      auto es = g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
+      g::af3::distogramForward(dh, pair, n, logits);
+      g::real* dp = g::cloneR(ctP, nn * C);
+      g::af3::distogramBackward(dh, pair, n, ctD, dp);
+      g::af3::trunkEmbedBackward(te, eb, es, tf, dp, ctS, ctM, dtf, dpp, dps);
+    };
+
+#ifdef GRAD_F64
+    printf("synthetic f64 [%s]\n", tc.name);
+    ps.zeroGrad(); g::ARENA.reset();
+    step();
+    auto fwd = [&] {
+      g::ARENA.reset();
+      g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
+      g::af3::distogramForward(dh, pair, n, logits);
+    };
+    g::GradCheck gc;
+    gc.rel = 1e-8;
+    gc.add("in/tf", tf, dtf, (size_t)n * F);
+    if (!(tc.chai && tc.firstPass)) {
+      gc.add("in/prevPair", pp, dpp, nn * C);
+      gc.add("in/prevSingle", pss, dps, (size_t)n * Cs);
+    }
+    for (auto* p : ps.all) gc.add(*p);
+    gc.output(pair, ctP, nn * C);
+    gc.output(single, ctS, (size_t)n * Cs);
+    gc.output(msa, ctM, rows * Cm);
+    gc.output(logits, ctD, nn * bins);
+    failed += gc.run(fwd);
+#else
+    printf("synthetic bf16/fp32 [%s]\n", tc.name);
+    struct Snap {
+      std::vector<float> pair, single, msa, logits, dtf, dpp, dps;
+      std::vector<std::vector<float>> pg;
+    };
+    auto capture = [&](bool bf16) {
+      g::setBf16(bf16);
+      ps.zeroGrad(); g::ARENA.reset();
+      step();
+      Snap s;
+      s.pair = g::host(pair, nn * C); s.single = g::host(single, (size_t)n * Cs);
+      s.msa = g::host(msa, rows * Cm); s.logits = g::host(logits, nn * bins);
+      s.dtf = g::host(dtf, (size_t)n * F); s.dpp = g::host(dpp, nn * C); s.dps = g::host(dps, (size_t)n * Cs);
+      for (auto* p : ps.all) s.pg.push_back(g::host(p->g, p->n));
+      g::setBf16(false);
+      return s;
+    };
+    const Snap ref = capture(false), cand = capture(true);
+    auto chk = [&](const char* what, const std::vector<float>& a, const std::vector<float>& b, double bar) {
+      if (b.empty()) return;
+      double nb = 0; for (float x : b) nb += (double)x * x;
+      if (nb == 0) return;
+      const double e = g::relRms(a, b);
+      if (!(e < bar)) { fprintf(stderr, "  [%s] %s relRms %.3e >= %.1e\n", tc.name, what, e, bar); ++failed; }
+    };
+    chk("pair", cand.pair, ref.pair, 1e-2);
+    chk("single", cand.single, ref.single, 1e-2);
+    chk("msa", cand.msa, ref.msa, 1e-2);
+    chk("logits", cand.logits, ref.logits, 1e-2);
+    chk("dtf", cand.dtf, ref.dtf, 1e-2);
+    chk("dprevPair", cand.dpp, ref.dpp, 1e-2);
+    chk("dprevSingle", cand.dps, ref.dps, 1e-2);
+    double worstP = 0;
+    for (size_t i = 0; i < ps.all.size(); ++i) {
+      double nb = 0; for (float x : ref.pg[i]) nb += (double)x * x;
+      if (nb == 0) continue;
+      const double e = g::relRms(cand.pg[i], ref.pg[i]);
+      worstP = std::max(worstP, e);
+      if (!(e < 1.5e-2)) { fprintf(stderr, "  [%s] param %s relRms %.3e\n", tc.name, ps.all[i]->name.c_str(), e); ++failed; }
+    }
+    printf("  bf16 vs fp32: pair %.2e, single %.2e, msa %.2e, logits %.2e, dtf %.2e, worst param %.2e\n",
+           g::relRms(cand.pair, ref.pair), g::relRms(cand.single, ref.single), g::relRms(cand.msa, ref.msa),
+           g::relRms(cand.logits, ref.logits), g::relRms(cand.dtf, ref.dtf), worstP);
+
+    for (bool bf16 : {false, true}) {
+      g::setBf16(bf16);
+      failed += checkFrozen(bf16 ? "frozen (bf16)" : "frozen (fp32)", ps, step);
+      // DETERMINISTIC bitwise repeatability
+      g::setDeterministic(true);
+      const Snap d0 = capture(bf16);
+      g::setDeterministic(true);
+      const Snap d1 = capture(bf16);
+      g::setDeterministic(false);
+      auto bitEq = [&](const std::vector<float>& u, const std::vector<float>& v, const char* nm) {
+        if (u.size() != v.size() || memcmp(u.data(), v.data(), u.size() * sizeof(float)) != 0) {
+          fprintf(stderr, "  [%s] non-deterministic %s (bf16=%d)\n", tc.name, nm, (int)bf16); ++failed;
+        }
+      };
+      bitEq(d0.pair, d1.pair, "pair"); bitEq(d0.msa, d1.msa, "msa");
+      bitEq(d0.dtf, d1.dtf, "dtf"); bitEq(d0.dpp, d1.dpp, "dpp");
+      for (size_t i = 0; i < ps.all.size(); ++i) bitEq(d0.pg[i], d1.pg[i], ps.all[i]->name.c_str());
+
+      // Null optional cotangents / input grads safety
+      g::setBf16(bf16);
+      g::ARENA.reset(); ps.zeroGrad();
+      auto es = g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
+      g::af3::distogramBackward(dh, pair, n, ctD, nullptr);
+      g::af3::trunkEmbedBackward(te, eb, es, tf, ctP, nullptr, nullptr, nullptr, nullptr, nullptr);
+      g::af3::trunkEmbedBackward(te, eb, es, tf, nullptr, ctS, ctM, nullptr, nullptr, nullptr);
+      GK(cudaStreamSynchronize(g::STREAM)); GK(cudaGetLastError());
+    }
+    g::setBf16(false);
+
+    // CUDA Graph capture & replay check on the full AF3/Boltz/Chai path
+    if (ci == 1) {
+      for (bool bf16 : {false, true}) {
+        g::setBf16(bf16); g::setDeterministic(true);
+        g::ARENA.reset(); ps.zeroGrad();
+        step();   // warm cuBLASLt plans and arena mapping before capture
+        GK(cudaStreamSynchronize(g::STREAM));
+        const auto eagerDtf = g::host(dtf, (size_t)n * F);
+        const auto eagerMsaW = g::host(te.msaW.g, te.msaW.n);
+        const auto eagerRelW = g::host(te.relpos.w.g, te.relpos.w.n);
+
+        g::ARENA.reset(); ps.zeroGrad();
+        GK(cudaStreamSynchronize(g::STREAM));
+        cudaGraph_t gr; cudaGraphExec_t ex;
+        GK(cudaStreamBeginCapture(g::STREAM, cudaStreamCaptureModeGlobal));
+        step();
+        GK(cudaStreamEndCapture(g::STREAM, &gr));
+        GK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+        ps.zeroGrad();
+        GK(cudaGraphLaunch(ex, g::STREAM));
+        GK(cudaStreamSynchronize(g::STREAM));
+        const auto graphDtf = g::host(dtf, (size_t)n * F);
+        const auto graphMsaW = g::host(te.msaW.g, te.msaW.n);
+        const auto graphRelW = g::host(te.relpos.w.g, te.relpos.w.n);
+        if (memcmp(eagerDtf.data(), graphDtf.data(), eagerDtf.size() * 4) ||
+            memcmp(eagerMsaW.data(), graphMsaW.data(), eagerMsaW.size() * 4) ||
+            memcmp(eagerRelW.data(), graphRelW.data(), eagerRelW.size() * 4)) {
+          fprintf(stderr, "  CUDA graph replay mismatch (bf16=%d)\n", (int)bf16); ++failed;
+        }
+        GK(cudaGraphExecDestroy(ex)); GK(cudaGraphDestroy(gr));
+      }
+      g::setBf16(false); g::setDeterministic(false);
+    }
+#endif
+  }
+  return failed;
+}
 
 int main(int argc, char** argv) {
   int failed = 0;
+  bool synthetic = false, testBf16 = false;
   std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3", esmBundle = "af3am-esm2";
   for (int i = 1; i < argc; ++i) {
-    if (!strncmp(argv[i], "--esm-bundle=", 13)) esmBundle = argv[i] + 13;     // (chai-1's ESM2 3B)
-    if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
+    if (!strcmp(argv[i], "--synthetic")) synthetic = true;
+    else if (!strcmp(argv[i], "--bf16")) testBf16 = true;
+    else if (!strncmp(argv[i], "--esm-bundle=", 13)) esmBundle = argv[i] + 13;     // (chai-1's ESM2 3B)
+    else if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
   g::init();
+  if (synthetic) {
+    failed += runSynthetic();
+    printf("%s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+  }
   M.loadBundle(bundle, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     lf::weights::Shapes S; S.shape = shapes; return lf::weights::af3WeightLines(family, S); });
   M.load(input);
@@ -208,6 +505,49 @@ int main(int argc, char** argv) {
     cmp("single", single, t.single, (size_t)n * te.Cs);
     cmp("msa", msa, t.msa, (size_t)t.S * n * te.Cm);
     cmp("distogram logits", logits, ref, nn * dh.bins);
+    if (testBf16) {
+      g::real *ppR = devReal(gauss(nn * te.C, 71, 1)), *psR = devReal(gauss((size_t)n * te.Cs, 72, 1));
+      g::real *ctP = devReal(gauss(nn * te.C, 81, 1)), *ctS = devReal(gauss((size_t)n * te.Cs, 82, 1)),
+              *ctM = devReal(gauss((size_t)t.S * n * te.Cm, 83, 1)), *ctD = devReal(gauss(nn * dh.bins, 84, 1));
+      g::real *dtf, *dpp, *dps;
+      GK(cudaMalloc(&dtf, (size_t)n * te.F * sizeof(g::real)));
+      GK(cudaMalloc(&dpp, nn * te.C * sizeof(g::real)));
+      GK(cudaMalloc(&dps, (size_t)n * te.Cs * sizeof(g::real)));
+      struct BSnap {
+        std::vector<float> pair, single, msa, logits, dtf, dpp, dps;
+      };
+      auto runB = [&](bool bf16) {
+        g::setBf16(bf16);
+        ps.zeroGrad(); g::ARENA.reset();
+        GK(cudaMemsetAsync(dtf, 0, (size_t)n * te.F * 4, g::STREAM));
+        GK(cudaMemsetAsync(dpp, 0, nn * te.C * 4, g::STREAM));
+        GK(cudaMemsetAsync(dps, 0, (size_t)n * te.Cs * 4, g::STREAM));
+        auto es = g::af3::trunkEmbedForward(te, eb, tf, ppR, psR, pair, single, msa);
+        g::af3::distogramForward(dh, pair, n, logits);
+        g::real* dp = g::cloneR(ctP, nn * te.C);
+        g::af3::distogramBackward(dh, pair, n, ctD, dp);
+        g::af3::trunkEmbedBackward(te, eb, es, tf, dp, ctS, ctM, dtf, dpp, dps);
+        g::setBf16(false);
+        return BSnap{g::host(pair, nn * te.C), g::host(single, (size_t)n * te.Cs),
+                     g::host(msa, (size_t)t.S * n * te.Cm), g::host(logits, nn * dh.bins),
+                     g::host(dtf, (size_t)n * te.F), g::host(dpp, nn * te.C), g::host(dps, (size_t)n * te.Cs)};
+      };
+      const BSnap f32 = runB(false), b16 = runB(true);
+      auto chkB = [&](const char* what, const std::vector<float>& u, const std::vector<float>& v) {
+        double nb = 0; for (float x : v) nb += (double)x * x;
+        if (nb == 0) return;
+        const double er = g::relRms(u, v);
+        printf("  bf16 %-25s %.3e\n", what, er);
+        if (!(er < 1.5e-2)) { printf("  <-- ABOVE 1.5e-2\n"); ++failed; }
+      };
+      chkB("z_init", b16.pair, f32.pair);
+      chkB("single", b16.single, f32.single);
+      chkB("msa", b16.msa, f32.msa);
+      chkB("distogram", b16.logits, f32.logits);
+      chkB("d target_feat", b16.dtf, f32.dtf);
+      chkB("d prevPair", b16.dpp, f32.dpp);
+      chkB("d prevSingle", b16.dps, f32.dps);
+    }
   }
 #else
   {
@@ -244,6 +584,33 @@ int main(int argc, char** argv) {
     gc.output(msa, ctM, (size_t)t.S * n * te.Cm); gc.output(logits, ctD, nn * dh.bins);
     if (chai) { gc.add("in/esm", esm, desm, (size_t)n * esmE); gc.output(tfS, ctT, (size_t)n * outS); }
     failed += gc.run(fwd);
+    // some weights frozen (no gradient buffer): the backward skips them and the others' gradients stay the same
+    std::vector<std::vector<g::real>> full;
+    for (auto* p : ps.all) full.push_back(g::host(p->g, p->n));
+    for (int odd = 0; odd < 2; ++odd) {
+      std::vector<g::real*> kept;
+      for (size_t i = 0; i < ps.all.size(); ++i) { kept.push_back(ps.all[i]->g); if ((int)(i & 1) == odd) ps.all[i]->g = nullptr; }
+      ps.zeroGrad();
+      g::ARENA.reset();
+      auto fts = g::af3::targetFeatForward(tfm, b, aatype, profile, delMean, tf, esm, tfS);
+      auto fes = g::af3::trunkEmbedForward(te, eb, tf, pp, pss, pair, single, msa);
+      g::real* fpair = g::cloneR(ctP, nn * te.C);
+      g::af3::distogramForward(dh, pair, n, logits);
+      g::af3::distogramBackward(dh, pair, n, ctD, fpair);
+      g::real* ftf = g::ARENA.zeros((size_t)n * te.F);
+      g::af3::trunkEmbedBackward(te, eb, fes, tf, fpair, ctS, ctM, ftf, dpp, dps);
+      g::af3::targetFeatBackward(tfm, b, fts, ftf, ctT, desm);
+      CK(cudaDeviceSynchronize());
+      double worst = 0;
+      for (size_t i = 0; i < ps.all.size(); ++i) {
+        if (!ps.all[i]->g) { ps.all[i]->g = kept[i]; continue; }
+        const double er = g::relRms(g::host(ps.all[i]->g, ps.all[i]->n), full[i]);
+        if (!(er < 1e-10)) printf("    %s: %.1e\n", ps.all[i]->name.c_str(), er);
+        if (er > worst) worst = er;
+      }
+      printf("  every second weight frozen (%s): the others' gradients differ by at most %.1e\n", odd ? "odd" : "even", worst);
+      if (!(worst < 1e-10)) { printf("  <-- ABOVE 1e-10\n"); ++failed; }
+    }
   }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

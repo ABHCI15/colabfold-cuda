@@ -24,7 +24,16 @@
 #ifndef LF_MXFP8_WIDE256_CHAI
 #define LF_MXFP8_WIDE256_CHAI 0      // (not scored)
 #endif
+#ifndef LF_GOUT_MX8WIDE_SM12
+#define LF_GOUT_MX8WIDE_SM12 1       // 1: 0-ULP fused C=256 GridCol Out (mx8go12) + 1P pairTransition (mx8w12) on sm_120a/121a
+#endif
+#ifndef LF_GOUT_MX8WIDE_HEADS_SM12
+#define LF_GOUT_MX8WIDE_HEADS_SM12 1 // 1: also fuse NH=16 lnNormHeadsK<256,4> epilogue off Z_new in SMEM (0-ULP)
+#endif
 #if LF_MXFP8_WIDE_SM12
+#if LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12
+#include <cuda.h>
+#endif
 #include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
@@ -37,6 +46,10 @@ namespace mx8w12 {
 //   2P_L2  (128x128, 4w, ST=3): 49,712 B (<= 50,176 B -> 2 CTAs/SM; Mol-1 320/448, OpenDDE trunk 384, IntelliFold-2 512)
 #if LF_MXFP8_WIDE256_SM12
 inline constexpr size_t SMEM_1P_256 = 46256;
+#if LF_GOUT_MX8WIDE_SM12
+inline constexpr size_t SMEM_GOUT_1P_256 = 79584;  // BM=64, 4x2=8w, NST=3 + persistent 32 KB Zmid (1 CTA/SM, 0 B spills)
+inline constexpr size_t MIN_ROWS_GOUT_256 = 90000; // n >= 300: below L2 crossover stock 2-CTA/SM is level/ahead
+#endif
 #endif
 #if LF_MXFP8_WIDE320_1P_SM12
 inline constexpr size_t SMEM_1P_320 = 44144;  // BM=48, 3x2=6w (192 th), NST=3 -> <= 50,176 B (2 CTAs/SM, 0 spills, 0 scratch)
@@ -109,5 +122,17 @@ bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnO
               const uint8_t* w1_8, const uint16_t* sf1, const uint8_t* w2_8, const uint16_t* sf2,
               uint8_t* X8, uint16_t* sfX, uint8_t* G8, uint16_t* sfG,
               size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream);
+
+#if LF_MXFP8_WIDE256_SM12 && LF_GOUT_MX8WIDE_SM12
+// Per-device SMEM + SASS readiness check for goutMx8Wide256K (call outside CUDA Graph capture).
+bool readyGout256();
+// 0-ULP fused C=256 contiguous GridCol Out (mx8go12) + 1P pairTransition (mx8w12) + optional NH=16 lnNormHeadsK<256,4>.
+bool launchGout256(const CUtensorMap* tmWout, const uint4* sfWout,
+                   const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
+                   const void* g16, void* pair, const float* lnScale, const float* lnOffset,
+                   size_t rows, int I, unsigned* ovf, cudaStream_t stream,
+                   const float* hScale = nullptr, const float* hOffset = nullptr,
+                   const half* hW = nullptr, float* hOut = nullptr);
+#endif
 }  // namespace mx8w12
 #endif

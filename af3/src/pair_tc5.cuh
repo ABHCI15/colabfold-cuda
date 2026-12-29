@@ -367,7 +367,18 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
           const unsigned ga = (unsigned)(a0 + a), gb = (unsigned)bq;    // the pair (ga, gb) in the call's own order
           const unsigned p = tr ? gb : ga, qq = tr ? ga : gb;            // (row, col) of the pair as stored
           const size_t i = swap ? qq : p, jj = swap ? p : qq;
+#ifndef LF_TC5_NOSPILL
+#define LF_TC5_NOSPILL 1
+#endif
+#if LF_TC5_NOSPILL
+#pragma unroll
+          for (int h = 0; h < 16; ++h) {
+            if (h >= heads) break;
+            bias[((size_t)h * n + i) * stride + jj] = __float2half(LOG2E * __uint_as_float(x[h]));
+          }
+#else
           for (int h = 0; h < heads; ++h) bias[((size_t)h * n + i) * stride + jj] = __float2half(LOG2E * __uint_as_float(x[h]));
+#endif
         }
       }
     }

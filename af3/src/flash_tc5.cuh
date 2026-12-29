@@ -285,7 +285,18 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
   for (int i = tid; i < R * 8192 / 16; i += blockDim.x) {
     const int kc = i / (R * 64), g = (i / 8) % (R * 8), rr = i & 7, nn = (g * 8 + rr) & 63;
     uint4 v = make_uint4(0, 0, 0, 0);
+#ifndef LF_TC5_NOSPILL
+#define LF_TC5_NOSPILL 1
+#endif
+#if LF_TC5_NOSPILL
+    if (nn / 8 == kc) {
+      const int k = nn & 7, wi = k >> 1;
+      const uint32_t val = (k & 1) ? 0x3C000000u : 0x3C00u;
+      v = make_uint4(wi == 0 ? val : 0u, wi == 1 ? val : 0u, wi == 2 ? val : 0u, wi == 3 ? val : 0u);
+    }
+#else
     if (nn / 8 == kc) { const int k = nn & 7; (&v.x)[k >> 1] = (k & 1) ? 0x3C000000u : 0x3C00u; }
+#endif
     *reinterpret_cast<uint4*>(sm + L::ID + i * 16) = v;
   }
   // the mask: A's two core matrices (row r: column 0 one), B's (key u at core (u/8, 0): 1024 kc + 128 (u/8) + 16 (u%8))
@@ -653,7 +664,15 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
   for (int i = tid; i < R * 8192 / 16; i += blockDim.x) {      // the stacked identity: row n of B is e_(n mod 64)
     const int kc = i / (R * 64), g = (i / 8) % (R * 8), rr = i & 7, nn = (g * 8 + rr) & 63;
     uint4 v = make_uint4(0, 0, 0, 0);
+#if LF_TC5_NOSPILL
+    if (nn / 8 == kc) {
+      const int k = nn & 7, wi = k >> 1;
+      const uint32_t val = (k & 1) ? 0x3C000000u : 0x3C00u;
+      v = make_uint4(wi == 0 ? val : 0u, wi == 1 ? val : 0u, wi == 2 ? val : 0u, wi == 3 ? val : 0u);
+    }
+#else
     if (nn / 8 == kc) { const int k = nn & 7; (&v.x)[k >> 1] = (k & 1) ? 0x3C000000u : 0x3C00u; }
+#endif
     *reinterpret_cast<uint4*>(sm + L::ID + i * 16) = v;
   }
   for (int i = tid; i < 16; i += blockDim.x)

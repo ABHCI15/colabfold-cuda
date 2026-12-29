@@ -30,10 +30,15 @@ static_assert((size_t)4 * 16 * 72 * 2 <= (size_t)3 * STG_BYTES, "t2 epilogue SME
 static_assert(SMEM_1P256 <= 50176, "2-CTA/SM sm_120 single-pass C=256 SMEM budget");
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if LF_MXFP8_TRIIN_1PBIG_SM12
+static_assert(SMEM_1P320 <= 50176 && SMEM_1P320 <= SMEM, "2-CTA/SM sm_120 single-pass C=320 SMEM budget");
+static_assert(SMEM_1P384 <= 101376 && SMEM_1P512 <= 101376, "1-CTA/SM sm_120 single-pass C=384/512 SMEM budget");
+#else
 static_assert(SMEM_1P320 <= 50176 && SMEM_1P384 <= 50176 && SMEM_1P512 <= 50176,
               "2-CTA/SM sm_120 single-pass wide SMEM budget");
 static_assert(SMEM_1P320 <= SMEM && SMEM_1P384 <= SMEM && SMEM_1P512 <= SMEM,
               "single-pass wide SMEM fits within host fitsSmem(SMEM) gate");
+#endif
 #endif
 
 __device__ __forceinline__ uint32_t ue8m0Of(float amax) {
@@ -143,6 +148,7 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
   } else
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if !LF_MXFP8_TRIIN_1PBIG_SM12
   if (C == 384) {
     // 64-row tile layout for single-pass C=384 (BN=64, 2x32-col warp strips):
     //   ab tiles t64=0..23: two 32-row halves each [16 cols Wp, 16 cols Wgate] (8 channels/warp)
@@ -160,6 +166,9 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
       srcCol = (t64 - 24) * 64 + cl64;
     }
   } else if (C == 320 || C == 512) {
+#else
+  if (C == 320 || C == 384 || C == 512) {
+#endif
     // 128-row tile layout for single-pass C in {320, 512} (BN=128, 4x32-col warp strips):
     //   ab tiles t=0..NAB-1: four 32-row strips each [16 cols Wp, 16 cols Wgate] (8 channels/warp)
     //   t2 tiles t=NAB..NTOT-1: 128 contiguous cols of Wgl (zero-padded for C=320 tail)
@@ -414,7 +423,7 @@ mx8TriInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant__
   const int rA0 = loc0 + wm * WM + g + ((lane & 1) << 3);
   // The shared one-pass pack interleaves projection/gate every 16 columns.
   constexpr bool interleave16 = LF_MXFP8_TRIIN_1PWIDE_SM12 && (C == 320 || C == 384 || C == 512);
-  constexpr int sfRows = interleave16 && C == 384 ? 64 : 128;
+  constexpr int sfRows = (interleave16 && C == 384 && !LF_MXFP8_TRIIN_1PBIG_SM12) ? 64 : 128;
   const int sfTile = sfRows == 64 ? 2 * t + wn : t;
   const int rB0 = sfRows == 64 ? g : wn * 64 + g;
   uint32_t sA[MT], sB[NT], sA_next[MT], sB_next[NT];
@@ -927,8 +936,8 @@ __device__ __forceinline__ void storeAbTurn8(F8* dst, size_t cs, int chBase, siz
 //   - C=512: BM=64, BN=128, 2x4=8w (256 th), ST=2 (49,696 B <= 50,176 B, 2 CTAs/SM)
 // sSfX overlays stage ST-1 before fence_async_smem + __syncthreads + stage-(ST-1) TMA issue;
 // both a/b (storeAbTurn8) and t2 (turn) epilogues are 100% register-shuffle, zero SMEM, zero __syncwarp().
-template <int C, bool TR, class PT, int BM, int BN, int WM_W, int WN_W, int ST>
-static __global__ void __launch_bounds__(WM_W * WN_W * 32, 2)
+template <int C, bool TR, class PT, int BM, int BN, int WM_W, int WN_W, int ST, int MINB = 2>
+static __global__ void __launch_bounds__(WM_W * WN_W * 32, MINB)
 mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
                 const float* __restrict__ pairRaw, const float* __restrict__ mask,
                 const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
@@ -1375,13 +1384,13 @@ static bool prep1P256() {
 #endif
 
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
-template <int C, int BM, int BN, int WM_W, int WN_W, int ST, size_t SM>
+template <int C, int BM, int BN, int WM_W, int WN_W, int ST, int MINB, size_t SM>
 static bool prep1PWideOne() {
   cudaFuncAttributes a{};
-  auto k0p = mx8TriIn1PWideK<C, false, P16, BM, BN, WM_W, WN_W, ST>;
-  auto k1p = mx8TriIn1PWideK<C, true,  P16, BM, BN, WM_W, WN_W, ST>;
-  auto k0f = mx8TriIn1PWideK<C, false, float, BM, BN, WM_W, WN_W, ST>;
-  auto k1f = mx8TriIn1PWideK<C, true,  float, BM, BN, WM_W, WN_W, ST>;
+  auto k0p = mx8TriIn1PWideK<C, false, P16, BM, BN, WM_W, WN_W, ST, MINB>;
+  auto k1p = mx8TriIn1PWideK<C, true,  P16, BM, BN, WM_W, WN_W, ST, MINB>;
+  auto k0f = mx8TriIn1PWideK<C, false, float, BM, BN, WM_W, WN_W, ST, MINB>;
+  auto k1f = mx8TriIn1PWideK<C, true,  float, BM, BN, WM_W, WN_W, ST, MINB>;
   if (cudaFuncGetAttributes(&a, k0p) != cudaSuccess || cudaFuncGetAttributes(&a, k1p) != cudaSuccess ||
       cudaFuncGetAttributes(&a, k0f) != cudaSuccess || cudaFuncGetAttributes(&a, k1f) != cudaSuccess ||
       cudaFuncSetAttribute(k0p, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM) != cudaSuccess ||
@@ -1391,10 +1400,25 @@ static bool prep1PWideOne() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_MXFP8_TRIIN_1PBIG_SM12
+  if constexpr (C == 384 || C == 512) {
+    // Opting in to dynamic shared memory does not check the register budget
+    // of the native or JIT-selected kernel for this block size.
+    auto fits = [](auto k) {
+      int blocks = 0;
+      return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, WM_W * WN_W * 32, SM) == cudaSuccess &&
+             blocks >= 1;
+    };
+    if (!fits(k0p) || !fits(k1p) || !fits(k0f) || !fits(k1f)) {
+      (void)cudaGetLastError();
+      return false;
+    }
+  }
+#endif
   return true;
 }
 
-template <int C, int BM, int BN, int WM_W, int WN_W, int ST, size_t SM>
+template <int C, int BM, int BN, int WM_W, int WN_W, int ST, int MINB, size_t SM>
 static bool launch1PWide(bool pairBf16, bool tr,
                          const float* pair, const float* mask, const float* lnScale, const float* lnOffset,
                          const CUtensorMap& tmW, const uint16_t* sfW,
@@ -1406,14 +1430,14 @@ static bool launch1PWide(bool pairBf16, bool tr,
   constexpr int NTH = WM_W * WN_W * 32;
   const int liveAbTile = (BN == 64) ? (liveAb * 2) : liveAb;
   if (pairBf16) {
-    if (tr) mx8TriIn1PWideK<C, true,  P16, BM, BN, WM_W, WN_W, ST><<<grid, NTH, SM, stream>>>(
+    if (tr) mx8TriIn1PWideK<C, true,  P16, BM, BN, WM_W, WN_W, ST, MINB><<<grid, NTH, SM, stream>>>(
         tmW, pair, mask, lnScale, lnOffset, sfW, a8, b8, t2, n, np, cs, liveAbTile, ovf);
-    else    mx8TriIn1PWideK<C, false, P16, BM, BN, WM_W, WN_W, ST><<<grid, NTH, SM, stream>>>(
+    else    mx8TriIn1PWideK<C, false, P16, BM, BN, WM_W, WN_W, ST, MINB><<<grid, NTH, SM, stream>>>(
         tmW, pair, mask, lnScale, lnOffset, sfW, a8, b8, t2, n, np, cs, liveAbTile, ovf);
   } else {
-    if (tr) mx8TriIn1PWideK<C, true,  float, BM, BN, WM_W, WN_W, ST><<<grid, NTH, SM, stream>>>(
+    if (tr) mx8TriIn1PWideK<C, true,  float, BM, BN, WM_W, WN_W, ST, MINB><<<grid, NTH, SM, stream>>>(
         tmW, pair, mask, lnScale, lnOffset, sfW, a8, b8, t2, n, np, cs, liveAbTile, ovf);
-    else    mx8TriIn1PWideK<C, false, float, BM, BN, WM_W, WN_W, ST><<<grid, NTH, SM, stream>>>(
+    else    mx8TriIn1PWideK<C, false, float, BM, BN, WM_W, WN_W, ST, MINB><<<grid, NTH, SM, stream>>>(
         tmW, pair, mask, lnScale, lnOffset, sfW, a8, b8, t2, n, np, cs, liveAbTile, ovf);
   }
   return true;
@@ -1434,9 +1458,14 @@ int readyMask() {
   if (prepWidth<256>()) mask |= widthBit(256);
 #endif
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
-  if (prep1PWideOne<320, 96, 128, 2, 4, 2, SMEM_1P320>()) mask |= widthBit(320);
-  if (prep1PWideOne<384, 96,  64, 3, 2, 3, SMEM_1P384>()) mask |= widthBit(384);
-  if (prep1PWideOne<512, 64, 128, 2, 4, 2, SMEM_1P512>()) mask |= widthBit(512);
+  if (prep1PWideOne<320, 96, 128, 2, 4, 2, 2, SMEM_1P320>()) mask |= widthBit(320);
+#if LF_MXFP8_TRIIN_1PBIG_SM12
+  if (prep1PWideOne<384, 192, 128, 3, 4, 3, 1, SMEM_1P384>()) mask |= widthBit(384);
+  if (prep1PWideOne<512, 128, 128, 4, 4, 3, 1, SMEM_1P512>()) mask |= widthBit(512);
+#else
+  if (prep1PWideOne<384, 96,  64, 3, 2, 3, 2, SMEM_1P384>()) mask |= widthBit(384);
+  if (prep1PWideOne<512, 64, 128, 2, 4, 2, 2, SMEM_1P512>()) mask |= widthBit(512);
+#endif
   if (prepWidth<320>()) mask |= widthBit(320, true);
   if (prepWidth<384>()) mask |= widthBit(384, true);
   if (prepWidth<512>()) mask |= widthBit(512, true);
@@ -1453,7 +1482,7 @@ bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C) {
 #if LF_MXFP8_TRIIN_1P256_SM12
   if (C == 256) return encode2D(out, w8, C, 20 * 64, 64u);
 #endif
-#if LF_MXFP8_TRIIN_1PWIDE_SM12
+#if LF_MXFP8_TRIIN_1PWIDE_SM12 && !LF_MXFP8_TRIIN_1PBIG_SM12
   if (C == 384) return encode2D(out, w8, C, 30 * 64, 64u);
 #endif
   return encodeWeightMap2P(out, w8, C);
@@ -1547,17 +1576,27 @@ bool launch(bool pairBf16, bool tr, int C,
 #if LF_MXFP8_TRIIN_1PWIDE_SM12
     case 320:
       if (x8 != nullptr) return go(std::integral_constant<int, 320>{});
-      return launch1PWide<320, 96, 128, 2, 4, 2, SMEM_1P320>(
+      return launch1PWide<320, 96, 128, 2, 4, 2, 2, SMEM_1P320>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
     case 384:
       if (x8 != nullptr) return go(std::integral_constant<int, 384>{});
-      return launch1PWide<384, 96,  64, 3, 2, 3, SMEM_1P384>(
+#if LF_MXFP8_TRIIN_1PBIG_SM12
+      return launch1PWide<384, 192, 128, 3, 4, 3, 1, SMEM_1P384>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#else
+      return launch1PWide<384, 96,  64, 3, 2, 3, 2, SMEM_1P384>(
+        pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#endif
     case 448: return go(std::integral_constant<int, 448>{});
     case 512:
       if (x8 != nullptr) return go(std::integral_constant<int, 512>{});
-      return launch1PWide<512, 64, 128, 2, 4, 2, SMEM_1P512>(
+#if LF_MXFP8_TRIIN_1PBIG_SM12
+      return launch1PWide<512, 128, 128, 4, 4, 3, 1, SMEM_1P512>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#else
+      return launch1PWide<512, 64, 128, 2, 4, 2, 2, SMEM_1P512>(
+        pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#endif
 #else
     case 320: return go(std::integral_constant<int, 320>{});
     case 384: return go(std::integral_constant<int, 384>{});

@@ -33,6 +33,9 @@
 #ifndef LF_MX8DF2_WAVES_SM12
 #define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
 #endif
+#ifndef LF_MX8DF2_SHORT_SM12
+#define LF_MX8DF2_SHORT_SM12 1    // 1: 80x64 K128 ST2 + 64x96/64x128 wave-cost GEMM, UpSwiglu2 BM=96/128/160 wave-cost, QKVg graph fork; 0: stock
+#endif
 #ifndef LF_MX8DF2_1P_SM12
 // (off: alone it is a third faster, but in a fold's replayed steps it is not: RTX PRO 6000, five samples, the diffusion stage +2.2% at 400 tokens
 //  and +0.8% at 1,000 for Protenix-2, +2.3% at 400 for Mol-1)
@@ -42,7 +45,7 @@
 #define LF_MX8DF2_APPROX_SM12 1  // 1: >=114 SMs, 2: also projections on smaller SM120/121 cards (OpenBind-0: FoldBench on an RTX 5090, FASTER.md)
 #endif
 #ifndef LF_MX8DF2_APPROX_ALL_SM12
-#define LF_MX8DF2_APPROX_ALL_SM12 0  // the other models that take these projections in plain --fp8: not scored with --approx
+#define LF_MX8DF2_APPROX_ALL_SM12 1  // the other models that take these projections in plain --fp8 keep them under --approx
 #endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
@@ -102,6 +105,12 @@ bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
 bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                      uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np,
                      unsigned* ovf, cudaStream_t stream);
+
+#if LF_MX8DF2_SHORT_SM12
+// Returns true when launching exact FP16 Q+K and MXFP8 V+G concurrently on a forked
+// CUDA-graph stream reduces total SM wave occupancy (general wave-count predicate in M, N, sms).
+bool wantQkvFork(int M, int N, int K);
+#endif
 
 }  // namespace mx8df2
 #endif

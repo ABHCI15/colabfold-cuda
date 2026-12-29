@@ -615,8 +615,16 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
   if (!fitsSmem(smem)) return false;
+#if LF_TINW90_F16_C512
+  if constexpr ((C == 320 || C == 384 || C == 448 || C == 512) && std::is_same_v<TA, __nv_bfloat16>) {
+#else
   if constexpr ((C == 320 || C == 384 || C == 448) && std::is_same_v<TA, __nv_bfloat16>) {
-    if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()) {
+#endif
+    if (tinw90::enabled16() && np % 8 == 0 && cs == (size_t)np * np && n >= h90TriMin()
+#if LF_TINW90_F16_C512
+        && (C != 512 || (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of) & 15) == 0)
+#endif
+    ) {
       const half* w = triInGemmWeights(pre, C, true);
       static const int lnMode = 2;
       const bool fuseLn = PAIR16 && (lnMode == 1 || (lnMode == 2 && !tr));

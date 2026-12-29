@@ -372,7 +372,45 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
           // t2 rows whole: a thread holds one row's 256 columns, 32 pieces of 16 bytes; five exchanges between threads transpose the
           // pieces, so a store writes one row's contiguous 512 bytes (stored a piece a row it was 32 half sectors a store, and these
           // groups' stores were what the kernel waited for)
+#ifndef LF_TC5_NOSPILL
+#define LF_TC5_NOSPILL 1
+#endif
           const int c0 = 256 * (g - p.abGroups);
+#if LF_TC5_NOSPILL
+          // Four 64-column quarters (uint32_t w[32] = 32 regs instead of 128): eliminates 48 B stack / 120 B spill stores / 192 B spill loads
+          // under the 168-reg budget with identical total shuffles (320), 128 B/warp coalesced cache-line stores, and identical FP16 bits.
+#pragma unroll 1
+          for (int q = 0; q < 4; ++q) {
+            uint32_t w[32];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+              uint32_t v[32];
+              ld32(tm + 256 * b + 64 * q + 32 * c + lane0, v);
+              ldWait();
+#pragma unroll
+              for (int e = 0; e < 16; ++e) w[16 * c + e] = f16x2(__uint_as_float(v[2 * e]), __uint_as_float(v[2 * e + 1]));
+            }
+            if (q == 3) release();
+#pragma unroll
+            for (int bit = 1; bit < 32; bit <<= 1) {
+              const bool up = lane & bit;
+#pragma unroll
+              for (int q0 = 0; q0 < 32; ++q0) if (!(q0 & bit)) {
+                const uint32_t got = __shfl_xor_sync(0xffffffffu, up ? w[q0] : w[q0 | bit], bit);
+                if (up) w[q0] = got; else w[q0 | bit] = got;
+              }
+            }
+            if (c0 + 64 * q + 2 * lane < p.C && i < p.np) {
+#pragma unroll
+              for (int r = 0; r < 32; ++r) {
+                const int jr = b0 + r;
+                if (jr >= p.np) continue;
+                const size_t row = p.T ? (size_t)jr * p.np + i : (size_t)i * p.np + jr;
+                *reinterpret_cast<uint32_t*>(p.t2 + row * p.C + c0 + 64 * q + 2 * lane) = w[r];
+              }
+            }
+          }
+#else
           uint32_t w[32][4];
 #pragma unroll
           for (int c = 0; c < 8; ++c) {
@@ -404,6 +442,7 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
             const size_t row = p.T ? (size_t)jr * p.np + i : (size_t)i * p.np + jr;
             *reinterpret_cast<uint4*>(p.t2 + row * p.C + c0 + 8 * lane) = make_uint4(w[r][0], w[r][1], w[r][2], w[r][3]);
           }
+#endif
         }
       }
     }

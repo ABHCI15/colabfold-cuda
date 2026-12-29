@@ -96,6 +96,13 @@ def adapters(d, common, base, other, fasta):
     run(*args, f"--adapter-out={adapter}", fail="already exists")
     cfg = adapter / "adapter_config.json"
     settings = json.loads(cfg.read_text())
+    # PEFT may include unused options as null. Explicit unsupported values must still fail.
+    cfg.write_text(json.dumps(dict(settings, bias=None, lora_dropout=None)))
+    val = run(*common, f"--weights={base}", f"--adapter={adapter}", "--steps=0", f"--val={fasta}")
+    assert math.isclose(float(re.search(loss, val, re.M)[1]), final, rel_tol=2e-5)
+    for options, error in [({"bias": "all"}, "LoRA bias"), ({"lora_dropout": 1}, "adapter dropout")]:
+        cfg.write_text(json.dumps(dict(settings, **options)))
+        run(*common, f"--weights={base}", f"--adapter={adapter}", fail=error)
     # PEFT can name suffixes and list layer indices rather than use full module names.
     cfg.write_text(json.dumps(dict(settings, target_modules=["query", "value"], layers_to_transform=[4, 5])))
     cont = run(*common, f"--weights={base}", f"--adapter={adapter}", "--steps=1")
@@ -222,13 +229,18 @@ def smoke(d, fasta):
         h += b" " * (-len(h) % 8)
         (snapshot / name).write_bytes(struct.pack("<Q", len(h)) + h + data)
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    cfg = snapshot / "config.json"
+    cfg.write_text(json.dumps(dict(head_dim=None, rope_theta=None, token_dropout=None,
+                                   rope_parameters=dict(rope_type=None, rope_theta=None))))
     val = run(*common, f"--weights={snapshot}", "--steps=0", f"--val={fasta}")
     loss = r"^val step \d+ .*?loss (\S+)"
     assert math.isclose(float(re.search(loss, val, re.M)[1]), float(re.findall(loss, log, re.M)[-1]), rel_tol=2e-6)
     (snapshot / "part-1.safetensors").unlink()
     run(*common, f"--weights={snapshot}", fail="cannot read")
-    (snapshot / "config.json").write_text('{"num_attention_heads":10}')
-    run(*common, f"--weights={snapshot}", fail="num_attention_heads")
+    for key, value in [("num_attention_heads", 10), ("head_dim", 33), ("rope_theta", "10000"),
+                       ("rope_parameters", []), ("token_dropout", False)]:
+        cfg.write_text(json.dumps({key: value}))
+        run(*common, f"--weights={snapshot}", fail=key)
     run(*common, "--init=random", f"--out={d}/missing/model.safetensors", fail="output directory")
     run(*common, "--init=random", f"--out={d}/new", f"--save={d}/new", fail="different files")
     print("PASS  ESM2 training, replay, frozen prefix, sharded weights, save/resume and refusals")

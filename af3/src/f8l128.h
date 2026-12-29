@@ -9,7 +9,10 @@
 #ifndef LF_F8L128_SM12
 #define LF_F8L128_SM12 1
 #endif
-#if LF_F8L128_SM12
+#ifndef LF_F8L128_SM89
+#define LF_F8L128_SM89 1
+#endif
+#if LF_F8L128_SM12 || LF_F8L128_SM89
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -27,6 +30,10 @@ constexpr size_t SMEM = 2 * STAGE;                                              
 
 // Returns true iff native sm_12x device code is present and dynamic SMEM is configured for all 6 instantiations.
 bool ready();
+#if LF_F8L128_SM89
+// Returns true iff native sm_89 device code is present and dynamic SMEM is configured for all 6 instantiations.
+bool readySm89();
+#endif
 
 void launchLines(bool spec, const half* q, const uint8_t* K8, const uint8_t* Vt8, const half* bias,
                  int biasStride, half* out, int n, int NK, int heads, size_t rows, int sw,

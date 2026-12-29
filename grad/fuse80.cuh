@@ -145,28 +145,28 @@ __device__ __forceinline__ void addFx80(float* p, unsigned long long* f, float v
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool p) {
   const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
   const int n = p ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(n));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(n) : "memory");
 }
-__device__ __forceinline__ void cpCommit80() { asm volatile("cp.async.commit_group;"); }
-__device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;"); }
-__device__ __forceinline__ void cpWait1() { asm volatile("cp.async.wait_group 1;"); }
+__device__ __forceinline__ void cpCommit80() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cpWait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+__device__ __forceinline__ void cpWait1() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
 __device__ __forceinline__ void ldA4(uint32_t* r, const uint16_t* p) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 // Load [K=16, N=8] col-major from row-major SMEM [K][ld]
 __device__ __forceinline__ void ldBT2(uint32_t& b0, uint32_t& b1, const uint16_t* s, int k, int n, int ld) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(s + (k + (threadIdx.x & 15)) * ld + n);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-               : "=r"(b0), "=r"(b1) : "r"(a));
+               : "=r"(b0), "=r"(b1) : "r"(a) : "memory");
 }
 // Load [K=16, N=8] col-major from row-major SMEM W[N][ld] (i.e. W^T without transpose!)
 __device__ __forceinline__ void ldBN2(uint32_t& b0, uint32_t& b1, const uint16_t* s, int k, int n, int ld) {
   const unsigned a = (unsigned)__cvta_generic_to_shared(
       s + (n + (threadIdx.x & 7)) * ld + k + ((threadIdx.x >> 3) & 1) * 8);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
-               : "=r"(b0), "=r"(b1) : "r"(a));
+               : "=r"(b0), "=r"(b1) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void mma16(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -488,8 +488,8 @@ __global__ void __launch_bounds__(256, 2) gtBwdChunk80K(GtBwd80Params<DX> p) {
     const int idx = threadIdx.x + it * 256;
     const int r = idx >> 4, c8 = idx & 15;
     const bool valid = r0 + (size_t)r < p.rows;
-    cp16z(As + r * LA + c8 * 8, Xbp + (r0 + (size_t)r) * C + c8 * 8, valid);
-    cp16z(Ds + r * LA + c8 * 8, Dbp + (r0 + (size_t)r) * C + c8 * 8, valid);
+    cp16z(As + r * LA + c8 * 8, valid ? (Xbp + (r0 + (size_t)r) * C + c8 * 8) : Xbp, valid);
+    cp16z(Ds + r * LA + c8 * 8, valid ? (Dbp + (r0 + (size_t)r) * C + c8 * 8) : Dbp, valid);
   }
   cpCommit80();
 
@@ -805,7 +805,7 @@ __global__ void __launch_bounds__(256, 2) triProj80K(TriProj80Params p) {
     const int idx = threadIdx.x + it * 256;
     const int r = idx >> 4, c8 = idx & 15;
     const bool valid = r0 + (size_t)r < p.rows;
-    cp16z(As + r * LA + c8 * 8, Xp + (r0 + (size_t)r) * KC + c8 * 8, valid);
+    cp16z(As + r * LA + c8 * 8, valid ? (Xp + (r0 + (size_t)r) * KC + c8 * 8) : Xp, valid);
   }
 
   auto loadBK = [&](int st, int k0, int ch) {
