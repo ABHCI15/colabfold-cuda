@@ -4,6 +4,7 @@
 // and 128x256 (1 CTA/SM). 0 LOC changes to fp8kern.cuh.
 #include "mx8tri12.h"
 #if LF_MX8TRI12
+#include <atomic>
 #include <cstring>
 #include <type_traits>
 
@@ -238,29 +239,47 @@ mx8Tri12K(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __nv_bfl
 
 }  // namespace
 
+static std::atomic<int8_t> sGeForceCache[64]{};
+static std::atomic<int> sMaskCache[64]{};
+
 bool geforce12() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
-  static int8_t cache[64] = {};
-  if (cache[dev] == 0) {
+  int8_t cached = sGeForceCache[dev].load(std::memory_order_relaxed);
+  if (cached == 0) {
     cudaDeviceProp p{};
     if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
     const bool ok = (p.major == 12 && p.minor == 0 && p.multiProcessorCount == 170 &&
                      p.name[0] != '\0' && std::strstr(p.name, "GeForce") != nullptr);
-    cache[dev] = ok ? 1 : -1;
+    cached = ok ? 1 : -1;
+    sGeForceCache[dev].store(cached, std::memory_order_relaxed);
   }
-  return cache[dev] > 0;
+  return cached > 0;
 }
 
 int initMask() {
-  if (!geforce12()) return 0;
-  cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, mx8Tri12ProbeK) != cudaSuccess || attr.sharedSizeBytes < 2048) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return 0; }
+  const int cached = sMaskCache[dev].load(std::memory_order_relaxed);
+  if (cached != 0) return cached > 0 ? cached : 0;
+  if (!geforce12()) { sMaskCache[dev].store(-1, std::memory_order_relaxed); return 0; }
+  cudaFuncAttributes pa{};
+  if (cudaFuncGetAttributes(&pa, mx8Tri12ProbeK) != cudaSuccess ||
+      pa.sharedSizeBytes < 2048 || pa.numRegs <= 4 ||
+      (pa.ptxVersion != 120 && pa.ptxVersion != 121)) {
     (void)cudaGetLastError();
+    sMaskCache[dev].store(-1, std::memory_order_relaxed);
+    return 0;
+  }
+  int optin = 0;
+  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    sMaskCache[dev].store(-1, std::memory_order_relaxed);
     return 0;
   }
   int mask = 0;
-  if (cudaFuncSetAttribute(mx8Tri12K<64, 128, 2, 2, 3, 2>,
+  if (optin >= SMEM_48K &&
+      cudaFuncSetAttribute(mx8Tri12K<64, 128, 2, 2, 3, 2>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_36K) == cudaSuccess &&
       cudaFuncSetAttribute(mx8Tri12K<128, 128, 4, 2, 3, 2>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_48K) == cudaSuccess) {
@@ -268,12 +287,14 @@ int initMask() {
   } else {
     (void)cudaGetLastError();
   }
-  if (cudaFuncSetAttribute(mx8Tri12K<128, 256, 2, 4, 3, 1>,
+  if (optin >= SMEM_72K &&
+      cudaFuncSetAttribute(mx8Tri12K<128, 256, 2, 4, 3, 1>,
                            cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_72K) == cudaSuccess) {
     mask |= READY_72K;
   } else {
     (void)cudaGetLastError();
   }
+  sMaskCache[dev].store(mask ? mask : -1, std::memory_order_relaxed);
   return mask;
 }
 
@@ -281,8 +302,7 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
             const void* a, const void* b, __nv_bfloat16* p, cudaStream_t stream) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
-  static int sMaskCache[64] = {};
-  int mask = sMaskCache[dev];
+  int mask = sMaskCache[dev].load(std::memory_order_relaxed);
   if (mask == 0) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
@@ -291,11 +311,10 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
     }
     const int init = initMask();
     mask = init ? init : -1;
-    sMaskCache[dev] = mask;
   }
-  if (mask < 0 || np <= 512 || C <= 0 || ldA < np || ldC < np) return false;
+  if (mask < 0 || np <= 512 || C <= 0 || C > 65535 || ldA < np || ldC < np) return false;
   // Require 16 B alignment on FP8 rows/strides and BF16 rows/strides (N%8==0 for uint4 epilogue)
-  if ((np & 7) || (np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7)) return false;
+  if ((np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7)) return false;
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return false;
 
   // Deterministic tile selection (np > 512 crossover avoids small-shape regression at np <= 400):

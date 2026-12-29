@@ -789,7 +789,10 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
   mx8tri12::warm();
-  if (mx8tri12::launch(np, ldA, csA, ldC, csC, C, alpha, a, b, p, STREAM)) return;
+  if (mx8tri12::launch(np, ldA, csA, ldC, csC, C, alpha, a, b, p, STREAM)) {
+    CK(cudaGetLastError());
+    return;
+  }
 #endif
 #if defined(LF_AF3_MAIN_TU)              // (fp8pair.cu, its kernel, is linked into cf-af3 only)
   if (triProd8Takes(np, ldA, csA, ldC, csC, C, a, b, p)) {
