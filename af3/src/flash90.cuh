@@ -86,6 +86,7 @@ inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RS
 //  EVERY key, bias included - instead of tile means. One cut for all rows and both directions (ChatGPT): past the floor AF3_FL_SP_FLOOR pct
 //  a tile stays while mass x tiles >= AF3_FL_SP_THR pct; the two groups of 4 rows a block loads share their samples)
 inline int spSoftEnv() { static const int v = getenv("AF3_FL_SP_SOFT") ? atoi(getenv("AF3_FL_SP_SOFT")) : 1; return v; }
+inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? atoi(getenv("AF3_FL_SP_S1_FAST")) : 1; return v; }
 // (#1262, fable/claude: soft selector already picks diagonal tiles by mass, so default DIAG=0 in mode 2 soft; confidence slots 96..103 keep 3 unless AF3_FL_SP_DIAG is set)
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnv() == 2 && spSoftEnv()) ? 0 : (spModeEnv() == 2 ? 3 : 7)); return v; }
@@ -639,6 +640,14 @@ constexpr int flFz(int ef) { const int r = ef % 200; return (r == 24 || r == 26 
 inline int flFzMode() { static const int v = getenv("AF3_FL_FZ") ? atoi(getenv("AF3_FL_FZ")) : 3; return v; }
 inline bool flFrozen16(const Params& p, bool stream, bool sparseMask = false) {   // (stream: 4x3 / 4x4, which also read kvf and bHint)
   return (flFzMode() & 1) && p.use195 && !p.use246 && p.qPre && (!stream || (p.kvf == 0 && p.bHint == 1 && p.q8_16 && p.out8 && (sparseMask || !p.qBias)));
+}
+// (AF3_FL_SP16_NO195: sparse frozen 16-bit 4x4 path for CONF_LAST_BLOCK / #857 where p.use195 == false, preserving 16x numerator headroom)
+inline int sp16No195Env() { static const int v = getenv("AF3_FL_SP16_NO195") ? atoi(getenv("AF3_FL_SP16_NO195")) : 1; return v; }
+inline bool flFrozen16No195(const Params& p, bool stream, bool sparseMask = false) {
+  static const bool p6Off = (getenv("AF3_P6_16") && !atoi(getenv("AF3_P6_16"))) ||
+                            (getenv("AF3_P8_16") && !atoi(getenv("AF3_P8_16")));
+  return sp16No195Env() > 0 && lfmath::allowApprox2() && !p6Off && (flFzMode() & 1) && !p.use195 && !p.use246 && p.qPre &&
+         (!stream || (p.kvf == 0 && p.bHint == 1 && p.q8_16 && p.out8 && (sparseMask || !p.qBias)));
 }
 inline bool flFrozen8(const Params& p, int last) {
   return (flFzMode() & 2) && p.use195 && !p.use246 && p.kvf == 1 && p.k8t && p.kv8p && !p.bHint && p.out8 && (last <= 32 || (p.qHint == 1 && p.qOrd == 1));
@@ -1455,6 +1464,7 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   uint32_t* buf = reinterpret_cast<uint32_t*>(p.out);
   uint32_t* qtMaskG = buf + 16;
   const int spMode = p.tailE, spK = p.tailHA, spDiag = p.tailHB;
+  const bool softOnly = (spMode == 2 && p.qBias != nullptr && lmBiasOut == nullptr && lmAlphaPct == -2);
   const float spTau = p.pv8Th, rowTileFrac = p.scale;
   auto warpMax = [](float v) {
 #pragma unroll
@@ -1510,7 +1520,46 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
           }
         }
       }
-      if constexpr (!BT) {
+      if (softOnly) {
+        // Exact bitwise FP16 NaN/+Inf check across all live cells (keeps -Inf 0xfc00 valid; ignores padding for both BT layouts).
+        auto isBadH = [](uint16_t u) -> uint32_t { return ((u & 0x7fffu) > 0x7c00u) | (u == 0x7c00u); };
+        auto checkU4 = [&](uint4 v) -> uint32_t {
+          return isBadH((uint16_t)(v.x & 0xffffu)) | isBadH((uint16_t)(v.x >> 16)) |
+                 isBadH((uint16_t)(v.y & 0xffffu)) | isBadH((uint16_t)(v.y >> 16)) |
+                 isBadH((uint16_t)(v.z & 0xffffu)) | isBadH((uint16_t)(v.z >> 16)) |
+                 isBadH((uint16_t)(v.w & 0xffffu)) | isBadH((uint16_t)(v.w >> 16));
+        };
+        const int nRows = BT ? kcnt : qcnt;
+        const int nCols = BT ? qcnt : kcnt;
+        uint32_t b = 0u;
+        if (nCols == 64) {
+          // 128B swizzle is a bijection within each 64-half SMEM row, so all nRows*8 uint4s are valid live cells.
+          const uint4* p4 = reinterpret_cast<const uint4*>(tPtr);
+          const int tot4 = nRows * 8;
+          for (int idx = lane; idx < tot4; idx += 32) b |= checkU4(p4[idx]);
+        } else {
+          const int tig = lane & 3;
+          for (int r0 = 0; r0 < nRows; r0 += 8) {
+            const int r = r0 + (lane >> 2);
+            if (r < nRows) {
+              for (int sub = 0; sub < 2; ++sub) {
+                const int colBlk = tig * 2 + sub;
+                const int col0 = colBlk * 8;
+                if (col0 >= nCols) continue;
+                const uint4 v = *reinterpret_cast<const uint4*>(tPtr + r * 128 + ((colBlk ^ (r & 7)) << 4));
+                if (col0 + 8 <= nCols) {
+                  b |= checkU4(v);
+                } else {
+                  const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&v);
+                  const int rem = nCols - col0;
+                  for (int e = 0; e < rem; ++e) b |= isBadH(h16[e]);
+                }
+              }
+            }
+          }
+        }
+        if (b) localBad = 1u;
+      } else if constexpr (!BT) {
         // 4 lanes per query row (tig = lane & 3), all 32 lanes stay converged across warp shuffles.
         const int tig = lane & 3;
         for (int r0 = 0; r0 < qcnt; r0 += 8) {
@@ -1665,6 +1714,14 @@ FL90_DEVI void spSelBody(const Params& p, half* lmBiasOut, int bStride, int lmAl
   if (localBad) atomicOr(&sMeta[0], 1u);
   if (localMixed) atomicOr(&sMeta[2], localMixed);
   __syncthreads();
+
+  if (softOnly) {
+    if (tid == 0) {
+      uint32_t* biasBadG = buf + 65568u + 4096u;
+      biasBadG[h * 32 + qt] = (sMeta[0] != 0u) ? 1u : 0u;
+    }
+    return;
+  }
 
   // Tile-level true-mass log2 LSE: log2(sum_{r,k} 2^{B[r,k]} / (qcnt * 64)).
   for (int kt = warp; kt < tiles; kt += 20) {
@@ -5834,12 +5891,14 @@ inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo 
 // NST=3, QSLOTS=1, 223,296 B SMEM; decomposes qt1 = 3*nTrip + 2*nPair (zero dummy tiles, -20%..-30% KV passes across 600..1400).
 template <int LAST, bool ROW_HEADS, int EXPF = 16>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p) {
-  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000);
+  constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195;
   constexpr int EXPF_B = EXPF % 2000;
   constexpr bool QPK = (EXPF_B >= 400);
   constexpr bool BT  = (((EXPF_B % 400) / 200) != 0);
   constexpr int EF_RAW = EXPF_B % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  constexpr bool U195 = !FZ_NO195;
   // (#1230) q8_16, out8 and no qBias are literals too in a frozen instance (flFrozen16 tests them)
   constexpr bool FZO = FZ;
 #if LF_FL90
@@ -5881,7 +5940,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     barInit(qFull, 1); barInit(qEmpty, 16);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? U195 : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EXP_FMA == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -6231,7 +6290,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6248,7 +6307,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -6294,7 +6353,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -6311,7 +6370,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
         }
         wgWait0(); fenceR(C); accPrev.fence();                 // (PV0 retired: C and the first row's accumulator are free)
         loadBiasT(1, t, s, C, W64, std::false_type{});
@@ -6526,7 +6585,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       constexpr bool IS_FIRST = decltype(firstTag)::value;
       constexpr int N = decltype(widthTag)::value;
       if constexpr (EF == 24) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? U195 : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -6700,6 +6759,15 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
         if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
         return;
       }
+      if constexpr ((EF % 200) == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+        auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, flFz(EF) + 4000>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySpN = false;
+        if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        if constexpr (((EF % 400) / 200) != 0) ++BIAST16_LAUNCHES;
+        return;
+      }
     }
     auto kernel = streamRows16_4x3K<LAST, decltype(rhTag)::value, EF>;
     static LF_TLS bool ready = false;
@@ -6741,11 +6809,13 @@ inline void streamRows16_4x3(const Params& p, int sms, bool useRh, int mode) {
 // (row group, head, query tile) items, other order; a wave then holds two heads' bias and K / V instead of four. Host: headPairOn)
 template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
-  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000);
+  constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195;
   constexpr int EXPF_B = EXPF % 2000;
   constexpr bool Q6_OPT = (EXPF_B >= 200);
   constexpr int EF_RAW = EXPF_B % 200;
   constexpr int EXP_FMA = EF_RAW % 100; constexpr bool FZ = EF_RAW >= 100;   // (#756: see flFrozen16 / flFrozen8)
+  constexpr bool U195 = !FZ_NO195;
   // (#1230) q8_16, out8 and no qBias are literals too in a frozen instance (flFrozen16 tests them);
   // not in <48, no ROW_HEADS>: there ptxas would serialise the products (C7512, 52 waits -> 161)
   constexpr bool FZO = FZ && !(LAST == 48 && !ROW_HEADS);
@@ -6807,7 +6877,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     else { barInit(qFull, 1); barInit(qEmpty, 16); }
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
-  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? true : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
+  if (tid < 512) reinterpret_cast<uint32_t*>(smem + O_ONES)[tid] = (EF == 24) ? ((FZ ? U195 : p.use195) ? 0x1c001c00u : 0x2c002c00u) : ((EF == 0 && (FZ ? false : p.use246)) ? 0x2c002c00u : 0x3c003c00u);
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -7540,7 +7610,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
         both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-        const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+        const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
         const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
         __half2 cOld = kLow;
         if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -7557,7 +7627,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           acc.scaleH(__low2half2(sch), __high2half2(sch));
         }
         threshold = __hadd2(cNew, kOff);
-        bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+        bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
         peaks = cNew;
       }
       // 2. Issue 4x LDSM for next Q-tile RIGHT BEFORE 16x ex2h2Fold192s + 4x PV!
@@ -7593,7 +7663,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       constexpr int N = decltype(widthTag)::value;
       if constexpr (SPARSE && IS_FIRST) { applyLmMask(S); }
       if constexpr (EXP_FMA == 24 || EXP_FMA == 28) {
-        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+        softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfBad, startBaseS, startStepS, (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? U195 : p.use195));
         return;
       }
       __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -7696,7 +7766,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
             both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-            const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+            const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
             const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
             __half2 cOld = kLow;
             if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -7713,7 +7783,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               acc.scaleH(__low2half2(sch), __high2half2(sch));
             }
             threshold = __hadd2(cNew, kOff);
-            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
           }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -7926,7 +7996,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t sBaseR = startBaseBs + (uint32_t)r * startStepR;
         if constexpr (!BS16_INTERLEAVE) {
           uint32_t ovfTmp = 0u;
-          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? true : p.use195));
+          softmaxPV192s<IS_FIRST, N, true, P6>(s, S, acc, peaks, threshold, bFold, ovfTmp, sBaseR, startStepS, (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f, P6 && (FZ ? U195 : p.use195));
           if (ovfTmp) {
             if (ovfTmp & 0x00008000u) ovfPack |= (1u << (2 * r));
             if (ovfTmp & 0x80000000u) ovfPack |= (2u << (2 * r));
@@ -7940,7 +8010,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -7957,7 +8027,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
         }
         const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
         const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -8022,7 +8092,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
           both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-          const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+          const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
           const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
           __half2 cOld = kLow;
           if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
@@ -8039,7 +8109,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             acc.scaleH(__low2half2(sch), __high2half2(sch));
           }
           threshold = __hadd2(cNew, kOff);
-          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+          bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
         }
           const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
           const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
@@ -8300,7 +8370,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                 __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
                 both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
-                const float thOff = (FZ ? true : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
+                const float thOff = (FZ ? U195 : p.use195) ? (P6 ? 14.5f : 8.5f) : 4.5f;
                 const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
                 __half2 cOld = kLow;
                 if constexpr (!IS_FIRST) { cOld = __hsub2(thresh2, kOff); both = __hmax2_nan(both, cOld); }
@@ -8317,7 +8387,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                   a2.scaleH(__low2half2(sch), __high2half2(sch));
                 }
                 thresh2 = __hadd2(cNew, kOff);
-                bFold2 = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? true : p.use195));
+                bFold2 = foldB192s<P6>(asU32(__hmax2(cNew, kLow)), P6 && (FZ ? U195 : p.use195));
               }
               const uint32_t b0 = asU32(__low2half2(asH2(bFold2)));
               const uint32_t b1 = asU32(__high2half2(asH2(bFold2)));
@@ -8552,6 +8622,15 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
+      if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+        auto kernel = streamRows16_4x4K<LAST, true, flFz(decltype(efTag)::value) + 4000, true, BTV, false, QPV>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySpN = false;
+        if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+        if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        return;
+      }
     }
     auto kernel = streamRows16_4x4K<LAST, true, decltype(efTag)::value, true, BTV, false, QPV>;
     static LF_TLS bool ready = false;
@@ -8604,6 +8683,15 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
+            if constexpr (decltype(efTag)::value == 30) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+              auto kernel = streamRows16_4x4K<LAST, RHV, flFz(decltype(efTag)::value) + 4000, false, BTV, false, decltype(qpkTag)::value>;
+              constexpr size_t SMEM_SP = SMEM_P8 + 64;
+              static LF_TLS bool readySpN = false;
+              if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+              if constexpr (BTV) ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
           }
           auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, decltype(efTag)::value, false, decltype(btTag)::value, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
@@ -8652,6 +8740,15 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
+            if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+              auto kernel = streamRows16_4x4K<LAST, false, flFz(EF) + 4000, false, true, false, decltype(qpkTag)::value>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySpN = false;
+              if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
           }
           auto kernel = streamRows16_4x4K<LAST, false, EF, false, true, false, decltype(qpkTag)::value>;
           static LF_TLS bool ready = false;
@@ -8682,6 +8779,15 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               constexpr size_t SMEM_SP = SMEM + 64;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              ++BIAST16_LAUNCHES;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+            if constexpr (EF == 28 || EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, true, HPV, QPV>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySpN = false;
+              if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
               ++BIAST16_LAUNCHES;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
@@ -8719,6 +8825,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
+            if constexpr (EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, true, true>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySpN = false;
+              if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
           }
           auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true, true>;
           static LF_TLS bool ready = false;
@@ -8737,6 +8851,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               constexpr size_t SMEM_SP = SMEM + 64;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+              return;
+            }
+            if constexpr (EF == 228) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+              auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, false, true>;
+              constexpr size_t SMEM_SP = SMEM + 64;
+              static LF_TLS bool readySpN = false;
+              if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -8766,6 +8888,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
+          if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+            auto kernel = streamRows16_4x4K<LAST, true, flFz(EF) + 4000, false, false, true>;
+            constexpr size_t SMEM_SP = SMEM + 64;
+            static LF_TLS bool readySpN = false;
+            if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            return;
+          }
         }
         auto kernel = streamRows16_4x4K<LAST, true, EF, false, false, true>;
         static LF_TLS bool ready = false;
@@ -8791,6 +8921,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
+          if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+            auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(EF) + 4000, false, false, false, true>;
+            constexpr size_t SMEM_SP = SMEM + 64;
+            static LF_TLS bool readySpN = false;
+            if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
+            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            return;
+          }
         }
         auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, EF, false, false, false, true>;
         static LF_TLS bool ready = false;
@@ -8812,6 +8950,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         constexpr size_t SMEM_SP = SMEM + 64;
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        return;
+      }
+      if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
+        auto kernel = streamRows16_4x4K<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 4000>;
+        constexpr size_t SMEM_SP = SMEM + 64;
+        static LF_TLS bool readySpN = false;
+        if (!readySpN) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySpN = true; }
         trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
@@ -11590,7 +11736,7 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   // are covered without requiring qPackedOn(n). Require qHint <= 1 so bHintK stays compile-time false in FZ sparse kernels.
   return (flFzMode() & 2) && ps.use195 && !ps.use246 && ps.k8t && ps.kv8p && !ps.bHint && ps.qHint <= 1 && ps.out8;
 }
-inline bool sp16WillRun(const Params& p, int mode) {
+inline bool sp16WillRun(const Params& p, int mode, bool allowNo195 = false) {
   constexpr bool spBs16Ok =
 #if !defined(AF3_BS16) || AF3_BS16
     true;
@@ -11606,7 +11752,7 @@ inline bool sp16WillRun(const Params& p, int mode) {
   if (!approxExpAllowed() || mode != 3 || !lfmath::allowApprox()) return false;
   Params ps = p;
   ps.bHint = (uint8_t)(biasHintMode() & 1);
-  return flFrozen16(ps, true);
+  return flFrozen16(ps, true) || (allowNo195 && flFrozen16No195(ps, true));
 }
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
@@ -11634,8 +11780,10 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     static LF_TLS bool sReady = false;
     if (!sReady) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SEL_SMEM)); sReady = true; }
     // trunkPdlLaunchMask forwards (psSel, qPtr, kPtr, qLayout, kStrideInfo) identically to BOTH PDL and non-PDL launches.
-    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : -1;
-    trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(640), SEL_SMEM,
+    const bool s1Fast = (spLm64Env() <= 0 && psSel.tailE == 2 && psSel.qBias != nullptr && spS1FastEnv() > 0);
+    const int selKInfo = (spLm64Env() > 0) ? kStrideInfo : (s1Fast ? -2 : -1);
+    const unsigned selThr = s1Fast ? 256u : 640u;
+    trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), kernel, dim3((unsigned)(pIn.heads * spTiles)), dim3(selThr), SEL_SMEM,
                           psSel, qPtr, kPtr, qLayout, selKInfo);
   };
   if (pIn.biasT) runSelK(std::true_type{}); else runSelK(std::false_type{});
@@ -13640,7 +13788,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                   CU_TENSOR_MAP_SWIZZLE_64B, l2pEnum(2));
               }
               bool spRan16 = false;
-              if (sp16WillRun(p, pvHaccMode16)) {
+              if (sp16WillRun(p, pvHaccMode16, true)) {
                 if (spLm64Env() > 0) {
                   if ((useBlk32k || (!tkBlk32kBuf && !qCompact && !blk32kOnly)) && n <= 2048 && at == 0 && (int)r == n) {
                   const int r4All = (n + 3) & ~3;
@@ -13713,7 +13861,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.items = qtp3 * rg4 * heads;
               p.biasT = bt16G.armed;
               bool spRan16_3 = false;
-              if (sp16WillRun(p, pvHaccMode16) && spLm64Env() <= 0) {
+              if (sp16WillRun(p, pvHaccMode16, n >= 769 && sp16No195Env() >= 2) && spLm64Env() <= 0) {
                 const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (useBlk32k ? 8 : 0) | (p.q8_16 ? 16 : 0) | ((qCompact && useBlk32k) ? 64 : 0);
                 launchSpSel(p, static_cast<const void*>(qkvg),
                             useBlk32k ? static_cast<const void*>(blk32kBuf) : static_cast<const void*>(qkvg),

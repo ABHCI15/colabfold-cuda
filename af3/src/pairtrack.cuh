@@ -2459,7 +2459,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
         int spBlk = -1;
         fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), &spBlk) && lfmath::allowApprox2() &&
-                                  !fl90::CONF_LAST_BLOCK && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+                                  (!fl90::CONF_LAST_BLOCK || (!fp8TriHopper() && n >= 769 && fl90::sp16No195Env() > 0)) &&
+                                  !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         fl90::GATE_OUT.spKey = spBlk >= 0 ? 2 * spBlk + (tr ? 1 : 0) : -1;     // (#1244)
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)
         static const bool q8on = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
