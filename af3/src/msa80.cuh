@@ -791,6 +791,7 @@ inline const half* packOpmWOut(const half* W, int C) {
   const size_t nel = (size_t)groups * 1024 * 128;
   half* Wt = wpool<half>(nel);
   packOpmWOutK<<<(unsigned)((nel + 255) / 256), 256, 0, STREAM>>>(W, C, Wt);
+  CK(cudaGetLastError());
   return cache[key] = Wt;
 }
 
