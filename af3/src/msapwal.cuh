@@ -49,7 +49,7 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
     Po[e] = frag(Wo, CM, ks * 16 + (lane & 3) * 2, nt * 8 + (lane >> 2));
   }
 }
-template <int D>
+template <int D, bool G_DIRECT = false>
 __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln, const half* __restrict__ w, const uint2* __restrict__ Pv,
     const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask) {
   using G = Geo<D>;
@@ -61,17 +61,19 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
   const int it = (n + R - 1) / R, ti = blockIdx.x % it, sg = blockIdx.x / it, i0 = ti * R, s0 = sg * SG;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   auto issue = [&](int k0, int st) {
+    int i0L = i0, s0L = s0;
+    if constexpr (G_DIRECT) asm volatile("" : "+r"(i0L), "+r"(s0L), "+r"(k0));
     unsigned char* dst = sm + st * STAGE;
 #pragma unroll
     for (int p = threadIdx.x; p < HW * R * KC / 8; p += HW * 32) {
-      const int r = p / (KC / 8), q = p % (KC / 8), j = k0 + q * 8, h = r / R, i = i0 + r % R;
+      const int r = p / (KC / 8), q = p % (KC / 8), j = k0 + q * 8, h = r / R, i = i0L + r % R;
       const bool ok = i < n && j < ldw;
       cpAsync16(dst + r * LDA + q * 16, w + ((size_t)h * n + (ok ? i : 0)) * ldw + (ok ? j : 0), ok);
     }
     unsigned char* db = dst + HW * R * LDA;
 #pragma unroll
     for (int p = threadIdx.x; p < SG * KC * CM / 8; p += HW * 32) {
-      const int q = p % (CM / 8), row = p / (CM / 8), j = k0 + row % KC, s = s0 + row / KC;
+      const int q = p % (CM / 8), row = p / (CM / 8), j = k0 + row % KC, s = s0L + row / KC;
       // (mask [S][n], or null: a value row it zeroes - chai-1's - is a key not read. Zeros and ones only: a fractional
       // one would count as 1 here, where msaMaskedHeads8K multiplies by it)
       const bool ok = s < S && j < n && (!mask || mask[(size_t)s * n + j] != 0.f);
@@ -119,41 +121,85 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
     *reinterpret_cast<half2*>(tr + 8 * LDB) = __floats2half2_rn(acc[nt][2], acc[nt][3]);
   }
   __syncthreads();
-  float va[SG][D / 8][4], ga[SG][D / 8][4];
+  unsigned char* Gb = G_DIRECT ? (sm + G::WORK + (size_t)SG * R * LDB) : sm;
+  if constexpr (G_DIRECT) {
+    // Stream 2 nt columns at a time directly into extra SMEM (sm_80 164 KiB keeps 2 CTAs/SM: 2*(76800+1024)=155648 B),
+    // dropping peak accumulator regs 128 -> 32 and cutting the 176 B (172/172 B spill) stack spill to 0 B (0/0) with zero extra barriers.
 #pragma unroll
-  for (int mt = 0; mt < SG; ++mt) {
+    for (int nt0 = 0; nt0 < D / 8; nt0 += 2) {
+      float va[SG][2][4], ga[SG][2][4];
 #pragma unroll
-    for (int nt = 0; nt < D / 8; ++nt) { va[mt][nt][0] = va[mt][nt][1] = va[mt][nt][2] = va[mt][nt][3] = 0.f; ga[mt][nt][0] = ga[mt][nt][1] = ga[mt][nt][2] = ga[mt][nt][3] = 0.f; }
-  }
-  // (a k step's A fragments of every row group first, then each weight fragment read once for them all: the fragment loads
-  // sit behind the shared loads' memory clobbers and would otherwise be repeated a row group)
+      for (int mt = 0; mt < SG; ++mt) {
 #pragma unroll
-  for (int ks = 0; ks < CM / 16; ++ks) {
-    uint32_t at[SG][4], al[SG][4];
+        for (int nt = 0; nt < 2; ++nt) {
+          va[mt][nt][0] = va[mt][nt][1] = va[mt][nt][2] = va[mt][nt][3] = 0.f;
+          ga[mt][nt][0] = ga[mt][nt][1] = ga[mt][nt][2] = ga[mt][nt][3] = 0.f;
+        }
+      }
+#pragma unroll
+      for (int ks = 0; ks < CM / 16; ++ks) {
+        uint32_t at[SG][4], al[SG][4];
+#pragma unroll
+        for (int mt = 0; mt < SG; ++mt) {
+          ldsm4(at[mt], sm + ((size_t)(warp * SG + mt) * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
+          ldsm4(al[mt], Ls + (mt * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          const size_t f = ((size_t)(warp * (CM / 16) + ks) * (D / 8) + nt0 + nt) * 32 + lane;
+          const uint2 bv = Pv[f], bg = Pg[f];
+#pragma unroll
+          for (int mt = 0; mt < SG; ++mt) { mma16816(va[mt][nt], at[mt], bv.x, bv.y); mma16816(ga[mt][nt], al[mt], bg.x, bg.y); }
+        }
+      }
+#pragma unroll
+      for (int mt = 0; mt < SG; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          unsigned char* gr = Gb + (size_t)(mt * R + g) * LDG + (warp * D + (nt0 + nt) * 8 + tig * 2) * 2;
+          *reinterpret_cast<half2*>(gr) = __floats2half2_rn(va[mt][nt][0] * ::sigmH(ga[mt][nt][0]), va[mt][nt][1] * ::sigmH(ga[mt][nt][1]));
+          *reinterpret_cast<half2*>(gr + 8 * LDG) = __floats2half2_rn(va[mt][nt][2] * ::sigmH(ga[mt][nt][2]), va[mt][nt][3] * ::sigmH(ga[mt][nt][3]));
+        }
+      }
+    }
+    __syncthreads();
+  } else {
+    float va[SG][D / 8][4], ga[SG][D / 8][4];
 #pragma unroll
     for (int mt = 0; mt < SG; ++mt) {
-      ldsm4(at[mt], sm + ((size_t)(warp * SG + mt) * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
-      ldsm4(al[mt], Ls + (mt * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
-    }
 #pragma unroll
-    for (int nt = 0; nt < D / 8; ++nt) {
-      const size_t f = ((size_t)(warp * (CM / 16) + ks) * (D / 8) + nt) * 32 + lane;
-      const uint2 bv = Pv[f], bg = Pg[f];
-#pragma unroll
-      for (int mt = 0; mt < SG; ++mt) { mma16816(va[mt][nt], at[mt], bv.x, bv.y); mma16816(ga[mt][nt], al[mt], bg.x, bg.y); }
+      for (int nt = 0; nt < D / 8; ++nt) { va[mt][nt][0] = va[mt][nt][1] = va[mt][nt][2] = va[mt][nt][3] = 0.f; ga[mt][nt][0] = ga[mt][nt][1] = ga[mt][nt][2] = ga[mt][nt][3] = 0.f; }
     }
+    // (a k step's A fragments of every row group first, then each weight fragment read once for them all: the fragment loads
+    // sit behind the shared loads' memory clobbers and would otherwise be repeated a row group)
+#pragma unroll
+    for (int ks = 0; ks < CM / 16; ++ks) {
+      uint32_t at[SG][4], al[SG][4];
+#pragma unroll
+      for (int mt = 0; mt < SG; ++mt) {
+        ldsm4(at[mt], sm + ((size_t)(warp * SG + mt) * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
+        ldsm4(al[mt], Ls + (mt * R + (lane & 15)) * LDB + ks * 32 + (lane >> 4) * 16);
+      }
+#pragma unroll
+      for (int nt = 0; nt < D / 8; ++nt) {
+        const size_t f = ((size_t)(warp * (CM / 16) + ks) * (D / 8) + nt) * 32 + lane;
+        const uint2 bv = Pv[f], bg = Pg[f];
+#pragma unroll
+        for (int mt = 0; mt < SG; ++mt) { mma16816(va[mt][nt], at[mt], bv.x, bv.y); mma16816(ga[mt][nt], al[mt], bg.x, bg.y); }
+      }
+    }
+    __syncthreads();                                        // (T read by every warp: the gated values go over it)
+#pragma unroll
+    for (int mt = 0; mt < SG; ++mt) {
+#pragma unroll
+      for (int nt = 0; nt < D / 8; ++nt) {
+        unsigned char* gr = sm + (size_t)(mt * R + g) * LDG + (warp * D + nt * 8 + tig * 2) * 2;
+        *reinterpret_cast<half2*>(gr) = __floats2half2_rn(va[mt][nt][0] * ::sigmH(ga[mt][nt][0]), va[mt][nt][1] * ::sigmH(ga[mt][nt][1]));
+        *reinterpret_cast<half2*>(gr + 8 * LDG) = __floats2half2_rn(va[mt][nt][2] * ::sigmH(ga[mt][nt][2]), va[mt][nt][3] * ::sigmH(ga[mt][nt][3]));
+      }
+    }
+    __syncthreads();
   }
-  __syncthreads();                                        // (T read by every warp: the gated values go over it)
-#pragma unroll
-  for (int mt = 0; mt < SG; ++mt) {
-#pragma unroll
-    for (int nt = 0; nt < D / 8; ++nt) {
-      unsigned char* gr = sm + (size_t)(mt * R + g) * LDG + (warp * D + nt * 8 + tig * 2) * 2;
-      *reinterpret_cast<half2*>(gr) = __floats2half2_rn(va[mt][nt][0] * ::sigmH(ga[mt][nt][0]), va[mt][nt][1] * ::sigmH(ga[mt][nt][1]));
-      *reinterpret_cast<half2*>(gr + 8 * LDG) = __floats2half2_rn(va[mt][nt][2] * ::sigmH(ga[mt][nt][2]), va[mt][nt][3] * ::sigmH(ga[mt][nt][3]));
-    }
-  }
-  __syncthreads();
   // the output projection: this warp's 8 of the 64 MSA channels, over all heads' gated values
   float oa[SG][4];
 #pragma unroll
@@ -162,7 +208,7 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
   for (int ks = 0; ks < WD / 16; ++ks) {
     uint32_t a[SG][4];
 #pragma unroll
-    for (int mt = 0; mt < SG; ++mt) { ldsm4(a[mt], sm + (size_t)(mt * R + (lane & 15)) * LDG + ks * 32 + (lane >> 4) * 16); }
+    for (int mt = 0; mt < SG; ++mt) { ldsm4(a[mt], Gb + (size_t)(mt * R + (lane & 15)) * LDG + ks * 32 + (lane >> 4) * 16); }
     const uint2 b = Po[((size_t)warp * (WD / 16) + ks) * 32 + lane];
 #pragma unroll
     for (int mt = 0; mt < SG; ++mt) { mma16816(oa[mt], a[mt], b.x, b.y); }
@@ -192,13 +238,23 @@ inline bool has(int Cm, int heads, int d, int n) {
 template <int D>
 inline void launch(const half* ln, const half* w, const half* Wv, const half* Wg, const half* Wo, float* msa, int S, int n, int ldw, const float* mask) {
   using G = Geo<D>;
-  static LF_TLS bool attr = false;
-  if (!attr) { smemAttr((pwalK<D>), (int)G::smem()); attr = true; }
-  uint2* P = scratch<uint2>("msaatt.pwal", 2 * G::PV + G::PO);
-  packK<D><<<blocks(std::max(G::PV, G::PO), 256), 256, 0, STREAM>>>(Wv, Wg, Wo, P, P + G::PV, P + 2 * G::PV);
   const size_t nb = (size_t)((n + R - 1) / R) * ((S + SG - 1) / SG);
   if (nb >= (1ull << 31)) { fprintf(stderr, "pwal: %zu blocks\n", nb); lfExit(1); }
-  pwalK<D><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+  uint2* P = scratch<uint2>("msaatt.pwal", 2 * G::PV + G::PO);
+  packK<D><<<blocks(std::max(G::PV, G::PO), 256), 256, 0, STREAM>>>(Wv, Wg, Wo, P, P + G::PV, P + 2 * G::PV);
+  if constexpr (D == 64) {
+    static const bool directG = smHolds(2, G::smem() + G::GB);
+    if (directG) {
+      constexpr size_t smD = G::smem() + G::GB;
+      static LF_TLS bool attrD = false;
+      if (!attrD) { smemAttr((pwalK<D, true>), (int)smD); attrD = true; }
+      pwalK<D, true><<<(unsigned)nb, HW * 32, smD, STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
+      return;
+    }
+  }
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((pwalK<D, false>), (int)G::smem()); attr = true; }
+  pwalK<D, false><<<(unsigned)nb, HW * 32, G::smem(), STREAM>>>(ln, w, P, P + G::PV, P + 2 * G::PV, msa, S, n, ldw, mask);
 }
 // ln [S][n][64]; w [8][n][ldw], its columns from n zero; Wv, Wg [64][8 d]; Wo [8 d][64]; msa [S][n][64] f32, added to;
 // mask: null, or [S][n] of 0 / 1 - the rows whose VALUES count (the gate reads every row)
