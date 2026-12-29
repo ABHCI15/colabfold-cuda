@@ -3542,10 +3542,14 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
         // (one chunk and the transition next: both in one kernel, the f32 rows between them kept on chip - msaBlock skips its call)
         const std::string tp = MSA_OT_PRE;
 #if LF_MSA_OUT_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
-        if (Cm == 192 && !tp.empty() && sc == S && !hasW(pre + ".outputProjectionBias") &&
-            glu90::tryMsaOut192(oh, gate, Wh(pre + ".outputProjection"), t.msa, n, S, tp)) {
-          MSA_OT_DONE = true;
-          continue;
+        if (Cm == 192) {
+          if (tp.empty()) glu90::msaRoute192(n, S, sc, "no-transition");
+          else if (sc != S) glu90::msaRoute192(n, S, sc, "chunked");
+          else if (hasW(pre + ".outputProjectionBias")) glu90::msaRoute192(n, S, sc, "output-bias");
+          else if (glu90::tryMsaOut192(oh, gate, Wh(pre + ".outputProjection"), t.msa, n, S, tp)) {
+            MSA_OT_DONE = true;
+            continue;
+          }
         }
 #endif
         if (Cm == 64 && hopperKernels() && !tp.empty() && sc == S && hasW(tp + ".transition1") &&

@@ -26,6 +26,9 @@
 // It changes the W2 reduction, and requires approximate math.
 #define LF_MSA_OUT_GLU90 0
 #endif
+#ifndef LF_MSA_OUT_TRACE
+#define LF_MSA_OUT_TRACE 0
+#endif
 #ifndef LF_GOUTW_GLU90
 // Whole column attention output + residual + FP8 pair transition on Hopper.
 #define LF_GOUTW_GLU90 0
@@ -1563,28 +1566,49 @@ bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float*
                         const uint8_t* w2, float inv1, float inv2, cudaStream_t stream);
 #endif
 
+inline bool msaRoute192(int n, int S, int sc, const char* route, bool taken = false) {
+#if LF_MSA_OUT_TRACE
+  // Host dispatch only. A captured graph reports its route when recorded.
+  static LF_TLS unsigned printed = 0;
+  if (printed < 16) {
+    ++printed;
+    fprintf(stderr, "msa192 mode=%d n=%d S=%d sc=%d route=%s\n", LF_MSA_OUT_GLU90, n, S, sc, route);
+  }
+#endif
+  return taken;
+}
+
 // Called only for the full 8 x 8 PWA, before the bias-free MSA transition.
 inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float* dst,
                          int n, int S, const std::string& pre) {
   constexpr int C = 192, I = 768;
   const size_t rows = (size_t)n * S;
-  if (pre.empty() || !hopperKernels() || !fp8TriHopper() || !use8Float(C, I, rows) ||
-      rows > 0x7fffffff || PAIR16 || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED ||
-      lastTrunkTransition(pre) || isDeadTransition(pre) || !hasW(pre + ".transition1") ||
-      !hasW(pre + ".transition2") || hasW(pre + ".transition1a") ||
-      hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias") ||
-      lenW(pre + ".transition1") != 2 * I * C || lenW(pre + ".transition2") != I * C) return false;
+  if (pre.empty()) return msaRoute192(n, S, S, "no-transition");
+  if (!hopperKernels() || !fp8TriHopper()) return msaRoute192(n, S, S, "precision");
+  if (!use8Float(C, I, rows) || rows > 0x7fffffff) return msaRoute192(n, S, S, "rows");
+  if (PAIR16 || RESIDUAL_INTO || RESIDUAL_UNTRANSPOSED) return msaRoute192(n, S, S, "pair-residual");
+  if (lastTrunkTransition(pre) || isDeadTransition(pre)) return msaRoute192(n, S, S, "inactive");
+  if (!hasW(pre + ".transition1") || !hasW(pre + ".transition2")) return msaRoute192(n, S, S, "missing");
+  if (hasW(pre + ".transition1a")) return msaRoute192(n, S, S, "split");
+  if (hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias")) return msaRoute192(n, S, S, "bias");
+  if (lenW(pre + ".transition1") != 2 * I * C || lenW(pre + ".transition2") != I * C)
+    return msaRoute192(n, S, S, "dimensions");
   const float* gamma = W(pre + ".inputLayerNormScale");
   const float* beta = W(pre + ".inputLayerNormOffset");
   const Packed8 w = packed8(pre, C, I, true, capturingNow());
-  if (!w.w1 || !w.w2 || !oh || !gate || !wo || !gamma || !beta || !dst ||
-      (((uintptr_t)oh | (uintptr_t)gate | (uintptr_t)wo | (uintptr_t)dst | (uintptr_t)gamma |
-        (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15)) return false;
+  if (!w.w1 || !w.w2) return msaRoute192(n, S, S, "packing");
+  if (!oh || !gate || !wo || !gamma || !beta || !dst) return msaRoute192(n, S, S, "null");
+  if (((uintptr_t)oh | (uintptr_t)gate | (uintptr_t)wo | (uintptr_t)dst | (uintptr_t)gamma |
+       (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15) return msaRoute192(n, S, S, "alignment");
 #if LF_MSA_OUT_GLU90 >= 2
   // A rejected cluster launch has not changed the MSA or scratch state.
-  if (lfmath::allowApprox() && haccAllowed() &&
-      tu_launchMsaFused8(oh, gate, wo, dst, n, S, gamma, beta, w.w1, w.w2,
-                         1.f / (F8_XSC * w.s1), 1.f / w.s2, STREAM)) return true;
+  if (!lfmath::allowApprox() || !haccAllowed()) msaRoute192(n, S, S, "norm-math", true);
+  else if (tu_launchMsaFused8(oh, gate, wo, dst, n, S, gamma, beta, w.w1, w.w2,
+                              1.f / (F8_XSC * w.s1), 1.f / w.s2, STREAM))
+    return msaRoute192(n, S, S, "cluster", true);
+  else msaRoute192(n, S, S, "norm-launch", true);
+#else
+  msaRoute192(n, S, S, "norm", true);
 #endif
   // Preserve transition()'s exact chunk sizes and cuBLAS down projection.
   const size_t chunk = std::min<size_t>(65536, rows);
