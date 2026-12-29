@@ -1,4 +1,5 @@
 // Standalone regression for one-to-one truth relabelling in a crop.
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -112,6 +113,34 @@ int main(int argc, char** argv) {
   check("short", [] { return naming({"B"}); });
   check("long", [] { return naming({"B", "A", "C", "D"}); });
   check("partial", [] { return naming({"B", "C", "A"}); });
+  check("ragged", [] {
+    // Ragged rows in gs passed directly to residues() must never be read out of bounds or win bestJ.
+    const Values x = {6, 0, 0, 1, 0, 0, 0, 0, 0};
+    {
+      Values xt = {1, 0, 0, 6, 0, 0, 0, 0, 0}, gm = {1, 1, 1};
+      const std::vector<std::vector<std::vector<int>>> gs = {{{0, 1}, {0}, {1, 0}, {0, 1, 2}}};
+      rf3sym::residues(gs, {1, 1, 1}, x, xt, gm);
+      if (xt != x || gm != Values{1, 1, 1}) return false;
+    }
+    {
+      // M == 2 with a ragged second row must stay at identity (bestJ == 0).
+      Values xt = {1, 0, 0, 6, 0, 0, 0, 0, 0}, gm = {1, 1, 1};
+      const Values orig = xt;
+      const std::vector<std::vector<std::vector<int>>> gs = {{{0, 1}, {0}}};
+      rf3sym::residues(gs, {1, 1, 1}, x, xt, gm);
+      if (xt != orig || gm != Values{1, 1, 1}) return false;
+    }
+    {
+      // Exact fallback path (NaN on unrelated resolved atom) with ragged rows.
+      const double nanv = std::nan("");
+      Values xNan = {6, 0, 0, 1, 0, 0, 0, 0, 0, nanv, 0, 0};
+      Values xt = {1, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0}, gm = {1, 1, 1, 0};
+      const std::vector<std::vector<std::vector<int>>> gs = {{{0, 1}, {0}, {1, 0}, {0, 1, 2}}};
+      rf3sym::residues(gs, {1, 1, 1, 1}, xNan, xt, gm);
+      if (xt[0] != 6 || xt[3] != 1) return false;
+    }
+    return true;
+  });
   check("empty", empty);
   if (!ok || !ran) return 1;
   std::printf("PASS %s\n", which.c_str());
