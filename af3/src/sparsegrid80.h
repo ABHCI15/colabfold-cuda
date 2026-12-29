@@ -47,13 +47,13 @@
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 also permits sm_86..sm_88 testing of wide kernel (default 0)
 //   LF_SPARSE_GRID80_ADAPTIVE    : 1 enables Adaptive-K per-tile real-key budget (K in {128, 192, 256, dense})
 //                                  with all-row anisotropic Q/K pooling + per-query normalized bias mass for
-//                                  dense AF3 models not already on fixed K=128 (Protenix-2, Mol-1, OpenDDE/-v2,
-//                                  Chai-1); OpenBind-0, Boltz-2, and RoseTTAFold-3 remain on fixed K=128
+//                                  D=32 dense AF3 models not already on fixed K=128 (Protenix-2, Mol-1,
+//                                  OpenDDE/-v2); OpenBind-0, Boltz-2, and RoseTTAFold-3 remain on fixed K=128
 //                                  (default 0: compiled out, upstream fixed-K behavior unchanged)
 //   LF_SPARSE_GRID80_ADAPT_TAU128   : uninflated cov_avg floor [0..1000] to stay at K=128 (default 700 -> 0.700)
 //   LF_SPARSE_GRID80_ADAPT_TAU192   : uninflated cov_avg floor [0..1000] to stop at K=192 (default 800 -> 0.800)
 //   LF_SPARSE_GRID80_ADAPT_TAU_DENSE: K=256 uninflated cov_avg floor below which tile promotes to DENSE (default 450 -> 0.450)
-//   LF_SPARSE_GRID80_ADAPT_PEAK_GAP : max unselected single-query bias prob [0..1000] to bump K=128->192->256 (default 350 -> 0.350)
+//   LF_SPARSE_GRID80_ADAPT_PEAK_GAP : max unselected single-query bias prob (0..1000] to bump K=128->192->256->DENSE (default 350 -> 0.350)
 //   LF_SPARSE_GRID80_ADAPT_HIST     : 1 prints per-tier (K128/K192/K256/DENSE) CTA histogram at exit (default 0)
 #pragma once
 #ifndef LF_SPARSE_GRID80
@@ -186,6 +186,14 @@ static_assert(WIDE_K_KEEP >= 64 && WIDE_K_KEEP <= 256 && (WIDE_K_KEEP % 64) == 0
               "LF_SPARSE_GRID80_WIDE_K must be 64, 128, 192, or 256");
 static_assert(WIDE_K_LONG >= 64 && WIDE_K_LONG <= 256 && (WIDE_K_LONG % 64) == 0,
               "LF_SPARSE_GRID80_WIDE_K_LONG must be 64, 128, 192, or 256");
+static_assert(LF_SPARSE_GRID80_ADAPT_TAU128 >= 0 && LF_SPARSE_GRID80_ADAPT_TAU128 <= 1000,
+              "LF_SPARSE_GRID80_ADAPT_TAU128 must be in [0, 1000]");
+static_assert(LF_SPARSE_GRID80_ADAPT_TAU192 >= 0 && LF_SPARSE_GRID80_ADAPT_TAU192 <= 1000,
+              "LF_SPARSE_GRID80_ADAPT_TAU192 must be in [0, 1000]");
+static_assert(LF_SPARSE_GRID80_ADAPT_TAU_DENSE >= 0 && LF_SPARSE_GRID80_ADAPT_TAU_DENSE <= 1000,
+              "LF_SPARSE_GRID80_ADAPT_TAU_DENSE must be in [0, 1000]");
+static_assert(LF_SPARSE_GRID80_ADAPT_PEAK_GAP > 0 && LF_SPARSE_GRID80_ADAPT_PEAK_GAP <= 1000,
+              "LF_SPARSE_GRID80_ADAPT_PEAK_GAP must be in (0, 1000]");
 
 inline constexpr int wideKKeep(int n) { return (n >= WIDE_LONG_MIN_N) ? WIDE_K_LONG : WIDE_K_KEEP; }
 inline constexpr int wideNkKeep(int n) { return wideKKeep(n) / BK; }
