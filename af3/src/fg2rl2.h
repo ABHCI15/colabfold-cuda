@@ -11,6 +11,11 @@
 #ifndef LF_FG2R_L2_SM12
 #define LF_FG2R_L2_SM12 1
 #endif
+// (sm_12x mode 1: 3-stage unrolled ring, hoisted integer offsets, peeled first/last tiles,
+// cached hn and exact round-down FP16 SPEC thresholds, 0 B spills; --define=LF_FG2RL2_ST3_SM12=0 restores stock 2-stage)
+#ifndef LF_FG2RL2_ST3_SM12
+#define LF_FG2RL2_ST3_SM12 1
+#endif
 // (Ada, 512 tokens and up: on with LF_FA2_A16_SM89)
 #ifndef LF_FG2R_L2_SM89
 #define LF_FG2R_L2_SM89 1
@@ -27,12 +32,12 @@ constexpr int WARPS = (LF_FG2R_L2_SM12 == 2) ? 6 : 4;
 constexpr int MT = 2;
 constexpr int BK = (LF_FG2R_L2_SM12 == 2) ? 48 : 32;
 constexpr int RR = 2;
-constexpr int MINB = (LF_FG2R_L2_SM12 == 2) ? 1 : 2;                 // mode 1: 2 CTAs/SM (32 KB x 2 = 64 KB, 16w/SM)
+constexpr int MINB = (LF_FG2R_L2_SM12 == 2) ? 1 : 2;                 // mode 1: 2 CTAs/SM (48 KB x 2 = 96 KB, 16w/SM)
 constexpr bool SWZ_BIAS = (LF_FG2R_L2_SM12 != 2);
 constexpr int BQ = 16 * MT * WARPS;                                  // 128 (mode 1) or 192 (mode 2) queries/CTA
 constexpr int LDB = SWZ_BIAS ? BK : (BK + 8);
 constexpr size_t STAGE = (size_t)RR * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;
-constexpr size_t SMEM = 2 * STAGE;                                   // 32,768 B (mode 1) or 67,584 B (mode 2)
+constexpr size_t SMEM = (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12) ? (3 * STAGE) : (2 * STAGE);
 
 // Returns true iff native device code is present (ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
 // for all 3 instantiations (<half, false>, <half, true>, <__nv_bfloat16, false>). Called once outside capture.
