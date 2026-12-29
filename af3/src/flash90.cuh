@@ -7057,9 +7057,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (Q6) {
             auto loLoad = [&](int k, int q0, int row0, int h, bool isPair) {   // (tiles 0 / 1 of item k into bank k & 1)
               const int b = k & 1;
+              // (fable #1255: the mask comes from global memory, by now usually out of L2. Ask for it BEFORE the wait for the query slot: the
+              //  read then runs under the wait in place of ~1 us at every item start. Same values, same order of everything else)
+              const uint32_t mTmp = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
               if (k > 1) barWait(qEmpty + b, (uint32_t)(((k >> 1) - 1) & 1));
               if constexpr (SPARSE) {
-                const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
                 const bool useLm = spLmCfg && (mTmp != spFullM);
                 wrSpMeta(b, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
                 wrSpMeta(4 + b, useLm ? mTmp : 0u);
@@ -7084,9 +7086,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             }
           } else {
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
+            const uint32_t mTmp = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;     // (fable #1255: before the wait, see loLoad)
             if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
             if constexpr (SPARSE) {
-              const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
               const bool useLm = spLmCfg && (mTmp != spFullM);
               wrSpMeta(0, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
               wrSpMeta(4, useLm ? mTmp : 0u);
@@ -7121,10 +7123,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t qOff = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : 0u;
       const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         uint32_t spRemS = 0u;
+        if constexpr (SPARSE) { spRemS = getItemMask(q0, row0, h, isPair); }     // (fable #1255: before the wait, see loLoad)
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         if constexpr (SPARSE) {
-          spRemS = getItemMask(q0, row0, h, isPair);
           const bool useLm = spLmCfg && (spRemS != spFullM);
           wrSpMeta(0, (((uint32_t)__popc(spRemS) + (useLm ? 1u : 0u)) << 1) | ((spRemS >> (tiles - 1)) & 1u));
           wrSpMeta(4, useLm ? spRemS : 0u);
@@ -9864,7 +9866,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const int qHpK = (LAST > 32) ? p.qHp : 0;
   const bool qOrdK = (LAST > 32) && ((FZ && !SPARSE) ? 1 : p.qOrd);
   const bool qHintK = (LAST > 32) && ((FZ && !SPARSE) ? 1 : p.qHint) >= 1;
-  const bool bHintK = (FZ ? 0 : p.bHint) || ((LAST > 32) && ((FZ && !SPARSE) ? 1 : p.qHint) >= 2);
+  const bool bHintK = (FZ ? 0 : p.bHint) || ((LAST > 32) && (FZ ? 1 : p.qHint) >= 2);
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     if constexpr (EXP_FMA == 28) {
@@ -10463,9 +10465,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     auto applyLmMask = [&](uint32_t (&S)[16], auto nb0Tag, auto nb1Tag) __attribute__((always_inline)) {
       if constexpr (SPARSE) {
         const uint32_t lmMask = __shfl_sync(~0u, rdSpMeta(4 + qs), 0);
-        if (lmMask != 0u) {
-          constexpr int NB0 = decltype(nb0Tag)::value;
-          constexpr int NB1 = decltype(nb1Tag)::value;
+        constexpr int NB0 = decltype(nb0Tag)::value;
+        constexpr int NB1 = decltype(nb1Tag)::value;
+        if constexpr (LAST >= 64 || (P8 && !P8T)) {
+#pragma unroll
+          for (int nb = NB0; nb < NB1; ++nb) {
+            const uint32_t lmM = 0u - ((lmMask >> (4 * nb + tig)) & 1u);
+            S[2 * nb] = (S[2 * nb] & ~lmM) | (0xfc00fc00u & lmM);
+            S[2 * nb + 1] = (S[2 * nb + 1] & ~lmM) | (0xfc00fc00u & lmM);
+          }
+        } else if (lmMask != 0u) {
 #pragma unroll
           for (int nb = NB0; nb < NB1; ++nb) {
             if ((lmMask >> (4 * nb + tig)) & 1u) {
@@ -10547,9 +10556,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll
         for (int nb = N / 8 - 2; nb < N / 8; ++nb) { // ChatGPT #307: LAST = ceil(last/16)*16
           const int j = baseJ + nb * 8;
-          if (j + 1 >= n) {
-            if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
-            else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+          if constexpr (SPARSE && LAST >= 64) {
+            const uint32_t tmM = ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u) | ((0u - (uint32_t)(j >= n)) & 0x0000ffffu);
+            S[2 * nb] = (S[2 * nb] & ~tmM) | (0xfc00fc00u & tmM);
+            S[2 * nb + 1] = (S[2 * nb + 1] & ~tmM) | (0xfc00fc00u & tmM);
+          } else {
+            if (j + 1 >= n) {
+              if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+              else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+            }
           }
         }
       }
@@ -10580,9 +10595,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #pragma unroll
         for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           const int j = baseJ + nb * 8;
-          if (j + 1 >= n) {
-            if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
-            else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+          if constexpr (SPARSE && LAST >= 64) {
+            const uint32_t tmM = ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u) | ((0u - (uint32_t)(j >= n)) & 0x0000ffffu);
+            S[2 * nb] = (S[2 * nb] & ~tmM) | (0xfc00fc00u & tmM);
+            S[2 * nb + 1] = (S[2 * nb + 1] & ~tmM) | (0xfc00fc00u & tmM);
+          } else {
+            if (j + 1 >= n) {
+              if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+              else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+            }
           }
         }
       }
@@ -10766,9 +10787,15 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
           if (nb < 2 * LO || nb >= 2 * HI) continue;   // (only the blocks loaded here)
           const int j = baseJ + nb * 8;
-          if (j + 1 >= n) {
-            if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
-            else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+          if constexpr (SPARSE && LAST >= 64) {
+            const uint32_t tmM = ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u) | ((0u - (uint32_t)(j >= n)) & 0x0000ffffu);
+            S[2 * nb] = (S[2 * nb] & ~tmM) | (0xfc00fc00u & tmM);
+            S[2 * nb + 1] = (S[2 * nb + 1] & ~tmM) | (0xfc00fc00u & tmM);
+          } else {
+            if (j + 1 >= n) {
+              if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+              else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+            }
           }
         }
       }
@@ -11534,8 +11561,8 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   Params ps = p;
   ps.bHint = (uint8_t)((((biasHintMode() >> 1) & 1) || (((biasHintMode() >> 2) & 1) && ps.n <= 1088)) ? 1 : 0);
   // Sparse consumer reads p.qOrd / p.qHint from __grid_constant__ p so arbitrary non-multiple-of-8 lengths (and N > 1408)
-  // are covered without requiring qPackedOn(n).
-  return (flFzMode() & 2) && ps.use195 && !ps.use246 && ps.k8t && ps.kv8p && !ps.bHint && ps.out8;
+  // are covered without requiring qPackedOn(n). Require qHint <= 1 so bHintK stays compile-time false in FZ sparse kernels.
+  return (flFzMode() & 2) && ps.use195 && !ps.use246 && ps.k8t && ps.kv8p && !ps.bHint && ps.qHint <= 1 && ps.out8;
 }
 inline bool sp16WillRun(const Params& p, int mode) {
   constexpr bool spBs16Ok =
