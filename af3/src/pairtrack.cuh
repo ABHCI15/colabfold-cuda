@@ -4294,6 +4294,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           const size_t spBiasElems = sparsegrid80::biasSelElements(n, rows);
           half* spBias = spBiasElems ? scratch<half>("grid.sp.pbsel", spBiasElems) : nullptr;
           if (LF_SPARSE_GRID80_QB16) fl90::PV_HACC_USED = true;
+#if LF_SPARSE_GRID80_RECALL
+          // Measurement only. Option 2 of the three WARP set out and the one KITE named: the actual
+          // destination immediately before this attention adds to it, with into(pair) resolved HERE,
+          // at the caller, since a parallel pair update redirects the row pass elsewhere.
+          sparsegrid80::RECALL_DEST = sparsegrid80::RecallDest{
+              into(pair), Wh(pre + ".outputProjection"), outBias,
+              n, C, (int)r0, tr, PAIR16, true};
+#endif
           sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias,
                                LF_SPARSE_GRID80_QB16 ? fl90::pvOvfDev() : nullptr, STREAM);
           CK(cudaGetLastError());
@@ -4362,6 +4370,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
                  gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
+#if LF_SPARSE_GRID80_RECALL
+        // The projection has now written. Hold what it actually added at the sampled positions
+        // against what the diagnostic predicted - the one check that tests the weight layout, the
+        // pair index, the gate and the sparse recomputation together, instead of inferring them.
+        if (sparsegrid80::RECALL_DEST.on && !outFused80 && C == 128) {
+          const int nqb = (n + sparsegrid80::QB - 1) / sparsegrid80::QB;
+          sparsegrid80::recallCheck(into(pair), PAIR16, n, C, (int)r0, tr, nqb, outBias, STREAM);
+        }
+        sparsegrid80::RECALL_DEST.on = false;
+#endif
         if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
         fl90::GATE_OUT = fl90::GateOut{};
 #if LF_GATE_OUT_SM12
