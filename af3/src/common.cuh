@@ -1946,14 +1946,20 @@ inline void releaseScratch() {
 // 12.8 s at 765. AF2 and ESMFold2 (0) keep the 64th until measured. Under it the trunk gives each stage's scratch
 // back between stages, which costs the recycles their graph and a reallocation a pass.
 inline LF_TLS double SHORT_PAIR_TIMES = 0;
-// AF3 on its fast single-GPU path with a bf16 pair (pairStays16 with --fast's keep16, AlphaFold 3's own dialect, 128
-// pair channels): SHORT_PAIR_FAST_TIMES (8x), with SHORT_PAIR_COLD_KEEP held back on a process's first fold (OPUS #200).
-constexpr double SHORT_PAIR_FAST_TIMES = 8;
-inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
-inline double shortPairTimesFor(bool qualifies, size_t n = 0, size_t atoms = 0) {
-  if (!qualifies) return 18;
+// One GPU, a bf16 pair of 128 channels kept past the trunk (af3.cu): LF_SHORT_PAIR_FAST times the f32 pair (8; 0: 18 as for every
+// other fold). The 18x was measured with the weights in the room and an f32 pair; since then the room is measured with the weights
+// loaded, and the pair and the stacks' buffers are 16-bit or 8-bit. From WARP's e90c752c (AlphaFold 3's own dialect there).
+// SHORT_PAIR_KEEP: held back beside it, kernel modules and graphs a fold makes after its room was measured - on every such fold,
+// not a process's first alone, or a served job would take other paths than the same job folded cold.
+#ifndef LF_SHORT_PAIR_FAST
+#define LF_SHORT_PAIR_FAST 8
+#endif
+inline LF_TLS size_t SHORT_PAIR_KEEP = 0;
+// (atoms past protein's ~8 a token: ~67 KB each that no lever gives back. The alignment's 64 channels a row: msaRows)
+inline double shortPairTimesFor(bool qualifies, size_t n, size_t atoms, size_t msaRows) {
+  if (!qualifies || !LF_SHORT_PAIR_FAST || !n) return 18;
   const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
-  return SHORT_PAIR_FAST_TIMES + (pairBytes > 0 ? extra / pairBytes : 0);
+  return LF_SHORT_PAIR_FAST + (extra + (double)msaRows * n * 64 * 4) / pairBytes;
 }
 inline bool af3OwnDialect() {
   for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",
@@ -2118,7 +2124,7 @@ inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   f += LASTING_BYTES;
-  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_COLD_KEEP;
+  const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_KEEP;
   return f > keep ? f - keep : 0;
 }
 // A shared slot can be larger than the operand that will reuse it. A sized

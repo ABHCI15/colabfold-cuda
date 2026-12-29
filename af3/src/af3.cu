@@ -179,6 +179,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--family=ofold")) return ofo::ofoldMain(argc, argv);
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
+  const int launchWorld = mg::WORLD;   // (a sharded fold drops to one GPU at its end)
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
   MEM_RESERVE = (size_t)1 << 30;
   // the trunk's modules' large scratch shared between them (common.cuh, SHARED SCRATCH): every family below proved by a
@@ -693,6 +694,7 @@ static int foldMain(int argc, char** argv) {
     if (proc().mem) fprintf(stderr, "  short of memory: the packed weights of earlier jobs given back (%.2f GB free, %.2f at the start)\n", now / 1e9, roomAtStart / 1e9);
   }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
+  SHORT_PAIR_TIMES = 18; SHORT_PAIR_KEEP = 0;   // (an input that qualifies is moved below, before anything asks)
   // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
   msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
@@ -1006,6 +1008,21 @@ static int foldMain(int argc, char** argv) {
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
+  {   // (the short-of-room rule's multiple for this input: common.cuh, LF_SHORT_PAIR_FAST)
+    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+    const int pc = (int)M.meta("trunk.embedder.pairChannels");
+    // (not with --save-embeddings, whose pair is widened after the trunk, nor a pair loaded from a file)
+    const bool qualifies = launchWorld == 1 && fast && keep16 && !saveEmbeddings && !embeddingsOnly && loadPairPath.empty() && pc == 128 &&
+                           (m == "openbind0" || m == "boltz2" || m == "rosettafold3" || m == "alphafold3") && pairStays16(tokens, pc, fast, keep16);
+    size_t atoms = 0;
+    if (qualifies && M.has("batch.predDenseAtomMask")) {
+      const float* am = M.f("batch.predDenseAtomMask");
+      for (size_t i = 0, e = M.len("batch.predDenseAtomMask"); i < e; ++i) atoms += am[i] != 0.f;
+    }
+    SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)));
+    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = (size_t)1 << 30;
+    SHORT_PAIR_OWN = 0;        // (pairStays16 may have asked by the old multiple, before the keep was set)
+  }
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
