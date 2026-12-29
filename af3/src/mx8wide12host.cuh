@@ -19,15 +19,20 @@ struct Packed2P {
   int C = 0, I = 0;
 };
 
-inline bool ensureReady(unsigned*& ovfOut) {
+inline bool ensureReady(int C, bool& onePass, unsigned*& ovfOut) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
   if (state < 0) {
     if (capturingNow()) return false;
-    state = ready() ? 1 : 0;
+    state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
   }
   if (!state) return false;
+  if (onePass && !(state & onePassBit(C))) {
+    if (C != 320 || !fitsSmem(SMEM_2P)) return false;
+    onePass = false;   // Use the original C=320 packing and scratch path.
+  }
+  if (!onePass && !(state & TWO_PASS_BIT)) return false;
   ovfOut = ovf;
   return true;
 }
@@ -177,14 +182,15 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
     return false;
 
   unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
+  bool onePass = use1P(C, I);
+  if (!ensureReady(C, onePass, ovf)) return false;
 
   const half* W1 = Wh(pre + ".transition1");
   const half* W2 = Wh(pre + ".transition2");
   const float* sc = W(pre + ".inputLayerNormScale");
   const float* of = W(pre + ".inputLayerNormOffset");
 
-  if (use1P(C, I)) {
+  if (onePass) {
     const Packed1P* p = weights1P(pre + ".mx8w12.1p", W1, W2, C, I, ovf);
     if (!p) return false;
     fl90::PV_HACC_USED = true;

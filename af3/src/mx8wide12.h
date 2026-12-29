@@ -82,7 +82,11 @@ inline constexpr size_t sf2Count2P(int C, int I) { return (size_t)(I / 64) * (si
 
 // Runtime capability probe (never called during CUDA graph capture): verifies sm_120a / sm_121a SASS via
 // 32-thread launch-bound probe, resolves cuTensorMapEncodeTiled, and raises dynamic SMEM for all kernels.
-bool ready();
+// One-pass preparation is per width. The two-pass pair is shared across widths.
+inline constexpr int onePassBit(int C) { return 1 << (C / 64); }  // supportedC only
+inline constexpr int TWO_PASS_BIT = 1;
+int readyMask();
+bool ready();  // all compiled variants, for the standalone check
 
 // One-time weight packers with KITE pre-fmaxf !isfinite traps into *ovf.
 void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,

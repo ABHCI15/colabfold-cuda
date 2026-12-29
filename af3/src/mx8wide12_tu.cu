@@ -1741,48 +1741,42 @@ static bool encode2D_sw64(CUtensorMap* m, const void* p, int K, int rows, uint32
             CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-bool ready() {
-  cudaFuncAttributes p{}, a{};
+int readyMask() {
+  cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8w12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
     (void)cudaGetLastError();
-    return false;
+    return 0;
   }
-  if (!lf_tu::tmaEncoder()) return false;
-#if LF_MXFP8_WIDE256_SM12
-  auto k1_256 = mx8Wide1PassK<256,  64, 4, 3, 2>;
-#endif
-#if LF_MXFP8_WIDE320_1P_SM12
-  auto k1_320 = mx8Wide1Pass320K;
-#endif
-  auto k1_384 = mx8Wide1PassK<384,  64, 4, 3, 1>;
-  auto k2_up  = mx8WideUpSwiglu12K<4>;
-  auto k2_dn  = mx8WideDownRes12K<128, 4>;
-  if (
-#if LF_MXFP8_WIDE256_SM12
-      cudaFuncGetAttributes(&a, k1_256) != cudaSuccess ||
-#endif
-#if LF_MXFP8_WIDE320_1P_SM12
-      cudaFuncGetAttributes(&a, k1_320) != cudaSuccess ||
-#endif
-      cudaFuncGetAttributes(&a, k1_384) != cudaSuccess ||
-      cudaFuncGetAttributes(&a, k2_up)  != cudaSuccess || cudaFuncGetAttributes(&a, k2_dn)  != cudaSuccess) {
+  if (!lf_tu::tmaEncoder()) return 0;
+  auto prep = [](auto k, size_t bytes) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) == cudaSuccess &&
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) == cudaSuccess) return true;
     (void)cudaGetLastError();
     return false;
-  }
-  if (
+  };
+  int mask = 0;
 #if LF_MXFP8_WIDE256_SM12
-      cudaFuncSetAttribute(k1_256, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_256) != cudaSuccess ||
+  if (prep(mx8Wide1PassK<256, 64, 4, 3, 2>, SMEM_1P_256)) mask |= onePassBit(256);
 #endif
 #if LF_MXFP8_WIDE320_1P_SM12
-      cudaFuncSetAttribute(k1_320, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_320) != cudaSuccess ||
+  if (prep(mx8Wide1Pass320K, SMEM_1P_320)) mask |= onePassBit(320);
 #endif
-      cudaFuncSetAttribute(k1_384, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P_384) != cudaSuccess ||
-      cudaFuncSetAttribute(k2_up,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess ||
-      cudaFuncSetAttribute(k2_dn,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_2P)     != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
-  }
-  return true;
+  if (prep(mx8Wide1PassK<384, 64, 4, 3, 1>, SMEM_1P_384)) mask |= onePassBit(384);
+  if (prep(mx8WideUpSwiglu12K<4>, SMEM_2P) && prep(mx8WideDownRes12K<128, 4>, SMEM_2P))
+    mask |= TWO_PASS_BIT;
+  return mask;
+}
+
+bool ready() {
+  int all = TWO_PASS_BIT | onePassBit(384);
+#if LF_MXFP8_WIDE256_SM12
+  all |= onePassBit(256);
+#endif
+#if LF_MXFP8_WIDE320_1P_SM12
+  all |= onePassBit(320);
+#endif
+  return readyMask() == all;
 }
 
 void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,
