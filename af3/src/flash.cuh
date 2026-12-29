@@ -1639,33 +1639,28 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
   const half* base = qkvg + rl * rowStride + h * D;
   int q0 = (int)qt * BQ;
   constexpr int KV_CHUNKS = BK * (D / 8), B_CHUNKS = BQ * (BK / 8);
-  const half* biasHead = bias + (size_t)h * n * biasStride;
+  const half* biasHead = NB ? nullptr : bias + (size_t)h * n * biasStride;
   constexpr int KV_PER = (KV_CHUNKS + NTR - 1) / NTR, B_PER = (B_CHUNKS + NT - 1) / NT;
-  const half* kvSrc[KV_PER]; int kvOff[KV_PER], kvJ[KV_PER], kvC[VT32 ? KV_PER : 1];
+  // Advance element offsets. For short rows, inactive lanes can start beyond the
+  // allocation or advance past its end before the final predicate is known.
+  size_t kvCur[KV_PER]; int kvOff[KV_PER], kvJ[KV_PER], kvC[VT32 ? KV_PER : 1];
 #pragma unroll
   for (int k = 0; k < KV_PER; ++k) {
     int u = k * NTR + tr, jj = u / (D / 8), c = (u % (D / 8)) * 8;
     kvJ[k] = (KV_CHUNKS % NTR == 0 || u < KV_CHUNKS) ? jj : 1 << 30;
     kvOff[k] = fa2Kv<D>(jj, c);
     if constexpr (VT32) kvC[k] = c;
-    kvSrc[k] = base + (size_t)jj * posStride + Wd + c;
+    kvCur[k] = (size_t)jj * posStride + Wd + c;
   }
-  const half* bSrc[B_PER]; int bOff[B_PER], bC[B_PER]; bool bRow[B_PER];
+  size_t bCur[B_PER]; int bOff[B_PER], bC[B_PER]; bool bRow[B_PER];
 #pragma unroll
   for (int k = 0; k < B_PER; ++k) {
     int u = k * NT + threadIdx.x, qi = u / (BK / 8), c = (u % (BK / 8)) * 8, i = q0 + qi;
     bool valid = B_CHUNKS % NT == 0 || u < B_CHUNKS;
     bRow[k] = valid && i < n; bC[k] = valid ? c : 1 << 30; bOff[k] = valid ? qi * LDB + c : 0;
-    bSrc[k] = biasHead + (size_t)(bRow[k] ? i : 0) * biasStride + c;
+    bCur[k] = (size_t)(bRow[k] ? i : 0) * biasStride + c;
   }
-  // a whole tile's issue walks running pointers, a key tile on each call: the bounds and the 64-bit offsets
-  // are the last tile's alone (they were ~70 of a tile's ~430 instructions a warp, for its 9 copies) -
-  // 2274 -> 2211 ms of AF3's grid attention at 1,044 tokens, byte-identical
-  const half* kvCur[KV_PER]; const half* bCur[B_PER];
-#pragma unroll
-  for (int k = 0; k < KV_PER; ++k) kvCur[k] = kvSrc[k];
-#pragma unroll
-  for (int k = 0; k < B_PER; ++k) bCur[k] = bSrc[k];
+  // Full tiles retain the rolling offset and avoid a per-copy length test.
   const size_t kvStep = (size_t)BK * posStride;
   auto issue = [&](int j0, int st) {
     half *K = Kst(st), *V = Vst(st), *B = Bst(st);
@@ -1674,18 +1669,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
 #pragma unroll
       for (int k = 0; k < KV_PER; ++k) {
         if (KV_CHUNKS % NTR == 0 || kvJ[k] < (1 << 30)) {
-          cpAsync16(K + kvOff[k], kvCur[k], true);
+          cpAsync16(K + kvOff[k], base + kvCur[k], true);
           if constexpr (VT32) {
-            const uint4 w = *reinterpret_cast<const uint4*>(kvCur[k] + Wd);
+            const uint4 w = *reinterpret_cast<const uint4*>(base + kvCur[k] + Wd);
             storeVT(V, kvC[k], kvJ[k], w.x, w.y, w.z, w.w);
-          } else cpAsync16(V + kvOff[k], kvCur[k] + Wd, true);
+          } else cpAsync16(V + kvOff[k], base + kvCur[k] + Wd, true);
         }
         kvCur[k] += kvStep;
       }
       if constexpr (!NB) {
 #pragma unroll
         for (int k = 0; k < B_PER; ++k) {
-          if (B_CHUNKS % NT == 0 || bC[k] < (1 << 30)) cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
+          if (B_CHUNKS % NT == 0 || bC[k] < (1 << 30)) cpAsync16(B + bOff[k], bRow[k] ? biasHead + bCur[k] : biasHead, bRow[k]);
           bCur[k] += BK;
         }
       }
@@ -1696,18 +1691,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
     for (int k = 0; k < KV_PER; ++k) {
       if (kvJ[k] >= (1 << 30)) continue;
       bool ok = j0 + kvJ[k] < n;
-      cpAsync16(K + kvOff[k], ok ? kvCur[k] : base, ok);
+      cpAsync16(K + kvOff[k], ok ? base + kvCur[k] : base, ok);
       if constexpr (VT32) {
-        uint4 w = ok ? *reinterpret_cast<const uint4*>(kvCur[k] + Wd) : make_uint4(0, 0, 0, 0);
+        uint4 w = ok ? *reinterpret_cast<const uint4*>(base + kvCur[k] + Wd) : make_uint4(0, 0, 0, 0);
         storeVT(V, kvC[k], kvJ[k], w.x, w.y, w.z, w.w);
-      } else cpAsync16(V + kvOff[k], (ok ? kvCur[k] : base) + Wd, ok);
+      } else cpAsync16(V + kvOff[k], ok ? base + kvCur[k] + Wd : base, ok);
     }
     if constexpr (!NB) {   // (braced: an unbraced if constexpr over a #pragma'd loop lost the commit below)
 #pragma unroll
       for (int k = 0; k < B_PER; ++k) {
         if (B_CHUNKS % NT != 0 && bC[k] >= (1 << 30)) continue;
         bool ok = bRow[k] && j0 + bC[k] < n;
-        cpAsync16(B + bOff[k], ok ? bCur[k] : biasHead, ok);
+        cpAsync16(B + bOff[k], ok ? biasHead + bCur[k] : biasHead, ok);
       }
     }
     cpCommit();
@@ -1745,15 +1740,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
       for (int k = 0; k < KV_PER; ++k) {
         if (!(KV_CHUNKS % NTR == 0 || kvJ[k] < (1 << 30))) { if (!last) kvCur[k] += kvStep; continue; }
         bool ok = !last || j0 + kvJ[k] < n;
-        rkv[k][0] = ok ? *reinterpret_cast<const uint4*>(kvCur[k]) : z;
-        rkv[k][1] = ok ? *reinterpret_cast<const uint4*>(kvCur[k] + Wd) : z;
+        rkv[k][0] = ok ? *reinterpret_cast<const uint4*>(base + kvCur[k]) : z;
+        rkv[k][1] = ok ? *reinterpret_cast<const uint4*>(base + kvCur[k] + Wd) : z;
         if (!last) kvCur[k] += kvStep;
       }
       if constexpr (!NB) {
 #pragma unroll
         for (int k = 0; k < B_PER; ++k) {
           bool ok = last ? bRow[k] && j0 + bC[k] < n : bRow[k];
-          rb[k] = ok ? *reinterpret_cast<const uint4*>(bCur[k]) : z;
+          rb[k] = ok ? *reinterpret_cast<const uint4*>(biasHead + bCur[k]) : z;
           if (!last) bCur[k] += BK;
         }
       }
