@@ -3,7 +3,7 @@
 //     Phase-1 3-stage cp.async sLR (36 KB) overlaid by Phase-2 sP (8 KB) + 3-stage sW (24 KB) overlaid by epilogue Ys (16 KB).
 //     2 CTAs/SM overlaps BAR.SYNC & cp.async latency completely on sm_89!
 //   - Exact FP32-accum E4M3 Tensor Core MMA (mma.sync.m16n8k32.f32.e4m3.e4m3.f32) on BOTH contraction and output projection.
-//   - Native on CUDA 12.4 and 12.8; empty EXIT stubs on non-sm_89 archs; 0 B stack/spills.
+//   - Native on sm_89 and optionally sm_120a/sm_121a. Other images carry EXIT stubs.
 //   - Per-(i,c) L & per-(j,e) R dynamic E4M3 scaling (1-pass SMEM packer for S<=512, 2-pass coalesced packer for S>512),
 //     plus per-(pair, cb) block-256 P & per-(col, cb) block-256 W_out dynamic E4M3 scaling (zero unscaled satfinite!).
 //   - Overflow/NaN invariants: pre-fmaxf !isfinite traps, subnormal inv guard (>1e-30f), zero-sync NaN poisoning in W_out
@@ -18,7 +18,11 @@
 
 namespace af2opm89 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890)
+// Plain compute_120 has the same numeric CC as compute_120a. Keep the
+// portable PTX fallback empty, even if JIT would report matching versions.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || \
+    (LF_AF2_OPM_ADA_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210) && \
+     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))))
 #define AF2OPM89_DEV 1
 static __global__ void __launch_bounds__(32) af2Opm89ProbeK() {}
 #else
@@ -774,6 +778,28 @@ af2OpmFusedAdaK(const uint8_t* Lt8, const uint8_t* Rt8,
 // ============================================================================
 // Host TU Entry Points
 // ============================================================================
+#if LF_AF2_OPM_ADA_SM12
+bool readySm12(int cc, int dev) {
+  if ((cc != 120 && cc != 121) || cudaPeekAtLastError() != cudaSuccess) return false;
+  int major, minor;
+  if (!probeOk(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev)) ||
+      !probeOk(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev)) ||
+      10 * major + minor != cc) return false;
+  cudaFuncAttributes a{};
+  if (!probeOk(cudaFuncGetAttributes(&a, af2Opm89ProbeK)) || a.maxThreadsPerBlock != 32) return false;
+  auto native = [&](auto kernel, int threads) {
+    return probeOk(cudaFuncGetAttributes(&a, kernel)) && a.binaryVersion == cc && a.ptxVersion == cc &&
+           a.numRegs > 4 && a.maxThreadsPerBlock >= threads;
+  };
+  if (!native(quantOpmOutWAdaK, 256) || !native(opmPackLRSingleAdaK, 256) ||
+      !native(opmAmaxLRAdaK, 256) || !native(opmQuantTransLRAdaK, 256) ||
+      !native(af2OpmFusedAdaK<B16>, 128) || !native(af2OpmFusedAdaK<float>, 128)) return false;
+  const auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+  return probeOk(cudaFuncSetAttribute(af2OpmFusedAdaK<B16>, attr, (int)ADA_SMEM)) &&
+         probeOk(cudaFuncSetAttribute(af2OpmFusedAdaK<float>, attr, (int)ADA_SMEM));
+}
+#endif
+
 bool ready() {
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, af2Opm89ProbeK) != cudaSuccess) { cudaGetLastError(); return false; }
