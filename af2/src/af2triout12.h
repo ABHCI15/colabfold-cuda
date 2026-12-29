@@ -33,13 +33,17 @@ constexpr size_t SMEM = (size_t)128 * 72 * 2 + (size_t)2 * 64 * 4 + (size_t)2 * 
                                    ((arch) == 800 && ((LF_AF2_TRIOUT12_8X) & 4)))
 #if LF_AF2_TRIOUT12_8X
 bool ready8x(int dev, int cc);
+// Keep the original launcher ABI when the opt-in kernels are disabled.
+#define AF2TRIOUT12_FLAG(value) , value
+#else
+#define AF2TRIOUT12_FLAG(value)
 #endif
 bool ready();
 void launchF8(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
               const half* Wout32, const __nv_fp8_e4m3* t2, __nv_bfloat16* pair,
-              int L, int Lp, const float* ob, cudaStream_t stream);
+              int L, int Lp, const float* ob, cudaStream_t stream AF2TRIOUT12_FLAG(unsigned* overflow));
 void launchF16(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                const half* Wout32, const half* t2, __nv_bfloat16* pair,
-               int L, int Lp, const float* ob, cudaStream_t stream);
+               int L, int Lp, const float* ob, cudaStream_t stream AF2TRIOUT12_FLAG(unsigned* overflow));
 #endif
 }  // namespace af2triout12

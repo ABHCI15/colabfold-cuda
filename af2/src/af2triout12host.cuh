@@ -17,13 +17,17 @@ inline bool ensureReady() {
   // ccOf() is process-wide. Never reuse a warm Blackwell wpool on another device.
   static LF_TLS int owner = -1;
   int dev;
-  if (cudaGetDevice(&dev) != cudaSuccess || (owner >= 0 && owner != dev)) return false;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (owner != dev) {
+    if (st == 1) return false;
+    st = -1;  // A failed probe on another ordinal says nothing about this one.
+  }
 #endif
   if (st < 0) {
     if (capturingNow()) return false;
     st = ready() ? 1 : 0;
 #if LF_AF2_TRIOUT12_8X
-    if (st == 1) owner = dev;
+    owner = dev;
 #endif
   }
   return st == 1;
@@ -50,6 +54,7 @@ inline const half* cachedWout32(int cc, const half* Wout) {
   // with their owning ordinal and release them when derived weights expire.
   struct State {
     int cc;
+    unsigned* overflow;
     std::map<const half*, half*> tiles;
     std::vector<half*> slabs;
   };
@@ -62,14 +67,19 @@ inline const half* cachedWout32(int cc, const half* Wout) {
       capture == cudaStreamCaptureStatusInvalidated) return nullptr;
   auto it = devices.find(dev);
   if (it != devices.end()) {
-    if (it->second.cc != cc) return nullptr;
+    if (it->second.cc != cc || it->second.overflow != fl90::pvOvfSlot()) return nullptr;
     auto hit = it->second.tiles.find(Wout);
     if (hit != it->second.tiles.end()) return hit->second;
   }
   if (capture != cudaStreamCaptureStatusNone) return nullptr;
   if (it == devices.end()) {
     if (!ready8x(dev, cc)) return nullptr;
-    it = devices.emplace(dev, State{cc, {}, {}}).first;
+    // First use on this device, always outside capture.
+    unsigned* overflow = fl90::pvOvfDev();
+    cudaPointerAttributes attr{};
+    CK(cudaPointerGetAttributes(&attr, overflow));
+    if (attr.device != dev) return nullptr;
+    it = devices.emplace(dev, State{cc, overflow, {}, {}}).first;
   }
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -101,7 +111,7 @@ inline const half* cachedWout32(int cc, const half* Wout) {
   }
   half* d = state.slabs.back() + (slot % perSlab) * elems;
   tileColumns(Wout, C_WIDTH, C_WIDTH, 0, C_WIDTH, NC, d);
-  if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+  CK(cudaGetLastError());
   return state.tiles[Wout] = d;
 }
 #endif
@@ -127,18 +137,24 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of,
   if (!prod || !sc || !of || !Wout || !t2 || !pair || !ob) return false;
   if ((((uintptr_t)prod | (uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)ob) & 15) != 0) return false;
 #if LF_AF2_TRIOUT12_8X
+  if (use8x && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || (((uintptr_t)sc | (uintptr_t)of) & 3))) return false;
   if (!use8x && (!fitsSmem(SMEM) || !ensureReady())) return false;
   const half* w32 = use8x ? cachedWout32(cc, Wout) : cachedWout32(Wout);
+  unsigned* overflow = use8x ? fl90::pvOvfSlot() : nullptr;
 #else
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
   const half* w32 = cachedWout32(Wout);
 #endif
   if (!w32 || (((uintptr_t)w32) & 15) != 0) return false;
   if constexpr (std::is_same_v<T2, __nv_fp8_e4m3>) {
-    launchF8(prod, sc, of, w32, t2, reinterpret_cast<__nv_bfloat16*>(pair), L, Lp, ob, STREAM);
+    launchF8(prod, sc, of, w32, t2, reinterpret_cast<__nv_bfloat16*>(pair), L, Lp, ob, STREAM AF2TRIOUT12_FLAG(overflow));
   } else {
-    launchF16(prod, sc, of, w32, t2, reinterpret_cast<__nv_bfloat16*>(pair), L, Lp, ob, STREAM);
+    launchF16(prod, sc, of, w32, t2, reinterpret_cast<__nv_bfloat16*>(pair), L, Lp, ob, STREAM AF2TRIOUT12_FLAG(overflow));
   }
+#if LF_AF2_TRIOUT12_8X
+  CK(cudaGetLastError());
+  if (use8x) fl90::PV_HACC_USED = true;
+#endif
   return true;
 }
 

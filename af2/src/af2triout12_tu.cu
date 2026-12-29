@@ -98,9 +98,9 @@ template <class T2>
 static __global__ void __launch_bounds__(128, 4)
 af2TriOut12K(const B16* prod, const float* cnScale, const float* cnOffset,
              const half* Wout32, const T2* t2, B16* pair,
-             int L, int Lp, const float* ob) {
+             int L, int Lp, const float* ob AF2TRIOUT12_FLAG(unsigned* overflow)) {
 #if AF2TRIOUT12_DEV
-#if __CUDA_ARCH__ < 890
+#if LF_AF2_TRIOUT12_8X && __CUDA_ARCH__ < 890
   // No E4M3 gate on Ampere. Keep its entry a stub even in a mixed fatbin.
   if constexpr (std::is_same_v<T2, F8>) return;
 #endif
@@ -246,6 +246,9 @@ af2TriOut12K(const B16* prod, const float* cnScale, const float* cnOffset,
   };
   issue(0, 0);
 
+#if AF2TRIOUT12_8X_ARCH(__CUDA_ARCH__)
+  uint32_t bad = 0;
+#endif
   using G8 = std::conditional_t<sizeof(T2) == 1, uint2, uint4>;
   B16* pr2[2];
   const T2* gr2[2];
@@ -316,10 +319,18 @@ af2TriOut12K(const B16* prod, const float* cnScale, const float* cnOffset,
         v.x += o0 * sigmH(g2.x);
         v.y += o1 * sigmH(g2.y);
         o[s] = packB2(v.x, v.y);
+#if AF2TRIOUT12_8X_ARCH(__CUDA_ARCH__)
+        // Each all-ones BF16 exponent carries into its sign bit, including
+        // finite FP32 values that became infinity when rounded for the store.
+        bad |= (o[s] & 0x7f807f80u) + 0x00800080u;
+#endif
       }
       *reinterpret_cast<uint4*>(pr2[h] + n * NC) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
+#if AF2TRIOUT12_8X_ARCH(__CUDA_ARCH__)
+  if (__any_sync(~0u, (bad & 0x80008000u) != 0) && lane == 0 && overflow) atomicExch(overflow, 1u);
+#endif
 #else
   (void)prod; (void)cnScale; (void)cnOffset; (void)Wout32; (void)t2; (void)pair; (void)L; (void)Lp; (void)ob;
 #endif
@@ -381,20 +392,20 @@ bool ready() {
 
 void launchF8(const B16* prod, const float* cnScale, const float* cnOffset,
               const half* Wout32, const F8* t2, B16* pair,
-              int L, int Lp, const float* ob, cudaStream_t stream) {
+              int L, int Lp, const float* ob, cudaStream_t stream AF2TRIOUT12_FLAG(unsigned* overflow)) {
   const size_t plane = (size_t)Lp * (size_t)Lp;
   if (plane == 0) return;
   const unsigned grid = (unsigned)((plane + 63u) / 64u);
-  af2TriOut12K<F8><<<grid, 128, SMEM, stream>>>(prod, cnScale, cnOffset, Wout32, t2, pair, L, Lp, ob);
+  af2TriOut12K<F8><<<grid, 128, SMEM, stream>>>(prod, cnScale, cnOffset, Wout32, t2, pair, L, Lp, ob AF2TRIOUT12_FLAG(overflow));
 }
 
 void launchF16(const B16* prod, const float* cnScale, const float* cnOffset,
                const half* Wout32, const half* t2, B16* pair,
-               int L, int Lp, const float* ob, cudaStream_t stream) {
+               int L, int Lp, const float* ob, cudaStream_t stream AF2TRIOUT12_FLAG(unsigned* overflow)) {
   const size_t plane = (size_t)Lp * (size_t)Lp;
   if (plane == 0) return;
   const unsigned grid = (unsigned)((plane + 63u) / 64u);
-  af2TriOut12K<half><<<grid, 128, SMEM, stream>>>(prod, cnScale, cnOffset, Wout32, t2, pair, L, Lp, ob);
+  af2TriOut12K<half><<<grid, 128, SMEM, stream>>>(prod, cnScale, cnOffset, Wout32, t2, pair, L, Lp, ob AF2TRIOUT12_FLAG(overflow));
 }
 
 }  // namespace af2triout12
