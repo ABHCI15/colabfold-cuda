@@ -2470,7 +2470,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       const int T = (L + 63) / 64;
       const bool pack = wantRowV8tPack;
       const int rg4 = (L + 3) >> 2;
-      const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~1023u;
+      const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~size_t(1023);
       uint8_t* buf = pack ? (reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes) : fl90::v8tScratch((size_t)L * T * 8192u);
       if (buf) {
         if (pack) {
@@ -2499,7 +2499,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       }
     } else if (lm == 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && !useEdge && fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32)) {
       const int T = (L + 63) / 64;
-      const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~1023u;
+      const size_t qBytes = ((size_t)L * L * 128u + 1023u) & ~size_t(1023);
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
       if (fl90::qPackedOn(L)) {
         p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },
@@ -2513,7 +2513,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       fl90::KV16_BUF = buf; fl90::KV16_L = L; fl90::KV16_T = T;
     } else if (wantRowKv16Pack) {
       const int T = (L + 63) / 64;
-      const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~1023u;
+      const size_t qBytes = ((size_t)L * L * 256u + 1023u) & ~size_t(1023);
       uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
       if (LF_Q16_BYTES && bytes16::MODEL && q16Pre && lfmath::allowApprox()) {
         p.mo8 = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_UINT8, FUSE_GIN.out, { 32, (uint64_t)L, (uint64_t)L, 4 },

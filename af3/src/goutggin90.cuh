@@ -2350,7 +2350,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     const int T = (n + 63) / 64;
     const bool pack = (pv8 >= 6);
     const int rg4 = (n + 3) >> 2;
-    const size_t qBytes = ((size_t)n * n * 128u + 1023u) & ~1023u;
+    const size_t qBytes = ((size_t)n * n * 128u + 1023u) & ~size_t(1023);
     uint8_t* buf = pack ? (reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes) : fl90::v8tScratch((size_t)n * T * 8192u);
     if (buf) {
       if (go.gatherE8) {
@@ -2396,7 +2396,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     }
   } else if (wantColKv816Pack) {
     const int T = (n + 63) / 64;
-    const size_t qBytes = ((size_t)n * n * 128u + 1023u) & ~1023u;
+    const size_t qBytes = ((size_t)n * n * 128u + 1023u) & ~size_t(1023);
     uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -2418,7 +2418,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     fl90::KV16_BUF = buf; fl90::KV16_L = n; fl90::KV16_T = T; fl90::V_SHIFT = vShift16;
   } else if (wantColKv16Pack) {
     const int T = (n + 63) / 64;
-    const size_t qBytes = ((size_t)n * n * 256u + 1023u) & ~1023u;
+    const size_t qBytes = ((size_t)n * n * 256u + 1023u) & ~size_t(1023);
     uint8_t* buf = reinterpret_cast<uint8_t*>(FUSE_GIN.out) + qBytes;
     p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, (uint64_t)n, (uint64_t)n },
                       { (uint64_t)C * 2, (uint64_t)n * C * 2 }, { 64, 1, 64 }, CU_TENSOR_MAP_SWIZZLE_128B);
