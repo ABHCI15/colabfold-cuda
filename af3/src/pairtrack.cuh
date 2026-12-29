@@ -2976,9 +2976,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           tout90::FUSE_GIN_COL = {};
           const std::string cPre = pre + ".pairAttention2";
           static const bool rcConf = getenv("AF3_ROWCOL1_CONF") && atoi(getenv("AF3_ROWCOL1_CONF")) != 0;
+          static const int rcShort = getenv("AF3_ROWCOL1_SHORT") ? atoi(getenv("AF3_ROWCOL1_SHORT")) : 769;   // (claude: from this size every n, not only blk32kOn's; 0 off)
           const bool rcBlockOk = rcConf || pre.rfind("confidence.", 0) != 0;
           if (gout90::rowColEnv() && rcBlockOk && !fp8TriHopper() && !k8 && !q8 && hopperKernels() && bf16Tensor() &&
-              n >= h90Min() && fl90::blk32kOn(n) && fl90::q8On16(n) && !fl90::CONF_LAST_BLOCK &&
+              n >= h90Min() && (fl90::blk32kOn(n) || (rcShort > 0 && n >= rcShort)) && fl90::q8On16(n) && !fl90::CONF_LAST_BLOCK &&
               !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shortPair(pairs, C) && !TIGHT_STACK &&
               !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
               hasW(pre + ".pairTransition.transition1") && lenW(pre + ".pairTransition.transition1") == (size_t)2 * 128 * 512 &&
