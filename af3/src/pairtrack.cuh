@@ -1726,7 +1726,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
 }
 #define AF3_OUTIN16 1
 struct OutIn16 { bool armed = false, done = false; std::string inPre; const void* ab = nullptr; int n = 0, np = 0; };
-inline OutIn16 OUTIN16;
+inline LF_TLS OutIn16 OUTIN16;
 #else
 #define AF3_OUTIN16 0
 #endif
@@ -1745,12 +1745,9 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
   // transposed for the incoming update, AF3's own transpose = np != n, with the outgoing product transposed to match)
   const bool oiShape = np != n || (n & 7) == 0;
   bool oiSkip = false;
-  if (!outgoing && OUTIN16.done) {
-    if (!(OUTIN16.ab == a && OUTIN16.n == n && OUTIN16.np == np && OUTIN16.inPre == pre)) {
-      fprintf(stderr, "triangle256Bf16: fused incoming planes do not match this update\n"); lfExit(1);
-    }
+  if (!outgoing && OUTIN16.done) {   // (planes of another update or place: made afresh from the pair, which the fused kernel wrote as well)
+    oiSkip = OUTIN16.ab == a && OUTIN16.n == n && OUTIN16.np == np && OUTIN16.inPre == pre;
     OUTIN16 = {};
-    oiSkip = true;
   }
   const bool oiFuse = outgoing && OUTIN16.armed && oiShape && residual == pair && !output && MASK_ALL_ONES &&
                       tri90::outputMode(n) == 0 && n >= LF_EF2_OUTIN16_MINL;
@@ -5559,7 +5556,6 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   }
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
 #if AF3_OUTIN16
-  if (OUTIN16.done) { fprintf(stderr, "triangle256Bf16: fused incoming planes were never read\n"); lfExit(1); }
   OUTIN16 = {};
 #endif
   if (tin90::LNH.deferMode == 2) tin90::lnhFlushDeferred();
