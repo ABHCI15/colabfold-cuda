@@ -3608,14 +3608,19 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
   float* b_pm = reinterpret_cast<float*>(base + m.offBpm);
   int32_t* BlkIdx = reinterpret_cast<int32_t*>(base + m.offBidx);
 
-#if LF_SPARSE_GRID80_WIDE_S32
+#if LF_SPARSE_GRID80_WIDE_S32 && LF_SPARSE_GRID80_WIDE_S32 != 2
   sparsegrid80_s32::launchPoolQk(
       qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk, G, stream);
+#else
+  wide_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
+      qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk);
+#endif
   wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
       bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
+#if LF_SPARSE_GRID80_WIDE_S32
   sparsegrid80_s32::launchTopK(
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, G, NK_KEEP_T, scale, stream);
-
+#if LF_SPARSE_GRID80_WIDE_S32 == 1
   if (sparsegrid80_s32::useS32Flash()) {
     if constexpr (std::is_same_v<OT, half>) {
       sparsegrid80_s32::launchFlashHalf(
@@ -3630,11 +3635,8 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
     }
     return true;
   }
+#endif
 #else
-  wide_pool_qk_k<<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
-      qkvg, Q_blk, q_rad, K_blk, k_rad, B, n, heads, nqBlk, nkBlk);
-  wide_agg_bias_k<<<dim3((unsigned)nqBlk, (unsigned)heads), 128, 0, stream>>>(
-      bias, b_lse, b_mean, b_pm, n, stride, nqBlk, nkBlk);
   wide_topk_k<NK_KEEP_T><<<dim3((unsigned)nqBlk, (unsigned)(G * heads)), 128, 0, stream>>>(
       Q_blk, q_rad, K_blk, k_rad, b_lse, b_mean, b_pm, BlkIdx, heads, nqBlk, nkBlk, scale);
 #endif
@@ -4744,7 +4746,12 @@ bool wideReady() {
   bool ok = cudaFuncGetAttributes(&aA, wide_agg_bias_k) == cudaSuccess &&
             aA.ptxVersion >= 80 && aA.ptxVersion < 89 &&
             sparsegrid80_s32::ready(cc, WIDE_NK_KEEP, WIDE_NK_LONG, LF_SPARSE_GRID80_WIDE_HYB_EXP);
-  if (ok && cc != 86) {
+#if LF_SPARSE_GRID80_WIDE_S32 == 2
+  cudaFuncAttributes aP{};
+  ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_k) == cudaSuccess &&
+       aP.ptxVersion >= 80 && aP.ptxVersion < 89;
+#endif
+  if (ok && (cc != 86 || LF_SPARSE_GRID80_WIDE_S32 != 1)) {
     ok = (size_t)maxSmemOptIn >= WIDE_SMEM_BYTES && (size_t)perSm >= 2 * WIDE_SMEM_BYTES;
     cudaFuncAttributes aH{}, aB{};
     ok = ok &&

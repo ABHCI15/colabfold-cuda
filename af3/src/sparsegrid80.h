@@ -122,6 +122,9 @@
 #ifndef LF_SPARSE_GRID80_WIDE_SM86
 #define LF_SPARSE_GRID80_WIDE_SM86 0
 #endif
+// #1302 on sm_80/86. Mode 1 takes all supported stages. Mode 2
+// changes only Top-K. Mode 3 adds the four-lane Q/K pool. Modes 2
+// and 3 keep the 64-key attention kernel on both devices.
 #ifndef LF_SPARSE_GRID80_WIDE_S32
 #define LF_SPARSE_GRID80_WIDE_S32 0
 #endif

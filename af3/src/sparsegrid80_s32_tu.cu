@@ -900,15 +900,17 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
     return false;
   }
 
-  cudaFuncAttributes aP{};
-  bool ok = cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess &&
-            aP.ptxVersion >= 80 && aP.ptxVersion < 89 &&
-            checkTopkAttr<WIDE_NK_KEEP>();
+  bool ok = checkTopkAttr<WIDE_NK_KEEP>();
+  if constexpr (LF_SPARSE_GRID80_WIDE_S32 != 2) {
+    cudaFuncAttributes aP{};
+    ok = ok && cudaFuncGetAttributes(&aP, wide_pool_qk_s32_k) == cudaSuccess &&
+         aP.ptxVersion >= 80 && aP.ptxVersion < 89;
+  }
   if constexpr (WIDE_NK_LONG != WIDE_NK_KEEP) {
     ok = ok && checkTopkAttr<WIDE_NK_LONG>();
   }
 
-  if (ok && cc == 86) {
+  if (ok && cc == 86 && LF_SPARSE_GRID80_WIDE_S32 == 1) {
     ok = (size_t)maxSmemOptIn >= WIDE_S32_SMEM &&
          (size_t)perSm >= 2 * WIDE_S32_SMEM &&
          checkAndSetFlashAttr<WIDE_NK_KEEP>();
@@ -928,6 +930,7 @@ bool ready(int cc, int nkKeep, int nkLong, int hybExp) {
 }
 
 bool useS32Flash() {
+  if constexpr (LF_SPARSE_GRID80_WIDE_S32 != 1) return false;
   if (gTls.ok >= 0) return gTls.ok == 1 && gTls.cc == 86;
   initDevModes();
   int dev = -1;
