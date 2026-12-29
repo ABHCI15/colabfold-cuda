@@ -42,6 +42,7 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #define LF_TOK90_TU 1
 #include "tok90.cuh"
 
+#ifndef LF_TOK90_HOT_UNIT   // (tok90_hot_tu.cu holds the default forms only: tok90_hot.h)
 namespace tk90 {
 
 void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows,
@@ -69,3 +70,4 @@ void tu_run(bool qkv, const half* qkvg, const half* bias, int stride, half* out,
 }
 
 }  // namespace tk90
+#endif
