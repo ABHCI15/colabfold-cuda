@@ -530,7 +530,7 @@ static int foldMain(int argc, char** argv) {
         for (auto& f : FORGET_HOOKS) f();
         const size_t freed = compactWeights(0, [&](const std::string& k) {
           return af3DropF32(k, singleTransF32, condFolded);
-        });
+        }, /*optional=*/true);
         if (proc().mem)
           fprintf(stderr, "  compact weights: %.2f GB f32 dropped (%.2f GB f32 kept)\n",
                   freed / 1e9, M.segs[0].deviceBytes / 1e9);

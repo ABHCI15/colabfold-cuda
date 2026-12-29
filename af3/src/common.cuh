@@ -1678,24 +1678,36 @@ struct Model {
   // the device copy rebuilt without the entries `drop` names - read from their f16 mirror from now on
   // (build it first); dev() of a dropped entry is an error. The caller forgets any pointer it cached.
   static constexpr size_t DROPPED = ~(size_t)0;
-  size_t compact(int seg, const std::function<bool(const std::string&)>& drop) {
+  size_t compact(int seg, const std::function<bool(const std::string&)>& drop, bool optional = false) {
     Segment& s = segs[seg];
     if (!s.device) { fprintf(stderr, "compact: the file is not on the device\n"); lfExit(1); }
     std::vector<std::pair<Entry*, std::string>> keep;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind == 't' && e.devOffset != DROPPED) keep.push_back({&e, name});
     std::sort(keep.begin(), keep.end(), [](auto& a, auto& b) { return a.first->devOffset < b.first->devOffset; });
-    size_t at = 0; std::vector<std::array<size_t, 3>> moves; std::vector<Entry*> dropped;
+    size_t at = 0; std::vector<std::pair<Entry*, size_t>> moves; std::vector<Entry*> dropped;
     for (auto& [e, name] : keep) {
       if (drop(name)) { dropped.push_back(e); continue; }
       at = (at + 3) / 4 * 4;
-      moves.push_back({e->devOffset, at, e->length}); e->devOffset = at; at += e->length;
+      moves.emplace_back(e, at); at += e->length;
     }
-    float* fresh; CK(devMalloc(&fresh, std::max<size_t>(at, 1) * 4));
-    for (auto& m : moves) CK(cudaMemcpyAsync(fresh + m[1], s.device + m[0], m[2] * 4, cudaMemcpyDeviceToDevice, STREAM));
+    // The original and replacement overlap at startup. Keep the old layout
+    // usable until the replacement is allocated and its copies have finished.
+    if (optional && at >= s.deviceBytes / 4) return 0;
+    float* fresh = nullptr;
+    const cudaError_t status = devMalloc(&fresh, std::max<size_t>(at, 1) * 4);
+    if (optional && status == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+      if (proc().mem) fprintf(stderr, "  compact weights: no room for the replacement, keeping the original segment\n");
+      return 0;
+    }
+    CK(status);
+    for (auto [e, dest] : moves)
+      CK(cudaMemcpyAsync(fresh + dest, s.device + e->devOffset, e->length * 4, cudaMemcpyDeviceToDevice, STREAM));
     CK(cudaStreamSynchronize(STREAM));
     CK(lfFree(s.device)); ++MEM_GEN;
     size_t freed = s.deviceBytes - at * 4;
     s.device = fresh; s.deviceBytes = at * 4;
+    for (auto [e, dest] : moves) e->devOffset = dest;
     for (Entry* e : dropped) e->devOffset = DROPPED;
     if (!dropped.empty()) s.compacted = true;
     return freed;
@@ -3544,8 +3556,9 @@ inline const half* Wh(const std::string& k) {
 }
 // The caller must materialize the replacements before dropping f32 inputs.
 // ESM3 keeps these in Wbf, whose cache is itself cleared by FORGET_HOOKS.
-inline size_t compactWeights(int seg, const std::function<bool(const std::string&)>& drop) {
-  size_t freed = M.compact(seg, drop);
+inline size_t compactWeights(int seg, const std::function<bool(const std::string&)>& drop, bool optional = false) {
+  size_t freed = M.compact(seg, drop, optional);
+  if (optional && !freed) return 0;  // no relocation, cached addresses still refer to the original segment
   for (auto it = WF.begin(); it != WF.end();) {
     if (M.has(it->first) && M.at(it->first).seg == seg) it = WF.erase(it); else ++it;
   }
