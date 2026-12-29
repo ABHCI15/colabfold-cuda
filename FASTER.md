@@ -1130,7 +1130,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | `LF_MXFP8_TRIIN_1PWIDE_MIN_N` 448 for 384 channels | CODEX | RTX 50, RTX PRO 6000, OpenDDE | The one-pass incoming triangle starts at 448 tokens, not 304: below that it was up to 2% slower. |
 | #1165 | rdk | Blackwell, 512 channels | The grid input keeps no spilled register. Checked by compiling. |
 | #1163 `LF_FG2RL2_ST3_SM89` 1 | rdk | RTX 40, L40S | The fused grid attention prefetches one tile more. Same bytes. RTX 4090, rdk's timing: folds −1.1% at 800 tokens and −1.5 to −1.7% at 1,200, for OpenBind-0, Boltz-2, Mol-1 and Protenix-2. |
-| `LF_TOK_RF3_HACC_MAX` 3072 | CODEX, PLUMB | Hopper, RoseTTAFold3 with `--approx`, 3,073 to 4,096 tokens | The denoiser's token attention keeps 32-bit sums there. With 16-bit sums it overflowed and the whole fold ran twice. 4,000 tokens, 16 bits: 321 s became 123 s. |
+| `LF_TOK_RF3_HACC_MAX` 3072 | CODEX, PLUMB | Hopper, RoseTTAFold3 with `--approx`, 3,073 to 4,096 tokens | The denoiser's token attention keeps 32-bit sums there. With 16-bit sums it overflowed and the whole fold ran twice. H100, 4,000 tokens, 16 bits: 321 s became 127 s. In 8 bits (94 s) the overflow was seen only without recycles, and is gone too. |
 | #1151 | rdk | Hopper, sample counts other than 5 | The 8-bit atom attention and transition no longer spill registers. Same bytes at 1, 3 and 6 samples. |
 | #1142 | tlpinney (TLPINNEY) | building for Hopper | The token attention is compiled in three units, in parallel. |
 | #1139 `LF_DIFF_I8_ADA_APPROX_OB0`, off | rdk; one memory decision CODEX | RTX 40, L40S, OpenBind-0, `--fp8 --approx` | The denoiser's outputs and transitions in INT8. L40S, diffusion −13 to −24%. Its FoldBench with ligands is running. |
