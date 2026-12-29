@@ -417,28 +417,48 @@ __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __res
   }
 }
 
-// the rows' LayerNorm statistics: a warp a row, (mean, rstd)
+// the rows' LayerNorm statistics: a warp a row, (mean, rstd), cached in regs for C <= 512 (zero local-memory spills)
 __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  const int l = threadIdx.x % 32;
+  const int l = threadIdx.x & 31;
   if (row >= rows) return;
   const uint4* xr = reinterpret_cast<const uint4*>(x + row * C);
-  float s = 0.f, q = 0.f;
-  float v[16];      // C / 8 / 32 <= 2 chunks of 8 a lane at 512 channels
-  int nv = 0;
-  for (int c = l; c < C / 8; c += 32) {
-    uint4 u = xr[c];
+  auto sum8 = [](uint4 u, float m, bool sq) {
     const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    float s = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      float lo = __uint_as_float(w[i] << 16), hi = __uint_as_float(w[i] & 0xffff0000u);
-      if (nv < 16) { v[nv++] = lo; v[nv++] = hi; }
-      s += lo + hi;
+      const float lo = __uint_as_float(w[i] << 16) - m, hi = __uint_as_float(w[i] & 0xffff0000u) - m;
+      s += sq ? lo * lo + hi * hi : lo + hi;
     }
+    return s;
+  };
+  const int n8 = C >> 3;
+  if (n8 <= 64) {
+    const uint4 v0 = (l < n8) ? xr[l] : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 v1 = (l + 32 < n8) ? xr[l + 32] : make_uint4(0u, 0u, 0u, 0u);
+    float s = 0.f;
+    if (l < n8) s += sum8(v0, 0.f, false);
+    if (l + 32 < n8) s += sum8(v1, 0.f, false);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mean = s / C;
+    float q = 0.f;
+    if (l < n8) q += sum8(v0, mean, true);
+    if (l + 32 < n8) q += sum8(v1, mean, true);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
+    return;
   }
+  float s = 0.f;
+  for (int c = l; c < n8; c += 32) s += sum8(xr[c], 0.f, false);
+#pragma unroll
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   const float mean = s / C;
-  for (int i = 0; i < nv; ++i) { const float d = v[i] - mean; q += d * d; }
+  float q = 0.f;
+  for (int c = l; c < n8; c += 32) q += sum8(xr[c], mean, true);
+#pragma unroll
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
 }
