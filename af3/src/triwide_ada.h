@@ -21,6 +21,8 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <string>
 
 namespace triwa {
 
@@ -40,6 +42,22 @@ struct RectDesc {
 // while the output stayed byte-identical and triInGemmAdaK launches halved at 1,000 tokens.
 // Keep 16 MB unless a card says otherwise.
 constexpr size_t CHUNK_X8_BYTES = 16ull << 20;
+
+// Rows of x8 one chunk holds at this width, and the padded row count behind tri.adax / tri.adari.
+// One definition, used by the launch (triwide_ada_host.cuh) and by the scratch lever
+// (pairtrack.cuh), so the bytes reserved and the bytes allocated cannot drift apart.
+inline int chunkRows(int C) {
+  return std::max(128, (int)((CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
+}
+inline size_t chunkPadRows(int C, size_t cs) {
+  return ((size_t)std::min<size_t>((size_t)chunkRows(C), cs) + 127) & ~(size_t)127;
+}
+
+// Defined in triwide_ada_host.cuh, which only the main TU includes: everything the launch tests
+// that needs neither the call's pointers nor its shape. The scratch lever calls it; translation
+// units that never instantiate the lever never need the definition.
+bool readyIn(const std::string& pre, int C, int K);
+
 constexpr uint32_t IN_A_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_B_BYTES = 128u * 64u;     // 8,192 B
 constexpr uint32_t IN_STG_BYTES = IN_A_BYTES + IN_B_BYTES;  // 16,384 B
