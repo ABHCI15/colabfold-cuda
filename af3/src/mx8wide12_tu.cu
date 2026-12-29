@@ -1830,6 +1830,13 @@ bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnO
 #endif
       ;
   if (rows == 0 || !okC || I <= 0 || (I % 64) != 0) return false;
+  if (x != dst) {   // (in place is fine: a row is read before it is written. Two buffers that overlap in part are not)
+    if (rows > SIZE_MAX / ((size_t)C * sizeof(P16))) return false;
+    const size_t bytes = rows * (size_t)C * sizeof(P16);
+    const uintptr_t x0 = reinterpret_cast<uintptr_t>(x), x1 = x0 + bytes;
+    const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst), d1 = d0 + bytes;
+    if (x1 < x0 || d1 < d0 || (x0 < d1 && d0 < x1)) return false;
+  }
   CUtensorMap tmW1, tmW2;
   if (!encode2D_sw64(&tmW1, w1_8, C, 2 * I, 64u, 128u) ||
       !encode2D_sw64(&tmW2, w2_8, I, C, 64u, 128u))

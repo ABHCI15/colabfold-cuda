@@ -53,6 +53,10 @@ inline constexpr bool use1P(int C, int I) {
 #endif
   return C == 384 && I <= 768;
 }
+// C=320's one pass against its two, by the pair rows a call covers. PRO 6000 (188 SMs): two passes win to 250 tokens (62,500 rows), one pass
+// from 300 on (90,000 rows -10.1%, 400 tokens -11.8%, 600 -17.0%, 800 to 1,000 -8 to -10%). Not measured below 170 SMs: two passes there.
+inline constexpr size_t MIN_ROWS_1P_320 = 72000;
+inline constexpr int MIN_SMS_1P_320 = 170;
 inline constexpr bool supportedC(int C) {
 #if LF_MXFP8_WIDE256_SM12
   if (C == 256) return true;

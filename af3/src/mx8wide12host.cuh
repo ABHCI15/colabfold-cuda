@@ -176,13 +176,23 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   if (!supportedC(C) || I <= 0 || (I % 64) != 0) return false;
   if (rows < (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS || !x || !dst) return false;
   if ((((uintptr_t)x | (uintptr_t)dst) & 15) != 0) return false;
-  if (!fitsSmem(smemFor(C, I))) return false;
+  bool onePass = use1P(C, I);
+  if (C == 320 && onePass) {
+    static LF_TLS int sms = 0;
+    if (!sms) {
+      int dev = 0, s = 0;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev));
+      sms = s > 0 ? s : 64;
+    }
+    onePass = sms >= MIN_SMS_1P_320 && rows >= MIN_ROWS_1P_320;
+  }
+  if (!fitsSmem(onePass ? smemFor(C, I) : SMEM_2P)) return false;
   if (lenW(pre + ".transition1") != (size_t)C * 2 * (size_t)I ||
       lenW(pre + ".transition2") != (size_t)I * (size_t)C)
     return false;
 
   unsigned* ovf = nullptr;
-  bool onePass = use1P(C, I);
   if (!ensureReady(C, onePass, ovf)) return false;
 
   const half* W1 = Wh(pre + ".transition1");
