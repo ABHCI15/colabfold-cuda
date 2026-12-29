@@ -3,6 +3,9 @@
 // WARP's mixXaWResK (opus-55-opt-h100, 9c4de55c) with qkvAllE8WResZyK's scales, one a row of X and one a column of W. The weights stay in
 // shared memory; the sixteen strips' V goes to the blocks the other twelve leave over. Included by denoisegemm90_tu.cu alone, after zy8out90.cuh.
 #pragma once
+#ifndef LF_TOKW8_V16
+#define LF_TOKW8_V16 0
+#endif
 namespace zy8 {
 struct BytesP {
   CUtensorMap tmX, tmW;
@@ -115,7 +118,7 @@ __global__ void __launch_bounds__(512, 1) qkvBytesWResK(const __grid_constant__ 
     runChunk(std::integral_constant<int, 0>{});
     if (ub == sj) PDL_WAIT();
     int r0 = 64 * un + wiw * 16 + g, smp = 0, tg = 0;
-    if (isVt) {   // (this warp's sixteen rows: tokens tg .. tg + 15 of sample smp)
+    if (isVt && !LF_TOKW8_V16) {   // (this warp's sixteen rows: tokens tg .. tg + 15 of sample smp)
       if (smpUnits) { smp = un / p.nT64; tg = 64 * (un - smp * p.nT64) + 16 * wiw; }
       else          { smp = (64 * un + 16 * wiw) / p.ntok; tg = 64 * un + 16 * wiw - smp * p.ntok; }
       r0 = smp * p.ntok + tg + g;
@@ -148,6 +151,19 @@ __global__ void __launch_bounds__(512, 1) qkvBytesWResK(const __grid_constant__ 
       return e;
     };
     if (isVt) {
+#if LF_TOKW8_V16
+      // Contiguous compact [sample, n, 768]. Keep the scale of the transposed byte path.
+      half* v = reinterpret_cast<half*>(p.vt) + (n0 - 1536) + 2 * tig;
+      const float2* sc = reinterpret_cast<const float2*>(sSc) + tig;
+#pragma unroll
+      for (int j = 0; j < 24; ++j) {
+        const float2 w = sc[4 * j];
+        if (r0 < p.M) *reinterpret_cast<half2*>(v + (size_t)r0 * 768 + 8 * j) =
+          __floats2half2_rn(acc[4 * j] * (w.x * sx0), acc[4 * j + 1] * (w.y * sx0));
+        if (r1 < p.M) *reinterpret_cast<half2*>(v + (size_t)r1 * 768 + 8 * j) =
+          __floats2half2_rn(acc[4 * j + 2] * (w.x * sx1), acc[4 * j + 3] * (w.y * sx1));
+      }
+#else
       // Lane (g, tig) holds [V(t, d), V(t, d + 1), V(t + 8, d), V(t + 8, d + 1)], t = tg + g, d = 2 tig in each group of eight columns; one
       // exchange with lane g ^ 1 gives the stored word [t, t + 1, t + 8, t + 9] of one column, and a warp's 32 words are one 128-byte line.
       if (smp < p.samples && tg < p.ntok) {
@@ -169,6 +185,7 @@ __global__ void __launch_bounds__(512, 1) qkvBytesWResK(const __grid_constant__ 
           if (pad) *reinterpret_cast<uint32_t*>(dst + 128) = 0u;
         }
       }
+#endif
     } else if (col < 8) {
       const bool isQ = n0 < 768;
       const int cc0 = n0 - (isQ ? 0 : 768) + tig * 8;
@@ -260,7 +277,7 @@ inline void launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xS
   makeMap2D(&p.tmW, CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, 768, 3072, 768, 128, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   p.vt = vt; p.qk8 = qk8; p.g8 = g8; p.xSc = xSc; p.wSc = wSc; p.qBias = qBias;
-  p.M = M; p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.samples = samples; p.packed = ntok % 16 == 0;
+  p.M = M; p.ntok = ntok; p.nT64 = (ntok + 63) / 64; p.samples = samples; p.packed = LF_TOKW8_V16 || ntok % 16 == 0;
   p.U = (M + 63) / 64; p.UV = p.packed ? p.U : samples * p.nT64;
   p.per = std::max(1, std::min(sms / 16, (p.U + 2) / 3));
   p.perV = std::max(1, std::min((sms - 12 * p.per) / 4, (p.UV + 2) / 3));

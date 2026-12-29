@@ -5925,6 +5925,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const bool zy8q = !vtBlk && !useTokPv8t && dgemm90::zy8QkvTakes((int)grows, C, NQ, at(qkvg, NQ));
         // (tokw8's projection reads Q's, K's and the gate's rows in zy8's order, V's as they are)
         const bool bytesQ = tokW8 && LF_TOKW8_QKV && NQ == 3072 && C == 768 && Wd == 768 && heads == 16;
+#if LF_TOKW8_V16
+        if (tokW8 && !bytesQ) lfFailJob("LF_TOKW8_V16 requires the byte QKV projection");
+#endif
         if (bytesQ && !w8.w8m) {
           w8.w8m = tri90_wpool8((size_t)NQ * C);
           if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
@@ -5956,13 +5959,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             else scaleVecF32K<<<blocks(Wd), 256, 0, STREAM>>>(W(B + ".qBias"), w8.qBiasSc, Wd, qkScale);
             pdlMarkPack();
           }
-          const int nT64 = (n + 63) / 64;
-          const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
-          vtBlk = scratch<uint8_t>("dt.vt8", vtBytes);
-          static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
-          auto& was = vtShape[vtBlk];
-          const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
-          if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
+#if LF_TOKW8_V16
+          if (tokW8) {
+            // Contiguous, with TMA zero fill on the final tile of each sample.
+            vtBlk = scratch<uint8_t>("dt.v16", prows * Wd * sizeof(half));
+          } else
+#endif
+          {
+            const int nT64 = (n + 63) / 64;
+            const size_t vtBytes = (size_t)NS * heads * nT64 * 3072 + 4096;
+            vtBlk = scratch<uint8_t>("dt.vt8", vtBytes);
+            static LF_TLS std::map<uint8_t*, std::tuple<uint64_t, int, int, int>> vtShape;
+            auto& was = vtShape[vtBlk];
+            const auto now = std::make_tuple(SCRATCH_RELEASES + 1, n, NS, heads);
+            if (was != now) { CK(cudaMemsetAsync(vtBlk, 0, vtBytes, STREAM)); was = now; }
+          }
           qk8Buf = scratch<uint8_t>("dt.qk8", prows * 2048);
           zeroOnce(qk8Buf, prows * 2048);
         } else if (useTokPv8t) {

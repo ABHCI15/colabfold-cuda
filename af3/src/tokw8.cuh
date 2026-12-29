@@ -3,6 +3,11 @@
 // FP16 sums. WARP's tok90_{7wg600,5s3q,6wg2q}_pv8tK (opus-55-opt-h100, 9c4de55c) with its launch rules; its unit is tokw8_tu.cu.
 // Hopper, 128 SMs or more, --fp8 --approx: LF_TOKW8, diffusion.cuh. Five samples, sixteen heads of 48.
 #pragma once
+// Precision control. Leave P on the original byte grid and widen it for f16 PV.
+// Define across the diffusion, projection and attention translation units.
+#ifndef LF_TOKW8_V16
+#define LF_TOKW8_V16 0
+#endif
 #ifndef LF_TOK_BIAS_HOIST
 #define LF_TOK_BIAS_HOIST 1
 #endif
@@ -20,7 +25,7 @@ namespace tokw8 {
 struct Job {
   const half* qkvg;            // [5][n][4 x 768] f16: the gate's columns alone are read
   const uint8_t* qk8;          // [5][n][2048] e4m3 Q and K, the query bias and the logits' scale in them
-  const uint8_t* vt8;          // [5 x 16][n / 64][3072] e4m3 V^T
+  const uint8_t* vt8;          // [5 x 16][n / 64][3072] e4m3 V^T, or [5][n][768] half for LF_TOKW8_V16
   const uint8_t* bias8; int stride8;
   uint8_t* out; int n; float e8, vtScale; bool biasPre; unsigned* pvOvf;
   const uint8_t* g8 = nullptr;  // [5][n][768] round(255 sigmoid(gate)); null: the gate is read from qkvg
@@ -173,6 +178,16 @@ FL90_DEVI void fenceR14(uint32_t (&d)[14]) {
   asm volatile("" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),
                     "+r"(d[7]),"+r"(d[8]),"+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]));
 }
+#if LF_TOKW8_V16
+// SW128 stores [V, 1/8] instead of [1/8, V^T]. Keep the accumulator's row sum at d[0:2].
+FL90_DEVI void mmaO56_V16(uint32_t (&d)[14], const uint32_t* a, uint64_t b) {
+  asm volatile("wgmma.mma_async.sync.aligned.m64n56k16.f16.f16.f16 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13}, {%14,%15,%16,%17}, %18, 1, 1, 1, 1;\n"
+               : "+r"(d[2]),"+r"(d[3]),"+r"(d[4]),"+r"(d[5]),"+r"(d[6]),"+r"(d[7]),"+r"(d[8]),
+                 "+r"(d[9]),"+r"(d[10]),"+r"(d[11]),"+r"(d[12]),"+r"(d[13]),"+r"(d[0]),"+r"(d[1])
+               : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"l"(b));
+}
+#endif
 FL90_DEVI void mmaO56_E8(uint32_t (&d)[14], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n56k32.f16.e4m3.e4m3 "
                "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13}, {%14,%15,%16,%17}, %18, 1, 1, 1;\n"
@@ -678,16 +693,19 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
 template <bool QK8 = false>
 struct Lay5s3qVT {
   static constexpr int NB = 4;
-  static constexpr int NKV = QK8 ? 3 : 2;
+  static constexpr bool V16 = QK8 && LF_TOKW8_V16;
+  static constexpr int NKV = QK8 && !V16 ? 3 : 2;
   static constexpr int Q_B = QK8 ? 4096 : KV_B;
   static constexpr int BIAS_RING = NB * BIAS_B;                   // 32,768 B (offset 0, 1024-aligned!)
-  static constexpr int KV_SLOT = 5 * Q_B + 5 * VT_SLAB + 512;     // 49,152 B (f16) or 38,912 B (QK8), both 1024-aligned!
+  static constexpr int V_STEP = V16 ? 8192 : VT_SLAB;
+  static constexpr int V_TX = V16 ? KV_B : VT_RAW;
+  static constexpr int KV_SLOT = 5 * (Q_B + V_STEP) + (V16 ? 0 : 512);
   static_assert((KV_SLOT & 1023) == 0, "Lay5s3qVT KV_SLOT 1024-aligned");
-  static constexpr int KV_TX = 5 * Q_B + 5 * VT_RAW;              // 46,080 B (f16) or 35,840 B (QK8)
+  static constexpr int KV_TX = 5 * (Q_B + V_TX);
   static constexpr int KV_OFF = BIAS_RING;                        // 32,768 B
-  static constexpr int Q_OFF = KV_OFF + NKV * KV_SLOT;            // 131,072 B (f16) or 149,504 B (QK8)
+  static constexpr int Q_OFF = KV_OFF + NKV * KV_SLOT;
   static constexpr int QONLY = 5 * 3 * Q_B;                       // 92,160 B (f16) or 61,440 B (QK8)
-  static constexpr int BARS = Q_OFF + QONLY;                      // 223,232 B (f16) or 210,944 B (QK8)
+  static constexpr int BARS = Q_OFF + QONLY;
   static constexpr int BYTES = BARS + (2 * NB + 2 * NKV + 4) * 8 + 1024; // <= 232,448 B
   static constexpr int THREADS = 6 * 128;                         // 768 thr (5x88 + 1x40 = 61,440)
 };
@@ -735,9 +753,19 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   const int nq = hasQ2 ? 3 : 2;
   constexpr bool BS = PAIR_ONLY;
 
-  for (int s = 0; s < NKV; ++s) {
-    for (int smp = 0; smp < 5; ++smp) {
-      if (tid < 128) reinterpret_cast<uint32_t*>(smem + L::KV_OFF + s * L::KV_SLOT + 5 * Q_B + smp * VT_SLAB)[tid] = 0x20202020u;
+  if constexpr (L::V16) {
+    // SW128 places V in chunks 0..5. Chunk 6 supplies the same 1/8 as the FP8 slab.
+    for (int i = tid; i < NKV * 5 * BK; i += L::THREADS) {
+      const int slot = i / (5 * BK), smp = i / BK % 5, r = i % BK;
+      uint8_t* dst = smem + L::KV_OFF + slot * L::KV_SLOT + 5 * Q_B + smp * L::V_STEP;
+      *reinterpret_cast<uint4*>(dst + r * 128 + ((r & 7) ^ 6) * 16) =
+          make_uint4(0x30003000u, 0x30003000u, 0x30003000u, 0x30003000u);
+    }
+  } else {
+    for (int s = 0; s < NKV; ++s) {
+      for (int smp = 0; smp < 5; ++smp) {
+        if (tid < 128) reinterpret_cast<uint32_t*>(smem + L::KV_OFF + s * L::KV_SLOT + 5 * Q_B + smp * VT_SLAB)[tid] = 0x20202020u;
+      }
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -785,6 +813,10 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         tma3(dst,        &p.mq32, bar, Wd + h * D,      t * BK, s);
         tma3(dst + PL32, &p.mq,   bar, Wd + h * D + 32, t * BK, s);
       }
+    };
+    auto ldV5 = [&](uint32_t vt, uint64_t* bar, int t, int s) __attribute__((always_inline)) {
+      if constexpr (L::V16) tma3(vt + s * L::V_STEP, &p.mvt, bar, h * D, t * BK, s);
+      else tma3(vt + s * VT_SLAB + 512, &p.mvt, bar, 0, t * 24, s * p.heads + h);
     };
     if constexpr (W4) {
       if (lane == 0) {
@@ -852,7 +884,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         } else {
           const int sBeg = (pw == 1) ? 0 : ((pw == 2) ? 2 : 4);
           const int sEnd = (pw == 1) ? 2 : ((pw == 2) ? 4 : 5);
-          const uint32_t tx = (uint32_t)((sEnd - sBeg) * (Q_B + VT_RAW));
+          const uint32_t tx = (uint32_t)((sEnd - sBeg) * (Q_B + L::V_TX));
           int ks = 0; uint32_t kph = 0;
           for (uint32_t ku = 0; ku < (uint32_t)tiles; ++ku) {
             if (ku >= (uint32_t)NKV) barWait(kvEmpty + ks, kph ^ 1u);
@@ -861,7 +893,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
             barExpect(kvFull + ks, tx);
             for (int s = sBeg; s < sEnd; ++s) {
               ldK5(kvSt + s * Q_B, kvFull + ks, (int)ku, s);
-              tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, (int)ku * 24, s * p.heads + h);
+              ldV5(vt, kvFull + ks, (int)ku, s);
             }
             if (++ks == NKV) { ks = 0; kph ^= 1u; }
           }
@@ -888,7 +920,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
         for (int s = 0; s < 5; ++s) ldK5(kvSt + s * Q_B, kvFull + ks, t, s);
         const uint32_t vt = kvSt + 5 * Q_B;
 #pragma unroll
-        for (int s = 0; s < 5; ++s) tma3(vt + s * VT_SLAB + 512, &p.mvt, kvFull + ks, 0, t * 24, s * p.heads + h);
+        for (int s = 0; s < 5; ++s) ldV5(vt, kvFull + ks, t, s);
         ++ku; if (++ks == NKV) { ks = 0; kph ^= 1u; }
         if constexpr (BS) {
           if (hasQ2) {
@@ -1048,7 +1080,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
     return (uint32_t)desc32(smBaseV + (uint32_t)(L::KV_OFF + s * Q_B + PL32));
   };
   auto mkVd = [&](int s) __attribute__((always_inline)) -> uint32_t {
-    return (uint32_t)(((smBaseV + (uint32_t)(L::KV_OFF + 5 * Q_B + s * VT_SLAB)) >> 4) & 0x3fffu);
+    return (uint32_t)(((smBaseV + (uint32_t)(L::KV_OFF + 5 * Q_B + s * L::V_STEP)) >> 4) & 0x3fffu);
   };
 
   constexpr bool AHEAD = B8 && !PAIR_ONLY && LF_TOKW8_NEXT5;
@@ -1178,6 +1210,30 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       p8[4] = pk4(S[8], S[10], b0); p8[5] = pk4(S[9], S[11], b1);
       p8[6] = 0u; p8[7] = 0u;
     } else { p8[4] = 0u; p8[5] = 0u; p8[6] = 0u; p8[7] = 0u; }
+#if LF_TOKW8_V16
+    // Each k16 uses the original p8 lanes in (low A, low B, high A, high B) order.
+    // The high byte of a half is exactly the E5M2 encoding of that byte widened to half.
+    uint32_t z[keys / 4];
+#pragma unroll
+    for (int kk = 0; kk < keys / 16; ++kk) {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t r = p8[2 * kk + j];
+        if constexpr (PV8_E5) {
+          z[4 * kk + j]     = __byte_perm(r, 0u, 0x1404);
+          z[4 * kk + j + 2] = __byte_perm(r, 0u, 0x3424);
+        } else {
+          z[4 * kk + j]     = tokUnpackE8H2((uint16_t)r);
+          z[4 * kk + j + 2] = tokUnpackE8H2((uint16_t)(r >> 16));
+        }
+      }
+    }
+    constexpr uint64_t D128_HI = (1ull << 62) | (64ull << 32);
+    fenceR14(acc); fenceR(z); wgFence();
+#pragma unroll
+    for (int kk = 0; kk < keys / 16; ++kk)
+      mmaO56_V16(acc, z + 4 * kk, D128_HI | (uint64_t)(vLo + kk * 128u));
+#else
     fenceR14(acc); fenceR(p8); wgFence();
     if constexpr (PV8_E5) {
       mmaO56_E5E4(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
@@ -1186,6 +1242,7 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
       mmaO56_E8(acc, p8 + 0, DVT_HI | (uint64_t)vLo);
       if constexpr (keys > 32) mmaO56_E8(acc, p8 + 4, DVT_HI | (uint64_t)(vLo + 16u));
     }
+#endif
     wgCommit();
   };
 
@@ -1983,18 +2040,26 @@ void launch(const Job& j, int sms, cudaStream_t stream, bool usePdl) {
   p.mb   = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.bias8, { s8, un, heads }, { s8, un * s8 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
   p.mg   = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, j.qkvg, { pitch, un, rows }, { pitch * 2, un * pitch * 2 }, { D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2);
   if (j.g8) { p.mg = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.g8, { W, un, rows }, { W, un * W }, { D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2); p.g8 = 1; }
+#if LF_TOKW8_V16
+  p.mvt = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, j.vt8, { W, un, rows }, { W * 2, un * W * 2 }, { D, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2);
+#else
   p.mvt  = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, j.vt8, { 128, nT * 24, rows * heads }, { 128, nT * VT_RAW }, { 128, 24, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE, l2);
+#endif
   p.out = reinterpret_cast<half*>(j.out); p.outRowStride = (size_t)n * W; p.outPosStride = W;
   p.n = n; p.heads = heads; p.rows = rows; p.e8 = j.e8; p.vtScale = j.vtScale; p.pv8Shift = 9.f;
   p.biasPre = j.biasPre; p.halfEpi = true; p.pvOvf = j.pvOvf;
   constexpr bool E5 = LF_TOKW8_E5 != 0;
+  // The pair/triple schedule covers the entire range, including QT=10,11,17..19.
+#if !LF_TOKW8_V16
   if (QT <= 11) {
     byLast(last, [&](auto lw) { static LF_TLS bool r = false; go<Lay7WgVT>(tok90_7wg600_pv8tK<true, 100 + decltype(lw)::value, true, E5>, r, 128u, p); });
   } else if (QT == 19 || QT == 17 || QT == 18) {
     p.items = QT == 19 ? 132 : 128;
     if (QT == 19) byLast(last, [&](auto lw) { static LF_TLS bool r = false; go<Lay6Wg2qVT>(tok90_6wg2q_pv8tK<100 + decltype(lw)::value, E5>, r, 132u, p); });
     else          byLast(last, [&](auto lw) { static LF_TLS bool r = false; go<Lay6Wg2qVT>(tok90_6wg2q_pv8tK<200 + decltype(lw)::value, E5>, r, 128u, p); });
-  } else {
+  } else
+#endif
+  {
     const bool w4 = QT <= 16, pairs = w4 || QT == 16;
     const int nPair = pairs ? (QT + 1) / 2 : (3 - QT % 3) % 3;
     p.items = heads * (pairs ? nPair : (QT - 2 * nPair) / 3 + nPair);
