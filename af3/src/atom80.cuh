@@ -20,6 +20,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include "tc5atom.h"
 
 #ifndef LF_ATOM80
 #define LF_ATOM80 1
@@ -1679,7 +1680,16 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
 // before them were fused already). Every card as far from --f32 with them as without.
 inline bool onThisCard() { return !hopperKernels() && bf16Kernels() && ccMajor() >= 8 && ccMajor() != 10; }
 // Strict Ampere gate (sm_80..sm_87): keeps T4 (sm_75), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_120) untouched.
-inline bool onAmpere() { const int cc = ccOf(); return !hopperKernels() && bf16Kernels() && ((cc >= 80 && cc < 89) || (LF_ATOM80_SM89 && cc == 89)); }
+inline bool legacyAmpere() { const int cc = ccOf(); return !hopperKernels() && bf16Kernels() && ((cc >= 80 && cc < 89) || (LF_ATOM80_SM89 && cc == 89)); }
+
+// atom.cuh also asks onAmpere() for permission to use chained QKV.
+// Keep the two mma.sync-only callers below on the strict card test.
+inline bool onAmpere() {
+#if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 1)
+  if (ccOf() == 100) return tc5atom::ready(tc5atom::Qkv);
+#endif
+  return legacyAmpere();
+}
 
 inline bool useAggr16() {
 #if !LF_ATOM80
@@ -1694,6 +1704,9 @@ inline bool useQkvLn(int C, int Wd, size_t A, size_t q1, bool preNormed) {
   (void)C; (void)Wd; (void)A; (void)q1; (void)preNormed;
   return false;
 #else
+#if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 1)
+  if (ccOf() == 100) return Wd == 128 && tc5atom::shape(C, A, q1) && tc5atom::ready(tc5atom::Qkv);
+#endif
   if (!onThisCard()) return false;
   return C == 128 && Wd == 128 && q1 > 0 && (preNormed ? A >= 4096 : A >= 64) && fitsSmem(QKV80_SMEM);
 #endif
@@ -1704,6 +1717,11 @@ inline bool useFfnLn(int C, int I, size_t A, size_t q1, bool up, bool hasTr2, bo
   (void)C; (void)I; (void)A; (void)q1; (void)up; (void)hasTr2; (void)noRes;
   return false;
 #else
+#if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 2)
+  if (ccOf() == 100)
+    return I == 256 && !(noRes && up) && tc5atom::shape(C, A, q1) &&
+           tc5atom::ready(up ? tc5atom::FfnUp : tc5atom::Ffn, hasTr2);
+#endif
   if (!onThisCard()) return false;
   if (C != 128 || q1 == 0 || A < 64) return false;
   const int nc = up ? 16 : 32;
@@ -1775,6 +1793,14 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const half* wq, const half* wg, const half* wk, const half* wv,
                      int A, int q1, bool preNormed, bool raw,
                      const half* prevAtt = nullptr, const float* prevAttGate = nullptr, bool chained = false) {
+#if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 1)
+  if (ccOf() == 100) {  // admitted by useQkvLn
+    tc5atom::QkvArgs p{act, prevY, prevAtt, prevGate, prevAttGate, prevMask, qScale, qShift, kScale, kShift,
+                       xqIn, xkIn, qg, kv, A, q1, preNormed, raw, chained};
+    tc5atom::launchQkv(p, tc5atom::square(wq), tc5atom::square(wg), tc5atom::square(wk), tc5atom::square(wv), STREAM);
+    return;
+  }
+#endif
   bool fresh = false;
   const half* wQkv = packQkvW(wq, wg, wk, wv, fresh);
   if (preNormed) {
@@ -1819,7 +1845,7 @@ inline bool useFq80(size_t q1) {
   (void)q1;
   return false;
 #else
-  return ((onAmpere() && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms())) || smallSm120() || bigSm120Fq(q1)) && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
+  return ((legacyAmpere() && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms())) || smallSm120() || bigSm120Fq(q1)) && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
 #endif
 }
 
@@ -1976,7 +2002,7 @@ inline bool useAtt2H80(int heads, int subs) {
   return false;
 #else
   if (heads < 2 || (heads & 1) != 0 || subs <= 0) return false;
-  if (onAmpere()) return ccOf() != 89 || subs >= 64;
+  if (legacyAmpere()) return ccOf() != 89 || subs >= 64;
   return LF_ATOM80_ATT2H_SM12 && onThisCard() && sm12Ready() && subs >= 128;
 #endif
 }
@@ -2025,6 +2051,16 @@ inline void runFfnLn(float* act, const half* y, const float* gate, const float* 
                      const float* tg, const float* postMask,
                      int A, int q1, int I, bool up, bool noRes, bool raw,
                      half* attOut = nullptr, bool roundOut = false, half* act16Out = nullptr) {
+#if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 2)
+  if (ccOf() == 100) {  // admitted by useFfnLn
+    tc5atom::FfnArgs p{act, y, gate, scale, shift, tg, postMask, out, attOut, act16Out,
+                       A, q1, wTr2 != nullptr, noRes, raw, roundOut};
+    tc5atom::launchFfn(p, wTr2 ? tc5atom::square(wTr2) : CUtensorMap{},
+                       tc5atom::weight(tc5atom::cache.wide[up], w1, up ? 768 : 512, 128),
+                       tc5atom::weight(tc5atom::cache.down, w2, 128, 256), up, STREAM);
+    return;
+  }
+#endif
   static LF_TLS std::set<const half*> seenW1;
   static LF_TLS bool hooked = false;
   if (!hooked) {
