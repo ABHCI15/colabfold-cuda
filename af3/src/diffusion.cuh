@@ -22,8 +22,8 @@ struct DiffQkvMcPackedW {
   int8_t* w8 = nullptr;
   float*  sW = nullptr;
 };
-inline const DiffQkvMcPackedW* diffQkvMcPrepare(const half* wPtr, int C, int N_out, int ldW,
-                                                int ns, int nTok) {
+inline const std::vector<DiffQkvMcPackedW>* diffQkvMcPrepareSlab(
+    const std::vector<const half*>& wPtrs, int C, int N_out, int ldW, size_t scB) {
   static LF_TLS int readyState = -1;
   static LF_TLS int readyDev = -1;
   int curDev = 0;
@@ -33,37 +33,51 @@ inline const DiffQkvMcPackedW* diffQkvMcPrepare(const half* wPtr, int C, int N_o
     if (capturingNow()) return nullptr;
     readyState = diff_qkv_mc_i8::ready(ccOf()) ? 1 : 0;
   }
-  if (readyState == 0) return nullptr;
-  using Key = std::tuple<const half*, int, int, int>;
-  static LF_TLS std::map<Key, DiffQkvMcPackedW> cache;
+  if (readyState == 0 || wPtrs.empty()) return nullptr;
+
+  static LF_TLS wide_ada_slab::HeldSlab slab{};
+  static LF_TLS std::vector<DiffQkvMcPackedW> entries;
+  static LF_TLS std::vector<const half*> keyPtrs;
+  static LF_TLS int keyC = 0, keyNOut = 0, keyLdW = 0;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
-      for (auto& kv : cache) {
-        if (kv.second.w8) CK(lfFree(kv.second.w8));
-        if (kv.second.sW) CK(lfFree(kv.second.sW));
-      }
-      cache.clear();
+      wide_ada_slab::freeHeldSlabOne(slab, true);
+      entries.clear();
+      keyPtrs.clear();
+      keyC = keyNOut = keyLdW = 0;
     });
     hooked = true;
   }
-  const Key key(wPtr, C, N_out, ldW);
-  auto it = cache.find(key);
-  if (it != cache.end()) return &it->second;
-  if (capturingNow()) return nullptr;
-  const size_t wB  = diff_qkv_mc_i8::packedWeightBytes(C, N_out);
-  const size_t sB  = diff_qkv_mc_i8::packedScaleBytes(N_out);
-  const size_t scB = diff_qkv_mc_i8::scratchBytes(ns, nTok, C, N_out);
-  if (!roomFor(wB + sB + scB, { "dt.qkvmc" })) return nullptr;
-  DiffQkvMcPackedW e;
-  if (keptMalloc(&e.w8, wB) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-  if (keptMalloc(&e.sW, sB) != cudaSuccess) {
-    cudaGetLastError();
-    CK(lfFree(e.w8));
-    return nullptr;
+  if (!entries.empty() && keyC == C && keyNOut == N_out && keyLdW == ldW && keyPtrs == wPtrs) {
+    return &entries;
   }
-  diff_qkv_mc_i8::packWeight(wPtr, ldW, C, N_out, e.w8, e.sW, STREAM);
-  return &(cache[key] = e);
+  if (capturingNow()) return nullptr;
+
+  const size_t wB = (diff_qkv_mc_i8::packedWeightBytes(C, N_out) + 255u) & ~size_t(255u);
+  const size_t sB = (diff_qkv_mc_i8::packedScaleBytes(N_out) + 255u) & ~size_t(255u);
+  const size_t perBlk = wB + sB;
+  const size_t totalB = perBlk * wPtrs.size();
+  if (!roomFor(totalB + scB, { "dt.qkvmc" })) return nullptr;
+
+  wide_ada_slab::freeHeldSlabOne(slab, true);
+  entries.clear();
+  keyPtrs.clear();
+  keyC = keyNOut = keyLdW = 0;
+
+  if (!wide_ada_slab::allocHeldSlab(slab, totalB)) return nullptr;
+  entries.resize(wPtrs.size());
+  for (size_t i = 0; i < wPtrs.size(); ++i) {
+    uint8_t* base = slab.ptr + i * perBlk;
+    entries[i].w8 = reinterpret_cast<int8_t*>(base);
+    entries[i].sW = reinterpret_cast<float*>(base + wB);
+    diff_qkv_mc_i8::packWeight(wPtrs[i], ldW, C, N_out, entries[i].w8, entries[i].sW, STREAM);
+  }
+  keyPtrs = wPtrs;
+  keyC = C;
+  keyNOut = N_out;
+  keyLdW = ldW;
+  return &entries;
 }
 #endif
 
@@ -6025,6 +6039,46 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
   }
 #endif
+#if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU)
+  const std::vector<DiffQkvMcPackedW>* mcQkvSlab = nullptr;
+  unsigned char* mcQkvWork = nullptr;
+  int mcQkvSlabNOut = 0;
+  if constexpr (std::is_same_v<T, half>) {
+    const int mcMode = diff_qkv_mc_i8::activeMode();
+    const bool mcModelOk = (ccOf() == 89) ? (DIFF_I8_ADA_MODEL && fp8Tensor())
+                                          : (DIFF_I8_MODEL && int8Asked());
+    const bool mcDiffI8Hyb = (anyUp || DIFF_I8_HYB_QK) && !(LF_DIFF_I8_HAD256 && ((C & 255) == 0));
+    const bool mcBlk16 = (C == 768) && diffBlk16Active();
+    const bool mcQkv8 = (diffE8Lt() && !anyUp) && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+    const bool mcWant2Wd = (mcMode == 1) && LF_DIFF_I8_V2 && useDiffI8Qkv && mcDiffI8Hyb && krows >= 512 && (Wd & 63) == 0;
+    const bool mcWant4Wd = (mcMode == 2 && (mcDiffI8Hyb || !useDiffI8Qkv)) || (mcMode == 1 && !useDiffI8Qkv);
+    const int mcNOut = mcWant2Wd ? 2 * Wd : (mcWant4Wd ? 4 * Wd : 0);
+    if (mcNOut > 0 && lfmath::allowApprox() && mcModelOk && !DENOISER16 && !mcBlk16 &&
+        !fp8Denoiser() && !mcQkv8 && !tok && !shardedQ &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        grows && (size_t)krows == (size_t)NS * n &&
+        diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, mcNOut, 4 * Wd, 4 * Wd)) {
+      const size_t scB = diff_qkv_mc_i8::scratchBytes((int)NS, n, C, mcNOut);
+      std::vector<const half*> wPtrs;
+      wPtrs.reserve((size_t)tc.nblocks);
+      for (int bb = 0; bb < tc.nblocks; ++bb) {
+        const std::string Bb = Tn + ".superBlocks." + std::to_string(bb / perSuper) + ".blocks." + std::to_string(bb % perSuper);
+        wPtrs.push_back(Wh(qkvgWeight(Bb, C, Wd, false)));
+      }
+      const std::vector<DiffQkvMcPackedW>* slab = diffQkvMcPrepareSlab(wPtrs, C, mcNOut, 4 * Wd, scB);
+      if (slab && (int)slab->size() == tc.nblocks) {
+        if (capturingNow() || roomFor(scB, { "dt.qkvmc" })) {
+          unsigned char* work = scratch<unsigned char>("dt.qkvmc", scB, false);
+          if (work) {
+            mcQkvSlab = slab;
+            mcQkvWork = work;
+            mcQkvSlabNOut = mcNOut;
+          }
+        }
+      }
+    }
+  }
+#endif
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   uint8_t* o8 = nullptr;       // (the attention's output e4m3, where the FP8 output projection takes it)
@@ -6108,15 +6162,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
     if constexpr (std::is_same_v<T, half>) {
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU)
-      const bool mcAsk = lfmath::allowApprox() && (int8Asked() || (ccOf() == 89 && fp8Tensor())) &&
-                         !DENOISER16 && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !tok && !shardedQ &&
-                         grows && (size_t)krows == (size_t)NS * n;
-      const int mcMode = diff_qkv_mc_i8::activeMode();
-      if (mcAsk && mcMode == 2 && (diffI8Hyb || !useDiffI8Qkv) &&
-          diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 4 * Wd, 4 * Wd, 4 * Wd)) {
-        std::string wqMc = qkvgWeight(B, C, Wd, false);
-        mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 4 * Wd, 4 * Wd, (int)NS, n);
-        if (mcQkvW) { mcQkvNOut = 4 * Wd; }
+      const bool mcBlkOk = mcQkvSlab && mcQkvWork && !blk16 && !qkv8 && !qkvHyb && !qkvOnly;
+      if (mcBlkOk && mcQkvSlabNOut == 4 * Wd) {
+        mcQkvW = &(*mcQkvSlab)[b];
+        mcQkvNOut = 4 * Wd;
       }
       if (!mcQkvW && useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
@@ -6127,17 +6176,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         std::string wqI8 = qkvgWeight(B, C, Wd, false);
         wQkvVgI8 = diffi8::prepareLinearSlice(Wh(wqI8), krows, C, 4 * Wd, 2 * Wd, 2 * Wd, at(x, C), i8Q, at(qkvg, 4 * Wd) + 2 * Wd);
       }
-      if (!mcQkvW && mcAsk && mcMode == 1) {
-        if (wQkvVgI8 && diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 2 * Wd, 4 * Wd, 4 * Wd)) {
-          std::string wqMc = qkvgWeight(B, C, Wd, false);
-          mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 2 * Wd, 4 * Wd, (int)NS, n);
-          if (mcQkvW) { mcQkvNOut = 2 * Wd; }
-        } else if (!wQkvI8 && !wQkvVgI8 &&
-                   diff_qkv_mc_i8::eligible(ccOf(), (int)NS, n, C, 4 * Wd, 4 * Wd, 4 * Wd)) {
-          std::string wqMc = qkvgWeight(B, C, Wd, false);
-          mcQkvW = diffQkvMcPrepare(Wh(wqMc), C, 4 * Wd, 4 * Wd, (int)NS, n);
-          if (mcQkvW) { mcQkvNOut = 4 * Wd; }
-        }
+      if (!mcQkvW && mcBlkOk && mcQkvSlabNOut == 2 * Wd && wQkvVgI8) {
+        mcQkvW = &(*mcQkvSlab)[b];
+        mcQkvNOut = 2 * Wd;
       }
 #else
       if (useDiffI8Qkv && !blk16 && !qkv8 && !qkvHyb && !qkvOnly && !diffI8Hyb && grows) {
@@ -6509,10 +6550,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
         if constexpr (std::is_same_v<T, half>) {
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU)
-          if (!qDone && mcQkvW && mcQkvNOut == 4 * Wd && !useTokV512) {
-            unsigned char* mcWork = scratch<unsigned char>("dt.qkvmc", diff_qkv_mc_i8::scratchBytes((int)NS, n, C, 4 * Wd));
+          if (!qDone && mcQkvW && mcQkvWork && mcQkvNOut == 4 * Wd && !useTokV512) {
             diff_qkv_mc_i8::run(ccOf(), at(x, C), Wh(wq), 4 * Wd, mcQkvW->w8, mcQkvW->sW,
-                                at(qkvg, 4 * Wd), 4 * Wd, (int)NS, n, C, 4 * Wd, mcWork, STREAM);
+                                at(qkvg, 4 * Wd), 4 * Wd, (int)NS, n, C, 4 * Wd, mcQkvWork, STREAM);
             qDone = true;
           }
 #endif
@@ -6523,10 +6563,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             // Hybrid QKVg (Boltz-2, OpenBind-0, RF3, Mol-1): 16-bit Q,K [0..2*Wd) + INT8 IMMA V,G [2*Wd..4*Wd), zero extra scratch.
             bool qkDone = false;
 #if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU)
-            if (mcQkvW && mcQkvNOut == 2 * Wd) {
-              unsigned char* mcWork = scratch<unsigned char>("dt.qkvmc", diff_qkv_mc_i8::scratchBytes((int)NS, n, C, 2 * Wd));
+            if (mcQkvW && mcQkvWork && mcQkvNOut == 2 * Wd) {
               diff_qkv_mc_i8::run(ccOf(), at(x, C), Wh(wq), 4 * Wd, mcQkvW->w8, mcQkvW->sW,
-                                  at(qkvg, 4 * Wd), 4 * Wd, (int)NS, n, C, 2 * Wd, mcWork, STREAM);
+                                  at(qkvg, 4 * Wd), 4 * Wd, (int)NS, n, C, 2 * Wd, mcQkvWork, STREAM);
               qkDone = true;
             }
 #endif
