@@ -2323,9 +2323,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
       int stride = gridBiasStride(n);
       const bool fusedRowGin = !tr && tout90::FUSE_GIN.done && tout90::FUSE_GIN.stride == stride && tout90::FUSE_GIN.heads == heads;
-      const bool fusedColGin = tr && gout90::FUSE_GIN.done;
+      const bool fusedColTout = tr && tout90::FUSE_GIN_COL.done && tout90::FUSE_GIN_COL.stride == stride && tout90::FUSE_GIN_COL.heads == heads;
+      const bool fusedColGin = (tr && gout90::FUSE_GIN.done) || fusedColTout;
       const bool fusedGin = fusedRowGin || fusedColGin;
       half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
+                 : fusedColTout ? tout90::FUSE_GIN_COL.bias
                  : fusedColGin ? gout90::FUSE_GIN.bias
                  : scratch<half>("grid.bias", (size_t)heads * n * stride);
       std::string qkvg = qkvgWeight(pre, C, Wd, true);
@@ -2402,7 +2404,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // ask - asked again with less free, the lever granted 655 -> fewer rows, the chain was never asked (it is asked only at
       // R == maxR), and the fold stopped at the handoff check (800 tokens on 7 GB, 2026-12-17). No new buffer: the
       // projection is the row grid's, grid.gathered the same size as its
-      if (fusedColGin && !lean && !mg::splitting(pair)) R = n;
+      if ((fusedColGin || (tr && gout90::ROWCOL.have) || (!tr && gout90::ROWCOL.want)) && !lean && !mg::splitting(pair)) R = n;
       // (claude, wave-aware rows, after ChatGPT's R = 264 at 2,048 tokens and its off-grid count. The flash forms launch a wave of
       // items an SM, so a chunk of R rows costs ceil(items / SMs) waves: 256 rows at 2,048 tokens are 4,096 4x2 items, 31.03 waves
       // on 132 SMs - every chunk pays a 32nd wave for 4 items - where 264 rows are 32.0 (a direction 256 -> 249 waves; 4,096
@@ -2442,6 +2444,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
         half* qkvgOut = (fusedRowGin && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN.out
+                      : (fusedColTout && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN_COL.out
                       : (fusedColGin && r0 == 0 && prs == pairs) ? gout90::FUSE_GIN.out
                       : scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
         uint8_t* kv8 = f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
@@ -2472,6 +2475,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::GATE_OUT.beta = tout90::FUSE_GIN.b_gin;
           fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
           tout90::FUSE_GIN = {};
+        } else if (fusedColTout) {
+          if (!whole || qkvgOut != tout90::FUSE_GIN_COL.out || bias != tout90::FUSE_GIN_COL.bias || !fl90::GATE_OUT.want) {
+            fprintf(stderr, "grid attention: toutGinBoth90 handoff mismatch\n"); lfExit(1);
+          }
+          fl90::V8T_BUF = nullptr; fl90::V8T_ONLY = false;
+          fl90::BLK32K_BUF = tout90::FUSE_GIN_COL.blk32k;
+          fl90::BLK32K_L = n; fl90::BLK32K_T = tout90::FUSE_GIN_COL.T;
+          fl90::BLK32K_ONLY = tout90::FUSE_GIN_COL.blk32kOnly;
+          fl90::Q_COMPACT = tout90::FUSE_GIN_COL.qCompact;
+          fl90::Q_PACKED = tout90::FUSE_GIN_COL.qPk;
+          fl90::Q8_16_ARMED = tout90::FUSE_GIN_COL.q8_16;
+          fl90::BIAST16 = tout90::FUSE_GIN_COL.biasT16;
+          fl90::GATE_OUT.in = true;
+          fl90::GATE_OUT.k8 = false; fl90::GATE_OUT.q8 = false;
+          fl90::GATE_OUT.qh = tout90::FUSE_GIN_COL.qh; if (fl90::GATE_OUT.qh) fl90::GATE_OUT.qs = tout90::FUSE_GIN_COL.qhs;
+          fl90::GATE_OUT.vScale = tout90::FUSE_GIN_COL.vScale;
+          fl90::GATE_OUT.vShift = tout90::FUSE_GIN_COL.vShift;
+          fl90::GATE_OUT.Wq = tout90::FUSE_GIN_COL.Wq;
+          fl90::GATE_OUT.gamma = tout90::FUSE_GIN_COL.g_gin;
+          fl90::GATE_OUT.beta = tout90::FUSE_GIN_COL.b_gin;
+          fl90::GATE_OUT.qb = gateBias ? gateBias - 3 * C : nullptr;
+          tout90::FUSE_GIN_COL = {};
         } else if (fusedColGin) {
           if (!whole || qkvgOut != gout90::FUSE_GIN.out || bias != gout90::FUSE_GIN.bias || !fl90::GATE_OUT.want) {
             fprintf(stderr, "grid attention: goutgGin90 handoff mismatch\n"); lfExit(1);
@@ -2494,7 +2519,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
-        half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+        const bool rcRow = gout90::ROWCOL.want && !tr;      // (K2: this row attention's output waits for the column's, in a plane of its own)
+        half* gathered = scratch<half>(rcRow ? "gridrow.gathered" : "grid.gathered", std::min(R, (size_t)n) * n * Wd);
         {
           static const bool gath8On = !(getenv("AF3_GATH8") && !atoi(getenv("AF3_GATH8")));
           const half* wOutP = Wh(pre + ".outputProjection");
@@ -2509,7 +2535,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin(wOutP)))) ||
               (!fp8TriHopper() &&
                (tr ? (gout90::FUSE_TRANS.want && gout90::willGath8Trans16(n))
-                   : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))));
+                   : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))) ||
+              (!fp8TriHopper() && rcRow));
         }
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
@@ -2521,6 +2548,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           } else {
             gout90::FUSE_GIN.want = false;
           }
+        }
+        if (rcRow) {
+          if (!whole || !fl90::GATE_OUT.in || !fl90::GATE_OUT.att || !fl90::GATE_OUT.out8 || outBias || gateBias) {
+            fprintf(stderr, "grid attention: the row + column form needs the whole row attention's e4m3 output (n=%d, in %d att %d out8 %d)\n", n,
+                    (int)fl90::GATE_OUT.in, (int)fl90::GATE_OUT.att, (int)fl90::GATE_OUT.out8);
+            lfExit(1);
+          }
+          gout90::ROWCOL.rowO = gathered; gout90::ROWCOL.Wq = fl90::GATE_OUT.Wq; gout90::ROWCOL.gamma = fl90::GATE_OUT.gamma;
+          gout90::ROWCOL.beta = fl90::GATE_OUT.beta; gout90::ROWCOL.Wout = Wh(pre + ".outputProjection"); gout90::ROWCOL.have = true;
+          fl90::GATE_OUT = fl90::GateOut{};
+          continue;
         }
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
         else if (!fl90::GATE_OUT.out8 && r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
@@ -2932,6 +2970,37 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           tout90::FUSE_GIN = { true, false, k8, q8, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs, vs };
           if (fl90::qhOn() && !k8) tout90::FUSE_GIN.qhs = 1.f / sqrtf((float)D) * LOG2E;   // (QH: toutGin writes the f16 queries at the score scale)
+          // (#1237 K1+K2, AF3_ROWCOL1=1, 16a2 level 2, default off) Arm dual Row+Col emission when both K1 (Blk32K+Q8_16) and K2 are eligible.
+          tout90::FUSE_GIN_COL = {};
+          const std::string cPre = pre + ".pairAttention2";
+          static const bool rcConf = getenv("AF3_ROWCOL1_CONF") && atoi(getenv("AF3_ROWCOL1_CONF")) != 0;
+          const bool rcBlockOk = rcConf || pre.rfind("confidence.", 0) != 0;
+          if (gout90::rowColEnv() && rcBlockOk && !fp8TriHopper() && !k8 && !q8 && hopperKernels() && bf16Tensor() &&
+              n >= h90Min() && fl90::blk32kOn(n) && fl90::q8On16(n) && !fl90::CONF_LAST_BLOCK &&
+              !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shortPair(pairs, C) && !TIGHT_STACK &&
+              !mg::splitting(pair) && PAIR16 && C == 128 && heads == 4 && D == 32 && !RESIDUAL_INTO && MASK_ALL_ONES &&
+              hasW(pre + ".pairTransition.transition1") && lenW(pre + ".pairTransition.transition1") == (size_t)2 * 128 * 512 &&
+              gout90::willGath8Trans16(n) && gout90::gt3GateFold(n) && M.has(cPre + ".heads") &&
+              !hasW(gPre + ".gatingQueryBias") && !hasW(gPre + ".outputProjectionBias") &&
+              !hasW(cPre + ".gatingQueryBias") && !hasW(cPre + ".outputProjectionBias") &&
+              lever("grid.rowcol1", (pairs + 128) * 4 * Wd * sizeof(half) + (size_t)heads * n * stride * sizeof(half) + pairs * Wd * sizeof(half),
+                    {"tg.col.qkvg", "tg.col.bias", "gridrow.gathered"})) {
+            const std::string cQkvg = qkvgWeight(cPre, C, Wd, true);
+            const std::string cWb   = paddedColumns(cPre + ".pairBiasProjection", C, heads, 16);
+            half* cBias = scratch<half>("tg.col.bias", (size_t)heads * n * stride);
+            half* cQkvgBuf = scratch<half>("tg.col.qkvg", (pairs + 128) * 4 * Wd);
+            tout90::FUSE_GIN_COL.want = true;
+            tout90::FUSE_GIN_COL.swapBias = swap;
+            tout90::FUSE_GIN_COL.g_gin = W(cPre + ".actNormScale");
+            tout90::FUSE_GIN_COL.b_gin = W(cPre + ".actNormOffset");
+            tout90::FUSE_GIN_COL.Wq = Wh(cQkvg);
+            tout90::FUSE_GIN_COL.Wb = Wh(cWb);
+            tout90::FUSE_GIN_COL.out = cQkvgBuf;
+            tout90::FUSE_GIN_COL.bias = cBias;
+            tout90::FUSE_GIN_COL.heads = heads;
+            tout90::FUSE_GIN_COL.stride = stride;
+            tout90::FUSE_GIN_COL.vScale = vs;
+          }
         }
       }
     }
@@ -2944,6 +3013,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     tout90::FUSE_GIN = {};
     if (releaseBetween) releaseScratch({ "tg." });
   }
+  if (!tout90::FUSE_GIN_COL.done) tout90::FUSE_GIN_COL = {};
   if (releaseBetween) releaseScratch({ "tri.", "trib." });
   // (Mol-1's PairMixer blocks carry no triangle attention, and run without it)
   bool transDone = false;
@@ -2964,6 +3034,21 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.WqCol = Wh(colQkvg);
         gout90::FUSE_GIN.WbCol = Wh(colWb);
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
+        // (fable #1237 K2 + gemini K1, AF3_ROWCOL1=1, 16-bit level 2: row and column attention from one copy of the pair - gout90::ROWCOL. No goutgGin:
+        //  the column projection reads the pair the row's read, and goutTrans3F16K<BOTH> applies both outputs. Coupled to K1 unless AF3_ROWCOL1_K2ONLY=1.)
+        gout90::ROWCOL = {};
+        static const bool rcK2Only = getenv("AF3_ROWCOL1_K2ONLY") && atoi(getenv("AF3_ROWCOL1_K2ONLY")) != 0;
+        const bool rcCanK2 = gout90::rowColEnv() && !fp8TriHopper() && hopperKernels() && bf16Tensor() &&
+            n >= h90Min() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shortPair((size_t)n * n, C) && !TIGHT_STACK &&
+            !hasW(pre + ".pairAttention1.gatingQueryBias") &&
+            hasW(pre + ".pairTransition.transition1") &&
+            lenW(pre + ".pairTransition.transition1") == (size_t)2 * 128 * 512 && gout90::willGath8Trans16(n) && gout90::gt3GateFold(n);
+        if (rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) {
+          gout90::ROWCOL.want = true;
+          gout90::FUSE_GIN.want = false;
+        } else if (tout90::FUSE_GIN_COL.done) {
+          fprintf(stderr, "pairUpdates: toutGinBoth90 ran but K2 ROWCOL cannot arm (n=%d)\n", n); lfExit(1);
+        }
       }
     }
     tin90::stLateAt(2);
@@ -3057,6 +3142,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap); stage("grid.col");
+    if (gout90::ROWCOL.have) { fprintf(stderr, "pairUpdates: the row attention's output was never applied (row + column form, n=%d)\n", n); lfExit(1); }
+    if (tout90::FUSE_GIN_COL.done) { fprintf(stderr, "pairUpdates: toutGinBoth90 column outputs were never consumed (n=%d)\n", n); lfExit(1); }
+    gout90::ROWCOL = {};
+    tout90::FUSE_GIN_COL = {};
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (gout90::FUSE_TIN8.done) {
       if (gout90::FUSE_TIN8.i8Ran && gtTinNextSlot >= 0) tci8::gavePlanes(gtTinNextSlot);
@@ -3067,7 +3156,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }
     gout90::FUSE_TRANS = {};
-    if (releaseBetween) releaseScratch({ "grid.", "tg." });
+    if (releaseBetween) releaseScratch({ "grid.", "gridrow.", "tg." });
   }
   tin90::stLateAt(4);
   if (!transDone) {
