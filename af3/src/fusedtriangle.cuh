@@ -1177,6 +1177,32 @@ void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pa
                 t2, pair, n, np, cs);
 }
 
+// Overflow guard for the f16 triangle arm's product.  The f16 arm scales its product by 2^-S (see
+// triangleFused128 in pairtrack.cuh) and still tops out at 65,504; on a long fold a product can leave
+// that range.  What it writes is then not finite, and the centre norm that reads it next may turn an
+// Inf into a finite-looking wrong number, so nothing downstream can tell.  This kernel ticks the shared
+// flag (fl90::pvOvfDev(), the slot fl90::pvOverflowed() reads in af3.cu after the trunk) as soon as a
+// product contains a non-finite element; the seed group is then re-run with PV_HACC_OFF set and the
+// triangle takes the bf16 arm.  Launched after the contraction has written the product and before the
+// out kernel consumes it; skipped when ovf is null (the caller holds the flag).
+template <class TP>
+__global__ void triProdOvfK(const TP* __restrict__ prod, size_t elems, unsigned* __restrict__ ovf) {
+  unsigned bad = 0u;
+  constexpr bool wide = sizeof(TP) != 2;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < elems; i += (size_t)gridDim.x * blockDim.x) {
+    const unsigned u = wide ? __float_as_uint(((const float*)prod)[i]) : (unsigned)((const unsigned short*)prod)[i];
+    bad |= wide ? (((u & 0x7f800000u) == 0x7f800000u) ? 1u : 0u) : (((u & 0x7c00u) == 0x7c00u) ? 1u : 0u);
+  }
+  if (__syncthreads_or(bad != 0) && threadIdx.x == 0) atomicExch(ovf, 1u);
+}
+inline void triProdOvfCheck(const void* prod, size_t elems, int bytes, unsigned* ovf) {
+  if (!ovf) return;
+  if (bytes == 2)
+    triProdOvfK<unsigned short><<<256, 256, 0, STREAM>>>((const unsigned short*)prod, elems, ovf);
+  else
+    triProdOvfK<float><<<256, 256, 0, STREAM>>>((const float*)prod, elems, ovf);
+}
+
 // out[h][row] = (LN(x[row]) W)[h] for a projection to few heads (N a multiple of 16, W (C, N)):
 // the single track's pair logits, the pair read once and written head-major (the layout the
 // softmax reads) through shared memory.

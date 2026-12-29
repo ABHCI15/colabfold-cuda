@@ -2016,6 +2016,20 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
   constexpr int SCL = bf16ab ? 0 : LF_TRI_AB_SCALE_LOG2;
   const float abScale = bf16ab ? 1.f : 1.f / (float)(1u << LF_TRI_AB_SCALE_LOG2);
   triContractBf16(outgoing, np, cs, C, alpha * abScale, ab, bb, pb, false, cudaType<AB>(), cudaType<PB>());
+  if constexpr (!bf16ab) {
+    // The f16 product's overflow guard: the contraction has written the product, the out kernel has
+    // not read it yet.  Same slot and flags the attention's half accumulators report through
+    // (fl90::pvOverflowed in af3.cu): a non-finite product ticks the flag, the seed group is re-run
+    // with PV_HACC_OFF and this arm is then skipped for the bf16 one.  Held (multi-GPU / --frames /
+    // --embeddings-only) there is no retry, and no flag is armed.
+    unsigned* ovf = nullptr;
+    if (!fl90::PV_HACC_HOLD) {
+      ovf = fl90::pvOvfSlot();
+      if (!ovf && !capturingNow()) ovf = fl90::pvOvfDev();
+      if (ovf) fl90::PV_HACC_USED = true;
+    }
+    triProdOvfCheck(pb, (size_t)cs * C, (int)sizeof(PB), ovf);
+  }
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
@@ -2657,7 +2671,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     if (!biased && HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
 #if LF_TRI_F16_AB
-      if (triF16Ab() && triFusedFits<half>())
+      if (triF16Ab() && triFusedFits<half>() && !fl90::PV_HACC_OFF &&
+          (fl90::PV_HACC_HOLD || fl90::pvOvfSlot() || !capturingNow()))
         triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
       else
 #endif
