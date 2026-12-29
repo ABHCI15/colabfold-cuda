@@ -90,32 +90,52 @@ inline bool ready(int T, int C, int heads, int pad) {
       pad < T || pad > MAX_T || (pad & 7) || (size_t)T > SIZE_MAX / (256 * sizeof(B16)) / T) return false;
   int dev;
   cudaStreamCaptureStatus st;
-  if (cudaGetDevice(&dev) != cudaSuccess || cudaStreamIsCapturing(STREAM, &st) != cudaSuccess ||
-      st == cudaStreamCaptureStatusInvalidated) return false;
-  struct DeviceInfo { int limit; bool attrSet; };
+  if (cudaGetDevice(&dev) != cudaSuccess || cudaStreamIsCapturing(STREAM, &st) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (st == cudaStreamCaptureStatusInvalidated) return false;
+  struct DeviceInfo { bool ok; int maxDyn; };
   static std::map<int, DeviceInfo> devices;
   static std::mutex mu;
   std::lock_guard<std::mutex> lock(mu);
   auto it = devices.find(dev);
   if (it == devices.end()) {
-    int limit;
-    if (st != cudaStreamCaptureStatusNone ||
-        cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return false;
-    it = devices.emplace(dev, DeviceInfo{limit, false}).first;
+    if (st != cudaStreamCaptureStatusNone) return false;
+    int limit = 0;
+    cudaFuncAttributes attr{};
+    if (cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        cudaFuncGetAttributes(&attr, (const void*)pwaPairFuseK) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    const bool ok = attr.binaryVersion > 0 && attr.maxThreadsPerBlock >= 256 &&
+                    limit > (int)attr.sharedSizeBytes;
+    int maxDyn = ok ? std::min(MAX_T * 32, limit - (int)attr.sharedSizeBytes) : 0;
+    if (ok && maxDyn > attr.maxDynamicSharedSizeBytes) {
+      if (cudaFuncSetAttribute((const void*)pwaPairFuseK,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, maxDyn) != cudaSuccess) {
+        (void)cudaGetLastError();
+        const int safeDyn = std::min(MAX_T * 32, std::max(0, limit - (int)attr.sharedSizeBytes - 1024));
+        if (safeDyn > attr.maxDynamicSharedSizeBytes &&
+            cudaFuncSetAttribute((const void*)pwaPairFuseK,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, safeDyn) == cudaSuccess) {
+          maxDyn = safeDyn;
+        } else {
+          (void)cudaGetLastError();
+          maxDyn = attr.maxDynamicSharedSizeBytes;
+        }
+      }
+      if (cudaFuncGetAttributes(&attr, (const void*)pwaPairFuseK) == cudaSuccess) {
+        maxDyn = std::min(maxDyn, attr.maxDynamicSharedSizeBytes);
+      } else {
+        (void)cudaGetLastError();
+        maxDyn = 0;
+      }
+    }
+    it = devices.emplace(dev, DeviceInfo{ok && maxDyn >= 32 * 32, maxDyn}).first;
   }
-  DeviceInfo& info = it->second;
-  // Count the declared arrays and one KiB of headroom once per CTA.
-  constexpr int fixed = STATIC_BYTES + 1024;
-  const int bytes = fixed + 32 * stride(T);
-  if (bytes > info.limit) return false;
-  if (bytes > 48 * 1024 && !info.attrSet) {
-    // Set the largest supported pitch once, only outside capture.
-    const int dyn = std::min(MAX_T * 32, info.limit - fixed);
-    if (st != cudaStreamCaptureStatusNone ||
-        cudaFuncSetAttribute(pwaPairFuseK, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn) != cudaSuccess) return false;
-    info.attrSet = true;
-  }
-  return true;
+  return it->second.ok && 32 * stride(T) <= it->second.maxDyn;
 }
 
 inline half* weights(const B16* pair, int T, int C, int heads, bool hopper, const std::string& Bn) {
