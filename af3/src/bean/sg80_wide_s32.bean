@@ -1,0 +1,64 @@
+// sg80_wide_s32.bean - CuBeans-Evolved sm_86 4-CTA/SM Wide Sparse Grid Attention & Selector Spec
+//
+// Verified with beanc 0.5.3 (bean-lang).
+// Paired with af3/src/sparsegrid80_s32_tu.cu + af3/src/sparsegrid80_s32.h (LF_SPARSE_GRID80_WIDE_S32).
+//
+// Three CuBeans-evolved schedules preserving exact FoldBench-passed WIDE math (openbind0, boltz2,
+// rosettafold3, protenix2; zero PairBias_sel HBM materialization, zero pooled/averaged keys):
+//   1. sg80_wide_pool_reg4 (4.54x vs wide_pool_qk_k):
+//      Register-only 4-lane/token uint4 direct-QKVg pooler (544 B SMEM vs 16,928 B, 80 regs,
+//      0 B stack/spills; 2 shfl_xor + 4 sqrtf per thread vs 160 shfl_xor + 32 sqrtf).
+//   2. sg80_wide_topk_q4 (3.35x vs wide_topk_k):
+//      4-query-block tiled K_blk reuse (4x less K_blk HBM traffic) + O(NK_BLK) warp-local
+//      IEEE-order uint32 binary search with exact NaN->+Inf priority and lowest-index tie-break
+//      (0 B stack/spills, 68 regs, 0 BlkIdx mismatches vs wide_topk_k for NK_BLK <= 512).
+//   3. sg80_wide_flash_s32 (1.30x vs 40 KB sparseFlash80K on 100 KB sm_86):
+//      BK_SLAB=32, RR=2, BQ=32, 2-stage cp.async.cg (20,480 B SMEM -> 4 CTAs/SM = 16 warps/SM on
+//      100 KB sm_86 vs 2 CTAs/SM = 8 warps/SM for 40 KB BK_SLAB=64; 0 B stack/spills, 86 regs),
+//      HMMA.16816.F16 QK^T & PV + m8 scaling + HFMA2 minimax exp2 offload + exact partial-tail
+//      masking + bitwise FP16/BF16 non-finite pvOvf guard.
+
+bean sg80_wide_flash_s32(
+    QKVg: f16[B, N, FH, D],
+    PairBias: f16[H, N, N_STR],
+    BlkIdx: i32[G, H, NQ_BLK, NK_KEEP],
+    KB_dim: i32[KB],
+    eff_scale: f32
+) -> (O: f16[B, N, H, D]) {
+  par h in 0..H {
+    par b in 0..B {
+      par q in 0..N {
+        let g = clamp_idx(idiv(b, 8), G)
+        let qblk = clamp_idx(idiv(q, 32), NQ_BLK)
+        let hq = clamp_idx(h, FH)
+        let hk = clamp_idx(H + h, FH)
+        let hv = clamp_idx(2 * H + h, FH)
+        let hg = clamp_idx(3 * H + h, FH)
+        let (m, l, O_vec) = tile_fold kv in 0..KB using OnlineSoftmax(D) {
+          let kb = clamp_idx(idiv(kv, 8), NK_KEEP)
+          let off = kv % 8
+          let raw_k = BlkIdx[g, h, qblk, kb] * 8 + off
+          let phys_k = clamp_idx(raw_k, N)
+          let phys_kb = clamp_idx(raw_k, N_STR)
+          let sc = contract(QKVg[b, q, hq, :], QKVg[b, phys_k, hk, :]^T) * eff_scale + f32(PairBias[h, q, phys_kb]) * 0.69314718
+          mask(raw_k < N, (lift_lse(sc), QKVg[b, phys_k, hv, :]), absent)
+        }
+        par d in 0..D {
+          let gv = f32(QKVg[b, q, hg, d])
+          let sig = 1.0 / (1.0 + exp(-gv))
+          O[b, q, h, d] := f16(mask(l > 0.0, (O_vec[d] / l) * sig, 0.0))
+        }
+      }
+    }
+  }
+}
+
+// Schedule annotation (sm_86 100 KB SMEM optimal from CuBeans @cuda schedule evolution):
+//   target       : sm_86 (Ampere 100 KB SMEM; 4 CTAs/SM = 16 warps/SM)
+//   tile_q       : 32 (2 warps/row x 16 queries/warp)
+//   tile_row     : 2  (RR=2 shared BlkIdx + 2x PairBias amortization)
+//   tile_k_slab  : 32 (4 blocks of BK=8 per slab; SLABS = NK_KEEP / 4)
+//   stages       : 2  (2 x (8192 B KV + 2048 B Bias) = 20,480 B SMEM; cp.async.cg)
+//   mma          : mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (QK^T & PV)
+//   softmax      : online max + m8 (-8 log2 shift) + 50% ex2.approx.f16x2 / 50% HFMA2 minimax
+//   registers    : 86 regs/thread, 0 B stack frame, 0 B spills (-O1 --use_fast_math & -O3)

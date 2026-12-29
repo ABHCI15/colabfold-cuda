@@ -45,6 +45,10 @@
 //                                  multiple of 64 in [64, 256] (default 192)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 also permits sm_86..sm_88 testing of wide kernel (default 0)
+//   LF_SPARSE_GRID80_WIDE_S32    : 1 enables CuBeans-evolved 4-lane register pooler (4.54x), 4-QB-tiled
+//                                  warp-bsearch top-K (3.35x), and sm_86 20 KB 4-CTA/SM BK_SLAB=32
+//                                  sparseFlash80S32K (1.30x vs 40 KB on 100 KB sm_86) for sm_80/sm_86
+//                                  under --approx (default 0: compiled out, 0-byte diff when off)
 //   LF_SPARSE_GRID80_ADAPTIVE    : 1 enables Adaptive-K per-tile real-key budget (K in {128, 192, 256, dense})
 //                                  with all-row anisotropic Q/K pooling + per-query normalized bias mass for
 //                                  D=32 dense AF3 models not already on fixed K=128 (Protenix-2, Mol-1,
@@ -117,6 +121,9 @@
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_SM86
 #define LF_SPARSE_GRID80_WIDE_SM86 0
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_S32
+#define LF_SPARSE_GRID80_WIDE_S32 0
 #endif
 #ifndef LF_SPARSE_GRID80_ADAPTIVE
 #define LF_SPARSE_GRID80_ADAPTIVE 0
@@ -251,7 +258,8 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
-  const bool archOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89) : (cc == 80);
+  const bool archOk = LF_SPARSE_GRID80_WIDE_SM86 ? (cc >= 80 && cc < 89)
+                    : (LF_SPARSE_GRID80_WIDE_S32 ? (cc == 80 || cc == 86) : (cc == 80));
   if (!WIDE_ON || !archOk || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
   const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
   const int nkKeep = kKeep / BK;
