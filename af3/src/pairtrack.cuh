@@ -4561,6 +4561,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                 mx8tr12::GOUT_FUSE.wimg,
                                 n, r0, rows, mx8tr12::GOUT_FUSE.I, mx8tr12::GOUT_FUSE.pvOvf,
                                 hd.out ? &hd : nullptr, STREAM);
+            CK(cudaGetLastError());
             mx8tr12::GOUT_FUSE.doneRows += rows * (size_t)n;
             outFused80 = true;
 #if LF_GATE_OUT_SM12
