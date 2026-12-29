@@ -887,6 +887,8 @@ static int foldMain(int argc, char** argv) {
 #endif
     fl90::PV8T_REFUSED = !LF_PV8T_OB0 && m == "openbind0";
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3") && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
+    fl90::PV16_RF3_ROOM = LF_FL16_RF3_ROOM && m == "rosettafold3" && hopperKernels() &&
+                            !fp8Asked90() && !proc().f32 && lfmath::allowApprox();
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
