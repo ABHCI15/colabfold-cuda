@@ -5014,7 +5014,7 @@ inline bool foldTransformerCondHalf() {
   return true;
 }
 
-inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
+inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr, bool keepBias16 = false) {
 #if LF_DIFF_ATTN80 && LF_DIFF_ATTN80_BK32
   if (DIFF_HALF && !capturingNow()) diffattn80::prepareBk32();
 #endif
@@ -5078,7 +5078,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
   }
   // the pair logits of every block, from the (fold-constant) pair conditioning
-  const bool useBiasE8 = diffBiasE8On(n, heads, perSuper, tc.nblocks, Cz);
+  // A mixed schedule needs the original half bias for its low steps. High
+  // steps can still consume the separate TOKW8 encoding of that same plane.
+  const bool useBiasE8 = !keepBias16 && diffBiasE8On(n, heads, perSuper, tc.nblocks, Cz);
   tc.biasIsE8 = false; tc.biasE8.clear(); tc.biasW8.clear(); tc.strideW8 = 0;
   tc.biasHasI8 = false; tc.biasI8.clear(); tc.strideI8 = 0;
 #if LF_DIFF_BG80
@@ -8072,6 +8074,25 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
   o[i + 2] = (skip * x[i + 2] + out * upd[i + 2]) * m;
 }
 
+// ZUGO's item 5. The plan belongs to the fold, including later batches and retries.
+// Hopper FP8 only. Below this tHat in angstroms, use the 16-bit denoiser.
+// A mixed schedule also keeps native half attention bias and preG raw
+// conditioning at high noise. TOKW8 may still use its separate byte bias.
+// PREP_ONLY measures just the shared preparation with FP8 steps throughout.
+#ifndef LF_DIFF_LOW16_LEVEL
+#define LF_DIFF_LOW16_LEVEL 0.0f
+#endif
+#ifndef LF_DIFF_LOW16_PREP_ONLY
+#define LF_DIFF_LOW16_PREP_ONLY 0
+#endif
+enum class DiffLow16 { Off, Full, Mixed, PrepOnly };
+struct ScopedDenoiser16 {
+  const bool saved = DENOISER16;
+  explicit ScopedDenoiser16(bool full) { if (full) DENOISER16 = true; }
+  void use(bool low) { DENOISER16 = saved || low; }
+  ~ScopedDenoiser16() { if (DENOISER16 != saved) DENOISER16 = saved; }
+};
+
 // Everything the denoiser computes once per fold.
 struct DiffusionFold {
   const float *trunkSingle, *trunkPair, *targetFeat, *seqMask;
@@ -8100,6 +8121,7 @@ struct DiffusionFold {
   half *preCnWin = nullptr, *preCondTWin = nullptr; uint8_t* preCond8Win = nullptr;
   const uint8_t* preW8 = nullptr; const float *preDInvSc = nullptr, *preDInvScX = nullptr;
   bool preNorm16Safe = false, preRaw16Safe = false;
+  DiffLow16 low16 = DiffLow16::Off;
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -8116,29 +8138,33 @@ inline void dtap(const char* name, const float* d, size_t n) {
 // (dt.bhL0..perSuper-1, prepareTransformer). It does not exist when every super block is held instead: there
 // every block takes a dt.bh of its own, which is what diffusionBiasBytes counts, so a caller that is about to
 // ask for the whole held set must pass false or it asks for one super block twice
-inline size_t diffusionPrepBytes(size_t pairs, int n, bool lazyBiases = true) {
+inline size_t diffusionPrepBytes(size_t pairs, int n, bool lazyBiases = true, bool keepBias16 = false) {
   const std::string T = "diffusion.transformer";
   size_t Cz = (size_t)M.meta("diffusion.conditioning.pairChannels"), Cp = (size_t)M.meta("diffusion.encoder.pairChannels");
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock"), nSB = 0;
   while (hasW(T + ".superBlocks." + std::to_string(nSB) + ".pairLogitsProjection")) ++nSB;
-  const bool e8 = diffBiasE8On(n, (int)heads, (int)perSuper, (int)(nSB * perSuper), (int)Cz);
+  const bool e8 = !keepBias16 && diffBiasE8On(n, (int)heads, (int)perSuper, (int)(nSB * perSuper), (int)Cz);
   const size_t sbRowB = e8 ? (size_t)diffusionBiasStrideE8(n) : (size_t)diffusionBiasStride(n, (int)heads) * 2;
   return pairs * (Cz * 2 + Cp * 4) + (lazyBiases ? perSuper * heads * (size_t)n * sbRowB : 0);
 }
 // every block's pair logits held whole (what diff.biasesHeld asks): f16 (or e4m3 under --fp8 --approx), `heads` per block, including row padding
-inline size_t diffusionBiasBytes(size_t n) {
+inline size_t diffusionBiasBytes(size_t n, bool keepBias16 = false) {
   const std::string T = "diffusion.transformer";
   size_t Cz = (size_t)M.meta(T + ".pairChannels");
   size_t heads = (size_t)M.meta(T + ".heads"), perSuper = (size_t)M.meta(T + ".blocksPerSuperBlock"), nSB = 0;
   while (hasW(T + ".superBlocks." + std::to_string(nSB) + ".pairLogitsProjection")) ++nSB;
-  const bool e8 = diffBiasE8On((int)n, (int)heads, (int)perSuper, (int)(nSB * perSuper), (int)Cz);
+  const bool e8 = !keepBias16 && diffBiasE8On((int)n, (int)heads, (int)perSuper, (int)(nSB * perSuper), (int)Cz);
   const size_t rowB = e8 ? (size_t)diffusionBiasStrideE8((int)n) : (size_t)diffusionBiasStride((int)n, (int)heads) * 2;
   return nSB * perSuper * heads * n * rowB;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
-                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
+                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16,
+                                      DiffLow16 low16 = DiffLow16::Off) {
+  ScopedDenoiser16 precision(low16 == DiffLow16::Full);
+  const bool keepBias16 = low16 != DiffLow16::Off;
   DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
+  f.low16 = low16;
   DCACHE.ready = false;
   setNoise(SIGMA_DATA);
   const std::string Pc = "diffusion.conditioning", E = "diffusion.encoder", T = "diffusion.transformer";
@@ -8161,7 +8187,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       (int)M.meta(Pc + ".trunkPairChannels") == 128 && (int)M.meta(Pc + ".relativeWidth") == 139 &&
       Cz == 128 && (int)M.meta(E + ".pairChannels") == 16 && hopperKernels()) {
     bool megaOk = false;
-    prepareTransformer(nullptr, n, &megaOk);
+    prepareTransformer(nullptr, n, &megaOk, keepBias16);
     if (megaOk) {
       float* tp = scratch<float>("enc.tp", pairs * 16);
       if (TCACHE.biasIsE8)
@@ -8222,14 +8248,14 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
 #endif
     f.dec = prepareDecoder(f.enc);
     PN16_GIVEN = pn16;
-    prepareTransformer(nullptr, n);
+    prepareTransformer(nullptr, n, nullptr, keepBias16);
     PN16_GIVEN = nullptr;
     return f;
   }
   Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
   f.enc = prepareEncoder(E, "atomReference", trunkSingle, cond.pair);
   f.dec = prepareDecoder(f.enc);
-  prepareTransformer(cond.pair, n);
+  prepareTransformer(cond.pair, n, nullptr, keepBias16);
   return f;
 }
 // The conditioning of every step at once: it depends on the step only through its noise level,
@@ -8566,10 +8592,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
       if (ltForm) {
-        // Exact same precision contract as diffusionTransformer:
-        // wNorm stays 100% FP16 (ligand bond geometry), wRaw uses e4m3 FP8 on Hopper AF3/OB0 in 8-bit mode.
+        // A window can straddle the cutoff. Keep its raw conditioning in half
+        // for every level so later steps never read an FP8-derived product.
         static const int raw8Env = -1;
-        const bool useRaw8 = raw8Env >= 0 ? (raw8Env != 0 && fp8Denoiser()) : (fp8Denoiser() && af3OrOb0Pre);
+        const bool useRaw8 = f.low16 == DiffLow16::Off && fp8Denoiser() &&
+                             (raw8Env >= 0 ? raw8Env != 0 : af3OrOb0Pre);
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);

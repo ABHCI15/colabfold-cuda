@@ -1421,6 +1421,9 @@ static int foldMain(int argc, char** argv) {
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
+  // Decide once for all seed groups, sample batches and possible overflow retries.
+  const auto low16 = embeddingsOnly ? DiffLow16::Off : planDiffLow16(steps, diffusion);
+  const bool keepBias16 = low16 != DiffLow16::Off;
 #if LF_PV_STAGE_RETRY
   int pvStageRedone = 0;
   // Restrict wide accumulation to the failed work. The next sample,
@@ -2062,10 +2065,11 @@ static int foldMain(int argc, char** argv) {
     // ...and where parking it would make room for every block's biases held whole and keeping it would not, it is
     // parked for them: the biases are worth more (8,192 tokens on the GH200: diffusion 82.4 -> 42.9 s with the pair
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
-    const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs, t.n), biasB = diffusionBiasBytes(nD);
+    const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4);
+    const size_t prepB = diffusionPrepBytes(pairs, t.n, true, keepBias16), biasB = diffusionBiasBytes(nD, keepBias16);
     // ...the same preparation with every super block held instead of one made a step at a time: the held set is
     // biasB below, so the lazy one is not there to be asked for as well
-    const size_t prepHeldB = diffusionPrepBytes(pairs, t.n, false);
+    const size_t prepHeldB = diffusionPrepBytes(pairs, t.n, false, keepBias16);
     // (the probe keeps prepB: until it answers, the biases are the lazy set, and lowering it here would make the
     // ask below jump from the pair alone to the whole held set on a card that was keeping the pair - two flip
     // windows in opposite directions, KITE)
@@ -2095,7 +2099,7 @@ static int foldMain(int argc, char** argv) {
     AtExit dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
-    df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
+    df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16, low16);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)

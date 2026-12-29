@@ -998,17 +998,11 @@ inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, si
   CK(cudaStreamSynchronize(STREAM));
   return g;
 }
-// Returns every sample's positions, sample-major [ns][atoms][3].
-inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
-                                 const std::function<const float*(const float*, float, const float*)>& denoiseFn,
-                                 double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
-                                 double stepScale = 1.5,
-                                 const std::function<void(const std::vector<float>&)>& onLevels = {},
-                                 const DiffusionOptions& opt = {},
-                                 DiffusionFold* dfOpt = nullptr) {
-  if (!validateDiffusionOptions(opt, steps)) return {};
-  int ns = (int)seeds.size();
-  size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
+
+// Use the very same float tHat for choosing the fold's storage and each step's precision.
+// The caller supplies the sampler defaults. A model's overrides are applied here.
+inline std::vector<double> samplerLevels(int steps, const DiffusionOptions& opt, std::vector<float>& tHats,
+                                         double& gamma0, double& gammaMin, double& noiseScale, double& stepScale) {
   // a model's own EDM constants where its dialect carries them (boltz2)
   double sigmaMin = 0.0004, sigmaMax = 160, rho = 7;
   const std::string S = "trunk.dialect.sampler.";
@@ -1019,18 +1013,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // how the schedule ends (cpu/af3/diffusion/diffusion-sampler.js noiseLevels): 0 AF3's N + 1 endpoints, 1 N points
   // then a 0 (boltz), 2 AF3's with the last 0 (protenix, OpenDDE), 3 AF3's then a 0 (IntelliFold, one more step)
   const int tail = M.has(S + "scheduleTail") ? (int)M.meta(S + "scheduleTail") : 0;
-  const bool realign = M.flag("trunk.dialect.realignSampler");
   std::vector<double> levels(steps + 1);
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
-  if (M.flag("trunk.dialect.chaiSampler")) {
-    auto inpainted = [&](const float* noisy, float tHat, const float* level) {
-      const float* d = denoiseFn(noisy, tHat, level);
-      return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
-    };
-    // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
-    return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
-                      opt.stepScale, dfOpt);
-  }
   if (opt.stepScale > 0) stepScale = opt.stepScale;
   for (int k = 0; k <= steps; ++k)
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
@@ -1060,7 +1044,62 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     for (size_t i = 0; i < M.len("batch.seqMask"); ++i) real += sm[i] > 0;
     if ((double)real > M.meta("trunk.dialect.samplerGammaTokenCutoff")) gamma0 = 0;
   }
-  std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
+  tHats.resize(steps);
+  for (int s = 0; s < steps; ++s) {
+    double previous = levels[s], level = levels[s + 1];
+    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
+  }
+  return levels;
+}
+
+inline DiffLow16 planDiffLow16(int steps, const DiffusionOptions& opt) {
+  if (!(LF_DIFF_LOW16_LEVEL > 0) || !DIFF_HALF || !fp8Denoiser() || M.flag("trunk.dialect.chaiSampler"))
+    return DiffLow16::Off;
+  double gamma0 = 0.8, gammaMin = 1., noiseScale = 1.003, stepScale = 1.5;
+  std::vector<float> hats;
+  samplerLevels(steps, opt, hats, gamma0, gammaMin, noiseScale, stepScale);
+  const size_t low = std::count_if(hats.begin(), hats.end(), [](float t) { return t < (float)LF_DIFF_LOW16_LEVEL; });
+  if (!low) return DiffLow16::Off;
+  if (LF_DIFF_LOW16_PREP_ONLY) return DiffLow16::PrepOnly;
+  if (low == hats.size()) return DiffLow16::Full;
+  // Like TOKW8, use the card or --memory limit. Free memory changes between a
+  // cold job and a served one. Below 32 GB, avoid retaining two weight forms.
+  if (cardBytes() < (size_t)32e9) {
+    fprintf(stderr, "diffusion: using 16 bits throughout below 32 GB (LF_DIFF_LOW16_LEVEL)\n");
+    return DiffLow16::Full;
+  }
+  return DiffLow16::Mixed;
+}
+
+// Returns every sample's positions, sample-major [ns][atoms][3].
+inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
+                                 const std::function<const float*(const float*, float, const float*)>& denoiseFn,
+                                 double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
+                                 double stepScale = 1.5,
+                                 const std::function<void(const std::vector<float>&)>& onLevels = {},
+                                 const DiffusionOptions& opt = {},
+                                 DiffusionFold* dfOpt = nullptr) {
+  if (!validateDiffusionOptions(opt, steps)) return {};
+  int ns = (int)seeds.size();
+  size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
+  const bool realign = M.flag("trunk.dialect.realignSampler");
+  if (M.flag("trunk.dialect.chaiSampler")) {
+    auto inpainted = [&](const float* noisy, float tHat, const float* level) {
+      const float* d = denoiseFn(noisy, tHat, level);
+      return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
+    };
+    // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
+    return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
+                      opt.stepScale, dfOpt);
+  }
+  std::vector<float> tHats;
+  const auto levels = samplerLevels(steps, opt, tHats, gamma0, gammaMin, noiseScale, stepScale);
+  steps = (int)tHats.size();
+  const auto low16 = dfOpt ? dfOpt->low16 : DiffLow16::Off;
+  ScopedDenoiser16 precision(low16 == DiffLow16::Full);
+  const bool mixed16 = low16 == DiffLow16::Mixed;
+  auto step16 = [&](int step) { return mixed16 && tHats[step - 1] < (float)LF_DIFF_LOW16_LEVEL; };
+  std::vector<float> rot((size_t)steps * ns * 12);
   for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);
     for (int s = 0; s < steps; ++s) {
@@ -1089,16 +1128,16 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   float* dNoisy = scratch<float>("sample.noisy", all3); float* dC = scratch<float>("sample.centroid", 3 * ns);
   float* dPrev = opt.multistep ? scratch<float>("sample.prev", all3) : nullptr;
   if (dPrev) CK(cudaMemsetAsync(dPrev, 0, all3 * 4, STREAM));
-  for (int s = 0; s < steps; ++s) {
-    double previous = levels[s], level = levels[s + 1];
-    tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
-  }
 #if CUDART_VERSION >= 12040
   // (the steps as a CUDA while loop, on a Hopper card: the host launches one graph for the whole diffusion)
   // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
-  const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+  // The unmodified all-16 schedule keeps the full loop. Only a mixed
+  // schedule cuts it short. A non-monotone tail follows tHat step by step.
+  int loopAfter = steps + 1;
+  if (mixed16) for (int s = 1; s <= steps; ++s) if (step16(s)) { loopAfter = s; break; }
+  const bool loopPath = loopAfter > 1 && hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
 #if LF_BOLTZ2_FORCE || LF_PHYS_GUIDE
                         // (the forced contacts step on the host between the denoiser and the update, which a
                         //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
@@ -1168,6 +1207,33 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
   } qkGraphs{dfOpt};
 #endif
+  // A new precision can allocate different weights and scratch. Retire both
+  // step graphs and their shape records before an eager step can move a buffer.
+  // Keep the level index and the precomputed conditioning on the fold.
+  auto dropStep = [&] {
+    if (dfOpt->graph) { CK(cudaGraphExecDestroy(dfOpt->graph)); dfOpt->graph = nullptr; }
+    dfOpt->graphInput = dfOpt->eagerInput = dfOpt->refusedInput = nullptr;
+    dfOpt->graphNs = dfOpt->eagerNs = dfOpt->refusedNs = 0;
+    dfOpt->graphRefused = false;
+  };
+  if (mixed16) dropStep();
+  bool inLow = false;
+  auto selectStep = [&](int step) {
+    const bool low = step16(step);
+    if (low != inLow) {
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+      qkGraphs.select(true); dropStep();
+      qkGraphs.select(false);
+#endif
+      dropStep();
+      dfOpt->preWinAt = -1;
+      precision.use(low);
+      inLow = low;
+    }
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+    qkGraphs.select(!low && step >= qkFirst && step < qkAfter);
+#endif
+  };
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -1181,6 +1247,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
+    auto finishOnHost = [&](int first) {
+      for (int step = first; step <= steps; ++step) {
+        centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
+        selectStep(step);
+        const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
+        eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
+      }
+      return download(dX, all3);
+    };
     // Step 1 eagerly (allocates every denoiser buffer).
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
@@ -1311,8 +1386,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       CK(cudaGraphDestroy(outer));
       return exec;
       };
+      if (mixed16
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-      if (qkEnabled) {
+          || qkEnabled
+#endif
+          ) {
         // Three spans, each with at most one short head and one unrolled
         // loop. Leave the step counter and centroid bridge in place across
         // launches. Retain every executable until download drains STREAM.
@@ -1329,19 +1407,30 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         auto span = [&](int first, int after, bool wide) {
           int count = after - first;
           if (count <= 0) return;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
           diffqk::active = wide;
+#else
+          (void)wide;
+#endif
           int head = count % unroll;
           if (first == 2 && unroll > 1 && count >= 4 * unroll) head += 2 * unroll;
           if (head) run(first + head - 1, 1);
           if (count > head) run(after - 1, unroll);
         };
-        span(2, qkFirst, false);
-        span(qkFirst, qkAfter, true);
-        span(qkAfter, steps + 1, false);
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+        const int firstWide = qkEnabled ? std::min(loopAfter, qkFirst) : loopAfter;
+        const int afterWide = qkEnabled ? std::min(loopAfter, qkAfter) : loopAfter;
+        span(2, firstWide, false);
+        span(firstWide, afterWide, true);
+        span(afterWide, loopAfter, false);
         diffqk::active = false;
-        return download(dX, all3);
-      }
+#else
+        span(2, loopAfter, false);
 #endif
+        // Step 1 or the last loop already updated dX. The host tail takes
+        // the next original rotation and noise draw, without another update.
+        return finishOnHost(loopAfter);
+      }
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       cudaGraphExec_t headExec = nullptr;
@@ -1356,15 +1445,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
-    for (int step = 2; step <= steps; ++step) {
-      centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
-#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-      qkGraphs.select(step >= qkFirst && step < qkAfter);
-#endif
-      const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
-      eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
-    }
-    return download(dX, all3);
+    return finishOnHost(2);
   }
 #endif
 #if LF_PHYS_GUIDE
@@ -1379,9 +1460,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
-#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-    qkGraphs.select(step >= qkFirst && step < qkAfter);
-#endif
+    selectStep(step);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
