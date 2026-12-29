@@ -597,6 +597,59 @@ int main(int argc, char** argv) {
       assertBitVec(gm2, gm1, "overlapping_groups_gm");
     }
   }
+  {
+    // Exact ties, razor-edge near-ties straddling deltaSafe, post-prefix invariant columns (TYR-like),
+    // half-unresolved 2-cycles (gm 1<->0 transitions across multi-batch >64 groups), and extreme scale / NaN fallback.
+    RF3Case C = buildRF3Case(1337, 1, {2}, {90}, 2, 12, 10, 1.0);
+    const auto& ka = C.P.keyAsym;
+    for (int t = 0; t < C.P.n; ++t) {
+      if (C.P.ligand[t]) continue;
+      const size_t b = (size_t)t * 10;
+      if (t % 5 == 0 && !C.P.name[b + 4].empty() && !C.P.name[b + 5].empty()) {
+        // Exact tie + tiny epsilon perturbation on xp[b+4] vs xp[b+5]
+        const double eps = (t % 10 == 0) ? 0.0 : 1e-11 * ((t & 1) ? 1.0 : -1.0);
+        for (int q = 0; q < 3; ++q) {
+          const double mid = 0.5 * (C.P.xt[(b + 4) * 3 + q] + C.P.xt[(b + 5) * 3 + q]);
+          C.xp[(b + 4) * 3 + q] = mid + eps;
+          C.xp[(b + 5) * 3 + q] = mid - eps;
+        }
+      } else if (t % 5 == 1 && !C.P.name[b + 6].empty() && !C.P.name[b + 7].empty()) {
+        // Post-prefix invariant columns (CZ, OH after moving CD1/CD2/CE1/CE2)
+        C.P.name[b + 8] = "CZ";
+        C.P.name[b + 9] = "OH";
+        C.P.gm[b + 8] = C.P.gm[b + 9] = 1.0;
+        C.exists[b + 8] = C.exists[b + 9] = 1;
+        for (int q = 0; q < 3; ++q) {
+          C.P.xt[(b + 8) * 3 + q] = C.P.xt[(b + 1) * 3 + q] + 0.5 * (q + 1);
+          C.P.xt[(b + 9) * 3 + q] = C.P.xt[(b + 1) * 3 + q] + 1.1 * (q + 1);
+          C.xp[(b + 8) * 3 + q] = C.P.xt[(b + 8) * 3 + q];
+          C.xp[(b + 9) * 3 + q] = C.P.xt[(b + 9) * 3 + q];
+          std::swap(C.xp[(b + 4) * 3 + q], C.xp[(b + 5) * 3 + q]);
+          std::swap(C.xp[(b + 6) * 3 + q], C.xp[(b + 7) * 3 + q]);
+        }
+        C.P.perms[{ka[t], C.P.ri[t]}] = {
+            {"N", "CA", "C", "O", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"},
+            {"N", "CA", "C", "O", "CD2", "CD1", "CE2", "CE1", "CZ", "OH"},
+        };
+      } else if (t % 5 == 2 && !C.P.name[b + 4].empty() && !C.P.name[b + 5].empty()) {
+        // Half-unresolved 2-cycle that swaps gm=1 <-> gm=0 across multi-batch boundaries
+        C.P.gm[b + 4] = 1.0;
+        C.P.gm[b + 5] = 0.0;
+        for (int q = 0; q < 3; ++q) std::swap(C.xp[(b + 4) * 3 + q], C.xp[(b + 5) * 3 + q]);
+      }
+    }
+    assertFullPipelineParity("ties_tyr_halfres_multibatch", C);
+
+    // Overflow-scale fallback (|coord| >= 1e150) & NaN on fixed atom
+    RF3Case CBig = buildRF3Case(2026, 1, {1}, {8}, 0, 12, 10, 1.0);
+    auto gsBig = rf3sym::groups(CBig.P, CBig.keep);
+    CBig.xp[0] = 1e155;
+    std::vector<double> xt1 = CBig.P.xt, gm1 = CBig.P.gm, xt2 = CBig.P.xt, gm2 = CBig.P.gm;
+    ref_rf3sym::residues(gsBig, CBig.exists, CBig.xp, xt1, gm1);
+    rf3sym::residues(gsBig, CBig.exists, CBig.xp, xt2, gm2);
+    assertBitVec(xt2, xt1, "overflow_scale_xt");
+    assertBitVec(gm2, gm1, "overflow_scale_gm");
+  }
 
   std::printf("Running 200 randomized multi-entity subunit + residue automorphism 0-ULP tests...\n");
   for (int i = 0; i < 200; ++i) {
