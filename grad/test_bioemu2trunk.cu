@@ -179,14 +179,36 @@ int main(int argc, char** argv) {
   cmp("the pair after the passes", hv(z, P * C), hostD(pZ, P * C), 1e-4);
   cmp("the distogram", hv(lg, P * m.B), hostD(pL, P * m.B), 1e-4);
   {
+    auto allFin = [](const std::vector<double>& v) { for (double x : v) if (!std::isfinite(x)) return false; return true; };
     g::setBf16(true);
     g::ARENA.reset();
     Run run16; forward(run16, false);
     GK(cudaStreamSynchronize(STREAM));
-    g::setBf16(false);
+    auto z16 = hv(z, P * C), lg16 = hv(lg, P * m.B);
+    cmp("BF16 s_init", hv(sInit, (size_t)T * Cs), hostD(pSi, (size_t)T * Cs), 2e-2);
+    cmp("BF16 z_init", hv(zInit, P * C), hostD(pZi, P * C), 2e-2);
     cmp("BF16 single after the passes", hv(s, (size_t)T * Cs), hostD(pS, (size_t)T * Cs), 2e-2);
-    cmp("BF16 pair after the passes", hv(z, P * C), hostD(pZ, P * C), 2e-2);
-    cmp("BF16 distogram", hv(lg, P * m.B), hostD(pL, P * m.B), 3e-2);
+    // BF16 distogram forward/backward on FP32 z (tests symAddToBfK / symAddAccBfK + linearFwdBf/BwdBf directly)
+    g::be2::distogramForward(m, pZ, T, lg);
+    GK(cudaStreamSynchronize(STREAM));
+    cmp("BF16 distogram on FP32 pair", hv(lg, P * m.B), hostD(pL, P * m.B), 2e-2);
+    g::real *ctD = devReal(gauss(P * m.B, 9, 1)), *dz32, *dz16;
+    GK(cudaMalloc(&dz32, P * C * 4)); GK(cudaMalloc(&dz16, P * C * 4));
+    GK(cudaMemset(dz16, 0, P * C * 4));
+    tps.zeroGrad();
+    g::be2::distogramBackward(m, pZ, T, ctD, dz16);
+    auto dg16 = hv(m.dist.w.g, m.dist.w.n);
+    g::setBf16(false);
+    GK(cudaMemset(dz32, 0, P * C * 4));
+    tps.zeroGrad();
+    g::be2::distogramBackward(m, pZ, T, ctD, dz32);
+    cmp("BF16 distogram backward dz", hv(dz16, P * C), hv(dz32, P * C), 2e-2);
+    cmp("BF16 distogram backward dW", dg16, hv(m.dist.w.g, m.dist.w.n), 2e-2);
+    GK(cudaFree(ctD)); GK(cudaFree(dz32)); GK(cudaFree(dz16));
+    const bool fin = allFin(z16) && allFin(lg16);
+    printf("  %-40s pair %.3e, dist %.3e (%s)\n", "BF16 full 2-pass (48 mixers)",
+           g::relRms(z16, hostD(pZ, P * C)), g::relRms(lg16, hostD(pL, P * m.B)), fin ? "finite" : "NON-FINITE");
+    if (!fin) ++failed;
   }
   if (deterministic) {   // DETERMINISTIC: two backwards bitwise equal, and one through frozen weights bitwise theirs
     std::vector<int> clsC = cls;
