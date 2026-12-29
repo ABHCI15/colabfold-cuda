@@ -1327,10 +1327,11 @@ static int foldMain(int argc, char** argv) {
         const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
-        wantSpSel = !wantSpReuse || (((fl90::spSelEnv() >> std::min(spPassIdx, 31)) & 1u) != 0u);
+        const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper());
+        wantSpSel = !wantSpReuse || (((spSelMask >> std::min(spPassIdx, 31)) & 1u) != 0u);
         if (wantSpReuse && wantSpSel) {
           for (int q = pass, idx = spPassIdx; q < spHi; ++q, ++idx)
-            if ((fl90::spSelEnv() >> std::min(idx, 31)) & 1u) ++remSpSel;
+            if ((spSelMask >> std::min(idx, 31)) & 1u) ++remSpSel;
         }
         fl90::SPARSE_SELECT_PASS = wantSpSel;
         if (pass == 0) {

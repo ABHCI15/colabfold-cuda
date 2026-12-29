@@ -91,7 +91,7 @@ inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? at
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnv() == 2 && spSoftEnv()) ? 0 : (spModeEnv() == 2 ? 3 : 7)); return v; }
 inline int spFloorEnv() { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : 70; return v; }
-inline int spThrEnv(bool is8) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? 50 : 40); }
+inline int spThrEnv(bool is8) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? 75 : 40); }
 inline int spPoolEnv() { static const int v = getenv("AF3_FL_SP_POOL") ? atoi(getenv("AF3_FL_SP_POOL")) : 50; return v; }
 constexpr size_t SP_SMP_HALVES = (size_t)4 * 32 * 4 * 2048;     // [head][query tile][sample][key]
 inline float* spSmpDev() {
@@ -129,14 +129,15 @@ inline void spShortTiles(const int* asym, int n) {
   std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
   for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
 }
-inline uint32_t spSelEnv() {
-  static const uint32_t v = []() -> uint32_t {
+inline uint32_t spSelEnv(bool is8 = true) {
+  static const bool set = getenv("AF3_FL_SP_SEL") != nullptr;
+  static const uint32_t ev = []() -> uint32_t {
     const char* e = getenv("AF3_FL_SP_SEL");
-    if (!e) return 0x03u;
+    if (!e) return 0u;
     const uint32_t x = (uint32_t)strtoul(e, nullptr, 0);
     return x ? (x | 1u) : 0u;
   }();
-  return v;
+  return set ? ev : (is8 ? 0x13u : 0x03u);
 }
 inline bool spReuse() { return spSelEnv() != 0u && spModeEnv() == 2 && spLm64Env() <= 0; }
 inline LF_TLS bool SPARSE_SELECT_PASS = true;
@@ -11754,6 +11755,12 @@ inline bool sp16WillRun(const Params& p, int mode, bool allowNo195 = false) {
   ps.bHint = (uint8_t)(biasHintMode() & 1);
   return flFrozen16(ps, true) || (allowNo195 && flFrozen16No195(ps, true));
 }
+extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
+    const void* smpPtr, const void* qPtr, const void* kPtr,
+    int qLayout, int kInfo, int kvRg4, uint32_t* spBuf,
+    int n, int heads, int spDiag, int minKeep,
+    uint32_t shKey, uint32_t shAll, int poolPct, int thrPct,
+    float massFloor, float qkScale, bool is8, cudaStream_t stream);
 inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, int qLayout, int kStrideInfo, bool is8) {
   if (spReuse()) {
     SP_SLOT = GATE_OUT.spKey;
@@ -11793,6 +11800,13 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
+      if (spSoftWgmmaSelect && spSoftWgmmaSelect(
+              psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
+              reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
+              psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
+              spPoolEnv(), spThrEnv(is8), (float)spFloorEnv() * 0.01f, qkSc, is8, STREAM)) {
+        return;
+      }
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
