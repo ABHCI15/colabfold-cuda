@@ -1749,6 +1749,8 @@ int main(int argc, char** argv) {
       "  --config=<config.json>  the checkpoint's config.json (the one beside the weights by default)\n"
       "\n"
       "PRECISION AND DIAGNOSTICS\n"
+      "  --fp8                   on Ampere (compute capability 8.0 to 8.8), enable the 8-bit fast path; cards with FP8\n"
+      "                          tensor instructions (8.9 on, Hopper's 9.0 aside) already use FP8 unless --no-fp8\n"
       "  --no-fp8                on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
       "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
       "\n"
