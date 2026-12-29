@@ -1756,6 +1756,7 @@ int main(int argc, char** argv) {
       "                          tensor instructions (8.9 on, Hopper's 9.0 aside) already use FP8 unless --no-fp8\n"
       "  --no-fp8                on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
       "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
+      "  --no-pair-overlay       disable recycle-bank pair-update scratch overlay (use separate pair scratch)\n"
       "\n"
       "DEVELOPMENT (checking against the reference)\n"
       "  cf-rfd4p <input dir> --weights=<dir> ...   fold an already featurised directory\n"

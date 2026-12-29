@@ -858,7 +858,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   // A raw or unfused INT8 transition (or raw FP8 transition with fused tri_mult_in -> norm8) never reads norm.
   const bool skipNorm = (trI8 && (raw || !fuse)) || (tr8 && raw && fuse);
   TP* norm = skipNorm ? nullptr : (wsOk ? reinterpret_cast<TP*>(ws->bankA) : allocNorm());
-  if (norm && wsOk && rows % 16 != 0) CK(cudaMemsetAsync(norm + rows * P, 0, 16 * (size_t)P * sizeof(TP), STREAM));
+  if (norm && wsOk && !raw && doTri && rows % 16 != 0) CK(cudaMemsetAsync(norm + rows * P, 0, 16 * (size_t)P * sizeof(TP), STREAM));
   F8* norm8 = tr8 ? (wsOk ? reinterpret_cast<F8*>(ws->bankA) : scratch<F8>("rfd4p.pu.norm8", rows * P)) : nullptr;
   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
