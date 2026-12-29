@@ -2465,6 +2465,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           bool inTri8Sm89 = false;
           if constexpr (CC == 256 || CC == 320 || CC == 448) {
             if (!skipTinW8 && !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && C == CC && ccOf() == 89 && PAIR16 && t2 && !outG8 && !rm.J &&
+                !capturingNow() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                pre.compare(0, 11, "confidence.") != 0 && pre.compare(0, 14, "ddeConfidence.") != 0 &&
                 proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD &&
                 (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
               const half* wt8 = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
