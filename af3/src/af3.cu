@@ -858,6 +858,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_FG2R64_ADA
     { fg2r64_ada::warm(); if (fg2r64_ada::readyMask(false)) fg2r64_ada::OVF_DEV = fl90::pvOvfDev(); }
 #endif
+#if LF_FG2R64_SM12
+    fg2r64_sm12::warm();
+#endif
 #if LF_GRIDIN16_80_ANY
     grid16_80::warm();
 #endif
