@@ -483,7 +483,7 @@ __global__ void zInitFourierBK(const real* __restrict__ d, const int* __restrict
         b += s;
       }
     }
-    if (cnt > 0) __syncthreads();
+    __syncthreads();
   }
   if (q < C) {
     part[(size_t)blockIdx.x * 2 * C + q] = a;
