@@ -52,7 +52,7 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0 && defined(LF_AF3_MAIN_TU)
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
 // The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
 // Allocate once before this trunk's first pass, never inside a captured graph.
 inline bool prepareSeer16(int n) {
@@ -2213,6 +2213,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
 #endif
 #if LF_FL_SP_SEER != 0
+#if LF_FL8_SP_SEER_4K != 0
+                  if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                      p.rows == p.n && p.n >= LF_FL8_SEER_4K_MIN_N && p.n <= seer::MAX_N16 && p.heads == 4 &&
+                      !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
+                      seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
+                    p.spBuf = seer::metaDev16().spBuf64;
+                    p.spPrebuilt = true;
+                  } else
+#endif
                   if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.n <= seer::MAX_N && p.heads == 4 &&
                       !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {

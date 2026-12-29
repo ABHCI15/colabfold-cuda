@@ -388,7 +388,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #endif
 }
 
-#if LF_FL16_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
 template <bool BIAS_T>
 __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
     const half* __restrict__ bias, int n, int stride,
@@ -1295,47 +1295,79 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return true;
     }
   };
-  auto getItemMask = [&](int q0, int row0, int h, bool isTrip, bool isPair) -> uint32_t {
-    if constexpr (!SPARSE) { return 0xffffffffu; }
+#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+  using SpMaskT = uint64_t;
+#else
+  using SpMaskT = uint32_t;
+#endif
+  auto getItemMask = [&](int q0, int row0, int h, bool isTrip, bool isPair) -> SpMaskT {
+    if constexpr (!SPARSE) { return ~(SpMaskT)0; }
     const uint32_t* buf = p.spBuf;
     const uint32_t spDiag = buf[1];
     const int qt0 = q0 >> 6;
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
-    uint32_t m = 0u;
+    SpMaskT m = 0;
+#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+    if (buf[0] == 3u) {
+      const uint32_t g = (uint32_t)(row0 >> 2);
+      const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
+      if (row0 < p.rows) {
+        const uint64_t* base = buf64 + ((((size_t)g * (size_t)heads + (size_t)h) << 6) + (size_t)qt0);
+#pragma unroll 1
+        for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[i];
+      }
+      if constexpr (PAIR8 != 0) {
+        if (isPair && row0 + 4 < p.rows) {
+          const uint64_t* base2 = buf64 + (((((size_t)g + 1u) * (size_t)heads + (size_t)h) << 6) + (size_t)qt0);
+#pragma unroll 1
+          for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base2[i];
+        }
+      }
+    } else
+#endif
 #if LF_FL_SP_SEER != 0 || LF_FL_SP_QK
     if (buf[0] == 2u) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       if (row0 < p.rows) {
         const uint32_t* base = buf + 16 + (((g * (uint32_t)heads + (uint32_t)h) << 5) + (uint32_t)qt0);
-        for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[i];
+#pragma unroll 1
+        for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (SpMaskT)base[i];
       }
       if constexpr (PAIR8 != 0) {
         if (isPair && row0 + 4 < p.rows) {
           const uint32_t* base2 = buf + 16 + ((((g + 1u) * (uint32_t)heads + (uint32_t)h) << 5) + (uint32_t)qt0);
-          for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base2[i];
+#pragma unroll 1
+          for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (SpMaskT)base2[i];
         }
       }
     } else
 #endif
     {
       const uint32_t* base = buf + 16 + h * 32;
-      for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= base[qt0 + i];
+#pragma unroll 1
+      for (int i = 0; i < nq && qt0 + i < qt1; ++i) m |= (SpMaskT)base[qt0 + i];
     }
     if (spDiag & 2u) {
       const int rt = row0 >> 6;
-      if (rt < tiles) m |= (1u << rt);
-      if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
+      if (rt < tiles) m |= ((SpMaskT)1 << rt);
+      if (spDiag & 8u) { if (rt > 0) m |= ((SpMaskT)1 << (rt - 1)); if (rt + 1 < tiles) m |= ((SpMaskT)1 << (rt + 1)); }
       if constexpr (PAIR8 != 0) {
         if (isPair) {
           const int rt2 = (row0 + 4) >> 6;
-          if (rt2 < tiles) m |= (1u << rt2);
-          if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
+          if (rt2 < tiles) m |= ((SpMaskT)1 << rt2);
+          if (spDiag & 8u) { if (rt2 > 0) m |= ((SpMaskT)1 << (rt2 - 1)); if (rt2 + 1 < tiles) m |= ((SpMaskT)1 << (rt2 + 1)); }
         }
       }
     }
+#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+    const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+    m &= fullM;
+    if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+#else
     const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
     m &= fullM;
     if (__popc(m) < 3) m = (m | 7u) & fullM;
+#endif
     return m;
   };
   if (wg == 4) {
@@ -1498,15 +1530,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
         if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
-        uint32_t spRem = 0u;
+        SpMaskT spRem = 0;
         if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
         if constexpr (SPARSE) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if constexpr (LAST < 64) {
-            spRem |= (1u << (tiles - 1));
-            spMeta[qs] = (uint32_t)__popc(spRem);
+            spRem |= ((SpMaskT)1 << (tiles - 1));
+            spMeta[qs] = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
           } else {
-            spMeta[qs] = ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u);
+            const uint32_t cnt = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
+            spMeta[qs] = (cnt << 1) | (uint32_t)((spRem >> (tiles - 1)) & (SpMaskT)1);
           }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
@@ -1529,8 +1562,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         if constexpr (SPARSE) {
 #pragma unroll 1
-          for (uint32_t rem = spRem; rem != 0u; rem &= (rem - 1u)) {
-            issueKV(__ffs(rem) - 1);
+          for (SpMaskT rem = spRem; rem != 0; rem &= (rem - 1)) {
+            issueKV(sizeof(SpMaskT) == 8 ? (__ffsll((long long)rem) - 1) : (__ffs((int)rem) - 1));
           }
         } else {
 #pragma unroll 1
@@ -1611,17 +1644,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
         if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
-        uint32_t spRem = 0u;
+        SpMaskT spRem = 0;
         if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
         if constexpr (SPARSE) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
           if constexpr (LAST < 64) {
             // Pinning the partial physical last tile keeps LAST < 64 on one dense-shaped consumer loop (eliminates
             // branch duplication & stack spills while beating the old two-path consumer even with the extra tail tile).
-            spRem |= (1u << (tiles - 1));
-            spMeta[qs] = (uint32_t)__popc(spRem);
+            spRem |= ((SpMaskT)1 << (tiles - 1));
+            spMeta[qs] = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
           } else {
-            spMeta[qs] = ((uint32_t)__popc(spRem) << 1) | ((spRem >> (tiles - 1)) & 1u);
+            const uint32_t cnt = (uint32_t)(sizeof(SpMaskT) == 8 ? __popcll((unsigned long long)spRem) : __popc((unsigned)spRem));
+            spMeta[qs] = (cnt << 1) | (uint32_t)((spRem >> (tiles - 1)) & (SpMaskT)1);
           }
         }
         const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
@@ -1644,8 +1678,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
         if constexpr (SPARSE) {
 #pragma unroll 1
-          for (uint32_t rem = spRem; rem != 0u; rem &= (rem - 1u)) {
-            issueKV(__ffs(rem) - 1);
+          for (SpMaskT rem = spRem; rem != 0; rem &= (rem - 1)) {
+            issueKV(sizeof(SpMaskT) == 8 ? (__ffsll((long long)rem) - 1) : (__ffs((int)rem) - 1));
           }
         } else {
 #pragma unroll 1

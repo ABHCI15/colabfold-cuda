@@ -15,6 +15,16 @@
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
+#ifndef LF_FL8_SP_SEER_4K
+#define LF_FL8_SP_SEER_4K 0
+#endif
+#ifndef LF_FL8_SEER_4K_MIN_N
+#define LF_FL8_SEER_4K_MIN_N 900
+#endif
+#ifndef LF_FL8_SEER_4K_K
+#define LF_FL8_SEER_4K_K 6
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -46,7 +56,7 @@ static constexpr int MAX_H     = 16;
 // The metadata selector only launches with four heads. Other paths share SP_BUF_BYTES.
 static constexpr int SELECTOR_HEADS = 4;
 static constexpr size_t SP_BUF_BYTES = (16u + (size_t)MAX_RG4 * MAX_H * MAX_TILES) * sizeof(uint32_t); // 1,048,640 B
-#if LF_FL16_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
 static constexpr int MAX_N16     = 4096;
 static constexpr int MAX_TILES16 = 64;
 static constexpr int MAX_RG4_16  = 1024;
@@ -199,12 +209,18 @@ __device__ __forceinline__ void emitK8(const uint8_t* Ys, uint16_t* seerK, int r
   seerK[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
       (uint16_t)bMn | ((uint16_t)bMx << 8);
 }
+#if LF_FL8_SP_SEER_4K != 0
+// 8-bit Fused producer helper 2b: FP8 SW32 Ys [4h][64][32B] -> 256B coalesced FP16 tile-mean k_mean (stored in seerK buffer).
+__device__ __forceinline__ void emitK8Mean(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c) {
+  emitQ8(Ys, reinterpret_cast<half*>(seerK), row, j0, n, T, c, true);
+}
+#endif
 
 #if !defined(LF_TOUT90_TU) && !defined(LF_GOUT90_TU)
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream);
-#if LF_FL16_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
 inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
@@ -247,7 +263,7 @@ inline void launchSelector(const half* bias, bool biasT, int n, int stride, int 
   launchSelectorTU(bias, biasT, n, stride, heads,
                    m.qMean, m.kBox, m.rowLse, m.bMax, m.tileBad, m.mask886, spBuf, stream);
 }
-#if LF_FL16_SP_SEER != 0
+#if LF_FL_SEER_MEAN64
 struct MetaBuf16 {
   half*     qMean   = nullptr; // [MAX_N16][MAX_TILES16][128] FP16 (64 MiB)
   half*     kMean   = nullptr; // [MAX_N16][MAX_TILES16][128] FP16 (64 MiB)
@@ -258,11 +274,12 @@ inline MetaBuf16& metaDev16() {
   static LF_TLS MetaBuf16 m{};
   return m;
 }
-inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream) {
+inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
+                               int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {
   auto& m = metaDev16();
-  if (!m.spBuf64 || !bias || heads != SELECTOR_HEADS || n < LF_FL16_SEER_MIN_N || n > MAX_N16 ||
+  if (!m.spBuf64 || !bias || heads != SELECTOR_HEADS || n < minN || n > MAX_N16 ||
       stride < n || (n + 63) / 64 < 4) return false;
-  launchMeanSelectorTU(bias, biasT, n, stride, heads, LF_FL16_SEER_K, FL16_CHAIN_FLOOR_MASK,
+  launchMeanSelectorTU(bias, biasT, n, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
