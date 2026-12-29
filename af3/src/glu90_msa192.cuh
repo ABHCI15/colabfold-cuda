@@ -126,6 +126,7 @@ __device__ __forceinline__ void msaHead(const MsaOut8& p, int row0, uint8_t* wor
 }
 #endif
 
+#if LF_MSA_OUT_GLU90
 __global__ void __launch_bounds__(384, 2) msaNormK(MsaOut8 p, uint8_t* x) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(16) uint8_t mem[];
@@ -147,4 +148,5 @@ void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* d
   const MsaOut8 p{oh, gate, wo, gamma, beta, dst, n, S, base, rows};
   msaNormK<<<(rows + 63) / 64, 384, bytes, stream>>>(p, x8);
 }
+#endif
 }  // namespace glu90

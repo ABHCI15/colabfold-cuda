@@ -22,6 +22,8 @@
 #endif
 #ifndef LF_MSA_OUT_GLU90
 // Mol-1 MSA output, FP32 residual and E4M3 normalization in one kernel.
+// Mode 2 also runs the entire gated transition in the output CTA.
+// It changes the W2 reduction, and requires approximate math.
 #define LF_MSA_OUT_GLU90 0
 #endif
 #ifndef LF_GOUTW_GLU90
@@ -1534,6 +1536,11 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
 void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* dst,
                       int n, int S, int base, int rows, const float* gamma, const float* beta,
                       uint8_t* x8, cudaStream_t stream);
+#if LF_MSA_OUT_GLU90 >= 2
+bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
+                        int n, int S, const float* gamma, const float* beta, const uint8_t* w1,
+                        const uint8_t* w2, float inv1, float inv2, cudaStream_t stream);
+#endif
 
 // Called only for the full 8 x 8 PWA, before the bias-free MSA transition.
 inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float* dst,
@@ -1552,6 +1559,12 @@ inline bool tryMsaOut192(const half* oh, const half* gate, const half* wo, float
   if (!w.w1 || !w.w2 || !oh || !gate || !wo || !gamma || !beta || !dst ||
       (((uintptr_t)oh | (uintptr_t)gate | (uintptr_t)wo | (uintptr_t)dst | (uintptr_t)gamma |
         (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15)) return false;
+#if LF_MSA_OUT_GLU90 >= 2
+  // A rejected cluster launch has not changed the MSA or scratch state.
+  if (lfmath::allowApprox() && haccAllowed() &&
+      tu_launchMsaFused8(oh, gate, wo, dst, n, S, gamma, beta, w.w1, w.w2,
+                         1.f / (F8_XSC * w.s1), 1.f / w.s2, STREAM)) return true;
+#endif
   // Preserve transition()'s exact chunk sizes and cuBLAS down projection.
   const size_t chunk = std::min<size_t>(65536, rows);
   uint8_t* x8 = scratch<uint8_t>("tr.x8", chunk * C);

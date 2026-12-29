@@ -25,10 +25,10 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
 #define LF_GLU90_TU 1
 #include "glu90.cuh"
 #include "glu90res.cuh"
-#if LF_MSA_OUT_GLU90 && !LF_E8_SAT
+#if (LF_MSA_OUT_GLU90 || LF_GLU90_FUSED8 || LF_GOUTW_GLU90) && !LF_E8_SAT
 #include "glu90_msa192.cuh"
 #endif
-#if (LF_GLU90_FUSED8 || LF_GOUTW_GLU90) && !LF_E8_SAT
+#if (LF_GLU90_FUSED8 || LF_GOUTW_GLU90 || LF_MSA_OUT_GLU90 >= 2) && !LF_E8_SAT
 #include "glu90_fused8.cuh"
 #endif
 

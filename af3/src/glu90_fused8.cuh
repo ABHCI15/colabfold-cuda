@@ -19,25 +19,35 @@ struct Gout8Params {
   float inv1, hsc, inv2, alpha;
   int rows, tiles;
 };
-template <bool GO> using Fused8Args = std::conditional_t<GO, Gout8Params, Fused8Params>;
+struct MsaFused8Params {
+  MsaOut8 head;
+  CUtensorMap w1, w2;
+  float inv1, hsc, inv2;
+  int rows, tiles;
+};
+template <int C, bool GO> using Fused8Args =
+    std::conditional_t<C == 192, MsaFused8Params, std::conditional_t<GO, Gout8Params, Fused8Params>>;
 
 template <int C, bool GO = false> struct Fused8Layout {
   static constexpr int box = 8192, slabs = C / 64, chunks = (C + 127) / 128;
   // At 448 channels, reuse the first two W1 slots for K=256 and K=384.
-  static constexpr int slots = C == 448 ? 2 : 3;
+  static constexpr int slots = (C == 192 || C == 448) ? 2 : 3;
   static constexpr int X = 0, H = chunks * box;
   static constexpr int W1 = H + box, W2 = W1 + slots * 4 * box;
   static constexpr int R = GO ? W2 + slabs * box : W1;
-  static constexpr int bars = GO ? R + slabs * box : W2 + slabs * box;
+  // The MSA output has its own FP32 residual and 64-wide head tile.
+  // No overlap with the first transition weights fetched during projection.
+  static constexpr int work = R + MSA_RES;
+  static constexpr int bars = C == 192 ? work + MSA_HEAD : GO ? R + slabs * box : W2 + slabs * box;
   static constexpr int bytes = bars + 128;
-  static_assert(C == 320 || (GO ? C == 448 : C == 384));
+  static_assert(C == 320 || (GO ? (C == 448 || C == 192) : C == 384));
   static_assert(chunks % slots == 0 && bytes <= 232448);
   static_assert(GO ? H + 2 * slabs * box <= R : R + slabs * box <= W2);
   static_assert(16 * sizeof(uint64_t) <= 128);
 };
 
 template <int C, bool GO>
-__global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ Fused8Args<GO> p) {
+__global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ Fused8Args<C, GO> p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = Fused8Layout<C, GO>;
   constexpr int B = L::box;
@@ -55,7 +65,7 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
     mbar_init(ready, 1);
     mbar_init(freeH, 2);
     mbar_init(dstReady, 1);
-    if constexpr (GO) {
+    if constexpr (GO && C != 192) {
       mbar_init(dstReady + 1, 1);
       mbar_init(dstReady + 2, 1);
       mbar_init(dstReady + 3, 16);  // Gout uses all four groups in all four CTAs
@@ -148,9 +158,16 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
   constexpr std::integral_constant<int, 1> add{};
   constexpr std::integral_constant<int, 0> reset{};
   const int r = (t / 32) * 16 + lane / 4, q = lane & 3;
-  // Gout borrows X for the gathered FP8 tile. The residual in R is BF16
-  // before and after the addition, including the rounding before LayerNorm.
-  if constexpr (GO) {
+  if constexpr (C == 192) {
+#pragma unroll
+    for (int k = 0; k < L::slots; ++k) loadUp(k, 0);
+    loadDown(0);
+    msaHead<512, true>(p.head, row0, smem + L::work, reinterpret_cast<float*>(smem + L::R), smem + L::X);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+  } else if constexpr (GO) {
+    // Gout borrows X for the gathered FP8 tile. The residual in R is BF16
+    // before and after the addition, including the rounding before LayerNorm.
     uint64_t *gfull = dstReady + 1, *gempty = gfull + 2, *xReady = gempty + 2;
     if (!tid) {
       mbar_expect(xReady, L::chunks * B);
@@ -224,67 +241,69 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
     // At 96/160 the two-slot W1 loop spilled 13 words while W2 topped
     // out at R135 (sm_90a, CUDA 12.8). Return 16 registers to W1.
     if constexpr (C == 448) asm volatile("setmaxnreg.dec.sync.aligned.u32 112;" ::: "memory");
+    if constexpr (C != 192) {
 #pragma unroll
-    for (int k = 0; k < L::slots; ++k) loadUp(k, 0);
-    // One warp per row, identical lane order, two reductions, affine and
-    // satfinite conversion to lnPairE4K. No clamped reads from another CTA.
-    constexpr int V = C == 384 ? 4 : 2, S = C / (32 * V);
-    using Affine = std::conditional_t<V == 2, float2, float4>;
-    using Input = std::conditional_t<V == 2, uint32_t, uint2>;
-    Affine g[S], b[S];
+      for (int k = 0; k < L::slots; ++k) loadUp(k, 0);
+      // One warp per row, identical lane order, two reductions, affine and
+      // satfinite conversion to lnPairE4K. No clamped reads from another CTA.
+      constexpr int V = C == 384 ? 4 : 2, S = C / (32 * V);
+      using Affine = std::conditional_t<V == 2, float2, float4>;
+      using Input = std::conditional_t<V == 2, uint32_t, uint2>;
+      Affine g[S], b[S];
 #pragma unroll
-    for (int j = 0; j < S; ++j) {
-      const int c = (j * 32 + lane) * V;
-      g[j] = __ldg(reinterpret_cast<const Affine*>(p.gamma + c));
-      b[j] = __ldg(reinterpret_cast<const Affine*>(p.beta + c));
-    }
+      for (int j = 0; j < S; ++j) {
+        const int c = (j * 32 + lane) * V;
+        g[j] = __ldg(reinterpret_cast<const Affine*>(p.gamma + c));
+        b[j] = __ldg(reinterpret_cast<const Affine*>(p.beta + c));
+      }
 #pragma unroll 1
-    for (int y = tid / 32; y < 64; y += 8) {
-      const int row = row0 + y;
-      float v[S * V], sum = 0.f, ss = 0.f;
+      for (int y = tid / 32; y < 64; y += 8) {
+        const int row = row0 + y;
+        float v[S * V], sum = 0.f, ss = 0.f;
 #pragma unroll
-      for (int j = 0; j < S; ++j) {
-        const int c = (j * 32 + lane) * V;
-        Input raw{};
-        if constexpr (GO) {
-          raw = *reinterpret_cast<const Input*>(smem + L::R + j * B + sw(y, lane * 4));
-        } else if (row < p.rows) {
-          raw = *reinterpret_cast<const Input*>(p.x + (size_t)row * C + c);
+        for (int j = 0; j < S; ++j) {
+          const int c = (j * 32 + lane) * V;
+          Input raw{};
+          if constexpr (GO) {
+            raw = *reinterpret_cast<const Input*>(smem + L::R + j * B + sw(y, lane * 4));
+          } else if (row < p.rows) {
+            raw = *reinterpret_cast<const Input*>(p.x + (size_t)row * C + c);
+          }
+          if constexpr (V == 2) {
+            v[2*j] = bflo(raw); v[2*j+1] = bfhi(raw);
+          } else {
+            v[4*j] = bflo(raw.x); v[4*j+1] = bfhi(raw.x);
+            v[4*j+2] = bflo(raw.y); v[4*j+3] = bfhi(raw.y);
+          }
         }
-        if constexpr (V == 2) {
-          v[2*j] = bflo(raw); v[2*j+1] = bfhi(raw);
-        } else {
-          v[4*j] = bflo(raw.x); v[4*j+1] = bfhi(raw.x);
-          v[4*j+2] = bflo(raw.y); v[4*j+3] = bfhi(raw.y);
+#pragma unroll
+        for (int j = 0; j < S * V; ++j) sum += v[j];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+        const float mean = sum * (1.f / C);
+#pragma unroll
+        for (int j = 0; j < S * V; ++j) { const float d = v[j] - mean; ss = fmaf(d, d, ss); }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+        const float inv = rsqrtf(ss * (1.f / C) + 1e-5f), nmr = -mean * inv;
+        auto affine = [&](float x, float gain, float bias) {
+          return fmaf(fmaf(x, inv, nmr), gain, bias) * F8_XSC;
+        };
+#pragma unroll
+        for (int j = 0; j < S; ++j) {
+          const int c = (j * 32 + lane) * V;
+          uint8_t* dst = smem + L::X + c / 128 * B + sw(y, c % 128);
+          uint32_t lo = pack_e4x2(affine(v[j*V], g[j].x, b[j].x), affine(v[j*V+1], g[j].y, b[j].y));
+          if constexpr (V == 2) {
+            *reinterpret_cast<uint16_t*>(dst) = (uint16_t)lo;
+          } else {
+            uint32_t hi = pack_e4x2(affine(v[j*V+2], g[j].z, b[j].z), affine(v[j*V+3], g[j].w, b[j].w));
+            *reinterpret_cast<uint32_t*>(dst) = lo | (hi << 16);
+          }
         }
       }
-#pragma unroll
-      for (int j = 0; j < S * V; ++j) sum += v[j];
-#pragma unroll
-      for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-      const float mean = sum * (1.f / C);
-#pragma unroll
-      for (int j = 0; j < S * V; ++j) { const float d = v[j] - mean; ss = fmaf(d, d, ss); }
-#pragma unroll
-      for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-      const float inv = rsqrtf(ss * (1.f / C) + 1e-5f), nmr = -mean * inv;
-      auto affine = [&](float x, float gain, float bias) {
-        return fmaf(fmaf(x, inv, nmr), gain, bias) * F8_XSC;
-      };
-#pragma unroll
-      for (int j = 0; j < S; ++j) {
-        const int c = (j * 32 + lane) * V;
-        uint8_t* dst = smem + L::X + c / 128 * B + sw(y, c % 128);
-        uint32_t lo = pack_e4x2(affine(v[j*V], g[j].x, b[j].x), affine(v[j*V+1], g[j].y, b[j].y));
-        if constexpr (V == 2) {
-          *reinterpret_cast<uint16_t*>(dst) = (uint16_t)lo;
-        } else {
-          uint32_t hi = pack_e4x2(affine(v[j*V+2], g[j].z, b[j].z), affine(v[j*V+3], g[j].w, b[j].w));
-          *reinterpret_cast<uint32_t*>(dst) = lo | (hi << 16);
-        }
-      }
+      asm volatile("fence.proxy.async.shared::cta; barrier.cta.sync 1, 256;" ::: "memory");
     }
-    asm volatile("fence.proxy.async.shared::cta; barrier.cta.sync 1, 256;" ::: "memory");
 
     const int halfTile = wg;
     for (int i = 0; i < p.tiles; ++i) {
@@ -340,8 +359,9 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
     if constexpr (C == 448) asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
     // The K32 chain is fixed here. fp8GemmTN can choose another reduction.
     const int first = (wg - 2) * (C / 2);
-    loadDown(0);
-    float acc[64]{}, tail[(C / 2 - 128) / 2]{};
+    if constexpr (C != 192) loadDown(0);
+    constexpr int mainCols = C == 192 ? 64 : 128;
+    float acc[mainCols / 2]{}, tail[(C / 2 - mainCols) / 2]{};
     fence(acc);
     fence(tail);
     const uint64_t a = desc128(su32(smem + L::H)), w = desc128(su32(smem + L::W2 + first * 128));
@@ -352,7 +372,7 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
 #pragma unroll
       for (int j = 0; j < 4; ++j) mma(acc, a + j * 2, w + j * 2, add);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) mma(tail, a + j * 2, w + 2 * B / 16 + j * 2, add);
+      for (int j = 0; j < 4; ++j) mma(tail, a + j * 2, w + mainCols * 128 / 16 + j * 2, add);
       asm volatile("wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;" ::: "memory");
       release(3);
       if (!t) mbar_arrive(freeH);
@@ -380,15 +400,30 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
 #pragma unroll
       for (int j = 0; j < int(sizeof(vals) / (2 * sizeof(float))); ++j) {
         const int c = col + (j / 2) * 8 + q * 2;
-        auto* pair = reinterpret_cast<uint32_t*>(smem + L::R + c / 64 * B + sw(r + (j & 1) * 8, (c % 64) * 2));
-        const uint32_t old = *pair;
-        *pair = pack_bf16(fmaf(vals[2 * j], p.inv2, bflo(old)), fmaf(vals[2 * j + 1], p.inv2, bfhi(old)));
+        if constexpr (C == 192) {
+          auto* at = reinterpret_cast<float2*>(msaR(reinterpret_cast<float*>(smem + L::R), r + (j & 1) * 8, c));
+          *at = make_float2(fmaf(vals[2*j], p.inv2, at->x), fmaf(vals[2*j+1], p.inv2, at->y));
+        } else {
+          auto* pair = reinterpret_cast<uint32_t*>(smem + L::R + c / 64 * B + sw(r + (j & 1) * 8, (c % 64) * 2));
+          const uint32_t old = *pair;
+          *pair = pack_bf16(fmaf(vals[2 * j], p.inv2, bflo(old)), fmaf(vals[2 * j + 1], p.inv2, bfhi(old)));
+        }
       }
     };
     residual(acc, first);
-    residual(tail, first + 128);
+    residual(tail, first + mainCols);
     asm volatile("fence.proxy.async.shared::cta; barrier.cta.sync 2, 256;" ::: "memory");
-    if (tid == 256 && row0 < p.rows) {
+    if constexpr (C == 192) {
+#pragma unroll
+      for (int i = tid - 256; i < 64 * 48; i += 256) {
+        const int y = i / 48, c = (i % 48) * 4;
+        if (row0 + y < p.rows) {
+          const float* src = msaR(reinterpret_cast<float*>(smem + L::R), y, c);
+          *reinterpret_cast<float4*>(p.head.dst + (size_t)(row0 + y) * 192 + c) =
+              *reinterpret_cast<const float4*>(src);
+        }
+      }
+    } else if (tid == 256 && row0 < p.rows) {
 #pragma unroll
       for (int j = 0; j < L::slabs; ++j) tma_store3(&p.out, smem + L::R + j * B, j * 64, row0);
       asm volatile("cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;" ::: "memory");
@@ -399,7 +434,7 @@ __global__ void __launch_bounds__(512, 1) glu90Fused8K(const __grid_constant__ F
 }
 
 template <int C, bool GO = false>
-static bool launchFused8(const Fused8Args<GO>& p, cudaStream_t stream) {
+static bool launchFused8(const Fused8Args<C, GO>& p, cudaStream_t stream) {
   constexpr int bytes = Fused8Layout<C, GO>::bytes;
   static LF_TLS int available = -1;
   cudaLaunchConfig_t cfg{};
@@ -471,6 +506,24 @@ bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bflo
   p.inv1 = inv1; p.hsc = hsc; p.inv2 = inv2;
   p.rows = (int)rows; p.tiles = I / HN;
   return C == 320 ? launchFused8<320, true>(p, stream) : launchFused8<448, true>(p, stream);
+}
+#endif
+
+#if LF_MSA_OUT_GLU90 >= 2
+bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
+                        int n, int S, const float* gamma, const float* beta, const uint8_t* w1,
+                        const uint8_t* w2, float inv1, float inv2, cudaStream_t stream) {
+  constexpr int C = 192, I = 768;
+  MsaFused8Params p{};
+  p.head = {oh, gate, wo, gamma, beta, dst, n, S, 0, S * n};
+  constexpr auto sw = CU_TENSOR_MAP_SWIZZLE_128B;
+  p.w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w1, {C, 2 * I, 1},
+                    {C, 2 * I * C}, {128, 64, 1}, sw);
+  p.w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w2, {I, C, 1},
+                    {I, I * C}, {128, 64, 1}, sw);
+  p.rows = p.head.rows; p.tiles = I / HN;
+  p.inv1 = inv1; p.inv2 = inv2; p.hsc = 1.f;
+  return launchFused8<192, true>(p, stream);
 }
 #endif
 
