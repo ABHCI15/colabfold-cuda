@@ -492,8 +492,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         if constexpr (SPARSE) {
 #pragma unroll 1
           while (spRem) {
-            const int t = __ffs(spRem) - 1;
-            spRem &= spRem - 1u;
+            const int t = __ffsll((long long)spRem) - 1;
+            spRem &= spRem - 1ull;
             issueKV(t);
           }
         } else {
