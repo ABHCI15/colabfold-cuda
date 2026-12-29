@@ -2270,25 +2270,36 @@ TINW90_API void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, 
   packK<<<(unsigned)((e + 255) / 256), 256, 0, stream>>>(wTiles, w8, C, NT, mx, vecGate);
 }
 
+#ifndef LF_TINW90_FP8_C512
+#define LF_TINW90_FP8_C512 0
+#endif
 template <int C>
 static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
                            const Params& p, const PlaneParams* dp, cudaStream_t stream) {
   using LY = Lay<C>;
   if (mode == 3) {
+#if LF_TINW90_FP8_C512
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+#else
     if constexpr (C == 320 || C == 384 || C == 448) {
+#endif
       using L2 = Lay8_256<C>;
       const int rt128 = (p.rowTiles + 1) / 2;
 #if LF_TINW3
-      if constexpr (C == 384) if (usePP && t2E8 && p.rowTiles >= 600) {      // (from about 200 tokens; under it, and at 320 and 448 channels, it is slower)
+      if constexpr (C == 384) { if (usePP && t2E8 && p.rowTiles >= 600) {      // (from about 200 tokens; under it, and at 320 and 448 channels, it is slower)
         static LF_TLS bool a = false;
         lf_tu::setSmemOnce((tinw90ManyK<C, true>), a, (size_t)LayMany<C>::SMEM, "tinw90::tinw90ManyK");
         tinw90ManyK<C, true><<<(unsigned)std::min((p.rowTiles + 2) / 3, sms), LayMany<C>::NTH, LayMany<C>::SMEM, stream>>>(p);
         return;
-      }
+      } }
 #endif
       if (usePP) {
 #if LF_MOL1_TMA_LIVE >= 2
+#if LF_TINW90_FP8_C512
+        if constexpr (C == 320 || C == 448 || C == 512) {
+#else
         if constexpr (C == 320 || C == 448) {
+#endif
           if (p.idle & 1) {
             if (t2E8) {
               static LF_TLS bool a = false;
@@ -2430,9 +2441,18 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int G = std::max(1, sms / LY::NT);
   // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
+#ifndef LF_TINW90_FP8_C512
+#define LF_TINW90_FP8_C512 0
+#endif
   static const int form = 2;
   static const bool fp8_256 = true;
+#if LF_TINW90_FP8_C512
+  const bool use256 = fp8_256 && form == 2 && e8 && (pairBf != nullptr) &&
+      (C == 320 || C == 384 || C == 448 ||
+       (C == 512 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pairBf | (uintptr_t)lnSc | (uintptr_t)lnOf) & 15) == 0));
+#else
   const bool use256 = fp8_256 && form == 2 && e8 && (pairBf != nullptr) && (C == 320 || C == 384 || C == 448);
+#endif
   const bool direct = sms == 114 && form == 2 && !e8 && pp == cs && pp % 64 == 0;
   const bool vecGate = direct || use256;
   auto& w8 = packed[vecGate ? key + ".gate8" : key];
@@ -2449,7 +2469,11 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   p.mask = mask; p.a = a; p.b = b; p.t2 = t2; p.n = n; p.np = np; p.pp = (long long)pp; p.cs = (long long)cs; p.rowTiles = (int)rowTiles;
   p.mxBits = w8.second; p.T = tr; p.pair = pairBf; p.lnSc = lnSc; p.lnOf = lnOf; p.idle = (C - live) / 32;      // (tinw90Fp8K256* alone leave them out)
   if (use256) {
+#if LF_TINW90_FP8_C512
+    if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
+#else
     if constexpr (C == 320 || C == 384 || C == 448) {
+#endif
       static const bool usePP = true;
       const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
       toutw90::WIDE_T2_E8_PTR = t2E8 ? static_cast<const void*>(t2) : nullptr;

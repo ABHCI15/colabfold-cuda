@@ -646,11 +646,20 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   const int liveAb = (K > 0 && K < C && K % 32 == 0) ? (K / 32) : (C / 32);
   const int ntLive = liveAb + (C + 127) / 128;
   dim3 grid = rowTiles <= 65535 ? dim3((unsigned)ntLive, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * ntLive), 1);
+#ifndef LF_TINW90_FP8_C512
+#define LF_TINW90_FP8_C512 0
+#endif
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
       static const bool fp8_256 = true;
+#if LF_TINW90_FP8_C512
+      const bool fuse8_512 = (C == 512 && t2 != nullptr &&
+          (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of) & 15) == 0);
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && (C == 384 || fuse8_512) && sizeof(TA) == 1))))) {
+#else
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
+#endif
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, true, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
@@ -688,7 +697,13 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
       static const bool fp8_256 = true;
+#if LF_TINW90_FP8_C512
+      const bool fuse8_512 = (C == 512 && t2 != nullptr &&
+          (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of) & 15) == 0);
+      if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && (C == 384 || fuse8_512) && sizeof(TA) == 1))))) {
+#else
       if (PAIR16 && tinw90::enabled() && (ln8Mode == 1 || ln8Mode == 2 || (ln8Mode < 0 && (C == 320 || C == 448 || (fp8_256 && C == 384 && sizeof(TA) == 1))))) {
+#endif
         tinw90::run<C>(nullptr, Wg, pre, mask, a, b, t2, n, np, cs, false, sizeof(TA) == 1,
                        reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, K);
         return true;
