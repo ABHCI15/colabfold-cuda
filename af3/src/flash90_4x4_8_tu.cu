@@ -384,6 +384,147 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #endif
 }
 
+#if LF_FL16_SP_SEER != 0
+template <bool BIAS_T>
+__global__ void __launch_bounds__(128, 4) biasMaxTile16K(
+    const half* __restrict__ bias, int n, int stride,
+    float* __restrict__ bMax) {
+#if LF_FL90
+  const int qt = blockIdx.x, kt = blockIdx.y, h = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int q0 = qt * 64, k0 = kt * 64;
+  const int qCnt = min(64, n - q0), kCnt = min(64, n - k0);
+  const size_t hOff = (size_t)h * (size_t)n * (size_t)stride;
+  float mx = -1e30f;
+  if constexpr (BIAS_T) {
+    for (int kl = warp; kl < kCnt; kl += 4) {
+      const half* row = bias + hOff + (size_t)(k0 + kl) * (size_t)stride + (size_t)q0;
+      if (lane < qCnt) { const float v = __half2float(row[lane]); if (isfinite(v)) mx = fmaxf(mx, v); }
+      if (lane + 32 < qCnt) { const float v = __half2float(row[lane + 32]); if (isfinite(v)) mx = fmaxf(mx, v); }
+    }
+  } else {
+    for (int ql = warp; ql < qCnt; ql += 4) {
+      const half* row = bias + hOff + (size_t)(q0 + ql) * (size_t)stride + (size_t)k0;
+      if (lane < kCnt) { const float v = __half2float(row[lane]); if (isfinite(v)) mx = fmaxf(mx, v); }
+      if (lane + 32 < kCnt) { const float v = __half2float(row[lane + 32]); if (isfinite(v)) mx = fmaxf(mx, v); }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  __shared__ float sMx[4];
+  if (lane == 0) sMx[warp] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    const float mAll = fmaxf(fmaxf(sMx[0], sMx[1]), fmaxf(sMx[2], sMx[3]));
+    bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt] = mAll;
+  }
+#else
+  (void)bias; (void)n; (void)stride; (void)bMax;
+#endif
+}
+
+__global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
+    int n, int tiles, int topK, uint32_t spDiag, uint64_t chainFloor,
+    const half* __restrict__ seerQ,
+    const half* __restrict__ seerK,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
+  const float invR = 1.f / (float)rCnt;
+  __shared__ half sQ[MAX_TILES16][128];
+  __shared__ half sK[MAX_TILES16][130];
+  bool badInput = false;
+  const int total = tiles * 128;
+  for (int idx = tid; idx < total; idx += 256) {
+    const int t = idx >> 7, c = idx & 127;
+    float sq = 0.f, sk = 0.f;
+    for (int r = r0; r < rEnd; ++r) {
+      const size_t off = ((size_t)r * (size_t)tiles + (size_t)t) * 128u + (size_t)c;
+      const float qv = __half2float(seerQ[off]);
+      const float kv = __half2float(seerK[off]);
+      if (!isfinite(qv) || !isfinite(kv)) { badInput = true; }
+      sq += qv; sk += kv;
+    }
+    sQ[t][c] = __float2half_rn(sq * invR);
+    sK[t][c] = __float2half_rn(sk * invR);
+  }
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
+  const int h = warp >> 1, wSub = warp & 1;
+  uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
+  const size_t maskBase = (size_t)(g * 4 + h) * (size_t)MAX_TILES16;
+  const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+  const int kWant = min(max(topK, 3), tiles);
+  auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
+    if (kt >= tiles) return -1e30f;
+    const half* qP = &sQ[qt][h * 32];
+    const half* kP = &sK[kt][h * 32];
+    float dot = 0.f;
+#pragma unroll
+    for (int d = 0; d < 32; ++d) {
+      dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
+    }
+    const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
+    return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
+  };
+  for (int qt = wSub; qt < tiles; qt += 2) {
+    uint64_t m = 0ull;
+    if (denseGroup || kWant >= tiles) {
+      m = fullM;
+    } else {
+      float rem0 = scoreTile(qt, lane);
+      float rem1 = scoreTile(qt, lane + 32);
+      for (int sel = 0; sel < kWant; ++sel) {
+        float bestV = (rem1 > rem0) ? rem1 : rem0;
+        int bestI = (rem1 > rem0) ? (lane + 32) : lane;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+          const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+          if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+        }
+        if (bestV <= -1e29f) break;
+        m |= (1ull << bestI);
+        if (lane == bestI) rem0 = -1e30f;
+        if (lane + 32 == bestI) rem1 = -1e30f;
+      }
+      if (spDiag & 1u) {
+        m |= (1ull << qt);
+        if (spDiag & 4u) {
+          if (qt > 0) m |= (1ull << (qt - 1));
+          if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+        }
+      }
+      m = (m | chainFloor) & fullM;
+      if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+    }
+    if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+  }
+  if (blockIdx.x == 0 && tid == 0) {
+    spBuf[0] = 3u;
+    spBuf[1] = spDiag;
+    spBuf[2] = (uint32_t)tiles;
+    spBuf[3] = 4u;
+#pragma unroll
+    for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
+  }
+#else
+  (void)n; (void)tiles; (void)topK; (void)spDiag; (void)chainFloor; (void)seerQ; (void)seerK; (void)bMax; (void)spBuf;
+#endif
+}
+void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
+                          half* qMean, const half* kMean, float* bMax,
+                          uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 > MAX_RG4_16) return;
+  if (biasT) biasMaxTile16K<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
+}
+#endif
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream) {

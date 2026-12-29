@@ -1389,13 +1389,47 @@ static int foldMain(int argc, char** argv) {
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_SEER != 0
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
-    const bool seerJob = seerOpenBind && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&
-                         t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N && !sharded(t) && recycleTolerance <= 0 &&
+#if LF_FL16_SP_SEER != 0
+    const bool seer16Job = !fp8Asked90() && t.n >= LF_FL16_SEER_MIN_N && t.n <= seer::MAX_N16;
+#else
+    const bool seer16Job = false;
+#endif
+    const bool seer8Job = fp8Asked90() && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
+    const bool seerJob = seerOpenBind && fast && (seer8Job || seer16Job) && lfmath::allowApprox() && flSpLimit > 0 &&
+                         !sharded(t) && recycleTolerance <= 0 &&
                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
     if (seerJob) {
-      (void)fl90::spBufDev();
-      (void)seer::metaDev();
+      if (seer8Job) { (void)fl90::spBufDev(); (void)seer::metaDev(); }
+#if LF_FL16_SP_SEER != 0
+      if (seer16Job) { (void)seer::metaDev16(); }
+#endif
     }
+#if LF_FL16_SP_SEER != 0
+    {
+      uint64_t cfMask = 0ull;
+      if (seerJob && seer16Job && M.has("batch.asymId")) {
+        const int* asym = M.i("batch.asymId");
+        const int nTiles = (t.n + 63) / 64;
+        std::unordered_map<int, uint64_t> chainTiles;
+        std::unordered_map<int, bool> hasFull;
+        for (int tile = 0; tile < nTiles && tile < seer::MAX_TILES16; ++tile) {
+          const int j0 = tile * 64, j1 = std::min(t.n, j0 + 64);
+          const int c0 = asym[j0];
+          bool allSame = (j1 - j0 == 64);
+          for (int j = j0; j < j1; ++j) {
+            const int c = asym[j];
+            chainTiles[c] |= (1ull << tile);
+            if (c != c0) allSame = false;
+          }
+          if (allSame) hasFull[c0] = true;
+        }
+        for (const auto& kv : chainTiles) {
+          if (!hasFull.count(kv.first)) cfMask |= kv.second;
+        }
+      }
+      seer::FL16_CHAIN_FLOOR_MASK = cfMask;
+    }
+#endif
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -1479,6 +1513,9 @@ static int foldMain(int argc, char** argv) {
     }
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+    seer::FL16_CHAIN_FLOOR_MASK = 0u;
+#endif
 #endif
     TRI_PROD8.end();
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
