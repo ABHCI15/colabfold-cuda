@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#if LF_TC5_EF2_GATE_LOCAL
+#include <type_traits>
+#endif
 
 namespace tc5ef2tri {
 
@@ -343,6 +346,16 @@ struct TriIn256Lay {
   static_assert(BYTES == 231936u && BYTES <= 232448u, "TriIn256Lay size");
 };
 
+#if LF_TC5_EF2_GATE_LOCAL
+// Without a t2 store the two AB exchange slots need at most 8192 bytes each.
+struct LocalInLay : TriIn256Lay {
+  static constexpr uint32_t LN = EPI + 2u * 8192u;
+  static constexpr uint32_t BAR = LN + 2048u;
+  static constexpr uint32_t BYTES = BAR + 512u;
+  static_assert(BYTES == 215552u && BYTES <= 232448u, "four-group input shared memory");
+};
+#endif
+
 struct TriIn256Params {
   CUtensorMap mapP;
   CUtensorMap mapW;
@@ -356,15 +369,26 @@ struct TriIn256Params {
   int n, np, T;
 };
 
+#if LF_TC5_EF2_GATE_LOCAL
+template <bool OUT_F8, int RUN_R, bool LOCAL = false>
+#else
 template <bool OUT_F8, int RUN_R>
+#endif
 __global__ void __launch_bounds__(320, 1)
 ef2TriIn_2CtaK(const __grid_constant__ TriIn256Params p) {
 #if LF_TC5EF2TRI_DEV
   static_assert(RUN_R == 64 || RUN_R == 128, "supported RUN_R");
-  using L = TriIn256Lay;
   constexpr int RUNS_PER_CTA = 128 / RUN_R;
   constexpr int AB_GROUPS = 4;
+#if LF_TC5_EF2_GATE_LOCAL
+  using L = std::conditional_t<LOCAL, LocalInLay, TriIn256Lay>;
+  constexpr int GROUPS = LOCAL ? AB_GROUPS : 5;
+#else
+  using L = TriIn256Lay;
   constexpr int GROUPS = 5;
+  constexpr bool LOCAL = false;
+#endif
+  constexpr uint32_t EPI_STEP = (L::LN - L::EPI) / 2u;
 
   extern __shared__ __align__(1024) unsigned char sm[];
   uint64_t* bar   = reinterpret_cast<uint64_t*>(sm + L::BAR);
@@ -533,7 +557,7 @@ ef2TriIn_2CtaK(const __grid_constant__ TriIn256Params p) {
               else           arriveEvenRelaxed(dFree + db);
             }
           }
-          unsigned char* sBuf = sm + L::EPI + (uint32_t)(abStep & 1) * 16384u;
+          unsigned char* sBuf = sm + L::EPI + (uint32_t)(abStep & 1) * EPI_STEP;
           const int chBase = 64 * g + 16 * c4;
 
           if constexpr (OUT_F8) {
@@ -603,8 +627,7 @@ ef2TriIn_2CtaK(const __grid_constant__ TriIn256Params p) {
         }
       }
       epiSync();
-
-      {
+      if constexpr (!LOCAL) {  // dseq already advanced by all four AB groups
         const int db = dseq & 1;
         const bool anyStore = vt0 || vt1;
         constexpr uint32_t SUB_BYTES = OUT_F8 ? 4096u : 8192u;
@@ -654,11 +677,11 @@ ef2TriIn_2CtaK(const __grid_constant__ TriIn256Params p) {
           }
         }
         ++dseq;
+        if (T0) bulkWaitRead<0>();
+        epiSync();
       }
-      if (T0) bulkWaitRead<0>();
-      epiSync();
     }
-    if (T0) bulkWait<0>();
+    if (!LOCAL && T0) bulkWait<0>();
   }
 
   fenceBefore(); __syncthreads(); clusterSync();
@@ -942,6 +965,205 @@ ef2TriOut_2CtaK(const __grid_constant__ TriOut256Params p) {
 #endif
 }
 
+#if LF_TC5_EF2_GATE_LOCAL
+// Both matrices stay resident: a two-CTA MMA takes 128 of the 256 columns from
+// each rank. Reuse A for the two normalized inputs and finally the BF16 result.
+struct LocalLay {
+  static constexpr uint32_t WL = 65536, WO = WL + 65536;
+  static constexpr uint32_t LN = WO + 65536, CN = LN + 2048, BAR = CN + 2048;
+  static constexpr uint32_t BYTES = BAR + 512;
+  static_assert(BYTES == 201216 && BYTES <= 232448, "local triangle shared memory");
+  // One 32-bit word per pair of channels, also for the two packed E4M3 bytes.
+  static constexpr uint32_t ACC = 0, GATE = 256, RES = 384, COLS = 512;
+  static_assert(ACC + 256 == GATE && GATE + 128 == RES && RES + 128 == COLS, "TMEM partition");
+};
+
+#if LF_TC5EF2TRI_DEV
+__device__ __forceinline__ void ld16(uint32_t addr, uint32_t* r) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
+                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15])
+               : "r"(addr));
+}
+__device__ __forceinline__ void st16(uint32_t addr, const uint32_t* r) {
+  asm volatile("tcgen05.st.sync.aligned.32x32b.x16.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16};"
+               :: "r"(addr), "r"(r[0]), "r"(r[1]), "r"(r[2]), "r"(r[3]), "r"(r[4]), "r"(r[5]), "r"(r[6]), "r"(r[7]),
+                  "r"(r[8]), "r"(r[9]), "r"(r[10]), "r"(r[11]), "r"(r[12]), "r"(r[13]), "r"(r[14]), "r"(r[15]) : "memory");
+}
+__device__ __forceinline__ void stWait() { asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); }
+
+// The same descriptors, K order and accumulator reset as the stock fifth group.
+// Wait on both ranks before recycling A. Phases alternate gate (0), output (1).
+__device__ __forceinline__ void localProject(uint32_t tm, uint32_t a, uint32_t w,
+                                              uint64_t* done, int phase) {
+  fenceProxy(); fenceBefore(); __syncthreads(); clusterSync(); fenceAfter();
+  if (!(blockIdx.x & 1) && threadIdx.x == 0) {
+    for (int k = 0; k < 4; ++k) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t off = 16384u * k + 32u * j;
+        mma2(tm, sdesc(a + off, 16, 1024, SW128), sdesc(w + off, 16, 1024, SW128),
+             idesc(256, 256), k + j > 0);
+      }
+    }
+    commit2(done);
+  }
+  barWait(done, phase);
+  fenceAfter();
+}
+#endif
+
+template <bool F8, int R>
+__global__ void __launch_bounds__(128, 1)
+ef2TriLocalOutK(const __grid_constant__ LocalPair p) {
+#if LF_TC5EF2TRI_DEV
+  using L = LocalLay;
+  static_assert(R == 64 || R == 128, "run length");
+  constexpr int RUNS = 128 / R;
+  extern __shared__ __align__(1024) unsigned char sm[];
+  uint64_t* raw = reinterpret_cast<uint64_t*>(sm + L::BAR);
+  uint64_t* done = raw + 1;
+  uint64_t* weights = raw + 2;
+  uint32_t& tmBase = *reinterpret_cast<uint32_t*>(raw + 3);
+  const int row = threadIdx.x, rank = blockIdx.x & 1;
+  float* ln = reinterpret_cast<float*>(sm + L::LN);
+  float* cn = reinterpret_cast<float*>(sm + L::CN);
+  if (row < 32) {
+    asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(su(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+  }
+  if (!row) {
+    barInit(raw, 1); barInit(done, 1); barInit(weights, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  for (int i = row; i < 256; i += 128) {
+    ln[i] = p.lnScale[i]; ln[256 + i] = p.lnOffset[i];
+    cn[i] = p.cnScale[i]; cn[256 + i] = p.cnOffset[i];
+  }
+  fenceProxy(); fenceBefore(); __syncthreads(); clusterSync(); fenceAfter();
+  if (!row) {
+    if (!rank) barExpect(weights, 2u * 131072u);
+    for (int k = 0; k < 4; ++k) {
+      tma3_2cta(sm + L::WL + k * 16384, &p.weights, 64 * k, 128 * rank, 4, weights);
+      tma3_2cta(sm + L::WO + k * 16384, &p.output,  64 * k, 128 * rank, 0, weights);
+    }
+    if (!rank) barWait(weights, 0);
+  }
+  fenceBefore(); __syncthreads(); clusterSync(); fenceAfter();
+  const uint32_t tm = tmBase, base = su(sm);
+  const uint32_t lane0 = tm + ((uint32_t)(row & ~31) << 16);
+  const int across = (p.n + R - 1) / R;
+  const size_t runs = (size_t)p.n * across;
+  const size_t pairs = (runs + 2 * RUNS - 1) / (2 * RUNS);
+  for (size_t cl = blockIdx.x >> 1; cl < pairs; cl += gridDim.x >> 1) {
+    // Every run belongs to one CTA, even when two 64-row runs straddle a line.
+    // Missing partner runs load out of bounds (zeros) and participate in both MMAs.
+    const size_t first = (2 * cl + rank) * RUNS;
+    auto coords = [&](int sub, int& i, int& j) {
+      i = (int)((first + sub) / across);
+      j = (int)((first + sub) % across) * R;
+    };
+    if (!row) {
+      barExpect(raw, 65536);
+      for (int sub = 0; sub < RUNS; ++sub) {
+        int i, j; coords(sub, i, j);
+        for (int k = 0; k < 4; ++k)
+          tma3(sm + k * 16384 + sub * 8192, &p.residual, 64 * k, j, i, raw);
+      }
+    }
+    barWait(raw, 0);
+    // Save each original row before the in-place LN. Each warp retains its own
+    // 32 TMEM lanes throughout. A 32-channel strip takes sixteen TMEM columns.
+#pragma unroll 1
+    for (int c = 0; c < 8; ++c) {
+      uint32_t v[16];
+      const unsigned char* src = sm + (c >> 1) * 16384 + row * 128;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int sw = ((c & 1) * 4 + j) ^ (row & 7);
+        const uint4 z = *reinterpret_cast<const uint4*>(src + sw * 16);
+        v[4*j] = z.x; v[4*j+1] = z.y; v[4*j+2] = z.z; v[4*j+3] = z.w;
+      }
+      st16(lane0 + L::RES + 16 * c, v);
+    }
+    stWait();
+    lnInPlaceF16_256(sm, ln, row);
+    localProject(tm, base, base + L::WL, done, 0);
+
+    // The first MMA has released A. Overlap product ingress with draining the
+    // gate, including precisely the conversion formerly made by the t2 store.
+    if (!row) {
+      barExpect(raw, 65536);
+      for (int sub = 0; sub < RUNS; ++sub) {
+        int i, j; coords(sub, i, j);
+        for (int k = 0; k < 4; ++k)
+          tma3(sm + k * 16384 + sub * 8192, &p.product, j, i, 64 * k, raw);
+      }
+    }
+#pragma unroll 1
+    for (int c = 0; c < 8; ++c) {
+      uint32_t x[32], g[16];
+      ld32(lane0 + 32 * c, x);
+      ldWait();
+#pragma unroll
+      for (int e = 0; e < 16; ++e) {
+        const float a = __uint_as_float(x[2*e]), b = __uint_as_float(x[2*e+1]);
+        if constexpr (F8) g[e] = e4m3x2(a, b);
+        else              g[e] = f16x2(a, b);
+      }
+      st16(lane0 + L::GATE + 16 * c, g);
+    }
+    stWait();
+    barWait(raw, 1);
+    centerNormInPlace256<R>(sm, cn, row);
+    localProject(tm, base, base + L::WO, done, 1);
+
+#pragma unroll 1
+    for (int c = 0; c < 8; ++c) {
+      uint32_t x[32], g[16], z[16];
+      ld32(lane0 + 32 * c, x);
+      ld16(lane0 + L::GATE + 16 * c, g);
+      ld16(lane0 + L::RES + 16 * c, z);
+      ldWait();
+      unsigned char* dst = sm + (c >> 1) * 16384 + row * 128;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        uint32_t o[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int q = 4 * j + e;
+          float2 gf;
+          if constexpr (F8) gf = e4m3x2ToF32((uint16_t)g[q]);
+          else              gf = __half22float2(*reinterpret_cast<const half2*>(&g[q]));
+          const float2 pf = bf2f(z[q]);
+          o[e] = f2bf2(pf.x + __uint_as_float(x[2*q]) * sigmTanh(gf.x),
+                       pf.y + __uint_as_float(x[2*q+1]) * sigmTanh(gf.y));
+        }
+        const int sw = ((c & 1) * 4 + j) ^ (row & 7);
+        *reinterpret_cast<uint4*>(dst + sw * 16) = make_uint4(o[0], o[1], o[2], o[3]);
+      }
+    }
+    fenceProxy(); fenceBefore(); __syncthreads();
+    if (!row) {
+      for (int sub = 0; sub < RUNS; ++sub) {
+        int i, j; coords(sub, i, j);
+        if (i >= p.n) continue;
+        for (int k = 0; k < 4; ++k)
+          tmaStore3(&p.residual, sm + k * 16384 + sub * 8192, 64 * k, j, i);
+        bulkCommit();
+      }
+      bulkWait<0>();
+    }
+    __syncthreads(); clusterSync(); fenceAfter();
+  }
+  if (row < 32)
+    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm));
+#else
+  (void)p;
+#endif
+}
+#endif
+
 inline void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) {
     fprintf(stderr, "tc5ef2tri: %s: %s\n", what, cudaGetErrorString(e));
@@ -961,7 +1183,7 @@ struct RelaxedCaptureGuard {
   ~RelaxedCaptureGuard() { if (active) (void)cudaThreadExchangeStreamCaptureMode(&prev); }
 };
 
-template <bool OUT_F8, int RUN_R>
+template <bool OUT_F8, int RUN_R, bool LOCAL = false>
 inline void launchTriInT(const TriIn256Params& p, int sms, cudaStream_t stream) {
   constexpr int RUNS_PER_CTA = 128 / RUN_R;
   const int nbt = (p.np + RUN_R - 1) / RUN_R;
@@ -974,14 +1196,25 @@ inline void launchTriInT(const TriIn256Params& p, int sms, cudaStream_t stream) 
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(clusters * 2u, 1u, 1u);
   cfg.blockDim = dim3(TRI_IN_NTHR, 1u, 1u);
+#if LF_TC5_EF2_GATE_LOCAL
+  cfg.dynamicSmemBytes = LOCAL ? LocalInLay::BYTES : TriIn256Lay::BYTES;
+#else
   cfg.dynamicSmemBytes = TriIn256Lay::BYTES;
+#endif
   cfg.stream = stream;
   cudaLaunchAttribute la[1];
   la[0].id = cudaLaunchAttributeClusterDimension;
   la[0].val.clusterDim = {2, 1, 1};
   cfg.attrs = la;
   cfg.numAttrs = 1;
-  ck(cudaLaunchKernelEx(&cfg, ef2TriIn_2CtaK<OUT_F8, RUN_R>, p), "ef2TriIn_2CtaK");
+#if LF_TC5_EF2_GATE_LOCAL
+  if constexpr (LOCAL) {
+    ck(cudaLaunchKernelEx(&cfg, ef2TriIn_2CtaK<OUT_F8, RUN_R, true>, p), "ef2TriInLocal");
+  } else
+#endif
+  {
+    ck(cudaLaunchKernelEx(&cfg, ef2TriIn_2CtaK<OUT_F8, RUN_R>, p), "ef2TriIn_2CtaK");
+  }
 }
 
 template <bool T2_F8, int RUN_R>
@@ -1041,6 +1274,71 @@ bool ready() {
   cached = on;
   return on == 1;
 }
+
+#if LF_TC5_EF2_GATE_LOCAL
+template <bool F8, int R>
+static bool configureLocal() {
+  return setSmem(ef2TriIn_2CtaK<F8, R, true>, LocalInLay::BYTES) &&
+         setSmem(ef2TriLocalOutK<F8, R>, LocalLay::BYTES);
+}
+
+bool localReady() {
+  if (!ready()) return false;  // same device, native image and maximum SMEM checks
+  static thread_local int configured = -1;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  if (dev == configured) return true;
+  int cluster = 0;
+  if (cudaDeviceGetAttribute(&cluster, cudaDevAttrClusterLaunch, dev) != cudaSuccess || !cluster ||
+      !configureLocal<true, 64>() || !configureLocal<true, 128>() ||
+      !configureLocal<false, 64>() || !configureLocal<false, 128>()) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  configured = dev;
+  return true;
+}
+
+void localIn(const LocalPair& p) {
+  TriIn256Params in{p.input, p.weights, {}, p.mask, p.lnScale, p.lnOffset, p.a, p.b,
+                    (size_t)p.np * p.np, p.n, p.np, p.transpose};
+  if (p.f8) {
+    if (p.n < 600) launchTriInT<true, 64, true>(in, p.sms, p.stream);
+    else           launchTriInT<true, 128, true>(in, p.sms, p.stream);
+  } else {
+    if (p.n < 600) launchTriInT<false, 64, true>(in, p.sms, p.stream);
+    else           launchTriInT<false, 128, true>(in, p.sms, p.stream);
+  }
+}
+
+template <bool F8, int R>
+static void launchLocalOut(const LocalPair& p) {
+  constexpr int step = 2 * (128 / R);
+  const size_t runs = (size_t)p.n * ((p.n + R - 1) / R);
+  const unsigned clusters = (unsigned)std::min<size_t>((runs + step - 1) / step, p.sms / 2);
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeClusterDimension;
+  attr.val.clusterDim = {2, 1, 1};
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(2 * clusters);
+  cfg.blockDim = dim3(128);
+  cfg.dynamicSmemBytes = LocalLay::BYTES;
+  cfg.stream = p.stream;
+  cfg.attrs = &attr;
+  cfg.numAttrs = 1;
+  ck(cudaLaunchKernelEx(&cfg, ef2TriLocalOutK<F8, R>, p), "ef2TriLocalOutK");
+}
+
+void localOut(const LocalPair& p) {
+  if (p.f8) {
+    if (p.n < 600) launchLocalOut<true, 64>(p);
+    else           launchLocalOut<true, 128>(p);
+  } else {
+    if (p.n < 600) launchLocalOut<false, 64>(p);
+    else           launchLocalOut<false, 128>(p);
+  }
+}
+#endif
 
 void packTriInWLaunch(const half* wp, const half* wgate, const half* wl, half* out, cudaStream_t stream) {
   if (!wp || !wgate || !wl || !out) return;

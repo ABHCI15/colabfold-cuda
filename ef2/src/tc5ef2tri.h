@@ -8,6 +8,10 @@
 #define LF_TC5_EF2_TRI 1
 #endif
 
+#ifndef LF_TC5_EF2_GATE_LOCAL
+#define LF_TC5_EF2_GATE_LOCAL 0
+#endif
+
 #if LF_TC5_EF2_TRI
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -38,6 +42,21 @@ bool triOutLaunch(bool t2F8, bool useR64,
                   const CUtensorMap& mapP, const CUtensorMap& mapT2,
                   const float* cnScale, const float* cnOffset,
                   int L, int sms, cudaStream_t stream);
+
+#if LF_TC5_EF2_GATE_LOCAL
+// Both launches consume the same fully validated plan. No fallible dispatch after localIn.
+struct LocalPair {
+  CUtensorMap input, weights, product, output, residual;
+  const float *mask, *lnScale, *lnOffset, *cnScale, *cnOffset;
+  void *a, *b;
+  int n, np, sms;
+  bool f8, transpose;
+  cudaStream_t stream;
+};
+bool localReady();
+void localIn(const LocalPair& p);
+void localOut(const LocalPair& p);
+#endif
 
 }  // namespace tc5ef2tri
 #endif  // LF_TC5_EF2_TRI

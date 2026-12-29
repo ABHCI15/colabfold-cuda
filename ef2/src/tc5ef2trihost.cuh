@@ -15,6 +15,10 @@
 #include <tuple>
 #include <vector>
 
+#if LF_TC5_EF2_GATE_LOCAL
+extern bool EF2_SPLIT;  // defined in diffusion.cuh, including the single-rank split
+#endif
+
 namespace tc5ef2tri {
 
 inline int devSms() {
@@ -130,6 +134,103 @@ inline const half* weightWoutPacked(const std::string& Tn, const half* wout) {
   made[key] = d;
   return d;
 }
+
+#if LF_TC5_EF2_GATE_LOCAL
+// Reject overlapping spans, including partial aliases. The contraction sees only A, B and
+// product. In particular it cannot destroy the pre-update rows needed by the second LN.
+inline bool localBuffers(const LocalPair& p, const void* pair, const half* wi, const half* wo,
+                         const void* prod) {
+  const size_t rows = (size_t)p.n * p.n, plane = (size_t)p.np * p.np;
+  const size_t ab = plane * 256 * (p.f8 ? 1 : 2);
+  struct Span { const void* ptr; size_t bytes; };
+  const Span spans[] = {{pair, rows * 512}, {p.a, ab}, {p.b, ab}, {prod, plane * 512},
+                        {wi, 5 * 131072}, {wo, 131072}, {p.lnScale, 1024}, {p.lnOffset, 1024},
+                        {p.cnScale, 1024}, {p.cnOffset, 1024}, {p.mask, rows * 4}};
+  for (int i = 0; i < (p.mask ? 11 : 10); ++i) {
+    const uintptr_t start = (uintptr_t)spans[i].ptr;
+    if (!start || (start & (i < 6 ? 15u : 3u)) || start > UINTPTR_MAX - spans[i].bytes) return false;
+    for (int j = 0; j < i && j < 4; ++j) {
+      const uintptr_t other = (uintptr_t)spans[j].ptr;
+      if (start < other + spans[j].bytes && other < start + spans[i].bytes) return false;
+    }
+  }
+  return true;
+}
+
+inline bool runLocalPair(bool f8, bool outgoing, const std::string& Tn, float* pair,
+                         const float* mask, int L, int Lp, int C) {
+  // Bound the persistent input kernel's signed phase counters as well as the byte products.
+  const int pad = f8 || L >= 640 ? 16 : 8;
+  if (!PAIR16 || C != 256 || !pair || L <= 0 || L > 65536 || Lp != (L + pad - 1) / pad * pad)
+    return false;
+  cudaStreamCaptureStatus status{};
+  if (cudaStreamIsCapturing(STREAM, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone)
+    return false;  // no first probe, pack, plan or scratch growth during capture
+  if (!localReady()) return false;
+  LocalPair p{};
+  p.sms = devSms();
+  if (p.sms < 2) return false;
+  p.n = L; p.np = Lp; p.f8 = f8; p.transpose = f8 && !outgoing;
+  p.mask = mask; p.stream = STREAM;
+  auto shape = [&](const char* name, int width = 0) {
+    const std::string key = "f/" + Tn + name;
+    return M.has(key) && M.len(key) == 256u * (width ? width : 1) &&
+           M.meta(key + "#r", 0) == (width ? 2 : 1) && M.meta(key + "#0", 0) == 256 &&
+           (!width || M.meta(key + "#1", 0) == width);
+  };
+  if (!shape("projection", 512) || !shape("gate", 512) || !shape("gatingLinear", 256) ||
+      !shape("outputProjection", 256) || !shape("leftNormInputScale") || !shape("leftNormInputOffset") ||
+      !shape("centerNormScale") || !shape("centerNormOffset")) return false;
+  const half *wp = Fh(Tn + "projection"), *wg = Fh(Tn + "gate");
+  const half *wl = Fh(Tn + "gatingLinear"), *wout = Fh(Tn + "outputProjection");
+  if (!wp || !wg || !wl || !wout || (((uintptr_t)wp | (uintptr_t)wg | (uintptr_t)wl | (uintptr_t)wout) & 1))
+    return false;
+  p.lnScale = F(Tn + "leftNormInputScale"); p.lnOffset = F(Tn + "leftNormInputOffset");
+  p.cnScale = F(Tn + "centerNormScale"); p.cnOffset = F(Tn + "centerNormOffset");
+  const half* wi = weightTriInPacked(Tn, wp, wg, wl);
+  const half* wo = weightWoutPacked(Tn, wout);
+  if (!wi || !wo) return false;
+
+  const size_t plane = (size_t)Lp * Lp;
+  if (f8) {
+    p.a = scratch<__nv_fp8_e4m3>("ftri.a8", plane * C, false);
+    p.b = scratch<__nv_fp8_e4m3>("ftri.b8", plane * C, false);
+  } else {
+    p.a = scratch<__nv_bfloat16>("ftri.a", plane * C, false);
+    p.b = scratch<__nv_bfloat16>("ftri.b", plane * C, false);
+  }
+  auto* prod = scratch<__nv_bfloat16>("ftri.prod", plane * C, false);
+  if (!localBuffers(p, pair, wi, wo, prod)) return false;
+
+  const uint32_t r = L < 600 ? 64u : 128u;
+  const uint64_t n = L, np = Lp;
+  // Only the incoming F8 input is transposed. The fifth weight group and the output
+  // always act on the original (i,j) row, with no mask on the output gate.
+  if (!tryMap3L2(p.input, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {256, n, n},
+                 {p.transpose ? n * 512 : 512, p.transpose ? 512 : n * 512}, {64, r, 1},
+                 CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE) ||
+      !tryMap3L2(p.weights, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wi, {256, 256, 5}, {512, 131072},
+                 {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !tryMap3L2(p.product, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {n, n, 256}, {np * 2, plane * 2},
+                 {r, 1, 64}, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE) ||
+      !tryMap3L2(p.output, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wo, {256, 256, 1}, {512, 131072},
+                 {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !tryMap3L2(p.residual, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {256, n, n}, {512, n * 512},
+                 {64, r, 1}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE))
+    return false;
+
+  // Commit both launches. From here a launch error is fatal, never a retry with stale t2.
+  localIn(p);
+  if (f8) {
+    triContractTN(Lp, plane, C, 1.f, outgoing ? p.a : p.b, outgoing ? p.b : p.a, prod, true);
+  } else {
+    triContractBf16(outgoing, Lp, plane, C, 1.f, static_cast<__nv_bfloat16*>(p.a),
+                    static_cast<__nv_bfloat16*>(p.b), prod, true);
+  }
+  localOut(p);
+  return true;
+}
+#endif
 
 inline bool runTriIn(bool outF8, const std::string& Tn, const float* pair, const float* mask,
                      const float* lnScale, const float* lnOffset, void* aOut, void* bOut, void* t2Out,

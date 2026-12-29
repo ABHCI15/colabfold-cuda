@@ -446,6 +446,15 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
   // (...and the FP8 path below has a gate of its own, e4m3: it returns on every route and read no t2, 512 bytes a pair of tokens held for
   // nothing - KITE's find)
   const bool f8Gated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && fp8Tensor();
+#if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI && LF_TC5_EF2_GATE_LOCAL
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+    // Only the whole-plane path. Blocked triangles and row shards have different owners.
+    if (!EF2_SPLIT && !tri90::use(L) &&
+        tc5ef2tri::runLocalPair(f8Gated, outgoing, Tn, pair, mask == tri90::ONES_MASK ? nullptr : mask,
+                                L, f8Gated ? (L + 15) / 16 * 16 : Lp, C))
+      return false;  // the transition is still separate
+  }
+#endif
   half* t2 = hopGated || f8Gated ? nullptr : scratch<half>("ftri.t2", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
