@@ -3409,7 +3409,7 @@ Below 8.0 the library has no native bf16 contraction for the shape the triangle 
 an fp32 emulation. On a V100 that kernel runs at 3.3 TFLOP/s where a native f16 kernel on the same shape runs at 26.7,
 and it is a tenth of a short fold's GPU time and a quarter of a long one's.
 
-On this branch `LF_TRI_F16_AB=1` selects FP16 in the fused 128-channel path on a V100 when the job can retry.
+`LF_TRI_F16_AB` (1 by default) selects FP16 in the fused 128-channel path on a V100 when the job can retry.
 The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536, so
 `triFusedFits<half>()` excludes it. Ampere and newer cards keep bf16.
 The product follows the operands because bf16 beside f16
