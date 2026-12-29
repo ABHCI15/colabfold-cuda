@@ -3186,7 +3186,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   (void)oHTransposed; (void)oHOutW;
 #endif
 
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE && (LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
   const bool useHalfMoe = (!EXACT && !dense && !preH && ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE));
 #else
   constexpr bool useHalfMoe = false;
@@ -3288,7 +3288,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
         }
       }
     } else {
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE && (LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
       if (useHalfMoe) {
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {
