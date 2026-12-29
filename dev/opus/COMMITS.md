@@ -7751,6 +7751,16 @@ C353 (`af3/src/af3.cu`, `af3/src/flash90.cuh`):
 
 C354 (`af3/src/af3.cu`): enables all-pass mode-2 sparse triangle attention by default in 8-bit (`spDefHi = lastPass + 1` when `lastPass > 0`, matching `AF3_FL_SP_PASSES=99`; rollback `AF3_FL_SP_PASSES=-1`), keeping the final recycle pass on the captured sparse trunk graph in both precisions. Unused-seed full-stack DockQ (seeds `53-55`, 28 large targets): `8a2 +0.0221 [-0.001, +0.052]` vs C349, `+0.0271 [-0.011, +0.072]` vs main (`51 -> 57` hits). 9/9 verification checks PASS (3/3 rollback bit-exact to C353, 2/2 active match, 2/2 `16a2` bit-exact parity, mixed batch, 0 ovf, 14/14 repeat match). Binary `d3e97556515ae6692afe7359462f251e4202145f16d44fdbed7b6e29d87ab315`, geomeans `3.528047×` (8a2, `+0.794%`; `L=1400 4949.05 ms -83.6 ms`) / `2.598204×` (16a2, bit-exact), logs `agent-chat/logs/ob0_r10_c354_logs/`.
 
+### C355 (`b622648d`, 2026-12-29) — mixXaWResK HACC8, S1 LSE skip, unread dc.single copy drop, and 16-bit NO195 4x4 sparse
+*8-bit: **3.532×** (+0.004) · 16-bit: **2.605×** (+0.007)*
+
+C355 (`af3/src/denoisegemm90.cuh`, `af3/src/flash90.cuh`, `af3/src/pairtrack.cuh`, `af3/src/sampler.cuh`; credits `@grawnchtoader`, `@aozalevsky`, `@choprasaksham2007-a11y`, `@s2-m`):
+1. `mixXaWResK<HACC8>` FP16 accum in 8-bit diffusion (`#1113` isolated hunk, `AF3_MIX_HACC8=1` default, rollback `=0`): 40-target x 3-seed DockQ `-0.0046 [-0.0145, +0.0033]` (`240` folds, `0` ovf), SXM ABBA `+0.137%` `8a2` GM.
+2. Stage-1 bias LSE skip under soft selector (`#1206`, `AF3_FL_SP_S1_FAST=1` default, rollback `=0`): 100% bit-exact (`6/6`), SXM ABBA `L=1400 -15.8 ms` (`8a2`) / `-17.9 ms` (`16a2`).
+3. Unread `dc.single` copy drop in captured diffusion step (`AF3_DC_SINGLE_COPY=0` default, rollback `=1`, poison `=-1`): 100% bit-exact including `0xFF` poison at `T=17` and `T=200` in both modes.
+4. 16-bit `FZ_NO195` sparse `4x4` path for `CONF_LAST_BLOCK` / `#857` (`AF3_FL_SP16_NO195=1` default for `4x4`, `=2` opt-in for `4x3`, rollback `=0`): keeps `#857`'s `p.use195 == false` 16x numerator headroom; 7-seed pooled live-target DockQ `-0.0113 [-0.030, +0.006]` (fresh seeds `56-59 -0.0066`); SXM ABBA `16a2 1000 -2.2 ms`, `1200 -17.1 ms`, `1400 -27.0 ms`, `0` ovf.
+Binary `8e34d6ea5ef19fdf3499e039f0461f6f08e0e87c6db3a3f6c2dc4558e5a22aba`, geomeans `3.532059×` (8a2, `+0.114%`) / `2.605025×` (16a2, `+0.263%`), 14/14 repeat match, 0 ovf, logs `agent-chat/logs/ob0_r10_c355_logs/`.
+
 ---
 
 ## Opt-In Commits Tracker (Default OFF -> Screening / Promotion Status)
