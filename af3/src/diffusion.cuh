@@ -6168,7 +6168,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     //  with x8+xSc fused into gatedAddAdaLnSamplesK/VecK; AF3_DT_QKV8=1 global-scale e4m3 diagnostic)
     bool nr8 = false, qkv8 = false, qkvHyb = false, qkvAllE8 = false; uint8_t *nrTn8 = nullptr, *x8 = nullptr; float* xSc = nullptr;
     // A single choice for fused rows, fallback rows and both packed-weight caches.
+#if LF_MOL1_DIFF && !defined(LF_EF2_BUILD)
+    // (Mol-1: only at the lengths the byte attention takes. Alone the rotation costs 1.5% of the diffusion at 200 and 400 tokens)
+    const bool qkvHad = qkvHad256On() && (!tokw8::MODEL_ON || tokw8::takesTokens(n, tri90::smCount()));
+#else
     const bool qkvHad = qkvHad256On();
+#endif
     const float qkv8Sc = []() { static const float s = 16.f; return s; }();
     bool kqNorm = hasW(B + ".queryLayerNormScale");
     // helixfold3 rotates q (its bias in) and k by the token's index (colabfold-jax SEQ_INDEX_ROPE), in the f16 [q | k | v | g] rows
