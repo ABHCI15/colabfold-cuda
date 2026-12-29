@@ -10,6 +10,7 @@
 #include "trimul_mx_rhad64.cuh"
 #include "trimul_pure32_i8.h"
 #include "mx8tri12host.cuh"
+#include "triprod8w_host.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -792,7 +793,7 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
          ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
 }
 #endif
-inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
+inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1, int Lw = 0) {
 #if LF_MX8TRI_LIVE_SM12
   const int batch = (prodLim >= 0 && prodLim < C) ? prodLim : C;
 #else
@@ -813,16 +814,17 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   }
   if (!capturingNow()) fp8LtHold();
 #if LF_MX8TRI_LIVE_SM12
-#if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
-  mx8tri12::warm();
-#endif
   if (batch <= 0) return;
 #endif
   if (tc8::contract(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, L)) return;
-#if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
-#if !LF_MX8TRI_LIVE_SM12
-  mx8tri12::warm();
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+  if (triprod8w::tryLaunchBf16(np, ldA, csA, ldC, csC, np, Lw ? Lw : L, batch, batch, alpha, a, b, p, STREAM)) {
+    CK(cudaGetLastError());
+    return;
+  }
 #endif
+#if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
+  mx8tri12::warm();
   if (mx8tri12::launch(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, STREAM)) {
     CK(cudaGetLastError());
     return;
@@ -836,8 +838,8 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 #endif
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, batch);
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
-  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L, prodLim);
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1, int Lw = 0) {
+  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L, prodLim, Lw);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p,
                            cudaDataType ct = CUDA_R_8F_E4M3, const float* dScalePtr = nullptr) {
