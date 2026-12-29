@@ -354,6 +354,9 @@ class FastccNvccTests(unittest.TestCase):
             ("same-line block comment", '/* c */ #include "hidden.h"\n'),
             ("multi-line block comment", '/* line1\nline2 */ #include "hidden.h"\n'),
             ("digraph %:include", '%:include "hidden.h"\n'),
+            ("comment between # and include", '#/* c */include "hidden.h"\n'),
+            ("multiline comment between # and include", '# /* line1\nline2 */ include "hidden.h"\n'),
+            ("comment between %: and include", '%:/* c */include "hidden.h"\n'),
         ):
             src = self.src.parent / "tricky.cu"
             src.write_text(snippet + "int f() { return V; }\n", encoding="utf-8")
@@ -386,6 +389,21 @@ class FastccNvccTests(unittest.TestCase):
             self.assertEqual((k2, c2), ("exit", 0))
             self.assertEqual(len(calls2), 1, "sibling tree external path define falsely hit other tree's cache")
             self.assertIn("fastcc compiled", log2)
+
+            # Left-side suffix collision: `/backup` + realpath(tree_a) vs `/backup` + realpath(tree_b) must NOT collide.
+            suf_a = "/backup" + os.path.realpath(str(tree_a))
+            suf_b = "/backup" + os.path.realpath(str(tree_b))
+            self.tree = tree_a
+            k3, c3, log3, calls3 = self._run_wrapper(["-c", str(tree_a / "u.cu"), f"-DP={suf_a}", "-o", str(out_a)])
+            self.assertEqual((k3, c3), ("exit", 0))
+            self.assertEqual(len(calls3), 1)
+            self.assertIn("fastcc compiled", log3)
+
+            self.tree = tree_b
+            k4, c4, log4, calls4 = self._run_wrapper(["-c", str(tree_b / "u.cu"), f"-DP={suf_b}", "-o", str(out_b)])
+            self.assertEqual((k4, c4), ("exit", 0))
+            self.assertEqual(len(calls4), 1, "left-side suffix path define falsely hit other tree's cache")
+            self.assertIn("fastcc compiled", log4)
         finally:
             self.tree = old_tree
 
