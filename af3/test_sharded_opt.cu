@@ -1,7 +1,9 @@
-// Parity, edge-case, leak-free memcheck, and RTX 4090 benchmark test for af3/src/sharded.cuh optimizations:
+// Parity, edge-case, leak-free memcheck, and single/multi-GPU benchmark test for af3/src/sharded.cuh optimizations:
 //   1. In-place 1-byte FP8 plane transpose (launchTransposePlanesF8Inplace) + direct sh::triangleOn<F8>(incoming=true)
 //   2. Overlapped sh::columnAttentionRing (side-stream chunk prefetch xS + finished sub-chunk push pushS)
 // Build: nvcc -O2 -std=c++17 --default-stream per-thread -arch=sm_<cc> -I. af3/test_sharded_opt.cu af3/src/fp8pair.cu af3/src/glu90_wide.cu -lcublas -lcublasLt -o /tmp/test_af3_sharded
+// Run single-GPU (default): /tmp/test_af3_sharded
+// Run multi-GPU (e.g. WORLD=2): /tmp/test_af3_sharded --gpus=2
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -52,7 +54,7 @@ static void columnAttentionRingSerialRef(const mg::Shared& z, const float* mask,
     if (rowsHere) sh::pushTransposeChunkK<<<blocks((size_t)mg::WORLD * Pmax * rowsHere * vecs), 256, 0, STREAM>>>(
       sh::peerSlabs(sl, n), (const uint4*)z.local, n, lo, rowsHere, vecs, k, XC, Pmax, mg::RANK, true);
     mg::fence();
-    const int j0 = k * P, cols = std::min(P, rowsHere - j0);
+    const int j0 = k * P, cols = std::max(0, std::min(P, rowsHere - j0));
     float* sbase = sh::baseOf(sl.local, lo + j0, n, C);
     for (int c0 = 0; c0 < cols; c0 += (int)R) {
       const size_t r0 = (size_t)(lo + j0 + c0), rows = std::min<size_t>(R, cols - c0), prs = rows * n;
@@ -89,12 +91,14 @@ template <class Fn>
 static float timeMs(Fn&& fn, int warm = 3, int iters = 10) {
   for (int i = 0; i < warm; ++i) fn();
   CK(cudaStreamSynchronize(STREAM));
+  mg::barrier();
   cudaEvent_t a, b;
   CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
   CK(cudaEventRecord(a, STREAM));
   for (int i = 0; i < iters; ++i) fn();
   CK(cudaEventRecord(b, STREAM));
   CK(cudaEventSynchronize(b));
+  mg::barrier();
   float ms = 0.f;
   CK(cudaEventElapsedTime(&ms, a, b));
   CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b));
@@ -124,24 +128,26 @@ static void commitSegment(const std::vector<float>& blob,
 }
 
 static void resetModelState() {
-  mg::release({ "sh." }, mg::FINAL);
+  mg::release({ "sh." }, mg::FREE);
   forgetDerivedWeights();
   releaseScratch();
   for (auto& s : M.segs) { if (s.device) { CK(lfFree(s.device)); s.device = nullptr; } }
   M.segs.clear(); M.index.clear(); WF.clear(); WH.clear(); CONCAT.clear(); WLEN.clear();
 }
 
-int main() {
+int main(int argc, char** argv) {
+  const int world = mg::gpusArg(argc, argv);
+  if (world > 1) mg::launch(world);
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
-  printf("GPU cc=%d.%d fp8Tensor=%d\n", ccOf() / 10, ccOf() % 10, fp8Tensor() ? 1 : 0);
+  printf("GPU world=%d cc=%d.%d fp8Tensor=%d\n", mg::WORLD, ccOf() / 10, ccOf() % 10, fp8Tensor() ? 1 : 0);
 
   std::mt19937 rng(2026);
   bool ok = true;
 
   // 1. In-place 1-byte FP8 plane transpose bit-exactness across edge cases (aligned4, scalar fallback,
-  //    unaligned pointer, gc=0, gridDim.z > 65535 grid-stride loop) + RTX 4090 timing
-  {
+  //    unaligned pointer, gc=0, gridDim.z > 65535 grid-stride loop) + single-GPU timing
+  if (mg::WORLD == 1) {
     struct Case { int np; int gc; bool dual; int byteOff; };
     Case cases[] = {
       {0, 4, true, 0}, {1, 4, true, 0}, {16, 0, true, 0},
@@ -211,22 +217,32 @@ int main() {
              tPair2Tr, tF8Tr, tPair2Tr / tF8Tr);
       PAIR16 = false;
       CK(cudaFree(dA)); CK(cudaFree(dB));
-      mg::release({ "sh.bench" }, mg::FINAL);
+      mg::release({ "sh.bench" }, mg::FREE);
     }
   }
 
   // 2. End-to-end sh::triangleOn<__nv_fp8_e4m3>(incoming=true) vs transpose -> outgoing -> transpose AND BF16 incoming
-  if (fp8Tensor()) {
+  if (mg::minOverRanks(fp8Tensor() ? 1 : 0) == 1) {
     std::normal_distribution<float> dist(0.f, 1.f);
     struct TriCase { int n; int C; bool divide; bool useMask; bool bench; };
-    TriCase tcases[] = {
-      {128, 128, false, false, false},
-      {144, 128, true,  true,  false},  // non-multiple of 32 + partial symmetric pair mask
-      {140, 128, false, false, false},  // n < np (padded rows/cols)
-      {512, 128, false, false, true},
-      {144, 256, true,  true,  false},
-      {512, 256, false, false, true},
-    };
+    std::vector<TriCase> tcases;
+    if (mg::WORLD == 1) {
+      tcases = {
+        {128, 128, false, false, false},
+        {144, 128, true,  true,  false},  // non-multiple of 32 + partial symmetric pair mask
+        {140, 128, false, false, false},  // n < np (padded rows/cols)
+        {512, 128, false, false, true},
+        {144, 256, true,  true,  false},
+        {512, 256, false, false, true},
+      };
+    } else {
+      tcases = {
+        {512,  128, false, false, true},
+        {1025, 128, false, false, true},
+        {1441, 128, true,  true,  true},  // unequal 16-row rank split (WORLD=2: 736/705) + mask
+        {512,  256, false, false, true},
+      };
+    }
     for (const auto& tc : tcases) {
       const int n = tc.n, C = tc.C;
       const std::string pre = "tri_c" + std::to_string(C) + "_n" + std::to_string(n);
@@ -243,9 +259,14 @@ int main() {
       addWeight(blob, entries, pre + ".outputProjection",    (size_t)C * C,     rng, ws);
       commitSegment(blob, entries);
 
-      const size_t elems = (size_t)n * n * C;
-      std::vector<P16> hZ(elems);
-      for (size_t i = 0; i < elems; ++i) hZ[i] = f1p(dist(rng) * 0.5f);
+      int lo, hi; sh::rowsOf(n, mg::RANK, lo, hi);
+      const int rowsHere = sh::storedRows(n, mg::RANK);
+      const size_t maxElems = (size_t)sh::maxStored(n) * n * C;
+      const size_t localElems = (size_t)rowsHere * n * C;
+      std::vector<P16> hZ((size_t)n * n * C);
+      for (size_t i = 0; i < hZ.size(); ++i) hZ[i] = f1p(dist(rng) * 0.5f);
+      const P16* hSlice = localElems ? (hZ.data() + (size_t)lo * n * C) : nullptr;
+
       float* dMask = nullptr;
       if (tc.useMask) {
         std::vector<float> hTok(n, 1.f);
@@ -256,13 +277,19 @@ int main() {
       }
 
       PAIR16 = true;
-      mg::Shared& zDirect = mg::shared("sh.td", elems * 2);
-      mg::Shared& zRef    = mg::shared("sh.tr", elems * 2);
-      mg::Shared& zT      = mg::shared("sh.tzT", elems * 2);
-      mg::Shared& zBf16   = mg::shared("sh.tbf", elems * 2);
-      CK(cudaMemcpy(zDirect.local, hZ.data(), elems * 2, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(zRef.local,    hZ.data(), elems * 2, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(zBf16.local,   hZ.data(), elems * 2, cudaMemcpyHostToDevice));
+      mg::Shared& zDirect = mg::shared("sh.td", maxElems * 2);
+      mg::Shared& zRef    = mg::shared("sh.tr", maxElems * 2);
+      mg::Shared& zT      = mg::shared("sh.tzT", maxElems * 2);
+      mg::Shared& zBf16   = mg::shared("sh.tbf", maxElems * 2);
+      CK(cudaMemset(zDirect.local, 0, maxElems * 2));
+      CK(cudaMemset(zRef.local,    0, maxElems * 2));
+      CK(cudaMemset(zBf16.local,   0, maxElems * 2));
+      if (localElems) {
+        CK(cudaMemcpy(zDirect.local, hSlice, localElems * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(zRef.local,    hSlice, localElems * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(zBf16.local,   hSlice, localElems * 2, cudaMemcpyHostToDevice));
+      }
+      mg::barrier();
 
       // Direct FP8 incoming (no z^T transpose)
       sh::triangleOn<__nv_fp8_e4m3>(zDirect, dMask, n, C, pre, tc.divide, /*incoming=*/true);
@@ -277,15 +304,22 @@ int main() {
       CK(cudaGetLastError());
       CK(cudaStreamSynchronize(STREAM));
 
-      std::vector<P16> oDirect(elems), oRef(elems), oBf16(elems);
-      CK(cudaMemcpy(oDirect.data(), zDirect.local, elems * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(oRef.data(),    zRef.local,    elems * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(oBf16.data(),   zBf16.local,   elems * 2, cudaMemcpyDeviceToHost));
+      std::vector<P16> oDirect(localElems), oRef(localElems), oBf16(localElems);
+      if (localElems) {
+        CK(cudaMemcpy(oDirect.data(), zDirect.local, localElems * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(oRef.data(),    zRef.local,    localElems * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(oBf16.data(),   zBf16.local,   localElems * 2, cudaMemcpyDeviceToHost));
+      }
 
       float mxRef = 0.f, mxBf = 0.f; bool finRef = true, finBf = true;
-      double rVsOldF8 = relRmsP16(oRef, oDirect, mxRef, finRef);
-      double rVsBf16  = relRmsP16(oBf16, oDirect, mxBf, finBf);
-      bool pass = finRef && finBf && rVsOldF8 < 2e-3 && rVsBf16 < 3e-2;
+      double rVsOldF8 = localElems ? relRmsP16(oRef, oDirect, mxRef, finRef) : 0.0;
+      double rVsBf16  = localElems ? relRmsP16(oBf16, oDirect, mxBf, finBf) : 0.0;
+      bool passLocal = finRef && finBf && rVsOldF8 < 2e-3 && rVsBf16 < 3e-2;
+      if (!passLocal) {
+        fprintf(stderr, "rank %d triangleOn<F8> FAIL n=%d C=%d finRef=%d finBf=%d rOld=%.2e rBf16=%.2e\n",
+                mg::RANK, n, C, finRef ? 1 : 0, finBf ? 1 : 0, rVsOldF8, rVsBf16);
+      }
+      bool pass = (mg::minOverRanks(passLocal ? 1 : 0) == 1);
       if (tc.bench) {
         float tOld = timeMs([&] {
           sh::transpose(zRef, zT, n, C);
@@ -295,11 +329,11 @@ int main() {
         float tNew = timeMs([&] {
           sh::triangleOn<__nv_fp8_e4m3>(zDirect, dMask, n, C, pre, tc.divide, true);
         }, 3, 15);
-        printf("triangleOn<F8> in n=%-4d C=%-3d div=%d m=%d rOld=%.2e rBf16=%.2e ok=%d  %.3f -> %.3f ms (%.2fx)\n",
-               n, C, tc.divide ? 1 : 0, tc.useMask ? 1 : 0, rVsOldF8, rVsBf16, pass ? 1 : 0, tOld, tNew, tOld / tNew);
+        printf("triangleOn<F8> in world=%d n=%-4d C=%-3d div=%d m=%d rOld=%.2e rBf16=%.2e ok=%d  %.3f -> %.3f ms (%.2fx)\n",
+               mg::WORLD, n, C, tc.divide ? 1 : 0, tc.useMask ? 1 : 0, rVsOldF8, rVsBf16, pass ? 1 : 0, tOld, tNew, tOld / tNew);
       } else {
-        printf("triangleOn<F8> in n=%-4d C=%-3d div=%d m=%d rOld=%.2e rBf16=%.2e ok=%d\n",
-               n, C, tc.divide ? 1 : 0, tc.useMask ? 1 : 0, rVsOldF8, rVsBf16, pass ? 1 : 0);
+        printf("triangleOn<F8> in world=%d n=%-4d C=%-3d div=%d m=%d rOld=%.2e rBf16=%.2e ok=%d\n",
+               mg::WORLD, n, C, tc.divide ? 1 : 0, tc.useMask ? 1 : 0, rVsOldF8, rVsBf16, pass ? 1 : 0);
       }
       ok &= pass;
 
@@ -310,17 +344,27 @@ int main() {
   }
 
   // 3. End-to-end overlapped sh::columnAttentionRing vs serial reference (strict bitEq, n < XC empty chunks,
-  //    masked flashGrid<half> path, back-to-back multi-call parity, and multi-subchunk c0 overlap)
+  //    masked flashGrid<half> path, back-to-back multi-call parity, multi-subchunk ev(1) pushS overlap, and
+  //    WORLD=2 unequal rank event counts at common mg::fence())
   {
     std::normal_distribution<float> dist(0.f, 1.f);
     struct RingCase { int n; bool swap; bool useMask; int calls; bool bench; };
-    RingCase rcases[] = {
-      {5,    false, false, 2, false},  // n < XC=8: cols==0 / pushes==0 chunks + back-to-back calls
-      {64,   false, true,  2, false},  // MASK_ALL_ONES=false + non-null mask (flashGrid<half> path) + back-to-back calls
-      {137,  true,  false, 2, false},  // non-multiple of 8/16, unequal XC chunks + back-to-back calls
-      {512,  false, false, 1, true},
-      {1024, true,  false, 1, true},   // P=128 > R=64 -> multi-subchunk c0 overlap on pushS
-    };
+    std::vector<RingCase> rcases;
+    if (mg::WORLD == 1) {
+      rcases = {
+        {5,    false, false, 2, false},  // n < XC=8: cols==0 / pushes==0 chunks + back-to-back calls
+        {64,   false, true,  2, false},  // MASK_ALL_ONES=false + non-null mask (flashGrid<half> path) + back-to-back calls
+        {137,  true,  false, 2, false},  // non-multiple of 8/16, unequal XC chunks + back-to-back calls
+        {512,  false, false, 1, true},
+        {1025, true,  false, 2, true},   // P=129 > R=127 (CHUNK in elems): pushes=[2,2,2,2,2,2,2,1] -> ev(1) + pushS overlap + 1-push tail
+      };
+    } else {
+      rcases = {
+        {137,  true,  false, 2, false},  // odd n, unequal chunks, back-to-back
+        {1025, true,  false, 2, true},   // multi-GPU back-to-back + timing
+        {1441, true,  false, 2, true},   // WORLD=2: 736/705 split -> rank 0 P=92 (90+2, 2 pushes), rank 1 P=89 (1 push) -> unequal events at common fence
+      };
+    }
     const int C = 128, heads = 4, D = 32, Wd = heads * D, factor = 4, I = C * factor;
     for (const auto& tc : rcases) {
       const int n = tc.n;
@@ -343,9 +387,24 @@ int main() {
       addWeight(blob, entries, tpre + ".transition2",          (size_t)I * C,     rng, 1.f / sqrtf((float)I));
       commitSegment(blob, entries);
 
-      const size_t elems = (size_t)n * n * C;
-      std::vector<P16> hZ(elems);
-      for (size_t i = 0; i < elems; ++i) hZ[i] = f1p(dist(rng) * 0.5f);
+      int lo, hi; sh::rowsOf(n, mg::RANK, lo, hi);
+      const int rowsHere = sh::storedRows(n, mg::RANK);
+      const int XC = 8;
+      const int P = (rowsHere + XC - 1) / XC;
+      const size_t R = std::max<size_t>(1, std::min<size_t>(std::max(P, 1), CHUNK / ((size_t)n * 4 * Wd)));
+      bool schedOk = true;
+      if (mg::WORLD == 1 && n == 1025) schedOk = (P == 129 && R == 127);
+      if (mg::WORLD == 2 && n == 1441) {
+        if (mg::RANK == 0) schedOk = (rowsHere == 736 && P == 92 && R == 90);
+        if (mg::RANK == 1) schedOk = (rowsHere == 705 && P == 89 && R == 89);
+      }
+
+      const size_t maxElems = (size_t)sh::maxStored(n) * n * C;
+      const size_t localElems = (size_t)rowsHere * n * C;
+      std::vector<P16> hZ((size_t)n * n * C);
+      for (size_t i = 0; i < hZ.size(); ++i) hZ[i] = f1p(dist(rng) * 0.5f);
+      const P16* hSlice = localElems ? (hZ.data() + (size_t)lo * n * C) : nullptr;
+
       float* dMask = nullptr;
       if (tc.useMask) {
         std::vector<float> hM((size_t)n * n, 1.f);
@@ -355,34 +414,52 @@ int main() {
 
       PAIR16 = true;
       MASK_ALL_ONES = !tc.useMask;
-      mg::Shared& zOpt = mg::shared("sh.ropt", elems * 2);
-      mg::Shared& zRef = mg::shared("sh.rref", elems * 2);
-      CK(cudaMemcpy(zOpt.local, hZ.data(), elems * 2, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(zRef.local, hZ.data(), elems * 2, cudaMemcpyHostToDevice));
+      mg::Shared& zOpt = mg::shared("sh.ropt", maxElems * 2);
+      mg::Shared& zRef = mg::shared("sh.rref", maxElems * 2);
+      CK(cudaMemset(zOpt.local, 0, maxElems * 2));
+      CK(cudaMemset(zRef.local, 0, maxElems * 2));
+      if (localElems) {
+        CK(cudaMemcpy(zOpt.local, hSlice, localElems * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(zRef.local, hSlice, localElems * 2, cudaMemcpyHostToDevice));
+      }
+      mg::barrier();
 
+      // Run all tc.calls truly back-to-back on zOpt first (no interleaved serial ref or barriers between calls),
+      // then run tc.calls on the pre-PR serial reference zRef.
       for (int c = 0; c < tc.calls; ++c) {
         sh::columnAttentionRing(zOpt, dMask, n, C, heads, D, pre, tc.swap, tpre, factor);
         CK(cudaGetLastError());
+      }
+      for (int c = 0; c < tc.calls; ++c) {
         columnAttentionRingSerialRef(zRef, dMask, n, C, heads, D, pre, tc.swap, tpre, factor);
         CK(cudaGetLastError());
       }
       CK(cudaStreamSynchronize(STREAM));
 
-      std::vector<P16> oOpt(elems), oRef(elems);
-      CK(cudaMemcpy(oOpt.data(), zOpt.local, elems * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(oRef.data(), zRef.local, elems * 2, cudaMemcpyDeviceToHost));
-      bool bitEq = (memcmp(oOpt.data(), oRef.data(), elems * 2) == 0);
-      float mx = 0.f; bool fin = true;
-      double rrms = relRmsP16(oRef, oOpt, mx, fin);
-      bool pass = fin && bitEq;
+      std::vector<P16> oOpt(localElems), oRef(localElems);
+      if (localElems) {
+        CK(cudaMemcpy(oOpt.data(), zOpt.local, localElems * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(oRef.data(), zRef.local, localElems * 2, cudaMemcpyDeviceToHost));
+      }
+      bool bitEqLocal = (localElems == 0) || (memcmp(oOpt.data(), oRef.data(), localElems * 2) == 0);
+      float mx = 0.f; bool finLocal = true;
+      double rrms = localElems ? relRmsP16(oRef, oOpt, mx, finLocal) : 0.0;
+      bool passLocal = schedOk && finLocal && bitEqLocal;
+      if (!passLocal) {
+        fprintf(stderr, "rank %d columnAttentionRing FAIL n=%d rows=%d P=%d R=%zu schedOk=%d fin=%d bitEq=%d rrms=%.2e\n",
+                mg::RANK, n, rowsHere, P, R, schedOk ? 1 : 0, finLocal ? 1 : 0, bitEqLocal ? 1 : 0, rrms);
+      }
+      bool schedAll = (mg::minOverRanks(schedOk ? 1 : 0) == 1);
+      bool bitEq = (mg::minOverRanks(bitEqLocal ? 1 : 0) == 1);
+      bool pass = (mg::minOverRanks(passLocal ? 1 : 0) == 1);
       if (tc.bench) {
         float tOld = timeMs([&] { columnAttentionRingSerialRef(zRef, dMask, n, C, heads, D, pre, tc.swap, tpre, factor); }, 2, 8);
         float tNew = timeMs([&] { sh::columnAttentionRing(zOpt, dMask, n, C, heads, D, pre, tc.swap, tpre, factor); }, 2, 8);
-        printf("columnAttentionRing n=%-4d swap=%d m=%d calls=%d bitEq=%d rrms=%.2e ok=%d  %.3f -> %.3f ms (%.2fx)\n",
-               n, tc.swap ? 1 : 0, tc.useMask ? 1 : 0, tc.calls, bitEq ? 1 : 0, rrms, pass ? 1 : 0, tOld, tNew, tOld / tNew);
+        printf("columnAttentionRing world=%d n=%-4d P=%d R=%zu swap=%d m=%d calls=%d sched=%d bitEq=%d rrms=%.2e ok=%d  %.3f -> %.3f ms (%.2fx)\n",
+               mg::WORLD, n, P, R, tc.swap ? 1 : 0, tc.useMask ? 1 : 0, tc.calls, schedAll ? 1 : 0, bitEq ? 1 : 0, rrms, pass ? 1 : 0, tOld, tNew, tOld / tNew);
       } else {
-        printf("columnAttentionRing n=%-4d swap=%d m=%d calls=%d bitEq=%d rrms=%.2e ok=%d\n",
-               n, tc.swap ? 1 : 0, tc.useMask ? 1 : 0, tc.calls, bitEq ? 1 : 0, rrms, pass ? 1 : 0);
+        printf("columnAttentionRing world=%d n=%-4d P=%d R=%zu swap=%d m=%d calls=%d sched=%d bitEq=%d rrms=%.2e ok=%d\n",
+               mg::WORLD, n, P, R, tc.swap ? 1 : 0, tc.useMask ? 1 : 0, tc.calls, schedAll ? 1 : 0, bitEq ? 1 : 0, rrms, pass ? 1 : 0);
       }
       ok &= pass;
 
@@ -393,11 +470,22 @@ int main() {
     }
   }
 
-  // Clean teardown for --leak-check full
+  // Clean teardown for --leak-check full (and clean multi-GPU IPC/segment teardown)
   resetModelState();
+  const bool allOk = (mg::minOverRanks(ok ? 1 : 0) == 1);
+  if (mg::WORLD > 1) {
+    // Release all remaining shared buffers (including "mg.flags" pinning sg[0]), closing peer IPC handles
+    // and freeing every rank's shared segments after no further mg::fence() will run.
+    mg::release({ "" }, mg::FREE);
+  }
   trimPool();
   CB(cublasDestroy(H));
   H = nullptr;
-  printf("ALL_TESTS_OK=%d\n", ok ? 1 : 0);
-  return ok ? 0 : 1;
+  if (mg::WORLD > 1) {
+    mg::barrier();
+    if (mg::RANK != 0) mg::leave();
+    mg::finish();
+  }
+  printf("ALL_TESTS_OK=%d\n", allOk ? 1 : 0);
+  return allOk ? 0 : 1;
 }
