@@ -280,7 +280,7 @@ inline bool fp8Alloc(void** p, size_t bytes) {
   return true;
 }
 
-inline void releaseHalfStorage();
+inline void releaseHalfStorage(bool preserveAdmit = false);
 
 // One set of plans for the last row count, one arena for the requested prefix
 // of blocks. The cache owns every descriptor, including partially built plans.
@@ -348,7 +348,7 @@ struct Fp8Tower {
     }
     const size_t extra = missing + (capacity ? 0 : need);
     if (!roomFor(extra)) {
-      releaseHalfStorage();
+      releaseHalfStorage(true);
       if (!roomFor(extra)) return false;
     }
     if (need > capacity) {
@@ -471,23 +471,58 @@ inline auto& fp8Cache() {
   return cache;
 }
 
+inline bool& fp8PersistScoped() {
+  static LF_TLS bool active = false;
+  return active;
+}
+
+struct PersistFp8Scope {
+  bool active;
+  explicit PersistFp8Scope(bool enable = true) : active(enable && !fp8PersistScoped()) {
+    if (!active) return;
+    static LF_TLS const bool hooked = [] {
+      FORGET_HOOKS.push_back([] { fp8Cache().clear(); });
+      M.residentForgetHooks.push_back([] { fp8Cache().clear(); });
+      return true;
+    }();
+    (void)hooked;
+    fp8PersistScoped() = true;
+  }
+  ~PersistFp8Scope() {
+    if (active) {
+      fp8Cache().clear();
+      fp8PersistScoped() = false;
+    }
+  }
+  PersistFp8Scope(const PersistFp8Scope&) = delete;
+  PersistFp8Scope& operator=(const PersistFp8Scope&) = delete;
+};
+
 inline bool esm2Fp8On(const Tower& t, int device) {
 #if defined(LF_EF2_BUILD)
   const bool fast = FAST;
+  const bool hopperOk = proc().fp8Asked || (LF_HOPPER_FP8_DEFAULT != 0);
 #elif defined(LF_AF3_MAIN_TU)
-  // Use the same process precision decision as AF3 and its served jobs.
-  const bool fast = ATOM_HALF && (fp8Tensor() || fp8Asked90());
+  // Match AF3 process precision across both sm_90 and sm_90a fatbins.
+  const bool fast = ATOM_HALF;
+  const bool hopperOk = proc().fp8Asked || proc().hopper8;
 #else
   const bool fast = false;
+  const bool hopperOk = false;
 #endif
   if (!fast || proc().noFp8 || proc().f32 || capturingNow() || !M.pending.empty() ||
       t.C <= 0 || t.C > 2560 || (t.C & 15) || (t.ffn & 15) || t.ffn != 4 * t.C ||
-      t.C % 64 || t.heads != t.C / 64 || ccOf() < 89) return false;
+      t.C % 64 || t.heads != t.C / 64 || ccOf() < 89 || loadedArch() < 89) return false;
   // ccOf caches the process's first device. Check the current ordinal too.
   int major, minor;
-  return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-         10 * major + minor >= 89;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const int cc = 10 * major + minor;
+  if (cc < 89) return false;
+  return cc == 90 ? hopperOk : true;
 }
 
 // Before selecting plans reserve the largest workspace, crediting only the

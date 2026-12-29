@@ -643,11 +643,25 @@ inline bool groupRoom(size_t bytes) {
   const Tower t = tower();
   int device;
   if (cudaGetDevice(&device) == cudaSuccess && esm2Fp8On(t, device)) {
-    if (roomFor(bytes + fp8Headroom(t, device), {"plm.ids", "plm.last", "esm2.x", "esm2.qkv",
-                "esm2.ctx", "esm2.h", "esm2.xh", "esm2.rope", "esm2.scores", "esm2.w16"})) return true;
-    releaseScratch({"plm.ids", "plm.last", "esm2."});
-    releaseHalfStorage();
-    return roomFor(bytes + fp8Headroom(t, device));
+    const std::initializer_list<ScratchUse> kSlots = {
+      "plm.ids", "plm.last", "esm2.x", "esm2.qkv", "esm2.ctx",
+      "esm2.h", "esm2.xh", "esm2.rope", "esm2.scores", "esm2.w16"
+    };
+    const size_t head = fp8Headroom(t, device);
+    const size_t need = bytes + head;
+    if (roomFor(need, kSlots)) return true;
+    size_t reclaimable = (size_t)3 * t.layers * t.C * sizeof(float);
+#if LF_PLM_PERSIST_W16_CACHE
+    reclaimable += w16Cache().bytes;
+#endif
+    if (!capturingNow() && reclaimable > 0 &&
+        roomFor(need > reclaimable ? need - reclaimable : 0, kSlots)) {
+      releaseScratch({"plm.ids", "plm.last", "esm2."});
+      releaseHalfStorage(true);
+      if (roomFor(need)) return true;
+    }
+    const size_t minFp8 = head > reclaimable ? head - reclaimable : 0;
+    if (roomFor(minFp8 + 1, kSlots)) return false;
   }
 #endif
 #line 573
@@ -816,13 +830,23 @@ inline const float* qkvBias(int layer, int layers, int C) {
 }
 
 #if LF_ESM2_FP8_ENABLED
-inline void releaseHalfStorage() {
+inline void releaseHalfStorage(bool preserveAdmit) {
   if (capturingNow()) return;
-  // Called before any half projection. At tower admission the current
-  // E4M3 pack has already been taken out of the cache.
+  // Called before any half projection. Preserve w16Cache().admit and any cached
+  // E4M3 pack when evicting FP16 storage specifically to admit E4M3.
   releaseScratch({"esm2.w16"});
 #if LF_PLM_PERSIST_W16_CACHE
-  if (w16Cache().bytes) clearW16Cache();
+  auto& c = w16Cache();
+  if (!c.weights.empty()) {
+    CK(lfDeviceSynchronize());
+    for (auto& [key, p] : c.weights) CK(lfFree(p));
+    c.weights.clear(); c.bytes = 0; ++MEM_GEN;
+    if (c.generation == UINT64_MAX) { fprintf(stderr, "ESM2 weight-cache generation exhausted\n"); lfExit(1); }
+    ++c.generation;
+    if (!preserveAdmit) c.admit = false;
+  }
+#else
+  (void)preserveAdmit;
 #endif
   qkvBias(0, 0, 0);
 }
@@ -907,9 +931,9 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   };
   if (state == 0) { stateOut(); return; }
 #if LF_ESM2_FP8_ENABLED
-  bool persist = false;
+  bool persist = fp8PersistScoped();
 #if LF_PLM_PERSIST_W16_CACHE
-  persist = w16Cache().enabled && w16Cache().admit;
+  persist = persist || (w16Cache().enabled && w16Cache().admit);
 #endif
   auto fp8 = prepareFp8(t, state > 0 ? std::min(state, t.layers) : t.layers, R, chains, persist,
                         {x, xh, qkv, ctx, h, cosSin, out, idsDevWrapped, useFlash ? ctx : S});

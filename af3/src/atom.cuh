@@ -3462,6 +3462,10 @@ inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   float* rows = scratch<float>("esm.rows", std::max<size_t>(1, total) * E);
   size_t row = 0, at = 0;
   std::vector<size_t> rowOf(chains), idsOf(chains);
+#if LF_ESM2_FP8_ENABLED
+  esm2::PersistFp8Scope fp8Scope(chains > 1);
+#endif
+#line 3465
   for (size_t c = 0; c < chains; ++c) {
     int L = lens[c];
     rowOf[c] = row; idsOf[c] = at;
