@@ -3828,13 +3828,44 @@ struct PairRow90 {
 #define LF_PAIR_ROW90 0
 #endif
 
+#if LF_GOUTW_LN90 && LF_GOUTW90 && LF_GINW3 && LF_GOUTW_KTAIL && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_E8_SAT && !LF_GIN_MOMENTS_DEBUG && !LF_GIN_MOMENTS_BOTH && !LF_GLU90_FUSED8
+#define LF_PAIR_COL_LN90 1
+inline bool projectColumn90(const std::string& block, const goutw90::Params& gp, int sms, int C, size_t rows,
+                            uint8_t* x8, const uint8_t* weight, __nv_bfloat16* dst, uint8_t* gated8) {
+  glu90::ColumnWeights args{};
+  if (!gated8 || ((uintptr_t)gated8 & 15) ||
+      !glu90::columnWeights(block + ".pairTransition", x8, weight, dst, rows, C, args)) return false;
+  // The full grid owns (rows + 128) * 4 * C half elements for Q/K/V/G.
+  // Attention has consumed these. Keep its slot for the gated activation
+  // and reuse the gathered slot for X8 without changing scratch families.
+  const int I = args.I;
+  if (I > 8 * C) return false;
+  ginw90::Params p{};
+  p.rows = rows; p.rowX = gp.mx; p.rowW = gp.mw; p.rowAlpha = gp.alpha;
+  p.gamma = args.gamma; p.beta = args.beta;
+  // gp.mp is split at every n. The in-place X8 writer and pair store
+  // must agree on flat 64-row tiles, including for n % 64 != 0.
+  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {(uint64_t)C, rows, 1},
+                      {(uint64_t)C * 2, rows * C * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  const unsigned grid = (unsigned)std::min<size_t>(sms, (rows + 127) / 128);
+  ginw90::launchE4_ColumnTU(C, grid, p, STREAM);
+  // Use transition()'s chunk boundaries and scaling, including the remainder.
+  const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
+  for (size_t at = 0; at < rows; at += rowsPer)
+    glu90::upDownPrepared8(dst + at * C, std::min(rowsPer, rows - at), C, I, args.weights, 2.f, x8 + at * C, gated8);
+  return true;
+}
+#else
+#define LF_PAIR_COL_LN90 0
+#endif
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false
 #if LF_PAIR_ROW90
                    , PairRow90* bridge = nullptr
 #endif
-#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
                    , glu90::ColumnTransition* column = nullptr
 #endif
                    ) {
@@ -5505,6 +5536,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
             // ...and only where the column pass will be read by the packing form of ginw90ManyK, the one that takes them (CODEX's finding)
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
+#if LF_PAIR_COL_LN90
+            if constexpr (std::is_same_v<T, half>) {
+              if (column && trOutWhole && gpWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !mg::splitting(pair) &&
+                  n >= 256 && D == 32 && (C == 320 || C == 448) && hopperKernels() && lfmath::allowApprox() &&
+#if LF_GRIDIN16_TC5
+                  !wide16.qkvg &&
+#endif
+                  projectColumn90(column->block, gp, gsms, C, prs, g8, w8.first,
+                                  reinterpret_cast<__nv_bfloat16*>(pair), reinterpret_cast<uint8_t*>(qkvgOut))) {
+                column->done = true;
+                continue;
+              }
+            }
+#endif
 #if LF_PAIR_ROW90
             // Join only a pass that would run goutw90K. Its default K and
             // N walks are the same as the joined projection's. Both halves
@@ -6397,14 +6442,14 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
-#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
     glu90::ColumnTransition column{pre};
 #endif
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, haveTgQkvg
 #if LF_PAIR_ROW90
                      , bridge
 #endif
-#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
                      , releaseBetween ? nullptr : &column
 #endif
                      );
@@ -6419,7 +6464,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     goutgin12::FUSE = {};
 #endif
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
-#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
     transDone = transDone || column.done;
 #endif
     if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "pairUpdates: partial goutTrans90 fusion\n"); lfExit(1); }

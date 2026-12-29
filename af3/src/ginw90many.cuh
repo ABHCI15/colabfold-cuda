@@ -71,7 +71,7 @@ GW90_DEVI void chunk128s8Half(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
-template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false, bool JOIN = false>
+template <int C, int NW, bool K8Q8, bool PACK = false, bool STATSIN = false, bool VERIFY = false, bool VBIAS = false, bool JOIN = false, bool COLUMN = false>
 __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) ginw90ManyK(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using LY = LayMany<C, NW, K8Q8 && PACK, JOIN>;
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
-  const int t64 = PACK ? p.n * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
+  const int t64 = PACK && !COLUMN ? p.n * ((p.n + 63) / 64) : (int)((p.rows + 63) / 64), tiles = (t64 + NW - 1) / NW;
   const int nIter = tiles > (int)blockIdx.x ? (tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
 #if LF_GINW90_COEFF_SMEM
   float* const sCoeff = reinterpret_cast<float*>(smem + LY::COEFF_O);
@@ -111,10 +111,18 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     for (int s = 0; s < NSL; ++s) { mbar_init(wFull + s, 1); mbar_init(wEmpty + s, 4 * NW); }
     if constexpr (JOIN) for (int i = 0; i < NW; ++i) mbar_init(bars + 2 * NSL + i, 1);
     fence_barrier_init();
-    prefetch_map(&p.tm_w); prefetch_map(&p.tm_o);
-    if constexpr (K8Q8) { prefetch_map(&p.tm_o8); }
-    if (p.bias) { prefetch_map(&p.tm_wb); }
-    if constexpr (PACK) { prefetch_map(&p.tm_vt); }
+    prefetch_map(&p.tm_o);
+#if LF_GOUTW_LN90
+    if constexpr (COLUMN) {
+      prefetch_map(&p.rowW); prefetch_map(&p.rowX);
+    } else
+#endif
+    {
+      prefetch_map(&p.tm_w);
+      if constexpr (K8Q8) { prefetch_map(&p.tm_o8); }
+      if (p.bias) { prefetch_map(&p.tm_wb); }
+      if constexpr (PACK) { prefetch_map(&p.tm_vt); }
+    }
   }
   __syncthreads();
 
@@ -136,7 +144,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
-        const int b0 = JOIN ? -KC : (row0 < p.wRows ? 0 : NB), b1 = p.bias ? NB + 1 : NB;
+        const int b0 = JOIN ? -KC : (row0 < p.wRows ? 0 : NB), b1 = COLUMN ? 0 : (p.bias ? NB + 1 : NB);
         for (int b = b0; b < b1; ++b) {
           const bool isB = (b == NB);
 #pragma unroll
@@ -148,7 +156,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
               tmaLoadW(sW + s * SLOT, &p.tm_wb, wFull + s, 128 * kc, 0);
             } else {
               mbar_expect(wFull + s, SLOT);
-#if LF_GOUTW_GIN90
+#if LF_GOUTW_GIN90 || LF_GOUTW_LN90
               if (JOIN && b < 0)
                 tmaLoadW(sW + s * SLOT, &p.rowW, wFull + s, 128 * kc, 128 * (b + KC));
               else
@@ -173,7 +181,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
   const int bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
   const unsigned n = (unsigned)p.n;
-  const float scQ = scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
+  const float scQ = COLUMN ? 1.f : scaleOf(p.mxQBits), inv = 1.f / (16.f * scQ);
   const float invQ = inv * (p.qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f)), invK = inv * (LF_QK_BALANCE ? 0.5f : 4.f), invG = inv * 16.f;
   const float invV = PACK ? inv * 0.0625f : K8Q8 ? inv * p.vs : inv;   // (with 8-bit Q, K and G this store writes V alone)
   const float invB = p.bias ? (1.4426950408889634f / (16.f * scaleOf(p.mxBBits))) : 0.f;
@@ -182,7 +190,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
   for (int t = 0; t < nIter; ++t) {
     const size_t row0 = ((size_t)blockIdx.x + (size_t)t * gridDim.x) * ROWS;
     const size_t wg0 = row0 + 64 * cw;
-    const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prow = PACK ? wt / KT : 0u, kt = PACK ? wt - prow * KT : 0u;
+    const unsigned KT = (n + 63u) / 64u, wt = (unsigned)(wg0 >> 6), prow = PACK && !COLUMN ? wt / KT : 0u, kt = PACK && !COLUMN ? wt - prow * KT : 0u;
     if (t > 0) {
       // A padded group still writes both stages but skips every store commit.
       // With no new commit, wait_group.read 1 can leave the last live store reading stage 1.
@@ -213,21 +221,21 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       if (lane == 0) { mbar_arrive(wEmpty + (w - 1) % NSL); }
     };
 
-#if LF_GOUTW_GIN90
-    // Column order is [prow][kt * 64 + y]. The row output and original
-    // pair live in physical order [kt * 64 + y][prow]. TMA gathers that
-    // strided column, masking each ragged tile independently.
+#if LF_GOUTW_GIN90 || LF_GOUTW_LN90
+    // The row-to-column join gathers strided columns. The column output
+    // is already in physical pair order, so both of its maps are flat.
     if constexpr (JOIN) {
       static_assert(PACK_E8 && NW == 2 && !VERIFY && (C == 320 || C == 448));
       auto* ready = bars + 2 * NSL + cw;
+      const int p1 = COLUMN ? (int)wg0 : (int)prow, p2 = COLUMN ? 0 : (int)(kt * 64);
       if (elect) {
         mbar_expect(ready, (KC + NSL64) * 8192);
 #pragma unroll
         for (int kc = 0; kc < KC; ++kc)
-          tma_load_3d(sX + kc * SLAB + cw * 8192, &p.rowX, ready, kc * 128, prow, kt * 64);
+          tma_load_3d(sX + kc * SLAB + cw * 8192, &p.rowX, ready, kc * 128, p1, p2);
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl)
-          tma_load_3d(residual + sl * 8192, &p.tm_o, ready, sl * 64, prow, kt * 64);
+          tma_load_3d(residual + sl * 8192, &p.tm_o, ready, sl * 64, p1, p2);
       }
       mbar_wait(ready, t & 1);
       const int y = 16 * wiw + g;
@@ -278,13 +286,62 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       }
       fence_proxy_async();
       named_bar_sync(bar, 128);
-      // The column residual will need the rounded pair in global memory.
-      // Overlap this store with the read-only normalization below.
-      if (elect && prow < n) {
+      // Overlap the pair store with read-only normalization.
+      if (elect && (COLUMN ? wg0 < p.rows : prow < n)) {
 #pragma unroll
         for (int sl = 0; sl < NSL64; ++sl)
-          tma_store_3d(&p.tm_o, residual + sl * 8192, sl * 64, prow, kt * 64);
+          tma_store_3d(&p.tm_o, residual + sl * 8192, sl * 64, p1, p2);
         tma_commit();
+      }
+      if constexpr (COLUMN) {
+        // lnPairE4K<320,448> assigns one warp per row and one BF16 pair
+        // per lane per slab. Keep its two reductions and affine order.
+        // All reads of this group's X have retired. Stage the normalized
+        // bytes there and put them back over the same disjoint flat rows.
+        float2 gain[NSL64], offset[NSL64];
+#pragma unroll
+        for (int sl = 0; sl < NSL64; ++sl) {
+          const int ch = 64 * sl + 2 * lane;
+          gain[sl] = __ldg(reinterpret_cast<const float2*>(p.gamma + ch));
+          offset[sl] = __ldg(reinterpret_cast<const float2*>(p.beta + ch));
+        }
+#pragma unroll 2
+        for (int row = wiw; row < 64; row += 4) {
+          float v[2 * NSL64], s = 0.f, ss = 0.f;
+#pragma unroll
+          for (int sl = 0; sl < NSL64; ++sl) {
+            const auto raw = *reinterpret_cast<const uint32_t*>(residual + sl * 8192 + swz128(row, 4 * lane));
+            v[2 * sl] = bflo(raw); v[2 * sl + 1] = bfhi(raw);
+          }
+#pragma unroll
+          for (int e = 0; e < 2 * NSL64; ++e) s += v[e];
+#pragma unroll
+          for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+          const float mean = s * (1.f / C);
+#pragma unroll
+          for (int e = 0; e < 2 * NSL64; ++e) { const float d = v[e] - mean; ss = fmaf(d, d, ss); }
+#pragma unroll
+          for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+          const float r = rsqrtf(ss * (1.f / C) + 1e-5f), nmr = -mean * r;
+#pragma unroll
+          for (int sl = 0; sl < NSL64; ++sl) {
+            const uint16_t val = (uint16_t)cvt_e4x2(
+                fmaf(fmaf(v[2 * sl], r, nmr), gain[sl].x, offset[sl].x) * 16.f,
+                fmaf(fmaf(v[2 * sl + 1], r, nmr), gain[sl].y, offset[sl].y) * 16.f);
+            const uint32_t col = (sl & 1) * 64 + lane * 2;
+            *reinterpret_cast<uint16_t*>(sX + (sl >> 1) * SLAB + cw * 8192 + swz128(row, col)) = val;
+          }
+        }
+        fence_proxy_async();
+        named_bar_sync(bar, 128);
+        if (elect && wg0 < p.rows) {
+#pragma unroll
+          for (int kc = 0; kc < KC; ++kc)
+            tma_store_3d(&p.rowX, sX + kc * SLAB + cw * 8192, kc * 128, (int)wg0, 0);
+          tma_commit();
+        }
+        // The next iteration and the kernel exit drain both stores.
+        continue;
       }
     }
 #endif
@@ -714,6 +771,22 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
                          (size_t)L::SMEM, "ginw90::ginw90ManyK<row>");
       ginw90ManyK<CC, 2, true, true, stats, false, VB, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
     });
+  };
+  if (C == 320) launch(std::integral_constant<int, 320>{});
+  else          launch(std::integral_constant<int, 448>{});
+}
+#endif
+
+#if LF_GOUTW_LN90
+void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream) {
+  auto launch = [&](auto c) {
+    constexpr int CC = decltype(c)::value;
+    using L = LayMany<CC, 2, true, true>;
+    static_assert(L::SMEM <= 232448);
+    static LF_TLS bool attr = false;
+    lf_tu::setSmemOnce((ginw90ManyK<CC, 2, true, true, false, false, false, true, true>), attr,
+                       (size_t)L::SMEM, "ginw90::ginw90ManyK<column>");
+    ginw90ManyK<CC, 2, true, true, false, false, false, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
   };
   if (C == 320) launch(std::integral_constant<int, 320>{});
   else          launch(std::integral_constant<int, 448>{});

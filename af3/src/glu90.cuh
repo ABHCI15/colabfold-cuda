@@ -1384,7 +1384,7 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
   if (!launchHeld(RES8, x8, w.w1, gated, rows, C, I, r, sms)) launchFp8Up<false>(p, C, rows, sms);
 }
 
-#if LF_GOUTW_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+#if (LF_GOUTW_GLU90 || LF_GOUTW_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
 bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bfloat16* dst,
                     size_t rows, int C, int I, const float* gamma, const float* beta,
                     const uint8_t* w1, const uint8_t* w2, float inv1, float hsc, float inv2,
@@ -1395,8 +1395,13 @@ struct ColumnTransition {
   const std::string& block;
   bool done = false;
 };
-inline bool tryGout8(const std::string& pre, const uint8_t* gx, const uint8_t* gw, float alpha,
-                     __nv_bfloat16* dst, size_t rows, int C) {
+struct ColumnWeights {
+  int I;
+  Packed8 weights;
+  const float *gamma, *beta;
+};
+inline bool columnWeights(const std::string& pre, const uint8_t* gx, const uint8_t* gw,
+                          __nv_bfloat16* dst, size_t rows, int C, ColumnWeights& out) {
   if (isDeadTransition(pre) || lastTrunkTransition(pre) || !hasW(pre + ".transition1") ||
       !hasW(pre + ".transition2") || hasW(pre + ".transition1a") ||
       hasW(pre + ".transition1Bias") || hasW(pre + ".transition2Bias")) return false;
@@ -1411,10 +1416,20 @@ inline bool tryGout8(const std::string& pre, const uint8_t* gx, const uint8_t* g
   if (!gx || !gw || !dst || !gamma || !beta ||
       (((uintptr_t)gx | (uintptr_t)gw | (uintptr_t)dst | (uintptr_t)gamma |
         (uintptr_t)beta | (uintptr_t)w.w1 | (uintptr_t)w.w2) & 15)) return false;
+  out = {I, w, gamma, beta};
+  return true;
+}
+#if LF_GOUTW_GLU90
+inline bool tryGout8(const std::string& pre, const uint8_t* gx, const uint8_t* gw, float alpha,
+                     __nv_bfloat16* dst, size_t rows, int C) {
+  ColumnWeights args{};
+  if (!columnWeights(pre, gx, gw, dst, rows, C, args)) return false;
+  const auto& [I, w, gamma, beta] = args;
   constexpr float hsc = 2.f;
   return tu_launchGout8(gx, gw, alpha, dst, rows, C, I, gamma, beta, w.w1, w.w2,
                         1.f / (F8_XSC * w.s1), hsc, 1.f / (hsc * w.s2), STREAM);
 }
+#endif
 #endif
 
 #if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
@@ -1457,6 +1472,27 @@ inline void coldWide8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, i
 }
 #endif
 
+// Both producers supply the same normalized E4M3 bytes to these two products.
+inline void upDownPrepared8(__nv_bfloat16* dst, size_t rows, int C, int I, const Packed8& w, float hsc,
+                            uint8_t* x8, uint8_t* gated8) {
+  Params8 p{};
+  p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
+                      {F8_KC, BM, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w.w1, {(uint64_t)C, (uint64_t)2 * I, 1},
+                      {(uint64_t)C, (uint64_t)2 * I * C}, {F8_KC, BN, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gated8, {(uint64_t)I, rows, 1}, {(uint64_t)I, rows * I},
+                      {HN, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.inv1 = 1.f / (F8_XSC * w.s1); p.hsc = hsc;
+  p.rows = (long long)rows; p.I = I; p.kc = (C + F8_KC - 1) / F8_KC;
+  p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
+  p.num_tiles = p.tiles_m * p.tiles_n;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  ParamsR r{};
+  r.inv1 = p.inv1; r.hsc = hsc;
+  if (!launchHeld(RES8OUT8, x8, w.w1, gated8, rows, C, I, r, sms)) launchFp8Up<true>(p, C, rows, sms);
+  fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_16BF, 1.f);
+}
+
 inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre,
                     uint8_t* x8, uint8_t* gated8) {
   static const float hscEnv = 0.f;
@@ -1484,22 +1520,7 @@ inline void upDown8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int
   else if (C == 384) lnPairE4K<384><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else if (C == 320) lnPairE4K<320><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
   else lnPairE4K<256><<<nb, 256, 0, STREAM>>>(x, gamma, beta, x8, (long long)rows);
-  Params8 p{};
-  p.tm_x = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, {(uint64_t)C, rows, 1}, {(uint64_t)C, rows * C},
-                      {F8_KC, BM, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w.w1, {(uint64_t)C, (uint64_t)2 * I, 1},
-                      {(uint64_t)C, (uint64_t)2 * I * C}, {F8_KC, BN, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, gated8, {(uint64_t)I, rows, 1}, {(uint64_t)I, rows * I},
-                      {HN, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.inv1 = 1.f / (F8_XSC * w.s1); p.hsc = hsc;
-  p.rows = (long long)rows; p.I = I; p.kc = (C + F8_KC - 1) / F8_KC;
-  p.tiles_n = 2 * I / BN; p.tiles_m = (int)((rows + BM - 1) / BM);
-  p.num_tiles = p.tiles_m * p.tiles_n;
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  ParamsR r{};
-  r.inv1 = p.inv1; r.hsc = hsc;
-  if (!launchHeld(RES8OUT8, x8, w.w1, gated8, rows, C, I, r, sms)) launchFp8Up<true>(p, C, rows, sms);
-  fp8GemmTN(C, (int)rows, I, 1.f / (hsc * w.s2), w.w2, I, 0, gated8, I, 0, dst, C, 0, 1, CUDA_R_16BF, 1.f);
+  upDownPrepared8(dst, rows, C, I, w, hsc, x8, gated8);
 }
 
 inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,

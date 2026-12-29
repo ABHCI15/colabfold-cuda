@@ -7,6 +7,10 @@
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 0
 #endif
+#ifndef LF_GOUTW_LN90
+// Column output, BF16 residual and the next transition's LayerNorm.
+#define LF_GOUTW_LN90 0
+#endif
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -81,7 +85,7 @@ struct RowInput {
 };
 #endif
 struct Params {
-#if LF_GOUTW_GIN90
+#if LF_GOUTW_GIN90 || LF_GOUTW_LN90
   CUtensorMap rowX, rowW;
   float rowAlpha;
 #endif
@@ -2107,6 +2111,9 @@ void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStrea
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
+#if LF_GOUTW_LN90
+void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
+#endif
 #if LF_GOUTW_GIN90
 void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
 #endif
