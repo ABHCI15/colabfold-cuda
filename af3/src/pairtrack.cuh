@@ -1711,6 +1711,7 @@ inline int trianglePlaneSize(int n, int C) {
     // C >= 320 (t2-bound) stay unpadded. Off: --define=LF_TRI8_STRIDE=0
     if (LF_TRI8_STRIDE) {
       if (C == 128) {
+        if (tri8Wide800(m, C)) return 832;
         if (m % 32) return (m + 63) / 64 * 64;
         if (m >= 736 && m <= 1376 && m % 128 == 96) return m + 32;
       } else if (C == 256 && (m % 32)) {
