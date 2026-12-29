@@ -962,6 +962,11 @@ static int foldMain(int argc, char** argv) {
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
 #endif
+#if LF_TRIBG16
+    tribg16::ON = lfmath::allowApprox() &&
+                  (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
+                  tribg16::ready();
+#endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
     const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
