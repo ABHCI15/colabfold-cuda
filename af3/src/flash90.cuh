@@ -137,12 +137,15 @@ static inline bool pv8ApproxOn() {
 #ifndef LF_PV_VSCALE_K
 #define LF_PV_VSCALE_K 5
 #endif
-static inline int pvHaccVScaleK(int n = 0, int heads = 4) {
+static inline int pvHaccVScaleK(int n = 0, int heads = 4, bool fp8Qk = false) {
   static const int kEnv = LF_PV_VSCALE_K;
   int k = kEnv > 0 ? (kEnv > 8 ? 8 : kEnv) : 0;
   if (LF_FL_LONG_VSCALE && k > 0 && n > 2048 && n <= 4096 && pv8ApproxOn()) {
     const int floorK = ((LF_FL_LONG_HEADROOM & 1) && heads == 4 && longPvRoom(n)) ? 7 : 6;
     k = k < floorK ? floorK : k;
+  } else if (LF_FL_LONG_VSCALE && (LF_FL_LONG_HEADROOM & 4) && k > 0 && fp8Qk && heads == 4 && longPvRoom(n)) {
+    // Plain Q8/K8 keeps V in half. The producer and output inverse share this plan.
+    k = k < 7 ? 7 : k;
   }
   return k;
 }
@@ -261,7 +264,7 @@ static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     if (want4x3 && (mode4x3 == 1 || mode4x3 == 2)) {
       pl.mode = (fl4x3Env > 0) ? fl4x3Env : mode4x3;
       pl.use4x3 = true;
-      pl.vScaleK = pvHaccVScaleK(n);
+      pl.vScaleK = pvHaccVScaleK(n, heads, true);
       pl.use4x4 = want8_4x4 && pl.mode == 2 && (pl.vScaleK > 0 || n <= 1400);
       return pl;
     }
@@ -270,7 +273,7 @@ static inline PvHaccPlan pvHaccPlan(int n, int heads, int D, bool k8, bool q8) {
     const int s8Ef = flHacc ? 16 : 14;
     if (flHacc && (s8Ef == 16 || s8Ef == 14)) {
       pl.mode = (s8Ef == 14) ? 1 : 2;
-      pl.vScaleK = pvHaccVScaleK(n);
+      pl.vScaleK = pvHaccVScaleK(n, heads, true);
     }
     return pl;
   }
