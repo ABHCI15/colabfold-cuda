@@ -287,7 +287,9 @@ __global__ void sourceScatterPackedK(const SourceRun* __restrict__ runs, const S
     const real* pg = sourcePortGrad(R, S.portIdx, S.pOff, ctx);
     if (!pg) return;
 #ifndef GRAD_F64
-    if ((S.flags & SR_VEC4) && (S.flags & SR_UNIQ_A) && !ctx.paramG) {
+    // A redirected or thawed port can have different alignment from R.pg.
+    if ((S.flags & SR_VEC4) && (S.flags & SR_UNIQ_A) && !ctx.paramG &&
+        (((uintptr_t)(pg + S.e0) & 15u) == 0)) {
       const float4* src = reinterpret_cast<const float4*>(pg + S.e0);
       float4* dst = reinterpret_cast<float4*>(ctx.mg + R.a0 + S.e0);
       const float kv = R.k;

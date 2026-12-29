@@ -572,6 +572,22 @@ int main(int argc, char** argv) {
       auto s0AfterFreezePort = g::host(bm.params[0].g, bm.params[0].n);
       for (float x : s0AfterFreezePort) if (x != 0.f) { fprintf(stderr, "frozen port still scattered\n"); ++fails; break; }
       ph.ps.all[0]->g = savedP0G;
+
+      // p_cont starts with a unique, vectorizable 256-float slice. Thaw it at +4 bytes.
+      const size_t p0N = ph.ps.all[0]->n;
+      float* shifted = nullptr;
+      GK(cudaMalloc(&shifted, (p0N + 1) * sizeof(float)));
+      GK(cudaMemcpyAsync(shifted + 1, savedP0G, p0N * sizeof(float), cudaMemcpyDeviceToDevice, g::STREAM));
+      for (float* port : {shifted + 1, savedP0G}) {
+        ph.ps.all[0]->g = port;
+        bm.scatter();
+        auto cur = g::host(bm.g, bm.total);
+        if (std::memcmp(refDet.data(), cur.data(), bm.total * sizeof(float)) != 0) {
+          fprintf(stderr, "redirected or restored port gradient changed scatter\n");
+          ++fails;
+        }
+      }
+      GK(cudaFree(shifted));
       g::setDeterministic(false);
       printf("  Frozen port parameter null-pg safety: %s\n", fails ? "FAIL" : "PASS");
     }
