@@ -578,6 +578,17 @@ inline TriMulSave triMulForwardBf(const TriMul& m, const X* pair, const real* ma
   bf* gs = bfGet(rows * GS);
   bf* ab = bfGet(rows * I2);                                      // channel-major a then b
   dim3 b(32, 8);
+#if LF_GRAD_FUSE80
+  if (m.C == 128 && I2 % 32 == 0 && rows >= 1024 && fuse80::canRunSm80(fuse80::triProj80K, fuse80::triProj80Smem())) {
+    static bool attr80 = false;
+    if (!attr80) {
+      GK(cudaFuncSetAttribute(fuse80::triProj80K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fuse80::triProj80Smem()));
+      attr80 = true;
+    }
+    fuse80::TriProj80Params tp{xn, W, bias, m.masked ? mask : nullptr, ab, gs, rows, I2, m.C, m.interleaved ? 1 : 0};
+    fuse80::triProj80K<<<(unsigned)((rows + 127) / 128), 256, fuse80::triProj80Smem(), STREAM>>>(tp);
+  } else
+#endif
   if (m.C == 128 && I2 % 32 == 0) {   // (the fused projection: triProjK)
     static bool attr = false;
     if (!attr) { GK(cudaFuncSetAttribute(triProjK<128, 64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)triProjSmem<128, 64>())); attr = true; }
@@ -651,11 +662,140 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   const bf *xn = reinterpret_cast<const bf*>(s.xn), *gs = reinterpret_cast<const bf*>(s.proj),
            *W = reinterpret_cast<const bf*>(s.gate), *ab = reinterpret_cast<const bf*>(s.ab),
            *cn = reinterpret_cast<const bf*>(s.cn);
+  const bf* po = reinterpret_cast<const bf*>(s.og);
+#if LF_GRAD_FUSE80
+  if constexpr (sizeof(PD) == 2) {
+  if (m.C == 128 && I2 > 0 && I2 % 64 == 0 && P % 8 == 0 && GS % 8 == 0 && rows >= 1024 &&
+      !((uintptr_t)dout & 15) && !((uintptr_t)po & 15) && !((uintptr_t)gs & 15) && !((uintptr_t)(gs + I2) & 15)) {
+    bf* dab = bfGet(rows * I2);
+    {
+      Scratch scMid;
+      bf* dccm = bfGet(rows * m.I);
+      {
+        Scratch scOut;
+        bf* dcn = bfGet(rows * m.I);
+        {
+          Scratch scDpo;
+          bf* dpo = bfGet(rows * m.C);
+          const int C8 = m.C / 8;
+          fuse80::outGateDpoBf8K<<<blocks(rows * C8), 256, 0, STREAM>>>(
+              reinterpret_cast<const uint4*>(dout), reinterpret_cast<const uint4*>(gs + I2),
+              reinterpret_cast<uint4*>(dpo), rows, C8, GS / 8);
+          linearBwdBf(m.out, cn, dpo, dcn, rows);
+        }
+        if (s.lnC.xb && (m.I == 32 || m.I == 64 || m.I == 96 || m.I == 128 || m.I == 256)) {
+          lnCenterBwdCmBf(m.lnCenter, s.lnC, dcn, dccm, rows);
+        } else {
+          real* dcenter = ARENA.get(rows * m.I);
+          lnBackward(m.lnCenter, s.lnC, dcn, dcenter, rows, false);
+          dim3 b(32, 8), g1((unsigned)((rows + 31) / 32), (m.I + 31) / 32);
+          channelsTBf<<<g1, b, 0, STREAM>>>(dcenter, nullptr, dccm, rows, m.I, false, 0);
+        }
+      }
+      const bf *A = ab, *B = ab + (size_t)m.I * rows;
+      bf *dA = dab, *dB = dab + (size_t)m.I * rows;
+      if (m.swapAB) { std::swap(A, B); std::swap(dA, dB); }
+      const long long st = (long long)L * L;
+      const float alpha = m.divideByLength ? 1.f / L : 1.f;
+      if (m.outgoing) {
+        bmmBf(false, false, L, L, L, dccm, st, B, st, dA, st, m.I, alpha);
+        bmmBf(true, false, L, L, L, dccm, st, A, st, dB, st, m.I, alpha);
+      } else {
+        bmmBf(false, false, L, L, L, B, st, dccm, st, dA, st, m.I, alpha);
+        bmmBf(false, true, L, L, L, A, st, dccm, st, dB, st, m.I, alpha);
+      }
+    }
+    const bool needDw = m.proj.w.g || m.gate.w.g || m.gating.w.g;
+    const bool hasBias = (m.proj.hasBias && m.proj.b.g) || (m.gate.hasBias && m.gate.b.g) ||
+                         (m.gating.hasBias && m.gating.b.g);
+    const FixedSum fGating(m.gating.hasBias ? m.gating.b.g : nullptr, (size_t)m.C),
+                   fProj(m.proj.hasBias ? m.proj.b.g : nullptr, (size_t)I2),
+                   fGate(m.gate.hasBias ? m.gate.b.g : nullptr, (size_t)I2);
+    real* dW = needDw ? ARENA.get((size_t)m.C * P) : nullptr;
+    const bool lnXAligned = s.lnIn.xb ? !((uintptr_t)s.lnIn.xb & 7) : !((uintptr_t)s.lnIn.x & 15);
+    const bool useMega80 = lnXAligned && !((uintptr_t)dpair & 7) && (!m.lnIn.g.w || !((uintptr_t)m.lnIn.g.w & 15)) &&
+                           fuse80::canRunSm80(fuse80::triMergeDxLn80K<false, false>);
+    if (useMega80) {
+      // Mega-fused sm_80 Phase-2: deletes mmBTBf, dxnC, and all lnIn backward launches!
+      // Balanced chunking (dpreC <= 430 MiB: 1ch N<=512, 2ch N=640/768, 3ch N=1024; 1ch & 0B dpreC if frozen!).
+      const size_t maxR = needDw ? std::max<size_t>(64, (size_t)352256 * 640 / (size_t)P) : rows;
+      const size_t nChunks = (rows + maxR - 1) / maxR;
+      const size_t R = std::min(rows, (((rows + nChunks - 1) / nChunks + 63) / 64) * 64);
+      const size_t rcMax = std::min(R, rows);
+      bf* dpreC = needDw ? bfGet(rcMax * P) : nullptr;
+      const FixedSum fLnG(m.lnIn.g.g, (size_t)m.lnIn.C), fLnB(m.lnIn.b.g, (size_t)m.lnIn.C);
+      const bool xBf = s.lnIn.xb != nullptr;
+      for (size_t r0 = 0; r0 < rows; r0 += R) {
+        const size_t r = std::min(R, rows - r0);
+        fuse80::TriMergeDxLn80Params tp{};
+        tp.dab = dab; tp.ab = ab; tp.gs = gs; tp.mask = m.masked ? mask : nullptr;
+        tp.dout = reinterpret_cast<const bf*>(dout); tp.po = po; tp.W = W; tp.dpre = dpreC;
+        tp.lnX = s.lnIn.x; tp.lnXb = static_cast<const bf*>(s.lnIn.xb);
+        tp.lnMean = s.lnIn.mean; tp.lnRstd = s.lnIn.rstd; tp.lnG = m.lnIn.g.w;
+        tp.dpair = reinterpret_cast<bf*>(dpair);
+        tp.lnDg = m.lnIn.g.g; tp.lnDb = m.lnIn.b.g; tp.fxLnG = fLnG.fx(); tp.fxLnB = fLnB.fx();
+        tp.gProj = m.proj.hasBias ? m.proj.b.g : nullptr;
+        tp.gGate = m.gate.hasBias ? m.gate.b.g : nullptr;
+        tp.gGating = m.gating.hasBias ? m.gating.b.g : nullptr;
+        tp.fxP = fProj.fx(); tp.fxG = fGate.fx(); tp.fxO = fGating.fx();
+        tp.rowBase = r0; tp.chunkRows = r; tp.totalRows = rows;
+        tp.I2 = I2; tp.inter = m.interleaved ? 1 : 0;
+        const unsigned gr = (unsigned)((r + 63) / 64);
+        if (hasBias) {
+          if (xBf) fuse80::triMergeDxLn80K<true, true><<<gr, 256, 0, STREAM>>>(tp);
+          else     fuse80::triMergeDxLn80K<true, false><<<gr, 256, 0, STREAM>>>(tp);
+        } else {
+          if (xBf) fuse80::triMergeDxLn80K<false, true><<<gr, 256, 0, STREAM>>>(tp);
+          else     fuse80::triMergeDxLn80K<false, false><<<gr, 256, 0, STREAM>>>(tp);
+        }
+        if (needDw) mmATBf(xn + r0 * m.C, dpreC, dW, (int)r, m.C, P, r0 == 0 ? 0.f : 1.f);
+      }
+      fLnG.finish(); fLnB.finish();
+    } else {
+      const size_t R = 196608;
+      const size_t rcMax = std::min(R, rows);
+      bf* dpreC = bfGet(rcMax * P);
+      bf* dxnC = bfGet(rcMax * m.C);
+      const unsigned ny = (unsigned)((I2 >> 6) + 1);
+      for (size_t r0 = 0; r0 < rows; r0 += R) {
+        const size_t r = std::min(R, rows - r0);
+        fuse80::TriMergeOutBwd80Params tp{};
+        tp.dab = dab; tp.ab = ab; tp.gs = gs; tp.mask = m.masked ? mask : nullptr;
+        tp.dout = reinterpret_cast<const bf*>(dout); tp.po = po; tp.dpre = dpreC;
+        tp.gProj = m.proj.hasBias ? m.proj.b.g : nullptr;
+        tp.gGate = m.gate.hasBias ? m.gate.b.g : nullptr;
+        tp.gGating = m.gating.hasBias ? m.gating.b.g : nullptr;
+        tp.fxP = fProj.fx(); tp.fxG = fGate.fx(); tp.fxO = fGating.fx();
+        tp.rowBase = r0; tp.chunkRows = r; tp.totalRows = rows;
+        tp.I2 = I2; tp.inter = m.interleaved ? 1 : 0;
+        dim3 gr((unsigned)((r + 63) / 64), ny);
+        if (hasBias)
+          fuse80::triMergeOutBwd80K<true><<<gr, 256, 0, STREAM>>>(tp);
+        else
+          fuse80::triMergeOutBwd80K<false><<<gr, 256, 0, STREAM>>>(tp);
+        if (needDw) mmATBf(xn + r0 * m.C, dpreC, dW, (int)r, m.C, P, r0 == 0 ? 0.f : 1.f);
+        mmBTBf(dpreC, W, dxnC, (int)r, m.C, P);
+        Scratch scLn;
+        LnSave lnChunk = s.lnIn;
+        if (lnChunk.x) lnChunk.x += r0 * m.C;
+        if (lnChunk.xb) lnChunk.xb = static_cast<const bf*>(lnChunk.xb) + r0 * m.C;
+        lnChunk.mean += r0; lnChunk.rstd += r0;
+        lnBackward(m.lnIn, lnChunk, dxnC, dpair + r0 * m.C, r, true);
+      }
+    }
+    fGating.finish(); fProj.finish(); fGate.finish();
+    if (needDw) {
+      const Linear* roles[3] = {&m.proj, &m.gate, &m.gating};
+      unpackLinearGrads(roles, 3, dW);
+    }
+    return;
+  }
+  }
+#endif
   bf* dpre = bfGet(rows * P);
   // (DETERMINISTIC: the three biases' gradients in fixed point)
   const FixedSum fGating(m.gating.hasBias ? m.gating.b.g : nullptr, (size_t)m.C), fProj(m.proj.hasBias ? m.proj.b.g : nullptr, (size_t)I2),
                  fGate(m.gate.hasBias ? m.gate.b.g : nullptr, (size_t)I2);
-  const bf* po = reinterpret_cast<const bf*>(s.og);
   bf* dpo = bfGet(rows * m.C);
   if (sizeof(PD) == 2 && m.C % 8 == 0 && P % 8 == 0 && 256 % (m.C / 8) == 0 && !((uintptr_t)dout & 15) &&
       GS % 8 == 0 && !((uintptr_t)(gs + I2) & 15)) {

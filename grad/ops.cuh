@@ -8,6 +8,12 @@
 // triangle attention at L residues holds O(L^2 C) and not O(L^3 H).
 #pragma once
 #include "core.cuh"
+#ifndef LF_GRAD_FUSE80
+#define LF_GRAD_FUSE80 0
+#endif
+#if LF_GRAD_FUSE80 && !defined(GRAD_F64)
+#include "fuse80.cuh"
+#endif
 
 namespace grad {
 
@@ -134,10 +140,23 @@ inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, 
   LnSave s{x, ARENA.get(rows), ARENA.get(rows)};
   if (BF16 && (ln.saveBf || saveBf)) {   // (saveBf: the caller frees x whatever the module's setting)
     bf* xb = bfGet(rows * ln.C);
+#if LF_GRAD_FUSE80
+    if (ln.C == 128) {
+      fuse80::lnFwd128K<float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb);
+      s.xb = xb; s.x = nullptr;
+      return s;
+    }
+#endif
     lnFwdK<bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps, xb);
     s.xb = xb; s.x = nullptr;
     return s;
   }
+#if LF_GRAD_FUSE80
+  if (ln.C == 128) {
+    fuse80::lnFwd128K<float, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, nullptr);
+    return s;
+  }
+#endif
   lnFwdK<<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps);
   return s;
 }
@@ -145,6 +164,13 @@ inline LnSave lnForward(const LayerNorm& ln, const real* x, bf* y, size_t rows, 
 inline LnSave lnForward(const LayerNorm& ln, const bf* x, bf* y, size_t rows, bool = false) {
   LnSave s{nullptr, ARENA.get(rows), ARENA.get(rows)};
   bf* xb = bfGet(rows * ln.C);
+#if LF_GRAD_FUSE80
+  if (ln.C == 128) {
+    fuse80::lnFwd128K<__nv_bfloat16, __nv_bfloat16><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.eps, xb);
+    s.xb = xb;
+    return s;
+  }
+#endif
   lnFwdK<bf, bf, bf><<<blocks(rows, 8), 256, 0, STREAM>>>(x, ln.g.w, ln.b.w, y, s.mean, s.rstd, rows, ln.C, ln.eps, xb);
   s.xb = xb;
   return s;
@@ -1421,7 +1447,13 @@ __global__ void swigluBf8K(const uint4* __restrict__ h, uint4* __restrict__ g, s
   float a[8], b[8], o[8];
   bf8(h[r * 2 * F8 + f], a); bf8(h[r * 2 * F8 + F8 + f], b);
 #pragma unroll
-  for (int i = 0; i < 8; ++i) o[i] = a[i] / (1.f + __expf(-a[i])) * b[i];
+  for (int i = 0; i < 8; ++i) {
+#if LF_GRAD_FUSE80
+    o[i] = a[i] * fuse80::sig80(a[i]) * b[i];
+#else
+    o[i] = a[i] / (1.f + __expf(-a[i])) * b[i];
+#endif
+  }
   g[t] = bf8(o);
 }
 __global__ void swigluBwdBf8K(const uint4* __restrict__ h, const uint4* __restrict__ dg, uint4* __restrict__ dh, size_t rows, int F) {
@@ -1432,7 +1464,11 @@ __global__ void swigluBwdBf8K(const uint4* __restrict__ h, const uint4* __restri
   bf8(h[r * 2 * F8 + f], a); bf8(h[r * 2 * F8 + F8 + f], b); bf8(dg[t], d);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
+#if LF_GRAD_FUSE80
+    const float sg = fuse80::sig80(a[i]);
+#else
     const float sg = 1.f / (1.f + __expf(-a[i]));
+#endif
     da[i] = d[i] * b[i] * (sg + a[i] * sg * (1.f - sg)); db[i] = d[i] * a[i] * sg;
   }
   dh[r * 2 * F8 + f] = bf8(da); dh[r * 2 * F8 + F8 + f] = bf8(db);
