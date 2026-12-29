@@ -2,7 +2,7 @@
 // 64-wide pair grid attention (Chai-1 C=256 H=4 D=64, IntelliFold-2 C=512 H=8 D=64, RoseTTAFold-3 D=64).
 //
 // Separate translation unit (fg2r64_sm12_tu.cu) so af3.o SASS is untouched when compiled off
-// (default LF_FG2R64_SM12=0 -> 0 symbols emitted, 0-byte af3.o SASS diff).
+// (LF_FG2R64_SM12=0 -> 0 symbols emitted, 0-byte af3.o SASS diff).
 //
 // Structural upgrades over stock flashGrid2R<64, 4, 48, 1, 1> / <64, 4, 32, 2, 1> (both 8 warps/SM on 100 KB SMs):
 //   1) BK=48 (n < 768 in flashGrid2RDirect, or all n in flashGridHalfLaunch<64>):
@@ -15,11 +15,11 @@
 //      cp.async, overlapped cp.async Gate prefetch, 100% 0-ULP bit-exact ("Same bytes").
 //
 // Compile-time control:
-//   --define=LF_FG2R64_SM12=1 : enable on sm_120 / sm_121 across all precision modes (0-ULP bit-exact)
-//   --define=LF_FG2R64_SM12=0 : (default) compiled out completely
+//   --define=LF_FG2R64_SM12=1 : (default) on sm_120 / sm_121 across all precision modes (0-ULP bit-exact)
+//   --define=LF_FG2R64_SM12=0 : compiled out completely
 #pragma once
 #ifndef LF_FG2R64_SM12
-#define LF_FG2R64_SM12 0
+#define LF_FG2R64_SM12 1
 #endif
 
 #if LF_FG2R64_SM12
