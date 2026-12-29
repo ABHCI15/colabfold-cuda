@@ -2549,7 +2549,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   p.tiles = p.bodyTiles + p.edgeTiles;
   p.heads = FUSE_GIN.heads; p.stride = FUSE_GIN.stride;
   p.q8s = (LF_QK_BALANCE ? 2.0f : 0.25f) * FUSE_GIN.qs;
-  const bool q16Short = LF_Q8O8_16_FULL && !FUSE_GIN.k8 && lm == 3 && !ob && !gb && tgHaccHost && lfmath::allowApprox() && !fp8TriHopper() &&
+  const bool q16Short = LF_Q8O8_16_FULL && LF_Q16_BYTES && !FUSE_GIN.k8 && lm == 3 && !ob && !gb && tgHaccHost && lfmath::allowApprox() && !fp8TriHopper() &&
                         fl90::q16ShortWillConsume(L, FUSE_GIN.heads, 32);
   const bool q16Pre = !FUSE_GIN.k8 && FUSE_GIN.qs > 0.f && (fl90::q16PreWant(L, FUSE_GIN.heads, 32, false) || q16Short);
   FUSE_GIN.q16Pre = q16Pre;

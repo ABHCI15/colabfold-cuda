@@ -2628,16 +2628,67 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
 }
 
 #if LF_Q8O8_16_FULL
+// A false result is recoverable only while the producer can still choose f16.
+// Keep the readiness cache separate for every actual kernel specialization.
+template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true, bool Q8O8 = false>
+static bool readyQ6FoldCl2(unsigned blocks, cudaStream_t stream) {
+  using L = LayQ6Fold<NST, E8>;
+  auto k = flash90K_q6Fold<Q6_MODE, NST, E8, APPROX, Q8O8>;
+  if (blocks != 132u) return false;
+  static thread_local int ok = -1;
+  int dev = 0;
+  if constexpr (Q8O8) {
+    static thread_local int device = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (device != dev) { device = dev; ok = -1; }
+    if (ok < 0 && stream) {
+      cudaStreamCaptureStatus status{};
+      if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) return false;
+    }
+  }
+  if (ok < 0) {
+    int clSup = 0;
+    ok = 0;
+    if ((Q8O8 || cudaGetDevice(&dev) == cudaSuccess) &&
+        cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev) == cudaSuccess && clSup) {
+      if constexpr (Q8O8) {
+        cudaFuncAttributes a{};
+        if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.binaryVersion != 90 ||
+            a.numRegs <= 4 || a.maxThreadsPerBlock < L::THREADS ||
+            cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return false;
+        }
+      } else {
+        static thread_local bool ready = false;
+        setSmemOnceKV(k, ready, L::BYTES);
+      }
+      cudaLaunchConfig_t ocfg{};
+      ocfg.gridDim = dim3(blocks); ocfg.blockDim = dim3(L::THREADS);
+      ocfg.dynamicSmemBytes = L::BYTES; ocfg.stream = stream;
+      cudaLaunchAttribute oa[1]{};
+      oa[0].id = cudaLaunchAttributeClusterDimension;
+      oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+      ocfg.attrs = oa; ocfg.numAttrs = 1;
+      int active = 0;
+      const cudaError_t err = cudaOccupancyMaxActiveClusters(&active, k, &ocfg);
+      if (err == cudaSuccess && active >= (int)(blocks / 2)) ok = 1;
+      if constexpr (Q8O8) { if (err != cudaSuccess) (void)cudaGetLastError(); }
+    }
+  }
+  return ok == 1;
+}
+
 template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true, bool Q8O8 = false>
 static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t stream, bool usePdl) {
   using L = LayQ6Fold<NST, E8>;
   auto k = flash90K_q6Fold<Q6_MODE, NST, E8, APPROX, Q8O8>;
+  if (!readyQ6FoldCl2<Q6_MODE, NST, E8, APPROX, Q8O8>(blocks, stream)) return false;
 #else
 template <int Q6_MODE, int NST = 5, bool E8 = false, bool APPROX = true>
 static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t stream, bool usePdl) {
   using L = LayQ6Fold<NST, E8>;
   auto k = flash90K_q6Fold<Q6_MODE, NST, E8, APPROX>;
-#endif
   static thread_local int ok = -1;
   if (ok < 0) {
     int dev = 0, clSup = 0;
@@ -2658,6 +2709,7 @@ static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t 
     }
   }
   if (ok != 1) return false;
+#endif
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(blocks); cfg.blockDim = dim3(L::THREADS);
   cfg.dynamicSmemBytes = L::BYTES; cfg.stream = stream;
@@ -2671,6 +2723,15 @@ static bool launchQ6FoldCl2(const KeepKvTailP& p, unsigned blocks, cudaStream_t 
   cudaError_t e = cudaLaunchKernelEx(&cfg, k, p);
   if (e != cudaSuccess) { fprintf(stderr, "flash90_keepkv: launchQ6FoldCl2 failed: %s\n", cudaGetErrorString(e)); exit(1); }
   return true;
+}
+
+bool q6FoldBytesReadyTU(cudaStream_t stream) {
+#if LF_Q8O8_16_FULL && LF_FL_Q6FOLD
+  return readyQ6FoldCl2<2, LF_Q6FOLD_NST5 ? 5 : 4, false, true, true>(132u, stream);
+#else
+  (void)stream;
+  return false;
+#endif
 }
 
 void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
@@ -2688,10 +2749,15 @@ void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CU
   constexpr int splitTail = 1;
   constexpr bool fl192s = true;
 #if LF_Q8O8_16_FULL
-  if (LF_FL_Q6FOLD && sms == 132 && pt.approx && fl192s && pt.outSc >= 16.f &&
-      pt.noGate && pt.heads == 4 && pt.n >= 385 && pt.n <= 400 && (pt.qBytes || pt.out8) &&
-      launchQ6FoldCl2<2, LF_Q6FOLD_NST5 ? 5 : 4, false, true, true>(pt, (unsigned)sms, stream, usePdl)) {
-    return;
+  if (pt.qBytes || pt.out8) {
+    if (LF_FL_Q6FOLD && sms == 132 && pt.approx && fl192s && pt.outSc >= 16.f &&
+        pt.noGate && pt.heads == 4 && pt.n >= 385 && pt.n <= 400 &&
+        launchQ6FoldCl2<2, LF_Q6FOLD_NST5 ? 5 : 4, false, true, true>(pt, (unsigned)sms, stream, usePdl)) {
+      return;
+    }
+    fprintf(stderr, "flash90_keepkv: Q8O8 byte path failed to launch flash90K_q6Fold (n=%d sms=%d qBytes=%d out8=%d)\n",
+            pt.n, sms, (int)pt.qBytes, (int)pt.out8);
+    exit(1);
   }
 #endif
   if (LF_FL_Q6FOLD && sms == 132 && pt.approx && fl192s && pt.outSc >= 16.f &&

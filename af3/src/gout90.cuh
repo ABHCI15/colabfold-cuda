@@ -5498,7 +5498,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       launchE(goutTrans90K<true, ParamsTE>, attrRE);
     } else if (gtFold) {
       static const int gt3F16Env = -1;
-      const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
+      const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && (!LF_Q8O8_16_FULL || bytes16::FULL) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
       if (useGt3F16) {
         trim16::dispatch([&](auto trimTag) {
           constexpr bool RF3 = decltype(trimTag)::value;
@@ -5650,7 +5650,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     launch(goutTrans90K<true, ParamsT>, attrR);
   } else if (gtFold) {
     static const int gt3F16Env = -1;
-    const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
+    const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && (!LF_Q8O8_16_FULL || bytes16::FULL) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
     if (useGt3F16) {
       trim16::dispatch([&](auto trimTag) {
         constexpr bool RF3 = decltype(trimTag)::value;
@@ -5705,11 +5705,16 @@ inline bool canConsumeO16(int n, bool tr, bool hasOb, bool hasQb) {
       !hopperKernels() || fp8TriHopper() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)
     return false;
   if (!tr) {
+#if !defined(AF3_GG_FAST) || AF3_GG_FAST
+    constexpr bool ggFoldEnv = true;
+#else
+    constexpr bool ggFoldEnv = false;
+#endif
 #if LF_Q8O8_16_FULL
-    return FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 &&
+    return ggFoldEnv && FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 &&
            (fl90::kv16PackWillConsume(n, 4, 32) || fl90::q16ShortWillConsume(n, 4, 32));
 #else
-    return FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 && fl90::kv16PackWillConsume(n, 4, 32);
+    return ggFoldEnv && FUSE_GIN.want && !FUSE_GIN.biasChain && !FUSE_TRANS.want && n >= 256 && fl90::kv16PackWillConsume(n, 4, 32);
 #endif
   }
 #if LF_O16_COL_BYTES && (LF_O16_BYTES == 1)

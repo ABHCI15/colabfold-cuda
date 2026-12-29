@@ -454,17 +454,13 @@ static inline float pvHaccVScale(int n, int heads, int D, bool k8, bool q8) {
   return pvHaccPlan(n, heads, D, k8, q8).vScale();
 }
 static inline bool q16ShortWillConsume(int n, int heads, int D) {
-#if LF_Q8O8_16_FULL
-  if (!bytes16::active() || PV_HACC_OFF || PV_HACC_HOLD) return false;
-  if (D != 32 || heads != 4) return false;
+#if LF_Q8O8_16_FULL && LF_KEEPKV_TAIL && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU) || defined(LF_TOUT90_TU) || defined(LF_GOUT90_TU))
+  if (n < 385 || n > 400 || D != 32 || heads != 4) return false;
+  if (!bytes16::FULL || !bytes16::active() || !approxExpAllowed() || PV_HACC_OFF || PV_HACC_HOLD) return false;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  if (sms < 114) return false;
-  // L=385..400: flash90K_q6Fold (requires sms==132 & pvHaccPlan.useKeepKV)
-  if (n >= 385 && n <= 400 && sms == 132) {
-    const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
-    return pl.useKeepKV && pl.vScaleK >= 4;
-  }
-  return false;
+  if (sms != 132) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, false, false);
+  return pl.useKeepKV && pl.vScaleK >= 4 && q6FoldBytesReadyTU(STREAM);
 #else
   (void)n; (void)heads; (void)D;
   return false;
@@ -1797,7 +1793,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   CU_TENSOR_MAP_SWIZZLE_128B, kvL2);
               CUtensorMap mTQ{};
 #if LF_Q8O8_16_FULL
-              if (qBytes && sms == 132 && p.approx && p.outSc >= 16.f) {
+              if (bytes16::FULL && qBytes && sms == 132 && p.approx && p.outSc >= 16.f) {
                 armQPre();
                 const std::array<uint64_t, 3> dims8 = { (uint64_t)8 * W, (uint64_t)n, r };
                 const std::array<uint64_t, 2> strides8 = { (uint64_t)8 * W, (uint64_t)n * 8 * W };
@@ -1837,7 +1833,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               }
 #if LF_Q8O8_16_FULL
-              if (sms == 132 && GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f && (rows == (size_t)n) &&
+              if (bytes16::FULL && sms == 132 && GATE_OUT.wantGatherE8 && p.approx && p.outSc >= 16.f && (rows == (size_t)n) &&
                   (at == 0 ? (per >= rows || (per & 3) == 0) : GATE_OUT.gatherE8)) {
                 p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
                 p.out8 = true;

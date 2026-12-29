@@ -59,6 +59,8 @@ void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream
 void launchBalancedQueriesTU(const Params& p, int sms, bool e8, cudaStream_t stream, bool usePdl);
 void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl);
+// Probe the same specialization and cluster geometry that will consume the byte views.
+bool q6FoldBytesReadyTU(cudaStream_t stream);
 void launchKeepKVHaccTailTU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,
                             int sms, cudaStream_t stream, bool usePdl);
 void launchKeepKVHaccTail8TU(const Params& p, const CUtensorMap& mTBias, const CUtensorMap& mTQ,

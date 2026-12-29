@@ -24,9 +24,10 @@ template <bool RF3> struct RoundBits {
 };
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
 inline bool OWN = false;        // (the same as the model has it: MODEL is false for a fold whose 16-bit pair attention is sparse)
-inline thread_local bool LAST_BLOCK = false;   // (true on the last Pairformer block: declined by LF_Q8O8_16_FULL)
-inline bool active() { return MODEL && !(LF_Q8O8_16_FULL && LAST_BLOCK); }
-inline bool colActive() { return (LF_Q8O8_16_FULL ? OWN : MODEL) && !(LF_Q8O8_16_FULL && LAST_BLOCK); }
+inline bool FULL = false;       // (OpenBind-0 opt-in when LF_Q8O8_16_FULL=1: gates last-block decline, 385..400 Q8/O8, and COL_O8)
+inline thread_local bool LAST_BLOCK = false;   // (true on the last Pairformer block: declined by LF_Q8O8_16_FULL for FULL models)
+inline bool active() { return MODEL && !(LF_Q8O8_16_FULL && FULL && LAST_BLOCK); }
+inline bool colActive() { return (LF_Q8O8_16_FULL ? FULL : MODEL) && !(LF_Q8O8_16_FULL && FULL && LAST_BLOCK); }
 
 #ifndef LF_RND16_HSET
 #define LF_RND16_HSET 1

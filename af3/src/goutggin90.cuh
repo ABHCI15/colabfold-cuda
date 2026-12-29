@@ -2313,7 +2313,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
     p.n = n; p.tilesRow = tilesRow; p.tiles = tiles; p.stride = FUSE_GIN.stride;
     p.swap = FUSE_GIN.swapBias;
     p.q8s = q8 ? ((LF_QK_BALANCE ? 2.0f : 0.25f) * FUSE_GIN.qs) : 0.f;
-    const bool q16Short = LF_Q8O8_16_FULL && !k8 && !wantColKv16Pack && ggFold && ggHacc && !biased &&
+    const bool q16Short = LF_Q8O8_16_FULL && LF_Q16_BYTES && !k8 && !wantColKv16Pack && ggFold && ggHacc && !biased &&
                           lfmath::allowApprox() && !fp8TriHopper() && fl90::q16ShortWillConsume(n, 4, 32);
     const bool q16Pre = !k8 && FUSE_GIN.qs > 0.f && (fl90::q16PreWant(n, 4, 32, false) || q16Short);
     FUSE_GIN.q16Pre = q16Pre;
