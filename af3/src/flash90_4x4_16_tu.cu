@@ -1120,6 +1120,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 }
 
 
+// A form of streamRows16_4x4K named by a type: fl16HotK<F16x4<...>>() is its kernel. The forms folds launch by default are
+// instantiated in flash90_4x4_16_hot_tu.cu alone (flash90_4x4_16_hot.h); every other form stays in the unit that reaches it.
+template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false>
+struct F16x4 {
+  using T = void (*)(Params, SplitTail);
+  static T k() { return streamRows16_4x4K<LAST, ROW_HEADS, APPROX, SPLIT, QWG, BS3, BIAS_T, PAIR8, GATED, RF3_TRIM>; }
+};
+template <class F> typename F::T fl16HotK() { return F::k(); }
+#include "flash90_4x4_16_hot.h"
+#if !defined(LF_FL16_4X4_HOT)
+#define FL16_HOT_EXTERN(...) extern template F16x4<__VA_ARGS__>::T fl16HotK<F16x4<__VA_ARGS__>>();
+FL16_4X4_HOT_LIST(FL16_HOT_EXTERN)
+#endif
 template <int LAST, bool GATED>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
   static const bool fl192s = true;
@@ -1176,6 +1189,8 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
     if constexpr (AP) {
       if (useBs3) {
 #if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+        // #1140 supplies a final SPARSE=true parameter. These opt-in kernels
+        // stay in the matching LAST unit. F16x4 keeps the dense default.
         if constexpr (!GATED) {
           if (p.spBuf) {
             if constexpr (!decltype(spTag)::value) {
@@ -1209,21 +1224,21 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #if LF_FL16_4X4_OPT
             if constexpr (LAST == 32) {
               if (p8Rem1) {
-                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3>;
+                auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3>>();
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
                 launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3>;
+            auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
             launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
             return;
 #else
             constexpr int P8_M = (LAST == 32) ? 2 : 1;
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, P8_M, GATED, RF3>;
+            auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, false, true, true, BT, P8_M, GATED, RF3>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM_P8);
             launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
@@ -1231,7 +1246,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #endif
           }
         }
-        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3>;
+        auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3>>();
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
         launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1242,14 +1257,14 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         // returned. Avoid instantiating the unreachable QWG-only kernels.
         if constexpr (!fl16Bs3) {
           if (useQwg) {
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>;
+            auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
             launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
             return;
           }
         }
-        auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED, RF3>;
+        auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED, RF3>>();
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SMEM);
         launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1261,21 +1276,21 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #if LF_FL16_4X4_OPT
           if constexpr (LAST == 32) {
             if (p8Rem1) {
-              auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, 2, GATED>;
+              auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, false, true, true, BT, 2, GATED>>();
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM_P8);
               launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
               return;
             }
           }
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, 1, GATED>;
+          auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, false, true, true, BT, 1, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
           return;
 #else
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, true, true, BT, P8_M, GATED>;
+          auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, false, true, true, BT, P8_M, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
@@ -1285,7 +1300,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
       }
       if constexpr (LF_FL16_4X4_OPT || (!decltype(spTag)::value && (LAST == 48 || LAST == 32))) {
         if (use16dQwgG2) {
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, true, true, BT, 0, GATED>;
+          auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, true, true, BT, 0, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
           launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1294,14 +1309,14 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
       }
       if constexpr (!decltype(spTag)::value) {
         if (usePair8) {
-          auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, false, false, false, BT, 1, GATED>;
+          auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, false, false, false, BT, 1, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
           return;
         }
       }
-      auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, false, false, BT, 0, GATED>;
+      auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, false, false, BT, 0, GATED>>();
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SMEM);
       launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1337,7 +1352,9 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   void FN(const Params& p, int sms, bool rh, cudaStream_t s, bool pdl) { \
     p.gate8 ? run16_4x4<L, true>(p, sms, rh, s, pdl) : run16_4x4<L, false>(p, sms, rh, s, pdl); \
   }
-#ifdef FL16_4X4_LAST
+#if defined(LF_FL16_4X4_HOT)
+// (the hot unit holds forms only: no entry point)
+#elif defined(FL16_4X4_LAST)
 #if FL16_4X4_LAST == 32
 FL16_4X4_UNIT(32, run16_4x4L32)
 #elif FL16_4X4_LAST == 48
