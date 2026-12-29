@@ -441,9 +441,10 @@ bool ready() {
 }
 
 #if LF_F8L128_SM89
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 static bool prepKernelSm89(const void* fn) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89) {
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89 || a.numRegs <= 4) {
     (void)cudaGetLastError();
     return false;
   }
@@ -462,6 +463,9 @@ bool readySm89() {
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, false>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, false>);
 }
+#else
+bool readySm89() { return false; }
+#endif
 #endif
 
 template <bool SPEC, bool LINES, bool NOGATE>
