@@ -47,6 +47,9 @@
 #ifndef LF_MX8DF2_APPROX_ALL_SM12
 #define LF_MX8DF2_APPROX_ALL_SM12 1  // the other models that take these projections in plain --fp8 keep them under --approx
 #endif
+#ifndef LF_BZ2_MX8DF2_SM12
+#define LF_BZ2_MX8DF2_SM12 0
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
