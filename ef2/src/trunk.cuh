@@ -643,6 +643,113 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #if defined(LF_EF2_MAIN_TU) && (!defined(LF_TC5_EF2_TRANS) || LF_TC5_EF2_TRANS)
 #include "tc5ef2trhost.cuh"
 #endif
+#ifndef LF_EF2_GLU256_80
+#define LF_EF2_GLU256_80 1
+#endif
+#if LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+#include "../../af3/src/glu256_80.h"
+#if LF_GLU256_80
+namespace ef2Glu256 {
+#ifdef LF_EF2_TEST_COUNTERS
+inline LF_TLS size_t gGluLaunchCount = 0;
+inline LF_TLS size_t gGluPackAllocCount = 0;
+inline LF_TLS size_t gTransMidLastChunkM = 0;
+inline LF_TLS bool gGluForceOom = false;
+#endif
+inline bool ensureReady() {
+  static LF_TLS int cachedDev = -1, state = -1;
+  // A100 keeps its ef2TransitionUp2K + cuBLAS path (faster on 164 KB SMEM).
+  if (ccOf() == 80) return false;
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  if (dev != cachedDev || state < 0) {
+    if (capturingNow()) return false;
+    CK(cudaGetLastError());  // never let glu256_80::ready() consume an earlier launch error
+    state = glu256_80::ready() ? 1 : 0;
+    cachedDev = dev;
+  }
+  return state > 0;
+}
+
+struct Entry {
+  uint16_t* pk = nullptr;
+  const half* w1 = nullptr;
+  const glu256_80::OutW* w2 = nullptr;
+  int I = 0;
+};
+
+inline const uint16_t* packed(const std::string& Tn, int I) {
+  static LF_TLS std::map<std::string, Entry> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : cache) {
+        if (kv.second.pk) CK(lfFree(kv.second.pk));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  if (capturingNow()) {
+    auto it = cache.find(Tn);
+    return (it != cache.end() && it->second.I == I) ? it->second.pk : nullptr;
+  }
+  const half* w1 = Fh(Tn + "transition1");
+  const glu256_80::OutW* w2 = Wbf("f/" + Tn + "transition2");
+  if (!w1 || !w2) return nullptr;
+  auto it = cache.find(Tn);
+  if (it != cache.end() && it->second.w1 == w1 && it->second.w2 == w2 && it->second.I == I)
+    return it->second.pk;
+  if (it != cache.end()) {
+    if (it->second.pk) CK(lfFree(it->second.pk));
+    cache.erase(it);
+  }
+  CK(cudaGetLastError());  // surface any earlier launch error before optional OOM-tolerant allocation
+  uint16_t* pk = nullptr;
+#ifdef LF_EF2_TEST_COUNTERS
+  ++gGluPackAllocCount;
+  const cudaError_t err = gGluForceOom ? cudaErrorMemoryAllocation : keptMalloc(&pk, glu256_80::packedBytes(I));
+#else
+  const cudaError_t err = keptMalloc(&pk, glu256_80::packedBytes(I));
+#endif
+  if (err == cudaErrorMemoryAllocation) {
+    // Only clear a sticky OOM produced by keptMalloc; never discard an unrelated error.
+    if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+    // Cache OOM as a persistent miss until FORGET_HOOKS so passes do not flip arithmetic mid-fold.
+    cache[Tn] = Entry{nullptr, w1, w2, I};
+    return nullptr;
+  }
+  CK(err);
+  glu256_80::pack(w1, w2, pk, I, STREAM);
+  CK(cudaGetLastError());
+  cache[Tn] = Entry{pk, w1, w2, I};
+  return pk;
+}
+
+inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
+  if (!FAST || !PAIR16 || fp8Tensor() || hopperKernels() || !bf16Kernels()) return false;
+  if (C != 256 || I < 16 || (I & 15) != 0 || P < 1024u || !pair || ((uintptr_t)pair & 15u) != 0) return false;
+  if (!ensureReady()) return false;
+  const std::string n1 = "f/" + Tn + "transition1", n2 = "f/" + Tn + "transition2";
+  const std::string ns = "f/" + Tn + "inputLayerNormScale", no = "f/" + Tn + "inputLayerNormOffset";
+  if (!hasW(n1) || !hasW(n2) || !hasW(ns) || !hasW(no)) return false;
+  if (lenW(n1) != (size_t)512u * (size_t)I || lenW(n2) != (size_t)I * 256u ||
+      lenW(ns) != 256u || lenW(no) != 256u) return false;
+  const float* sc = F(Tn + "inputLayerNormScale");
+  const float* of = F(Tn + "inputLayerNormOffset");
+  if (!sc || !of || (((uintptr_t)sc | (uintptr_t)of) & 15u) != 0) return false;
+  const uint16_t* pk = packed(Tn, I);
+  if (!pk) return false;
+  if (!glu256_80::launch(pair, pair, sc, of, pk, P, I, STREAM)) return false;
+  CK(cudaGetLastError());
+#ifdef LF_EF2_TEST_COUNTERS
+  ++gGluLaunchCount;
+#endif
+  return true;
+}
+}  // namespace ef2Glu256
+#endif
+#endif
 #ifndef LF_EF2_TF8_H16
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define LF_EF2_TF8_H16 1
@@ -651,6 +758,7 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #endif
 #endif
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+  CK(cudaGetLastError());  // surface any pending launch error before optional readiness probes
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 64 x 64 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
@@ -803,21 +911,51 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       return;
     }
     if (mid) {
+#if LF_GLU256_80 && LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+      if (ef2Glu256::run(pair, P, C, I, Tn)) return;
+#endif
       const half* w1t = tiledW1();
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
+#if defined(LF_EF2_TEST_COUNTERS) && LF_GLU256_80 && LF_EF2_GLU256_80 && defined(LF_EF2_MAIN_TU) && !LF_PAIR_FP16
+      ef2Glu256::gTransMidLastChunkM = chunkM;
+#endif
       B16* gm = scratch<B16>("ftr.gbf", std::min(P, chunkM) * I);
       static bool attrM = false;
       if (!attrM) { smemAttr((transitionUpK<256, WU, 16, 4, B16, B16, 2>), (int)smemM); attrM = true; }
+      const float* scM = F(Tn + "inputLayerNormScale");
+      const float* ofM = F(Tn + "inputLayerNormOffset");
+      const bool pairMis = (((uintptr_t)pair) & 15u) != 0;
+      const bool scMis = (((uintptr_t)scM) & 15u) != 0;
+      const bool ofMis = (((uintptr_t)ofM) & 15u) != 0;
+      if (scMis) {
+        float* tmp = scratch<float>("ftr.asc", C);
+        CK(cudaMemcpyAsync(tmp, scM, (size_t)C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+        scM = tmp;
+      }
+      if (ofMis) {
+        float* tmp = scratch<float>("ftr.aof", C);
+        CK(cudaMemcpyAsync(tmp, ofM, (size_t)C * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+        ofM = tmp;
+      }
+      B16* alignedRows = pairMis ? scratch<B16>("ftr.ap", std::min(P, chunkM) * C) : nullptr;
       const float oneM = 1.f;
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
-        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        B16* dstRows = reinterpret_cast<B16*>(pair) + r0 * C;
+        B16* rows = dstRows;
+        if (pairMis) {
+          CK(cudaMemcpyAsync(alignedRows, dstRows, r * C * sizeof(B16), cudaMemcpyDeviceToDevice, STREAM));
+          rows = alignedRows;
+        }
         transitionUpK<256, WU, 16, 4, B16, B16, 2><<<(unsigned)((r + R - 1) / R), 32 * WU, smemM, STREAM>>>(
-          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, gm, r, I);
+          reinterpret_cast<float*>(rows), scM, ofM, w1t, gm, r, I);
         const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");
         CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)r, I, &oneM, w2, CUDA_R_16BF, C, gm,
                         CUDA_R_16BF, I, &oneM, rows, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if (pairMis) {
+          CK(cudaMemcpyAsync(dstRows, alignedRows, r * C * sizeof(B16), cudaMemcpyDeviceToDevice, STREAM));
+        }
       }
       return;
     }
