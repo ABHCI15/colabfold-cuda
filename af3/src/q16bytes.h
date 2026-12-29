@@ -18,6 +18,7 @@ template <bool RF3> struct RoundBits {
   static constexpr int q = RF3 ? 8 : LF_QTRIM16;
 };
 inline bool MODEL = false;      // (the loaded model stores these as bytes: all three of LF_Q16_BYTES, LF_O16_BYTES, LF_T2_BYTES16)
+inline bool OWN = false;        // (the same as the model has it: MODEL is false for a fold whose 16-bit pair attention is sparse)
 
 #ifndef LF_RND16_HSET
 #define LF_RND16_HSET 1
