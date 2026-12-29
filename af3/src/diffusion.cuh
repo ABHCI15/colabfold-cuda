@@ -3058,7 +3058,7 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
     float s = sum4(v[0]) + sum4(v[1]);
 #pragma unroll
     for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    __shared__ float redMean[3], redVar[3], redVar2[3];
+    __shared__ float redMean[3], redMean2[3], redVar[3], redVar2[3];
     if (!lane) redMean[warp] = s;
     __syncthreads();
     mean = __fdiv_rn(redMean[0] + redMean[1] + redMean[2], 768.f);
@@ -3072,12 +3072,21 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
     if (!lane) redVar[warp] = ss;
     __syncthreads();
     const float varSum = redVar[0] + redVar[1] + redVar[2];
-    if (isfinite(varSum)) {
+    if (isfinite(mean) && isfinite(varSum)) {
       inv = rsqrtf(__fdiv_rn(varSum, 768.f) + ADA_EPS);
     } else {
       constexpr float S = 0x1p-72f;
+      v[0] = make_float4(v[0].x * S, v[0].y * S, v[0].z * S, v[0].w * S);
+      v[1] = make_float4(v[1].x * S, v[1].y * S, v[1].z * S, v[1].w * S);
+      float s2 = sum4(v[0]) + sum4(v[1]);
+#pragma unroll
+      for (int o = 16; o; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+      if (!lane) redMean2[warp] = s2;
+      __syncthreads();
+      const float m2a = redMean2[0], m2b = redMean2[1], m2c = redMean2[2];
+      mean = (m2a == m2b && m2b == m2c) ? (m2a * 0x1p-8f) : __fdiv_rn(m2a + m2b + m2c, 768.f);
       auto sqS4 = [mean](float4 x) {
-        const float d0 = (x.x - mean) * S, d1 = (x.y - mean) * S, d2 = (x.z - mean) * S, d3 = (x.w - mean) * S;
+        const float d0 = x.x - mean, d1 = x.y - mean, d2 = x.z - mean, d3 = x.w - mean;
         return (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
       };
       float ss2 = sqS4(v[0]) + sqS4(v[1]);
@@ -3085,7 +3094,8 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
       for (int o = 16; o; o >>= 1) ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
       if (!lane) redVar2[warp] = ss2;
       __syncthreads();
-      inv = rsqrtf(__fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f)) * S;
+      const float vS = __fdiv_rn(redVar2[0] + redVar2[1] + redVar2[2], 768.f);
+      inv = (vS == 0.f && isfinite(mean)) ? 0.f : rsqrtf(vS);
     }
   } else {
     // Reconstruct the original groups of eight before combining halves (old XOR 16).
