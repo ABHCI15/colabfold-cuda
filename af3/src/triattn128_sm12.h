@@ -13,13 +13,13 @@
 // - mx8trans12_tu.cu / mx8grid12_tu.cu Blackwell MXFP8 & KITE/CZ safety conventions (Ramith Hettiarachchi)
 //
 // Scope control:
-//   --define=LF_TRIATTN128_SM12=0             : compiled out (empty TU; 100% stock SASS untouched)
-//   --define=LF_TRIATTN128_SM12=1             : OpenBind-0 on sm_120a / sm_121a under --fp8 --approx (default)
+//   --define=LF_TRIATTN128_SM12=0             : compiled out (default; empty TU)
+//   --define=LF_TRIATTN128_SM12=1             : OpenBind-0 on sm_120a / sm_121a under --fp8 --approx (passed FoldBench, slower than today's kernels)
 //   --define=LF_TRIATTN128_SM12_APPROX_ONLY=1 : default; fused path only under --approx (plain --fp8 0-ULP bit-exact)
 //   --define=LF_TRIATTN128_SM12_APPROX_ONLY=0 : opt-in fused path also for MXFP8_MODEL in plain --fp8
 #pragma once
 #ifndef LF_TRIATTN128_SM12
-#define LF_TRIATTN128_SM12 1   // (a mask: 1 OpenBind-0, scored; 2 Boltz-2, 4 RoseTTAFold3, neither scored. It changes what --fp8 --approx writes)
+#define LF_TRIATTN128_SM12 0   // (a mask: 1 OpenBind-0, scored; 2 Boltz-2, 4 RoseTTAFold3, neither scored. It changes what --fp8 --approx writes)
 #endif
 // Allow independent builds with the fused path disabled.
 #ifndef LF_TA128_FUSED
