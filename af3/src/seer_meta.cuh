@@ -36,6 +36,9 @@
 #ifndef LF_FL8_SEER_WIDE_K
 #define LF_FL8_SEER_WIDE_K 6
 #endif
+#ifndef LF_FL8_SEER_WIDE_REDUX
+#define LF_FL8_SEER_WIDE_REDUX 0
+#endif
 #if LF_FL8_SEER_WIDE && LF_FL8_SEER_WIDE_MIN_N < 700
 #error "LF_FL8_SEER_WIDE_MIN_N: the gated kernel's sparse form starts at 700 tokens"
 #endif

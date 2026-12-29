@@ -599,6 +599,29 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
         const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
         return (isfinite(dot) && isfinite(bm)) ? dot + bm : 1e30f;
       };
+#if LF_FL8_SEER_WIDE_REDUX
+      // score maps nonfinite inputs to the dense sentinel. Order the
+      // remaining FP32 values as unsigned keys, tying both signed zeros.
+      auto ordered = [](float x) {
+        unsigned u = __float_as_uint(x);
+        if (u == 0x80000000u) u = 0u;
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+      };
+      unsigned rem0 = ordered(score(lane)), rem1 = ordered(score(lane + 32));
+#pragma unroll 1
+      for (int sel = 0; sel < kWant; ++sel) {
+        const unsigned best = __reduce_max_sync(~0u, max(rem0, rem1));
+        if (best >= ordered(1e29f)) { m = fullM; break; }
+        if (best <= ordered(-1e29f)) break;
+        // Keep all score bits. Ties go to the smallest tile, including
+        // when both of this lane's candidates have the winning score.
+        const int idx = rem0 == best ? lane : rem1 == best ? lane + 32 : 64;
+        const int bestI = __reduce_min_sync(~0u, idx);
+        m |= 1ull << bestI;
+        if (lane == bestI) rem0 = 0u;
+        if (lane + 32 == bestI) rem1 = 0u;
+      }
+#else
       float rem0 = score(lane), rem1 = score(lane + 32);
 #pragma unroll 1
       for (int sel = 0; sel < kWant; ++sel) {
@@ -616,6 +639,7 @@ __global__ void __launch_bounds__(256, 1) seerWideMaskK(
         if (lane == bestI) rem0 = -1e30f;
         if (lane + 32 == bestI) rem1 = -1e30f;
       }
+#endif
       m = (m | chainFloor) & fullM;
       if (__popcll(m) < 3) m = (m | 7ull) & fullM;
     }
