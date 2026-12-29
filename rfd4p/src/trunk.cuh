@@ -25,6 +25,16 @@
 #include "triin.cuh"
 #include "triout.cuh"
 
+#ifndef LF_RFD4P_PAIR_RECYCLE
+#define LF_RFD4P_PAIR_RECYCLE 1
+#endif
+#ifndef LF_RFD4P_ZCYCLE_TF32
+#define LF_RFD4P_ZCYCLE_TF32 0
+#endif
+#if LF_RFD4P_ZCYCLE_TF32 && LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
+#include "zcycle_tf32.cuh"
+#endif
+
 namespace rfd4p {
 // (the triangle's padded grid: odd token counts from this many)
 #ifndef RFD4P_GRID_FROM
@@ -959,10 +969,6 @@ __global__ void setRecycleBucketK(const float* __restrict__ base, const float* _
   out[i] = v;
 }
 
-#ifndef LF_RFD4P_PAIR_RECYCLE
-#define LF_RFD4P_PAIR_RECYCLE 1
-#endif
-
 #if LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
 // The first RMSNorm sees only +0. Its inverse is finite, so each normalized
 // value is 0 * scale. Keep the multiplies for nonfinite inputs and project
@@ -1138,13 +1144,29 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
                          std::is_same_v<TZ, half> && P == 384 && d.normType == 0 && pairs > 0 &&
                          (((uintptr_t)z | (uintptr_t)zInitZ) & 7) == 0 &&
                          lenW(wn("nn.z_cycle_proj.weight")) == 384 * 384;
+  size_t cySize = std::max(n * D, hasPairTrack ? pairs * P : (size_t)1);
+#if LF_RFD4P_ZCYCLE_TF32 && LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
+  // deferZero also checks half storage, RMSNorm, width, both tracks and the projection size.
+  // A graph primed at larger depth may capture depth one with the same small scratch.
+  const float *zcWeight = nullptr, *zcScale = nullptr, *zcBias = nullptr;
+  if (deferZero && F32_TF32 && pairs <= INT32_MAX && zcycle::ready(cycles > 1)) {
+    const float* weight = W(wn("nn.z_cycle_proj.weight"));
+    zcScale = optW(wn("nn.z_cycle_norm.weight"));
+    zcBias = optW(wn("nn.z_cycle_proj.bias"));
+    if ((((uintptr_t)z | (uintptr_t)zInitZ | (uintptr_t)weight |
+          (uintptr_t)zcScale | (uintptr_t)zcBias) & 15) == 0) {
+      zcWeight = weight;
+      cySize = std::max(n * D, (size_t)384);  // single track and the first cycle's one row
+    }
+  }
+#endif
   if (hasPairTrack && !deferZero) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
   for (int cycle = 0; cycle < cycles; ++cycle) {
     // s = s_init + Lin(Norm(s)), z = z_init + Lin(Norm(z)); both are zero on the first cycle.
     if (hasSCycle) {
-      float* norm = scratch<float>("rfd4p.cy.norm", std::max(n * D, hasPairTrack ? pairs * P : (size_t)1));
+      float* norm = scratch<float>("rfd4p.cy.norm", cySize);
       normSingle(t.s, norm, n, D, optW(wn("nn.s_cycle_norm.weight")), optW(wn("nn.s_cycle_norm.bias")), d.normType);
-      float* delta = scratch<float>("rfd4p.cy.delta", std::max(n * D, hasPairTrack ? pairs * P : (size_t)1));
+      float* delta = scratch<float>("rfd4p.cy.delta", cySize);
       linear<float, float>(norm, delta, n, D, D, wn("nn.s_cycle_proj.weight"), true);
       addOptBias(delta, wn("nn.s_cycle_proj.bias"), n, D);
       CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
@@ -1162,10 +1184,22 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
             reinterpret_cast<const uint2*>(zInitZ), reinterpret_cast<const float4*>(delta),
             reinterpret_cast<uint2*>(z), count4);
       } else
+#if LF_RFD4P_ZCYCLE_TF32
+      if (cycle > 0 && zcWeight) {
+        zcycle::projectK<<<blocks(pairs, 64), 256, zcycle::Bytes, STREAM>>>(
+            (half*)z, (const half*)zInitZ, zcWeight, zcScale, zcBias, pairs);
+      } else
+#endif
 #endif
       if (hasZCycle) {
         // An unaligned delta needs the original clear before the first dense norm.
         if (deferZero && cycle == 0) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
+#if LF_RFD4P_ZCYCLE_TF32 && LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
+        if (cySize < pairs * P) {
+          norm = scratch<float>("rfd4p.cy.norm", pairs * P);
+          delta = scratch<float>("rfd4p.cy.delta", pairs * P);
+        }
+#endif
         normSingleIn<TZ, float>(z, norm, pairs, P, optW(wn("nn.z_cycle_norm.weight")),
                                 optW(wn("nn.z_cycle_norm.bias")), d.normType);
         linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);
