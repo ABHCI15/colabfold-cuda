@@ -3070,24 +3070,36 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         const std::string rowPre = pre + ".pairAttention1";
         static const bool rc8Conf = !(getenv("AF3_ROWCOL8_CONF") && atoi(getenv("AF3_ROWCOL8_CONF")) == 0);
         const bool rc8BlockOk = rc8Conf || pre.rfind("confidence.", 0) != 0;
+        static const bool rc8K8On = fp8TriHopper() && !(getenv("AF3_K8") && !atoi(getenv("AF3_K8")));
+        static const bool rc8Q8On = !(getenv("AF3_Q8") && !atoi(getenv("AF3_Q8")));
         static const int pv8_rc8 = getenv("AF3_PV8") ? atoi(getenv("AF3_PV8")) : 5;
         const float vs_rc8 = fl90::pvHaccVScale(n, heads, D, true, true);
         const bool rc8Whole721 = fl90::edgeV8T(n) && fl90::pvHaccPlan(n, 4, 32, true, true).mode == 3;
         const bool rc8UseEdge = ((n % 64) >= 1 && (n % 64) <= 16) && !(pv8_rc8 >= 4 && fl90::flS8_400(n)) && !rc8Whole721;
-        const bool rc8CanColOnly = gout90::rowCol8Env() && fp8TriHopper() && rc8BlockOk &&
-            n >= fl90::qkv8MinL() && fl90::v8tWindow(n, pv8_rc8) &&
+        static const bool rc8Gin90On = !(getenv("AF3_GIN90") && !atoi(getenv("AF3_GIN90")));
+        const bool rc8CanColOnly = gout90::rowCol8Env() && fp8TriHopper() && rc8K8On && rc8Q8On &&
+            n >= fl90::qkv8MinL() && pv8_rc8 >= 4 && fl90::v8tWindow(n, pv8_rc8) &&
             fl90::kv8pOn(n) && !rc8UseEdge && fl90::compactQEnv() > 0 && fl90::v8onlyEnv() &&
-            fl90::v8onlySafe(vs_rc8) && !fl90::CONF_LAST_BLOCK && !fl90::TRI_KEY_PASS &&
-            lever("grid.rowcol8", (size_t)n * n * (size_t)(heads * D) * sizeof(half), {"gridrow.gathered"});
-        const bool rc8CanK2 = gout90::rowCol8Env() && fp8TriHopper() && hopperKernels() && bf16Tensor() &&
+            fl90::v8onlySafe(vs_rc8);
+        const bool rc8CanK2 = (rc8CanColOnly || rc8K2Only) &&
+            gout90::rowCol8Env() && fp8TriHopper() && hopperKernels() && bf16Tensor() &&
+            rc8K8On && rc8Q8On && rc8Gin90On && rc8BlockOk && !fl90::CONF_LAST_BLOCK && !fl90::TRI_KEY_PASS &&
+            PAIR16 && C == 128 && heads == 4 && D == 32 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED &&
+            MASK_ALL_ONES && !fp8Attn() && lfmath::allowApprox2() &&
+            !mg::splitting(pair) && !RESIDUAL_INTO &&
             n >= h90Min() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !shortPair((size_t)n * n, C) && !TIGHT_STACK &&
-            !hasW(rowPre + ".gatingQueryBias") &&
+            fl90::willOut8_8(n) &&
+            !hasW(rowPre + ".gatingQueryBias") && !hasW(rowPre + ".outputProjectionBias") &&
+            !hasW(colPre + ".gatingQueryBias") && !hasW(colPre + ".outputProjectionBias") &&
+            !hasW(pre + ".pairTransition.transition1Bias") && !hasW(pre + ".pairTransition.transition2Bias") &&
             hasW(pre + ".pairTransition.transition1") &&
             lenW(pre + ".pairTransition.transition1") == (size_t)2 * 128 * 512 &&
+            lever("grid.rowcol8", (size_t)n * n * (size_t)(heads * D) * sizeof(half), {"gridrow.gathered"}) &&
             gout90::willRowCol8K2(n, Wh(rowPre + ".outputProjection"), Wh(qkvgWeight(rowPre, C, heads * D, true)),
                                   W(rowPre + ".actNormScale"), W(rowPre + ".actNormOffset"),
-                                  Wh(colPre + ".outputProjection"), Wh(colQkvg), W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"));
-        if ((rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) || (rc8CanK2 && (rc8CanColOnly || rc8K2Only))) {
+                                  Wh(colPre + ".outputProjection"), Wh(colQkvg), W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
+                                  Wh(pre + ".pairTransition.transition1"), Wh(pre + ".pairTransition.transition2"));
+        if ((rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) || rc8CanK2) {
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
         } else if (tout90::FUSE_GIN_COL.done) {
@@ -3128,7 +3140,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         return L >= 960 ? (wT - wE) <= 1 : (tilesT == tilesE);
       };
       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
-      if (gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) && tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
+      if (gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) &&
+          tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
           gout90::canFuseTin8(n) &&
           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
           hopperKernels() && PAIR16 && bf16Tensor() && C == 128 && tin90::tinE8On() &&

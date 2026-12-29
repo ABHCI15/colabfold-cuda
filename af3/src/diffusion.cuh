@@ -4659,8 +4659,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   int projY8Fmt = 0;           // (#1242, AF3_DIFF_Y8=1 e5m2 default ON for 8a2, 0 default OFF for 16a2; 0 forces both off, 2 e4m3 x0.25)
   static const int diffY8Env = getenv("AF3_DIFF_Y8") ? atoi(getenv("AF3_DIFF_Y8")) : -1;
   const int diffY8Cfg8 = (diffY8Env >= 0) ? diffY8Env : 1;
-  const int diffY8Fmt8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Cfg8 : 0;
-  const int diffY8Fmt16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
+  const int diffY8Base8 = (diffY8Cfg8 == 1 || diffY8Cfg8 == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Cfg8 : 0;
+  const int diffY8Base16 = (diffY8Env == 1 || diffY8Env == 2) && lfmath::allowApprox2() && n >= 500 ? diffY8Env : 0;
   static LF_TLS const unsigned long long* dtOffPtr = nullptr;
   if (!dtOffPtr) { void* p = nullptr; CK(cudaGetSymbolAddress(&p, LF_DT_OFF)); dtOffPtr = (const unsigned long long*)p; }
   static const bool fuseZyRes = !(getenv("AF3_FUSE_ZY_RES") && !atoi(getenv("AF3_FUSE_ZY_RES")));
@@ -4684,6 +4684,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   DT_ACT16_WANT = actBf16Shape; DT_ACT16_F16_WANT = actF16Shape; ENC_ACT16 = nullptr; ENC_ACT16_N = 0; ENC_ACT16_IS_F16 = false;
   struct DtBlkReset { ~DtBlkReset() { lfmath::DT_BLK = -1; } } dtBlkReset;
   for (int b = 0; b < tc.nblocks; ++b) {
+    // (#1291 / #1238 bonds) The one-byte y has 2 mantissa bits; in the late steps the first token blocks make the bonds (#1234), and there it
+    // widened C-N 2x (8a2) / 3.5x (16a2). Late = below 8.2 A (16a2) or from the Q / K window on (8a2). AF3_DIFF_Y8_LBLK: in late steps only
+    // blocks from this one on store y in one byte (default 24 = none: C-N +0..1 pct; 10: +14 / +23 pct, 8a2 / 16a2; 0 = all as before)
+    static const int y8LateBlk = getenv("AF3_DIFF_Y8_LBLK") ? atoi(getenv("AF3_DIFF_Y8_LBLK")) : 24;
+    const bool y8Fine = (lfmath::DTRIM_LATE || lfmath::DIFF_QKVG8_WIN || lfmath::DIFF_LATE_1A) && b < y8LateBlk;
+    const int diffY8Fmt8 = y8Fine ? 0 : diffY8Base8, diffY8Fmt16 = y8Fine ? 0 : diffY8Base16;
     lfmath::DT_BLK = b;   // (#1234)
     if (!tok && tc.nblocks == 24 && qkWinWarmSkip(b)) continue;
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
