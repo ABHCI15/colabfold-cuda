@@ -883,6 +883,22 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     exit(1);
   }
   if (m == 0 || n == 0) return;
+  if (lc < m) {
+    fprintf(stderr, "gemmEx: leading dimension lc=%d smaller than m=%d\n", lc, m);
+    exit(1);
+  }
+  const void* srcC = (C_in && beta != 0.f) ? C_in : C;
+  // For in-place backends, initialize only the logical columns. Padding can
+  // contain another view's live elements, even between two adjacent columns.
+  auto copyInput = [&](size_t bytes) {
+    if (srcC == C) return;
+    if (lc == m) {
+      GK(cudaMemcpyAsync(C, srcC, (size_t)m * (size_t)n * bytes, cudaMemcpyDeviceToDevice, STREAM));
+    } else {
+      GK(cudaMemcpy2DAsync(C, (size_t)lc * bytes, srcC, (size_t)lc * bytes, (size_t)m * bytes,
+                           (size_t)n, cudaMemcpyDeviceToDevice, STREAM));
+    }
+  };
   if (k == 0) {
     size_t es = 0;
     if (tC == CUDA_R_32F) es = 4;
@@ -891,7 +907,6 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
       fprintf(stderr, "gemmEx k=0: unsupported output dtype %d\n", (int)tC);
       exit(1);
     }
-    const void* srcC = (C_in && beta != 0.f) ? C_in : C;
     if (beta == 0.f) {
       if (lc == m) {
         GK(cudaMemsetAsync(C, 0, (size_t)m * (size_t)n * es, STREAM));
@@ -901,14 +916,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
       return;
     }
     if (beta == 1.f) {
-      if (srcC != C) {
-        if (lc == m) {
-          GK(cudaMemcpyAsync(C, srcC, (size_t)m * (size_t)n * es, cudaMemcpyDeviceToDevice, STREAM));
-        } else {
-          GK(cudaMemcpy2DAsync(C, (size_t)lc * es, srcC, (size_t)lc * es, (size_t)m * es, (size_t)n,
-                               cudaMemcpyDeviceToDevice, STREAM));
-        }
-      }
+      copyInput(es);
       return;
     }
     const unsigned gr = blocks((size_t)m * (size_t)n);
@@ -923,7 +931,6 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
   }
 #if LF_GRAD_GEMM80
   static std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
-  const void* srcC = (C_in && beta != 0.f) ? C_in : C;
   const size_t es = tC == CUDA_R_32F ? 4 : 2;
   const size_t outBytes = ((size_t)lc * (size_t)(n > 0 ? n - 1 : 0) + (size_t)m) * es;
   const bool capturing = ltStreamCapturing();
@@ -956,17 +963,18 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
       fprintf(stderr, "gemmEx %d x %d x %d: cublasLt %d\n", m, n, k, (int)st); exit(1);
     }
   }
-  if (srcC != C) GK(cudaMemcpyAsync(C, srcC, outBytes, cudaMemcpyDeviceToDevice, STREAM));
+  copyInput(es);
   const float one = 1.f;
   GB(cublasGemmEx(BLAS, a, b, m, n, k, &one, A, tA, la, B, tB, lb, &beta, C, tC, lc,
                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 #else
-  (void)C_in;
+  copyInput(tC == CUDA_R_32F ? 4 : 2);
   struct Plan { cublasLtMatmulDesc_t d; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
-  static std::map<std::vector<long long>, Plan> plans;
+  using Key = std::array<long long, 16>;
+  static std::map<Key, Plan> plans;
   void* ws = ltWorkspace();
   auto align = [](const void* p) { const uintptr_t u = (uintptr_t)p; return u % 16 == 0 ? 16 : u % 8 == 0 ? 8 : u % 4 == 0 ? 4 : 2; };
-  const std::vector<long long> key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C), DETERMINISTIC};
+  const Key key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C), DETERMINISTIC};
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;

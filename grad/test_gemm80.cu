@@ -590,6 +590,55 @@ static void checkGemmExAndLtZeroDimAndAlign() {
       }
   }
 
+  // A distinct C input must be honored with either backend, even if K
+  // crosses zero. X and W are still zero. Give the two views different padding.
+  {
+    constexpr int ld = N + 8;
+    const size_t len = (size_t)ld * M;
+    std::vector<float> src(len, -7.f), dst(len, 9.f);
+    for (int col = 0; col < M; ++col)
+      for (int row = 0; row < N; ++row)
+        src[col * ld + row] = (float)(col - row);
+    float* cin = ARENA.get(len);
+    float* cout = ARENA.get(len);
+    GK(cudaMemcpy(cin, src.data(), len * sizeof(float), cudaMemcpyHostToDevice));
+    for (int k : {0, K}) for (float beta : {1.f, 2.f}) {
+      GK(cudaMemcpy(cout, dst.data(), len * sizeof(float), cudaMemcpyHostToDevice));
+      gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, N, M, k, w, CUDA_R_16BF, N, x, CUDA_R_16BF, K,
+             beta, cout, CUDA_R_32F, ld, cin);
+      GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+      const auto got = hostv(cout, len);
+      for (size_t i = 0; i < len; ++i) {
+        const float exp = i % ld < N ? beta * src[i] : dst[i];
+        if (got[i] != exp) {
+          fprintf(stderr, "  FAIL: gemmEx C_in k=%d beta=%g at %zu got %g expected %g\n", k, beta, i, got[i], exp);
+          ++fails;
+          break;
+        }
+      }
+    }
+  }
+  // FP16 bit patterns for 2, 4 and -1. Distinct source and destination.
+  {
+    constexpr int sm = 3, sn = 5, ld = 7;
+    std::vector<uint16_t> src(ld * sn, 0x4000u), dst(ld * sn, 0xbc00u);
+    bf* cin = bfGet(src.size());
+    bf* cout = bfGet(dst.size());
+    GK(cudaMemcpy(cin, src.data(), src.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    GK(cudaMemcpy(cout, dst.data(), dst.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    gemmEx(CUBLAS_OP_N, CUBLAS_OP_N, sm, sn, 0, nullptr, CUDA_R_16F, sm, nullptr, CUDA_R_16F, 1,
+           2.f, cout, CUDA_R_16F, ld, cin);
+    GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+    const auto got = hostbf(cout, dst.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (got[i] != (i % ld < sm ? 0x4400u : 0xbc00u)) {
+        fprintf(stderr, "  FAIL: gemmEx fp16 C_in at %zu got 0x%04x\n", i, (unsigned)got[i]);
+        ++fails;
+        break;
+      }
+    }
+  }
+
   // ltLinear with M=0, N=0, and K=0 (bias + optional relu + optional beta*y)
   std::vector<float> hBiasF(N);
   std::vector<uint16_t> hBiasB(N);
