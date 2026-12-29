@@ -99,23 +99,35 @@ For the common cases, instead of a job file:
 | `--ligands=GOL,ATP` | ligands by CCD code, one copy each |
 | `--smiles='CCO\|c1ccccc1'` | ligands by SMILES, `\|`-separated; the conformer is built natively |
 | `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated; the chain is a number from 0 |
-| `--cyclic-chains=0,1` | Chai-1 experimental cyclic sequence offsets for the listed protein chains (0-based, polymers first) |
+| `--cyclic-chains=0,1` | head-to-tail rings: the listed chains (0-based, polymers first), see below |
 
-For Chai-1 macrocycles, `--cyclic-chains` ports the experimental `cyclic_chains` relative-offset hack from
-`chai-lab`: the first and last residues become neighbors in the sequence-separation features read by both the
-trunk and diffusion. For a peptide by itself:
+**Cyclic chains.** A job names head-to-tail rings with `"cyclicChains": ["PEP"]`, or `"cyclic": true` in a chain's entry
+(see [the example job](../fixtures/chai1-cyclic.json)). Every model but HelixFold3, which refuses them, then reads the
+first and last residues as neighbors. The period is the chain's residue count, modified residues included, and only pairs
+within the chain wrap. On the command line, `--cyclic-chains` takes chain numbers from 0:
 
 ```sh
 ./cf-af3 --model=chai1 --sequence=GAAL --cyclic-chains=0 --out=cyclic.pdb
 ```
 
 For a target followed by a cyclic peptide, use `--sequence=<target>:<peptide> --cyclic-chains=1`.
-An AF3 job JSON can instead carry the native extension `"cyclicChains": ["PEP"]`, selecting its protein chain IDs
-(see [the example job](../fixtures/chai1-cyclic.json)). Copies with separate IDs can be selected independently.
-The period is the chain's residue count, including modified residues, and wraps only pairs within that chain.
-This matches `chai-lab`'s active implementation, including its ties-to-even rounding for even-length rings.
-It is an experimental prediction bias and does not guarantee peptide closure. Any desired terminal C–N bond or
-distance restraint must be supplied explicitly through `bondedAtomPairs` or `constraints`.
+
+This is a hint, not a bond. In two cyclic peptides, SFTI-1 and kalata B1, folded from one sequence, the ends came to
+this distance (a peptide bond is 1.33 A):
+
+| model | chain named cyclic | with the closing bond declared too |
+|---|---|---|
+| `openbind0` | 1.33-1.43 | |
+| `intellifold2` | 1.32-1.69 | 1.32-1.68 |
+| `protenix2` | 1.39-1.44 | 1.32-1.34 |
+| `mol1` | 1.49-1.53 | 1.37-1.40 |
+| `openfold3` | 1.32-2.22 | 1.32-2.22 |
+| `protenix1` | 2.15-2.29 | 2.15-2.25 |
+| `rosettafold3` | 3.20-3.34 | |
+| `ofold` | 3.12-3.47 | 2.99-3.29 (1.88-2.68 with the bond alone) |
+
+The closing bond, for a ring of 14 residues: `"bondedAtomPairs": [[["PEP", 14, "C"], ["PEP", 1, "N"]]]`. It helps in
+Protenix-2 and Mol-1. RoseTTAFold3 is always told of it, as in its own code, and leaves the ring open all the same.
 
 ### Alignments
 
