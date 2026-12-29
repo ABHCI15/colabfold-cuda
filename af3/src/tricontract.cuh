@@ -778,7 +778,7 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
          ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
 }
 #endif
-inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int Lw = 0) {
+inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int Lw = 0, bool tryTp8w = true) {
   if (!fp8) {
     const auto* x = (const __nv_bfloat16*)a; const auto* y = (const __nv_bfloat16*)b;
     if (ctrpp::contract(np, ldA, csA, ldC, csC, C, alpha, x, y, p)) return;
@@ -791,10 +791,12 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (!capturingNow()) fp8LtHold();
   if (tc8::contract(np, ldA, csA, ldC, csC, C, alpha, a, b, p, L)) return;
 #if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
-  if (triprod8w::tryLaunchBf16(np, ldA, csA, ldC, csC, np, Lw ? Lw : L, C, C, alpha, a, b, p, STREAM)) {
+  if (tryTp8w && triprod8w::tryLaunchBf16(np, ldA, csA, ldC, csC, np, Lw, C, C, alpha, a, b, p, STREAM)) {
     CK(cudaGetLastError());
     return;
   }
+#else
+  (void)Lw; (void)tryTp8w;
 #endif
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
   mx8tri12::warm();
@@ -811,8 +813,8 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 #endif
   fp8GemmTN(np, np, np, alpha, b, ldA, (long long)csA, a, ldA, (long long)csA, p, ldC, (long long)csC, C);
 }
-inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int Lw = 0) {
-  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L, Lw);
+inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int Lw = 0, bool tryTp8w = true) {
+  triContractTN(np, np, cs, np, cs, C, alpha, a, b, p, fp8, L, Lw, tryTp8w);
 }
 inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p,
                            cudaDataType ct = CUDA_R_8F_E4M3, const float* dScalePtr = nullptr) {
