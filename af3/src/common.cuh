@@ -2526,6 +2526,49 @@ inline bool pdlUse() {
   }
   return true;
 }
+// Instantiate g into *exec. When allowRefuse is true and instantiation returns cudaErrorMemoryAllocation,
+// clears the thread-local CUDA runtime error (non-sticky), destroys g, nulls *exec, syncs stream (so prior async
+// packers retire before eager pdlLaunch runs), clears stream's pending PDL flag, and returns false. Other errors abort via CK().
+// Test-only builds with -DLF_TEST_GRAPH_OOM=1 may set LF_TEST_GRAPH_OOM=<1-based ord[,ord...]|all> (monotonic per-thread
+// ordinal across refusable successes, including warm-up and earlier --serve jobs); default builds expose no env knob.
+inline bool lfInstantiateGraphOrRefuse(cudaGraphExec_t* exec, cudaGraph_t g, cudaStream_t stream,
+                                       bool allowRefuse) {
+  cudaError_t made = cudaGraphInstantiate(exec, g, 0);
+  CK(cudaGraphDestroy(g));
+#if defined(LF_TEST_GRAPH_OOM) && LF_TEST_GRAPH_OOM
+  if (made == cudaSuccess && allowRefuse) {
+    static LF_TLS int ord = 0;
+    const int cur = ++ord;
+    const char* spec = std::getenv("LF_TEST_GRAPH_OOM");
+    if (spec && *spec) {
+      bool hit = (std::string(spec) == "all");
+      for (const char* p = spec; !hit && *p;) {
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p || v <= 0 || (*end != ',' && *end != '\0')) break;
+        if (v == cur) hit = true;
+        if (*end != ',') break;
+        p = end + 1;
+      }
+      if (hit) {
+        CK(cudaGraphExecDestroy(*exec));
+        *exec = nullptr;
+        made = cudaErrorMemoryAllocation;
+      }
+    }
+  }
+#endif
+  if (allowRefuse && made == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();
+    *exec = nullptr;
+    CK(cudaStreamSynchronize(stream));
+    for (int i = 0; i < 4; ++i)
+      if (PDL_PACK_STREAM[i] == stream) PDL_PACK_PENDING[i] = false;
+    return false;
+  }
+  CK(made);
+  return true;
+}
 template <class... KA, class... A>
 inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
   if (!pdlUse()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }

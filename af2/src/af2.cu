@@ -993,6 +993,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const char* replayEndsIn = nullptr;   // (the proof build's: a replay ends in the family its capture did, and the host sees none of it -
 #endif                                  // the heads' first buffer after it was a change of family, and the PAE logits were filled unread)
   auto capture = [&] {
+    const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    const char* const prevScribble = SCRIBBLE_LAST;
+#endif
     cudaGraph_t g;
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
@@ -1004,8 +1008,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #endif
       });
     }
-    CK(cudaGraphInstantiate(&graph, g, 0));
-    CK(cudaGraphDestroy(g));
+    if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+      graphs = false;
+      SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      SCRIBBLE_LAST = prevScribble;
+#endif
+      // Invalidates AF2 bias-padding caches touched during the discarded capture; no memory moved so MEM_GEN is untouched.
+      ++SCRATCH_RELEASES;
+    }
   };
   std::vector<float> previous37, seqMask;
   double converged = -1; int ran = passes;

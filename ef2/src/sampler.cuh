@@ -108,13 +108,13 @@ struct SampleGraphGuard {
   cudaStream_t stream;
   bool finished = false;
   void finish() {
-    if (graph) CK(cudaGraphExecDestroy(graph));
+    if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
     finished = true;
   }
   ~SampleGraphGuard() noexcept {
     if (!finished) {
       (void)cudaStreamSynchronize(stream);
-      if (graph) (void)cudaGraphExecDestroy(graph);
+      if (graph) { (void)cudaGraphExecDestroy(graph); graph = nullptr; SLOT_CAPTURED.clear(); }
     }
   }
 };
@@ -132,6 +132,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
   float* dd = scratch<float>("samp.dd", (size_t)A * 3);
   int steps = (int)sched.size() - 1;
   cudaGraphExec_t graph = nullptr;
+  bool graphRefused = false;
   SampleGraphGuard graphGuard{graph, STREAM};
   double R[9], sh[3], nextR[9], nextSh[3];
   auto drawStep = [&](int idx, double* rot, double* shift, std::vector<float>& ns) {
@@ -164,14 +165,27 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     setLevel(d, (float)t);
     // the first step runs as it is (every scratch buffer and cuBLAS plan made), the second is captured
     // and every later one replays it: ~350 launches a step become one (one GPU: on several a fence cannot be in a graph)
-    if (i == 0 || EF2_SPLIT) denoiseAtLevel(d, dx, dd);
+    if (i == 0 || EF2_SPLIT || graphRefused) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
+        const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        const char* const prevScribble = SCRIBBLE_LAST;
+#endif
         cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd); });
-        CK(cudaGraphInstantiate(&graph, g, 0));
-        CK(cudaGraphDestroy(g));
+        if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+          graphRefused = true;
+          SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+          SCRIBBLE_LAST = prevScribble;
+#endif
+          denoiseAtLevel(d, dx, dd);
+        } else {
+          CK(cudaGraphLaunch(graph, STREAM));
+        }
+      } else {
+        CK(cudaGraphLaunch(graph, STREAM));
       }
-      CK(cudaGraphLaunch(graph, STREAM));
     }
     if (FRAME_HOOK) FRAME_HOOK(dd, i + 1, steps);
     CK(cudaMemcpyAsync(xd.data(), dd, (size_t)A * 12, cudaMemcpyDeviceToHost, STREAM));
@@ -282,15 +296,52 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
   static cudaEvent_t evC = nullptr;
   if (!evC) CK(cudaEventCreateWithFlags(&evC, cudaEventDisableTiming));
   cudaGraphExec_t gC = nullptr, gB[8] = {};
-  auto captured = [&](cudaGraphExec_t& g, int part, const float* x, float* y) {
+  bool gCRefused = false, gBRefused[8] = {};
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+  const char *gCEndsIn = nullptr, *gB0EndsIn = nullptr;
+  const char **const gCEndsPtr = &gCEndsIn, **const gB0EndsPtr = &gB0EndsIn;
+#else
+  const char **const gCEndsPtr = nullptr, **const gB0EndsPtr = nullptr;
+#endif
+  auto captured = [&](cudaGraphExec_t& g, bool& refused, int part, const float* x, float* y,
+                      cudaEvent_t waitPrev = nullptr, const char** endsIn = nullptr) {
+#if !defined(LF_SCRATCH_PROOF) || LF_SCRATCH_PROOF < 1
+    (void)endsIn;
+#endif
+    auto runEager = [&] {
+      if (waitPrev) CK(cudaStreamWaitEvent(STREAM, waitPrev, 0));
+      DN_PART = part; denoiseAtLevel(d, x, y); DN_PART = 0;
+    };
+    if (refused) { runEager(); return; }
     if (!g) {
+      const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      const char* const prevScribble = SCRIBBLE_LAST;
+      const char* capEndsIn = nullptr;
+#endif
       cudaGraph_t cg = lfCaptureJobGraph(STREAM, [&] {
         DN_PART = part; denoiseAtLevel(d, x, y); DN_PART = 0;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        capEndsIn = SCRIBBLE_LAST;
+#endif
       });
-      CK(cudaGraphInstantiate(&g, cg, 0));
-      CK(cudaGraphDestroy(cg));
+      if (!lfInstantiateGraphOrRefuse(&g, cg, STREAM, true)) {
+        refused = true;
+        SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        SCRIBBLE_LAST = prevScribble;
+#endif
+        runEager();
+        return;
+      }
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      if (endsIn) *endsIn = capEndsIn;
+#endif
     }
     CK(cudaGraphLaunch(g, STREAM));
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    if (endsIn && *endsIn) SCRIBBLE_LAST = *endsIn;
+#endif
   };
   std::map<std::string, size_t> tally;     // first sample's eager scratch sizes
   const char* const mainNs = SCRATCH_NS;
@@ -302,8 +353,9 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
     closed = true;
     STREAM = mainS; H = mainH; SCRATCH_NS = mainNs; SCRATCH_TALLY = mainTally; DN_PART = mainPart;
     CK(lfDeviceSynchronize());
-    if (gC) CK(cudaGraphExecDestroy(gC));
-    for (auto g : gB) if (g) CK(cudaGraphExecDestroy(g));
+    if (gC) { CK(cudaGraphExecDestroy(gC)); gC = nullptr; }
+    for (auto& g : gB) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+    SLOT_CAPTURED.clear();
   };
   // Close before entering a smaller wave. On a throw close while w and tally
   // are alive, leaving scratch release to the failed job's outer cleanup.
@@ -325,14 +377,15 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
     // the conditioning, once every sample's last body is behind it (they read what it writes, and the level)
     if (i > 0) for (int k = 1; k < K; ++k) CK(cudaStreamWaitEvent(mainS, sampleLane(k).body, 0));
     setLevel(d, (float)t);
-    if (i == 0) { DN_PART = 1; denoiseAtLevel(d, nullptr, nullptr); DN_PART = 0; } else captured(gC, 1, nullptr, nullptr);
+    if (i == 0) { DN_PART = 1; denoiseAtLevel(d, nullptr, nullptr); DN_PART = 0; } else captured(gC, gCRefused, 1, nullptr, nullptr, nullptr, gCEndsPtr);
     CK(cudaEventRecord(evC, mainS));
     for (int k = 0; k < K; ++k) {
       Walk& v = w[k];
       SampleLane& L = sampleLane(k);
       STREAM = L.s; H = L.h; SCRATCH_NS = NS[k];
       if (k > 0) CK(cudaStreamWaitEvent(L.s, evC, 0));
-      if (i == 0 && k > 0) CK(cudaStreamWaitEvent(L.s, sampleLane(k - 1).body, 0));   // (the eager first step: in turn)
+      // Step 0 runs fully in turn. For i >= 1, ordering around refused lanes is pairwise (so (T,F,F,T) is not transitive across lane 1/2; safe because k >= 1 are scratch-private).
+      if (k > 0 && (i == 0 || (gBRefused[k - 1] && !gBRefused[k]))) CK(cudaStreamWaitEvent(L.s, sampleLane(k - 1).body, 0));
       if (i == 0) {
         v.dx = scratch<float>("samp.dx", (size_t)A * 3); v.dd = scratch<float>("samp.dd", (size_t)A * 3);
         if (k > 0) {     // (graph capture needs it; the size cuBLAS chooses its kernels by, as H's)
@@ -355,7 +408,7 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
         if (k == 0) SCRATCH_TALLY = &tally;
         DN_PART = 2; denoiseAtLevel(d, v.dx, v.dd); DN_PART = 0;
         SCRATCH_TALLY = nullptr;
-      } else captured(gB[k], 2, v.dx, v.dd);
+      } else captured(gB[k], gBRefused[k], 2, v.dx, v.dd, k > 0 ? sampleLane(k - 1).body : nullptr, k == 0 ? gB0EndsPtr : nullptr);
       CK(cudaEventRecord(L.body, STREAM));
       CK(cudaMemcpyAsync(v.back, v.dd, (size_t)A * 12, cudaMemcpyDeviceToHost, STREAM));
       CK(cudaEventRecord(L.back, STREAM));
@@ -543,6 +596,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   waitReady(1);
   CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
   cudaGraphExec_t graph = nullptr;
+  bool graphRefused = false;
   SampleGraphGuard graphGuard{graph, STREAM};
   for (int i = 0; i < steps; ++i) {
     double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
@@ -555,14 +609,27 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
     samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
     double t = sigma * (1 + gamma);
     setLevel(d, (float)t);
-    if (i == 0) denoiseAtLevel(d, dx, dd, false, S);
+    if (i == 0 || graphRefused) denoiseAtLevel(d, dx, dd, false, S);
     else {
       if (!graph) {
+        const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        const char* const prevScribble = SCRIBBLE_LAST;
+#endif
         cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd, false, S); });
-        CK(cudaGraphInstantiate(&graph, g, 0));
-        CK(cudaGraphDestroy(g));
+        if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+          graphRefused = true;
+          SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+          SCRIBBLE_LAST = prevScribble;
+#endif
+          denoiseAtLevel(d, dx, dd, false, S);
+        } else {
+          CK(cudaGraphLaunch(graph, STREAM));
+        }
+      } else {
+        CK(cudaGraphLaunch(graph, STREAM));
       }
-      CK(cudaGraphLaunch(graph, STREAM));
     }
     rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
     double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;

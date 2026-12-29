@@ -1109,8 +1109,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     DiffusionFold* fold;
     bool swapped = false;
     cudaGraphExec_t graph = nullptr;
-    const float *input = nullptr, *eager = nullptr;
-    int graphNs = 0, eagerNs = 0;
+    const float *input = nullptr, *eager = nullptr, *refusedInput = nullptr;
+    int graphNs = 0, eagerNs = 0, refusedNs = 0;
+    bool graphRefused = false;
     void select(bool wide) {
       if (wide != swapped) {
         std::swap(fold->graph, graph);
@@ -1118,6 +1119,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         std::swap(fold->graphNs, graphNs);
         std::swap(fold->eagerInput, eager);
         std::swap(fold->eagerNs, eagerNs);
+        std::swap(fold->graphRefused, graphRefused);
+        std::swap(fold->refusedInput, refusedInput);
+        std::swap(fold->refusedNs, refusedNs);
         swapped = wide;
       }
       diffqk::active = wide;
