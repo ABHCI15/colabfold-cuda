@@ -153,13 +153,7 @@ __device__ __forceinline__ float warpSum32(float v) {
   return v;
 }
 
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
-__device__ __forceinline__ uint32_t warpMaxU32(uint32_t v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-
+#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_HALF_MOE_BRIDGE
 __device__ __forceinline__ void unpackBf16x8(uint4 u, float* f) {
   f[0] = __uint_as_float(u.x << 16);
   f[1] = __uint_as_float(u.x & 0xffff0000u);
@@ -169,24 +163,6 @@ __device__ __forceinline__ void unpackBf16x8(uint4 u, float* f) {
   f[5] = __uint_as_float(u.z & 0xffff0000u);
   f[6] = __uint_as_float(u.w << 16);
   f[7] = __uint_as_float(u.w & 0xffff0000u);
-}
-
-__device__ __forceinline__ uint4 packBf16x8(const float* f) {
-  uint4 u;
-  u.x = cvtBf16x2(f[1], f[0]);
-  u.y = cvtBf16x2(f[3], f[2]);
-  u.z = cvtBf16x2(f[5], f[4]);
-  u.w = cvtBf16x2(f[7], f[6]);
-  return u;
-}
-
-__device__ __forceinline__ void unpackHalfx8(uint4 u, float* f) {
-  const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
-  const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
-  const float2 c = __half22float2(*reinterpret_cast<const half2*>(&u.z));
-  const float2 d = __half22float2(*reinterpret_cast<const half2*>(&u.w));
-  f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
-  f[4] = c.x; f[5] = c.y; f[6] = d.x; f[7] = d.y;
 }
 
 __device__ __forceinline__ uint4 packHalfx8(const float* f) {
@@ -200,11 +176,6 @@ __device__ __forceinline__ uint4 packHalfx8(const float* f) {
   u.z = *reinterpret_cast<const uint32_t*>(&c);
   u.w = *reinterpret_cast<const uint32_t*>(&d);
   return u;
-}
-
-__device__ __forceinline__ uint32_t q4s8FastPF(float a, float b, float c, float d, float s) {
-  auto rb = [](float v) -> uint32_t { return __float_as_uint(v + 12582912.f) & 255u; };
-  return rb(a * s) | (rb(b * s) << 8) | (rb(c * s) << 16) | (rb(d * s) << 24);
 }
 
 // Applies LN affine (y[i] = v[i] * inv (* w) (+ b)) using 128-bit float4 loads of w/b.
@@ -242,6 +213,37 @@ __device__ __forceinline__ void applyLnAffine512(float (&y)[16], const float (&v
     }
   }
 }
+#endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_HALF_MOE_BRIDGE
+
+#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+__device__ __forceinline__ uint32_t warpMaxU32(uint32_t v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+__device__ __forceinline__ uint4 packBf16x8(const float* f) {
+  uint4 u;
+  u.x = cvtBf16x2(f[1], f[0]);
+  u.y = cvtBf16x2(f[3], f[2]);
+  u.z = cvtBf16x2(f[5], f[4]);
+  u.w = cvtBf16x2(f[7], f[6]);
+  return u;
+}
+
+__device__ __forceinline__ void unpackHalfx8(uint4 u, float* f) {
+  const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+  const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+  const float2 c = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+  const float2 d = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+  f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
+  f[4] = c.x; f[5] = c.y; f[6] = d.x; f[7] = d.y;
+}
+
+__device__ __forceinline__ uint32_t q4s8FastPF(float a, float b, float c, float d, float s) {
+  auto rb = [](float v) -> uint32_t { return __float_as_uint(v + 12582912.f) & 255u; };
+  return rb(a * s) | (rb(b * s) << 8) | (rb(c * s) << 16) | (rb(d * s) << 24);
+}
 
 // Quantizes 16 elements/lane (512 elements/warp) directly from registers -> (int8_t[512], float scale)
 // with strict Rule-1 NaN/Inf propagation (uMax >= 0x7f800000u -> qNaN scale, zeros in int8).
@@ -252,7 +254,7 @@ __device__ __forceinline__ void pf80_rhad64_8x8(float (&v)[8], int sl8, unsigned
   const uint32_t m8 = (uint32_t)((kRHad64MaskPF >> (sl8 * 8)) & 0xffu);
 #pragma unroll
   for (int i = 0; i < 8; ++i)
-    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31));
+    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31)) * 0.125f;
   const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
   const float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
   const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
@@ -268,8 +270,6 @@ __device__ __forceinline__ void pf80_rhad64_8x8(float (&v)[8], int sl8, unsigned
       v[i] = neg ? (peer - v[i]) : (peer + v[i]);
     }
   }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] *= 0.125f;
 }
 #endif
 __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __restrict__ dstRow,
@@ -1221,51 +1221,6 @@ addTransposedMaskLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half
 #pragma unroll
   for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(yv + k * 8);
 }
-
-// Wave-8 Half-MoE Bridge: standalone masked BF16 -> Half LN (C=512).
-__global__ void __launch_bounds__(128)
-maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH, const float* __restrict__ valid,
-                     size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
-  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  if (r >= rows) return;
-  const int lane = (int)(threadIdx.x & 31);
-  uint4* __restrict__ yr = reinterpret_cast<uint4*>(yH + r * 512u);
-  if (valid && valid[r] == 0.f) {
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-      const int c = (k * 32 + lane) * 8;
-      float bv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      if (nb_) {
-#pragma unroll
-        for (int m = 0; m < 8; ++m) bv[m] = __ldg(nb_ + c + m);
-      }
-      yr[k * 32 + lane] = packHalfx8(bv);
-    }
-    return;
-  }
-  const uint4* __restrict__ xr = reinterpret_cast<const uint4*>(x + r * 512u);
-  float v[16];
-  float s = 0.f;
-#pragma unroll
-  for (int k = 0; k < 2; ++k) {
-    unpackBf16x8(xr[k * 32 + lane], v + k * 8);
-    const float* vs = v + k * 8;
-    s += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
-  }
-  const float mu = warpSum32(s) * (1.f / 512.f);
-  float var = 0.f;
-#pragma unroll
-  for (int m = 0; m < 16; ++m) {
-    const float d = v[m] - mu;
-    v[m] = d;
-    var += d * d;
-  }
-  const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
-  float yv[16];
-  applyLnAffine512(yv, v, inv, nw, nb_, lane);
-#pragma unroll
-  for (int k = 0; k < 2; ++k) yr[k * 32 + lane] = packHalfx8(yv + k * 8);
-}
 #endif
 
 // V2 Kernel 5: Single-pass paged dense-transition bridge: z[rowIdx] += updT[a*T + b] AND LN(z_new) -> half hDenseH!
@@ -1375,6 +1330,53 @@ addBf16FloatDualLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const float* __res
 }
 
 #endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+
+#if LF_OFOLD_HALF_MOE_BRIDGE
+// Wave-8 Half-MoE Bridge: standalone masked BF16 -> Half LN (C=512; requires 16-byte alignment of x and yH).
+__global__ void __launch_bounds__(128)
+maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH, const float* __restrict__ valid,
+                     size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (r >= rows) return;
+  const int lane = (int)(threadIdx.x & 31);
+  uint4* __restrict__ yr = reinterpret_cast<uint4*>(yH + r * 512u);
+  if (valid && valid[r] == 0.f) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int c = (k * 32 + lane) * 8;
+      float bv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      if (nb_) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) bv[m] = __ldg(nb_ + c + m);
+      }
+      yr[k * 32 + lane] = packHalfx8(bv);
+    }
+    return;
+  }
+  const uint4* __restrict__ xr = reinterpret_cast<const uint4*>(x + r * 512u);
+  float v[16];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    unpackBf16x8(xr[k * 32 + lane], v + k * 8);
+    const float* vs = v + k * 8;
+    s += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+  }
+  const float mu = warpSum32(s) * (1.f / 512.f);
+  float var = 0.f;
+#pragma unroll
+  for (int m = 0; m < 16; ++m) {
+    const float d = v[m] - mu;
+    v[m] = d;
+    var += d * d;
+  }
+  const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+  float yv[16];
+  applyLnAffine512(yv, v, inv, nw, nb_, lane);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) yr[k * 32 + lane] = packHalfx8(yv + k * 8);
+}
+#endif  // LF_OFOLD_HALF_MOE_BRIDGE
 
 // ================================================================ Wave-3 Fused LN -> INT8 + Scale Kernels (-DLF_OFOLD_PAIRFUSE80_I8=1)
 #if LF_OFOLD_PAIRFUSE80_I8
@@ -3186,8 +3188,11 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   (void)oHTransposed; (void)oHOutW;
 #endif
 
-#if LF_OFOLD_HALF_MOE_BRIDGE && (LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
-  const bool useHalfMoe = (!EXACT && !dense && !preH && ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE));
+#if LF_OFOLD_HALF_MOE_BRIDGE
+  const bool useHalfMoe = (!EXACT && !dense && !preH &&
+                           (((uintptr_t)z) & 15u) == 0 &&
+                           (!updTransposed || (((uintptr_t)updTransposed) & 15u) == 0) &&
+                           ofo::canMoeSwigluHalfNative(p.sub("feed_forward"), C));
 #else
   constexpr bool useHalfMoe = false;
 #endif
@@ -3288,7 +3293,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
         }
       }
     } else {
-#if LF_OFOLD_HALF_MOE_BRIDGE && (LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
+#if LF_OFOLD_HALF_MOE_BRIDGE
       if (useHalfMoe) {
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {
@@ -4131,7 +4136,7 @@ __device__ __forceinline__ void rhad64_8x8D(float (&v)[8], int sl8, unsigned mas
   const uint32_t m8 = (uint32_t)((kRHad64MaskD >> (sl8 * 8)) & 0xffu);
 #pragma unroll
   for (int i = 0; i < 8; ++i)
-    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31));
+    v[i] = __uint_as_float(__float_as_uint(v[i]) ^ (((m8 >> i) & 1u) << 31)) * 0.125f;
   const float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
   const float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
   const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
@@ -4147,15 +4152,13 @@ __device__ __forceinline__ void rhad64_8x8D(float (&v)[8], int sl8, unsigned mas
       v[i] = neg ? (peer - v[i]) : (peer + v[i]);
     }
   }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) v[i] *= 0.125f;
 }
 __device__ __forceinline__ void rhad64_16x4D(float& v0, float& v1, float& v2, float& v3, int sl16, unsigned mask16) {
   const uint32_t m4 = (uint32_t)((kRHad64MaskD >> (sl16 * 4)) & 0xfu);
-  v0 = __uint_as_float(__float_as_uint(v0) ^ ((m4 & 1u) << 31));
-  v1 = __uint_as_float(__float_as_uint(v1) ^ ((m4 & 2u) << 30));
-  v2 = __uint_as_float(__float_as_uint(v2) ^ ((m4 & 4u) << 29));
-  v3 = __uint_as_float(__float_as_uint(v3) ^ ((m4 & 8u) << 28));
+  v0 = __uint_as_float(__float_as_uint(v0) ^ ((m4 & 1u) << 31)) * 0.125f;
+  v1 = __uint_as_float(__float_as_uint(v1) ^ ((m4 & 2u) << 30)) * 0.125f;
+  v2 = __uint_as_float(__float_as_uint(v2) ^ ((m4 & 4u) << 29)) * 0.125f;
+  v3 = __uint_as_float(__float_as_uint(v3) ^ ((m4 & 8u) << 28)) * 0.125f;
   float t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
   v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
 #pragma unroll
@@ -4170,7 +4173,6 @@ __device__ __forceinline__ void rhad64_16x4D(float& v0, float& v1, float& v2, fl
     v2 = neg ? (p2 - v2) : (p2 + v2);
     v3 = neg ? (p3 - v3) : (p3 + v3);
   }
-  v0 *= 0.125f; v1 *= 0.125f; v2 *= 0.125f; v3 *= 0.125f;
 }
 #endif
 
@@ -5578,12 +5580,72 @@ inline void launchResMulSigLnAdaChainedDualToI8(float* h, const float* upd,
 }
 
 #if PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+inline bool canTokI8Vec4(int C, int gStride, int ssStride, const void* h, const void* upd,
+                         const void* gOut, const void* gCond, const void* ssA, const void* ssT, const void* nrmH) {
+  return (C == 128 || C == 256 || C == 384 || C == 512 || C == 768) &&
+         ((gStride & 3) == 0) && ((ssStride & 3) == 0) &&
+         ((((uintptr_t)h | (uintptr_t)upd | (uintptr_t)nrmH) & 15u) == 0) &&
+         ((((uintptr_t)gOut | (uintptr_t)gCond | (uintptr_t)ssA | (uintptr_t)ssT) & 7u) == 0);
+}
+
+inline bool canAtomI8Vec4(int C, int gStride, int ssStride, const void* h, const void* upd,
+                          const void* gOut, const void* gCond, const void* ssC, const void* ssK, const void* ssT,
+                          const void* nrmH) {
+  return (C == 128 || C == 256 || C == 384 || C == 512 || C == 768) &&
+         ((gStride & 3) == 0) && ((ssStride & 3) == 0) &&
+         ((((uintptr_t)h | (uintptr_t)upd | (uintptr_t)nrmH) & 15u) == 0) &&
+         ((((uintptr_t)gOut | (uintptr_t)gCond | (uintptr_t)ssC | (uintptr_t)ssK | (uintptr_t)ssT) & 7u) == 0);
+}
+
+inline bool preflightTokPreQuantI8(const L& a, int B, int Lq, int C, int H, const half* biasH, int bQ) {
+  if (EXACT || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
+  if (!ofoldFlash80::readyV2() || !lin80::ready80()) return false;
+  const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
+           vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
+           ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
+  const int inner = a.dim("query_projection/weight", 0);
+  if ((inner & 7) != 0 || inner <= 0 || H <= 0 || (inner % H) != 0) return false;
+  if (a.has("query_projection/bias") && ((((uintptr_t)(const float*)a("query_projection/bias")) & 15u) != 0)) return false;
+  const int D = inner / H;
+  const size_t nqRows = (size_t)B * (size_t)Lq;
+  if (!lin80::i8Eligible(nqRows, C, 4 * inner)) return false;
+  if (!ofoldFlash80::canLaunch16(B, Lq, Lq, H, D, 4 * inner, 4 * inner, 4 * inner, 4 * inner, inner)) return false;
+  const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+  if (!wQKVg) return false;
+  if (!lin80::getWeightI8(wQKVg, 4 * inner, C)) return false;
+  return true;
+}
+
+inline bool preflightAtomPreQuantI8(const L& a, int B, int Lq, int Lk, int C, int H, const half* biasH, int bQ) {
+  if (EXACT || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
+  if (!ofoldFlash80::readyV2() || !lin80::ready80()) return false;
+  const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
+           vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
+           ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
+  const int inner = a.dim("query_projection/weight", 0);
+  if ((inner & 7) != 0 || inner <= 0 || H <= 0 || (inner % H) != 0) return false;
+  if (a.has("query_projection/bias") && ((((uintptr_t)(const float*)a("query_projection/bias")) & 15u) != 0)) return false;
+  const int D = inner / H;
+  const size_t nqRows = (size_t)B * (size_t)Lq;
+  const size_t nkRows = (size_t)B * (size_t)Lk;
+  if (!lin80::i8Eligible(nqRows, C, 2 * inner) || !lin80::i8Eligible(nkRows, C, 2 * inner)) return false;
+  if (!ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, 2 * inner, 2 * inner, 2 * inner, 2 * inner, inner)) return false;
+  const half* wQG = lin80::getConcat2Half(qw.h, inner, gw.h, inner, C);
+  const half* wKV = lin80::getConcat2Half(kw.h, inner, vw.h, inner, C);
+  if (!wQG || !wKV) return false;
+  if (!lin80::getWeightI8(wQG, 2 * inner, C) || !lin80::getWeightI8(wKV, 2 * inner, C)) return false;
+  return true;
+}
+
 inline bool mhaHalf80TokPreQuantI8(const L& a, const int8_t* qI8, const float* qSc,
                                    int B, int Lq, int C, int H,
                                    ofoldFlash80::AttnP16 ap16, float* upd) {
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
            ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
   const size_t nqRows = (size_t)B * (size_t)Lq;
   const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
@@ -5612,6 +5674,7 @@ inline bool mhaHalf80AtomPreQuantI8(const L& a, const int8_t* qI8, const float* 
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
            ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
   const size_t nqRows = (size_t)B * (size_t)Lq;
   const size_t nkRows = (size_t)B * (size_t)Lk;
@@ -5644,6 +5707,7 @@ inline bool mhaHalf80TokPreQuantI8ToHalf(const L& a, const int8_t* qI8, const fl
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
            ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
   const size_t nqRows = (size_t)B * (size_t)Lq;
   const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
@@ -5672,6 +5736,7 @@ inline bool mhaHalf80AtomPreQuantI8ToHalf(const L& a, const int8_t* qI8, const f
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
            ow = a("output_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h || !ow.h) return false;
   const int inner = a.dim("query_projection/weight", 0), D = inner / H, Cout = a.dim("output_projection/weight", 0);
   const size_t nqRows = (size_t)B * (size_t)Lq;
   const size_t nkRows = (size_t)B * (size_t)Lk;

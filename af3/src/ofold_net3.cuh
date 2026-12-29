@@ -631,11 +631,11 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
   float* cm = tmpf((size_t)c.AP * (size_t)C);
   half* cmH = tmp<half>((size_t)c.AP * (size_t)C);
   prepCond(cond, validNS, condH, cm, cmH, c.AP, C);
-  float* nq = tmpf(R * (size_t)C);
   half* nqH = tmp<half>(R * (size_t)C);
-  half* kbH = tmp<half>(R * (size_t)C);
-  half* kwH = tmp<half>(KW * (size_t)C);
   float* upd = tmpf(R * (size_t)C);
+  float* nq = nullptr;
+  half* kbH = nullptr;
+  half* kwH = nullptr;
   // PairFuse, Lin80 and the ordinary loop share both the fast path
   // and its fallback. The natural FP32 atom bias stays available.
   auto project = [&](const L& a, int b) {
@@ -678,7 +678,11 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
       half* adaAllCH = tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C));
       half* adaAllKH = tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C));
       half* adaAllTH = tmp<half>((size_t)c.AP * (size_t)(nb * 2 * C));
-      if (pairfuse80_diff::canChainedDualVec4(C, nb * 2 * C, h, nqH, kbH, adaAllCH, adaAllKH)) {
+      bool ranFast = false;
+      bool preppedGates = false;
+      auto prepGates = [&]() {
+        if (preppedGates) return;
+        preppedGates = true;
         pairfuse80::gemmHalfOutRaw80(condH, wOutAll.h, outGateAllH, c.AP, C, nb * C);
         pairfuse80::gemmHalfOutRaw80(cmH, wCondAll.h, condGateAllH, c.AP, C, nb * C);
         half* cLnH = tmp<half>((size_t)c.AP * (size_t)C);
@@ -688,32 +692,38 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
         ln(cm, cLnH, c.AP, C);
         pairfuse80::gemmHalfOutRaw80(cLnH, wAdaT, adaAllTH, c.AP, C, nb * 2 * C);
         fr(cLnH);
+      };
 #if LF_OFOLD_HALF_MOE_BRIDGE && LF_OFOLD_PAIRFUSE80_I8 && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_FLASH80_V2
-        {
-          const L a0 = lp0.sub("attention/projection");
-          const int innerA = a0.dim("query_projection/weight", 0);
-          const bool cOk = (C == 128 || C == 256 || C == 384 || C == 512 || C == 768);
-          const bool useAtomI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
-                                  biasH != nullptr && ofoldFlash80::readyV2() && lin80::ready80() && cOk &&
-                                  R >= 16u && KW >= 16u &&
-                                  lin80::i8Eligible(R, C, 2 * innerA) && lin80::i8Eligible(KW, C, 2 * innerA) &&
-                                  ofoldFlash80::canLaunch16(NS * c.NW, WQ, WK, H, innerA / H,
-                                                            2 * innerA, 2 * innerA, 2 * innerA, 2 * innerA, innerA));
-          if (useAtomI8) {
-            const size_t padR = (R + 15u) & ~size_t(15u);
-            const size_t padKW = (KW + 15u) & ~size_t(15u);
-            // This branch returns before nq, kbH or kwH are used. For m >= 16 and C >= 128,
-            // (m + 15) * (C + sizeof(float)) <= 2 * m * C. Each half-sized buffer
-            // holds padded bytes followed by aligned scales. nq has a second half for updH.
-            int8_t* nqI8 = reinterpret_cast<int8_t*>(nq);
-            float* nqSc = reinterpret_cast<float*>(nqI8 + padR * (size_t)C);
-            int8_t* kbI8 = reinterpret_cast<int8_t*>(kbH);
-            float* kbSc = reinterpret_cast<float*>(kbI8 + padR * (size_t)C);
-            int8_t* kwI8 = reinterpret_cast<int8_t*>(kwH);
-            float* kwSc = reinterpret_cast<float*>(kwI8 + padKW * (size_t)C);
+      {
+        bool useAtomI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
+                          biasH != nullptr &&
+                          pairfuse80_diff::canAtomI8Vec4(C, nb * C, nb * 2 * C, h, upd,
+                                                         outGateAllH, condGateAllH, adaAllCH, adaAllKH, adaAllTH, nqH));
+        for (int b = 0; b < nb && useAtomI8; ++b) {
+          const L lp{tr.p + "blocks/", b};
+          const half* bBiasH = biasH + (size_t)b * c.NW * H * WQ * WK;
+          if (!pairfuse80_diff::preflightAtomPreQuantI8(lp.sub("attention/projection"), NS * c.NW, WQ, WK, C, H, bBiasH, WK) ||
+              !ofo::canMoeSwigluHalfNative(lp.sub("transition/feed_forward"), C)) {
+            useAtomI8 = false;
+          }
+        }
+        if (useAtomI8) {
+          const size_t padR = (R + 15u) & ~size_t(15u);
+          const size_t padKW = (KW + 15u) & ~size_t(15u);
+          int8_t* nqI8 = tmp<int8_t>(padR * (size_t)C);
+          float* nqSc = tmpf(padR);
+          int8_t* kbI8 = tmp<int8_t>(padR * (size_t)C);
+          float* kbSc = tmpf(padR);
+          int8_t* kwI8 = tmp<int8_t>(padKW * (size_t)C);
+          float* kwSc = tmpf(padKW);
+          if ((((uintptr_t)nqI8 | (uintptr_t)kbI8 | (uintptr_t)kwI8) & 15u) == 0) {
+            prepGates();
 #if LF_OFOLD_PAIRFUSE80_V3
             const bool useHalfUpd = (R >= 324u && (C == 256 || C == 512 || C == 768) && ((nb * C) & 7) == 0 && ((nb * 2 * C) & 7) == 0);
-            half* updH = useHalfUpd ? reinterpret_cast<half*>(nq) + R * (size_t)C : nullptr;
+            half* updH = useHalfUpd ? tmp<half>(R * (size_t)C) : nullptr;
+#else
+            constexpr bool useHalfUpd = false;
+            half* updH = nullptr;
 #endif
             pairfuse80_diff::launchLnAdaChainedDualToI8(
                 nqI8, nqSc, kbI8, kbSc, h,
@@ -747,7 +757,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
               {
                 if (!pairfuse80_diff::mhaHalf80AtomPreQuantI8(
                         lp.sub("attention/projection"), nqI8, nqSc, kwI8, kwSc, NS * c.NW, WQ, WK, C, H, p16, upd)) {
-                  lfFailJob("ofold: mhaHalf80AtomPreQuantI8 failed in localAtomAttentionFused");
+                  lfFailJob("ofold: mhaHalf80AtomPreQuantI8 failed after preflight in localAtomAttentionFused");
                 }
                 pairfuse80_diff::launchResMulSigLnAda<half, true>(
                     h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
@@ -768,62 +778,83 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
                                                       tp("conditioning_gate_projection/bias"), R, C, c.AP, nb * C);
               }
             }
-            fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH);
-            fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd);
-            return;
+            if (updH) fr(updH);
+            ranFast = true;
           }
+          fr(nqI8); fr(nqSc); fr(kbI8); fr(kbSc); fr(kwI8); fr(kwSc);
         }
+      }
 #endif
-        pairfuse80_diff::launchLnAdaChainedDualHalf(
-            nqH, kbH, h, adaAllCH, lp0("conditioned_norm/conditioning_scale_bias"),
-            adaAllKH, lp0("key_value_norm/conditioning_scale_bias"), nb * 2 * C, R, C, c.AP);
-        for (int b = 0; b < nb; ++b) {
-          const L lp{tr.p + "blocks/", b};
-          gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
-          project(lp.sub("attention/projection"), b);
-          const L tp = lp.sub("transition");
+      if (!ranFast) {
+        kbH = tmp<half>(R * (size_t)C);
+        kwH = tmp<half>(KW * (size_t)C);
+        if (pairfuse80_diff::canChainedDualVec4(C, nb * 2 * C, h, nqH, kbH, adaAllCH, adaAllKH)) {
+          prepGates();
 #if LF_OFOLD_HALF_MOE_BRIDGE
-          if (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE)) {
-            pairfuse80_diff::launchResMulSigLnAda<half, true>(
-                h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
-                nqH, validNS, adaAllTH + (size_t)b * (size_t)(2 * C), tp("conditioned_norm/conditioning_scale_bias"),
-                nb * 2 * C, R, C, c.AP);
-            moeSwigluHalf(tp.sub("feed_forward"), nqH, upd, R, C, groupsNS, validNS);
-          } else {
+          bool useHalfMoe = ((((uintptr_t)nqH) & 15u) == 0);
+          for (int b = 0; b < nb && useHalfMoe; ++b) {
+            if (!ofo::canMoeSwigluHalfNative(L{tr.p + "blocks/", b}.sub("transition/feed_forward"), C)) useHalfMoe = false;
+          }
+#else
+          constexpr bool useHalfMoe = false;
+#endif
+          if (!useHalfMoe) nq = tmpf(R * (size_t)C);
+          pairfuse80_diff::launchLnAdaChainedDualHalf(
+              nqH, kbH, h, adaAllCH, lp0("conditioned_norm/conditioning_scale_bias"),
+              adaAllKH, lp0("key_value_norm/conditioning_scale_bias"), nb * 2 * C, R, C, c.AP);
+          for (int b = 0; b < nb; ++b) {
+            const L lp{tr.p + "blocks/", b};
+            gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
+            project(lp.sub("attention/projection"), b);
+            const L tp = lp.sub("transition");
+#if LF_OFOLD_HALF_MOE_BRIDGE
+            if (useHalfMoe) {
+              pairfuse80_diff::launchResMulSigLnAda<half, true>(
+                  h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
+                  nqH, validNS, adaAllTH + (size_t)b * (size_t)(2 * C), tp("conditioned_norm/conditioning_scale_bias"),
+                  nb * 2 * C, R, C, c.AP);
+              moeSwigluHalf(tp.sub("feed_forward"), nqH, upd, R, C, groupsNS, validNS);
+            } else {
+              pairfuse80_diff::launchResMulSigLnAda<float, true>(
+                  h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
+                  nq, validNS, adaAllTH + (size_t)b * (size_t)(2 * C), tp("conditioned_norm/conditioning_scale_bias"),
+                  nb * 2 * C, R, C, c.AP);
+              moeSwiglu(tp.sub("feed_forward"), nq, upd, R, C, groupsNS, validNS);
+            }
+#else
             pairfuse80_diff::launchResMulSigLnAda<float, true>(
                 h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
                 nq, validNS, adaAllTH + (size_t)b * (size_t)(2 * C), tp("conditioned_norm/conditioning_scale_bias"),
                 nb * 2 * C, R, C, c.AP);
             moeSwiglu(tp.sub("feed_forward"), nq, upd, R, C, groupsNS, validNS);
-          }
-#else
-          pairfuse80_diff::launchResMulSigLnAda<float, true>(
-              h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
-              nq, validNS, adaAllTH + (size_t)b * (size_t)(2 * C), tp("conditioned_norm/conditioning_scale_bias"),
-              nb * 2 * C, R, C, c.AP);
-          moeSwiglu(tp.sub("feed_forward"), nq, upd, R, C, groupsNS, validNS);
 #endif
-          if (b + 1 < nb) {
-            const L lpNext{tr.p + "blocks/", b + 1};
-            pairfuse80_diff::launchResMulSigLnAdaChainedDualHalf(
-                h, upd, condGateAllH + (size_t)b * (size_t)C, tp("conditioning_gate_projection/bias"), nb * C,
-                nqH, kbH,
-                adaAllCH + (size_t)(b + 1) * (size_t)(2 * C), lpNext("conditioned_norm/conditioning_scale_bias"),
-                adaAllKH + (size_t)(b + 1) * (size_t)(2 * C), lpNext("key_value_norm/conditioning_scale_bias"),
-                nb * 2 * C, R, C, c.AP);
-          } else {
-            pairfuse80_diff::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)C,
-                                                  tp("conditioning_gate_projection/bias"), R, C, c.AP, nb * C);
+            if (b + 1 < nb) {
+              const L lpNext{tr.p + "blocks/", b + 1};
+              pairfuse80_diff::launchResMulSigLnAdaChainedDualHalf(
+                  h, upd, condGateAllH + (size_t)b * (size_t)C, tp("conditioning_gate_projection/bias"), nb * C,
+                  nqH, kbH,
+                  adaAllCH + (size_t)(b + 1) * (size_t)(2 * C), lpNext("conditioned_norm/conditioning_scale_bias"),
+                  adaAllKH + (size_t)(b + 1) * (size_t)(2 * C), lpNext("key_value_norm/conditioning_scale_bias"),
+                  nb * 2 * C, R, C, c.AP);
+            } else {
+              pairfuse80_diff::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)C,
+                                                    tp("conditioning_gate_projection/bias"), R, C, c.AP, nb * C);
+            }
           }
+          ranFast = true;
         }
-        fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH);
-        fr(condH); fr(cm); fr(cmH); fr(nq); fr(nqH); fr(kbH); fr(kwH); fr(upd);
-        return;
       }
       fr(outGateAllH); fr(condGateAllH); fr(adaAllCH); fr(adaAllKH); fr(adaAllTH);
+      if (ranFast) {
+        fr(condH); fr(cm); fr(cmH); if (nq) fr(nq); fr(nqH); if (kbH) fr(kbH); if (kwH) fr(kwH); fr(upd);
+        return;
+      }
     }
   }
 #endif
+  if (!nq) nq = tmpf(R * (size_t)C);
+  if (!kbH) kbH = tmp<half>(R * (size_t)C);
+  if (!kwH) kwH = tmp<half>(KW * (size_t)C);
 #if LF_OFOLD_LIN80
   const L lp0{tr.p + "blocks/", 0};
   const Wp wOutAll = lp0("output_gate_projection/weight");
@@ -976,7 +1007,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
     half* cmH = tmp<half>((size_t)c.T * (size_t)d.Cs);
     prepCond(ds, d.tokValidNS, dsH, cm, cmH, c.T, d.Cs);
     half* nrmH = tmp<half>(R * (size_t)d.Ct);
-    float* nrmF = tmpf(R * (size_t)d.Ct);
+    float* nrmF = nullptr;
     float* upd = tmpf(R * (size_t)d.Ct);
 #if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
     {
@@ -1008,77 +1039,100 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
         fr(cLnH);
 #if LF_OFOLD_HALF_MOE_BRIDGE && LF_OFOLD_PAIRFUSE80_I8 && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_FLASH80_V2
         {
-          const L a0 = bp0.sub("attention/projection");
-          const int innerT = a0.dim("query_projection/weight", 0);
-          const bool ctOk = (d.Ct == 128 || d.Ct == 256 || d.Ct == 384 || d.Ct == 512 || d.Ct == 768);
-          const bool useTokI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
-                                 d.tokBiasStride != 0 && d.tokBiasH != nullptr && ofoldFlash80::readyV2() && lin80::ready80() && ctOk &&
-                                 R >= 16u && lin80::i8Eligible(R, d.Ct, 4 * innerT) &&
-                                 ofoldFlash80::canLaunch16(NS, c.T, c.T, d.Htok, innerT / d.Htok,
-                                                           4 * innerT, 4 * innerT, 4 * innerT, 4 * innerT, innerT));
+          bool useTokI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
+                           d.tokBiasStride != 0 && d.tokBiasH != nullptr &&
+                           pairfuse80_diff::canTokI8Vec4(d.Ct, d.nTok * d.Ct, d.nTok * 2 * d.Ct, h, upd,
+                                                         outGateAllH, condGateAllH, adaAllAH, adaAllTH, nrmH));
+          const long long tokBiasBlkH = (long long)c.T * (long long)d.tokBiasStride;
+          for (int b = 0; b < d.nTok && useTokI8; ++b) {
+            const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
+            const half* bBiasH = d.tokBiasH + (size_t)b * (size_t)d.Htok * (size_t)tokBiasBlkH;
+            if (!pairfuse80_diff::preflightTokPreQuantI8(bp.sub("attention/projection"), NS, c.T, d.Ct, d.Htok,
+                                                          bBiasH, d.tokBiasStride) ||
+                !ofo::canMoeSwigluHalfNative(bp.sub("transition/feed_forward"), d.Ct)) {
+              useTokI8 = false;
+            }
+          }
           if (useTokI8) {
             const size_t padR = (R + 15u) & ~size_t(15u);
-            // As in the atom path, the first half of nrmF holds padded bytes and
-            // scales. The optional update lives in the second half until the MoE.
-            int8_t* nrmI8 = reinterpret_cast<int8_t*>(nrmF);
-            float* nrmSc = reinterpret_cast<float*>(nrmI8 + padR * (size_t)d.Ct);
+            int8_t* nrmI8 = tmp<int8_t>(padR * (size_t)d.Ct);
+            float* nrmSc = tmpf(padR);
+            if ((((uintptr_t)nrmI8) & 7u) == 0) {
 #if LF_OFOLD_PAIRFUSE80_V3
-            const bool useHalfUpd = (R >= 324u && (d.Ct == 256 || d.Ct == 512 || d.Ct == 768) && ((d.nTok * d.Ct) & 7) == 0 && ((d.nTok * 2 * d.Ct) & 7) == 0);
-            half* updH = useHalfUpd ? reinterpret_cast<half*>(nrmF) + R * (size_t)d.Ct : nullptr;
+              const bool useHalfUpd = (R >= 324u && (d.Ct == 256 || d.Ct == 512 || d.Ct == 768) && ((d.nTok * d.Ct) & 7) == 0 && ((d.nTok * 2 * d.Ct) & 7) == 0);
+              half* updH = useHalfUpd ? tmp<half>(R * (size_t)d.Ct) : nullptr;
+#else
+              constexpr bool useHalfUpd = false;
+              half* updH = nullptr;
 #endif
-            pairfuse80_diff::launchLnAdaFinishToI8(
-                nrmI8, nrmSc, h, adaAllAH, bp0("conditioned_norm/conditioning_scale_bias"),
-                d.nTok * 2 * d.Ct, R, padR, d.Ct, c.T);
-            for (int b = 0; b < d.nTok; ++b) {
-              const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
-              ofoldFlash80::AttnP16 p16{};
-              p16.bP = 1; p16.bQ = d.tokBiasStride; p16.bH = (long long)c.T * p16.bQ; p16.mP = 1;
-              p16.biasH = d.tokBiasH + (size_t)b * d.Htok * p16.bH;
-              const L tp = bp.sub("transition");
+              pairfuse80_diff::launchLnAdaFinishToI8(
+                  nrmI8, nrmSc, h, adaAllAH, bp0("conditioned_norm/conditioning_scale_bias"),
+                  d.nTok * 2 * d.Ct, R, padR, d.Ct, c.T);
+              for (int b = 0; b < d.nTok; ++b) {
+                const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
+                ofoldFlash80::AttnP16 p16{};
+                p16.bP = 1; p16.bQ = d.tokBiasStride; p16.bH = (long long)c.T * p16.bQ; p16.mP = 1;
+                p16.biasH = d.tokBiasH + (size_t)b * d.Htok * p16.bH;
+                const L tp = bp.sub("transition");
 #if LF_OFOLD_PAIRFUSE80_V3
-              if (useHalfUpd && pairfuse80_diff::mhaHalf80TokPreQuantI8ToHalf(
-                      bp.sub("attention/projection"), nrmI8, nrmSc, NS, c.T, d.Ct, d.Htok, p16, updH)) {
-                if (!pairfuse80_diff::tryLaunchResMulSigLnAdaFromHalf<half, true>(
-                        h, updH, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
+                if (useHalfUpd && pairfuse80_diff::mhaHalf80TokPreQuantI8ToHalf(
+                        bp.sub("attention/projection"), nrmI8, nrmSc, NS, c.T, d.Ct, d.Htok, p16, updH)) {
+                  if (!pairfuse80_diff::tryLaunchResMulSigLnAdaFromHalf<half, true>(
+                          h, updH, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
+                          nrmH, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
+                          tp("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, d.Ct, c.T)) {
+                    moeHalfToFloat(upd, updH, R * (size_t)d.Ct);
+                    pairfuse80_diff::launchResMulSigLnAda<half, true>(
+                        h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
                         nrmH, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
-                        tp("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, d.Ct, c.T)) {
-                  moeHalfToFloat(upd, updH, R * (size_t)d.Ct);
+                        tp("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, d.Ct, c.T);
+                  }
+                } else
+#endif
+                {
+                  if (!pairfuse80_diff::mhaHalf80TokPreQuantI8(
+                          bp.sub("attention/projection"), nrmI8, nrmSc, NS, c.T, d.Ct, d.Htok, p16, upd)) {
+                    lfFailJob("ofold: mhaHalf80TokPreQuantI8 failed after preflight in tokenEncoder");
+                  }
                   pairfuse80_diff::launchResMulSigLnAda<half, true>(
                       h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
                       nrmH, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
                       tp("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, d.Ct, c.T);
                 }
-              } else
-#endif
-              {
-                if (!pairfuse80_diff::mhaHalf80TokPreQuantI8(
-                        bp.sub("attention/projection"), nrmI8, nrmSc, NS, c.T, d.Ct, d.Htok, p16, upd)) {
-                  lfFailJob("ofold: mhaHalf80TokPreQuantI8 failed in tokenEncoder");
+                moeSwigluHalf(tp.sub("feed_forward"), nrmH, upd, R, d.Ct, d.tokGroupsNS, d.tokValidNS);
+                if (b + 1 < d.nTok) {
+                  const L bpNext{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b + 1};
+                  pairfuse80_diff::launchResMulSigLnAdaToI8(
+                      h, upd, condGateAllH + (size_t)b * (size_t)d.Ct, tp("conditioning_gate_projection/bias"), d.nTok * d.Ct,
+                      nrmI8, nrmSc, adaAllAH + (size_t)(b + 1) * (size_t)(2 * d.Ct),
+                      bpNext("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, padR, d.Ct, c.T);
+                } else {
+                  pairfuse80_diff::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)d.Ct,
+                                                        tp("conditioning_gate_projection/bias"), R, d.Ct, c.T, d.nTok * d.Ct);
                 }
-                pairfuse80_diff::launchResMulSigLnAda<half, true>(
-                    h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
-                    nrmH, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
-                    tp("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, d.Ct, c.T);
               }
-              moeSwigluHalf(tp.sub("feed_forward"), nrmH, upd, R, d.Ct, d.tokGroupsNS, d.tokValidNS);
-              if (b + 1 < d.nTok) {
-                const L bpNext{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b + 1};
-                pairfuse80_diff::launchResMulSigLnAdaToI8(
-                    h, upd, condGateAllH + (size_t)b * (size_t)d.Ct, tp("conditioning_gate_projection/bias"), d.nTok * d.Ct,
-                    nrmI8, nrmSc, adaAllAH + (size_t)(b + 1) * (size_t)(2 * d.Ct),
-                    bpNext("conditioned_norm/conditioning_scale_bias"), d.nTok * 2 * d.Ct, R, padR, d.Ct, c.T);
-              } else {
-                pairfuse80_diff::mulSigPeriodBiasHalf(h, upd, condGateAllH + (size_t)b * (size_t)d.Ct,
-                                                      tp("conditioning_gate_projection/bias"), R, d.Ct, c.T, d.nTok * d.Ct);
-              }
+              if (updH) fr(updH);
+              fr(nrmI8); fr(nrmSc);
+              fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
+              fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(upd);
+              (void)te;
+              return;
             }
-            fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
-            fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd);
-            (void)te;
-            return;
+            fr(nrmI8); fr(nrmSc);
           }
         }
 #endif
+#if LF_OFOLD_HALF_MOE_BRIDGE
+        bool useHalfMoe = ((((uintptr_t)nrmH) & 15u) == 0);
+        for (int b = 0; b < d.nTok && useHalfMoe; ++b) {
+          if (!ofo::canMoeSwigluHalfNative(L{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b}.sub("transition/feed_forward"), d.Ct)) {
+            useHalfMoe = false;
+          }
+        }
+#else
+        constexpr bool useHalfMoe = false;
+#endif
+        if (!useHalfMoe) nrmF = tmpf(R * (size_t)d.Ct);
         pairfuse80_diff::lnAdaFinishHalfSS<half, false>(nrmH, h, nullptr, adaAllAH,
                                                         bp0("conditioned_norm/conditioning_scale_bias"), R, d.Ct, c.T, d.nTok * 2 * d.Ct);
         for (int b = 0; b < d.nTok; ++b) {
@@ -1086,7 +1140,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
           tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrmH, upd);
           const L tp = bp.sub("transition");
 #if LF_OFOLD_HALF_MOE_BRIDGE
-          if (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE)) {
+          if (useHalfMoe) {
             pairfuse80_diff::launchResMulSigLnAda<half, true>(
                 h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,
                 nrmH, d.tokValidNS, adaAllTH + (size_t)b * (size_t)(2 * d.Ct),
@@ -1118,12 +1172,13 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
           }
         }
         fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
-        fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd);
+        fr(dsH); fr(cm); fr(cmH); fr(nrmH); if (nrmF) fr(nrmF); fr(upd);
         (void)te;
         return;
       }
     }
 #endif
+    nrmF = tmpf(R * (size_t)d.Ct);
 #if LF_OFOLD_LIN80
     const L bp0{"coordinate_denoiser/token_refiner/token_encoder/blocks/", 0};
     const Wp wOutAll = bp0("output_gate_projection/weight");

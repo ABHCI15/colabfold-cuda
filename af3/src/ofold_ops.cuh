@@ -6,6 +6,7 @@
 // A transcription of colabfold-jax's network/ofold.py (held to genuine OFold, docs/parity_log.md there).
 #pragma once
 #include "common.cuh"
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 
@@ -1258,12 +1259,35 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
   }
 }
 
-// Both OFold W6 switches take 0 (off), 1 (all eligible devices) or 2 (Ampere only).
-// Check the physical device here. The kernel probes still check the loaded image.
+// Query the current active CUDA device's compute capability (major * 10 + minor), cached per device ID.
+// Avoids stale process-static ccOf() across multi-GPU cudaSetDevice switches.
+inline int currentDeviceCc() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  static std::atomic<int> s_cc[64] = {};
+  const int cached = s_cc[dev].load(std::memory_order_acquire);
+  if (cached > 0) return cached;
+  int maj = 0, min = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  const int cc = maj * 10 + min;
+  if (cc > 0) s_cc[dev].store(cc, std::memory_order_release);
+  return cc;
+}
+
+// OFold W6/W8 switches take 0 (off), 1 (all sm_80+ eligible devices) or 2 (Ampere sm_80/86/87 only).
+// Check the current active physical device here. The kernel probes still check the loaded image.
 inline bool useW6OnDevice(int mode) {
-  if (mode != 2) return mode != 0;
-  const int cc = ccOf();
-  return cc == 80 || cc == 86 || cc == 87;
+  if (mode == 0) return false;
+  const int cc = currentDeviceCc();
+  if (mode == 2) return cc == 80 || cc == 86 || cc == 87;
+  return cc >= 80;
 }
 }  // namespace ofo
 #include "ofold_flash80.cuh"
