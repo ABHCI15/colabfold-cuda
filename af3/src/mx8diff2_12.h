@@ -30,6 +30,9 @@
 #ifndef LF_MX8DF2_UP160_SM12
 #define LF_MX8DF2_UP160_SM12 1    // 1: 2-CTA BM=160 ST=2 UpSwiglu2 on sms >= 170 when it reduces 2-CTA/SM full waves
 #endif
+#ifndef LF_MX8DF2_WAVES_SM12
+#define LF_MX8DF2_WAVES_SM12 1    // 1: 4-tile wave-cost selector (64x128, 128x128, 96x96, 128x96) on sms >= 170 Out/V+G/Down
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #include <cstddef>
 #include <cstdint>
