@@ -135,17 +135,17 @@ __global__ void lnFwdInPlaceK(T* __restrict__ y, const real* __restrict__ g, con
   if (lane == 0) rstd[r] = rs;
 }
 template <class X, class DY, class DX>
-__global__ void lnBwdWarpK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
-                           const real* __restrict__ mean, const real* __restrict__ rstd, DX* __restrict__ dx,
+__global__ void lnBwdWarpK(const X* __restrict__ x, const DY* dy, const real* __restrict__ g,
+                           const real* __restrict__ mean, const real* __restrict__ rstd, DX* dx,
                            real* __restrict__ dg, real* __restrict__ db, size_t rows, int C, int ldDy, int ldDx,
                            bool accumulate, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   extern __shared__ real sh[];   // [8][C] per active weight gradient (dg, db): each warp owns its slice, no atomics
   const int warps = blockDim.x / 32, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-  const int slots = (dg != nullptr) + (db != nullptr);
+  const int slots = warps == 1 ? 0 : (dg != nullptr) + (db != nullptr);
   for (int i = threadIdx.x; i < warps * slots * C; i += blockDim.x) sh[i] = 0;
   if (slots) __syncthreads();
-  real* shG = dg ? sh + warp * C : nullptr;
-  real* shB = db ? sh + (dg ? warps + warp : warp) * C : nullptr;
+  real* shG = slots && dg ? sh + warp * C : nullptr;
+  real* shB = slots && db ? sh + (dg ? warps + warp : warp) * C : nullptr;
   for (size_t r = (size_t)blockIdx.x * warps + warp; r < rows; r += (size_t)gridDim.x * warps) {
     const X* xr = x + r * C;
     const DY* dr = dy + r * ldDy;
@@ -156,7 +156,9 @@ __global__ void lnBwdWarpK(const X* __restrict__ x, const DY* __restrict__ dy, c
       const real xh = (ldr(xr + c) - mu) * rs, d = ldr(dr + c), dh = d * (g ? g[c] : (real)1);
       s1 += dh; s2 += dh * xh;
       if (shG) shG[c] += d * xh;
+      else if (dg) addFx(dg + c, fg ? fg + c : nullptr, d * xh);
       if (shB) shB[c] += d;
+      else if (db) addFx(db + c, fb ? fb + c : nullptr, d);
     }
     for (int m = 16; m; m >>= 1) { s1 += __shfl_xor_sync(~0u, s1, m); s2 += __shfl_xor_sync(~0u, s2, m); }
     s1 /= C; s2 /= C;
@@ -189,21 +191,28 @@ inline void diffLnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx,
   if (!ldDy) ldDy = C;
   if (!ldDx) ldDx = C;
   const bool regOk = C % 32 == 0 && (C <= 256 || C == 320 || C == 384 || C == 448);
-  if (ldDy == C && ldDx == C && regOk) { lnBackward(ln, s, dy, dx, rows, accumulate); return; }
+  if (ldDy == C && ldDx == C && regOk && (s.mean || s.xb) && (const void*)dy != (const void*)dx) {
+    lnBackward(ln, s, dy, dx, rows, accumulate);
+    return;
+  }
   const int slots = (ln.g.g != nullptr) + (ln.b.g != nullptr);
-  const size_t shBytes = (size_t)8 * slots * C * sizeof(real);
-  if (shBytes > 48 * 1024) { lnBackward(ln, s, dy, dx, rows, accumulate); return; }
-  const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
+  // Packed Q/K gradients are in place with a stride of 2*C or 4*C and a centered input.
+  // Keep those strides at every width. A lone warp can accumulate directly without staging partials.
+  const size_t perWarp = (size_t)slots * C * sizeof(real);
+  int warps = 8;
+  while (warps > 1 && warps * perWarp > 48 * 1024) warps /= 2;
+  const size_t shBytes = warps == 1 ? 0 : warps * perWarp;
+  const unsigned gr = (unsigned)std::min<size_t>(blocks(rows, warps), 1024);
   const FixedSum fg(ln.g.g, C), fb(ln.b.g, C);
 #ifndef GRAD_F64
   if (s.xb) {
-    lnBwdWarpK<<<gr, 256, shBytes, STREAM>>>(static_cast<const bf*>(s.xb), dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g,
+    lnBwdWarpK<<<gr, 32 * warps, shBytes, STREAM>>>(static_cast<const bf*>(s.xb), dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g,
                                              ln.b.g, rows, C, ldDy, ldDx, accumulate, fg.fx(), fb.fx());
     fg.finish(); fb.finish();
     return;
   }
 #endif
-  lnBwdWarpK<<<gr, 256, shBytes, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, C, ldDy, ldDx,
+  lnBwdWarpK<<<gr, 32 * warps, shBytes, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, C, ldDy, ldDx,
                                            accumulate, fg.fx(), fb.fx());
   fg.finish(); fb.finish();
 }
