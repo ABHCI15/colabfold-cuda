@@ -1300,6 +1300,7 @@ static int foldMain(int argc, char** argv) {
       bool wantSpReuse = false;
       bool wantSpSel = true;
       int remSpSel = 0;
+      int spHi = 0;
       {
         const auto cr = trunkCoarseRange();
         const int hiEff = (cr.second > cr.first) ? std::min(cr.second, std::max(0, lastPass + 1 - (11 - cr.second))) : 0;
@@ -1319,9 +1320,10 @@ static int foldMain(int argc, char** argv) {
                                 t.n >= fl90::spMinNEnv() && ((t.n + 63) / 64) >= 4 && ((t.n + 63) / 64) <= 32;
         const bool spPassesSet = fl90::spPassesSetEnv();
         const int spPassesCfg = fl90::spPassesEnv();
-        const int spDefHi = (spMode == 2) ? std::min(8, std::max(0, lastPass + 1 - 3))
-                                          : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
-        const int spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
+        const int spDefHi = (spMode == 2)
+            ? (fp8TriHopper() ? std::min(10, std::max(0, lastPass)) : std::min(8, std::max(0, lastPass + 1 - 3)))
+            : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
+        spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
         const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
@@ -1426,6 +1428,7 @@ static int foldMain(int argc, char** argv) {
           // the first int8 pass - is the captured one. Measured with AF3_CAPAT on C218: capture at 2 instead of 1 is level at 1,000)
           (!activeGraph && pass == 1 && tci8::measuring()) ||
           (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
+          (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && t.n >= fl90::spMinNEnv() && recycleTolerance <= 0) ||
           (!activeGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {

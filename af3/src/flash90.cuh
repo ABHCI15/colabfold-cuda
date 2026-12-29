@@ -77,7 +77,10 @@ inline int spKEnv() { static const int v = getenv("AF3_FL_SP_K") ? atoi(getenv("
 inline float spTauEnv() { static const float v = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : (spModeEnv() == 2 ? 3 : 7); return v; }
 inline int spRowTilePctEnv() { static const int v = getenv("AF3_FL_SP_ROW_TILE_PCT") ? atoi(getenv("AF3_FL_SP_ROW_TILE_PCT")) : 20; return v; }
-inline int spMassPctEnv() { static const int v = getenv("AF3_FL_SP_MASS_PCT") ? atoi(getenv("AF3_FL_SP_MASS_PCT")) : 96; return v; }
+inline int spMassPctEnv(bool is8 = false) {
+  static const int env = getenv("AF3_FL_SP_MASS_PCT") ? atoi(getenv("AF3_FL_SP_MASS_PCT")) : -1;
+  return (env >= 0) ? env : (is8 ? 94 : 96);
+}
 inline int spPStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_PSTEP") ? atoi(getenv("AF3_FL_SP_PSTEP")) : 8; return x < 1 ? 1 : (x > 64 ? 64 : x); }(); return v; }
 inline int spRStepEnv() { static const int v = [] { int x = getenv("AF3_FL_SP_RSTEP") ? atoi(getenv("AF3_FL_SP_RSTEP")) : 4; return x < 1 ? 1 : (x > 4 ? 4 : x); }(); return v; }
 inline int spQkScalePctEnv() { static const int v = getenv("AF3_FL_SP_QK_SCALE_PCT") ? atoi(getenv("AF3_FL_SP_QK_SCALE_PCT")) : 100; return v; }
@@ -11232,7 +11235,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   if (psSel.tailE == 2 && spLm64Env() <= 0) {
     const int g8Cnt = (pIn.n + 7) / 8;
     const int kvRg4 = kv8pRows(pIn.n) >> 2;
-    const float massTgt = (float)spMassPctEnv() * 0.01f;
+    const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
                           dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
