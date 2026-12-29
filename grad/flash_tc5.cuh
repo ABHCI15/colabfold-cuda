@@ -19,6 +19,12 @@
 #define LF_GRAD_TC5_OPT 1      // (1: the TMA kernel below, verified on B200; -DLF_GRAD_TC5_OPT=0 reverts to gridFwdTc)
 #endif
 
+// TMA only. 1 packs the existing PV sums. 2 or 4 shorten their add chains.
+// The unrounded sum used for lse keeps its original reduction in all modes.
+#ifndef LF_GRAD_TC5_PVSUM
+#define LF_GRAD_TC5_PVSUM 0
+#endif
+
 namespace grad {
 namespace flash {
 namespace tc5 {
@@ -752,6 +758,25 @@ gridFwdTcTma(Sdpa a,
         __syncwarp();
         if (lane == 0) tc5::barArrive(pFull + ip);
 
+#if LF_GRAD_TC5_PVSUM
+        constexpr int stripes = LF_GRAD_TC5_PVSUM;
+        static_assert(stripes == 1 || stripes == 2 || stripes == 4,
+                      "LF_GRAD_TC5_PVSUM must be 0, 1, 2 or 4");
+        float2 mass[stripes] = {};
+#pragma unroll
+        for (int c = 0; c < 32; ++c) {
+          const float2 v = make_float2(__uint_as_float(pw[c] << 16),
+                                       __uint_as_float(pw[c] & 0xffff0000u));
+          const int k = c & (stripes - 1);
+          mass[k] = tc5::add2(mass[k], v);
+        }
+        if constexpr (stripes == 4) {
+          mass[0] = tc5::add2(mass[0], mass[2]);
+          mass[1] = tc5::add2(mass[1], mass[3]);
+        }
+        if constexpr (stripes > 1) mass[0] = tc5::add2(mass[0], mass[1]);
+        sumPV = fmaf(sumPV, alpha, mass[0].x + mass[0].y);
+#else
         float rs0 = 0.f, rs1 = 0.f;
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
@@ -759,6 +784,7 @@ gridFwdTcTma(Sdpa a,
           rs1 += __uint_as_float(pw[c] & 0xffff0000u);
         }
         sumPV = fmaf(sumPV, alpha, rs0 + rs1);
+#endif
       }
 
       const int tl = k * nk + nk - 1;
