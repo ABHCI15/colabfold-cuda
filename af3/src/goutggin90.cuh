@@ -1527,7 +1527,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
           }
 #if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
           if constexpr (SEER) {
-            seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, true);
+            seer::emitQ8Hot<K8 && Q8 && std::is_same_v<PT, ParamsGG> && SM && FOLD && !DYN && !HACC && K136 && PACKED && GO_E8 && RW == 3 && QKV_E8 && !KV_RND && X_E8 && !RF3_TRIM && SEER>(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, true);
             barSync(1 + cw);
           }
 #endif
@@ -1648,7 +1648,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
               } else
 #endif
               {
-                seer::emitK8(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
+                seer::emitK8Hot<K8 && Q8 && std::is_same_v<PT, ParamsGG> && SM && FOLD && !DYN && !HACC && K136 && PACKED && GO_E8 && RW == 3 && QKV_E8 && !KV_RND && X_E8 && !RF3_TRIM && SEER>(Ys, p.seerK, ar, b0, p.n, p.seerT, tid & 127);
               }
             }
 #endif
@@ -1733,7 +1733,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
 #if LF_FL_SP_SEER != 0
         if constexpr (SEER) {
-          if (blk == 0) seer::emitQ8(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+          if (blk == 0) seer::emitQ8Hot<K8 && Q8 && std::is_same_v<PT, ParamsGG> && SM && FOLD && !DYN && !HACC && K136 && PACKED && GO_E8 && RW == 3 && QKV_E8 && !KV_RND && X_E8 && !RF3_TRIM && SEER>(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
         }
 #endif
         return;
