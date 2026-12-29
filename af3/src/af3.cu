@@ -1024,8 +1024,7 @@ static int foldMain(int argc, char** argv) {
     if (M.has("template.passes"))
       for (int t = 0; t < (int)M.meta("template.passes"); ++t) templates += M.meta("template." + std::to_string(t) + ".repeat") != 0.;
     SHORT_PAIR_TIMES = shortPairTimesFor(qualifies, tokens, atoms, (size_t)std::min<double>(msaCap, M.meta("batch.numMsa", 0)), templates > 0);
-    // (beside the 1 GB, the inputs still to be uploaded: the room is measured before some of them are on the card)
-    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = ((size_t)1 << 30) + M.pendingInputBytes();
+    if (qualifies && LF_SHORT_PAIR_FAST) SHORT_PAIR_KEEP = (size_t)1 << 30;
     SHORT_PAIR_OWN = 0;        // (pairStays16 may have asked by the old multiple, before the keep was set)
   }
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an

@@ -2156,6 +2156,10 @@ inline bool shortPair(size_t pairs, int C) {
     size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
       own = shortPairRoomHere();
+      if (SHORT_PAIR_KEEP) {           // (the narrower rule: the inputs not on the card yet, charged as the room is measured)
+        const size_t pending = M.pendingInputBytes();
+        own = own > pending ? own - pending : 1;
+      }
       if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (a pair up to %.2f GB)\n",
                                            own / 1e9, own / 1e9 / SHORT_PAIR_TIMES);
     }
