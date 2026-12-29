@@ -1,0 +1,90 @@
+// goutgin12host.cuh - host dispatcher for 0-ULP C=128 fused GridRow Out + GridCol In on sm_120 plain --fp8.
+// Included inside pairtrack.cuh ONLY when LF_GOUT_GIN_SM12 && LF_GRID_LINES && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU).
+#pragma once
+#include "goutgin12.h"
+#if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+namespace goutgin12 {
+
+struct FuseState {
+  bool want = false;
+  bool done = false;
+  bool swap = false;
+  const float* lnScaleCol = nullptr;
+  const float* lnOffsetCol = nullptr;
+  const half* WqCol = nullptr;
+  const half* WbCol = nullptr;
+  half* out = nullptr;
+  uint8_t* kv8 = nullptr;
+  uint8_t* vt8 = nullptr;
+  half* bias = nullptr;
+  int n = 0;
+  int heads = 0;
+  int stride = 0;
+  float q8s = 0.f;
+};
+inline LF_TLS FuseState FUSE;
+
+inline bool readyDev() {
+  static LF_TLS int devCached = -1;
+  static LF_TLS bool ok = false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    ok = ready();
+    devCached = dev;
+  }
+  return ok;
+}
+
+inline bool canArm(int n, int C, int heads, int D, int stride, bool f8, bool pair16,
+                   bool approx, bool maskOk, bool split,
+                   bool resInto, bool resUntrans, bool tightStack, bool shortP,
+                   bool gridFused, bool rawBias, bool go12On, bool q8Built, bool linesReady) {
+  if (!pair16 || !f8 || approx || !maskOk || split || resInto || resUntrans || tightStack ||
+      shortP || !gridFused || rawBias || !go12On || !q8Built || !linesReady)
+    return false;
+  if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
+  if (ccOf() != 120 || gemm16Sms() < LF_GOUT_GIN_SM12_SMS || n < LF_GOUT_GIN_SM12_MIN) return false;
+  if (n < gp12::minTokens() || !fitsSmem(SMEM)) return false;
+  return readyDev();
+}
+
+inline bool tryRun(const half* gathered, const half* Wout, const half* WqRow,
+                   const float* lnScaleRow, const float* lnOffsetRow,
+                   const float* qbRow, const float* obRow,
+                   void* pair, half* outBuf, uint8_t* kv8Buf, uint8_t* vt8Buf, half* biasBuf,
+                   int n, int heads, int stride) {
+  if (!FUSE.want || FUSE.done) return false;
+  if (n != FUSE.n || heads != FUSE.heads || stride != FUSE.stride || n < 64) return false;
+  if (!gathered || !Wout || !WqRow || !lnScaleRow || !lnOffsetRow || !pair ||
+      !outBuf || !kv8Buf || !vt8Buf || !biasBuf)
+    return false;
+  // Require distinct live output buffers (pairAttention1's dead Q/K/VT/bias reused for pairAttention2; never alias gathered).
+  if ((const void*)outBuf == (const void*)gathered || (const void*)kv8Buf == (const void*)gathered ||
+      (const void*)vt8Buf == (const void*)gathered || (const void*)biasBuf == (const void*)gathered)
+    return false;
+  if ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)WqRow | (uintptr_t)lnScaleRow |
+        (uintptr_t)lnOffsetRow | (uintptr_t)pair | (uintptr_t)FUSE.lnScaleCol | (uintptr_t)FUSE.lnOffsetCol |
+        (uintptr_t)FUSE.WqCol | (uintptr_t)FUSE.WbCol | (uintptr_t)outBuf | (uintptr_t)kv8Buf |
+        (uintptr_t)vt8Buf | (uintptr_t)biasBuf) & 15u) != 0)
+    return false;
+  if ((qbRow && (((uintptr_t)qbRow & 7u) != 0)) || (obRow && (((uintptr_t)obRow & 15u) != 0)))
+    return false;
+  if (!readyDev()) return false;
+  const bool ok = launch(gathered, Wout, WqRow, lnScaleRow, lnOffsetRow, qbRow, obRow, pair,
+                         FUSE.lnScaleCol, FUSE.lnOffsetCol, FUSE.WqCol, FUSE.WbCol,
+                         reinterpret_cast<uint8_t*>(outBuf), kv8Buf, vt8Buf, biasBuf,
+                         n, heads, stride, FUSE.swap, FUSE.q8s, STREAM);
+  if (ok) {
+    FUSE.out = outBuf;
+    FUSE.kv8 = kv8Buf;
+    FUSE.vt8 = vt8Buf;
+    FUSE.bias = biasBuf;
+    FUSE.done = true;
+  }
+  return ok;
+}
+
+}  // namespace goutgin12
+#endif
