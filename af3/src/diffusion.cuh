@@ -8888,8 +8888,10 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     if (s == SIZE_MAX) {
       const size_t start = std::min(f.preCursor, f.preLevels.size());
       auto at = std::find(f.preLevels.begin() + start, f.preLevels.end(), noiseLevel);
-      if (at == f.preLevels.end() && start > 0)
+      if (at == f.preLevels.end() && start > 0) {
         at = std::find(f.preLevels.begin(), f.preLevels.begin() + start, noiseLevel);
+        if (at == f.preLevels.begin() + start) at = f.preLevels.end();
+      }
       if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
       s = (size_t)(at - f.preLevels.begin());
     }
