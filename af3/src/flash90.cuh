@@ -3100,8 +3100,8 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
                    r == (size_t)n && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 >= 4 && qt1 <= 32) ? spBufDev() : nullptr;
 #endif
-#if LF_FL8_SEER_WIDE && defined(LF_AF3_MAIN_TU)
-        // (a job of the wide selector: its own masks, or this launch stays dense)
+#if LF_FL8_SEER_WIDE
+        // (a job of the wide selector: its own masks, or this launch stays dense. In flash90_d32_tu.cu, which launches these - not af3.cu)
         if (auto& wide = seer::metaWide(); wide.sp) {
           p.spBuf = nullptr;
           if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f && r == (size_t)n &&
