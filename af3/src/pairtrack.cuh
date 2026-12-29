@@ -5539,7 +5539,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_PAIR_COL_LN90
             if constexpr (std::is_same_v<T, half>) {
               if (column && trOutWhole && gpWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !mg::splitting(pair) &&
-                  n >= 256 && D == 32 && (C == 320 || C == 448) && hopperKernels() && lfmath::allowApprox() &&
+                  n >= std::max<int>(256, LF_GOUTW_LN90_MIN) && D == 32 && (C == 320 || C == 448) && hopperKernels() && lfmath::allowApprox() &&
 #if LF_GRIDIN16_TC5
                   !wide16.qkvg &&
 #endif

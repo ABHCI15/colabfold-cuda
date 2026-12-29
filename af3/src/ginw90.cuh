@@ -11,6 +11,9 @@
 // Column output, BF16 residual and the next transition's LayerNorm.
 #define LF_GOUTW_LN90 0
 #endif
+#ifndef LF_GOUTW_LN90_MIN
+#define LF_GOUTW_LN90_MIN 321
+#endif
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
