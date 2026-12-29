@@ -2121,6 +2121,23 @@ struct Stack {
     m = msaIn[i]; p = pairIn[i];
   }
   char* fwdScratch = nullptr;
+#ifndef GRAD_F64
+  void allocFwdScratch(size_t count) {
+#if LF_GRAD_GEMM80
+    (void)count;  // blockForwardGemm80T owns its temporaries.
+#else
+    if (!BF16) return;
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const Block& b = blocks[i];
+      // Match blockForward's choice of T for the two alternating residual buffers.
+      const size_t width = b.bf16Res && !b.extra ? sizeof(bf) : sizeof(real);
+      bytes = std::max(bytes, blockFwdScratchBytes(S, L, b.Cm, b.Cz, width));
+    }
+    if (bytes) GK(cudaMallocAsync(&fwdScratch, bytes, STREAM));
+#endif
+  }
+#endif
   // block i's forward, its output into the next block's input (narrowed, with the carry)
   BlockSave run(size_t i, const real* msaMask, const real* pairMask) {
     const size_t n = blocks.size();
@@ -2139,8 +2156,7 @@ struct Stack {
   void forward(const real* msa, const real* pair, const real* msaMask, const real* pairMask, int S_, int L_) {
     ensure(S_, L_);
 #ifndef GRAD_F64
-    if (BF16 && !blocks.empty())
-      GK(cudaMallocAsync(&fwdScratch, blockFwdScratchBytes(S, L, blocks[0].Cm, blocks[0].Cz), STREAM));
+    allocFwdScratch(blocks.size());
     if (carry) { toBf(msa, msaInB[0], nm()); toBf(pair, pairInB[0], np()); }
     else
 #endif
@@ -2222,6 +2238,11 @@ struct Stack {
     return blockForward(blocks[i], msaIn[i], pairIn[i], msaMask, pairMask, scratchM, scratchP, S, L, fwdScratch);
   }
   real *scratchM = nullptr, *scratchP = nullptr;
+  void freeReplayOutputs() {
+    if (!scratchM) return;
+    GK(cudaFreeAsync(scratchM, STREAM)); GK(cudaFreeAsync(scratchP, STREAM));
+    scratchM = scratchP = nullptr;
+  }
   // gradients of the stack's output -> of its input (dmsa, dpair: in place)
   // PREPARE: the stack's buffers for S x L allocated now, outside any stream capture - what a caller that captures the
   // whole call into a CUDA graph (an XLA command buffer) runs once first. The kernels' other one-off work (a GEMM's
@@ -2245,12 +2266,14 @@ struct Stack {
     keepBytes = kb;
   }
   void backward(const real* msaMask, const real* pairMask, real* dmsa, real* dpair) {
-    GK(cudaMallocAsync(&scratchM, nm() * sizeof(real), STREAM));
-    GK(cudaMallocAsync(&scratchP, np() * sizeof(real), STREAM));
+    // With carry, saves() writes into outM and outP. Kept blocks never replay.
+    if (!carry && firstKept) {
+      GK(cudaMallocAsync(&scratchM, nm() * sizeof(real), STREAM));
+      GK(cudaMallocAsync(&scratchP, np() * sizeof(real), STREAM));
+    }
 #ifndef GRAD_F64
     if (BF16) {   // the running gradients bf16 from block to block (each block's would round them on entry anyway)
-      if (!blocks.empty())
-        GK(cudaMallocAsync(&fwdScratch, blockFwdScratchBytes(S, L, blocks[0].Cm, blocks[0].Cz), STREAM));
+      allocFwdScratch(firstKept);
       bf *bm, *bp;
       GK(cudaMallocAsync(&bm, nm() * sizeof(bf), STREAM)); GK(cudaMallocAsync(&bp, np() * sizeof(bf), STREAM));
       toBf(dmsa, bm, nm()); toBf(dpair, bp, np());
@@ -2299,8 +2322,7 @@ struct Stack {
       fromP(bm, dmsa, nm()); fromP(bp, dpair, np());
       GK(cudaFreeAsync(bm, STREAM)); GK(cudaFreeAsync(bp, STREAM));
       if (fwdScratch) { GK(cudaFreeAsync(fwdScratch, STREAM)); fwdScratch = nullptr; }
-      GK(cudaFreeAsync(scratchM, STREAM)); GK(cudaFreeAsync(scratchP, STREAM));
-      scratchM = scratchP = nullptr;
+      freeReplayOutputs();
       return;
     }
 #endif
@@ -2313,8 +2335,7 @@ struct Stack {
       if (i >= firstKept) keep.rewind(keptAt[i]);
     }
     firstKept = blocks.size();
-    GK(cudaFreeAsync(scratchM, STREAM)); GK(cudaFreeAsync(scratchP, STREAM));
-    scratchM = scratchP = nullptr;
+    freeReplayOutputs();
   }
 };
 
