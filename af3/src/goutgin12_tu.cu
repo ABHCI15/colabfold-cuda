@@ -439,8 +439,19 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   __syncwarp();
   const int h = lane & 7, e = (lane >> 3) * 4;
   if constexpr (SWAP) {
-    if (h < heads && e < len)
-      *reinterpret_cast<uint2*>(bias + ((size_t)h * n + G) * stride + i0 + e) = *reinterpret_cast<const uint2*>(Bs + h * 20 + e);
+    if (h < heads && e < len) {
+      half* const dst = bias + ((size_t)h * n + G) * stride + i0 + e;
+      const half* const src = Bs + h * 20 + e;
+      if (e + 4 <= len) {
+        *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
+      } else {
+        // Normalizing a padded zero row can produce a nonzero offset.
+        // Leave [n, stride) at the zeros installed by tryRun.
+        dst[0] = src[0];
+        if (e + 1 < len) dst[1] = src[1];
+        if (e + 2 < len) dst[2] = src[2];
+      }
+    }
   } else if (h < heads && G < n) {
     half* dst = bias + ((size_t)h * n + i0 + e) * stride + G;
 #pragma unroll
