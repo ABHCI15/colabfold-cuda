@@ -532,6 +532,20 @@ inline void smColSumDet(real* g, const real* d, size_t rows, int C) {
   smColSumPartK<<<dim3(blocks(C, 32), (unsigned)G), 32, 0, STREAM>>>(d, part, rows, C, G);
   smReducePartsAddK<<<blocks(C, 32), 32, 0, STREAM>>>(g, part, G, C);
 }
+inline void smColSum(real* g, const real* d, size_t rows, int C) {
+  if (DETERMINISTIC) smColSumDet(g, d, rows, C);
+  else colSum(g, d, rows, C);
+}
+inline void smLinearBwd(Linear& l, const real* x, const real* dy, real* dx, size_t rows, bool accumulate = false) {
+  if (!DETERMINISTIC || !l.hasBias) { l.backward(x, dy, dx, rows, accumulate); return; }
+  if (l.trans) mmAT(dy, x, l.w.g, (int)rows, l.N, l.K, 1.f);
+  else mmAT(x, dy, l.w.g, (int)rows, l.K, l.N, 1.f);
+  smColSumDet(l.b.g, dy, rows, l.N);
+  if (dx) {
+    if (l.trans) mm(dy, l.w.w, dx, (int)rows, l.N, l.K, accumulate ? 1.f : 0.f);
+    else mmBT(dy, l.w.w, dx, (int)rows, l.K, l.N, accumulate ? 1.f : 0.f);
+  }
+}
 __global__ void ipaLogitsBwdGenKK(const real* __restrict__ dS, const real* __restrict__ qs,
                                   const real* __restrict__ qg, const real* __restrict__ kg,
                                   const real* __restrict__ w, real* __restrict__ dks, real* __restrict__ dkg,
@@ -1140,15 +1154,15 @@ inline void scBackwardBatched(StructureModule& m, const SmRun& r, const real* du
   const int L = r.L, C = m.C, S = m.Csc, M = nSlices * L;
   const size_t offC = (size_t)k0 * L * C, offS = (size_t)k0 * L * S;
   real *dsc = ARENA.get((size_t)M * S), *dr1 = ARENA.get((size_t)M * S), *dsb = ARENA.get((size_t)M * S);
-  m.angles.backward(r.scSb[2] + offS, dun, dsc, M);
+  smLinearBwd(m.angles, r.scSb[2] + offS, dun, dsc, M);
   smMaskReluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, r.scSbMask[2], offS, (size_t)M * S);
   for (int b = 1; b >= 0; --b) {
-    m.res2[b].backward(r.scR1[b] + offS, dsc, dr1, M);
+    smLinearBwd(m.res2[b], r.scR1[b] + offS, dsc, dr1, M);
     smMaskReluBwdK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dr1, r.scR1Mask[b], offS, (size_t)M * S);
-    m.res1[b].backward(r.scSb[b] + offS, dr1, dsb, M);
+    smLinearBwd(m.res1[b], r.scSb[b] + offS, dr1, dsb, M);
     smMaskReluBwdAddK<<<blocks((size_t)M * S), 256, 0, STREAM>>>(dsc, dsb, r.scSbMask[b], offS, (size_t)M * S);
   }
-  m.scIn.backward(r.scRa + offC, dsc, dactSc, M);
+  smLinearBwd(m.scIn, r.scRa + offC, dsc, dactSc, M);
   reluBwdK<<<blocks((size_t)M * C), 256, 0, STREAM>>>(dactSc, r.acts[1] + offC, (size_t)M * C);
   const real* dscRi = dsc;
   if (nSlices > 1) {
@@ -1156,7 +1170,7 @@ inline void scBackwardBatched(StructureModule& m, const SmRun& r, const real* du
     smSumSlicesK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dsc, sum, nSlices, (size_t)L * S);
     dscRi = sum;
   }
-  m.scIn1.backward(r.ri, dscRi, dinitial, L);
+  smLinearBwd(m.scIn1, r.ri, dscRi, dinitial, L);
   reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dinitial, r.initial, (size_t)L * C);
 }
 
@@ -1370,20 +1384,20 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
   smMmDw(r.acts[1], duAll, m.quat, NL);
   if (m.quat.b.g) smColSumDet(m.quat.b.g, duAll, NL, 6);
   smMmDw(r.r1All, dx2All, m.tr2, NL);
-  if (m.tr2.b.g)  colSum(m.tr2.b.g, dx2All, NL, C);
+  if (m.tr2.b.g)  smColSum(m.tr2.b.g, dx2All, NL, C);
   smMmDw(r.r0All, dr1All, m.tr1, NL);
-  if (m.tr1.b.g)  colSum(m.tr1.b.g, dr1All, NL, C);
+  if (m.tr1.b.g)  smColSum(m.tr1.b.g, dr1All, NL, C);
   smMmDw(r.t1All, dr0All, m.tr0, NL);
-  if (m.tr0.b.g)  colSum(m.tr0.b.g, dr0All, NL, C);
+  if (m.tr0.b.g)  smColSum(m.tr0.b.g, dr0All, NL, C);
   smMmDw(r.finAll, dx1All, m.out, NL);
-  if (m.out.b.g)  colSum(m.out.b.g, dx1All, NL, C);
+  if (m.out.b.g)  smColSum(m.out.b.g, dx1All, NL, C);
   {
     IpaPack6 ip = ipaPack6(m);
     bool anyW = false, anyB = false;
     for (int i = 0; i < 6; ++i) { anyW |= (ip.wg[i] != nullptr); anyB |= (ip.bg[i] != nullptr); }
     real *dwIpa = nullptr, *dbIpa = nullptr;
     if (anyW) { dwIpa = ARENA.get((size_t)C * Wipa); mmAT(r.acts[0], dprojAll, dwIpa, NL, C, Wipa, 0.f); }
-    if (anyB) { dbIpa = ARENA.zeros(Wipa); colSum(dbIpa, dprojAll, NL, Wipa); }
+    if (anyB) { dbIpa = ARENA.zeros(Wipa); smColSum(dbIpa, dprojAll, NL, Wipa); }
     if (anyW || anyB)
       unpackIpaGradsK<<<blocks(std::max((size_t)C * Wipa, (size_t)Wipa)), 256, 0, STREAM>>>(ip, dwIpa, dbIpa, C);
   }
