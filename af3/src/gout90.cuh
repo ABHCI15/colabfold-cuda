@@ -4515,6 +4515,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __gri
 // Uses chainRS64h (m64n64k16.f16, 16 regs) for W1 gate/up and either f32 (64 regs, byte-exact to goutTrans90K WF) or f16 (32 regs, HACC_W2) for W2.
 template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool RF3_TRIM = false, bool X8 = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p) {
+  static_assert(!X8 || HACC_W2, "X8 requires HACC_W2");
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
@@ -5468,10 +5469,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       trunkPdlLaunch<5>(gt3Ab() ? goutTrans3K<ParamsTE, true> : goutTrans3K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
     } else if (e8) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       if (gtOpt) launchE(goutTrans90K<false, ParamsTE, true, true, false>, attrE8EO);
       else       launchE(goutTrans90K<false, ParamsTE, true, false, false>, attrE8E);
 #if LF_GOUT3_RELU_E8
     } else if (e8Relu) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       static LF_TLS bool attr3RE = false;
       if (!attr3RE) { smemAttrNamed(goutTrans3ReluE8K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K<edge>"); attr3RE = true; }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -5479,6 +5482,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 #endif
 #if LF_GOUT3_RELU_F16 && !defined(LF_AF3_MAIN_TU)
     } else if (relu3F16) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       static LF_TLS bool attr3RFE = false;
       if (!attr3RFE) { smemAttrNamed(goutTrans3ReluF16K<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluF16K<edge>"); attr3RFE = true; }
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -5486,10 +5490,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       trunkPdlLaunch<5>(goutTrans3ReluF16K<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
 #endif
     } else if (ft.relu) {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K\n"); lfExit(1); }
       launchE(goutTrans90K<true, ParamsTE>, attrRE);
     } else if (gtFold) {
       static const int gt3F16Env = -1;
-      const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
+      const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
       if (useGt3F16) {
         trim16::dispatch([&](auto trimTag) {
           constexpr bool RF3 = decltype(trimTag)::value;
@@ -5501,20 +5506,22 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
             trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, true, true, false, RF3, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
             return;
           }
+#else
+          if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3F16K\n"); lfExit(1); }
 #endif
           static LF_TLS bool attr3FE = false;
           if (!attr3FE) { smemAttrNamed((goutTrans3F16K<ParamsTE, true, true, false, RF3, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<edge,H,PP>"); attr3FE = true; }
           trunkPdlLaunch<5>(goutTrans3F16K<ParamsTE, true, true, false, RF3, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
         });
       } else {
+        if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3F16K\n"); lfExit(1); }
         launchE(goutTrans90K<false, ParamsTE, false, true, true, true>, attrSEWF);
       }
-    } else if (gtWpack) {
-      launchE(goutTrans90K<false, ParamsTE, false, true, true>, attrSEW);
-    } else if (gtOpt) {
-      launchE(goutTrans90K<false, ParamsTE, false, true, false>, attrSEO);
     } else {
-      launchE(goutTrans90K<false, ParamsTE>, attrSE);
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans<edge>: gatherE8 missed goutTrans3K/3F16K\n"); lfExit(1); }
+      if (gtWpack) launchE(goutTrans90K<false, ParamsTE, false, true, true>, attrSEW);
+      else if (gtOpt) launchE(goutTrans90K<false, ParamsTE, false, true, false>, attrSEO);
+      else launchE(goutTrans90K<false, ParamsTE>, attrSE);
     }
 #endif
     FUSE_TRANS.doneRows += rows;
@@ -5614,10 +5621,12 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
     trunkPdlLaunch<5>(gt3Ab() ? goutTrans3K<ParamsT, true> : goutTrans3K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
   } else if (e8) {
+    if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
     if (gtOpt) launch(goutTrans90K<false, ParamsT, true, true, false>, attrE8O);
     else       launch(goutTrans90K<false, ParamsT, true, false, false>, attrE8);
 #if LF_GOUT3_RELU_E8
   } else if (e8Relu) {
+    if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
     static LF_TLS bool attr3R = false;
     if (!attr3R) { smemAttrNamed(goutTrans3ReluE8K<ParamsT>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluE8K"); attr3R = true; }
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -5625,6 +5634,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
 #endif
 #if LF_GOUT3_RELU_F16 && !defined(LF_AF3_MAIN_TU)
   } else if (relu3F16) {
+    if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
     static LF_TLS bool attr3RF = false;
     if (!attr3RF) { smemAttrNamed(goutTrans3ReluF16K<ParamsT>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluF16K"); attr3RF = true; }
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
@@ -5632,10 +5642,11 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     trunkPdlLaunch<5>(goutTrans3ReluF16K<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
 #endif
   } else if (ft.relu) {
+    if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K\n"); lfExit(1); }
     launch(goutTrans90K<true, ParamsT>, attrR);
   } else if (gtFold) {
     static const int gt3F16Env = -1;
-    const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
+    const bool useGt3F16 = p.hacc && ((gt3F16Env > 0) || (gt3F16Env < 0 && ((LF_O16_COL_BYTES && (LF_O16_BYTES == 1) && p.three) || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500))));
     if (useGt3F16) {
       trim16::dispatch([&](auto trimTag) {
         constexpr bool RF3 = decltype(trimTag)::value;
@@ -5647,20 +5658,22 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
           trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, true, true, false, RF3, true>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
           return;
         }
+#else
+        if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3F16K\n"); lfExit(1); }
 #endif
         static LF_TLS bool attr3F = false;
         if (!attr3F) { smemAttrNamed((goutTrans3F16K<ParamsT, true, true, false, RF3, false>), (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<H,PP>"); attr3F = true; }
         trunkPdlLaunch<5>(goutTrans3F16K<ParamsT, true, true, false, RF3, false>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
       });
     } else {
+      if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3F16K\n"); lfExit(1); }
       launch(goutTrans90K<false, ParamsT, false, true, true, true>, attrSWF);
     }
-  } else if (gtWpack) {
-    launch(goutTrans90K<false, ParamsT, false, true, true>, attrSW);
-  } else if (gtOpt) {
-    launch(goutTrans90K<false, ParamsT, false, true, false>, attrSO);
   } else {
-    launch(goutTrans90K<false, ParamsT>, attrS);
+    if (go.gatherE8) { fprintf(stderr, "runGateTrans: gatherE8 missed goutTrans3K/3F16K\n"); lfExit(1); }
+    if (gtWpack) launch(goutTrans90K<false, ParamsT, false, true, true>, attrSW);
+    else if (gtOpt) launch(goutTrans90K<false, ParamsT, false, true, false>, attrSO);
+    else launch(goutTrans90K<false, ParamsT>, attrS);
   }
 #endif
   FUSE_TRANS.doneRows += rows;
