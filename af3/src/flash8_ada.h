@@ -31,9 +31,24 @@
 #ifndef LF_FLASH8_ADA_BFW_MIN_LT128
 #define LF_FLASH8_ADA_BFW_MIN_LT128 1000 // skips L=800 odd q64=13 regression (+0.86% L4 / +0.62% 66-SM def)
 #endif
+#ifndef LF_FLASH8H_BFW_SM12
+#define LF_FLASH8H_BFW_SM12 1
+#endif
+#ifndef LF_FLASH8H_BFW_SM12_SMS
+#define LF_FLASH8H_BFW_SM12_SMS 150      // RTX 5090 (170 SMs) & RTX PRO 6000 (188 SMs); lower via --define for 70/84 SMs
+#endif
+#ifndef LF_FLASH8H_BFW_SM121
+#define LF_FLASH8H_BFW_SM121 1           // DGX Spark GB10 (cc 121, 48 SMs, LPDDR5x); 0 disables on sm_121
+#endif
+#ifndef LF_FLASH8H_BFW_SM12_MIN
+#define LF_FLASH8H_BFW_SM12_MIN 768
+#endif
+#ifndef LF_FLASH8H_BFW_SM12_ODD
+#define LF_FLASH8H_BFW_SM12_ODD 800      // 96 MB L2 (>=140-SM Ada & RTX 5090/PRO 6000): unlocks L=800 (q64=13) & L=1033 (q64=17)
+#endif
 #include "grid_qg_pack.h"
 #include "vsmooth_sm89.h"
-#if LF_FLASH8_ADA_BFW
+#if LF_FLASH8_ADA_BFW || LF_FLASH8H_BFW_SM12
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -42,8 +57,10 @@
 namespace flash8_ada {
 constexpr int BQ = 128, BK = 64, RR_FP32 = 6, RR_H16 = 8;
 constexpr size_t SMEM_FP32 = 2u * (RR_FP32 * (BK * 32 + 32 * BK) + BQ * BK * 2); // 81,920 B (80 KB)
-constexpr size_t SMEM_H16  = 2u * (RR_H16  * (BK * 32 + 32 * BK) + BQ * BK * 2); // 98,304 B (96 KB)
+constexpr size_t SMEM_H16  = 2u * (RR_H16  * (BK * 32 + 32 * BK) + BQ * BK * 2); // 98,304 B (96 KB <= 99 KB sm_120 opt-in)
+static_assert(SMEM_H16 == 98304u && SMEM_H16 <= 99u * 1024u, "SMEM_H16 fits 99 KB max dynamic SMEM");
 
+#if LF_FLASH8_ADA_BFW
 // Verify native sm_89 SASS (CUDA >= 12.8) and raise max dynamic SMEM. Call once outside CUDA graph capture.
 bool readyFp32();
 bool readyH16();
@@ -69,5 +86,23 @@ void launchH16(bool nogate,
                , const float* vCorr = nullptr
 #endif
                );
+#endif
+
+#if LF_FLASH8H_BFW_SM12
+// Verify native sm_120 / sm_121 SASS and raise max dynamic SMEM to 96 KB. Call once outside CUDA graph capture.
+bool readyH16Sm12();
+
+void launchH16Sm12(bool q8, bool nogate,
+                   const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
+                   half* out, int n, int NK, int heads, size_t rows, float scale, int sw, unsigned* pvOvf,
+                   cudaStream_t stream
+#if LF_GRID_QG_PACK
+                   , bool qgPack = false
+#endif
+#if LF_VSMOOTH_SM89
+                   , const float* vCorr = nullptr
+#endif
+                   );
+#endif
 }  // namespace flash8_ada
 #endif
