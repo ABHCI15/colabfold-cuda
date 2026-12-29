@@ -1,6 +1,6 @@
 // pair_mla.h - Per-block/pass zero-calibration Bilinear MLA / FlashSVD (D_QK=16, D_V=32) for C=128 PairAttn.
 //
-// On for OpenBind-0 with --no-fp8 --approx on Ada cards of 140 SMs or more, where its FoldBench score passed and its speed was measured.
+// On for OpenBind-0 with --no-fp8 --approx on Ada cards of LF_PAIR_MLA_SMS (128) SMs or more, where its FoldBench score passed and its speed was measured.
 // With --fp8 --approx it missed: LF_PAIR_MLA_FP8 stays 0. --define=LF_PAIR_MLA=0 leaves it out.
 // When LF_PAIR_MLA == 0, pair_mla_tu.cu compiles to an empty TU and af3.cu's SASS is 100% byte-identical to stock.
 //
@@ -27,6 +27,9 @@
 #endif
 #ifndef LF_PAIR_MLA_ALL
 #define LF_PAIR_MLA_ALL 0      // 1: every model of this shape, not only the scored one
+#endif
+#ifndef LF_PAIR_MLA_SMS
+#define LF_PAIR_MLA_SMS 128    // minimum SM count on sm_89 (140: L40/L40S only; 128: adds RTX 4090)
 #endif
 
 #if LF_PAIR_MLA
