@@ -354,7 +354,7 @@ inline ShimSave shimForwardBf(Shim& m, const std::vector<const real*>& states, i
     const int b = std::min(bi, T - i0);
     const size_t cells = (size_t)b * T;
     bf* join = bfGet(cells * 2 * P);
-    pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
+    grad::ef2::pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
     real* pre = ARENA.get(cells * P);
     linearFwdBf(m.mlp1, join, pre, cells);
     bf* h = bfGet(cells * P);
@@ -379,7 +379,7 @@ inline void shimBackwardBf(Shim& m, const ShimSave& s, const real* dlmZ, const r
       const int b = std::min(bi, T - i0);
       const size_t cells = (size_t)b * T;
       bf* join = bfGet(cells * 2 * P);
-      pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
+      grad::ef2::pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s.s, join, T, i0, b, P);
       real* pre = ARENA.get(cells * P);
       linearFwdBf(m.mlp1, join, pre, cells);
       bf* h = bfGet(cells * P);
