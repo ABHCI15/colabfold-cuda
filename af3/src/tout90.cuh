@@ -9,6 +9,9 @@
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
+#ifndef LF_TOUTGIN16_NOEDGE
+#define LF_TOUTGIN16_NOEDGE 1
+#endif
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
@@ -2421,13 +2424,14 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const bool canDeferV = lm == 3 && pv8 >= 6;
   const bool wantRowV8t = pv8 >= 3 && FUSE_GIN.k8 && FUSE_GIN.q8 && (fl90::pv8ApproxOn() || canDeferV) &&
                           fl90::pv8tWillConsume(L, FUSE_GIN.heads, 32);
+  const bool edge16Ok = !LF_TOUTGIN16_NOEDGE || FUSE_GIN.k8 || L <= 208;
 #if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
   const bool wantSeer16Whole = lm == 3 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && fl90::SPARSE_PASS &&
       FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && approxAllowed(2) && !fp8Asked90() &&
       L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
-  const bool useEdge = !(wantRowV8t && pv8 >= 6) && !wantSeer16Whole && ((L % 64) >= 1 && (L % 64) <= 16);
+  const bool useEdge = !(wantRowV8t && pv8 >= 6) && !wantSeer16Whole && edge16Ok && ((L % 64) >= 1 && (L % 64) <= 16);
 #else
-  const bool useEdge = !(wantRowV8t && pv8 >= 6) && ((L % 64) >= 1 && (L % 64) <= 16);
+  const bool useEdge = !(wantRowV8t && pv8 >= 6) && edge16Ok && ((L % 64) >= 1 && (L % 64) <= 16);
 #endif
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
