@@ -3782,6 +3782,11 @@ __device__ double d_dir[2][2];             // per direction (the caller alternat
 constexpr int CALLB = 256;
 __device__ double d_call[CALLB][2];
 __device__ double d_tail[2][2];            // 0 the 96-call cycle, 1 the last ten pairs
+// The gate decides whether a dropped mass reaches the model at all: the head's output is
+// sigmoid(gate) * (sum w V / sum w), gate at slot 12+h as Q is at h, K at 4+h, V at 8+h.
+// [bin][0] sum of the gated difference squared, [1] sum of the gated dense squared,
+// [2] sum of the mean gate, [3] count. bin 1 is the tail, omitted > 0.9.
+__device__ double d_gate[2][4];
 __device__ unsigned long long d_hist[HIST];
 
 // One block per (head, query block); one sampled row and query each. Exact softmax over every key.
@@ -3799,10 +3804,10 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
   float* s_q = s_w + N;                      // [32]     the query vector
   int* s_sel = (int*)(s_q + 32);             // [nkBlk]  1 where the selector kept the block
   __shared__ float s_mx[4];
-  __shared__ float s_od[32], s_os[32];
+  __shared__ float s_od[32], s_os[32], s_g[32];
 
   for (int kb = tid; kb < nkBlk; kb += blockDim.x) s_sel[kb] = 0;
-  if (tid < 32) { s_od[tid] = 0.f; s_os[tid] = 0.f; }
+  if (tid < 32) { s_od[tid] = 0.f; s_os[tid] = 0.f; s_g[tid] = 0.f; }
   if (tid < 32) s_q[tid] = __half2float(qkvg[(((size_t)b * N + q) * 16 + h) * 32 + tid]);
   __syncthreads();
 
@@ -3862,6 +3867,8 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
     }
     s_od[tid] = zd > 0.f ? od / zd : 0.f;
     s_os[tid] = zs > 0.f ? os / zs : 0.f;
+    const float gr = __half2float(qkvg[(((size_t)b * N + q) * 16 + (12 + h)) * 32 + tid]);
+    s_g[tid] = 1.f / (1.f + __expf(-gr));           // the head's own sigmoid gate, per channel
   }
   __syncthreads();
 
@@ -3894,6 +3901,18 @@ __global__ void recall_k(const half* __restrict__ qkvg, const half* __restrict__
     atomicAdd(&d_dir[dir & 1][0], omitted); atomicAdd(&d_dir[dir & 1][1], 1.0);
     atomicAdd(&d_call[callBin][0], omitted); atomicAdd(&d_call[callBin][1], 1.0);
     atomicAdd(&d_tail[tail][0], omitted); atomicAdd(&d_tail[tail][1], 1.0);
+    {
+      double gd2 = 0.0, gdiff2 = 0.0, gsum = 0.0;
+      for (int d = 0; d < 32; ++d) {
+        const double gv = s_g[d], a = gv * s_od[d], c = gv * s_os[d];
+        gd2 += a * a; gdiff2 += (c - a) * (c - a); gsum += gv;
+      }
+      const int gb = omitted > 0.9 ? 1 : 0;
+      atomicAdd(&d_gate[gb][0], gdiff2);
+      atomicAdd(&d_gate[gb][1], gd2);
+      atomicAdd(&d_gate[gb][2], gsum / 32.0);
+      atomicAdd(&d_gate[gb][3], 1.0);
+    }
 #if LF_SPARSE_GRID80_RECALL == 2
     if (qb == 0 && h == 0)
       printf("control: N=%d  live selected keys %d  omitted mass %.0f/%.0f  sparse output 1/%.0f\n",
@@ -3952,6 +3971,22 @@ inline void report() {
           offsets ? paired / offsets : 0.0, offsets);
   if (tl[1][1] > 0)
     fprintf(stderr, "\n  the last ten pairs, kept apart: %.4f over %.0f samples", tl[1][0] / tl[1][1], tl[1][1]);
+  double gt[2][4] = {};
+  cudaMemcpyFromSymbol(gt, d_gate, sizeof(gt));
+  fprintf(stderr, "\n  gated change over this layer's own gated output, and how open the gate is:");
+  for (int i = 0; i < 2; ++i) {
+    if (gt[i][3] <= 0) continue;
+    fprintf(stderr, "\n    %-18s rel %.4f | gate %.4f | %.0f samples",
+            i ? "tail (omit > 0.9)" : "the rest",
+            gt[i][1] > 0 ? sqrt(gt[i][0] / gt[i][1]) : 0.0, gt[i][2] / gt[i][3], gt[i][3]);
+  }
+  {
+    const double n2 = gt[0][3] + gt[1][3];
+    if (n2 > 0)
+      fprintf(stderr, "\n    %-18s rel %.4f | gate %.4f | absolute gated-change RMS %.6g",
+              "all rows", (gt[0][1] + gt[1][1]) > 0 ? sqrt((gt[0][0] + gt[1][0]) / (gt[0][1] + gt[1][1])) : 0.0,
+              (gt[0][2] + gt[1][2]) / n2, sqrt((gt[0][0] + gt[1][0]) / (32.0 * n2)));
+  }
   fprintf(stderr, "\n");
 }
 
