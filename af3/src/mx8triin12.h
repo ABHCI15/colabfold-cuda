@@ -17,8 +17,17 @@
 #ifndef LF_MXFP8_TRIIN_1PWIDE_SM12
 #define LF_MXFP8_TRIIN_1PWIDE_SM12 1  // single-pass zero-scratch C in {320, 384, 512} (0-ULP bit-exact to 2-pass)
 #endif
+// An explicit common floor still controls all wide kernels (0 always uses one pass).
+// The 384-channel kernel can be tuned separately.
+#ifndef LF_MXFP8_TRIIN_1PWIDE_384_MIN_N
+#ifdef LF_MXFP8_TRIIN_1PWIDE_MIN_N
+#define LF_MXFP8_TRIIN_1PWIDE_384_MIN_N LF_MXFP8_TRIIN_1PWIDE_MIN_N
+#else
+#define LF_MXFP8_TRIIN_1PWIDE_384_MIN_N 448
+#endif
+#endif
 #ifndef LF_MXFP8_TRIIN_1PWIDE_MIN_N
-#define LF_MXFP8_TRIIN_1PWIDE_MIN_N 304  // below this use 2P for C=320/384/512. 0 keeps 1P at every length.
+#define LF_MXFP8_TRIIN_1PWIDE_MIN_N 304
 #endif
 #include <cuda.h>
 #include <cuda_fp16.h>

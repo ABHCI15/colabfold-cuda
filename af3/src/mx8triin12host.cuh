@@ -103,7 +103,8 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
       lenW(pre + ".gatingLinear") != (size_t)C * C)
     return false;
   unsigned* ovf = nullptr;
-  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && n < LF_MXFP8_TRIIN_1PWIDE_MIN_N &&
+  const int minWide = C == 384 ? LF_MXFP8_TRIIN_1PWIDE_384_MIN_N : LF_MXFP8_TRIIN_1PWIDE_MIN_N;
+  const bool shortWide = LF_MXFP8_TRIIN_1PWIDE_SM12 && n < minWide &&
                          (C == 320 || C == 384 || C == 512);
   if (!ensureReady(C, shortWide, ovf)) return false;
   const Packed* p = packedWeights(pre + ".mx8ti12", Wp, Wgate, Wgl, C, ovf);
