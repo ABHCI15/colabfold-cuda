@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 
+// The 512-channel triangle (IntelliFold-2, OpenDDE-v2) in 16-bit under --approx: 0 keeps its sums in FP32, as without the
+// flag. 1 adds them in FP16, about 1% of the trunk faster, and has no accuracy score yet.
+#ifndef LF_TRI512_F16_HACC
+#define LF_TRI512_F16_HACC 0
+#endif
 namespace tr90 {
 #if defined(LF_AF3_MAIN_TU)
 // Read the retry state for this pass. A cold capture cannot allocate a flag.

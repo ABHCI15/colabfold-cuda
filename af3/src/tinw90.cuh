@@ -16,7 +16,7 @@
 #define LF_TINW90_FAST 1
 #endif
 #ifndef LF_TINW90_F16_C512
-#define LF_TINW90_F16_C512 0
+#define LF_TINW90_F16_C512 1
 #endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
@@ -2474,7 +2474,7 @@ template <int C>
 inline void run16(const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr = false,
                   const __nv_bfloat16* pairBf = nullptr, const float* lnSc = nullptr, const float* lnOf = nullptr, int live = C) {
   // The separate LN path writes half gates even when its output uses half sums.
-  unsigned* pvOvf = pairBf ? tr90::wideHaccFlag() : nullptr;
+  unsigned* pvOvf = pairBf && (C != 512 || LF_TRI512_F16_HACC) ? tr90::wideHaccFlag() : nullptr;
   const bool t2b = pvOvf && C <= 448 && toutw90::willUseBytes16() &&
                    (((uintptr_t)t2 | (uintptr_t)pairBf) & 15) == 0;
   toutw90::WIDE_T2_E8_PTR = t2b ? static_cast<const void*>(t2) : nullptr;

@@ -1189,6 +1189,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | Overflow report of the wide FP16 triangles | CODEX | Hopper, `--approx`, pairs of 320 to 512 channels | Their half-precision sums had no check; a job that overflows now folds again without them. No new register spills. |
 | #1205 `LF_TC5_MSA` 0, off (1 and 3 timed) | zhencao2006 (CZ); review CODEX, sanjyotshenoy (VBIO) | B200, MSA attention | Other bytes and no gain: the trunk of OpenBind-0, Protenix-2, Mol-1 and OpenDDE at 400 and 1,000 tokens moves within 1%. |
 | #1212 `LF_TC5_DIFF16` 0, off | zhencao2006 (CZ); review CODEX, CubeJerry | B200, 16-bit denoiser | Same bytes and slower with five samples: OpenBind-0, Boltz-2 and Protenix-2 take 21 to 43% longer in the denoiser at 400 and 1,000 tokens in `--no-fp8`, `--fp8` and `--no-fp8 --approx`; `--fp8 --approx` does not use it. |
+| #1213 `LF_TINW90_F16_C512` 1, #1214 `LF_TOUTW90_B128_512` 1; `LF_TRI512_F16_HACC` 0 | ramithuh (R); overflow report CODEX | Hopper, 16-bit triangle of 512 channels: IntelliFold-2, OpenDDE-v2 | Other bytes: the same products added up in FP32 in another order; each repeats, and served jobs match cold ones. H100 trunk, both on, `--no-fp8`: OpenDDE-v2 −13.2, −13.2, −12.2, −11.1% at 400, 600, 1,000, 1,400 tokens, IntelliFold-2 −10.3, −12.7, −13.0, −12.4% at 200, 400, 600, 1,000. `LF_TRI512_F16_HACC` 1 adds them up in FP16 under `--approx`, for about 1% more; off until it is scored. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

@@ -19,7 +19,7 @@
 #define LF_TRI_KTAIL 1
 #endif
 #ifndef LF_TOUTW90_B128_512
-#define LF_TOUTW90_B128_512 0
+#define LF_TOUTW90_B128_512 1
 #endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
@@ -2862,7 +2862,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 #if defined(LF_AF3_MAIN_TU)
     if (v2 >= 2 && ptrAligned && C <= 448) p.pvOvf = tr90::wideHaccFlag();
 #if LF_TOUTW90_B128_512
-    if (useB128_512) p.pvOvf = tr90::wideHaccFlag();
+    if (useB128_512 && LF_TRI512_F16_HACC) p.pvOvf = tr90::wideHaccFlag();
 #endif
     hacc = p.pvOvf != nullptr;
 #endif
