@@ -35,11 +35,14 @@ run() {
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
 BL=$(mktemp -d) || exit 1
 build_logs=()
+wait_for_build_slot() {
+  while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
+}
 build() {
   local out=$1; shift
   local log="$BL/${out##*/}.log"
   build_logs+=("$log")
-  while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
+  wait_for_build_slot
   rm -f "$out"   # (a failed build must not leave a stale binary for the runs)
   # wait -n may reap this job before built(). Only a successful compiler writes the marker.
   ( "${NV[@]}" "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
@@ -489,10 +492,18 @@ run grad/test-rfd4ae --encoder
 run grad/test-rfd4ae-f64
 # Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds
 HT=$(mktemp -d) || exit 1
+host_tests=()
 for f in grad/*_test.cpp; do
   [[ $f == *_perf_parity_test.cpp ]] && continue
   b=$(basename "$f" .cpp)
-  if g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1; then
+  host_tests+=("$b")
+  wait_for_build_slot
+  ( g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
+done
+wait
+# Report in source order and run each gate on its own, as before.
+for b in "${host_tests[@]}"; do
+  if [ -f "$HT/$b.ok" ]; then
     run "$HT/$b"
   else
     cat "$HT/$b.log" >&2
