@@ -10,6 +10,7 @@
 #pragma once
 #include "common.cuh"
 #include "vsmooth_sm89.h"
+#include "vsmooth_sm100.h"
 #include <cstdint>
 #include "fg2rl2.h"
 #include "fg2r86.h"
@@ -4103,6 +4104,9 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_VSMOOTH_SM89
                       , const float* vCorr = nullptr
 #endif
+#if LF_VSMOOTH_SM100
+                      , const float* vCorr100 = nullptr
+#endif
                       ) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
@@ -4120,7 +4124,11 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (qgPack && (!q8 || qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: LF_GRID_QG_PACK requires q8 without query bias or tcgen05\n"); lfExit(1); }
 #endif
   if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
-  if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
+  if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_VSMOOTH_SM100
+                                              , 3, vCorr100
+#endif
+                                              ); return; }
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
   if (flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8
 #if LF_GRID_QG_PACK

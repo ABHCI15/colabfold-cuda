@@ -85,7 +85,11 @@ inline const half* kMajorExact(const half* w, int K, int N) {
 inline bool gridInTc2Vt8Run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset,
                             const half* Wq, const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr,
                             const half* Wb, half* bias, int heads, int stride, bool swap,
-                            uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi = SIZE_MAX) {
+                            uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi = SIZE_MAX
+#if LF_VSMOOTH_SM100
+                            , const float* vCorr = nullptr
+#endif
+                            ) {
   const size_t wHi = std::min(whi, rows);
   const int sms = devSms();
   if (!ready() || !pair16 || LF_PAIR_FP16 || sms < 2 || !pair || !lnScale || !lnOffset || !Wq || !out ||
@@ -117,7 +121,11 @@ inline bool gridInTc2Vt8Run(bool pair16, const float* pair, const float* lnScale
     return false;
   gridInTc2Vt8Launch(mp, mo, mk, lnScale, lnOffset, WqT, WbT, bias, vt8,
                      n, NK, (int)(q0 / n), (int)(rows / n), (int)(wlo / n), (int)wA,
-                     tr, heads, stride, swap, gateBias, sms, STREAM);
+                     tr, heads, stride, swap, gateBias, sms, STREAM
+#if LF_VSMOOTH_SM100
+                     , vCorr
+#endif
+                     );
   return true;
 }
 
