@@ -1,17 +1,19 @@
-// Wide-pair 16-bit (--no-fp8) Register/SMEM-Fused Grid Attention Input + Pair Bias
-// (C in {256, 320, 384, 448, 512}) on Ampere mma.sync (sm_80..sm_88 ONLY:
-// bf16Kernels() && ccOf() >= 80 && ccOf() < 89).
-// Gated off on Turing (sm_75), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/sm_120).
+// Wide-pair 16-bit Register/SMEM-Fused Grid Attention Input + Pair Bias
+//   - Ada Lovelace (sm_89, C == 256, STAGES=4, 40 KB SMEM -> 2 CTAs/SM): default ON via
+//     -DLF_GRIDIN16_80_SM89=1 (opt-out =0 compiles out with 0 SASS diff).
+//   - Ampere mma.sync (sm_80..sm_88, C in {256, 320, 384, 448, 512}, --no-fp8): opt-in default OFF
+//     (-DLF_GRIDIN16_80=0) until FoldBench-scored.
+// Gated off on Turing (sm_75), Hopper (sm_90), and Blackwell (sm_100/sm_120).
 //
 // Pure 16-bit FP16-weight / FP32-accum HMMA.16816.F32 compute ONLY — zero 8-bit math.
-// Opt-in default OFF (-DLF_GRIDIN16_80=0) until FoldBench-scored.
 //
 // Runtime gate (decided once at model load, independent of transient per-fold free memory):
-//   bf16Kernels() && ccOf() >= 80 && ccOf() < 89 && PAIR16 && !int8Asked() &&
-//   cardCanLaunchC(C) (supportedC + 2-CTA SMEM + loaded ptxVersion in [80, 89)) &&
-//   1 <= heads <= 16 && Wd > 0 && (Wd & 31) == 0 &&
-//   (C == 256 ? n >= 400 : n >= 192) && 0 < pairs <= UINT32_MAX - 256 &&
-//   (pairs + 127) / 128 >= deviceSms() * 2 && load-time slab prepared (not declined)
+//   bf16Kernels() && ((LF_GRIDIN16_80 && 80 <= cc < 89) || (LF_GRIDIN16_80_SM89 && cc == 89)) &&
+//   PAIR16 && !int8Asked() && cardCanLaunchC(C) (supportedC + sm_89 C==256 + 2-CTA SMEM + loaded
+//   ptxVersion in [80, 89) on Ampere or == 89 on Ada) && 1 <= heads <= 16 && Wd > 0 && (Wd & 31) == 0 &&
+//   n >= (C == 256 ? (cc == 89 ? LF_GRIDIN16_80_SM89_MIN_N : 400) : 192) &&
+//   0 < pairs <= UINT32_MAX - 256 && (pairs + 127) / 128 >= deviceSms() * 2 &&
+//   load-time slab prepared (not declined)
 //   (and !rawBias && !gFused && !anyI8 && !mg::splitting(pair) && !GRID_JOIN.want in gridAttention).
 //   prepareModel() packs ONLY cardCanLaunchC(C) widths once at model load after roomFor(slab + coldHalfBytes),
 //   declining cleanly (cached until FORGET_HOOKS, zero lfFailJob/lfExit) if room or allocation fails.
@@ -52,13 +54,20 @@
 #ifndef LF_GRIDIN16_80
 #define LF_GRIDIN16_80 0
 #endif
+#ifndef LF_GRIDIN16_80_SM89
+#define LF_GRIDIN16_80_SM89 1
+#endif
+#ifndef LF_GRIDIN16_80_SM89_MIN_N
+#define LF_GRIDIN16_80_SM89_MIN_N 192
+#endif
+#define LF_GRIDIN16_80_ANY (LF_GRIDIN16_80 || LF_GRIDIN16_80_SM89)
 #ifndef LF_GRIDIN16_STREAM_WHOLE
 #define LF_GRIDIN16_STREAM_WHOLE 1
 #endif
 
 namespace grid16_80 {
 
-#if LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)
+#if LF_GRIDIN16_80_ANY || defined(LF_GRIDIN16_80_STANDALONE)
 
 constexpr float G16_LOG2E = 1.4426950408889634074f;
 constexpr size_t G16_STAGE_BYTES = 4096;  // 64 cols * 32 k * 2 B
@@ -359,7 +368,7 @@ gridIn16RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     half* __restrict__ qkvgOut, half* __restrict__ bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
                     uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && (((LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || ((LF_GRIDIN16_80_SM89 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ == 890))
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");
   static_assert(!WHOLE_K || ALL_REG, "WHOLE_K requires ALL_REG");
   constexpr int KS = C / 16, KC = C / 32;
@@ -655,7 +664,7 @@ gridBias16Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
                   const half* __restrict__ packedW, half* __restrict__ bias,
                   int n, int stride, int heads, int Wd, bool swapBias,
                   uint32_t q0, uint32_t count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && (((LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || ((LF_GRIDIN16_80_SM89 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ == 890))
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");
   constexpr int KC = C / 32;
   constexpr size_t WARP_X = (size_t)16 * (size_t)C * sizeof(half);
@@ -752,18 +761,22 @@ gridBias16Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
 #endif
 }
 
-#endif  // LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)
+#endif  // LF_GRIDIN16_80_ANY || defined(LF_GRIDIN16_80_STANDALONE)
 
 // ============================================================================
 // HOST DISPATCH & PACKED SLAB CACHE (CUDA-12.8 explicit types, !capturingNow())
 // ============================================================================
 #ifndef LF_GRIDIN16_80_STANDALONE
 
-#if LF_GRIDIN16_80
+#if LF_GRIDIN16_80_ANY
 
-inline bool eligibleAmpereCard() {
+inline bool eligibleCard() {
   static LF_TLS int ok = -1;
-  if (ok < 0) ok = (bf16Kernels() && ccOf() >= 80 && ccOf() < 89) ? 1 : 0;
+  if (ok < 0) {
+    const int cc = ccOf();
+    ok = (bf16Kernels() && ((LF_GRIDIN16_80 && cc >= 80 && cc < 89) ||
+                            (LF_GRIDIN16_80_SM89 && cc == 89))) ? 1 : 0;
+  }
   return ok == 1;
 }
 
@@ -838,10 +851,12 @@ inline bool ensureGridAttr() {
     const cudaError_t e2 = cudaFuncGetAttributes(&b0, (gridBias16Tail80K<C, __nv_bfloat16, false>));
     const cudaError_t e3 = cudaFuncGetAttributes(&b1, (gridBias16Tail80K<C, __nv_bfloat16, true>));
 #endif
-    const bool ok = (e0 == cudaSuccess && a0.ptxVersion >= 80 && a0.ptxVersion < 89) &&
-                    (e1 == cudaSuccess && a1.ptxVersion >= 80 && a1.ptxVersion < 89) &&
-                    (e2 == cudaSuccess && b0.ptxVersion >= 80 && b0.ptxVersion < 89) &&
-                    (e3 == cudaSuccess && b1.ptxVersion >= 80 && b1.ptxVersion < 89);
+    const bool sm89 = (ccOf() == 89);
+    auto ptxOk = [sm89](cudaError_t e, const cudaFuncAttributes& a) {
+      return e == cudaSuccess && (sm89 ? (LF_GRIDIN16_80_SM89 && a.ptxVersion == 89)
+                                       : (LF_GRIDIN16_80 && a.ptxVersion >= 80 && a.ptxVersion < 89));
+    };
+    const bool ok = ptxOk(e0, a0) && ptxOk(e1, a1) && ptxOk(e2, b0) && ptxOk(e3, b1);
     if (!ok) {
       cudaGetLastError();
       state = -1;
@@ -863,25 +878,34 @@ inline bool ensureGridAttr() {
   return state == 1;
 }
 
-// Single source of truth for per-card width eligibility (supportedC + 2-CTA SMEM + loaded ptxVersion in [80, 89)).
+// Single source of truth for per-card width eligibility (supportedC + sm_89 C==256 + 2-CTA SMEM + loaded ptxVersion).
 // Shared by warm(), prepareModel() pack filtering, and prepareGrid16() launch gating.
 inline bool cardCanLaunchC(int C) {
+  if (ccOf() == 89 && C != 256) return false;
   switch (C) {
     case 256:
-      return useWholeK256() ? ensureGridAttr<256, true, true, 4>()
-                            : ensureGridAttr<256, true, false, 4>();
+#if LF_GRIDIN16_80
+      if (useWholeK256()) return ensureGridAttr<256, true, true, 4>();
+#endif
+      return ensureGridAttr<256, true, false, 4>();
+#if LF_GRIDIN16_80
     case 320: return ensureGridAttr<320, false, false, 4>();
     case 384: return ensureGridAttr<384, false, false, 4>();
     case 448: return ensureGridAttr<448, false, false, 4>();
     case 512: return ensureGridAttr<512, false, false, 4>();
+#endif
     default:  return false;
   }
 }
 
 // Pre-probe loaded ptxVersion and smemAttr at model load time (outside any CUDA Graph capture).
 inline void warm() {
-  if (!eligibleAmpereCard() || capturingNow()) return;
+  if (!eligibleCard() || capturingNow()) return;
+#if LF_GRIDIN16_80
   for (int C : {256, 320, 384, 448, 512}) (void)cardCanLaunchC(C);
+#else
+  (void)cardCanLaunchC(256);
+#endif
 }
 
 inline const half* findWarmWh(const std::string& k) {
@@ -908,7 +932,7 @@ inline void prepareModel() {
   GRID_CACHE.ensureHook();
   if (GRID_CACHE.prepared || GRID_CACHE.declined) return;
   if (capturingNow()) return;
-  if (!eligibleAmpereCard() || int8Asked()) return;
+  if (!eligibleCard() || int8Asked()) return;
 
   struct Target {
     std::string pre;
@@ -1016,10 +1040,12 @@ inline void prepareModel() {
     const unsigned grid = (unsigned)((nel + 255) / 256);
     switch (s.C) {
       case 256: packGridIn16_80K<256><<<grid, 256, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.Wd, s.heads, d); break;
+#if LF_GRIDIN16_80
       case 320: packGridIn16_80K<320><<<grid, 256, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.Wd, s.heads, d); break;
       case 384: packGridIn16_80K<384><<<grid, 256, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.Wd, s.heads, d); break;
       case 448: packGridIn16_80K<448><<<grid, 256, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.Wd, s.heads, d); break;
       case 512: packGridIn16_80K<512><<<grid, 256, 0, STREAM>>>(s.Wq, s.Wk, s.Wv, s.Wg, s.Wb, s.Wd, s.heads, d); break;
+#endif
       default: break;
     }
     CK(cudaGetLastError());  // (a launch that failed is a fault, not a full card)
@@ -1033,12 +1059,13 @@ inline void prepareModel() {
 }
 
 inline bool prepareGrid16(const std::string& pre, int n, int C, int Wd, int heads, size_t pairs) {
-  if (!eligibleAmpereCard() || !PAIR16 || int8Asked()) return false;
+  if (!eligibleCard() || !PAIR16 || int8Asked()) return false;
   if (!GRID_CACHE.prepared || GRID_CACHE.declined || GRID_CACHE.slab == nullptr) return false;
   if (heads < 1 || heads > 16 || Wd <= 0 || (Wd & 31) != 0) return false;
-  // C=256 (Protenix-2) needs N >= 400 to beat split lnNormHeads + grid80::runF16 on 108-SM A100;
+  // C=256 (Protenix-2) needs N >= 400 on 108-SM A100; sm_89 uses LF_GRIDIN16_80_SM89_MIN_N.
   // C in {320, 384, 448, 512} (Mol-1, OpenDDE-v2) win across all lengths N >= 192 (>= 85% wave fill).
-  if (C == 256 ? (n < 400) : (n < 192)) return false;
+  const int minN = (C == 256) ? (ccOf() == 89 ? LF_GRIDIN16_80_SM89_MIN_N : 400) : 192;
+  if (n < minN) return false;
   if (pairs == 0 || pairs > (size_t)UINT32_MAX - 256u || !wavesFilled128(pairs)) return false;
   if (!cardCanLaunchC(C)) return false;
   return lookupGridPacked(pre, C, Wd, heads) != nullptr;
@@ -1091,10 +1118,13 @@ inline void runGrid16Width(const float* pair, const std::string& pre, const floa
   const float* sc = W(pre + ".actNormScale");
   const float* of = W(pre + ".actNormOffset");
   if constexpr (C == 256) {
+#if LF_GRIDIN16_80
     if (useWholeK256()) {
       if (tr) launchGrid16Kernel<256, true,  true, true,  4>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, Wd, biasSwap, q0, count, w0, w1);
       else    launchGrid16Kernel<256, false, true, true,  4>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, Wd, biasSwap, q0, count, w0, w1);
-    } else {
+    } else
+#endif
+    {
       if (tr) launchGrid16Kernel<256, true,  true, false, 4>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, Wd, biasSwap, q0, count, w0, w1);
       else    launchGrid16Kernel<256, false, true, false, 4>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, Wd, biasSwap, q0, count, w0, w1);
     }
@@ -1109,10 +1139,12 @@ inline void runGrid16(const float* pair, const std::string& pre, const float* ga
                       bool tr, bool biasSwap, size_t q0, size_t count, size_t w0, size_t w1) {
   switch (C) {
     case 256: runGrid16Width<256>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
+#if LF_GRIDIN16_80
     case 320: runGrid16Width<320>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
     case 384: runGrid16Width<384>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
     case 448: runGrid16Width<448>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
     case 512: runGrid16Width<512>(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, Wd, tr, biasSwap, q0, count, w0, w1); break;
+#endif
     default:  break;
   }
 }
@@ -1125,7 +1157,7 @@ inline bool prepareGrid16(const std::string&, int, int, int, int, size_t) { retu
 inline void runGrid16(const float*, const std::string&, const float*, half*, half*,
                       int, int, int, int, int, bool, bool, size_t, size_t, size_t, size_t) {}
 
-#endif  // LF_GRIDIN16_80
+#endif  // LF_GRIDIN16_80_ANY
 
 #endif  // LF_GRIDIN16_80_STANDALONE
 
