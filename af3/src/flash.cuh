@@ -40,6 +40,30 @@ inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qk
   return true;
 }
 #endif
+#if LF_F8L128_SM89 && defined(LF_AF3_MAIN_TU)
+inline bool flash8L128Sm89Ready() {
+  if (ccOf() != 89 || !fitsSmem(f8l128::SMEM)) return false;
+  static LF_TLS int state = -1;
+  if (state < 0) {
+    if (capturingNow()) return false;
+    state = f8l128::readySm89() ? 1 : 0;
+  }
+  return state == 1;
+}
+inline bool flash8L128Sm89Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
+                              const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
+                              int heads, size_t rows, int sw, bool qgPack) {
+  if (ccOf() != 89 || rows == 0 || n <= 0 || heads <= 0 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
+  if ((stride & 7) != 0) return false;
+  if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
+  const size_t blks = (size_t)((n + f8l128::BQ - 1) / f8l128::BQ) * ((rows + f8l128::RR - 1) / f8l128::RR) * (size_t)heads;
+  if (blks < (size_t)5 * (size_t)gemm16Sms()) return false;
+  if (!flash8L128Sm89Ready()) return false;
+  if (lines) f8l128::launchLines(spec, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, STREAM);
+  else       f8l128::launchGrid(spec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, qgPack, STREAM);
+  return true;
+}
+#endif
 
 constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
@@ -4188,6 +4212,33 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
         , vCorr
 #endif
         )) {
+#if LF_GATE_OUT_SM12
+      if (nogate) go12::GATE_OUT12.att = true;
+#endif
+      return;
+    }
+  }
+#endif
+#if LF_F8L128_SM89 && defined(LF_AF3_MAIN_TU)
+  {
+    const bool useSpec = flash8Spec(spec, n);
+#if LF_GATE_OUT_SM12
+    const bool nogate = go12::GATE_OUT12.in;
+#else
+    const bool nogate = false;
+#endif
+#if LF_GRID_QG_PACK
+    const bool pack = qgPack;
+#else
+    const bool pack = false;
+#endif
+#if LF_VSMOOTH_SM89
+    const bool noVCorr = (vCorr == nullptr);
+#else
+    const bool noVCorr = true;
+#endif
+    if (q8 && !qBias && noVCorr &&
+        flash8L128Sm89Try(false, useSpec, nogate, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw, pack)) {
 #if LF_GATE_OUT_SM12
       if (nogate) go12::GATE_OUT12.att = true;
 #endif
