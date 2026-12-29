@@ -851,12 +851,15 @@ inline void foldDualOutputs() {
 // j, and over the other chains' - are summed in j order in ONE pass of its row, rows on a few threads; the best and the
 // NaN rule are then taken in row order as the serial loop took them, so the scores are the same doubles.
 // AF3_HOST_PAR=0: one thread)
+// The tokens pTM and ipTM anchor on: those with a frame. RoseTTAFold3 anchors on every token: foundry's compute_ptm takes
+// the max over all rows, frames or not (metrics/predicted_error.py; colabfold-jax #81; main's #1197).
+inline std::vector<char> tmAnchors(int n) { return rf3Scores() ? std::vector<char>((size_t)n, (char)1) : tokenFrameMask(n); }
 inline void confidenceTm(ConfidenceOut& out, const float* term, std::vector<float> chain, const float* seqMask, int n,
                          const float* hostSeq = nullptr) {
   std::vector<float> seqBuf;
   const float* seq = hostSeq ? hostSeq : hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
-  const std::vector<char> frame = tokenFrameMask(n);
+  const std::vector<char> frame = tmAnchors(n);
   std::vector<double> mean((size_t)n * 2, 0.0);
   std::vector<char> has((size_t)n * 2, 0);                // [i][0]: every live j; [i][1]: the other chains' j
   matrixjson::forRanges(n, matrixjson::hostThreads((size_t)n, 128), [&](int, int i0, int i1) {
@@ -1015,7 +1018,7 @@ inline const char* frameMaskDevice(int n) {
       fmc.n == n && fmc.dev == dFrame) {
     return dFrame;
   }
-  const std::vector<char> frame = tokenFrameMask(n);
+  const std::vector<char> frame = tmAnchors(n);
   if (fmc.cap < (size_t)n) {
     if (fmc.pin) CK(cudaFreeHost(fmc.pin));
     CK(cudaMallocHost(&fmc.pin, (size_t)n));
