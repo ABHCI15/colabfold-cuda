@@ -2143,6 +2143,7 @@ __global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n) {
 #include "opmin.cuh"
 #include "msaatt8.cuh"
 #include "msaatt8cm.cuh"
+#include "msa192.cuh"
 #include "msapwal.cuh"
 #include "opmfused90.cuh"
 #include "msa80.cuh"
@@ -2257,7 +2258,7 @@ inline void pass(Trunk& t, int pass, int lastPass) { if (pass == 0) reset(t); t.
 template <class T>
 void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
                       T* lnAttOut = nullptr, const std::string& attLnScale = "", const std::string& attLnOffset = "",
-                      bool keep0 = false, bool msaLnFree = false) {
+                      bool keep0 = false, bool msaLnFree = false, uint8_t* projectedLR = nullptr) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
@@ -2270,7 +2271,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   const size_t perPlan = (size_t)n * O * O;
   const size_t biPlan = std::max<size_t>(1, std::min<size_t>((size_t)n, (size_t)CHUNK / perPlan));
   const size_t contractBytes = 2 * biPlan * perPlan * sizeof(T) + biPlan * (size_t)n * C * sizeof(float);
-  const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
+  const bool lnBlocked = !lnGiven && !projectedLR && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
   // (Hopper FP8 e4m3 OPM: gopm8::inK8 fuses LN + L/R proj + mask + transpose + e4m3 quant directly into
@@ -2288,7 +2289,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   constexpr float opmP8Sc = 0.125f;
   if constexpr (std::is_same_v<T, half>) {
     const bool opm8On = fp8TriHopper() || (LF_OPM8_SM89 && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox());
-    const bool opm8Base = opm8On && S > OPM_SHALLOW && gopm8::hasPlain8(Cm, O, lnGiven != nullptr);
+    const bool opm8Base = opm8On && S > OPM_SHALLOW && gopm8::hasPlain8(Cm, O, lnGiven || projectedLR);
     opm8 = opm8Base && !hasProjBias;
     static const bool opm8FusedOn = true;
     if (opm8Base && opm8FusedOn && hopperKernels()
@@ -2365,16 +2366,18 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     }
   } else if (opm8) {
     if constexpr (std::is_same_v<T, half>) {
-      uint8_t* lr8 = scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
+      uint8_t* lr8 = projectedLR ? projectedLR : scratch<uint8_t>("opm.lr8", (size_t)2 * n * O * Sp8);
       Lt8 = lr8; Rt8 = lr8 + (size_t)n * O * Sp8;
-      std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
-                                                           {pre + ".rightProjection", Cm * O, false}});
-      gopm8::runPlain8(t.msa, lnGiven,
-                      lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
-                      lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
-                      Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc,
-                      lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
-                      (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
+      if (!projectedLR) {
+        std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
+                                                             {pre + ".rightProjection", Cm * O, false}});
+        gopm8::runPlain8(t.msa, lnGiven,
+                        lnGiven ? nullptr : W(pre + ".layerNormInputScale"),
+                        lnGiven ? nullptr : W(pre + ".layerNormInputOffset"),
+                        Wh(w), Wh(w) + (size_t)Cm * O, t.msaMask, Lt8, Rt8, S, Sp8, n, Cm, opm8Sc,
+                        lnGiven ? nullptr : lnAttOut, (lnAttOut && !lnGiven) ? W(attLnScale) : nullptr,
+                        (lnAttOut && !lnGiven) ? W(attLnOffset) : nullptr);
+      }
       e8Sat("trunk: outer product operands (opm8Sc)", lr8, (size_t)2 * n * O * Sp8);
     }
   } else if (opm16Fused) {
@@ -3329,7 +3332,8 @@ inline LF_TLS std::string MSA_OT_PRE;
 inline LF_TLS bool MSA_OT_DONE = false;
 // True if this call allocated the full msaatt.ln and has finished reading it.
 template <class T>
-bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
+bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr,
+                  const msa192::Projected* projected = nullptr) {
   if (sharded(t)) {
     if (!parallelTransition.empty()) { fprintf(stderr, "a sharded pair: not chai-1's MSA update\n"); lfExit(1); }
     msaAttentionSharded<T>(t, pre); return false;
@@ -3383,7 +3387,7 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const size_t lnWholeBytes = lnGiven ? 0 : (size_t)t.Smax * n * Cm * sizeof(T);
   // (the fused form always in blocks of rows: whole, the per-head weighted sum is one GEMM of Smax x d columns, and
   // cuBLAS's kernel for it was 2.6x slower than for the blocks' - Boltz-2 8ivx, 1,033 tokens, A100: 1,191 against 464 ms)
-  const bool blocked = fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + pendingCacheBytes(), {"msaatt.vg", "msaatt.ln"});
+  const bool blocked = !projected && (fused || fused128 || shortPair(pairs, C) || !roomFor(wholeBytes + lnWholeBytes + pendingCacheBytes(), {"msaatt.vg", "msaatt.ln"}));
   // Chai-1's parallel branches share the original MSA. When the value projection fits in one chunk (msapwa90.cuh's), consume
   // it before updating the MSA in place, avoiding the full normalized half copy.
   const size_t elem90 = use90_16 ? 2u : 1u;
@@ -3468,11 +3472,11 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // where the card and the head shape have it: msapwal.cuh, fable-a100 62f3d2f1 / d15b1293)
   const bool fusedAll = LF_PWAL && !cm8 && std::is_same_v<T, half> && !hasW(pre + ".outputProjectionBias") && pwal::has(Cm, heads, d, n);
   // (fused: the gate alone at msaatt.vg's base, no gated; the GEMMs: v then gate in msaatt.vg, and gated)
-  T* vg = fusedAll ? nullptr : scratch<T>("msaatt.vg", (size_t)(fused || fused128 || cm8 ? 1 : 2) * Sc * n * Wd);
+  T* vg = projected ? reinterpret_cast<T*>(projected->gate) : fusedAll ? nullptr : scratch<T>("msaatt.vg", (size_t)(fused || fused128 || cm8 ? 1 : 2) * Sc * n * Wd);
   T* v = fused || fused128 || cm8 ? nullptr : vg;
   T* gate = fusedAll ? nullptr : fused || fused128 || cm8 ? vg : vg + (size_t)Sc * n * Wd;
-  T* vh = fusedAll ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
-  T* oh = fusedAll ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
+  T* vh = projected ? reinterpret_cast<T*>(projected->vh) : fusedAll ? nullptr : scratch<T>("msaatt.vh", (size_t)Sc * ldw * Wd);
+  T* oh = projected ? reinterpret_cast<T*>(projected->oh) : fusedAll ? nullptr : scratch<T>("msaatt.oh", (size_t)Sc * n * Wd);
   T* gated = fused || fused128 || cm8 || fusedAll ? nullptr : scratch<T>("msaatt.gated", (size_t)Sc * n * Wd);
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
@@ -3494,7 +3498,7 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
       continue;
     }
     if (cm8) {
-      if constexpr (std::is_same_v<T, half>) {
+      if constexpr (std::is_same_v<T, half>) if (!projected) {
         const half* wv = static_cast<const half*>(Wvg);
         if (cm8Ln) msa8cm::runVgToHeadsLn192(t.msa + (size_t)s0 * n * Cm, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
                                              wv, wv + (size_t)Cm * Wd, vh, gate, sc, n, ldw);
@@ -3647,6 +3651,7 @@ void msaBlock(Trunk& t, int k, bool last) {
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr, *lnAttFuse = nullptr;
+  msa192::Projected projected{};
   // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads;
   // on the last MSA block msaAttention does not run, so skip computing lnAtt: in FP8 let gopm8::inK8 fuse LN in-register,
   // in 16-bit fuse msa -> (lnAtt [if !last], L, R) in gopm8::inK16Dual, eliminating the lnOpm HBM round-trip.)
@@ -3696,6 +3701,10 @@ void msaBlock(Trunk& t, int k, bool last) {
         lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
         lnAttFuse = lnAtt;
       }
+#if LF_MSA_OPM_VG90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
+    } else if (std::is_same_v<T, half> && !last && !hoist.keep && msa192::project(t, B, projected)) {
+      // All four projections are ready. Neither normalized plane is needed.
+#endif
     } else if (!opm8FuseLast && !opm8NoDual && !opm16WideSingle) {
       lnOpm = scratch<T>("opm.ln", rows * t.Cm);
       if (last && msaLastLnOpt) {
@@ -3713,7 +3722,7 @@ void msaBlock(Trunk& t, int k, bool last) {
     if (hoist.keep) opm0::begin(t);
     outerProductMean<T>(t, B + ".outerProductMean", lnOpm, lnAttFuse,
                         lnAttFuse ? (B + ".msaAttention1.actNormScale") : "",
-                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep);
+                        lnAttFuse ? (B + ".msaAttention1.actNormOffset") : "", hoist.keep, false, projected.lr8);
     if (hoist.keep) opm0::done<T>(t, hoist.sig, last ? nullptr : lnAtt);
     if (shortPair((size_t)t.n * t.n, t.C) && (sharded(t) || t.Smax > 1024)) {
       releaseScratch({ "opm."
@@ -3730,7 +3739,7 @@ void msaBlock(Trunk& t, int k, bool last) {
   bool msaLnFree = false;
   if (!last || updateFirst) {
     MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
-    msaLnFree = msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
+    msaLnFree = msaAttention<T>(t, B + ".msaAttention1", "", lnAtt, projected.lr8 ? &projected : nullptr); stage("msa.attention");
     MSA_OT_PRE.clear();
     if (!MSA_OT_DONE)
     transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
