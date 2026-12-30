@@ -59,11 +59,18 @@
 #if LF_FL8_SEER_WIDE && !LF_FL8_SP_SEER_4K
 #error "LF_FL8_SEER_WIDE needs LF_FL8_SP_SEER_4K (the 64-bit tile masks)"
 #endif
+// R9, H200, six paired seeds. Protenix-2 only. Whole-set mean DockQ x100
+// -0.08 [-0.47, +0.21], folded -0.27 [-1.70, +0.67]. Ligand success unchanged.
 #ifndef LF_FL16_SEER_WIDE
-#define LF_FL16_SEER_WIDE 0
+#define LF_FL16_SEER_WIDE 1 // Bits 1 Protenix-2, 2 Mol-1, 4 OpenDDE
 #endif
+// Preserve the explicit model override used by earlier builds. WIDE=0
+// still compiles the path out. The 8-bit selector uses different bits.
 #ifndef LF_FL16_SEER_WIDE_MODELS
-#define LF_FL16_SEER_WIDE_MODELS 7   // 1: protenix2, 2: mol1, 4: opendde
+#define LF_FL16_SEER_WIDE_MODELS LF_FL16_SEER_WIDE
+#endif
+#if LF_FL16_SEER_WIDE < 0 || LF_FL16_SEER_WIDE > 7 || LF_FL16_SEER_WIDE_MODELS < 0 || LF_FL16_SEER_WIDE_MODELS > 7
+#error "LF_FL16_SEER_WIDE and LF_FL16_SEER_WIDE_MODELS are three-bit masks"
 #endif
 #ifndef LF_FL16_SEER_WIDE_MIN_N
 #define LF_FL16_SEER_WIDE_MIN_N 961
@@ -196,7 +203,7 @@
 #define LF_FL16_SEER_WIDE_JOINT_F 70 // wide 16-bit cumulative softmax mass floor (pct)
 #endif
 #ifndef LF_FL16_SEER_WIDE_JOINT_T
-#define LF_FL16_SEER_WIDE_JOINT_T 60 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#define LF_FL16_SEER_WIDE_JOINT_T 75 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
 #endif
 #ifndef LF_FL16_SEER_WIDE_JOINT_MAX_K
 #define LF_FL16_SEER_WIDE_JOINT_MAX_K 64

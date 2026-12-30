@@ -539,12 +539,21 @@ __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
 }
 
 // A/B the mean selector's argmax using native signed integer warp reductions.
+// R9 used REDUX=1. It affects the wide top-K fallback only, since the
+// joint selector has its own reductions. Leave the four-head path alone.
+#ifndef LF_FL16_SEER_WIDE_REDUX
+#ifdef LF_FL_SEER_MEAN_REDUX
+#define LF_FL16_SEER_WIDE_REDUX LF_FL_SEER_MEAN_REDUX
+#else
+#define LF_FL16_SEER_WIDE_REDUX 1
+#endif
+#endif
 #ifndef LF_FL_SEER_MEAN_REDUX
 #define LF_FL_SEER_MEAN_REDUX 0
 #endif
 
 // The same selector also runs in the optional SM100 and SM12 device builds.
-#if LF_FL_SEER_MEAN_REDUX
+#if LF_FL_SEER_MEAN_REDUX || (LF_FL16_SEER_WIDE && LF_FL16_SEER_WIDE_REDUX)
 // Finite floats ordered as signed integers for native warp reductions. Both zeros map to 0.
 __device__ __forceinline__ int meanScoreKey(float score) {
   const int bits = __float_as_int(score);
@@ -1526,7 +1535,7 @@ void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, 
 // LF_FL16_SEER_SCAN 1: every Q and K value is read and checked for a non-finite one. 0: only the tokens that make the means (one in
 // JSTRIDE), eight reads in flight. The same means and masks for finite input, at a quarter of the traffic.
 #ifndef LF_FL16_SEER_SCAN
-#define LF_FL16_SEER_SCAN 1
+#define LF_FL16_SEER_SCAN 0
 #endif
 template <bool QBYTES, int JSTRIDE>
 __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
@@ -1627,7 +1636,7 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     if (denseGroup || kWant >= tiles) {
       m = fullM;
     } else {
-#if LF_FL_SEER_MEAN_REDUX
+#if LF_FL16_SEER_WIDE_REDUX
       const int inactive = meanScoreKey(-1e30f);
       int rem0 = meanScoreKey(scoreTile(qt, lane)), rem1 = meanScoreKey(scoreTile(qt, lane + 32));
       for (int sel = 0; sel < kWant; ++sel) {

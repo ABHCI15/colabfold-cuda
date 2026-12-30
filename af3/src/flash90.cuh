@@ -3173,7 +3173,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // Mode 31 keeps mode 11's order at all other sizes. In particular SplitTail
 // assigns its triples by group number, so reordering can change mask unions.
 #ifndef LF_FL16_SEER_MAP22
-#define LF_FL16_SEER_MAP22 0
+#define LF_FL16_SEER_MAP22 11 // R9, only for a gated call with a prebuilt sparse mask
 #endif
 inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
   const bool qBytes = Q_BYTES; Q_BYTES = false;

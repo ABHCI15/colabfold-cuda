@@ -20,12 +20,12 @@
 // WARP #1256. Rotate complete groups of four quads when G fixes a CTA
 // to the same quarter each wave. All producers and consumers use itemAt.
 #ifndef LF_FL16_SEER_ROT4
-#define LF_FL16_SEER_ROT4 0
+#define LF_FL16_SEER_ROT4 2 // 0 off, 1 all sparse, 2 gated sparse only (R9)
 #endif
 
 // Wide sparse PAIR8: spread the doubled K/V tail over all CTAs.
 #ifndef LF_FL16_SEER_ROT11
-#define LF_FL16_SEER_ROT11 0
+#define LF_FL16_SEER_ROT11 1
 #endif
 
 // #1410 (sacdallago and s2-m): rotate heads independently of the query schedule.
@@ -129,6 +129,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   if constexpr (true) { __trap(); } else {
 #endif
   constexpr bool IS_P8 = (PAIR8 > 0);
+  constexpr bool rotateQuads = SPARSE && (LF_FL16_SEER_ROT4 == 1 || (GATED && LF_FL16_SEER_ROT4 == 2));
   static_assert(!IS_P8 || (!SPLIT && ((QWG && BS3) || (!APPROX && !QWG))), "PAIR8 requires (!SPLIT && (QWG+BS3 or !APPROX))");
   using Sm = Fl16SmemCfg<IS_P8, APPROX, GATED>;
   constexpr int D = Sm::D, NST = Sm::NST, QSLOTS = Sm::QSLOTS;
@@ -341,7 +342,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         h = grp / rg4; const int rg = grp - h * rg4; row0 = rg * 4;
 #endif
       }
-      if constexpr (SPARSE && LF_FL16_SEER_ROT4) {
+      if constexpr (rotateQuads) {
         // The last S groups each trade three quads for four triples.
         if (st.qtp == 4 && (G & 3) == 0 && grp < st.groups - st.S)
           qTile0 = (int)(((unsigned)qTile0 - (unsigned)row0) & 15u);
@@ -399,7 +400,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
 #endif
       h = rotateHead(h, row0 >> 2);
-      if constexpr (SPARSE && LF_FL16_SEER_ROT4) {
+      if constexpr (rotateQuads) {
         if (qt1 == 16 && (G & 3) == 0)
           qi = (int)(((unsigned)qi - (unsigned)(row0 >> 2)) & 3u);
       }

@@ -107,7 +107,7 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
 #ifndef LF_FL16_SEER_WIDE
-#define LF_FL16_SEER_WIDE 0 // --approx=2, wide gated D=32 models (Protenix-2/Mol-1/OpenDDE) 64-tile SeerAttention
+#define LF_FL16_SEER_WIDE 1 // --approx=2, gated D=32. Bits 1 Protenix-2, 2 Mol-1, 4 OpenDDE
 #endif
 // One set of key tiles for a group of query tiles, in place of six a query tile (four-head pair attention, --approx=2). FoldBench on H100,
 // 12 seeds, DockQ x100: OpenBind-0 -0.20 [-0.66, +0.29] in 8 bits, +0.57 [-0.45, +2.13] in 16; Boltz-2 -0.00 [-0.23, +0.20] and +0.04 [-0.04, +0.13].
