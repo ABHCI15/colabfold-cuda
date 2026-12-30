@@ -31,6 +31,13 @@ constexpr double kGreedyTau = 0.0022;
 constexpr float kReuseEps = 1.0e-4f;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ uint2 ld_u2_cs(const uint2* p) {
+  uint2 r;
+  asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
+               : "=r"(r.x), "=r"(r.y) : "l"(p) : "memory");
+  return r;
+}
+
 __device__ __forceinline__ uint4 ld_u4_cs(const uint4* p) {
   uint4 r;
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -52,10 +59,10 @@ __device__ __forceinline__ double rsign_d(uint32_t idx) {
 }
 #endif
 
-// 1-pass coalesced uint4 Folded-Rademacher P=1024 double sketch (0 atomics, 0 SMEM, bit-deterministic).
+// 1-pass coalesced uint2 Folded-Rademacher P=1024 double sketch (0 atomics, 0 SMEM, bit-deterministic).
 // Grid: (S, 2) where blockIdx.y == 0 sketches dCn, blockIdx.y == 1 sketches dCondT.
-// Each thread tid in [0, 256) owns 4 output buckets [4*tid .. 4*tid+3] and strides by 256 uint4s
-// (2,048 halves = 2 * 1,024 halves per iteration -> 2 consecutive folded blocks per uint4!).
+// Each thread tid in [0, 256) owns 4 output buckets [4*tid .. 4*tid+3] and strides by 256 uint2s
+// (1,024 halves per iteration -> exact Z[s, p] = sum_m sgn(m*1024 + p) * X[s, m*1024 + p]).
 __global__ void __launch_bounds__(kSketchThreads)
 sketchFold1024K(const uint4* __restrict__ dCn, const uint4* __restrict__ dCondT,
                 double* __restrict__ dZ, unsigned* __restrict__ dBad,
@@ -64,26 +71,23 @@ sketchFold1024K(const uint4* __restrict__ dCn, const uint4* __restrict__ dCondT,
   const int s = (int)blockIdx.x;
   const int which = (int)blockIdx.y;
   if (s >= S) return;
-  const uint4* src = (which == 0 ? dCn : dCondT) + (size_t)s * perLevel8;
+  const uint2* src = reinterpret_cast<const uint2*>((which == 0 ? dCn : dCondT) + (size_t)s * perLevel8);
+  const size_t perLevel4 = perLevel8 << 1;
   const int tid = (int)threadIdx.x;  // 0..255
   double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
   uint32_t bad = 0u;
-  // Each uint4 holds 8 halves at indices [8*i .. 8*i+7].
-  // Thread tid handles uint4 indices i = tid, tid + 256, tid + 512, ...
-  // Modulo 1024: (8 * (tid + 256*m)) % 1024 = (8 * tid) % 1024.
-  // So halves (0, 4), (1, 5), (2, 6), (3, 7) fold cleanly into 4 unique buckets per thread!
-  for (size_t i = (size_t)tid; i < perLevel8; i += (size_t)kSketchThreads) {
-    const uint4 u = ld_u4_cs(src + i);
-    bad |= h2_nonfin(u.x) | h2_nonfin(u.y) | h2_nonfin(u.z) | h2_nonfin(u.w);
-    const uint32_t d0 = (uint32_t)(i << 3);
+  // Each uint2 holds 4 halves at indices [4*i .. 4*i+3].
+  // Thread tid handles uint2 indices i = tid + 256*m, so d0 = 4*tid + 1024*m and (d0 + r) % 1024 = 4*tid + r.
+  for (size_t i = (size_t)tid; i < perLevel4; i += (size_t)kSketchThreads) {
+    const uint2 u = ld_u2_cs(src + i);
+    bad |= h2_nonfin(u.x) | h2_nonfin(u.y);
+    const uint32_t d0 = (uint32_t)(i << 2);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
-    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
-    acc0 += rsign_d(d0 + 0u) * (double)f0.x + rsign_d(d0 + 4u) * (double)f2.x;
-    acc1 += rsign_d(d0 + 1u) * (double)f0.y + rsign_d(d0 + 5u) * (double)f2.y;
-    acc2 += rsign_d(d0 + 2u) * (double)f1.x + rsign_d(d0 + 6u) * (double)f3.x;
-    acc3 += rsign_d(d0 + 3u) * (double)f1.y + rsign_d(d0 + 7u) * (double)f3.y;
+    acc0 += rsign_d(d0 + 0u) * (double)f0.x;
+    acc1 += rsign_d(d0 + 1u) * (double)f0.y;
+    acc2 += rsign_d(d0 + 2u) * (double)f1.x;
+    acc3 += rsign_d(d0 + 3u) * (double)f1.y;
   }
   double* zRow = dZ + ((size_t)which * (size_t)S + (size_t)s) * (size_t)kSketchP;
   zRow[tid * 4 + 0] = acc0;
@@ -173,7 +177,8 @@ bool checkKernelAttr(const void* fn) {
     return false;
   }
   if (a.numRegs <= 4) return false;
-  if (a.ptxVersion < 70 && a.binaryVersion < 70) return false;
+  if (a.ptxVersion < 70 || a.binaryVersion < 70) return false;
+  if (a.maxThreadsPerBlock < kSketchThreads || a.sharedSizeBytes > 1024u) return false;
   return true;
 }
 
