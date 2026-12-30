@@ -193,6 +193,29 @@ class ScratchProofTests(Files):
                 self.assertEqual(self.run_proof("--modes=0,1", first=a, second=b)[0], 1)
         self.assertEqual(self.run_proof("--modes=0,1", first=b"HETATM  x\n", second=b"HETATM  x\n")[0], 0)
 
+    def test_repeat_detects_same_resident_drift_in_every_mode(self):
+        first, middle, last = [self.tmp / f"{name}.pdb" for name in ("first", "middle", "last")]
+        first.write_bytes(b"ATOM  a\nHETATM  b\n")
+        middle.write_bytes(b"ATOM  other\n")
+        m = self.subject("--modes=0,1", "--repeat")
+        m.gate.fold_cases = lambda: [("a", [], None), ("b", [], None)]
+        m.cold = lambda mode, run, name, inputs: (first if name == "a" else middle, "ok")
+
+        def served(mode, run, model, order, tag):
+            self.assertEqual([name for name, _ in order], ["a", "b", "a"])
+            return [("#1 a", first), ("#2 b", middle), ("#3 a", last)], None
+
+        m.served_run = served
+        last.write_bytes(b"REMARK  later job\n" + first.read_bytes())
+        self.assertEqual(cli(m)[0], 0)
+        last.write_bytes(b"ATOM  a\nHETATM  stale\n")
+        status, out = cli(m)
+        self.assertEqual(status, 1)
+        self.assertIn("repeated job #3 a differs from #1 a", out)
+        self.assertNotIn("all identical", out)
+        m.REPEAT = False
+        self.assertEqual(cli(m)[0], 0)
+
     def test_relative_temp_for_child_with_different_cwd(self):
         m = self.subject("--tmp=" + os.path.relpath(self.tmp))
         child_dir = self.tmp / "checkout"
