@@ -37,6 +37,11 @@
 #ifndef LF_FL16_DENSE_ROT11
 #define LF_FL16_DENSE_ROT11 0
 #endif
+// WARP C367 (41b857bc), partial eight-row groups. Try the dense,
+// four-head form with two query tiles left and separate row dimensions.
+#ifndef LF_FL16_PAIR8_ROWS
+#define LF_FL16_PAIR8_ROWS 0
+#endif
 
 // Sparse 16-bit dynamic atomic-ticket work stealing (matches 8-bit LF_FL_SP_DYN).
 #ifndef LF_FL16_SP_DYN
@@ -148,7 +153,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   const bool p8Rem1 = (PAIR8 == 2) && ((qt1 & 3) == 1);
   const int qFullP8 = p8Rem1 ? ((qt1 - 5) >> 2) : ((qt1 - 2) >> 2);
   const int perRowP8 = qFullP8 + (p8Rem1 ? 1 : 0);
-  const int perSgP8 = 2 * perRowP8 + 1, rg8 = rg4 >> 1;
+  // Match the host item count and fdRg8. Keep all producer and consumer
+  // warps on the same item sequence, even for an empty second half.
+  const int perSgP8 = 2 * perRowP8 + 1, rg8 = (rg4 + (LF_FL16_PAIR8_ROWS != 0)) >> 1;
   const int totalItemsP8 = rg8 * heads * perSgP8;
   const bool use3w = (st.kvFirst == 3);
   if (tid == 0) {
@@ -1486,13 +1493,20 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   // LF_FL16_SEER_NOPAIR 1: with a mask, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
   // (the pair takes the union of eight rows' key tiles, and its form is the slow one when tiles are left out)
   const bool maskNoPair = (LF_FL16_SEER_NOPAIR != 0) && p.spBuf != nullptr && useBs3 && (qt1 & 3) == 2 && (GATED || p.spJoint);
-  const bool usePair8Shape = (fl16Pair8 > 0) && !maskNoPair && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
+  // With a final group of 1..4 rows the second group of four has no
+  // output. mq8 has exactly p.rows rows (no stacked heads), mk8 exactly
+  // rg4 groups. TMA fills the missing rows and writeOut4x4 checks live.
+  // Do not change sparse grouping or the union of any two masks.
+  const bool raggedP8 = LF_FL16_PAIR8_ROWS && p8Rem2 && useBs3 && !GATED && p.heads == 4 &&
+                        p.rows == p.n && p.n <= 2048 && !p.spBuf && p.pv8tPack && !p.qHp && !p.qBytes && !p.out8;
+  const bool usePair8Shape = (fl16Pair8 > 0) && !maskNoPair && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 &&
+                             ((rg4 & 1) == 0 || raggedP8);
   const bool usePair8 = usePair8Shape && (useBs3 || (!useApprox && ((LF_FL16_4X4_OPT ? (qt1 >= 10) : (qt1 >= 14)) || p8Rem1)));
   st.headPair = ((LF_FL16_HP != 0) && !st.on && !usePair8 && p.n >= 769) ? 1 : 0;
   const bool use16dQwgP8 = !useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (LAST == 64 || LAST == 32)) && usePair8;
   const bool use16dQwgG2 = !useApprox && (fl16Qwg16G2 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (!st.on && (LAST == 48 || LAST == 32))) && !usePair8 && (p.n >= fl16QwgMinN);
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
-  const int totalItemsP8 = (rg4 >> 1) * p.heads * (2 * perRowP8 + 1);
+  const int totalItemsP8 = ((rg4 + (LF_FL16_PAIR8_ROWS != 0)) >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
   // (DANIAL: at 1,345 to 1,408 tokens the paired form is faster head by head than row by row: OpenBind-0 -1.1%, Boltz-2 -0.9% of the
   // trunk at 1,400, same bytes; level or slower at 600 to 1,200, in the unpaired and the 8-bit form, and without --approx)
