@@ -1854,7 +1854,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     }
     cmp("pair (pass 0)", a.pairs[nMsa + nPf], t.pair, nn * Cz); cmp("single (pass 0)", a.singles[nPf], t.single, (size_t)n * Cs);
     for (int pass = 1; pass < 3; ++pass) {
-      if (!t.inPlaceRecycle) CK(cudaMemcpyAsync(t.prevPair, t.pair, nn * t.C * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
+      if (!t.inPlaceRecycle && !recycleFromPair(t)) CK(cudaMemcpyAsync(t.prevPair, t.pair, nn * t.C * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
       runTrunk<float>(t, [](const char*, const float*, size_t) {});
     }
