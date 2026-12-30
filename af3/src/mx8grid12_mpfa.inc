@@ -1104,17 +1104,26 @@ mx8GridInMpfa512Nv4St3K(const __grid_constant__ CUtensorMap tmX4, const __grid_c
 bool nv4GiReady(cudaStream_t stream) {
   static std::array<std::atomic<int>, 64> cache{};
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (dev < 0 || dev >= 64) return false;
   const int v = cache[dev].load(std::memory_order_acquire) - 1;
   if (v >= 0) return v != 0;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
-  int maj = 0;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 12) {
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
     (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  int maj = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (maj < 12) {
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
@@ -1125,16 +1134,27 @@ bool nv4GiReady(cudaStream_t stream) {
 #else
   const cudaError_t te = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &tmaSym, cudaEnableDefault, &qr);
 #endif
-  if (te != cudaSuccess || qr != cudaDriverEntryPointSuccess || !tmaSym) {
+  if (te != cudaSuccess) {
     (void)cudaGetLastError();
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
+  if (qr != cudaDriverEntryPointSuccess || !tmaSym) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
   cudaFuncAttributes a{};
-  const bool ok = (cudaFuncGetAttributes(&a, mx8GridInMpfa512Nv4St3K) == cudaSuccess) &&
-                  (a.binaryVersion >= 120) && (a.maxThreadsPerBlock >= 128) &&
-                  (cudaFuncSetAttribute(mx8GridInMpfa512Nv4St3K,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MPFA_GI4_SMEM3) == cudaSuccess);
+  if (cudaFuncGetAttributes(&a, mx8GridInMpfa512Nv4St3K) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (a.binaryVersion < 120 || a.maxThreadsPerBlock < 128) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = cudaFuncSetAttribute(mx8GridInMpfa512Nv4St3K,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MPFA_GI4_SMEM3) == cudaSuccess;
   if (!ok) (void)cudaGetLastError();
   cache[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
@@ -1165,7 +1185,9 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
                             const CUtensorMap* tmW4, const uint32_t* sfW4,
                             const float* dScaleW4, uint8_t* x4,
                             uint32_t* sfX4, float* invAX4, int nv4Mask,
-                            const uint32_t* preSfX4, const float* preInvAX4) {
+                            const uint32_t* preSfX4, const float* preInvAX4,
+                            cudaError_t* launchErr) {
+  if (launchErr) *launchErr = cudaSuccess;
   const int C = 512, Wd = b.heads * 64, N = 4 * Wd;
   const size_t prsPad = b.rows * (size_t)b.nPad;
   if (prsPad == 0) return true;
@@ -1202,6 +1224,8 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
         lnQuantPairMpfa512K<TR><<<(unsigned)((cntPad + 7) / 8), 256, 0, st>>>(
             pair, x8, sfX, lnScale, lnOffset, b.n, fdN, r0, q0, cnt, cntPad, ovf);
       }
+      const cudaError_t lqErr = cudaGetLastError();
+      if (lqErr != cudaSuccess) { if (launchErr) *launchErr = lqErr; return false; }
     }
     const bool doNv4 = (nv4Mask != 0 && tmW4 && sfW4 && dScaleW4 && x4 && sfX4 && invAX4 && nT == 16);
     if (doNv4) {
@@ -1218,6 +1242,8 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
         const int sfStr = usePre ? allocPadPre : cntPad;
         repackX8ToX4K<<<(unsigned)((cntPad + 7) / 8), 256, 0, st>>>(
             srcX8, sfXUse, x4, sfX4, invAX4, cnt, cntPad, sfStr);
+        const cudaError_t rpErr = cudaGetLastError();
+        if (rpErr != cudaSuccess) { if (launchErr) *launchErr = rpErr; return false; }
       }
       CUtensorMap tmX4{};
       if (!encode2D(&tmX4, x4Use, 256, cntPad, 128u)) return false;
@@ -1225,36 +1251,54 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
           tmX4, *tmW4, sfX4Use, sfW4, invAX4Use, dScaleW4, gateBias,
           b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
           b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, nv4Mask);
+      const cudaError_t nvErr = cudaGetLastError();
+      if (nvErr != cudaSuccess) { if (launchErr) *launchErr = nvErr; return false; }
       if (nv4Mask != 0xF) {
         mx8GridInMpfa512K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, SMEM, st>>>(
             tmX, tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
             b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, nv4Mask ^ 0xF);
+        const cudaError_t mErr = cudaGetLastError();
+        if (mErr != cudaSuccess) { if (launchErr) *launchErr = mErr; return false; }
       }
     } else {
       mx8GridInMpfa512K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, SMEM, st>>>(
           tmX, tmW, sfXUse, sfW, gateBias, b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
           b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, 0xF);
+      const cudaError_t mErr = cudaGetLastError();
+      if (mErr != cudaSuccess) { if (launchErr) *launchErr = mErr; return false; }
     }
   }
-  return cudaGetLastError() == cudaSuccess;
+  return true;
 }
 
 static bool raiseMpfaSmem(cudaStream_t stream) {
   static std::array<std::atomic<int>, 64> cache{};
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (dev < 0 || dev >= 64) return false;
   const int v = cache[dev].load(std::memory_order_acquire) - 1;
   if (v >= 0) return v != 0;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
   cudaFuncAttributes a{};
-  const bool ok = (cudaFuncGetAttributes(&a, mx8GridInMpfa512K) == cudaSuccess) &&
-                  (a.binaryVersion >= 120) && (a.maxThreadsPerBlock >= 128) &&
-                  (cudaFuncSetAttribute(mx8GridInMpfa512K,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess);
+  if (cudaFuncGetAttributes(&a, mx8GridInMpfa512K) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (a.binaryVersion < 120 || a.maxThreadsPerBlock < 128) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = cudaFuncSetAttribute(mx8GridInMpfa512K,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
   if (!ok) (void)cudaGetLastError();
   cache[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
@@ -1273,14 +1317,16 @@ bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, co
                           const void* tmW4Ptr, const uint32_t* sfW4,
                           const float* dScaleW4, uint8_t* x4,
                           uint32_t* sfX4, float* invAX4, int nv4Mask,
-                          const uint32_t* preSfX4, const float* preInvAX4) {
+                          const uint32_t* preSfX4, const float* preInvAX4,
+                          cudaError_t* launchErr) {
+  if (launchErr) *launchErr = cudaSuccess;
   if (!tmWPtr || !pairP16 || !lnScale || !lnOffset || !sfW || !x8 || !sfX) return false;
   if (!mx8g12::raiseMpfaSmem(stream)) return false;
   const CUtensorMap& tmW = *reinterpret_cast<const CUtensorMap*>(tmWPtr);
   const CUtensorMap* tmW4 = reinterpret_cast<const CUtensorMap*>(tmW4Ptr);
   const P16* pair = reinterpret_cast<const P16*>(pairP16);
-  return tr ? mx8g12::launchMpfaPairW<true>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4)
-            : mx8g12::launchMpfaPairW<false>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4);
+  return tr ? mx8g12::launchMpfaPairW<true>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4, launchErr)
+            : mx8g12::launchMpfaPairW<false>(pair, lnScale, lnOffset, tmW, sfW, gateBias, b, x8, sfX, r0, rChunk, ovf, stream, preX8, preSfX8, tmW4, sfW4, dScaleW4, x4, sfX4, invAX4, nv4Mask, preSfX4, preInvAX4, launchErr);
 }
 }  // namespace mpfa12
 namespace mx8g12 {
