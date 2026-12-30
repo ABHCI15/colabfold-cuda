@@ -574,8 +574,9 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
       if (r >= n) break;
       const uint8_t* qr = q8 + ((size_t)r * n + t * 64) * (size_t)(2 * W) + col;
       const uint8_t* kr = kv + (((size_t)g * tiles + t) * heads + (col >> 5)) * 16384u + rr * 2048;
+      constexpr int step = LF_FL8_SEER_WIDE_ALL ? 1 : 2;
 #pragma unroll 1
-      for (int tok = rr & 1; tok < len; tok += 2, ++cnt) {
+      for (int tok = LF_FL8_SEER_WIDE_ALL ? 0 : (rr & 1); tok < len; tok += step, ++cnt) {
         const uint4 qv = load(qr + (size_t)tok * (2 * W));
         // Each group of four tokens swaps the two 16-byte halves of K.
         const uint4 kw = load(kr + tok * 32 + ((col & 31) ^ ((tok & 4) << 2)));
@@ -3104,7 +3105,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
     lp4(k, dim3((unsigned)g), dim3(640), smSp, p, balSp, st, stream, pdlUse);
   };
 #endif
-  if (p.gate8) {           // (gated models - 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
+  if (p.gate8) {           // (gated models - 8, 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
     constexpr size_t GLUT_B = (LF_FLASH90_GATED_LUT != 0) ? 1024u : 0u;
     auto launch = [&](auto k, int g, size_t sm, bool& ready) {
       const size_t smG = (sm + GLUT_B <= 232448u) ? (sm + GLUT_B) : sm;

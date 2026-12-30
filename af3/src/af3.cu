@@ -844,7 +844,9 @@ static int foldMain(int argc, char** argv) {
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
 #if LF_FL8_SEER_WIDE
-    seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 : ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 : 0;
+    seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 :
+                    ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 :
+                    ((LF_FL8_SEER_WIDE & 8) && m == "protenix2") ? 8 : 0;
     seerWideMsaHeads = ((LF_FL8_SEER_WIDE & 4) && m == "mol1") ? 14 : 0;
 #endif
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;

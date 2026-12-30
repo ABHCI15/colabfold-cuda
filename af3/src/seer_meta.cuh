@@ -26,8 +26,14 @@
 #endif
 // Wide gated pair attention. Bits 1 and 2 select the Mol-1 and OpenDDE
 // pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
+// Bit 8 selects the Protenix-2 pairformer (eight heads).
 #ifndef LF_FL8_SEER_WIDE
 #define LF_FL8_SEER_WIDE 0
+#endif
+// #1366 uses every token in the means. The existing wide selector uses
+// alternating tokens with opposite parity on adjacent rows.
+#ifndef LF_FL8_SEER_WIDE_ALL
+#define LF_FL8_SEER_WIDE_ALL 0
 #endif
 #ifndef LF_FL8_SEER_WIDE_MIN_N
 #define LF_FL8_SEER_WIDE_MIN_N 900
