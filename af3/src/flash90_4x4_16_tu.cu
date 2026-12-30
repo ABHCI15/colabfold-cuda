@@ -40,7 +40,7 @@
 
 // Sparse 16-bit dynamic atomic-ticket work stealing (matches 8-bit LF_FL_SP_DYN).
 #ifndef LF_FL16_SP_DYN
-#define LF_FL16_SP_DYN 0
+#define LF_FL16_SP_DYN 1
 #endif
 
 namespace fl90 {
