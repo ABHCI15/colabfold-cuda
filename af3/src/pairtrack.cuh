@@ -1283,7 +1283,7 @@ inline bool ensureTriInAttr(bool pair16) {
 inline const float* plan(int np, size_t cs, int C, const float* lnS, const float* lnO, const half* Wp,
                          const void* a, const void* b, const void* p, unsigned** ovf) {
   const int cc = ccOf();
-  if (!lfmath::allowApprox() || !haccAllowed() || (cc != 86 && cc != 87 && cc != 89)) return nullptr;
+  if (!lfmath::allowApprox() || !haccAllowed() || !th16_sm86::admits(cc)) return nullptr;
   if (np < 256 || np > th16_sm86::MAX_NP || (np & 7) || cs != (size_t)np * np || C < 1 || C > 65535) return nullptr;
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return nullptr;
   if (!th16_sm86::ready(cc, capturingNow())) return nullptr;
@@ -6684,7 +6684,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_TRICONTRACT_H16_SM86 && defined(LF_AF3_MAIN_TU)
         const int cc86 = ccOf();
         const int npTri = triPlane16(n) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
-        if ((cc86 == 86 || cc86 == 87) &&
+        if (th16_sm86::admits(cc86) &&
             npTri >= 256 && npTri <= th16_sm86::MAX_NP && (npTri & 7) == 0 &&
             wideTriInWarps(C) == TRIIN_TWO_TILES &&
             lfmath::allowApprox() && haccAllowed() &&

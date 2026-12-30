@@ -1,7 +1,7 @@
 // th16_sm86.h - CuBeans-evolved sm_86/sm_89 4-CTA/SM HMMA.16816.F16 Triangle Contraction.
 //
 // Standalone translation unit (th16_sm86_tu.cu), gated strictly behind compile-time
-// LF_TRICONTRACT_H16_SM86 (default 1; 0 compiles it out). Runs on sm_86/sm_87 with --approx only.
+// LF_TRICONTRACT_H16_SM86 (default 0: compiled out, 0-byte diff when off). With --approx only; which cards: admits() below.
 // Bean v0.5.3 spec: af3/src/bean/th16_sm86.bean
 #pragma once
 #include <cstddef>
@@ -11,10 +11,17 @@
 #include <cuda_runtime.h>
 
 #ifndef LF_TRICONTRACT_H16_SM86
-#define LF_TRICONTRACT_H16_SM86 1
+#define LF_TRICONTRACT_H16_SM86 0
 #endif
 
 namespace th16_sm86 {
+
+// The one test of which cards take it, for plan(), ready() and pairUpdates()'s FUSE_TIN gate alike. 1: sm_86, sm_87 and sm_89, the
+// opt-in #1343 merged. 2: sm_86 alone (an RTX 3090: fold -2.1% at 1,000 tokens with --defaults --approx=2; on an RTX 6000 Ada F16
+// accumulate runs 1:1 and NETOCE measured +2.2%; sm_87 untimed).
+inline bool admits(int cc) {
+  return LF_TRICONTRACT_H16_SM86 == 1 ? (cc == 86 || cc == 87 || cc == 89) : LF_TRICONTRACT_H16_SM86 == 2 ? cc == 86 : false;
+}
 
 // Provably overflow-free pure FP16 accumulation limit under margin=1 Cauchy-Schwarz scaling
 // (|a_c| < 4, |b_c| < 4 => |a_c * b_c| < 16 => sum over np <= 3840 is < 61,440 < 65,504).
