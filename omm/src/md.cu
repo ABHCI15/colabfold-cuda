@@ -36,7 +36,7 @@ static int run(int argc, char** argv) {
         std::string a = argv[i], v;
         if (a == "--help" || a == "-h") { printf("usage: omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]\n"
                "              [--report=1000] [--graph=50] [--tolerance=1e-5] [--check]\n"
-               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --sorted; see omm/README.md)\n"); return 0; }
+               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --rc-coul= --sorted; see omm/README.md)\n"); return 0; }
         if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: omm-md: --system requires a path (--help)\n"); return 1; } sys_path = v; }
         else if (matchFlag(a, "--steps=", v)) { if (!parseLL("omm-md", "--steps", v, 0, steps)) return 1; }
         else if (matchFlag(a, "--dt=", v)) { if (!parseDouble("omm-md", "--dt", v, 0.0, true, dt)) return 1; }
@@ -55,6 +55,7 @@ static int run(int argc, char** argv) {
         else if (matchFlag(a, "--c1=", v)) { if (!parseDouble("omm-md", "--c1", v, 0.0, true, prm.c1)) return 1; }
         else if (matchFlag(a, "--col=", v)) { if (!parseDouble("omm-md", "--col", v, 0.0, true, prm.colw)) return 1; }
         else if (matchFlag(a, "--nf=", v)) { if (!parseInt("omm-md", "--nf", v, 0, INT_MAX, prm.nf)) return 1; }
+        else if (matchFlag(a, "--rc-coul=", v)) { if (!parseDouble("omm-md", "--rc-coul", v, 0.0, false, prm.rcCoul)) return 1; }
         else if (a == "--sorted") prm.sorted = true;
         else { fprintf(stderr, "Error: unknown argument %s (--help)\n", a.c_str()); return 1; }
     }
@@ -149,8 +150,8 @@ static int run(int argc, char** argv) {
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
     printf("%zu of %d exceptions along constraints (left out of the dynamics)\n", hxAll.size() - hxFree.size(), hs.nexc);
-    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; box %.3f x %.3f x %.3f nm, mesh %d x %d x %d, skin %.2f nm (hydrogens %.2f)\n",
-           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.box[0], nb.box[1], nb.box[2], nb.nm[0], nb.nm[1], nb.nm[2], prm.skin, prm.skinH);
+    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; box %.3f x %.3f x %.3f nm, mesh %d x %d x %d, skin %.2f nm (hydrogens %.2f), rcL %.3f rcC %.3f (dual=%d)\n",
+           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.box[0], nb.box[1], nb.box[2], nb.nm[0], nb.nm[1], nb.nm[2], prm.skin, prm.skinH, nb.rc, nb.rcSplit(), (int)nb.dualOn());
 
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int B = 256, gN = (n + B - 1) / B, gC = (nCl + B - 1) / B, gBd = (nBonded + B - 1) / B;

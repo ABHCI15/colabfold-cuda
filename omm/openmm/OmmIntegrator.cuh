@@ -1720,7 +1720,7 @@ private:
                   bool fold = false; std::vector<int> hcls; std::vector<float2> htab; int nc = 0;
                   { const OmmNonbondedForce* of = nullptr; for (int q = 0; q < system.getNumForces(); q++) if (auto* o = dynamic_cast<const OmmNonbondedForce*>(&system.getForce(q))) of = o;
                     const omm::Nonbonded& enb = *shared->links[0]->nb;
-                    if (of && !nat.ljTab && !dc() && !enb.prm.dbl && !enb.prm.ljpme) fold = pairLJTable(*cn, context, *of, *shared->links[0], hcls, htab, nc); }
+                    if (of && !nat.ljTab && !dc() && !enb.prm.dbl && !enb.prm.ljpme && !enb.dualOn()) fold = pairLJTable(*cn, context, *of, *shared->links[0], hcls, htab, nc); }
                   if (fold) {   // (the engine's every pair path takes the table - its list, its overflow atoms, a group past its room: no kernel of this force's own)
                       nat.ljTab = (float2*)upR(htab.data(), htab.size() * sizeof(float2)); nat.ljClsAtom = (int*)upR(hcls.data(), hcls.size() * 4); nat.ljNc = nc;
                       if (!nat.ljSaid) { nat.ljSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's CustomNonbondedForce is a Lennard-Jones table of %d classes: in omm's own pair kernel\n", nc); }
@@ -1746,7 +1746,7 @@ private:
                   // engine and context, the list's every entry - not a sparse or direct force's few)
                   std::string fdef = "#define OMM_FUSE 0\n";
                   { const omm::Nonbonded& fe = *shared->links[0]->nb; const omm::PairConsts& EP = *fe.hPC;
-                    if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct) {
+                    if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct && !fe.dualOn()) {
                         char fb[1024]; snprintf(fb, sizeof fb, "#define OMM_FUSE 1\n#define OMM_ERC2 ((float) %.9g)\n#define OMM_EIRC2 ((float) %.9g)\n#define OMM_EIRC ((float) %.9g)\n#define OMM_KC ((float) %.9g)\n#define OMM_ESW %d\n#define OMM_ERSW ((float) %.9g)\n#define OMM_EISW ((float) %.9g)\n",
                                  EP.rc2, EP.inv_rc2, EP.inv_rc, EP.k_coul, EP.swOn, EP.rsw, EP.invSw);
                         fdef = fb; fdef += "__constant__ float OMM_PG[8] = {"; for (int q = 0; q < 8; q++) { char t[40]; snprintf(t, sizeof t, "(float) %.9g%s", EP.pg[q], q < 7 ? ", " : "};\n"); fdef += t; }
@@ -2220,6 +2220,8 @@ extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) 
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
         nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
         struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.besidePairs = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ownPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
+        if (nb.dualOn() && (nat.ljTab || std::any_of(nat.pairF.begin(), nat.pairF.end(), [](const Native::PairForce& P) { return P.fnDirect == nullptr; })))
+            omm::fail("omm: dual-reach rcCoul cannot be combined with ljTab or list-based CustomNonbondedForce");
         if (nat.ljTab) {   // (the engine's table for these graphs' evaluations - not a step taken directly's: OpenMM's own kernel takes the force there)
             if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) cudaFree(nat.ljScls); CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
             nb.ljTab = nat.ljTab; nb.ljCls = nat.ljScls; nb.ljNc = nat.ljNc;
