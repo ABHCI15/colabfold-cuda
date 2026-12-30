@@ -679,6 +679,11 @@ inline int EF2_QLO = 0, EF2_QROWS = 0;
 // the row-split paths taken this fold: several GPUs - or ONE card short of room for a released model's whole pairs,
 // which folds as a single rank of them (ef2.cu)
 inline bool EF2_SPLIT = false;
+#ifndef LF_EF2_SPLIT1_BATCH
+#define LF_EF2_SPLIT1_BATCH 0
+#endif
+inline bool ef2MultiSplit() { return LF_EF2_SPLIT1_BATCH ? (EF2_SPLIT && mg::WORLD > 1) : EF2_SPLIT; }
+inline bool ef2MultiQ() { return LF_EF2_SPLIT1_BATCH ? (EF2_QROWS > 0 && mg::WORLD > 1) : (EF2_QROWS > 0); }
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
 __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1343,9 +1348,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
 #if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 2)
     }
 #endif
-    mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
+    mg::Shared* ohS = ef2MultiQ() ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    if (ef2MultiQ()) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T1, Hh, D, 0, S, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
@@ -1438,9 +1443,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     gemm(x, W(wq), qkvg, T, C, 4 * C);
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
     toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
-    mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
+    mg::Shared* ohS = ef2MultiQ() ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    if (ef2MultiQ()) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
