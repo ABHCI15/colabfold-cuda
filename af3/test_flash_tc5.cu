@@ -3,6 +3,7 @@
 //   nvcc -std=c++17 -arch=sm_100a -O2 --default-stream per-thread af3/test_flash_tc5.cu -o test-flash-tc5 -lcublas -lcublasLt -ldl
 //   ./test-flash-tc5 h [n=512] [rows=5] [reps=20]   (the diffusion's 48-wide form, flashTcH)
 //   ./test-flash-tc5 [n=1024] [rows=256] [reps=20] [skew=1: the bias's spread, which sets how peaked the softmax is] [rows a block=3]
+#include "bench_reference_sample.h"
 #include "src/common.cuh"
 #include "src/flash.cuh"
 #include "bench_timing.h"
@@ -52,8 +53,9 @@ static int mainH(int argc, char** argv) {
   std::vector<half> a(rows * n * W), b(rows * n * W);
   CK(cudaMemcpy(a.data(), o1, a.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), o2, b.size() * 2, cudaMemcpyDeviceToHost));
   double n1 = 0, n2 = 0, d12 = 0, den = 0;
-  for (int t = 0; t < 512; ++t) {
-    const size_t r = (size_t)(t * 2654435761u) % rows; const int i = (t * 40503) % n, h = t % heads;
+  const int samples = int(std::min<size_t>(512, a.size() / D));
+  for (int t = 0; t < samples; ++t) {
+    const auto [r, i, h] = bench::referenceSample(t, n, heads, rows);
     std::vector<double> sc(n); double mx = -1e30;
     for (int j = 0; j < n; ++j) {
       double acc = 0;
@@ -130,8 +132,9 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> hk(rows * n * 2 * W); CK(cudaMemcpy(hk.data(), kv8, hk.size(), cudaMemcpyDeviceToHost));
   auto e4 = [](uint8_t x) { __nv_fp8_e4m3 v; *reinterpret_cast<uint8_t*>(&v) = x; return (float)v; };
   double n1 = 0, n2 = 0, d12 = 0, den = 0; size_t bad = 0;
-  for (int t = 0; t < 512; ++t) {
-    const size_t r = (size_t)(t * 2654435761u) % rows; const int i = (t * 40503) % n, h = t % heads;
+  const int samples = int(std::min<size_t>(512, a.size() / D));
+  for (int t = 0; t < samples; ++t) {
+    const auto [r, i, h] = bench::referenceSample(t, n, heads, rows);
     std::vector<double> sc(n); double mx = -1e30;
     for (int j = 0; j < n; ++j) {
       double acc = 0;
