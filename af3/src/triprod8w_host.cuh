@@ -1,4 +1,4 @@
-// triprod8w_host.cuh — Cycle 020 AF3-only host glue for triprod8w12_tu.cu.
+// triprod8w_host.cuh - AF3-only host glue for triprod8w12_tu.cu.
 // Included inside tricontract.cuh ONLY when LF_TRIPROD8_WIDE != 0 && defined(LF_AF3_MAIN_TU).
 #pragma once
 #include "triprod8w.h"

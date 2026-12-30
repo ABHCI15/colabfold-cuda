@@ -1,4 +1,4 @@
-// triprod8w.h — Cycle 020 (TRIPROD8W-CED-COMPOSITE) 0-ULP Track B batched E4M3 TN tri-product engine.
+// triprod8w.h - 0-ULP batched E4M3 TN tri-product engine (sm_120a / sm_121a).
 // Default OFF (LF_TRIPROD8_WIDE=0).
 //   LF_TRIPROD8_WIDE=1: full-np rows (safe for every consumer including fused256 / mx8triout12).
 //   LF_TRIPROD8_WIDE=2: enables L-clipped P stores ONLY on explicitly audited poison-independent consumers.

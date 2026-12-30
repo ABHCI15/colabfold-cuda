@@ -1,4 +1,4 @@
-// triprod8w12_tu.cu — Cycle 020 (TRIPROD8W-CED-COMPOSITE) sm_120a / sm_121a batched E4M3 TN engine.
+// triprod8w12_tu.cu - sm_120a / sm_121a batched E4M3 TN engine.
 // 3D TMA shared::cta SWIZZLE_64B (512 B aligned), unit=0x7F7F7F7Fu arg, Zero-SMEM 4-lane butterfly epilogue.
 // Strictly arch-guarded by __CUDA_ARCH_FEAT_SM120_ALL || __CUDA_ARCH_FEAT_SM121_ALL so non-Blackwell builds
 // compile cleanly to empty stubs with 0 warnings, 0 B stack, and 0 spills.
@@ -410,7 +410,7 @@ Plan choose12(const Shape& s, int sms, size_t /*l2Bytes*/) {
     p.minBlocks = (p.tile == TILE_TINY_32x64) ? 2 : 3;
     return p;
   }
-  // Cycle 020 F0/F0d/F0e-calibrated sm_120a law (vs Batch 40 mx8tri12 + cuBLASLt FAST_ACCUM=1):
+  // Calibrated sm_120a dispatch (vs mx8tri12 + cuBLASLt FAST_ACCUM=1):
   // - Wide ldA % 64 != 0 (e.g. np=1008): decline so mx8tri12 (cp.async) runs (+6% faster than TMA Macro256);
   //   note LF_TRI_ROW32 on sm_120 already promotes np >= 496 to % 32 == 0 (1008 -> 1024).
   // - Mid-size ldA % 32 != 0 (e.g. np=400) with wide B: Macro256 ST=3 beats Bal128 by -18.7% (0.1509 vs 0.1856 ms)!
