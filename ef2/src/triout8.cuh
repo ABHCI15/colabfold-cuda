@@ -10,6 +10,12 @@
 // over two seeds, ESMFold2-Fast -0.83 [-3.03, +0.81] over four, where the bound is -2; mean DockQ -0.003 and -0.005, inside its bound)
 #define LF_EF2_PROD8_SM12 0
 #endif
+#ifndef LF_EF2_PROD8_SM89
+#define LF_EF2_PROD8_SM89 0
+#endif
+#if LF_EF2_PROD8_SM89 != 0 && LF_EF2_PROD8_SM89 != 1
+#error "LF_EF2_PROD8_SM89 must be 0 or 1"
+#endif
 
 namespace to8sm12 {
 constexpr int C = 256, WARPS = 4, R = 16 * WARPS, NTH = 32 * WARPS, NC = 32, KS = C / 16;
@@ -195,6 +201,33 @@ triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ c
 
 inline bool ready(int Lp) {
   if ((Lp & 15) != 0) return false;
+#if LF_EF2_PROD8_SM89
+  static LF_TLS int stOk = -1;
+  static LF_TLS int stDev = -1;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  if (stDev != dev || stOk < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    int maxOptin = 0;
+    cudaError_t err = cudaFuncGetAttributes(&a, triOut8K256);
+    if (err == cudaSuccess) err = cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (err == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80 && a.numRegs > 4 &&
+        a.maxThreadsPerBlock >= NTH && a.localSizeBytes == 0 && (size_t)a.sharedSizeBytes + SMEM <= (size_t)maxOptin) {
+      err = cudaFuncSetAttribute(triOut8K256, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
+    } else if (err == cudaSuccess) {
+      err = cudaErrorNotSupported;
+    }
+    if (err == cudaSuccess) {
+      stOk = 1;
+    } else {
+      if (err != cudaErrorNotSupported) (void)cudaGetLastError();
+      stOk = 0;
+    }
+    stDev = dev;
+  }
+  return stOk == 1;
+#else
   static LF_TLS const int ptx = [] {
     cudaFuncAttributes a{};
     CK(cudaFuncGetAttributes(&a, triOut8K256));
@@ -202,6 +235,7 @@ inline bool ready(int Lp) {
     return a.ptxVersion;
   }();
   return ptx >= 80;
+#endif
 }
 
 inline void run(const uint8_t* prod8, const float* sc, const float* of, const half* Wout,
