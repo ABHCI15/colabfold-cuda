@@ -9,6 +9,7 @@
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
 #include "trimul_pure32_i8.h"
+#include "tri_quad.h"
 #include "mx8tri12host.cuh"
 #include "triprod8w_host.cuh"
 
@@ -887,6 +888,21 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   const bool bf16ab = (abd == CUDA_R_16BF);
   const __nv_bfloat16* a16 = (const __nv_bfloat16*)a; const __nv_bfloat16* b16 = (const __nv_bfloat16*)b;
   __nv_bfloat16* p16 = (__nv_bfloat16*)p;
+#if LF_TRI_QUAD && defined(LF_AF3_MAIN_TU)
+  if (triquad::ST.passOn && !SCRATCH_NS && bf16ab && (cd == CUDA_R_16BF) && approxAllowed(2) &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      triquad::eligible(ccOf(), triquad::ST.nLive, np, cs, C)) {
+    const size_t tqBytes = triquad::scratchBytes(np, triquad::ST.nLive, C);
+    unsigned char* tqBuf = scratch<unsigned char>(triquad::workKey, tqBytes, false);
+    if (tqBuf) {
+      fl90::PV_HACC_USED = true;
+      if (triquad::tryRun(STREAM, outgoing, np, cs, C, alpha, a16, b16, p16, tqBuf, tqBytes, fl90::pvOvfSlot())) {
+        CK(cudaGetLastError());
+        return;
+      }
+    }
+  }
+#endif
 #if LF_TRI_PURE32_I8 && defined(LF_AF3_MAIN_TU)
   if (trimul_pure32_i8::foldOn && !SCRATCH_NS && bf16ab && (cd == CUDA_R_16BF) && lfmath::allowApprox() && int8Asked() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && trimul_pure32_i8::eligible(ccOf(), np, cs, C)) {

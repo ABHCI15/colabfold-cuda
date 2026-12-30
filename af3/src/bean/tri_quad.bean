@@ -1,0 +1,42 @@
+// tri_quad.bean - Formal CuBeans Algorithmic Specification for
+// Self-Certifying Exact-Weight Strided-k Quadrature Triangle Contraction
+// (LF_TRI_QUAD=0, default OFF, --approx=2 gated, sm_80..sm_120).
+//
+// Discovered during CuBeans open-ended sparse-k triangle contraction investigation:
+//   - Coarse contiguous block-k dropping (bk=32) deletes local secondary-structure /
+//     contact patches on late Pairformer layers (worst 64x64 block LN error 0.33-0.55
+//     even under an omniscient bk=32 oracle).
+//   - Across ~45-52 / 104 trunk calls (MSA + smooth early/mid Pairformer layers,
+//     consistent across recycles), exact-weight (w_k = 1.0, zero token mixing)
+//     strided-k quadrature k = 0, S, 2S, ..., (kExact-1)*S < nLive with
+//     kExact = ceil(nLive / S) achieves worst-block LN error 0.0003-0.047 because
+//     downstream LayerNorm cancels the uniform sampling density.
+//   - A runtime 64-pixel stratified self-certifying probe computes exact full vs
+//     S in {2, 4, 8, 16} LayerNorm error over the exact same live stride index set
+//     {0, S, ..., (kExact-1)*S} (zero dropped tail tokens on short end chains / ligands)
+//     and picks the largest S with max_probe_LN <= eps (default 0.06), else exact dense S=1.
+//   - Execution uses stock cublasLtMatmul:
+//       * tri.in (NT):  direct zero-copy strided ld = S * np, K = kExact (0 B pack scratch)
+//       * tri.out (TN): exact-K packed inputs zero-padded to 8-aligned ksPad = ceil8(kExact)
+//
+// Production CUDA implementation: af3/src/tri_quad.h + af3/src/tri_quad_tu.cu
+// Verify with: python3 external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/tq_bean af3/src/bean/tri_quad.bean
+
+bean tri_quad(
+    Bp:    bf16[C, NP, KP],
+    Ap:    bf16[C, NP, KP],
+    alpha: f32
+) -> (
+    Yout:  bf16[C, NP, NP]
+) {
+  par c in 0..C {
+    par i in 0..NP {
+      par j in 0..NP {
+        let acc = tile_fold k in 0..KP using Sum {
+          f32(Bp[c, i, k]) * f32(Ap[c, j, k])
+        }
+        Yout[c, i, j] := bf16(alpha * acc)
+      }
+    }
+  }
+}
