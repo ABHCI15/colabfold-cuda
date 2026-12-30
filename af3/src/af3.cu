@@ -1103,6 +1103,12 @@ static int foldMain(int argc, char** argv) {
       return true;
     }();
     (void)denseSaid;
+#if LF_DIFFLSE16
+    difflse16::ON = sparseAllowed() && !proc().f32 &&
+                    (m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
+                    difflse16::ready();
+    difflse16::clearChainFloor();
+#endif
 #if LF_SPARSE_GRID80
     sparsegrid80::ON = sparseAllowed() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
     if (LF_SPARSE_GRID80_QB16 && sparsegrid80::ON) (void)fl90::pvOvfDev();  // before graph capture
@@ -2151,6 +2157,33 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
     { int nPb = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(nPb) + ".singleChannels")) ++nPb; fl90::SP_NBLKS = nPb > 0 ? nPb : 48; }
+#endif
+#if LF_DIFFLSE16
+    difflse16::clearChainFloor();
+    struct DiffLse16Guard {
+      ~DiffLse16Guard() { difflse16::clearChainFloor(); }
+    } diffLse16Guard;
+    if (difflse16::ON && t.n >= LF_DIFFLSE16_MIN_N && t.n <= difflse16::MAX_N && !sharded(t) &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      const int* asym = M.i("batch.asymId");
+      struct ChainTiles16D { uint64_t mask[difflse16::MASK_WORDS] = {0ull, 0ull, 0ull, 0ull}; bool full64 = false; };
+      std::map<int, ChainTiles16D> chains16;
+      for (int j0 = 0; j0 < t.n; j0 += 64) {
+        const int j1 = std::min(t.n, j0 + 64);
+        bool same = (j1 == j0 + 64);
+        for (int j = j0; j < j1; ++j) {
+          const int kb = j >> 4;
+          chains16[asym[j]].mask[kb >> 6] |= 1ull << (kb & 63);
+          if (asym[j] != asym[j0]) same = false;
+        }
+        if (same) chains16[asym[j0]].full64 = true;
+      }
+      for (const auto& c : chains16) {
+        if (!c.second.full64) {
+          for (int w = 0; w < difflse16::MASK_WORDS; ++w) difflse16::CHAIN_FLOOR[w] |= c.second.mask[w];
+        }
+      }
+    }
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
