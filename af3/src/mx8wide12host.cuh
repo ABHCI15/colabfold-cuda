@@ -2,6 +2,7 @@
 // Included inside pairtrack.cuh ONLY when LF_MXFP8_WIDE_SM12 != 0 && defined(LF_AF3_MAIN_TU).
 #pragma once
 #include "mx8hyb12.h"
+#include "nv4wide12.h"
 #include "mx8wide12.h"
 #if LF_MXFP8_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mx8w12 {
@@ -343,6 +344,14 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
   return false;
 #elif LF_MX8_HYBTRANS12 == 2
   if (lfmath::allowApprox()) return false;
+#endif
+#if LF_WIDE_NVFP4_SM12
+  if (approxAllowed(2) && C >= ((ccOf() == 121) ? 320 : 384) &&
+      nv4w12::eligiblePrefix(trPre) && fitsSmem(nv4w12::SMEM_2P)) {
+    int nvMask = 0;
+    unsigned* nvOvf = nullptr;
+    if (nv4w12::ensureReady(nvMask, nvOvf) && (nvMask & nv4w12::TWO_PASS_BIT)) return false;
+  }
 #endif
   bool okC = false;
 #if LF_MXFP8_WIDE256_SM12
