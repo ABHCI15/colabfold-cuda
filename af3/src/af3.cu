@@ -1197,9 +1197,9 @@ static int foldMain(int argc, char** argv) {
   // (the arithmetic it runs in and the --approx level: a kept log says which mode it timed, MAIZE)
   const bool eight = fp8Tensor() || fp8Asked90() || int8Asked();
   const std::string level = lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : "";
-  printf("loaded %zu entries in %.1f s; %d tokens (%s%s)\n", M.index.size(),
+  printf("loaded %zu entries in %.1f s; %d tokens (%s%s%s)\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-         (int)M.meta("batch.tokens"), proc().f32 ? "32-bit" : eight ? "8-bit kernels" : "16-bit", level.c_str());
+         (int)M.meta("batch.tokens"), proc().f32 ? "32-bit" : eight ? "8-bit kernels" : "16-bit", level.c_str(), sparseAllowed() ? " --spatt" : "");
 
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
