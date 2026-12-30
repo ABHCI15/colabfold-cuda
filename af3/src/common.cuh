@@ -214,8 +214,8 @@ inline int approxFlagLevel(const char* f) {
   return f[9] - '0';
 }
 inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
-// --spatt: a permission, not a level. Under --approx or --approx=2 a fold may then take sparse pair attention where its model, card and
-// length have it; without it every head reads every key. It raises neither the level nor the precision, and alone does nothing.
+// --spatt: a permission, not a level. Beside --approx=2 a fold may take sparse pair attention where its model, card and length have it;
+// without it every head reads every key. It raises neither the level nor the precision, and is refused below level 2.
 // (WARP's flag, one meaning on every card. Up to batch 48 --approx itself was that permission.)
 inline bool fp8Tensor();
 inline bool fp8Asked90();
@@ -322,13 +322,14 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
     else argv[kept++] = argv[i];
   }
   if (s.f32 && s.approx > 0) { fprintf(stderr, "--approx=%d with --f32: the float32 reference takes no approximation\n", s.approx); exit(2); }
+  if (s.spatt && s.approx < 2) { fprintf(stderr, "--spatt needs --approx=2: it allows the sparse attention of that level\n"); exit(2); }
   argc = kept;
   argv[argc] = nullptr;
 }
 // May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
 inline bool approxAllowed(int level) { return proc().approx >= level; }
-// May it leave attention keys out (--spatt, beside a level that has a sparse form)?
-inline bool sparseAllowed() { return proc().spatt && proc().approx > 0; }
+// May it leave attention keys out (--approx=2 --spatt)?
+inline bool sparseAllowed() { return proc().spatt && proc().approx >= 2; }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of
