@@ -6,7 +6,9 @@
 //
 // Pareto winner discovered by CuBeans Stage-2 PT-EMC evolution (fp=adb0254f):
 //   - MT=1 (BQ=64), BK=64, KV2B1=0 (Full 2-Stage 26,624 B dyn SMEM, 0 B static SMEM, 1 BAR/tile)
-//   - 154 regs, 0 B stack/spills -> 3 CTAs/SM on sm_86/sm_89, 6 CTAs/SM on sm_80 A100
+//   - 154 regs, 0 B stack/spills in the original build. Check the register limit as well as SMEM.
+//     A100_TEST's sm_80 build used 156 regs per thread. Four 128-thread blocks would need
+//     79,872 registers before allocation rounding, so the A100's 65,536 limit allows at most three.
 //   - 100% full-compute (zero tile skip, linear tile order) with fused BK=64 tile-local P_tile in [0..255]
 //   - Live-row-masked bitwise non-finite pvOvf trap (exact fl90::PV_HACC_OFF rerun contract)
 #include "diffattn80_pvi8.h"
