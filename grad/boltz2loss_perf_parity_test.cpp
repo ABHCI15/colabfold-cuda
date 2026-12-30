@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -528,8 +529,116 @@ static void checkGridCutoffs() {
   }
 }
 
+__attribute__((noinline)) static double ceRefWitness(const double* x, int K, int bin, double sc, double* g) {
+  return of3::crossEntropy(x, K, bin, sc, g);
+}
+__attribute__((noinline)) static double ceGotWitness(const double* x, int K, int bin, double sc, double* g) {
+  return b2::detail::crossEntropyFast(x, K, bin, sc, g);
+}
+
+static void checkReviewerWitnesses() {
+  // 1. Directed rounding modes must match scalar of3::crossEntropy bit-for-bit.
+  {
+    volatile double v[4] = {0.0, -0.5, -20.0, -35.0};
+    volatile int vK = 4, vBin = 1;
+    volatile double vSc = 1.0;
+    const double lg[4] = {v[0], v[1], v[2], v[3]};
+    const int saved = std::fegetround();
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+      std::fesetround(mode);
+      double gRef[4] = {0, 0, 0, 0}, gGot[4] = {0, 0, 0, 0};
+      const double lRef = ceRefWitness(lg, vK, vBin, vSc, gRef);
+      const double lGot = ceGotWitness(lg, vK, vBin, vSc, gGot);
+      assertBitDouble(lGot, lRef, "crossEntropyFast directed rounding loss");
+      for (int k = 0; k < 4; ++k) assertBitDouble(gGot[k], gRef[k], "crossEntropyFast directed rounding grad");
+      double eRef[4], eGot[4];
+      for (int k = 0; k < 4; ++k) eRef[k] = std::exp(lg[k]);
+      b2::detail::exp4Fast(lg, eGot);
+      for (int k = 0; k < 4; ++k) assertBitDouble(eGot[k], eRef[k], "exp4Fast directed rounding");
+    }
+    std::fesetround(saved);
+  }
+  // 2. Spurious FE_UNDERFLOW must not be raised on tiny arguments (or near multiples of ln(2)/128).
+  {
+    const double cases[][4] = {
+      {0.0, -1e-200, 0.0, 0.0},
+      {0.0, -1e-310, 0.0, -0x1p-1074},
+      {0.0, -std::log(2.0) / 128.0 - 1e-310, -1e-200, -0.5},
+    };
+    for (size_t ci = 0; ci < 3; ++ci) {
+      const auto& lg = cases[ci];
+      double gRef[4] = {0, 0, 0, 0}, gGot[4] = {0, 0, 0, 0};
+      std::feclearexcept(FE_ALL_EXCEPT);
+      const double lRef = of3::crossEntropy(lg, 4, 0, 1.0, gRef);
+      const int uRef = std::fetestexcept(FE_UNDERFLOW);
+      std::feclearexcept(FE_ALL_EXCEPT);
+      const double lGot = b2::detail::crossEntropyFast(lg, 4, 0, 1.0, gGot);
+      const int uGot = std::fetestexcept(FE_UNDERFLOW);
+      assertBitDouble(lGot, lRef, "crossEntropyFast tiny arg loss");
+      for (int k = 0; k < 4; ++k) assertBitDouble(gGot[k], gRef[k], "crossEntropyFast tiny arg grad");
+      if ((ci == 0 && uGot != 0) || (uGot && !uRef)) {
+        std::fprintf(stderr, "FAIL spurious FE_UNDERFLOW (case %zu): got=%d ref=%d\n", ci, uGot, uRef);
+        std::exit(1);
+      }
+      std::feclearexcept(FE_ALL_EXCEPT);
+      double eRef[4], eGot[4];
+      for (int k = 0; k < 4; ++k) eRef[k] = std::exp(lg[k]);
+      const int ueRef = std::fetestexcept(FE_UNDERFLOW);
+      std::feclearexcept(FE_ALL_EXCEPT);
+      b2::detail::exp4Fast(lg, eGot);
+      const int ueGot = std::fetestexcept(FE_UNDERFLOW);
+      for (int k = 0; k < 4; ++k) assertBitDouble(eGot[k], eRef[k], "exp4Fast tiny arg");
+      if ((ci == 0 && ueGot != 0) || (ueGot && !ueRef)) {
+        std::fprintf(stderr, "FAIL exp4Fast spurious FE_UNDERFLOW (case %zu): got=%d ref=%d\n", ci, ueGot, ueRef);
+        std::exit(1);
+      }
+    }
+  }
+  // 3. FMA-contraction parity witnesses (K=5 zero logits & K=50).
+  {
+    const double lg5[5] = {0, 0, 0, 0, 0};
+    double gRef[5] = {-0.06, -0.06, -0.06, -0.06, -0.06};
+    double gGot[5] = {-0.06, -0.06, -0.06, -0.06, -0.06};
+    const double lRef = of3::crossEntropy(lg5, 5, 0, 0.3, gRef);
+    const double lGot = b2::detail::crossEntropyFast(lg5, 5, 0, 0.3, gGot);
+    assertBitDouble(lGot, lRef, "crossEntropyFast K=5 zero loss");
+    for (int k = 0; k < 5; ++k) assertBitDouble(gGot[k], gRef[k], "crossEntropyFast K=5 zero grad");
+
+    std::vector<double> lg50(50, 0.0), r50(50, -0.06), o50(50, -0.06);
+    std::mt19937_64 rng(777);
+    std::uniform_real_distribution<double> u(-2.0, 2.0);
+    for (int t = 0; t < 16; ++t) {
+      if (t > 0) for (double& v : lg50) v = u(rng);
+      const int bin = t % 50;
+      const double sc = 0.3;
+      std::fill(r50.begin(), r50.end(), -0.06);
+      std::fill(o50.begin(), o50.end(), -0.06);
+      assertBitDouble(b2::detail::crossEntropyFast(lg50.data(), 50, bin, sc, o50.data()),
+                      of3::crossEntropy(lg50.data(), 50, bin, sc, r50.data()), "crossEntropyFast K=50 loss");
+      assertBitVec(o50, r50, "crossEntropyFast K=50 grad");
+    }
+  }
+  // 4. Non-float/double R types (int32_t and _Float16 if supported) must take scalar path without reinterpret_cast UB.
+  {
+    const int32_t lgI[16] = {0, 1, -2, 3, 4, -1, 2, 0, 1, -3, 2, 1, 0, 2, -1, 1};
+    double gRef[16] = {}, gGot[16] = {};
+    assertBitDouble(b2::detail::crossEntropyFast(lgI, 16, 3, 0.5, gGot),
+                    of3::crossEntropy(lgI, 16, 3, 0.5, gRef), "crossEntropyFast int32_t loss");
+    for (int k = 0; k < 16; ++k) assertBitDouble(gGot[k], gRef[k], "crossEntropyFast int32_t grad");
+#if defined(__FLT16_MAX__) && !defined(__CUDACC__)
+    _Float16 lgH[16];
+    for (int k = 0; k < 16; ++k) lgH[k] = (_Float16)(lgI[k] * 0.25f);
+    double hRef[16] = {}, hGot[16] = {};
+    assertBitDouble(b2::detail::crossEntropyFast(lgH, 16, 3, 0.5, hGot),
+                    of3::crossEntropy(lgH, 16, 3, 0.5, hRef), "crossEntropyFast _Float16 loss");
+    for (int k = 0; k < 16; ++k) assertBitDouble(hGot[k], hRef[k], "crossEntropyFast _Float16 grad");
+#endif
+  }
+}
+
 int main(int argc, char** argv) {
   checkGridCutoffs();
+  checkReviewerWitnesses();
   std::printf("Running 50 randomized full-pipeline 0-ULP differential tests for boltz2loss.h...\n");
   for (int i = 0; i < 50; ++i) {
     const int nCh = 1 + (i % 4);
