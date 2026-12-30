@@ -236,10 +236,10 @@ struct Of3Recipe {
   // the templates (sample_templates, template.py): a chain of fewer than 5 tokens in the crop none, else
   // k = min(U{0..l}, n_templates 4) of its l, drawn at random (np.random.choice: random order)
   std::vector<int> templateDraw(int l, int tokens, std::mt19937_64& gen) const {
-    if (tokens < 5 || l == 0) return {};
+    if (tokens < 5 || l <= 0) return {};
     const int k = std::min(std::uniform_int_distribution<int>(0, l)(gen), 4);
-    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
-    std::shuffle(p.begin(), p.end(), gen); p.resize(k); return p;
+    std::vector<int> p((size_t)l); for (int i = 0; i < l; ++i) p[(size_t)i] = i;
+    std::shuffle(p.begin(), p.end(), gen); p.resize((size_t)k); return p;
   }
 
   bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
@@ -294,6 +294,7 @@ struct Of3Recipe {
   void diffusionLoss(const Ex& x, const Example& e, const of3::Layout& Lay, const std::vector<double>& xp, double sigma,
                      std::vector<double>& dx, int nSamples, const std::function<double(double, std::vector<double>*)>& smooth,
                      Losses& L) const {
+    if (nSamples <= 0) throw std::invalid_argument("Of3Recipe::diffusionLoss: nSamples must be > 0");
     auto D = of3::diffusionLoss(Lay, xp, e.xt, e.gm, sigma, DW, &dx, 1.0 / nSamples, smooth, x.lossAtom.empty() ? nullptr : &x.lossAtom);
     L.mse += D.mse / nSamples; L.bond += D.bond / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += D.total / nSamples;
   }
