@@ -400,6 +400,9 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #endif
 }
 
+#ifndef LF_SEER_SEL_VEC
+#define LF_SEER_SEL_VEC 1
+#endif
 #if LF_FL_SEER_MEAN64
 template <bool BIAS_T>
 __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
@@ -453,6 +456,44 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   __shared__ half sQ[MAX_TILES16][128];
   __shared__ half sK[MAX_TILES16][130];
   bool badInput = false;
+#if LF_SEER_SEL_VEC
+  // (GENIE: 16-byte loads, all four rows in flight; the same float sums in the same row order, so the same means and masks)
+  const int totalV = tiles * 16;
+  for (int idx = tid; idx < totalV; idx += 256) {
+    const int t = idx >> 4, c8 = (idx & 15) * 8;
+    uint4 qv4[4], kv4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (r0 + i < rEnd) {
+        const size_t off = ((size_t)(r0 + i) * (size_t)tiles + (size_t)t) * 128u + (size_t)c8;
+        qv4[i] = __ldg(reinterpret_cast<const uint4*>(seerQ + off));
+        kv4[i] = __ldg(reinterpret_cast<const uint4*>(seerK + off));
+      }
+    }
+    float sq[8], sk[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) { sq[e] = 0.f; sk[e] = 0.f; }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      if (r0 + i < rEnd) {
+        const half* qh = reinterpret_cast<const half*>(&qv4[i]);
+        const half* kh = reinterpret_cast<const half*>(&kv4[i]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const float qv = __half2float(qh[e]);
+          const float kv = __half2float(kh[e]);
+          if (!isfinite(qv) || !isfinite(kv)) { badInput = true; }
+          sq[e] += qv; sk[e] += kv;
+        }
+      }
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      sQ[t][c8 + e] = __float2half_rn(sq[e] * invR);
+      sK[t][c8 + e] = __float2half_rn(sk[e] * invR);
+    }
+  }
+#else
   const int total = tiles * 128;
   for (int idx = tid; idx < total; idx += 256) {
     const int t = idx >> 7, c = idx & 127;
@@ -467,6 +508,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     sQ[t][c] = __float2half_rn(sq * invR);
     sK[t][c] = __float2half_rn(sk * invR);
   }
+#endif
   const bool denseGroup = __syncthreads_or(badInput) != 0;
   const int h = warp >> 1, wSub = warp & 1;
   uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
