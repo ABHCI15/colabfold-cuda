@@ -4,6 +4,7 @@
 #pragma once
 #include "q16bytes.h"
 #include "sparsegrid80.h"
+#include "tribg16.h"
 #include "grid_chunks.h"
 #if LF_O16_BYTES == 2
 #include "o16bprobe.h"
@@ -4349,6 +4350,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
       }
 #endif
+#if LF_TRIBG16 && defined(LF_AF3_MAIN_TU)
+      if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          tribg16::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+        perRow += tribg16::bytesPerRow(n);
+        if (tribg16::fixedBytes(n) > spFixed) spFixed = tribg16::fixedBytes(n);
+      }
+#endif
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16) + spFixed)));
       // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where
@@ -4363,7 +4372,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         static const bool chainAll = true;
         if ((chainAll || (last >= 64 && last * n >= (size_t)h90Min() * h90Min())) &&
             ((!outBias && !gateBias) || gridbias90::enabled() || grid128_80::allowBiasChain() || pairfuse80::allowBiasChain()) &&
-            lever("grid.chain", bytes, {qkvgScratch, "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"}))
+            lever("grid.chain", bytes, {qkvgScratch, "grid.gathered", "grid.sp.meta", "grid.sp.pbsel"
+#if LF_TRIBG16
+                  , "grid.tribg16"
+#endif
+            }))
           R = n;
       }
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
@@ -4855,6 +4868,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           sparsegrid80::launch(qkvgOut, bias, stride, gathered, n, rows, scale, spMeta, spBias,
                                LF_SPARSE_GRID80_QB16 ? fl90::pvOvfDev() : nullptr, STREAM);
           CK(cudaGetLastError());
+        }
+#endif
+#if LF_TRIBG16 && defined(LF_AF3_MAIN_TU)
+        else if (lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
+#if LF_GATE_OUT_SM12
+                 && !go12::GATE_OUT12.in
+#endif
+                 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !mg::splitting(pair) &&
+                 tribg16::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+          char* tbWork = scratch<char>("grid.tribg16", tribg16::workspaceBytes(n, rows));
+          if (tribg16::launch(qkvgOut, bias, stride, gathered, n, r0, rows, scale, tbWork, STREAM)) {
+            CK(cudaGetLastError());
+          } else {
+            flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+          }
         }
 #endif
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
