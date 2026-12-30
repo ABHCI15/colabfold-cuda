@@ -141,6 +141,40 @@ class Af2GateTests(unittest.TestCase):
             self.assertEqual(baseline.read_text(encoding="utf-8"), original)
             self.assertFalse(Path(str(baseline) + ".part").exists())
 
+    def test_multi_arm_times_out_when_only_one_lane_replies(self):
+        import served
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            for name in ("6mrr", "5caj-seq-model3"):
+                (Path(tmp) / f"{name}.pdb").touch()
+            root = Path(tmp) / "multi"
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+
+            def start(cmd, stdout, **kwargs):
+                stdout.write("lane0: serving \nlane1: serving \n")
+                stdout.flush()
+                (root / "jobs-0/000.done").write_text("0\n")
+                (root / "6mrr.pdb").touch()
+                return proc
+
+            def compare(*args):
+                clock.return_value = 10  # The first lane used the shared budget.
+                return 0.0, 0.0
+
+            with mock.patch.object(served, "weights", return_value=["weights"]), \
+                 mock.patch.object(served, "compare", side_effect=compare), \
+                 mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                 mock.patch.object(subprocess, "Popen", side_effect=start), \
+                 mock.patch("time.monotonic", return_value=0) as clock, \
+                 mock.patch("time.sleep", side_effect=AssertionError("waited past deadline")):
+                problems = self.gate.multi_arm(job_timeout=10)
+            self.assertIn("5caj-seq-model3", problems[0])
+            self.assertIn("timeout", problems[0])
+            for lane in ("jobs-0", "jobs-1"):
+                self.assertTrue((root / lane / "~quit.job").exists())
+
     def test_multi_arm_startup_timeout_reaps_server(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp

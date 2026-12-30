@@ -151,7 +151,7 @@ def _read_text(path):
         return f.read()
 
 
-def multi_arm(startup_timeout=300):
+def multi_arm(startup_timeout=300, job_timeout=1800):
     """cf-af2 --multi as python/localfold/worker.py's "All 5" starts it (a lane a model: "-", its weights, --warm, its own
     --serve), with two lanes: model 1 folds 6mrr and model 3 5caj-seq-model3 at the same time, each held to its cold
     fold (the folds arm's PDB); then a --multi whose second lane cannot start must END (a lane that died used to
@@ -195,11 +195,14 @@ def multi_arm(startup_timeout=300):
                     f.write("\n".join([os.path.join(root, name), f"--out={os.path.join(root, name + '.pdb')}",
                                        *[x for x in fold if not x.startswith("--model=")]]) + "\n")
                 os.rename(job + ".tmp", job + ".job")
+            deadline = time.monotonic() + job_timeout  # Both lanes are already running.
             for k, (model, name) in enumerate(lanes):
                 job = os.path.join(root, f"jobs-{k}", "000")
                 while not os.path.exists(job + ".done"):
                     if proc.poll() is not None:
                         return problems + [f"cf-af2 --multi died folding {name}: {_read_text(log_path)[-400:]}"]
+                    if time.monotonic() >= deadline:
+                        return problems + [f"--multi {model} {name}: job timeout after {job_timeout}s"]
                     time.sleep(0.01)
                 raw_code = _read_text(job + ".done")
                 try:
