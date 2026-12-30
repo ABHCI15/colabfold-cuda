@@ -1007,7 +1007,8 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
 #if LF_GOUT_IF2_SM12
-                       || (m == "intellifold2" && approxAllowed(2) && lfmath::allowApprox())
+                       // The ordinary MXFP8 output also runs on sm_121, where the IF2 stack is absent.
+                       || (m == "intellifold2" && ccOf() == 120 && approxAllowed(2) && lfmath::allowApprox())
 #endif
                        ;
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
