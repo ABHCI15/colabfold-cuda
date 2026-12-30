@@ -870,12 +870,19 @@ inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vecto
   if (dx && maxLiveAtom >= dxAtoms) {
     throw std::invalid_argument("px::loss: gradient buffer dx is too small for live bond atoms");
   }
+  const double sw2 = scale * wt * 2;
+  const bool sw2Finite = std::isfinite(sw2);
   for (const auto& lp : livePairs) {
     v.mean += lp.e * lp.e / live;
     if (dx && lp.dp > 0)
       for (int q = 0; q < 3; ++q) {
-        const double g = scale * wt * 2 * lp.e / live * lp.d[q] / lp.dp;
-        (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        if (sw2Finite) {
+          const double g = sw2 * lp.e / live * lp.d[q] / lp.dp;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        } else if (lp.e != 0.0 && lp.d[q] != 0.0) {
+          const double g = (scale * (2.0 * lp.e / live) * (lp.d[q] / lp.dp)) * wt;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        }
       }
   }
   v.weighted = wt * v.mean;

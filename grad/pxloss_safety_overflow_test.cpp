@@ -82,5 +82,21 @@ int main() {
     }, "short L.exists must throw");
   }
   std::printf("PASS px::frames bounds\n");
+
+  // 2. px::loss() finite valid inputs with huge wt (~1e308) must not write NaN into zero-axis dx
+  {
+    const px::Bonds b = {{0, 1}};
+    const std::vector<double> x = {2.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> xt = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> gm = {1.0, 1.0};
+    std::vector<double> dx(6, 0.0);
+    const auto v = px::loss(b, x, xt, gm, 1e-154, 16.0, 1.0, &dx);
+    require(std::isfinite(v.mean) && v.mean == 1.0, "v.mean == 1.0");
+    require(!std::isnan(dx[1]) && !std::isnan(dx[2]) && !std::isnan(dx[4]) && !std::isnan(dx[5]),
+            "zero-axis gradients must stay 0.0, not NaN (+Inf * 0.0)");
+    require(dx[1] == 0.0 && dx[2] == 0.0 && dx[4] == 0.0 && dx[5] == 0.0,
+            "zero-axis gradients must be exact 0.0");
+  }
+  std::printf("PASS px::loss overflow-free zero-axis gradients\n");
   return 0;
 }
