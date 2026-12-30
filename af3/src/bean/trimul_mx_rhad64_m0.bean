@@ -6,9 +6,10 @@
 //   - Stated mathematical domain below assumes finite SA, SB with finite squared/product
 //     reductions ||SA[c]||_2 * ||SB[c]||_2 (computed in double in CUDA).
 //   - On the CUDA path (af3/src/trimul_mx_rhad64.cuh), any channel with nonfinite input
-//     scale or nonfinite reduction (including finite inputs whose sum-of-squares/product
-//     overflows float) is forced live (deadCh[c] = 0) and excluded from max_m so NaN/Inf
-//     always propagates and finite neighbors are never zeroed by an infinite maximum.
+//     scale/alpha, nonfinite reduction (including finite inputs whose sum-of-squares/product
+//     overflows float), or pr * max(1.0, |alpha|) >= 2^105 (Cauchy-Schwarz + 128*128^2 = 2^21
+//     bound guaranteeing unrounded FP32 sum < 2^126) is forced live (deadCh[c] = 0) and excluded
+//     from max_m so NaN/Inf/FP32 overflow always propagates and finite neighbors are never zeroed.
 //   - Because scale-norm product is an upper bound (not exact output norm), M0 skips are
 //     approximate; the product ||SA[c]||_2 * ||SB[c]||_2 is invariant under reciprocal
 //     rescaling (SA/s, SB*s) of the two operands.

@@ -354,13 +354,14 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
 // 2-stage coalesced BK=128 scale-norm approximate dead-channel classifier (100% CUDA-Graph & NaN/overflow-safe!):
 // Stage 1: <<<C, 256>>> reduces per-channel ||SA[c]||_2, ||SB[c]||_2 across all SMs.
 // Uses reciprocal-rescaling-invariant product ||SA[c]||_2 * ||SB[c]||_2 (via double/finite check)
-// and excludes any channel with nonfinite input OR nonfinite squared/product reduction from both
-// skipping and max computation (PLUMB #1690 review!).
+// and excludes any channel with nonfinite input/alpha, nonfinite squared/product reduction, OR
+// pr * max(1.0, |alpha|) >= 2^105 (Cauchy-Schwarz + 128*128^2 = 2^21 bound leaving unrounded sum < 2^126)
+// from both skipping and max computation (PLUMB #1690 & KITE #8231113939 reviews!).
 // Note: when C <= 32, chunkOf(C, np) == C even for np > 1536, so C <= 32 stays classified up to np <= 6144;
 // for 32 < C <= 128, classification runs up to np <= 1536.
 __global__ void __launch_bounds__(256)
 scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
-                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC) {
+                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha) {
   const int c = (int)blockIdx.x;
   const float* pa = sA + (size_t)c * (size_t)lenPerC;
   const float* pb = sB + (size_t)c * (size_t)lenPerC;
@@ -392,8 +393,11 @@ scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
     const double nA = sqrt(tA);
     const double nB = sqrt(tB);
     const double pr = nA * nB;
+    const double aAbs = fabs((double)alpha);
+    const double aMax = (aAbs > 1.0) ? aAbs : 1.0;
     const float mf = (float)pr;
-    const int bad = (tNF != 0) || !isfinite(tA) || !isfinite(tB) || !isfinite(pr) || !isfinite(mf);
+    const int bad = (tNF != 0) || !isfinite(alpha) || !isfinite(tA) || !isfinite(tB) ||
+                    !isfinite(pr) || !isfinite(mf) || (pr * aMax >= 0x1p105);
     mOut[c] = bad ? 0.f : mf;
     nfOut[c] = (uint8_t)(bad ? 1u : 0u);
   }
@@ -752,7 +756,7 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
     }
 #if LF_TRI_MX_M0
     if (useM0) {
-      scaleNormReduceK<<<(unsigned)cc, 256, 0, stream>>>(dSA, dSB, dNorm, dNF, nk * nPad);
+      scaleNormReduceK<<<(unsigned)cc, 256, 0, stream>>>(dSA, dSB, dNorm, dNF, nk * nPad, alpha);
       scaleNormMarkK<<<1, (unsigned)cc, 0, stream>>>(dNorm, dNF, dDead, cc, m0Thr);
     }
     const dim3 gGrid(nTile * nTile, (unsigned)cc);
