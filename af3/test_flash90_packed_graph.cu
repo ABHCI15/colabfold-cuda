@@ -36,10 +36,12 @@ struct Device {
 };
 
 // Tiles 0..2 and 3..5 have opposite signs. Tile 6 has only one live key.
-// These values are exactly representable after production E4M3 scaling.
+// At n=385 the V scale packs k/16 as k/256. For k=1..3 these are multiples of
+// the E4M3 subnormal step 1/512, and k=4..16 fit its three fraction bits.
 float value(int row, int head, int quarter, int tile) {
   if (tile == tiles - 1) return 4.f;
-  const float magnitude = (1 + 4 * row + head + quarter) * 0.125f;
+  // Distinguish all 16 head/quarter pairs and rotate the codes for the second row.
+  const float magnitude = (1 + (4 * head + quarter + 5 * row) % 16) * 0.0625f;
   return tile < 3 ? magnitude : -magnitude;
 }
 
