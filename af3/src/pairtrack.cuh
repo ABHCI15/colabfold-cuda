@@ -7691,6 +7691,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (PAIR16 && C == 512 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
         mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
         ccOf() == 120 && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        n > 0 && n <= 4096 && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM) &&
         !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && M.has(pre + ".pairAttention1.heads") &&
         !isDeadGridAttention(pre + ".pairAttention1") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
         !M.flag("trunk.dialect.bf16TriAttBias") && !hasW(pre + ".pairAttention1.gatingQueryBias") &&

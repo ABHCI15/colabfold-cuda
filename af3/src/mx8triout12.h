@@ -77,7 +77,7 @@ bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
                  const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                  const half* t2, void* pair,
                  int L, int Lp, RectDesc rm, int K, const RowInDesc& ri,
-                 unsigned* ovf, cudaStream_t stream);
+                 unsigned* ovf, cudaStream_t stream, cudaError_t* launchErr = nullptr);
 #endif
 
 void launch(int C, bool use8W,

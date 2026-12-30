@@ -1123,10 +1123,11 @@ static bool prepKernel() {
 
 bool ready() {
   cudaFuncAttributes p{};
-  if (cudaFuncGetAttributes(&p, mx8to12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+  if (cudaFuncGetAttributes(&p, mx8to12ProbeK) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) return false;
   if (!resolveTmaEncoder()) return false;
   const bool baseOk = prepKernel<256, 4, 3>() &&
                       prepKernel<320, 4, 2>() &&
@@ -1137,17 +1138,24 @@ bool ready() {
                       prepKernel<512, 8, 1>();
 #if LF_TRIOUT_ROWIN_SM12
   int dev = 0;
-  const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
-  if (!devOk) (void)cudaGetLastError();
+  bool devOk = false;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+  } else if (dev >= 0 && dev < 64) {
+    devOk = true;
+  }
   bool rowOk = false;
   if (baseOk && devOk) {
     cudaFuncAttributes a{};
     auto k = mx8TriOut1PRowInK<512, 8, 1>;
-    if (cudaFuncGetAttributes(&a, k) == cudaSuccess && a.binaryVersion >= 120 &&
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes(512)) == cudaSuccess) {
-      rowOk = true;
-    } else {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
+    } else if (a.binaryVersion >= 120) {
+      if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes(512)) == cudaSuccess) {
+        rowOk = true;
+      } else {
+        (void)cudaGetLastError();
+      }
     }
   }
   if (devOk) g_rowInReady[dev].store(rowOk ? 2 : 1, std::memory_order_release);
@@ -1228,12 +1236,14 @@ bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
                  const B16* prod, const float* cnScale, const float* cnOffset,
                  const half* t2, void* pair,
                  int L, int Lp, RectDesc rm, int K, const RowInDesc& ri,
-                 unsigned* ovf, cudaStream_t stream) {
+                 unsigned* ovf, cudaStream_t stream, cudaError_t* launchErr) {
+  if (launchErr) *launchErr = cudaSuccess;
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (dev < 0 || dev >= 64) return false;
   if (g_rowInReady[dev].load(std::memory_order_acquire) != 2 || !tmW || !sfW || !prod || !t2 || !pair ||
       K != 512 || rm.J || L <= 0 || Lp < L ||
       !ri.lnScale || !ri.lnOffset || ri.n != L || ri.nPad < ri.n ||
@@ -1245,7 +1255,12 @@ bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
   mx8TriOut1PRowInK<512, 8, 1><<<grid, 256, smemBytes(512), stream>>>(
       *tmW, sfW, prod, cnScale, cnOffset, t2, reinterpret_cast<P16*>(pair),
       L, Lp, rm, K, ri, makeTriOutFd((uint32_t)L), makeTriOutFd((uint32_t)ri.rChunk), ovf);
-  return cudaGetLastError() == cudaSuccess;
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    if (launchErr) *launchErr = err;
+    return false;
+  }
+  return true;
 }
 #endif
 
