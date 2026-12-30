@@ -11,9 +11,12 @@ cd "$(dirname "$0")/.."
 usage() { echo "usage: dev/check_cpp.sh [check|--faster|pull|push]" >&2; exit 2; }
 [ "$#" -le 1 ] || usage
 case "${1:-check}" in
-  pull) git -C cpp fetch -q origin main && git -C cpp checkout -q --detach FETCH_HEAD && git add cpp
+  pull) git -C cpp fetch -q origin refs/heads/main
+        git -C cpp checkout -q --detach FETCH_HEAD
+        git add cpp
         echo "cpp/ now at colabfold-cpp's main ($(git -C cpp rev-parse --short HEAD)); commit the pin"; exit 0 ;;
-  push) git -C cpp push origin HEAD:main && git add cpp
+  push) git -C cpp push origin HEAD:main
+        git add cpp
         echo "pushed cpp/ $(git -C cpp rev-parse --short HEAD) to colabfold-cpp's main; commit the pin, then pull in the other port"; exit 0 ;;
   check) branch=main ;;
   --faster) branch=faster ;;
@@ -23,7 +26,8 @@ pin=$(git rev-parse HEAD:cpp); have=$(git -C cpp rev-parse HEAD)
 git -C cpp fetch -q origin "refs/heads/$branch"; tip=$(git -C cpp rev-parse FETCH_HEAD)
 bad=0
 [ "$have" = "$pin" ] || { echo "cpp/ is checked out at $(git -C cpp rev-parse --short HEAD), the port pins ${pin:0:7} (git submodule update, or commit the new pin)" >&2; bad=1; }
-[ -z "$(git -C cpp status --porcelain --untracked-files=no)" ] || { echo "cpp/ has uncommitted changes" >&2; bad=1; }
+changes=$(git -C cpp status --porcelain --untracked-files=no)
+[ -z "$changes" ] || { echo "cpp/ has uncommitted changes" >&2; bad=1; }
 [ "$pin" = "$tip" ] || { echo "the pin ${pin:0:7} is not colabfold-cpp's $branch ${tip:0:7}" >&2; bad=1; }
 [ $bad = 0 ] && echo "cpp/ pins colabfold-cpp's $branch (${tip:0:7})"
 exit $bad
