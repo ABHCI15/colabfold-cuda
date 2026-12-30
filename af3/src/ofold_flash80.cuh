@@ -64,6 +64,12 @@
 #ifndef LF_OFOLD_FLASH80_W6_RR2
 #define LF_OFOLD_FLASH80_W6_RR2 1
 #endif
+#ifndef LF_OFOLD_FLASH80_W6_RR2_1CTA
+#define LF_OFOLD_FLASH80_W6_RR2_1CTA 0
+#endif
+#if LF_OFOLD_FLASH80_W6_RR2_1CTA < 0 || LF_OFOLD_FLASH80_W6_RR2_1CTA > 1
+#error "LF_OFOLD_FLASH80_W6_RR2_1CTA must be 0 or 1"
+#endif
 #ifndef LF_OFOLD_FLASH80_W6_CERT
 #define LF_OFOLD_FLASH80_W6_CERT 0
 #endif
@@ -7206,7 +7212,7 @@ inline bool readyW6RR2() {
   if (state != 0) return state > 0;
   if (capturingNow()) return false;
   if (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-      (size_t)perSm < (size_t)2 * 65536u) {
+      (size_t)perSm < (size_t)(LF_OFOLD_FLASH80_W6_RR2_1CTA ? 1 : 2) * 65536u) {
     cudaGetLastError();
     state = -1;
     return false;
@@ -7256,7 +7262,7 @@ inline bool readyW6RR2() {
   int dev = 0, perSm = 0;
   if (cudaGetDevice(&dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-      (size_t)perSm < (size_t)2 * 65536u) {
+      (size_t)perSm < (size_t)(LF_OFOLD_FLASH80_W6_RR2_1CTA ? 1 : 2) * 65536u) {
     cudaGetLastError();
     state = 0;
     return false;
