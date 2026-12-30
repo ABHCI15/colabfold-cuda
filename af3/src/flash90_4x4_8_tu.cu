@@ -14,6 +14,15 @@
 #define LF_FL8_PAIR8_CYCLE 0
 #endif
 
+// Like LF_FL16_PAIR8_R1_WIDE, select the other last-key widths for the
+// dense gated 4m+1 schedule (bit 0: 16, bit 1: 48, bit 2: 64).
+#ifndef LF_FL8_PAIR8_R1_WIDE
+#define LF_FL8_PAIR8_R1_WIDE 0
+#endif
+#if LF_FL8_PAIR8_R1_WIDE < 0 || LF_FL8_PAIR8_R1_WIDE > 7
+#error "LF_FL8_PAIR8_R1_WIDE is a mask in 0..7"
+#endif
+
 // Dense PAIR8 only. Rotate 11-item groups on grids divisible by 11.
 #ifndef LF_FL8_DENSE_ROT11
 #define LF_FL8_DENSE_ROT11 0
@@ -4875,7 +4884,10 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
                        (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
-  const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && (LAST == 32) && ((qt1 & 3) == 1) && qt1 >= 9 && (useV8tPack || !useApprox);
+  constexpr int r1Bit = LAST == 16 ? 1 : LAST == 48 ? 2 : LAST == 64 ? 4 : 0;
+  constexpr bool extraR1 = LF_FL8_4X4_OPT && LF_FL_PAIR8_R1 && (LF_FL8_PAIR8_R1_WIDE & r1Bit);
+  const bool r1Width = LAST == 32 || (extraR1 && useV8tPack && p.gate8 && !p.spBuf && p.rows == p.n);
+  const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && r1Width && ((qt1 & 3) == 1) && qt1 >= 9 && (useV8tPack || !useApprox);
   const bool usePair8Shape = (fl8Pair8 > 0) && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && useV8tPack && (useQwg8 || p.gate8 || fl8Pair8 >= 2 || qt1 == 10 || p8Rem1);
   const bool usePair8_8d = usePair8Shape && !useApprox && !useV8t && (qt1 >= 14 || p8Rem1 || ((LF_FL_PAIR8_R1 != 0) && qt1 >= 10));
@@ -4940,6 +4952,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
           return;
         }
 #endif
+        if constexpr (extraR1) {
+          // A triple per four rows, then the final pair shared by eight rows.
+          // PAIR8=1 below has no triple, and needs its own attribute setup.
+          if (usePair8 && p8Rem1) {
+            static thread_local bool readyR1 = false;
+            launch(fl8HotK<F8x4<LAST, E5, RH, true, false, 2, F1, true, false, false, 2, true>>(), gridP8, SMEM8T_P8, readyR1);
+            return;
+          }
+        }
         if (usePair8)      launch(fl8HotK<F8x4<LAST, E5, RH, true, false, 2, F1, true, false, false, P8_M, true>>(), gridP8, SMEM8T_P8, r6);
         else if (st.on)    launch(fl8HotK<F8x4<LAST, E5, RH, true, true, 2, F1, true, false, false, 0, true>>(), grid, SMEM8T, r7);
         else               launch(fl8HotK<F8x4<LAST, E5, RH, true, false, 2, F1, true, false, false, 0, true>>(), grid, SMEM8T, r8);
