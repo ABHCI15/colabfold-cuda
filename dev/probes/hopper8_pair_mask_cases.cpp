@@ -118,6 +118,21 @@ void checkFloor(unsigned tag) {
       checkWord(three, three);
     }
   }
+  if (tag == JointGroups::TAG) return;  // Compact words already describe the whole item.
+  constexpr int tiles = 18, pairQt = tiles - 2, quadQt = pairQt - 4;
+  table.header[2] = tiles;
+  const Params paired{table.header, 8};
+  auto& lo = table.words[0][0];
+  // The quad reaches three keys across query words. The pair reaches three across row groups.
+  lo[quadQt] = bit(3);
+  lo[quadQt + 1] = bit(4);
+  lo[quadQt + 2] = bit(5);
+  lo[pairQt] = bit(3);
+  lo[pairQt + 1] = bit(4);
+  table.words[1][0][pairQt] = bit(5);
+  const uint64_t three = bit(3) | bit(4) | bit(5);
+  expect(read<1>(paired, tiles, 0, 0, quadQt, false, false), three, tiles * 64, 0, 0, quadQt);
+  expect(read<1>(paired, tiles, 0, 0, pairQt, false, true), three, tiles * 64, 0, 0, pairQt);
 }
 }  // namespace
 
