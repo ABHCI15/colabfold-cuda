@@ -105,7 +105,7 @@ inline void releaseSeer16() {
   if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; }
   mw = {};
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
   auto& md = seer::metaDevD64();
   if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; }
   md = {};
@@ -130,7 +130,7 @@ inline bool prepareSeer16Wide(int n) {
   return true;
 }
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 inline bool prepareSeerD64(int n) {
   auto& m = seer::metaDevD64();
   if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
@@ -3361,6 +3361,14 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = d16PvOvf();
 #else
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+#endif
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+        if (p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+            seer::launchD64Pack8JointSelector(reinterpret_cast<const uint8_t*>(qkvg), GATE_OUT.kvPack,
+                                              bias, n, stride, heads, seer::QK_LOGIT_CORR, STREAM)) {
+          p.spBuf = seer::metaDevD64().spBuf64;
+          p.spPrebuilt = true;
+        }
 #endif
         launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;

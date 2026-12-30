@@ -98,6 +98,30 @@
 #if LF_FL64_SEER_JOINT && !LF_FL64_SEER
 #error "LF_FL64_SEER_JOINT requires LF_FL64_SEER=1"
 #endif
+#ifndef LF_FL64_SEER8
+#define LF_FL64_SEER8 0              // 1: fresh-every-call joint sparse packed-key 8-bit D=64 (Chai-1 d64v8, --approx=2 only)
+#endif
+#ifndef LF_FL64_SEER8_MIN_N
+#define LF_FL64_SEER8_MIN_N 961      // length floor for packed-key 8-bit Chai-1
+#endif
+#ifndef LF_FL64_SEER8_JOINT_F
+#define LF_FL64_SEER8_JOINT_F 70     // 8-bit D=64 cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL64_SEER8_JOINT_T
+#define LF_FL64_SEER8_JOINT_T 75     // 8-bit D=64 marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL64_SEER8_JOINT_MAX_K
+#define LF_FL64_SEER8_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL64_SEER8_JOINT_MIN_K
+#define LF_FL64_SEER8_JOINT_MIN_K 3
+#endif
+#ifndef LF_FL64_SEER8_STRIDE
+#define LF_FL64_SEER8_STRIDE 4
+#endif
+#ifndef LF_FL64_SEER8_SCAN
+#define LF_FL64_SEER8_SCAN 0         // 0: scan sampled tokens (stride) in packed 8-bit D=64 selector; 1: scan all tokens
+#endif
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0  // #1355, B200
 #endif
@@ -154,7 +178,7 @@
 #ifndef LF_FL_SEER_WIDE_JOINT_MIN_K
 #define LF_FL_SEER_WIDE_JOINT_MIN_K 3
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
 #if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
 #error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
 #endif
@@ -463,6 +487,11 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
                              int stride, int heads, int topK, uint64_t chainFloor,
                              bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
+#if LF_FL64_SEER8 != 0
+void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                   int n, int stride, int heads, uint64_t chainFloor,
+                                   float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 
 inline void ckCuda(cudaError_t e) {
@@ -568,7 +597,7 @@ inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int str
   return true;
 }
 #endif
-#if LF_FL16_SEER_WIDE || LF_FL64_SEER
+#if LF_FL16_SEER_WIDE || LF_FL64_SEER || LF_FL64_SEER8
 // The host launchers live in the D32 and D16/64 units. Only AF3 owns
 // the allocator. Other programs leave the callback empty and run dense.
 template<class Meta>
@@ -611,7 +640,7 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   return true;
 }
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 struct MetaBufD64 {
   float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4][MAX_TILES16] u64 (<= 2.1 MiB)
@@ -625,6 +654,7 @@ inline MetaBufD64& metaDevD64() {
   static LF_TLS MetaBufD64 m{};
   return m;
 }
+#if LF_FL64_SEER != 0
 inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                   int stride, int heads, bool f8, float qScale, cudaStream_t stream,
                                   int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
@@ -639,6 +669,22 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
   m.biasReady = m.used = true;
   return true;
 }
+#endif
+#if LF_FL64_SEER8 != 0
+inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                        int n, int stride, int heads, float qScale, cudaStream_t stream,
+                                        int minN = LF_FL64_SEER8_MIN_N) {
+  auto& m = metaDevD64();
+  const int rg4 = (n + 3) / 4;
+  if (!q8 || !kvPack || !bias || heads != SELECTOR_HEADS ||
+      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+  launchD64Pack8JointSelectorTU(q8, kvPack, bias, n, stride, heads, FL16_CHAIN_FLOOR_MASK,
+                                qScale, m.bMax, m.spBuf64, stream);
+  m.biasReady = m.used = true;
+  return true;
+}
+#endif
 #endif
 #endif
 #endif
