@@ -122,6 +122,95 @@ __global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, 
   const float v = O[((size_t)i * K + h) * ((size_t)T * K) + (size_t)j * K + k];
   out[t] = count ? v / (count[(size_t)i * T + j] + eps) : v;
 }
+#ifndef LF_OFOLD_OPM_MX8_FUSE
+#define LF_OFOLD_OPM_MX8_FUSE 0
+#endif
+#if LF_OFOLD_OPM_MX8_FUSE < 0 || LF_OFOLD_OPM_MX8_FUSE > 1
+#error "LF_OFOLD_OPM_MX8_FUSE must be 0 or 1"
+#endif
+
+#if LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+// Bit-exact match to opmRearrange32K + dmx8::quantRowHalfVec8ToMx8K (K=32, K*K=1024, nKb=32, 128x4 ue8m0).
+// One CTA (128 threads = 4 warps) processes one (i, j) pair (32 h-rows x 32 k-cols = 32 MX8 blocks).
+__global__ void __launch_bounds__(128)
+opmRearrange32ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
+                     const float4* __restrict__ O, int nPairs, int T,
+                     const float* __restrict__ count, float eps) {
+  const int pair = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  if (pair >= nPairs) {
+    if (tid < 32) Sc[dmx8::sfOff128x4(pair, tid, 32)] = 0u;
+    return;
+  }
+  const int i = pair / T, j = pair - i * T;
+  const int h = tid >> 2;
+  const int sub = tid & 3;
+  const float d = count[pair] + eps;
+  const size_t baseO = ((size_t)(i * 32 + h) * (size_t)T + (size_t)j) * 8u + (size_t)(sub * 2);
+  const float4 v0 = O[baseO + 0];
+  const float4 v1 = O[baseO + 1];
+  half2 hp[4];
+  hp[0] = __float22half2_rn(make_float2(v0.x / d, v0.y / d));
+  hp[1] = __float22half2_rn(make_float2(v0.z / d, v0.w / d));
+  hp[2] = __float22half2_rn(make_float2(v1.x / d, v1.y / d));
+  hp[3] = __float22half2_rn(make_float2(v1.z / d, v1.w / d));
+  uint32_t m16 = 0u;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint32_t u = *reinterpret_cast<const uint32_t*>(&hp[q]);
+    m16 = max(m16, max(u & 0x7fffu, (u >> 16) & 0x7fffu));
+  }
+  m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 1));
+  m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 2));
+  const uint32_t code = (m16 >= 0x7c00u) ? 0xFFu : dmx8::ue8m0Of(__half2float(*reinterpret_cast<const __half*>(&m16)));
+  const float inv = dmx8::ue8m0Inv(code);
+  uint2 qo;
+  if (code >= 1u && code <= 253u) {
+    uint32_t ww[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const float2 f0 = __half22float2(hp[2 * q]), f1 = __half22float2(hp[2 * q + 1]);
+      __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv, f0.y * inv));
+      __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv, f1.y * inv));
+      ww[q] = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
+    }
+    qo = make_uint2(ww[0], ww[1]);
+  } else {
+    qo.x = qo.y = (code == 0xFFu) ? 0x7f7f7f7fu : 0u;
+  }
+  reinterpret_cast<uint2*>(Q + (size_t)pair * 1024u)[tid] = qo;
+  if (sub == 0) Sc[dmx8::sfOff128x4(pair, h, 32)] = (uint8_t)code;
+}
+
+// Bit-exact vectorized C=512 BF16 opmFinishMean (1 warp/row, uint4 BF16 z, float4 y/bias, 0 int div/mod).
+__global__ void __launch_bounds__(128)
+opmFinishMeanVec512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ y,
+                     const float* __restrict__ bias, const float* __restrict__ count, size_t P, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (r >= P) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const float d = count[r] + eps;
+  uint4* __restrict__ zr = reinterpret_cast<uint4*>(z + r * 512u);
+  const float4* __restrict__ yr = reinterpret_cast<const float4*>(y + r * 512u);
+  const float4* __restrict__ br = reinterpret_cast<const float4*>(bias);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int idx = k * 32 + lane;
+    uint4 zu = zr[idx];
+    __nv_bfloat162* zb = reinterpret_cast<__nv_bfloat162*>(&zu);
+    const float4 y0 = yr[idx * 2 + 0], y1 = yr[idx * 2 + 1];
+    const float4 b0 = br[idx * 2 + 0], b1 = br[idx * 2 + 1];
+    const float2 f0 = __bfloat1622float2(zb[0]), f1 = __bfloat1622float2(zb[1]);
+    const float2 f2 = __bfloat1622float2(zb[2]), f3 = __bfloat1622float2(zb[3]);
+    zb[0] = __float22bfloat162_rn(make_float2(f0.x + y0.x + b0.x / d, f0.y + y0.y + b0.y / d));
+    zb[1] = __float22bfloat162_rn(make_float2(f1.x + y0.z + b0.z / d, f1.y + y0.w + b0.w / d));
+    zb[2] = __float22bfloat162_rn(make_float2(f2.x + y1.x + b1.x / d, f2.y + y1.y + b1.y / d));
+    zb[3] = __float22bfloat162_rn(make_float2(f3.x + y1.z + b1.z / d, f3.y + y1.w + b1.w / d));
+    zr[idx] = zu;
+  }
+}
+#endif  // LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8
+
 // z[i, j] += y[i, j] + bias / (count[i, j] + eps): the default path's finish, its sum divided before the projection
 template <class PT>
 __global__ void opmFinishMeanK(PT* z, const float* y, const float* bias, const float* count, size_t P, int C, float eps) {
@@ -220,10 +309,40 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
         if (!(useOpmMx8 && mx8lt::opmGemmTN(lH, O, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp)))
 #endif
           lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
-        lin80::opmRearrangeToHalf(outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
-        lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
+#if LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        bool didOpmFuse = false;
+        const size_t nPairs = (size_t)n * (size_t)T;
+        if (K == 32 && nPairs >= 256u && nPairs <= (size_t)INT_MAX && (Cz & 15) == 0 &&
+            (double)Cz * (double)nPairs * 1024.0 >= 1.0e9 &&
+            (((uintptr_t)O | (uintptr_t)wO.h | (uintptr_t)y) & 15u) == 0 &&
+            count && !dmx8::skip() && dmx8::st().ready()) {
+          const size_t padPairs = (nPairs + 127u) & ~size_t(127u);
+          dmx8::TmpGuard<uint8_t> oQ(padPairs * 1024u);
+          dmx8::TmpGuard<uint8_t> oSc(dmx8::sfSize((int)nPairs, 1024));
+          if (oQ && oSc) {
+            opmRearrange32ToMx8K<<<(unsigned)padPairs, 128, 0, STREAM>>>(
+                oQ.get(), oSc.get(), reinterpret_cast<const float4*>(O), (int)nPairs, T, count + (size_t)i0 * (size_t)T, 1e-3f);
+            didOpmFuse = dmx8::gemmPreQuantX(oQ.get(), oSc.get(), wO.h, y, nPairs, 1024, Cz, CUDA_R_32F);
+          }
+        }
+        if (!didOpmFuse)
+#endif
+        {
+          lin80::opmRearrangeToHalf(outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
+          lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
+        }
+        const float* opmBias = p("output_projection/bias");
+#if LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+          if (Cz == 512 && count && opmBias && (((uintptr_t)(z + (size_t)i0 * (size_t)T * 512u) | (uintptr_t)y | (uintptr_t)opmBias) & 15u) == 0) {
+            opmFinishMeanVec512K<<<blocks((size_t)n * (size_t)T * 32u, 128), 128, 0, STREAM>>>(
+                z + (size_t)i0 * (size_t)T * 512u, y, opmBias, count + (size_t)i0 * (size_t)T, (size_t)n * (size_t)T, 1e-3f);
+            continue;
+          }
+        }
+#endif
         opmFinishMeanK<<<blocks((size_t)n * (size_t)T * (size_t)Cz), 256, 0, STREAM>>>(
-            z + (size_t)i0 * (size_t)T * (size_t)Cz, y, p("output_projection/bias"),
+            z + (size_t)i0 * (size_t)T * (size_t)Cz, y, opmBias,
             count + (size_t)i0 * (size_t)T, (size_t)n * (size_t)T, Cz, 1e-3f);
       }
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
