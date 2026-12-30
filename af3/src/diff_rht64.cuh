@@ -689,7 +689,7 @@ inline bool ensureSmem(bool allowSet = false) {
         cudaFuncGetAttributes(&a[4], diffRht64KFull_Swiglu3_128x96K) == cudaSuccess) {
       ok = true;
       for (int i = 0; i < 5; ++i) {
-        if (a[i].binaryVersion != 89 || a[i].ptxVersion < 89 || a[i].numRegs <= 4) ok = false;
+        if ((a[i].binaryVersion != 0 && a[i].binaryVersion < 80) || a[i].ptxVersion < 80 || a[i].numRegs <= 4) ok = false;
       }
     } else {
       cudaGetLastError();
@@ -726,12 +726,14 @@ inline void launchPackW(const half* W, int8_t* W8, float* WSc, int K, int N, int
 #endif
   packWeightRht64_128K<<<(unsigned)((N + 7) / 8), 256, 0, stream>>>(W, W8, WSc, K, N, swigluMode == 1, I);
 }
+#if LF_DIFF_I8_RHT64_KFULL
 inline void launchSwiglu3(const int8_t* A, const float* ASc, const int8_t* B, const float* BSc,
                           half* Out, int rows, int K, int N, int I, cudaStream_t stream = 0) {
   if (!ensureSmem(false)) return;
   const dim3 grid((unsigned)(N / 96), (unsigned)((rows + 127) / 128));
   diffRht64KFull_Swiglu3_128x96K<<<grid, 256, SMEM_GEMM_SW3_ST3, stream>>>(A, ASc, B, BSc, Out, rows, K, N, I);
 }
+#endif
 template <bool SWIGLU2 = false>
 inline void launchGemm(const int8_t* A, const float* ASc, const int8_t* B, const float* BSc,
                        half* Out, int rows, int K, int N, int ldy = 0, float alpha = 1.f, cudaStream_t stream = 0) {

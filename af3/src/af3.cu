@@ -608,7 +608,7 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8 || LF_DIFF_I8_RHT64
     constexpr bool countSlabs = true;
 #elif LF_TRANS_WIDE_ADA
     const bool countSlabs = trans_wide_ada::enabled();
