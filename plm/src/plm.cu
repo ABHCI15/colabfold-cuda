@@ -347,12 +347,12 @@ static int run(int argc, char** argv) {
   esm2::PersistW16Scope weightCache(esm2Model);
 #if LF_PLM_ESMC_SLAB_DIRECT
   const int slabHeads = width / 64;
-  const bool fp8SlabOk = !esm2Model && !exact && !encoder && !graph && !proc().noFp8 &&
+  const bool fp8SlabOk = batchTokens > 0 && !esm2Model && !exact && !encoder && !graph && !proc().noFp8 &&
                          (width == 960 || width == 1152 || width == 2560) &&
                          towerFp8Possible() &&
                          towerFp8Decide(layers, width, ffn, layer < layers ? layer : -1) &&
                          TOWER_FP8 == 1;
-  const bool useSlab = batchTokens > 0 && fp8SlabOk &&
+  const bool useSlab = fp8SlabOk &&
                        esmcChainFlashReady((size_t)batchTokens, slabHeads, width);
   double computeMs = 0.0, ioMs = 0.0;
   int slabCount = 0, soloCount = 0;
@@ -377,7 +377,14 @@ static int run(int argc, char** argv) {
     int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;
+    bool statsActive = false;
     auto save = [&](int k, const float* x) {
+      if (statsActive) {
+        CK(cudaEventRecord(evE, STREAM));
+        CK(cudaEventSynchronize(evE));
+        float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
+        computeMs += ms;
+      }
       auto t0 = std::chrono::steady_clock::now();
       if (hostOut) {
         CK(cudaMemcpyAsync(hostOut, x, count * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
@@ -388,6 +395,7 @@ static int run(int argc, char** argv) {
         fwrite(rows.data(), sizeof(float), rows.size(), files[k]);
       }
       if (statsOn) ioMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (statsActive) CK(cudaEventRecord(evS, STREAM));
     };
     size_t slot = 0;
     auto earlier = [&](int k, const float* x) {
@@ -406,15 +414,16 @@ static int run(int argc, char** argv) {
         if (k == layer) replay.output = x + width;
       }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
     };
-    if (statsOn) CK(cudaEventRecord(evS, STREAM));
     if (graph && ++replay.consecutive == 2) replay.capture(forward, (wanted.size() - 1) * count);
+    if (statsOn) { CK(cudaEventRecord(evS, STREAM)); statsActive = true; }
     if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
     else forward();
-    if (statsOn) {
+    if (statsActive) {
       CK(cudaEventRecord(evE, STREAM));
       CK(cudaEventSynchronize(evE));
       float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
       computeMs += ms;
+      statsActive = false;
       sampleMem();
     }
     if (replay.earlier)
@@ -533,8 +542,17 @@ static int run(int argc, char** argv) {
     int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
     const size_t count = (size_t)n * width;
+#if LF_PLM_ESMC_SLAB_DIRECT
+    bool statsActive = false;
+#endif
     auto save = [&](int k, const float* x) {
 #if LF_PLM_ESMC_SLAB_DIRECT
+      if (statsActive) {
+        CK(cudaEventRecord(evE, STREAM));
+        CK(cudaEventSynchronize(evE));
+        float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
+        computeMs += ms;
+      }
       auto t0 = std::chrono::steady_clock::now();
 #endif
       if (hostOut) {
@@ -547,6 +565,7 @@ static int run(int argc, char** argv) {
       }
 #if LF_PLM_ESMC_SLAB_DIRECT
       if (statsOn) ioMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (statsActive) CK(cudaEventRecord(evS, STREAM));
 #endif
     };
     // Capture copies before the next block overwrites x. Eager runs download each state immediately.
@@ -574,18 +593,19 @@ static int run(int argc, char** argv) {
         }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/true, /*matchFold=*/true);
       };
       // The first call sizes the scratch buffers and warms the cuBLAS plans.
-#if LF_PLM_ESMC_SLAB_DIRECT
-      if (statsOn) CK(cudaEventRecord(evS, STREAM));
-#endif
       if (graph && ++replay.consecutive == 2) replay.capture(forward, (wanted.size() - 1) * count);
+#if LF_PLM_ESMC_SLAB_DIRECT
+      if (statsOn) { CK(cudaEventRecord(evS, STREAM)); statsActive = true; }
+#endif
       if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
       else forward();
 #if LF_PLM_ESMC_SLAB_DIRECT
-      if (statsOn) {
+      if (statsActive) {
         CK(cudaEventRecord(evE, STREAM));
         CK(cudaEventSynchronize(evE));
         float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
         computeMs += ms;
+        statsActive = false;
         sampleMem();
       }
       ++soloCount;
