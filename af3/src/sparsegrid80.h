@@ -161,6 +161,9 @@
 #ifndef LF_SPARSE_GRID80_ADAPTIVE
 #define LF_SPARSE_GRID80_ADAPTIVE 0
 #endif
+#ifndef LF_SPARSE_GRID80_ADAPT_SKIP_CONF
+#define LF_SPARSE_GRID80_ADAPT_SKIP_CONF 0
+#endif
 #ifndef LF_SPARSE_GRID80_ADAPT_TAU128
 #define LF_SPARSE_GRID80_ADAPT_TAU128 700
 #endif
@@ -302,6 +305,13 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
   if (!WIDE_ON || !wideFixedDevice(cc) || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
+#if LF_SPARSE_GRID80_ADAPT_SKIP_CONF
+  // The later confidence blocks also get past the early-block check. Keep their normal
+  // attention in this experiment, at both the planner and the launch sites.
+  if (wideAdaptActive() && pre &&
+      (std::strncmp(pre, "confidence.", sizeof("confidence.") - 1) == 0 ||
+       std::strncmp(pre, "ddeConfidence.", sizeof("ddeConfidence.") - 1) == 0)) return false;
+#endif
   const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
   const int nkKeep = kKeep / BK;
   if (n < (cc == 89 ? LF_SPARSE_GRID80_WIDE_MIN_SM89 : LF_SPARSE_GRID80_WIDE_MIN_N) || n <= kKeep + 64) return false;
