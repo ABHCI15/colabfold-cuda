@@ -7,21 +7,22 @@ in Bash.
 
 ## Native multi-TU incremental build (`build.sh`)
 
-AF3's largest Hopper kernel families are compiled as separate non-RDC translation units under
-`af3/src/*_tu.cu` (`atom90_tu.cu`, `tout90_tu.cu`, `goutggin90_tu.cu`, `tok90_{0..3}_tu.cu`,
-`flash90_stream{8,16}_{16,32,48,64}_tu.cu`, `flash90_core{0..2}_tu.cu`, plus `fp8pair.cu`), linked with `af3.cu` directly via
-`g++` + `libcudart_static.a` (falling back to `nvcc` when `--nvcc-link` is passed, `NVCC_*`
-overrides are set, or `libcudart_static.a` is absent):
+AF3's largest Hopper and trunk kernel families are compiled as separate non-RDC translation units
+under `af3/src/*_tu.cu` (`atom90_tu.cu`, `tout90_tu.cu`, `goutggin90_tu.cu`, `tok90_{0..3}_tu.cu`,
+`flash90_stream{8,16}_{16,32,48,64}_tu.cu`, `flash90_core{0..2}_tu.cu`, `fused256_tu.cu`,
+`fusedtriangle_tu.cu`, `triingemm_tu.cu`, `fusedtransition_tu.cu`, plus `fp8pair.cu` and `af3.cu`),
+linked directly via `g++` + `libcudart_static.a` (falling back to `nvcc` when `--nvcc-link` is
+passed, `NVCC_*` overrides are set, or `libcudart_static.a` is absent):
 
 ```bash
 # Cold cache fill (bounded concurrency; keeps per-TU objects under .build/cf-af3/)
 bash build.sh af3 --incremental
 
-# Subsequent edit to af3.cu or a single moved family's private *_kernels.cuh / flash90_stream{8,16}.cuh:
+# Subsequent edit to af3.cu or a moved family's private *_kernels.cuh / flash90_{core,stream8,stream16}.cuh:
 # recompiles only the affected TU(s) and relinks cleanly (0 compiles / 0 links on no-op).
 bash build.sh af3 --incremental
 
-# One-unit reference build (folds the 18 split Hopper units back into af3.cu; fp8pair.cu stays separate):
+# One-unit reference build (folds the *_tu.cu kernels back into af3.cu; fp8pair.cu stays separate):
 bash build.sh af3 --define=AF3_ONE_UNIT
 ```
 
@@ -31,10 +32,18 @@ Important build and editing notes:
   `nvcc --split-compile <K>` (which also splits `cicc` optimization threads and can change SASS
   scheduling on a subset of kernels). Always compare native `build.sh` against native `build.sh`,
   or `warp-split.py` against `warp-split.py` with identical `--split-compile`.
-- **Where to edit compile-time switch defaults:** shared `#ifndef` defaults (such as `AF3_BS8`,
-  `AF3_BS16`, `AF3_PREB_NEXT` in `flash90_dev.cuh`, and similar switches in `gout90_dev.cuh`,
-  `trans90_dev.cuh`, `flash_tc5_dev.cuh`) are read from `<family>_dev.cuh` / `<family>_decl.cuh`
-  first. Edit the default there, or pass `--define=NAME=VALUE` to `build.sh`.
+- **Where to edit compile-time switch defaults:** shared `#ifndef` defaults (such as `LN_VEC_MIN_K`
+  in `af3_defaults.cuh`, `AF3_BS8`, `AF3_BS16`, `AF3_PREB_NEXT` in `flash90_dev.cuh`, and similar
+  switches in `gout90_dev.cuh`, `trans90_dev.cuh`, `flash_tc5_dev.cuh`) are read from
+  `af3_defaults.cuh` / `<family>_dev.cuh` / `<family>_decl.cuh` first. Edit the default there, or
+  pass `--define=NAME=VALUE` to `build.sh`.
+- **Build conventions and per-port fallbacks:** each moved family splits into `<family>_dev.cuh`
+  (types, device helpers, kernel declarations; no host state or `__device__` globals),
+  `<family>_kernels.cuh` (or `flash90_{core,stream8,stream16}.cuh`, included only by the family's
+  `*_tu.cu` unit(s) or inline fallback), and `<family>.cuh` (host launchers). Non-AF3 ports
+  (`af2`, `ef2`, `msap`, `mfold`, `bioemu2`, `rfd4p`) do not define AF3's driver split guards, so
+  shared headers compile their kernels inline automatically; AF3's `--define=AF3_ONE_UNIT` uses
+  the same inline fallback.
 - **Moved families and `warp-quick.py`:** dispatchers whose kernels now live in native non-RDC
   TUs (`atomffn`, `atomqkv`, `flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `flashd16`, `gg`,
   `tok3`, `tok3f`, `tok3vt`, `tok4`, `tok400`, `tok90`, `tt16`) are rebuilt directly with

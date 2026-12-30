@@ -14,9 +14,7 @@
 #ifndef AF3_Z_F16
 #define AF3_Z_F16 1
 #endif
-#ifndef LN_VEC_MIN_K
-#define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
-#endif
+#include "af3_defaults.cuh"
 #ifndef LF_TLS
 #define LF_TLS
 #endif

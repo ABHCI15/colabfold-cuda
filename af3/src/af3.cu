@@ -13,6 +13,10 @@
 #define LF_FL90_STREAM_TU 1      // flash90's streamRows kernels are the flash90_stream*_tu.cu units'
 #define LF_TOK90_TU 1            // tok90's kernels are the tok90_*_tu.cu units'
 #define LF_GOUTGGIN90_TU 1
+#define LF_FUSED256_TU 1
+#define LF_FUSEDTRIANGLE_TU 1
+#define LF_TRIINGEMM_TU 1
+#define LF_FUSEDTRANSITION_TU 1
 #define LF_TOUT90_TU 1          // tout90's kernels are tout90_tu.cu's
 #endif
 // (The Hopper atom-block kernels are a unit of their own, atom90_tu.cu: atom90_host.cuh then keeps atom90_kernels.cuh out of
@@ -28,11 +32,7 @@ namespace lf { namespace standalone { inline std::atomic<bool> FEATURISED{false}
 #include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
 #include <future>
-// lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
-// the fused pair kernels four blocks deep (LF_SM_SMEM >= 164 KB: an A100, a Hopper part), which hides their latency -
-// AF3's trunk at 988 tokens 4,752 -> 4,694 ms on an A100; on a 100 KB SM, where two blocks seat, they stalled on
-// global loads (long-scoreboard 1.2 -> 3.4 a warp-issue) and cost the same trunk 5% (RTX PRO 6000: 2,750 -> 2,896 ms)
-#define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
+#include "af3_defaults.cuh"   // (lnRowsToShared's vector loads, LN_VEC_MIN_K: the units of the split read the same line)
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "diffusion.cuh"

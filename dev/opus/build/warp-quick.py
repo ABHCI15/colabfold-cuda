@@ -411,7 +411,12 @@ def cold_build(cache, tc, cold, active, threads):
 
 
 def get(files, n):
-    return files["af3/src/" + n + ".cuh"].decode()
+    text = files["af3/src/" + n + ".cuh"].decode()
+    dev = f"af3/src/{n}_dev.cuh"
+    # Phase 2: flash.cuh's macros, types and device helpers live in flash_dev.cuh (same text, same order).
+    if n == "flash" and dev in files:
+        return files[dev].decode() + "\n" + text
+    return text
 
 
 def dev_text(files, n):
@@ -634,7 +639,7 @@ def heads(files, n, s, k):
             pre(files)
             + eps
             + "\n"
-            + block(get(files, "common"), "__device__ __forceinline__ float sigmH(", "\n}")
+            + block(dev_text(files, "common"), "__device__ __forceinline__ float sigmH(", "\n}")
         )
     if n in ["denoisegemm90", "upswiglu90"]:
         ns, st = ("dgemm90", "MixP") if n == "denoisegemm90" else ("upsw90", "PParams")
@@ -646,7 +651,7 @@ def heads(files, n, s, k):
             + block(s, "struct " + st + " {")
         )
         if n == "denoisegemm90" and "::sigmH(" in h:
-            sig = block(get(files, "common"), "__device__ __forceinline__ float sigmH(", "\n}")
+            sig = block(dev_text(files, "common"), "__device__ __forceinline__ float sigmH(", "\n}")
             h = h.replace("namespace dgemm90 {", sig + "namespace dgemm90 {", 1)
         if n == "upswiglu90" and k.startswith("upSwigluF16_"):
             # Extract the same SwiGLU defaults as the complete split, without its timing globals.
