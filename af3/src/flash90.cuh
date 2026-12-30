@@ -3351,7 +3351,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.outSc = 1.f / GATE_OUT.vScale; p.e8Sc = outSc;
         p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * n * 4 * W);
         if (GATE_OUT.kvPack) {
-          if (at || r != rows || r != (size_t)n || !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+          if (at || r != rows || !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
           p.vCorr = vCorr;
           const uint64_t KT = ((uint64_t)n + 63) / 64;
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W }, { 32, 64, 4 },

@@ -834,15 +834,33 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           const msa90::W8Hacc& wq8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
           const msa90::W8Hacc& wo8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
           uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
-          uint8_t* qkvg8 = scratch<uint8_t>("fatt.qkvg", (rows + 128) * 4 * Wp * 2);
-          msa90::runRowQkvgE8(m16, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
-                              wq8, w.qkvgBias + 3 * Wp, qkvg8, rows, scale, vs);
-          fl90::GATE_OUT = fl90::GateOut{};
-          fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
-          fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
-          fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
-                              scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
-          fl90::GATE_OUT = fl90::GateOut{};
+          const bool useRowPack = (LF_AF2_ROWPACK != 0) && L >= 385 && L <= 2047 && fl90::pv8ApproxOn();
+          if (useRowPack) {
+            const size_t rg4 = (size_t)(rowsN + 3) / 4, KT = (size_t)(L + 63) / 64;
+            const size_t qgBytes = ((rows * 512u) + 127u) & ~(size_t)127u, kvBytes = rg4 * KT * 8u * 16384u;
+            uint8_t* buf = scratch<uint8_t>("fatt.qkvg", qgBytes + kvBytes + 128u);
+            uint8_t* qg8 = reinterpret_cast<uint8_t*>(((uintptr_t)buf + 127u) & ~(uintptr_t)127u);
+            uint8_t* kvPack = qg8 + qgBytes;
+            msa90::runRowQkvgE8Pack(m16, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
+                                    wq8, w.qkvgBias + 3 * Wp, qg8, kvPack, rowsN, L, scale);
+            fl90::GATE_OUT = fl90::GateOut{};
+            fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
+            fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
+            fl90::GATE_OUT.kvPack = kvPack;
+            fl90::runGated8<32>(reinterpret_cast<const half*>(qg8), bias, stride, o8, L, w.H, rowsN,
+                                scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
+            fl90::GATE_OUT = fl90::GateOut{};
+          } else {
+            uint8_t* qkvg8 = scratch<uint8_t>("fatt.qkvg", (rows + 128) * 4 * Wp * 2);
+            msa90::runRowQkvgE8(m16, P(R + "/query_norm/scale", blk), P(R + "/query_norm/offset", blk),
+                                wq8, w.qkvgBias + 3 * Wp, qkvg8, rows, scale, vs);
+            fl90::GATE_OUT = fl90::GateOut{};
+            fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
+            fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
+            fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
+                                scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
+            fl90::GATE_OUT = fl90::GateOut{};
+          }
           const bool transCol = (rowsN >= 64) && (!t.msaLive || t.msaLive > 2048);
           F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
           msa90::runOutLnE8(o8, wo8, P(R + "/attention/output_b", blk), m16,

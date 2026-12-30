@@ -221,6 +221,23 @@ inline bool runRowQkvgE8Pack(const __nv_bfloat16* msa, const float* lnS, const f
   p.sG = base * 16.f;
   p.gbScale = 16.f;
   p.N = N; p.L = L; p.rg4 = rg4; p.KT = KT; p.totalTiles = rg4 * KT;
+#if LF_AF2_ROWQKVG90 && LF_AF2_ROWPACK
+  if (rowqkvg90::ready() && ((uintptr_t)qg8 & 127u) == 0 && ((uintptr_t)kvPack & 127u) == 0) {
+    rowqkvg90::PackParams q{};
+    q.tm_w = p.tm_w;
+    q.tm_qg = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qg8,
+                         { 512ull, (uint64_t)L, (uint64_t)N }, { 512ull, (uint64_t)L * 512ull },
+                         { 128u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B);
+    q.mv8t = p.mv8t;
+    q.msa = msa; q.lnS = lnS; q.lnO = lnO; q.gb = gateBias;
+    q.kvPack = kvPack; q.pvOvf = p.pvOvf;
+    q.sQ = p.sQ; q.sK = p.sK; q.sV = p.sV; q.sG = p.sG; q.gbScale = p.gbScale;
+    q.N = N; q.L = L; q.rg4 = rg4; q.KT = KT; q.totalTiles = p.totalTiles;
+    rowqkvg90::launchPack(&q, smCount(), STREAM);
+    CK(cudaGetLastError());
+    return true;
+  }
+#endif
   tu_launchMsaQkvgE8Pack(&p, smCount(), STREAM);
   CK(cudaGetLastError());
   return true;
