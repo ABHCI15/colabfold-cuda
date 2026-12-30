@@ -586,10 +586,11 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   if (jPct) {
     // Each consumer item (quad or tail triple) shares one selection: the consumer unions its query tiles' masks anyway.
     // Same items as the consumer: nQuad quads of 4, then triples (qtp = ceil(tiles/4) items), one joint set an item.
-    const int nGrp = (tiles + 3) >> 2, nQd = tiles - 3 * nGrp;
+    // (topK bit 24: the PAIR8 shape - quads, then the 2-tile tail pair - else quads, then triples; see launchMeanSelectorTU)
+    const int nGrp = (tiles + 3) >> 2, nQd = ((topK >> 24) & 1) ? nGrp : tiles - 3 * nGrp;
     const int kCap = min(max(jMax ? jMax : kWant, 2), tiles);
     for (int gq = wSub; gq < nGrp; gq += 2) {
-      const int qa = gq < nQd ? gq * 4 : nQd * 4 + (gq - nQd) * 3, qb = min(tiles, qa + (gq < nQd ? 4 : 3));
+      const int qa = gq < nQd ? gq * 4 : nQd * 4 + (gq - nQd) * 3, qb = min(tiles, gq < nQd ? qa + 4 : qa + 3);
       float P0 = 0.f, P1 = 0.f;
       bool bad = denseGroup;
       for (int qt = qa; qt < qb; ++qt) {
@@ -914,7 +915,10 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
   // (built in: GENIE_JSEL / GENIE_JK override the compiled percent and cap for screening arms; 0 = stock selection)
   static const int jsel = getenv("GENIE_JSEL") ? atoi(getenv("GENIE_JSEL")) : LF_SEER_JSEL;
   static const int jk = std::min(std::max(getenv("GENIE_JK") ? atoi(getenv("GENIE_JK")) : LF_SEER_JK, 0), 64);
-  const int topKArg = (jsel > 0 && jsel < 100) ? ((topK & 255) | (jsel << 8) | (jk << 16)) : topK;
+  // The 4x4 consumer's items: with an even rg4 and tiles = 2 mod 4 (>= 10) it takes the PAIR8 shape (quads, then one 2-tile
+  // pair shared by two row groups); otherwise nQuad quads, then triples. Group the joint selection the same way.
+  const bool p8Shape = ((tiles & 3) == 2) && tiles >= 10 && ((rg4 & 1) == 0);
+  const int topKArg = (jsel > 0 && jsel < 100) ? ((topK & 255) | (jsel << 8) | (jk << 16) | ((int)p8Shape << 24)) : topK;
 #else
   const int topKArg = topK;
 #endif
