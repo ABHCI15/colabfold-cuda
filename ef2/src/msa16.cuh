@@ -209,6 +209,18 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
     opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale);
   }
 }
+#ifndef LF_EF2_PWA_PAIR_FUSE
+#define LF_EF2_PWA_PAIR_FUSE 0
+#endif
+#if LF_EF2_PWA_PAIR_FUSE < 0 || LF_EF2_PWA_PAIR_FUSE > 1
+#error "LF_EF2_PWA_PAIR_FUSE must be 0 or 1"
+#endif
+#if LF_EF2_PWA_PAIR_FUSE && defined(LF_EF2_MAIN_TU)
+#include "pwa_pair_fuse.cuh"
+#define LF_EF2_PWA_PAIR_HERE 1
+#else
+#define LF_EF2_PWA_PAIR_HERE 0
+#endif
 #if LF_EF2_PWA90_HERE
 inline CUtensorMap pwaPlanes(half* p, size_t rows, int nPad, int box) {
   CUtensorMap m; const cuuint64_t dims[2] = { (cuuint64_t)nPad, rows }, strides[1] = { (cuuint64_t)nPad * 2 };
@@ -219,7 +231,11 @@ inline CUtensorMap pwaPlanes(half* p, size_t rows, int nPad, int box) {
   return m;
 }
 // (w: the softmax, [8 heads][T][T] f32)
+#if LF_EF2_PWA_PAIR_HERE
+inline void averageHopper(B16* m, const float* w, int S, int T, const std::string& Bn, half* wh = nullptr) {
+#else
 inline void averageHopper(B16* m, const float* w, int S, int T, const std::string& Bn) {
+#endif
   struct Packed { half *v, *g, *out; };
   static std::map<const float*, Packed> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
@@ -233,8 +249,16 @@ inline void averageHopper(B16* m, const float* w, int S, int T, const std::strin
   }
   const pass90::Weights W{ F(Bn + "normScale"), F(Bn + "normOffset"), it->second.v, it->second.g, it->second.out };
   const int nPad = (T + 63) / 64 * 64;
+#if LF_EF2_PWA_PAIR_HERE
+  if (!wh) {
+    wh = scratch<half>("msa.hw", (size_t)8 * T * nPad);
+#else
   half* wh = scratch<half>("msa.hw", (size_t)8 * T * nPad);
-  pwaWeightsHK<<<blocks((size_t)8 * T * nPad), 256, 0, STREAM>>>(w, wh, T, nPad, (size_t)8 * T);
+#endif
+    pwaWeightsHK<<<blocks((size_t)8 * T * nPad), 256, 0, STREAM>>>(w, wh, T, nPad, (size_t)8 * T);
+#if LF_EF2_PWA_PAIR_HERE
+  }
+#endif
   const int most = std::max(64, (int)(((size_t)256 << 20) / ((size_t)nPad * 256) / 8 * 8));      // 256 MB a buffer: larger chunks are no slower
   const int chunks = (S + most - 1) / most, Sc = std::min(S, ((S + chunks - 1) / chunks + 7) / 8 * 8);
   half *v = scratch<half>("msa.hv", (size_t)Sc * nPad * 128), *sig = scratch<half>("msa.hvg", (size_t)Sc * T * 128),
@@ -257,22 +281,40 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
 #endif
   half* lnh = hopper ? nullptr : scratch<half>("msa.lnh", rows * Cm);
   if (!hopper) layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
-  float* flat = scratch<float>("msa.flat", P * heads);
-  const size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (2 * (size_t)C));
-  half* pn = scratch<half>("msa.hpln", chunk * C);
-  for (size_t r0 = 0; r0 < P; r0 += chunk) {
-    const size_t r = std::min(chunk, P - r0);
-    layerNormVK<256, B16, half><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair + r0 * C, pn, r, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
-    ltGemm(pn, Fh(Bn + "pairLogits"), flat + r0 * heads, false, r, C, heads, nullptr, false, 0.f);
-  }
-  float* w = scratch<float>("msa.w", (size_t)heads * P);
-  pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
+#if LF_EF2_PWA_PAIR_HERE
+  half* wh = pwa_pair::weights(pair, T, C, heads, hopper, Bn);
 #if LF_EF2_PWA90_HERE
-  if (hopper) { averageHopper(m, w, S, T, Bn); return; }
+  if (wh && hopper) { averageHopper(m, nullptr, S, T, Bn, wh); return; }
 #endif
   const int Tp = (T + 7) / 8 * 8;
+  if (!wh) {
+#endif
+    float* flat = scratch<float>("msa.flat", P * heads);
+    const size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (2 * (size_t)C));
+    half* pn = scratch<half>("msa.hpln", chunk * C);
+    for (size_t r0 = 0; r0 < P; r0 += chunk) {
+      const size_t r = std::min(chunk, P - r0);
+      layerNormVK<256, B16, half><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(pair + r0 * C, pn, r, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
+      ltGemm(pn, Fh(Bn + "pairLogits"), flat + r0 * heads, false, r, C, heads, nullptr, false, 0.f);
+    }
+    float* w = scratch<float>("msa.w", (size_t)heads * P);
+    pwaSoftmaxK<<<(unsigned)(heads * T), 128, 0, STREAM>>>(flat, w, T, heads);
+#if LF_EF2_PWA90_HERE
+    if (hopper) { averageHopper(m, w, S, T, Bn); return; }
+#endif
+#if LF_EF2_PWA_PAIR_HERE
+    wh = scratch<half>("msa.hw", (size_t)heads * T * Tp);
+#else
+  const int Tp = (T + 7) / 8 * 8;
   half* wh = scratch<half>("msa.hw", (size_t)heads * T * Tp);
-  pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
+#endif
+    pwaWeightsHK<<<blocks((size_t)heads * T * Tp), 256, 0, STREAM>>>(w, wh, T, Tp, (size_t)heads * T);
+#if LF_EF2_PWA_PAIR_HERE
+  }
+#endif
+#undef LF_EF2_PWA_PAIR_HERE
+// Keep the original __LINE__ values in the cuBLAS checks below.
+#line 276
   const int Sc = (int)std::max<size_t>(1, std::min<size_t>(std::min(S, 256), ((size_t)128 << 20) / ((size_t)T * 2 * Wd * 2)));   // sequences a time
   half* vg = scratch<half>("msa.hvg", (size_t)Sc * T * 2 * Wd);
   B16* v = scratch<B16>("msa.hv", (size_t)Sc * T * Wd);
