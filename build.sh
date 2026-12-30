@@ -58,8 +58,14 @@ if [ -n "$archs" ]; then
   done
 fi
 [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
+outputs=("$here"/cpp/featurise/{featurise,standalone.o} "$here"/cpp/rfd4p/featurise/{rfd4p-featurise,featurise.o,assign-probe,superpose-probe})
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
+  [ "$port" = featurise ] || outputs+=("$here/cf-$port")
+done
+# A directory passes -x on a warm build and takes the .building file inside it on a cold one.
+for dest in "${outputs[@]}"; do
+  [ ! -d "$dest" ] || { echo "build output is a directory: $dest" >&2; exit 1; }
 done
 nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 nvcc_real="${nvcc_bin:+$(readlink -f "$nvcc_bin")}"
@@ -243,7 +249,8 @@ if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   spid=$!; pids+=("$spid")
 fi
 for name in af3-featurise af2-featurise ef2-featurise bioemu2-featurise resolve-templates chem-probe fetch-weights msa-search; do
-  ln -sfn featurise "$here/cpp/featurise/$name"
+  dest="$here/cpp/featurise/$name"
+  [ "$(readlink "$dest")" = featurise ] || ln -sfT featurise "$dest" || { wait; exit 1; }
 done
 # RFD4-Proteina's featuriser is its OWN binary, not a link to the one above: its pipeline shares
 # nothing with AF3's - a contig and a selection language rather than a job of chains - and the only
