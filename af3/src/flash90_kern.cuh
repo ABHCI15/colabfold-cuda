@@ -1,3 +1,5 @@
+#include <cstring>
+#include <cstdlib>
 // flash90.cuh - the dense 32-wide grid (triangle) attention on Hopper (sm_90a): flashGrid2R's contract and arithmetic - q and the
 // gate f16 out of qkvg ([row][pos][4W]: q, k, v, gate), the pair bias f16 (already times log2 e) seeding f16 scores, the speculative
 // softmax in f16 pairs, P's row sums by the tensor cores, O in f32 - with the tiles by TMA and the products by wgmma.
@@ -154,6 +156,11 @@ inline LF_TLS bool SEER_READY = false;
 
 inline bool pairformerSparseEligible(const char* pre) {
   if (!pre) return false;
+  // GENIE trial: GENIE_SPX bit 1 = trunk.msaBlocks.*, bit 2 = trunk.template.blocks.*, bit 4 = pairformer blocks 0..SKIP_B-1
+  static const int spx = getenv("GENIE_SPX") ? atoi(getenv("GENIE_SPX")) : 0;
+  if ((spx & 1) && strncmp(pre, "trunk.msaBlocks.", 16) == 0) return true;
+  if ((spx & 2) && strncmp(pre, "trunk.template.blocks.", 22) == 0) return true;
+  if ((spx & 4) && strncmp(pre, "trunk.pairformerBlocks.", 23) == 0) return true;
   constexpr char kPref[] = "trunk.pairformerBlocks.";
   for (int i = 0; i < 23; ++i) if (pre[i] != kPref[i]) return false;
   const char* p = pre + 23;
