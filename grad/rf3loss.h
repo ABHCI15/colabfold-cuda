@@ -310,6 +310,9 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, dou
     return target == 0 ? std::log1p(other) : std::log(z) - target;
   }
   if (K > 128) return of3::crossEntropy(lg, K, bin, scale, g);
+  if constexpr (!std::is_same_v<R, float> && !std::is_same_v<R, double>) {
+    return of3::crossEntropy(lg, K, bin, scale, g);
+  } else {
 
   alignas(64) double ex[128];
   double mx = (double)lg[0];
@@ -652,6 +655,7 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, dou
     for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
   }
   return target == 0 ? std::log1p(other) : std::log(z) - target;
+  }
 }
 
 }  // namespace detail
@@ -659,10 +663,13 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, dou
 template <class R> inline double distogramLoss(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
                                                const R* logits, int K, double scale, double* g) {
   if (K != 65) { fprintf(stderr, "rf3::distogramLoss: RF3's head has 65 bins, this one %d\n", K); exit(1); }
+  if (L.n <= 0) return 0.0;
   std::vector<int> ri; std::vector<char> ok; of3::reps(L, gm, ri, ok);
   std::vector<int> okIdx;
-  okIdx.reserve((size_t)std::max(0, L.n));
-  for (int i = 0; i < L.n; ++i) if (ok[i]) okIdx.push_back(i);
+  okIdx.reserve((size_t)L.n);
+  for (int i = 0; i < L.n; ++i) {
+    if (ok[i] && detail::resolvedXYZ(ri[i], gm, xt)) okIdx.push_back(i);
+  }
   const size_t M = okIdx.size();
   const double cnt = (double)M * (double)M;
   const double den = cnt + 1e-4;
@@ -1185,7 +1192,8 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
 // in the truth (every type: no 30 A case), thresholds 0.5 / 1 / 2 / 4 as hard steps; over the resolved atoms
 template <class R> inline double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                            const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
-  const size_t A = L.atoms();
+  if (K <= 0) return 0.0;
+  const size_t A = std::min({L.atoms(), L.exists.size(), gm.size(), x.size() / 3, xt.size() / 3});
   std::vector<size_t> live;
   live.reserve(A);
   for (size_t i = 0; i < A; ++i) if (L.exists[i] && gm[i] > 0) live.push_back(i);
@@ -1491,7 +1499,7 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
 
 // experimentally resolved: logits [atoms * 2] over every real atom
 template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
-  const size_t A = L.atoms();
+  const size_t A = std::min({L.atoms(), L.exists.size(), gm.size()});
   size_t M = 0;
   for (size_t i = 0; i < A; ++i) M += (size_t)(L.exists[i] != 0);
   const double den = (double)M + 1e-6;
@@ -1526,10 +1534,13 @@ template <class R> inline double resolvedLoss(const of3::Layout& L, const std::v
 // PDE: logits [n * n * K] over the representative atoms both resolved, the diagonal too
 template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+  if (L.n <= 0 || K <= 0) return 0.0;
   std::vector<int> ri; std::vector<char> ok; of3::reps(L, gm, ri, ok);
   std::vector<int> okIdx;
-  okIdx.reserve((size_t)std::max(0, L.n));
-  for (int i = 0; i < L.n; ++i) if (ok[i]) okIdx.push_back(i);
+  okIdx.reserve((size_t)L.n);
+  for (int i = 0; i < L.n; ++i) {
+    if (ok[i] && detail::resolvedXYZ(ri[i], gm, xt) && detail::finiteXYZ(x, (size_t)ri[i])) okIdx.push_back(i);
+  }
   const size_t M = okIdx.size();
   const double cnt = (double)M * (double)M;
   const double den = cnt + 1e-6;
