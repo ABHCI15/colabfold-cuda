@@ -10,6 +10,7 @@
 #include "trimul_mx_rhad64.cuh"
 #include "trimul_pure32_i8.h"
 #include "mx8tri12host.cuh"
+#include "triprod8w_host.cuh"
 
 // The bf16 contraction, one np x np GEMM per channel. cuBLAS's default picks a 64x256 tile from
 // np 152 to 392 (cuBLAS 12, A100), where a 128x128 tile is up to a quarter faster - 66.5 against
@@ -819,6 +820,14 @@ inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   if (batch <= 0) return;
 #endif
   if (tc8::contract(np, ldA, csA, ldC, csC, batch, alpha, a, b, p, L)) return;
+#if LF_TRIPROD8_WIDE && defined(LF_AF3_MAIN_TU)
+  // Only batch planes are initialized. Contract and store the full np even
+  // when tc8 accepts a shorter logical L for a different consumer.
+  if (triprod8w::tryLaunchBf16(np, ldA, csA, ldC, csC, np, np, batch, C, alpha, a, b, p, STREAM)) {
+    CK(cudaGetLastError());
+    return;
+  }
+#endif
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
 #if !LF_MX8TRI_LIVE_SM12
   mx8tri12::warm();
