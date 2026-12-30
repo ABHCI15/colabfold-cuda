@@ -2376,7 +2376,7 @@ template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
   if (isDeadTriangle(pre)) {
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     if (outgoing) gout90::FUSE_TIN8 = {};
 #endif
 #if LF_TOUTW90_TIN8
@@ -2547,7 +2547,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         F8* a8 = scratch<F8>("tri.a8", abElems8); F8* b8 = scratch<F8>("tri.b8", abElems8);
         // (a Hopper card at 128 channels: tin90 without t2 + tout90::runGated - eliminates the t2 write & read;
         //  with FUSE_TIN8, TriOut's toutgTin90K8 also produces TriIn's e4m3 planes in registers, eliminating the 70 MB pair read)
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
         const bool skipGtTin8 = outgoing && gout90::FUSE_TIN8.done &&
                                 gout90::FUSE_TIN8.L == n && gout90::FUSE_TIN8.Lp == np8 &&
                                 !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
@@ -4887,6 +4887,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+#if LF_ROWCOL8
+        if (!tr && !whole) gout90::ROWCOL8 = {};
+#endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
         if (GRID_Q8.qs == 0.f && whole && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
             !tc5a::ready() && !approxGrid && gridQ8Built() &&
@@ -5133,7 +5136,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                          );
         }
 #endif
+#if LF_ROWCOL8
+        const bool useRowCol8Buf = !tr && whole && !lean && gout90::ROWCOL8.want;
+        half* gathered = scratch<half>(useRowCol8Buf ? "gridrow.gathered" : "grid.gathered", std::min(R, (size_t)n) * n * Wd);
+#else
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+#endif
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && (lfmath::allowApprox() || gout90::ggE8F32On()) &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
@@ -5284,6 +5292,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             gout90::FUSE_GIN.stride = stride;
           } else {
             gout90::FUSE_GIN.want = false;
+#if LF_ROWCOL8
+            gout90::ROWCOL8 = {};
+#endif
           }
         }
         bool outFused80 = false;
@@ -6659,7 +6670,7 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
 // where the triangle's whole-form buffers - 1.8 GB at 1530 tokens - otherwise sat beside the grid attention's) -
 // cheap since the scratch pool hands the triangle's pages to the grid attention (common.cuh, scratchPool)
 template <class T>
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
 void pairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
                  bool divide, int transitionFactor, bool releaseBetween = false,
                  const std::string& nextOutPre = "", const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr) {
@@ -7129,6 +7140,29 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true);
         gout90::FUSE_GIN.heads = heads;
 #endif
+#if LF_ROWCOL8
+        gout90::ROWCOL8 = {};
+        const std::string trP0 = pre + ".pairTransition";
+        if (gout90::ROWCOL8_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
+            hopperKernels() && fp8Asked90() && PAIR16 && bf16Tensor() &&
+            C == 128 && heads == 4 && D == 32 && n >= 385 &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && haccAllowed() &&
+            gout90::FUSE_GIN.want && !gout90::FUSE_GIN.biasChain &&
+            !hasW("trunk.embedder.helicoContact") &&
+            !isDeadTransition(trP0) && !lastTrunkTransition(trP0) &&
+            hasW(trP0 + ".transition1") &&
+            lenW(trP0 + ".transition1") == (size_t)2 * 128 * 512 &&
+            !hasW(trP0 + ".transition1Bias") && !hasW(trP0 + ".transition2Bias") &&
+            !hasW(trP0 + ".transition1a") &&
+            !hasW(pre + ".pairAttention1.gatingQueryBias") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+            !hasW(colPre + ".gatingQueryBias") && !hasW(colPre + ".outputProjectionBias") &&
+            !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+            !releaseBetween && !TIGHT_STACK && !shortPair((size_t)n * n, C) && gridFusedFits() &&
+            MASK_ALL_ONES && fl90::pv8Level() >= 6 && fl90::pv8tWillConsume(n, 4, 32) &&
+            lever("grid.rowcol8", (size_t)n * n * (size_t)(heads * D) * sizeof(half), {"gridrow.gathered"})) {
+          gout90::ROWCOL8.want = true;
+        }
+#endif
       }
       if (pairfuse80::onAmpere() && ccOf() != 89 && ccOf() != 120 && ccOf() != 121 && !(LF_GRID128_I8_SM80 && int8Asked()) && PAIR16 && C == 128 && heads <= 16 && heads * D == 128 &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
@@ -7181,6 +7215,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     pairfuse80::FUSE_GIN = {};
     f8a::FUSE_GIN_G8 = {};
     gout90::FUSE_GIN.want = false;
+#if LF_ROWCOL8
+    gout90::ROWCOL8.want = false;
+    if (!gout90::ROWCOL8.rowSaved) gout90::ROWCOL8 = {};
+#endif
     pairfuse80::FUSE_GOUT_GIN.want = false;
     if (!pairfuse80::FUSE_GOUT_GIN.done) pairfuse80::FUSE_GOUT_GIN = {};
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
@@ -7323,7 +7361,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     if constexpr (std::is_same_v<T, half>) {
       auto gtTinAuto = [&](int L) -> bool {
         if (gout90::gtTinEdgeOn(L)) return true;
@@ -7339,7 +7377,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         const int wE = (tilesE + 3 * sms - 1) / (3 * sms);
         return L >= 960 ? (wT - wE) <= 1 : (tilesT == tilesE);
       };
-      if (gtTinAuto(n) && gout90::FUSE_GIN.done && !nextOutPre.empty() &&
+      const bool rowCol8Saved =
+#if LF_ROWCOL8
+          gout90::ROWCOL8.rowSaved;
+#else
+          false;
+#endif
+      const bool tin8Eligible =
+#if LF_GT3_TIN8
+          gtTinAuto(n) || rowCol8Saved;
+#else
+          rowCol8Saved;
+#endif
+      if (tin8Eligible && gout90::FUSE_GIN.done && !nextOutPre.empty() &&
           !isDeadTriangle(nextOutPre) && !triangleBiased(nextOutPre) &&
           gout90::FUSE_TRANS.want && gout90::canFuseTin8(n) &&
           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
@@ -7400,9 +7450,16 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
                      );
     stage("grid.col");
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (!gout90::FUSE_TIN8.done) gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+    if (gout90::ROWCOL8.rowSaved && !gout90::ROWCOL8.done) {
+      fprintf(stderr, "pairUpdates: rowcol8 rowSaved without goutTrans3BothK\n");
+      lfExit(1);
+    }
+    gout90::ROWCOL8 = {};
 #endif
     gout90::FUSE_GIN = {};
     pairfuse80::FUSE_GOUT_GIN = {};

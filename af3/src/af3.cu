@@ -1007,6 +1007,9 @@ static int foldMain(int argc, char** argv) {
     fl90::SEER_JOINT_MODEL = LF_FL_SEER_JOINT && (((LF_FL_SEER_JOINT_MODELS & 1) && m == "openbind0") || ((LF_FL_SEER_JOINT_MODELS & 2) && m == "boltz2") ||
                                                   ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
+#if LF_ROWCOL8
+    gout90::ROWCOL8_MODEL = (m == "openbind0");
+#endif
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
@@ -3451,8 +3454,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         goutgin12::FUSE = {};
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
         gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+        gout90::ROWCOL8 = {};
 #endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};
