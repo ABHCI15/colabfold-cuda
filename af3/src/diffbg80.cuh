@@ -14,8 +14,6 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 #ifndef LF_DIFF_BG80
 #define LF_DIFF_BG80 0
@@ -915,7 +913,7 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
     out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] * invSum) / (1.f + expf(-__half2float(gate[d]))));
 }
 
-inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
+inline cudaError_t prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
   const BlockPersistLayout l = blockPersistLayout(n);
   const int nq = numTiles(n), nk = numTiles(n), nkPad = nkPadOf(n);
   half*  bRowMax = reinterpret_cast<half*>(persistBlk + l.offRowMax);
@@ -923,20 +921,21 @@ inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* p
   half*  bMaxNat = reinterpret_cast<half*>(persistBlk + l.offTileMax);
   float* bColW   = reinterpret_cast<float*>(persistBlk + l.offColW);
   if (nkPad > nk) {
-    cudaError_t e1 = cudaMemsetAsync(bRowMax, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
-    cudaError_t e2 = cudaMemsetAsync(bRowW32, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
-    if (e1 != cudaSuccess || e2 != cudaSuccess) {
-      std::fprintf(stderr, "diffbg80::prepareBlock cudaMemsetAsync failed: %s\n",
-                   cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
-      std::exit(1);
-    }
+    const size_t bytes = (size_t)HEADS * n * nkPad * sizeof(half);
+    const cudaError_t e1 = cudaMemsetAsync(bRowMax, 0, bytes, stream);
+    if (e1 != cudaSuccess) return e1;
+    const cudaError_t e2 = cudaMemsetAsync(bRowW32, 0, bytes, stream);
+    if (e2 != cudaSuccess) return e2;
   }
   prepStaticBiasRowMaxWK<<<dim3((unsigned)nk, (unsigned)n, (unsigned)HEADS), 32, 0, stream>>>(
       biasHalf, biasStride, bRowMax, bRowW32, nkPad, n, HEADS, nk);
+  if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
   prepStaticBiasTileMaxK<<<dim3((unsigned)nk, (unsigned)(HEADS * nq)), 128, 0, stream>>>(
       biasHalf, biasStride, bMaxNat, n, HEADS, nq, nk);
+  if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
   prepStaticBiasColWK<<<dim3((unsigned)nk, (unsigned)HEADS), 32, 0, stream>>>(
       biasHalf, biasStride, bColW, n, HEADS, nk);
+  return cudaGetLastError();
 }
 
 inline void run(const half* qkvg, const half* biasHalf, int biasStride,

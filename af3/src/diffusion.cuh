@@ -5668,7 +5668,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.diffBg80On = true;
     const size_t blkB = diffbg80::blockPersistBytes(n);
     for (int b = 0; b < tc.nblocks; ++b) {
-      diffbg80::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM);
+      CK(diffbg80::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM));
     }
   };
 #endif
@@ -5703,7 +5703,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.diffBg80V4On = true;
     const size_t blkB = diffbg80_v4::blockPersistBytes(n);
     for (int b = 0; b < tc.nblocks; ++b) {
-      diffbg80_v4::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM);
+      CK(diffbg80_v4::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM));
     }
   };
 #endif
