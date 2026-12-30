@@ -37,21 +37,51 @@ for a in "$@"; do
 done
 [ ${#crops[@]} -gt 0 ] || crops=(256 384 512 640 768)
 if [ -n "${CUDA_VISIBLE_DEVICES+x}" ]; then
-  gpu="${CUDA_VISIBLE_DEVICES%%,*}"
-  if [[ "$gpu" == MIG-* ]]; then
+  first="${CUDA_VISIBLE_DEVICES%%,*}"
+  if [[ "$first" == MIG-* ]]; then
     echo "bench_train.sh: MIG devices in CUDA_VISIBLE_DEVICES='$CUDA_VISIBLE_DEVICES' are not supported by nvidia-smi --query-gpu" >&2
     exit 1
   fi
-  if [[ ! "$gpu" =~ ^([0-9]+|GPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$ ]]; then
+  # The driver resolves unique GPU UUID prefixes as well as full UUIDs.
+  if [[ ! "$first" =~ ^([0-9]+|GPU-[0-9A-Fa-f][0-9A-Fa-f-]*)$ ]]; then
     echo "bench_train.sh: no visible GPU in CUDA_VISIBLE_DEVICES='$CUDA_VISIBLE_DEVICES'" >&2
     exit 1
   fi
-else
-  gpu=0
 fi
 [[ "$work" == /* || "$work" == [A-Za-z]:/* ]] || work="$PWD/$work"
 [[ "$py" == */* && "$py" != /* && "$py" != [A-Za-z]:/* ]] && py="$PWD/$py"
 cd -- "$(dirname -- "$0")/.." || exit 1   # (this repository's root)
+# CUDA logical 0 is the training device. Resolve it after the driver has
+# applied CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER. Numeric ordinals can
+# differ from nvidia-smi indices even with no explicit visibility mask.
+gpu=$("$py" - <<'PY_GPU'
+import ctypes as ct
+import sys
+
+def check(call, *args):
+    rc = call(*args)
+    if rc:
+        sys.exit(f"bench_train.sh: {call.__name__} returned CUDA error {rc}")
+
+try:
+    driver = ct.WinDLL("nvcuda.dll") if sys.platform == "win32" else ct.CDLL("libcuda.so.1")
+except OSError as err:
+    sys.exit(f"bench_train.sh: {err}")
+device = ct.c_int()
+bus = ct.create_string_buffer(32)
+check(driver.cuInit, 0)
+check(driver.cuDeviceGet, ct.byref(device), 0)
+check(driver.cuDeviceGetPCIBusId, bus, len(bus), device)
+sys.stdout.write(bus.value.decode("ascii"))
+PY_GPU
+) || {
+  echo "bench_train.sh: cannot resolve CUDA device 0 (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-unset})" >&2
+  exit 1
+}
+if [[ ! "$gpu" =~ ^[[:xdigit:]]{4,8}:[[:xdigit:]]{2}:[[:xdigit:]]{2}[.][0-7]$ ]]; then
+  echo "bench_train.sh: expected CUDA device 0 PCI bus ID, got '$gpu'" >&2
+  exit 1
+fi
 mkdir -p -- "$work"
 "$py" -c "import gemmi, rdkit" 2>/dev/null || {
   echo "missing python modules: pip install gemmi rdkit" >&2; exit 1; }

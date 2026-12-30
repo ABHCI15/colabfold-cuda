@@ -11,7 +11,7 @@ unset CUDA_VISIBLE_DEVICES
 touch build.sh lib/libnccl.so
 echo cached > ccd/components.cif
 echo cached > work/1aon/example.txt
-printf '#!/bin/bash\necho "$PWD"\n' > bin/mock-python
+printf '#!/bin/bash\nif [ "$1" = - ]; then cat >/dev/null; echo 0000:65:00.0; else echo "$PWD"; fi\n' > bin/mock-python
 printf '#!/bin/bash\nexit 0\n' > bin/nvcc
 printf '#!/bin/bash\necho 1024\n' > bin/nvidia-smi
 printf '#!/bin/bash\necho "openbind0: mock"\n' > cpp/featurise/fetch-weights

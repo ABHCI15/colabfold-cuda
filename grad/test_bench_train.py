@@ -73,7 +73,22 @@ class BenchTrainTests(unittest.TestCase):
 
         _write_exec(
             self.root / "bin" / "mock-python",
-            '#!/bin/bash\nprintf "%s\\n" "$*" >> "$MOCK_PY_LOG"\necho "$PWD"\n',
+            r"""#!/bin/bash
+printf "%s\n" "$*" >> "$MOCK_PY_LOG"
+if [ "$1" = - ]; then
+  cat >/dev/null
+  # Driver lookup of logical CUDA device zero, with a different ordering
+  # than nvidia-smi. Numeric masks must also go through this lookup.
+  case "${CUDA_VISIBLE_DEVICES-}" in
+    ""|0) echo 0000:81:00.0 ;;
+    2|2,3|GPU-1234*) echo 0000:65:00.0 ;;
+    99) echo 0000:99:00.0 ;;
+    *) exit 1 ;;
+  esac
+else
+  echo "$PWD"
+fi
+""",
         )
         _write_exec(
             self.root / "bin" / "nvcc",
@@ -87,10 +102,8 @@ class BenchTrainTests(unittest.TestCase):
             self.root / "cpp" / "featurise" / "fetch-weights",
             '#!/bin/bash\necho "openbind0: mock"\n',
         )
-        # Multi-GPU mock nvidia-smi:
-        # - Without -i: reports GPU 0 (cc 7.5, 99999 MiB) AND GPU 2 (cc 8.0, 4096 MiB),
-        #   so omitting -i picks the wrong arch and wrong peak VRAM.
-        # - With -i <id>: reports per-GPU compute_cap / info / memory.used, or fails on "99".
+        # Only the selected PCI bus ID returns that GPU's capability and
+        # memory. An unfiltered query includes a decoy device.
         _write_exec(
             self.root / "bin" / "nvidia-smi",
             """#!/bin/bash
@@ -104,7 +117,7 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
-if [ "$gpu" = "99" ]; then
+if [ "$gpu" = "0000:99:00.0" ]; then
   echo "No devices were found" >&2
   exit 1
 fi
@@ -112,24 +125,24 @@ case "$query" in
   compute_cap)
     case "$gpu" in
       "") printf "7.5\\n8.0\\n" ;;
-      0) echo "9.0" ;;
-      2|GPU-*) echo "8.0" ;;
+      0000:81:00.0) echo "9.0" ;;
+      0000:65:00.0) echo "8.0" ;;
       *) echo "No devices were found" >&2; exit 1 ;;
     esac
     ;;
   name,memory.total,driver_version)
     case "$gpu" in
       "") printf "GPU-0, 16384 MiB, 550.00\\nGPU-2, 81920 MiB, 550.00\\n" ;;
-      0) echo "GPU-0-SELECTED, 81920 MiB, 550.00" ;;
-      2|GPU-*) echo "GPU-TARGET-$gpu, 81920 MiB, 550.00" ;;
+      0000:81:00.0) echo "GPU-0-SELECTED, 81920 MiB, 550.00" ;;
+      0000:65:00.0) echo "GPU-TARGET-$gpu, 81920 MiB, 550.00" ;;
       *) echo "No devices were found" >&2; exit 1 ;;
     esac
     ;;
   memory.used)
     case "$gpu" in
       "") printf "99999\\n4096\\n" ;;
-      0) echo "2048" ;;
-      2|GPU-*) echo "4096" ;;
+      0000:81:00.0) echo "2048" ;;
+      0000:65:00.0) echo "4096" ;;
       *) echo "No devices were found" >&2; exit 1 ;;
     esac
     ;;
@@ -263,11 +276,13 @@ echo "step    2  loss 0.1  1500 ms"
         uuid1 = "GPU-12345678-9abc-def0-1234-56789abcdef0"
         uuid2 = "GPU-abcdef01-2345-6789-abcd-ef0123456789"
         cases = [
-            (None, "0", "90", "2.0"),
-            ("2", "2", "80", "4.0"),
-            ("2,3", "2", "80", "4.0"),
-            (uuid1, uuid1, "80", "4.0"),
-            (f"{uuid1},{uuid2}", uuid1, "80", "4.0"),
+            (None, "0000:81:00.0", "90", "2.0"),
+            ("0", "0000:81:00.0", "90", "2.0"),
+            ("2", "0000:65:00.0", "80", "4.0"),
+            ("2,3", "0000:65:00.0", "80", "4.0"),
+            ("GPU-1234", "0000:65:00.0", "80", "4.0"),
+            (uuid1, "0000:65:00.0", "80", "4.0"),
+            (f"{uuid1},{uuid2}", "0000:65:00.0", "80", "4.0"),
         ]
         for cvd, expected_gpu, expected_cc, expected_gib in cases:
             with self.subTest(CUDA_VISIBLE_DEVICES=cvd):
@@ -322,7 +337,7 @@ echo "step    2  loss 0.1  1500 ms"
         subdir.mkdir()
         rel_work = self._prepare_work("relwork", base=subdir)
         rel_py = subdir / "rel-python"
-        _write_exec(rel_py, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$MOCK_PY_LOG"\necho "$PWD"\n')
+        shutil.copy2(self.root / "bin" / "mock-python", rel_py)
         r = self._run(
             ["--dir=relwork", "--python=./rel-python", "256"],
             cuda_visible_devices="2",
