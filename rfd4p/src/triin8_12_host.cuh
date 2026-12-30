@@ -2,6 +2,8 @@
 #pragma once
 #include "triin8_12.h"
 #if LF_RFD4P_TRIIN8
+#include <mutex>
+#include <utility>
 
 namespace rfd4p {
 
@@ -13,15 +15,32 @@ inline bool triIn8_12Enabled() {
   return !off && !proc().noFp8 && !proc().f32 && fp8Tensor();
 }
 
-inline const triin8_12::PackedW* triIn8_12Weights(const std::string& pre, bool raw) {
-  static LF_TLS std::map<std::string, triin8_12::PackedW> cache;
-  static LF_TLS bool hooked = false;
+inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pre, bool raw) {
+  static std::mutex cacheMu;
+  static std::map<std::pair<int, std::string>, triin8_12::PackedW> cache;
+  static bool hooked = false;
+  std::lock_guard<std::mutex> lk(cacheMu);
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
+      std::lock_guard<std::mutex> flk(cacheMu);
       if (!cache.empty()) {
+        int prevDev = -1;
+        const bool havePrev = (cudaGetDevice(&prevDev) == cudaSuccess);
+        if (!havePrev) (void)cudaGetLastError();
+        int curDev = prevDev;
         for (auto& [k, v] : cache) {
+          if (k.first != curDev) {
+            if (cudaSetDevice(k.first) != cudaSuccess) {
+              (void)cudaGetLastError();
+              continue;
+            }
+            curDev = k.first;
+          }
           if (v.w8) CK(lfFree(v.w8));
           if (v.sfW) CK(lfFree(v.sfW));
+        }
+        if (havePrev && curDev != prevDev) {
+          if (cudaSetDevice(prevDev) != cudaSuccess) (void)cudaGetLastError();
         }
         cache.clear();
         ++MEM_GEN;
@@ -29,7 +48,7 @@ inline const triin8_12::PackedW* triIn8_12Weights(const std::string& pre, bool r
     });
     hooked = true;
   }
-  const std::string key = pre + (raw ? "|raw" : "|norm");
+  const auto key = std::make_pair(dev, pre + (raw ? "|raw" : "|norm"));
   auto it = cache.find(key);
   if (it != cache.end()) return &it->second;
   if (capturingNow()) return nullptr;
@@ -47,9 +66,11 @@ inline const triin8_12::PackedW* triIn8_12Weights(const std::string& pre, bool r
   const float* gl = chk(".linear_g.weight", CC);
   if (!ap || !ag || !bp || !bg || !gl) return nullptr;
   const float* lnW = raw ? chk(".layer_norm_in.weight", triin8_12::C_DIM) : nullptr;
-  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
-  const float* lnB = (raw && hasW(bKey)) ? W(bKey) : nullptr;
   if (raw && !lnW) return nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return nullptr;
+  const float* lnB = hasB ? W(bKey) : nullptr;
 
   triin8_12::PackedW pw{};
   const size_t w8Bytes = (size_t)triin8_12::W_ROWS * (size_t)triin8_12::C_DIM;
@@ -78,14 +99,19 @@ inline bool triIn8_12Run(const half* X, const float* mask, const std::string& pr
   if ((((uintptr_t)X | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0u) return false;
   if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
   if (capturingNow()) return false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
   if (!triin8_12::ready()) return false;
   const bool raw = (stats != nullptr);
-  const triin8_12::PackedW* pw = triIn8_12Weights(pre, raw);
+  const triin8_12::PackedW* pw = triIn8_12Weights(dev, pre, raw);
   if (!pw) return false;
   const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
-  const float* lnW = (raw && hasW(wKey)) ? W(wKey) : nullptr;
+  if (raw && (!hasW(wKey) || lenW(wKey) != (size_t)triin8_12::C_DIM)) return false;
+  const float* lnW = raw ? W(wKey) : nullptr;
   const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
-  const float* lnB = (raw && hasW(bKey)) ? W(bKey) : nullptr;
+  const bool hasB = raw && hasW(bKey);
+  if (hasB && lenW(bKey) != (size_t)triin8_12::C_DIM) return false;
+  const float* lnB = hasB ? W(bKey) : nullptr;
   return triin8_12::launch(X, mask, *pw, a, b, t2, pp, cs, stats, lnW, lnB, gn, gnp, STREAM);
 }
 

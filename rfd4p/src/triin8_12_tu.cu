@@ -324,11 +324,7 @@ triIn8_12K(const __grid_constant__ CUtensorMap tmW,
     for (int kb = 0; kb < NK64; ++kb) {
       const int c = kb * 64 + lane * 2;
       const float2 o2 = lnB ? __ldg(reinterpret_cast<const float2*>(lnB + c)) : make_float2(0.f, 0.f);
-      // Fold lnW into packed weights only if we avoid centering? Wait:
-      // LN(z) = (z - mean) * inv * g + b.
-      // Here we multiply (z - mean) * inv * 1.0 (since g is folded into W!) and add b / g?
-      // NO! Better: keep lnW in prologue ONLY when raw, OR pass lnW=nullptr to pack!
-      // For exact centered FP32 LN with zero division: apply lnW and lnB right here in prologue!
+      // RAW applies centering, lnW, and lnB in the activation prologue; packed weights remain unscaled.
       const float2 s2 = lnW ? __ldg(reinterpret_cast<const float2*>(lnW + c)) : make_float2(1.f, 1.f);
       sc0[kb] = s2.x; sc1[kb] = s2.y; of0[kb] = o2.x; of1[kb] = o2.y;
     }
