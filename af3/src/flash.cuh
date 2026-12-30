@@ -406,7 +406,7 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 // D 64 - the head widths this tree builds and the profile still finds on the emulation. Off:
 // every instantiation compiles exactly as before. dev/af3.md has the B-operand analysis.
 #ifndef LF_FLASHGRID_M8
-#define LF_FLASHGRID_M8 0
+#define LF_FLASHGRID_M8 1
 #endif
 #if LF_M8N8K4
 __device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
