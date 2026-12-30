@@ -112,6 +112,14 @@ __device__ __forceinline__ bool d64Uint4HasNonFiniteF16(uint4 v) {
   return bad != 0u;
 }
 
+// Convert any non-finite FP16 lane (-Inf/+Inf/NaN) in a packed half2 to a quiet NaN
+// (0xFC00 -> 0xFE00, 0x7C00 -> 0x7E00) while leaving all finite lanes bit-exact.
+__device__ __forceinline__ uint32_t d64NonFiniteToNan2(uint32_t x) {
+  const uint32_t lo = ((x & 0x7C00u) == 0x7C00u) ? 0x0200u : 0u;
+  const uint32_t hi = ((x & 0x7C000000u) == 0x7C000000u) ? 0x02000000u : 0u;
+  return x | lo | hi;
+}
+
 __device__ __forceinline__ uint32_t d64F32ToOrd(float x) {
   if (!(x == x)) x = __int_as_float(0x7f800000);
   uint32_t u = __float_as_uint(x);
@@ -241,7 +249,7 @@ tsm64_pool_qkv_k(
     const half* __restrict__ qkvg,     // [B, N, 4*H, 64]
     half* __restrict__ q_row_out,      // [G*H, 8, NQ_BLK, 2, 64]
     half* __restrict__ k_row_out,      // [G*H, 8, NK_BLK, 64]
-    half* __restrict__ k_spr_out,      // [G*H, 8, NK_BLK]
+    float* __restrict__ k_spr_out,     // [G*H, 8, NK_BLK]
     uint8_t* __restrict__ q_bad_out,   // [G*H, NQ_BLK]
     uint8_t* __restrict__ k_bad_out,   // [G*H, NK_BLK]
     int B, int N, int heads, int NQ_BLK, int NK_BLK) {
@@ -352,7 +360,8 @@ tsm64_pool_qkv_k(
       if (lane == 0) {
         const float var = fmaxf(0.0f, kSqSum * invTok - muSq);
         const float spr = rOk ? sqrtf(var) : 0.0f;
-        k_spr_out[((size_t)gh * D64_RB + r) * NK_BLK + kb] = __float2half_rn(spr);
+        if (rOk && !isfinite(spr)) kBadWarp = 1;
+        k_spr_out[((size_t)gh * D64_RB + r) * NK_BLK + kb] = isfinite(spr) ? spr : 0.0f;
       }
     }
 
@@ -570,7 +579,7 @@ __global__ void __launch_bounds__(256, 3)
 tsm64_select_k(
     const half* __restrict__ Q_row,      // [G*H, 8, NQ_BLK, 2, 64]
     const half* __restrict__ K_row,      // [G*H, 8, NK_BLK, 64]
-    const half* __restrict__ k_spr,      // [G*H, 8, NK_BLK]
+    const float* __restrict__ k_spr,     // [G*H, 8, NK_BLK]
     const uint8_t* __restrict__ q_bad,   // [G*H, NQ_BLK]
     const uint8_t* __restrict__ k_bad,   // [G*H, NK_BLK]
     const float* __restrict__ b_q8,      // [H, NK_BLK, NK_BLK]
@@ -666,11 +675,13 @@ tsm64_select_k(
   const bool rowLive = (warp < nRows);
   const half* qRowBase = Q_row + ((size_t)gh * D64_RB + warp) * NQ_BLK * 2 * D64_D;
   const half* kRowBase = K_row + ((size_t)gh * D64_RB + warp) * NK_BLK * D64_D;
-  const half* kSprBase = k_spr + ((size_t)gh * D64_RB + warp) * NK_BLK;
+  const float* kSprBase = k_spr + ((size_t)gh * D64_RB + warp) * NK_BLK;
   const float* bQ8Head = b_q8 + (size_t)h * NK_BLK * NK_BLK;
   const float* bQ8MaxHead = b_q8max + (size_t)h * NK_BLK * NK_BLK;
 
   // Precompute sBsub[16][NK_BLK] ONCE cooperatively across all 256 threads.
+  // Any half overflow (+/-Inf or NaN) on a live bias summary forces exact DENSE fallback.
+  int badSummary = 0;
   {
     const int nSubTot = nQb * 2 * NK_BLK;
     for (int idx = tid; idx < nSubTot; idx += 256) {
@@ -694,7 +705,9 @@ tsm64_select_k(
           bv = d64CombineLog2Mean(a, b, (float)cA * inv, (float)cB * inv);
         }
       }
-      sBsub[idx] = __float2half_rn(bv);
+      const half packed = __float2half_rn(bv);
+      sBsub[idx] = packed;
+      if (sQbBad[qi] == 0 && !isfinite(__half2float(packed))) badSummary = 1;
     }
   }
   // Snapshot initial sQbBad live bits before the barrier so plain reads cannot
@@ -705,7 +718,15 @@ tsm64_select_k(
   const int s1 = (g_m + 8) & 1;
   const bool live0 = rowLive && (qi0 < nQb) && (sQbBad[qi0] == 0);
   const bool live1 = rowLive && (qi1 < nQb) && (sQbBad[qi1] == 0);
-  __syncthreads();
+  if (__syncthreads_or(badSummary != 0) != 0) {
+    if (tid < nQb) {
+      BlkCnt[(size_t)gh * NQ_BLK + (qb0 + tid)] = 0u;
+#if LF_SPARSE_GRID80_D64_HIST
+      atomicAdd(&d_d64_hist[4], 1ull);
+#endif
+    }
+    return;
+  }
 
   // Load warp r's [16, 64] Q_sub in two [16, 32] halves via sTmp[warp] -> qa[4][4] (16 regs).
   uint32_t qa[4][4] = {};
@@ -777,7 +798,7 @@ tsm64_select_k(
       const uint4 kv = kOk ? __ldg(reinterpret_cast<const uint4*>(kRowBase + (size_t)kbLoad * D64_D + kLoadCol))
                            : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(kS + d64Swizzle64(kr, kLoadCol)) = kv;
-      if (kLoadCol == 0 && kOk) sprSum += __half2float(__ldg(kSprBase + kbLoad));
+      if (kLoadCol == 0 && kOk) sprSum += __ldg(kSprBase + kbLoad);
     }
     __syncwarp();
 
@@ -846,7 +867,7 @@ tsm64_select_k(
   for (int mask = 1; mask <= 16; mask <<= 1) {
     sprSum += __shfl_xor_sync(0xffffffffu, sprSum, mask);
   }
-  const float sprThr = 1.5f * (sprSum / (float)NK_BLK);
+  const float sprThr = isfinite(sprSum) ? (1.5f * (sprSum / (float)NK_BLK)) : 0.0f;
 
   // Step 2 (Pass 2): Lockstep chunk-synchronized re-stream of L2-hot K_row with
   // deterministic fixed-order (r = 0..7) FP32 sum & peak reduction (zero FP32 atomics).
@@ -878,8 +899,8 @@ tsm64_select_k(
     const bool okA = (kbA < NK_BLK);
     const bool okB = (kbB < NK_BLK);
 
-    const float sprA = (rowLive && okA) ? fmaxf(0.0f, __half2float(__ldg(kSprBase + kbA)) - sprThr) : 0.0f;
-    const float sprB = (rowLive && okB) ? fmaxf(0.0f, __half2float(__ldg(kSprBase + kbB)) - sprThr) : 0.0f;
+    const float sprA = (rowLive && okA) ? fmaxf(0.0f, __ldg(kSprBase + kbA) - sprThr) : 0.0f;
+    const float sprB = (rowLive && okB) ? fmaxf(0.0f, __ldg(kSprBase + kbB) - sprThr) : 0.0f;
 
     float p0A = 0.0f, p0B = 0.0f, sp0A = 0.0f, sp0B = 0.0f;
     if (live0 && wSub0 > 0.0f && isfinite(mx0)) {
@@ -1413,18 +1434,42 @@ sparseFlash80D64K(
     const uint32_t V = K + (uint32_t)(BK_SLAB * D * 2);
     const uint32_t B = stBase + (uint32_t)KV_BYTES;
 
-    uint32_t sh[4][2];
+    // Initialize QK accumulators to 0 (do NOT pre-write 0xFC00 padding sentinel before MMA)
+    // so live-key partial-sum overflow to -Inf stays strictly independent of padding.
+    uint32_t sh[4][2] = {};
+    uint32_t kbReg[2][4];
+    d64Ldsm4(kbReg[0], K + (uint32_t)(d64Swizzle64(lane & 7, (lane >> 3) * 8) * 2));
+
+    // Q @ K^T: 4 key-blocks x 2 D-halves = 8 double-buffered ldmatrix.x4 steps (16 HMMA.16816.F16).
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const int cur = s & 1;
+      const int nt = s >> 1;
+      const int k2 = s & 1;
+      if (s + 1 < 8) {
+        const int nnt = (s + 1) >> 1;
+        const int nk2 = (s + 1) & 1;
+        d64Ldsm4(kbReg[cur ^ 1], K + (uint32_t)(d64Swizzle64(nnt * 8 + (lane & 7), nk2 * 32 + (lane >> 3) * 8) * 2));
+      }
+      d64Mma16816h(sh[nt], qa[2 * k2],     kbReg[cur][0], kbReg[cur][1]);
+      d64Mma16816h(sh[nt], qa[2 * k2 + 1], kbReg[cur][2], kbReg[cur][3]);
+    }
+
+    // Add bias after QK MMA, then promote any non-finite live logit (-Inf/+Inf/NaN) to
+    // quiet NaN (0xFE00/0x7E00) so __hmax2_nan propagates NaN and sets pvOvf cleanly.
     const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
 #pragma unroll
     for (int nt = 0; nt < 4; nt += 2) {
       uint32_t r4[4];
       d64Ldsm4(r4, B + (uint32_t)(d64Swizzle32(brow, (nt + (lane >> 4)) * 8) * 2));
-      sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
+      sh[nt][0]     = d64NonFiniteToNan2(d64AsU32(__hadd2(d64AsH2(sh[nt][0]),     d64AsH2(r4[0]))));
+      sh[nt][1]     = d64NonFiniteToNan2(d64AsU32(__hadd2(d64AsH2(sh[nt][1]),     d64AsH2(r4[1]))));
+      sh[nt + 1][0] = d64NonFiniteToNan2(d64AsU32(__hadd2(d64AsH2(sh[nt + 1][0]), d64AsH2(r4[2]))));
+      sh[nt + 1][1] = d64NonFiniteToNan2(d64AsU32(__hadd2(d64AsH2(sh[nt + 1][1]), d64AsH2(r4[3]))));
     }
 
-    uint32_t kbReg[2][4];
-    d64Ldsm4(kbReg[0], K + (uint32_t)(d64Swizzle64(lane & 7, (lane >> 3) * 8) * 2));
-
+    // Apply padding mask (-Inf = 0xFC00) AFTER QK MMA + live-lane non-finite promotion so
+    // padded keys remain masked out and never falsely set pvOvf.
     // CTA-uniform guard -> full-warp __shfl_sync(0xffffffffu, myBlk, idx).
     if (((n & 7) != 0) || (isDense && (slab == nSlabs - 1) && ((n & 31) != 0))) {
 #pragma unroll
@@ -1440,21 +1485,6 @@ sparseFlash80D64K(
           sh[nt][1] = (sh[nt][1] & 0xFFFFu) | 0xFC000000u;
         }
       }
-    }
-
-    // Q @ K^T: 4 key-blocks x 2 D-halves = 8 double-buffered ldmatrix.x4 steps (16 HMMA.16816.F16).
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-      const int cur = s & 1;
-      const int nt = s >> 1;
-      const int k2 = s & 1;
-      if (s + 1 < 8) {
-        const int nnt = (s + 1) >> 1;
-        const int nk2 = (s + 1) & 1;
-        d64Ldsm4(kbReg[cur ^ 1], K + (uint32_t)(d64Swizzle64(nnt * 8 + (lane & 7), nk2 * 32 + (lane >> 3) * 8) * 2));
-      }
-      d64Mma16816h(sh[nt], qa[2 * k2],     kbReg[cur][0], kbReg[cur][1]);
-      d64Mma16816h(sh[nt], qa[2 * k2 + 1], kbReg[cur][2], kbReg[cur][3]);
     }
 
     __half2 x0 = __hmax2_nan(d64AsH2(sh[0][0]), d64AsH2(sh[1][0]));
@@ -1634,7 +1664,7 @@ inline bool launchImpl(const half* qkvg, const half* bias, int stride, OT* out,
   char* base = static_cast<char*>(metaBuf);
   half* Q_row = reinterpret_cast<half*>(base + m.offQrow);
   half* K_row = reinterpret_cast<half*>(base + m.offKrow);
-  half* k_spr = reinterpret_cast<half*>(base + m.offKspr);
+  float* k_spr = reinterpret_cast<float*>(base + m.offKspr);
   uint8_t* q_bad = reinterpret_cast<uint8_t*>(base + m.offQbad);
   uint8_t* k_bad = reinterpret_cast<uint8_t*>(base + m.offKbad);
   float* b_q8 = reinterpret_cast<float*>(base + m.offBq8);

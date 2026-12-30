@@ -261,7 +261,7 @@ inline constexpr size_t align16(size_t bytes) { return (bytes + 15u) & ~size_t(1
 struct D64Layout {
   size_t offQrow;    // half    [G*H, 8, NQ_BLK, 2, 64]
   size_t offKrow;    // half    [G*H, 8, NK_BLK, 64]
-  size_t offKspr;    // half    [G*H, 8, NK_BLK]
+  size_t offKspr;    // float   [G*H, 8, NK_BLK]
   size_t offQbad;    // uint8_t [G*H, NQ_BLK]
   size_t offKbad;    // uint8_t [G*H, NK_BLK]
   size_t offBq8;     // float   [H, NK_BLK, NK_BLK]
@@ -281,7 +281,7 @@ inline D64Layout layout(int n, size_t rows, int heads) {
   size_t cur = 0;
   m.offQrow   = cur; cur = align16(cur + G * H * D64_RB * nqBlk * 2 * D64_D * sizeof(half));
   m.offKrow   = cur; cur = align16(cur + G * H * D64_RB * nkBlk * D64_D * sizeof(half));
-  m.offKspr   = cur; cur = align16(cur + G * H * D64_RB * nkBlk * sizeof(half));
+  m.offKspr   = cur; cur = align16(cur + G * H * D64_RB * nkBlk * sizeof(float));
   m.offQbad   = cur; cur = align16(cur + G * H * nqBlk * sizeof(uint8_t));
   m.offKbad   = cur; cur = align16(cur + G * H * nkBlk * sizeof(uint8_t));
   m.offBq8    = cur; cur = align16(cur + H * nkBlk * nkBlk * sizeof(float));
