@@ -1813,6 +1813,120 @@ struct Model {
     return freed;
   }
   bool residentParked() const { for (auto& s : segs) if (s.residentBytes && !s.resident) return true; return false; }
+// Opt-in Chai-1 ESM2 3B resident int8 parking (adapts #523's pinned-ring unpark for segment-scoped recovery).
+// Default OFF (--define=LF_PARK_ESM2=1 enables fit-only parking when live-ESM2 fit checks fail).
+#ifndef LF_PARK_ESM2
+#define LF_PARK_ESM2 0
+#endif
+#if LF_PARK_ESM2
+  size_t residentLiveBytes(int seg) const {
+    return seg >= 0 && (size_t)seg < segs.size() && segs[seg].resident ? segs[seg].residentBytes : 0;
+  }
+  size_t residentParkedBytes(int seg) const {
+    return seg >= 0 && (size_t)seg < segs.size() && segs[seg].residentBytes && !segs[seg].resident ? segs[seg].residentBytes : 0;
+  }
+  bool residentParked(int seg) const { return residentParkedBytes(seg) > 0; }
+  size_t parkResidentSeg(int seg) {
+    if (seg < 0 || (size_t)seg >= segs.size() || !segs[seg].resident) return 0;
+    waitUploads();
+    CK(cudaStreamSynchronize(STREAM));
+    for (auto& f : residentForgetHooks) f();
+    Segment& s = segs[seg];
+    CK(lfFree(s.resident)); s.resident = nullptr; ++MEM_GEN;
+    return s.residentBytes;
+  }
+  static bool isRecoverableCudaErr(cudaError_t ce) {
+    return ce == cudaErrorMemoryAllocation || ce == cudaErrorInvalidValue ||
+           ce == cudaErrorHostMemoryAlreadyRegistered || ce == cudaErrorHostMemoryNotRegistered;
+  }
+  bool unparkResidentSeg(int seg, std::string& err) {
+    if (seg < 0 || (size_t)seg >= segs.size()) return true;
+    Segment& s = segs[seg];
+    if (!s.residentBytes || s.resident) return true;
+    unsigned char* dst = nullptr;
+    cudaError_t ce = devMalloc(&dst, s.residentBytes);
+    if (ce != cudaSuccess) {
+      err = std::string("devMalloc failed: ") + cudaGetErrorString(ce);
+      if (isRecoverableCudaErr(ce)) cudaGetLastError();
+      return false;
+    }
+    size_t most = 0;
+    for (const auto& r : s.residentRecs) most = std::max(most, r.b.elements + residentScaleBytes(r.b));
+    if (most == 0) { s.resident = dst; ++MEM_GEN; return true; }
+    constexpr int NP = 4;
+    const size_t piece = std::min<size_t>(4 << 20, (most + NP - 1) / NP);
+    unsigned char* pin = nullptr;
+    cudaEvent_t freed[NP]{};
+    int fd = -1;
+    bool ok = false;
+    cudaError_t failCe = cudaSuccess;
+    auto cleanup = [&] {
+      if (fd >= 0) close(fd);
+      (void)cudaStreamSynchronize(STREAM);
+      for (auto ev : freed) if (ev) (void)cudaEventDestroy(ev);
+      if (pin) (void)lfFreeHost(pin);
+      if (!ok && dst) { (void)lfFree(dst); ++MEM_GEN; }
+      if (!ok && failCe != cudaSuccess && isRecoverableCudaErr(failCe)) cudaGetLastError();
+    };
+    struct Guard { decltype(cleanup)& fn; ~Guard() { fn(); } } guard{cleanup};
+    ce = lfHostAlloc((void**)&pin, NP * piece, cudaHostAllocDefault);
+    if (ce != cudaSuccess) {
+      failCe = ce;
+      err = std::string("cudaHostAlloc failed: ") + cudaGetErrorString(ce);
+      return false;
+    }
+    for (auto& ev : freed) {
+      ce = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+      if (ce != cudaSuccess) {
+        failCe = ce;
+        err = std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(ce);
+        return false;
+      }
+    }
+    int file = -1;
+    size_t i = 0;
+    auto upload = [&](size_t dstOff, size_t at, size_t n) -> bool {
+      for (size_t off = 0; off < n; off += piece, ++i) {
+        int b = (int)(i % NP);
+        if (i >= NP) {
+          ce = cudaEventSynchronize(freed[b]);
+          if (ce != cudaSuccess) { failCe = ce; err = std::string("cudaEventSynchronize failed: ") + cudaGetErrorString(ce); return false; }
+        }
+        unsigned char* buf = pin + b * piece;
+        size_t len = std::min(piece, n - off);
+        for (size_t got = 0; got < len;) {
+          ssize_t k = pread(fd, buf + got, len - got, (off_t)(at + off + got));
+          if (k < 0 && errno == EINTR) continue;
+          if (k <= 0) { err = "cannot read " + s.files[file]; return false; }
+          got += (size_t)k;
+        }
+        ce = cudaMemcpyAsync(dst + dstOff + off, buf, len, cudaMemcpyHostToDevice, STREAM);
+        if (ce != cudaSuccess) { failCe = ce; err = std::string("cudaMemcpyAsync failed: ") + cudaGetErrorString(ce); return false; }
+        ce = cudaEventRecord(freed[b], STREAM);
+        if (ce != cudaSuccess) { failCe = ce; err = std::string("cudaEventRecord failed: ") + cudaGetErrorString(ce); return false; }
+      }
+      return true;
+    };
+    for (const auto& r : s.residentRecs) {
+      if (r.b.file != file) {
+        if (fd >= 0) { close(fd); fd = -1; }
+        file = r.b.file;
+        auto path = shardPath(s, s.files[file]);
+        fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "cannot open " + path + ": " + strerror(errno); return false; }
+      }
+      if (!upload(r.codes, r.b.byteOffset, r.b.elements)) return false;
+      if (!upload(r.scales, r.b.scaleOffset, residentScaleBytes(r.b))) return false;
+    }
+    ce = cudaStreamSynchronize(STREAM);
+    if (ce != cudaSuccess) { failCe = ce; err = std::string("cudaStreamSynchronize failed: ") + cudaGetErrorString(ce); return false; }
+    // Publish s.resident only after all transfers and synchronization succeed.
+    s.resident = dst;
+    ++MEM_GEN;
+    ok = true;
+    return true;
+  }
+#endif
   void unparkResident() {
     for (auto& s : segs) {
       if (!s.residentBytes || s.resident) continue;
@@ -2151,10 +2265,19 @@ inline LF_TLS size_t LASTING_BYTES = 0;
 inline size_t pendingCacheBytes() {
   return FOLD_CACHE_BYTES - std::min(FOLD_CACHE_BYTES, RESIDENT_CACHE_BYTES);
 }
-inline size_t shortPairRoomHere() {
+inline size_t addSignedSaturating(size_t base, int64_t delta) {
+  if (delta >= 0) {
+    const size_t add = (size_t)delta;
+    return base > SIZE_MAX - add ? SIZE_MAX : base + add;
+  }
+  const size_t sub = (size_t)(-(delta + 1)) + 1;
+  return base > sub ? base - sub : 0;
+}
+inline size_t shortPairRoomHere(int64_t extraFree = 0) {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   f += LASTING_BYTES;
+  f = addSignedSaturating(f, extraFree);
   const size_t keep = spareKept(t, 20) + pendingCacheBytes() + SHORT_PAIR_KEEP + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
