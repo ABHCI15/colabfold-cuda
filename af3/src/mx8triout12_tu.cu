@@ -1150,7 +1150,7 @@ bool ready() {
     auto k = mx8TriOut1PRowInK<512, 8, 1>;
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
-    } else if (a.binaryVersion >= 120) {
+    } else if (a.binaryVersion >= 120 && a.maxThreadsPerBlock >= 256) {
       if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes(512)) == cudaSuccess) {
         rowOk = true;
       } else {

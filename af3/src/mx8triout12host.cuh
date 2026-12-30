@@ -35,12 +35,18 @@ inline bool allocTriRowInBufs(int n, int nPad, int rChunk, int allocPad, int bia
   const size_t nCh = (prsPad + (size_t)rChunk - 1u) / (size_t)rChunk;
   const size_t needX = prsPad * 512u, needS = nCh * 8u * (size_t)allocPad, needB = 8u * (size_t)n * (size_t)biasStride;
   const bool want4 = (sf4Out && inv4Out && wantPreX4);
+  const size_t totalNeed = needX + needS * sizeof(uint16_t) + needB * sizeof(half) +
+                           (want4 ? (needS * sizeof(uint32_t) + prsPad * sizeof(float)) : 0u);
+  if (!roomFor(totalNeed, { "triri.x8", "triri.sf8", "triri.bias", "triri.sf4", "triri.inv4" })) return false;
   uint8_t* px = scratch<uint8_t>("triri.x8", needX, false);
   uint16_t* ps = scratch<uint16_t>("triri.sf8", needS, false);
   half* pb = scratch<half>("triri.bias", needB, false);
   uint32_t* ps4 = want4 ? scratch<uint32_t>("triri.sf4", needS, false) : nullptr;
   float* pi4 = want4 ? scratch<float>("triri.inv4", prsPad, false) : nullptr;
-  if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) return false;
+  if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) {
+    releaseScratchStream({ "triri." });
+    return false;
+  }
   x8 = px; sf8 = ps; bias = pb;
   if (sf4Out) *sf4Out = want4 ? ps4 : nullptr;
   if (inv4Out) *inv4Out = want4 ? pi4 : nullptr;
