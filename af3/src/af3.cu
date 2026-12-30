@@ -553,6 +553,13 @@ static int foldMain(int argc, char** argv) {
       }
     }
   }      // now, beside the cuBLAS warm-up (both are needed before any fold)
+  auto ownModelName = [&family]() -> std::string {
+    return family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  };
+#if LF_TRANS_WIDE_ADA
+  // Set this before glu256_80 too. Score each variant under its own name.
+  trans_wide_ada::setModel(ownModelName());
+#endif
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
 #endif
@@ -568,7 +575,7 @@ static int foldMain(int argc, char** argv) {
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
   {
-    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;     // (by its own name: a variant's weights are not scored)
+    const std::string m = ownModelName();
     DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1");
     DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
     DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
@@ -595,14 +602,17 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
-    CK(cudaStreamSynchronize(STREAM));
+#if LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+    constexpr bool countSlabs = true;
+#elif LF_TRANS_WIDE_ADA
+    const bool countSlabs = trans_wide_ada::enabled();
+#else
+    constexpr bool countSlabs = false;
 #endif
+    if (countSlabs) CK(cudaStreamSynchronize(STREAM));
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
-    used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
-#endif
+    if (countSlabs) used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
     return used;
   };
   const uint64_t initialHeld = heldBytes();
@@ -634,6 +644,9 @@ static int foldMain(int argc, char** argv) {
     sideStreamGiveBack();                   // (64 MB of workspace: a job sizes its chunks by what is free)
     pdlClearPack();                         // (a pack marked on the stream just given back: all of it has finished)
     if (fast) warmSegmentHalf(0, skipWarmHalf);
+#if LF_TRANS_WIDE_ADA
+    trans_wide_ada::setModel(ownModelName());
+#endif
 #if LF_GLU256_80
     if (fast) glu256_80::prepare();
 #endif
@@ -726,6 +739,10 @@ static int foldMain(int argc, char** argv) {
     fprintf(stderr, "af3: warning: %s has no template.pdb, which names the atoms: every element is written C, and no bonds\n", inputs[which].c_str());
   DATA_DIR = inputs[which]; loadChainNames(DATA_DIR);   // (the job's chain ids, which the output files name chains by: structure.h)
   resetTokenCyclicPeriod();
+#if LF_TRANS_WIDE_ADA
+  // Recheck ownership for each input, including served jobs, before any repacking.
+  trans_wide_ada::setModel(ownModelName());
+#endif
   foldsAlone();
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   if (fast) {
