@@ -66,7 +66,7 @@ __device__ __forceinline__ void mb_wait(uint32_t b, uint32_t par) {
 #define LF_OPM12_TMA_CTA 1
 #endif
 __device__ __forceinline__ void tma2(uint32_t dst, const CUtensorMap* m, uint32_t bar, int c0, int c1) {
-#if LF_OPM12_TMA_CTA
+#if LF_OPM12_TMA_CTA && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 6))
   asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];\n"
                :: "r"(dst), "l"(m), "r"(bar), "r"(c0), "r"(c1) : "memory");
 #else
