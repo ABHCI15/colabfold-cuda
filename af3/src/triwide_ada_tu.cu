@@ -531,10 +531,10 @@ triInGemmAdaK(const uint8_t* __restrict__ x8, const uint8_t* __restrict__ w8,
           if (live0) badEpi |= !(isfinite(g0) && isfinite(g1));
           if (live1) badEpi |= !(isfinite(g2) && isfinite(g3));
 #if LF_TRI_WIDE_ADA_HALFGATE
-          // Saturate to FP16's finite range, as the E4M3 form saturates to its own (SATFINITE).
-          auto h2 = [](float a, float b) {
-            return __floats2half2_rn(fminf(fmaxf(a, -65504.f), 65504.f), fminf(fmaxf(b, -65504.f), 65504.f));
-          };
+          // Saturate to FP16's finite range as the E4M3 form saturates to its own (SATFINITE): +-Inf and large values
+          // clamp to +-65504, and a NaN stays NaN (fminf/fmaxf alone would return the finite bound for a NaN).
+          auto sat = [](float v) { return isnan(v) ? v : fminf(fmaxf(v, -65504.f), 65504.f); };
+          auto h2 = [&](float a, float b) { return __floats2half2_rn(sat(a), sat(b)); };
           *reinterpret_cast<__half2*>(Os + g * LDO + col * 2)       = h2(g0, g1);
           *reinterpret_cast<__half2*>(Os + (g + 8) * LDO + col * 2) = h2(g2, g3);
 #else
