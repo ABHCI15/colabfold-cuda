@@ -4913,10 +4913,11 @@ inline LF_TLS int ST_SLOT = 0;   // (AF3_ST_LAG: this block's logits parity - se
 // form (QG 1 + BPF: 96 x round64(n) + 46,080 bytes) fits through 1,920 tokens: at level 2 the bound is 1,920, the group count
 // is chosen with the footprint that will run, and the fork of the track follows the same bound. GH200 16a2 warm trunk, C366,
 // dials of the same effect: 1,409 -1.7 pct, 1,471 -1.7, 1,472 -2.5, 1,601 -1.5, 1,793 -1.5; rc 0 at every length.
-// AF3_ST_FUSED_MAX=1408: the old bound. Levels 0 / 1: unchanged (1,408).
+// AF3_ST_FUSED_MAX=1408: the old bound. Levels 0 / 1: unchanged (1,408). Default 8-bit stays at 1,408 conservatively
+// while 16-bit (--no-fp8) uses 1,920; AF3_ST_FUSED_MAX=1920 overrides for 8-bit testing.
 inline int stFusedMaxHop() {
   static const int env = getenv("AF3_ST_FUSED_MAX") ? atoi(getenv("AF3_ST_FUSED_MAX")) : -1;
-  return env >= 0 ? env : (lfmath::allowApprox2() ? 1920 : 1408);
+  return env >= 0 ? env : (lfmath::allowApprox2() && !fp8TriHopper() ? 1920 : 1408);
 }
 inline bool stPlHalf(int n, int C, int heads, int d, const float* extraBias, int shardLo, bool parallel, bool halfT) {
   // (default: with --approx=2 (lfmath::allowApprox2) on Hopper - GH200 q255 8a2 400 / 1000 / 1400 -0.6 / -2.0 / -3.1 ms trunk a 3-pass
