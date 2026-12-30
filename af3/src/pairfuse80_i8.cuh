@@ -70,7 +70,7 @@ typedef unsigned long long size_t;
 // Default LF_PAIRFUSE80_I8 (1): scored on sm_80 (A100/A30) Boltz-2 --fp8 (V2_MODEL_ON);
 // 0 disables (LF_PAIRFUSE80_I8=0 disables both), 2 (or _V2_ALL=1) opts in sm_86/sm_87 & other MODEL_ON models.
 #ifndef LF_PAIRFUSE80_I8_BRIDGES
-#define LF_PAIRFUSE80_I8_BRIDGES 0   // (1: on an A100, Boltz-2 --fp8; its score is still to be checked)
+#define LF_PAIRFUSE80_I8_BRIDGES 1   // (1: on an A100, Boltz-2 --fp8)
 #endif
 #ifndef LF_PAIRFUSE80_I8_RHAD128
 #define LF_PAIRFUSE80_I8_RHAD128 0
@@ -124,7 +124,7 @@ typedef unsigned long long size_t;
 #define LF_PAIRFUSE80_I8_TRANS_V2 LF_PAIRFUSE80_I8_ALL
 #endif
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128
-#define LF_PAIRFUSE80_I8_TRANS_M128 0
+#define LF_PAIRFUSE80_I8_TRANS_M128 1
 #endif
 #define LF_PAIRFUSE80_I8_TRANS_USES_V2 (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_V2_ALL || \
                                        LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
