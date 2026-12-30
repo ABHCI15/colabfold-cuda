@@ -1133,13 +1133,11 @@ inline void weightsF16() {
 inline int ofoldMain(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
-#if LF_OFOLD_MOE_LP
   bool doProfile = false;
   std::string profileTrace;
-#endif
   if (argc < 2 || (!strncmp(argv[1], "--", 2))) {
     fprintf(stderr, "usage: cf-af3 <input dir> --family=ofold --weights=<dir> [--out=fold.pdb] [--seed=N] [--samples=N] "
-                    "[--steps=N] [--recycles=N] [--defaults] [--f32] [--serve=<dir>]\n");
+                    "[--steps=N] [--recycles=N] [--defaults] [--f32] [--profile] [--profile-trace=<path>] [--serve=<dir>]\n");
     return 1;
   }
   o.dir = argv[1];
@@ -1152,11 +1150,15 @@ inline int ofoldMain(int argc, char** argv) {
     else if (a == "--wait-input") waitInput = true;
     else if (a == "--wait-input=0") waitInput = waitForever = true;
     else if (a == "--detach-output") detach = true;
+    else if (a == "--profile") doProfile = true;
+    else if (!a.compare(0, 16, "--profile-trace=")) {
+      if (a.size() == 16) { fprintf(stderr, "--profile-trace requires a path\n"); return 1; }
+      doProfile = true;
+      profileTrace = a.substr(16);
+    }
 #if LF_OFOLD_MOE_LP
     else if (a == "--ofold-compact") OFOLD_COMPACT = true;
     else if (a == "--ofold-carveout") OFOLD_CARVEOUT = true;
-    else if (a == "--profile") doProfile = true;
-    else if (!a.compare(0, 16, "--profile-trace=")) { doProfile = true; profileTrace = a.substr(16); }
 #endif
     else if (int r = foldFlag(a, o, seedGiven, defaults, af3Defaults)) { if (r < 0) return 1; }
     else { fprintf(stderr, "Error: %s is not a flag OFold takes\n", argv[i]); return 1; }
@@ -1169,6 +1171,10 @@ inline int ofoldMain(int argc, char** argv) {
     return 1;
   }
 #endif
+  if (doProfile) {
+    if (!profileTrace.empty()) ::prof::tracePath = profileTrace.c_str();
+    ::prof::init();
+  }
   EXACT = f32;
   auto ts = std::chrono::steady_clock::now();
   M.loadBundle(weights, "w");
@@ -1211,12 +1217,6 @@ inline int ofoldMain(int argc, char** argv) {
   ofoldFlash80::readyV2();
 #endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
-#if LF_OFOLD_MOE_LP
-  if (doProfile) {
-    if (!profileTrace.empty()) ::prof::tracePath = profileTrace.c_str();
-    ::prof::init();
-  }
-#endif
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten
   auto run = [&](Opts& job, bool jobSeed, bool wait, bool forever) -> int {
     if (wait) {
@@ -1250,7 +1250,6 @@ inline int ofoldMain(int argc, char** argv) {
     else {
       // an explicit --seed wins over the job's modelSeeds (the featuriser's ofold.seed), as every family's
       if (!jobSeed && M.has("ofold.seed")) job.seed = (uint64_t)M.meta("ofold.seed");
-#if LF_OFOLD_MOE_LP
       if (doProfile) {
         ::prof::Window trace;
         trace.start();
@@ -1259,9 +1258,6 @@ inline int ofoldMain(int argc, char** argv) {
       } else {
         code = foldOne(job);
       }
-#else
-      code = foldOne(job);
-#endif
     }
     return code;
   };
