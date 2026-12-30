@@ -217,6 +217,11 @@ FL90_DEVI float2 e4pair(uint32_t u16) {
 #ifndef LF_FL64_GATE16_SWZ
 #define LF_FL64_GATE16_SWZ 1
 #endif
+// Dense 16-bit half-accumulator experiment. Start QK(t+1) before the
+// reduction and exponentials for t. Keep the other schedules intact.
+#ifndef LF_FL64_EARLY_QK
+#define LF_FL64_EARLY_QK 0
+#endif
 
 template <bool F8, bool HACCQ, int LAST, bool ROT = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ Params p) {
@@ -429,17 +434,28 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       constexpr int N = decltype(nTag)::value, NW = decltype(nwTag)::value;
       constexpr bool FIRST = decltype(firstTag)::value, MORE = decltype(moreTag)::value;
       const uint32_t so = (uint32_t)s * STG;
-      if constexpr (HACCQ) softmaxPV_HACCQ<N, FIRST>(cur, acc, pk, th, bf, ovf, descV16(vA + so, onesA));
-      else softmaxPV_EXACT<N, FIRST>(cur, acc, pk, th, descV16(vA + so, onesA));
+      constexpr bool EARLY = LF_FL64_EARLY_QK && !F8 && HACCQ && !SPARSE && MORE;
+      if constexpr (!EARLY) {
+        if constexpr (HACCQ) softmaxPV_HACCQ<N, FIRST>(cur, acc, pk, th, bf, ovf, descV16(vA + so, onesA));
+        else softmaxPV_EXACT<N, FIRST>(cur, acc, pk, th, descV16(vA + so, onesA));
+      }
       if constexpr (MORE) {
         int ns = s + 1; uint32_t nph = ph; if (ns == NST) { ns = 0; nph ^= 1u; }
         barWait(full + ns, nph);
         const uint32_t no = (uint32_t)ns * STG;
         loadBias<NW, decltype(nwLastTag)::value>(bA + no, t + 1, n, tig, nxt);
         issueQK_RS<F8, NW>(qa, kA + no, nxt);
-        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-        acc.fence(); readsDone(); if (lane == 0) barArrive(empty + s);
-        wgWait0(); fenceR(nxt);
+        if constexpr (EARLY) {
+          // QK writes only nxt. PV still uses cur and V[s] and is now
+          // the newest group, so wait for both before freeing stage s.
+          softmaxPV_HACCQ<N, FIRST>(cur, acc, pk, th, bf, ovf, descV16(vA + so, onesA));
+          wgWait0(); fenceR(nxt); acc.fence();
+          readsDone(); if (lane == 0) barArrive(empty + s);
+        } else {
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          acc.fence(); readsDone(); if (lane == 0) barArrive(empty + s);
+          wgWait0(); fenceR(nxt);
+        }
         s = ns; ph = nph;
       } else {
         wgWait0(); acc.fence();
