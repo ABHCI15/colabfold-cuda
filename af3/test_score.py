@@ -50,6 +50,66 @@ class ScorePdbTests(unittest.TestCase):
             score.main()
         self.assertIn("CA-CA median - min - max -", out.getvalue())
 
+    def test_altloc_nonfinite_and_duplicate_resseq_rejected(self):
+        def raw_ca(num, x, alt=" ", name="ALA"):
+            xf = f"{x:>8}" if isinstance(x, str) else f"{x:8.3f}"
+            return f"ATOM      1  CA {alt}{name:>3} A{num:4}    {xf}   0.000   0.000  1.00 20.00           C\n"
+
+        # Non-finite or malformed altLoc B must never be silently skipped.
+        for bad_x in ("nan", "inf", "********"):
+            with self.subTest(alt_b=bad_x):
+                p = self.tmp / f"alt_bad_{bad_x.replace('*', 's')}.pdb"
+                p.write_text(raw_ca(1, 0.0, alt="A") + raw_ca(1, bad_x, alt="B"))
+                with self.assertRaises(ValueError):
+                    score.ca(p)
+
+        # Duplicate non-altLoc residue numbers (e.g. broken all-resseq=1 PDB) must fail.
+        for label, text in (
+            ("blank_dup", raw_ca(1, 0.0, alt=" ") + raw_ca(1, 3.8, alt=" ")),
+            ("same_alt", raw_ca(1, 0.0, alt="A") + raw_ca(1, 3.8, alt="A")),
+            ("blank_then_alt", raw_ca(1, 0.0, alt=" ") + raw_ca(1, 3.8, alt="A")),
+        ):
+            with self.subTest(dup=label):
+                p = self.tmp / f"{label}.pdb"
+                p.write_text(text)
+                with self.assertRaisesRegex(ValueError, "duplicate CA residue"):
+                    score.ca(p)
+
+    def test_truncated_and_undermatched_pred_rejected(self):
+        ref = self.tmp / "ref6.pdb"
+        resnames = ("ALA", "VAL", "LEU", "GLY", "SER", "THR")
+        ref.write_text("".join(ca_line("A", i + 1, i * 3.8, name=r) for i, r in enumerate(resnames)))
+
+        for n_pred in (1, 2):
+            with self.subTest(n_pred=n_pred):
+                pred = self.tmp / f"pred_{n_pred}.pdb"
+                pred.write_text("".join(ca_line("A", i + 1, i * 3.8, name=resnames[i]) for i in range(n_pred)))
+                with patch.object(sys, "argv", ["score.py", str(pred), str(ref)]):
+                    with self.assertRaisesRegex(ValueError, "under-matched CA alignment"):
+                        score.main()
+
+        # Real crystal fixture: 1-residue or 5-residue truncated prediction must not pass as 0.000 A.
+        crystal = Path(__file__).resolve().parent.parent / "fixtures" / "6mrr-crystal.pdb"
+        if crystal.is_file():
+            ref_ca = score.ca(crystal)
+            first_key = sorted(ref_ca, key=lambda k: k[0] if isinstance(k, tuple) else k)[0]
+            first_name, first_xyz = ref_ca[first_key]
+            trunc1 = self.tmp / "trunc_6mrr.pdb"
+            trunc1.write_text(
+                f"ATOM      1  CA  {first_name:>3} A   1    "
+                f"{first_xyz[0]:8.3f}{first_xyz[1]:8.3f}{first_xyz[2]:8.3f}  1.00 90.00           C\n"
+            )
+            with patch.object(sys, "argv", ["score.py", str(trunc1), str(crystal)]):
+                with self.assertRaisesRegex(ValueError, "under-matched CA alignment"):
+                    score.main()
+
+            # A realistic 67/68 alignment (e.g. 6mrr-gol-sep3 with one HETATM SEP) still passes.
+            keys = sorted(ref_ca, key=lambda k: k[0] if isinstance(k, tuple) else k)
+            pred67 = {k: ref_ca[k] for k in keys if k != keys[2]}
+            p, r, _ = score.paired(pred67, ref_ca)
+            self.assertEqual(len(p), len(ref_ca) - 1)
+            self.assertAlmostEqual(score.kabsch_rmsd(p, r), 0.0, places=6)
+
 
 class ScoreKabschTests(unittest.TestCase):
     def test_pure_python_rejects_nan_and_inf_coordinates(self):

@@ -78,8 +78,11 @@ class FoldGateTests(unittest.TestCase):
 
     def test_covalent_is_strict(self):
         want = BASE["kras-sotorasib"]
-        for distance in (2.19, 2.20, 2.21):
-            self.assertEqual(held(dict(want, covalent=distance), want), distance < 2.2)
+        for distance, expected in ((0.0, False), (0.49, False), (0.50, True),
+                                   (1.74, True), (2.19, True), (2.20, False), (2.21, False),
+                                   (float("nan"), False), (None, False)):
+            with self.subTest(distance=distance):
+                self.assertEqual(held(dict(want, covalent=distance), want), expected)
 
     def test_iptm_is_not_compared(self):
         row = BASE["1brs-complex"]
@@ -100,6 +103,16 @@ def load_gate():
     return mod
 
 
+def pdb_atom(serial, name, resname, chain, resseq, x, y=0.0, z=0.0, record="ATOM"):
+    def fmt(v):
+        return f"{v:>8}" if isinstance(v, str) else f"{v:8.3f}"
+    atom_field = f" {name:<3}" if len(name) < 4 else f"{name:<4}"
+    return (
+        f"{record:<6}{serial:5d} {atom_field} {resname:>3} {chain}{resseq:4d}    "
+        f"{fmt(x)}{fmt(y)}{fmt(z)}  1.00 90.00           C\n"
+    )
+
+
 class GateGuardTests(unittest.TestCase):
     def setUp(self):
         self.gate = load_gate()
@@ -108,10 +121,11 @@ class GateGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp
             pdb = Path(tmp) / "6mrr.pdb"
+            valid_pdb = pdb_atom(1, "CA", "ALA", "A", 1, 1.0, 2.0, 3.0)
 
             def fake_run(cmd, **kwargs):
                 if cmd[0].endswith("cf-ef2"):
-                    pdb.write_text("END\n", encoding="utf-8")
+                    pdb.write_text(valid_pdb, encoding="utf-8")
                     return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 90.00 pTM 0.8500 sampler 10.0 ms\n", "")
                 return subprocess.CompletedProcess(cmd, 2, "CA RMSD 0.50 A\n", "")
 
@@ -121,7 +135,7 @@ class GateGuardTests(unittest.TestCase):
 
             def fake_run_empty(cmd, **kwargs):
                 if cmd[0].endswith("cf-ef2"):
-                    pdb.write_text("END\n", encoding="utf-8")
+                    pdb.write_text(valid_pdb, encoding="utf-8")
                     return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 90.00 pTM 0.8500 sampler 10.0 ms\n", "")
                 return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -137,7 +151,7 @@ class GateGuardTests(unittest.TestCase):
 
             def fake_run(cmd, **kwargs):
                 if cmd[0].endswith("cf-ef2"):
-                    pdb.write_text("END\n", encoding="utf-8")
+                    pdb.write_text(pdb_atom(1, "P", "G", "A", 1, 1.0, 2.0, 3.0), encoding="utf-8")
                     return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 80.00 pTM 0.7000 sampler 12.0 ms\n", "")
                 return subprocess.CompletedProcess(cmd, 1, "", "ccd missing\n")
 
@@ -154,7 +168,8 @@ class GateGuardTests(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 if cmd[0].endswith("cf-ef2"):
                     pdb.write_text(
-                        "ATOM      1  SG  CYS A  12       1.000   2.000   3.000  1.00 90.00           S\n",
+                        pdb_atom(1, "SG", "CYS", "A", 12, 1.0, 2.0, 3.0)
+                        + pdb_atom(2, "C1", "MOV", "B", 1, 4.0, 5.0, 6.0, record="HETATM"),
                         encoding="utf-8",
                     )
                     return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 88.00 pTM 0.8200 sampler 20.0 ms\n", "")
@@ -210,34 +225,219 @@ class GateGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp
 
-            def run_with_bonds(name, codes, bonds_out):
+            def run_with_bonds(name, codes, bonds_out, pdb_text):
                 pdb = Path(tmp) / f"{name}.pdb"
 
                 def fake_run(cmd, **kwargs):
                     if cmd[0].endswith("cf-ef2"):
-                        pdb.write_text("END\n", encoding="utf-8")
+                        pdb.write_text(pdb_text, encoding="utf-8")
                         return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 85.00 pTM 0.8000 sampler 10.0 ms\n", "")
                     return subprocess.CompletedProcess(cmd, 0, bonds_out, "")
 
                 with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
                     return self.gate.run_fold(name, [], None, codes)
 
-            got_dash = run_with_bonds("lig-dash", "GOL,SEP", "nucleic -  ligand -\n")
+            gol_sep_pdb = (
+                pdb_atom(1, "C1", "GOL", "B", 1, 0.0, 0.0, 0.0, record="HETATM")
+                + pdb_atom(2, "CA", "SEP", "A", 3, 1.0, 0.0, 0.0, record="HETATM")
+            )
+            dna_pdb = "".join(pdb_atom(i + 1, "C1'", base, "A", i + 1, float(i))
+                              for i, base in enumerate(("DA", "DC", "DG", "DT")))
+
+            got_dash = run_with_bonds("lig-dash", "GOL,SEP", "nucleic -  ligand -\n", gol_sep_pdb)
             self.assertIn("error", got_dash)
             self.assertIn("ligand", got_dash["error"])
 
-            got_sci = run_with_bonds("lig-sci", "GOL", "nucleic -  ligand 1.2e+03\n")
+            got_sci = run_with_bonds("lig-sci", "GOL", "nucleic -  ligand 1.2e+03\n",
+                                     pdb_atom(1, "C1", "GOL", "B", 1, 0.0, 0.0, 0.0, record="HETATM"))
             self.assertIn("error", got_sci)
             self.assertIn("1.2e+03", got_sci["error"])
 
-            got_nuc_dash = run_with_bonds("dna-dash", "DA,DC,DG,DT", "nucleic -  ligand -\n")
+            got_nuc_dash = run_with_bonds("dna-dash", "DA,DC,DG,DT", "nucleic -  ligand -\n", dna_pdb)
             self.assertIn("error", got_nuc_dash)
             self.assertIn("nucleic", got_nuc_dash["error"])
 
-            got_dna_ok = run_with_bonds("dna-ok", "DA,DC,DG,DT", "nucleic 0.044 (40)  ligand -\n")
+            got_dna_ok = run_with_bonds("dna-ok", "DA,DC,DG,DT", "nucleic 0.044 (40)  ligand -\n", dna_pdb)
             self.assertNotIn("error", got_dna_ok)
             self.assertEqual(got_dna_ok["nucleic"], 0.044)
             self.assertNotIn("ligand", got_dna_ok)
+
+    def test_run_fold_rejects_nonfinite_malformed_or_empty_pdb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            cases = [
+                ("empty", "END\n"),
+                ("cb-nan", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, "nan")),
+                ("cb-inf", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, "inf")),
+                ("cb-stars", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, "********")),
+                ("cb-blank", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, "        ")),
+                ("trunc", "ATOM      1  CA  ALA A   1       1.000   2.000\n"),
+                ("shift-x-10000", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, 10000.001, 1234.567, 2345.678)),
+                ("shift-x-neg1000", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, -1000.001, 1234.567, 2345.678)),
+                ("shift-x-1e20", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, 1e20, 0.0, 0.0)),
+                ("shift-z-10000", pdb_atom(1, "CA", "ALA", "A", 1, 0.0) + pdb_atom(2, "CB", "ALA", "A", 1, 0.0, 0.0, 10000.001)),
+                ("bfactor-nan", "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00    nan           C\n"),
+            ]
+            for label, pdb_text in cases:
+                with self.subTest(case=label):
+                    pdb = Path(tmp) / f"{label}.pdb"
+
+                    def fake_run(cmd, pdb_path=pdb, body=pdb_text, **kwargs):
+                        if cmd[0].endswith("cf-ef2"):
+                            pdb_path.write_text(body, encoding="utf-8")
+                            return subprocess.CompletedProcess(
+                                cmd, 0, "mean pLDDT 90.00 pTM 0.8500 sampler 10.0 ms\n", ""
+                            )
+                        return subprocess.CompletedProcess(cmd, 0, "CA RMSD 0.100 A over 10\n", "")
+
+                    with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                        got = self.gate.run_fold(label, [], ["ref.pdb"])
+                    self.assertIn("error", got)
+
+            # kras-sotorasib (ref=None) must also reject non-finite coordinates on unrelated protein atoms.
+            pdb = Path(tmp) / "kras-sotorasib.pdb"
+            kras_bad = (
+                pdb_atom(1, "CB", "ALA", "A", 1, "nan", 0.0, 0.0)
+                + pdb_atom(2, "SG", "CYS", "A", 12, 0.0, 0.0, 0.0)
+                + pdb_atom(3, "C25", "MOV", "B", 1, 1.74, 0.0, 0.0, record="HETATM")
+            )
+
+            def fake_kras(cmd, **kwargs):
+                if cmd[0].endswith("cf-ef2"):
+                    pdb.write_text(kras_bad, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "mean pLDDT 88.32 pTM 0.9401 sampler 20.0 ms\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "ligand 0.017 (10)\n", "")
+
+            with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_kras):
+                got = self.gate.run_fold("kras-sotorasib", [], None, "MOV")
+            self.assertIn("error", got)
+            self.assertIn("non-finite", got["error"])
+
+    def test_run_fold_kras_rejects_collapsed_covalent_bond(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            pdb = Path(tmp) / "kras-sotorasib.pdb"
+            for dist, should_fail in ((0.0, True), (0.49, True), (1.74, False)):
+                with self.subTest(dist=dist):
+                    kras_pdb = (
+                        pdb_atom(1, "SG", "CYS", "A", 12, 0.0, 0.0, 0.0)
+                        + pdb_atom(2, "C25", "MOV", "B", 1, dist, 0.0, 0.0, record="HETATM")
+                    )
+
+                    def fake_run(cmd, body=kras_pdb, **kwargs):
+                        if cmd[0].endswith("cf-ef2"):
+                            pdb.write_text(body, encoding="utf-8")
+                            return subprocess.CompletedProcess(
+                                cmd, 0, "mean pLDDT 88.32 pTM 0.9401 sampler 20.0 ms\n", ""
+                            )
+                        return subprocess.CompletedProcess(
+                            cmd, 0, "mainchain 0.012 (50)  sidechain 0.015 (80)  peptide 0.010 (49)  nucleic -  ligand 0.017 (10)\n", ""
+                        )
+
+                    with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                        got = self.gate.run_fold("kras-sotorasib", [], None, "MOV")
+                    if should_fail:
+                        self.assertIn("error", got)
+                        self.assertIn("collapsed", got["error"])
+                    else:
+                        self.assertNotIn("error", got)
+                        self.assertEqual(got["covalent"], 1.74)
+
+    def test_run_fold_verifies_requested_codes_and_all_bond_classes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+
+            def run_case(name, codes, pdb_text, bonds_out):
+                pdb = Path(tmp) / f"{name}.pdb"
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[0].endswith("cf-ef2"):
+                        pdb.write_text(pdb_text, encoding="utf-8")
+                        return subprocess.CompletedProcess(
+                            cmd, 0, "mean pLDDT 78.81 pTM 0.7650 sampler 10.0 ms\n", ""
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, bonds_out, "")
+
+                with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                    return self.gate.run_fold(name, [], None, codes)
+
+            # Missing modified residue SEP must fail even when GOL bonds succeed.
+            only_gol = (
+                pdb_atom(1, "CA", "SER", "A", 3, 0.0)
+                + pdb_atom(2, "C1", "GOL", "B", 1, 2.0, record="HETATM")
+            )
+            got_missing_sep = run_case(
+                "6mrr-gol-sep3", "GOL,SEP", only_gol,
+                "mainchain 0.010 (10)  sidechain 0.012 (10)  peptide 0.008 (9)  nucleic -  ligand 0.020 (5)\n",
+            )
+            self.assertIn("error", got_missing_sep)
+            self.assertIn("SEP", got_missing_sep["error"])
+
+            # RNA hairpin GGCGCUUCGGCGCC has G, C, U (no A) and must pass with codes="A,C,G,U".
+            rna_gcu = (
+                pdb_atom(1, "P", "G", "A", 1, 0.0)
+                + pdb_atom(2, "P", "C", "A", 2, 1.0)
+                + pdb_atom(3, "P", "U", "A", 3, 2.0)
+            )
+            got_rna = run_case(
+                "rna-hairpin", "A,C,G,U", rna_gcu,
+                "mainchain -  sidechain -  peptide -  nucleic 0.036 (30)  ligand -\n",
+            )
+            self.assertNotIn("error", got_rna)
+            self.assertEqual(got_rna["nucleic"], 0.036)
+
+            # Non-finite mainchain/sidechain/peptide RMS must fail even when ligand RMS is finite.
+            gol_sep = (
+                pdb_atom(1, "CA", "SEP", "A", 3, 0.0, record="HETATM")
+                + pdb_atom(2, "C1", "GOL", "B", 1, 2.0, record="HETATM")
+            )
+            for cls, bad_tok in (("mainchain", "NaN"), ("sidechain", "Infinity"), ("peptide", "-Infinity")):
+                with self.subTest(cls=cls, bad_tok=bad_tok):
+                    line = (
+                        f"mainchain {'0.010' if cls != 'mainchain' else bad_tok} (10)  "
+                        f"sidechain {'0.012' if cls != 'sidechain' else bad_tok} (10)  "
+                        f"peptide {'0.008' if cls != 'peptide' else bad_tok} (9)  "
+                        f"nucleic -  ligand 0.020 (5)\n"
+                    )
+                    got_bad = run_case("6mrr-gol-sep3", "GOL,SEP", gol_sep, line)
+                    self.assertIn("error", got_bad)
+                    self.assertIn(cls, got_bad["error"])
+
+    def test_write_only_non_fold_arm_does_not_clobber_baseline_and_cleans_part(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "gate-baseline.h100.json"
+            self.gate.BASELINE = str(missing)
+            self.gate.TMP = tmp
+            for arm, fn_name in (("samples", "samples_arm"), ("served", "served_arm"), ("batch", "batch_arm")):
+                with self.subTest(arm=arm), \
+                     mock.patch.object(sys, "argv", ["gate.py", "--write", f"--only={arm}"]), \
+                     mock.patch.object(self.gate, fn_name, return_value=0), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.gate.main()
+                self.assertFalse(missing.exists())
+
+            existing = Path(tmp) / "gate-baseline.existing.json"
+            original = '{"6mrr": {"plddt": 78.55, "ptm": "0.7555", "rmsd": 1.674}}\n'
+            existing.write_text(original, encoding="utf-8")
+            self.gate.BASELINE = str(existing)
+            with mock.patch.object(sys, "argv", ["gate.py", "--write", "--only=samples"]), \
+                 mock.patch.object(self.gate, "samples_arm", return_value=0), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+
+            # Serialization failure (NaN) must preserve existing baseline and clean up .part.
+            nan_result = {"rmsd": 1.0, "plddt": float("nan"), "ptm": "0.7555", "ms": 10.0}
+            with mock.patch.object(sys, "argv", ["gate.py", "--write", "--only=6mrr"]), \
+                 mock.patch.object(self.gate, "run_fold", return_value=nan_result), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    self.gate.main()
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+            self.assertFalse(Path(str(existing) + ".part").exists())
 
     def test_samples_arm_missing_sample_pdb_returns_problem_instead_of_crashing(self):
         import contextlib
