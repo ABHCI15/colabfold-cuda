@@ -553,7 +553,7 @@ bool triInKernelReady() {
         const bool verOk = (LF_RFD4P_I8_TRI80 && a.ptxVersion >= 80 && a.ptxVersion < 89 &&
                             a.binaryVersion >= 80 && a.binaryVersion < 89) ||
                            (LF_RFD4P_TRIIN8_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89);
-        return verOk && a.maxThreadsPerBlock >= 128 && a.numRegs >= 32;
+        return verOk && a.maxThreadsPerBlock >= 128 && a.numRegs >= 32 && a.sharedSizeBytes <= 1024u;
       };
       ready = (attrOk(a0) && attrOk(a1)) ? 1 : 0;
     }
