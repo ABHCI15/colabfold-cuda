@@ -17,7 +17,7 @@
 #define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
 #endif
 #ifndef LF_TOUTW16_GIN16
-#define LF_TOUTW16_GIN16 0         // 16-bit incoming TriIn -> Row-Attn fusion (C=320, Hopper)
+#define LF_TOUTW16_GIN16 1         // 16-bit incoming TriIn -> Row-Attn fusion (C=320, Hopper)
 #endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1

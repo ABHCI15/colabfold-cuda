@@ -44,7 +44,7 @@
 #define LF_TINW90_FP8_C512_CENTERED 1
 #endif
 #ifndef LF_TOUTW16_TIN16
-#define LF_TOUTW16_TIN16 0
+#define LF_TOUTW16_TIN16 1
 #endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
