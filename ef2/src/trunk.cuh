@@ -521,8 +521,9 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // Reuses the mutually exclusive ftri.prod slot (2*plane*C >= plane*C bytes) to preserve roomFor OOM budgeting.
       const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
       if (PAIR16 && C == 256 &&
-          ((LF_EF2_PROD8_SM12 && ccOf() == 120) || (LF_EF2_PROD8_SM89 && ccOf() == 89)) &&
-          lfmath::allowApprox() && recycles && to8sm12::ready(Lp)) {
+          ((LF_EF2_PROD8_SM12 && ccOf() == 120 && lfmath::allowApprox()) ||
+           (LF_EF2_PROD8_SM89 && ccOf() == 89 && approxAllowed(2))) &&
+          recycles && to8sm12::ready(Lp)) {
         auto [useBf16Cal, sc, amaxP] = prodCalState().pick(Tn, 1.f, true);
         if (!useBf16Cal) {
           uint8_t* prod8 = reinterpret_cast<uint8_t*>(prod);
