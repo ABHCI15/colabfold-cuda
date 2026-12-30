@@ -182,6 +182,9 @@ class FastccNvccTests(unittest.TestCase):
         out = self.tmp / "o.o"
         cases = [
             ["-c", str(self.src), "-o"],  # trailing -o must not raise IndexError
+            ["-I=inc", "-c", str(self.src), "-o", str(out)],
+            ["-Ifirst,second", "-c", str(self.src), "-o", str(out)],
+            ["-I=first,second", "-c", str(self.src), "-o", str(out)],
             ["--include-path=" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--include-path", str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--pre-include=" + str(self.src), "-c", str(self.src), "-o", str(out)],
