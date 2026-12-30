@@ -15,7 +15,10 @@ namespace msa8x {
 
 namespace {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 890)
+#define AF2_MSA16_ARCH(arch) ((arch) == 800 || (arch) == 890 || \
+    ((LF_AF2_SM8X_EXT & 1) && ((arch) == 860 || (arch) == 870)) || \
+    ((LF_AF2_SM8X_EXT & 4) && ((arch) == 1200 || (arch) == 1210)))
+#if defined(__CUDA_ARCH__) && AF2_MSA16_ARCH(__CUDA_ARCH__)
 #define LF_MSA16_DEV 1
 #else
 #define LF_MSA16_DEV 0
@@ -208,7 +211,12 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
   *reinterpret_cast<float4*>(of)     = __ldg(reinterpret_cast<const float4*>(lnO + c0));
   *reinterpret_cast<float4*>(of + 4) = __ldg(reinterpret_cast<const float4*>(lnO + c0 + 4));
 
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+  // Keep one normalized row live at a time under the two-CTA register limit.
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
   for (int i = 0; i < 8; ++i) {
     const int r = warp + i * 8;
     const size_t row = row0 + r;
@@ -230,7 +238,12 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
 #pragma unroll
     for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+#if __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
+    // Match outLn256 for a nonfinite variance on the additional targets.
+    const float inv = rsqrtf(q / OL_C + 1e-5f);
+#else
     const float inv = rsqrtf(fmaxf(q * (1.f / 256.f), 0.f) + 1e-5f);
+#endif
     size_t dstRow = mr;
     if constexpr (TRANS_MODE == 1) {
       const size_t sr = row / (size_t)L, ir = row - sr * (size_t)L;
@@ -266,6 +279,15 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
 #endif
 }
 
+#if LF_AF2_SM8X_EXT
+bool tu_ready(int dev, int cc) {
+  // A new target needs the matching variance expression in the loaded image.
+  auto enabled = [cc](int arch) {
+    return AF2_MSA16_ARCH(arch * 10) && (arch == cc || (cc == 89 && arch == 80));
+  };
+  if (!enabled(cc) || !af2sm8x::fits(dev, OL_SMEM)) return false;
+  auto setAttr = [&](auto k) { return af2sm8x::configure(k, OL_SMEM, cc, enabled); };
+#else
 bool tu_ready() {
   cudaFuncAttributes attr{};
   cudaError_t err = cudaFuncGetAttributes(&attr, outLnColTK<half, 1>);
@@ -282,13 +304,22 @@ bool tu_ready() {
     }
     return true;
   };
+#endif
   return setAttr(outLnColTK<half, 1>) && setAttr(outLnColTK<__nv_bfloat16, 1>) &&
          setAttr(outLnColTK<half, 2>) && setAttr(outLnColTK<__nv_bfloat16, 2>);
 }
 
+#if LF_AF2_SM8X_EXT
+bool tu_readyF8(int dev, int cc) {
+#else
 bool tu_readyF8() {
+#endif
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+#if LF_AF2_SM8X_EXT
+  if (cc != 89 || !af2sm8x::fits(dev, OL_SMEM)) return false;
+  auto checkF8 = [&](auto k) { return af2sm8x::configure(k, OL_SMEM, cc, [](int a) { return a == 89; }); };
+#else
   auto checkF8 = [](auto k) -> bool {
     cudaFuncAttributes attr{};
     cudaError_t err = cudaFuncGetAttributes(&attr, k);
@@ -304,6 +335,7 @@ bool tu_readyF8() {
     }
     return true;
   };
+#endif
   return checkF8(outLnColTK<__nv_fp8_e4m3, 1>) && checkF8(outLnColTK<__nv_fp8_e4m3, 2>);
 #else
   return false;
@@ -670,9 +702,19 @@ msaQkvg8K(const __nv_bfloat16* __restrict__ msa, const __nv_fp8_e4m3* __restrict
 #endif
 }
 
+#if LF_AF2_SM8X_EXT
+bool tu_ready8(int dev, int cc) {
+#else
 bool tu_ready8() {
+#endif
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+#if LF_AF2_SM8X_EXT
+  if (cc != 89 || !af2sm8x::fits(dev, MQ8_SMEM)) return false;
+  auto setAttr = [&](auto k, int bytes) {
+    return af2sm8x::configure(k, bytes, cc, [](int a) { return a == 89; });
+  };
+#else
   cudaFuncAttributes attr{};
   cudaError_t err = cudaFuncGetAttributes(&attr, msaQkvg8K<true>);
   if (err != cudaSuccess) {
@@ -688,6 +730,7 @@ bool tu_ready8() {
     }
     return true;
   };
+#endif
   return setAttr(outLn8K<0>, (int)OL8_SMEM) && setAttr(outLn8K<1>, (int)OL8_SMEM) &&
          setAttr(outLn8K<2>, (int)OL8_SMEM) && setAttr(msaQkvg8K<true>, (int)MQ8_SMEM) &&
          setAttr(msaQkvg8K<false>, (int)MQ8_SMEM);
