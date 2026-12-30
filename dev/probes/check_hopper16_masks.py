@@ -32,6 +32,18 @@ def excerpt(source, begin, end):
     return source[start:stop + len(end)]
 
 
+def compiler_command():
+    command = shlex.split(os.environ.get("CXX", ""))
+    if command:
+        if not shutil.which(command[0]):
+            raise ValueError(f"CXX compiler command {command[0]!r} was not found")
+        return command
+    detected = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if not detected:
+        raise ValueError("no C++ compiler found on PATH; set CXX to a compiler command")
+    return [detected]
+
+
 def compiler_flags(compiler):
     if sys.platform != "darwin":
         return []
@@ -55,17 +67,10 @@ def main():
         common = (src / "flash90_4x4_common.cuh").read_text()
         reader = excerpt(kernel, "  auto getItemMask =", "\n  };")
         groups = [excerpt(common, f"struct {name} {{", "\n};") for name in ("JointGroups", "Wide16Groups")]
+        compiler = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    compiler = shlex.split(os.environ.get("CXX", ""))
-    if not compiler:
-        detected = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
-        if not detected:
-            parser.error("no C++ compiler found on PATH; set CXX to a compiler command")
-        compiler = [detected]
-    elif not shutil.which(compiler[0]):
-        parser.error(f"CXX compiler command {compiler[0]!r} was not found")
     sdk = compiler_flags(compiler)
     sanitizers = [f"-fsanitize={args.sanitize}", "-fno-sanitize-recover=all"] if args.sanitize else []
     with tempfile.TemporaryDirectory(prefix="hopper16-mask-check-") as tmp:
