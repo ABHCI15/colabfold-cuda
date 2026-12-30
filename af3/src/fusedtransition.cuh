@@ -369,7 +369,7 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ b1 = nullptr, const float* __restrict__ b2 = nullptr,
     const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr, const half* __restrict__ Wh = nullptr,
     float* __restrict__ hOut = nullptr)
-#if LF_OWN(1)
+#if LF_OWN(2)
 {
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, KS = C / 16, NT = C / 8;

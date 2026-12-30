@@ -1478,7 +1478,7 @@ void flashSplitHalfAt(const half* qkvg, const half* bias, int stride, const floa
 template <int D>
 __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __restrict__ bias, int biasStride,
                              const float* __restrict__ mask, float* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   constexpr int BQ = 64, BK = 64;
   __shared__ float Ks[BK][D + 1], Vs[BK][D + 1], Ms[BK];
@@ -4182,7 +4182,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
     )
-#if LF_OWN(2)
+#if LF_OWN(5)
 {   // Q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;

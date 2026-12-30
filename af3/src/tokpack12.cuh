@@ -23,7 +23,7 @@ __device__ __forceinline__ int off(int row, int c8) { return row * 96 + ((c8 ^ (
 template <bool OUT8>
 __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
   extern __shared__ __align__(16) unsigned char smem[];

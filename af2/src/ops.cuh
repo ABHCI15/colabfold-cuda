@@ -166,7 +166,7 @@ inline void linearB(const float* X, const std::string& w, int block, float* Y, s
 // ---------------------------------------------------------------- LayerNorm
 // haiku's: eps 1e-5, the variance as the mean squared deviation (two passes), a warp a row
 __global__ void layerNormK(const float* x, float* y, size_t rows, int C, const float* scale, const float* offset)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(256, (D * M <= 16) ? 4 : (D == 32 && M == 1 ? 
 attentionK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
            const float* __restrict__ g, const float* __restrict__ gBias, const float* __restrict__ keyMask,
            const float* __restrict__ pairBias, float* __restrict__ out, int Bt, int n, int H, float scale)
-#if LF_OWN(3)
+#if LF_OWN(5)
 {
   constexpr int LDK = (D + 4) & ~3;
   __shared__ __align__(16) float Qs[8 * M][LDK];

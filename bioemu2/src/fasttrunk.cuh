@@ -9,6 +9,7 @@
 // 🔴 THE INCOMING TRIANGLE SWAPS a AND b: ef2's incoming is sum_k a[k][j] b[k][i] and Boltz's sum_k a[k][i] b[k][j],
 // so the incoming block's "a" is BioEmu2's b. The outgoing one (sum_k a[i][k] b[j][k]) is the same in both.
 #pragma once
+#include "../../af3/src/kshard.h"
 // The fused 256-channel pair kernels from 80 tokens, as ESMFold2 took them before its small-pair forms: BioEmu2's
 // trunk at 68 tokens is faster unfused (1.30 s against 1.375 for five samples on an A100), so ESMFold2's 60 is not taken.
 constexpr int BIOEMU2_FUSED_MIN = 80;
@@ -21,32 +22,49 @@ void lmPairRows(const float* s, int T, int P, int i0, int b, float* o);
 namespace be2 {
 
 // dst[k][2ch + s] = __float2half(src[(sideOf(s)) * C + ch][k])   (src [2C, C] torch-layout; sideOf swaps for the incoming block)
-__global__ void interleaveHalfK(const float* __restrict__ src, half* __restrict__ dst, int C, bool swap) {
+__global__ void interleaveHalfK(const float* __restrict__ src, half* __restrict__ dst, int C, bool swap)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * C) return;
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C)), ch = o >> 1, s = o & 1;
   int side = swap ? 1 - s : s;
   dst[t] = __float2half(src[((size_t)side * C + ch) * C + k]);
 }
+#else
+;
+#endif
 // ...and in f32, for triangleBlockedEf2 (the blocked form where the fused blocks are not taken), which derives its
 // operands from ef2's f32 "projection" and "gate"
-__global__ void interleaveFloatK(const float* __restrict__ src, float* __restrict__ dst, int C, bool swap) {
+__global__ void interleaveFloatK(const float* __restrict__ src, float* __restrict__ dst, int C, bool swap)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * C) return;
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C)), ch = o >> 1, s = o & 1;
   int side = swap ? 1 - s : s;
   dst[t] = src[((size_t)side * C + ch) * C + k];
 }
+#else
+;
+#endif
 // dst[k][o] (in, out) = __float2half(src[o][k]) (out, in), into a column slice [col0, col0 + out) of a row `ld` wide
-__global__ void transposeColsHalfK(const float* __restrict__ src, half* __restrict__ dst, int out, int in, int ld, int col0) {
+__global__ void transposeColsHalfK(const float* __restrict__ src, half* __restrict__ dst, int out, int in, int ld, int col0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)out * in) return;
   int k = (int)(t / out), o = (int)(t % out);
   dst[(size_t)k * ld + col0 + o] = __float2half(src[(size_t)o * in + k]);
 }
+#else
+;
+#endif
 // dst[k][0..I-1] = src1[0..I-1][k], dst[k][I..2I-1] = src2[0..I-1][k] in one pass
 __global__ void transposeCols2HalfK(const float* __restrict__ src1, const float* __restrict__ src2,
-                                    half* __restrict__ dst, int I, int C) {
+                                    half* __restrict__ dst, int I, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * I) return;
   int k = (int)(t / (2 * I)), o = (int)(t % (2 * I));
@@ -54,6 +72,9 @@ __global__ void transposeCols2HalfK(const float* __restrict__ src1, const float*
   int oi = (o < I) ? o : (o - I);
   dst[t] = __float2half(src[(size_t)oi * C + k]);
 }
+#else
+;
+#endif
 // Allocate derived trunk weights from wpool<half> directly into WH (instead of 676 individual cudaMalloc + toHalfK calls)
 // and alias 1D LayerNorm scale/offset vectors directly to their existing device pointers without copying.
 inline void deriveHalfWeight(const std::string& key, const std::function<void(half*)>& fill, size_t n) {
@@ -106,10 +127,15 @@ inline std::string ef2Transition(const std::string& p, int l) {
 // Persistent dedicated device buffer (not in scratchPool, so releaseScratch() before the denoiser never reclaims or
 // aliases it) for triangleFast's all-ones pair mask; triangle256 takes mask = nullptr directly (triIn256K treats a
 // null mask as all-ones without global memory loads).
-__global__ void fillOnesK(float* x, size_t n) {
+__global__ void fillOnesK(float* x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) x[t] = 1.f;
 }
+#else
+;
+#endif
 inline const float* pairOnes(size_t P) {
   static float* ones = nullptr;
   static size_t cap = 0;

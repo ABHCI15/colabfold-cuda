@@ -16,6 +16,7 @@
 // frame, in DOUBLE: the fit is a 4x4 Jacobi eigendecomposition of a quaternion matrix, the
 // reference runs it in JS doubles, and there are six of them.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 
 namespace rfd4p {
@@ -85,7 +86,9 @@ __device__ inline void properRotation(const double* C, double* R) {
 __global__ void chiralFramesK(const float* __restrict__ chir, const int* __restrict__ frames,
                               const float* __restrict__ xtBbCa, const float* __restrict__ mask,
                               double* __restrict__ rot, int* __restrict__ live, int n, int S,
-                              int F) {
+                              int F)
+#if LF_OWN(0)
+{
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= n * S) return;
   const int ci = id / S, b = id % S;
@@ -116,13 +119,18 @@ __global__ void chiralFramesK(const float* __restrict__ chir, const int* __restr
   properRotation(C, rot + (size_t)id * 9);
   live[id] = 1;
 }
+#else
+;
+#endif
 
 // Each owned slot's three packed numbers, through its frame's rotation. A padded token is zeroed
 // whole, as the reference zeroes it.
 __global__ void chiralApplyK(const float* __restrict__ chir, const int* __restrict__ owners,
                              const double* __restrict__ rot, const int* __restrict__ live,
                              const float* __restrict__ mask, float* __restrict__ seqF, int n, int S,
-                             int fdim, int chirOff) {
+                             int fdim, int chirOff)
+#if LF_OWN(0)
+{
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= n * S || chirOff < 0 || (long long)chirOff + (long long)S * 3 > fdim) return;
   const int i = id / S, s = id % S;
@@ -137,6 +145,9 @@ __global__ void chiralApplyK(const float* __restrict__ chir, const int* __restri
   dst[1] = (float)(vx * R[1] + vy * R[4] + vz * R[7]);
   dst[2] = (float)(vx * R[2] + vy * R[5] + vz * R[8]);
 }
+#else
+;
+#endif
 
 /** Both passes, into the sequence feature block at `chirOff`. */
 inline void alignChirality(const float* chir, const int* frames, const int* owners,

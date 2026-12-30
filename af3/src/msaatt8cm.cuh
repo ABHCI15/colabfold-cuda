@@ -29,7 +29,7 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
            const half* __restrict__ Wv, const half* __restrict__ Wg,
            half* __restrict__ vh, half* __restrict__ gate,
            int sc, int n, int ldw)
-#if LF_OWN(1)
+#if LF_OWN(4)
 {
   static_assert(CM == 64 || CM == 192, "msa8::vgToHeadsK supports CM=64 or CM=192");
   constexpr int BT = 4, LDA = CM * 2 + 16, KSTEPS = CM / 16, Q8 = CM / 8;

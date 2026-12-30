@@ -277,7 +277,7 @@ gridInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     int n, int stride, int heads, int Wd, bool swapBias,
                     uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1,
                     unsigned* __restrict__ ovf = nullptr)
-#if LF_OWN(1)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C multiple of 64");
@@ -729,7 +729,7 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
                   int n, int stride, int heads, int Wd, bool swapBias,
                   uint32_t q0, uint32_t count,
                   unsigned* __restrict__ ovf = nullptr)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");

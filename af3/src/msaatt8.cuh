@@ -29,7 +29,7 @@ template <int D, bool MASKED>
 __global__ void __launch_bounds__(128, 4)
 vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half* __restrict__ Wg,
            half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw, const float* __restrict__ mask)
-#if LF_OWN(1)
+#if LF_OWN(4)
 {
   constexpr int BT = 4, WD = 8 * D, HL = C / D;                // HL: the heads in a block's 64 columns
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R, col0 = (int)blockIdx.z * C, h0 = col0 / D;

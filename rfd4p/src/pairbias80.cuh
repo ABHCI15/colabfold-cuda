@@ -14,6 +14,7 @@
 //     100% deterministic (zero atomics), zero extra VRAM (reuses pairBiasFoldedN weights), and Rule-5 ptxVersion
 //     runtime guard for sm_75 binary portability.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cstdint>
 #include <cuda_fp16.h>
 
@@ -102,7 +103,9 @@ template <int C, int HEADS, int SPLIT, int WARPS, int STAGES>
 __global__ void __launch_bounds__(WARPS * 32, WARPS == 2 ? 5 : 4)
 pairBias80K(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2,
-            int tilesPerCta) {
+            int tilesPerCta)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && ((LF_RFD4P_PAIRBIAS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_PAIRBIAS80_SM89 && __CUDA_ARCH__ == 890))
   constexpr int NT = (HEADS + 7) / 8;
   constexpr int NTH = WARPS * 32;
@@ -291,6 +294,9 @@ pairBias80K(const __half* __restrict__ z, const __half* __restrict__ wb, const f
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 }  // namespace pb80
 

@@ -30,7 +30,7 @@ template <int K, class TI, int MODE, int WARPS>
 __global__ void __launch_bounds__(32 * WARPS) smallGemmK(const TI* __restrict__ x, size_t rows,
     const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ Wt,
     const float* __restrict__ bias, int N, int tpb, void* __restrict__ outv)
-#if LF_OWN(1)
+#if LF_OWN(3)
 {
   constexpr int R = 16 * WARPS, KQ = K / C, LDX = K + 8, KS = C / 16, NTH = 32 * WARPS;
   constexpr size_t XS = (size_t)R * LDX * 2, STAGE = (size_t)C * NC * 2;

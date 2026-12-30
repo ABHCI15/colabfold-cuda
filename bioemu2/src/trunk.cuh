@@ -10,6 +10,7 @@
 //           (triangle out, triangle in, transition). The single is never updated inside a pass.
 //   distogram = W (z + z^T) + b, 64 bins
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "attention.cuh"
 
 #ifndef LF_BIOEMU2_PWA_REUSE
@@ -58,7 +59,9 @@ inline void buildTokenStarts(int T, int N) {
 }
 // scatter_mean_atoms_to_tokens: per token, the mean over its real atoms (+1e-6 in the count), with fused ReLU on x
 __global__ void meanAtomsReluK(const float* __restrict__ x, const int* __restrict__ start,
-                               float* __restrict__ out, int T, int C, int ldo) {
+                               float* __restrict__ out, int T, int C, int ldo)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * C) return;
   int i = (int)(t / C), c = (int)(t % C);
@@ -67,9 +70,14 @@ __global__ void meanAtomsReluK(const float* __restrict__ x, const int* __restric
   for (int a = a0; a < a1; ++a) s += fmaxf(__ldg(x + (size_t)a * C + c), 0.f);
   out[(size_t)i * ldo + c] = s / ((float)n + 1e-6f);
 }
+#else
+;
+#endif
 // the rest of s_inputs after the atom half: one-hot res_type (33), profile (33), deletion_mean, one-hot pocket (4)
 __global__ void sInputsTailK(float* s, const int* resType, const float* profile, const float* delMean, const int* pocket,
-                             int T, int C0, int ld) {
+                             int T, int C0, int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int W = 33 + 33 + 1 + 4;
   if (t >= (size_t)T * W) return;
@@ -81,6 +89,9 @@ __global__ void sInputsTailK(float* s, const int* resType, const float* profile,
   else v = pocket[i] == k - 67 ? 1.f : 0.f;
   s[(size_t)i * ld + C0 + k] = v;
 }
+#else
+;
+#endif
 
 // the windowed atom encoder: s_inputs [T, 455]
 inline void inputEmbedder(float* sInputs, int Si, const std::function<void(const char*, const float*, size_t)>& tap) {
@@ -118,18 +129,25 @@ inline void inputEmbedder(float* sInputs, int Si, const std::function<void(const
 
 // ---------------------------------------------------------------- z_init
 __global__ void addMethodEmbK(float* __restrict__ sInit, const int* __restrict__ meth,
-                              const float* __restrict__ emb, int T, int Cs) {
+                              const float* __restrict__ emb, int T, int Cs)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * Cs) return;
   int i = (int)(t / Cs), c = (int)(t % Cs);
   sInit[t] += __ldg(emb + (size_t)__ldg(meth + i) * Cs + c);
 }
+#else
+;
+#endif
 // method pair (both axes), token bonds, contact conditioning, and relative position encoding written to z [P, C] (C = 256)
 __global__ void zInitTermsK(float* z, const float* rows, const float* cols, const int* meth, const float* methPair,
                             const float* bonds, const float* wBond, const int* cls, const float* thr, const float* enc,
                             const float* encB, const float* unspec, const float* unsel, const float* fw, const float* fb,
                             RelTables relW, const int* asym, const int* ent, const int* res, const int* sym,
-                            int T, int C, size_t r0 = 0, size_t nRows = 0) {
+                            int T, int C, size_t r0 = 0, size_t nRows = 0)
+#if LF_OWN(0)
+{
   __shared__ float shCos[256];
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (nRows ? nRows : (size_t)T * T) * C;
@@ -171,6 +189,9 @@ __global__ void zInitTermsK(float* z, const float* rows, const float* cols, cons
        + relW.chain[(size_t)dChain * C + c];
   z[t] = v;
 }
+#else
+;
+#endif
 inline void zInitRows(float* zOut, const float* rows, const float* cols, int T, int C, size_t r0 = 0, size_t nRows = 0) {
   size_t r = nRows ? nRows : (size_t)T * T;
   const std::string cc = SE + "contact_conditioning/";
@@ -201,7 +222,9 @@ inline void trunkInit(const float* sInputs, int Si, float* sInit, float* zInit,
 // TriangleMultiplicationFull (Boltz-2): zn = LN(z); proj = p_in(zn) sigmoid(g_in(zn)) (masked), a | b its halves;
 // outgoing sum_k a[i,k] b[j,k], incoming sum_k a[k,i] b[k,j]; z += p_out(LN(out)) sigmoid(g_out(zn))
 __global__ void triSplitK(const float* __restrict__ proj, const float* __restrict__ gate,
-                          float* __restrict__ a, float* __restrict__ b, size_t pairs, int C) {
+                          float* __restrict__ a, float* __restrict__ b, size_t pairs, int C)
+#if LF_OWN(0)
+{
   __shared__ float ta[32][33], tb[32][33];
   size_t ij0 = (size_t)blockIdx.x * 32;
   int c0 = blockIdx.y * 32;
@@ -229,6 +252,9 @@ __global__ void triSplitK(const float* __restrict__ proj, const float* __restric
     }
   }
 }
+#else
+;
+#endif
 inline void trimul(float* z, const std::string& p, int l, bool outgoing) {
   const int T = D_.T, C = 256; size_t Pn = (size_t)T * T;
   auto w = [&](const std::string& n) { return PL(p + n, l); };
@@ -259,7 +285,9 @@ inline void trimul(float* z, const std::string& p, int l, bool outgoing) {
 // ---------------------------------------------------------------- the MSA module
 // m [S, T, 128] = msa_proj([one-hot msa | has_deletion | deletion_value | msa_paired]) + s_proj(s_inputs)[t]
 __global__ void msaEmbedK(float* m, const int* msa, const int* hasDel, const float* delVal, const int* paired,
-                          const float* w, const float* sp, size_t S, int T, int C) {
+                          const float* w, const float* sp, size_t S, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= S * T * C) return;
   int c = (int)(t % C); size_t st = t / C; int i = (int)(st % T);
@@ -267,6 +295,9 @@ __global__ void msaEmbedK(float* m, const int* msa, const int* hasDel, const flo
   m[t] = row[msa[st]] + row[33] * (float)hasDel[st] + row[34] * delVal[st] + row[35] * (float)paired[st]
          + sp[(size_t)i * C + c];
 }
+#else
+;
+#endif
 // The 16-bit averaging GEMM reads [H][Tp][Tp]. Round the final softmax weights
 // straight into that layout to avoid storing and rereading [H][T][T] floats.
 #ifndef LF_BE2_PWA_PAD_DIRECT
@@ -361,19 +392,31 @@ __device__ __forceinline__ void pwaSoftmaxRows(const float* __restrict__ b, W* _
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   for (int j = lane; j < T; j += 32) store(j, expf(b[((size_t)i * T + j) * H + h] - mx) / s);
 }
-__global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, int T, int H, bool useSmem = false) {
+__global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, int T, int H, bool useSmem = false)
+#if LF_OWN(0)
+{
   pwaSoftmaxRows(b, w, T, H, useSmem);
 }
+#else
+;
+#endif
 #if LF_BE2_PWA_PAD_DIRECT
-__global__ void pwaSoftmaxHalfPadK(const float* __restrict__ b, half* __restrict__ wh, int T, int H, bool useSmem) {
+__global__ void pwaSoftmaxHalfPadK(const float* __restrict__ b, half* __restrict__ wh, int T, int H, bool useSmem)
+#if LF_OWN(0)
+{
   pwaSoftmaxRows(b, wh, T, H, useSmem);
 }
+#else
+;
+#endif
 #endif
 // Fused LayerNorm(z, 256) + proj_z [8, 256] -> b [Pn, 8], a warp per pair row.
 // Eliminates materializing zn [Pn, 256] (500 MB read+write per MSA layer at T=494, 8 GB per fold).
 __global__ void __launch_bounds__(256, 4)
 pwaNormProjK(const float* __restrict__ z, const float* __restrict__ scale, const float* __restrict__ bias,
-             const float* __restrict__ projW, float* __restrict__ b, size_t Pn) {
+             const float* __restrict__ projW, float* __restrict__ b, size_t Pn)
+#if LF_OWN(0)
+{
   constexpr int C = 256, H = 8;
   __shared__ float sScale[C];
   __shared__ float sBias[C];
@@ -427,31 +470,54 @@ pwaNormProjK(const float* __restrict__ z, const float* __restrict__ scale, const
   }
   if (lane < H) b[row * H + lane] = dot[lane];
 }
-__global__ void pwaToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void pwaToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __float2half_rn(x[t]);
 }
-__global__ void pwaToHalfPadK(const float* __restrict__ x, half* __restrict__ y, int T, int Tp, int Hh) {
+#else
+;
+#endif
+__global__ void pwaToHalfPadK(const float* __restrict__ x, half* __restrict__ y, int T, int Tp, int Hh)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)Hh * Tp * Tp) return;
   const int j = (int)(t % Tp), i = (int)((t / Tp) % Tp), h = (int)(t / ((size_t)Tp * Tp));
   y[t] = i < T && j < T ? __float2half_rn(x[((size_t)h * T + i) * T + j]) : __float2half_rn(0.f);
 }
+#else
+;
+#endif
 // o[(hc), s, i] * sigmoid(g[...]) from the padded [(hc)][s][Tp] to the unpadded [(hc)][s][T]: a block a (hc, s) row at a time
 __global__ void pwaGateUnpadK(const half* __restrict__ o, const half* __restrict__ g, half* __restrict__ y,
-                              int T, int Tp, int S, int HC) {
+                              int T, int Tp, int S, int HC)
+#if LF_OWN(0)
+{
   for (size_t row = blockIdx.x; row < (size_t)HC * S; row += gridDim.x) {
     const half* op = o + row * Tp; const half* gp = g + row * Tp; half* yp = y + row * T;
     for (int i = threadIdx.x; i < T; i += blockDim.x)
       yp[i] = __float2half_rn(__half2float(op[i]) * sigm(__half2float(__ldg(gp + i))));
   }
 }
-__global__ void pwaGateHalfK(half2* __restrict__ o, const half2* __restrict__ g, size_t n2) {   // o *= sigmoid(g)
+#else
+;
+#endif
+__global__ void pwaGateHalfK(half2* __restrict__ o, const half2* __restrict__ g, size_t n2)
+#if LF_OWN(0)
+{   // o *= sigmoid(g)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n2) return;
   const float2 ov = __half22float2(o[t]), gv = __half22float2(__ldg(g + t));
   o[t] = __floats2half2_rn(ov.x * sigm(gv.x), ov.y * sigm(gv.y));
 }
+#else
+;
+#endif
 inline void pairWeightedAveraging(float* m, const float* z, int l) {
   const int T = D_.T, S = D_.S, Cm = 128, C = 256, Hh = 8, Ch = 32;
   const std::string p = SE + "msa_module/layers/pair_weighted_averaging/";
@@ -568,15 +634,22 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   else linear(o, w("proj_o/weight"), m, R, Hh * Ch, Cm, 1.f);
 }
 // OuterProductMeanVanilla: the mean is over VALID ROWS (rows with any live entry), not per pair
-__global__ void opmPackK(const float* proj, float* a, float* b, size_t R, int T, int Co) {   // [R, 2Co] -> a, b [S][T*Co]
+__global__ void opmPackK(const float* proj, float* a, float* b, size_t R, int T, int Co)
+#if LF_OWN(0)
+{   // [R, 2Co] -> a, b [S][T*Co]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * 2 * Co) return;
   int c = (int)(t % (2 * Co)); size_t r = t / (2 * Co);
   (c < Co ? a : b)[r * Co + (c % Co)] = proj[t];
 }
+#else
+;
+#endif
 // x [(i, c), (j, d)] for a block of i -> y [(i, j), (c, d)] / n
 template <class TY = float>
-__global__ void opmPermuteRowsK(const float* __restrict__ x, TY* __restrict__ y, int bi, int T, int Co, float inv) {
+__global__ void opmPermuteRowsK(const float* __restrict__ x, TY* __restrict__ y, int bi, int T, int Co, float inv)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * Co * Co) return;
   int d = (int)(t % Co); size_t r = t / Co; int c = (int)(r % Co); r /= Co; int j = (int)(r % T); int i = (int)(r / T);
@@ -584,6 +657,9 @@ __global__ void opmPermuteRowsK(const float* __restrict__ x, TY* __restrict__ y,
   if constexpr (std::is_same_v<TY, float>) y[t] = v;
   else y[t] = toH<TY>(v);
 }
+#else
+;
+#endif
 inline void outerProductMean(const float* m, float* z, int l) {
   const int T = D_.T, S = D_.S, Cm = 128, C = 256;
   const std::string p = SE + "msa_module/layers/outer_product_mean/";

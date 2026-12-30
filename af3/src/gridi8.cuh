@@ -24,7 +24,7 @@ __global__ void __launch_bounds__(32 * WARPS, minBlocks<C>())
 rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
         const unsigned char* __restrict__ Wq, half* __restrict__ out, float* __restrict__ raw, int heads, int n, int tr,
         unsigned q0, unsigned count, unsigned w0, unsigned w1, int N)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
   constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
@@ -164,7 +164,7 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
 // columns ([16][C] s8 then 16 f32 inverse scales, tri8's), the bias tile and a zero one after the N / 16 of W
 template <int C>
 __global__ void packK(const half* __restrict__ W, int N, const half* __restrict__ Wb, unsigned char* __restrict__ q)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x, wTiles = N / NC;
   __shared__ float mx_[C];

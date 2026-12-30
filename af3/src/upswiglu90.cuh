@@ -1583,7 +1583,7 @@ template <int BN, int SD> __device__ __forceinline__ void stepH(uint32_t (&d)[BN
 template <int KFIX = 0, bool PERM32 = true, bool HACC = false, int SP24 = 0, int NW = 3, int BN = 192>
 __global__ void __launch_bounds__(128 * NW, 1)
 upSwigluF16ZeroYK(const __grid_constant__ CtParams p)
-#if LF_OWN(5)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert((BN == 192 || BN == 256) && (BN == 192 || SP24 == 0), "upSwigluF16ZeroYK tile");
@@ -1772,7 +1772,7 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p)
 template <int KFIX = 0, bool PP = false, bool HACC = false, int SP24 = 0>
 __global__ void __launch_bounds__(512, 1)
 upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4;

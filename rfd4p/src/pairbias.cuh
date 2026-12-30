@@ -13,6 +13,7 @@
 // [head][channel] row-major one. Warp outputs stage through shared memory so stores to `bias`/`bias2` coalesce into
 // 32-byte sector writes along the pair axis.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <initializer_list>
 #include <map>
 #include <utility>
@@ -66,7 +67,9 @@ inline const half* pairBiasFoldedN(std::initializer_list<std::pair<std::string, 
 template <int C, int HEADS, int SPLIT = HEADS>
 __global__ void __launch_bounds__(256)
 pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
-             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2 = nullptr) {
+             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2 = nullptr)
+#if LF_OWN(0)
+{
   constexpr int NT = (HEADS + 7) / 8;
   __shared__ __half w[NT * 8][C];
 #if RFD4P_HOPPER_PAIRBIAS_MMA
@@ -162,6 +165,9 @@ pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const 
   }
 #endif
 }
+#else
+;
+#endif
 
 // Ada/Blackwell invert past 90k pairs (keep the 90k cap there); Hopper (sm_90) wins at all lengths.
 inline bool pairBiasMmaOk(int n, int heads, int C) {

@@ -179,7 +179,7 @@ template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                 const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
   using G = Geo<CW, WARPS, NC>;
   constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;

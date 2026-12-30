@@ -132,7 +132,7 @@ __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBit
 #endif
 // triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
 __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   const float scale = scaleOf(mxBits);
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1447,7 +1447,7 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 
 template <int C, bool E8 = false, class P = Params, bool FUSE_LN = false>
 __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p)
-#if LF_OWN(4)
+#if LF_OWN(5)
 {
 #if LF_GIN90
   using namespace tr90;
@@ -2047,7 +2047,7 @@ template <int C> struct Lay8_256 {
 
 template <int C, bool T2_E8 = false>
 __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ Params p)
-#if LF_OWN(5)
+#if LF_OWN(2)
 {
 #if LF_GIN90
   using namespace tr90;
@@ -2224,7 +2224,7 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
 //   3. Removes redundant barSync(1+wg) before wEmpty arrive (wgmma.wait_group.sync.aligned already syncs all 128 WG threads).
 template <int C, bool T2_E8 = false, bool PACK32 = false>
 __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant__ Params p)
-#if LF_OWN(5)
+#if LF_OWN(4)
 {
 #if LF_GIN90
   using namespace tr90;

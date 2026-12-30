@@ -1,7 +1,8 @@
 #pragma once
-// The AF3, AF2 and ESMFold2 drivers' heavy kernels compile in several source files at once (kshardN_tu.cu). Each file reads the same
-// headers; a kernel's body stands in one of them and the others only declare it. LF_KSHARD is 0 in the driver and N in
-// kshardN_tu.cu. Where it is not defined (other programs, other units) every body stands.
+// The heavy kernels of the five large drivers (AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina) compile in several source
+// files at once (kshardN_tu.cu). Each file reads the same headers; a kernel's body stands in one of them and the others
+// only declare it. LF_KSHARD is 0 in the driver and N in kshardN_tu.cu. Where it is not defined (other programs, other
+// units) every body stands. A kernel that reads a variable on the card set by the driver (LF_DT_OFF) stays in part 0.
 #ifdef LF_KSHARD
 #define LF_OWN(n) (LF_KSHARD == (n))
 #else

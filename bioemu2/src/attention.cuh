@@ -1,6 +1,7 @@
 // BioEmu2's two attentions and its conditioned transformer layer (network/bioemu2.py's _window_attention,
 // _attention and _conditioned_layer), several samples stacked on the rows.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "layers.cuh"
 #include "../../af3/src/flash.cuh"
 
@@ -15,7 +16,9 @@ template <int HD, class TY = float>
 __global__ void __launch_bounds__(128, 3)
 windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBias,
                   const float* __restrict__ bias, const int* __restrict__ pad,
-                  TY* __restrict__ out, int N, int H) {
+                  TY* __restrict__ out, int N, int H)
+#if LF_OWN(0)
+{
   constexpr int SPLIT = 4, BK = 64, KS = BK / SPLIT;
   const int wg = blockIdx.x, h = blockIdx.y, D = H * HD;
   const int NW = N / WQ, smp = wg / NW, w = wg % NW;
@@ -181,6 +184,9 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
     }
   }
 }
+#else
+;
+#endif
 
 // Tensor Core m16n8k16 sliding-window atom attention for HD == 32, WQ == 32, WK == 128:
 // 2 warps (64 threads, 16 queries per warp) per (window, head), Ks[128*32] and Vs[128*32] in XOR-swizzled half smem.
@@ -190,7 +196,9 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
 __global__ void __launch_bounds__(64, 6)
 windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
                     const float* __restrict__ bias, const int* __restrict__ pad,
-                    half* __restrict__ out, int N, int H) {
+                    half* __restrict__ out, int N, int H)
+#if LF_OWN(0)
+{
   constexpr int LD = 32;
   __shared__ __align__(16) half Ks[WK * LD];
   __shared__ __align__(16) half Vs[WK * LD];
@@ -354,6 +362,9 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
       __floats2half2_rn(cl((o[et][2] * inv1) * fastSigm(g1.x)), cl((o[et][3] * inv1) * fastSigm(g1.y)));
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_BE2_KV64
 #define LF_BE2_KV64 1
@@ -365,7 +376,9 @@ template <int BQ>
 __global__ void __launch_bounds__(2 * BQ, 256 / BQ)
 tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
                      const float* __restrict__ bias, const int* __restrict__ keyMask,
-                     half* __restrict__ out, int T, int heads) {
+                     half* __restrict__ out, int T, int heads)
+#if LF_OWN(0)
+{
   static_assert(BQ == 32 || BQ == 64);
   constexpr int BK = 32, HD = 48, LD = 56;
   __shared__ __align__(16) half Ks[BK * LD];
@@ -528,6 +541,9 @@ tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qB
     }
   }
 }
+#else
+;
+#endif
 
 // Fused token attention for HD == 48: 16 queries per block (64 threads, 4 threads per query owning 12 channels = 3 float4s),
 // shared-memory key/value tiles of BK = 32 keys, chunked online softmax across key tiles, and fused sigm(g) gating + TY output.
@@ -535,7 +551,9 @@ template <class TY = float>
 __global__ void __launch_bounds__(64, 8)
 tokenAttention48K(const float* __restrict__ qkvg, const float* __restrict__ qBias,
                   const float* __restrict__ bias, const int* __restrict__ keyMask,
-                  TY* __restrict__ out, int T, int heads) {
+                  TY* __restrict__ out, int T, int heads)
+#if LF_OWN(0)
+{
   constexpr int BQ = 16, BK = 32, HD = 48;
   const int qiLocal = threadIdx.x >> 2, part = threadIdx.x & 3;
   const int qi = blockIdx.x * BQ + qiLocal, h = blockIdx.y, smp = blockIdx.z;
@@ -660,9 +678,14 @@ tokenAttention48K(const float* __restrict__ qkvg, const float* __restrict__ qBia
     }
   }
 }
+#else
+;
+#endif
 
 // bias + key mask + softmax over the last axis of [H, T, T] logits, in place; a warp a row
-__global__ void softmaxBiasK(float* logits, const float* bias, const int* keyMask, size_t rows, int T) {
+__global__ void softmaxBiasK(float* logits, const float* bias, const int* keyMask, size_t rows, int T)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -676,6 +699,9 @@ __global__ void softmaxBiasK(float* logits, const float* bias, const int* keyMas
   float inv = s > 0.f ? 1.f / s : 0.f;
   for (int j = lane; j < T; j += 32) l[j] *= inv;
 }
+#else
+;
+#endif
 // AttentionPairBias over all T tokens of each of `samples` stacked samples: qkvg [samples * T, 4D] (q, k, v, g),
 // bias [H, T, T] shared; out [samples * T, D] (already gated by sigm(g))
 template <class TY = float>

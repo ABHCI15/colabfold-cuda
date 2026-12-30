@@ -1231,7 +1231,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
     float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr, int ord = 0)
-#if LF_OWN(1)
+#if LF_OWN(3)
 {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, HALF_K = KEYS / 2;

@@ -775,7 +775,7 @@ inline const half* pairBiasFast(const half* pn, int L, int C, int H, const float
 
 // pair bias [H, L, L] = LN(pair) W (+ 1e9 (pairMask - 1) for the MSA rows)
 __global__ void pairBiasK(const float* proj, const float* pairMask, float* bias, int L, int H)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * H) return;
@@ -1966,7 +1966,7 @@ __global__ void fillFloatK(float* __restrict__ out, size_t n, float v)
 template <class PT>
 __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, const half* __restrict__ W, const float* __restrict__ bias,
     const float* __restrict__ norm, float* __restrict__ pair, int i0, int bi, int L, float up, float invNorm = 0.f)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, wm = warp & 1, wn = warp >> 1;

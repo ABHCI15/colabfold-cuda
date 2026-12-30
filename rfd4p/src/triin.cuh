@@ -9,6 +9,7 @@
 // It replaces two cuBLAS GEMMs (384 -> 1024 and 384 -> 384) and `gatePlanes`, a pass that read four plane sets and
 // wrote two: the gated a and b are the only thing that reaches memory.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "tri_i8_80_host.cuh"
 #include "triin8_12_host.cuh"
 #ifndef RFD4P_HOPPER_TRI
@@ -31,7 +32,9 @@ void triIn90Launch(const half* X, const float* mask, const half* W90, half* a, h
 template <int C, int H, bool RAW>
 __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const float* __restrict__ mask,
     const half* __restrict__ Wg, half* __restrict__ a, half* __restrict__ b, half* __restrict__ t2, size_t pp, size_t cs,
-    const float2* __restrict__ stats, const float2* __restrict__ uv, unsigned gn, unsigned gnp) {
+    const float2* __restrict__ stats, const float2* __restrict__ uv, unsigned gn, unsigned gnp)
+#if LF_OWN(5)
+{
   // gn, gnp (a padded grid, gnp != 0): the kernel's rows are the places of a gnp x gnp grid, q = i * gnp + j, pp of
   // them; place (i < gn, j < gn) is pair i * gn + j of X, mask and stats, the others are zeros. a, b and t2 are written
   // by place, so a channel's plane is a gnp x gnp matrix whose padding is zero (the contraction's, trunk.cuh)
@@ -120,6 +123,9 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
     }
   }
 }
+#else
+;
+#endif
 
 // The weights as tgMain's [tile][k][128] tiles: H / 32 tiles of [a/b projection 32 | their gates 32 | 32 | 32] - a
 // projection column 2ch being a's channel ch and 2ch + 1 b's, so a warp's 64 columns hold 32 products and their

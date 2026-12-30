@@ -15,6 +15,7 @@
 //    consumes `n * 32` from it - so the port replays it from the same recorded stream rather than
 //    redrawing, for the reason `sampler.cuh` gives.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "decoder.cuh"
 
 namespace rfd4p {
@@ -43,7 +44,9 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
                               const float* __restrict__ elEmb, const float* __restrict__ chEmb,
                               float* __restrict__ feats, int n, int fdim, int ttDim, int elDim,
                               int chargeDim, int nTokenTypes, int nElements, int nCharges,
-                              int offAbs, int offRel, int offChain, int offBonds, int offElCh) {
+                              int offAbs, int offRel, int offChain, int offBonds, int offElCh)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
@@ -99,13 +102,18 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
     }
   }
 }
+#else
+;
+#endif
 
 // `encoderPostprocess`: split the head's `[n, 2 * latent]` and reparameterise. `eps` null is the
 // deterministic arm, where z is the mean.
 __global__ void encoderSampleK(const float* __restrict__ flat, const float* __restrict__ eps,
                                const float* __restrict__ emit, float* __restrict__ mean,
                                float* __restrict__ logScale, float* __restrict__ z, int n,
-                               int latent) {
+                               int latent)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * latent) return;
   const int tok = (int)(i / latent), k = (int)(i % latent);
@@ -116,6 +124,9 @@ __global__ void encoderSampleK(const float* __restrict__ flat, const float* __re
   logScale[i] = ls;
   z[i] = eps ? m + eps[i] * expf(ls) : m;
 }
+#else
+;
+#endif
 
 /**
  * Encode. `mean`, `logScale` and `zLatent`, each `[n, latent]`, come back on the device.

@@ -628,7 +628,7 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
              const half* __restrict__ Wp, const half* __restrict__ t2,
              PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
-#if LF_OWN(5)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WIDTH = FIXED ? FIXED : C;

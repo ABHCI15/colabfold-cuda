@@ -4,6 +4,7 @@
 // fast path takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is af3's, and the
 // LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "../../ef2/src/ops.cuh"
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
 #include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
@@ -76,7 +77,9 @@ template <class T> inline size_t wpoolAllocBytes(std::initializer_list<size_t> c
   return alloc;
 }
 template <class TH> inline std::map<const float*, TH*>& mirrors() { static std::map<const float*, TH*> m; return m; }
-__global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
+__global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
     size_t n4 = n >> 2;
@@ -93,7 +96,12 @@ __global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, si
   }
   if (t < n) y[t] = __float2half(x[t]);
 }
-__global__ void toBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void toBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
     size_t n4 = n >> 2;
@@ -110,6 +118,9 @@ __global__ void toBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__
   }
   if (t < n) y[t] = __float2bfloat16(x[t]);
 }
+#else
+;
+#endif
 template <class TH> inline const TH* halfMirror(const float* w, size_t n) {
   auto& m = mirrors<TH>();
   auto it = m.find(w);
@@ -120,7 +131,9 @@ template <class TH> inline const TH* halfMirror(const float* w, size_t n) {
   else toBf16K<<<blocks(nt), 256, 0, STREAM>>>(w, h, n);
   return m[w] = h;
 }
-template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH* __restrict__ y, size_t rows, int in, int ldx) {
+template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH* __restrict__ y, size_t rows, int in, int ldx)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((in & 3) == 0 && (ldx & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
     int in4 = in >> 2, ldx4 = ldx >> 2;
@@ -163,6 +176,9 @@ template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH*
   // (saturated: a padding atom's state, which nothing reads, grows past f16 and would be inf)
   if constexpr (std::is_same_v<TH, half>) y[t] = __float2half(fminf(fmaxf(v, -65504.f), 65504.f)); else y[t] = __float2bfloat16(v);
 }
+#else
+;
+#endif
 template <class TH> inline void toHalfRows(const float* X, TH* xh, size_t rows, int in, int ldx) {
   int lx = ldx ? ldx : in;
   size_t nt = ((in & 3) == 0 && (lx & 3) == 0 && (((uintptr_t)X & 15) == 0) && (((uintptr_t)xh & 7) == 0))
@@ -315,7 +331,9 @@ __device__ __forceinline__ float fastSiluF(float x) { return x * fastSigm(x); }
 // LayerNorm into f16/f32 (scale/offset may be null), with optional fused SiLU, a warp a row
 template <class TH, bool APPLY_SILU = false>
 __global__ void lnToK(const float* __restrict__ x, TH* __restrict__ y, size_t rows, int C,
-                      const float* __restrict__ scale, const float* __restrict__ offset, int ldx) {
+                      const float* __restrict__ scale, const float* __restrict__ offset, int ldx)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -335,10 +353,15 @@ __global__ void lnToK(const float* __restrict__ x, TH* __restrict__ y, size_t ro
     else y[row * C + c] = toH<TH>(n);
   }
 }
+#else
+;
+#endif
 template <class TH, int K, bool APPLY_SILU = false>
 __global__ void __launch_bounds__(256, (K <= 16 ? 4 : 2))
 lnToRegK(const float* __restrict__ x, TH* __restrict__ y, size_t rows,
-         const float* __restrict__ scale, const float* __restrict__ offset, int ldx) {
+         const float* __restrict__ scale, const float* __restrict__ offset, int ldx)
+#if LF_OWN(2)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -375,6 +398,9 @@ lnToRegK(const float* __restrict__ x, TH* __restrict__ y, size_t rows,
     else yr[c] = toH<TH>(n);
   }
 }
+#else
+;
+#endif
 struct Cond0Tables {
   const float* scale[4];
   const float* offset[4];
@@ -383,7 +409,9 @@ struct Cond0Tables {
 // normalizes cnd[row, :] once per (row, l) and writes all 4 SiLU(LN(cnd)) outputs.
 template <class TH>
 __global__ void __launch_bounds__(256, 2)
-lnToCond4K(const float* __restrict__ cnd, TH* __restrict__ yAll, int T, int rows, Cond0Tables tab) {
+lnToCond4K(const float* __restrict__ cnd, TH* __restrict__ yAll, int T, int rows, Cond0Tables tab)
+#if LF_OWN(0)
+{
   int row = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   int l = (int)blockIdx.y;
@@ -434,6 +462,9 @@ lnToCond4K(const float* __restrict__ cnd, TH* __restrict__ yAll, int T, int rows
     }
   }
 }
+#else
+;
+#endif
 template <class TH, bool APPLY_SILU = false>
 inline void lnTo(const float* x, TH* y, size_t rows, int C, const float* scale, const float* offset, int ldx = 0) {
   int lx = ldx ? ldx : C;
@@ -451,7 +482,9 @@ inline void lnTo(const float* x, TH* y, size_t rows, int C, const float* scale, 
 // each pair of uint4s (16 halfs) in h12 holds [a0..a3, b0..b3, a4..a7, b4..b7], so swigluInterleaved8K
 // is a flat 1D stream kernel with zero row/col division or modulo.
 __global__ void interleave4ToHalfK(const float* __restrict__ w1, const float* __restrict__ w2,
-                                   half* __restrict__ out, size_t groups, int C) {
+                                   half* __restrict__ out, size_t groups, int C)
+#if LF_OWN(0)
+{
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = groups * 2 * (size_t)C;
   if (idx >= total) return;
@@ -467,6 +500,9 @@ __global__ void interleave4ToHalfK(const float* __restrict__ w1, const float* __
   u.y = *reinterpret_cast<const unsigned*>(&h1);
   reinterpret_cast<uint2*>(out)[idx] = u;
 }
+#else
+;
+#endif
 inline std::map<const float*, half*>& interleavedSwigluMirrors() { static std::map<const float*, half*> m; return m; }
 inline const half* interleavedSwigluMirror(const float* w1, const float* w2, int I, int C) {
   auto& m = interleavedSwigluMirrors();
@@ -479,7 +515,9 @@ inline const half* interleavedSwigluMirror(const float* w1, const float* w2, int
   interleave4ToHalfK<<<blocks(totalVec4), 256, 0, STREAM>>>(w1, w2, h, groups, C);
   return m[w1] = h;
 }
-__global__ void swigluInterleaved8K(const uint4* __restrict__ h12, uint4* __restrict__ g, size_t n8) {
+__global__ void swigluInterleaved8K(const uint4* __restrict__ h12, uint4* __restrict__ g, size_t n8)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n8) return;
   constexpr float invS = 1.f / 64.f;
@@ -504,7 +542,12 @@ __global__ void swigluInterleaved8K(const uint4* __restrict__ h12, uint4* __rest
   out.w = *reinterpret_cast<const unsigned*>(&o3);
   g[t] = out;
 }
-__global__ void swigluToK(const half* __restrict__ h12, __nv_bfloat16* __restrict__ g, size_t rows, int I) {
+#else
+;
+#endif
+__global__ void swigluToK(const half* __restrict__ h12, __nv_bfloat16* __restrict__ g, size_t rows, int I)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((I & 7) == 0 && (((uintptr_t)h12 | (uintptr_t)g) & 15) == 0) {
     int i8 = I >> 3;
@@ -584,8 +627,13 @@ __global__ void swigluToK(const half* __restrict__ h12, __nv_bfloat16* __restric
   size_t r = t / I; int c = (int)(t % I);
   g[t] = __float2bfloat16(siluF(__half2float(h12[r * 2 * I + c])) * __half2float(h12[r * 2 * I + I + c]));
 }
+#else
+;
+#endif
 // y = h sigmoid(g), into f16
-__global__ void sigmoidMulToK(const float* __restrict__ h, const float* __restrict__ g, half* __restrict__ y, size_t n) {
+__global__ void sigmoidMulToK(const float* __restrict__ h, const float* __restrict__ g, half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)h | (uintptr_t)g) & 15) == 0 && (((uintptr_t)y & 7) == 0)) {
     size_t n4 = n >> 2;
@@ -600,7 +648,12 @@ __global__ void sigmoidMulToK(const float* __restrict__ h, const float* __restri
   }
   if (t < n) y[t] = toH<half>(h[t] / (1.f + expf(-g[t])));
 }
-__global__ void biasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C, int ld) {
+#else
+;
+#endif
+__global__ void biasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C, int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2, ld4 = ld >> 2;
@@ -631,13 +684,18 @@ __global__ void biasRowsK(float* __restrict__ y, const float* __restrict__ b, si
   if (t >= rows * C) return;
   y[(t / C) * ld + t % C] += b[t % C];
 }
+#else
+;
+#endif
 inline void addBiasRows(float* y, const float* b, size_t rows, int C, int ld = 0) {
   int l = ld ? ld : C;
   size_t nt = ((C & 3) == 0 && (l & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0)
               ? rows * (size_t)(C >> 2) : rows * C;
   biasRowsK<<<blocks(nt), 256, 0, STREAM>>>(y, b, rows, C, l);
 }
-__global__ void biasBatchRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+__global__ void biasBatchRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int l = (int)blockIdx.y;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
@@ -665,12 +723,17 @@ __global__ void biasBatchRowsK(float* __restrict__ y, const float* __restrict__ 
   if (t >= rows * C) return;
   y[((size_t)l * rows + t / C) * C + (t % C)] += b[(size_t)l * C + (t % C)];
 }
+#else
+;
+#endif
 inline void addBiasBatchRows(float* y, const float* b, size_t rows, int C, int layers) {
   if (!b) return;
   size_t nt = ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) ? rows * (size_t)(C >> 2) : rows * C;
   biasBatchRowsK<<<dim3(blocks(nt), (unsigned)layers), 256, 0, STREAM>>>(y, b, rows, C);
 }
-__global__ void siluK(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+__global__ void siluK(const float* __restrict__ x, float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -682,7 +745,12 @@ __global__ void siluK(const float* __restrict__ x, float* __restrict__ y, size_t
   }
   if (t < n) y[t] = siluF(x[t]);
 }
-__global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -694,9 +762,14 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
   }
   if (t < n) y[t] = fmaxf(x[t], 0.f);
 }
+#else
+;
+#endif
 // g = silu(h1) * h2 (two separate projections, fc1 and fc2)
 // g may replace h1. The second projection has its own storage.
-__global__ void siluMulK(const float* h1, const float* __restrict__ h2, float* g, size_t n) {
+__global__ void siluMulK(const float* h1, const float* __restrict__ h2, float* g, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)h1 | (uintptr_t)h2 | (uintptr_t)g) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -709,9 +782,14 @@ __global__ void siluMulK(const float* h1, const float* __restrict__ h2, float* g
   }
   if (t < n) g[t] = siluF(h1[t]) * h2[t];
 }
+#else
+;
+#endif
 // x[r, c] += gate[map(r) * ldg + c] * h[r, c]   (map null: the identity)
 __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ h, const float* __restrict__ gate,
-                          size_t rows, int C, int ldg, const int* __restrict__ map = nullptr) {
+                          size_t rows, int C, int ldg, const int* __restrict__ map = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ldg & 3) == 0 && (((uintptr_t)x | (uintptr_t)h | (uintptr_t)gate) & 15) == 0) {
     int c4 = C >> 2, ldg4 = ldg >> 2;
@@ -740,6 +818,9 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ h, co
   size_t g = map ? (size_t)map[r] : r;
   x[t] += gate[g * ldg + c] * h[t];
 }
+#else
+;
+#endif
 inline void gatedAdd(float* x, const float* h, const float* gate, size_t rows, int C, int ldg, const int* map) {
   size_t nt = ((C & 3) == 0 && (ldg & 3) == 0 && (((uintptr_t)x | (uintptr_t)h | (uintptr_t)gate) & 15) == 0)
               ? rows * (size_t)(C >> 2) : rows * C;
@@ -747,7 +828,9 @@ inline void gatedAdd(float* x, const float* h, const float* gate, size_t rows, i
 }
 // y = h * sigmoid(g), elementwise
 // The trunk and the float token attention both use y == h.
-__global__ void sigmoidMulK(const float* h, const float* __restrict__ g, float* y, size_t n) {
+__global__ void sigmoidMulK(const float* h, const float* __restrict__ g, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)h | (uintptr_t)g | (uintptr_t)y) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -760,11 +843,16 @@ __global__ void sigmoidMulK(const float* h, const float* __restrict__ g, float* 
   }
   if (t < n) y[t] = h[t] * sigm(g[t]);
 }
+#else
+;
+#endif
 // adaLN: y = LN(x) (1 + alpha) + beta, alpha and beta rows of a wider conditioning tensor (stride ldc), x's own
 // stride ldx; a warp a row
 template <class TY>
 __global__ void adaLnK(const float* x, TY* y, size_t rows, int C, int ldx, const float* alpha, const float* beta,
-                       int ldc, float scale, const int* map) {
+                       int ldc, float scale, const int* map)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -781,12 +869,17 @@ __global__ void adaLnK(const float* x, TY* y, size_t rows, int C, int ldx, const
     if constexpr (std::is_same_v<TY, float>) y[row * C + c] = v2; else y[row * C + c] = toH<TY>(v2);
   }
 }
+#else
+;
+#endif
 template <class TY, int K, bool GATED = false>
 __global__ void __launch_bounds__(128, (K <= 16 ? 8 : 4))
 adaLnRegK(float* __restrict__ x, TY* __restrict__ y, size_t rows, int ldx,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
           float scale, const int* __restrict__ map,
-          const float* __restrict__ h = nullptr, const float* __restrict__ gate = nullptr, int ldg = 0) {
+          const float* __restrict__ h = nullptr, const float* __restrict__ gate = nullptr, int ldg = 0)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -839,6 +932,9 @@ adaLnRegK(float* __restrict__ x, TY* __restrict__ y, size_t rows, int ldx,
                   scale * ((xv[k].w - mean) * inv * (1.f + av.w) + bv.w));
   }
 }
+#else
+;
+#endif
 template <class TY = float>
 inline void adaLn(const float* x, TY* y, size_t rows, int C, const float* alpha, const float* beta, int ldc,
                   int ldx = 0, float scale = 1.f, const int* map = nullptr) {
@@ -880,7 +976,9 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
           const int* __restrict__ atomTok, const int* __restrict__ atomPad,
           TY* __restrict__ y, size_t rows, int N, int T,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
-          const int* __restrict__ map) {
+          const int* __restrict__ map)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -936,6 +1034,9 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
                   (xv[k].w - mean) * inv * (1.f + av.w) + bv.w);
   }
 }
+#else
+;
+#endif
 // Fused a += gateT * tTok (in place) + [(q + gateA * tAtom) at each token's centre atom | a] (128 + 768 = 896) + adaLN directly into y (f32 or f16)
 template <class TY>
 __global__ void __launch_bounds__(128, 4)
@@ -948,7 +1049,9 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
           const int* __restrict__ map,
           half* __restrict__ uvb = nullptr, float4* __restrict__ tokStats = nullptr,
-          const float* __restrict__ s2qAlpha = nullptr, const float* __restrict__ s2qBeta = nullptr, int ldcS2Q = 0) {
+          const float* __restrict__ s2qAlpha = nullptr, const float* __restrict__ s2qBeta = nullptr, int ldcS2Q = 0)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   size_t t1 = (size_t)T + 1;
@@ -1065,12 +1168,17 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
                   (xv[k].w - mean) * inv * (1.f + av.w) + bv.w);
   }
 }
+#else
+;
+#endif
 // rows of a token tensor broadcast to atoms (zero on padding atoms),
 // optionally accumulating with beta into out
 // (several samples stacked: `samples` blocks of N atoms and of T tokens)
 __global__ void tokensToAtomsK(const float* __restrict__ tok, const int* __restrict__ atomTok,
                                const int* __restrict__ atomPad, float* __restrict__ out,
-                               size_t N, int T, int C, int ldo, float beta, int samples) {
+                               size_t N, int T, int C, int ldo, float beta, int samples)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ldo & 3) == 0 && (((uintptr_t)tok | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2, ldo4 = ldo >> 2;
@@ -1104,6 +1212,9 @@ __global__ void tokensToAtomsK(const float* __restrict__ tok, const int* __restr
   float v = atomPad[al] ? tok[(s * T + atomTok[al]) * C + c] : 0.f;
   out[a * ldo + c] = beta == 0.f ? v : beta * out[a * ldo + c] + v;
 }
+#else
+;
+#endif
 inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo = 0, float beta = 0.f, int samples = 1,
                           int T = 0) {
   int l = ldo ? ldo : C;
@@ -1120,7 +1231,9 @@ inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo
 // the SwiGLU into fc3's f16 (/64, recovered by alpha=64) or fallback bf16 input
 // fc1 | fc2 (torch [I][C] f32 each) as glu80's PLAIN weight, [2I][C] f16 in its column order: column n is tile n / BN, warp
 // column (n % BN) / 64, then 32 of fc1's rows and the matching 32 of fc2's
-__global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restrict__ w2, int C, int I, half* __restrict__ wt) {
+__global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restrict__ w2, int C, int I, half* __restrict__ wt)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)2 * I * C) return;
   const int n = (int)(t / C), k = (int)(t % C);
@@ -1128,6 +1241,9 @@ __global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restr
   const int h = tile * (glu80::BN / 2) + wcol * 32 + (r % 32);
   wt[t] = __float2half_rn((r < 32 ? w1 : w2)[(size_t)h * C + k]);
 }
+#else
+;
+#endif
 inline std::map<const float*, half*>& be2PlainWeights() { static std::map<const float*, half*> m; return m; }
 inline const half* be2PlainWeight(const float* w1, const float* w2, int C, int I) {
   auto& m = be2PlainWeights();
@@ -1196,7 +1312,9 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
 // while the 128 atom columns are projected on [RN, 128], and combined in swigluS2QInterleaved8K.
 __global__ void __launch_bounds__(128, 4)
 prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restrict__ tokStats,
-            size_t RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc) {
+            size_t RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   size_t t1 = (size_t)T + 1;
@@ -1259,12 +1377,17 @@ prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restr
     }
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(128, 4)
 prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float* __restrict__ gateA, int ldgA,
              const int* __restrict__ atomTok, const int* __restrict__ atomPad,
              const float4* __restrict__ tokStats, half* __restrict__ sqhAtom, float2* __restrict__ atomScale,
              size_t rows, int N, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
-             const int* __restrict__ map) {
+             const int* __restrict__ map)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -1304,12 +1427,17 @@ prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float
                   dz * inv * (1.f + av.z) + bv.z,
                   dw * inv * (1.f + av.w) + bv.w);
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(256, 3)
 swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restrict__ h12U,
                        const uint4* __restrict__ h12Vb,
                        const float2* __restrict__ atomScale, const int* __restrict__ atomTok,
                        const int* __restrict__ atomPad, uint4* __restrict__ g,
-                       int s0, int sc, int al0, int alCount, int N, int T, int i8) {
+                       int s0, int sc, int al0, int alCount, int N, int T, int i8)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t nBase = (size_t)alCount * (size_t)i8;
   if (t >= nBase) return;
@@ -1372,6 +1500,9 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
     g[idx] = out;
   }
 }
+#else
+;
+#endif
 // The factored s_to_q mixer's atom half and its SwiGLU in one kernel. The 128 atom columns' product stays in
 // registers. The token terms use the original [a0..a3, b0..b3] order and g goes straight to the down projection.
 #ifndef LF_BE2_S2Q_PACKED
@@ -1383,7 +1514,9 @@ __global__ void __launch_bounds__(256, 2)
 s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12,
                const half* __restrict__ h12U, const half* __restrict__ h12Vb,
                const float2* __restrict__ atomScale, const int* __restrict__ atomTok, const int* __restrict__ atomPad,
-               half* __restrict__ g, size_t rBase, int rCount, int sBase, int N, int T, int I) {
+               half* __restrict__ g, size_t rBase, int rCount, int sBase, int N, int T, int I)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char s2qSmem[];
   half* As = reinterpret_cast<half*>(s2qSmem);
   half* Ws = As + 128 * S2Q_LDS;
@@ -1516,6 +1649,9 @@ s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12,
   }
 #endif
 }
+#else
+;
+#endif
 // Read an integer scalar metadata entry safely without UB or process-fatal lfExit on missing/malformed entries.
 inline int metaIntSafe(const std::string& key, const char* ctx) {
   auto it = M.index.find(key);
@@ -1939,7 +2075,9 @@ __device__ __forceinline__ int relResOffset(const RelTables& w, const int* res, 
 }
 __global__ void relPosK(RelTables w, const int* __restrict__ asym, const int* __restrict__ ent,
                         const int* __restrict__ res, const int* __restrict__ sym, float* __restrict__ out,
-                        int T, int C, bool add, int ldo) {
+                        int T, int C, bool add, int ldo)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int rmax = 32, smax = 2;
   auto clip = [](int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; };
@@ -1974,6 +2112,9 @@ __global__ void relPosK(RelTables w, const int* __restrict__ asym, const int* __
   float* o = out + ij * ldo + c;
   *o = add ? *o + v : v;
 }
+#else
+;
+#endif
 inline void relPos(const std::string& p, float* out, int T, int C, bool add, int ldo = 0) {
   int l = ldo ? ldo : C;
   size_t nt = ((C & 3) == 0 && (l & 3) == 0 && (((uintptr_t)out & 15) == 0))

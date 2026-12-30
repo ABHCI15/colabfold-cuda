@@ -6,6 +6,7 @@
 // Replaces foldedZ + planeStatsK + linear_z cublasGemmEx + foldGateAddThenLnK (eliminating the 50 MB y0 round-trip
 // at 256 tokens).
 #pragma once
+#include "../../af3/src/kshard.h"
 #ifndef RFD4P_HOPPER_TRI
 #define RFD4P_HOPPER_TRI 1
 #endif
@@ -23,7 +24,9 @@ void triOut90Launch(const half* xT, const float* cnScale, const float* cnOffset,
                     size_t rows, size_t ps, unsigned gn, unsigned gnp, cudaStream_t stream);
 
 // Pack linear_z.weight [cZ, cH] row-major into [cZ / NC, cH, NC] tiles for streaming MMA.
-__global__ void tileWoutK(const half* __restrict__ w, int cZ, int cH, int NC, half* __restrict__ out) {
+__global__ void tileWoutK(const half* __restrict__ w, int cZ, int cH, int NC, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)cZ * cH) return;
   const int c = (int)(i % NC);
@@ -32,6 +35,9 @@ __global__ void tileWoutK(const half* __restrict__ w, int cZ, int cH, int NC, ha
   const int t = (int)(rest / cH);
   out[i] = w[(size_t)(t * NC + c) * cH + k];
 }
+#else
+;
+#endif
 
 inline const half* triOutWout(const std::string& wz, int cZ, int cH, int NC) {
   static LF_TLS std::map<std::pair<std::string, int>, half*> cache;
@@ -85,7 +91,9 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
         const float* __restrict__ pairMask, half* __restrict__ z,
         TN* __restrict__ nextNorm, const float* __restrict__ nextW,
         const float* __restrict__ nextB, float2* __restrict__ statsOut,
-        size_t rows, size_t ps, unsigned gn, unsigned gnp) {
+        size_t rows, size_t ps, unsigned gn, unsigned gnp)
+#if LF_OWN(3)
+{
   // gn, gnp (a padded grid, gnp != 0): the kernel's `rows` are the places of a gnp x gnp grid, as triInK writes prod's
   // planes and the gate; place (i < gn, j < gn) is pair i * gn + j of z, pairMask, nextNorm and statsOut, the others
   // are skipped
@@ -373,6 +381,9 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
     }
   }
 }
+#else
+;
+#endif
 
 template <int cH, int cZ, int WARPS, int NC, class TN, bool OUT_NORM>
 inline bool launchTriOut(const half* xT, const float* lnOutW, const float* lnOutB,

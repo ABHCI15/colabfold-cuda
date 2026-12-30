@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wpg,
     const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np,
     size_t cs, const float* __restrict__ bias = nullptr)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
   // rows are the PADDED pair space (np x np, np a multiple of 8, which is what the contraction's
   // GEMM wants); a padding row maps to no pair and writes zeros
@@ -2015,7 +2015,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
     float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob = nullptr)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
   // ob: the output projection's bias (AF2's and RoseTTAFold3's), or none
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
@@ -2379,7 +2379,7 @@ __global__ void __launch_bounds__(go12::GO_WARPS * 32, 1)
 gridOutGK(const half* __restrict__ gathered, const half* __restrict__ Wout, const half* __restrict__ Wq,
           const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const float* __restrict__ qb,
           float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
   constexpr int C = 128, NQ = 4 * C, WARPS = go12::GO_WARPS, NTH = 32 * WARPS, LDX = go12::GO_LDX, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];

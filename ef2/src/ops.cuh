@@ -179,7 +179,7 @@ inline void addBias(float* y, const float* b, size_t rows, int C) {
 template <class TY = float>
 __global__ void layerNormK(const float* x, TY* y, size_t rows, int C, const float* scale, const float* offset,
                            float eps, int ldx, int ldy)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -349,7 +349,7 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
 template <int V, class TY>
 __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
                                                       const float* __restrict__ scale, const float* __restrict__ offset, float eps)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
   __shared__ float red[8];
   float v[V][4], mean, inv;

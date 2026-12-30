@@ -308,7 +308,7 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
 # A toolkit can change in place without changing the runtime path or target flags.
 if [ -n "$nvcc_bin" ]; then
   nvcc_id="$("$nvcc_bin" --version)" || { wait; exit 1; }
-  # The AF3, AF2 and ESMFold2 drivers launch kernels whose bodies are in their shards (af3/src/kshard.h). CUDA 13 makes template launch
+  # The drivers launch kernels whose bodies are in their shards (af3/src/kshard.h). CUDA 13 makes template launch
   # functions local to a file unless told not to.
   if [[ "$nvcc_id" =~ release\ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 13 ]; then gstub=(--static-global-template-stub=false); fi
   nvcc_key="$(printf '%s' "$nvcc_id" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
@@ -545,7 +545,7 @@ for port in "${ports[@]}"; do
         trap 'rm -rf -- "$snapshots"' EXIT
       fi
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      stub=(); case "$port" in af3|af2|ef2) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
+      stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
         ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)

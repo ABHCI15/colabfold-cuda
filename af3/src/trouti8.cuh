@@ -274,7 +274,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
 // Wout [C][C] (f16, row k column n) -> C / 16 s8 tiles of 16 columns ([16][C] s8, then 16 f32 inverse scales)
 template <int C>
 __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ float mx_[C];

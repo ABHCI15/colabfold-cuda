@@ -33,7 +33,7 @@ template <int D> struct Geo {
 // W [K][Nw] f16 row-major -> a lane's B fragments of mma.m16n8k16 for the 8 columns from n0 and the 16 k from k0
 template <int D> __global__ void packK(const half* __restrict__ Wv, const half* __restrict__ Wg, const half* __restrict__ Wo,
                                        uint2* __restrict__ Pv, uint2* __restrict__ Pg, uint2* __restrict__ Po)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   using G = Geo<D>;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -58,7 +58,7 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
 template <int D, bool G_DIRECT = false>
 __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln, const half* __restrict__ w, const uint2* __restrict__ Pv,
     const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask)
-#if LF_OWN(3)
+#if LF_OWN(1)
 {
   using G = Geo<D>;
   constexpr int LDG = G::LDG, WD = G::WD;

@@ -18,6 +18,7 @@
 // move each denoised estimate (gradient guidance on the energy of D), and `resample` may permute the particles
 // (and their companions) after the step. Neither is implemented here; a null hook is the plain sampler.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <random>
 #include "denoise_call.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
@@ -84,7 +85,9 @@ inline void centreMasked(std::vector<float>& x, const std::vector<float>& mask) 
 // (R[9], sh[3]) in double precision, zeros padded atoms, and adds noiseAll (if non-null).
 __global__ void __launch_bounds__(256)
 be2AugmentK(float* __restrict__ xAll, const float* __restrict__ mask,
-            const double* __restrict__ rshAll, const float* __restrict__ noiseAll, int N) {
+            const double* __restrict__ rshAll, const float* __restrict__ noiseAll, int N)
+#if LF_OWN(0)
+{
   __shared__ double sRed[8][4];
   __shared__ double sC[3];
   const int p = blockIdx.x, tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
@@ -140,13 +143,18 @@ be2AugmentK(float* __restrict__ xAll, const float* __restrict__ mask,
     x[a * 3] = v0; x[a * 3 + 1] = v1; x[a * 3 + 2] = v2;
   }
 }
+#else
+;
+#endif
 
 // GPU-resident Kabsch rigid alignment of xAll onto targetAll (dd) + Euler step:
 //   x_aligned = Kabsch(x, d)
 //   x_next    = x_aligned + f * (x_aligned - d)
 __global__ void __launch_bounds__(256)
 be2RigidAlignEulerK(float* __restrict__ xAll, const float* __restrict__ targetAll,
-                    const float* __restrict__ w, int n, double f) {
+                    const float* __restrict__ w, int n, double f)
+#if LF_OWN(0)
+{
   __shared__ double sRed[8][9];
   __shared__ double sCx[3], sCt[3], sR[9];
   float* x = xAll + (size_t)blockIdx.x * n * 3;
@@ -339,6 +347,9 @@ be2RigidAlignEulerK(float* __restrict__ xAll, const float* __restrict__ targetAl
     }
   }
 }
+#else
+;
+#endif
 
 // what each step's predictions are handed to (--frames): (particle, step, steps, the denoised estimate on the host)
 inline std::function<void(int, int, int, const std::vector<float>&)> FRAME_HOOK;

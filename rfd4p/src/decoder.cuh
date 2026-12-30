@@ -13,6 +13,7 @@
 //    DOES have a bias, so the normed conditioning is that bias broadcast over every token, and each
 //    layer's gamma and beta are one vector each - computed once per layer up front, not per token.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 
 namespace rfd4p {
@@ -131,7 +132,9 @@ __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __res
                               const float* __restrict__ typeEmb, const float* __restrict__ seqEmb,
                               const float* __restrict__ pad, float* __restrict__ feats, int n,
                               int caOff, int latOff, int latent, int ttOff, int ttDim,
-                              int seqOff, int seqDim, int nTokenTypes, int nTypes, int fdim) {
+                              int seqOff, int seqDim, int nTokenTypes, int nTypes, int fdim)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
@@ -154,6 +157,9 @@ __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __res
     row[c] = v;
   }
 }
+#else
+;
+#endif
 
 // One autoencoder layer. Supports LayerNorm or RMSNorm, optional biases, optional QK norm, and optional pair bias.
 inline void aeLayer(const std::string& root, float* s, const float* gammaMha, const float* betaMha, const float* gammaTr,

@@ -625,7 +625,7 @@ struct InEdgeParams : Params {
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
 template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params>
 __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
-#if LF_OWN(5)
+#if LF_OWN(4)
 {
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
 #if LF_TRI90
@@ -1128,7 +1128,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 // (Wp, Wgate: the projection's and the gate's [CZ (k)][2 CZ] - two weights where it took their columns concatenated, the same
 // values: the AlphaFold 3 family's build has no such concatenation)
 __global__ void packK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)NBLK * 64 * CZ) return;

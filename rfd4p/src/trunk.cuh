@@ -16,6 +16,7 @@
 // for `--f32` or unsupported head dims; the default f16 kernels pre-multiply the bias by LOG2E and land
 // ~1e-3 from the CPU reference (see `pairBiasAttention`).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "ops.cuh"
 #include "fp8.cuh"
 #include "pairtrans_i8_80_host.cuh"
@@ -151,7 +152,9 @@ __global__ void __launch_bounds__(384)
 pairInitK(const float* __restrict__ raw, const float* __restrict__ weight,
           const float* __restrict__ gamma, const float* __restrict__ gammaBias,
           const float* __restrict__ beta, const float* __restrict__ mask,
-          half* __restrict__ z, float* __restrict__ tap, size_t rows) {
+          half* __restrict__ z, float* __restrict__ tap, size_t rows)
+#if LF_OWN(0)
+{
   constexpr int C = 384, K = C / 32;
   __shared__ float w[C], gate[C], shift[C];
   const int t = threadIdx.x, lane = t & 31;
@@ -191,6 +194,9 @@ pairInitK(const float* __restrict__ raw, const float* __restrict__ weight,
     if (tap) tap[base + k * 32] = y;
   }
 }
+#else
+;
+#endif
 #endif
 
 struct AdaCond { const float* gamma; const float* gammaBias; const float* beta; };
@@ -746,7 +752,9 @@ inline void triangle(TZ* z, const TP* zNormIn, const float* pairMask, const Dims
 // write and still produces a plausible pair tensor.
 template <class TZ>
 __global__ void hadamardWriteK(const float* __restrict__ pij, const float* __restrict__ pairMask,
-                               TZ* __restrict__ z, int n, int P) {
+                               TZ* __restrict__ z, int n, int P)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * n * P) return;
   size_t pair = i / P;
@@ -755,8 +763,13 @@ __global__ void hadamardWriteK(const float* __restrict__ pij, const float* __res
   int row = (int)(pair / n), col = (int)(pair % n);
   z[i] = (TZ)((float)z[i] + pij[(size_t)col * 2 * P + c] * pij[(size_t)row * 2 * P + P + c]);
 }
+#else
+;
+#endif
 __global__ void hadamardWrite4K(const float4* __restrict__ pij, const float* __restrict__ pairMask,
-                                float4* __restrict__ z, int n, int P4) {
+                                float4* __restrict__ z, int n, int P4)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * n * P4) return;
   size_t pair = i / P4;
@@ -769,8 +782,13 @@ __global__ void hadamardWrite4K(const float4* __restrict__ pij, const float* __r
   zz.x += pi.x * pj.x; zz.y += pi.y * pj.y; zz.z += pi.z * pj.z; zz.w += pi.w * pj.w;
   z[i] = zz;
 }
+#else
+;
+#endif
 __global__ void hadamardWrite4HK(const float4* __restrict__ pij, const float* __restrict__ pairMask,
-                                 __half2* __restrict__ z, int n, int P4) {
+                                 __half2* __restrict__ z, int n, int P4)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * n * P4) return;
   const size_t pair = i / P4;
@@ -784,6 +802,9 @@ __global__ void hadamardWrite4HK(const float4* __restrict__ pij, const float* __
   z[2 * i] = __floats2half2_rn(lo.x, lo.y);
   z[2 * i + 1] = __floats2half2_rn(hi.x, hi.y);
 }
+#else
+;
+#endif
 
 template <class TZ>
 inline void hadamardWrite(const float* pij, const float* pairMask, TZ* z, int n, int P) {
@@ -1007,7 +1028,9 @@ inline void tokenLayer(float* s, const TZ* z, const CondPack& cond, int layer, c
 // Synthesize `recycle_remaining = bucket` one-hot slice from `base` (`recycle_remaining = None`).
 __global__ void setRecycleBucketK(const float* __restrict__ base, const float* __restrict__ mask,
                                   float* __restrict__ out, int n, int condF, int off, int rdim,
-                                  int bucket) {
+                                  int bucket)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * (size_t)condF) return;
   const int tok = (int)(i / condF), col = (int)(i - (size_t)tok * condF);
@@ -1017,13 +1040,18 @@ __global__ void setRecycleBucketK(const float* __restrict__ base, const float* _
   }
   out[i] = v;
 }
+#else
+;
+#endif
 
 #if LF_RFD4P_PAIR_RECYCLE && LF_RFD4P_FUSE_RECYCLE_INIT
 // The first RMSNorm sees only +0. Its inverse is finite, so each normalized
 // value is 0 * scale. Keep the multiplies for nonfinite inputs and project
 // one row, one warp per output channel, into the existing delta buffer.
 __global__ void pairRecycleZeroK(const float* __restrict__ scale, const float* __restrict__ weight,
-                                 const float* __restrict__ bias, float* __restrict__ delta) {
+                                 const float* __restrict__ bias, float* __restrict__ delta)
+#if LF_OWN(0)
+{
   const int h = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
   float sum = 0.f;
   #pragma unroll
@@ -1036,11 +1064,16 @@ __global__ void pairRecycleZeroK(const float* __restrict__ scale, const float* _
   for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(~0u, sum, o);
   if (lane == 0) delta[h] = bias ? __fadd_rn(sum, bias[h]) : sum;
 }
+#else
+;
+#endif
 
 // Each block spans exactly two 384-channel rows. Even a zero delta must
 // be added to the rounded initial value in float (-0 plus +0 gives +0).
 __global__ void pairRecycleBroadcastK(const uint2* __restrict__ init, const float4* __restrict__ delta,
-                                      uint2* __restrict__ z, size_t count4) {
+                                      uint2* __restrict__ z, size_t count4)
+#if LF_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count4) return;
   const uint2 a = init[i];
@@ -1051,6 +1084,9 @@ __global__ void pairRecycleBroadcastK(const uint2* __restrict__ init, const floa
                                                     __fadd_rn(v.z, x.z), __fadd_rn(v.w, x.w)));
   z[i] = out;
 }
+#else
+;
+#endif
 #endif
 
 template <class TZ>

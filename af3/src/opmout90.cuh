@@ -127,7 +127,7 @@ TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo
 // Assign one block row per 128 output channels (last row writes 64 cols when Channels % 128 == 64, e.g. 320 / 448).
 template <int Channels, bool E8 = false>
 __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
 #if LF_GIN90
   constexpr int Groups = (Channels + C - 1) / C;

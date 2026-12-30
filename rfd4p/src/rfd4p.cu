@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // The native CUDA port of RFD4-Proteina.
 //
 //   cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
@@ -57,10 +60,10 @@ struct Opts {
   bool pairOverlay = true;  // reuse recycle banks as pair-update workspace (--no-pair-overlay disables)
 };
 
-int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
+static int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
 
 /** The checkout's own build of an oracle (cf-af3, cf-af2), beside this binary (cf-rfd4p). */
-std::string oracleBinary(const std::string& oracle) {
+static std::string oracleBinary(const std::string& oracle) {
   char self[4096];
   const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
   std::string dir = n > 0 ? std::string(self, (size_t)n) : std::string("./cf-rfd4p");
@@ -70,7 +73,7 @@ std::string oracleBinary(const std::string& oracle) {
 
 // Validate optional integer metadata before narrowing to int; reject NaN/Inf, fractional values,
 // out-of-range values, and negative values below `minValid` (preserving `-1` as the absent sentinel).
-int strictOptMetaInt(const char* key, int absentVal, int minValid) {
+static int strictOptMetaInt(const char* key, int absentVal, int minValid) {
   if (!M.has(key)) return absentVal;
   const double v = M.meta(key);
   if (!std::isfinite(v) || std::floor(v) != v || v < (double)minValid || v > (double)INT_MAX) {
@@ -81,7 +84,7 @@ int strictOptMetaInt(const char* key, int absentVal, int minValid) {
 }
 
 // Infer autoencoder block norm from transformer block weights (`node_norm.bias`), never from output heads.
-int aeBlockNormType(const char* metaKey, const std::string& root) {
+static int aeBlockNormType(const char* metaKey, const std::string& root) {
   if (M.has(metaKey)) return (int)M.meta(metaKey);
   const std::string nw = "w/" + root + ".transformer_layers.0.mhba.mha.node_norm.weight";
   const std::string nb = "w/" + root + ".transformer_layers.0.mhba.mha.node_norm.bias";
@@ -89,7 +92,7 @@ int aeBlockNormType(const char* metaKey, const std::string& root) {
   return 1;
 }
 
-int aeActivePairDim(const char* dimKey, const char* flagKey, const std::string& root, int nlayers) {
+static int aeActivePairDim(const char* dimKey, const char* flagKey, const std::string& root, int nlayers) {
   bool active = M.meta(flagKey, 0) != 0 ||
                 hasW("w/" + root + ".pair_rep_factory.linear_out.weight");
   for (int i = 0; !active && i < nlayers; ++i) {
@@ -98,7 +101,7 @@ int aeActivePairDim(const char* dimKey, const char* flagKey, const std::string& 
   return active ? (int)M.meta(dimKey, 0) : 0;
 }
 
-const float* buildAePairMask(const float* attnMask, int n, const char* slot) {
+static const float* buildAePairMask(const float* attnMask, int n, const char* slot) {
   const size_t pairs = (size_t)n * (size_t)n;
   float* pm = scratch<float>(slot, pairs);
   rfd4p::pairMaskK<<<blocks(pairs), 256, 0, STREAM>>>(attnMask, pm, n);
@@ -107,7 +110,7 @@ const float* buildAePairMask(const float* attnMask, int n, const char* slot) {
 
 // Host decoder postprocessing supporting arbitrary `nTokenTypes` and stock `abs_coors` semantics
 // (`abs_coors=true`: struct_linear outputs absolute coordinates directly; `abs_coors=false`: CA-relative).
-rfd4p::GenOut postprocessDecoded(int n, int nTypes, int nTokenTypes, bool absCoors,
+static rfd4p::GenOut postprocessDecoded(int n, int nTypes, int nTokenTypes, bool absCoors,
                                  const std::vector<float>& logits, const std::vector<float>& coorsFlat,
                                  const std::vector<float>& presence, const std::vector<float>& caNm,
                                  const std::vector<int>& seq, const std::vector<int>& tokenType,
@@ -161,7 +164,7 @@ rfd4p::GenOut postprocessDecoded(int n, int nTypes, int nTokenTypes, bool absCoo
   return out;
 }
 
-int run(const Opts& o) {
+static int run(const Opts& o) {
   // The encoder check and generation both return before the trunk check.
   if ((!o.encOracle.empty() && (o.enc.empty() || !o.gen.empty() || !o.oracle.empty())) ||
       (!o.genOracle.empty() && o.gen.empty()) || (!o.oracle.empty() && !o.gen.empty())) {
@@ -588,20 +591,20 @@ static bool samplerFromMeta(rfd4p::SamplerCfg& sampler) {
 }
 
 // Design 2 of `dir/design.pdb` is `dir/design_2.pdb`. A dot in a directory's name is not an extension.
-std::string numbered(std::string path, int design) {
+static std::string numbered(std::string path, int design) {
   const size_t dot = path.rfind('.');
   const size_t at = dot == std::string::npos || dot < path.rfind('/') + 1 ? path.size() : dot;
   return design ? path.insert(at, "_" + std::to_string(design + 1)) : path;
 }
 
 // An ofstream fails without a word, as it does in a directory that does not exist.
-bool writeText(const std::string& path, const std::string& text) {
+static bool writeText(const std::string& path, const std::string& text) {
   if (std::ofstream(path) << text << std::flush) return true;
   fprintf(stderr, "cannot write %s\n", path.c_str());
   return false;
 }
 
-int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
+static int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int n = d.n;
   rfd4p::SamplerCfg sampler;
   if (!samplerFromMeta(sampler)) return 1;
@@ -1590,7 +1593,7 @@ static bool metricsFlagsOk(int argc, char** argv) {
   return true;
 }
 
-int foldMain(int argc, char** argv) {
+static int foldMain(int argc, char** argv) {
   if (!metricsFlagsOk(argc, argv)) return 1;
   Opts o;
   o.dir = argv[1];
@@ -1640,7 +1643,7 @@ int foldMain(int argc, char** argv) {
 // `rfd4p-featurise` writes - and the fold reads it straight after. The directory is still written
 // to disk because that is what the port reads and what a second run can reuse; what is gone is
 // the second process and the Node it needed.
-int jobMain(int argc, char** argv) {
+static int jobMain(int argc, char** argv) {
   if (!metricsFlagsOk(argc, argv)) return 1;      // (before the featuriser runs, not after)
   std::string job, weights, int8, outDir, weightsDir;
   std::vector<std::string> keep;
@@ -1741,6 +1744,7 @@ int jobMain(int argc, char** argv) {
   return foldMain((int)ownv.size(), ownv.data());
 }
 
+#if LF_KSHARD == 0
 int main(int argc, char** argv) {
   processSettings(argc, argv);    // (the process's own flags, out of argv: af3/src/common.cuh)
   for (int i = 1; i < argc; ++i) {
@@ -1787,3 +1791,4 @@ int main(int argc, char** argv) {
   }
   return foldMain(argc, argv);
 }
+#endif

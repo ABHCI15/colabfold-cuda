@@ -249,7 +249,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
 // the f16 tiles (tileTriIn's at 16 columns: [tile][C][NC]) into s8 tiles, on the device: a block an output column
 template <int C>
 __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ uint32_t mx_[C];

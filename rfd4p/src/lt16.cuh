@@ -4,6 +4,7 @@
 // [pairs, P] f32) were 11% of a pair update at 256 tokens on an A100. Same arithmetic as the plain path: f16
 // operands, f32 accumulation, one rounding to f16 where the plain path had the same one.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cublasLt.h>
 #include <map>
 #include <tuple>
@@ -135,7 +136,9 @@ inline FoldedZ foldedZ(const std::string& wz, const float* lnW, const float* lnB
 // (mean, 1 / sqrt(var + eps)) of each pair's cH channels, read channel-major: one thread a pair, so every load is
 // coalesced across the block.
 template <class T>
-__global__ void planeStatsK(const T* __restrict__ x, float2* __restrict__ stats, size_t pairs, int C, size_t stride) {
+__global__ void planeStatsK(const T* __restrict__ x, float2* __restrict__ stats, size_t pairs, int C, size_t stride)
+#if LF_OWN(0)
+{
   const size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= pairs) return;
   float s = 0.f, ss = 0.f;
@@ -149,6 +152,9 @@ __global__ void planeStatsK(const T* __restrict__ x, float2* __restrict__ stats,
   const float var = fmaxf(ss / (float)C - mean * mean, 0.f);
   stats[p] = make_float2(mean, rsqrtf(var + 1e-5f));
 }
+#else
+;
+#endif
 // `z += ((S a - mean u) / std + v) * sigmoid(gate)`, then the norm the next stage wants - gateAddThenLnK with the
 // folded projection's fixup in front.
 template <class TZ, class TO, int K>
@@ -156,7 +162,9 @@ __global__ void __launch_bounds__(256)
 foldGateAddThenLnK(const half* __restrict__ a, const float2* __restrict__ stats, const float* __restrict__ u,
                    const float* __restrict__ v, const half* __restrict__ gate, const float* __restrict__ pairMask,
                    TZ* __restrict__ z, TO* __restrict__ out, const float* __restrict__ lnW,
-                   const float* __restrict__ lnB, size_t rows, int C, float2* __restrict__ statsOut) {
+                   const float* __restrict__ lnB, size_t rows, int C, float2* __restrict__ statsOut)
+#if LF_OWN(5)
+{
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const bool live = !pairMask || pairMask[row] != 0.f;
@@ -167,4 +175,7 @@ foldGateAddThenLnK(const half* __restrict__ a, const float2* __restrict__ stats,
     return xp * (1.f / (1.f + __expf(-g)));
   }, statsOut);
 }
+#else
+;
+#endif
 }  // namespace rfd4p

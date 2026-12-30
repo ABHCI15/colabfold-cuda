@@ -4,6 +4,7 @@
 // The schedules are host arithmetic over `nsteps` doubles and cost nothing; the step is a kernel
 // because x lives on the device between trunk passes.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include "../../cpp/rfd4p/src/schedule.h"
 
@@ -26,7 +27,9 @@ __global__ void simulationStepK(float* __restrict__ x, const float* __restrict__
                                 float* __restrict__ x1, const float* __restrict__ eps,
                                 const float* __restrict__ emit, size_t count, int dim, double t,
                                 double dt, double gt, double r, double std_, int stochastic,
-                                int mode, int param) {
+                                int mode, int param)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const bool live = emit[i / dim] != 0.f;
@@ -49,10 +52,15 @@ __global__ void simulationStepK(float* __restrict__ x, const float* __restrict__
   }
   x[i] = live ? (float)(xi + delta) : 0.f;
 }
+#else
+;
+#endif
 
 // `center_every_step`: `(x - mean_w_mask(x, emit)) * emit` - the mean over the emitted tokens in
 // double, rounded once to float as flow.js rounds it, then every row moved by it.
-__global__ void centerEmittedK(float* __restrict__ x, const float* __restrict__ emit, int n, int dim) {
+__global__ void centerEmittedK(float* __restrict__ x, const float* __restrict__ emit, int n, int dim)
+#if LF_OWN(0)
+{
   __shared__ double sum[256];
   __shared__ int cnt[256];
   const int d = blockIdx.x;
@@ -74,6 +82,9 @@ __global__ void centerEmittedK(float* __restrict__ x, const float* __restrict__ 
     xv = emit[tok] != 0.f ? (float)(xv - mean) : 0.f;
   }
 }
+#else
+;
+#endif
 
 inline void simulationStep(float* x, const float* v, float* x1, const float* eps, const float* emit,
                            size_t count, int dim, double t, double dt, double gt,

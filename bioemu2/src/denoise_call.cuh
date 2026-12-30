@@ -2,6 +2,7 @@
 // sigma alone - the single conditioning and every layer's conditioning projections, on the token side AND the atom
 // side - is computed once a call and shared by every sample; each atom row reads its token's (CondLayer's map).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "denoise.cuh"
 
 namespace be2 {
@@ -107,7 +108,9 @@ inline void forgetRowMaps() {
 }
 
 __global__ void initCondK(const float* __restrict__ sc0, const float* __restrict__ f768,
-                          float* __restrict__ cnd, int T, int Dt) {
+                          float* __restrict__ cnd, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t n4 = (size_t)(T + 1) * d4;
@@ -122,18 +125,28 @@ __global__ void initCondK(const float* __restrict__ sc0, const float* __restrict
     reinterpret_cast<float4*>(cnd)[t] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
 }
+#else
+;
+#endif
 
 __global__ void cosEmbedBatchK(const float* __restrict__ w, const float* __restrict__ b,
-                               float* __restrict__ out, const float* __restrict__ tArr, int steps, int F) {
+                               float* __restrict__ out, const float* __restrict__ tArr, int steps, int F)
+#if LF_OWN(0)
+{
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= steps * F) return;
   int s = idx / F, k = idx - s * F;
   float t = __ldg(tArr + s);
   out[idx] = fastCosF(2.f * (float)M_PI * (t * __ldg(w + k) + __ldg(b + k)));
 }
+#else
+;
+#endif
 
 __global__ void initCondPackedBatchK(const float* __restrict__ sc0, const float* __restrict__ f768,
-                                     float* __restrict__ cndPacked, int steps, int T, int Dt) {
+                                     float* __restrict__ cndPacked, int steps, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t td4 = (size_t)T * d4;
@@ -145,9 +158,14 @@ __global__ void initCondPackedBatchK(const float* __restrict__ sc0, const float*
   float4 fv = __ldg(reinterpret_cast<const float4*>(f768) + s * (size_t)d4 + c4);
   reinterpret_cast<float4*>(cndPacked)[t] = make_float4(sv.x + fv.x, sv.y + fv.y, sv.z + fv.z, sv.w + fv.w);
 }
+#else
+;
+#endif
 
 __global__ void padCondBatchK(const float* __restrict__ cndPacked, float* __restrict__ cndAll,
-                              int steps, int T, int Dt) {
+                              int steps, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t stride4 = (size_t)(T + 1) * d4;
@@ -161,6 +179,9 @@ __global__ void padCondBatchK(const float* __restrict__ cndPacked, float* __rest
     reinterpret_cast<float4*>(cndAll)[t] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
 }
+#else
+;
+#endif
 
 struct StepCond {
   const float* condAAll = nullptr;
@@ -260,7 +281,9 @@ __global__ void __launch_bounds__(128, 8)
 qInitK(const float* __restrict__ q0, const float* __restrict__ x, const int* __restrict__ mask,
        const float* __restrict__ wR2Q, const float* __restrict__ cond, const float* __restrict__ wC2Q,
        float* __restrict__ q, half* __restrict__ hh0, const float* __restrict__ condA0,
-       const int* __restrict__ mapA, size_t RN, int N, float cIn, float dynGate, bool condPerSample) {
+       const int* __restrict__ mapA, size_t RN, int N, float cIn, float dynGate, bool condPerSample)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= RN) return;
@@ -311,6 +334,9 @@ qInitK(const float* __restrict__ q0, const float* __restrict__ x, const int* __r
                     dw * inv * (1.f + av.w) + bv.w);
   }
 }
+#else
+;
+#endif
 
 // Fused token stream initialization:
 //   rc[row] = r[s * N + centre[il]]
@@ -321,7 +347,9 @@ __global__ void __launch_bounds__(128, 4)
 aInitK(const float* __restrict__ a0, const float* __restrict__ x, const int* __restrict__ mask,
        const int* __restrict__ centre, const float* __restrict__ wR2A,
        float* __restrict__ a, half* __restrict__ thh0, const float* __restrict__ condT0,
-       const int* __restrict__ mapT, size_t RT, int T, int N, float cIn) {
+       const int* __restrict__ mapT, size_t RT, int T, int N, float cIn)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= RT) return;
@@ -380,11 +408,16 @@ aInitK(const float* __restrict__ a0, const float* __restrict__ x, const int* __r
     }
   }
 }
+#else
+;
+#endif
 
 // Layer 15's final gatedAdd fused with f32->f16 conversion for readout's q_to_hidden and s_to_hidden GEMMs.
 __global__ void gatedAddToHalfK(const float* __restrict__ x, const float* __restrict__ h,
                                 const float* __restrict__ gate, half* __restrict__ xh,
-                                size_t rows, int C, int ldg, const int* __restrict__ map) {
+                                size_t rows, int C, int ldg, const int* __restrict__ map)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2, ldg4 = ldg >> 2;
   size_t n4 = rows * (size_t)c4;
@@ -406,6 +439,9 @@ __global__ void gatedAddToHalfK(const float* __restrict__ x, const float* __rest
                   xv.x + gv.x * hv.x, xv.y + gv.y * hv.y,
                   xv.z + gv.z * hv.z, xv.w + gv.w * hv.w);
 }
+#else
+;
+#endif
 
 // Fused readout tail: tokensToAtoms(ah, h) + LayerNorm(384, to_out_0) + Linear(384->3, to_out_1) + edmOut(x, out, den),
 // one warp per atom row. Replaces 4 launches and 3 global memory passes over h [RN, 384] per denoiser step.
@@ -414,7 +450,9 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
              const int* __restrict__ atomTok, const int* __restrict__ atomPad,
              const float* __restrict__ normW, const float* __restrict__ wOut,
              const float* __restrict__ x, float* __restrict__ den,
-             size_t RN, int N, int T, float skip, float cout) {
+             size_t RN, int N, int T, float skip, float cout)
+#if LF_OWN(0)
+{
   constexpr int Hd = 384, K4 = Hd / 4;
   __shared__ float4 sNorm[K4];
   __shared__ float4 sW0[K4], sW1[K4], sW2[K4];
@@ -483,6 +521,9 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
     dr[2] = skip * __ldg(xr + 2) + cout * oz;
   }
 }
+#else
+;
+#endif
 
 // x [samples, N, 3] (noisy, angstrom) at sigma -> den [samples, N, 3]. `cond` (optional, [samples, N, 3]) is each
 // sample's conditioning frame (propagation's companion, augmented with the state); null takes the featurised

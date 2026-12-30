@@ -139,7 +139,7 @@ template <int V, class TY, bool ADD_BIAS>
 __global__ void __launch_bounds__(128)
 layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restrict__ bias,
                const float* __restrict__ scale, const float* __restrict__ offset)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
   __shared__ float red[8];
   constexpr int C = V * 512;
@@ -194,7 +194,7 @@ layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restric
 template <class TY>
 __global__ void layerNormK(const float* __restrict__ x, TY* __restrict__ y, int rows, int C,
                            const float* __restrict__ scale, const float* __restrict__ offset)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;

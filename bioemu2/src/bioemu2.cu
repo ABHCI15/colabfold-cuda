@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // BioEmu2 (microsoft/bioemu2, checkpoint bioemu2-preview) in CUDA: the windowed atom encoder, the PairMixer trunk
 // (4 MSA layers, 48 triangle-multiplication blocks, 4 passes), the distogram, and the dual-stream denoiser under its
 // EDM sampler - each stage held to af3-any-model's port (network/bioemu2.py, itself held to the vendor at 0.000 A)
@@ -13,6 +16,7 @@
 // steering tables (featurised with --steering). --potentials replaces the default potentials, as the vendor's flag.
 //   cf-bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
 // input featurised in this process while the device starts, the fold (cpp/featurise/standalone.h)
+#include "../../af3/src/kshard.h"
 #include <cmath>
 #include "fasttrunk.cuh"
 #include "sampler.cuh"
@@ -533,7 +537,9 @@ static void writeConfidences(const OutputTemplate& meta, const std::string& pdb,
 }
 
 // the contact map: the softmax mass of the first bins of each pair's 64 (Boltz's, over 2-22 A), up to 8 A
-__global__ void contactProbsK(const float* logits, float* out, size_t pairs, int bins, int near) {
+__global__ void contactProbsK(const float* logits, float* out, size_t pairs, int bins, int near)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= pairs) return;
   const float* l = logits + ij * bins;
@@ -542,6 +548,9 @@ __global__ void contactProbsK(const float* logits, float* out, size_t pairs, int
   for (int b = 0; b < bins; ++b) { float e = expf(l[b] - mx); tot += e; if (b < near) c += e; }
   out[ij] = c / tot;
 }
+#else
+;
+#endif
 
 static bool FAST_PATH = false;
 // Direct reads bypass checkOracle. Never upload across an entry boundary; references
@@ -965,6 +974,7 @@ static int foldMain(int argc, char** argv) {
   return foldInput(o);
 }
 
+#if LF_KSHARD == 0
 int main(int argc, char** argv) {
   // (the process's own flags, out of argv: af3/src/common.cuh) - FP8 off unless --fp8: on an L4, 16 equilibrium
   // samples of 5CAJ paired with --exact (now --f32) moved a median 0.268 A (max 1.136) with it and 0.014 A without, for 0.5 s of a
@@ -973,3 +983,4 @@ int main(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
+#endif

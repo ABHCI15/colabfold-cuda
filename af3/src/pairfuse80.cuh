@@ -1031,7 +1031,7 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
              int n, size_t r0Chunk, size_t rowsChunk, int I,
              const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
              const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(NH == 0 || NH == 16, "goutTrans80K supports NH=0 or NH=16");
@@ -1469,7 +1469,7 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
              , const float* __restrict__ oscSc = nullptr
 #endif
              )
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, LDT = R + 8;

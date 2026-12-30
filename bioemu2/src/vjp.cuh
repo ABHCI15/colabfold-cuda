@@ -18,6 +18,7 @@
 #define LF_BE2_VJP_FACTOR 0
 #endif
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <deque>
 #include "denoise_call.cuh"
 
@@ -61,69 +62,141 @@ struct Node {
 // a function of sigma, on the host: its value, its derivative, and the gradient that reaches it
 struct Scalar { double v = 0, dv = 0, g = 0; };
 
-__global__ void addK(const float* a, const float* b, float* y, size_t n, size_t bn) {
+__global__ void addK(const float* a, const float* b, float* y, size_t n, size_t bn)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = a[t] + b[t % bn];
 }
-__global__ void accK(float* g, const float* d, size_t n) {
+#else
+;
+#endif
+__global__ void accK(float* g, const float* d, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) g[t] += d[t];
 }
-__global__ void colSumAccK(float* g, const float* d, size_t rows, int C) {     // g[c] += sum over rows of d[r, c]
+#else
+;
+#endif
+__global__ void colSumAccK(float* g, const float* d, size_t rows, int C)
+#if LF_OWN(0)
+{     // g[c] += sum over rows of d[r, c]
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   double s = 0; for (size_t r = 0; r < rows; ++r) s += d[r * C + c];
   g[c] += (float)s;
 }
-__global__ void mulK(const float* a, const float* b, float* y, size_t n) {
+#else
+;
+#endif
+__global__ void mulK(const float* a, const float* b, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = a[t] * b[t];
 }
-__global__ void mulAccK(float* g, const float* d, const float* o, size_t n) {   // g += d * o
+#else
+;
+#endif
+__global__ void mulAccK(float* g, const float* d, const float* o, size_t n)
+#if LF_OWN(0)
+{   // g += d * o
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) g[t] += d[t] * o[t];
 }
-__global__ void scaleK(const float* x, float* y, float s, size_t n) {
+#else
+;
+#endif
+__global__ void scaleK(const float* x, float* y, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = x[t] * s;
 }
-__global__ void axpyK(float* g, const float* d, float s, size_t n) {
+#else
+;
+#endif
+__global__ void axpyK(float* g, const float* d, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) g[t] += s * d[t];
 }
-__global__ void siluFwdK(const float* x, float* y, size_t n) {
+#else
+;
+#endif
+__global__ void siluFwdK(const float* x, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = x[t] / (1.f + expf(-x[t]));
 }
-__global__ void siluBackK(float* g, const float* d, const float* x, size_t n) {
+#else
+;
+#endif
+__global__ void siluBackK(float* g, const float* d, const float* x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) { float s = 1.f / (1.f + expf(-x[t])); g[t] += d[t] * s * (1.f + x[t] * (1.f - s)); }
 }
-__global__ void sigmoidFwdK(const float* x, float* y, size_t n) {
+#else
+;
+#endif
+__global__ void sigmoidFwdK(const float* x, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = 1.f / (1.f + expf(-x[t]));
 }
-__global__ void sigmoidBackK(float* g, const float* d, const float* y, size_t n) {
+#else
+;
+#endif
+__global__ void sigmoidBackK(float* g, const float* d, const float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) g[t] += d[t] * y[t] * (1.f - y[t]);
 }
-__global__ void maskRowsK(const float* x, float* y, const int* mask, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void maskRowsK(const float* x, float* y, const int* mask, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] = mask[t / C] ? x[t] : 0.f;
 }
-__global__ void maskRowsAccK(float* g, const float* d, const int* mask, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void maskRowsAccK(float* g, const float* d, const int* mask, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C && mask[t / C]) g[t] += d[t];
 }
-__global__ void gatherK(const float* x, float* y, const int* index, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void gatherK(const float* x, float* y, const int* index, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int src = index[t / C];
   y[t] = src >= 0 ? x[(size_t)src * C + t % C] : 0.f;
 }
+#else
+;
+#endif
 // the rows of d summed into the rows of g they came from, the same bits from run to run: 64-bit integers at 2^-40 of the largest
 // |d| (float atomicAdd rounds in the order the threads arrive, and one seed's edm_fkc samples were not the same twice)
-__global__ void absMaxK(const float* d, size_t n, unsigned* top, const int* index, int C) {
+__global__ void absMaxK(const float* d, size_t n, unsigned* top, const int* index, int C)
+#if LF_OWN(0)
+{
   unsigned m = 0;
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) {
     // Only finite, mapped values use the fixed-point sum. Other entries
@@ -140,8 +213,13 @@ __global__ void absMaxK(const float* d, size_t n, unsigned* top, const int* inde
 #endif
   if ((threadIdx.x & 31) == 0 && m) atomicMax(top, m);
 }
+#else
+;
+#endif
 __device__ __forceinline__ int fixedShift(unsigned top) { return 40 - ((int)(top >> 23) - 127); }     // (a subnormal top: the smallest exponent)
-__global__ void scatterFixedK(float* g, long long* sum, const float* d, const int* index, size_t rows, int C, const unsigned* top) {
+__global__ void scatterFixedK(float* g, long long* sum, const float* d, const int* index, size_t rows, int C, const unsigned* top)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int src = index[t / C];
@@ -150,19 +228,39 @@ __global__ void scatterFixedK(float* g, long long* sum, const float* d, const in
   if (isfinite(d[t])) atomicAdd((unsigned long long*)sum + at, (unsigned long long)llrint(ldexp((double)d[t], fixedShift(min(*top, 0x7F7FFFFFu)))));      // (two's complement: the signed sum)
   else atomicAdd(g + at, d[t]);              // (an Inf or a NaN reaches its row as it is)
 }
-__global__ void accFixedK(float* g, const long long* sum, size_t n, const unsigned* top) {
+#else
+;
+#endif
+__global__ void accFixedK(float* g, const long long* sum, size_t n, const unsigned* top)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n && sum[t]) g[t] += (float)ldexp((double)sum[t], -fixedShift(min(*top, 0x7F7FFFFFu)));
 }
-__global__ void copyColsK(const float* x, int ldx, int from, float* y, int ldy, int to, size_t rows, int w) {
+#else
+;
+#endif
+__global__ void copyColsK(const float* x, int ldx, int from, float* y, int ldy, int to, size_t rows, int w)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * w) y[(t / w) * ldy + to + t % w] = x[(t / w) * ldx + from + t % w];
 }
-__global__ void accColsK(float* g, int ldg, int to, const float* d, int ldd, int from, size_t rows, int w) {
+#else
+;
+#endif
+__global__ void accColsK(float* g, int ldg, int to, const float* d, int ldd, int from, size_t rows, int w)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * w) g[(t / w) * ldg + to + t % w] += d[(t / w) * ldd + from + t % w];
 }
-__global__ void dotK(const float* a, const float* b, size_t n, double* out) {
+#else
+;
+#endif
+__global__ void dotK(const float* a, const float* b, size_t n, double* out)
+#if LF_OWN(0)
+{
   __shared__ double s[256];
   double acc = 0;
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) acc += (double)a[t] * b[t];
@@ -170,8 +268,13 @@ __global__ void dotK(const float* a, const float* b, size_t n, double* out) {
   for (int o = 128; o; o >>= 1) { if (threadIdx.x < o) s[threadIdx.x] += s[threadIdx.x + o]; __syncthreads(); }
   if (threadIdx.x == 0) out[blockIdx.x] = s[0];      // (summed on the host in block order: the same bits from run to run)
 }
+#else
+;
+#endif
 // LayerNorm (biased variance, eps 1e-5), optional affine; the row's normalised values and 1/std kept for the backward
-__global__ void lnFwdK(const float* x, float* y, float* xhat, float* inv, size_t rows, int C, const float* w, const float* b) {
+__global__ void lnFwdK(const float* x, float* y, float* xhat, float* inv, size_t rows, int C, const float* w, const float* b)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -189,8 +292,13 @@ __global__ void lnFwdK(const float* x, float* y, float* xhat, float* inv, size_t
     y[row * C + c] = h * (w ? w[c] : 1.f) + (b ? b[c] : 0.f);
   }
 }
+#else
+;
+#endif
 // gx += inv (g - mean(g) - xhat mean(g xhat)), g = gy * w
-__global__ void lnBackK(float* gx, const float* gy, const float* xhat, const float* inv, size_t rows, int C, const float* w) {
+__global__ void lnBackK(float* gx, const float* gy, const float* xhat, const float* inv, size_t rows, int C, const float* w)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -203,29 +311,49 @@ __global__ void lnBackK(float* gx, const float* gy, const float* xhat, const flo
     gx[row * C + c] += inv[row] * (g - m1 - xhat[row * C + c] * m2);
   }
 }
+#else
+;
+#endif
 // adaLN: y = xhat (1 + alpha) + beta, alpha and beta columns of a conditioning matrix of x's rows
-__global__ void adaFwdK(const float* xhat, const float* cond, int ldc, int oa, int ob, float* y, size_t rows, int C) {
+__global__ void adaFwdK(const float* xhat, const float* cond, int ldc, int oa, int ob, float* y, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t r = t / C; int c = (int)(t % C);
   y[t] = xhat[t] * (1.f + cond[r * ldc + oa + c]) + cond[r * ldc + ob + c];
 }
+#else
+;
+#endif
 __global__ void adaBackK(const float* gy, const float* xhat, const float* cond, int ldc, int oa, int ob, float* gn,
-                         float* gc, size_t rows, int C) {
+                         float* gc, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t r = t / C; int c = (int)(t % C);
   gn[t] = gy[t] * (1.f + cond[r * ldc + oa + c]);
   if (gc) { gc[r * ldc + oa + c] += gy[t] * xhat[t]; gc[r * ldc + ob + c] += gy[t]; }
 }
+#else
+;
+#endif
 // y = x + gate h, gate a column block of the conditioning
-__global__ void gateFwdK(const float* x, const float* h, const float* cond, int ldc, int og, float* y, size_t rows, int C) {
+__global__ void gateFwdK(const float* x, const float* h, const float* cond, int ldc, int og, float* y, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   y[t] = x[t] + cond[(t / C) * ldc + og + t % C] * h[t];
 }
+#else
+;
+#endif
 __global__ void gateBackK(const float* gy, const float* h, const float* cond, int ldc, int og, float* gx, float* gh,
-                          float* gc, size_t rows, int C) {
+                          float* gc, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t r = t / C; int c = (int)(t % C);
@@ -233,6 +361,9 @@ __global__ void gateBackK(const float* gy, const float* h, const float* cond, in
   if (gh) gh[t] += gy[t] * cond[r * ldc + og + c];
   if (gc) gc[r * ldc + og + c] += gy[t] * h[t];
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- attention with a constant pair bias
 // window: query i's K = 128 keys are atoms win*32 - 48 + s (out of range: no key); full: every token. The key mask
@@ -248,7 +379,9 @@ __device__ __forceinline__ float biasOf(const AttnShape& a, int h, int i, int s)
   return a.bias[((((size_t)(i / WQ)) * a.H + h) * WQ + i % WQ) * WK + s];
 }
 // a warp per (query, head): its lanes over the keys for the logits and the softmax, over the head's dims for the output
-__global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, float* P, float* out) {
+__global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, float* P, float* out)
+#if LF_OWN(0)
+{
   const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
   if (t >= (size_t)a.R * a.H) return;
@@ -281,8 +414,13 @@ __global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, floa
     out[(size_t)i * D + h * a.HD + e] = acc;
   }
 }
+#else
+;
+#endif
 // a warp per (query, head): dl = P (dP - P.dP) scale on live keys (kept), and the query's gradient
-__global__ void attnBackQK(AttnShape a, const float* qkv, const float* P, const float* gy, float* dl, float* gqkv) {
+__global__ void attnBackQK(AttnShape a, const float* qkv, const float* P, const float* gy, float* dl, float* gqkv)
+#if LF_OWN(0)
+{
   const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
   if (t >= (size_t)a.R * a.H) return;
@@ -310,9 +448,14 @@ __global__ void attnBackQK(AttnShape a, const float* qkv, const float* P, const 
     gqkv[(size_t)i * 3 * D + h * a.HD + e] += gq;
   }
 }
+#else
+;
+#endif
 // a warp per (key, head), its lanes over the head's dims: the key and value gradients over every query that reads it
 __global__ void attnBackKVK(AttnShape a, const float* qkv, const float* qBias, const float* P, const float* dl,
-                            const float* gy, float* gqkv) {
+                            const float* gy, float* gqkv)
+#if LF_OWN(0)
+{
   const size_t t = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
   if (t >= (size_t)a.R * a.H) return;
@@ -342,6 +485,9 @@ __global__ void attnBackKVK(AttnShape a, const float* qkv, const float* qBias, c
     gqkv[(size_t)k * 3 * D + 2 * D + h * a.HD + e] += gv;
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- the tape
 class Tape {

@@ -49,7 +49,7 @@ template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
     const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   using namespace oln;
   constexpr bool BF = std::is_same_v<M, __nv_bfloat16>;
@@ -205,7 +205,7 @@ template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
     const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask)
-#if LF_OWN(4)
+#if LF_OWN(2)
 {
   using namespace oln;
   constexpr int R16 = 16, NTH16 = 128;

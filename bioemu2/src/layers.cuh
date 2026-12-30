@@ -5,6 +5,7 @@
 // centred on it - key j of window w is atom w*32 - 48 + j, and a key outside [0, N) is padding (zero
 // coordinates, uid -1, masked). Pair tensors over the windows are [NW, 32, 128, 16], row-major.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "net.cuh"
 
 namespace be2 {
@@ -14,7 +15,9 @@ namespace be2 {
 // zero on padding atoms
 __global__ void atomFeaturesK(const float* ref, const float* charge, const int* element, const int* names,
                               const int* pad, const float* wCont, const float* wElem, const float* wN0,
-                              const float* wN1, const float* wN2, const float* wN3, float* c, size_t N, int C) {
+                              const float* wN1, const float* wN2, const float* wN3, float* c, size_t N, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= N * C) return;
   size_t a = t / C; int k = (int)(t % C);
@@ -28,6 +31,9 @@ __global__ void atomFeaturesK(const float* ref, const float* charge, const int* 
   for (int q = 0; q < 4; ++q) v += tabs[q][(size_t)names[a * 4 + q] * C + k];
   c[t] = v;
 }
+#else
+;
+#endif
 inline void atomFeatures(const std::string& p, float* c, size_t N) {
   const int C = dimP(p + "proj_atom_continuous/weight", 0);
   atomFeaturesK<<<blocks(N * C), 256, 0, STREAM>>>(Fdev("template_coords"), Fdev("charge"), Idev("element"),
@@ -40,7 +46,9 @@ inline void atomFeatures(const std::string& p, float* c, size_t N) {
 // windowed_atom_pair_geometry: pr = (W_pos disp + W_dist / (1 + |disp|^2) + W_mask same) * same, where disp is
 // key minus query and `same` says both sit in one reference space (and the query is real)
 __global__ void pairGeometryK(const float* ref, const int* uid, const int* pad, const float* wPos, const float* wDist,
-                              const float* wMask, float* pr, int N, int CP) {
+                              const float* wMask, float* pr, int N, int CP)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)N * WK;
   if (t >= total) return;
@@ -57,9 +65,14 @@ __global__ void pairGeometryK(const float* ref, const int* uid, const int* pad, 
   for (int c = 0; c < CP; ++c)
     o[c] = (wPos[c * 3] * d[0] + wPos[c * 3 + 1] * d[1] + wPos[c * 3 + 2] * d[2] + wDist[c] * inv + wMask[c] * same) * same;
 }
+#else
+;
+#endif
 // broadcast_token_pair_to_atom_window: pr += zp[tok_q, tok_k], zero where either atom is padding
 __global__ void pairTokenAddK(const float* __restrict__ zp, const int* __restrict__ atomTok,
-                              const int* __restrict__ pad, float* __restrict__ pr, int N, int T, int CP) {
+                              const int* __restrict__ pad, float* __restrict__ pr, int N, int T, int CP)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)N * WK) return;
   int j = (int)(t & (WK - 1)); size_t qa = t / WK; int w = (int)(qa / WQ);
@@ -79,11 +92,16 @@ __global__ void pairTokenAddK(const float* __restrict__ zp, const int* __restric
   }
   for (int c = 0; c < CP; ++c) o[c] += z[c];
 }
+#else
+;
+#endif
 // _atom_pair_tail: pr += cq[q] + ck[k] (ck zero past the edge), then pr += p_mlp(pr), three ReLU-Linear layers
 // (16 channels, no biases)
 __global__ void pairTailK(float* __restrict__ pr, const float* __restrict__ cq, const float* __restrict__ ck,
                           const float* __restrict__ w1, const float* __restrict__ w3,
-                          const float* __restrict__ w5, int N) {
+                          const float* __restrict__ w5, int N)
+#if LF_OWN(0)
+{
   constexpr int CP = 16;
   __shared__ float4 sw4[3][CP * (CP / 4)];
   for (int k = threadIdx.x; k < CP * (CP / 4); k += blockDim.x) {
@@ -136,6 +154,9 @@ __global__ void pairTailK(float* __restrict__ pr, const float* __restrict__ cq, 
     o4[k] = make_float4(p4[k].x + h4[k].x, p4[k].y + h4[k].y, p4[k].z + h4[k].z, p4[k].w + h4[k].w);
   }
 }
+#else
+;
+#endif
 inline void pairTail(const std::string& p, float* pr, const float* c, int N) {
   const int C = dimP(p + "c_to_p_trans_q_1/weight", 1), CP = dimP(p + "c_to_p_trans_q_1/weight", 0);
   if (CP != 16) { fprintf(stderr, "BioEmu2: an atom pair of %d channels (this port is written for 16)\n", CP); lfExit(1); }
@@ -158,7 +179,9 @@ inline void pairGeometry(const std::string& p, float* pr, int N) {
 // ---------------------------------------------------------------- pair biases
 // the windowed pair's bias, LN(pr) (scale, no offset) -> proj_z, heads first: out[w][h][i][j]
 __global__ void windowBiasK(const float* __restrict__ pr, const float* __restrict__ normW,
-                            const float* __restrict__ projZ, float* __restrict__ out, int N, int H) {
+                            const float* __restrict__ projZ, float* __restrict__ out, int N, int H)
+#if LF_OWN(0)
+{
   constexpr int CP = 16;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)N * WK) return;
@@ -185,6 +208,9 @@ __global__ void windowBiasK(const float* __restrict__ pr, const float* __restric
     out[(((size_t)w * H + h) * WQ + i) * WK + j] = s;
   }
 }
+#else
+;
+#endif
 inline void windowBias(const float* pr, const float* normW, const float* projZ, float* out, int N, int H) {
   windowBiasK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(pr, normW, projZ, out, N, H);
 }
@@ -195,7 +221,9 @@ struct WinBiasPtrs {
 // Batched windowBias across `layers` (up to 16, H == 4, CP == 16): normalizes pr[t, 0..15] ONCE in registers and
 // projects all `layers` using shared-memory cached normW [layers, 16] and projZ [layers, 4, 16].
 __global__ void windowBiasBatchK(const float* __restrict__ pr, WinBiasPtrs ptrs,
-                                 float* __restrict__ out, int N, int H, int layers) {
+                                 float* __restrict__ out, int N, int H, int layers)
+#if LF_OWN(0)
+{
   constexpr int CP = 16;
   __shared__ float sNorm[16][CP];
   __shared__ float sProj[16][4 * CP];
@@ -239,6 +267,9 @@ __global__ void windowBiasBatchK(const float* __restrict__ pr, WinBiasPtrs ptrs,
     }
   }
 }
+#else
+;
+#endif
 inline void windowBiasBatch(const float* pr, const WinBiasPtrs& ptrs, float* out, int N, int H, int layers) {
   if (H == 4 && layers <= 16) {
     windowBiasBatchK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(pr, ptrs, out, N, H, layers);
@@ -255,7 +286,9 @@ inline void windowBiasBatch(const float* pr, const WinBiasPtrs& ptrs, float* out
 // makes both global accesses contiguous without changing any normalization or GEMM.
 __global__ void __launch_bounds__(256, 4)
 tokenBiasTransposeK(const float* __restrict__ proj, float* __restrict__ out,
-                    size_t P2, int H, size_t r0, size_t rows) {
+                    size_t P2, int H, size_t r0, size_t rows)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];
   const int tx = threadIdx.x, ty = threadIdx.y;
   const size_t row0 = (size_t)blockIdx.x * 32;
@@ -274,6 +307,9 @@ tokenBiasTransposeK(const float* __restrict__ proj, float* __restrict__ out,
     if (row < rows && h < H) out[(size_t)h * P2 + r0 + row] = tile[tx][ty + j];
   }
 }
+#else
+;
+#endif
 #endif
 inline bool transposeTokenBias(const float* proj, float* out, size_t P2, int H, size_t r0, size_t rows) {
 #if LF_BE2_TBIAS_TRANSPOSE
@@ -287,7 +323,9 @@ inline bool transposeTokenBias(const float* proj, float* out, size_t P2, int H, 
 }
 
 // the token pair's bias: LN(z) (scale, no offset) -> proj_z [H, C], heads first: out[h][i][j]
-__global__ void tokenBiasK(const float* zn, const float* biasHC, float* out, int T, int H, size_t r0 = 0, size_t rows = 0) {
+__global__ void tokenBiasK(const float* zn, const float* biasHC, float* out, int T, int H, size_t r0 = 0, size_t rows = 0)
+#if LF_OWN(0)
+{
   // zn is already projected: [rows, H]
   size_t P2 = (size_t)T * T;
   if (!rows) rows = P2;
@@ -296,6 +334,9 @@ __global__ void tokenBiasK(const float* zn, const float* biasHC, float* out, int
   int h = (int)(t % H); size_t ij = r0 + t / H;
   out[(size_t)h * P2 + ij] = zn[t];
 }
+#else
+;
+#endif
 inline void tokenBias(const float* z, const float* normW, const float* projZ, float* out, int T, int C, int H) {
   size_t P2 = (size_t)T * T;
   size_t chunk = std::min<size_t>(P2, (size_t)256 << 10);
@@ -313,20 +354,30 @@ inline void tokenBias(const float* z, const float* normW, const float* projZ, fl
 // Pre-multiplying W_tb[l*H + h, c] = proj_z[l, h, c] * norm_z[l, c] lets us normalize d.z ONCE (affine-free into half)
 // and project all 16 layers * 16 heads = 256 outputs in ONE [P, 256] x [256, 256] GEMM instead of 16 N=16 GEMMs.
 __global__ void tokenBiasScaleProjHalfK(const float* __restrict__ normZ, const float* __restrict__ projZ,
-                                        half* __restrict__ out, int layers, int H, int C) {
+                                        half* __restrict__ out, int layers, int H, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)layers * H * C) return;
   int c = (int)(t % C); size_t lh = t / C; int l = (int)(lh / H);
   out[t] = __float2half(projZ[t] * normZ[(size_t)l * C + c]);
 }
+#else
+;
+#endif
 __global__ void tokenBiasBatchK(const float* __restrict__ proj, float* __restrict__ out, size_t P2, int LH,
-                                size_t r0 = 0, size_t rows = 0) {
+                                size_t r0 = 0, size_t rows = 0)
+#if LF_OWN(0)
+{
   if (!rows) rows = P2;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * LH) return;
   int lh = (int)(t % LH); size_t ij = r0 + t / LH;
   out[(size_t)lh * P2 + ij] = proj[t];
 }
+#else
+;
+#endif
 inline void tokenBiasAll(const float* z, const float* normWAll, const float* projZAll,
                          float* out, int T, int C, int H, int layers) {
   size_t P2 = (size_t)T * T;

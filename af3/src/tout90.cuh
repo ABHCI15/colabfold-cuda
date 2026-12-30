@@ -1031,7 +1031,7 @@ __device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
 #endif
 template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false, bool RF3_TRIM = false, bool SEER = false>
 __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p)
-#if LF_OWN(4)
+#if LF_OWN(3)
 {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
@@ -2820,7 +2820,7 @@ struct ParamsTT16_3 {
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool FOLD = false, bool HACC = false, bool OUT8 = false>
 __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p)
-#if LF_OWN(5)
+#if LF_OWN(4)
 {
 #if LF_GIN90
   using namespace tr90;
@@ -4014,7 +4014,7 @@ inline const uint8_t* tinE8Weight(const half* w) {
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool HACC = false, bool GO_E8 = false, bool PROD_E8 = false, int R_ = 2>
 __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p)
-#if LF_OWN(5)
+#if LF_OWN(4)
 {
 #if LF_GIN90
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutgTin90K8 R=3 requires PROD_E8");

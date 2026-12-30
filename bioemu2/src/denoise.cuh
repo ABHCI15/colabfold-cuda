@@ -11,6 +11,7 @@
 // Everything that does not depend on sigma or the coordinates - the per-layer pair biases of both attentions, the
 // single conditioner's embedding, a's trunk half - is computed once a fold (Denoiser).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 
 namespace be2 {
@@ -34,7 +35,9 @@ struct Denoiser {
 };
 inline void freeDenoiser(Denoiser& d);
 
-__global__ void broadcastAddK(float* __restrict__ y, const float* __restrict__ v, size_t rows, int C) {
+__global__ void broadcastAddK(float* __restrict__ y, const float* __restrict__ v, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)v) & 15) == 0) {
     int c4 = C >> 2;
@@ -49,6 +52,9 @@ __global__ void broadcastAddK(float* __restrict__ y, const float* __restrict__ v
   }
   if (t < rows * C) y[t] += v[t % C];
 }
+#else
+;
+#endif
 
 // DampedHarmonicTimeEmbedding of a scalar lag: [envelope (n), sin (n * Q), cos (n * Q)], timescale-major
 inline std::vector<float> dampedHarmonic(float dt, const std::vector<float>& taus, const std::vector<float>& q) {
@@ -93,7 +99,9 @@ pairCondInitLnK(const float* __restrict__ zTrunk, RelTables w,
                 const int* __restrict__ asym, const int* __restrict__ ent,
                 const int* __restrict__ res, const int* __restrict__ sym,
                 const float* __restrict__ scale, const float* __restrict__ offset,
-                TH* __restrict__ y, size_t rows, int T, size_t r0 = 0) {
+                TH* __restrict__ y, size_t rows, int T, size_t r0 = 0)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -145,12 +153,17 @@ pairCondInitLnK(const float* __restrict__ zTrunk, RelTables w,
     else yr[c] = toH<TH>(n);
   }
 }
+#else
+;
+#endif
 
 // Fused [sTrunk (Cs=384) | sInputs (Si)] concatenation + LayerNorm(Cs + Si), one warp per token row.
 __global__ void __launch_bounds__(256, 4)
 singleCondCatLnK(const float* __restrict__ sTrunk, const float* __restrict__ sInputs,
                  const float* __restrict__ scale, const float* __restrict__ offset,
-                 float* __restrict__ si, int T, int Cs, int Si) {
+                 float* __restrict__ si, int T, int Cs, int Si)
+#if LF_OWN(0)
+{
   int row = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= T) return;
@@ -179,6 +192,9 @@ singleCondCatLnK(const float* __restrict__ sTrunk, const float* __restrict__ sIn
     yr[c] = (v - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_BE2_LONG_TBIAS
 #define LF_BE2_LONG_TBIAS 1
@@ -339,14 +355,24 @@ inline void freeDenoiser(Denoiser& d) {
 }
 
 // EDM readout combine: d = skip * x + cout * out
-__global__ void edmOutK(const float* x, const float* out, float* d, size_t n, float skip, float cout) {
+__global__ void edmOutK(const float* x, const float* out, float* d, size_t n, float skip, float cout)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) d[t] = skip * x[t] + cout * out[t];
 }
-__global__ void cosEmbedK(const float* w, const float* b, float* out, float t, int n) {
+#else
+;
+#endif
+__global__ void cosEmbedK(const float* w, const float* b, float* out, float t, int n)
+#if LF_OWN(0)
+{
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < n) out[k] = fastCosF(2.f * (float)M_PI * (t * w[k] + b[k]));
 }
+#else
+;
+#endif
 
 
 }  // namespace be2

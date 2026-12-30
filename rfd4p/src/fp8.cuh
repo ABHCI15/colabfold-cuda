@@ -11,6 +11,7 @@
 // down projection writes f16 and a masked add follows. An approximation; --no-fp8 keeps the f16 transition (with every
 // other FP8 form: fp8Tensor()).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cublasLt.h>
 #include <cuda_fp8.h>
 #include <cuda_bf16.h>
@@ -183,13 +184,18 @@ inline const T* biasAs(const std::string& name) {
 
 // `z += o` on the live pairs, o f16 with its bias already added - the masked residual.
 __global__ void maskedAddHK(const __half2* __restrict__ o, const float* __restrict__ pairMask, __half2* __restrict__ z,
-                            size_t rows, int C2) {
+                            size_t rows, int C2)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * (size_t)C2) return;
   if (pairMask && pairMask[i / C2] == 0.f) return;
   const float2 a = __half22float2(z[i]), b = __half22float2(o[i]);
   z[i] = __floats2half2_rn(a.x + b.x, a.y + b.y);
 }
+#else
+;
+#endif
 
 // h is stored at 16x: relu(...) of a normed row measured at most 5.6 over a 256-token generation (every layer, every
 // step), so 16 keeps it clear of e4m3's subnormals (below 2^-6) with 5x headroom under 448. A power of two: exact.
