@@ -19,14 +19,26 @@ inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut, bool& useDeep
 #if LF_MXFP8_TRIIN_1P448_SM12
                         , bool* big448Ready = nullptr
 #endif
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+                        , bool* nv4ReadyOut = nullptr
+#endif
 ) {
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+  static LF_TLS int nv4State = -1;
+#endif
   if (state < 0) {
     if (capturingNow()) return false;
     state = readyMask();
     if (state) { ovf = fl90::pvOvfDev(); if (!ovf) state = 0; }
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+    nv4State = (state && ccOf() == 120 && nv4Ready(STREAM)) ? 1 : 0;
+#endif
   }
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+  if (nv4ReadyOut) *nv4ReadyOut = (nv4State == 1);
+#endif
   useDeep = false;
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12 && LF_MXFP8_TRIIN_1PDEEP_SM12
   // Deep and ordinary one-pass C=512 share a map but prep independently.
@@ -145,7 +157,15 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
       ;
 #if LF_MXFP8_TRIIN_1P448_SM12
   bool big448Ready = false;
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+  bool nv4Ok = false;
+  if (!ensureReady(C, shortWide, ovf, useDeep, &big448Ready, &nv4Ok)) return false;
+#else
   if (!ensureReady(C, shortWide, ovf, useDeep, &big448Ready)) return false;
+#endif
+#elif LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+  bool nv4Ok = false;
+  if (!ensureReady(C, shortWide, ovf, useDeep, &nv4Ok)) return false;
 #else
   if (!ensureReady(C, shortWide, ovf, useDeep)) return false;
 #endif
@@ -180,6 +200,69 @@ inline bool run(const std::string& pre, const float* pair, const float* mask,
     }
 #endif
     fl90::PV_HACC_USED = true;
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+    if (C == 512 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120 && nv4Ok && fitsSmem(SMEM_1P512_NV4)) {
+      struct PackedNv4 {
+        uint8_t* w4 = nullptr; uint32_t* sfW4 = nullptr; float* dScale = nullptr; unsigned* amax = nullptr;
+        CUtensorMap tmW4{}; const half *Wp = nullptr, *Wg = nullptr, *Wgl = nullptr;
+      };
+      auto freeN4 = [](PackedNv4& e) {
+        if (e.w4) CK(lfFree(e.w4));
+        if (e.sfW4) CK(lfFree(e.sfW4));
+        if (e.dScale) CK(lfFree(e.dScale));
+        if (e.amax) CK(lfFree(e.amax));
+        e = {};
+      };
+      static LF_TLS std::map<std::string, PackedNv4> n4Cache;
+      static LF_TLS bool n4Hook = false;
+      if (!n4Hook) {
+        FORGET_HOOKS.push_back([freeN4] {
+          for (auto& [k, v] : n4Cache) freeN4(v);
+          n4Cache.clear();
+        });
+        n4Hook = true;
+      }
+      const std::string n4Key = pre + ".mx8ti12.nv4";
+      auto it = n4Cache.find(n4Key);
+      const PackedNv4* pn = (it != n4Cache.end() && it->second.Wp == Wp && it->second.Wg == Wgate && it->second.Wgl == Wgl)
+                                ? &it->second : nullptr;
+      if (!pn && it != n4Cache.end()) {
+        CaptureRelaxed scope;
+        freeN4(it->second);
+        n4Cache.erase(it);
+      }
+      if (!pn) {
+        PackedNv4 e; e.Wp = Wp; e.Wg = Wgate; e.Wgl = Wgl;
+        CK(keptMalloc(&e.w4, 2560u * 256u));
+        CK(keptMalloc(&e.sfW4, 20u * 8u * 128u * sizeof(uint32_t)));
+        CK(keptMalloc(&e.dScale, 3u * sizeof(float)));
+        CK(keptMalloc(&e.amax, 3u * sizeof(unsigned)));
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CK(cudaStreamIsCapturing(STREAM, &cap));
+        bool ok = false;
+        if (cap == cudaStreamCaptureStatusNone) {
+          ok = packWeightsNv4(Wp, Wgate, Wgl, e.w4, e.sfW4, e.dScale, e.amax, ovf, STREAM) &&
+               makeWeightMapNv4(&e.tmW4, e.w4);
+          if (ok) pdlMarkPack();
+        } else {
+          CaptureRelaxed scope;
+          static LF_TLS cudaStream_t side = nullptr;
+          if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+          ok = packWeightsNv4(Wp, Wgate, Wgl, e.w4, e.sfW4, e.dScale, e.amax, ovf, side) &&
+               makeWeightMapNv4(&e.tmW4, e.w4);
+          if (ok) CK(cudaStreamSynchronize(side));
+        }
+        if (ok) {
+          pn = &(n4Cache[n4Key] = e);
+        } else {
+          CaptureRelaxed scope;
+          freeN4(e);
+        }
+      }
+      if (pn && launchNv4(PAIR16, tr, pair, mask, lnScale, lnOffset, &pn->tmW4, pn->sfW4, pn->dScale, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM))
+        return true;
+    }
+#endif
     const bool launched = launch(PAIR16, tr, C, pair, mask, lnScale, lnOffset, &p->tmW, p->sfW,
                                  nullptr, nullptr, rChunk1P, a8, b8, t2, n, np, cs, liveAb, ovf, STREAM, useDeep);
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 || LF_MXFP8_TRIIN_1P448_SM12
