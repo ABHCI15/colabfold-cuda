@@ -313,11 +313,28 @@ class GateGuardTests(unittest.TestCase):
             self.assertIn("error", got)
             self.assertIn("non-finite", got["error"])
 
-    def test_run_fold_kras_rejects_collapsed_covalent_bond(self):
+    def test_run_fold_kras_enforces_raw_covalent_bond_bounds(self):
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp
             pdb = Path(tmp) / "kras-sotorasib.pdb"
-            for dist, should_fail in ((0.0, True), (0.49, True), (1.74, False)):
+            bonds_ok = (
+                "mainchain 0.012 (50)  sidechain 0.015 (80)  peptide 0.010 (49)  "
+                "nucleic -  ligand 0.017 (10)\n"
+            )
+            cases = (
+                (0.0, True),
+                (0.49, True),
+                (0.499, True),
+                (0.500, False),
+                (1.74, False),
+                (2.199, False),
+                (2.200, True),
+                (2.300, True),
+            )
+            for dist, should_fail in cases:
                 with self.subTest(dist=dist):
                     kras_pdb = (
                         pdb_atom(1, "SG", "CYS", "A", 12, 0.0, 0.0, 0.0)
@@ -330,18 +347,62 @@ class GateGuardTests(unittest.TestCase):
                             return subprocess.CompletedProcess(
                                 cmd, 0, "mean pLDDT 88.32 pTM 0.9401 sampler 20.0 ms\n", ""
                             )
-                        return subprocess.CompletedProcess(
-                            cmd, 0, "mainchain 0.012 (50)  sidechain 0.015 (80)  peptide 0.010 (49)  nucleic -  ligand 0.017 (10)\n", ""
-                        )
+                        return subprocess.CompletedProcess(cmd, 0, bonds_ok, "")
 
                     with mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
                         got = self.gate.run_fold("kras-sotorasib", [], None, "MOV")
                     if should_fail:
                         self.assertIn("error", got)
-                        self.assertIn("collapsed", got["error"])
+                        self.assertIn("out of range", got["error"])
                     else:
                         self.assertNotIn("error", got)
-                        self.assertEqual(got["covalent"], 1.74)
+                        self.assertAlmostEqual(got["covalent_raw"], dist, places=6)
+                        self.assertEqual(got["covalent"], round(dist, 2))
+
+            # Raw distance 2.199 rounds to 2.20 for display/storage but must still pass baseline check.
+            baseline = Path(tmp) / "gate-baseline.json"
+            original = {"kras-sotorasib": {"rmsd": None, "plddt": 88.32, "ptm": "0.9401", "ligand": 0.017, "covalent": 1.74}}
+            baseline.write_text(json.dumps(original), encoding="utf-8")
+            self.gate.BASELINE = str(baseline)
+            near_upper_pdb = (
+                pdb_atom(1, "SG", "CYS", "A", 12, 0.0, 0.0, 0.0)
+                + pdb_atom(2, "C25", "MOV", "B", 1, 2.199, 0.0, 0.0, record="HETATM")
+            )
+
+            def fake_near_upper(cmd, **kwargs):
+                if cmd[0].endswith("cf-ef2"):
+                    pdb.write_text(near_upper_pdb, encoding="utf-8")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "mean pLDDT 88.32 pTM 0.9401 sampler 20.0 ms\n", ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, bonds_ok, "")
+
+            with mock.patch.object(sys, "argv", ["gate.py", "--only=kras-sotorasib"]), \
+                 mock.patch.object(self.gate.subprocess, "run", side_effect=fake_near_upper), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.gate.main()
+
+            # Out-of-range upper distance (2.300) under --write must fail and leave baseline untouched.
+            too_long_pdb = (
+                pdb_atom(1, "SG", "CYS", "A", 12, 0.0, 0.0, 0.0)
+                + pdb_atom(2, "C25", "MOV", "B", 1, 2.300, 0.0, 0.0, record="HETATM")
+            )
+
+            def fake_too_long(cmd, **kwargs):
+                if cmd[0].endswith("cf-ef2"):
+                    pdb.write_text(too_long_pdb, encoding="utf-8")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "mean pLDDT 88.32 pTM 0.9401 sampler 20.0 ms\n", ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, bonds_ok, "")
+
+            with mock.patch.object(sys, "argv", ["gate.py", "--only=kras-sotorasib", "--write"]), \
+                 mock.patch.object(self.gate.subprocess, "run", side_effect=fake_too_long), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    self.gate.main()
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8")), original)
 
     def test_run_fold_verifies_requested_codes_and_all_bond_classes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -224,10 +224,11 @@ def run_fold(name, inputs, ref, codes=None):
         missing = [k for k in ("SG", "C25") if k not in atoms]
         if missing:
             return {"error": f"missing covalent bond atom(s): {', '.join(missing)}"}
-        dist = round(sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5, 2)
-        if dist < 0.5:
-            return {"error": f"covalent bond SG-C25 collapsed ({dist:.2f} A)"}
-        got["covalent"] = dist
+        raw_dist = sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5
+        if not (0.5 <= raw_dist < 2.2):
+            return {"error": f"covalent bond SG-C25 out of range ({raw_dist:.3f} A, expected [0.5, 2.2))"}
+        got["covalent_raw"] = raw_dist
+        got["covalent"] = round(raw_dist, 2)
     return got
 
 
@@ -408,7 +409,8 @@ def main():
                 for cls in ("ligand", "nucleic"):        # bond rms may move 0.01 A
                     if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
                 if "covalent" in want:
-                    ok = ok and isinstance(got.get("covalent"), (int, float)) and 0.5 <= got["covalent"] < 2.2
+                    cov = got.get("covalent_raw", got.get("covalent"))
+                    ok = ok and isinstance(cov, (int, float)) and 0.5 <= cov < 2.2
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:
