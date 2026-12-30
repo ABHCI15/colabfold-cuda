@@ -212,6 +212,88 @@ inline bool canBM96(size_t rows, int C) {
 }
 #endif
 
+#if LF_MX8_UP_NV4_DN_SM12
+struct PackedUp8Dn4 {
+  uint8_t* w2_4 = nullptr;
+  uint32_t* sf2 = nullptr;
+  float* dScale = nullptr;
+  unsigned* amaxBits = nullptr;
+  const half* w2 = nullptr;
+  int C = 0, I = 0;
+};
+inline bool ensureUp8Dn4Ready(unsigned*& ovfOut) {
+  static LF_TLS int devCached = -1;
+  static LF_TLS int ok = 0;
+  static LF_TLS unsigned* ovf = nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    ok = up8dn4Ready() ? 1 : 0;
+    if (ok) {
+      ovf = fl90::pvOvfDev();
+      if (!ovf) ok = 0;
+    }
+    devCached = dev;
+  }
+  if (!ok || !ovf) return false;
+  ovfOut = ovf;
+  return true;
+}
+inline const PackedUp8Dn4* weightsUp8Dn4(const std::string& key, const half* W2, int C, int I, unsigned* ovf) {
+  auto freeE = [](PackedUp8Dn4& p) {
+    if (p.w2_4) CK(lfFree(p.w2_4));
+    if (p.sf2) CK(lfFree(p.sf2));
+    if (p.dScale) CK(lfFree(p.dScale));
+    if (p.amaxBits) CK(lfFree(p.amaxBits));
+    p = {};
+  };
+  static LF_TLS std::map<std::string, PackedUp8Dn4> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([freeE] {
+      for (auto& [k, v] : cache) freeE(v);
+      cache.clear();
+    });
+    hooked = true;
+  }
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.w2 == W2 && it->second.C == C && it->second.I == I)
+    return &it->second;
+  if (it != cache.end()) {
+    CaptureRelaxed scope;
+    freeE(it->second);
+    cache.erase(it);
+  }
+  PackedUp8Dn4 e;
+  e.w2 = W2; e.C = C; e.I = I;
+  const int Np2 = (C + 127) & ~127;
+  CK(keptMalloc(&e.w2_4, (size_t)Np2 * (size_t)(I / 2)));
+  CK(keptMalloc(&e.sf2, (size_t)(I / 64) * (size_t)Np2 * sizeof(uint32_t)));
+  CK(keptMalloc(&e.dScale, 2 * sizeof(float)));
+  CK(keptMalloc(&e.amaxBits, sizeof(unsigned)));
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  bool ok = false;
+  if (cap == cudaStreamCaptureStatusNone) {
+    ok = packUp8Dn4(W2, e.w2_4, e.sf2, e.dScale, e.amaxBits, C, I, ovf, STREAM);
+    if (ok) pdlMarkPack();
+  } else {
+    CaptureRelaxed scope;
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    ok = packUp8Dn4(W2, e.w2_4, e.sf2, e.dScale, e.amaxBits, C, I, ovf, side);
+    if (ok) CK(cudaStreamSynchronize(side));
+  }
+  if (!ok) {
+    CaptureRelaxed scope;
+    freeE(e);
+    return nullptr;
+  }
+  return &(cache[key] = e);
+}
+#endif
+
 inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre) {
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_WIDE_SM12 == 2
@@ -307,6 +389,25 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   const size_t chunkP = (chunk + 127) & ~size_t(127);
   uint8_t*  X8  = scratch<uint8_t>("tr.mx8wx",   chunk * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("tr.mx8wsfx", (size_t)(C / 64) * chunkP);
+#if LF_MX8_UP_NV4_DN_SM12
+  if (C == 512 && I >= 128 && (I % 128) == 0 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120) {
+    unsigned* ovf4 = nullptr;
+    if (ensureUp8Dn4Ready(ovf4)) {
+      const PackedUp8Dn4* p4 = weightsUp8Dn4(pre + ".up8dn4", W2, C, I, ovf4);
+      if (p4) {
+        uint8_t*  G4  = scratch<uint8_t>("tr.nv4g",   chunk * (size_t)(I / 2));
+        uint32_t* sfG4 = scratch<uint32_t>("tr.nv4sfg", (size_t)(I / 64) * chunkP);
+        cudaError_t lerr = cudaSuccess;
+        if (launchUp8Dn4(x, dst, sc, of, p->w1_8, p->sf1, p4->w2_4, p4->sf2, p4->dScale,
+                         X8, sfX, G4, sfG4, rows, chunk, C, I, ovf4, STREAM, &lerr)) {
+          fl90::PV_HACC_USED = true;
+          return true;
+        }
+        if (lerr != cudaSuccess) CK(lerr);
+      }
+    }
+  }
+#endif
   uint8_t*  G8  = scratch<uint8_t>("tr.mx8wg",   chunk * (size_t)I);
   uint16_t* sfG = scratch<uint16_t>("tr.mx8wsfg", (size_t)(I / 64) * chunkP);
   fl90::PV_HACC_USED = true;

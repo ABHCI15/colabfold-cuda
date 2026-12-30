@@ -27,6 +27,12 @@
 #ifndef LF_MXFP8_WIDE256_CHAI
 #define LF_MXFP8_WIDE256_CHAI 0      // (not scored)
 #endif
+#ifndef LF_MX8_UP_NV4_DN_SM12
+#define LF_MX8_UP_NV4_DN_SM12 0      // 1: opt-in --approx=2 MXFP8 Up + NVFP4 DownRes for C=512 on sm_120a
+#endif
+#if LF_MX8_UP_NV4_DN_SM12 < 0 || LF_MX8_UP_NV4_DN_SM12 > 1
+#error "LF_MX8_UP_NV4_DN_SM12 must be 0 or 1"
+#endif
 #ifndef LF_MXFP8_WIDE_BM96_SM12
 #define LF_MXFP8_WIDE_BM96_SM12 1    // 1: 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P for C in {256, 320} on sm_120 (>= 4 waves)
 #endif
@@ -145,6 +151,19 @@ bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnO
               const uint8_t* w1_8, const uint16_t* sf1, const uint8_t* w2_8, const uint16_t* sf2,
               uint8_t* X8, uint16_t* sfX, uint8_t* G8, uint16_t* sfG,
               size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream);
+
+#if LF_MX8_UP_NV4_DN_SM12
+bool up8dn4Ready();
+bool packUp8Dn4(const half* W2, uint8_t* w2_4, uint32_t* sf2,
+                float* dScale, unsigned* amaxBits, int C, int I,
+                unsigned* ovf, cudaStream_t stream);
+bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float* lnOffset,
+                  const uint8_t* w1_8, const uint16_t* sf1_8,
+                  const uint8_t* w2_4, const uint32_t* sf2_4, const float* dScale,
+                  uint8_t* X8, uint16_t* sfX8, uint8_t* G4, uint32_t* sfG4,
+                  size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream,
+                  cudaError_t* launchErr = nullptr);
+#endif
 
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
 // Per-device SMEM + SASS readiness bitmask for BM=96 NW=12 kernels on sm_120 (call outside CUDA Graph capture):

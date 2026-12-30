@@ -3784,5 +3784,7 @@ bool launchGoutWide(int C, const CUtensorMap* tmWout, const uint4* sfWout,
 #endif
 #endif
 
+#include "mx8wide12_up8dn4.inc"
+
 }  // namespace mx8w12
 #endif
