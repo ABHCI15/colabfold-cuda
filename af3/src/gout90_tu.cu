@@ -487,13 +487,21 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         go(goutHotK<FGG<true, true, PG, true, true, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
       } else if (!k8 && ggFold) {
         static LF_TLS bool a = false;
+#if LF_AF2_SEER16 != 0 && LF_FL16_SP_SEER != 0
+        go(goutHotK<FGG<false, false, PG, true, true, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
+#else
         go(goutHotK<FGG<false, false, PG, true, true, false, false, false, true>>(), a, LayGG::SMEM, p);
+#endif
       } else if (k8 && q8) {
         static LF_TLS bool a = false;
         go(goutHotK<FGG<true, true, PG, true, false, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
       } else if (!k8) {
         static LF_TLS bool a = false;
+#if LF_AF2_SEER16 != 0 && LF_FL16_SP_SEER != 0
+        go(goutHotK<FGG<false, false, PG, true, false, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
+#else
         go(goutHotK<FGG<false, false, PG, true, false, false, false, false, true>>(), a, LayGG::SMEM, p);
+#endif
       } else { fprintf(stderr, "biased goutgGin90K: packed K8 requires Q8\n"); std::exit(1); }
       return;
     }
