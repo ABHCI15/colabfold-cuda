@@ -10,6 +10,8 @@
 //                 its head then left out of the step; the disordered set's diffusion terms over protein alone
 //   the update    Adam (0.9, 0.95), max lr 1.8e-3, no weight decay
 #pragma once
+#include <cstdint>
+#include <stdexcept>
 #include "cli.h"
 
 struct Of3Recipe {
@@ -83,6 +85,9 @@ struct Of3Recipe {
   bool samplers(Sampler&, Sampler&) { return true; }
   bool optimizer(const OptimizerSetup& o) {
     if (stage != "finetune3") return true;
+    if (o.opt.frozen.size() < o.ps.all.size()) {
+      throw std::invalid_argument("Of3Recipe::optimizer: frozen vector shorter than parameter list");
+    }
     int held = 0;
     for (size_t i = 0; i < o.ps.all.size(); ++i) {
       const std::string& nm = o.ps.all[i]->name;
@@ -105,6 +110,19 @@ struct Of3Recipe {
   int msaRows(const Example& e) const { return std::min(1024, e.P); }
   void msaStep(Example& e, std::mt19937_64& gen) const {
     const int n = e.n;
+    if (n < 0 || e.P < 0) throw std::invalid_argument("Of3Recipe::msaStep: negative e.n or e.P");
+    if (e.P == 0) return;
+    if ((size_t)e.P > e.msaPaired.size() || (size_t)n > e.asym.size()) {
+      throw std::invalid_argument("Of3Recipe::msaStep: msaPaired or asym shorter than required");
+    }
+    if (n > 0) {
+      if ((size_t)e.P > SIZE_MAX / (size_t)n) throw std::invalid_argument("Of3Recipe::msaStep: P * n overflows size_t");
+      const size_t pn = (size_t)e.P * (size_t)n;
+      if (e.msaCode.size() < pn || e.msaDel.size() < pn || e.msaMask.size() < pn ||
+          (!e.msaPairedCell.empty() && e.msaPairedCell.size() < pn)) {
+        throw std::invalid_argument("Of3Recipe::msaStep: MSA matrix buffer shorter than P * n");
+      }
+    }
     int paired = 0; while (paired < e.P && e.msaPaired[paired]) ++paired;
     const int lim = std::max(0, 16384 - paired);
     if (lim == 0 && paired == e.P) return;
@@ -236,10 +254,10 @@ struct Of3Recipe {
   // the templates (sample_templates, template.py): a chain of fewer than 5 tokens in the crop none, else
   // k = min(U{0..l}, n_templates 4) of its l, drawn at random (np.random.choice: random order)
   std::vector<int> templateDraw(int l, int tokens, std::mt19937_64& gen) const {
-    if (tokens < 5 || l == 0) return {};
+    if (tokens < 5 || l <= 0) return {};
     const int k = std::min(std::uniform_int_distribution<int>(0, l)(gen), 4);
-    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
-    std::shuffle(p.begin(), p.end(), gen); p.resize(k); return p;
+    std::vector<int> p((size_t)l); for (int i = 0; i < l; ++i) p[(size_t)i] = i;
+    std::shuffle(p.begin(), p.end(), gen); p.resize((size_t)k); return p;
   }
 
   bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
@@ -261,10 +279,17 @@ struct Of3Recipe {
     Ex x;
     x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";
     if (full.set == "disordered" && stage == "initial") {
-      x.lossAtom.assign(e.atoms(), 0);
+      if (e.n < 0 || e.dense < 0) throw std::invalid_argument("Of3Recipe::begin: negative e.n or e.dense");
+      if (e.dense > 0 && (size_t)e.n > SIZE_MAX / (size_t)e.dense) {
+        throw std::invalid_argument("Of3Recipe::begin: e.n * e.dense overflows size_t");
+      }
+      if (e.isDna.size() < (size_t)e.n || e.isRna.size() < (size_t)e.n || e.isLigand.size() < (size_t)e.n) {
+        throw std::invalid_argument("Of3Recipe::begin: isDna/isRna/isLigand shorter than e.n");
+      }
+      x.lossAtom.assign((size_t)e.n * (size_t)e.dense, 0);
       if (e.dense > 0) {
         for (int t = 0; t < e.n; ++t) if (!e.isDna[t] && !e.isRna[t] && !e.isLigand[t])
-          std::fill_n(&x.lossAtom[(size_t)t * e.dense], e.dense, 1.0);
+          std::fill_n(&x.lossAtom[(size_t)t * (size_t)e.dense], e.dense, 1.0);
       }
     }
     return x;
@@ -288,12 +313,16 @@ struct Of3Recipe {
     if (lg[3]) L.resolved = of3::resolvedLoss(Lay, e.gm, lg[3], w, gr[3]->data());
   }
   std::vector<double> lddtMask(const Ex& x, const Example& e) const {
+    if (!x.lossAtom.empty() && x.lossAtom.size() < e.gm.size()) {
+      throw std::invalid_argument("Of3Recipe::lddtMask: lossAtom shorter than e.gm");
+    }
     std::vector<double> m(e.gm); if (!x.lossAtom.empty()) for (size_t i = 0; i < m.size(); ++i) m[i] *= x.lossAtom[i];
     return m;
   }
   void diffusionLoss(const Ex& x, const Example& e, const of3::Layout& Lay, const std::vector<double>& xp, double sigma,
                      std::vector<double>& dx, int nSamples, const std::function<double(double, std::vector<double>*)>& smooth,
                      Losses& L) const {
+    if (nSamples <= 0) throw std::invalid_argument("Of3Recipe::diffusionLoss: nSamples must be > 0");
     auto D = of3::diffusionLoss(Lay, xp, e.xt, e.gm, sigma, DW, &dx, 1.0 / nSamples, smooth, x.lossAtom.empty() ? nullptr : &x.lossAtom);
     L.mse += D.mse / nSamples; L.bond += D.bond / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += D.total / nSamples;
   }
