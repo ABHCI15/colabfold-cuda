@@ -17,6 +17,7 @@
 #include "diffcluster80.h"
 #include "diff_qkv_mc_i8.h"
 #include "diffattn80_pvi8.h"
+#include "preg_anchor.h"
 #endif
 #ifndef LF_CHAI_DIFF_SM12
 #define LF_CHAI_DIFF_SM12 1
@@ -8940,6 +8941,9 @@ struct DiffusionFold {
 #if LF_CHAI_PREG || LF_CHAI_DIFF_SM12
   size_t preCursor = SIZE_MAX;
 #endif
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+  preg_anchor::Plan preAnc;
+#endif
 };
 inline LF_TLS bool GRAPHS = true;
 // the denoiser's seams against a stage oracle (oracle.stages.stages.<name>), when one was exported
@@ -9422,6 +9426,26 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         if (!noCn) break;
       }
     }
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+    f.preAnc.reset();
+    int ancSlots = 0;
+    if (winForm && !f.preWinWant && !noCn && !ADA_RAW && !capturingNow() && S >= 16 &&
+        (Cc & 7) == 0 && (ldn & 7) == 0 && (ldr & 7) == 0 &&
+        lfmath::allowApprox() && haccAllowed() &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        preg_anchor::ready()) {
+      for (int trySlots : { 5, 3 }) {
+        if (trySlots <= S && (size_t)trySlots * (size_t)n * (size_t)ldn <= (1ull << 30) &&
+            winBytes(trySlots) <= (size_t)(1536ull << 20) &&
+            roomFor(winBytes(trySlots) + preg_anchor::sketchBytes(S) + othersReserved("diff.preGWin"),
+                    { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
+          ancSlots = trySlots;
+          break;
+        }
+      }
+    }
+    if (ancSlots > 0 && winLevels < ancSlots) winLevels = ancSlots;
+#endif
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     bool take = false;
     if (Cc == Cs) {
@@ -9544,6 +9568,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           f.preWin = win; f.preWinAt = -1; f.preCc = Cc; f.preS = S; f.preLdn = ldn; f.preLdr = ldr;
           f.preWn = wn; f.preBn = bn; f.preWr = wr; f.preBr = br;
           f.preCn = cn; f.preCnWin = noCn ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+          if (ancSlots > 0 && !useRaw8 && !noCn && win >= ancSlots && f.preCn && f.preCondT) {
+            uint8_t* skBuf = scratch<uint8_t>("pre.ancSketch", preg_anchor::sketchBytes(S));
+            if (preg_anchor::buildPlan(STREAM, f.preCn, f.preCondT, S, n, Cc, ldn, ldr, ancSlots, skBuf, f.preAnc)) {
+              fl90::PV_HACC_USED = true;
+              (void)fl90::pvOvfDev();
+            }
+            releaseScratchStream({ "pre.ancSketch" });
+          }
+#endif
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
           // count's first products of the process run eagerly once)
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
@@ -9551,6 +9585,12 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
           for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
             preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+          if (f.preAnc.active) {
+            for (int lv = 1; lv <= f.preAnc.batchSize; ++lv)
+              preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
+          }
+#endif
         } else {
           releaseScratchStream({ "pre.cn", "pre.condT", "pre.rawMax", "pre.cond8", "pre.ltws" });
         }
@@ -9756,11 +9796,79 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
     // (a window: this step's level and, where the host drives the steps, the ones after it, made when the window lacks it)
-    if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
-      f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);
-      preGFill(f, nullptr, (int)s, f.preWinLv);
+    size_t gSlot = 0;
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+    if (f.preG && f.preAnc.active && !f.preWinWant) {
+      const size_t eN = (size_t)n * (size_t)f.preLdn;
+      const size_t eR = (size_t)n * (size_t)f.preLdr;
+      const size_t perLevel = (size_t)n * (size_t)f.preCc;
+      const int nAnc = (int)f.preAnc.anchors.size();
+      auto fillAncBatch = [&](int startAnc, int startSlot, int kBatch) {
+        const int a0 = f.preAnc.anchors[startAnc];
+        const int a1 = (kBatch > 1) ? f.preAnc.anchors[startAnc + 1] : a0;
+        const int a2 = (kBatch > 2) ? f.preAnc.anchors[startAnc + 2] : a1;
+        preg_anchor::gatherAnchors3(STREAM, f.preCn, f.preCondT, f.preCnWin, f.preCondTWin,
+                                    a0, a1, a2, kBatch, perLevel);
+        const int r = kBatch * (int)n;
+        preGLtGemm(f.preWn, f.preCnWin, DT_PRE_GN + (size_t)startSlot * eN, f.preBn,
+                   f.preLdn, r, f.preCc, false, nullptr, nullptr, false, !f.preNorm16Safe);
+        preGLtGemm(f.preWr, f.preCondTWin, DT_PRE_GR + (size_t)startSlot * eR, f.preBr,
+                   f.preLdr, r, f.preCc, false, nullptr, nullptr, false, !f.preRaw16Safe);
+        for (int i = 0; i < kBatch; ++i) f.preAnc.loadedAnc[startSlot + i] = startAnc + i;
+      };
+      const int exactJ = f.preAnc.stepAnchorIdx[s];
+      if (exactJ >= 0) {
+        int sl = f.preAnc.findSlot(exactJ);
+        if (sl < 0) {
+          for (int i = 0; i < 4; ++i) f.preAnc.loadedAnc[i] = -1;
+          const int kBatch = std::min(f.preAnc.batchSize, nAnc - exactJ);
+          fillAncBatch(exactJ, 0, kBatch);
+          sl = 0;
+        }
+        gSlot = (size_t)sl;
+      } else {
+        const int leftJ = f.preAnc.stepLeftIdx[s];
+        int sA = f.preAnc.findSlot(leftJ);
+        int sB = f.preAnc.findSlot(leftJ + 1);
+        if (sA < 0 || sB < 0) {
+          if (sA >= 0 && sB < 0) {
+            if (f.preAnc.nSlots == 5) {
+              if (sA != 0) {
+                CK(cudaMemcpyAsync(DT_PRE_GN, DT_PRE_GN + (size_t)sA * eN, eN * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+                CK(cudaMemcpyAsync(DT_PRE_GR, DT_PRE_GR + (size_t)sA * eR, eR * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+              }
+              f.preAnc.loadedAnc[0] = leftJ;
+              f.preAnc.loadedAnc[1] = f.preAnc.loadedAnc[2] = f.preAnc.loadedAnc[3] = -1;
+              const int kBatch = std::min(3, nAnc - (leftJ + 1));
+              fillAncBatch(leftJ + 1, 1, kBatch);
+              sA = 0; sB = 1;
+            } else {
+              const int dst = 1 - sA;
+              fillAncBatch(leftJ + 1, dst, 1);
+              sB = dst;
+            }
+          } else {
+            for (int i = 0; i < 4; ++i) f.preAnc.loadedAnc[i] = -1;
+            const int kBatch = std::min(f.preAnc.batchSize, nAnc - leftJ);
+            fillAncBatch(leftJ, 0, kBatch);
+            sA = 0; sB = 1;
+          }
+        }
+        const int interpSlot = f.preAnc.nSlots - 1;
+        preg_anchor::lerp2Fused(STREAM, DT_PRE_GN, DT_PRE_GR, eN, eR,
+                                sA, sB, interpSlot, f.preAnc.tNorm[s], f.preAnc.tRaw[s],
+                                fl90::pvOvfSlot());
+        gSlot = (size_t)interpSlot;
+      }
+    } else
+#endif
+    {
+      if (f.preWin && f.preG && (f.preWinWant || f.preWinAt < 0 || (int)s < f.preWinAt || (int)s >= f.preWinAt + f.preWinLv)) {
+        f.preWinAt = (int)s; f.preWinLv = f.preWinWant ? 1 : std::min(f.preWin, f.preS - (int)s);
+        preGFill(f, nullptr, (int)s, f.preWinLv);
+      }
+      gSlot = f.preWin ? s - f.preWinAt : s;
     }
-    const size_t gSlot = f.preWin ? s - f.preWinAt : s;
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;
     float* dcSingle = scratch<float>("dc.single", nSingle);
