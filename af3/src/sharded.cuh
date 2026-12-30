@@ -322,6 +322,11 @@ inline size_t wholeFormBytes(int n, int C, size_t tqBytes) {
   const size_t gw = (size_t)((cg + grp - 1) / grp), slab = (size_t)std::max(hi - lo, 1) * np * C;
   return 2 * slab * tqBytes + slab * 2 + 4 * gw * plane * tqBytes + 2 * gw * plane * 2 + mine * 2 + ((size_t)1 << 30);
 }
+// A single rank owns all padded rows. Keep the same memory admission, channel groups and
+// round widths for the comparison, but skip staging those complete bf16 planes for exchange.
+#ifndef LF_SH_TRI_LOCAL
+#define LF_SH_TRI_LOCAL 0
+#endif
 template <class TQ>
 // INCOMING (bf16 and fp8): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a
 // rank gathers are whole, so bf16 flips the GEMM's operands and fp8 transposes its local 1-byte planes in-place before
@@ -403,19 +408,22 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   void* bL = scratch<TQ>("trib.b", aw);
   // (in rounds one step's slots, not two: a step's fill does not overlap the GEMM before it there, and a fence ahead of
   // each fill keeps a peer's GEMM off a slot being refilled - 2.4 GB a rank at 12,350 tokens on 4)
-  mg::Shared* slotA[2]; mg::Shared* slotB[2];
-  for (int k = 0; k < (rounds ? 1 : 2); ++k) {
-    slotA[k] = &mg::shared("sh.tsa" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
-    slotB[k] = &mg::shared("sh.tsb" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
-  }
-  if (rounds) { slotA[1] = slotA[0]; slotB[1] = slotB[0]; }
+  const bool direct = LF_SH_TRI_LOCAL && !F8 && mg::WORLD == 1 && lo == 0 && rows == np;
+  mg::Shared* slotA[2] = {}; mg::Shared* slotB[2] = {};
   B16* pAll[2] = {};
-  pAll[0] = scratch<B16>("trib.pall0", (size_t)g * plane);
-  // (a second product - one step's push beside the next one's GEMM - where it fits)
-  if (!rounds || roomFor((size_t)g * plane * sizeof(B16))) pAll[1] = scratch<B16>("trib.pall1", (size_t)g * plane);
+  if (!direct) {
+    for (int k = 0; k < (rounds ? 1 : 2); ++k) {
+      slotA[k] = &mg::shared("sh.tsa" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
+      slotB[k] = &mg::shared("sh.tsb" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
+    }
+    if (rounds) { slotA[1] = slotA[0]; slotB[1] = slotB[0]; }
+    pAll[0] = scratch<B16>("trib.pall0", (size_t)g * plane);
+    // (a second product - one step's push beside the next one's GEMM - where it fits)
+    if (!rounds || roomFor((size_t)g * plane * sizeof(B16))) pAll[1] = scratch<B16>("trib.pall1", (size_t)g * plane);
+  }
   static LF_TLS cudaStream_t pushS = nullptr, xS = nullptr;
   static LF_TLS cudaEvent_t gemmed[2], pushed[2], fenced, filled;
-  if (!pushS) {
+  if (!direct && !pushS) {
     CK(cudaStreamCreateWithFlags(&pushS, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&xS, cudaStreamNonBlocking));
     for (int k = 0; k < 2; ++k) for (cudaEvent_t* e : { &gemmed[k], &pushed[k] }) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&fenced, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&filled, cudaEventDisableTiming));
@@ -491,15 +499,25 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
         // last read by step q - 1's GEMM, which every rank finished before passing step q's fence. Through a PCIe host
         // bridge the pushes were 107 of a triangle's 135 ms at 2,964 tokens on 4 x A6000, beside a 12 ms GEMM, in series
         bool used[2] = {};
-        if (rounds) produce(0, std::min(C, K), nullptr);
-        fill(0, STREAM);
-        mg::fence();
+        if (!direct) {
+          if (rounds) produce(0, std::min(C, K), nullptr);
+          fill(0, STREAM);
+          mg::fence();
+        }
         for (int q = 0; q < steps; ++q) {
+          int m0, m1; range(q, mg::RANK, m0, m1);
+          const int gc = m1 - m0;
+          if (direct) {
+            // In rounds produce rebases the current window to plane zero. The product always
+            // spans all C planes. Reuse of the input window is ordered by STREAM.
+            if (rounds) produce(m0, m1, nullptr);
+            const size_t at = rounds ? 0 : (size_t)m0 * plane;
+            gemmAll(gc, (TQ*)aL + at, (TQ*)bL + at, (B16*)pS.local + (size_t)m0 * plane);
+            continue;
+          }
           const int sl = q % 2, sp = pAll[1] ? sl : 0;
           const bool next = q + 1 < steps;
           if (next && !rounds) { CK(cudaEventRecord(fenced, STREAM)); CK(cudaStreamWaitEvent(xS, fenced, 0)); fill(q + 1, xS); CK(cudaEventRecord(filled, xS)); }
-          int m0, m1; range(q, mg::RANK, m0, m1);
-          const int gc = m1 - m0;
           if (gc > 0) {
             if (used[sp]) CK(cudaStreamWaitEvent(STREAM, pushed[sp], 0));    // (the last pushes from this product done)
             TQ *A = (TQ*)slotA[sl]->local, *Bm = (TQ*)slotB[sl]->local;
