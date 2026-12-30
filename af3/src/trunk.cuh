@@ -2644,15 +2644,15 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   }
   float* keepFallback = (keep0 && !opmP8 && !fusedOut90 && !fusedOut80) ? opm0::plane(t) : nullptr;
   float* keep80 = (keep0 && fusedOut80) ? opm0::plane(t) : nullptr;
-  opmhad64_i8::Plan opmI8{};
   if constexpr (std::is_same_v<T, half>) {
-    if (!opmP8 && !opm8) {
+    if (!opmP8 && !opm8 && !tryI32) {
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
     }
   }
+  for (int i0 = qlo, bi = 0; i0 < qhi; i0 += bi) {
     bi = std::min(Bi, qhi - i0);
 #if LF_OPM_HAD64_I8
-    if (!opmP8 && !opm8 && !tryI32) {
+    // Each started group of 32 costs a full INT8 GEMM. Move this chunk's
     // remainder into the final chunk when it fits, keeping the output launch
     // count and the allocated capacity. At n=1334, cap 98, 54 GEMMs become 42.
     if (opmI8.active && fusedOut80 && qhi - i0 > Bi) {
