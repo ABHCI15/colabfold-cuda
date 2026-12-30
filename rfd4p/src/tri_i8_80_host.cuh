@@ -7,13 +7,20 @@
 namespace rfd4p {
 
 inline bool triInI8_80Available(int C, int H) {
-#if LF_RFD4P_I8_TRI80
+#if LF_RFD4P_I8_TRI_ANY
   static LF_TLS int hwOk = -1;
   if (hwOk < 0) {
-    hwOk = (ccOf() >= 80 && ccOf() < 89 && loadedArch() >= 80 && loadedArch() < 89 &&
-            tri_i8_80::triInKernelReady()) ? 1 : 0;
+    const int cc = ccOf(), la = loadedArch();
+    const bool archOk =
+        (LF_RFD4P_I8_TRI80 && cc >= 80 && cc < 89 && la >= 80 && la < 89) ||
+        (LF_RFD4P_TRIIN8_SM89 && cc == 89 && la == 89);
+    hwOk = (archOk && tri_i8_80::triInKernelReady()) ? 1 : 0;
   }
-  return hwOk == 1 && !INT8_HELD && proc().fp8Asked && !proc().noFp8 && !proc().f32 && F32_TF32 &&
+  const bool modeOk =
+      (LF_RFD4P_TRIIN8_SM89 && ccOf() == 89)
+          ? (fp8Tensor() && !proc().noFp8 && !proc().f32)
+          : (proc().fp8Asked && !proc().noFp8 && !proc().f32);
+  return hwOk == 1 && !INT8_HELD && modeOk && F32_TF32 &&
          C == tri_i8_80::TRI_C && H == tri_i8_80::TRI_H;
 #else
   (void)C;
@@ -22,7 +29,7 @@ inline bool triInI8_80Available(int C, int H) {
 #endif
 }
 
-#if LF_RFD4P_I8_TRI80
+#if LF_RFD4P_I8_TRI_ANY
 inline const uint8_t* triInI8_80Pack(const std::string& pre) {
   static LF_TLS std::map<std::string, uint8_t*> cache;
   static LF_TLS cudaStream_t packSide = nullptr;
