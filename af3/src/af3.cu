@@ -1916,8 +1916,34 @@ static int foldMain(int argc, char** argv) {
         ((t.C == 128 && fp8Attn()) || (LF_SEER_SM89_WIDE && (t.C == 256 || t.C == 320) && seerPairD == 32)) &&
         !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+#if LF_SEER_SM89_SKIP_SAT
+      uint64_t chainFloor89 = 0ull;
+      bool skipSat89 = false;
+      {
+        const int* asym = M.i("batch.asymId");
+        struct ChainTiles89 { uint64_t mask = 0; bool full = false; };
+        std::map<int, ChainTiles89> chains;
+        for (int j0 = 0; j0 < t.n; j0 += 64) {
+          const int j1 = std::min(t.n, j0 + 64);
+          bool same = (j1 == j0 + 64);
+          for (int j = j0; j < j1; ++j) {
+            chains[asym[j]].mask |= 1ull << (j0 / 64);
+            if (asym[j] != asym[j0]) same = false;
+          }
+          if (same) chains[asym[j0]].full = true;
+        }
+        for (const auto& c : chains) if (!c.second.full) chainFloor89 |= c.second.mask;
+        const int T89 = (t.n + 63) / 64;
+        const uint64_t fullM89 = (T89 >= 64) ? ~0ull : ((1ull << T89) - 1ull);
+        const int kWant89 = LF_SEER_SM89_K > 3 ? LF_SEER_SM89_K : 3;
+        skipSat89 = ((chainFloor89 & fullM89) == fullM89) || (kWant89 >= T89);
+      }
+      const size_t sb = seer_sm89::metaBytesFor(t.n, t.C);
+      bool ready = !skipSat89 && roomFor(sb) && seer_sm89::ready();
+#else
       const size_t sb = seer_sm89::metaBytesFor(t.n, t.C);
       bool ready = roomFor(sb) && seer_sm89::ready();
+#endif
 #if LF_SEER_SM89_WIDE && LF_FG2R_L2_SM89
       if (ready && t.C != 128) ready = fg2rl2::readySparse(89);
 #else
@@ -1938,6 +1964,9 @@ static int foldMain(int argc, char** argv) {
           seer_sm89::meta().ginReady = t.C == 128 ? seer_sm89::readyGridInP16()
                                                    : (t.C == 256 && seer_sm89::readyGridIn16());
 #endif
+#if LF_SEER_SM89_SKIP_SAT
+          seer_sm89::CHAIN_FLOOR_MASK = chainFloor89;
+#else
           const int* asym = M.i("batch.asymId");
           struct ChainTiles89 { uint64_t mask = 0; bool full = false; };
           std::map<int, ChainTiles89> chains;
@@ -1951,6 +1980,7 @@ static int foldMain(int argc, char** argv) {
             if (same) chains[asym[j0]].full = true;
           }
           for (const auto& c : chains) if (!c.second.full) seer_sm89::CHAIN_FLOOR_MASK |= c.second.mask;
+#endif
           seerSm89Job = true;
         }
       }

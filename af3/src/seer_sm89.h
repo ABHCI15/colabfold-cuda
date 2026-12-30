@@ -25,6 +25,12 @@ static_assert(LF_SEER_SM89_MAX_N <= 4096, "seer_sm89 itemMask uses uint64_t (<= 
 #ifndef LF_SEER_SM89_FUSE_GIN
 #define LF_SEER_SM89_FUSE_GIN 0
 #endif
+#ifndef LF_SEER_SM89_SKIP_SAT
+#define LF_SEER_SM89_SKIP_SAT 0
+#endif
+#if LF_SEER_SM89_SKIP_SAT < 0 || LF_SEER_SM89_SKIP_SAT > 1
+#error "LF_SEER_SM89_SKIP_SAT must be 0 or 1"
+#endif
 #ifndef LF_TLS
 #define LF_TLS
 #endif
