@@ -953,7 +953,11 @@ static int foldMain(int argc, char** argv) {
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
-    MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
+    MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
+#if LF_GOUT_IF2_SM12
+                       || (m == "intellifold2" && approxAllowed(2) && lfmath::allowApprox())
+#endif
+                       ;
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
 #if LF_ATOM80 && LF_ATOM80_S5 && LF_ATOM80_BOLTZ_W10
     atom80::BOLTZ_W10_MODEL_ON = (LF_ATOM80_BOLTZ_W10_ALL != 0) || (LF_ATOM80_BOLTZ_W10 >= 2) ||

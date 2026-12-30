@@ -6986,9 +6986,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           endG256K8();
           if (trOutChunk) {
             bool didOut = false;
+#if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
+            if (trOutWhole && r0 == 0 && rows == (size_t)n)
+              didOut = mx8go12::runContig(pre, g16, reinterpret_cast<P16*>(into(pair)), prs, Wd, C,
+#if LF_MPFA12_SM12
+                                          goutSfG8
+#else
+                                          nullptr
+#endif
+                                          );
+#endif
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
-            didOut = mx8g12::runGridOutTrChunk(pre, g16, Wh(pre + ".outputProjection"),
-                                               into(pair), C, Wd, n, r0, rows);
+            if (!didOut)
+              didOut = mx8g12::runGridOutTrChunk(pre, g16, Wh(pre + ".outputProjection"),
+                                                 into(pair), C, Wd, n, r0, rows);
 #endif
             if (!didOut)
               didOut = gridout80::tryRun<gridout80::LAYOUT_TR_CHUNK, false>(
@@ -7797,6 +7808,33 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     const bool haveTgG8 = f8a::FUSE_GIN_G8.done && f8a::FUSE_GIN_G8.n == n &&
                           f8a::FUSE_GIN_G8.qgPack && !SCRATCH_NS && !mg::splitting(pair);
 #endif
+#if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && LF_MPFA12_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
+    if constexpr (std::is_same_v<T, half>) {
+      mx8go12::ROW_COL_IN = {};
+      const std::string colPre = pre + ".pairAttention2";
+      if (PAIR16 && C == 512 && heads == 8 && D == 64 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
+          mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          ccOf() == 120 && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) &&
+          !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
+          !hasW(colPre + ".outputProjectionBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+        const int nPadC = (n + 31) & ~31;
+        const int strC = gridBiasStride(n);
+        const int rcC = mx8g12::mpfaRChunkFor(n, nPadC, 512, 512);
+        const int apC = (rcC + 127) & ~127;
+        unsigned* ovfB = nullptr;
+        if (mx8g12::ensureReady(ovfB) && (strC & 7) == 0 && (size_t)n * (size_t)nPadC <= (size_t)0x7FFFFFFFu) {
+          const auto* pbC = mx8g12::packedBiasWeights(colPre + ".mx8gb12", Wh(colPre + ".pairBiasProjection"), 512, 8, ovfB);
+          uint8_t* px8 = nullptr; uint16_t* psf8 = nullptr; half* pbOut = nullptr;
+          uint32_t* psf4 = nullptr; float* pinv4 = nullptr;
+          if (pbC && mx8go12::allocRowColInBufs(n, nPadC, rcC, apC, strC, true, px8, psf8, pbOut, &psf4, &pinv4)) {
+            mx8go12::ROW_COL_IN = { true, false, (const void*)pair, n, nPadC, rcC, apC, strC, swap, LOG2E,
+                                    W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
+                                    pbC->wbT, pbOut, px8, psf8, psf4, pinv4 };
+          }
+        }
+      }
+    }
+#endif
 #if LF_PAIR_ROW90
     PairRow90 row90{};
     PairRow90* bridge = !releaseBetween && !mg::splitting(pair) &&
@@ -8057,6 +8095,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
                      );
     stage("grid.col");
+#if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
+    mx8go12::ROW_COL_IN = {};
+#endif
 #if LF_GT3_TIN8 || LF_ROWCOL8
     gout90::FUSE_TIN8.beforeLaunch = nullptr;
     if (!gout90::FUSE_TIN8.done) gout90::FUSE_TIN8 = {};

@@ -104,8 +104,81 @@ inline const Packed* packedWeights(const std::string& key, const float* Wsrc, in
   return &(cache[key] = p);
 }
 
+#if LF_GOUT_IF2_SM12
+struct RowColInArm {
+  bool want = false, done = false;
+  const void* pair = nullptr;
+  int n = 0, nPad = 0, rChunk = 0, allocPad = 0, biasStride = 0;
+  bool biasSwap = false;
+  float biasScale = 1.f;
+  const float* lnScale = nullptr;
+  const float* lnOffset = nullptr;
+  const half* wbT = nullptr;
+  half* preBias = nullptr;
+  uint8_t* preX8 = nullptr;
+  uint16_t* preSfX8 = nullptr;
+  uint32_t* preSfX4 = nullptr;
+  float* preInvAX = nullptr;
+};
+inline LF_TLS RowColInArm ROW_COL_IN{};
+
+inline bool allocRowColInBufs(int n, int nPad, int rChunk, int allocPad, int biasStride,
+                              bool wantPreX4,
+                              uint8_t*& x8, uint16_t*& sf8, half*& bias,
+                              uint32_t** sf4Out = nullptr, float** inv4Out = nullptr) {
+  struct Pool { uint8_t* x8=nullptr; uint16_t* sf8=nullptr; half* bias=nullptr; uint32_t* sf4=nullptr; float* inv4=nullptr; size_t cX=0, cS=0, cB=0, cS4=0, cA4=0; };
+  static LF_TLS std::map<int, Pool> pools;
+  static LF_TLS bool hk = false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (!hk) {
+    FORGET_HOOKS.push_back([] {
+      int curDev = 0;
+      if (cudaGetDevice(&curDev) != cudaSuccess) { (void)cudaGetLastError(); return; }
+      auto it = pools.find(curDev);
+      if (it == pools.end()) return;
+      auto& pl = it->second;
+      if (pl.x8) CK(lfFree(pl.x8)); if (pl.sf8) CK(lfFree(pl.sf8)); if (pl.bias) CK(lfFree(pl.bias));
+      if (pl.sf4) CK(lfFree(pl.sf4)); if (pl.inv4) CK(lfFree(pl.inv4));
+      pools.erase(it);
+    });
+    hk = true;
+  }
+  Pool& pl = pools[dev];
+  const size_t prsPad = (size_t)n * (size_t)nPad;
+  const size_t nCh = (prsPad + (size_t)rChunk - 1u) / (size_t)rChunk;
+  const size_t needX = prsPad * 512u;
+  const size_t needS = nCh * 8u * (size_t)allocPad;
+  const size_t needB = 8u * (size_t)n * (size_t)biasStride;
+  const bool want4 = (sf4Out && inv4Out && wantPreX4);
+  if (pl.cX < needX || pl.cS < needS || pl.cB < needB || (want4 && (pl.cS4 < needS || pl.cA4 < prsPad))) {
+    if (capturingNow()) return false;
+    if (pl.x8) CK(lfFree(pl.x8)); if (pl.sf8) CK(lfFree(pl.sf8)); if (pl.bias) CK(lfFree(pl.bias));
+    if (pl.sf4) CK(lfFree(pl.sf4)); if (pl.inv4) CK(lfFree(pl.inv4));
+    pl = {};
+    CK(keptMalloc(&pl.x8, needX));
+    CK(keptMalloc(&pl.sf8, needS * sizeof(uint16_t)));
+    CK(keptMalloc(&pl.bias, needB * sizeof(half)));
+    pl.cX = needX; pl.cS = needS; pl.cB = needB;
+    if (want4) {
+      CK(keptMalloc(&pl.sf4, needS * sizeof(uint32_t)));
+      CK(keptMalloc(&pl.inv4, prsPad * sizeof(float)));
+      pl.cS4 = needS; pl.cA4 = prsPad;
+    }
+  }
+  x8 = pl.x8; sf8 = pl.sf8; bias = pl.bias;
+  if (sf4Out) *sf4Out = want4 ? pl.sf4 : nullptr;
+  if (inv4Out) *inv4Out = want4 ? pl.inv4 : nullptr;
+  return true;
+}
+#endif
+
 inline bool runContig(const std::string& pre, const P16* g16,
-                      P16* pairDst, size_t prs, int Wd, int C) {
+                      P16* pairDst, size_t prs, int Wd, int C
+#if LF_GOUT_IF2_SM12
+                      , const uint8_t* sfG8 = nullptr
+#endif
+                      ) {
   if (!PAIR16 || !MXFP8_GOUT_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
 #if LF_MXFP8_GOUT_SM12 == 2
   if (!lfmath::allowApprox()) return false;
@@ -125,8 +198,27 @@ inline bool runContig(const std::string& pre, const P16* g16,
   const Packed* p = packedWeights(pre + ".mx8go12", WoutF32, Wd, C, ovf);
   if (!p) return false;
 
+#if LF_GOUT_IF2_SM12
+  bool ok = false;
+  if (ROW_COL_IN.want && !ROW_COL_IN.done && Wd == 512 && C == 512 &&
+      prs == (size_t)ROW_COL_IN.n * (size_t)ROW_COL_IN.n &&
+      (const void*)pairDst == ROW_COL_IN.pair && !isExcludedPrefix(pre)) {
+    ok = launchContigRowColIn(&p->tmW, reinterpret_cast<const uint4*>(p->sfW),
+                              g16, pairDst, ROW_COL_IN.n, ROW_COL_IN.nPad, ROW_COL_IN.rChunk, ROW_COL_IN.allocPad,
+                              ovf, ROW_COL_IN.lnScale, ROW_COL_IN.lnOffset,
+                              ROW_COL_IN.wbT, ROW_COL_IN.preBias, ROW_COL_IN.biasStride,
+                              ROW_COL_IN.biasSwap, ROW_COL_IN.biasScale,
+                              ROW_COL_IN.preX8, ROW_COL_IN.preSfX8, STREAM,
+                              ROW_COL_IN.preSfX4, ROW_COL_IN.preInvAX, sfG8);
+    if (ok) ROW_COL_IN.done = true;
+  } else {
+    ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
+                      g16, pairDst, prs, C, ovf, STREAM, sfG8);
+  }
+#else
   const bool ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
                                g16, pairDst, prs, C, ovf, STREAM);
+#endif
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
 }
