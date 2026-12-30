@@ -4017,7 +4017,7 @@ inline bool adaTokGrid(bool a16) {
 #endif
 // The models whose own level is on: 1 Boltz-2, 2 Protenix-2, 4 OpenBind-0, 8 Mol-1, 16 RosettaFold3, 32 the others.
 #ifndef LF_DIFF_LOW16_MODELS
-#define LF_DIFF_LOW16_MODELS 55
+#define LF_DIFF_LOW16_MODELS 63
 #endif
 inline LF_TLS float DIFF_LOW16_MODEL = 0.f;
 inline float diffLow16Level() { return LF_DIFF_LOW16_LEVEL < 0 ? DIFF_LOW16_MODEL : (float)LF_DIFF_LOW16_LEVEL; }
@@ -5121,10 +5121,10 @@ namespace tokw8 { inline bool MODEL_ON = false; }
 #ifndef LF_TOKW8_OB0_B78
 #define LF_TOKW8_OB0_B78 0
 #endif
-// Mol-1's denoiser with --approx on Hopper, after ZUGO's list, off until scored: 1 the 256-channel rotation of the QKV input,
+// Mol-1's denoiser with --approx on Hopper, after ZUGO's list (1 and 2 on, scored together with the 16-bit low-noise steps: FASTER.md): 1 the 256-channel rotation of the QKV input,
 // 2 the all-byte token attention (tokw8), 4 16-bit Q and K in the middle of the noise schedule (blocks 7 and 8 beside 2, else 6 to 11).
 #ifndef LF_MOL1_DIFF
-#define LF_MOL1_DIFF 0
+#define LF_MOL1_DIFF 3
 #endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
 namespace diffqk {
