@@ -5060,8 +5060,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
 #if LF_FL_SP_PASSES != 0
+#if LF_FL16_SEER_ADAPT != 0
+        int spBlk = -1;
+        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32, &spBlk) && lfmath::allowApprox() &&
+                                  !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+        fl90::GATE_OUT.spBlk = spBlk;
+#else
         fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32) && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
         fl90::GATE_OUT.row0 = (int)r0;
 #endif
         // (the attention's score scale, for gin90 to write the queries e4m3 at: AF3_Q8=0 leaves them f16)

@@ -707,6 +707,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if LF_FL16_SEER_ADAPT != 0
+    fl90::SP_PASS = 0;
+    fl90::SP_NBLKS = 48;
+#endif
 #if LF_FL_SP_QK
     fl90::SPARSE_QK_PASS = false;
 #endif
@@ -1906,6 +1910,10 @@ static int foldMain(int argc, char** argv) {
         CK(cudaDeviceSynchronize());
         fl90::releaseSeer16();
         fl90::SEER_READY = fl90::SPARSE_PASS = false;
+#if LF_FL16_SEER_ADAPT != 0
+        fl90::SP_PASS = 0;
+        fl90::SP_NBLKS = 48;
+#endif
         seer::FL16_CHAIN_FLOOR_MASK = 0;
       }
     } seerGuard{seerMeanJob, trunkGraph};
@@ -2081,6 +2089,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI_QUAD
     struct TriQuadGuard { ~TriQuadGuard() { triquad::endFold(); } } triQuadGuard;
 #endif
+#if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+    { int nPb = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(nPb) + ".singleChannels")) ++nPb; fl90::SP_NBLKS = nPb > 0 ? nPb : 48; }
+#endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -2141,6 +2152,15 @@ static int foldMain(int argc, char** argv) {
         if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
         fl90::SPARSE_PASS = wantFlSp;
       }
+#if LF_FL16_SEER_ADAPT != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      fl90::SP_PASS = pass;
+#if LF_FL16_SEER_ADAPT == 2 && LF_FL16_SEER_ADAPT_R_LATE > 0
+      if (seer16Job && pass == LF_FL16_SEER_ADAPT_R_LATE && trunkGraph) {
+        CK(cudaGraphExecDestroy(trunkGraph));
+        trunkGraph = nullptr;
+      }
+#endif
+#endif
 #endif
 #if LF_SEER_SM89
       {
@@ -2220,6 +2240,10 @@ static int foldMain(int argc, char** argv) {
     }
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
+#if LF_FL16_SEER_ADAPT != 0
+    fl90::SP_PASS = 0;
+    fl90::SP_NBLKS = 48;
+#endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
