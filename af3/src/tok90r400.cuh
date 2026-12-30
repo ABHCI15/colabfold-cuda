@@ -31,6 +31,7 @@ __host__ __device__ constexpr uint32_t r400PackB(int s0, int s1, int s2, int s3,
   return (uint32_t)(s0 | (s1 << 1) | (s2 << 2) | (s3 << 3) | (s4 << 4)) |
          ((uint32_t)b0 << 5) | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 11) | ((uint32_t)b3 << 14) | ((uint32_t)b4 << 17);
 }
+#include "kshard.h"
 #if LF_FL90
 // 2^(s - u - 18), u the row's whole-number peak folded into b (b = -u 2^-18): a relu fused multiply-add that lands on the
 // bits of a half, then a shift into its exponent
@@ -135,7 +136,9 @@ FL90_DEVI void softmaxPV(uint32_t* S, Acc& acc,
 }
 #endif
 template <bool E8>
-__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p) {
+__global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(const __grid_constant__ R2TailParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayR400_128;
   constexpr int Wd = 16 * D;
@@ -418,4 +421,7 @@ __global__ void __launch_bounds__(LayR400_128::THREADS, 1) tok90R400_128ctaK(con
   }
 #endif
 }
+#else
+;
+#endif
 }  // namespace r400

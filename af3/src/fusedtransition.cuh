@@ -369,7 +369,7 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ b1 = nullptr, const float* __restrict__ b2 = nullptr,
     const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr, const half* __restrict__ Wh = nullptr,
     float* __restrict__ hOut = nullptr)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, KS = C / 16, NT = C / 8;
@@ -889,7 +889,7 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1)
 fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
     const float* __restrict__ b1, const float* __restrict__ b2)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
   constexpr int NC = 16, WARPS = RW * SETS, R = 16 * RW, NTS = 32 * RW, LDX = C + 8, KS = C / 16, NT = C / 8, LDY = C / 2 + 4;
   constexpr size_t STAGE = ftStage<C, NC, RELU>(), XB = (size_t)R * LDX * 2;

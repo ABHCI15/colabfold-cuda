@@ -61,7 +61,7 @@ TR90_DEVI void chain(float (&acc)[32], uint64_t da, uint64_t db) {
 // a bias on the way out (p.b1 [I], p.b2 [C], read where they lie)
 template <int MODE, bool F32 = false>
 __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Params p)
-#if LF_OWN(2)
+#if LF_OWN(4)
 {
 #if LF_TR90
   constexpr bool W8 = MODE == 1, RELU = MODE == 2;

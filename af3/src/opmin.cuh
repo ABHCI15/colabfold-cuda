@@ -16,7 +16,7 @@ constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * LDB;      // 9,216 + 9,21
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
     const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;

@@ -1,6 +1,6 @@
 #pragma once
-// The AF3 driver's heavy kernels compile in several source files at once (kshardN_tu.cu). Each file reads the same
-// headers; a kernel's body stands in one of them and the others only declare it. LF_KSHARD is 0 in af3.cu and N in
+// The AF3, AF2 and ESMFold2 drivers' heavy kernels compile in several source files at once (kshardN_tu.cu). Each file reads the same
+// headers; a kernel's body stands in one of them and the others only declare it. LF_KSHARD is 0 in the driver and N in
 // kshardN_tu.cu. Where it is not defined (other programs, other units) every body stands.
 #ifdef LF_KSHARD
 #define LF_OWN(n) (LF_KSHARD == (n))
@@ -34,9 +34,4 @@
 #ifndef LF_TRI90_UNROLL_WGMMA
 #define LF_TRI90_UNROLL_WGMMA 1
 #endif
-#endif
-#if LF_OWN(0)
-#define LF_PROBE {}   // (an empty kernel's body)
-#else
-#define LF_PROBE ;
 #endif

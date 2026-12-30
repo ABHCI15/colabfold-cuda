@@ -625,7 +625,7 @@ struct InEdgeParams : Params {
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
 template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params>
 __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
 #if LF_TRI90
@@ -915,7 +915,7 @@ static_assert(smemW8() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB"
 
 template <bool HAS_MASK, class P = Params, bool SPLIT = false, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p)
-#if LF_OWN(2)
+#if LF_OWN(4)
 {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;

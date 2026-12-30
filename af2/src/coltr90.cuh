@@ -2,6 +2,7 @@
 // both residual adds. Keep outLn90's bf16 rounding and the transition's input rounding
 // even though neither intermediate goes through global memory.
 #pragma once
+#include "../../af3/src/kshard.h"
 
 #ifndef LF_AF2_COLTR90
 #define LF_AF2_COLTR90 1
@@ -451,7 +452,9 @@ __device__ __forceinline__ void chainE8_256(float (&acc)[128], uint64_t da, uint
 // transition, bf16  |      xn       | 3 weight slots        | res1 | res0  |
 // transition, e4m3  |  xn   |  w[0] |  w[1] |  w[2] |  w[3] | res1 | res0  |
 template <bool E8, bool OE8 = false>
-__global__ void __launch_bounds__(NTHR, 1) colTr90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) colTr90K(const __grid_constant__ Params p)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace msatr90;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -574,6 +577,9 @@ __global__ void __launch_bounds__(NTHR, 1) colTr90K(const __grid_constant__ Para
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool E8>
 inline bool run(const B* o, const half* wo, const float* bo, B* msa, size_t rows,

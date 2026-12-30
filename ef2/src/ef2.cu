@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // ESMFold2 (esmfold2-fast-600m) in CUDA: ESM-C, the shim, the inputs embedder, the 24-block pair
 // trunk (AF3's pair track, minus its grid attention and single track), the distogram and the
 // diffusion sampler - each stage held to biohub's own forward on the same input (oracle.py).
@@ -5,6 +8,7 @@
 //   ef2 <input dir> --weights=<dir> --esmc-weights=<dir> [--out=fold.pdb]   (af3-any-model's esmfold2/<name> and
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
+#include "../../af3/src/kshard.h"
 #define LF_EF2_MAIN_TU 1     // (this unit links ef2's own *_tu.cu; the other ports that include ef2/src do not)
 #include <future>
 #include <memory>
@@ -42,18 +46,28 @@
 #include "../../af3/src/profile.cuh"
 #include "mgtrunk.cuh"      // (--gpus=N: the trunk across several GPUs)
 
-__global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, int T, int states, int k, int C) {
+__global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, int T, int states, int k, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * C) return;
   int token = (int)(t / C), c = (int)(t % C), r = tokenToRow[token];
   out[((size_t)token * states + k) * C + c] = r < 0 ? 0.f : x[(size_t)r * C + c];
 }
+#else
+;
+#endif
 
 // One draw per ESM-C row, identical on every rank. Keep BOS, PAD and EOS (0, 1, 2) and the input ids intact.
-__global__ void maskLmK(const int* ids, int* masked, int rows, float p, uint64_t seed) {
+__global__ void maskLmK(const int* ids, int* masked, int rows, float p, uint64_t seed)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows) masked[i] = ids[i] > 2 && uniform01(seed, 0x4c4d, i) < p ? 32 : ids[i];
 }
+#else
+;
+#endif
 
 // a synthetic input of T tokens and A atoms (what export_input.mjs writes, its values arbitrary but
 // valid: one chain of alanines, A / T atoms a token), in /dev/shm, for --warm
@@ -108,7 +122,9 @@ struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampl
 static std::string FRAMES_DIR;
 // the softmax mass of each pair's first contact_bins bins (the bias is already in the logits: distogram())
 // pair positions [p0, p0 + cnt) of z + z^T (symmetriseK's arithmetic, a block at a time)
-__global__ void symmetriseRowsK(const float* z, float* out, size_t p0, size_t cnt, int T, int C, bool z16 = false) {
+__global__ void symmetriseRowsK(const float* z, float* out, size_t p0, size_t cnt, int T, int C, bool z16 = false)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   int c = (int)(t % C); size_t ij = p0 + t / C, i = ij / T, j = ij % T;
@@ -116,7 +132,12 @@ __global__ void symmetriseRowsK(const float* z, float* out, size_t p0, size_t cn
              out[t] = __bfloat162float(h[ij * C + c]) + __bfloat162float(h[(j * T + i) * C + c]); return; }
   out[t] = z[ij * C + c] + z[(j * T + i) * C + c];
 }
-__global__ void contactsK(const float* logits, const int* contactBins, float* out, size_t pairs, int bins) {
+#else
+;
+#endif
+__global__ void contactsK(const float* logits, const int* contactBins, float* out, size_t pairs, int bins)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= pairs) return;
   const float* l = logits + ij * bins;
@@ -125,6 +146,9 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
   for (int b = 0; b < bins; ++b) { float w = expf(l[b] - mx); total += w; if (b < contactBins[ij]) near += w; }
   out[ij] = near / fmaxf(total, 1e-30f);
 }
+#else
+;
+#endif
 // Biohub's ESMFold2Processor.fold (esm 3.5.1) runs num_loops=20 (21 trunk passes), 200 sampler steps (sampler.cuh),
 // MSA depth 1024 with 10% column mask (msa.cuh, each pass its own row draw), and lm_dropout 0.3 (trunk.cuh,
 // EF2_FOLD_LM_DROPOUT) on released Parcae models. Synthyra's experimental small models (!parcae, 600M/300M) default
@@ -1343,6 +1367,7 @@ static int foldMain(int argc, char** argv) {
 // `esmfold2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
+#if LF_KSHARD == 0
 int main(int argc, char** argv) {
   if (!rescore::validRequest(argc, argv)) return 1;
   processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
@@ -1366,3 +1391,4 @@ int main(int argc, char** argv) {
   }
   return foldMain(argc, argv);
 }
+#endif

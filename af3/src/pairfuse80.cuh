@@ -110,7 +110,7 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
            const half* __restrict__ WtIn,
            __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
            int n, int np, size_t cs, int abLim)
-#if LF_OWN(2)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, LDT = R + 8;
@@ -402,7 +402,7 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
            const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
            half* __restrict__ qkvgOut, half* __restrict__ biasOut,
            int n, int np, size_t cs, int heads, int biasStride)
-#if LF_OWN(2)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, NQ = 512, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, NC_G = 64;
@@ -730,7 +730,7 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
            const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
            half* __restrict__ qkvgCol, half* __restrict__ biasCol,
            int n, int heads, int biasStride, bool swapBias)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;
@@ -1031,7 +1031,7 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
              int n, size_t r0Chunk, size_t rowsChunk, int I,
              const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
              const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
-#if LF_OWN(4)
+#if LF_OWN(1)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(NH == 0 || NH == 16, "goutTrans80K supports NH=0 or NH=16");
@@ -1469,7 +1469,7 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
              , const float* __restrict__ oscSc = nullptr
 #endif
              )
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, LDT = R + 8;
@@ -2435,7 +2435,7 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
 #else
                const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
 #endif
-#if LF_OWN(3)
+#if LF_OWN(1)
 {
 #if !LF_GOUTTRANS_H16_SM86
   constexpr int H16 = 0;

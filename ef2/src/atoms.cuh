@@ -12,6 +12,7 @@
 //   out = (ctx * live * sigmoid(input @ attnGate)) @ attnOut
 //   Every rms is affine-free with torch's eps (float32 epsilon, 1.19e-7).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "ops.cuh"
 
 constexpr int ATOM_FEATURES = 3 + 1 + 1 + 128 + 4 * 64;   // 389
@@ -28,7 +29,9 @@ __device__ __forceinline__ float bf16Round(float v) {      // round to nearest e
 }
 
 __global__ void atomFeaturesK(const float* pos, const float* charge, const float* mask, const int* element,
-                              const int* nameChars, float* out, int A) {
+                              const int* nameChars, float* out, int A)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)A * ATOM_FEATURES) return;
   int atom = (int)(t / ATOM_FEATURES), f = (int)(t % ATOM_FEATURES);
@@ -41,6 +44,9 @@ __global__ void atomFeaturesK(const float* pos, const float* charge, const float
   else { int i = (f - 133) / 64, ch = (f - 133) % 64; v = live && nameChars[atom * 4 + i] == ch ? 1.f : 0.f; }
   out[t] = v;
 }
+#else
+;
+#endif
 // the rotary table [A, 16]: x's two pairs (base 20), y's, z's, then the space uid's ten (base 10000);
 // spacing 1 / base^(i/n); stored in bfloat16 as the model stores it
 __device__ __constant__ double ATOM_INV_FREQ[16] = {
@@ -49,7 +55,9 @@ __device__ __constant__ double ATOM_INV_FREQ[16] = {
   0x1.44960c576b374p-3, 0x1.0270ac3f8a9fap-4, 0x1.9b8c272fbe6dep-6, 0x1.47ae147ae147bp-7,
   0x1.04e74cc73ee88p-8, 0x1.9f7861b7937a3p-10, 0x1.4acda94717d66p-11, 0x1.0763f01e8e5adp-12
 };
-__global__ void ropeTableK(const float* pos, const int* uid, float* cosT, float* sinT, int A) {
+__global__ void ropeTableK(const float* pos, const int* uid, float* cosT, float* sinT, int A)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= A * 16) return;
   int atom = t >> 4, at = t & 15;
@@ -59,8 +67,13 @@ __global__ void ropeTableK(const float* pos, const int* uid, float* cosT, float*
   cosT[t] = bf16Round(c);
   sinT[t] = bf16Round(s);
 }
+#else
+;
+#endif
 template <class TY = float>
-__global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n) {
+__global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   constexpr uintptr_t yAlign = std::is_same_v<TY, half> ? 7 : 15;
   if ((n & 3) == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)y & yAlign) == 0) {
@@ -86,13 +99,18 @@ __global__ void siluK(const float* __restrict__ x, TY* __restrict__ y, size_t n)
     else { y[i] = v; }
   }
 }
+#else
+;
+#endif
 // rms(x) * (1 + mod[scale]) + mod[shift], a warp a row (C = 128); optionally fuses x += dMod[gateWhich] * d first
 // MH: mod / dMod stored as f16 (half the 79 MB at 512 residues -> fits in L2); DH: d stored as f16 (ltGemm yHalf)
 template <class TY = float, bool MH = false, bool DH = false>
 __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mod, TY* __restrict__ y,
                              int rows, int C, int shift, int scale,
                              const float* __restrict__ d = nullptr, int gateWhich = 0,
-                             const float* __restrict__ dMod = nullptr, int A0 = 0) {
+                             const float* __restrict__ dMod = nullptr, int A0 = 0)
+#if LF_OWN(0)
+{
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;
   const int mrow = A0 ? (row % A0) : row;
@@ -199,6 +217,9 @@ __global__ void rmsModulateK(float* __restrict__ x, const float* __restrict__ mo
     else yr[c] = val;
   }
 }
+#else
+;
+#endif
 template <bool BF16 = true>
 __device__ __forceinline__ uint32_t swaPack16(float a, float b) {
   if constexpr (BF16) {
@@ -214,7 +235,9 @@ __device__ __forceinline__ uint32_t swaPack16(float a, float b) {
 // (QH: the packed qkv f16 - written so by its GEMM, half the bytes)
 template <bool BF16 = true, bool QH = false>
 __global__ void qkvPrepare128K(const float* __restrict__ qkv, const float* __restrict__ cosT, const float* __restrict__ sinT,
-                               int A, int rs, uint16_t* __restrict__ qkv16, int A0 = 0) {
+                               int A, int rs, uint16_t* __restrict__ qkv16, int A0 = 0)
+#if LF_OWN(0)
+{
   int atom = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (atom >= A) return;
   const int a0 = A0 ? (atom % A0) : atom;
@@ -255,10 +278,15 @@ __global__ void qkvPrepare128K(const float* __restrict__ qkv, const float* __res
         make_uint2(swaPack16<BF16>(vx.x, vx.y), swaPack16<BF16>(vx.z, vx.w));
   }
 }
+#else
+;
+#endif
 // One warp (32 lanes, d = 0..31) per (atom, head): coalesced reads/writes, cos/sin loaded once for both q and k.
 __global__ void qkvPrepareK(float* __restrict__ qkv, const float* __restrict__ cosT, const float* __restrict__ sinT,
                             int A, int C, int heads, bool bf16, int rowStride = 0,
-                            uint16_t* __restrict__ qkv16 = nullptr, int A0 = 0) {
+                            uint16_t* __restrict__ qkv16 = nullptr, int A0 = 0)
+#if LF_OWN(0)
+{
   int warpId = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int d = threadIdx.x & 31;
   if (warpId >= A * heads) return;
@@ -296,6 +324,9 @@ __global__ void qkvPrepareK(float* __restrict__ qkv, const float* __restrict__ c
     pv[d] = bf16Round(pv[d]);
   }
 }
+#else
+;
+#endif
 // the windowed attention itself, f32 throughout (no [heads, A, A] matrix): a valid query's keys are the
 // valid atoms within halfWindow in rank, valid[rank - hw .. rank + hw], itself among them. A block takes
 // 16 consecutive valid queries of one head and walks the union of their windows in tiles of SWA_KT keys
@@ -304,7 +335,9 @@ __global__ void qkvPrepareK(float* __restrict__ qkv, const float* __restrict__ c
 constexpr int SWA_KT = 144, SWA_Q = 16;     // 16 queries (4 warps) and their whole +-64 window in one tile
 __global__ void __launch_bounds__(128, 4) swaWindowK(const float* __restrict__ qkv, const int* __restrict__ valid,
                                                      int nValid, float* __restrict__ ctx, int C,
-                                                     int halfWindow, float scale, int rowStride = 0, int A0 = 0) {
+                                                     int halfWindow, float scale, int rowStride = 0, int A0 = 0)
+#if LF_OWN(0)
+{
   __shared__ float Ks[SWA_KT][33];
   __shared__ float Vs[SWA_KT][32];
   __shared__ float4 Qs[SWA_Q / 4][32];
@@ -389,6 +422,9 @@ __global__ void __launch_bounds__(128, 4) swaWindowK(const float* __restrict__ q
   for (int u = 0; u < 4; ++u)
     if (rq + u <= r1) ctx[(size_t)valid[rq + u] * C + head * 32 + lane] = acc[u] / l[u];
 }
+#else
+;
+#endif
 __device__ __forceinline__ void swaLdsm4(uint32_t r[4], const void* smem) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
   ldsm4(r, smem);      // (Volta: flash.cuh's emulations)
@@ -467,7 +503,9 @@ __global__ void __launch_bounds__(32 * WARPS, 8 / WARPS)
 swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate,
               const int* __restrict__ valid, int nValid,
               float* __restrict__ ctx, half* __restrict__ ctxh, int C, int halfWindow,
-              float scale, int gateStride = 0, int A0 = 0) {
+              float scale, int gateStride = 0, int A0 = 0)
+#if LF_OWN(2)
+{
   // Four consecutive 16-query windows share 192 rows instead of staging 4 x 144.
   // The one-warp form keeps arbitrary radii and small grids.
   static_assert(WARPS == 1 || WARPS == 4);
@@ -655,6 +693,9 @@ swaWindowMMAK(const uint16_t* __restrict__ qkv16, const float* __restrict__ gate
     }
   }
 }
+#else
+;
+#endif
 
 template <bool BF16, bool GH = false>
 inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* valid, int nValid, half* ctxh,
@@ -683,7 +724,9 @@ inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* val
 template <class TY = float>
 __global__ void gateLiveK(const float* __restrict__ ctx, const float* __restrict__ gate,
                           const float* __restrict__ mask, TY* __restrict__ out,
-                          size_t A, int C, int gateStride = 0, size_t A0 = 0) {
+                          size_t A, int C, int gateStride = 0, size_t A0 = 0)
+#if LF_OWN(0)
+{
   int gs = gateStride ? gateStride : C;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   constexpr uintptr_t outAlign = std::is_same_v<TY, half> ? 7 : 15;
@@ -725,8 +768,13 @@ __global__ void gateLiveK(const float* __restrict__ ctx, const float* __restrict
     else { out[i] = val; }
   }
 }
+#else
+;
+#endif
 template <bool MH = false, bool DH = false>
-__global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, const float* __restrict__ d, int A, int C, int which, int A0 = 0) {
+__global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, const float* __restrict__ d, int A, int C, int which, int A0 = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if constexpr (MH || DH) {
     int c4 = C >> 2;
@@ -767,6 +815,9 @@ __global__ void gatedAddK(float* __restrict__ x, const float* __restrict__ mod, 
     x[i] += mod[ma * 6 * C + which * C + c] * d[i];
   }
 }
+#else
+;
+#endif
 
 struct AtomCtx { int A, C, heads, hidden; const float* mask; const float* cosT; const float* sinT;
                  const int* valid; int nValid;                  // the valid atoms in order (rank -> atom)
@@ -985,7 +1036,9 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
   }
 }
 
-__global__ void reluK(float* __restrict__ x, size_t n) {
+__global__ void reluK(float* __restrict__ x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)x & 15) == 0) {
     size_t n4 = n >> 2;
@@ -998,11 +1051,16 @@ __global__ void reluK(float* __restrict__ x, size_t n) {
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) x[i] = fmaxf(x[i], 0.f);
 }
+#else
+;
+#endif
 // mean over each token's atoms, weighted by the mask, into s_inputs' first C columns (row stride ld)
 __global__ void scatterMeanK(const float* __restrict__ v, const int* __restrict__ tokenStart,
                              const int* __restrict__ tokenAtoms, const float* __restrict__ mask,
                              float* __restrict__ out, int T, int C, int ld,
-                             bool relu = false, const float* __restrict__ add = nullptr, int T0 = 0, int A0 = 0) {
+                             bool relu = false, const float* __restrict__ add = nullptr, int T0 = 0, int A0 = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;   // one thread per (token, channel)
   if (t >= (size_t)T * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -1021,11 +1079,16 @@ __global__ void scatterMeanK(const float* __restrict__ v, const int* __restrict_
   if (add) res += __ldg(add + (size_t)tl * C + c);
   out[(size_t)token * ld + c] = res;
 }
+#else
+;
+#endif
 // Vectorized float4 scatterMean for C == 768 (1 block of 192 threads per (token, sample), token-grouped for L2 reuse of tokenAtoms/mask/add)
 __global__ void __launch_bounds__(192, 8)
 scatterMean768K(const float* __restrict__ v, const int* __restrict__ tokenStart,
                 const int* __restrict__ tokenAtoms, const float* __restrict__ mask,
-                float* __restrict__ out, int T1, int A1, int S, bool relu, const float* __restrict__ add) {
+                float* __restrict__ out, int T1, int A1, int S, bool relu, const float* __restrict__ add)
+#if LF_OWN(0)
+{
   __shared__ int sAt[64];
   __shared__ float sM[64];
   __shared__ float sInvW;
@@ -1072,14 +1135,22 @@ scatterMean768K(const float* __restrict__ v, const int* __restrict__ tokenStart,
   reinterpret_cast<float4*>(out + ((size_t)s * T1 + tl) * 768)[tid] =
       make_float4(s0 * invW + ad.x, s1 * invW + ad.y, s2 * invW + ad.z, s3 * invW + ad.w);
 }
+#else
+;
+#endif
 __global__ void tailInputsK(const float* aatype, const float* profile, const float* delMean, float* out, int T, int C,
-                            int K, int ld) {
+                            int K, int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * (2 * K + 1)) return;
   int token = (int)(t / (2 * K + 1)), f = (int)(t % (2 * K + 1));
   float v = f < K ? aatype[token * K + f] : !profile ? 0.f : f < 2 * K ? profile[token * K + f - K] : delMean[token];
   out[(size_t)token * ld + C + f] = v;
 }
+#else
+;
+#endif
 
 // the atom side of an input, built once: features -> c0, the rope table, ranks
 struct Atoms { AtomCtx ctx; float* c0; };

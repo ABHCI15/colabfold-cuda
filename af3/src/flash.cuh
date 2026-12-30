@@ -1027,7 +1027,7 @@ template <int D, int KS, bool MASKED = true>
 __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSplitHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   constexpr int BK = FS_BK, LDK = D + 8, LDB = BK + 8, LDO = D + 4;
   constexpr size_t STAGE = fsStage<D>();
@@ -1478,7 +1478,7 @@ void flashSplitHalfAt(const half* qkvg, const half* bias, int stride, const floa
 template <int D>
 __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __restrict__ bias, int biasStride,
                              const float* __restrict__ mask, float* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
   constexpr int BQ = 64, BK = 64;
   __shared__ float Ks[BK][D + 1], Vs[BK][D + 1], Ms[BK];
@@ -1638,7 +1638,7 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, boo
 __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, BK, MT, RR, ONE, A16>()) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
-#if LF_OWN(5)
+#if LF_OWN(3)
 {
 #if LF_GRID48_FIXED80
   if constexpr (GRID48) {
@@ -2375,7 +2375,7 @@ __global__ void __launch_bounds__(128, fitBlocks(3, 49152))
 flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
-#if LF_OWN(3)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;
@@ -4047,7 +4047,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     , const float* __restrict__ vCorr = nullptr
 #endif
     )
-#if LF_OWN(1)
+#if LF_OWN(2)
 {   // q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE
   auto at = [&](int rg, int& h, unsigned& qt, size_t& rl) {
@@ -4182,7 +4182,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
     )
-#if LF_OWN(5)
+#if LF_OWN(2)
 {   // Q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;

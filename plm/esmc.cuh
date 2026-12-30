@@ -12,6 +12,7 @@
 // lm/esmc*.bin.zst under its own names, towerKey: int8 codes kept resident); its float32 building blocks are ef2's
 // ops.cuh.
 #pragma once
+#include "../af3/src/kshard.h"
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
 
@@ -28,7 +29,9 @@
 #include <list>
 #endif
 
-__global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x, int rows, int C) {
+__global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x, int rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)table | (uintptr_t)x) & 15) == 0) {
     int c4 = C >> 2;
@@ -43,6 +46,9 @@ __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ ta
   const size_t total = (size_t)rows * C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < total; i += stride) x[i] = table[(size_t)ids[i / C] * C + i % C];
 }
+#else
+;
+#endif
 // Precomputed exact pow(10000.0, -(2*d)/64.0) for d = 0..31 (avoids libdevice pow(double, double) in ropeK).
 __device__ __constant__ double ESMC_INV_FREQ[32] = {
   0x1.0000000000000p+0,  0x1.7ff2224115d9ap-1,  0x1.1feb33c1c381ep-1,  0x1.afd1354c40d50p-2,
@@ -55,7 +61,9 @@ __device__ __constant__ double ESMC_INV_FREQ[32] = {
   0x1.4b96be9c2da2cp-12, 0x1.f150280a2ace0p-13, 0x1.74eea61c12623p-13, 0x1.17a8e301c4436p-13
 };
 // rotary, split halves: channel d with d + 32 of each 64-wide head, position = row
-__global__ void ropeK(float* x, int rows, int heads, int ld) {
+__global__ void ropeK(float* x, int rows, int heads, int ld)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
   int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
@@ -66,7 +74,12 @@ __global__ void ropeK(float* x, int rows, int heads, int ld) {
   p[0] = a * c - b * s;
   p[32] = a * s + b * c;
 }
-__global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
+#else
+;
+#endif
+__global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 32) return;
   int d = t & 31, row = t >> 5;
@@ -74,7 +87,12 @@ __global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
   fastSincosD((double)row * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
-__global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __restrict__ pos, int rows) {
+#else
+;
+#endif
+__global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __restrict__ pos, int rows)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 32) return;
   int d = t & 31, row = t >> 5;
@@ -82,6 +100,9 @@ __global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __rest
   fastSincosD((double)pos[row] * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
+#else
+;
+#endif
 // Fused LayerNorm(q; q_norm) + LayerNorm(k; k_norm) + RoPE(q, k) over C = heads * 64 (MAX_K = 2 * heads).
 // Lane d = 0..31 owns both h * 64 + d (step 2*h) and h * 64 + 32 + d (step 2*h + 1), so RoPE pairs stay in-lane.
 // PACK: flash's f16 row [q | k | v | gate] of 4C a position instead (packed, as esmcPackQkvgK would make it): a third
@@ -95,7 +116,9 @@ __global__ void __launch_bounds__(256, 2)
 qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __restrict__ kOut,
             size_t rows, const float* __restrict__ qScale, const float* __restrict__ kScale,
             const float2* __restrict__ cosSin, float eps, half* __restrict__ packed = nullptr,
-            const float* __restrict__ sx = nullptr, const float* __restrict__ sw = nullptr) {
+            const float* __restrict__ sx = nullptr, const float* __restrict__ sw = nullptr)
+#if LF_OWN(2)
+{
   constexpr int C = MAX_K * 32, HEADS = MAX_K / 2;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -158,10 +181,15 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
     }
   }
 }
+#else
+;
+#endif
 // softmax over a score row, keys of another chain (sequence id) excluded; one warp (32 lanes) per (head, query) row
 template <int MAX_K>
 __global__ void __launch_bounds__(128, 4)
-softmaxSeqRegK(float* __restrict__ S, const int* __restrict__ seq, int rows, int totalRows, float scale) {
+softmaxSeqRegK(float* __restrict__ S, const int* __restrict__ seq, int rows, int totalRows, float scale)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   if (row >= (size_t)totalRows) return;
   int lane = threadIdx.x & 31;
@@ -200,7 +228,12 @@ softmaxSeqRegK(float* __restrict__ S, const int* __restrict__ seq, int rows, int
     if (j < rows) s[j] = sv[k] * inv;
   }
 }
-__global__ void softmaxSeqK(float* __restrict__ S, const int* __restrict__ seq, int rows, int totalRows, float scale) {
+#else
+;
+#endif
+__global__ void softmaxSeqK(float* __restrict__ S, const int* __restrict__ seq, int rows, int totalRows, float scale)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (row >= (size_t)totalRows) return;
   int lane = threadIdx.x & 31;
@@ -221,6 +254,9 @@ __global__ void softmaxSeqK(float* __restrict__ S, const int* __restrict__ seq, 
   float inv = 1.f / sum;
   for (int j = lane; j < rows; j += 32) s[j] *= inv;
 }
+#else
+;
+#endif
 inline void softmaxSeq(float* S, const int* seq, int rows, int totalRows, float scale) {
   unsigned g4 = (unsigned)((totalRows + 3) / 4);
   if (rows <= 128) softmaxSeqRegK<4><<<g4, 128, 0, STREAM>>>(S, seq, rows, totalRows, scale);
@@ -235,17 +271,24 @@ struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1
 // of `out` (and a block of rows), expanded to float16 in scratch for one GEMM - ESM-C 6B is 6.4 GB as codes and 12.7 GB
 // as float16, which no T4 holds
 __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
-                                   int out, int g) {
+                                   int out, int g)
+#if LF_OWN(0)
+{
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (col < out) {
     size_t idx = (size_t)row * out + col;
     w[idx] = __float2half(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
   }
 }
+#else
+;
+#endif
 // ...sixteen columns a thread (out a multiple of 16, the codes and w 16-byte aligned): a 16-byte read of codes, the
 // scales as four float4, two 16-byte stores - the same numbers as expandColumnsInt8K, at the card's memory speed
 __global__ void expandColumnsInt8V16K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
-                                      int out, int g, size_t groups) {
+                                      int out, int g, size_t groups)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= groups) return;
   const int o16 = out >> 4;
@@ -266,6 +309,9 @@ __global__ void expandColumnsInt8V16K(const signed char* __restrict__ q, const f
   dst[0] = *reinterpret_cast<const uint4*>(&h[0]);
   dst[1] = *reinterpret_cast<const uint4*>(&h[4]);
 }
+#else
+;
+#endif
 // (the launch: the sixteen-column form where the shapes and addresses allow it)
 inline void expandColumnsInt8(const signed char* q, const float* scale, __half* w, int in, int out, int g) {
   if ((out & 15) == 0 && (((uintptr_t)q | (uintptr_t)scale | (uintptr_t)w) & 15) == 0) {
@@ -276,13 +322,18 @@ inline void expandColumnsInt8(const signed char* q, const float* scale, __half* 
   expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(q, scale, w, out, g);
 }
 __global__ void expandColumnsInt8F32K(const signed char* __restrict__ q, const float* __restrict__ scale, float* __restrict__ w,
-                                      int out, int g) {
+                                      int out, int g)
+#if LF_OWN(0)
+{
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (col < out) {
     size_t idx = (size_t)row * out + col;
     w[idx] = __ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx);
   }
 }
+#else
+;
+#endif
 // a block matrix the device holds as resident [in, out] int8 codes (from a loaded bundle)
 inline bool towerResident(const std::string& w) { return M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (Ada, Hopper, Blackwell: cuBLASLt's e4m3 GEMMs, wgmma on Hopper): the
@@ -312,7 +363,9 @@ __device__ __forceinline__ unsigned packFp8x4(float a, float b, float c, float d
 // uses monotonicity of |half(sc * q)| within each scale block so inner loop runs pure uint32 + __vmaxu4.
 __global__ void __launch_bounds__(64)
 towerInt8ColAmaxV4K(const signed char* __restrict__ q, const float* __restrict__ scale,
-                    float* __restrict__ partial, int in, int out, int g, int splits) {
+                    float* __restrict__ partial, int in, int out, int g, int splits)
+#if LF_OWN(0)
+{
   const int o4 = blockIdx.x * blockDim.x + threadIdx.x;
   const int o = o4 << 2;
   if (o >= out) return;
@@ -338,9 +391,14 @@ towerInt8ColAmaxV4K(const signed char* __restrict__ q, const float* __restrict__
   }
   *reinterpret_cast<float4*>(partial + (size_t)sp * out + o) = make_float4(m0, m1, m2, m3);
 }
+#else
+;
+#endif
 // Scalar fallback for non-multiple-of-4 or unaligned int8 column amax.
 __global__ void towerInt8ColAmaxPartialK(const signed char* __restrict__ q, const float* __restrict__ scale,
-                                         float* __restrict__ partial, int in, int out, int g, int splits) {
+                                         float* __restrict__ partial, int in, int out, int g, int splits)
+#if LF_OWN(0)
+{
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= out) return;
   const int sp = blockIdx.y;
@@ -357,9 +415,14 @@ __global__ void towerInt8ColAmaxPartialK(const signed char* __restrict__ q, cons
   }
   partial[(size_t)sp * out + o] = m;
 }
+#else
+;
+#endif
 // 2D-parallel column amax for f16 weight mirrors (300M/600M).
 __global__ void towerHalfColAmaxPartialK(const half* __restrict__ w, float* __restrict__ partial,
-                                         int in, int out, int splits) {
+                                         int in, int out, int splits)
+#if LF_OWN(0)
+{
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= out) return;
   const int sp = blockIdx.y;
@@ -369,17 +432,27 @@ __global__ void towerHalfColAmaxPartialK(const half* __restrict__ w, float* __re
   for (int i = i0; i < i1; ++i) m = fmaxf(m, fabsf(__half2float(__ldg(w + (size_t)i * out + o))));
   partial[(size_t)sp * out + o] = m;
 }
-__global__ void towerColAmaxReduceK(const float* __restrict__ partial, float* __restrict__ sw, int out, int splits) {
+#else
+;
+#endif
+__global__ void towerColAmaxReduceK(const float* __restrict__ partial, float* __restrict__ sw, int out, int splits)
+#if LF_OWN(0)
+{
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= out) return;
   float m = 0.f;
   for (int sp = 0; sp < splits; ++sp) m = fmaxf(m, __ldg(partial + (size_t)sp * out + o));
   sw[o] = m > 0.f ? m / 448.f : 1.f;
 }
+#else
+;
+#endif
 // Vectorized 64x64 int8 -> e4m3 quantize + bank-conflict-free 1-byte SMEM transpose (4-byte global loads & stores).
 __global__ void __launch_bounds__(256)
 towerInt8QuantT64K(const signed char* __restrict__ q, const float* __restrict__ scale,
-                   const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8, int in, int out, int g) {
+                   const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8, int in, int out, int g)
+#if LF_OWN(0)
+{
   __shared__ unsigned char tile[64][65];
   const int o0 = blockIdx.x * 64, i0 = blockIdx.y * 64;
   const int tx = threadIdx.x, ty = threadIdx.y;
@@ -426,9 +499,14 @@ towerInt8QuantT64K(const signed char* __restrict__ q, const float* __restrict__ 
     }
   }
 }
+#else
+;
+#endif
 // Direct int8 -> e4m3 quantize + 32x32 transpose fallback for unaligned/odd shapes.
 __global__ void towerInt8QuantTK(const signed char* __restrict__ q, const float* __restrict__ scale,
-                                 const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8, int in, int out, int g) {
+                                 const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8, int in, int out, int g)
+#if LF_OWN(0)
+{
   __shared__ __nv_fp8_e4m3 tile[32][33];
   const int o0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
   const int oIn = o0 + threadIdx.x;
@@ -454,9 +532,14 @@ __global__ void towerInt8QuantTK(const signed char* __restrict__ q, const float*
     if (o < out && iOut < in) w8[(size_t)o * in + iOut] = tile[threadIdx.x][y];
   }
 }
+#else
+;
+#endif
 // w8[o][i] = e4m3(w[i][o] / sw[o]) for f16 mirrors, quantizing before 1-byte 32x32 SMEM transpose.
 __global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict__ sw, __nv_fp8_e4m3* __restrict__ w8,
-                             int in, int out) {
+                             int in, int out)
+#if LF_OWN(0)
+{
   __shared__ __nv_fp8_e4m3 tile[32][33];
   const int o0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
   const int oIn = o0 + threadIdx.x;
@@ -476,6 +559,9 @@ __global__ void towerQuantTK(const half* __restrict__ w, const float* __restrict
     if (o < out && iOut < in) w8[(size_t)o * in + iOut] = tile[threadIdx.x][y];
   }
 }
+#else
+;
+#endif
 __device__ __forceinline__ void roundHalf4(float& a, float& b, float& c, float& d) {
   const float2 f0 = __half22float2(__floats2half2_rn(a, b));
   const float2 f1 = __half22float2(__floats2half2_rn(c, d));
@@ -484,7 +570,9 @@ __device__ __forceinline__ void roundHalf4(float& a, float& b, float& c, float& 
 // Register-cached uint4 (8 halves/thread) row-wise FP8 quantizer for in <= MAX_U4 * 1024 (128 threads/row).
 template <int MAX_U4>
 __global__ void __launch_bounds__(128)
-towerQuantXRegK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8, float* __restrict__ sx, int in) {
+towerQuantXRegK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8, float* __restrict__ sx, int in)
+#if LF_OWN(0)
+{
   __shared__ float red[4];
   const int n8 = in >> 3;
   const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)blockIdx.x * in);
@@ -521,9 +609,14 @@ towerQuantXRegK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8, floa
     }
   }
 }
+#else
+;
+#endif
 // Generic row-wise FP8 quantizer fallback for arbitrary width/alignment.
 __global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8,
-                                                    float* __restrict__ sx, int in) {
+                                                    float* __restrict__ sx, int in)
+#if LF_OWN(0)
+{
   __shared__ float red[8];
   const half* xr = x + (size_t)blockIdx.x * in;
   float m = 0.f;
@@ -539,6 +632,9 @@ __global__ void __launch_bounds__(256) towerQuantXK(const half* __restrict__ x, 
   __nv_fp8_e4m3* yr = x8 + (size_t)blockIdx.x * in;
   for (int i = threadIdx.x; i < in; i += 256) yr[i] = __nv_fp8_e4m3(__half2float(__ldg(xr + i)) * inv);
 }
+#else
+;
+#endif
 inline void towerQuantX(const half* xh, __nv_fp8_e4m3* x8, float* sx, size_t rows, int in) {
   if (rows == 0) return;
 #if PLM_ESMC_OPT
@@ -555,7 +651,9 @@ inline void towerQuantX(const half* xh, __nv_fp8_e4m3* x8, float* sx, size_t row
 // Y[r][o] = beta Y[r][o] + alpha sx[r] sw[o] D[r][o] (2D grid avoids 64-bit div and broadcasts sx[r]).
 template <bool BETA_NZ>
 __global__ void towerFp8Epilogue2DK(const float* __restrict__ D, float* __restrict__ Y, const float* __restrict__ sx,
-                                    const float* __restrict__ sw, int o4, float alpha, float beta) {
+                                    const float* __restrict__ sw, int o4, float alpha, float beta)
+#if LF_OWN(0)
+{
   const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
   if (c4 >= o4) return;
   const size_t r = blockIdx.y;
@@ -571,8 +669,13 @@ __global__ void towerFp8Epilogue2DK(const float* __restrict__ D, float* __restri
   }
   reinterpret_cast<float4*>(Y)[idx] = y;
 }
+#else
+;
+#endif
 __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict__ Y, const float* __restrict__ sx,
-                                  const float* __restrict__ sw, size_t rows, int out, float alpha, float beta) {
+                                  const float* __restrict__ sw, size_t rows, int out, float alpha, float beta)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 #if !PLM_ESMC_OPT
   if ((out & 3) == 0) {
@@ -594,6 +697,9 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
   const float y = alpha * __ldg(sx + r) * __ldg(sw + o) * __ldg(D + t);
   Y[t] = beta != 0.f ? beta * Y[t] + y : y;
 }
+#else
+;
+#endif
 #ifndef LF_ESMC_FP8_SWIGLU
 #define LF_ESMC_FP8_SWIGLU 1
 #endif
@@ -602,7 +708,9 @@ __global__ void towerFp8EpilogueK(const float* __restrict__ D, float* __restrict
 // Keep both left-associated f32 scale products, siluF, and the final RN half conversion unchanged.
 __global__ void __launch_bounds__(256, 4)
 towerFp8SwiGluK(const float* __restrict__ D, half* __restrict__ Y, const float* __restrict__ sx,
-                const float* __restrict__ sw, size_t rows, int F, float alpha) {
+                const float* __restrict__ sw, size_t rows, int F, float alpha)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int f4 = F >> 2;
   if (t >= rows * (size_t)f4) return;
@@ -617,6 +725,9 @@ towerFp8SwiGluK(const float* __restrict__ D, half* __restrict__ Y, const float* 
   const __half2 h1 = __floats2half2_rn(siluF(av.z) * bv.z, siluF(av.w) * bv.w);
   reinterpret_cast<uint2*>(Y)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }
+#else
+;
+#endif
 #endif
 inline void runTowerFp8Epilogue(const float* D, float* Y, const float* sx, const float* sw,
                                 size_t rows, int out, float alpha, float beta) {
@@ -643,7 +754,9 @@ layerNormFp8WideK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* 
                   float* __restrict__ sxOut, const float* __restrict__ scale1, const float* __restrict__ offset1,
                   const float* __restrict__ scale2, const float* __restrict__ offset2, float eps,
                   const float* __restrict__ D = nullptr, const float* __restrict__ sxIn = nullptr,
-                  const float* __restrict__ sw = nullptr, float alpha = 1.f) {
+                  const float* __restrict__ sw = nullptr, float alpha = 1.f)
+#if LF_OWN(0)
+{
   __shared__ float red[8];
   constexpr int C = V * 512;
   const size_t row = blockIdx.x;
@@ -725,6 +838,9 @@ layerNormFp8WideK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* 
     yr8[k * 128 + threadIdx.x] = packFp8x4(b[k][0] * invS, b[k][1] * invS, b[k][2] * invS, b[k][3] * invS);
   }
 }
+#else
+;
+#endif
 
 // Fused warp-per-row LayerNorm (+ optional dual shim output, + optional in-place FP8 residual epilogue) +
 // bit-exact half-rounded FP8 quantization for C = MAX_K * 32 (300M: MAX_K=30, 600M: MAX_K=36).
@@ -734,7 +850,9 @@ layerNormFp8RegK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* _
                  float* __restrict__ sxOut, size_t rows, const float* __restrict__ scale1,
                  const float* __restrict__ offset1, const float* __restrict__ scale2,
                  const float* __restrict__ offset2, float eps, const float* __restrict__ D = nullptr,
-                 const float* __restrict__ sxIn = nullptr, const float* __restrict__ sw = nullptr, float alpha = 1.f) {
+                 const float* __restrict__ sxIn = nullptr, const float* __restrict__ sw = nullptr, float alpha = 1.f)
+#if LF_OWN(0)
+{
   constexpr int C = MAX_K * 32;
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -841,12 +959,17 @@ layerNormFp8RegK(float* __restrict__ x, float* __restrict__ y1, __nv_fp8_e4m3* _
   for (int k = 0; k < MAX_K; ++k) yr8[k * 32 + lane] = __nv_fp8_e4m3(xv[k] * invS);
 #endif
 }
+#else
+;
+#endif
 
 // Fused SwiGLU (+ optional raw FC1 FP8 epilogue) + bit-exact half-rounded FP8 quantization, 256 threads/row.
 template <int MAX_V, bool FP8_EPI>
 __global__ void __launch_bounds__(256)
 swigluFp8K(const float* __restrict__ h, __nv_fp8_e4m3* __restrict__ x8, float* __restrict__ sxOut, int F,
-           const float* __restrict__ sxIn = nullptr, const float* __restrict__ sw = nullptr) {
+           const float* __restrict__ sxIn = nullptr, const float* __restrict__ sw = nullptr)
+#if LF_OWN(0)
+{
   __shared__ float red[8];
   const size_t r = blockIdx.x;
   const int f4 = F >> 2;
@@ -910,6 +1033,9 @@ swigluFp8K(const float* __restrict__ h, __nv_fp8_e4m3* __restrict__ x8, float* _
 #endif
   }
 }
+#else
+;
+#endif
 
 struct TowerW8 { const __nv_fp8_e4m3* w; const float* sw; };
 inline std::vector<void*> TOWER_W8_MEM;           // (projections and scales released together)
@@ -1045,13 +1171,18 @@ inline void* towerW8Alloc(size_t bytes) {
   return p;
 }
 #if !PLM_ESMC_OPT
-__global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out) {
+__global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw, int in, int out)
+#if LF_OWN(0)
+{
   int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= out) return;
   float m = 0.f;
   for (int i = 0; i < in; ++i) m = fmaxf(m, fabsf(__half2float(w[(size_t)i * out + o])));
   sw[o] = m > 0.f ? m / 448.f : 1.f;
 }
+#else
+;
+#endif
 #endif
 #if PLM_ESMC_OPT && LF_PLM_ESMC_SLAB_DIRECT
 inline void quantizeInt8ToTowerW8(const signed char* codes, const float* scales32, int in, int out, int g,
@@ -1394,7 +1525,9 @@ inline bool runSwigluFp8(const float* h, __nv_fp8_e4m3* x8, float* sxOut, size_t
 // f16, the general form in f32. Both accumulate PV in f32 and return f16, so rounding differs from SGEMM.
 inline LF_TLS bool ESMC_ONE_CHAIN = false;
 __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ qkv,
-                              half* __restrict__ qkvg, size_t R, int C) {
+                              half* __restrict__ qkvg, size_t R, int C)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= R * (size_t)C) return;
   size_t pos = i / C; int c = (int)(i - pos * C);
@@ -1404,6 +1537,9 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   row[2 * C + c] = satFloat2Half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
   row[3 * C + c] = __float2half(65504.f);
 }
+#else
+;
+#endif
 
 #ifndef LF_ESMC_CHAIN_FLASH
 #define LF_ESMC_CHAIN_FLASH 0
@@ -1444,7 +1580,9 @@ inline std::vector<EsmcChainBatch> esmcChainBatches(const std::vector<int>& seq,
   return batches;
 }
 
-__global__ void esmcHalfToBf16K(const half* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+__global__ void esmcHalfToBf16K(const half* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)src | (uintptr_t)dst) & 7) == 0) {
     size_t n4 = n >> 2;
@@ -1462,6 +1600,9 @@ __global__ void esmcHalfToBf16K(const half* __restrict__ src, __nv_bfloat16* __r
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) dst[i] = __float2bfloat16(__half2float(src[i]));
 }
+#else
+;
+#endif
 
 #if LF_PLM_ESMC_SLAB_DIRECT
 struct EsmcPending {

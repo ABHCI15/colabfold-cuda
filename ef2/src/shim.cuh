@@ -2,11 +2,14 @@
 // embedding, 36 blocks, the last one post the final LayerNorm): single = (sum_k softmax(combine)_k LN(h_k) @
 // projection) @ downproject + bias, then the pair [a*b | a-b] -> 512 -> gelu -> 256 -> 256 -> LN.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "../../plm/esmc.cuh"
 
 // the tower's rows onto the tokens; a token the tower never saw takes the shim at a zero state
 __global__ void scatterRowsK(const float* __restrict__ rows, const int* __restrict__ tokenToRow, const float* __restrict__ zero,
-                             float* __restrict__ out, int T, int C) {
+                             float* __restrict__ out, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)rows | (uintptr_t)zero | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2;
@@ -23,7 +26,12 @@ __global__ void scatterRowsK(const float* __restrict__ rows, const int* __restri
     out[i] = r < 0 ? zero[c] : rows[(size_t)r * C + c];
   }
 }
-__global__ void pairJoinK(const float* __restrict__ s, float* __restrict__ out, int T, int i0, int bi, int C) {   // [bi*T, 2C]
+#else
+;
+#endif
+__global__ void pairJoinK(const float* __restrict__ s, float* __restrict__ out, int T, int i0, int bi, int C)
+#if LF_OWN(0)
+{   // [bi*T, 2C]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)s | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2;
@@ -56,7 +64,12 @@ __global__ void pairJoinK(const float* __restrict__ s, float* __restrict__ out, 
     out[ij * 2 * C + C + c] = a - b;
   }
 }
-__global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -71,6 +84,9 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
   const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) y[i] = geluF(y[i] + b[i % (size_t)C]);
 }
+#else
+;
+#endif
 
 // the language model's pair term for pair rows [i0, i0 + b) (i of [T, T, pair]), from the per-token states
 // s [T, P]: join, the pair MLP, its LayerNorm - in blocks of `bi` rows, the size languageModel uses
@@ -79,7 +95,9 @@ inline int lmPairBlock(int T, int P) { return std::max(1, std::min(T, (int)(((si
 // the [rows, 2P] join and the [rows, P] hidden rows in f32. bf16, not f16: ESM-C 6B's states make join products past
 // f16's 65504 (the f16 form folded 6MRR to NaN on the 6B model and passed ef2/gate.py's 600M). The output, its bias and
 // LayerNorm stay f32.
-__global__ void pairJoinBfK(const float* __restrict__ s, __nv_bfloat16* __restrict__ out, int T, int i0, int bi, int C) {
+__global__ void pairJoinBfK(const float* __restrict__ s, __nv_bfloat16* __restrict__ out, int T, int i0, int bi, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / T), j = (int)(ij % T);
@@ -87,10 +105,18 @@ __global__ void pairJoinBfK(const float* __restrict__ s, __nv_bfloat16* __restri
   out[ij * 2 * C + c] = __float2bfloat16(a * b);
   out[ij * 2 * C + C + c] = __float2bfloat16(a - b);
 }
-__global__ void biasGeluBfK(__nv_bfloat16* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void biasGeluBfK(__nv_bfloat16* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] = __float2bfloat16(geluF(__bfloat162float(y[t]) + __ldg(b + t % C)));
 }
+#else
+;
+#endif
 inline void lmPairRows(const float* s, int T, int P, int i0, int b, float* o) {
   int bi = lmPairBlock(T, P);
   if (FAST) {

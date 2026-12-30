@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
 // checkpoints, as the reference runs them), from cpp/featurise/af2-featurise's features and
 // dev/tools/af2/export_weights.py's weights.
@@ -7,6 +10,7 @@
 //
 // With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
 // against it stage by stage.
+#include "../../af3/src/kshard.h"
 #define LF_TLS thread_local      // every mutable global a thread's own: --multi (see multiMain)
 #define LF_ACC16 1                // the flash, grid output and transition kernels accumulate in f16 (af3/src/flash.cuh)
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
@@ -107,7 +111,9 @@ static std::vector<float> expectation(const std::vector<float>& logits, size_t r
 // per bin - with the logits' two 17 MB downloads, most of the 218 ms between a 261-residue fold's last pass and its
 // result): the PAE expectation and the pair's TM term (confidence.compute_tm's, before its row means), and the distogram's
 // P(< 8 A). Double accumulation in a warp-shuffle tree (2 bins a lane); the exp is the device's.
-__global__ void paeTmPairsK(const float* logits, size_t pairs, float d0, float* pae, double* tm) {
+__global__ void paeTmPairsK(const float* logits, size_t pairs, float d0, float* pae, double* tm)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (r >= pairs) return;
@@ -128,7 +134,12 @@ __global__ void paeTmPairsK(const float* logits, size_t pairs, float d0, float* 
   }
   if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; }
 }
-__global__ void contactPairsK(const float* logits, size_t pairs, float* out) {
+#else
+;
+#endif
+__global__ void contactPairsK(const float* logits, size_t pairs, float* out)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (r >= pairs) return;
@@ -143,10 +154,15 @@ __global__ void contactPairsK(const float* logits, size_t pairs, float* out) {
   }
   if (lane == 0) out[r] = (float)(near / s);
 }
+#else
+;
+#endif
 // Fused symmetriseK + contactPairsK over the upper triangle (i <= j), mirroring to (j, i) since
 // dh[i,j] + dh[j,i] is bit-identical to dh[j,i] + dh[i,j]: eliminates head.dgram (256*L^2 bytes),
 // the symmetriseK pass, and half of all contact softmax work.
-__global__ void contactSymPairsK(const float* __restrict__ dh, int L, float* __restrict__ out) {
+__global__ void contactSymPairsK(const float* __restrict__ dh, int L, float* __restrict__ out)
+#if LF_OWN(0)
+{
   const int i = blockIdx.y;
   const int j = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -167,12 +183,17 @@ __global__ void contactSymPairsK(const float* __restrict__ dh, int L, float* __r
     if (i != j) out[(size_t)j * L + i] = v;
   }
 }
+#else
+;
+#endif
 // AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from - the page's
 // AF2 reads the same (shared/heads/tm-score.js): each pair's softmax against 1 / (1 + c^2 / d0^2) at d0 of its chain
 // pair's tokens (the chain's own on the diagonal, the two chains' summed off it). logits [rows, 64] the pairs r0 + r of
 // the L x L; chainOf the dense chain index (ptm::Layout), d0s [nc][nc]
 __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L, const int* chainOf, int nc,
-                             const float* d0s, double* out) {
+                             const float* d0s, double* out)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -191,11 +212,16 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); t += __shfl_xor_sync(~0u, t, o); }
   if (lane == 0) out[p] = t / s;
 }
+#else
+;
+#endif
 // paeTmPairsK + tmInterfaceK in one warp-cooperative pass over the 64 PAE logits (one load, one max, one expf per bin),
 // preserving exact arithmetic and warp-reduction order so PAE, global TM and interface TM stay bit-identical.
 __global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t rows, size_t r0, int L, float d0,
                                      const int* __restrict__ chainOf, int nc, const float* __restrict__ d0s,
-                                     float* __restrict__ pae, double* __restrict__ tm, double* __restrict__ tmI) {
+                                     float* __restrict__ pae, double* __restrict__ tm, double* __restrict__ tmI)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -222,9 +248,14 @@ __global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t ro
   }
   if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[r] = ti / s; }
 }
+#else
+;
+#endif
 // Per-row FP64 reductions of final tmT [b, L] -> rows [L, 2] (all, inter-chain) and tmI [b, L] -> out [L, nc]
 // for row chunk [i0, i0 + b), eliminating 16*L^2 device VRAM, 16*L^2 D2H copies, and host O(L^2) scoring loops.
-__global__ void tmFinalRowsAtK(const double* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L, int i0) {
+__global__ void tmFinalRowsAtK(const double* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L, int i0)
+#if LF_OWN(0)
+{
   const int il = blockIdx.x, i = i0 + il;
   const int ai = asym[i];
   __shared__ double s[2][256];
@@ -242,8 +273,13 @@ __global__ void tmFinalRowsAtK(const double* __restrict__ tm, const int* __restr
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0]; rows[2 * i + 1] = s[1][0]; }
 }
+#else
+;
+#endif
 __global__ void tmFinalChainRowsAtK(const double* __restrict__ tmI, const int* __restrict__ chainOf, double* __restrict__ out,
-                                    int L, int nc, int i0) {
+                                    int L, int nc, int i0)
+#if LF_OWN(0)
+{
   // (eight chains a sweep over the row, each thread's own sums and then a fixed tree: the same bits every run, where
   // atomics into one shared slot a chain add in whatever order the threads arrive)
   const int il = blockIdx.x;
@@ -266,6 +302,9 @@ __global__ void tmFinalChainRowsAtK(const double* __restrict__ tmI, const int* _
     }
   }
 }
+#else
+;
+#endif
 #ifndef LF_AF2_FUSE_PAE_TM
 #define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
 #endif
@@ -333,7 +372,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
 static inline void distogramChunked(const float* pair, int L, const std::string& path);   // (below)
 static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
-int writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
+static int writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
                      const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
                      const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
                      double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
@@ -435,7 +474,9 @@ int writeConfidences(const std::string& pdb, const float* pair, int L, const flo
 static LF_TLS std::string FRAMES_DIR;
 // a pair's expected PAE and its pTM term (confidence.compute_tm's), from its 64 logits - reduced on the
 // device, because the logits are 64 floats a pair (17 MB a pass at 261 residues) and these are two
-__global__ void paeTmK(const float* logits, size_t pairs, float d0, float* pae, float* tm) {
+__global__ void paeTmK(const float* logits, size_t pairs, float d0, float* pae, float* tm)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (ij >= pairs) return;
@@ -457,12 +498,17 @@ __global__ void paeTmK(const float* logits, size_t pairs, float d0, float* pae, 
   }
   if (lane == 0) { pae[ij] = e / s; tm[ij] = t / s; }
 }
+#else
+;
+#endif
 #ifndef LF_AF2_TAP_OPT
 #define LF_AF2_TAP_OPT 1           // (build.sh af2 --define=LF_AF2_TAP_OPT=0: full paeTmK + host O(L^2) tap TM)
 #endif
 // TM-only variant of paeTmK for tapPass when --frames is off (WARP #8071580364): skips the PAE expectation
 // sum, shuffle, division and 4*L^2 paeF write. Bit-identical tm[ij] to paeTmK.
-__global__ void tmOnlyK(const float* __restrict__ logits, size_t pairs, float d0, float* __restrict__ tm) {
+__global__ void tmOnlyK(const float* __restrict__ logits, size_t pairs, float d0, float* __restrict__ tm)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (ij >= pairs) return;
@@ -483,10 +529,15 @@ __global__ void tmOnlyK(const float* __restrict__ logits, size_t pairs, float d0
   }
   if (lane == 0) tm[ij] = t / s;
 }
+#else
+;
+#endif
 // Per-row FP64 sums of tapPass's float tm[L, L] (KITE #8071595798): outputs [L, 2] = (all-column sum, inter-chain sum),
 // cutting D2H transfer and pinned reservation from 4*L^2 to 16*L bytes. For L <= 8192 and finite TM terms in [2^-16, 2),
 // every binary32 value is an exact multiple of 2^-39 and every partial sum < 2^14, so the FP64 tree sum is bit-exact.
-__global__ void tmTapRowsK(const float* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L) {
+__global__ void tmTapRowsK(const float* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x;
   const int ai = asym[i];
   __shared__ double s[2][256];
@@ -504,8 +555,13 @@ __global__ void tmTapRowsK(const float* __restrict__ tm, const int* __restrict__
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0]; rows[2 * i + 1] = s[1][0]; }
 }
+#else
+;
+#endif
 // P(distance < 8 A) from the symmetrised distogram logits: bins 0..18 (breaks 2.3125 + 0.3125 b)
-__global__ void contact8K(const float* logits, size_t pairs, float* out) {
+__global__ void contact8K(const float* logits, size_t pairs, float* out)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (ij >= pairs) return;
@@ -520,6 +576,9 @@ __global__ void contact8K(const float* logits, size_t pairs, float* out) {
   }
   if (lane == 0) out[ij] = near / s;
 }
+#else
+;
+#endif
 
 // On a card short of room the pair heads never hold [pairs, 64] logits whole: the distogram's contact
 // probabilities a block of rows at a time (a row's symmetrised logit is its own half plus the transposed
@@ -1775,6 +1834,7 @@ static int multiMain(int argc, char** argv) {
   for (int c : codes) if (c) finish(c);
   finish(0);
 }
+#if LF_KSHARD == 0
 int main(int argc, char** argv) {
 #ifdef AF2_DROPOUT_TEST
   if (argc == 2 && !strcmp(argv[1], "--test-dropout")) return af2drop::unitTest();
@@ -1785,3 +1845,4 @@ int main(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
+#endif

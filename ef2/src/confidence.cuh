@@ -8,6 +8,7 @@
 //   pLDDT per atom = E[bin] over [0, 1] of LN(single[token]) @ plddtWeight[slot in token]
 //   PAE = E[bin] over [0, 32] of z @ pae;  pTM / ipTM from the PAE logits (d0 from the live token count)
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include "sampler.cuh"                 // (OutputFeatures)
 #include "../../af3/src/confidence_output.cuh"
@@ -24,7 +25,9 @@
 template<bool Rebuild>
 __global__ void confPairSumK(const __nv_bfloat16* __restrict__ stack,
                              const __nv_bfloat16* __restrict__ residual,
-                             float* __restrict__ zc, size_t n) {
+                             float* __restrict__ zc, size_t n)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (!(n & 1) && !(((uintptr_t)stack | (uintptr_t)residual) & 3) && !((uintptr_t)zc & 7)) {
     if (t >= n / 2) return;
@@ -45,6 +48,9 @@ __global__ void confPairSumK(const __nv_bfloat16* __restrict__ stack,
     zc[i] = __bfloat162float(stack[i]) + __bfloat162float(b);
   }
 }
+#else
+;
+#endif
 #endif
 
 // rebuilt is the rounding workspace iff the residual is already in zc.
@@ -66,12 +72,17 @@ inline void confPairSum(const __nv_bfloat16* stack, const __nv_bfloat16* residua
 }
 
 __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
-                       const float* cols, int T, int C) {
+                       const float* cols, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / T), j = (int)(ij % T);
   z[t] += relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + rows[(size_t)i * C + c] + cols[(size_t)j * C + c];
 }
+#else
+;
+#endif
 // Fused LayerNorm(zTrunk; zNorm) + confZK / confZRowsK for C == 256, a warp per pair row
 template <bool ROUND_SCALE = false>
 __global__ void __launch_bounds__(256, 2)
@@ -79,7 +90,9 @@ confZNorm256K(const float* __restrict__ zIn, float* __restrict__ zOut,
               const float* __restrict__ scale, const float* __restrict__ offset,
               RelIdx rel, Bonds bonds, const float* __restrict__ wBond,
               const float* __restrict__ rows, const float* __restrict__ cols,
-              size_t p0, size_t n, int T, bool z16 = false) {
+              size_t p0, size_t n, int T, bool z16 = false)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= n) return;
   int lane = threadIdx.x & 31;
@@ -134,8 +147,13 @@ confZNorm256K(const float* __restrict__ zIn, float* __restrict__ zOut,
     yr[c] = n + (rp + bond * __ldg(wBond + c) + __ldg(riRow + c) + __ldg(cjRow + c));
   }
 }
+#else
+;
+#endif
 __global__ void outerProductK(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
-                              size_t p0, size_t n, int T, int C) {   // a_i * b_j, rows p0..
+                              size_t p0, size_t n, int T, int C)
+#if LF_OWN(0)
+{   // a_i * b_j, rows p0..
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2;
@@ -156,11 +174,16 @@ __global__ void outerProductK(const float* __restrict__ a, const float* __restri
     out[idx] = a[(size_t)i * C + c] * b[(size_t)j * C + c];
   }
 }
+#else
+;
+#endif
 // a warp a pair: its distance and bucket once (a ballot over the edges), then the row 16 bytes a lane - an
 // element a thread took the distance and walked every edge for each of the C channels (12 ms of a 1,044-token
 // confidence head's 194; C a multiple of 4)
 __global__ void distanceEmbedK(const float* base, float* z, const float* x, const int* rep, const float* edges, int nEdges,
-                               const float* table, int T, int C, __nv_bfloat16* z16Out = nullptr) {
+                               const float* table, int T, int C, __nv_bfloat16* z16Out = nullptr)
+#if LF_OWN(0)
+{
   size_t ij = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; int lane = threadIdx.x & 31;
   if (ij >= (size_t)T * T) return;
   int i = (int)(ij / T), j = (int)(ij % T);
@@ -184,16 +207,26 @@ __global__ void distanceEmbedK(const float* base, float* z, const float* x, cons
     }
   }
 }
+#else
+;
+#endif
 // ...a chunk of pair positions [p0, p0 + n) of z (EF2_Z16's head, which builds its pair a chunk of rows at a time)
 __global__ void confZRowsK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
-                           const float* cols, size_t p0, size_t n, int T, int C) {
+                           const float* cols, size_t p0, size_t n, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * C) return;
   int c = (int)(t % C); size_t ij = p0 + t / C; int i = (int)(ij / T), j = (int)(ij % T);
   z[t] += relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + rows[(size_t)i * C + c] + cols[(size_t)j * C + c];
 }
+#else
+;
+#endif
 __global__ void distanceEmbedRowsK(float* z, const float* x, const int* rep, const float* edges, int nEdges,
-                                   const float* table, size_t p0, size_t n, int T, int C) {
+                                   const float* table, size_t p0, size_t n, int T, int C)
+#if LF_OWN(0)
+{
   size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5; int lane = threadIdx.x & 31;
   if (q >= n) return;
   size_t ij = p0 + q; int i = (int)(ij / T), j = (int)(ij % T);
@@ -206,8 +239,13 @@ __global__ void distanceEmbedRowsK(float* z, const float* x, const int* rep, con
   const float4* tb = reinterpret_cast<const float4*>(table + (size_t)bucket * C);
   for (int c = lane; c < C / 4; c += 32) { float4 v = row[c], w = tb[c]; v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w; row[c] = v; }
 }
+#else
+;
+#endif
 // row-attention pooling: pooled[i] = sum_j softmax_j(score[i, j]) z[i, j]   (a block per row; blockDim.x a multiple of 32)
-__global__ void rowPoolK(const float* __restrict__ z, const float* __restrict__ score, float* __restrict__ pooled, int T, int C) {
+__global__ void rowPoolK(const float* __restrict__ z, const float* __restrict__ score, float* __restrict__ pooled, int T, int C)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   if (T <= 0) {
     for (int c = tid; c < C; c += blockDim.x) pooled[(size_t)i * C + c] = 0.f;
@@ -300,10 +338,15 @@ __global__ void rowPoolK(const float* __restrict__ z, const float* __restrict__ 
     }
   }
 }
+#else
+;
+#endif
 // per atom: logits over bins from its slot's table, then the expectation over [0, 1]
 __global__ void plddtAtomK(const float* __restrict__ s, const int* __restrict__ atomToToken,
                            const int* __restrict__ slot, const float* __restrict__ table,
-                           float* __restrict__ plddt, int A, int C, int bins) {
+                           float* __restrict__ plddt, int A, int C, int bins)
+#if LF_OWN(0)
+{
   int a = blockIdx.x, tid = threadIdx.x;
   __shared__ float shS[512];
   __shared__ float logit[64];
@@ -351,11 +394,16 @@ __global__ void plddtAtomK(const float* __restrict__ s, const int* __restrict__ 
     plddt[a] = e / tot;
   }
 }
+#else
+;
+#endif
 
 // PAE and the pTM terms from the logits, a thread a pair: pae = sum p_b centre_b, tm = sum p_b / (1 + (centre_b / d0)^2);
 // then a block a row: the row's mean tm over every column and over the other chains' columns (double)
 __global__ void paeK(const float* __restrict__ logits, float* __restrict__ pae, float* __restrict__ tm,
-                     size_t P, int bins, double width, double d0) {
+                     size_t P, int bins, double width, double d0)
+#if LF_OWN(0)
+{
   __shared__ double shCentre[64], shDenom[64];
   if (bins <= 64 && threadIdx.x < bins) {
     int b = threadIdx.x;
@@ -398,7 +446,12 @@ __global__ void paeK(const float* __restrict__ logits, float* __restrict__ pae, 
   }
   pae[ij] = (float)(mean / tot); tm[ij] = (float)(t / tot);
 }
-__global__ void tmRowsK(const float* tm, const int* asym, double* rows, int T) {   // rows [T][2]: mean, inter-chain mean
+#else
+;
+#endif
+__global__ void tmRowsK(const float* tm, const int* asym, double* rows, int T)
+#if LF_OWN(0)
+{   // rows [T][2]: mean, inter-chain mean
   int i = blockIdx.x;
   __shared__ double s[2][256], c[256];
   double sum = 0, isum = 0, icnt = 0;
@@ -414,8 +467,13 @@ __global__ void tmRowsK(const float* tm, const int* asym, double* rows, int T) {
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
 }
+#else
+;
+#endif
 // tmRowsK's, rows [i0, i0 + gridDim.x) of a chunk tm holding those rows alone
-__global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T, int i0) {
+__global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T, int i0)
+#if LF_OWN(0)
+{
   const int il = blockIdx.x, i = i0 + il;
   __shared__ double s[2][256], c[256];
   double sum = 0, isum = 0, icnt = 0;
@@ -431,11 +489,16 @@ __global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T,
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
 }
+#else
+;
+#endif
 // AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from: each pair's
 // softmax against its chain pair's table (ptm::tables, d0 from the pair's own chains). logits [rows, bins] the pairs
 // r0 + r of the T x T; chainOf the dense chain index (ptm::Layout). ESMFold2's own pTM / ipTM stay on the global term
 __global__ void tmInterfaceK(const float* logits, float* out, size_t rows, size_t r0, int T, int bins, const int* chainOf,
-                             int nc, const float* tables) {
+                             int nc, const float* tables)
+#if LF_OWN(0)
+{
   const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   const size_t p = r0 + r;
@@ -449,11 +512,16 @@ __global__ void tmInterfaceK(const float* logits, float* out, size_t rows, size_
   for (int k = 0; k < bins; ++k) { const double e = exp((double)l[k] - mx); total += e; w += e * t[k]; }
   out[r] = (float)(w / total);
 }
+#else
+;
+#endif
 // paeK + tmInterfaceK in one pass over the logits (one max and one 64-bin exp per pair), preserving separate
 // double global weights and float interface tables so both outputs stay bit-identical to the separate kernels.
 __global__ void paeInterfaceK(const float* __restrict__ logits, float* __restrict__ pae, float* __restrict__ tm,
                               float* __restrict__ tmI, size_t P, size_t r0, int T, int bins, double width, double d0,
-                              const int* __restrict__ chainOf, int nc, const float* __restrict__ tables) {
+                              const int* __restrict__ chainOf, int nc, const float* __restrict__ tables)
+#if LF_OWN(0)
+{
   __shared__ double shCentre[64], shDenom[64];
   if (bins <= 64 && threadIdx.x < bins) {
     int b = threadIdx.x;
@@ -508,6 +576,9 @@ __global__ void paeInterfaceK(const float* __restrict__ logits, float* __restric
   pae[ij] = (float)(mean / tot); tm[ij] = (float)(t / tot);
   tmI[ij] = itab ? (float)(ti / tot) : 0.f;
 }
+#else
+;
+#endif
 // the interface term's device inputs for these tokens' chains: the dense chain index of each and the tables
 struct InterfaceTm { ptm::Layout L; int* chainOf = nullptr; float* tables = nullptr; };
 inline InterfaceTm interfaceTm(const std::vector<int>& asym, int bins, double width) {
@@ -521,7 +592,9 @@ inline InterfaceTm interfaceTm(const std::vector<int>& asym, int bins, double wi
 }
 // each anchor row's TM terms summed per chain - out [i0 + row][nc] - which is all the chain-level pTM and ipTM read:
 // T x nc numbers where the matrix is T x T, so the sharded head can all-gather them at any size (rows: block's rows)
-__global__ void tmChainRowsK(const float* tm, const int* chainOf, double* out, int T, int nc, int i0) {
+__global__ void tmChainRowsK(const float* tm, const int* chainOf, double* out, int T, int nc, int i0)
+#if LF_OWN(0)
+{
   extern __shared__ double acc[];
   const int r = blockIdx.x;
   for (int k = threadIdx.x; k < nc; k += blockDim.x) acc[k] = 0;
@@ -530,6 +603,9 @@ __global__ void tmChainRowsK(const float* tm, const int* chainOf, double* out, i
   __syncthreads();
   for (int k = threadIdx.x; k < nc; k += blockDim.x) out[(size_t)(i0 + r) * nc + k] = acc[k];
 }
+#else
+;
+#endif
 // `tmChainRows`: [T][chains] - each anchor's TM terms summed over each chain (tmChainRowsK), which every chain-level pTM
 // and ipTM is a max-of-means over. `atomToken`/`atomMask`: for each chain's mean pLDDT
 struct Confidence { std::vector<float> plddtAtom, plddtToken, pae, atomMask, pairChainsIptm; std::vector<double> tmChainRows; std::vector<int> atomToken; double ptm, iptm, meanPlddt; };

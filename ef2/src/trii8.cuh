@@ -35,7 +35,7 @@ __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : C <= 384 ? 3 : 2)  
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C)
-#if LF_OWN(2)
+#if LF_OWN(4)
 {
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;

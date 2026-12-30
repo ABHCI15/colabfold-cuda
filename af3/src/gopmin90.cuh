@@ -15,7 +15,7 @@ template <int O, bool GROUPED>
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
     const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
@@ -254,7 +254,7 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
      const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
      uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
      int S, int Sp, int n, float scale8)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
   constexpr int NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
@@ -393,7 +393,7 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
           uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
           int S, int Sp, int n, float scale8,
           half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
   constexpr int BT = 4, RS = 128, NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16, TSTR = RS + 16;
   constexpr int NST = LN_GIVEN ? 2 : 1;

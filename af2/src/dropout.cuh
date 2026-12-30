@@ -2,6 +2,7 @@
 // The mask covers just residue x channel. Only ending-node attention shares
 // over axis 1; the other updates share over axis 0 (including template MSA rows).
 #pragma once
+#include "../../af3/src/kshard.h"
 
 namespace af2drop {
 
@@ -19,7 +20,9 @@ template<class T> inline float scale(Site site) {
 // Philox4x32-10, as in omm/src/integrate.cuh. No global generator or mutable
 // cursor: skip an empty MSA, warm up, or change another stack's size and the
 // same logical site still draws the same mask.
-__global__ void drawK(unsigned char* masks, unsigned seed, int pass, Stack stack, int L, int pairC, int msaC) {
+__global__ void drawK(unsigned char* masks, unsigned seed, int pass, Stack stack, int L, int pairC, int msaC)
+#if LF_OWN(0)
+{
   unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   unsigned stride = L * (4 * pairC + msaC);
   if (i >= stride) return;
@@ -37,6 +40,9 @@ __global__ void drawK(unsigned char* masks, unsigned seed, int pass, Stack stack
   *reinterpret_cast<uchar4*>(masks + (size_t)blockIdx.y * stride + i) =
     make_uchar4(ctr.x >= cut, ctr.y >= cut, ctr.z >= cut, ctr.w >= cut);
 }
+#else
+;
+#endif
 
 struct Masks {
   unsigned char* data = nullptr;
@@ -56,7 +62,9 @@ struct Masks {
 template<class T> struct alignas(4 * sizeof(T)) Four { T v[4]; };
 
 template<class T>
-__global__ void addK(T* x, const T* update, const unsigned char* keep, size_t n, int L, int C, bool ending, float scale, bool fast) {
+__global__ void addK(T* x, const T* update, const unsigned char* keep, size_t n, int L, int C, bool ending, float scale, bool fast)
+#if LF_OWN(0)
+{
   size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i >= n) return;
   size_t k = ending ? i / (L * C) * C + i % C : i % (L * C);
@@ -76,6 +84,9 @@ __global__ void addK(T* x, const T* update, const unsigned char* keep, size_t n,
   }
   *reinterpret_cast<Four<T>*>(x + i) = a;
 }
+#else
+;
+#endif
 
 // The fused projections (including biases and gates) normally accumulate
 // directly into x. With dropout, accumulate into zero, then add only the

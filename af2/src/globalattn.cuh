@@ -24,7 +24,10 @@ template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__ msa, const float* __restrict__ mask,
     const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wk, const half* __restrict__ wv,
     const half* __restrict__ wg, const float* __restrict__ gb, float* __restrict__ kv, half* __restrict__ gate,
-    float* __restrict__ qsum, float* __restrict__ msum, int L, int N, int rowsPerBlock) {
+    float* __restrict__ qsum, float* __restrict__ msum, int L, int N, int rowsPerBlock)
+#include "../../af3/src/kshard.h"
+#if LF_OWN(0)
+{
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   constexpr int LDW = NIN + 8, LDX = C + 8;
   // Volta's m8n8k4 wants its B operand as four CONTIGUOUS k of one output column. This kernel fills its weight stage
@@ -200,11 +203,16 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
     msum[b0 + t] = a;
   }
 }
+#else
+;
+#endif
 
 // q[b][h*D + d] = (qsum[b] / (msum[b] + 1e-10)) Wq / sqrt(D); Wq [C][H*D] f32. A block (C threads) a column; qsum,
 // msum the row blocks' slabs ([Y][L*C + L]), summed in order
 __global__ void __launch_bounds__(64) gaQueryK(const float* __restrict__ part, int L, int Y,
-    const float* __restrict__ wq, float* __restrict__ q) {
+    const float* __restrict__ wq, float* __restrict__ q)
+#if LF_OWN(0)
+{
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   __shared__ float qa[C];
   const int b = blockIdx.x, t = threadIdx.x;
@@ -217,10 +225,15 @@ __global__ void __launch_bounds__(64) gaQueryK(const float* __restrict__ part, i
   for (int c = 0; c < C; ++c) a += qa[c] * wq[(size_t)c * H * D + t];
   q[(size_t)b * H * D + t] = a / sqrtf((float)D);
 }
+#else
+;
+#endif
 
 // a block a column: avg[b][h][d] = sum_s softmax_s(q[b][h] . k[b][s] + 1e9 (mask - 1)) v[b][s][d]
 __global__ void __launch_bounds__(256) gaAttnK(const float* __restrict__ kv, const float* __restrict__ mask,
-    const float* __restrict__ qg, float* __restrict__ avg, int L, int N) {
+    const float* __restrict__ qg, float* __restrict__ avg, int L, int N)
+#if LF_OWN(0)
+{
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   __shared__ float qh[H * D];
   __shared__ float part[8][H][D + 2];
@@ -292,11 +305,16 @@ __global__ void __launch_bounds__(256) gaAttnK(const float* __restrict__ kv, con
     avg[(size_t)b * H * D + threadIdx.x] = A / Ls;
   }
 }
+#else
+;
+#endif
 
 // msa[s][b] += (gate[s][b] * avg[b]) Wo + bo; Wo [H*D][C] f16. One block a 16-column group and a run of rows
 template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__ gate, const float* __restrict__ avg,
-    const half* __restrict__ wo, const float* __restrict__ bo, float* __restrict__ msa, int L, int N, int rowsPerBlock) {
+    const half* __restrict__ wo, const float* __restrict__ bo, float* __restrict__ msa, int L, int N, int rowsPerBlock)
+#if LF_OWN(0)
+{
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   constexpr int K = H * D, LDW = C + 8, LDX = K + 8;
   // as in gaInK: the stage is filled here, so the layout is decided here too - no host prepack, no flag, and no way
@@ -427,6 +445,9 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     }
   }
 }
+#else
+;
+#endif
 
 // the whole of it: msa [N][L][64] += MSAColumnGlobalAttention(msa); A the module's weight prefix
 inline void globalAttentionFused(float* msa, const float* msaMask, int L, int N, const std::string& A, int blk) {
@@ -474,7 +495,9 @@ inline void lnQkvg64(const float* x, const float* lnS, const float* lnO, const h
 }
 template <int WARPS, bool PAD16 = false>
 __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restrict__ x, const half* __restrict__ wo,
-    const float* __restrict__ bo, float* __restrict__ y, size_t rows) {
+    const float* __restrict__ bo, float* __restrict__ y, size_t rows)
+#if LF_OWN(0)
+{
   constexpr int K = 64, C = 64, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
@@ -541,6 +564,9 @@ __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restri
     }
   }
 }
+#else
+;
+#endif
 template <bool PAD16 = false>
 inline void projAdd64(const half* x, const half* wo, const float* bo, float* y, size_t rows) {
   constexpr int WARPS = 4;

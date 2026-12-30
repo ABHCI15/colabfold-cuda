@@ -155,7 +155,7 @@ atomQkvLn80K(float* __restrict__ act, const half* __restrict__ prevY, const floa
              const half* __restrict__ wQkv,
              half* __restrict__ qg, half* __restrict__ kv,
              int A, int q1)
-#if LF_OWN(3)
+#if LF_OWN(1)
 {
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
@@ -330,7 +330,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
              const float* __restrict__ tg, const float* __restrict__ postMask,
              half* __restrict__ act16Out,
              int A, int q1, int I, int roundOut)
-#if LF_OWN(4)
+#if LF_OWN(1)
 {
   static_assert(!(SACT && NO_RES), "SACT only for !NO_RES");
   constexpr int NC = UP ? 16 : 32;
@@ -870,7 +870,7 @@ __device__ __forceinline__ void sampleRows(int warp, int q0, int q1, int c4,
 template <bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(320, fitBlocks(2, QKV_W10_SMEM))
 atomQkvW10K(const QkvW10Args p)
-#if LF_OWN(3)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
   extern __shared__ __align__(16) uint8_t smem[];
@@ -1083,7 +1083,7 @@ struct FqW10Args {
 template <bool SACT, bool UP, bool FUSE_QKV, bool CHAINED>
 __global__ void __launch_bounds__(320, fitBlocks(2, ffnW10Smem<SACT>()))
 atomFfnW10K(const FqW10Args p)
-#if LF_OWN(1)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
   if constexpr (UP && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 890)) {

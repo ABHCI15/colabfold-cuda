@@ -5,6 +5,7 @@
 // eliminating the chunked cuBLASLt FP8 GEMMs and the [rows, 1024] intermediate e4m3 buffer traffic on Hopper.
 // Keeps msatr90::msaTrans90K (16-bit) untouched. Off: --define=LF_AF2_MSATR90_FP8=0.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -197,15 +198,22 @@ MTF8_DEVI void quantHalf(uint32_t (&hf)[2][4], const float (&a)[32], const float
 }
 #endif
 
-__global__ void permE8W2K(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int K) {
+__global__ void permE8W2K(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int K)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= N * K) return;
   const int n = i / K, k = i % K;
   const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
   dst[i] = src[n * K + ch];
 }
+#else
+;
+#endif
 
-__global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_MSATR90F8_DEV
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -519,6 +527,9 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90Fp8K(const __grid_constant_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #ifndef MSATR90F8_NO_HOST
 inline bool on() { static const bool h = LF_AF2_MSATR90_FP8 && hopperKernels(); return h; }

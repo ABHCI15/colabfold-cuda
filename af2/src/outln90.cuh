@@ -6,6 +6,7 @@
 // Total SMEM = 231,552 B <= 232,448 B. Preserves exact BF16/FP32 outLnK math; keeps outLn16K, Drop, VG, TI=half, T4,
 // and non-Hopper GPUs untouched. Off: --define=LF_AF2_OUTLN90=0.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -170,7 +171,9 @@ OL90_DEVI void gemmChain(float (&acc)[128], uint64_t da, uint64_t db) {
 }
 #endif
 
-__global__ void transposeBf16_256K(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst) {
+__global__ void transposeBf16_256K(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst)
+#if LF_OWN(0)
+{
   __shared__ __nv_bfloat16 tile[32][33];
   const int k0 = blockIdx.y * 32, n0 = blockIdx.x * 32;
 #pragma unroll
@@ -179,9 +182,14 @@ __global__ void transposeBf16_256K(const __nv_bfloat16* __restrict__ src, __nv_b
 #pragma unroll
   for (int y = threadIdx.y; y < 32; y += 8) dst[(n0 + y) * C + (k0 + threadIdx.x)] = tile[threadIdx.x][y];
 }
+#else
+;
+#endif
 
 template <class TO, int TRANS_MODE = 0>
-__global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Params<TO> p) {
+__global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Params<TO> p)
+#if LF_OWN(1)
+{
 #if LF_OUTLN90_DEV
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem;
@@ -399,6 +407,9 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #ifndef OUTLN90_NO_HOST
 inline bool on() { static const bool h = LF_AF2_OUTLN90 && hopperKernels(); return h; }

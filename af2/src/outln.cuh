@@ -14,6 +14,7 @@
 // there) the kernel was 0.9% behind cuBLAS's GEMM plus the LN pass over 5CAJ's fold, and at 32 rows 3% behind. Ampere:
 // 101.8 -> 93.4 ms over the fold's 384 calls against the f32-staged form (three blocks an SM), byte-identical.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "dropout.cuh"
 constexpr float OLN_F8_SCALE = 16.f;      // (= f8m::XN_SCALE, fp8msa.cuh, which includes nothing of this file)
 namespace oln {
@@ -47,7 +48,9 @@ __device__ __forceinline__ void mma16816bf(float* d, const uint32_t* a, uint32_t
 template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
-    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask) {
+    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask)
+#if LF_OWN(5)
+{
   using namespace oln;
   constexpr bool BF = std::is_same_v<M, __nv_bfloat16>;
   constexpr bool BFI = std::is_same_v<TI, __nv_bfloat16>;
@@ -195,10 +198,15 @@ __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, 
     else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
+#else
+;
+#endif
 template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, const TI* __restrict__ W,
     const float* __restrict__ bias, M* __restrict__ msa, const float* __restrict__ lnS,
-    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask) {
+    const float* __restrict__ lnO, TO* __restrict__ xn, size_t rows, oln::RowMask mask)
+#if LF_OWN(4)
+{
   using namespace oln;
   constexpr int R16 = 16, NTH16 = 128;
   constexpr size_t STG16 = (size_t)R16 * LDA * 2 + (size_t)KC * LDW * 2;
@@ -335,6 +343,9 @@ __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, con
     else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
+#else
+;
+#endif
 #include "outln90.cuh"
 template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,

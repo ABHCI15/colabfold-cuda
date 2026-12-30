@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I)
-#if LF_OWN(3)
+#if LF_OWN(4)
 {
   constexpr int RW = 16 * MT, R = RW * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
@@ -440,7 +440,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const T2* __restrict__ t2,
     float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}, int K = C,
     bool m8tile = false)
-#if LF_OWN(1)
+#if LF_OWN(3)
 {   // ob: AF2's output bias; K: live output columns (LIVE only, else C); m8tile: Woutt is laid [col][k] by tileRowsM8
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
@@ -1115,7 +1115,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     , unsigned* __restrict__ pvOvf = nullptr
 #endif
     )
-#if LF_OWN(3)
+#if LF_OWN(5)
 {   // m8tile: Wt is [col][k]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
@@ -1505,7 +1505,7 @@ triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs,
     const float* __restrict__ bias)
-#if LF_OWN(5)
+#if LF_OWN(2)
 {
   constexpr int NC = 16, CH = NC / 2, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
   constexpr size_t STAGE = (size_t)2 * C * LDW * 2, XB = (size_t)R * LDX * 2, TB = (size_t)2 * CH * LDT * sizeof(TA);

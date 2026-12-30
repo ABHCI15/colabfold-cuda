@@ -6,6 +6,7 @@
 // during Phase 1C. Eliminates the full L*L*C BF16 pair HBM read of incoming tri.in + 1 launch/block.
 // Requires LF_TOUTW16_TIN16=1 (default 0).
 #pragma once
+#include "kshard.h"
 
 #if LF_TOUTW16_TIN16
 
@@ -183,7 +184,9 @@ __device__ __forceinline__ void store16H_3d(const PlaneParams& p, const uint32_t
 #endif
 
 template <int C, bool CL2>
-__global__ void __launch_bounds__(384, 1) toutTinW90F16K(const __grid_constant__ ToutTin16Params p) {
+__global__ void __launch_bounds__(384, 1) toutTinW90F16K(const __grid_constant__ ToutTin16Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayTT16<C>;
@@ -675,6 +678,9 @@ __global__ void __launch_bounds__(384, 1) toutTinW90F16K(const __grid_constant__
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int C>
 inline void launchToutTin16(const __nv_bfloat16* prod, const float* gammaOut, const float* betaOut,

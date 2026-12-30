@@ -866,7 +866,7 @@ inline void shortBias200(const Params& p, unsigned blocks) {
 // OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
 template <int LAST, int EXP_FMA = 0>
 __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
 #if LF_FL90
   constexpr int D = 16, NST = 4, QSLOTS = 2;
@@ -1176,7 +1176,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 #endif
 template <int LAST, int EXP_FMA = 0>
 __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_FL90
   constexpr int D = 16, NST = 3;

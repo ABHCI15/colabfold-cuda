@@ -3,6 +3,7 @@
 // W[c, e, channel]. Round to half before the bias and count correction just
 // like the separate projection. Never materialize [i, j, c, e] or the update.
 #pragma once
+#include "../../af3/src/kshard.h"
 namespace opm90 {
 struct Params {
   CUtensorMap x, w, z, dst;
@@ -38,7 +39,9 @@ __device__ __forceinline__ void mma(float (&d)[128], uint64_t a, uint64_t b) {
 // Two i rows x 64 j positions x 256 output channels. At each step TMA
 // gathers 32 adjacent halves per j directly from P[i, c, j, e] for one c.
 constexpr int SLOT = 24576, ST = 6, SMEM = ST * SLOT + 65536 + 256;
-__global__ void __launch_bounds__(384, 1) project(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) project(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   using namespace tri90;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -142,6 +145,9 @@ __global__ void __launch_bounds__(384, 1) project(const __grid_constant__ Params
   }
 #endif
 }
+#else
+;
+#endif
 inline void run(const half* x, const half* w, void* pair, const float* bias, const float* count, int bi, int t, float scale, void* base = nullptr) {
   using tc5a::map3;
   Params p{};

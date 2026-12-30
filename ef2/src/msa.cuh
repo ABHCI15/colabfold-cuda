@@ -11,6 +11,7 @@
 // each pass encodes its own row draw (msaDraw, pass) under one column mask a fold; within msaMaxDepth rows every
 // draw is the whole alignment and pass 0's encoding serves them all. Layout [row][token][channel] (af3's), which no einsum here minds.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include <map>
 #include <random>
@@ -20,7 +21,9 @@ inline bool hasMsaEncoder() { return M.has("meta/msaBlocks") && M.meta("meta/msa
 // one-hot rows of the embedding where the column is live, the two deletion features always (biohub masks only
 // the one-hot: "bias-free MSAEncoder.embed requires zeroed padding"), plus the projected s_inputs
 __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mask, const float* E, const float* fromInputs,
-                             float* m, size_t count, int T, int C) {
+                             float* m, size_t count, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C) return;
   int c = (int)(t % C); size_t row = t / C; int token = (int)(row % T);
@@ -30,18 +33,28 @@ __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mas
   v += 1.57079632679489662f * atanf(d / 3.f) * E[(size_t)34 * C + c];
   m[t] = v + fromInputs[(size_t)token * C + c];
 }
+#else
+;
+#endif
 // x [rows][a | b] (2H) times the row's mask, split into a [rows][H] and b [rows][H]
-__global__ void opmSplitK(const float* x, const float* mask, float* a, float* b, size_t rows, int Hh) {
+__global__ void opmSplitK(const float* x, const float* mask, float* a, float* b, size_t rows, int Hh)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * Hh) return;
   size_t r = t / Hh; int c = (int)(t % Hh); float k = mask[r];
   a[t] = x[r * 2 * Hh + c] * k; b[t] = x[r * 2 * Hh + Hh + c] * k;
 }
+#else
+;
+#endif
 // the projection's f32 rows [a | b] masked and rounded to f16, 16 bytes in a thread (Hh a multiple of 4). (The projection
 // writes f32, not f16: a process's first f16-output cuBLASLt GEMM loads that kernel family - 126 ms of a cold A100 fold,
 // more than the whole encoder saves; its f16-in, f32-out kernels are already resident)
 __global__ void opmSplitFHV(const float* __restrict__ x, const float* __restrict__ mask,
-                            half* __restrict__ a, half* __restrict__ b, size_t rows, int Hh) {
+                            half* __restrict__ a, half* __restrict__ b, size_t rows, int Hh)
+#if LF_OWN(0)
+{
   const unsigned H4 = (unsigned)Hh >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * H4) return;
@@ -54,15 +67,25 @@ __global__ void opmSplitFHV(const float* __restrict__ x, const float* __restrict
   reinterpret_cast<uint2*>(a)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1));
   reinterpret_cast<uint2*>(b)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&b0), *reinterpret_cast<const unsigned*>(&b1));
 }
+#else
+;
+#endif
 // P [(i, c)][(j, e)] -> Pp [(i, j)][(c, e)]
-__global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh) {
+__global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * Hh * Hh) return;
   int e = (int)(t % Hh); size_t r = t / Hh; int c = (int)(r % Hh); r /= Hh; int j = (int)(r % T); int i = (int)(r / T);
   Pp[t] = P[(((size_t)i * Hh + c) * T + j) * Hh + e];
 }
+#else
+;
+#endif
 // ...into f16 (the default path's output projection reads it as f16 operands: half the bytes written)
-__global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh) {
+__global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh)
+#if LF_OWN(0)
+{
   const unsigned H4 = (unsigned)Hh >> 2;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)bi * T * Hh * H4) return;
@@ -71,16 +94,26 @@ __global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ 
   const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
   reinterpret_cast<uint2*>(Pp)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }
+#else
+;
+#endif
 // pair[(i0 + i) j] += (X * scale + b) / max(count, 1)
-__global__ void opmAddClampedK(float* pair, const float* X, const float* b, const float* count, int i0, int bi, int T, int C, float scale = 1.f) {
+__global__ void opmAddClampedK(float* pair, const float* X, const float* b, const float* count, int i0, int bi, int T, int C, float scale = 1.f)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
   int c = (int)(t % C); size_t ij = t / C;
   size_t at = (size_t)i0 * T + ij;
   pair[at * C + c] += (X[t] * scale + b[c]) / fmaxf(count[at], 1.f);
 }
+#else
+;
+#endif
 __global__ void opmAddClampedV(float* __restrict__ pair, const float* __restrict__ X, const float* __restrict__ b,
-                               const float* __restrict__ count, int i0, int bi, int T, int C, float scale) {
+                               const float* __restrict__ count, int i0, int bi, int T, int C, float scale)
+#if LF_OWN(0)
+{
   const unsigned C4 = (unsigned)C >> 2;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)bi * T * C4) return;
@@ -94,6 +127,9 @@ __global__ void opmAddClampedV(float* __restrict__ pair, const float* __restrict
   pv.z += (xv.z * scale + bv.z) * inv; pv.w += (xv.w * scale + bv.w) * inv;
   reinterpret_cast<float4*>(pair)[at * C4 + c4] = pv;
 }
+#else
+;
+#endif
 #ifndef LF_EF2_MSA16
 #define LF_EF2_MSA16 1
 #endif
@@ -159,7 +195,9 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
 }
 // w[h][i][j] = softmax over j of flat[(i j)][h] (every token is real: no mask)
 // (Tr: the rows i held - a share of them on several GPUs, flat and w those rows alone; 0 for all T)
-__global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int Tr = 0) {
+__global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int Tr = 0)
+#if LF_OWN(0)
+{
   const int Rn = Tr ? Tr : T;
   size_t rowId = blockIdx.x; int h = (int)(rowId / Rn), i = (int)(rowId % Rn);
   float* out = w + rowId * T;
@@ -183,6 +221,9 @@ __global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int T
   float inv = 1.f / red[0];
   for (int j = threadIdx.x; j < T; j += blockDim.x) out[j] *= inv;
 }
+#else
+;
+#endif
 
 #ifndef LF_MSAP_PWA_SOFTMAX_H
 #define LF_MSAP_PWA_SOFTMAX_H 1
@@ -192,7 +233,9 @@ __global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int T
 // Keep the 128-thread stride, both reduction trees, and the f32 rounding before f16.
 template <int K>
 __global__ void __launch_bounds__(128)
-pwaSoftmaxHK(const float* flat, half* wh, int T, int Tp, int heads) {
+pwaSoftmaxHK(const float* flat, half* wh, int T, int Tp, int heads)
+#if LF_OWN(0)
+{
   size_t rowId = blockIdx.x; int h = (int)(rowId / T), i = (int)(rowId % T);
   half* out = wh + rowId * Tp;
   __shared__ float red[32];
@@ -228,6 +271,9 @@ pwaSoftmaxHK(const float* flat, half* wh, int T, int Tp, int heads) {
   }
   for (int j = T + threadIdx.x; j < Tp; j += 128) out[j] = __float2half(0.f);
 }
+#else
+;
+#endif
 // Bounded register use; larger rows retain the streaming baseline. Only grid.x is used.
 inline bool pwaSoftmaxH(const float* flat, half* wh, int T, int Tp, int heads) {
   if (T <= 0 || T > 4096 || Tp < T || heads <= 0 || (size_t)heads * T > 2147483647u) return false;
@@ -241,27 +287,39 @@ inline bool pwaSoftmaxH(const float* flat, half* wh, int T, int Tp, int heads) {
 #endif
 // v [s][j][h d + e] -> [h][j][s][e]
 template <class TI, class TO>
-__global__ void pwaToHeadsK(const TI* v, TO* out, int S, int T, int heads, int d) {
+__global__ void pwaToHeadsK(const TI* v, TO* out, int S, int T, int heads, int d)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * heads * d) return;
   int e = (int)(t % d); size_t r = t / d; int s = (int)(r % S); r /= S; int j = (int)(r % T); int h = (int)(r / T);
   out[t] = v[((size_t)s * T + j) * heads * d + h * d + e];
 }
+#else
+;
+#endif
 // o [h][i][s][e] -> [s][i][h d + e], times sigmoid(gate)
 __device__ __forceinline__ float pwaF(float x) { return x; }
 __device__ __forceinline__ float pwaF(half x) { return __half2float(x); }
 __device__ __forceinline__ void pwaPut(float* p, float v) { *p = v; }
 __device__ __forceinline__ void pwaPut(half* p, float v) { *p = __float2half(v); }
 template <class TV>
-__global__ void pwaFromHeadsK(const TV* o, const TV* gate, TV* out, int S, int T, int heads, int d) {
+__global__ void pwaFromHeadsK(const TV* o, const TV* gate, TV* out, int S, int T, int heads, int d)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * heads * d) return;
   int c = (int)(t % (heads * d)); size_t si = t / (heads * d); int i = (int)(si % T), s = (int)(si / T);
   int h = c / d, e = c % d;
   pwaPut(out + t, pwaF(o[(((size_t)h * T + i) * S + s) * d + e]) / (1.f + expf(-pwaF(gate[t]))));
 }
+#else
+;
+#endif
 // Vectorized f16 pwaToHeads (16B/thread, d % 8 == 0, pads j in [T, Tp) with 0 for aligned batched GEMM)
-__global__ void pwaToHeadsHV(const float* __restrict__ v, half* __restrict__ out, int S, int T, int Tp, int heads, int d) {
+__global__ void pwaToHeadsHV(const float* __restrict__ v, half* __restrict__ out, int S, int T, int Tp, int heads, int d)
+#if LF_OWN(0)
+{
   const unsigned d8 = (unsigned)d >> 3;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * Tp * S * d8) return;
@@ -277,9 +335,14 @@ __global__ void pwaToHeadsHV(const float* __restrict__ v, half* __restrict__ out
   }
   reinterpret_cast<uint4*>(out)[t] = r16;
 }
+#else
+;
+#endif
 // Vectorized f16 pwaFromHeads (16B/thread, d % 8 == 0): o[h][i][s][e] * sigmoid(gate[s][i][h*d+e]) -> out[s][i][h*d+e]
 __global__ void pwaFromHeadsHV(const float* __restrict__ o, const float* __restrict__ gate, half* __restrict__ out,
-                               int S, int T, int heads, int d) {
+                               int S, int T, int heads, int d)
+#if LF_OWN(0)
+{
   const unsigned d8 = (unsigned)d >> 3, wd8 = (unsigned)heads * d8;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * wd8) return;
@@ -298,6 +361,9 @@ __global__ void pwaFromHeadsHV(const float* __restrict__ o, const float* __restr
   }
   reinterpret_cast<uint4*>(out)[t] = rv;
 }
+#else
+;
+#endif
 __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN);
 inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn) {
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
@@ -380,12 +446,17 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
 // rounded to f16 for the per-head GEMM, the output projection accumulated straight into the f32 rows
 // [heads][T][T] f32 -> [heads][T][Tp] f16, the rows padded to a multiple of 8 with zeros: at an odd T (1,023) the
 // per-head GEMM's leading dimension took cuBLAS onto an unaligned sm_75 kernel, 571 of 1,175 ms (2,048 x 1,023)
-__global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN) {
+__global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rowsN * Tp) return;
   size_t r = t / Tp; int j = (int)(t % Tp);
   wh[t] = j < T ? __float2half(w[r * T + j]) : __float2half(0.f);
 }
+#else
+;
+#endif
 // pair16: the pair's buffer holds bf16 (MSA Pairformer's PAIR_BF16; 256 channels)
 // The per-head weighted sum and its gate in one kernel (msaPairWeightedAveragingFast): for each head h,
 //   v[s][i][h d + e] = sigmoid(gate[s][i][h d + e]) sum_j w_h[i][j] vals[s][j][h d + e]
@@ -404,7 +475,9 @@ __device__ __forceinline__ int phB(int r, int c) { return r * PH_KT + ((((c >> 3
 // D: a head's width (32, or 16: ESMFold2.1's), OUT_BF16: the gated values bf16 (msa16.cuh)
 template <int D = 32, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, int ldv, const half* __restrict__ wh,
-                                                   half* __restrict__ out, int S, int T, int Tp, int Wd) {
+                                                   half* __restrict__ out, int S, int T, int Tp, int Wd)
+#if LF_OWN(0)
+{
   constexpr int SQ = PH_BM / D, D8 = D / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   auto As = [&](int st) { return (half*)(smem + st * PH_STAGE); };
@@ -526,6 +599,9 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
     }
   }
 }
+#else
+;
+#endif
 // B: variants side by side - m [B][S][T][Cm], pair [B][T][T][C] (MSA Pairformer's batched passes); the LayerNorm runs over
 // every variant's rows at once, the pair side and the per-head sums a variant at a time
 inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn,

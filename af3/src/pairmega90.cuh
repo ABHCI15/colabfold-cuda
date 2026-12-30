@@ -187,7 +187,7 @@ static __device__ __forceinline__ uint16_t f16x2ToE4m3x2(uint32_t h2) {
 
 template <bool BIAS_E8 = false>
 __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constant__ Params p)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ uint8_t smem_raw[];

@@ -2,6 +2,7 @@
 // contraction on zero-padded f16 planes, residual streams kept f32 - af2's recipe, the bundle's
 // own layout (a triangle's a and b interleaved per channel, a transition's widening [gate | value]).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "ops.cuh"
 #include "../../af3/src/fusedtransition.cuh"     // af3's fused kernels, templated on the width
 
@@ -9,7 +10,9 @@
 
 // (the same at a width known at compile time: layerNormVK, elementwise.cuh)
 // any width, a warp a row (MSA Pairformer's 464-wide MSA track, which no vector width divides)
-__global__ void layerNormAnyHK(const float* x, half* y, size_t rows, int C, const float* sc, const float* of) {
+__global__ void layerNormAnyHK(const float* x, half* y, size_t rows, int C, const float* sc, const float* of)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -23,11 +26,16 @@ __global__ void layerNormAnyHK(const float* x, half* y, size_t rows, int C, cons
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32) y[row * C + c] = __float2half((xr[c] - mean) * inv * sc[c] + of[c]);
 }
+#else
+;
+#endif
 // any width that is a multiple of 4 up to 512, a warp a row held in registers (float4s, read once): the generic form
 // above reads the row three times, 335 ms at MSA Pairformer's 464 channels and 2,048 x 1,023 rows
 template <int C>
 __global__ void layerNormRegHK(const float* __restrict__ x, half* __restrict__ y, size_t rows, const float* __restrict__ sc,
-                               const float* __restrict__ of) {
+                               const float* __restrict__ of)
+#if LF_OWN(0)
+{
   constexpr int V = C / 4, STEPS = (V + 31) / 32;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -59,6 +67,9 @@ __global__ void layerNormRegHK(const float* __restrict__ x, half* __restrict__ y
     reinterpret_cast<uint2*>(y + row * C)[q] = out;
   }
 }
+#else
+;
+#endif
 // LayerNorm f32 -> f16, by pointers (scale/offset f32)
 inline void layerNormH(const float* x, half* y, size_t rows, int C, const float* sc, const float* of) {
   unsigned grid = (unsigned)((rows + 7) / 8);
@@ -78,7 +89,9 @@ constexpr int FUSED_MIN_TOKENS = 80;
 // (the pad zero), interleaved: a = proj[2c] * mask * sigmoid(gate[2c]), b likewise at 2c + 1. A 32-pair x
 // 32-channel tile goes through shared memory so both the read and the write are coalesced.
 __global__ void triSplitHK(const half* __restrict__ pg, const float* __restrict__ mask, half* __restrict__ a,
-                           half* __restrict__ b, size_t plane, int C, int L, int Lp) {
+                           half* __restrict__ b, size_t plane, int C, int L, int Lp)
+#if LF_OWN(0)
+{
   __shared__ __half A[32][33], B[32][33];
   size_t p0 = (size_t)blockIdx.x * 32; int c0 = blockIdx.y * 32;
   int tx = threadIdx.x, ty = threadIdx.y;
@@ -111,6 +124,9 @@ __global__ void triSplitHK(const half* __restrict__ pg, const float* __restrict_
     }
   }
 }
+#else
+;
+#endif
 inline void triangleFusedIn(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing);
 inline void triangleFast(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   size_t P = (size_t)L * L;
@@ -144,17 +160,24 @@ inline void triangleFast(float* pair, const float* mask, int L, int C, const std
   ltGemm(cn, Fh(Tn + "outputProjection"), out, false, P, C, C, nullptr, false, 0.f);
   gateMulAddHK<<<blocks((C & 3) == 0 ? P * (size_t)(C >> 2) : P * C), 256, 0, STREAM>>>(pair, out, pg + 4 * C, P, C, 5 * C);
 }
-__global__ void swigluHK(const half* h, half* g, size_t rows, int I) {
+__global__ void swigluHK(const half* h, half* g, size_t rows, int I)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * I) return;
   size_t r = t / I; int c = (int)(t % I);
   float x = __half2float(h[r * 2 * I + c]);
   g[t] = __float2half(x / (1.f + __expf(-x)) * __half2float(h[r * 2 * I + I + c]));
 }
+#else
+;
+#endif
 // the same, eight elements a thread in 16-byte loads and stores (I a multiple of 8), a row's index from a 32-bit
 // division: the one above runs at half the memory's bandwidth (MSA Pairformer's 464-wide MSA, 1,040 columns:
 // 211 ms of a 1.97 s pass). Each element's arithmetic is the one above's, so the output is the same bytes
-__global__ void swigluH8K(const half* __restrict__ h, half* __restrict__ g, unsigned rows, unsigned I8) {
+__global__ void swigluH8K(const half* __restrict__ h, half* __restrict__ g, unsigned rows, unsigned I8)
+#if LF_OWN(0)
+{
   unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * I8) return;
   unsigned r = t / I8, c = t - r * I8;
@@ -166,6 +189,9 @@ __global__ void swigluH8K(const half* __restrict__ h, half* __restrict__ g, unsi
   for (int e = 0; e < 8; ++e) { float x = __half2float(xs[e]); os[e] = __float2half(x / (1.f + __expf(-x)) * __half2float(ys[e])); }
   reinterpret_cast<uint4*>(g)[t] = ov;
 }
+#else
+;
+#endif
 inline void swigluH(const half* h, half* g, size_t rows, int I) {
   if (I % 8 == 0 && rows * (I / 8) < (1ull << 31))
     swigluH8K<<<blocks(rows * (I / 8)), 256, 0, STREAM>>>(h, g, (unsigned)rows, (unsigned)(I / 8));
@@ -216,13 +242,18 @@ void triInFused(const float* pair, const float* mask, const std::string& Tn, hal
     pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), Wh(pg), Fh(Tn + "gatingLinear"),
     a, b, t2, n, np, cs);
 }
-__global__ void gateMulAddPaddedK(float* pair, const float* out, const half* t2, int L, int Lp, int C) {
+__global__ void gateMulAddPaddedK(float* pair, const float* out, const half* t2, int L, int Lp, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * C) return;
   size_t r = t / C; int c = (int)(t % C);
   size_t padded = (r / L) * Lp + r % L;
   pair[t] += out[t] / (1.f + __expf(-__half2float(t2[padded * C + c])));
 }
+#else
+;
+#endif
 // the triangle with its input half fused: triInK -> the f16 contraction -> centre norm -> output GEMM -> gate
 inline void triangleFusedIn(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   size_t P = (size_t)L * L;

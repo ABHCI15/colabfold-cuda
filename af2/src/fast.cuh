@@ -1,6 +1,7 @@
 // The --fast path's pieces: f16 activations into tensor-core GEMMs (f32 accumulation) with the bias,
 // the ReLU and the residual add in cuBLASLt's epilogue, and weights re-laid once for them.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "ops.cuh"
 #include "../../af3/src/fusedtransition.cuh"     // (and fusedtriangle.cuh)
 #include "../../af3/src/fused256.cuh"          // (its streaming triangle kernels: a T4's, below)
@@ -29,10 +30,15 @@ inline const void* biasFor(const float* bias, int n, bool asHalf) {
   toHalfK<<<blocks(n), 256, 0, STREAM>>>(bias, h, n);
   return copies[bias] = h;
 }
-__global__ void toBf16FK(const float* x, __nv_bfloat16* y, size_t n) {
+__global__ void toBf16FK(const float* x, __nv_bfloat16* y, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = __float2bfloat16(x[i]);
 }
+#else
+;
+#endif
 // bf16: X, Wt and Y all bf16 (cuBLASLt takes no f16-in, bf16-out GEMM) - the bf16 MSA's (MSA16); the bias a bf16 copy
 inline const void* biasForBf16(const float* bias, int n) {
   if (!bias) return nullptr;
@@ -109,7 +115,9 @@ inline const half* PH(const std::string& name, int block = -1) {
 // zeros elsewhere); the output weight [H * Dp, C] likewise padded with zero rows
 __global__ void __launch_bounds__(256, 8)
 packQkvgWeightK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                const float* __restrict__ g, half* __restrict__ out, int C, int H, int D, int Dp) {
+                const float* __restrict__ g, half* __restrict__ out, int C, int H, int D, int Dp)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int Wp = H * Dp;
   if ((D & 3) == 0 && (Dp & 3) == 0) {
@@ -138,15 +146,25 @@ packQkvgWeightK(const float* __restrict__ q, const float* __restrict__ k, const 
   }
   out[t] = __float2half(val);
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(256, 8)
-packGateBiasK(const float* __restrict__ gb, float* __restrict__ out, int H, int D, int Dp) {
+packGateBiasK(const float* __restrict__ gb, float* __restrict__ out, int H, int D, int Dp)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x, Wp = H * Dp;
   if (t >= 4 * Wp) return;
   int role = t / Wp, hd = t % Wp, h = hd / Dp, d = hd % Dp;
   out[t] = (role == 3 && d < D) ? __ldg(gb + h * D + d) : 0.f;
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(256, 8)
-packOutputWeightK(const float* __restrict__ o, half* __restrict__ out, int C, int H, int D, int Dp) {
+packOutputWeightK(const float* __restrict__ o, half* __restrict__ out, int C, int H, int D, int Dp)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     unsigned c4 = (unsigned)(C >> 2);
@@ -168,6 +186,9 @@ packOutputWeightK(const float* __restrict__ o, half* __restrict__ out, int C, in
   int c = (int)(t % C); int hd = (int)(t / C), h = hd / Dp, d = hd % Dp;
   out[t] = __float2half(d < D ? __ldg(o + ((size_t)h * D + d) * C + c) : 0.f);
 }
+#else
+;
+#endif
 struct AttnW { const half* qkvg; const float* qkvgBias; const half* out; int H, D, Dp; };
 // narrow: an 8-wide head left unpadded, for the flash kernel's D 8 form (flashNarrow); otherwise padded to 16
 inline AttnW attnWeights(const std::string& A, int blk, int C, bool narrow = false) {
@@ -190,13 +211,18 @@ inline AttnW attnWeights(const std::string& A, int blk, int C, bool narrow = fal
   return cache[{A, blk, narrow}] = w;
 }
 __global__ void __launch_bounds__(256, 8)
-sliceVgWeightK(const half* __restrict__ qkvg, half* __restrict__ vg, int C, int Wp2) {
+sliceVgWeightK(const half* __restrict__ qkvg, half* __restrict__ vg, int C, int Wp2)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   unsigned w4 = (unsigned)(Wp2 >> 2);
   if (t >= (size_t)C * w4) return;
   unsigned u = (unsigned)t, c = u / w4, col4 = u - c * w4;
   reinterpret_cast<uint2*>(vg)[t] = __ldg(reinterpret_cast<const uint2*>(qkvg) + (size_t)c * 2 * w4 + w4 + col4);
 }
+#else
+;
+#endif
 inline const half* attnVgWeight(const AttnW& w, int C) {
   static LF_TLS std::map<const half*, half*> cache;
   auto it = cache.find(w.qkvg);
@@ -211,7 +237,9 @@ inline const half* attnVgWeight(const AttnW& w, int C) {
 // ---------------------------------------------------------------- f16 elementwise
 template <class TO>
 __global__ void layerNormTK(const float* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
-                            const float* __restrict__ scale, const float* __restrict__ offset) {
+                            const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -225,6 +253,9 @@ __global__ void layerNormTK(const float* __restrict__ x, TO* __restrict__ y, siz
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32) y[row * C + c] = (TO)((xr[c] - mean) * inv * scale[c] + offset[c]);
 }
+#else
+;
+#endif
 // (the same at a width known at compile time: layerNormVK, elementwise.cuh)
 inline void layerNormH(const float* x, half* y, size_t rows, int C, const std::string& w, int block = -1) {
   const float *sc = P(w + "/scale", block), *of = P(w + "/offset", block);
@@ -241,7 +272,9 @@ inline void layerNormH(const float* x, half* y, size_t rows, int C, const std::s
 // one pass over the MSA
 // Wt's 16-column tiles transposed for m8n8k4's B fragments: [tile][n][C k] with k contiguous and the 8-k group XOR,
 // so a fragment is one uint2 read. Wt itself is [tile][C k][NC n]; a thread one 16-byte piece, eight k of one column.
-__global__ void tileWtM8K(const half* __restrict__ W, int C, int NC, int tiles, half* __restrict__ out) {
+__global__ void tileWtM8K(const half* __restrict__ W, int C, int NC, int tiles, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (e >= (size_t)tiles * NC * C) return;
   const int j = (int)(e / ((size_t)NC * C)), rem = (int)(e - (size_t)j * NC * C);
@@ -252,6 +285,9 @@ __global__ void tileWtM8K(const half* __restrict__ W, int C, int NC, int tiles, 
   for (int i = 0; i < 8; ++i) h[i] = p[(size_t)i * NC];
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
 }
+#else
+;
+#endif
 inline const half* lnGemmWtM8(const half* Wt, int C, int tiles) {
   static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -276,7 +312,9 @@ inline const half* lnGemmWtM8(const half* Wt, int C, int tiles) {
 template <int C, int WARPS, int MT, class PT = float>
 __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ x, size_t rows, const float* __restrict__ lnS,
     const float* __restrict__ lnO, const half* __restrict__ Wt, const float* __restrict__ bias, int N, int split,
-    half* __restrict__ out0, half* __restrict__ out1, const float* __restrict__ mask = nullptr) {
+    half* __restrict__ out0, half* __restrict__ out1, const float* __restrict__ mask = nullptr)
+#if LF_OWN(5)
+{
   constexpr int NC = 16, R = 16 * WARPS * MT, LDX = C + 8, KS = C / 16, NTH = 32 * WARPS;
   constexpr size_t STAGE = (size_t)C * NC * 2;
 #if LF_M8N8K4
@@ -470,6 +508,9 @@ __global__ void __launch_bounds__(WARPS * 32) lnGemmK(const float* __restrict__ 
 #endif
   }
 }
+#else
+;
+#endif
 template <int C, class PT = float>
 inline void lnGemm(const float* x, size_t rows, const float* lnS, const float* lnO, const half* Wt, const float* bias, int N,
                    int split, half* out0, half* out1, const float* mask = nullptr) {
@@ -499,30 +540,45 @@ inline void lnGemm(const float* x, size_t rows, const float* lnS, const float* l
   else at(std::integral_constant<int, 1>{});
 }
 // out [rows] of a [Bt, n, ...] attention -> y[...] += out transposed back ([n, Bt] -> [Bt, n])
-__global__ void swapAddK(float* __restrict__ y, const float* __restrict__ x, int A, int B, int C) {     // y[b][a] += x[a][b]
+__global__ void swapAddK(float* __restrict__ y, const float* __restrict__ x, int A, int B, int C)
+#if LF_OWN(0)
+{     // y[b][a] += x[a][b]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)A * B * C) return;
   int c = (int)(t % C); size_t r = t / C; int a = (int)(r % A), b = (int)(r / A);
   y[t] += __ldg(x + ((size_t)a * B + b) * C + c);
 }
+#else
+;
+#endif
 // o [rows, H*Dp] f16 from the flash kernel, a padded head's first D columns kept: the output projection
 // reads the padded layout directly (its weight has zero rows there), so nothing is copied
 
 // ---------------------------------------------------------------- triangle multiplication, --fast
 // the three projections the normalised input feeds - projection (2C) | gate (2C) | gating_linear (C) -
 // as one [C, 5C] f16 matrix and its bias
-__global__ void concat3K(const float* a, const float* b, const float* c, half* out, int C, int wa, int wb, int wc) {
+__global__ void concat3K(const float* a, const float* b, const float* c, half* out, int C, int wa, int wb, int wc)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; int Wt = wa + wb + wc;
   if (t >= (size_t)C * Wt) return;
   int col = (int)(t % Wt), r = (int)(t / Wt);
   float v = col < wa ? a[(size_t)r * wa + col] : col < wa + wb ? b[(size_t)r * wb + col - wa] : c[(size_t)r * wc + col - wa - wb];
   out[t] = __float2half(v);
 }
-__global__ void concat3BiasK(const float* a, const float* b, const float* c, float* out, int wa, int wb, int wc) {
+#else
+;
+#endif
+__global__ void concat3BiasK(const float* a, const float* b, const float* c, float* out, int wa, int wb, int wc)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= wa + wb + wc) return;
   out[t] = t < wa ? a[t] : t < wa + wb ? b[t - wa] : c[t - wa - wb];
 }
+#else
+;
+#endif
 struct TriW { const half* w5; const float* b5; const half* out; };
 inline TriW triWeights(const std::string& T, int blk, int C) {
   static LF_TLS std::map<std::pair<std::string, int>, TriW> cache;
@@ -544,7 +600,9 @@ inline TriW triWeights(const std::string& T, int blk, int C) {
 // (sm75's), 82 of a 5CAJ fold's 1700 ms
 // pg holds rows p0 .. p0 + pairs of the projection (a chunk of them); mask and the planes are whole
 __global__ void triGateTK(const half* pg, const float* mask, half* a, half* b, size_t pairs, int C, int L, int Lp,
-                          size_t p0 = 0) {
+                          size_t p0 = 0)
+#if LF_OWN(0)
+{
   __shared__ float A[32][33], B[32][33];
   size_t r0 = (size_t)blockIdx.x * 32; int c0 = blockIdx.y * 32;
   int tx = threadIdx.x, ty = threadIdx.y;
@@ -567,12 +625,17 @@ __global__ void triGateTK(const half* pg, const float* mask, half* a, half* b, s
     }
   }
 }
+#else
+;
+#endif
 // ...and at 64/128 channels af3's FUSED triangle (fusedtriangle.cuh / fused256.cuh - the LayerNorm'd
 // rows, the 4C projection and the centred rows never written), the same computation as AlphaFold 3's with
 // biases: AF3's kernels interleave a and b (column 2ch is a's channel ch, 2ch+1 b's) where AF2 stores the
 // halves one after the other, so the weights are re-laid once, and the biases ride along (BIAS)
 __global__ void interleaveTriK(const float* proj, const float* gate, const float* pb, const float* gb, const float* lb,
-                               half* wpg, float* bias, int C) {
+                               half* wpg, float* bias, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)C * 4 * C) {
     int k = (int)(t / (4 * C)), col = (int)(t % (4 * C)), part = col / (2 * C), cc = col % (2 * C), ch = cc / 2;
@@ -585,6 +648,9 @@ __global__ void interleaveTriK(const float* proj, const float* gate, const float
     else bias[t] = lb[col - 4 * C];
   }
 }
+#else
+;
+#endif
 struct TriFused { const half* wpg; const float* bias; const half* wt; const half* wout; bool woutM8; bool wtInM8; };
 inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   static LF_TLS std::map<std::pair<std::string, int>, TriFused> cache;
@@ -613,12 +679,17 @@ inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
 // ---------------------------------------------------------------- a bias carried by the product
 // W [K, N] (f16) with its bias as row K and zero rows to K+8: an input whose row carries a 1 at
 // column K (and zeros to K+8) then adds the bias inside the GEMM - no epilogue, no separate pass
-__global__ void augmentWeightK(const half* w, const float* b, half* out, int K, int N) {
+__global__ void augmentWeightK(const half* w, const float* b, half* out, int K, int N)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)(K + 8) * N) return;
   int r = (int)(t / N), c = (int)(t % N);
   out[t] = r < K ? w[(size_t)r * N + c] : r == K ? __float2half(b[c]) : __float2half(0.f);
 }
+#else
+;
+#endif
 inline const half* augmentedWeight(const std::string& name, int blk, const float* bias, int K, int N) {
   static LF_TLS std::map<std::pair<std::string, int>, half*> cache;
   auto it = cache.find({name, blk});
@@ -627,16 +698,23 @@ inline const half* augmentedWeight(const std::string& name, int blk, const float
   augmentWeightK<<<blocks((size_t)(K + 8) * N), 256, 0, STREAM>>>(PH(name, blk), bias, w, K, N);
   return cache[{name, blk}] = w;
 }
-__global__ void onesColumnK(half* x, size_t rows, int K) {     // x [rows, K+8]: column K = 1, K+1.. = 0
+__global__ void onesColumnK(half* x, size_t rows, int K)
+#if LF_OWN(0)
+{     // x [rows, K+8]: column K = 1, K+1.. = 0
   size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   uint4 u = make_uint4(0, 0, 0, 0);
   reinterpret_cast<half*>(&u)[0] = __float2half(1.f);
   *reinterpret_cast<uint4*>(x + r * (K + 8) + K) = u;
 }
+#else
+;
+#endif
 // bf16 weight copies (MSA16) and [rows, K+8] buffers whose last 8 columns are (1, 0, ...), kept per name below
 // a half weight's bf16 copy (MSA16), made once
-__global__ void halfToBf16K(const half* in, __nv_bfloat16* out, size_t n) {
+__global__ void halfToBf16K(const half* in, __nv_bfloat16* out, size_t n)
+#if LF_OWN(0)
+{
   if ((n & 7) == 0) {
     size_t i8 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i8 < (n >> 3)) {
@@ -652,6 +730,9 @@ __global__ void halfToBf16K(const half* in, __nv_bfloat16* out, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __float2bfloat16(__half2float(in[i]));
 }
+#else
+;
+#endif
 inline const __nv_bfloat16* bf16Of(const half* w, size_t n) {
   static LF_TLS std::map<const half*, __nv_bfloat16*> copies;
   auto it = copies.find(w);
@@ -660,13 +741,18 @@ inline const __nv_bfloat16* bf16Of(const half* w, size_t n) {
   halfToBf16K<<<blocks((n & 7) == 0 ? (n >> 3) : n), 256, 0, STREAM>>>(w, b, n);
   return copies[w] = b;
 }
-__global__ void onesColumnBf16K(__nv_bfloat16* x, size_t rows, int K) {     // as onesColumnK, in bf16
+__global__ void onesColumnBf16K(__nv_bfloat16* x, size_t rows, int K)
+#if LF_OWN(0)
+{     // as onesColumnK, in bf16
   size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   uint4 u = make_uint4(0, 0, 0, 0);
   reinterpret_cast<__nv_bfloat16*>(&u)[0] = __float2bfloat16(1.f);
   *reinterpret_cast<uint4*>(x + r * (K + 8) + K) = u;
 }
+#else
+;
+#endif
 inline __nv_bfloat16* augmentedInputBf16(const std::string& name, size_t rows, int K) {
   static LF_TLS std::map<std::string, std::pair<__nv_bfloat16*, size_t>> bufs;
   auto& [p, have] = bufs[name];

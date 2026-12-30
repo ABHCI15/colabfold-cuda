@@ -1182,7 +1182,7 @@ struct LayT3W2 {
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false, bool HACC_W2 = false>
 __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
 #if LF_GIN90
   using namespace tr90;
@@ -2241,7 +2241,7 @@ TR90_DEVI float2 ldsF2(const float* p) {
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
 template <typename PT, bool AB = false, bool W1H = false, bool GO_E8 = false, bool W2RES = false, bool X_E8 = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(!W2RES || (GO_E8 && AB), "goutTrans3K W2RES requires GO_E8 && AB");
@@ -5100,7 +5100,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
 // ldTile128/stTile128, and exact FP32 gate/W1/W2/LN math matching goutTrans90K<true, gridbias90::Params<PT>> (SHA-256 bit-exact).
 template <typename PT>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __grid_constant__ PT p)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -5968,7 +5968,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16HaccK(const _
 // Uses chainRS64h (m64n64k16.f16, 16 regs) for W1 gate/up and either f32 (64 regs, byte-exact to goutTrans90K WF) or f16 (32 regs, HACC_W2) for W2.
 template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool RF3_TRIM = false, bool X8 = false>
 __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
   static_assert(!X8 || HACC_W2, "X8 requires HACC_W2");
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)

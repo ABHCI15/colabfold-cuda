@@ -229,7 +229,7 @@ template <int CW, int RW, int NST> struct LayW {
 
 template <int CW, int RW, int NST>
 __global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ ParamsW p)
-#if LF_OWN(1)
+#if LF_OWN(4)
 {
 #if LF_GIN90
   using namespace tr90;

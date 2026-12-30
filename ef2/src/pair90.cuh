@@ -175,7 +175,7 @@ T90_DEVI void chainSS128_8(float (&d)[64], uint64_t da, uint64_t db) {
 // TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
 template <bool ZB, bool W8 = false, int TIK = TI, bool TMA = false>
 __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p)
-#if LF_OWN(3)
+#if LF_OWN(2)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -511,7 +511,7 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
 // Bit-identical to transIn90K<true, true> (matches its f16 intermediate in LN -> e4m3).
 template <int TIK = TI, bool HAS_DST = false>
 __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ TParams p)
-#if LF_OWN(2)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -736,7 +736,7 @@ struct GoutTParams : TParams {
 //            add transition residual into sR and TMA-store once. Fits inside T_SMEM (231,552 B <= 232,448 B).
 template <int TIK = TI>
 __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant__ GoutTParams p)
-#if LF_OWN(4)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1256,7 +1256,7 @@ T90_DEVI void reduceAmaxWarp(float mx, float* dst) {
 #endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p)
-#if LF_OWN(1)
+#if LF_OWN(2)
 {
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
   constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;
@@ -1944,7 +1944,7 @@ struct DualLay {
 
 template <int E8M, int SLOTS>
 __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__ DualParams p)
-#if LF_OWN(5)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   using Lay = DualLay<E8M, SLOTS>;
@@ -3375,7 +3375,7 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #endif
 template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
@@ -4200,7 +4200,7 @@ static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB"
 
 template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OIEParams>;
@@ -4721,7 +4721,7 @@ T90_DEVI void f16_tma3s_h(const CUtensorMap* m, const void* src, int c0, int c1,
 
 template <class P, int TIK = TI>
 __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_constant__ P p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, FEdgeParams>;

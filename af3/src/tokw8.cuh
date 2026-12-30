@@ -744,7 +744,7 @@ static_assert(Lay5s3qVT<true>::BYTES <= 232448, "Lay5s3qVT<true> smem");
 #endif
 template <bool E8, int LAST_W, bool W4 = false, bool QK8 = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p)
-#if LF_OWN(0)
+#if LF_OWN(1)
 {
 #if LF_FL90
   using L = Lay5s3qVT<QK8>;

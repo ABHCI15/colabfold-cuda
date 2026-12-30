@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(128, CM == 64 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
               const half* __restrict__ Wout, float* __restrict__ msa,
               int sc, int n)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
   static_assert(CM == 64 || CM == 192, "msa8::fromHeadsOutK supports CM=64 or CM=192");
   constexpr int BT = 4, CB = CM / 64, STAGE_B = 2 * R * LDB;

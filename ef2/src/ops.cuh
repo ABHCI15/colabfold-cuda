@@ -2,6 +2,7 @@
 // with (ef2/oracle.py). Shared infrastructure - the exported model file, device weights,
 // scratch, cuBLAS - is af3's.
 #pragma once
+#include "../../af3/src/kshard.h"
 #define LF_EF2_BUILD 1      // (af3/src/pairtrack.cuh: this build brings its own weight accessors and pool to ef2/src/pair90.cuh)
 #include "../../af3/src/common.cuh"
 
@@ -177,7 +178,9 @@ inline void addBias(float* y, const float* b, size_t rows, int C) {
 // LayerNorm over the last axis, a warp a row; offset may be null, scale may be null (affine-free)
 template <class TY = float>
 __global__ void layerNormK(const float* x, TY* y, size_t rows, int C, const float* scale, const float* offset,
-                           float eps, int ldx, int ldy) {
+                           float eps, int ldx, int ldy)
+#if LF_OWN(5)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -198,10 +201,15 @@ __global__ void layerNormK(const float* x, TY* y, size_t rows, int C, const floa
     else { y[row * ldy + c] = n; }
   }
 }
+#else
+;
+#endif
 template <int MAX_K, bool EXACT, class TY = float>
 __global__ void __launch_bounds__(256, (MAX_K <= 16 && EXACT) ? 4 : 2)
 layerNormRegK(const float* x, TY* y, size_t rows, int C,
-              const float* __restrict__ scale, const float* __restrict__ offset, float eps, int ldx, int ldy) {
+              const float* __restrict__ scale, const float* __restrict__ offset, float eps, int ldx, int ldy)
+#if LF_OWN(2)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -241,11 +249,16 @@ layerNormRegK(const float* x, TY* y, size_t rows, int C,
     }
   }
 }
+#else
+;
+#endif
 template <int MAX_K, class TY2 = float>
 __global__ void __launch_bounds__(256, 2)
 layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __restrict__ y2, size_t rows,
                   const float* __restrict__ scale1, const float* __restrict__ offset1,
-                  const float* __restrict__ scale2, const float* __restrict__ offset2, float eps) {
+                  const float* __restrict__ scale2, const float* __restrict__ offset2, float eps)
+#if LF_OWN(0)
+{
   constexpr int C = MAX_K * 32;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -284,6 +297,9 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
     else { yr2[c] = n2; }
   }
 }
+#else
+;
+#endif
 // A wide row (C = 512 V, past the register kernels' 1,152): a block of 128 threads a row, V float4s a thread held in
 // registers, the mean and the variance each reduced across the block. ESM-C 6B's 2,560 took the generic layerNormK
 // (8 rows a block, the row read three times from memory): 8.2 ms of a 750-residue fold's 242 calls on a GH200
@@ -332,7 +348,9 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
 }
 template <int V, class TY>
 __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
-                                                      const float* __restrict__ scale, const float* __restrict__ offset, float eps) {
+                                                      const float* __restrict__ scale, const float* __restrict__ offset, float eps)
+#if LF_OWN(2)
+{
   __shared__ float red[8];
   float v[V][4], mean, inv;
   layerNormWideRow<V, !std::is_same_v<TY, float>>(x + (size_t)blockIdx.x * ldx, v, mean, inv, eps, red);
@@ -350,10 +368,15 @@ __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int
     layerNormWideStore(yr, c, n[0], n[1], n[2], n[3]);
   }
 }
+#else
+;
+#endif
 template <int V, class TY2>
 __global__ void __launch_bounds__(128) layerNormDualWideK(const float* __restrict__ x, float* __restrict__ y1, TY2* __restrict__ y2,
                                                           const float* __restrict__ scale1, const float* __restrict__ offset1,
-                                                          const float* __restrict__ scale2, const float* __restrict__ offset2, float eps) {
+                                                          const float* __restrict__ scale2, const float* __restrict__ offset2, float eps)
+#if LF_OWN(2)
+{
   __shared__ float red[8];
   constexpr int C = V * 512;
   float v[V][4], mean, inv;
@@ -374,6 +397,9 @@ __global__ void __launch_bounds__(128) layerNormDualWideK(const float* __restric
     layerNormWideStore(yr2, c, b[0], b[1], b[2], b[3]);
   }
 }
+#else
+;
+#endif
 // whether layerNormWideK takes a row: C = 512 V for an instantiated V, every row 16-byte aligned
 inline int layerNormWideV(int C, const void* x, int lx, const void* y, int ly, size_t ySize) {
   if (C % 512 || ((uintptr_t)x & 15) || ((uintptr_t)y & (ySize == 2 ? 7 : 15)) || (lx & 3) || (ly & 3)) return 0;
@@ -444,7 +470,9 @@ __device__ __forceinline__ float siluF(float x) { return x / (1.f + expf(-x)); }
 __device__ __forceinline__ float geluF(float x) { return 0.5f * x * (1.f + erff(x * 0.70710678118654752f)); }
 
 template <class TY = float>
-__global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t rows, int F) {
+__global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t rows, int F)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   constexpr uintptr_t gAlign = sizeof(TY) == 2 ? 7 : 15;
   if ((F & 3) == 0 && ((uintptr_t)h & 15) == 0 && ((uintptr_t)g & gAlign) == 0) {
@@ -498,10 +526,15 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
     else { g[i] = v; }
   }
 }
+#else
+;
+#endif
 
 // 16-byte vectorised SwiGLU of f16 rows (8 halves/thread): [rows][2F] -> [rows][F], (F & 7) == 0
 // (the sigmoid as sigmH: one special-function instruction, its error below the f16 this is rounded to)
-__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
+__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned f8 = (unsigned)F >> 3;
   if (t >= rows * (size_t)f8) return;
@@ -516,6 +549,9 @@ __global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, 
   };
   reinterpret_cast<uint4*>(g)[t] = make_uint4(pair(a.x, b.x), pair(a.y, b.y), pair(a.z, b.z), pair(a.w, b.w));
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- checks
 inline double checkOracle(const char* label, const float* d, size_t n, const std::string& oracle) {

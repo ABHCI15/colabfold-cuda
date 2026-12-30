@@ -4253,7 +4253,7 @@ __global__ void __launch_bounds__(128, 16)
 singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                const float* __restrict__ seqMask, T* __restrict__ P,
                int n, float scale, int ld = 0, size_t plStride = 0)
-#if LF_OWN(3)
+#if LF_OWN(0)
 {
   // ld: the logits' and P's row stride (0: n), P's columns from n to ld written zero
   if (!ld) ld = n;
@@ -4610,7 +4610,7 @@ template <int D, int QG = 4, bool BPF = true>
 __global__ void __launch_bounds__(128 * QG) singleAttnFusedPersK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
     int n, int heads, float scale, float gateBias)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D, NWK = 4, NW = NWK * QG;

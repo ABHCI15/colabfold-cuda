@@ -11,6 +11,7 @@
 // at this transition's widths; prior art for the MSA transition fused on the A100 is fable-52-opt-a100's 78cc0ca4 (int8).
 // Off: --define=LF_AF2_MSATR90=0.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -180,7 +181,9 @@ MT90_DEVI void mmaDown(float (&d)[128], const uint32_t (&a)[4], uint32_t lo, uin
 }
 #endif
 
-__global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_MSATR90_DEV
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -554,6 +557,9 @@ __global__ void __launch_bounds__(NTHR, 1) msaTrans90K(const __grid_constant__ P
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #ifndef MSATR90_NO_HOST
 // the MSA16 stack's transition on a Hopper card, from the emitted LayerNorm (xn); false where it does not apply (the caller's path then)

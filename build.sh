@@ -302,7 +302,7 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
 # A toolkit can change in place without changing the runtime path or target flags.
 if [ -n "$nvcc_bin" ]; then
   nvcc_id="$("$nvcc_bin" --version)" || { wait; exit 1; }
-  # The AF3 driver launches kernels whose bodies are in its shards (af3/src/kshard.h). CUDA 13 makes template launch
+  # The AF3, AF2 and ESMFold2 drivers launch kernels whose bodies are in their shards (af3/src/kshard.h). CUDA 13 makes template launch
   # functions local to a file unless told not to.
   if [[ "$nvcc_id" =~ release\ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 13 ]; then gstub=(--static-global-template-stub=false); fi
   nvcc_key="$(printf '%s' "$nvcc_id" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
@@ -486,8 +486,8 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
-  # Start OFold and the heavy AF3 Hopper units first so they overlap with the AF3 driver.
-  if [ "$port" = af3 ] && [ ${#others[@]} -gt 1 ]; then
+  # Start a driver's shards first, then OFold and the heavy AF3 Hopper units, so they overlap with the driver.
+  if [ ${#others[@]} -gt 1 ]; then
     heavy=(); rest=(); shards=()
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
@@ -515,7 +515,7 @@ for port in "${ports[@]}"; do
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
   ( cd "$here/$port" && {
       subpids=(); cores=$(nproc 2>/dev/null || echo 2)
-      stub=(); [ "$port" != af3 ] || stub=(${gstub[@]+"${gstub[@]}"})
+      stub=(); case "$port" in af3|af2|ef2) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
         ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)
@@ -523,7 +523,7 @@ for port in "${ports[@]}"; do
         while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; af3:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc $opt -std=c++17 $archflags \
           ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast \
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 & subpids+=($!)

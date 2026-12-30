@@ -11,6 +11,7 @@
 //   a = LN(a; tokenNorm);  q = skip + gather(a @ tokenToAtom);  q = 3 windowed SWA blocks (c0)
 //   x_denoised = sigma^2 / (sigma^2 + t^2) x_noisy + sigma t / sqrt(sigma^2 + t^2) * (LN(q) @ outputLinear)
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
@@ -24,18 +25,25 @@
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
 // rows [p0, p0 + n) of [z | rel_pos]
-__global__ void joinPairRelK(const float* z, RelIdx rel, float* out, size_t p0, size_t n, int T, int C, bool z16 = false) {
+__global__ void joinPairRelK(const float* z, RelIdx rel, float* out, size_t p0, size_t n, int T, int C, bool z16 = false)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * 2 * C) return;
   size_t p = p0 + t / (2 * C); int c = (int)(t % (2 * C));
   out[t] = c < C ? (z16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(z)[p * C + c]) : z[p * C + c])   // (EF2_Z16)
                  : relPosAt(rel, (int)(p / T), (int)(p % T), c - C, C);
 }
+#else
+;
+#endif
 // Fused [z | rel_pos] + LayerNorm(zInputNorm) for C == 256 (2C == 512), a warp per pair row
 __global__ void __launch_bounds__(256, 4)
 joinPairRelNorm256K(const float* __restrict__ z, RelIdx rel, float* __restrict__ out,
                     const float* __restrict__ scale, const float* __restrict__ offset,
-                    size_t p0, size_t n, int T, bool z16 = false) {
+                    size_t p0, size_t n, int T, bool z16 = false)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= n) return;
   int lane = threadIdx.x & 31;
@@ -89,8 +97,13 @@ joinPairRelNorm256K(const float* __restrict__ z, RelIdx rel, float* __restrict__
     yr[c] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
   }
 }
+#else
+;
+#endif
 // out may replace a (transitionLayer passes a for both). b has its own storage.
-__global__ void siluMulK(const float* a, const float* __restrict__ b, float* out, size_t n) {
+__global__ void siluMulK(const float* a, const float* __restrict__ b, float* out, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)out) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -104,6 +117,9 @@ __global__ void siluMulK(const float* a, const float* __restrict__ b, float* out
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) out[i] = siluF(a[i]) * b[i];
 }
+#else
+;
+#endif
 // TransitionLayer: x += out(silu(LN(x) @ a) * (LN(x) @ b)), over rows in chunks
 inline void transitionLayer(float* x, size_t rows, int C, const std::string& B) {
   int Hd = (int)dimOf("f/" + B + "aProjection", 1);
@@ -154,15 +170,22 @@ inline NoiseLevel noiseLevel(float t, float sigma) {
   float s2 = sigma * sigma, t2 = t * t;
   return {{0.25f * logf(fmaxf(t / sigma, 1e-20f)), 1.f / sqrtf(t2 + s2), s2 / (s2 + t2), sigma * t / sqrtf(s2 + t2)}};
 }
-__global__ void fourierK(const float* w, const float* b, const float* level, float* out, int n) {
+__global__ void fourierK(const float* w, const float* b, const float* level, float* out, int n)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = cosf(2.f * 3.14159265358979323846f * (level[0] * w[i] + b[i]));
 }
+#else
+;
+#endif
 // Fast 96-block noiseEmbedK for Ct == 768 (1 block = 8 output channels, 128 threads = 4 warps splitting K, FP32 reduction)
 __global__ void noiseEmbed768K(const float* __restrict__ fw, const float* __restrict__ fb,
                                const float* __restrict__ level, const float* __restrict__ lnScale,
                                const float* __restrict__ lnOffset, const float* __restrict__ Wp,
-                               float* __restrict__ noise, int nf) {
+                               float* __restrict__ noise, int nf)
+#if LF_OWN(0)
+{
   __shared__ float sFour[1024];
   __shared__ float sW[4], sVar[4];  // other warps can still be reading the sums
   __shared__ float sPart[4][8];
@@ -202,11 +225,16 @@ __global__ void noiseEmbed768K(const float* __restrict__ fw, const float* __rest
   __syncthreads();
   if (tid < 8) noise[c0 + tid] = (sPart[0][tid] + sPart[1][tid]) + (sPart[2][tid] + sPart[3][tid]);
 }
+#else
+;
+#endif
 // Fused fourierK + LN(1, nf) + matvec(nf -> Ct) for conditioningSingle (replaces 3 launches incl. M=1 cuBLAS GEMM; nf <= 1024)
 __global__ void noiseEmbedK(const float* __restrict__ fw, const float* __restrict__ fb,
                             const float* __restrict__ level, const float* __restrict__ lnScale,
                             const float* __restrict__ lnOffset, const float* __restrict__ Wp,
-                            float* __restrict__ noise, int nf, int Ct) {
+                            float* __restrict__ noise, int nf, int Ct)
+#if LF_OWN(0)
+{
   __shared__ float sFour[1024];
   __shared__ float sW[2], sVar[2];  // other warps can still be reading the sums
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5; // 64 threads = 2 warps
@@ -239,10 +267,15 @@ __global__ void noiseEmbedK(const float* __restrict__ fw, const float* __restric
   for (int k = 0; k < nf; ++k) acc = fmaf(sFour[k], __ldg(Wp + (size_t)k * Ct + c), acc);
   noise[c] = acc;
 }
+#else
+;
+#endif
 // Fused coordsInputK + coordsLinear([A,6]@[6,Ca], cols 3..5 zero) + addK(c0) -> q[A, Ca] (exact FP32, Ca % 4 == 0)
 __global__ void coordsLinearAddK(const float* __restrict__ xNoisy, const float* __restrict__ level,
                                  const float* __restrict__ W, const float* __restrict__ c0,
-                                 float* __restrict__ q, int A, int Ca, int A0 = 0) {
+                                 float* __restrict__ q, int A, int Ca, int A0 = 0)
+#if LF_OWN(0)
+{
   const int c4 = Ca >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)A * c4;
@@ -264,11 +297,16 @@ __global__ void coordsLinearAddK(const float* __restrict__ xNoisy, const float* 
       fmaf(rz, w2.z, fmaf(ry, w1.z, fmaf(rx, w0.z, b.z))),
       fmaf(rz, w2.w, fmaf(ry, w1.w, fmaf(rx, w0.w, b.w))));
 }
+#else
+;
+#endif
 // Fused decoder LN(q, 128) + outputLinear([A,128]@[128,3]) + edmCombineK -> xDenoised[A, 3] (1 warp/atom, exact FP32)
 __global__ void decoderOutEdm128K(const float* __restrict__ q, const float* __restrict__ lnScale,
                                   const float* __restrict__ lnOffset, const float* __restrict__ W,
                                   const float* __restrict__ xNoisy, const float* __restrict__ level,
-                                  float* __restrict__ xDenoised, int A) {
+                                  float* __restrict__ xDenoised, int A)
+#if LF_OWN(0)
+{
   const int a = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (a >= A) return;
   const int lane = threadIdx.x & 31;
@@ -313,9 +351,14 @@ __global__ void decoderOutEdm128K(const float* __restrict__ q, const float* __re
     xDenoised[base + 2] = fmaf(l2, __ldg(xNoisy + base + 2), l3 * d2);
   }
 }
+#else
+;
+#endif
 // base defaults to null (in-place on x); avoid __restrict__/__ldg on src/x.
 __global__ void addRowK(float* x, const float* __restrict__ row, size_t rows, int C,
-                        const float* base = nullptr) {
+                        const float* base = nullptr)
+#if LF_OWN(0)
+{
   const float* src = base ? base : x;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)x | (uintptr_t)src | (uintptr_t)row) & 15) == 0) {
@@ -332,8 +375,13 @@ __global__ void addRowK(float* x, const float* __restrict__ row, size_t rows, in
   const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) x[i] = src[i] + row[i % (size_t)C];
 }
+#else
+;
+#endif
 template <class TY = float>
-__global__ void coordsInputK(const float* x, const float* level, TY* out, int A) {   // [A, 6] = [x / denom | 0]
+__global__ void coordsInputK(const float* x, const float* level, TY* out, int A)
+#if LF_OWN(0)
+{   // [A, 6] = [x / denom | 0]
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= A * 6) return;
   int a = t / 6, k = t % 6;
@@ -341,15 +389,23 @@ __global__ void coordsInputK(const float* x, const float* level, TY* out, int A)
   if constexpr (std::is_same_v<TY, half>) out[t] = __float2half(v);
   else out[t] = v;
 }
+#else
+;
+#endif
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift
 // (g and sh rows ld apart)
 __global__ void adaCombineK(const float* an, const float* g, const float* gb, const float* sh, float* out, size_t T, int C,
-                            int ld) {
+                            int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= T * C) return;
   size_t gi = (t / C) * ld + t % C;
   out[t] = an[t] / (1.f + expf(-(g[gi] + gb[t % C]))) + sh[gi];
 }
+#else
+;
+#endif
 // ...the LayerNorm (affine-free) and that combine in one pass: a block a row, its first warp taking the statistics
 // with layerNormK's arithmetic exactly, then all of the block writing the row (a warp a row put the whole combine on
 // T warps - 9 blocks at 68 tokens - and was slower than the two kernels)
@@ -357,7 +413,9 @@ template <class TY = float>
 __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
                        const float* __restrict__ sh, TY* __restrict__ out, size_t T, int C, int ld,
                        const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-                       const float* __restrict__ ogb = nullptr, int T0 = 0) {
+                       const float* __restrict__ ogb = nullptr, int T0 = 0)
+#if LF_OWN(0)
+{
   __shared__ float4 sx4[256];
   __shared__ float stats[2];
   float* sx = reinterpret_cast<float*>(sx4);
@@ -448,6 +506,9 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
     else out[row * C + c] = val;
   }
 }
+#else
+;
+#endif
 // a[t] += x[t] * sigmoid(g + gb): sigmoidMulK then addK in one pass, with their two roundings (no contraction)
 // four of G's projections at (row, 4 tid): f32, or (GH) f16 as the step's projection GEMMs write them on the fast path (gHalf)
 template <bool GH> __device__ __forceinline__ float4 gLoad4(const float* g, size_t row, int ld, int tid) {
@@ -459,7 +520,9 @@ template <bool GH> __device__ __forceinline__ float4 gLoad4(const float* g, size
 }
 template <bool GH = false, bool XH = false>
 __global__ void gateAddK(float* __restrict__ a, const float* __restrict__ x, const float* __restrict__ g,
-                         const float* __restrict__ gb, size_t T, int C, int ld, size_t T0 = 0) {
+                         const float* __restrict__ gb, size_t T, int C, int ld, size_t T0 = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)a | (uintptr_t)x | (uintptr_t)g | (uintptr_t)gb) & 15) == 0) {
     int c4 = C >> 2;
@@ -497,7 +560,12 @@ __global__ void gateAddK(float* __restrict__ a, const float* __restrict__ x, con
     a[i] = __fadd_rn(a[i], o);
   }
 }
-__global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, const float* __restrict__ gb, size_t T, int C, int ld) {   // x *= sigmoid(g (+ gb))
+#else
+;
+#endif
+__global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, const float* __restrict__ gb, size_t T, int C, int ld)
+#if LF_OWN(0)
+{   // x *= sigmoid(g (+ gb))
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)x | (uintptr_t)g | (uintptr_t)gb) & 15) == 0) {
     int c4 = C >> 2, ld4 = ld >> 2;
@@ -520,9 +588,14 @@ __global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, 
     x[i] *= 1.f / (1.f + expf(-(g[(i / (size_t)C) * (size_t)ld + c] + (gb ? gb[c] : 0.f))));
   }
 }
+#else
+;
+#endif
 // out[j] = x * scale[j] for each of n scales, [n, rows, C]
 __global__ void scaleCopiesK(const float* __restrict__ x, const float* __restrict__ scales, float* __restrict__ out,
-                             size_t rows, int C, int n) {
+                             size_t rows, int C, int n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)x | (uintptr_t)scales | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2;
@@ -541,9 +614,14 @@ __global__ void scaleCopiesK(const float* __restrict__ x, const float* __restric
     out[i] = x[r] * scales[(size_t)j * C + r % (size_t)C];
   }
 }
+#else
+;
+#endif
 // scores [H, T, T] + bias [H, T, T], softmax per row
 template <class B>
-__global__ void biasSoftmaxK(float* __restrict__ S, const B* __restrict__ bias, int T, float scale) {
+__global__ void biasSoftmaxK(float* __restrict__ S, const B* __restrict__ bias, int T, float scale)
+#if LF_OWN(0)
+{
   size_t row = blockIdx.x;
   float* s = S + row * T; const B* b = bias + row * T;
   __shared__ float red[32];
@@ -628,17 +706,30 @@ __global__ void biasSoftmaxK(float* __restrict__ S, const B* __restrict__ bias, 
   float inv = 1.f / red[0];
   for (int j = threadIdx.x; j < T; j += blockDim.x) s[j] *= inv;
 }
+#else
+;
+#endif
 template <class B>
-__global__ void pairToHeadsK(const float* pb, B* out, size_t P, int Hh) {   // [P, H] -> [H, P]
+__global__ void pairToHeadsK(const float* pb, B* out, size_t P, int Hh)
+#if LF_OWN(0)
+{   // [P, H] -> [H, P]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < P * Hh) out[(t % Hh) * P + t / Hh] = (B)pb[t];
 }
+#else
+;
+#endif
 // a chunk of pairs [p0, p0 + n) of [P, H] laid into a block's bias: the flash layout's rows, or [H, P]
 template <class B>
-__global__ void pairRowsToHeadsK(const float* pb, B* out, size_t p0, size_t n, size_t P, int Hh) {
+__global__ void pairRowsToHeadsK(const float* pb, B* out, size_t p0, size_t n, size_t P, int Hh)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n * Hh) out[(t % Hh) * P + p0 + t / Hh] = (B)pb[t];
 }
+#else
+;
+#endif
 #ifndef LF_EF2_BIAS_TILE
 #define LF_EF2_BIAS_TILE 1
 #endif
@@ -646,7 +737,9 @@ __global__ void pairRowsToHeadsK(const float* pb, B* out, size_t p0, size_t n, s
 // Released models: 16 heads. Transpose 32 pairs x 16 heads through shared memory so both
 // global reads and writes are contiguous. Stage f32 unchanged; keep the scalar mul + cvt.
 __global__ void __launch_bounds__(256)
-pairFlashBias16K(const float* pb, half* out, size_t p0, size_t n, int T, int stride, int rlo, int rows) {
+pairFlashBias16K(const float* pb, half* out, size_t p0, size_t n, int T, int stride, int rlo, int rows)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][17];
   const int tid = threadIdx.x, lane = tid & 31;
   const size_t pbase = (size_t)blockIdx.x * 32;
@@ -665,15 +758,23 @@ pairFlashBias16K(const float* pb, half* out, size_t p0, size_t n, int T, int str
     out[((size_t)h * rows + i) * stride + j] = __float2half(tile[lane][h] * 1.4426950408889634f);
   }
 }
+#else
+;
+#endif
 #endif
 // (rlo, rows: a bias holding query rows [rlo, rlo + rows) alone - several GPUs, EF2_QLO)
 __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size_t n, int T, int Hh, int stride,
-                                     int rlo = 0, int rows = -1) {
+                                     int rlo = 0, int rows = -1)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * Hh) return;
   int h = (int)(t % Hh); size_t p = p0 + t / Hh; int i = (int)(p / T), j = (int)(p % T);
   out[((size_t)h * (rows < 0 ? T : rows) + (i - rlo)) * stride + j] = __float2half(pb[t] * 1.4426950408889634f);
 }
+#else
+;
+#endif
 // several GPUs (ef2/src/mgtrunk.cuh): this rank's query rows of the token attention [EF2_QLO, EF2_QLO + EF2_QROWS) -
 // its biases those rows alone, made from its rows of the pair; the attention's output rows all-gathered after each
 // block. 0: every query (one GPU)
@@ -695,14 +796,21 @@ inline bool ef2Dn8Sharded(int tokens) {
   return ef2MultiQ() || EF2_QLO != 0 || EF2_QROWS != tokens;
 }
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
-__global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
+__global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * Hh) return;
   int h = (int)(t % Hh); size_t p = t / Hh; int i = (int)(p / T), j = (int)(p % T);
   out[((size_t)h * T + i) * stride + j] = __float2half(pb[t] * 1.4426950408889634f);
 }
+#else
+;
+#endif
 // [T, 4C] f32 -> f16, the flash kernel's q | k | v | gate rows (the projection's columns in that order)
-__global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
+__global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)y & 7) == 0) {
     size_t n4 = n >> 2;
@@ -717,7 +825,12 @@ __global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, s
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) y[i] = __float2half(x[i]);
 }
-__global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)x & 7) == 0 && ((uintptr_t)y & 15) == 0) {
     size_t n4 = n >> 2;
@@ -732,8 +845,13 @@ __global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, 
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) y[i] = __half2float(x[i]);
 }
+#else
+;
+#endif
 __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __restrict__ atomToToken,
-                              const float* __restrict__ mask, float* __restrict__ q, int A, int C, int A0 = 0, int T0 = 0) {
+                              const float* __restrict__ mask, float* __restrict__ q, int A, int C, int A0 = 0, int T0 = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)perToken | (uintptr_t)q) & 15) == 0) {
     int c4 = C >> 2;
@@ -756,10 +874,18 @@ __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __r
     q[i] += perToken[((size_t)s * T0 + token) * C + c];
   }
 }
-__global__ void edmCombineK(const float* xNoisy, const float* r, float* out, const float* level, int n) {
+#else
+;
+#endif
+__global__ void edmCombineK(const float* xNoisy, const float* r, float* out, const float* level, int n)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) out[t] = level[2] * xNoisy[t] + level[3] * r[t];
 }
+#else
+;
+#endif
 
 struct Denoiser {
   int T, A, Cz, Ct, heads, tokenBlocks, Si, atomBlocks;
@@ -789,7 +915,9 @@ struct Denoiser {
 
 // Build folded wAda [Ct, 4*nb*Ct] (row r scaled by singleScale_{m/2}[r]) and stacked wOut [Ct, 2*nb*Ct].
 __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* __restrict__ wAda,
-                                    half* __restrict__ wOut, int Ct, int nb) {
+                                    half* __restrict__ wOut, int Ct, int nb)
+#if LF_OWN(0)
+{
   int nAda = 4 * nb, nOut = 2 * nb;
   const half* const* adaW = reinterpret_cast<const half* const*>(ptrs);
   const float* const* adaSc = reinterpret_cast<const float* const*>(ptrs + nAda);
@@ -813,12 +941,17 @@ __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* 
     wOut[t] = __ldg(outW[m] + (size_t)r * Ct + c);
   }
 }
+#else
+;
+#endif
 
 // Fused LayerNorm(single) + stepNorm + raw half copy for C == 768 (1 warp per row):
 // writes snH [T, 768], snStepH [T, 768], singleH [T, 768] (only 3 copies instead of 26).
 __global__ void __launch_bounds__(256, 2)
 singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepScale,
-              const float* __restrict__ stepOffset, half* __restrict__ outH, int T) {
+              const float* __restrict__ stepOffset, half* __restrict__ outH, int T)
+#if LF_OWN(0)
+{
   int row = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= T) return;
   int lane = threadIdx.x & 31;
@@ -868,6 +1001,9 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     stepDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&sh0), *reinterpret_cast<const unsigned*>(&sh1));
   }
 }
+#else
+;
+#endif
 
 // (--fast: the denoiser's GEMMs on f16 tensor cores, GEMM16 below, and the token blocks' attention flash)
 inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sInputs, bool check) {
@@ -1178,7 +1314,9 @@ __global__ void __launch_bounds__(192, NS == 1 ? 8 : 4)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-              const float* __restrict__ ogb = nullptr, int T0 = 0) {
+              const float* __restrict__ ogb = nullptr, int T0 = 0)
+#if LF_OWN(0)
+{
 #if LF_EF2_ADALN_TWOPASS
   __shared__ float warpSum[NS][6];
   __shared__ float warpVar[NS][6];
@@ -1290,6 +1428,9 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   }
 #endif
 }
+#else
+;
+#endif
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
 inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string& B,

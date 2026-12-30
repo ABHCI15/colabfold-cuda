@@ -1,6 +1,7 @@
 // One 128-pair cluster. Rank r supplies 64 rows of P and 128 columns of W.
 // The two ranks each update all 256 channels of their own 64 rows.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "tc5ef2opm.h"
 
 #if LF_TC5_EF2_OPM
@@ -199,7 +200,9 @@ __device__ __forceinline__ void update(const Params& p, unsigned row0, uint32_t 
 #endif
 
 __global__ void __launch_bounds__(Threads) LF_EF2_OPM_CLUSTER
-projectK(const __grid_constant__ Params p) {
+projectK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_EF2_OPM_NATIVE
   extern __shared__ __align__(1024) unsigned char sm[];
   uint64_t* full = reinterpret_cast<uint64_t*>(sm + Bars);
@@ -255,6 +258,9 @@ projectK(const __grid_constant__ Params p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 #undef LF_EF2_OPM_NATIVE
 #undef LF_EF2_OPM_CLUSTER

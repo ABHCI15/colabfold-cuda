@@ -2,6 +2,7 @@
 // af3-any-model's JAX AF2 with (af2/oracle.py). Shared infrastructure - the exported model
 // file, device weights, scratch, cuBLAS - is af3's.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "../../af3/src/common.cuh"
 #include "../../af3/src/flash.cuh"
 
@@ -26,7 +27,9 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
 }
 
 // ---------------------------------------------------------------- elementwise
-__global__ void reluBiasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+__global__ void reluBiasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -43,7 +46,12 @@ __global__ void reluBiasK(float* __restrict__ y, const float* __restrict__ b, si
   int c = ((C & (C - 1)) == 0) ? (int)(t & (size_t)(C - 1)) : (n <= UINT32_MAX ? (int)((unsigned)t % (unsigned)C) : (int)(t % C));
   y[t] = fmaxf(y[t] + __ldg(b + c), 0.f);
 }
-__global__ void addK2(float* __restrict__ y, const float* __restrict__ x, size_t n) {
+#else
+;
+#endif
+__global__ void addK2(float* __restrict__ y, const float* __restrict__ x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)y | (uintptr_t)x) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -56,9 +64,14 @@ __global__ void addK2(float* __restrict__ y, const float* __restrict__ x, size_t
   }
   if (t < n) y[t] += x[t];
 }
+#else
+;
+#endif
 // y[(b * A + a), c] += x[swap ? (a * B + b) : (b * A + a), c] + bias[c]
 __global__ void addBiasSwapIntoK(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ b,
-                                 int B, int A, int C, bool swap) {
+                                 int B, int A, int C, bool swap)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t rows = (size_t)B * A;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)x | (uintptr_t)b) & 15) == 0) {
@@ -98,13 +111,18 @@ __global__ void addBiasSwapIntoK(float* __restrict__ y, const float* __restrict_
   size_t sr = swap ? ((r % A) * B + (r / A)) : r;
   y[t] += x[sr * C + c] + __ldg(b + c);
 }
+#else
+;
+#endif
 inline void addBiasSwapInto(float* y, const float* x, const float* b, int B, int A, int C, bool swap = false) {
   size_t rows = (size_t)B * A;
   size_t work = ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)x | (uintptr_t)b) & 15) == 0) ? rows * (size_t)(C >> 2) : rows * C;
   addBiasSwapIntoK<<<blocks(work), 256, 0, STREAM>>>(y, x, b, B, A, C, swap);
 }
 __global__ void addBiasScaleRowsK(float* __restrict__ y, const float* __restrict__ b,
-                                  const float* __restrict__ rowScale, size_t rows, int C) {
+                                  const float* __restrict__ rowScale, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -132,6 +150,9 @@ __global__ void addBiasScaleRowsK(float* __restrict__ y, const float* __restrict
   size_t r = t / (size_t)C; int c = (int)(t % (size_t)C);
   y[t] = (y[t] + __ldg(b + c)) * __ldg(rowScale + r);
 }
+#else
+;
+#endif
 inline void linearB(const float* X, const std::string& w, int block, float* Y, size_t rows, int in, int out,
                     bool relu = false, const float* rowScale = nullptr) {
   gemm(X, P(w + "/weights", block), Y, rows, in, out);
@@ -144,7 +165,9 @@ inline void linearB(const float* X, const std::string& w, int block, float* Y, s
 
 // ---------------------------------------------------------------- LayerNorm
 // haiku's: eps 1e-5, the variance as the mean squared deviation (two passes), a warp a row
-__global__ void layerNormK(const float* x, float* y, size_t rows, int C, const float* scale, const float* offset) {
+__global__ void layerNormK(const float* x, float* y, size_t rows, int C, const float* scale, const float* offset)
+#if LF_OWN(5)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -158,10 +181,15 @@ __global__ void layerNormK(const float* x, float* y, size_t rows, int C, const f
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32) y[row * C + c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
+#else
+;
+#endif
 template <int C, class TI = float, bool RELU = false>
 __global__ void __launch_bounds__(256, C >= 384 ? 4 : 8)
 layerNormFastK(const TI* x, float* y, size_t rows,
-               const float* __restrict__ scale, const float* __restrict__ offset) {
+               const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   constexpr int K = C / 32;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
@@ -184,6 +212,9 @@ layerNormFastK(const TI* x, float* y, size_t rows,
     yr[c] = RELU ? fmaxf(out, 0.f) : out;
   }
 }
+#else
+;
+#endif
 inline void layerNorm(const float* x, float* y, size_t rows, int C, const std::string& w, int block = -1) {
   const float *sc = P(w + "/scale", block), *of = P(w + "/offset", block);
   unsigned g = (unsigned)((rows + 7) / 8);
@@ -198,7 +229,9 @@ inline void layerNorm(const float* x, float* y, size_t rows, int C, const std::s
 template <int C>
 __global__ void __launch_bounds__(256, 6)
 centerNormF32K(const float* __restrict__ prod, float* __restrict__ out, size_t pairs,
-               const float* __restrict__ scale, const float* __restrict__ offset) {
+               const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   __shared__ float tile[C][33];
   size_t r0 = (size_t)blockIdx.x * 32;
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -238,6 +271,9 @@ centerNormF32K(const float* __restrict__ prod, float* __restrict__ out, size_t p
     }
   }
 }
+#else
+;
+#endif
 inline void centerNormF32(const float* prod, float* cn, size_t pairs, int C, const std::string& w, int blk) {
   const float *sc = P(w + "/scale", blk), *of = P(w + "/offset", blk);
   unsigned g = (unsigned)((pairs + 31) / 32);
@@ -251,7 +287,9 @@ inline void centerNormF32(const float* prod, float* cn, size_t pairs, int C, con
 }
 
 // [A, B, C] -> [B, A, C]
-__global__ void swap01K(const float* __restrict__ x, float* __restrict__ y, int A, int B, int C) {
+__global__ void swap01K(const float* __restrict__ x, float* __restrict__ y, int A, int B, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     int c4 = C >> 2;
@@ -287,6 +325,9 @@ __global__ void swap01K(const float* __restrict__ x, float* __restrict__ y, int 
   int c = (int)(t % C); size_t r = t / C; int b = (int)(r % B), a = (int)(r / B);
   y[((size_t)b * A + a) * C + c] = x[t];
 }
+#else
+;
+#endif
 inline void swap01(const float* x, float* y, int A, int B, int C) {
   size_t work = (C & 3) == 0 ? (size_t)A * B * (C >> 2) : (size_t)A * B * C;
   swap01K<<<blocks(work), 256, 0, STREAM>>>(x, y, A, B, C);
@@ -303,7 +344,9 @@ template <int D, int M = 1>
 __global__ void __launch_bounds__(256, (D * M <= 16) ? 4 : (D == 32 && M == 1 ? 3 : 2))
 attentionK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
            const float* __restrict__ g, const float* __restrict__ gBias, const float* __restrict__ keyMask,
-           const float* __restrict__ pairBias, float* __restrict__ out, int Bt, int n, int H, float scale) {
+           const float* __restrict__ pairBias, float* __restrict__ out, int Bt, int n, int H, float scale)
+#if LF_OWN(3)
+{
   constexpr int LDK = (D + 4) & ~3;
   __shared__ __align__(16) float Qs[8 * M][LDK];
   __shared__ __align__(16) float Ks[2][32][LDK];
@@ -498,9 +541,14 @@ attentionK(const float* __restrict__ q, const float* __restrict__ k, const float
     }
   }
 }
+#else
+;
+#endif
 // q, k, v, g [rows, W] f32 -> qkvg [rows][4W] f16 (the flash kernel's layout, roles in that order)
 __global__ void packQkvgK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-                          const float* __restrict__ g, const float* __restrict__ gBias, half* __restrict__ out, size_t rows, int W) {
+                          const float* __restrict__ g, const float* __restrict__ gBias, half* __restrict__ out, size_t rows, int W)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * W) return;
   size_t r = t / W; int w = (int)(t % W);
@@ -508,18 +556,31 @@ __global__ void packQkvgK(const float* __restrict__ q, const float* __restrict__
   float gv = g[t] + (gBias ? __ldg(gBias + w) : 0.f);
   o[w] = __float2half(q[t]); o[W + w] = __float2half(k[t]); o[2 * W + w] = __float2half(v[t]); o[3 * W + w] = __float2half(gv);
 }
+#else
+;
+#endif
 // pair bias [H, n, n] f32 -> [H, n, stride] f16 times log2(e), as the flash kernel takes it (it scores in
 // the log2 domain: Q carries scale * log2e, the bias log2e), -1e9 masks held to f16's range
-__global__ void biasToHalfK(const float* b, half* out, int H, int n, int stride) {
+__global__ void biasToHalfK(const float* b, half* out, int H, int n, int stride)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)H * n * n) return;
   size_t hq = t / n; int j = (int)(t % n);
   out[hq * stride + j] = __float2half(fmaxf(b[t] * LOG2E, -6e4f));     // the kernel scores in log2 units
 }
-__global__ void halfToFloatK(const half* x, float* y, size_t n) {
+#else
+;
+#endif
+__global__ void halfToFloatK(const half* x, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __half2float(x[t]);
 }
+#else
+;
+#endif
 inline void attention(int D, const float* q, const float* k, const float* v, const float* g, const float* keyMask,
                       const float* pairBias, float* out, int Bt, int n, int H, const float* gBias = nullptr) {
   if (FAST && (D == 16 || D == 32)) {
@@ -570,7 +631,9 @@ inline void attention(int D, const float* q, const float* k, const float* v, con
 //   x [Bt, n, C] (normalised), mask [Bt, n]; q_w [C, H, D], k_w [C, D], v_w [C, D];
 //   avg [Bt, H, D] = softmax_k(qavg_h . k_k / sqrt(D) + 1e9 (mask - 1)) v_k
 __global__ void globalAttentionK(const float* x, const float* mask, const float* qw, const float* kw, const float* vw,
-                                 float* avg, int n, int C, int H, int D) {
+                                 float* avg, int n, int C, int H, int D)
+#if LF_OWN(0)
+{
   int b = blockIdx.x;
   extern __shared__ float sh[];
   float* qavg = sh;                 // C
@@ -619,13 +682,18 @@ __global__ void globalAttentionK(const float* x, const float* mask, const float*
     }
   }
 }
+#else
+;
+#endif
 // The same with almost no shared memory (the keys, values and logits of a column above held whole: 99 KB at
 // 1024 extra sequences, past a T4's 64 KB): each thread streams its keys - k and v from the input as it
 // goes - with an online softmax per head, and the block merges the threads' states (warp shuffles, then
 // the warps through shared memory)
 template <int H, int D>
 __global__ void __launch_bounds__(256) globalAttentionStreamK(const float* x, const float* mask, const float* qw,
-    const float* kw, const float* vw, float* avg, int n, int C) {
+    const float* kw, const float* vw, float* avg, int n, int C)
+#if LF_OWN(0)
+{
   int b = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   extern __shared__ float sh[];
   float* qavg = sh;                     // C
@@ -718,9 +786,14 @@ __global__ void __launch_bounds__(256) globalAttentionStreamK(const float* x, co
     avg[((size_t)b * H + h) * D + d] = A / L;
   }
 }
+#else
+;
+#endif
 // out[b, s, h*D + d] = avg[b, h, d] * sigmoid(gate[b, s, h*D + d] + gBias[h*D + d])
 __global__ void globalGateK(const float* __restrict__ avg, const float* __restrict__ gate, float* __restrict__ out,
-                            int Bt, int n, int W, const float* __restrict__ gBias = nullptr) {
+                            int Bt, int n, int W, const float* __restrict__ gBias = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((W & 3) == 0 && (((uintptr_t)avg | (uintptr_t)gate | (uintptr_t)out | (uintptr_t)gBias) & 15) == 0) {
     int w4 = W >> 2;
@@ -746,6 +819,9 @@ __global__ void globalGateK(const float* __restrict__ avg, const float* __restri
   float gv = gate[t] + (gBias ? __ldg(gBias + w) : 0.f);
   out[t] = avg[b * W + w] / (1.f + __expf(-gv));
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- checks
 // relRMS against an oracle tensor in the loaded model, if it is there

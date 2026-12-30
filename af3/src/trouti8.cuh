@@ -27,7 +27,7 @@ template <class PT, class T2, int C = 256, bool LIVE = false>
 __global__ void __launch_bounds__(NTH, C <= 256 ? 3 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
           const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm, int K = C)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;

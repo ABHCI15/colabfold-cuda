@@ -659,7 +659,7 @@ __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int8_t* __restrict__ wt, const float* __restrict__ wSc,
         half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;

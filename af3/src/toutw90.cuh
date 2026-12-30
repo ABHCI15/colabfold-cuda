@@ -849,7 +849,7 @@ __device__ __forceinline__ void epilogueFinishH(
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R2K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
@@ -1099,7 +1099,7 @@ toutW90F16R2K(const __grid_constant__ Params p)
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R3K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
@@ -1495,7 +1495,7 @@ __device__ __forceinline__ void epilogueFinishB128H(
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R3B128K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(C % 128 == 0, "toutW90F16R3B128K requires C % 128 == 0");
@@ -1712,7 +1712,7 @@ toutW90F16R3B128K(const __grid_constant__ Params p)
 template <int C>
 __global__ void __launch_bounds__(128, 2)
 toutW90Fp8R2K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, BN = C / 2, W_RING = (C <= 384 ? 3 : 2);
@@ -1899,7 +1899,7 @@ toutW90Fp8R2K(const __grid_constant__ Params p)
 template <int C>
 __global__ void __launch_bounds__(256, 1)
 toutW90F16V2K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = 3;
@@ -2066,7 +2066,7 @@ toutW90F16V2K(const __grid_constant__ Params p)
 template <int C>
 __global__ void __launch_bounds__(256, 1)
 toutW90Fp8V2K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, BN = C / 2, W_RING = 3;
@@ -2262,7 +2262,7 @@ toutW90Fp8V2K(const __grid_constant__ Params p)
 template <int C, bool T2_E8 = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90Fp8K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, NBLK = (C + 127) / 128, W_RING = 3;
@@ -2690,7 +2690,7 @@ template <int C> struct LayFuse {
 template <int C, int N_OUT>
 __global__ void __launch_bounds__(LayFuse<C>::NTH, 1)
 toutTinW90Fp8K(const __grid_constant__ ParamsFuse p)
-#if LF_OWN(0)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = LayFuse<C>;
@@ -3348,7 +3348,7 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p)
 template <int C>
 __global__ void __launch_bounds__(128, 3)
 toutW90Fp8K3Cta(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NBLK = (C + 127) / 128;
@@ -3580,7 +3580,7 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p)
 template <int C>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NBLK = (C + 127) / 128, W_RING = 2;

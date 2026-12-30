@@ -111,7 +111,7 @@ template <int NB, bool K8Q8 = false, bool PACK = false, bool QK32 = false>
 template <int NB, bool K8Q8 = false, bool PACK = false>
 #endif
 __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p)
-#if LF_OWN(2)
+#if LF_OWN(4)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];

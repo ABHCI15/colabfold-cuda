@@ -1,6 +1,7 @@
 // The triangle multiplication in output blocks on f16 operands, shared by af2 and ef2 (each
 // includes it after its own ltGemm): the f32 port of the same scheme is af3's triangleBlocked.
 #pragma once
+#include "kshard.h"
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // (af3's triangleBlocked, with AlphaFold 2's biases and its projection halves one after the other)
 struct TriRect2 { int i0, I, j0, J; size_t size() const { return (size_t)I * J; } };
@@ -9,7 +10,9 @@ __device__ __forceinline__ size_t rect2Pair(const TriRect2& r, size_t q, int n) 
   return i < (size_t)n && j < (size_t)n ? i * n + j : SIZE_MAX;
 }
 __global__ void rect2LayerNormK(const float* pair, const float* mask, half* out, float* m, TriRect2 r, size_t q0, size_t cnt,
-                                int n, int C, const float* scale, const float* offset) {
+                                int n, int C, const float* scale, const float* offset)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= cnt) return;
@@ -22,7 +25,12 @@ __global__ void rect2LayerNormK(const float* pair, const float* mask, half* out,
   for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half(((x ? x[c] : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
 }
-__global__ void rect2GateK(const half* pg, const float* m, half* out, size_t q0, size_t cnt, int C, size_t size) {
+#else
+;
+#endif
+__global__ void rect2GateK(const half* pg, const float* m, half* out, size_t q0, size_t cnt, int C, size_t size)
+#if LF_OWN(0)
+{
   __shared__ float A[32][33];
   size_t row0 = (size_t)blockIdx.x * 32; int c0 = blockIdx.y * 32;
   int tx = threadIdx.x, ty = threadIdx.y;
@@ -38,8 +46,13 @@ __global__ void rect2GateK(const half* pg, const float* m, half* out, size_t q0,
     if (row < cnt && c < C) out[(size_t)c * size + q0 + row] = __float2half(A[tx][cy]);
   }
 }
+#else
+;
+#endif
 __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t cnt, int C, size_t size,
-                                 const float* scale, const float* offset) {
+                                 const float* scale, const float* offset)
+#if LF_OWN(0)
+{
   __shared__ float ps[8][33], pss[8][33], mean[32], inv[32];
   size_t row0 = (size_t)blockIdx.x * 32; int tx = threadIdx.x, ty = threadIdx.y;
   size_t row = row0 + tx;
@@ -59,13 +72,21 @@ __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t
       out[lr * C + c] = __float2half((prod[(size_t)c * size + q0 + lr] - mean[ry]) * inv[ry] * scale[c] + offset[c]);
   }
 }
-__global__ void rect2GatedAddK(float* pair, const float* t1, const half* t2, TriRect2 r, size_t q0, size_t cnt, int n, int C) {
+#else
+;
+#endif
+__global__ void rect2GatedAddK(float* pair, const float* t1, const half* t2, TriRect2 r, size_t q0, size_t cnt, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   size_t row = t / C; int c = (int)(t % C);
   size_t p = rect2Pair(r, q0 + row, n);
   if (p != SIZE_MAX) pair[p * C + c] += t1[t] / (1.f + __expf(-__half2float(t2[t])));
 }
+#else
+;
+#endif
 
 // The driver, on the caller's weights: the LayerNorm in, one [projection | gate] (C, 2C) f16 matrix and its
 // optional 2C bias per operand (side 0 = a), the centre norm, the output projection and the gating linear

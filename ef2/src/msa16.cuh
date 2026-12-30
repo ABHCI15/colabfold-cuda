@@ -3,6 +3,7 @@
 // f32 inside its product. WARP's opus-55-opt-h100 (322a836c, c155e241, a443e133), without its reuse of buffers across passes and its
 // 114-SM input kernel. Off: --define=LF_EF2_MSA_BF16=0
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "opm90.cuh"
 #if defined(LF_EF2_MAIN_TU)
 #include "tc5ef2opm.cuh"
@@ -31,7 +32,9 @@ inline bool on(int T, int C, int Cm, bool deterministic) {
 // the embedded rows, four channels a thread
 __global__ void msaEmbedEf2Bf16V(const int* __restrict__ rows, const float* __restrict__ del, const float* __restrict__ mask,
                                  const float* __restrict__ E, const float* __restrict__ fromInputs,
-                                 __nv_bfloat16* __restrict__ m, size_t count, int T, int C) {
+                                 __nv_bfloat16* __restrict__ m, size_t count, int T, int C)
+#if LF_OWN(0)
+{
   const unsigned C4 = (unsigned)C >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C4) return;
@@ -57,6 +60,9 @@ __global__ void msaEmbedEf2Bf16V(const int* __restrict__ rows, const float* __re
   const __nv_bfloat162 b1 = __floats2bfloat162_rn(v.z + fi.z, v.w + fi.w);
   reinterpret_cast<uint2*>(m)[t] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
 }
+#else
+;
+#endif
 // a weight in bf16, made once
 inline const __nv_bfloat16* Fbf(const std::string& name) {
   static std::map<const float*, __nv_bfloat16*> copies;
@@ -72,7 +78,9 @@ inline const __nv_bfloat16* Fbf(const std::string& name) {
 }
 // the projection's rows [a | b] masked and split, 16 bytes a thread
 __global__ void opmSplitHV(const half* __restrict__ x, const float* __restrict__ mask,
-                           half* __restrict__ a, half* __restrict__ b, size_t rows, int Hh) {
+                           half* __restrict__ a, half* __restrict__ b, size_t rows, int Hh)
+#if LF_OWN(0)
+{
   const unsigned H4 = (unsigned)Hh >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * H4) return;
@@ -88,18 +96,28 @@ __global__ void opmSplitHV(const half* __restrict__ x, const float* __restrict__
   reinterpret_cast<uint2*>(a)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1));
   reinterpret_cast<uint2*>(b)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&b0), *reinterpret_cast<const unsigned*>(&b1));
 }
+#else
+;
+#endif
 // P [(i, c)][(j, e)] -> [(i, j)][(c, e)]
-__global__ void opmPermuteEf2HH(const half* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh) {
+__global__ void opmPermuteEf2HH(const half* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh)
+#if LF_OWN(0)
+{
   const unsigned H8 = (unsigned)Hh >> 3;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)bi * T * Hh * H8) return;
   const unsigned e8 = t % H8; unsigned r = t / H8; const unsigned c = r % Hh; r /= Hh; const unsigned j = r % T, i = r / T;
   reinterpret_cast<uint4*>(Pp)[t] = reinterpret_cast<const uint4*>(P)[(((size_t)i * Hh + c) * T + j) * H8 + e8];
 }
+#else
+;
+#endif
 // pair[(i0 + i) j] += (X * scale + b) / max(count, 1)
 __global__ void opmAddClampedBf16HV(__nv_bfloat16* __restrict__ pair, const half* __restrict__ X,
                                     const float* __restrict__ b, const float* __restrict__ count,
-                                    int i0, int bi, int T, int C, float scale) {
+                                    int i0, int bi, int T, int C, float scale)
+#if LF_OWN(0)
+{
   const unsigned C4 = (unsigned)C >> 2;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)bi * T * C4) return;
@@ -117,10 +135,15 @@ __global__ void opmAddClampedBf16HV(__nv_bfloat16* __restrict__ pair, const half
   const __nv_bfloat162 b23 = __floats2bfloat162_rn(p23.x + (x23.x * scale + bv.z) * inv, p23.y + (x23.y * scale + bv.w) * inv);
   reinterpret_cast<uint2*>(pair)[at * C4 + c4] = make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
 }
+#else
+;
+#endif
 // Transpose + mask + e4m3 quantize for FP8 OPM contraction (S % 16 == 0, Hh % 4 == 0):
 // x [S][T][2*Hh] -> a8 [T*Hh][S], b8 [T*Hh][S] (e4m3 to 448, unscaled)
 __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict__ mask,
-                             uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh) {
+                             uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int S, int T, int Hh)
+#if LF_OWN(0)
+{
   __shared__ uint8_t sA[32][33], sB[32][33];
   const int s0 = (int)blockIdx.x * 32, th0 = (int)blockIdx.y * 32;
   const int tx = threadIdx.x, ty = threadIdx.y;
@@ -154,6 +177,9 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
     }
   }
 }
+#else
+;
+#endif
 
 // pair += outer product mean of m: sum over the alignment of a[s i c] b[s j e], projected. Hopper reads the product where the GEMM left it
 // and projects, corrects and adds in one kernel (opm90); under --fp8 there (and where the depth is a multiple of 16) a and b are e4m3

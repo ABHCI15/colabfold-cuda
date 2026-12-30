@@ -25,7 +25,7 @@ template <int O, bool GROUPED>
 __global__ void __launch_bounds__(128, GROUPED ? 2 : 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const void* __restrict__ wlv,
     const void* __restrict__ wrv, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];

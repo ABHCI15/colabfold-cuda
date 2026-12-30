@@ -6,6 +6,7 @@
 // during Phase 1C. Eliminates the full L*L*C BF16 pair HBM read of pairAttention1 + 1 launch/block.
 // Requires LF_TOUTW16_GIN16=1 (default 0).
 #pragma once
+#include "kshard.h"
 
 #if LF_TOUTW16_GIN16
 
@@ -95,7 +96,9 @@ GW90_DEVI uint32_t tgGateAdd2H(uint32_t oldP, uint16_t t2Raw, uint32_t acc2) {
 #endif
 
 template <int C, bool CL2 = false>
-__global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_constant__ ParamsTout16 pt) {
+__global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_constant__ ParamsTout16 pt)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(C == 320 || C == 384, "ginw90F16ToutRowK supports C=320 or C=384");
   const Params& p = pt.g;
@@ -687,6 +690,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int CC, bool CL2>
 static void launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_t stream) {

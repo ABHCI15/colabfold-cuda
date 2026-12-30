@@ -139,7 +139,7 @@ template <int V, class TY, bool ADD_BIAS>
 __global__ void __launch_bounds__(128)
 layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restrict__ bias,
                const float* __restrict__ scale, const float* __restrict__ offset)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
   __shared__ float red[8];
   constexpr int C = V * 512;

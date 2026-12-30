@@ -252,7 +252,7 @@ template <int C, class OT, bool HACC = false>
 __global__ void __launch_bounds__(128)
 transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __restrict__ out, size_t rows, int I,
                unsigned* pvOvf = nullptr)
-#if LF_OWN(3)
+#if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
@@ -642,7 +642,7 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
                     int n, int np, int fullAb1, int liveAb1, int nT, size_t planeCs,
                     size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0, size_t rmSize,
                     unsigned* pvOvf = nullptr)
-#if LF_OWN(5)
+#if LF_OWN(2)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;

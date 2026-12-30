@@ -1,6 +1,7 @@
 // The input embedder and the Evoformer block - af3-any-model's AF2 multimer graph
 // (alphafold3/af2/model/modules.py: EmbeddingsAndEvoformer, EvoformerIteration), float32.
 #pragma once
+#include "../../af3/src/kshard.h"
 // Hopper pair-stack fusion switches (af2.cu sets these to 1 when linking tout90_tu.cu/gout90_tu.cu;
 // standalone includers default them to 0 so expressions outside #if compile cleanly).
 #ifndef LF_AF2_PAIR_FUSE
@@ -75,10 +76,15 @@ template <class F> inline void withMsa16(F&& f) { if (MSA16_HALF) f(half{}); els
 template <class M> inline const void* msaWeight(const half* w, size_t n) {
   if constexpr (std::is_same_v<M, __nv_bfloat16>) return bf16Of(w, n); else return w;
 }
-template <class M> __global__ void msa16ToF32K(const M* in, float* out, size_t n) {
+template <class M> __global__ void msa16ToF32K(const M* in, float* out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = toF(in[i]);
 }
+#else
+;
+#endif
 // a pair pointer `elems` elements on, in the pair's own storage: t.pair is a float* that holds bf16 under PAIR16, so a bare
 // `pair + n` lands 2n bf16 elements on - past 2,048 residues (a second chunk of the row attention's bias, 4M pairs a chunk)
 // that read past the pair and into whatever lay there, a crash or a silently wrong bias
@@ -88,13 +94,18 @@ inline const float* pairAdvance(const float* p, size_t elems) {
 
 // ---------------------------------------------------------------- the embedder
 
-__global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 21 (X the 21st)
+__global__ void targetFeatK(const int* aatype, float* tf, int L)
+#if LF_OWN(0)
+{      // one-hot 21 (X the 21st)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * 21) return;
   int i = (int)(t / 21), c = (int)(t % 21);
   int a = min(max(aatype[i], 0), 20);
   tf[t] = c == a ? 1.f : 0.f;
 }
+#else
+;
+#endif
 constexpr size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
 // ---------------------------------------------------------------- the pair in bf16 (AF2_P16)
 // Where every update the stacks run has a bf16-pair form (af2Pair16Ok), the pair is held in bf16 from the embedder
@@ -103,7 +114,9 @@ constexpr size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked ten
 // the recycled pair (f32), which the structure module, the heads and the next pass's embedder read.
 inline LF_TLS bool AF2_P16 = false;
 template <class PT, class TX>
-__global__ void addIntoPairK(float* __restrict__ pair, const TX* __restrict__ x, size_t n, const float* __restrict__ bias128 = nullptr, float biasScale = 1.f) {
+__global__ void addIntoPairK(float* __restrict__ pair, const TX* __restrict__ x, size_t n, const float* __restrict__ bias128 = nullptr, float biasScale = 1.f)
+#if LF_OWN(0)
+{
   __shared__ float sb[128];
   if (bias128 && threadIdx.x < 128) sb[threadIdx.x] = bias128[threadIdx.x] * biasScale;
   if (bias128) __syncthreads();
@@ -125,14 +138,24 @@ __global__ void addIntoPairK(float* __restrict__ pair, const TX* __restrict__ x,
     for (size_t k = i; k < n; ++k) pairSt<PT>(pair, k, pairLd<PT>(pair, k) + (toF(x[k]) + (bias128 ? sb[k & 127] : 0.f)));
   }
 }
-__global__ void pairBf16ToF32K(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
+#else
+;
+#endif
+__global__ void pairBf16ToF32K(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i + 3 < n) *reinterpret_cast<float4*>(out + i) = pairLd4<__nv_bfloat16>(reinterpret_cast<const float*>(in), i);
   else for (size_t k = i; k < n; ++k) out[k] = __bfloat162float(in[k]);
 }
+#else
+;
+#endif
 template <class PT, bool FAST_INV = false, class TX = float>
 __global__ void opmAdd128K(float* __restrict__ pair, const TX* __restrict__ x, const float* __restrict__ bias,
-                           const float* __restrict__ norm, size_t i0, int Bi, int L, float xs = 1.f, float normVal = 0.f) {
+                           const float* __restrict__ norm, size_t i0, int Bi, int L, float xs = 1.f, float normVal = 0.f)
+#if LF_OWN(0)
+{
   __shared__ float sb[128];
   if (threadIdx.x < 128) sb[threadIdx.x] = bias[threadIdx.x];
   __syncthreads();
@@ -166,8 +189,13 @@ __global__ void opmAdd128K(float* __restrict__ pair, const TX* __restrict__ x, c
   }
   pairSt4<PT>(pair, (p << 7) + f, p4);
 }
+#else
+;
+#endif
 template <class PT>
-__global__ void opmZeroMask128K(float* __restrict__ pair, const float* __restrict__ bias, size_t pairs, float denom = 1e-3f) {
+__global__ void opmZeroMask128K(float* __restrict__ pair, const float* __restrict__ bias, size_t pairs, float denom = 1e-3f)
+#if LF_OWN(0)
+{
   __shared__ float sb[128];
   if (threadIdx.x < 128) sb[threadIdx.x] = (bias[threadIdx.x] + 0.f) / denom;
   __syncthreads();
@@ -179,6 +207,9 @@ __global__ void opmZeroMask128K(float* __restrict__ pair, const float* __restric
   p4.x += b4.x; p4.y += b4.y; p4.z += b4.z; p4.w += b4.w;
   pairSt4<PT>(pair, t << 2, p4);
 }
+#else
+;
+#endif
 // the pair as f32 for a reader with no bf16 form (the template embedders' query): itself, or a converted copy
 inline const float* pairF32(const float* pair, size_t n) {
   if (!AF2_P16) return pair;
@@ -188,7 +219,9 @@ inline const float* pairF32(const float* pair, size_t n) {
 }
 __global__ void msaEmbedAddK(float* __restrict__ msa, const float* __restrict__ bias, const int* __restrict__ aatype,
                              const float* __restrict__ wP1d, const float* __restrict__ bP1d,
-                             const float* __restrict__ prevRowLn, size_t rows, int L, int C) {
+                             const float* __restrict__ prevRowLn, size_t rows, int L, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int c = (int)(t % C), i = (int)(t / C % L);
@@ -198,6 +231,9 @@ __global__ void msaEmbedAddK(float* __restrict__ msa, const float* __restrict__ 
   if (t < (size_t)L * C) v += prevRowLn[t];
   msa[t] = v;
 }
+#else
+;
+#endif
 template <class PT>
 __global__ void embedPairK(const float* __restrict__ wLeft, const float* __restrict__ bLeft,
                            const float* __restrict__ wRight, const float* __restrict__ bRight,
@@ -207,7 +243,9 @@ __global__ void embedPairK(const float* __restrict__ wLeft, const float* __restr
                            const int* __restrict__ ri, const int* __restrict__ asym, const int* __restrict__ entity, const int* __restrict__ sym,
                            const float* __restrict__ wRel, const float* __restrict__ bRel,
                            float* __restrict__ pair, int L, bool chainRows, const int* __restrict__ cyc,
-                           const int* __restrict__ cycChain) {
+                           const int* __restrict__ cycChain)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (ij >= (size_t)L * L) return;
@@ -269,9 +307,14 @@ __global__ void embedPairK(const float* __restrict__ wLeft, const float* __restr
     pairSt<PT>(pair, ij * 128 + c, acc + rel);
   }
 }
+#else
+;
+#endif
 __global__ void extraEmbedK(const int* __restrict__ codes, const float* __restrict__ hasDel,
                             const float* __restrict__ delVal, const float* __restrict__ w,
-                            const float* __restrict__ b, float* __restrict__ out, size_t rows) {
+                            const float* __restrict__ b, float* __restrict__ out, size_t rows)
+#if LF_OWN(0)
+{
   __shared__ float sw[25 * 64], sb[64];
   for (int i = threadIdx.x; i < 25 * 64; i += blockDim.x) sw[i] = w[i];
   if (threadIdx.x < 64) sb[threadIdx.x] = b[threadIdx.x];
@@ -284,12 +327,17 @@ __global__ void extraEmbedK(const int* __restrict__ codes, const float* __restri
   v += hasDel[r] * sw[23 * 64 + c] + delVal[r] * sw[24 * 64 + c];
   out[t] = v + sb[c];
 }
+#else
+;
+#endif
 #ifndef LF_AF2_EXTRA_DIRECT_BF16
 #define LF_AF2_EXTRA_DIRECT_BF16 1
 #endif
 __global__ void extraEmbedBf16K(const int* __restrict__ codes, const float* __restrict__ hasDel,
                                 const float* __restrict__ delVal, const float* __restrict__ w,
-                                const float* __restrict__ b, __nv_bfloat16* __restrict__ out, size_t rows) {
+                                const float* __restrict__ b, __nv_bfloat16* __restrict__ out, size_t rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ float sw[25 * 64], sb[64];
   for (int i = threadIdx.x; i < 25 * 64; i += blockDim.x) sw[i] = w[i];
@@ -306,10 +354,18 @@ __global__ void extraEmbedBf16K(const int* __restrict__ codes, const float* __re
   if (threadIdx.x == 0) __trap();
 #endif
 }
-__global__ void pairMaskK(const float* seqMask, float* out, int L) {
+#else
+;
+#endif
+__global__ void pairMaskK(const float* seqMask, float* out, int L)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)L * L) out[t] = seqMask[t / L] * seqMask[t % L];
 }
+#else
+;
+#endif
 
 // a fold short of room (af2.cu): the chunked forms may engage, and no CUDA graph is captured, so a choice
 // made from the free memory cannot differ between a pass and its capture
@@ -396,13 +452,18 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
 // ---------------------------------------------------------------- the block's modules
 __global__ void packBatched4K(const float* __restrict__ qw, const float* __restrict__ kw,
                               const float* __restrict__ vw, const float* __restrict__ gw,
-                              float* __restrict__ out, int nblk, size_t slice) {
+                              float* __restrict__ out, int nblk, size_t slice)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)nblk * slice) return;
   int b = (int)(t / slice); size_t s = t % slice;
   float* o = out + (size_t)b * 4 * slice;
   o[s] = qw[t]; o[slice + s] = kw[t]; o[2 * slice + s] = vw[t]; o[3 * slice + s] = gw[t];
 }
+#else
+;
+#endif
 // gated self-attention with its own q/k/v/gate/output weights, over [Bt, n, C] rows
 inline void gatedAttention(const float* xn, int Bt, int n, int C, const std::string& A, int blk, int H, int D,
                            const float* keyMask, const float* pairBias, float* out,
@@ -437,7 +498,9 @@ inline void gatedAttention(const float* xn, int Bt, int n, int C, const std::str
 }
 // [pairs, H] f32 pair-bias projection (+ 1e9 (mask - 1) when a mask is given) -> [H, L, stride] f16 in
 // the flash kernel's log2 units
-__global__ void biasFromProjK(const float* proj, const float* pairMask, half* out, int L, int H, int stride, bool transposed) {
+__global__ void biasFromProjK(const float* proj, const float* pairMask, half* out, int L, int H, int stride, bool transposed)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * H) return;
   int h = (int)(t % H); size_t ij = t / H; int i = (int)(ij / L), j = (int)(ij % L);
@@ -447,6 +510,9 @@ __global__ void biasFromProjK(const float* proj, const float* pairMask, half* ou
   out[((size_t)h * L + i) * stride + j] = __float2half(fmaxf(v * LOG2E, -6e4f));
   if (j == L - 1) for (int pad = L; pad < stride; ++pad) out[((size_t)h * L + i) * stride + pad] = __float2half(0.f);
 }
+#else
+;
+#endif
 inline const half* zeroBias(int H, int n, int stride) {        // a bias-free attention's bias, once
   static LF_TLS half* z = nullptr; static LF_TLS size_t have = 0;
   size_t need = (size_t)H * n * stride;
@@ -459,12 +525,17 @@ inline const half* zeroBias(int H, int n, int stride) {        // a bias-free at
 // A Hopper card's row attention with the pair bias: af3's 4 x 4 kernel for more than four gated heads (flash90.cuh, runGated16: half
 // accumulators for P V, its overflow flag read at the fold's end), which takes V at 2^-5. The scale is in the projection: V's columns of the
 // q/k/v/gate weight (AF2's V has no bias), a power of two. Below its range fl90::run, flashGrid2R's own sums.
-__global__ void scaleVColumnsK(const half* __restrict__ w, half* __restrict__ out, int C, int Wp, float s) {
+__global__ void scaleVColumnsK(const half* __restrict__ w, half* __restrict__ out, int C, int Wp, float s)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 4 * Wp) return;
   const int q = (int)(t % (4 * Wp)) / Wp;
   out[t] = q == 2 ? __float2half(__half2float(w[t]) * s) : w[t];
 }
+#else
+;
+#endif
 inline const half* scaledV(const half* w, int C, int Wp, float s) {
   if (s == 1.f) return w;
   static LF_TLS std::map<std::pair<const half*, float>, half*> made;      // (the scale goes by length: one process folds several)
@@ -628,12 +699,17 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
 // layout -> flash attention -> the output projection with its bias, added into `residual` (transposed
 // back first when `transposedBack`, xn being [n, Bt] of the residual's [Bt, n])
 // y[q * A + b] += x[(b - b0) * B + q] for rows b in [b0, b0 + cnt): a chunk of transposedBack's swapAdd
-__global__ void swapAddRowsK(float* __restrict__ y, const float* __restrict__ x, int A, int B, int C, size_t b0, size_t cnt) {
+__global__ void swapAddRowsK(float* __restrict__ y, const float* __restrict__ x, int A, int B, int C, size_t b0, size_t cnt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * B * C) return;
   int c = (int)(t % C); size_t r = t / C; size_t db = r % cnt, q = r / cnt, b = b0 + db;
   y[(q * A + b) * C + c] += __ldg(x + (db * B + q) * C + c);
 }
+#else
+;
+#endif
 inline void attentionCore(const half* xn, int Bt, int n, int C, const std::string& A, int blk, const float* keyMask,
                           const half* bias, float* residual, bool transposedBack) {
   size_t rows = (size_t)Bt * n;
@@ -698,16 +774,23 @@ inline const half* pairBiasFast(const half* pn, int L, int C, int H, const float
 }
 
 // pair bias [H, L, L] = LN(pair) W (+ 1e9 (pairMask - 1) for the MSA rows)
-__global__ void pairBiasK(const float* proj, const float* pairMask, float* bias, int L, int H) {
+__global__ void pairBiasK(const float* proj, const float* pairMask, float* bias, int L, int H)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * H) return;
   int h = (int)(t % H); size_t ij = t / H;
   bias[(size_t)h * L * L + ij] = proj[t] + (pairMask ? 1e9f * (pairMask[ij] - 1.f) : 0.f);
 }
+#else
+;
+#endif
 
 // the bias from pair rows [r0, r0 + cnt) (biasFromProjK over a chunk)
 __global__ void biasFromProjRowsK(const float* proj, half* out, int L, int H, int stride, bool transposed, size_t r0,
-                                  size_t cnt, const float* pairMask = nullptr, bool headMajor = false) {   // proj [cnt][H], or [H][cnt]
+                                  size_t cnt, const float* pairMask = nullptr, bool headMajor = false)
+#if LF_OWN(0)
+{   // proj [cnt][H], or [H][cnt]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * H) return;
   int h = (int)(t % H); size_t ij = r0 + t / H; size_t i = ij / L, j = ij % L;
@@ -716,13 +799,21 @@ __global__ void biasFromProjRowsK(const float* proj, half* out, int L, int H, in
   out[((size_t)h * L + i) * stride + j] = __float2half(fmaxf(v * LOG2E, -6e4f));
   if (j == (size_t)L - 1) for (int pad = L; pad < stride; ++pad) out[((size_t)h * L + i) * stride + pad] = __float2half(0.f);
 }
+#else
+;
+#endif
 // [C][H] f32 -> [C][16] f16, zero columns past H (gridInK's bias projection reads 16)
-__global__ void padHeadsK(const float* w, half* out, int C, int H) {
+__global__ void padHeadsK(const float* w, half* out, int C, int H)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= C * 16) return;
   int k = t / 16, c = t % 16;
   out[t] = __float2half(c < H ? w[k * H + c] : 0.f);
 }
+#else
+;
+#endif
 inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
   static LF_TLS std::map<const float*, half*> wbCache;
   auto it = wbCache.find(wf);
@@ -1672,40 +1763,67 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   addBiasSwapInto(x, out, P(T + "/transition2/bias", blk), (int)rows, 1, C, false);
 }
 // lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction
-__global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O, float scale = 1.f) {
+__global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O, float scale = 1.f)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
   out[t] = scale == 1.f ? lt[((size_t)s * L + i) * O + c] : __float2half(__half2float(lt[((size_t)s * L + i) * O + c]) * scale);
 }
-__global__ void opmLeftToICSF32K(const float* __restrict__ lt, float* __restrict__ out, int S, int L, int O) {
+#else
+;
+#endif
+__global__ void opmLeftToICSF32K(const float* __restrict__ lt, float* __restrict__ out, int S, int L, int O)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
   out[t] = lt[((size_t)s * L + i) * O + c];
 }
+#else
+;
+#endif
 // (the bias-augmented shallow OPM, sm_12x) Lt [L][K] -> [L][K+8], ones at columns K and K+1 and zeros after; and the GEMM's
 // weight grown by 8 rows - the tiled bias as two f16 rows at K and K+1, zeros after - so the bias rides the GEMM itself
-__global__ void opmAugLeftK(const half* Lt, half* La, int L, int K) {
+__global__ void opmAugLeftK(const half* Lt, half* La, int L, int K)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * (K + 8)) return;
   size_t j = t / (K + 8); int k = (int)(t % (K + 8));
   La[t] = k < K ? Lt[j * K + k] : __float2half(k == K || k == K + 1 ? 1.f : 0.f);
 }
+#else
+;
+#endif
 // (two rows: the bias's f16 rounding and what that rounding left, so their f32 sum is the bias to ~2^-22)
-__global__ void opmAugBiasRowsK(const float* bt, half* tail, size_t n) {
+__global__ void opmAugBiasRowsK(const float* bt, half* tail, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 8 * n) return;
   if (t < n) tail[t] = __float2half(bt[t]);
   else if (t < 2 * n) { float b = bt[t - n]; tail[t] = __float2half(b - __half2float(__float2half(b))); }
   else tail[t] = __float2half(0.f);
 }
+#else
+;
+#endif
 // the output bias over a pair row's L positions, scaled: [L][C] of bias[c] * scale
-__global__ void tileBiasK(const float* bias, float* out, int L, int C, float scale) {
+__global__ void tileBiasK(const float* bias, float* out, int L, int C, float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)L * C) out[t] = bias[t % C] * scale;
 }
-__global__ void opmLeftToICSBf16K(const half* __restrict__ lt, __nv_bfloat16* __restrict__ La, int S, int L, int O, float scale) {
+#else
+;
+#endif
+__global__ void opmLeftToICSBf16K(const half* __restrict__ lt, __nv_bfloat16* __restrict__ La, int S, int L, int O, float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int K = S * O, Ka = 4 * K + 8;
   size_t total = (size_t)L * (K + 2);
@@ -1728,8 +1846,13 @@ __global__ void opmLeftToICSBf16K(const half* __restrict__ lt, __nv_bfloat16* __
     *reinterpret_cast<uint2*>(row + 4 * K + 4) = make_uint2(0, 0);
   }
 }
+#else
+;
+#endif
 __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict__ ob, float scale,
-                            __nv_bfloat16* __restrict__ Tbf, int K, size_t M) {
+                            __nv_bfloat16* __restrict__ Tbf, int K, size_t M)
+#if LF_OWN(0)
+{
   size_t m4 = M >> 2;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)(K + 1) * m4) return;
@@ -1769,6 +1892,9 @@ __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict_
     for (int r = 3; r < 8; ++r) reinterpret_cast<uint2*>(Tbf)[rb + r * m4] = z;
   }
 }
+#else
+;
+#endif
 // The outer product mean's SHALLOW form, for an alignment of few rows: the output projection folded into the
 // right operand first - T[c][s][j][f] = sum_e R[s][j][e] W[c O + e][f], a batched GEMM over c (W's rows for one
 // c are contiguous) - then Y[i][j][f] = sum_{c,s} L[s][i][c] T[c][s][j][f], one GEMM with K = O x S. Its work
@@ -1781,7 +1907,9 @@ inline constexpr int OPM_SHALLOW = 128;
 #include "../../af3/src/tricontract.cuh"   // (bf16Gemms: past 1e10 multiply-adds a channel, the one-channel pick; fp8GemmTN)
 // the deep contraction's operands transposed to [L*O][Sp], the rows contiguous (the one layout an FP8 GEMM takes), e4m3,
 // the rows past rowsN zero
-__global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, int LO) {
+__global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, int LO)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];
   int c0 = blockIdx.x * 32, s0 = blockIdx.y * 32;
   for (int y = threadIdx.y; y < 32; y += 8) {
@@ -1794,11 +1922,16 @@ __global__ void opmToF8K(const half* in, __nv_fp8_e4m3* out, int rowsN, int Sp, 
     if (c < LO && s < Sp) out[(size_t)c * Sp + s] = __nv_fp8_e4m3(tile[threadIdx.x][y]);
   }
 }
+#else
+;
+#endif
 // The operands of af3's fused outer product on a Hopper card (opmfused90.cuh): [S][L * 32] -> a row a (residue, channel), Sp MSA rows long,
 // the residues padded to Lp with zeros. The right one's rows in order; LEFT: eight residues' rows interleaved, as the kernel's
 // 8 x 8 tiles read them (inK16Tiled's lRow). A block is one residue's 32 channels by 32 MSA rows. Times s (a power of two; e4m3, or half under 3-WG)
 template <class T, bool LEFT>
-__global__ void opmFusedOperandK(const half* __restrict__ in, T* __restrict__ out, int rowsN, int Sp, int L, float s) {
+__global__ void opmFusedOperandK(const half* __restrict__ in, T* __restrict__ out, int rowsN, int Sp, int L, float s)
+#if LF_OWN(0)
+{
   __shared__ T tile[32][34];
   const int tok = blockIdx.x, s0 = blockIdx.y * 32, x = threadIdx.x;
   for (int y = threadIdx.y; y < 32; y += 8) {
@@ -1812,10 +1945,18 @@ __global__ void opmFusedOperandK(const half* __restrict__ in, T* __restrict__ ou
     out[row * Sp + s0 + x] = tile[x][y];
   }
 }
-__global__ void fillFloatK(float* __restrict__ out, size_t n, float v) {
+#else
+;
+#endif
+__global__ void fillFloatK(float* __restrict__ out, size_t n, float v)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) out[t] = v;
 }
+#else
+;
+#endif
 #include "../../af3/src/opmfused90.cuh"
 #include "../../af3/src/triingemm.cuh"
 #include "../../af3/src/tin90.cuh"        // (Hopper: the triangle's input kernel, with this model's biases)
@@ -1824,7 +1965,9 @@ __global__ void fillFloatK(float* __restrict__ out, size_t n, float v) {
 // (bias + 2^k y) / (1e-3 + norm) into the pair - no permuted copy, no f32 product, no opmAddK
 template <class PT>
 __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, const half* __restrict__ W, const float* __restrict__ bias,
-    const float* __restrict__ norm, float* __restrict__ pair, int i0, int bi, int L, float up, float invNorm = 0.f) {
+    const float* __restrict__ norm, float* __restrict__ pair, int i0, int bi, int L, float up, float invNorm = 0.f)
+#if LF_OWN(2)
+{
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, wm = warp & 1, wn = warp >> 1;
   const size_t row0 = (size_t)blockIdx.x * 128, pp = (size_t)bi * L;
@@ -1877,6 +2020,9 @@ __global__ void __launch_bounds__(128) opmOutK(const half* __restrict__ Pm, cons
     if (mi < 3) __syncwarp();
   }
 }
+#else
+;
+#endif
 #ifndef LF_OPM_LNGEMM90
 #define LF_OPM_LNGEMM90 1
 #endif
@@ -1923,15 +2069,22 @@ __device__ __forceinline__ int smemCol(int row, int col) {
 #endif
 }
 
-__global__ void packOpmW90K(const half* __restrict__ wl, const half* __restrict__ wr, half* __restrict__ out) {
+__global__ void packOpmW90K(const half* __restrict__ wl, const half* __restrict__ wr, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 64 * 256) return;
   const int col = t >> 8, k = t & 255;
   out[t] = (col < 32) ? wl[k * 32 + col] : wr[k * 32 + (col - 32)];
 }
+#else
+;
+#endif
 
 template <class TO_EMIT>
-__global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -2164,6 +2317,9 @@ __global__ void __launch_bounds__(NTHR, 1) opmLnGemm90K(const __grid_constant__ 
   }
 #endif
 }
+#else
+;
+#endif
 
 inline bool canRun(const float* msa, size_t rows) {
   static const bool hopper = hopperKernels();
@@ -2229,7 +2385,9 @@ inline std::pair<const half*, const float*> opmWeights(const std::string& Op, in
 // one column j (the 32 x 128 weight tile T[.][j]) for JB columns in turn.
 template <int WARPS, int JB>
 __global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict__ left, const half* __restrict__ T,
-    __nv_bfloat16* __restrict__ pair, const float* __restrict__ ob, float inv, int L) {
+    __nv_bfloat16* __restrict__ pair, const float* __restrict__ ob, float inv, int L)
+#if LF_OWN(0)
+{
   constexpr int C = 128, WD = 32, R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
   constexpr int LDY = C / 2 + 4;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -2313,6 +2471,9 @@ __global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict
     }
   }
 }
+#else
+;
+#endif
 template <int WARPS, int JB> constexpr size_t opmUpdate1Smem() { return (size_t)32 * 136 * 2 + (size_t)16 * WARPS * 40 * 2 + (size_t)WARPS * 16 * 68 * 4; }
 constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 columns a block: level at 68, 261 and 522 residues)
 #include "af2opm12host.cuh"  // (Blackwell: single-kernel fused MXFP8 deep OPM, 128 < S <= 1024, LF_AF2_OPM12)
@@ -2691,18 +2852,25 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
   }
 }
 __global__ void packBatched2K(const float* __restrict__ w0, const float* __restrict__ w1,
-                              float* __restrict__ out, int nblk, size_t slice) {
+                              float* __restrict__ out, int nblk, size_t slice)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)nblk * slice) return;
   int b = (int)(t / slice); size_t s = t % slice;
   float* o = out + (size_t)b * 2 * slice;
   o[s] = w0[t]; o[slice + s] = w1[t];
 }
+#else
+;
+#endif
 // a, b [c][i][k] (channel-major) from the projection's two halves, masked and gated
 __global__ void __launch_bounds__(256, 8)
 triSplitK(const float* __restrict__ proj, const float* __restrict__ gate, const float* __restrict__ mask,
           float* __restrict__ a, float* __restrict__ b, int L, int C,
-          const float* __restrict__ projB = nullptr, const float* __restrict__ gateB = nullptr, int ld = 0) {
+          const float* __restrict__ projB = nullptr, const float* __restrict__ gateB = nullptr, int ld = 0)
+#if LF_OWN(0)
+{
   __shared__ float A[32][33];
   __shared__ float B[32][33];
   if (!ld) ld = 2 * C;
@@ -2756,13 +2924,18 @@ triSplitK(const float* __restrict__ proj, const float* __restrict__ gate, const 
     }
   }
 }
+#else
+;
+#endif
 #include "../../af3/src/triblocked.cuh"
 #ifndef AF2_WIDE_L
 #define AF2_WIDE_L 113
 #endif
 // one operand's [projection | gate] (C, 2C) f16 and its 2C bias, side 0 = a (the first C columns), 1 = b
 __global__ void operand2K(const float* proj, const float* gate, const float* pb, const float* gb, half* w, float* bias,
-                          int C, int side) {
+                          int C, int side)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)C * 2 * C) {
     int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
@@ -2770,6 +2943,9 @@ __global__ void operand2K(const float* proj, const float* gate, const float* pb,
   }
   if (t < (size_t)2 * C) bias[t] = (int)t < C ? pb[side * C + t] : gb[side * C + t - C];
 }
+#else
+;
+#endif
 inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const std::string& T, int blk, bool outgoing, float* dst) {
   struct Op { half* w; float* b; };
   static LF_TLS std::map<std::tuple<std::string, int, int>, Op> ops;
@@ -3223,19 +3399,29 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     dst, out, g, pairs * C, P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), C);
 }
 // pair columns [b0, b0 + cnt) as rows: out[(b - b0) * L + q] = pair[q * L + b]
-__global__ void gatherColumnsK(const float* pair, float* out, int L, int C, size_t b0, size_t cnt) {
+__global__ void gatherColumnsK(const float* pair, float* out, int L, int C, size_t b0, size_t cnt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * L * C) return;
   int c = (int)(t % C); size_t r = t / C; size_t q = r % L, b = b0 + r / L;
   out[t] = pair[(q * L + b) * C + c];
 }
+#else
+;
+#endif
 // pair[q * L + b] += x[(b - b0) * L + q], the columns [b0, b0 + cnt)
-__global__ void addColumnsK(float* pair, const float* x, int L, int C, size_t b0, size_t cnt) {
+__global__ void addColumnsK(float* pair, const float* x, int L, int C, size_t b0, size_t cnt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * L * C) return;
   int c = (int)(t % C); size_t r = t / C; size_t q = r % L, b = b0 + r / L;
   pair[(q * L + b) * C + c] += x[t];
 }
+#else
+;
+#endif
 // The triangle attention on a card short of room (--fast), in chunks of attention rows: the bias from the
 // pair in chunks first, then per chunk its rows' LayerNorm, q/k/v/gate, the flash kernel and the output
 // projection added back - never the LayerNorm'd pair, the q/k/v/gate or the output whole, nor the

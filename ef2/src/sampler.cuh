@@ -10,6 +10,7 @@
 // The draws are this port's own (a seeded mt19937), so a fold is a different sample from the
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <climits>
 #include <atomic>
 #include <condition_variable>
@@ -68,7 +69,9 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 // A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in
 struct StepFrame { double R[9], sh[3]; };
 __global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll, const float* __restrict__ mask,
-                                                        const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames, int A) {
+                                                        const float* __restrict__ noiseAll, const StepFrame* __restrict__ frames, int A)
+#if LF_OWN(0)
+{
   __shared__ double red[8][4];
   __shared__ double cen[3];
   const int s = (int)blockIdx.x;
@@ -97,11 +100,19 @@ __global__ void __launch_bounds__(256) samplerPreBatchK(float* __restrict__ xAll
     for (int k = 0; k < 3; ++k) x[a * 3 + k] = (float)(p0 * f.R[k] + p1 * f.R[3 + k] + p2 * f.R[6 + k] + f.sh[k]) + noise[a * 3 + k];
   }
 }
+#else
+;
+#endif
 // x += f (x - d)
-__global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n) {
+__global__ void samplerEulerK(float* __restrict__ x, const float* __restrict__ d, double f, int n)
+#if LF_OWN(0)
+{
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < n) x[k] = (float)(x[k] + f * (x[k] - d[k]));
 }
+#else
+;
+#endif
 
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device

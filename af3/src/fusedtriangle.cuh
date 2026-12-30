@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wpg,
     const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np,
     size_t cs, const float* __restrict__ bias = nullptr)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   // rows are the PADDED pair space (np x np, np a multiple of 8, which is what the contraction's
   // GEMM wants); a padding row maps to no pair and writes zeros
@@ -800,7 +800,7 @@ template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int S
 __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
     float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
-#if LF_OWN(5)
+#if LF_OWN(1)
 {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
@@ -2379,7 +2379,7 @@ __global__ void __launch_bounds__(go12::GO_WARPS * 32, 1)
 gridOutGK(const half* __restrict__ gathered, const half* __restrict__ Wout, const half* __restrict__ Wq,
           const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const float* __restrict__ qb,
           float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
   constexpr int C = 128, NQ = 4 * C, WARPS = go12::GO_WARPS, NTH = 32 * WARPS, LDX = go12::GO_LDX, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -2532,7 +2532,7 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1)
 gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ Wq, half* __restrict__ out, int n, size_t rows, bool tr, const half* __restrict__ Wb,
     half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb, bool swap)
-#if LF_OWN(4)
+#if LF_OWN(1)
 {
   constexpr int NC = 32, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDY = NC + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)C * NC * 2, XB = (size_t)R * LDX * 2;

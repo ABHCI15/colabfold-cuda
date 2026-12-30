@@ -17,6 +17,7 @@
 // two or three elementwise kernels each. f16 rows are staged by asynchronous copies; bf16 ones are converted a
 // thread's load at a time, which is slow (8.6 against 5.6 us), so the callers hand it f16.
 #pragma once
+#include "../../af3/src/kshard.h"
 
 namespace sm {
 constexpr int NC = 16, C = 256;
@@ -28,7 +29,9 @@ template <int K, int WARPS> __host__ __device__ constexpr size_t smemOf() {
 template <int K, class TI, int MODE, int WARPS>
 __global__ void __launch_bounds__(32 * WARPS) smallGemmK(const TI* __restrict__ x, size_t rows,
     const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ Wt,
-    const float* __restrict__ bias, int N, int tpb, void* __restrict__ outv) {
+    const float* __restrict__ bias, int N, int tpb, void* __restrict__ outv)
+#if LF_OWN(1)
+{
   constexpr int R = 16 * WARPS, KQ = K / C, LDX = K + 8, KS = C / 16, NTH = 32 * WARPS;
   constexpr size_t XS = (size_t)R * LDX * 2, STAGE = (size_t)C * NC * 2;
   static_assert(K % C == 0 && (C * (NC / 8)) % NTH == 0, "whole quarters, whole chunks a thread");
@@ -151,6 +154,9 @@ __global__ void __launch_bounds__(32 * WARPS) smallGemmK(const TI* __restrict__ 
     }
   }
 }
+#else
+;
+#endif
 
 // rows up to which these take a call: a single sequence of up to 128 residues. Past that cuBLASLt's GEMMs are level
 // (136, 168 and 264 rows) or ahead (528): each row block here reads the whole weight
@@ -171,12 +177,17 @@ inline const half* tiled(const std::string& key, const half* W, int K, int N) {
 }
 
 // [Wv | Wg] ([K][2 Wp], f16) as SM_GATE streams it: [Wp / 8][K][8 value columns, their 8 gates]
-__global__ void tileVgK(const half* __restrict__ W, int K, int Wp, half* __restrict__ out) {
+__global__ void tileVgK(const half* __restrict__ W, int K, int Wp, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (e >= (size_t)K * 2 * Wp) return;
   const int c = (int)(e % NC); const size_t rest = e / NC; const int k = (int)(rest % K), t = (int)(rest / K);
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(W + (size_t)k * 2 * Wp + (c ? Wp : 0) + t * (NC / 2));
 }
+#else
+;
+#endif
 inline const half* tiledVg(const std::string& key, const half* W, int K, int Wp) {
   static LF_TLS std::map<std::string, half*> cache;
   static LF_TLS bool hooked = false;

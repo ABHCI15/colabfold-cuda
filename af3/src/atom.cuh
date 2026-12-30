@@ -530,7 +530,7 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
         const float* __restrict__ rowMask = nullptr,
         const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ o3 = nullptr,
         const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr)
-#if LF_OWN(3)
+#if LF_OWN(0)
 {
   size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
@@ -1231,7 +1231,7 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
     float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr, int ord = 0)
-#if LF_OWN(3)
+#if LF_OWN(1)
 {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, HALF_K = KEYS / 2;
@@ -1548,7 +1548,7 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
     float outScale = 1.f)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, QK = 32;

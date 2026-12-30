@@ -3,6 +3,7 @@
 // float32. A rigid is 12 floats: the rotation row-major (xx xy xz yx yy yz zx zy zz), then the
 // translation.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "ops.cuh"
 #include "ipa90.h"
 
@@ -22,13 +23,18 @@ __device__ inline void rcompose(const float* A, const float* B, float* C) {    /
   for (int k = 0; k < 3; ++k) C[9 + k] = t[k];
 }
 
-__global__ void identityRigidK(float* r, int L) {
+__global__ void identityRigidK(float* r, int L)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   float* x = r + i * 12;
   for (int k = 0; k < 12; ++k) x[k] = 0;
   x[0] = x[4] = x[8] = 1;
 }
+#else
+;
+#endif
 // IPA logits -> attention weights, a warp a (query, head): logits[q, h, k] then softmax over k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __global__ void __launch_bounds__(256, 3)
@@ -37,7 +43,9 @@ __global__ void __launch_bounds__(256, 4)
 #endif
 ipaWeightsK(const float* __restrict__ qs, const float* __restrict__ ks, const float* __restrict__ qp,
             const float* __restrict__ kp, const float* __restrict__ b2d, const float* __restrict__ pw,
-            const float* __restrict__ seqMask, float* __restrict__ attn, int L, int Hh, int Cs, int Pq) {
+            const float* __restrict__ seqMask, float* __restrict__ attn, int L, int Hh, int Cs, int Pq)
+#if LF_OWN(0)
+{
   __shared__ float srow[8][512];
   size_t wid = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -105,6 +113,9 @@ ipaWeightsK(const float* __restrict__ qs, const float* __restrict__ ks, const fl
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
   for (int k = lane; k < L; k += 32) row[k] /= sum;
 }
+#else
+;
+#endif
 #ifndef LF_AF2_IPA_2Q
 #define LF_AF2_IPA_2Q 1
 #endif
@@ -118,7 +129,9 @@ __global__ void __launch_bounds__(256, 4)
 __global__ void __launch_bounds__(256, 6)
 #endif
 ipaOutputsFastK(const float* __restrict__ attn, const float* __restrict__ vs, const float* __restrict__ vp,
-                const float* __restrict__ rig, float* __restrict__ final_, int L, int heads, int Cs, int Pv, int C2) {
+                const float* __restrict__ rig, float* __restrict__ final_, int L, int heads, int Cs, int Pv, int C2)
+#if LF_OWN(0)
+{
   const int Hh = Q == 2 ? 12 : heads;
   int wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int q = (wid / Hh) * Q, h = wid % Hh;
@@ -203,10 +216,15 @@ ipaOutputsFastK(const float* __restrict__ attn, const float* __restrict__ vs, co
     f[base + 3 * Hh * Pv + idx] = sqrtf(fmaxf(loc[0] * loc[0] + loc[1] * loc[1] + loc[2] * loc[2], 1e-16f));
   }
 }
+#else
+;
+#endif
 // IPA's outputs, a block a (query, head): [result_scalar | point local x | y | z | norms | over 2d]
 // written into final [L, 2112] at the reference's concatenation offsets
 __global__ void ipaOutputsK(const float* attn, const float* vs, const float* vp, const float* act2d, const float* rig,
-                            float* final_, int L, int Hh, int Cs, int Pv, int C2) {
+                            float* final_, int L, int Hh, int Cs, int Pv, int C2)
+#if LF_OWN(0)
+{
   int q = blockIdx.x / Hh, h = blockIdx.x % Hh;
   const float* a = attn + ((size_t)q * Hh + h) * L;
   int Fw = Hh * Cs + 4 * Hh * Pv + Hh * C2;
@@ -234,6 +252,9 @@ __global__ void ipaOutputsK(const float* attn, const float* vs, const float* vp,
     f[Hh * Cs + 4 * Hh * Pv + h * C2 + c] = s;
   }
 }
+#else
+;
+#endif
 // ipaOutputsK's pair term, a block a QUERY for every head at once: each act2d element is read once and feeds all Hh
 // heads' sums (a block a (query, head) read the query's pair row once per head - 12 times, ~1.5 GB a call at 494
 // residues). Each sum runs over k in the same order with the same arithmetic, so the outputs are the same bytes.
@@ -242,7 +263,9 @@ __global__ void ipaOutputsK(const float* attn, const float* vs, const float* vp,
 #endif
 constexpr int IPA_MAX_HEADS = 16, IPA_KT = 256;
 __global__ void ipaPairTermK(const float* __restrict__ attn, const float* __restrict__ act2d, float* __restrict__ final_,
-                             int L, int Hh, int Cs, int Pv, int C2) {
+                             int L, int Hh, int Cs, int Pv, int C2)
+#if LF_OWN(0)
+{
   __shared__ float as[IPA_MAX_HEADS][IPA_KT];
   int q = blockIdx.x;
   int Fw = Hh * Cs + 4 * Hh * Pv + Hh * C2;
@@ -301,8 +324,13 @@ __global__ void ipaPairTermK(const float* __restrict__ attn, const float* __rest
 #endif
   }
 }
+#else
+;
+#endif
 // a pair position's LayerNorm statistics, by layerNormK's own arithmetic (two passes, a warp a row)
-__global__ void lnStatsK(const float* __restrict__ x, float2* __restrict__ stats, size_t rows, int C) {
+__global__ void lnStatsK(const float* __restrict__ x, float2* __restrict__ stats, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -327,11 +355,16 @@ __global__ void lnStatsK(const float* __restrict__ x, float2* __restrict__ stats
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   if (lane == 0) stats[row] = make_float2(mean, rsqrtf(v / C + 1e-5f));
 }
+#else
+;
+#endif
 // ipaOutputsK's pair term with act2d made where it is read: (pair - mean) * inv * scale + offset, the
 // LayerNorm's own arithmetic, so the same values as the stored act2d - which on a card short of room is
 // not stored (a pair-sized f32 tensor)
 __global__ void ipaPairOutputsK(const float* attn, const float* pair, const float2* stats, const float* scale,
-                                const float* offset, float* final_, int L, int Hh, int Cs, int Pv, int C2) {
+                                const float* offset, float* final_, int L, int Hh, int Cs, int Pv, int C2)
+#if LF_OWN(0)
+{
   int q = blockIdx.x / Hh, h = blockIdx.x % Hh;
   const float* a = attn + ((size_t)q * Hh + h) * L;
   int Fw = Hh * Cs + 4 * Hh * Pv + Hh * C2;
@@ -345,8 +378,13 @@ __global__ void ipaPairOutputsK(const float* attn, const float* pair, const floa
     f[Hh * Cs + 4 * Hh * Pv + h * C2 + c] = s;
   }
 }
+#else
+;
+#endif
 // the backbone update: QuatRigid's (qx qy qz tx ty tz), qw = 1, normalised; rigid = rigid @ update
-__global__ void rigidUpdateK(float* rig, const float* upd, const float* bias, int L) {
+__global__ void rigidUpdateK(float* rig, const float* upd, const float* bias, int L)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   const float* u = upd + i * 6;
@@ -361,7 +399,12 @@ __global__ void rigidUpdateK(float* rig, const float* upd, const float* bias, in
   rcompose(rig + i * 12, U, C);
   for (int k = 0; k < 12; ++k) rig[i * 12 + k] = C[k];
 }
-__global__ void reluCopyK(const float* x, float* y, size_t n) {
+#else
+;
+#endif
+__global__ void reluCopyK(const float* x, float* y, size_t n)
+#if LF_OWN(0)
+{
   if ((n & 3) == 0) {
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 < (n >> 2)) {
@@ -373,7 +416,12 @@ __global__ void reluCopyK(const float* x, float* y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = fmaxf(x[t], 0.f);
 }
-__global__ void addBiasIntoK(float* dst, float* y, const float* bias, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void addBiasIntoK(float* dst, float* y, const float* bias, size_t rows, int C)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 < rows * c4) {
@@ -393,9 +441,14 @@ __global__ void addBiasIntoK(float* dst, float* y, const float* bias, size_t row
     y[t] = fmaxf(s, 0.f);
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(256, 6)
 addBiasLnK(float* __restrict__ residual, const float* __restrict__ y, const float* __restrict__ bias,
-           float* __restrict__ out, size_t rows, int C, const float* __restrict__ scale, const float* __restrict__ offset) {
+           float* __restrict__ out, size_t rows, int C, const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -438,10 +491,15 @@ addBiasLnK(float* __restrict__ residual, const float* __restrict__ y, const floa
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32) out[row * C + c] = (rr[c] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
 }
+#else
+;
+#endif
 __global__ void ipaUnpackK(const float* __restrict__ proj, float* __restrict__ qs, float* __restrict__ ks, float* __restrict__ vs,
                            const float* __restrict__ bias, const float* __restrict__ rig,
                            float* __restrict__ qp, float* __restrict__ kp, float* __restrict__ vp,
-                           int L, int Hh, int Cs, int Pq, int Pv, float qScale) {
+                           int L, int Hh, int Cs, int Pq, int Pv, float qScale)
+#if LF_OWN(0)
+{
   int Ws = Hh * Cs, Wqp = Hh * 3 * Pq, Wvp = Hh * 3 * Pv, Wipa = 3 * Ws + 2 * Wqp + Wvp;
   int pts = Hh * (2 * Pq + Pv), work = max(3 * Ws, pts);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -477,11 +535,16 @@ __global__ void ipaUnpackK(const float* __restrict__ proj, float* __restrict__ q
     }
   }
 }
+#else
+;
+#endif
 // angles (unnormalised [L, 7, 2]) -> frames -> atom14 -> atom37, a thread a residue
 __global__ void sidechainAtomsK(const float* unnorm, const float* rig, float positionScale, const int* aatypeIn,
                                 const float* defaultFrames, const int* atom14Group, const float* litPos,
                                 const float* atom14Mask, const int* atom37To14, const float* atom37Mask,
-                                const float* seqMask, float* angles, float* pos14, float* pos37, int L) {
+                                const float* seqMask, float* angles, float* pos14, float* pos37, int L)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   int aa = min(max(aatypeIn[i], 0), 20);    // X: the tables' 21st row, which has no atoms
@@ -531,10 +594,18 @@ __global__ void sidechainAtomsK(const float* unnorm, const float* rig, float pos
     for (int x = 0; x < 3; ++x) pos37[((size_t)i * 37 + a) * 3 + x] = pos14[((size_t)i * 14 + s) * 3 + x] * m;
   }
 }
-__global__ void softplusScaleK(const float* raw, float* out, int Hh, float base) {
+#else
+;
+#endif
+__global__ void softplusScaleK(const float* raw, float* out, int Hh, float base)
+#if LF_OWN(0)
+{
   int h = threadIdx.x;
   if (h < Hh) out[h] = base * logf(1.f + expf(raw[h]));
 }
+#else
+;
+#endif
 
 struct StructureOut { float* act; float* rigid; float* pos37; float* pos14; float* angles; };
 inline StructureOut structureModule(const float* single, const float* pair, int L, float positionScale) {

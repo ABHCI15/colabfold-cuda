@@ -78,7 +78,7 @@ __device__ __forceinline__ float2 h2(float x, float y) { return __half22float2(_
 __global__ void __launch_bounds__(128, 2)
 inK(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnS, const float* __restrict__ lnO,
     const half* __restrict__ wt, half* __restrict__ a, half* __restrict__ b, size_t cs, int n, int np, int tiles)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char *As = sm, *Bs = sm + (size_t)R * LDA, *Ts = Bs + (size_t)C * LDG;

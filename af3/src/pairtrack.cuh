@@ -598,7 +598,7 @@ template <class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST <= 64 && C_CONST > 0 ? 6 : C_CONST <= 256 && C_CONST > 0 ? 4 : C_CONST == 384 || C_CONST == 320 ? 3 : 2)
 centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, size_t rows, int C, size_t pairs,
             const float* __restrict__ scale, const float* __restrict__ offset, int n, int np)
-#if LF_OWN(2)
+#if LF_OWN(1)
 {
   extern __shared__ float T_[];
   __shared__ float ps[8][33], pss[8][33], mean[32], inv[32];
@@ -1000,7 +1000,7 @@ template <class PT, class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
 lnPairRowsTransposedK(const PT* __restrict__ pair, TO* __restrict__ out, int n, int C, size_t r0, size_t rows,
                       const float* __restrict__ scale, const float* __restrict__ offset)
-#if LF_OWN(2)
+#if LF_OWN(5)
 {
   const size_t idx = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const size_t total = rows * (size_t)n;
@@ -4358,7 +4358,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     , const float* __restrict__ extraBias = nullptr
 #endif
     )
-#if LF_OWN(2)
+#if LF_OWN(3)
 {
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];

@@ -83,7 +83,7 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
 #endif
           const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
           int i0, int bi, int n, float up)
-#if LF_OWN(1)
+#if LF_OWN(4)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int GROUPS = (C + 127) / 128;
@@ -521,7 +521,7 @@ opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const f
            half* __restrict__ lnAtt, const float* __restrict__ attS, const float* __restrict__ attO,
            const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
            half* __restrict__ L, half* __restrict__ Rr, size_t rows)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(CM == 128 || CM == 192, "opmInWideK supports CM = 128 or 192");

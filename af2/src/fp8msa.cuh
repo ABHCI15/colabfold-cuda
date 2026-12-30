@@ -10,6 +10,7 @@
 // an e4m3 output rounded from f16) - the same roundings, without the speed. The earlier emulation (README, "Emulated and
 // not taken") measured 5CAJ and 1TIM with their alignments 0.015-0.025 A from the f16 build, which this takes.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "fast.cuh"
 #include "../../af3/src/tricontract.cuh"
 
@@ -27,14 +28,21 @@ inline bool on() {
   static const bool v = (hasFp8() || LF_FP8_EMULATE) && !proc().noFp8 && !proc().f32;     // (--no-fp8 and --f32: the emulated forms too)
   return v;
 }
-__global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
+__global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   float m = 0.f;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[i])));
   for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
   if ((threadIdx.x & 31) == 0) atomicMax(out, __float_as_uint(m));     // (non-negative floats order as their bits)
 }
+#else
+;
+#endif
 // w [in][out] (f16) -> wt [out][in] (e4m3, scaled by s): the K-contiguous operand cuBLASLt's FP8 GEMM takes
-__global__ void toF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s) {
+__global__ void toF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];
   const int i0 = blockIdx.y * 32, o0 = blockIdx.x * 32;
   for (int y = threadIdx.y; y < 32; y += 8) {
@@ -47,31 +55,59 @@ __global__ void toF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, 
     if (o < out && i < in) wt[(size_t)o * in + i] = F8(tile[threadIdx.x][y]);
   }
 }
+#else
+;
+#endif
 // (emulation: an e4m3 [out][in] weight back to a 16-bit [in][out] one, the scale undone - the rounding kept)
-template <class T> __global__ void f8TBackK(const F8* __restrict__ wt, T* __restrict__ w, int in, int out, float inv) {
+template <class T> __global__ void f8TBackK(const F8* __restrict__ wt, T* __restrict__ w, int in, int out, float inv)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)in * out) return;
   const int i = (int)(t / out), o = (int)(t % out);
   const float v = (float)wt[(size_t)o * in + i] * inv;
   if constexpr (std::is_same_v<T, half>) w[t] = __float2half(v); else w[t] = __float2bfloat16(v);
 }
-template <class T> __global__ void f8ToK(const F8* __restrict__ x, T* __restrict__ y, size_t n, float s) {
+#else
+;
+#endif
+template <class T> __global__ void f8ToK(const F8* __restrict__ x, T* __restrict__ y, size_t n, float s)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   if constexpr (std::is_same_v<T, half>) y[t] = __float2half((float)x[t] * s); else y[t] = __float2bfloat16((float)x[t] * s);
 }
-__global__ void halfToF8K(const half* __restrict__ x, F8* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void halfToF8K(const half* __restrict__ x, F8* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = F8(__half2float(x[t]));
 }
-__global__ void bf16ToF8K(const __nv_bfloat16* __restrict__ x, F8* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void bf16ToF8K(const __nv_bfloat16* __restrict__ x, F8* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = F8(__bfloat162float(x[t]));
 }
-__global__ void scaleBiasK(const float* __restrict__ b, float* __restrict__ out, int n, float s) {
+#else
+;
+#endif
+__global__ void scaleBiasK(const float* __restrict__ b, float* __restrict__ out, int n, float s)
+#if LF_OWN(0)
+{
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) out[t] = b[t] * s;
 }
+#else
+;
+#endif
 struct W { const F8* wt = nullptr; float inv = 1.f; const half* w16h = nullptr; const __nv_bfloat16* w16b = nullptr; };
 // a weight [in][out] (f16, the --fast re-laid one) as e4m3 [out][in] at a power-of-two scale, once a weight for the
 // process - keyed by NAME: a served process rebuilds its derived f16 weights (PH) each job, so their pointers change
@@ -235,7 +271,9 @@ template <int C, int WM> __host__ __device__ constexpr size_t t8Smem() {
 template <int C, int WM>
 __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ xf, const F8* __restrict__ xn8,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ W1t, const F8* __restrict__ W2t,
-    size_t rows, int I, const float* __restrict__ b1, const float* __restrict__ b2, float s1, float s2) {
+    size_t rows, int I, const float* __restrict__ b1, const float* __restrict__ b2, float s1, float s2)
+#if LF_OWN(0)
+{
 #if LF_T8_DEVICE
   constexpr int NC = T8_NC, WARPS = 2 * WM, NTH = 32 * WARPS, R = 16 * WM, KS = C / 32, NTO = C / 16;
   static_assert(C == 256, "the MSA's width: a warp's row is 8 channels a lane");
@@ -379,6 +417,9 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
   }
 #endif
 }
+#else
+;
+#endif
 // x (bf16 rows) += ReLU(LN(x) W1 + b1) W2 + b2 at C 256 through transition8K, where the card has the FP8 tensor cores
 // (fp8Tensor; this kernel is not emulated); xn8 the LN'd rows as the column attention emitted them, or null
 inline bool transition256(const std::string& key, float* x, const F8* xn8, size_t rows, int I, const float* lnS, const float* lnO,

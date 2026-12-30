@@ -3,6 +3,7 @@
 // computes exact scale-invariant centerNorm (rsqrt(var(sc*x) + 1e-5 * sc^2)) with zero shared-memory bank conflicts,
 // and executes triangleOutK<VST>'s 32-column FP16->FP32 MMA + register-exchanged 16-byte P16 pair update.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda_fp8.h>
 
 #ifndef LF_EF2_PROD8_SM12
@@ -29,7 +30,9 @@ __global__ void __launch_bounds__(NTH, 2)
 triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ cnScale,
             const float* __restrict__ cnOffset, const half* __restrict__ Woutt,
             const __nv_fp8_e4m3* __restrict__ t2, float* __restrict__ pair,
-            int L, int Lp, float prodScale) {
+            int L, int Lp, float prodScale)
+#if LF_OWN(0)
+{
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_fp8_e4m3* Ps = reinterpret_cast<__nv_fp8_e4m3*>(smem);
@@ -198,6 +201,9 @@ triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ c
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_EF2_PROD8_SM89 || (LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRIPROD8H_PROD8_SM89)
 inline bool ready89() {

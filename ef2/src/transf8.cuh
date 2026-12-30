@@ -7,6 +7,7 @@
 // uses the second weight stage for four rounds of 32 rows. Two 17 KiB stages plus 6 KiB of output
 // staging use 40 KiB per block, enough room for two blocks per SM on a GB10.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda_fp8.h>
 #include "fp8peak.cuh"
 
@@ -190,15 +191,25 @@ __device__ __forceinline__ void transitionUpF8Body(const float* __restrict__ x, 
 template <class PT, bool HACC = false>
 __global__ void __launch_bounds__(WARPS * 32, 2)
 transitionUpF8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-                const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I) {
+                const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(0)
+{
   static_assert(!HACC, "half sums need an overflow flag");
   transitionUpF8Body<PT, false>(x, lnScale, lnOffset, W1f8, invS, gated, rows, I, nullptr);
 }
+#else
+;
+#endif
 
 template <class PT>
 __global__ void __launch_bounds__(WARPS * 32, 2)
 transitionUpF8HalfK(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-    const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I, unsigned* ovf) {
+    const __nv_fp8_e4m3* __restrict__ W1f8, float invS, __nv_fp8_e4m3* __restrict__ gated, size_t rows, int I, unsigned* ovf)
+#if LF_OWN(0)
+{
   transitionUpF8Body<PT, true>(x, lnScale, lnOffset, W1f8, invS, gated, rows, I, ovf);
 }
+#else
+;
+#endif
 }  // namespace tf8

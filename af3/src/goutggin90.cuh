@@ -338,7 +338,7 @@ __device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
 
 template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false, bool SEER = false>
 __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p)
-#if LF_OWN(0)
+#if LF_OWN(2)
 {
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;

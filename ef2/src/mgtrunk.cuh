@@ -1,4 +1,5 @@
 #pragma once
+#include "../../af3/src/kshard.h"
 // ESMFold2's trunk across several GPUs (--gpus=N): af3's ranks and shared buffers (multigpu.cuh) and its sharded
 // triangle (sharded.cuh's triangleOn, ESMFold2's weight names through sh::WNAME). A trunk block is two triangle
 // multiplications and a transition - no attention - so each rank holds its rows of the pair (bf16, as EF2_Z16 holds it
@@ -59,14 +60,21 @@ inline B16Host EF2_ZI_HOST{};                 // this rank's rows of the encoder
 inline void preferEf2Host(B16Host& dst, B16Host& spare, size_t bytes) {
   if (dst.have < bytes && spare.have > dst.have) std::swap(dst, spare);
 }
-__global__ void opmAddClamped16K(__nv_bfloat16* pair, const float* X, const float* b, const float* count, int bi, int T, int C) {
+__global__ void opmAddClamped16K(__nv_bfloat16* pair, const float* X, const float* b, const float* count, int bi, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
   int c = (int)(t % C); size_t ij = t / C;
   pair[t] = __float2bfloat16(__bfloat162float(pair[t]) + (X[t] + b[c]) / fmaxf(count[ij], 1.f));
 }
+#else
+;
+#endif
 // o [h][il][s][e] (this rank's tokens lo + il), gate [s][T][Wd] -> out [s][il][h d + e], times sigmoid(gate)
-__global__ void pwaFromHeadsRowsK(const float* o, const float* gate, float* out, int S, int T, int lo, int rowsN, int heads, int d) {
+__global__ void pwaFromHeadsRowsK(const float* o, const float* gate, float* out, int S, int T, int lo, int rowsN, int heads, int d)
+#if LF_OWN(0)
+{
   const int Wd = heads * d;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * rowsN * Wd) return;
@@ -74,23 +82,41 @@ __global__ void pwaFromHeadsRowsK(const float* o, const float* gate, float* out,
   int h = c / d, e = c % d;
   out[t] = o[(((size_t)h * rowsN + il) * S + s) * d + e] / (1.f + expf(-gate[((size_t)s * T + lo + il) * Wd + c]));
 }
+#else
+;
+#endif
 // G [token][s][c] = m [s][token][c] + delta [s][il][c], this rank's tokens
-__global__ void pwaScatterK(const float* m, const float* delta, float* G, int s0, int sc, int S, int T, int lo, int rowsN, int Cm) {
+__global__ void pwaScatterK(const float* m, const float* delta, float* G, int s0, int sc, int S, int T, int lo, int rowsN, int Cm)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)sc * rowsN * Cm) return;
   int c = (int)(t % Cm); size_t si = t / Cm; int il = (int)(si % rowsN), s = (int)(si / rowsN);
   G[((size_t)(lo + il) * S + s0 + s) * Cm + c] = m[((size_t)(s0 + s) * T + lo + il) * Cm + c] + delta[t];
 }
-__global__ void msaFromGatherK(const float* G, float* m, int S, int T, int Cm) {
+#else
+;
+#endif
+__global__ void msaFromGatherK(const float* G, float* m, int S, int T, int Cm)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * Cm) return;
   int c = (int)(t % Cm); size_t st = t / Cm; int tok = (int)(st % T), s = (int)(st / T);
   m[t] = G[((size_t)tok * S + s) * Cm + c];
 }
-__global__ void addBf16K(__nv_bfloat16* x, const __nv_bfloat16* y, size_t n) {
+#else
+;
+#endif
+__global__ void addBf16K(__nv_bfloat16* x, const __nv_bfloat16* y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) x[t] = __float2bfloat16(__bfloat162float(x[t]) + __bfloat162float(y[t]));
 }
+#else
+;
+#endif
 // msaOuterProductMean's, onto this rank's rows [lo, lo + rowsN) of the bf16 pair (pl: those rows)
 inline void msaOuterProductMeanShare(__nv_bfloat16* pl, const float* m, const float* mask, int S, int T, int Cm, int C,
                                      int lo, int rowsN, const std::string& Bn) {
@@ -424,11 +450,16 @@ inline void readPairSlabsEf2(const mg::Shared& slab, int T, std::vector<float>& 
 }
 
 // A local range of z + z^T on a rank. Both inputs start at this rank's first pair.
-__global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT, float* out, size_t p0, size_t n, int C) {
+__global__ void symmetriseShareK(const __nv_bfloat16* z, const __nv_bfloat16* zT, float* out, size_t p0, size_t n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * C) return;
   out[t] = __bfloat162float(z[p0 * C + t]) + __bfloat162float(zT[p0 * C + t]);
 }
+#else
+;
+#endif
 // the contact probabilities of every pair (rank 0's; the others return nothing): each rank's rows off its rows of z and
 // of z^T (a transposed share made for this and given back), in contiguous slabs or via the padded all-gather
 template <class ContactsK>

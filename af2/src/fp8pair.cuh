@@ -14,6 +14,7 @@
 // every neighbour's code). A device kernel's code depends on the size of the unit it is compiled in. This file is the
 // host half: when the form applies, the e4m3 weights, the shared memory.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "fp8msa.cuh"
 #include "fp8pair.h"
 #include "../../af3/src/fused256.cuh"
@@ -35,12 +36,17 @@ inline bool gridIn8(const std::string& key, const float* pair, const float* lnSc
                 wb ? wb->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, vt8, wlo, whi, STREAM));
   return true;
 }
-__global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, int C, float s) {
+__global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, int C, float s)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)5 * C * C) return;
   const int tile = (int)(t / ((size_t)16 * C)), rem = (int)(t % ((size_t)16 * C)), nn = rem / C, k = rem % C;
   out[t] = F8(__half2float(wt[(size_t)tile * C * 16 + (size_t)k * 16 + nn]) * s);
 }
+#else
+;
+#endif
 inline const f8m::W& triTiles8(const std::string& key, const half* wt, int C) {
   static LF_TLS std::map<std::string, f8m::W> cache;     // (by name: a served process rebuilds the tiles each job)
   auto it = cache.find(key);

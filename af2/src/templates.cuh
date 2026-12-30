@@ -3,6 +3,7 @@
 // is given: the reference hands the network one blank template (af2/features.py blank_features), and
 // the embedding of a blank template is not zero - its aatype and normalised-query terms survive.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "evoformer.cuh"
 
 // The 9 template pair inputs, summed through their linears into act [L, L, 64]:
@@ -11,7 +12,9 @@
 // tPos [L, 37, 3], tMask [L, 37], tAatype [L]; the multichain mask all ones (mask_template_interchain
 // is off in the reference, which makes its where() keep everything)
 __global__ void templateFramesK(const float* __restrict__ tPos, const float* __restrict__ tMask,
-                                float* __restrict__ frames, float* __restrict__ bbMask, int L) {
+                                float* __restrict__ frames, float* __restrict__ bbMask, int L)
+#if LF_OWN(0)
+{
   int r = blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= L) return;
   const float* p = tPos + (size_t)r * 37 * 3;
@@ -28,12 +31,17 @@ __global__ void templateFramesK(const float* __restrict__ tPos, const float* __r
   // columns e0 e1 e2: R = [[e0x e1x e2x], [e0y e1y e2y], [e0z e1z e2z]]
   for (int k = 0; k < 3; ++k) { R[k * 3] = e0[k]; R[k * 3 + 1] = e1[k]; R[k * 3 + 2] = e2[k]; }
 }
+#else
+;
+#endif
 __global__ void templatePairInputK(const int* __restrict__ tAatype, const float* __restrict__ tPos, const float* __restrict__ tMask,
                                    const float* __restrict__ frames, const float* __restrict__ bbMask,
                                    const float* __restrict__ w0, const float* __restrict__ w1, const float* __restrict__ w2,
                                    const float* __restrict__ w3, const float* __restrict__ w4, const float* __restrict__ w5,
                                    const float* __restrict__ w6, const float* __restrict__ w7, const float* __restrict__ bsum,
-                                   const float* __restrict__ qterm, float* __restrict__ act, int L, int C) {
+                                   const float* __restrict__ qterm, float* __restrict__ act, int L, int C)
+#if LF_OWN(0)
+{
   __shared__ float sw[6][64];
   if (threadIdx.x < 64) {
     int c = threadIdx.x;
@@ -77,16 +85,29 @@ __global__ void templatePairInputK(const int* __restrict__ tAatype, const float*
     act[ij * C + c] = a + qterm[ij * C + c];
   }
 }
-__global__ void sumBiasesK(float* out, const float* const* bs, int n, int C) {
+#else
+;
+#endif
+__global__ void sumBiasesK(float* out, const float* const* bs, int n, int C)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   float s = 0; for (int k = 0; k < n; ++k) s += bs[k][c];
   out[c] = s;
 }
-__global__ void reluScaleK(float* x, float s, size_t n) {
+#else
+;
+#endif
+__global__ void reluScaleK(float* x, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) x[t] = fmaxf(x[t] * s, 0.f);
 }
+#else
+;
+#endif
 
 // pair += TemplateEmbedding(pair, templates); T templates in t/aatype [T, L], t/positions, t/mask
 // (none given: one blank template, as the reference's blank_features)
@@ -182,7 +203,9 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
 template <bool Fast>
 __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const float* __restrict__ tPos,
                                           const float* __restrict__ tMask, const float* __restrict__ w,
-                                          const float* __restrict__ b, float* __restrict__ act, int L, int C) {
+                                          const float* __restrict__ b, float* __restrict__ act, int L, int C)
+#if LF_OWN(0)
+{
   __shared__ float sb[64], sw39[64], sw87[64];
   if (threadIdx.x < 64) {
     int c = threadIdx.x;
@@ -219,10 +242,15 @@ __global__ void templatePairInputMonomerK(const int* __restrict__ tAatype, const
     act[ij * C + c] = a * bb + sb[c];         // every input times the backbone mask, then the bias
   }
 }
+#else
+;
+#endif
 // the pointwise attention from the query pair over the templates: q [pairs, H*D] (scaled), k, v
 // [T, pairs, H*D]; out [pairs, H*D] = softmax_t(q . k_t) v_t  (no gating; every template present)
 __global__ void templatePointAttentionK(const float* q, const float* k, const float* v, float* out, size_t pairs, int T,
-                                        int H, int D) {
+                                        int H, int D)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * H) return;
   size_t p = t / H; int h = (int)(t % H), W = H * D;
@@ -292,6 +320,9 @@ __global__ void templatePointAttentionK(const float* q, const float* k, const fl
     out[p * W + h * D + d] = a / sum;
   }
 }
+#else
+;
+#endif
 inline std::string monomerTemplateStack() {
   return "evoformer/template_embedding/single_template_embedding/template_pair_stack/__layer_stack_no_state/";
 }
@@ -375,7 +406,9 @@ __device__ inline void cross3(const float* a, const float* b, float* o) {
 // are 0 and its mask says so. Stock AF2 feeds the roundoff of a frame built from padded (0, 0, 0) atoms there;
 // af2/oracle.py excludes them too (exclude_missing_torsions), and the multimer embedder masks its chis the same way.
 __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, const float* tMask, const int* chiIdx,
-                                     const float* chiMaskT, const float* chiPi, float* feat, float* rowMask, int L) {
+                                     const float* chiMaskT, const float* chiPi, float* feat, float* rowMask, int L)
+#if LF_OWN(0)
+{
   __shared__ float zp[9];
   if (threadIdx.x < 9) zp[threadIdx.x] = 0.f;
   __syncthreads();
@@ -419,10 +452,15 @@ __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, cons
   }
   rowMask[i] = tm[2];
 }
+#else
+;
+#endif
 // multimer (template_embedding_1d): aatype(22) | sin(chi) mask(4) | cos(chi) mask(4) | chi mask(4) = 34, the
 // row's mask chi 1's
 __global__ void templateChiFeatK(const int* tAatype, const float* tPos, const float* tMask, const int* chiIdx,
-                                 const float* chiMaskT, float* feat, float* rowMask, int L) {
+                                 const float* chiMaskT, float* feat, float* rowMask, int L)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   int aaRaw = tAatype[i], a = min(max(aaRaw, 0), 20);
@@ -441,6 +479,9 @@ __global__ void templateChiFeatK(const int* tAatype, const float* tPos, const fl
     if (c == 0) rowMask[i] = mm;
   }
 }
+#else
+;
+#endif
 // rows [T, L, 256] of the MSA from the templates' single features; their masks into rowMask [T, L]
 inline void templateRows(int L, int T, bool multimer, float* rows, float* rowMask) {
   const std::string E = "evoformer/";

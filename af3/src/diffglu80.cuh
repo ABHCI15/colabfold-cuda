@@ -275,7 +275,7 @@ template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
             int rows, int C, int I)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << SMEM
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN) * BK * 2, "upSwiglu80K epilogue fits in SMEM");

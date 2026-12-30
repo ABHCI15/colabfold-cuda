@@ -9,6 +9,7 @@
 // bundle carries it in AF3's shapes: a triangle's projection and gate interleave a and b per channel,
 // the transition's widening is [gate | value].
 #pragma once
+#include "../../af3/src/kshard.h"
 #ifndef LF_EF2_BONDS_ONLY
 #include "fused256.cuh"
 #include <functional>
@@ -107,21 +108,31 @@ __device__ __forceinline__ float relPosAt(const RelIdx& r, int i, int j, int c, 
   if (r.ent[i] == r.ent[j]) v += r.Wt[(size_t)(2 * w) * C + c];
   return v;
 }
-__global__ void relPosK(RelIdx r, float* out, int T, int C) {
+__global__ void relPosK(RelIdx r, float* out, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;   // one thread per (pair, channel)
   if (t >= (size_t)T * T * C) return;
   int c = (int)(t % C); size_t ij = t / C;
   out[t] = relPosAt(r, (int)(ij / T), (int)(ij % T), c, C);
 }
+#else
+;
+#endif
 // z_init = rows[i] + cols[j] + relpos + bonds * w_bond + lm_z
 template <class TZ = float>
 __global__ void zInitK(const float* rows, const float* cols, RelIdx rel, Bonds bonds, const float* wBond,
-                       const float* lmZ, TZ* z, int T, int C) {
+                       const float* lmZ, TZ* z, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / T), j = (int)(ij % T);
   z[t] = (TZ)(rows[(size_t)i * C + c] + cols[(size_t)j * C + c] + relPosAt(rel, i, j, c, C) + bondAt(bonds, i, j) * wBond[c] + (lmZ ? lmZ[t] : 0.f));
 }
+#else
+;
+#endif
 
 // a STREAMED z_init (a card short of room): neither it nor the language model's pair is kept - each loop
 // makes its rows a block at a time from the per-token states and adds them in (zInitK's sum, in its order)
@@ -129,7 +140,9 @@ struct ZInitStream { const float* rows; const float* cols; const float* s; int P
 inline ZInitStream ZINIT_STREAM{};
 template <class TZ>
 __global__ void zInitAddRowsK(TZ* z, const float* rows, const float* cols, RelIdx rel, Bonds bonds, const float* wBond,
-                              const float* lm, int T, int C, size_t r0, size_t cnt) {
+                              const float* lm, int T, int C, size_t r0, size_t cnt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   int c = (int)(t % C); size_t ij = r0 + t / C; int i = (int)(ij / T), j = (int)(ij % T);
@@ -138,6 +151,9 @@ __global__ void zInitAddRowsK(TZ* z, const float* rows, const float* cols, RelId
   if constexpr (std::is_same_v<TZ, float>) z[r0 * C + t] += add;
   else z[r0 * C + t] = __float2bfloat16(__bfloat162float(z[r0 * C + t]) + add);
 }
+#else
+;
+#endif
 // the trunk's pair held in bf16 from the recycle on (a card short of room, where every block takes the fused bf16
 // forms): half the bytes of the f32 z the trunk and every reader after it held - 25 GB at 4,940 tokens, where ESMFold2
 // ran out in the trunk's triangle. The recycle's arithmetic stays f32 a chunk of rows at a time; set by ef2.cu
@@ -185,7 +201,9 @@ inline void zInit(int T, int C, const float* sInputs, int Si, const float* lmZ, 
 // ---------------------------------------------------------------- the trunk, float32
 __global__ void triSplitInterleavedK(const float* __restrict__ proj, const float* __restrict__ gate,
                                      const float* __restrict__ mask, float* __restrict__ a, float* __restrict__ b,
-                                     size_t pairs, int C) {
+                                     size_t pairs, int C)
+#if LF_OWN(0)
+{
   __shared__ float tileA[32][33], tileB[32][33];
   size_t r0 = (size_t)blockIdx.x * 32;
   int c0 = (int)blockIdx.y * 32;
@@ -219,10 +237,18 @@ __global__ void triSplitInterleavedK(const float* __restrict__ proj, const float
     }
   }
 }
-__global__ void fillK(float* out, float v, size_t n) {
+#else
+;
+#endif
+__global__ void fillK(float* out, float v, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) out[t] = v;
 }
+#else
+;
+#endif
 
 inline void triangle(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   size_t P = (size_t)L * L;
@@ -407,7 +433,9 @@ struct Tri8 {
     scale = 1.f / (2.f * (float)span);
   }
 };
-__global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float* __restrict__ out) {
+__global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float* __restrict__ out)
+#if LF_OWN(0)
+{
   float mx = 0.f;
   const size_t n8 = n >> 3;
   const uint4* p4 = reinterpret_cast<const uint4*>(p);
@@ -430,6 +458,9 @@ __global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float
     if (threadIdx.x == 0 && v > 0.f) atomicMax(reinterpret_cast<int*>(out), __float_as_int(v));
   }
 }
+#else
+;
+#endif
 
 // Per-fold dynamic E4M3 triangle-product scaling for full ESMFold2 under --fp8:
 // Pass 0 (and 1-pass coda) runs exact BF16 prod + records per-block absmax; passes 1..N (and confidence samples 1..N-1)
@@ -788,7 +819,9 @@ inline bool triangle256(float* pair, const float* mask, int L, int C, const std:
 }
 #include "transf8.cuh"
 // pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
-__global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ pair, size_t n4) {
+__global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ pair, size_t n4)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
   const float4 v = x[i];
@@ -799,6 +832,9 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
   *h1 = __floats2bfloat162_rn(b.x + v.z, b.y + v.w);
   pair[i] = u;
 }
+#else
+;
+#endif
 #ifndef LF_EF2_UP2
 #define LF_EF2_UP2 1      // (build.sh ef2 --define=LF_EF2_UP2=0: the 8-warp widening on an A100 too)
 #endif
@@ -818,7 +854,9 @@ __device__ __forceinline__ void ef2Transpose4(uint32_t (&w)[4], int lane) {
 // reuse the weight fragments and keep the original 128 rows per block.
 __global__ void __launch_bounds__(128, 2)
 ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale,
-    const float* __restrict__ lnOffset, const half* __restrict__ W1t, __nv_bfloat16* __restrict__ gated, size_t rows, int I) {
+    const float* __restrict__ lnOffset, const half* __restrict__ W1t, __nv_bfloat16* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(0)
+{
   constexpr int C = 256, WARPS = 4, MT = 2, NC = 32, KS = C / 16, LDX = C + 8;
   constexpr int RW = 16 * MT, R = RW * WARPS, STAGE = 2 * C * NC * sizeof(half);
   constexpr int NTH = WARPS * 32;
@@ -895,6 +933,9 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
     }
   }
 }
+#else
+;
+#endif
 #endif
 #include "transi8.cuh"
 #if defined(LF_EF2_MAIN_TU) && (!defined(LF_TC5_EF2_TRANS) || LF_TC5_EF2_TRANS)
@@ -1017,7 +1058,9 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
 // GPU-side absmax and FP8 weight quantization/packing for transition256 (mid && fp8Tensor()):
 // eliminates per-block synchronous D2H/CPU/H2D weight quantization stalls while remaining bit-exact.
 // Requires blockDim.x to be a positive multiple of 32 (up to 1024).
-__global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+__global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   unsigned mx = 0u;
   const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -1049,9 +1092,14 @@ __global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* _
     if (lane == 0 && v != 0u) atomicMax(out, v);
   }
 }
+#else
+;
+#endif
 
 // Requires blockDim.x to be a positive multiple of 32 (up to 1024).
-__global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+__global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   unsigned mx = 0u;
   const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = (size_t)gridDim.x * blockDim.x;
@@ -1090,6 +1138,9 @@ __global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* _
     }
   }
 }
+#else
+;
+#endif
 
 // NAEV95 (colabfold-agents#54#issuecomment-8222362722): 448.f / amax overflows to +Inf for
 // 0 < amax <= 0x1.cp-120f (448 * 2^-128), turning 0 * (+Inf) into NaN (0x7f) and nonzero
@@ -1109,7 +1160,9 @@ inline float ef2QuantScale(float amax) {
 // Requires blockDim == dim3(32, 8).
 __global__ void __launch_bounds__(256)
 ef2QuantTransposeF32ToF8K(const float* __restrict__ w2, __nv_fp8_e4m3* __restrict__ t,
-                          int I, int C, float sc) {
+                          int I, int C, float sc)
+#if LF_OWN(0)
+{
   __shared__ unsigned char tile[32][33];
   const int c0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
   const int tx = threadIdx.x, ty = threadIdx.y;
@@ -1129,13 +1182,18 @@ ef2QuantTransposeF32ToF8K(const float* __restrict__ w2, __nv_fp8_e4m3* __restric
     if (c < C && iOut < I) t[(size_t)c * I + iOut].__x = tile[tx][dy];
   }
 }
+#else
+;
+#endif
 
 // Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize for tf8::transitionUpF8K:
 // w1h[C][2*I] (f16) -> q[I/NC][2][NC][C] (e4m3), matching the exact chunk layout (NC == 32).
 // Requires blockDim == dim3(32, 8) and I % tf8::NC == 0.
 __global__ void __launch_bounds__(256)
 ef2QuantPackW1ToF8K(const half* __restrict__ w1h, __nv_fp8_e4m3* __restrict__ q,
-                    int C, int I, float sc) {
+                    int C, int I, float sc)
+#if LF_OWN(0)
+{
   static_assert(tf8::NC == 32, "ef2QuantPackW1ToF8K tiles by NC == 32");
   __shared__ unsigned char tile[32][33];
   const int jh = blockIdx.x, j = jh >> 1, h = jh & 1;
@@ -1159,6 +1217,9 @@ ef2QuantPackW1ToF8K(const half* __restrict__ w1h, __nv_fp8_e4m3* __restrict__ q,
     }
   }
 }
+#else
+;
+#endif
 
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   CK(cudaGetLastError());  // surface any pending launch error before optional readiness probes
@@ -1444,12 +1505,17 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
 #include "../../af3/src/triblocked.cuh"
 // one operand's [projection | gate] (C, 2C) f16 from the interleaved projection and gate (column 2ch is a's
 // channel ch, 2ch + 1 b's), side 0 = a
-__global__ void operandInterleavedK(const float* proj, const float* gate, half* w, int C, int side) {
+__global__ void operandInterleavedK(const float* proj, const float* gate, half* w, int C, int side)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * C) return;
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
   w[t] = __float2half(o < C ? proj[(size_t)k * 2 * C + 2 * o + side] : gate[(size_t)k * 2 * C + 2 * (o - C) + side]);
 }
+#else
+;
+#endif
 // the triangle multiplication in output blocks (af3/src/triblocked.cuh), for a card short of room
 inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   static std::map<std::pair<std::string, int>, half*> ops;     // (a derived weight: forgotten with the others)
@@ -1724,7 +1790,9 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t stream, uint6
 // trunc_normal_, which redraws past the bounds; here a Box-Muller draw redrawn the same way)
 // (off: the element's place in the whole pair - a sharded rank's rows draw what one GPU's draw there; TZ bf16 for its share)
 template <class TZ = float>
-__global__ void truncNormalK(TZ* z, size_t n, float std, uint64_t seed, size_t off = 0) {
+__global__ void truncNormalK(TZ* z, size_t n, float std, uint64_t seed, size_t off = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   const size_t g = off + t;
@@ -1736,26 +1804,41 @@ __global__ void truncNormalK(TZ* z, size_t n, float std, uint64_t seed, size_t o
   }
   z[t] = (TZ)(fminf(fmaxf(v, -3.f), 3.f) * std);
 }
+#else
+;
+#endif
 // out = dropout(in, p): zeroed with probability p, else scaled by 1 / (1 - p) (F.dropout, training=True)
 template <class TO = float>
-__global__ void dropoutK(const float* in, TO* out, size_t n, float p, uint64_t seed, uint64_t stream, size_t off = 0) {
+__global__ void dropoutK(const float* in, TO* out, size_t n, float p, uint64_t seed, uint64_t stream, size_t off = 0)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   out[t] = (TO)(uniform01(seed, stream, off + t) < p ? 0.f : in[t] / (1.f - p));
 }
+#else
+;
+#endif
 inline void zInitLmDropout(float* lm, size_t n, size_t off) {
   if (ZINIT_LM_DROPOUT > 0.f && n)
     dropoutK<<<blocks(n), 256, 0, STREAM>>>(lm, lm, n, ZINIT_LM_DROPOUT, ZINIT_LM_SEED, 0x4c5a, off);   // ("LZ": its own stream)
 }
 // z = a * z + y, a per channel, z bf16 (a sharded rank's share)
-__global__ void decayUpdate16K(__nv_bfloat16* z, const float* y, const float* a, size_t rows, int C) {
+__global__ void decayUpdate16K(__nv_bfloat16* z, const float* y, const float* a, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   z[t] = __float2bfloat16(a[t % C] * __bfloat162float(z[t]) + y[t]);
 }
+#else
+;
+#endif
 // z = a * z + y, a per channel (optionally writing a bf16 copy z16Out for the following trunkBlocks)
 __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y, const float* __restrict__ a,
-                             size_t rows, int C, __nv_bfloat16* __restrict__ z16Out = nullptr) {
+                             size_t rows, int C, __nv_bfloat16* __restrict__ z16Out = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)z | (uintptr_t)y | (uintptr_t)a) & 15) == 0 && ((uintptr_t)z16Out & 7) == 0) {
     int c4 = C >> 2;
@@ -1781,12 +1864,17 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
     if (z16Out) z16Out[i] = __float2bfloat16(v);
   }
 }
+#else
+;
+#endif
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
 template <class TI>
 __global__ void __launch_bounds__(256, 4)
 recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const TI* __restrict__ zInit,
                  half* __restrict__ out, size_t rows,
-                 const float* __restrict__ scale, const float* __restrict__ offset) {
+                 const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
   int lane = threadIdx.x & 31;
@@ -1819,6 +1907,9 @@ recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const TI* __restrict__ z
     yr[c] = (half)((xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
   }
 }
+#else
+;
+#endif
 inline bool parcaeRecycle() { return M.has("f/recycle/decay"); }
 // ---------------------------------------------------------------- the pair in bf16 through the blocks (EF2_P16)
 // Where every block takes the fused 256-channel path on Ampere or later (and the card has room), a run of blocks
@@ -1835,7 +1926,9 @@ inline unsigned ef2Vec4Blocks(size_t n) {
   return blocks(LF_EF2_VEC4_GRID && (n & 3) == 0 ? n >> 2 : n);
 }
 
-__global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
+__global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)in & 15) == 0 && ((uintptr_t)out & 7) == 0) {
     size_t n4 = n >> 2;
@@ -1850,7 +1943,12 @@ __global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restri
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = i; idx < n; idx += stride) out[idx] = __float2bfloat16(in[idx]);
 }
-__global__ void ef2FromBf16K(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
+#else
+;
+#endif
+__global__ void ef2FromBf16K(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)in & 7) == 0 && ((uintptr_t)out & 15) == 0) {
     size_t n4 = n >> 2;
@@ -1865,7 +1963,12 @@ __global__ void ef2FromBf16K(const __nv_bfloat16* __restrict__ in, float* __rest
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = i; idx < n; idx += stride) out[idx] = __bfloat162float(in[idx]);
 }
-__global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restrict__ x, size_t n) {
+#else
+;
+#endif
+__global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restrict__ x, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)y & 15) == 0 && ((uintptr_t)x & 7) == 0) {
     size_t n4 = n >> 2;
@@ -1881,6 +1984,9 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = i; idx < n; idx += stride) y[idx] += __bfloat162float(x[idx]);
 }
+#else
+;
+#endif
 // Whether the room takes the f32 pair `times` over (shortPair's own measure of the room, at another multiple)
 inline bool pairFitsTimes(size_t pairs, int C, double times) {
   const double was = SHORT_PAIR_TIMES;

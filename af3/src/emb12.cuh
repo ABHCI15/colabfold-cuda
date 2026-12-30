@@ -112,7 +112,7 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
          const int* __restrict__ tokenIndex, const int* __restrict__ asymId, const int* __restrict__ entityId,
          const int* __restrict__ symId, const float* __restrict__ Wpos, int n, bool residueGate,
          const float* __restrict__ cyclicPeriod = nullptr)
-#if LF_OWN(3)
+#if LF_OWN(0)
 {
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;

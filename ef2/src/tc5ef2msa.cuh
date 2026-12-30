@@ -1,6 +1,7 @@
 // One 128-row cluster, with the same K order and rounding points as the
 // 16-column transition. The only global stores update the BF16 rows.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "tc5ef2msa.h"
 
 #if LF_TC5_EF2_MSA_TRANS
@@ -179,7 +180,9 @@ __global__ void
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
 __launch_bounds__(Threads, 3)
 #endif
-transition(const __grid_constant__ Params p) {
+transition(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   extern __shared__ __align__(1024) unsigned char sm[];
   auto& b = *reinterpret_cast<Barriers*>(sm + Control);
@@ -288,6 +291,9 @@ transition(const __grid_constant__ Params p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 inline const void* kernel() { return reinterpret_cast<const void*>(transition); }
 }  // namespace tc5ef2msa
