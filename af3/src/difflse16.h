@@ -82,6 +82,7 @@ bool ready();
 
 inline bool eligible(int cc, int n, int heads, int d, int ns) {
   if (!ON || cc != 70 || heads <= 0 || heads > HEADS_MAX || d != D_HEAD || ns <= 0) return false;
+  if (ns > 65535 / heads) return false;  // launchStep uses one grid slice per sample and head
   if (n < LF_DIFFLSE16_MIN_N || n > MAX_N) return false;
   return true;
 }
