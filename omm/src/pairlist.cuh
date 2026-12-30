@@ -682,10 +682,35 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // TAB: the Lennard-Jones term from a table by the two atoms' classes (tab: A, B of A / r^12 - B / r^6, ncls a side;
 // scls: each slot's class, 0 an atom with none) in place of the Lorentz-Berthelot one - a caller's own pair term of
 // that form (CHARMM's NBFIX as a CustomNonbondedForce) with this one's, in this one pass over the list
+// Opt-in groupForcesT tuning (0: default lb=8 + scalar atomicAdd; 1: lb=6 eliminating spills on
+// sm_75/80/86/89/90a and sharply reducing spills on sm_100a/120a; 2: lb=6 + red.global.add.v4.f32 on sm_90+ where fslot.w is unused).
+#ifndef LF_OMM_GF_OPT
+#define LF_OMM_GF_OPT 0
+#endif
+#if LF_OMM_GF_OPT < 0 || LF_OMM_GF_OPT > 2
+#error "LF_OMM_GF_OPT must be 0, 1 or 2"
+#endif
+#if LF_OMM_GF_OPT >= 2
+__device__ __forceinline__ void gfAddForce(float4* p, float x, float y, float z) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.global.add.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(x), "f"(y), "f"(z), "f"(0.f) : "memory");
+#else
+    atomicAdd(&p->x, x); atomicAdd(&p->y, y); atomicAdd(&p->z, z);
+#endif
+}
+__device__ __forceinline__ void gfAddForce(double4* p, double x, double y, double z) {
+    atomicAdd(&p->x, x); atomicAdd(&p->y, y); atomicAdd(&p->z, z);
+}
+#else
+template <class V, class R>
+__device__ __forceinline__ void gfAddForce(V* p, R x, R y, R z) {
+    atomicAdd(&p->x, x); atomicAdd(&p->y, y); atomicAdd(&p->z, z);
+}
+#endif
 template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false, bool DUAL = false>
 // (the hot variant - float, forces only - held to 64 registers, 8 blocks an SM: occupancy 44 -> 50%, Cellulose 1329 ->
 // 1312 us a step, DHFR unchanged, no spills; the double, energy, LJPME and fallback variants spill under it, 12-1160 bytes)
-__global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY && !FB && !LJP) ? 8 : 1) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
+__global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY && !FB && !LJP) ? (LF_OMM_GF_OPT >= 1 ? 6 : 8) : 1) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const typename V4<R>::t* spos, const float2* slj, const int* slotAtom,
                                                     typename V4<R>::t* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr,
                                                     const int* govf = nullptr, const DirectArgs* da = nullptr, const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
@@ -800,7 +825,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
             gx += fr * dx; gy += fr * dy; gz += fr * dz;
         }
-        if (gx != R(0) || gy != R(0) || gz != R(0)) { atomicAdd(&force[sj].x, -gx); atomicAdd(&force[sj].y, -gy); atomicAdd(&force[sj].z, -gz); }
+        if (gx != R(0) || gy != R(0) || gz != R(0)) { gfAddForce(&force[sj], -gx, -gy, -gz); }
     }
 #pragma unroll
     for (int a = 0; a < GS; a++)
@@ -814,7 +839,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
         R vx = 0, vy = 0, vz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) if (a == l) { vx = fi[a][0]; vy = fi[a][1]; vz = fi[a][2]; }
-        atomicAdd(&force[g * GS + l].x, vx); atomicAdd(&force[g * GS + l].y, vy); atomicAdd(&force[g * GS + l].z, vz);
+        gfAddForce(&force[g * GS + l], vx, vy, vz);
     }
     if (ENERGY) {
         double ed = e;
