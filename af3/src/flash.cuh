@@ -5439,12 +5439,14 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
       if (seer_sm89::meta().wideReady) {
         int T64 = 0;
         const uint64_t* mask = seer_sm89::buildMaskF16(qkvg, bias, stride, n, heads, rows, scale, qBias, rs, ps, STREAM, T64);
-        if constexpr (std::is_same_v<OT, half>)
-          fg2rl2::launchHalfSparse(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
-        else
-          fg2rl2::launchBf16Sparse(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
-        CK(cudaGetLastError());
-        return true;
+        if (mask) {
+          if constexpr (std::is_same_v<OT, half>)
+            fg2rl2::launchHalfSparse(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
+          else
+            fg2rl2::launchBf16Sparse(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
+          CK(cudaGetLastError());
+          return true;
+        }
       }
     }
 #endif

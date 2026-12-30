@@ -383,8 +383,9 @@ __global__ void __launch_bounds__(256, 2) flash8hSeerSm89K(
     cpCommit();
   };
 
-  uint64_t rem = itemMask[((size_t)rg * heads + h) * (size_t)T + qt];
-  if (rem == 0ull) rem = (T >= 64) ? ~0ull : ((1ull << T) - 1ull);
+  const uint64_t fullM = (T >= 64) ? ~0ull : ((1ull << T) - 1ull);
+  uint64_t rem = itemMask ? itemMask[((size_t)rg * heads + h) * (size_t)T + qt] : fullM;
+  if (rem == 0ull) rem = fullM;
   int ktTile = __ffsll(rem) - 1;
   rem &= rem - 1ull;
   load(ktTile * BK, f8hSm);
@@ -635,29 +636,38 @@ void launchFlash8h(bool nogate, bool qgPack, const half* qkvg, const uint8_t* K8
 #if LF_SEER_SM89_FUSE_GIN
   const bool haveFused = (m.fusedQkvg == qkvg && m.fusedK8 == K8 && m.fusedN == n && m.fusedRows == rows);
   m.fusedQkvg = nullptr; m.fusedK8 = nullptr; m.fusedN = 0; m.fusedRows = 0;
-  if (!haveFused) {
+#endif
+  const bool saturated = maskSaturated(n);
+  const uint64_t* maskPtr = nullptr;
+  if (saturated) {
+    clearBMax();
+  } else {
+#if LF_SEER_SM89_FUSE_GIN
+    if (!haveFused) {
+      if (qgPack) seerMeanQ8K8Sm89K<true><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
+      else        seerMeanQ8K8Sm89K<false><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
+    }
+#else
     if (qgPack) seerMeanQ8K8Sm89K<true><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
     else        seerMeanQ8K8Sm89K<false><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
-  }
-#else
-  if (qgPack) seerMeanQ8K8Sm89K<true><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
-  else        seerMeanQ8K8Sm89K<false><<<dim3(T, rg4), 128, 0, stream>>>(qkvg, K8, n, (int)rows, T, W, m.qMean, m.kMean);
 #endif
-  if (ROW_BASE == 0 || m.bMaxBias == nullptr || m.bMaxBias != bias || m.bMaxN != n || m.bMaxH != heads) {
-    biasMaxTileSm89K<<<dim3(T, T, heads), 128, 0, stream>>>(bias, n, biasStride, T, m.bMax);
-    m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads;
+    if (ROW_BASE == 0 || m.bMaxBias == nullptr || m.bMaxBias != bias || m.bMaxN != n || m.bMaxH != heads || m.bMaxStride != biasStride) {
+      biasMaxTileSm89K<<<dim3(T, T, heads), 128, 0, stream>>>(bias, n, biasStride, T, m.bMax);
+      m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads; m.bMaxStride = biasStride;
+    }
+    seerRg4HeadMeanMaskSm89K<<<dim3(rg4, heads), 64, 0, stream>>>(
+        (int)rows, ROW_BASE, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK,
+        m.qMean, m.kMean, m.bMax, m.itemMask);
+    maskPtr = m.itemMask;
   }
-  seerRg4HeadMeanMaskSm89K<<<dim3(rg4, heads), 64, 0, stream>>>(
-      (int)rows, ROW_BASE, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK,
-      m.qMean, m.kMean, m.bMax, m.itemMask);
   dim3 g12((unsigned)T, (unsigned)(((rows + 3) / 4) * heads));
   constexpr int B12 = 49152;
   if (nogate) {
-    if (qgPack) flash8hSeerSm89K<true, true><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, m.itemMask, T);
-    else        flash8hSeerSm89K<true, false><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, m.itemMask, T);
+    if (qgPack) flash8hSeerSm89K<true, true><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, maskPtr, T);
+    else        flash8hSeerSm89K<true, false><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, maskPtr, T);
   } else {
-    if (qgPack) flash8hSeerSm89K<false, true><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, m.itemMask, T);
-    else        flash8hSeerSm89K<false, false><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, m.itemMask, T);
+    if (qgPack) flash8hSeerSm89K<false, true><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, maskPtr, T);
+    else        flash8hSeerSm89K<false, false><<<g12, 256, B12, stream>>>(qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, pvOvf, vCorr, maskPtr, T);
   }
 }
 
@@ -672,6 +682,13 @@ const uint64_t* buildMaskF16(const half* qkvg, const half* bias, int biasStride,
 #if LF_SEER_SM89_FUSE_GIN
   const bool haveFused = (m.fusedQkvg == qkvg && m.fusedK8 == nullptr && m.fusedN == n && m.fusedRows == rows && qBias == nullptr);
   m.fusedQkvg = nullptr; m.fusedK8 = nullptr; m.fusedN = 0; m.fusedRows = 0;
+#endif
+  if (maskSaturated(n)) {
+    clearBMax();
+    outT64 = T;
+    return nullptr;
+  }
+#if LF_SEER_SM89_FUSE_GIN
   if (!haveFused) {
     seerMeanF16Sm89K<<<dim3(T, rg4), 128, 0, stream>>>(
         qkvg, n, (int)rows, T, W, scale * LOG2E, qBias, rowStride, posStride, m.qMean, m.kMean);
@@ -680,9 +697,9 @@ const uint64_t* buildMaskF16(const half* qkvg, const half* bias, int biasStride,
   seerMeanF16Sm89K<<<dim3(T, rg4), 128, 0, stream>>>(
       qkvg, n, (int)rows, T, W, scale * LOG2E, qBias, rowStride, posStride, m.qMean, m.kMean);
 #endif
-  if (ROW_BASE == 0 || m.bMaxBias == nullptr || m.bMaxBias != bias || m.bMaxN != n || m.bMaxH != heads) {
+  if (ROW_BASE == 0 || m.bMaxBias == nullptr || m.bMaxBias != bias || m.bMaxN != n || m.bMaxH != heads || m.bMaxStride != biasStride) {
     biasMaxTileSm89K<<<dim3(T, T, heads), 128, 0, stream>>>(bias, n, biasStride, T, m.bMax);
-    m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads;
+    m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads; m.bMaxStride = biasStride;
   }
   seerRg4HeadMeanMaskSm89K<<<dim3(rg4, heads), 64, 0, stream>>>(
       (int)rows, ROW_BASE, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK,

@@ -47,7 +47,7 @@ struct MetaBuf {
   // Resolved once on this job's device before any graph capture.
   bool wideReady = false, ginReady = false;
   const half* bMaxBias = nullptr;
-  int bMaxN = 0, bMaxH = 0;
+  int bMaxN = 0, bMaxH = 0, bMaxStride = 0;
   const half* fusedQkvg = nullptr;
   const uint8_t* fusedK8 = nullptr;
   int fusedN = 0;
@@ -66,10 +66,27 @@ inline LF_TLS uint64_t CHAIN_FLOOR_MASK = 0ull;
 inline LF_TLS bool FUSE_WANT = false;
 inline LF_TLS float FUSE_SCALE = 0.f;
 
+inline void clearBMax() {
+  auto& m = meta();
+  m.bMaxBias = nullptr;
+  m.bMaxN = 0;
+  m.bMaxH = 0;
+  m.bMaxStride = 0;
+}
+
+inline bool maskSaturated(int n) {
+  const int T = (n + 63) / 64;
+  if (T <= 0) return false;
+  const uint64_t fullM = (T >= 64) ? ~0ull : ((1ull << T) - 1ull);
+  const int kWant = LF_SEER_SM89_K > 3 ? LF_SEER_SM89_K : 3;
+  return ((CHAIN_FLOOR_MASK & fullM) == fullM) || (kWant >= T);
+}
+
 struct Scope {
   bool prevArmed;
   int prevRowBase;
   Scope(bool arm, int rowBase) : prevArmed(ARMED), prevRowBase(ROW_BASE) {
+    if (rowBase == 0) clearBMax();
     ARMED = arm;
     ROW_BASE = rowBase;
   }
@@ -126,7 +143,7 @@ inline void bindMeta(void* base, int n, int C) {
   m.bMax     = reinterpret_cast<float*>(p + 2 * qk);
   m.itemMask = reinterpret_cast<uint64_t*>(p + 2 * qk + bm);
   m.maxN = n; m.maxT = T; m.maxW = C; m.maxH = H; m.maxRG4 = RG4;
-  m.bMaxBias = nullptr; m.bMaxN = 0; m.bMaxH = 0;
+  m.bMaxBias = nullptr; m.bMaxN = 0; m.bMaxH = 0; m.bMaxStride = 0;
   m.fusedQkvg = nullptr; m.fusedK8 = nullptr; m.fusedN = 0; m.fusedRows = 0;
 }
 

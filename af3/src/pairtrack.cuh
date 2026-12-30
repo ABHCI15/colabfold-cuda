@@ -4673,7 +4673,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
   seer_sm89::clearFused();
-  seer_sm89::meta().bMaxBias = nullptr;
+  seer_sm89::clearBMax();
 #endif
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
