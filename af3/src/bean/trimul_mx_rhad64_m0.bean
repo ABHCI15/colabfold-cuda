@@ -1,0 +1,70 @@
+// trimul_mx_rhad64_m0.bean - Formal CuBeans Specification for
+// Micro-Scaled BK=128 Rademacher-Had64 INT8 Triangle Contraction with
+// Approximate Scale-Norm Product Dead-Channel Skip (M0=0).
+//
+// Domain & nonfinite contract (PLUMB #1690 review):
+//   - Stated mathematical domain below assumes finite SA, SB with finite squared/product
+//     reductions ||SA[c]||_2 * ||SB[c]||_2 (computed in double in CUDA).
+//   - On the CUDA path (af3/src/trimul_mx_rhad64.cuh), any channel with nonfinite input
+//     scale/alpha, nonfinite reduction (including finite inputs whose sum-of-squares/product
+//     overflows float), or pr * max(1.0, |alpha|) >= 2^105 (Cauchy-Schwarz + 128*128^2 = 2^21
+//     bound guaranteeing unrounded FP32 sum < 2^126) is forced live (deadCh[c] = 0) and excluded
+//     from max_m so NaN/Inf/FP32 overflow always propagates and finite neighbors are never zeroed.
+//   - Because scale-norm product is an upper bound (not exact output norm), M0 skips are
+//     approximate; the product ||SA[c]||_2 * ||SB[c]||_2 is invariant under reciprocal
+//     rescaling (SA/s, SB*s) of the two operands.
+//   - When thr == 0.0, no channel is skipped (strictly keeps chunking/launch count fixed
+//     for timing controls).
+//
+// Production CUDA implementation: af3/src/trimul_mx_rhad64.cuh behind opt-in
+// LF_TRI_MX_RHAD64_I8=1 -DLF_TRI_MX_M0=1 (default OFF: 0).
+// Verify with: beanc compile --targets cuda --out-dir /tmp/mxm0_bean af3/src/bean/trimul_mx_rhad64_m0.bean
+
+bean trimul_mx_rhad64_m0(
+    SA:    f32[C, NK, NP],
+    SB:    f32[C, NK, NP],
+    A8:    i8[C, NP, NK, BK],
+    B8:    i8[C, NP, NK, BK],
+    thr:   f32,
+    alpha: f32
+) -> (
+    P:     bf16[C, NP, NP]
+) {
+  let max_m = tile_fold c in 0..C using Max {
+    let ea = tile_fold kb in 0..NK using Sum {
+      let ra = tile_fold r in 0..NP using Sum { SA[c, kb, r] * SA[c, kb, r] }
+      ra
+    }
+    let eb = tile_fold kb in 0..NK using Sum {
+      let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
+      rb
+    }
+    sqrt(ea) * sqrt(eb)
+  }
+  par c in 0..C {
+    let ea = tile_fold kb in 0..NK using Sum {
+      let ra = tile_fold r in 0..NP using Sum { SA[c, kb, r] * SA[c, kb, r] }
+      ra
+    }
+    let eb = tile_fold kb in 0..NK using Sum {
+      let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
+      rb
+    }
+    let thr_m = thr * max_m
+    par i in 0..NP {
+      par j in 0..NP {
+        if sqrt(ea) * sqrt(eb) >= thr_m {
+          let acc = tile_fold kb in 0..NK using Sum {
+            let dot = tile_fold k in 0..BK using Sum {
+              f32(A8[c, i, kb, k]) * f32(B8[c, j, kb, k])
+            }
+            dot * (SA[c, kb, i] * SB[c, kb, j])
+          }
+          P[c, i, j] := bf16(acc * alpha)
+        } else {
+          P[c, i, j] := bf16(0.0)
+        }
+      }
+    }
+  }
+}

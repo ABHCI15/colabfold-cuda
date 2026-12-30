@@ -29,6 +29,13 @@
 #ifndef LF_TRI_MX_RHAD64_MIN_NP_SM80
 #define LF_TRI_MX_RHAD64_MIN_NP_SM80 256
 #endif
+// Opt-in Bitter Lesson scale-norm dead-channel skip (M0=0): 0 off, 1 on (thr = LF_TRI_MX_M0_THR / 1000.f).
+#ifndef LF_TRI_MX_M0
+#define LF_TRI_MX_M0 0
+#endif
+#ifndef LF_TRI_MX_M0_THR
+#define LF_TRI_MX_M0_THR 50
+#endif
 
 namespace trimul_mx_rhad64 {
 
@@ -343,13 +350,87 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
 
 // 3-Stage cp.async 128x128 8-warp (4x2) Micro-Scaled BK=128 INT8 GEMM with fused FP32 rescale + BF16 epilogue.
 // Dynamic SMEM: 52,224 B (3 stages x 17,408 B). 0 B stack/spills on sm_80/86.
+#if LF_TRI_MX_M0
+// 2-stage coalesced BK=128 scale-norm approximate dead-channel classifier (100% CUDA-Graph & NaN/overflow-safe!):
+// Stage 1: <<<C, 256>>> reduces per-channel ||SA[c]||_2, ||SB[c]||_2 across all SMs.
+// Uses reciprocal-rescaling-invariant product ||SA[c]||_2 * ||SB[c]||_2 (via double/finite check)
+// and excludes any channel with nonfinite input/alpha, nonfinite squared/product reduction, OR
+// pr * max(1.0, |alpha|) >= 2^105 (Cauchy-Schwarz + 128*128^2 = 2^21 bound leaving unrounded sum < 2^126)
+// from both skipping and max computation (PLUMB #1690 & KITE #8231113939 reviews!).
+// Note: when C <= 32, chunkOf(C, np) == C even for np > 1536, so C <= 32 stays classified up to np <= 6144;
+// for 32 < C <= 128, classification runs up to np <= 1536.
+__global__ void __launch_bounds__(256)
+scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
+                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha) {
+  const int c = (int)blockIdx.x;
+  const float* pa = sA + (size_t)c * (size_t)lenPerC;
+  const float* pb = sB + (size_t)c * (size_t)lenPerC;
+  double ea = 0.0, eb = 0.0;
+  int nf = 0;
+  for (int i = (int)threadIdx.x; i < lenPerC; i += 256) {
+    const float va = pa[i], vb = pb[i];
+    if (!isfinite(va) || !isfinite(vb)) { nf = 1; }
+    ea += (double)va * (double)va;
+    eb += (double)vb * (double)vb;
+  }
+  #pragma unroll
+  for (int o = 16; o >= 1; o >>= 1) {
+    ea += __shfl_xor_sync(~0u, ea, o);
+    eb += __shfl_xor_sync(~0u, eb, o);
+    nf |= __shfl_xor_sync(~0u, nf, o);
+  }
+  __shared__ double smA[8], smB[8];
+  __shared__ int smNF[8];
+  const int w = (int)threadIdx.x >> 5;
+  const int l = (int)threadIdx.x & 31;
+  if (l == 0) { smA[w] = ea; smB[w] = eb; smNF[w] = nf; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double tA = 0.0, tB = 0.0;
+    int tNF = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { tA += smA[i]; tB += smB[i]; tNF |= smNF[i]; }
+    const double nA = sqrt(tA);
+    const double nB = sqrt(tB);
+    const double pr = nA * nB;
+    const double aAbs = fabs((double)alpha);
+    const double aMax = (aAbs > 1.0) ? aAbs : 1.0;
+    const float mf = (float)pr;
+    const int bad = (tNF != 0) || !isfinite(alpha) || !isfinite(tA) || !isfinite(tB) ||
+                    !isfinite(pr) || !isfinite(mf) || (pr * aMax >= 0x1p105);
+    mOut[c] = bad ? 0.f : mf;
+    nfOut[c] = (uint8_t)(bad ? 1u : 0u);
+  }
+}
+
+__global__ void __launch_bounds__(256)
+scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
+               uint8_t* __restrict__ deadCh, int C, float thr) {
+  __shared__ float smM[256];
+  const int c = (int)threadIdx.x;
+  const float m = (c < C && !nfIn[c] && isfinite(mIn[c])) ? mIn[c] : 0.f;
+  if (c < 256) { smM[c] = m; }
+  __syncthreads();
+  float mx = 0.f;
+  for (int j = 0; j < C; ++j) { mx = fmaxf(mx, smM[j]); }
+  if (c < C) {
+    const float cut = thr * mx;
+    deadCh[c] = (!nfIn[c] && isfinite(mx) && mx > 0.f && thr > 0.f && m < cut) ? 1u : 0u;
+  }
+}
+#endif
+
 __global__ void __launch_bounds__(256, 1)
 triMx128x128_3st_128K(const int8_t* __restrict__ A,
                       const int8_t* __restrict__ B,
                       const float* __restrict__ sA,
                       const float* __restrict__ sB,
                       __nv_bfloat16* __restrict__ Y,
-                      int C, int N, int strideY, int Npad, int Kpad, float alpha) {
+                      int C, int N, int strideY, int Npad, int Kpad, float alpha
+#if LF_TRI_MX_M0
+                      , const uint8_t* __restrict__ deadCh = nullptr
+#endif
+                      ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   const uint32_t sb = sptr(smem);
@@ -367,6 +448,28 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
   const int bn = (rem / gM) * 128;
   const int c  = (int)blockIdx.y;
   if (c >= C) return;
+
+#if LF_TRI_MX_M0
+  if (deadCh && deadCh[c]) {
+    __nv_bfloat16* yHead = Y + (size_t)c * (size_t)N * (size_t)strideY;
+    const bool vecOk = (((strideY & 7) == 0) && (((uintptr_t)yHead & 15u) == 0u));
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const __nv_bfloat16 z0 = __float2bfloat16(0.f);
+    for (int i = (int)threadIdx.x; i < 128 * 16; i += 256) {
+      const int r = bm + (i >> 4);
+      const int col = bn + ((i & 15) << 3);
+      if (r >= N || col >= N) continue;
+      if (vecOk && col + 8 <= N) {
+        *reinterpret_cast<uint4*>(yHead + (size_t)r * (size_t)strideY + (size_t)col) = z4;
+      } else {
+        for (int t = 0; t < 8 && col + t < N; ++t) {
+          yHead[(size_t)r * (size_t)strideY + (size_t)(col + t)] = z0;
+        }
+      }
+    }
+    return;
+  }
+#endif
 
   const int tid  = (int)threadIdx.x;
   const int warp = tid >> 5;
@@ -589,7 +692,12 @@ inline bool ready() {
   return true;
 }
 
-inline int chunkOf(int C) {
+inline int chunkOf(int C, int np = 0) {
+#if LF_TRI_MX_M0
+  if (C <= 128 && np > 0 && np <= 1536) return C;
+#else
+  (void)np;
+#endif
   return C < 32 ? C : 32;
 }
 
@@ -598,17 +706,21 @@ inline size_t align256(size_t n) {
 }
 
 inline size_t scratchBytes(int np, int C) {
-  const size_t cc = (size_t)chunkOf(C);
+  const size_t cc = (size_t)chunkOf(C, np);
   const size_t nPad = (size_t)((np + 127) & ~127);
   const size_t kPad = (size_t)((np + 63) & ~63);
   const size_t nk = (kPad + 127u) >> 7;
   return align256(cc * nPad * kPad) + align256(cc * nPad * kPad) +
-         align256(cc * nk * nPad * sizeof(float)) + align256(cc * nk * nPad * sizeof(float));
+         align256(cc * nk * nPad * sizeof(float)) + align256(cc * nk * nPad * sizeof(float))
+#if LF_TRI_MX_M0
+         + 256u + 256u * sizeof(float) + 256u
+#endif
+         ;
 }
 
 inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned char* ws) {
-  const int cChunk = chunkOf(C);
+  const int cChunk = chunkOf(C, np);
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 63) & ~63;
   const int nk   = (kPad + 127) >> 7;
@@ -618,7 +730,14 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   int8_t* dAq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * (size_t)nPad * (size_t)kPad);
   int8_t* dBq = reinterpret_cast<int8_t*>(ws + off); off += align256((size_t)cChunk * (size_t)nPad * (size_t)kPad);
   float*  dSA = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
-  float*  dSB = reinterpret_cast<float*>(ws + off);
+  float*  dSB = reinterpret_cast<float*>(ws + off);  off += align256((size_t)cChunk * (size_t)nk * (size_t)nPad * sizeof(float));
+#if LF_TRI_MX_M0
+  float*   dNorm = reinterpret_cast<float*>(ws + off); off += 256u * sizeof(float);
+  uint8_t* dNF   = reinterpret_cast<uint8_t*>(ws + off); off += 256u;
+  uint8_t* dDead = reinterpret_cast<uint8_t*>(ws + off);
+  const bool useM0 = (cChunk == C && C <= 256);
+  const float m0Thr = (float)LF_TRI_MX_M0_THR * 0.001f;
+#endif
 
   // Outgoing: P = alpha * (A @ B^T). Incoming: P = alpha * (B^T @ A).
   const __nv_bfloat16* srcA = outgoing ? a : b;
@@ -635,9 +754,19 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
       quantInRHad64_128K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, cc, np, np, nPad, kPad);
       quantInRHad64_128K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, cc, np, np, nPad, kPad);
     }
+#if LF_TRI_MX_M0
+    if (useM0) {
+      scaleNormReduceK<<<(unsigned)cc, 256, 0, stream>>>(dSA, dSB, dNorm, dNF, nk * nPad, alpha);
+      scaleNormMarkK<<<1, (unsigned)cc, 0, stream>>>(dNorm, dNF, dDead, cc, m0Thr);
+    }
+    const dim3 gGrid(nTile * nTile, (unsigned)cc);
+    triMx128x128_3st_128K<<<gGrid, 256, SMEM_BYTES, stream>>>(
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha, useM0 ? dDead : nullptr);
+#else
     const dim3 gGrid(nTile * nTile, (unsigned)cc);
     triMx128x128_3st_128K<<<gGrid, 256, SMEM_BYTES, stream>>>(
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha);
+#endif
   }
 }
 
