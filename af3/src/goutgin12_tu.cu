@@ -24,7 +24,6 @@ static __device__ __forceinline__ half2 asH2(uint32_t v) { half2 h; memcpy(&h, &
 static __device__ __forceinline__ uint32_t pack2(float a, float b) {
   half2 h = __floats2half2_rn(a, b); uint32_t u; memcpy(&u, &h, 4); return u;
 }
-static __device__ __forceinline__ float2 p2f(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 static __device__ __forceinline__ uint32_t packBf2(float a, float b) {
   __nv_bfloat162 h = __floats2bfloat162_rn(a, b); uint32_t u; memcpy(&u, &h, 4); return u;
 }
