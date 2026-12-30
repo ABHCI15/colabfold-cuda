@@ -2812,7 +2812,7 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   constexpr int C = 512;
   const size_t P = (size_t)T * (size_t)T;
   const int Hm = p.dim("left_projection/weight", 0);
-#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
   const half* wLR4Dmx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
   const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
@@ -2831,7 +2831,7 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
 #endif
   const size_t P_pad = (size_t)Tp * (size_t)Tp;
   half* ah = nullptr;
-#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
   if (useTriMx8) {
     const int rowsPerPage = useReuseX ? std::min(T, (maxRowsDmx / 128) * 128)
                                       : (outgoing ? std::min(T, maxRowsDmx) : std::min(T, (maxRowsDmx / 32) * 32));
@@ -2924,7 +2924,7 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   const bool fuseBias = (nextBiasW != nullptr && (nextBiasTH != nullptr || nextBiasF != nullptr));
   for (size_t r0 = 0; r0 < P; r0 += page) {
     const size_t n = std::min(page, P - r0);
-#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
     if (!(useReuseX && ((r0 & 127u) == 0u) &&
           dmx8::gemmPreQuantX(xQ.get() + r0 * (size_t)C, xSc.get() + dmx8::sfRowOff(r0, C),
                               p("gate_projection/weight").h, g, n, C, C, CUDA_R_16F)))
