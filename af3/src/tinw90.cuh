@@ -432,19 +432,22 @@ __device__ __forceinline__ void fenceH32(uint32_t (&d)[32]) {
     "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
     "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]) :: "memory");
 }
+// Ends a tile of rows: an overflow in any of its panels asks for the retry, padded rows never do.
+__device__ __forceinline__ void reportRows16H(const PlaneParams& p, const uint32_t (&pk)[2], int row0) {
+  const int wt = threadIdx.x & 127, q = row0 + 16 * (wt >> 5) + ((wt & 31) >> 2);
+  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
+  tr90::reportWidePeak(pk, liveRow(q), liveRow(q + 8), p.pvOvf);
+}
 template <int C>
 __device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&acc)[32], float m0, float m1,
-                                         int row0, int t, int wg, uint32_t out) {
+                                         int row0, int t, int wg, uint32_t out, uint32_t (&pk)[2]) {
   using namespace tr90;
   constexpr int NAB = C / 32;
   const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
-  const int q = row0 + 16 * warp + (lane >> 2);
-  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
   // A/B use the whole fragment. At 320 and 448 the last T2 panel has just 64 live columns.
-  if (C % 128 == 64 && t == NAB + C / 128)
-    reportWideHacc<16>(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
-  else
-    reportWideHacc(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
+  // (the rows' last panel written, the caller reports: reportRows16H)
+  if (C % 128 == 64 && t == NAB + C / 128) wideHaccPeak<16>(acc, pk);
+  else wideHaccPeak(acc, pk);
   if (t < NAB) {
     const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
     if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -659,6 +662,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       return i < p.n && j < p.n ? (p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f) : 0.f;
     };
     float m0 = maskAt(row0 + warp * 16 + (lane >> 2)), m1 = maskAt(row0 + warp * 16 + (lane >> 2) + 8);
+    uint32_t peak[2] = {0u, 0u};   // (the largest half sums of these rows, over all panels)
     uint32_t a[K16][4];
     const int row = wg * 64 + 16 * warp + (lane & 15);
     if constexpr (!SPLIT_K) {
@@ -696,7 +700,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           barSync(1 + wg);
           if (lane == 0) barArrive(empty + s);
-          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT, peak);
         } else {
           float acc[64];
 #pragma unroll
@@ -800,7 +804,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
           for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
           barSync(1 + wg);
           if (lane == 0) barArrive(empty + s1);
-          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT, peak);
         } else {
           float acc[64];
           barWait(full + s0, (idx0 >> 1) & 1);
@@ -832,6 +836,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
         }
       }
     }
+    if constexpr (HACC) { if (row0 < (int)p.pp) reportRows16H(p, peak, row0); }
   }
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
@@ -1088,6 +1093,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
     };
     const float m0 = maskAt(row0 + warp * 16 + (lane >> 2));
     const float m1 = maskAt(row0 + warp * 16 + (lane >> 2) + 8);
+    uint32_t peak[2] = {0u, 0u};   // (the largest half sums of these rows, over all panels)
     uint32_t a[K16][4];
     const int row = wg * 64 + 16 * warp + (lane & 15);
     if constexpr (!SPLIT_K) {
@@ -1124,7 +1130,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           arriveEmpty(s);
           if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
-          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT), peak);
         } else {
           float acc[64];
 #pragma unroll
@@ -1194,7 +1200,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           arriveEmpty(k1s);
           if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
-          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT), peak);
           continue;
         }
 #endif
@@ -1223,6 +1229,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         if (row0 < (int)p.pp) store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
       }
     }
+    if constexpr (HACC) { if (row0 < (int)p.pp) reportRows16H(p, peak, row0); }
   }
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
   if constexpr (CL2) {
