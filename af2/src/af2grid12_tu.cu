@@ -436,6 +436,9 @@ af2Grid12InK(const B16* pair, const float* lnScale, const float* lnOffset,
 #endif
 }
 
+#ifndef LF_AF2_GRID12_OUTG_NOSPILL
+#define LF_AF2_GRID12_OUTG_NOSPILL 1
+#endif
 // ---- Kernel 2: Persistent Resident-Wout + E4M3-Gate GridOut (83 KB SMEM, 0 B spills, 0 extra DRAM) ----
 static __global__ void __launch_bounds__(256, 1)
 af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alphaG,
@@ -481,15 +484,20 @@ af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alph
   for (size_t tile = (size_t)blockIdx.x * WARPS + (size_t)warp; tile < tiles; tile += (size_t)gridDim.x * WARPS) {
     const size_t row0 = tile * 16;
     // Prefetch residual pair rows in epilogue layout
-    unsigned pe[8]; uint2 pv[2][8];
+    unsigned pe[8];
+#if !LF_AF2_GRID12_OUTG_NOSPILL
+    uint2 pv[2][8];
+#endif
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const size_t q = row0 + (size_t)(i * 2 + rl0);
       if (q < rows) {
         const unsigned Q = (unsigned)(q0 + q), a = Q / (unsigned)n;
         pe[i] = tr ? (Q - a * (unsigned)n) * (unsigned)n + a : Q;
+#if !LF_AF2_GRID12_OUTG_NOSPILL
         pv[0][i] = *reinterpret_cast<const uint2*>(pair + (size_t)pe[i] * C + cl0);
         pv[1][i] = *reinterpret_cast<const uint2*>(pair + (size_t)pe[i] * C + 64 + cl0);
+#endif
       } else pe[i] = ~0u;
     }
 
@@ -573,8 +581,14 @@ af2Grid12OutGK(const half* gathered, const half* Wout, const F8* Wg8, float alph
       for (int i = 0; i < 8; ++i) {
         if (pe[i] == ~0u) continue;
         float4 a4 = *reinterpret_cast<const float4*>(Ys + (i * 2 + rl0) * LDY + cl0);
+#if LF_AF2_GRID12_OUTG_NOSPILL
+        const uint2 pvCur = *reinterpret_cast<const uint2*>(pair + (size_t)pe[i] * C + hh * 64 + cl0);
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const B162*>(&pvCur.x));
+        const float2 hi = __bfloat1622float2(*reinterpret_cast<const B162*>(&pvCur.y));
+#else
         const float2 lo = __bfloat1622float2(*reinterpret_cast<const B162*>(&pv[hh][i].x));
         const float2 hi = __bfloat1622float2(*reinterpret_cast<const B162*>(&pv[hh][i].y));
+#endif
         float4 v = make_float4(lo.x, lo.y, hi.x, hi.y);
         if (ob) {
           const float4 b4 = *reinterpret_cast<const float4*>(ob + hh * 64 + cl0);
