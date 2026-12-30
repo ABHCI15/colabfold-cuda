@@ -811,7 +811,6 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     static LF_TLS float* heldBuf = nullptr; static LF_TLS size_t heldHave = 0;     // (pinned, kept for the thread, grown as needed)
     if (tight && heldHave < P * C) {
       if (heldBuf) {
-        CK(cudaStreamSynchronize(STREAM));
         CK(cudaFreeHost(heldBuf));
         heldBuf = nullptr;
         heldHave = 0;
