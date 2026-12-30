@@ -1,3 +1,6 @@
+// Keep these fixture assertions active with release compiler flags.
+#undef NDEBUG
+
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
