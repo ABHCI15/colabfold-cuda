@@ -325,7 +325,7 @@ inline size_t wholeFormBytes(int n, int C, size_t tqBytes) {
 // A single rank owns all padded rows. Keep the same memory admission, channel groups and
 // round widths for the comparison, but skip staging those complete bf16 planes for exchange.
 #ifndef LF_SH_TRI_LOCAL
-#define LF_SH_TRI_LOCAL 0
+#define LF_SH_TRI_LOCAL 1
 #endif
 template <class TQ>
 // INCOMING (bf16 and fp8): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a
