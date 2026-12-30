@@ -5847,6 +5847,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t perRowFull = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8) + (wide8 ? 3 * Wd + 2 * C : 0));
   const size_t perRowDirect = (size_t)n * (5 * Wd * sizeof(T) + (needAct ? C * sizeof(T) : 0));
   size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
+#if LF_FLASH64_V8T_LONG
+  if (g256 && gFused && PAIR16 && !outBias && MASK_ALL_ONES && heads == 4 && D == 64 &&
+      n > 2047 && fp8TriHopper() && fl90::d64v8Takes(n, heads)) {
+    perRow = (size_t)n * (5 * Wd * sizeof(T));
+  }
+#endif
   size_t spWidePerRow = 0, spWideFixed = 0;
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
   const bool spWide = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&

@@ -339,10 +339,14 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
   if constexpr (!F8) {
     if (tid < 512) reinterpret_cast<uint32_t*>(smem + L::O_ONES)[tid] = asU32(__float2half2_rn(1.f / p.outSc));
   } else if (tid < L::ONES_B / 4) {
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0
+#endif
+    const uint32_t ones8 = (LF_FLASH64_V8T_LONG && n > 2047) ? 0x10101010u : 0x18181818u;
 #pragma unroll
     for (int s = 0; s < NST; ++s) {
-      reinterpret_cast<uint32_t*>(smem + s * STG + KV0 + KV_B)[tid] = 0x18181818u;
-      if constexpr (PAIR) reinterpret_cast<uint32_t*>(smem + s * STG + KV1 + KV_B)[tid] = 0x18181818u;
+      reinterpret_cast<uint32_t*>(smem + s * STG + KV0 + KV_B)[tid] = ones8;
+      if constexpr (PAIR) { reinterpret_cast<uint32_t*>(smem + s * STG + KV1 + KV_B)[tid] = ones8; }
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
