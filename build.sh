@@ -19,6 +19,7 @@
 #   --cuda-home=<toolkit dir>                  where to look for CUPTI headers and the static runtime (default: nvcc on PATH)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
 # proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
+# --jobs=N replaces the automatic CPU and memory budget with a fixed limit for the whole build.
 # --incremental keeps CUDA objects for local edits. Recheck includes and relink on every invocation.
 # --uncompressed stores each unit's device code uncompressed (nvcc --compress-mode=none, CUDA 12.8 or newer): a binary
 # about 2.4 times the size (af3 for one H100: 126 -> 296 MB), but no fatbin to unpack at each unit's first launch -
@@ -33,16 +34,19 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""
+archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""; jobs_override=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
+    --jobs=*)
+      jobs_override="${a#--jobs=}"
+      [[ $jobs_override =~ ^[1-9][0-9]{0,8}$ ]] || { echo "--jobs=N needs a positive integer" >&2; exit 1; } ;;
     --incremental) incremental=1 ;;
     --uncompressed) uncompressed=1 ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed)" >&2; exit 1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed, --jobs=N)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -194,11 +198,98 @@ fi
 # (beside the script, not in /tmp: under fixed names there, a log left by one user of a shared machine could not be
 # written by the next, and two checkouts building at once shared one log)
 marker="$here/build.pid" log="$here/build.log"
+job_dir="$(mktemp -d "$here/.jobs.XXXXXXXX")" || exit 1
 echo $$ > "$marker"
 # (LocalFold's Colab worker still waits on the old name; best effort, and another user's file there is left alone)
 oldmarker=/tmp/localfold-cuda-build
 [ -L "$oldmarker" ] || { echo $$ > "$oldmarker"; } 2>/dev/null || true
-trap 'rm -f "$marker"; [ "$(cat "$oldmarker" 2>/dev/null)" != $$ ] || rm -f "$oldmarker" 2>/dev/null || true' EXIT
+# CPU and RAM budget shared by every port in this invocation. Read memory once, before starting any
+# compilers. Keep the smallest headroom of the host and all visible memory cgroups, in MiB.
+build_memory_mib() {
+  local proc="$1" key value unit subs path root mount rest dir upper current limit used left
+  local available=1073741824  # No readable memory limit: use the CPU bound alone.
+  if [ -r "$proc/meminfo" ]; then
+    while read -r key value unit; do
+      if [ "$key" = MemAvailable: ] && [[ $value =~ ^[0-9]+$ ]]; then available=$((value / 1024)); break; fi
+    done < "$proc/meminfo"
+  fi
+  if [ -r "$proc/self/cgroup" ] && [ -r "$proc/self/mountinfo" ]; then
+    while IFS=: read -r _ subs path; do
+      case ",$subs," in
+        ,,) upper=memory.max; current=memory.current ;;
+        *,memory,*) upper=memory.limit_in_bytes; current=memory.usage_in_bytes ;;
+        *) continue ;;
+      esac
+      while read -r _ _ _ root mount rest; do
+        if [ -z "$subs" ]; then
+          [[ $rest == *" - cgroup2 "* ]] || continue
+        else
+          [[ $rest == *" - cgroup "* && ,${rest##* }, == *,memory,* ]] || continue
+        fi
+        printf -v mount '%b' "$mount"
+        printf -v root '%b' "$root"
+        # The mount can expose just one subtree. A cgroup namespace can also report "/" here.
+        dir="$mount"
+        if [[ $path == "${root%/}/"* && $path != *"/../"* ]]; then dir="$mount/${path#"${root%/}/"}"; fi
+        dir="${dir%/}"
+        while :; do
+          if [ -r "$dir/$upper" ] && [ -r "$dir/$current" ] &&
+              read -r limit < "$dir/$upper" && read -r used < "$dir/$current" &&
+              [[ $limit =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]]; then
+            left=$((limit > used ? (limit - used) / 1048576 : 0))
+            if ((left < available)); then available=$left; fi
+          fi
+          [ "$dir" != "$mount" ] || break
+          dir="${dir%/*}"
+        done
+      done < "$proc/self/mountinfo"
+    done < "$proc/self/cgroup"
+  fi
+  printf '%s\n' "$available"
+}
+
+# One launcher per port waits here, before forking the next compiler. Only admission needs a lock.
+# Completions never wait on it. A killed worker's ticket is reclaimed by its PID on the next pass.
+start_build_job() {
+  local mib="$1" ticket pid used count
+  shift
+  {
+    flock -x 9 || return 1
+    while [ -d "$job_dir" ]; do
+      used=0; count=0
+      for ticket in "$job_dir"/*.*; do
+        [ -f "$ticket" ] || continue
+        pid="${ticket##*/}"; pid="${pid%%.*}"
+        if ! kill -0 "$pid" 2>/dev/null; then rm -f -- "$ticket"; continue; fi
+        used=$((used + ${ticket##*.})); count=$((count + 1))
+      done
+      # One oversized job must still be able to make progress.
+      if ((count == 0 || (count < job_limit && used + mib <= job_mib))); then
+        ( exec 9>&-
+          worker_ticket="$job_dir/$BASHPID.$mib"
+          trap 'rm -f -- "$worker_ticket"' EXIT
+          "$@" ) &
+        build_pid=$!
+        : > "$job_dir/$build_pid.$mib" || { wait "$build_pid"; return 1; }
+        return 0
+      fi
+      sleep 0.1 || return 1
+    done
+    return 1
+  } 9>"$job_dir/start"
+}
+run_build_job() {
+  start_build_job "$@" && wait "$build_pid"
+}
+
+trap 'rm -rf -- "$job_dir"; rm -f "$marker"; [ "$(cat "$oldmarker" 2>/dev/null)" != $$ ] || rm -f "$oldmarker" 2>/dev/null || true' EXIT
+if [ -n "$jobs_override" ]; then
+  job_limit="$jobs_override"; job_mib=1073741824
+else
+  job_limit="$(nproc 2>/dev/null || echo 2)"
+  [[ $job_limit =~ ^[1-9][0-9]*$ ]] || job_limit=1
+  job_mib="$(build_memory_mib /proc)" || exit 1
+fi
 : > "$log"
 pids=()
 # every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved
@@ -250,7 +341,9 @@ fstamp="$( { cat "$feat_dir"/*.h "$feat_dir"/*.inc "${feat_src[@]}" ${host_files
 fbin="$feat_dir/featurise"
 sobj="$feat_dir/standalone.o"
 build_featurise_tool() {
-  g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$@" -ldl -o "$fbin.building" >> "$log" 2>&1 \
+  local tool_mib=4608
+  [ "$1" != "$tool_main" ] || tool_mib=1024
+  run_build_job "$tool_mib" g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$@" -ldl -o "$fbin.building" >> "$log" 2>&1 \
     && : > "$fbin.stamp" && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
     || { echo "FAILED the featurisers" >> "$log"; return 1; }
 }
@@ -267,7 +360,7 @@ spid=""
 if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   rm -f "$sobj.stamp" || { wait; exit 1; }
   # Publish the object stamp as soon as the ports can link. The tool links in this same job, after the rename.
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$standalone_src" -o "$sobj.building" >> "$log" 2>&1 \
+  ( run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$standalone_src" -o "$sobj.building" >> "$log" 2>&1 \
       && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
       || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; }
     if [ -n "$link_tool" ]; then build_featurise_tool "$tool_main" "$sobj"; fi ) &
@@ -302,13 +395,13 @@ if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
   # `--job` fold reads the featuriser's own bytes.
   # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
   rm -f "$rfbin.stamp" || { wait; exit 1; }
-  ( g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
+  ( run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
-    && g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
+    && run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
-    && g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
+    && run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
       >> "$log" 2>&1 \
-    && g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
+    && run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
          -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
          >> "$log" 2>&1 \
     && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
@@ -567,8 +660,7 @@ for port in "${ports[@]}"; do
     done
     others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${med[@]+"${med[@]}"} ${rest[@]+"${rest[@]}"})
   fi
-  # (a port's units side by side, as many at once as the machine has cores: AF3's Hopper kernels are twenty of them, each
-  # empty for another card)
+  # Queue each port independently but account for all compilers, including the C++ jobs, together.
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do
     # The driver's shards (af3/src/kshard.h) link last: they repeat its host code unoptimised, only for their kernels.
     case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
@@ -579,19 +671,26 @@ for port in "${ports[@]}"; do
         snapshots="$(mktemp -d "$here/.deps.XXXXXXXX")" || exit 1
         trap 'rm -rf -- "$snapshots"' EXIT
       fi
-      subpids=(); cores=$(nproc 2>/dev/null || echo 2)
+      subpids=()
+      driver_mib=4608; [ "$port" != ef2 ] || driver_mib=10240
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
-      compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
+      start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 & subpids+=($!)
+        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+      subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
-        while [ "$(jobs -rp | wc -l)" -ge "$cores" ]; do sleep 0.2; done
+        case "${x##*/}" in
+          kshard*_tu.cu|diffusion_driver_tu.cu) unit_mib=4608 ;;
+          flash90_4x4*|flash90_long*) unit_mib=2048 ;;
+          *) unit_mib=1024 ;;
+        esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
-        compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc $opt -std=c++17 $archflags \
+        start_build_job "$unit_mib" compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc $opt -std=c++17 $archflags \
           ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast \
-          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 & subpids+=($!)
+          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+        subpids+=("$build_pid")
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
     } \
@@ -613,11 +712,11 @@ for port in "${ports[@]}"; do
          fi
        fi \
     && if [ ${#cuda_link_libs[@]} -gt 0 ]; then
-         g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
+         run_build_job 1024 g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
            "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
            ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
        else
-         nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
+         run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
        fi \
     && { check_nvcc_options 2>> "$log" || { rm -f "$out.building"; exit 1; }; } \
     && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \

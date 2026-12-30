@@ -149,6 +149,80 @@ done
 EOF
 chmod +x "$SB3/bin/nvcc"
 
+# All ports and the host compiler share a single budget. Trace the actual overlap at the compiler boundary.
+SB5="$TMP/sb5"
+cp -R "$SB3" "$SB5"; make_sandbox "$SB5"
+touch "$SB5"/{af3,ef2}/src/{kshard1_tu,kshard2_tu,flash90_4x4_8_tu,light}.cu \
+      "$SB5"/ef2/src/ef2.cu "$SB5"/af3/src/glu256_80_tu.cu
+mkdir -p "$SB5/proc/self" "$SB5/mem/team/job"
+sed -i "s|build_memory_mib /proc|build_memory_mib \"$SB5/proc\"|" "$SB5/build.sh"
+echo 'MemAvailable: 67108864 kB' > "$SB5/proc/meminfo"
+echo '0::/team/job' > "$SB5/proc/self/cgroup"
+echo "1 1 0:1 / $SB5/mem rw - cgroup2 cgroup rw" > "$SB5/proc/self/mountinfo"
+echo max > "$SB5/mem/team/job/memory.max"
+echo 0 > "$SB5/mem/team/job/memory.current"
+echo 8589934592 > "$SB5/mem/team/memory.max"
+echo 2147483648 > "$SB5/mem/team/memory.current"
+printf '#!/bin/sh\necho 8\n' > "$SB5/bin/nproc"
+cat > "$SB5/bin/nvcc" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then echo 'release 12.8, V12.8.0'; exit 0; fi
+d="$(dirname "$0")"
+src=link; out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    *.cu|*.cpp) src="${1##*/}" ;;
+  esac
+  shift
+done
+[ -n "$out" ] || exit 1
+case "$src" in
+  ef2.cu) mib=10240 ;;
+  af3.cu|kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
+  flash90_4x4*) mib=2048 ;;
+  *) mib=1024 ;;
+esac
+# Keep each trace event a single append, including g++ and the final links.
+echo "+ $mib $src" >> "$d/events"
+sleep 0.12
+echo "- $mib $src" >> "$d/events"
+if [ -f "$d/fail" ] && [ "$src" = kshard1_tu.cu ]; then exit 1; fi
+: > "$out"; chmod +x "$out"
+EOF
+cp "$SB5/bin/nvcc" "$SB5/bin/g++"
+chmod +x "$SB5"/bin/{g++,nvcc,nproc}
+budget_build() {
+  rm -f "$SB5"/cf-* "$SB5"/cpp/featurise/{featurise,standalone.o}
+  : > "$SB5/bin/events"
+  PATH="$SB5/bin:/usr/bin:/bin" timeout 30 bash "$SB5/build.sh" --archs=89 af3 ef2 "$@" > "$SB5/out" 2>&1
+}
+check_budget() {
+  awk -v cap="$1" -v mem="$2" -v least="$3" '
+    { delta=($1=="+" ? 1 : -1); running+=delta; used+=delta*$2; seen[$3]=1
+      if (running>peak) peak=running
+      if (running>cap || (running>1 && used>mem) || running<0 || used<0) bad=1 }
+    END { if (bad || running || used || peak<least || !seen["af3.cu"] || !seen["ef2.cu"] || !seen["standalone.cpp"]) exit 1 }
+  ' "$SB5/bin/events" || { echo "FAIL: global build budget ($*)" >&2; cat "$SB5/bin/events" >&2; exit 1; }
+  if compgen -G "$SB5/.jobs.*" >/dev/null; then echo "FAIL: leaked job pool" >&2; exit 1; fi
+}
+budget_build; check_budget 8 6144 1
+budget_build --jobs=2; check_budget 2 99999 2
+# A v1 controller mounted below its hierarchy root. No headroom still permits one job.
+echo '2:memory:/tenant/team/job' > "$SB5/proc/self/cgroup"
+echo "1 1 0:1 /tenant $SB5/mem rw - cgroup cgroup rw,memory" > "$SB5/proc/self/mountinfo"
+echo 1073741824 > "$SB5/mem/team/job/memory.limit_in_bytes"
+echo 1073741824 > "$SB5/mem/team/job/memory.usage_in_bytes"
+budget_build; check_budget 1 0 1
+touch "$SB5/bin/fail"
+rc=0; budget_build --jobs=1 || rc=$?
+[ "$rc" = 1 ] || { echo "FAIL: compiler failure returned $rc or blocked the queue" >&2; exit 1; }
+check_budget 1 0 1
+rm "$SB5/bin/fail"
+for bad in 0 -1 '' 1.5 3x; do
+  if budget_build "--jobs=$bad" || [ -s "$SB5/bin/events" ]; then echo "FAIL: accepted --jobs=$bad" >&2; exit 1; fi
+done
+
 PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 >/dev/null 2>&1
 if grep -q "compute_," "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_80,code=compute_80" "$SB3/bin/nvcc.log"; then
   echo "FAIL: trailing space in --archs broke gencode: $(cat "$SB3/bin/nvcc.log")" >&2

@@ -79,6 +79,8 @@ bash build.sh bioemu2 rfd4p msap mfold plm    # the others, by name, when you wa
   (`build.log`, beside `build.sh`).
 - It rebuilds only what changed, so run it again after `git pull`.
 - To build for other GPUs, or on a machine without one: `bash build.sh --archs="75 80 89"` (compute capabilities).
+- The build shares one CPU and memory budget across programs. It checks available host RAM and Linux cgroup limits.
+  Use `bash build.sh --jobs=2` for a fixed limit of two simultaneous jobs. This overrides automatic memory sizing.
 - The featurisers alone (no GPU, no CUDA toolkit): `bash build.sh featurise`.
 - On Google Colab, `bash colab_setup.sh --accept-model-terms=alphafold3` builds `cf-af3`, `cf-af2` and `cf-ef2` and
   fetches their weights in one step. The flag accepts AlphaFold 3's terms (below): without it the build completes
