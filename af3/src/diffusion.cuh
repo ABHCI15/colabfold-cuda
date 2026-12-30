@@ -9474,9 +9474,12 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
         preg_anchor::ready()) {
       for (int trySlots : { 5, 3 }) {
+        // Preflight against the live window kept during buildPlan (max(winLevels, trySlots))
+        // so an 8-level fallback window plus sketch never exceeds the cap or budget.
+        const size_t peakBytes = winBytes(std::max(winLevels, trySlots));
         if (trySlots <= S && (size_t)trySlots * (size_t)n * (size_t)ldn <= (1ull << 30) &&
-            winBytes(trySlots) <= (size_t)(1536ull << 20) &&
-            roomFor(winBytes(trySlots) + preg_anchor::sketchBytes(S) + othersReserved("diff.preGWin"),
+            peakBytes <= (size_t)(1536ull << 20) &&
+            roomFor(peakBytes + preg_anchor::sketchBytes(S) + othersReserved("diff.preGWin"),
                     { "pre.gN", "pre.gR", "pre.cn", "pre.condT" })) {
           ancSlots = trySlots;
           break;
