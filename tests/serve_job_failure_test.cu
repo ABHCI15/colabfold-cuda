@@ -34,10 +34,13 @@ static void submitJob(const fs::path& dir, const std::string& id, const std::str
 }
 
 int main() {
-  fs::path dir = fs::temp_directory_path() / "lf_serve_job_failure_test";
+  std::string queue = (fs::temp_directory_path() / "lf_serve_job_failure_test.XXXXXX").string();
+  if (!mkdtemp(queue.data())) {
+    std::perror("mkdtemp for serve_job_failure_test");
+    return 1;
+  }
+  const fs::path dir(queue);
   std::error_code ec;
-  fs::remove_all(dir, ec);
-  fs::create_directories(dir);
 
   std::vector<std::string> ran;
   std::thread srv([&] {
