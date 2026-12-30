@@ -199,7 +199,7 @@ triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ c
 #endif
 }
 
-#if LF_EF2_PROD8_SM89
+#if LF_EF2_PROD8_SM89 || (LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRIPROD8H_PROD8_SM89)
 inline bool ready89() {
   static LF_TLS int stOk = -1;
   static LF_TLS int stDev = -1;
@@ -226,7 +226,7 @@ inline bool ready89() {
 
 inline bool ready(int Lp) {
   if ((Lp & 15) != 0) return false;
-#if LF_EF2_PROD8_SM89
+#if LF_EF2_PROD8_SM89 || (LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRIPROD8H_PROD8_SM89)
   // Both probes may be built together. Only Ada needs the additional restrictions.
   if (ccOf() == 89) return ready89();
 #endif

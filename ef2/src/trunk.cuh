@@ -337,6 +337,19 @@ inline bool ef2TriProd8hOn(int C) {
   }
   return stOk == 1;
 }
+#if LF_EF2_TRIPROD8H_PROD8_SM89
+inline bool ef2TriProd8hProd8On() {
+  static LF_TLS int stDev = -1, stOk = -1;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  if (stDev != dev || stOk < 0) {
+    if (capturingNow()) return false;
+    stOk = ef2triprod8h::ready8() ? 1 : 0;
+    stDev = dev;
+  }
+  return stOk == 1;
+}
+#endif
 inline bool ef2TriProd8hUse(int L, int C) {
   return ef2TriProd8hOn(C) && f8t::applies(C) && ((L + 15) / 16 * 16) >= ef2triprod8h::MIN_NP && L <= 32768;
 }
@@ -642,6 +655,32 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
       bool triProd8hDone = false;
       if (useTp8h) {
+#if LF_EF2_TRIPROD8H_PROD8_SM89
+        const bool recyclesTp = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+        if (recyclesTp && ef2TriProd8hProd8On() && to8sm12::ready(Lp)) {
+          auto [useBf16Cal, sc, amaxP] = prodCalState().pick(Tn, 1.f, true);
+          if (!useBf16Cal) {
+            uint8_t* prod8 = reinterpret_cast<uint8_t*>(prod);
+            if (!ef2triprod8h::launchProd8(outgoing ? a : b, outgoing ? b : a, prod8,
+                                           Lp, Lp, plane, Lp, plane, C, sc, tpW->epi, tpOvf, STREAM)) {
+              fprintf(stderr, "ef2: triProd8hSm89K<true> refused a lockstep pair\n"); lfExit(1);
+            }
+            ef2tr12::OVF_USED = true;
+            CK(cudaGetLastError());
+            to8sm12::run(prod8, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, sc);
+            return false;
+          }
+          if (!ef2triprod8h::launchProd(outgoing ? a : b, outgoing ? b : a, prod,
+                                        Lp, Lp, plane, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM)) {
+            fprintf(stderr, "ef2: triProd8hSm89K refused a lockstep pair\n"); lfExit(1);
+          }
+          ef2tr12::OVF_USED = true;
+          CK(cudaGetLastError());
+          if (amaxP) bf16AbsMaxK<<<256, 256, 0, STREAM>>>(prod, plane * C, amaxP);
+          triangleOut<4, TP, F8>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
+          return false;
+        }
+#endif
         triProd8hDone = ef2triprod8h::launchProd(outgoing ? a : b, outgoing ? b : a, prod,
                                                  Lp, Lp, plane, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM);
         if (!triProd8hDone) { fprintf(stderr, "ef2: triProd8hSm89K refused a lockstep pair\n"); lfExit(1); }
