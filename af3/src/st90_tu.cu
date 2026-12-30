@@ -355,10 +355,6 @@ void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead,
   // logits copied into rows of roundup8(n) halves and the same TMA kernel reads it (no scratch: the direct kernel)
   const bool padded = (n & 1) && pad != nullptr;
   const bool useDirect = (n & 7) && !padded;
-  if (n & 7) {
-    static int saidN = 0;
-    if (n != saidN) { fprintf(stderr, "st90: n=%d %s\n", n, padded ? "pad copy + TMA" : "direct"); saidN = n; }
-  }
   if (padded) {
     const int np = (n + 7) & ~7;
     padRowsK<<<dim3((unsigned)n, (unsigned)heads), 128, 0, stream>>>(pl, plHead, pad, n, np);
