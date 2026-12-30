@@ -90,6 +90,8 @@ inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? at
 // (#1262, fable/claude: soft selector already picks diagonal tiles by mass, so default DIAG=0 in mode 2 soft; confidence slots 96..103 keep 3 unless AF3_FL_SP_DIAG is set)
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnv() == 2 && spSoftEnv()) ? 0 : (spModeEnv() == 2 ? 3 : 7)); return v; }
+// (fable: the narrow last key tile is optional in the 16-bit sparse consumers, default 1; 0 = rollback to forced tail; 2 = with ChatGPT's guard)
+inline int spTailEnv() { static const int v = getenv("AF3_FL_SP_TAIL") ? atoi(getenv("AF3_FL_SP_TAIL")) : 1; return v; }
 inline int spFloorEnv() { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : 70; return v; }
 inline int spThrEnv(bool is8) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? 75 : 60); }
 inline int spPoolEnv() { static const int v = getenv("AF3_FL_SP_POOL") ? atoi(getenv("AF3_FL_SP_POOL")) : 50; return v; }
@@ -1985,7 +1987,7 @@ __global__ void __launch_bounds__(256) streamRows_spMode2QkK(
   const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
   const int spDiag = p.tailHB;
   const int minKeep = (p.tailHA > 3) ? p.tailHA : 3;
-  const bool forceLast = (((n - 1) % 64) + 1) <= 48;
+  const bool forceLast = (((n - 1) % 64) + 1) <= 48 && !(p.tailHB & 32);     // (#1270: tail optional)
   const bool forceDense = (sBad != 0u) || (massTarget >= 1.f) || (p.tailE == 9);
 
   const uint32_t shKey = (uint32_t)p.tailP, shAll = (uint32_t)p.tailTotS;     // (#1245)
@@ -2150,6 +2152,7 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
   uint8_t* sQ = dyn + L.qb;                                 // [64][32] f16, the same order
   __shared__ float sL[64][33];
   __shared__ float sW[2][32][32];
+  __shared__ float sTl[2][32];     // (#1270 guard: largest tail share of any sample of this half / query tile)
   __shared__ uint32_t sBad;
   __shared__ uint32_t sBadH[2];
   PDL_WAIT();
@@ -2286,17 +2289,18 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
       __syncthreads();
     }
     for (int qt = warp; qt < tiles; qt += 16) {
-      float w = 0.f; bool bad = false;
+      float w = 0.f, tlm = 0.f; bool bad = false;
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const float v = (lane < tiles) ? sL[qt * 2 + q][lane] : -1e30f;
         const float mx = warpMax(v);
         const float e = (lane < tiles && v > -1e29f && mx > -1e29f) ? exp2f(v - mx) : 0.f;
         const float z = warpSum(e);
-        if (!(z > 0.f) || !(z < 1e30f)) bad = true; else w += e / z;
+        if (!(z > 0.f) || !(z < 1e30f)) bad = true; else { w += e / z; tlm = fmaxf(tlm, __shfl_sync(~0u, e / z, tiles - 1)); }
       }
       if (bad && lane == 0) atomicOr(&sBad, 1u);
       sW[hf][qt][lane] = (si == 0 ? 0.f : sW[hf][qt][lane]) + 0.5f * w / (float)nrLive;
+      if (lane == 0) sTl[hf][qt] = (si == 0) ? tlm : fmaxf(sTl[hf][qt], tlm);
     }
     __syncthreads();
   }
@@ -2313,7 +2317,7 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
   const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
   const int spDiag = p.tailHB;
   const int minKeep = (p.tailHA > 3) ? p.tailHA : 3;
-  const bool forceLast = (((n - 1) % 64) + 1) <= 48;
+  const bool forceLast = (((n - 1) % 64) + 1) <= 48 && !(p.tailHB & 32);     // (#1270: tail optional)
   const bool forceDense = (sBad != 0u) || (massTarget >= 1.f) || (p.tailE == 9);
 
   const uint32_t shKey = (uint32_t)p.tailP, shAll = (uint32_t)p.tailTotS;     // (#1245)
@@ -2387,6 +2391,11 @@ __global__ void __launch_bounds__(512) streamRows_spSoftK(
       }
     }
     if (forceLast) fBase |= (1u << (tiles - 1));
+    if ((((n - 1) % 64) + 1) <= 48 && (p.tailHB & 96) == 96) {     // (#1270 guard, ChatGPT: a sample with >= .5 x THR / tiles on the tail keeps it)
+      float tlI = 0.f;
+      for (int hf2 = 0; hf2 < nLiveHf; ++hf2) for (int q = qt0; q < qt0 + nq && q < tiles; ++q) tlI = fmaxf(tlI, sTl[hf2][q]);
+      if (tlI * (float)tiles >= 0.5f * 0.01f * (float)rStep) fBase |= (1u << (tiles - 1));
+    }
 
     if (isP8) {
       float myP = 0.f;
@@ -6037,7 +6046,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       if (rt < tiles) m |= (1u << rt);
       if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
     }
-    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+    if constexpr (LAST < 64) { if (!(buf[1] & 32u) || buf[6] != 0u) m |= (1u << (tiles - 1)); }     // (#1270: tail optional)
     const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
     m &= fullM;
     if (__popc(m) < 3) m = (m | 7u) & fullM;
@@ -6144,6 +6153,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
     auto loadSpCnt = [&]() __attribute__((always_inline)) -> int {
       if constexpr (!SPARSE) return tiles;
       return (int)(__shfl_sync(~0u, rdSpMeta(0), 0) >> 1);
+    };
+    auto loadSpTail = [&]() __attribute__((always_inline)) -> bool {     // (#1270: is the narrow tail tile in this item's mask)
+      if constexpr (!SPARSE || LAST == 64) return true;
+      return (__shfl_sync(~0u, rdSpMeta(0), 0) & 1u) != 0u;
     };
     auto loadSpLastT = [&]() __attribute__((always_inline)) -> int {
       if constexpr (!SPARSE || LAST < 64) return tiles - 1;
@@ -6479,15 +6492,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep2BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep2BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep2BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep2BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep2BS(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep2BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep2BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep2BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -6552,15 +6571,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep3BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep3BS(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -6690,15 +6715,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       };
       if constexpr (SPARSE) {
         runStep2(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        int spRem = loadSpCnt() - 3;
+        const bool spTail = loadSpTail();     // (#1270)
+        int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep2(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         }
         const int spLastT = loadSpLastT();
         u += (uint32_t)loadSpCnt();
-        runStep2(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        runStep2(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        if (!spTail) {
+          runStep2(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+        }
+        if (spTail) {
+          runStep2(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep2(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        }
       } else {
         runStep2(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -6745,15 +6776,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
       };
       if constexpr (SPARSE) {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        int spRem = loadSpCnt() - 3;
+        const bool spTail = loadSpTail();     // (#1270)
+        int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep3(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         }
         const int spLastT = loadSpLastT();
         u += (uint32_t)loadSpCnt();
-        runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        if (!spTail) {
+          runStep3(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+        }
+        if (spTail) {
+          runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        }
       } else {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -7037,7 +7074,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         }
       }
     }
-    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
+    if constexpr (LAST < 64) { if (!(buf[1] & 32u) || buf[6] != 0u) m |= (1u << (tiles - 1)); }     // (#1270: tail optional)
     const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
     m &= fullM;
     const int minPop = (buf[6] != 0u && m != fullM) ? 2 : 3;
@@ -7372,6 +7409,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       if constexpr (!SPARSE) return tiles;
       const int spSlot = Q6 ? (__shfl_sync(~0u, wg, 0) < 2 ? (k & 1) : 2) : 0;
       return (int)(__shfl_sync(~0u, rdSpMeta(spSlot), 0) >> 1);
+    };
+    auto loadSpTail = [&]() __attribute__((always_inline)) -> bool {     // (#1270: is the narrow tail tile in this item's mask)
+      if constexpr (!SPARSE || LAST == 64) return true;
+      const int spSlot = Q6 ? (__shfl_sync(~0u, wg, 0) < 2 ? (k & 1) : 2) : 0;
+      return (__shfl_sync(~0u, rdSpMeta(spSlot), 0) & 1u) != 0u;
     };
     auto loadSpLastT = [&]() __attribute__((always_inline)) -> int {
       if constexpr (!SPARSE || LAST < 64) return tiles - 1;
@@ -7878,15 +7920,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep3BS(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep3BS(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep3BS(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep3BS(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep3BS(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -7947,15 +7995,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       };
       if constexpr (SPARSE) {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        int spRem = loadSpCnt() - 3;
+        const bool spTail = loadSpTail();     // (#1270)
+        int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep3(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         }
         const int spLastT = loadSpLastT();
         u += (uint32_t)loadSpCnt();
-        runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        if (!spTail) {
+          runStep3(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+        }
+        if (spTail) {
+          runStep3(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep3(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        }
       } else {
         runStep3(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -8246,15 +8300,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep4P(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep4P(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep4P(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep4P(spLastT, tiles, std::false_type{}, W64, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep4P(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep4P(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep4P(spLastT, tiles, std::false_type{}, W64, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep4P(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -8344,15 +8404,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep4H(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep4H(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep4H(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep4H(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep4H(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep4H(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep4H(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep4H(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -8516,15 +8582,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         };
         if constexpr (SPARSE) {
           runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-          int spRem = loadSpCnt() - 3;
+          const bool spTail = loadSpTail();     // (#1270)
+          int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
           for (; spRem > 0; --spRem) {
             runStep4(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
           }
           const int spLastT = loadSpLastT();
           u += (uint32_t)loadSpCnt();
-          runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-          runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          if (!spTail) {
+            runStep4(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+          }
+          if (spTail) {
+            runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+            runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+          }
         } else {
           runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -8594,15 +8666,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       };
       if constexpr (SPARSE) {
         runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
-        int spRem = loadSpCnt() - 3;
+        const bool spTail = loadSpTail();     // (#1270)
+        int spRem = loadSpCnt() - (spTail ? 3 : 2);
 #pragma unroll 1
         for (; spRem > 0; --spRem) {
           runStep4(0, 0, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
         }
         const int spLastT = loadSpLastT();
         u += (uint32_t)loadSpCnt();
-        runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
-        runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        if (!spTail) {
+          runStep4(0, tiles, std::false_type{}, W64, std::false_type{}, std::false_type{}, W64, std::false_type{});
+        }
+        if (spTail) {
+          runStep4(tiles - 2, spLastT, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{});
+          runStep4(spLastT, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{});
+        }
       } else {
         runStep4(0, 1, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
 #pragma unroll 1
@@ -11806,7 +11884,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.qBias = spSoftEnv() ? spSmpDev() : nullptr;     // (#1247)
   psSel.tailHA = spKEnv();
   const bool isConfSlot = GATE_OUT.spKey >= SP_CONF_SLOT_BASE && GATE_OUT.spKey < SP_CONF_SLOT_BASE + SP_CONF_SLOT_CNT;
-  psSel.tailHB = (!spDiagSetEnv() && isConfSlot && spModeEnv() == 2) ? 3 : spDiagEnv();
+  psSel.tailHB = ((!spDiagSetEnv() && isConfSlot && spModeEnv() == 2) ? 3 : (spDiagEnv() & ~96)) | ((!is8 && spTailEnv() > 0) ? (spTailEnv() >= 2 ? 96 : 32) : 0);     // (#1270)
   psSel.tailP = (int)SP_SHORT_TILES; psSel.tailTotS = spShortLvlEnv() >= 2 ? (int)SP_SHORT_TILES : 0;     // (#1245)
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;

@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
   const bool qCompact = (qLayout & 64) != 0;
   const size_t qPosStride = qPacked ? 32u : (qCompact ? 128u : 1024u);
   const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
-  const bool forceLast = (((N - 1) % 64) + 1) <= 48;
+  const bool forceLast = (((N - 1) % 64) + 1) <= 48 && !(spDiag & 32);     // (#1270: tail optional)
   uint32_t* itemMaskG = spBuf + 16;
 
   union SmemU {
@@ -298,6 +298,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
   };
   __shared__ alignas(1024) SmemU su;
   __shared__ float sLse[2][64][33];
+  __shared__ float sTl[2][32];     // (#1270 guard)
   __shared__ float sAcc[2][32][32];     // (#1269 TEST: tile masses of the sampled rows of each half, summed)
   __shared__ uint32_t sBad;
 
@@ -494,7 +495,7 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
       wgSync();
     }
     for (int qt = lwarp; qt < tiles; qt += 4) {     // this row's tile masses, by the half's own four warps
-      float myP = 0.f;
+      float myP = 0.f, tlm = 0.f;
       bool bad = false;
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
@@ -503,9 +504,10 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
         const float w = (lane < tiles && lse > -1e20f && gmx > -1e20f) ? exp2f(lse - gmx) : 0.f;
         const float z = wsum32(w);
         if (!(z > 0.f) || !(z < 1e30f)) bad = true;
-        else myP += w / z;
+        else { myP += w / z; tlm = fmaxf(tlm, __shfl_sync(~0u, w / z, tiles - 1)); }
       }
       if (bad) badBits = 1u;
+      if (lane == 0) sTl[wg][qt] = si ? fmaxf(sTl[wg][qt], tlm) : tlm;     // (#1270 guard: largest tail share of any sample)
       const float acc = (si ? sAcc[wg][qt][lane] : 0.f) + myP;
       const bool lastRow = (si + 1 >= nr) || (rg * 4 + 2 * (si + 1) >= N);     // (AZ-AGY: scale the completed sum here, pool from sAcc)
       sAcc[wg][qt][lane] = lastRow ? ((si ? 0.25f : 0.5f) * acc) : acc;
@@ -571,6 +573,11 @@ __global__ void __launch_bounds__(256, 4) spSoftWgmma2WgFusedK(
     const uint32_t rBits = (1u << ((8 * g8) >> 6)) | ((8 * g8 + 4 < N) ? (1u << ((8 * g8 + 4) >> 6)) : 0u);
     const bool all = ((qBits | rBits) & shAll) != 0u;
     if (forceLast) fBase |= (1u << (tiles - 1));
+    if ((((N - 1) % 64) + 1) <= 48 && (spDiag & 96) == 96) {     // (#1270 guard, ChatGPT)
+      float tlI = 0.f;
+      for (int hf2 = 0; hf2 < nLiveHf; ++hf2) for (int q = qt0; q < qt0 + nq && q < tiles; ++q) tlI = fmaxf(tlI, sTl[hf2][q]);
+      if (tlI * (float)tiles >= 0.5f * thr) fBase |= (1u << (tiles - 1));
+    }
 
     if (isP8) {
       float myP = 0.f;
