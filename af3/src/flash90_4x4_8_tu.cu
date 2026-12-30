@@ -425,6 +425,9 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #ifndef LF_SEER_SEL_VEC
 #define LF_SEER_SEL_VEC 1
 #endif
+#ifndef LF_SEER_SEL_FAST
+#define LF_SEER_SEL_FAST 0  // Load half2 pairs. Rank up to 32 tiles unless MEAN_REDUX is enabled.
+#endif
 #ifndef LF_SEER_BMAX_VEC
 #define LF_SEER_BMAX_VEC 1
 #endif
@@ -494,7 +497,8 @@ __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
 #define LF_FL_SEER_MEAN_REDUX 0
 #endif
 
-#if LF_FL90 && LF_FL_SEER_MEAN_REDUX
+// The same selector also runs in the optional SM100 and SM12 device builds.
+#if LF_FL_SEER_MEAN_REDUX
 // Finite floats ordered as signed integers for native warp reductions. Both zeros map to 0.
 __device__ __forceinline__ int meanScoreKey(float score) {
   const int bits = __float_as_int(score);
@@ -514,8 +518,13 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
   const float invR = 1.f / (float)rCnt;
+#if LF_SEER_SEL_FAST
+  __shared__ __align__(4) half sQ[MAX_TILES16][128];
+  __shared__ __align__(4) half sK[MAX_TILES16][130];
+#else
   __shared__ half sQ[MAX_TILES16][128];
   __shared__ half sK[MAX_TILES16][130];
+#endif
   bool badInput = false;
 #if LF_SEER_SEL_VEC
   // (GENIE: 16-byte loads, all four rows in flight; the same float sums in the same row order, so the same means and masks)
@@ -581,10 +590,21 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     const half* qP = &sQ[qt][h * 32];
     const half* kP = &sK[kt][h * 32];
     float dot = 0.f;
+#if LF_SEER_SEL_FAST
+    const __half2* q2 = reinterpret_cast<const __half2*>(qP);
+    const __half2* k2 = reinterpret_cast<const __half2*>(kP);
+#pragma unroll
+    for (int d2 = 0; d2 < 16; ++d2) {
+      const float2 qf = __half22float2(q2[d2]), kf = __half22float2(k2[d2]);
+      dot = fmaf(qf.x, kf.x, dot);
+      dot = fmaf(qf.y, kf.y, dot);
+    }
+#else
 #pragma unroll
     for (int d = 0; d < 32; ++d) {
       dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
     }
+#endif
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
@@ -592,6 +612,31 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     uint64_t m = 0ull;
     if (denseGroup || kWant >= tiles) {
       m = fullM;
+#if LF_SEER_SEL_FAST && !LF_FL_SEER_MEAN_REDUX
+    } else if (tiles <= 32) {
+      // Break ties by ascending index as in the greedy loop below. A bad score keeps the tile dense.
+      const float v = scoreTile(qt, lane);
+      if (__any_sync(0xffffffffu, v >= 1e29f)) {
+        m = fullM;
+      } else {
+        int rank = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+          const float o = __shfl_sync(0xffffffffu, v, j);
+          rank += (o > v || (o == v && j < lane)) ? 1 : 0;
+        }
+        m = (uint64_t)__ballot_sync(0xffffffffu, rank < kWant && v > -1e29f);
+        if (spDiag & 1u) {
+          m |= (1ull << qt);
+          if (spDiag & 4u) {
+            if (qt > 0) m |= (1ull << (qt - 1));
+            if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+          }
+        }
+        m = (m | chainFloor) & fullM;
+        if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+      }
+#endif
     } else {
 #if LF_FL_SEER_MEAN_REDUX
       const int inactive = meanScoreKey(-1e30f);
