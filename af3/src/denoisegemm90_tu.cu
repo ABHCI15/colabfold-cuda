@@ -38,6 +38,16 @@ void tu_launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xSc, c
   zy8::launchQkvBytes(x8, w8, xSc, wSc, qBias, qk8, vt, g8, ntok, samples, sms);
 }
 
+#if LF_CHAI_HN8_RHT
+void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent, cudaStream_t stream) {
+  gStream = stream;
+  launchPackColW8(wKM, w8, wSc, N, K, had, bent);
+}
+void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent, cudaStream_t stream) {
+  gStream = stream;
+  launchQuantRowE4(x, x8, xSc, M, K, had, bent);
+}
+#else
 void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream) {
   gStream = stream;
   launchPackColW8(wKM, w8, wSc, N, K, had);
@@ -46,6 +56,7 @@ void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, b
   gStream = stream;
   launchQuantRowE4(x, x8, xSc, M, K, had);
 }
+#endif
 void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                         const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
                         uint8_t* vt, int ntok) {

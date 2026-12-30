@@ -803,17 +803,31 @@ inline void dtCondOffZero() {
 #ifndef LF_QKV_HAD256_H2
 #define LF_QKV_HAD256_H2 1
 #endif
+#include "chai_hn8_rht.h"
+#if LF_CHAI_HN8_RHT
+inline LF_TLS bool CHAI_HN8_RHT_ON = false;
+#endif
 // Mode 0 stays unrotated, 1 rotates all models, and 2 follows the current model.
 #if LF_QKV_HAD256 == 2
 inline LF_TLS bool QKV_HAD256_MODEL = false;
 inline LF_TLS bool QKV_HAD256_MOL1 = false;
 inline bool qkvHad256On() { return QKV_HAD256_MODEL; }
+#if LF_CHAI_HN8_RHT
+using QkvPackKey = std::pair<const half*, int>;
+inline QkvPackKey qkvPackKey(const half* w, bool had, bool bent = false) { return {w, had ? (bent ? 2 : 1) : 0}; }
+#else
 using QkvPackKey = std::pair<const half*, bool>;
 inline QkvPackKey qkvPackKey(const half* w, bool had) { return {w, had}; }
+#endif
 #else
 inline constexpr bool qkvHad256On() { return LF_QKV_HAD256 != 0; }
+#if LF_CHAI_HN8_RHT
+using QkvPackKey = std::pair<const half*, bool>;
+inline QkvPackKey qkvPackKey(const half* w, bool, bool bent = false) { return {w, bent}; }
+#else
 using QkvPackKey = const half*;
 inline QkvPackKey qkvPackKey(const half* w, bool) { return w; }
+#endif
 #endif
 // The same rotation in front of an RTX 40 or L40S's e4m3 projection (sm_89, --fp8 --approx, diffE8Lt(): cuBLASLt, one scale for all rows and one a
 // weight), and with it OpenBind-0's e4m3 denoiser back on that card, where LF_DIFF_E8_OB0_SM89 keeps its rows f16 and LF_DIFF_I8_ADA_APPROX_OB0
@@ -824,7 +838,15 @@ inline QkvPackKey qkvPackKey(const half* w, bool) { return w; }
 #endif
 #if LF_QKV_HAD256 || LF_QKV_HAD256_SM89
 // Layout A (lane8): lane in 0..31 holds 8 consecutive channels [lane*8 + 0..7] within a 256-channel third.
+template <bool BENT = false>
 __device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
+  if constexpr (BENT) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = lane * 8 + j;
+      if (__popc((k & 15) & (k >> 4)) & 1) v[j] = -v[j];
+    }
+  }
   auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
   bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
   bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
@@ -1079,7 +1101,11 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
       if constexpr (HAD) {
         __shared__ uint32_t rmx3U[2][3];
         float hv[8] = { v0, v1, v2, v3, v4, v5, v6, v7 };
+#if LF_CHAI_HN8_RHT
+        qkvWht256Lane8<RAW>(hv, lane);
+#else
         qkvWht256Lane8(hv, lane);
+#endif
         uint32_t mxU = 0u;
 #pragma unroll
         for (int j = 0; j < 8; ++j) mxU = max(mxU, __float_as_uint(hv[j]) & 0x7fffffffu);
@@ -1111,8 +1137,16 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
     }
     {
       auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8b, b * e8b)); return (uint32_t)*reinterpret_cast<const uint16_t*>(&e); };
+#if LF_CHAI_HN8_RHT && LF_QKV_HAD256
+      float hb[8] = { sc2f[0]*n0+sh2f[0], sc2f[1]*n1+sh2f[1], sc2f[2]*n2+sh2f[2], sc2f[3]*n3+sh2f[3],
+                      sc2f[4]*n4+sh2f[4], sc2f[5]*n5+sh2f[5], sc2f[6]*n6+sh2f[6], sc2f[7]*n7+sh2f[7] };
+      if constexpr (RAW) { qkvWht256Lane8<true>(hb, lane); }
+      const uint32_t lo = q2(hb[0], hb[1]) | (q2(hb[2], hb[3]) << 16);
+      const uint32_t hi = q2(hb[4], hb[5]) | (q2(hb[6], hb[7]) << 16);
+#else
       const uint32_t lo = q2(sc2f[0]*n0+sh2f[0], sc2f[1]*n1+sh2f[1]) | (q2(sc2f[2]*n2+sh2f[2], sc2f[3]*n3+sh2f[3]) << 16);
       const uint32_t hi = q2(sc2f[4]*n4+sh2f[4], sc2f[5]*n5+sh2f[5]) | (q2(sc2f[6]*n6+sh2f[6], sc2f[7]*n7+sh2f[7]) << 16);
+#endif
       *reinterpret_cast<uint2*>(reinterpret_cast<uint8_t*>(out2) + base) = make_uint2(lo, hi);
     }
   }
@@ -1268,7 +1302,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
 #if LF_QKV_HAD256
         if constexpr (HAD) {
           float hv[8] = { y0, y1, y2v, y3, y4, y5, y6, y7 };
-          qkvWht256Lane8(hv, threadIdx.x & 31);
+          qkvWht256Lane8<LF_CHAI_HN8_RHT && RAW>(hv, threadIdx.x & 31);
           uint32_t mxU = 0u;
 #pragma unroll
           for (int j = 0; j < 8; ++j) mxU = max(mxU, __float_as_uint(hv[j]) & 0x7fffffffu);
@@ -1319,9 +1353,14 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       o2b[3] = __floats2half2_rn(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y);
       if constexpr (E8B) {
         const float sb = e8b > 0.f ? e8b : e8;
+        float hb[8] = { sb0.x * n0x + hb0.x, sb0.y * n0y + hb0.y, sb1.x * n0z + hb1.x, sb1.y * n0w + hb1.y,
+                        sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y, sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y };
+#if LF_CHAI_HN8_RHT && LF_QKV_HAD256
+        if constexpr (RAW) { qkvWht256Lane8<true>(hb, threadIdx.x & 31); }
+#endif
         auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * sb, b * sb)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
-        const uint32_t lo = q2(sb0.x * n0x + hb0.x, sb0.y * n0y + hb0.y) | (q2(sb1.x * n0z + hb1.x, sb1.y * n0w + hb1.y) << 16);
-        const uint32_t hi = q2(sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y) | (q2(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y) << 16);
+        const uint32_t lo = q2(hb[0], hb[1]) | (q2(hb[2], hb[3]) << 16);
+        const uint32_t hi = q2(hb[4], hb[5]) | (q2(hb[6], hb[7]) << 16);
         *(uint2*)((uint8_t*)out2 + (size_t)r * 768 + c) = make_uint2(lo, hi);
       } else {
         *(uint4*)(out2 + (size_t)r * 768 + c) = o8b;
@@ -7146,9 +7185,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       }
     }
     if (krows) {
+      const float nrScale = (LF_CHAI_HN8_RHT && (LF_QKV_HAD256 != 0) && ADA_RAW && nr8) ? 8.f : adaln8Scale();
       if (noResidual) {
         if (qkv8) ADALN_E8 = qkv8Sc;
-        if (nr8) ADALN_E8B = adaln8Scale();
+        if (nr8) ADALN_E8B = nrScale;
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
         if constexpr (std::is_same_v<T, half>) {
@@ -7319,7 +7359,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         (void)hookA;
         const half* wPtr = Wh(wq);
         const half* km = ptc::kMajor(wPtr, C, NQ);
+#if LF_CHAI_HN8_RHT
+        const bool qkvBent = ADA_RAW && qkvHad;
+        auto& w8 = qkvAllW8[qkvPackKey(wPtr, qkvHad, qkvBent)];
+#else
         auto& w8 = qkvAllW8[qkvPackKey(wPtr, qkvHad)];
+#endif
         const bool zy8q = !vtBlk && !useTokPv8t && dgemm90::zy8QkvTakes((int)grows, C, NQ, at(qkvg, NQ));
         // (tokw8's projection reads Q's, K's and the gate's rows in zy8's order, V's as they are)
         const bool bytesQ = tokW8 && LF_TOKW8_QKV && NQ == 3072 && C == 768 && Wd == 768 && heads == 16;
@@ -7330,7 +7375,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           w8.w8m = tri90_wpool8((size_t)NQ * C);
           if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
           uint8_t* plain = scratch<uint8_t>("dt.qkvW8", (size_t)NQ * C);
+#if LF_CHAI_HN8_RHT
+          dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C, qkvHad, qkvBent);
+#else
           dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C, qkvHad);
+#endif
           rowsPerm8K<<<(unsigned)(((size_t)2 * Wd * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain, w8.w8m, C, 2 * Wd);
           CK(cudaMemcpyAsync(w8.w8m + (size_t)2 * Wd * C, plain + (size_t)2 * Wd * C, (size_t)Wd * C, cudaMemcpyDeviceToDevice, STREAM));
           rowsPerm8K<<<(unsigned)(((size_t)Wd * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain + (size_t)3 * Wd * C, w8.w8m + (size_t)3 * Wd * C, C, Wd);
@@ -7341,7 +7390,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           to = tri90_wpool8((size_t)NQ * C);
           if (!w8.sc) CK(keptMalloc(&w8.sc, (size_t)NQ * sizeof(float)));
           uint8_t* plain = zy8q ? scratch<uint8_t>("dt.qkvW8", (size_t)NQ * C) : to;
+#if LF_CHAI_HN8_RHT
+          dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C, qkvHad, qkvBent);
+#else
           dgemm90::launchPackColW8(km, plain, w8.sc, NQ, C, qkvHad);
+#endif
           if (zy8q) { rowsPerm8K<<<(unsigned)(((size_t)NQ * C / 16 + 255) / 256), 256, 0, STREAM>>>(plain, to, C, NQ); pdlMarkPack(); }
         }
         if (useTokQk8) {
@@ -7434,11 +7487,20 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         (void)hookH;
         const half* wPtr = Wh(wq);
         const half* km = ptc::kMajor(wPtr, C, NQ);
+#if LF_CHAI_HN8_RHT
+        const bool qkvBent = ADA_RAW && qkvHad;
+        auto& w8 = qkvHybW8[qkvPackKey(wPtr, qkvHad, qkvBent)];
+#else
         auto& w8 = qkvHybW8[qkvPackKey(wPtr, qkvHad)];
+#endif
         if (!w8.w8) {
           w8.w8 = tri90_wpool8((size_t)NVG * C);
           CK(keptMalloc(&w8.sc, (size_t)NVG * sizeof(float)));
+#if LF_CHAI_HN8_RHT
+          dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.w8, w8.sc, NVG, C, qkvHad, qkvBent);
+#else
           dgemm90::launchPackColW8(km + (size_t)(2 * Wd) * C, w8.w8, w8.sc, NVG, C, qkvHad);
+#endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
           pdlMarkPack();
 #endif
@@ -7470,8 +7532,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
         if (!primeHybrid) {
 #endif
-          if (!dualDone)
+          if (!dualDone) {
+#if LF_CHAI_HN8_RHT
+            dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C, qkvHad, qkvBent);
+#else
             dgemm90::launchQuantRowE4(at(x, C), x8, xSc, (int)grows, C, qkvHad);
+#endif
+          }
           e8Sat("denoiser: QKV V+G AdaLN (per-row)", x8, (size_t)krows * C);
           const float* useWSc = useTokPv8t ? w8.scVt : (useTokV512 ? w8.scV512 : w8.sc);
           dgemm90::launchQkvHybrid(at(x, C), km, x8, w8.w8, xSc, useWSc, at(qkvg, NQ), (int)grows, NQ, vtBlk, useTokPv8t ? n : 0);
@@ -8303,21 +8370,43 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const bool up192x256On = up192x256Env >= 2 || (up192x256Env == 1 && 4 * upW192_256 <= 3 * upW192_192);
         const bool down8Off = !(fp8Denoiser() && true);
         if (nr8) {
+#if LF_CHAI_HN8_RHT
+          const bool nrRhtBent = ADA_RAW && (LF_QKV_HAD256 != 0);
+          const float nrSc = nrRhtBent ? 8.f : adaln8Scale();
+#else
+          const float nrSc = adaln8Scale();
+#endif
 #if LF_RF3_DIFF_TOK
           if (upsw90::useE8_128x256((int)krows, C, I)) {
+#if LF_CHAI_HN8_RHT
+            auto wUp = upsw90::packUpW8_256(Wh(w1), C, I, nrRhtBent);
+#else
             auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
-            upsw90::runE8_128x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+#endif
+            upsw90::runE8_128x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (nrSc * wUp.second), downScale, !bfork);
           } else if (upsw90::useE8_192x256((int)krows, C, I)) {
+#if LF_CHAI_HN8_RHT
+            auto wUp = upsw90::packUpW8_256(Wh(w1), C, I, nrRhtBent);
+#else
             auto wUp = upsw90::packUpW8_256(Wh(w1), C, I);
-            upsw90::runE8_192x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+#endif
+            upsw90::runE8_192x256(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (nrSc * wUp.second), downScale, !bfork);
           } else
 #endif
           if (upsw90::useCtE8((int)krows, C, I)) {
+#if LF_CHAI_HN8_RHT
+            auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I, nrRhtBent);
+#else
             auto wUp = upsw90::packUpW8Ct(Wh(w1), C, I);
-            upsw90::runCtE8(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+#endif
+            upsw90::runCtE8(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (nrSc * wUp.second), downScale, !bfork);
           } else {
+#if LF_CHAI_HN8_RHT
+            auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, nrRhtBent);
+#else
             auto wUp = upsw90::packUpW8(Wh(w1), C, I);
-            upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (adaln8Scale() * wUp.second), downScale, !bfork);
+#endif
+            upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (nrSc * wUp.second), downScale, !bfork);
           }
           up8 = upSw90Done = true;
         } else if (diffSp24 && !up8 && down8Off && !tok && !up && C == 768 && I == 1536 &&
