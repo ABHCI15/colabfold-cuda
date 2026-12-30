@@ -6031,7 +6031,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           (size_t)n >= flashGrid2RDirectMinRows(n, heads, D) &&
           n > 0 && n <= 4096 && (stride & 7) == 0 && mx8g12::canFuseBias(pre, C, heads, n, stride, bias) &&
           ((size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u <= cardBytes() / 4) &&
-          roomFor((size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u) &&
+          roomFor((size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u,
+                  { "mpfa.q", "mpfa.qs", "mpfa.k", "mpfa.ks", "mpfa.vt", "mpfa.vs", "mpfa.g" }) &&
           mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
         mpfaFuseBias = true;
         biasFused = true;
@@ -6164,7 +6165,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 && PAIR16 && !outBias &&
         MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) && mx8PairIn && !mx8FuseBias &&
         n > 0 && n <= 4096 && (stride & 7) == 0 && mpfaBytesN <= cardBytes() / 4 &&
-        roomFor(mpfaBytesN) &&
+        roomFor(mpfaBytesN, { "mpfa.q", "mpfa.qs", "mpfa.k", "mpfa.ks", "mpfa.vt", "mpfa.vs", "mpfa.g" }) &&
         mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
       mpfaWhole = true;
     }
@@ -6411,6 +6412,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (!x8Chk || !sfChk || (((uintptr_t)x8Chk) & 15u) != 0 ||
               !mpfaBuf.qPack || !mpfaBuf.qSf || !mpfaBuf.kPack || !mpfaBuf.kSf ||
               !mpfaBuf.vt8 || !mpfaBuf.sfV || !mpfaBuf.gOut) {
+            releaseScratchStream({ "mpfa." });
             mpfaWant = false;
             mpfaBuf = {};
           }
