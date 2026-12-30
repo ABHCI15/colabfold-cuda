@@ -8,7 +8,7 @@
 namespace rfd4p {
 
 inline bool triIn8_12Enabled() {
-  return proc().fp8Asked && !proc().noFp8 && !proc().f32 && fp8Tensor();
+  return !proc().noFp8 && !proc().f32 && fp8Tensor();
 }
 
 inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pre, bool capturing) {
@@ -93,10 +93,15 @@ inline const triin8_12::PackedW* triIn8_12Weights(int dev, const std::string& pr
       return nullptr;
     }
     if (!allocPair()) return nullptr;
-    if (!triin8_12::packWeights(ap, ag, bp, bg, gl, nullptr, nullptr, false, pw.w8, pw.sfW, pw, packSide[dev]) ||
-        cudaStreamSynchronize(packSide[dev]) != cudaSuccess) {
+    if (!triin8_12::packWeights(ap, ag, bp, bg, gl, nullptr, nullptr, false, pw.w8, pw.sfW, pw, packSide[dev])) {
+      CK(lfFree(pw.w8));
+      CK(lfFree(pw.sfW));
+      ++MEM_GEN;
+      return nullptr;
+    }
+    if (cudaStreamSynchronize(packSide[dev]) != cudaSuccess) {
       (void)cudaGetLastError();
-      (void)cudaStreamSynchronize(packSide[dev]);
+      if (cudaStreamSynchronize(packSide[dev]) != cudaSuccess) (void)cudaGetLastError();
       CK(lfFree(pw.w8));
       CK(lfFree(pw.sfW));
       ++MEM_GEN;
