@@ -80,5 +80,39 @@ int main() {
     require(xt[0] == 99.0, "K_mov >= 65536 must select exact optimal permutation r2 (xt[0] == 99), not wrap uint16_t");
   }
   std::printf("PASS rf3sym::residues uniqPairs uint32 widening\n");
+
+  // 3. rf3sym::subunits(), groups(), and residues() negative/OOB index & buffer bounds
+  {
+    of3::PermInput P;
+    P.n = 1; P.dense = 1; P.ent = {1}; P.asym = {1}; P.ri = {1};
+    P.name = {"CA"}; P.xt = {0, 0, 0}; P.gm = {1};
+    P.perms[{1, 1}] = {{"CA"}, {"CA"}};
+    std::vector<double> x = {0, 0, 0}, xt = {0, 0, 0}, gm = {1};
+    expectThrows<std::out_of_range>([&] { rf3sym::subunits(P, {-1}, x, xt, gm); },
+                                    "subunits negative keep must throw");
+    expectThrows<std::out_of_range>([&] { (void)rf3sym::groups(P, {-1}); },
+                                    "groups negative keep must throw");
+
+    of3::PermInput P2;
+    P2.n = 4; P2.dense = 1; P2.ent = {1, 1, 1, 1}; P2.asym = {1, 1, 1, 1};
+    P2.name = {"A", "B", "C", "D"};
+    P2.xt = {0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3};
+    P2.gm = {1, 1, 1, 1};
+    std::vector<double> emptyXt, emptyGm;
+    expectThrows<std::invalid_argument>([&] { rf3sym::subunits(P2, {0, 1, 2, 3}, P2.xt, emptyXt, emptyGm); },
+                                        "subunits undersized output xt/gm must throw");
+
+    std::vector<double> rx = {0, 0, 0, 1, 0, 0}, rxt = rx, rgm = {1, 1};
+    expectThrows<std::out_of_range>([&] {
+      rf3sym::residues({{{-1, 0}, {0, -1}}}, {1, 1}, rx, rxt, rgm);
+    }, "residues negative slot in gs must throw");
+    expectThrows<std::out_of_range>([&] {
+      rf3sym::residues({{{0, 99}, {99, 0}}}, {1, 1}, rx, rxt, rgm);
+    }, "residues OOB slot in gs must throw");
+    expectThrows<std::out_of_range>([&] {
+      rf3sym::residues({{{0, 1}, {1, 0}}}, {1, 1, 1}, rx, rxt, rgm);
+    }, "residues active exists slot past gm/x/xt must throw");
+  }
+  std::printf("PASS rf3sym subunits/groups/residues bounds\n");
   return 0;
 }

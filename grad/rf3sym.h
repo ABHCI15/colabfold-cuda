@@ -992,12 +992,25 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   if (assigned) assigned->clear();
   const int D = P.dense;
   if (P.n <= 0 || D <= 0) return;
+  if ((size_t)P.n > SIZE_MAX / (size_t)D || keep.size() > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("rf3sym::subunits: slot count overflows size_t");
+  }
+  const size_t totalSlots = (size_t)P.n * (size_t)D;
+  const size_t cropSlots = keep.size() * (size_t)D;
+  if (P.asym.size() < (size_t)P.n || P.ent.size() < (size_t)P.n ||
+      P.name.size() < totalSlots || P.gm.size() < totalSlots || P.xt.size() / 3 < totalSlots ||
+      x.size() / 3 < cropSlots) {
+    throw std::invalid_argument("rf3sym::subunits: input buffer shorter than required");
+  }
 
   // each instance's atoms in order (token, slot), and where each sits in the crop (-1 out)
-  std::vector<int> cropAt((size_t)P.n * D, -1);
+  std::vector<int> cropAt(totalSlots, -1);
   for (size_t a = 0; a < keep.size(); ++a) {
-    const size_t base = (size_t)keep[a] * D;
-    for (int k = 0; k < D; ++k) cropAt[base + k] = (int)(a * D + k);
+    if (keep[a] < 0 || keep[a] >= P.n) {
+      throw std::out_of_range("rf3sym::subunits: keep token index out of range");
+    }
+    const size_t base = (size_t)keep[a] * (size_t)D;
+    for (int k = 0; k < D; ++k) cropAt[base + (size_t)k] = (int)(a * (size_t)D + (size_t)k);
   }
 
   // Group slots by asym in a single flat pass without per-atom std::map lookups.
@@ -1431,6 +1444,9 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     }
   }
   // the relabelled truth over the crop
+  if (xt.size() / 3 < cropSlots || gm.size() < cropSlots) {
+    throw std::invalid_argument("rf3sym::subunits: output xt/gm buffer shorter than crop slots");
+  }
   std::fill(xt.begin(), xt.end(), 0.0);
   std::fill(gm.begin(), gm.end(), 0.0);
   for (int u = 0; u < N; ++u) {
@@ -1457,6 +1473,16 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
                                                          const std::map<int, int>* assigned = nullptr) {
   const int D = P.dense;
   if (D <= 0 || P.n <= 0 || keep.empty() || P.perms.empty()) return {};
+  if ((size_t)P.n > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("rf3sym::groups: slot count overflows size_t");
+  }
+  const size_t totalSlots = (size_t)P.n * (size_t)D;
+  if (P.asym.size() < (size_t)P.n || P.ri.size() < (size_t)P.n || P.name.size() < totalSlots) {
+    throw std::invalid_argument("rf3sym::groups: PermInput buffer shorter than required");
+  }
+  for (int t : keep) {
+    if (t < 0 || t >= P.n) throw std::out_of_range("rf3sym::groups: keep token index out of range");
+  }
 
   bool anyNonIdentity = false;
   if (assigned) {
@@ -1625,18 +1651,32 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
 inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const std::vector<char>& exists, const std::vector<double>& x,
                      std::vector<double>& xt, std::vector<double>& gm) {
   if (gs.empty() || exists.empty()) return;
+  const size_t maxSlot = std::min({gm.size(), x.size() / 3, xt.size() / 3});
   const size_t nSlots = exists.size();
   std::vector<size_t> all;
   all.reserve(nSlots);
   std::vector<int> slotToAll(nSlots, -1);
   for (size_t i = 0; i < nSlots; ++i) {
     if (exists[i]) {
+      if (i >= maxSlot) throw std::out_of_range("rf3sym::residues: active exists slot exceeds x/xt/gm buffer");
       slotToAll[i] = (int)all.size();
       all.push_back(i);
     }
   }
   const size_t A = all.size();
   if (A == 0) return;
+  for (const auto& g : gs) {
+    if (g.size() < 2 || g[0].empty()) continue;
+    const size_t K = g[0].size();
+    for (const auto& row : g) {
+      if (row.size() != K) continue;
+      for (int sl : row) {
+        if (sl < 0 || (size_t)sl >= maxSlot) {
+          throw std::out_of_range("rf3sym::residues: group slot index out of range");
+        }
+      }
+    }
+  }
 
   // Pack real crop atoms into SoA arrays (live truth for exact fallback) plus compact resolved-only SoA arrays for
   // branch-free SIMD evaluation over resolved rest segments.
