@@ -25,6 +25,12 @@ template<class T> T* allocate(size_t n) {
   return p;
 }
 
+// Every query bit contributes to the eight-key rotation. A single flipped
+// query bit changes the pattern even when the wrong row is 8 or 16 away.
+int biasPhase(int q, int h) {
+  return ((q ^ (q >> 3) ^ (q >> 6) ^ (q >> 9)) + h) & 7;
+}
+
 template<class T> void test(int n, bool transpose) {
   const size_t words = size_t(rows) * n * width;
   half* input = allocate<half>(4 * words);
@@ -45,7 +51,7 @@ template<class T> void test(int n, bool transpose) {
   for (int h = 0; h < heads; ++h)
     for (int q = 0; q < n; ++q)
       for (int k = 0; k < n; ++k) {
-        const int offset = (k - q - h) & 7;
+        const int offset = (k - biasPhase(q, h)) & 7;
         bias[(size_t(h) * n + q) * n + k] = half(offset == 0 ? 0.f : offset >= 6 ? -2.f : -1.f);
       }
 
@@ -72,7 +78,7 @@ template<class T> void test(int n, bool transpose) {
   for (int r = 0; r < rows; ++r)
     for (int q = 0; q < n; ++q)
       for (int c = 0; c < width; ++c) {
-        const int offset = (c - r - q - c / sg::D_HEAD) & 7;
+        const int offset = (c - r - biasPhase(q, c / sg::D_HEAD)) & 7;
         const float want = offset == 0 ? 0.125f : offset >= 6 ? 0.03125f : 0.0625f;
         const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
         const float got = float(out[pos * width + c]);
