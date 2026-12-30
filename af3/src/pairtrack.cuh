@@ -4369,6 +4369,36 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
   }
   return {entry.v, entry.v + Wd};
 }
+#if LF_VSMOOTH_SM100
+__global__ void wideVCorrSm100K(const half* __restrict__ Wq, const float* __restrict__ beta,
+                                float* __restrict__ outV, int C, int Wd) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= Wd) return;
+  const half* v = Wq + 2 * Wd + j;
+  float acc = 0.f;
+  for (int k = 0; k < C; ++k) acc = fmaf(beta[k], __half2float(v[(size_t)k * 4 * Wd]), acc);
+  outV[j] = lfVsmoothSm100Clamp(acc);
+}
+static inline const float* wideVCorrSm100(const half* Wq, const float* beta, int C, int Wd) {
+  struct Entry { float* v = nullptr; bool eager = false; };
+  static LF_TLS std::map<std::tuple<const half*, const float*, int, int>, Entry> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
+    for (auto& kv : cache) if (kv.second.v) CK(lfFree(kv.second.v));
+    cache.clear();
+  }), true);
+  (void)hook;
+  auto& entry = cache[std::make_tuple(Wq, beta, C, Wd)];
+  if (!entry.v) CK(keptMalloc(&entry.v, (size_t)Wd * sizeof(float)));
+  if (!entry.eager) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    wideVCorrSm100K<<<(unsigned)((Wd + 63) / 64), 64, 0, STREAM>>>(Wq, beta, entry.v, C, Wd);
+    CK(cudaGetLastError());
+    entry.eager = cap == cudaStreamCaptureStatusNone;
+  }
+  return entry.v;
+}
+#endif
 #ifndef LF_GRID_REUSE_TG80
 #define LF_GRID_REUSE_TG80 1
 #endif
@@ -4624,7 +4654,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
       const float* sm100VCorr = (ccOf() == 100 && f8 && !g128I8 && PAIR16 && !LF_PAIR_FP16 &&
                                  C == 128 && Wd == 128 && heads == 4 && D == 32 && n >= 240 && tc5a::ready())
-          ? wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd).first : nullptr;
+          ? wideVCorrSm100(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd) : nullptr;
 #endif
       if (fusedGin) {
         // toutGin90K already wrote bias with inline zero-padding to stride
