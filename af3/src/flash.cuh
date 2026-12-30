@@ -5660,7 +5660,18 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     return false;
   } else {
     const int cc = ccOf();
+#if LF_FG2R48_L2_SM8X && FG2R48L2_SM8X_HOST
+    // Retain the FP32-score paths and their smaller stages below the two-tile crossover.
+    const bool ampere = std::is_same_v<OT, half> &&
+                        (((LF_FG2R48_L2_SM8X & 1) && (cc == 86 || cc == 87)) || ((LF_FG2R48_L2_SM8X & 2) && cc == 80)) &&
+                        n >= tok2rMinFor(rows) && n <= INT32_MAX - (fg2r48l2::BQ - 1) &&
+                        fitsSmem(2 * fa2Stage<48, 4, 48, 2, 1>());
+    if ((!ampere && cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && !QKV_ONLY && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+#else
+#line 5271
     if ((cc != 120 && cc != 121 && !(LF_FG2R48_L2_SM89 && !QKV_ONLY && cc == 89)) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+#endif
+#line 5272
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
     if (biasE8 && (QKV_ONLY || cc != 89)) return false;
 #endif
@@ -5681,6 +5692,30 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
     }
     if (qBias && ((uintptr_t)qBias & 3u)) return false;
     if (!fitsSmem(fg2r48l2::SMEM)) return false;
+#if LF_FG2R48_L2_SM8X && FG2R48L2_SM8X_HOST
+    // Ampere uses eight warps, FP32 P*V and no packing, including under --approx.
+    if constexpr (std::is_same_v<OT, half>) {
+      if (ampere) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+        static LF_TLS int8_t state[64] = {};
+        if (!state[dev]) {
+          if (capturingNow()) return false;
+#if LF_CHAI_DIFF_SM12
+          const bool ok = QKV_ONLY ? fg2r48l2::readyQkvOnly(cc) : fg2r48l2::ready(cc);
+#else
+          const bool ok = fg2r48l2::ready(cc);
+#endif
+          state[dev] = ok ? 1 : -1;
+        }
+        if (state[dev] < 0) return false;
+        // Like the FP32 two-tile fallback, this path owns no half-accumulator retry flag.
+        fg2r48l2::launchHalfSm8x(QKV_ONLY, qkvg, bias, stride, out, n, heads, scale, qBias, rows, STREAM);
+        return true;
+      }
+    }
+#endif
+#line 5292
     const bool useA16 = lfmath::allowApprox() &&
                         ((cc == 120 && ((LF_FG2R48_L2_SM12 == 1 && sms <= 176) || LF_FG2R48_L2_SM12 == 3)) ||
                          (LF_FG2R48_L2_SM89 && LF_HACC_SM89 && haccAllowed() && cc == 89 && sms <= 128 &&
