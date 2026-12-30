@@ -422,6 +422,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -z "$dep" ] && [ "${src##*/}" = tu_one.cu ] && [ -n "${STUB_EDIT_OPTIONS:-}" ]; then
+  echo -DB=2 > options
+fi
 if [ -n "$link" ]; then cat "$link" > "$out"; chmod +x "$out"; exit 0; fi
 if [ -z "$dep" ] && [ "${src##*/}" = "${NVCC_STUB_FAIL:-none}" ]; then
   printf 'partial\n' > "$out"; exit 1
@@ -640,6 +643,21 @@ for mode in "" --incremental; do
     want4 "changed options file in $flags $mode" 1 1 1
     unset "$flags"
   done
+done
+# Saving options during a compile must not poison the cache after a revert.
+export NVCC_PREPEND_FLAGS="-optf options"
+for mode in "" --incremental; do
+  echo -DB=1 > "$SB4/af3/options"
+  rm -f "$SB4"/cf-af3*
+  if STUB_EDIT_OPTIONS=1 run4 ${mode:+"$mode"}; then
+    echo "FAIL: published despite an options edit $mode" >&2; exit 1
+  fi
+  [ ! -e "$SB4/cf-af3" ] && [ ! -e "$SB4/cf-af3.tu_one.o.stamp" ] || exit 1
+  echo -DB=1 > "$SB4/af3/options"
+  run4 ${mode:+"$mode"}
+  [ "$(ncomp tu_one.cu)" = 1 ] || { echo "FAIL: reused a stale options stamp" >&2; exit 1; }
+  run4 ${mode:+"$mode"}
+  want4 "unchanged after options retry $mode" 0 0 0
 done
 # A nested file can change without touching its parent.
 export NVCC_PREPEND_FLAGS="--options-file options"
