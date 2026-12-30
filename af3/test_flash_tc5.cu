@@ -68,9 +68,10 @@ static int mainH(int argc, char** argv) {
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
   for (int k = 0; k < reps; ++k)
-    for (int w = 0; w < 2; ++w) {
-      CK(cudaEventRecord(e0, STREAM)); if (w) tc(); else mma(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms);
+    for (int slot = 0; slot < 2; ++slot) {
+      const bool useTc = ((k + slot) & 1) != 0;
+      CK(cudaEventRecord(e0, STREAM)); if (useTc) tc(); else mma(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTc ? t2 : t1).push_back(ms);
     }
 #ifdef TC_PROF
   { unsigned long long hp[16][8]; CK(cudaMemcpyFromSymbol(hp, tc5a::tcProf, sizeof hp));
@@ -149,9 +150,10 @@ int main(int argc, char** argv) {
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
   for (int k = 0; k < reps; ++k) {
-    for (int w = 0; w < 2; ++w) {
-      CK(cudaEventRecord(e0, STREAM)); if (w) tc(); else f8(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms);
+    for (int slot = 0; slot < 2; ++slot) {
+      const bool useTc = ((k + slot) & 1) != 0;
+      CK(cudaEventRecord(e0, STREAM)); if (useTc) tc(); else f8(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTc ? t2 : t1).push_back(ms);
     }
   }
 #ifdef TC_PROF

@@ -71,9 +71,10 @@ int main(int argc, char** argv) {
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
   for (int k = 0; k < reps; ++k)
-    for (int w = 0; w < 2; ++w) {
-      CK(cudaEventRecord(e0, STREAM)); if (w) neu(); else old(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms);
+    for (int slot = 0; slot < 2; ++slot) {
+      const bool useFlash90 = ((k + slot) & 1) != 0;
+      CK(cudaEventRecord(e0, STREAM)); if (useFlash90) neu(); else old(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useFlash90 ? t2 : t1).push_back(ms);
     }
   const double gridMs = bench::medianTime(t1), flashMs = bench::medianTime(t2);
   printf("  median: flashGrid2R %.3f ms (%.0f TFLOP/s), flash90 %.3f ms (%.0f TFLOP/s)\n", gridMs, flop / gridMs * 1e-9,
