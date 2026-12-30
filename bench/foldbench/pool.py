@@ -114,12 +114,17 @@ def top(run, listed=None, wanted=None):
                 k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
                 seen.add(k)
                 if k[0] not in best or sample_id(r) != best[k[0]]: continue
-                if r["dockq_score"]:
-                    v = float(r["dockq_score"])
-                    if math.isfinite(v) and 0 <= v <= 1:
-                        if k in out and out[k] != v:
-                            raise ValueError(f"conflicting DockQ for {k} in top sample {best[k[0]]}")
-                        out[k] = v
+                raw = (r["dockq_score"] or "").strip()
+                if raw:
+                    try:
+                        v = float(raw)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid dockq_score {r['dockq_score']!r} for {k} in top sample {best[k[0]]}") from exc
+                    if not (math.isfinite(v) and 0 <= v <= 1):
+                        raise ValueError(f"invalid dockq_score {r['dockq_score']!r} for {k} in top sample {best[k[0]]}")
+                    if k in out and out[k] != v:
+                        raise ValueError(f"conflicting DockQ for {k} in top sample {best[k[0]]}")
+                    out[k] = v
     if listed is not None: listed |= seen
     if seen - out.keys(): print(f"  {os.path.basename(os.path.normpath(run))}: no DockQ in the top sample for {len(seen - out.keys())} interfaces: {sorted(seen - out.keys())[:4]}")
     return out
