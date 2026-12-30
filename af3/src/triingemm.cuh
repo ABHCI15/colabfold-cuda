@@ -13,6 +13,7 @@
 // the gating happens in registers - then C/128 tiles of the gating linear. A projection column 2ch is a's channel
 // ch, 2ch + 1 b's (the [projection | gate] matrix's interleave, as triIn256K reads it).
 #pragma once
+#include "kshard.h"
 #ifndef LF_SKIP_TRIIN_GEMM448_SM89
 #define LF_SKIP_TRIIN_GEMM448_SM89 1
 #endif
@@ -61,7 +62,9 @@ namespace f8a { inline unsigned* pvHaccAcquire(); }
 template <int C, class PT, bool TR = false, bool E8 = false>
 __global__ void __launch_bounds__(256, 6)
 lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, const float* __restrict__ sc,
-         const float* __restrict__ of) {
+         const float* __restrict__ of)
+#if LF_OWN(4)
+{
   constexpr int K = C / 32;
   size_t q = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5), pp = (size_t)np * np;
   int lane = threadIdx.x & 31;
@@ -187,6 +190,9 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
     }
   }
 }
+#else
+;
+#endif
 
 // shared layouts: the A stage [128 rows][32 k] halves, 64-byte rows, chunk ^ ((row >> 1) & 3); the B stage
 // [32 k][128 n] halves, chunk ^ (k & 7) - both conflict-free for ldmatrix and for the cp.async writes
@@ -421,7 +427,9 @@ inline unsigned* tgH16Acquire() {
 template <int C, class TA, bool TR = false, bool HACC = false>
 __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, const float* __restrict__ pair,
     const float* __restrict__ mask, const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b,
-    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr) {
+    half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
+#if LF_OWN(4)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -582,12 +590,17 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
 #endif
   }
 }
+#else
+;
+#endif
 
 #include "widegemm80.cuh"
 
 // [NT][C][128] tiles from the [C][2C] projection and gate matrices and the [C][C] gating linear (see above)
 __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
-                               int C, half* __restrict__ out, bool direct) {
+                               int C, half* __restrict__ out, bool direct)
+#if LF_OWN(0)
+{
   size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int NAB = C / 32, NT = NAB + (C + 127) / 128;
   if (e >= (size_t)NT * C * 128) return;
@@ -610,6 +623,9 @@ __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restri
   }
   out[dst] = v;
 }
+#else
+;
+#endif
 inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false, bool okAlloc = true) {
   // (a derived weight: forgotten with the others - see Wbf in common.cuh for what a kept one cost)
   static LF_TLS std::map<std::string, half*> cache;

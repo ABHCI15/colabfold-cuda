@@ -6,6 +6,7 @@
 // shared memory, the epilogue staged by stmatrix and stored by TMA). 20 weight blocks of 64 outputs: 16 for the a/b planes (32 gates, then
 // the 32 projections they gate), 4 for t2. The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's trimul_native K1).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -623,7 +624,9 @@ struct InEdgeParams : Params {
 
 // GATE: the four t2 blocks too (else the gated output kernel computes the gate itself, pair90.cuh's triOutG90K)
 template <bool HAS_MASK, bool ZF32, bool GATE, class P = Params>
-__global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
+#if LF_OWN(1)
+{
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
 #if LF_TRI90
   // At the narrow BF16 edge the 64 KiB input tile doubles as a third weight slot (H100A 3314c85).
@@ -899,6 +902,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ P p)
   if (threadIdx.x == 0) __trap();          // built without sm_90a (build.sh compiles an H100 as sm_90a): never launched there
 #endif
 }
+#else
+;
+#endif
 
 // Wide m64n256k32 W8 input kernel (bf16 pair -> e4m3 planes, no t2): 4 weight blocks of [256 n][256 k] (64 KB, 2-slot ring),
 // one accumulator in flight (zero C7514/C7517, zero register spills), 4 x 4 KB SWIZZLE_64B staging buffers per consumer warpgroup.
@@ -908,7 +914,9 @@ constexpr int smemW8() {
 static_assert(smemW8() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
 
 template <bool HAS_MASK, class P = Params, bool SPLIT = false, bool FAST_LN = false>
-__global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p)
+#if LF_OWN(2)
+{
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
   constexpr int SMEM_A = Tile<false>::BYTES, NKCA = Tile<false>::NKCA, CHUNK_CH = Tile<false>::CH;
@@ -1109,6 +1117,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_TRI90_KERNELS_ONLY      // (trioutin16_tu.cu takes the kernels/device helpers alone)
 // the weights packed for the kernel: [NBLK * 64 (n)][CZ (k)] f16, k contiguous. Block b < 16: rows 0-31 plane channels 32 b .. +31's gates,
@@ -1116,7 +1127,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 // interleaved: column 2 c + {0 a, 1 b}). Block 16 + g: the gating linear's (Wg) output channels 64 g .. +63.
 // (Wp, Wgate: the projection's and the gate's [CZ (k)][2 CZ] - two weights where it took their columns concatenated, the same
 // values: the AlphaFold 3 family's build has no such concatenation)
-__global__ void packK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg, half* __restrict__ out) {
+__global__ void packK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)NBLK * 64 * CZ) return;
   const int k = (int)(e % CZ), n = (int)(e / CZ);
@@ -1129,10 +1142,15 @@ __global__ void packK(const half* __restrict__ Wp, const half* __restrict__ Wgat
   }
   out[e] = v;
 }
+#else
+;
+#endif
 
 // the a/b blocks e4m3 at `scale`, each row's k in the order ln_regs8 lays a fragment's: position 16 h + 4 t + j of a 32-k step holds
 // channel 16 h + 8 (j >> 1) + 2 t + (j & 1)
-__global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ out, float scale, size_t n) {
+__global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ out, float scale, size_t n)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
   const int pos = (int)(e % CZ), step = pos >> 5, w = pos & 31, hh = w >> 4, t = (w >> 2) & 3, j = w & 3;
@@ -1140,13 +1158,21 @@ __global__ void pack8K(const half* __restrict__ packed, uint8_t* __restrict__ ou
   const __nv_fp8_e4m3 v(__half2float(packed[e - pos + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 // the largest |w| of a weight, on the device (four bytes come back where the whole weight did, to a host loop over it: an e4m3
 // packing a block of a cold fold's first pass)
-__global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
+__global__ void absMaxHK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   float m = 0.f;
   for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < n; e += (size_t)gridDim.x * blockDim.x) m = fmaxf(m, fabsf(__half2float(w[e])));
   if (m > 0.f) atomicMax(out, __float_as_uint(m));       // (non-negative floats order as their bits)
 }
+#else
+;
+#endif
 inline float absMaxH(const half* w, size_t n) {
   static LF_TLS unsigned* d = nullptr;
   if (!d) CK(keptMalloc(&d, 4));

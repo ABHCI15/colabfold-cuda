@@ -5,6 +5,7 @@
 // A block is 64 rows: the normed rows f16 in shared memory, their A fragments held; the two weights [k][64] side by
 // side as one [64][128] B tile.
 #pragma once
+#include "kshard.h"
 namespace gopm8 {
 // (GROUPED false: the plain outer product mean's front end - AlphaFold 3's and Boltz-2's 64 -> 32 + 32 - L and R row-major
 // [row][O], masked: its LayerNorm, stacked projection and mask pass in one)
@@ -13,7 +14,9 @@ template <int O> constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * (2 * O *
 template <int O, bool GROUPED>
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
-    const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows) {
+    const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows)
+#if LF_OWN(2)
+{
   constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
@@ -73,6 +76,9 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
     if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
   }
 }
+#else
+;
+#endif
 inline bool has(int Cm, int o, int k) { return ccMajor() >= 8 && Cm == CM && o == 64 && k == K; }
 inline bool hasPlain(int Cm, int o) { return ccMajor() >= 8 && Cm == CM && o == 32; }
 inline void run(const float* msa, const float* lnS, const float* lnO, const half* wl, const half* wr, const float* mask,
@@ -98,7 +104,9 @@ inK16Dual(const float* __restrict__ msa,
           const float* __restrict__ lnS0, const float* __restrict__ lnO0,
           half* __restrict__ lnAtt, const float* __restrict__ lnS1, const float* __restrict__ lnO1,
           const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
-          half* __restrict__ L, half* __restrict__ Rr, size_t rows, int NT) {
+          half* __restrict__ L, half* __restrict__ Rr, size_t rows, int NT)
+#if LF_OWN(0)
+{
   constexpr int O = 32, NC = 64, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* Bs   = sm;
@@ -214,6 +222,9 @@ inK16Dual(const float* __restrict__ msa,
     }
   }
 }
+#else
+;
+#endif
 
 inline void runPlainDual(const float* msa, const float* lnS0, const float* lnO0,
                          half* lnAtt, const float* lnS1, const float* lnO1,
@@ -242,7 +253,9 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
      const float* __restrict__ lnS, const float* __restrict__ lnO,
      const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
      uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
-     int S, int Sp, int n, float scale8) {
+     int S, int Sp, int n, float scale8)
+#if LF_OWN(1)
+{
   constexpr int NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm;
@@ -344,6 +357,9 @@ inK8(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
   }
 }
+#else
+;
+#endif
 // (Ada, --approx: on since FoldBench passed it on an L40S, FASTER.md)
 #ifndef LF_OPM8_SM89
 #define LF_OPM8_SM89 1
@@ -376,7 +392,9 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
           const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
           uint8_t* __restrict__ Lt8, uint8_t* __restrict__ Rt8,
           int S, int Sp, int n, float scale8,
-          half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr) {
+          half* __restrict__ lnAtt = nullptr, const float* __restrict__ lnS1 = nullptr, const float* __restrict__ lnO1 = nullptr)
+#if LF_OWN(4)
+{
   constexpr int BT = 4, RS = 128, NC = 2 * O, LDA8 = CM8 * 2 + 16, LDB = NC * 2 + 16, TSTR = RS + 16;
   constexpr int NST = LN_GIVEN ? 2 : 1;
   const int tok0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * RS;
@@ -550,6 +568,9 @@ inK8Tiled(const float* __restrict__ msa, const half* __restrict__ lnIn,
     }
   }
 }
+#else
+;
+#endif
 
 inline bool hasDual8(int Cm, int Sp) {
   static const bool tiled = true;

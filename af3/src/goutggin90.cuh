@@ -8,6 +8,7 @@
 //   - EDGE mode (1 <= n % 64 <= 16, e.g. 261 tail=5, 522 tail=10): packs 4 consecutive rows of the short tail into one 64-row tile
 //     ({64, 16, 4} loads/pair store, 4x {128, 1, 16}/{64, 1, 16} transposed qkvgOut stores), cutting 261-tok tiles 1305 -> 1110 (-15%).
 #pragma once
+#include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -336,7 +337,9 @@ __device__ __forceinline__ uint32_t ggRoundH2Rne(uint32_t u) {
 }
 
 template <bool K8, bool Q8, typename PT = ParamsGG, bool SM = false, bool FOLD = false, bool DYN = false, bool HACC = false, bool K136 = false, bool PACKED = false, bool GO_E8 = false, int RW = 2, bool QKV_E8 = false, bool KV_RND = false, bool X_E8 = false, bool RF3_TRIM = false, bool SEER = false>
-__global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
   static_assert(!K136 || FOLD, "goutgGin90K K136 requires FOLD");
@@ -2217,11 +2220,16 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 #if LF_ROWCOL8
 // 4-WG col-only pairAttention2 Q/K/V/bias (+ Seer) producer from unmodified Z_2 (LF_ROWCOL8, after bio-rat #1234 & WARP).
 template <bool SEER = false>
-__global__ void __launch_bounds__(LayGC8::NTHR, 1) ginColOnly90K(const __grid_constant__ ParamsGG p) {
+__global__ void __launch_bounds__(LayGC8::NTHR, 1) ginColOnly90K(const __grid_constant__ ParamsGG p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayGC8;
@@ -2503,11 +2511,16 @@ __global__ void __launch_bounds__(LayGC8::NTHR, 1) ginColOnly90K(const __grid_co
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 #if LF_ROWCOL16
 // 4-WG col-only 16-bit pairAttention2 Q/K/V/bias (+ Seer) producer from unmodified Z_2 (LF_ROWCOL16, after bio-rat #1234 & WARP).
 template <bool SEER = false, bool RF3_TRIM = false>
-__global__ void __launch_bounds__(LayGC16::NTHR, 1) ginColOnly16K(const __grid_constant__ ParamsGG p) {
+__global__ void __launch_bounds__(LayGC16::NTHR, 1) ginColOnly16K(const __grid_constant__ ParamsGG p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayGC16;
@@ -2798,6 +2811,9 @@ __global__ void __launch_bounds__(LayGC16::NTHR, 1) ginColOnly16K(const __grid_c
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 #else
 void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,

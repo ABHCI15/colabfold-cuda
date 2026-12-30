@@ -5,6 +5,7 @@
 // 2) fromHeadsOutK<CM>: fuses msaFromHeadsV (oh * sigmoid(gate)) + outputProjection (64 -> CM) + msa +=.
 //    Loads Wout once, double-buffers oh + gate, applies sigmH in-place, runs mma16816, and updates f32 msa in 256B coalesced bursts.
 #pragma once
+#include "kshard.h"
 namespace msa8cm {
 
 constexpr int R = 64, WD = 64, LDB = WD * 2 + 16;
@@ -27,7 +28,9 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
            const float* __restrict__ gamma, const float* __restrict__ beta,
            const half* __restrict__ Wv, const half* __restrict__ Wg,
            half* __restrict__ vh, half* __restrict__ gate,
-           int sc, int n, int ldw) {
+           int sc, int n, int ldw)
+#if LF_OWN(1)
+{
   static_assert(CM == 64 || CM == 192, "msa8::vgToHeadsK supports CM=64 or CM=192");
   constexpr int BT = 4, LDA = CM * 2 + 16, KSTEPS = CM / 16, Q8 = CM / 8;
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
@@ -221,12 +224,17 @@ vgToHeadsK(const half* __restrict__ ln, const float* __restrict__ msa,
     if (t + 1 < nReal) __syncthreads();
   }
 }
+#else
+;
+#endif
 
 template <int CM>
 __global__ void __launch_bounds__(128, CM == 64 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
               const half* __restrict__ Wout, float* __restrict__ msa,
-              int sc, int n) {
+              int sc, int n)
+#if LF_OWN(1)
+{
   static_assert(CM == 64 || CM == 192, "msa8::fromHeadsOutK supports CM=64 or CM=192");
   constexpr int BT = 4, CB = CM / 64, STAGE_B = 2 * R * LDB;
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
@@ -360,6 +368,9 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
     if (t + 1 < ni) __syncthreads();
   }
 }
+#else
+;
+#endif
 
 inline void runVgToHeads(const half* ln, const half* Wv, const half* Wg,
                          half* vh, half* gate, int sc, int n, int ldw, int Cm = 64) {

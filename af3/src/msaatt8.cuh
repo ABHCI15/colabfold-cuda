@@ -9,6 +9,7 @@
 // on mma.sync - the donor's own is Hopper's wgmma with e4m3 intermediates, msapwa90.cuh, not this.) The arithmetic is cuBLAS's:
 // mma16816 with f32 accumulation, v and the gate rounded to f16 where cuBLAS rounded them, msa += the projection in f32.
 #pragma once
+#include "kshard.h"
 namespace msa8 {
 
 constexpr int R = 64, C = 64, LDA = C * 2 + 16, LDB = C * 2 + 16, STAGE_B = 2 * R * LDA;
@@ -27,7 +28,9 @@ __device__ __forceinline__ uint4 maskValues8(uint4 v, float m) {
 template <int D, bool MASKED>
 __global__ void __launch_bounds__(128, 4)
 vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half* __restrict__ Wg,
-           half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw, const float* __restrict__ mask) {
+           half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw, const float* __restrict__ mask)
+#if LF_OWN(1)
+{
   constexpr int BT = 4, WD = 8 * D, HL = C / D;                // HL: the heads in a block's 64 columns
   const int j0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R, col0 = (int)blockIdx.z * C, h0 = col0 / D;
   const int nj = min(BT, ldw - j0);
@@ -152,11 +155,16 @@ vgToHeadsK(const half* __restrict__ ln, const half* __restrict__ Wv, const half*
     if (t + 1 < nReal) __syncthreads();
   }
 }
+#else
+;
+#endif
 
 template <int D>
 __global__ void __launch_bounds__(128, D == 8 ? 4 : 2)
 fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
-              const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n) {
+              const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n)
+#if LF_OWN(1)
+{
   constexpr int BT = 4, WD = 8 * D, KC = WD / C;              // KC: the contraction's 64-wide chunks
   const int i0 = (int)blockIdx.x * BT, s0 = (int)blockIdx.y * R;
   const int ni = min(BT, n - i0);
@@ -280,6 +288,9 @@ fromHeadsOutK(const half* __restrict__ oh, const half* __restrict__ gate,
     if (it + 1 < steps) __syncthreads();
   }
 }
+#else
+;
+#endif
 
 // whether the fused forms take this head width on this card (the 32-wide back end's 72 KB of shared memory)
 inline bool fits(int d) { return d == 8 ? fitsSmem(smemOut<8>()) : d == 32 && fitsSmem(smemOut<32>()); }

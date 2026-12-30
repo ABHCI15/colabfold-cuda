@@ -23,6 +23,7 @@
 //                Protenix-2 (C=256) uses ti8f / transitionUpK<256> and is unaffected by transUpI8K.
 // Compile-time opt-out: --define=LF_WIDE_I8_80=0 restores exact upstream behavior.
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_WIDE_I8_80
 #define LF_WIDE_I8_80 1
@@ -128,7 +129,9 @@ __host__ __device__ constexpr size_t packedW1Bytes(int I) {
 // Quantize W1 [C, 2I] (row-major half) into [I/16] chunks of ([2][16][C] s8 + [2][16] f32) in perm16 column order.
 // One CTA per output column (grid = 2*I, block = C).
 template <int C>
-__global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* __restrict__ q) {
+__global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* __restrict__ q)
+#if LF_OWN(0)
+{
   constexpr size_t CHUNK = TransGeo<C>::CHUNK;
   const int col = (int)blockIdx.x, k = (int)threadIdx.x;
   const int h = col / I, ci = col - h * I, j = ci >> 4, n = ci & 15;
@@ -152,6 +155,9 @@ __global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* 
   ch[((size_t)h * 16 + n) * C + k] = bad ? (unsigned char)0 : (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)32 * C)[h * 16 + n] = bad ? __int_as_float(0x7fc00000) : mx * (1.f / 127.f);
 }
+#else
+;
+#endif
 
 // 4-warp MT=2 (128 rows/CTA, 32 contiguous rows/warp, 4.00 IMMA/LDSM) fused LN + SwiGLU widening on INT8 tensor cores.
 // Interleaves next-chunk cp.async inside the ks IMMA loop with 0 B stack / 0 B spills across C in {320, 384, 448, 512}
@@ -159,7 +165,9 @@ __global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* 
 template <class PT, int C, int MINB>
 __global__ void __launch_bounds__(128, MINB)
 transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-           const unsigned char* __restrict__ W1q, PT* __restrict__ gated, size_t rows, int I) {
+           const unsigned char* __restrict__ W1q, PT* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   using G = TransGeo<C>;
   constexpr int R = G::R, LDW = G::LDW, KS = G::KS, KC = G::KC;
@@ -346,6 +354,9 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
   (void)xF; (void)lnScale; (void)lnOffset; (void)W1q; (void)gated; (void)rows; (void)I;
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_WIDEI8_STANDALONE
 inline bool ampere80() {

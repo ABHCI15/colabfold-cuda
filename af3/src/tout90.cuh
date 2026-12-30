@@ -6,6 +6,7 @@
 // products against the resident weight, the gate and the residual formed in the pair tile and stored by TMA.
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
+#include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -43,7 +44,9 @@ struct Params {
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int R, int NST>
-__global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using LY = Lay<R, NST>;
@@ -181,6 +184,9 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
 #endif
 }
 #else
+;
+#endif
+#else
 void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream);
 #endif
 
@@ -227,7 +233,9 @@ static_assert(LayG<2, 2>::SMEM <= 232448, "toutg90 shared memory");
 // LN(x) W = n(x) (diag(g) W) + (b W): a LayerNorm's scale folded into the weight after it, its offset into a bias (f32), so
 // the kernel normalises with one FMA an element and no scale/offset loads. (AF3_TOUT_FOLD=0: the scale and offset in the kernel)
 __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g, const float* __restrict__ b, const float* __restrict__ bias0,
-                        half* __restrict__ t, float* __restrict__ bias, int dropBits = 0) {
+                        half* __restrict__ t, float* __restrict__ bias, int dropBits = 0)
+#if LF_OWN(0)
+{
   const int n = blockIdx.x, k = threadIdx.x;                         // a block an output column, a thread an input channel
   const float wk = __half2float(w[(size_t)k * C + n]);
   t[(size_t)n * C + k] = ptc::roundF16Drop(__float2half_rn(g[k] * wk), dropBits);                  // K-major: [n][k]
@@ -239,6 +247,9 @@ __global__ void foldLnK(const half* __restrict__ w, const float* __restrict__ g,
   __syncthreads();
   if (k == 0) bias[n] = part[0] + part[1] + part[2] + part[3] + (bias0 ? bias0[n] : 0.f);
 }
+#else
+;
+#endif
 struct Folded { const half* w; const float* bias; };
 // made once a (weight, scale) pair and forgotten with the other derived weights (the weights are the model's, never a job's)
 inline Folded foldLn(const half* w, const float* g, const float* b, const float* bias0) {
@@ -283,7 +294,9 @@ struct ParamsG {
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int R, int NST, bool FOLD = false>
-__global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p) {
+__global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ ParamsG p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using LY = LayG<R, NST>;
@@ -642,6 +655,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #else
 void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl);
 #endif
@@ -1014,7 +1030,9 @@ __device__ __forceinline__ uint32_t roundH2Rne(uint32_t u) {
 #define LF_TOUTGIN_HSUM 0
 #endif
 template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false, bool RF3_TRIM = false, bool SEER = false>
-__global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p) {
+__global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant__ ParamsTG p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using Round = bytes16::RoundBits<RF3_TRIM>;
 #if LF_FL16_SP_SEER != 0
@@ -2426,6 +2444,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #endif
 }
 #else
+;
+#endif
+#else
 void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
 #endif
 
@@ -2798,7 +2819,9 @@ struct ParamsTT16_3 {
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool FOLD = false, bool HACC = false, bool OUT8 = false>
-__global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p) {
+__global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ ParamsTT16 p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   constexpr int R = LayTT16::R, NST = LayTT16::NST;
@@ -3554,6 +3577,9 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 #endif
 }
 #else
+;
+#endif
+#else
 void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
 void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl);
 #endif
@@ -3835,7 +3861,9 @@ struct ParamsTT8H {
 };
 
 #if !defined(LF_TOUT90_TU)
-__global__ void packWin8ColK(const half* __restrict__ wp, const half* __restrict__ wg, uint8_t* __restrict__ out, float* __restrict__ scalesF) {
+__global__ void packWin8ColK(const half* __restrict__ wp, const half* __restrict__ wg, uint8_t* __restrict__ out, float* __restrict__ scalesF)
+#if LF_OWN(0)
+{
   // 512 blocks x 128 threads: one block per output row of [512][128], exact per-column 448/colMax e4m3 scale.
   const int row = blockIdx.x, k = threadIdx.x;
   const int piece = row >> 7, r128 = row & 127;
@@ -3860,6 +3888,9 @@ __global__ void packWin8ColK(const half* __restrict__ wp, const half* __restrict
     scalesF[idx * 4 + (isOdd ? 2 : 0) + (isGate ? 1 : 0)] = isGate ? (0.5f / sc) : (1.f / sc);
   }
 }
+#else
+;
+#endif
 
 struct Win8 { uint8_t* w = nullptr; const float4* scales = nullptr; };
 inline Win8 packedWin8(const half* Wp, const half* Wgate) {
@@ -3901,7 +3932,9 @@ __host__ __device__ __forceinline__ double tinE8Val(int i) {
   return i < 0 ? -v : v;
 }
 __host__ __device__ __forceinline__ uint8_t tinE8Code(int i) { return (uint8_t)(i < 0 ? (0x80 | -i) : i); }
-__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out) {
+__global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ w, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int lane = threadIdx.x & 31, n = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
   const double kD = 128.0 / 127.0, kS = 1.0 / 16 - 1.0 / 127;
   int ti[4]; double wv[4], dl[4];
@@ -3951,6 +3984,9 @@ __global__ void __launch_bounds__(256) tinPackE8CompWK(const half* __restrict__ 
     out[(size_t)n * 128 + k] = tinE8Code(t);
   }
 }
+#else
+;
+#endif
 inline const uint8_t* tinE8Weight(const half* w) {
   static LF_TLS std::map<const half*, uint8_t*> made;
   static LF_TLS bool hooked = false;
@@ -3977,7 +4013,9 @@ inline const uint8_t* tinE8Weight(const half* w) {
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool EDGE, bool HACC = false, bool GO_E8 = false, bool PROD_E8 = false, int R_ = 2>
-__global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p) {
+__global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constant__ ParamsTT8 p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   static_assert(R_ == 2 || (R_ == 3 && PROD_E8), "toutgTin90K8 R=3 requires PROD_E8");
   static_assert(!PROD_E8 || (GO_E8 && !EDGE), "toutgTin90K8 PROD_E8 constraints");
@@ -4585,6 +4623,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #else
 void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
 void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl);

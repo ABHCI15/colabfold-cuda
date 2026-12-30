@@ -10,6 +10,7 @@
 // Shared by af3/src/diffusion.cuh and ef2/src/diffusion.cuh. AF3_DGEMM90=0 disables; AF3_DGEMM90_MASK
 // bitmask (1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out, default 15) selects individual stages.
 #pragma once
+#include "kshard.h"
 
 // Optional Hopper denoiser GEMM geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
 #ifndef LF_DG16_HYB_R2
@@ -1363,7 +1364,9 @@ __device__ __forceinline__ void f16CtPhase(uint8_t* sm, const CtP& p, int n0, in
 
 template <int NW, int BN, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
-fp8TileK(const __grid_constant__ Fp8P p) {
+fp8TileK(const __grid_constant__ Fp8P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
   constexpr int BM = 64 * NW;
@@ -1372,31 +1375,46 @@ fp8TileK(const __grid_constant__ Fp8P p) {
   fp8TilePhase<NW, BN, ST>(sm, p, mt * BM, nt * BN);
 #endif
 }
+#else
+;
+#endif
 
 template <int BM, int ST, bool PDL = false, int KFIX = 0>
 __global__ void __launch_bounds__(128, 1)
-fp8CtK(const __grid_constant__ CtP p) {
+fp8CtK(const __grid_constant__ CtP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
   fp8CtPhase<BM, ST, PDL, KFIX>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
 #endif
 }
+#else
+;
+#endif
 
 template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0, bool HACC = false>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
-f16CtK(const __grid_constant__ CtP p) {
+f16CtK(const __grid_constant__ CtP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t sm[];
   f16CtPhase<NW, BM, ST, SCALE, KFIX, HACC>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif
 }
+#else
+;
+#endif
 
 // Warp-specialized 3-MMA-WG + 1-Producer-Warp FP8 CtK with PDL weight preload and early PDL_TRIGGER:
 // Zero C7518, zero spills; extends FP8 hand outProj/downProj to 522 tokens (BM=104 -> 104 CTAs = 1 wave on 114 SMs)
 // and chains under PDL with downstream gatedAddAdaLnSamplesK (AF3_FP8_WS=0/1/2).
 template <int NW, int BM, int ST>
 __global__ void __launch_bounds__(128 * NW + 32, 1)
-fp8WsCtK(const __grid_constant__ CtP p) {
+fp8WsCtK(const __grid_constant__ CtP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -1495,12 +1513,17 @@ fp8WsCtK(const __grid_constant__ CtP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Zero-producer-warp NW-WG FP8 CtK (114-CTA exact 2-WG tiles: <2,72,6> at 261 tok, <2,144,6> at 522 tok):
 // Preloads constant weights before PDL_WAIT(); at K=768 (nch==ST==6) all 6 panels fit in SMEM with ZERO K-loop barriers.
 template <int NW, int BM, int ST, bool PDL = true, int KFIX = 0>
 __global__ void __launch_bounds__(128 * NW, 1)
-fp8NoPwCtK(const __grid_constant__ CtP p) {
+fp8NoPwCtK(const __grid_constant__ CtP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -1610,12 +1633,17 @@ fp8NoPwCtK(const __grid_constant__ CtP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Warp-specialized NW-MMA-WG + 1-Producer-Warp FP16 CtK with PDL weight preload and early PDL_TRIGGER:
 // Eliminates K-loop __syncthreads() across compute WGs, zero spills, zero C751x, supports optional output scale.
 template <int NW, int BM, int ST, bool SCALE = false, bool HACC = false>
 __global__ void __launch_bounds__(128 * NW + 32, 1)
-f16WsCtK(const __grid_constant__ CtP p) {
+f16WsCtK(const __grid_constant__ CtP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -1782,6 +1810,9 @@ f16WsCtK(const __grid_constant__ CtP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 inline void makeMap2D(CUtensorMap* m, CUtensorMapDataType dt, const void* ptr,
                       int cols, int rows, size_t rowBytes, int boxC, int boxR,
@@ -2157,7 +2188,9 @@ template <bool HAD, bool BENT = false>
 #else
 template <bool HAD>
 #endif
-__global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K) {
+__global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K)
+#if LF_OWN(0)
+{
   const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (row >= M) {
@@ -2287,13 +2320,18 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
     op[i] = e;
   }
 }
+#else
+;
+#endif
 
 #if LF_CHAI_HN8_RHT
 template <bool HAD, bool BENT = false>
 #else
 template <bool HAD>
 #endif
-__global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w8, float* __restrict__ wSc, int N, int K) {
+__global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w8, float* __restrict__ wSc, int N, int K)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (n >= N) return;
@@ -2373,10 +2411,15 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
     op[i] = e;
   }
 }
+#else
+;
+#endif
 
 template <int BM_QK, int ST_QK, int BM_VG, int ST_VG>
 __global__ void __launch_bounds__(384, 1)
-qkvHybridK(const __grid_constant__ QkvHybridP p) {
+qkvHybridK(const __grid_constant__ QkvHybridP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert((BM_QK == 128 || BM_QK == 168 || BM_QK == 192) && (BM_VG == 192 || BM_VG == 224));
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -2648,6 +2691,9 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // 4-WG warp-specialized persistent 144x192 hybrid QK (FP16) + VG (FP8) GEMM (512 thr, BW=192, BM=144, ST=4).
 // 168 KiB load ring (4 x 42 KiB, identical for FP16 BK=64 & FP8 BK=128) + 54 KiB non-overlapping sOut TMA
@@ -2655,7 +2701,9 @@ qkvHybridK(const __grid_constant__ QkvHybridP p) {
 // __syncthreads so producer streams continuously across QK -> VG while each WG overlaps TMA stores with next WGMMA.
 template <bool HACC = true>
 __global__ void __launch_bounds__(512, 1)
-qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
+qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST = 4;
   constexpr int WB = 192 * 128, XB = 144 * 128, SB = WB + XB; // 24 KiB + 18 KiB = 42 KiB for BOTH FP16 & FP8
@@ -3055,6 +3103,9 @@ qkvHybrid144WsPersistK(const __grid_constant__ QkvHybridP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int BM_QK, int ST_QK, int BM_VG, int ST_VG, int PERSIST = 0>
 inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
@@ -3142,7 +3193,9 @@ struct alignas(64) QkvAllE8P {
 // (512 thr, BW=192, BM=144, ST=4, 222.25 KiB SMEM). All Q/K/V/G columns run 6 FP8 K-chunks with
 // pre-PDL weight preload, per-WG barrier.cta.sync TMA store overlap, and optional fused E4M3 V^T write.
 __global__ void __launch_bounds__(512, 1)
-qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
+qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST = 4;
   constexpr int WB = 192 * 128, XB = 144 * 128, SB = WB + XB; // 24 KiB + 18 KiB = 42 KiB
@@ -3482,13 +3535,18 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Weight-resident persistent FP8 QKV+G kernel (BM=144, BW=192, K=768, 16 cols x rW row-workers, rW = sms/16):
 // Holds all 6 W panels (144 KiB) resident in SMEM for the entire CTA lifetime (preloaded behind PDL_WAIT),
 // streaming only X (ST_X=3: 54 KiB X ring + 24 KiB sOut = 222 KiB).
 // 100% SHA-256 bit-exact to qkvAllE8_144WsPersistK.
 __global__ void __launch_bounds__(512, 1)
-qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p) {
+qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST_X = 3;
   constexpr int WB = 192 * 128, XB = 144 * 128; // 24 KiB, 18 KiB
@@ -3811,6 +3869,9 @@ qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_QKV_WRES
 #define LF_QKV_WRES 1
@@ -3984,7 +4045,9 @@ struct F16Zy192P {
 
 template <int KFIX = 0, bool PERM32 = true, bool SCALE = false, bool HACC = false>
 __global__ void __launch_bounds__(384, 1)
-f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
+f16ZeroY192K(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -4142,11 +4205,16 @@ f16ZeroY192K(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Persistent 4-stage 192x192 FP16 ZeroY QKVG (512 thr, setmaxnreg 32/160, REG:128 STACK:0, PERM32 direct STG.128, PDL weight preload on tile 0).
 template <int KFIX = 0, bool PP = false, bool PERM32 = true, bool SCALE = false, bool HACC = false>
 __global__ void __launch_bounds__(512, 1)
-f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
+f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -4439,6 +4507,9 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_F16ZY_ROT
 #define LF_F16ZY_ROT 1
@@ -4487,7 +4558,9 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persO
 // HACC=true uses wgmma_f16h_n256 (64 acc regs, no setmaxnreg needed, 2x TC rate); HACC=false uses 2x m64n128k16 + setmaxnreg 32/160.
 template <int ST, int KFIX = 768, bool HACC = true>
 __global__ void __launch_bounds__(512, 1)
-f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
+f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -4680,12 +4753,17 @@ f16Tile192x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Persistent warp-specialized 2-math-WG + 1-TMA-WG FP16 128x256 ZeroY GEMM (384 thr, ST=4 = 192.125 KiB).
 // Mirror of upSwigluF16_128x256WsPersistK: hits 5 waves (99% SM fill) at L=1200 vs 4 waves (84%) for 192x256.
 template <int ST, int KFIX = 768, bool HACC = true>
 __global__ void __launch_bounds__(384, 1)
-f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p) {
+f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 64;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -4868,6 +4946,9 @@ f16Tile128x256WsPersistK(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_STRIP192_128
 #define LF_STRIP192_128 1
@@ -4915,7 +4996,9 @@ __device__ __forceinline__ void qkvBarArr256(int id) { __syncwarp(); asm volatil
 #endif
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
-f16TileStrip192_128WsPersistK(const __grid_constant__ QkvStrip16P p) {
+f16TileStrip192_128WsPersistK(const __grid_constant__ QkvStrip16P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64;
   constexpr int AB = BM * BK * 2, AB128 = 128 * BK * 2, BB = BN * BK * 2;
@@ -5137,6 +5220,9 @@ f16TileStrip192_128WsPersistK(const __grid_constant__ QkvStrip16P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_DG16_HYB192
 #define LF_DG16_HYB192 1
@@ -5151,7 +5237,9 @@ struct F16HybP {
 };
 template <int ST, int KFIX = 768, bool HACC = false>
 __global__ void __launch_bounds__(512, 1)
-f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
+f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BK = 64, AB = BM * BK * 2, BB256 = 256 * BK * 2, BB192 = 192 * BK * 2;
   constexpr int SB256 = AB + BB256, SB192 = AB + BB192;
@@ -5443,6 +5531,9 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -5570,7 +5661,9 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
 
 template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
-fp8ZeroY192K(const __grid_constant__ F16Zy192P p) {
+fp8ZeroY192K(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -5666,10 +5759,15 @@ fp8ZeroY192K(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int KFIX = 0>
 __global__ void __launch_bounds__(512, 1)
-fp8ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
+fp8ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -5788,6 +5886,9 @@ fp8ZeroY192PersistK(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 inline bool dgemmLongOn(int M) {
   static const int mode = 2;
@@ -5816,7 +5917,9 @@ __device__ __forceinline__ void wgmma_fp8_n256(float (&d)[128], uint64_t a, uint
 
 template <int NW, int BN, int ST, int KFIX = 0>
 __global__ void __launch_bounds__(128 * NW, 1)
-fp8ZeroYTileK(const __grid_constant__ F16Zy192P p) {
+fp8ZeroYTileK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(NW == 2 || NW == 3, "fp8ZeroYTileK NW");
   static_assert(BN == 192 || BN == 256, "fp8ZeroYTileK BN");
@@ -5936,6 +6039,9 @@ fp8ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   for (int gg = 0; gg < BN / 32; ++gg) { storeGrp(acc, gg, 0); }
 #endif
 }
+#else
+;
+#endif
 
 template <int NW, int BN, int ST, int KFIX>
 inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
@@ -5965,7 +6071,9 @@ inline void launchFp8ZeroYTile(const uint8_t* x8, const uint8_t* w8, half* out, 
 #endif
 template <int NW, int BN, int ST, int KFIX = 0, bool SCALE = false, bool HACC = true>
 __global__ void __launch_bounds__(128 * NW, 1)
-f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
+f16ZeroYTileK(const __grid_constant__ F16Zy192P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(NW == 1 || NW == 2 || NW == 3 || NW == 5, "f16ZeroYTileK NW");
   static_assert(BN == 96 || BN == 128 || BN == 192 || BN == 256, "f16ZeroYTileK BN");
@@ -6154,6 +6262,9 @@ f16ZeroYTileK(const __grid_constant__ F16Zy192P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int NW, int BN, int ST, int KFIX, bool SCALE, bool HACC>
 inline void launchF16ZeroYTile(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha) {
@@ -6224,7 +6335,9 @@ inline bool mixZeroYOn() {
 
 template <int KFIX, bool SCALE, bool HACC>
 __global__ void __launch_bounds__(384, 1)
-f16ZeroYMixK(const __grid_constant__ ZyMixP p) {
+f16ZeroYMixK(const __grid_constant__ ZyMixP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BK = 64, ST = 4, SB = 384 * BK * 2;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -6423,10 +6536,15 @@ f16ZeroYMixK(const __grid_constant__ ZyMixP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int KFIX>
 __global__ void __launch_bounds__(384, 1)
-fp8ZeroYMixK(const __grid_constant__ ZyMixP p) {
+fp8ZeroYMixK(const __grid_constant__ ZyMixP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BK = 128, ST = 4, SB = 384 * BK;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -6553,6 +6671,9 @@ fp8ZeroYMixK(const __grid_constant__ ZyMixP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int KFIX>
 inline void launchFp8ZeroYMix(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha, int y, int sms) {
@@ -6849,7 +6970,9 @@ struct F16SpP {
 
 template <int NW, int BN, int ST, bool HACC = true>
 __global__ void __launch_bounds__((NW + 1) * 128, 1)
-f16SpTmaEK(const __grid_constant__ F16SpP p) {
+f16SpTmaEK(const __grid_constant__ F16SpP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = NW * 64, BKC = 64, BK_SLAB = 64;
   constexpr int AB = BM * BKC * 2;
@@ -7017,6 +7140,9 @@ f16SpTmaEK(const __grid_constant__ F16SpP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int NW, int BN, int ST>
 inline void launchSpTmaShape(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, int sms) {

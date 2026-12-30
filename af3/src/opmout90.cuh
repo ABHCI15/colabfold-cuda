@@ -3,6 +3,7 @@
 // runs SS-mode wgmma m64n128k16 against a 3-slot 32 KB ring of kMajor(outputW) [channels][1024], applies up / norm + outputB,
 // and updates bf16 pair[i0..i0+bi][n][channels] in place via 128B-swizzled TMA load/store. Eliminates Pp, X, and 3 extra passes.
 #pragma once
+#include "kshard.h"
 #include "gout90.cuh"
 
 namespace opmOut90 {
@@ -125,7 +126,9 @@ TR90_DEVI void mmaSS128(float (&d)[64], uint32_t alo, uint32_t ahi, uint32_t blo
 
 // Assign one block row per 128 output channels (last row writes 64 cols when Channels % 128 == 64, e.g. 320 / 448).
 template <int Channels, bool E8 = false>
-__global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Params p)
+#if LF_OWN(4)
+{
 #if LF_GIN90
   constexpr int Groups = (Channels + C - 1) / C;
   constexpr bool HALF_LAST = (Channels % C) != 0;
@@ -325,6 +328,9 @@ __global__ void __launch_bounds__(NTHR, 1) opmOut90K(const __grid_constant__ Par
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool canRun(bool pair16, int n, int oCh, int cCh) {
   static const bool hopper = hopperKernels();

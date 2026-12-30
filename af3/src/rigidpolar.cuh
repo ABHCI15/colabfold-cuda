@@ -9,12 +9,13 @@
 // bits of a float64. A covariance that is singular, reflected (det <= 0) or does not converge takes rigid.cuh's Jacobi
 // path, copied below, so the degenerate cases are answered as they were.
 #pragma once
+#include "kshard.h"
 #include "../../cpp/af3/src/rigid.cuh"
 
 #ifdef __CUDACC__
 namespace rigidpolar {
 // rigid.cuh's serial solve, as it is there: R = U diag(1, 1, sign) V^T of h, through the eigenvectors of h^T h
-__device__ __noinline__ void jacobi(double* h, double (*sRed)[9], double* sR) {
+inline __device__ __noinline__ void jacobi(double* h, double (*sRed)[9], double* sR) {
   double* m = sRed[0];
   double* v = sRed[1];
   double* vv = sRed[2];
@@ -155,7 +156,9 @@ __device__ __forceinline__ bool polar(const double* h, double* r) {
 
 template <typename TX, typename TT>
 __global__ void __launch_bounds__(256)
-rigidAlignPolarK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n) {
+rigidAlignPolarK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n)
+#if LF_OWN(0)
+{
   __shared__ float sRed[8][16];
   __shared__ double sTot[16];
   __shared__ double sJac[6][9];
@@ -270,4 +273,7 @@ rigidAlignPolarK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const 
     }
   }
 }
+#else
+;
+#endif
 #endif

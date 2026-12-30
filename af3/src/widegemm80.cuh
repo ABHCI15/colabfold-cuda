@@ -14,6 +14,7 @@
 //
 // Compile-time opt-out: --define=LF_WIDEGEMM80=0 restores the exact upstream baseline across all touched files.
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_WIDEGEMM80
 #define LF_WIDEGEMM80 1
@@ -60,7 +61,9 @@ namespace widegemm80 {
 template <int C, class PT>
 __global__ void __launch_bounds__(256, 4)
 lnRowsVecK(const PT* __restrict__ x, half* __restrict__ out, size_t rows,
-           const float* __restrict__ sc, const float* __restrict__ of) {
+           const float* __restrict__ sc, const float* __restrict__ of)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) return;
 #endif
@@ -119,6 +122,9 @@ lnRowsVecK(const PT* __restrict__ x, half* __restrict__ out, size_t rows,
   if (l < N8) store8(l, v0);
   if constexpr (N8 > 32) { if (l + 32 < N8) store8(l + 32, v1); }
 }
+#else
+;
+#endif
 
 // Exact 2-pass FP32 LayerNorm -> FP16 over a padded plane slice or RectMap rectangle (16B uint4 loads & stores).
 // Computes rows q in [qBase, qBase + cnt) of the padded grid (Jr = rmJ ? rmJ : np), writing to out[0 .. cnt)[C].
@@ -127,7 +133,9 @@ template <int C, class PT, bool TR>
 __global__ void __launch_bounds__(256, 4)
 lnPlaneRectK(const PT* __restrict__ pair, half* __restrict__ out, int n, int np,
              const float* __restrict__ sc, const float* __restrict__ of,
-             size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0) {
+             size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) return;
 #endif
@@ -207,6 +215,9 @@ lnPlaneRectK(const PT* __restrict__ pair, half* __restrict__ out, int n, int np,
   if (l < N8) store8(l, v0);
   if constexpr (N8 > 32) { if (l + 32 < N8) store8(l + 32, v1); }
 }
+#else
+;
+#endif
 
 // Pack exact FP16 W1 [C, 2I] into [I/64][C][128] tiles for transUpGemm80K:
 //   seg 0 (cl 0..31):  W1a[:, t*64 + 0..31]
@@ -214,7 +225,9 @@ lnPlaneRectK(const PT* __restrict__ pair, half* __restrict__ out, int n, int np,
 //   seg 2 (cl 64..95): W1a[:, t*64 + 32..63]
 //   seg 3 (cl 96..127):W1b[:, t*64 + 32..63]
 __global__ void __launch_bounds__(256)
-packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out) {
+packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int nT = I >> 6;
   if (e >= (size_t)nT * (size_t)C * 128) return;
@@ -230,12 +243,17 @@ packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out
 #endif
   out[e] = W1[(size_t)k * (size_t)(2 * I) + (size_t)col];
 }
+#else
+;
+#endif
 
 // 4-warp 128x128 (64x64/warp, 4.00 MMAs/ldsm4, 48 KB SMEM -> 2 CTAs/SM) exact FP16-weight SwiGLU widening.
 template <int C, class OT, bool HACC = false>
 __global__ void __launch_bounds__(128)
 transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __restrict__ out, size_t rows, int I,
-               unsigned* pvOvf = nullptr) {
+               unsigned* pvOvf = nullptr)
+#if LF_OWN(3)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #endif
@@ -355,11 +373,16 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
     (void)pvOvf;
   }
 }
+#else
+;
+#endif
 
 #if LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12) && defined(LF_AF3_MAIN_TU)
 // Pack exact FP16 row-major W [K, N] into [nT][K][128] tiles (zero-padded past N) for 2x-rate H16 GEMMs.
 __global__ void __launch_bounds__(256)
-packRowMajorH16K(const half* __restrict__ W, int K, int N, half* __restrict__ out) {
+packRowMajorH16K(const half* __restrict__ W, int K, int N, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const int nT = (N + 127) >> 7;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)nT * (size_t)K * 128) return;
@@ -369,6 +392,9 @@ packRowMajorH16K(const half* __restrict__ W, int K, int N, half* __restrict__ ou
   const int col = t * 128 + cl;
   out[e] = (col < N) ? W[(size_t)k * (size_t)N + (size_t)col] : __float2half(0.f);
 }
+#else
+;
+#endif
 
 // Shared 4-warp 128x128 2x-rate f16-accum mainloop (runtime K multiple of 32) + warp-convergent IEEE-754 Inf/NaN guard.
 __device__ __forceinline__ void h16MainLoop(const half* __restrict__ X, const half* __restrict__ Wt,
@@ -455,7 +481,9 @@ __device__ __forceinline__ void h16MainLoop(const half* __restrict__ X, const ha
 // 4-warp 128x128 2x-rate f16-accum transition2 down-projection (runtime I multiple of 64 -> C multiple of 8) + BF16 residual add.
 __global__ void __launch_bounds__(128)
 transDownGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, __nv_bfloat16* __restrict__ dst,
-                 size_t rows, int I, int C, unsigned* pvOvf) {
+                 size_t rows, int I, int C, unsigned* pvOvf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   (void)X; (void)Wd; (void)dst; (void)rows; (void)I; (void)C; (void)pvOvf;
   return;
@@ -511,13 +539,18 @@ transDownGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, __nv_b
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_GRIDIN_H16_SM12
 // 4-warp 128x128 2x-rate f16-accum gridAttention QKV/gate input projection (runtime K%32==0 -> N%8==0) with inline ovf guard.
 __global__ void __launch_bounds__(128)
 gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __restrict__ Y,
-              size_t rows, int K, int N, unsigned* pvOvf) {
+              size_t rows, int K, int N, unsigned* pvOvf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   (void)X; (void)Wd; (void)Y; (void)rows; (void)K; (void)N; (void)pvOvf;
   return;
@@ -559,6 +592,9 @@ gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __r
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 #endif
 
@@ -568,7 +604,9 @@ gridInGemm80K(const half* __restrict__ X, const half* __restrict__ Wd, half* __r
 //   [2*nAb1 .. 2*nAb1+nT2) : t2 tiles (128 cols/tile, zero-padded past C)
 __global__ void __launch_bounds__(256)
 packBlockedGemmK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
-                 int C, half* __restrict__ out) {
+                 int C, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const int nAb1 = C >> 6, nT2 = (C + 127) >> 7, nT = 2 * nAb1 + nT2;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)nT * (size_t)C * 128) return;
@@ -588,6 +626,9 @@ packBlockedGemmK(const half* __restrict__ Wp, const half* __restrict__ Wgate, co
   }
   out[e] = v;
 }
+#else
+;
+#endif
 
 // Blocked one-operand 4-warp 128x128 triangle input kernel (reuses tgMain<C> at 48 KB SMEM, 2 CTAs/SM).
 // X holds cnt pre-normalized rows corresponding to padded indices [qBase, qBase + cnt).
@@ -600,7 +641,9 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
                     TA* __restrict__ dst, half* __restrict__ t2,
                     int n, int np, int fullAb1, int liveAb1, int nT, size_t planeCs,
                     size_t qBase, size_t cnt, int rmI0, int rmJ, int rmJ0, size_t rmSize,
-                    unsigned* pvOvf = nullptr) {
+                    unsigned* pvOvf = nullptr)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
@@ -734,6 +777,9 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
     }
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_WIDEGEMM80_HOST_ONLY_TEST
 inline bool eligibleCard() {

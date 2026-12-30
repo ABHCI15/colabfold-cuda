@@ -34,6 +34,7 @@
 //        (STAGES=5 80 KB / 2 CTAs/SM when smHolds(2, 80 KB) on 164 KB sm_80; STAGES=3 48 KB / 2 CTAs/SM
 //        on 100 KB sm_86), non-transposed ldsm4, zero-SMEM direct STG.128, fused gateBias.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -206,7 +207,9 @@ template <int C> __host__ __device__ constexpr size_t biasTailSmem() {
 template <int C>
 __global__ void packRF80I8K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                             const half* __restrict__ Wv, const half* __restrict__ Wg,
-                            const half* __restrict__ Wb, int Wd, int heads, uint8_t* __restrict__ out) {
+                            const half* __restrict__ Wb, int Wd, int heads, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   const int NQ = 4 * Wd;
@@ -262,6 +265,9 @@ __global__ void packRF80I8K(const half* __restrict__ Wq, const half* __restrict_
     }
   }
 }
+#else
+;
+#endif
 
 template <int C, class PT, bool TR, bool WHOLE_K>
 __global__ void __launch_bounds__(128, i8MinBlocks<C>())
@@ -270,7 +276,9 @@ gridInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     half* __restrict__ qkvgOut, half* __restrict__ bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
                     uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1,
-                    unsigned* __restrict__ ovf = nullptr) {
+                    unsigned* __restrict__ ovf = nullptr)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C multiple of 64");
   constexpr int KS = C / 32, KC = C / 64;
@@ -708,6 +716,9 @@ gridInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // High-occupancy bias-only tail kernel for multi-chunk runs (computes [q0, q0+count) bias with
 // bit-identical arithmetic to gridInI8RegFused80K without wasting 2-CTA/SM GEMM slots on chunk 0).
@@ -717,7 +728,9 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
                   const uint8_t* __restrict__ packedW, half* __restrict__ bias,
                   int n, int stride, int heads, int Wd, bool swapBias,
                   uint32_t q0, uint32_t count,
-                  unsigned* __restrict__ ovf = nullptr) {
+                  unsigned* __restrict__ ovf = nullptr)
+#if LF_OWN(3)
+{
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRID80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(C == 256 || C == 320 || C == 384 || C == 448 || C == 512, "wide C");
   constexpr int KS = C / 32;
@@ -968,6 +981,9 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // TRACK F16: Exact 0-ULP FP16 Wide-Pair Grid Input QKV/Gate GEMM (sm_80..sm_88)
@@ -975,7 +991,9 @@ gridBiasI8Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
 
 __global__ void packWqF16SlabK(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                const half* __restrict__ Wv, const half* __restrict__ Wg,
-                               int C, int Wd, half* __restrict__ out) {
+                               int C, int Wd, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int NQ = 4 * Wd;
   const size_t total = (size_t)NQ * (size_t)C;
@@ -998,6 +1016,9 @@ __global__ void packWqF16SlabK(const half* __restrict__ Wq, const half* __restri
   else               v = Wg[(size_t)c * C + k];
   out[e] = v;
 }
+#else
+;
+#endif
 
 // 4-warp 128x128x32 exact 0-ULP FP16-weight / F32-accum QKV/Gate GEMM:
 // STAGES=5 (80 KB, 2 CTAs/SM on 164 KB sm_80), STAGES=3 (48 KB, 2 CTAs/SM on 100 KB sm_86).
@@ -1005,7 +1026,9 @@ __global__ void packWqF16SlabK(const half* __restrict__ Wq, const half* __restri
 template <int C, int STAGES>
 __global__ void __launch_bounds__(128, 2)
 gridIn16Gemm80K(const half* __restrict__ X16, const half* __restrict__ Wslab,
-                const float* __restrict__ gateBias, half* __restrict__ qkvgOut, size_t prs, int Wd) {
+                const float* __restrict__ gateBias, half* __restrict__ qkvgOut, size_t prs, int Wd)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int KC = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1182,6 +1205,9 @@ gridIn16Gemm80K(const half* __restrict__ X16, const half* __restrict__ Wslab,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // HOST DISPATCH & WEIGHT CACHES (CUDA-12.8 explicit types, !capturingNow())

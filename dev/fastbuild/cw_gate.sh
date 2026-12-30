@@ -107,7 +107,7 @@ cw_gate_args() {
   while [ "$i" -lt "$n" ]; do
     a=${all[i]}; v=${from[i]}; next=${all[i+1]-}; i=$((i+1))
     case $a in
-      -O1|-std=c++17|--use_fast_math) ;;
+      -O0|-O1|-std=c++17|--use_fast_math) ;;
       -I?*|-D?*|-U?*) ;;
       -c) nc=$((nc+1)); [ "$nc" = 1 ] || { echo "argument given twice: -c$v"; return 0; } ;;
       -o)

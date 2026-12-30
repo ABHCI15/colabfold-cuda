@@ -28,6 +28,7 @@
 //   LF_CERTFLASH80_GRID_MIN_N   : minimum sequence length n (default 512)
 //   LF_CERTFLASH80_GRID_HYB_EXP : 0=pure hardware ex2h2, 1=25% HFMA2 minimax exp2 (default 1)
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_CERTFLASH80_GRID
 #define LF_CERTFLASH80_GRID 0
@@ -232,7 +233,9 @@ struct CertTileMap {
 // =========================================================================
 __global__ void __launch_bounds__(256, 2)
 certGridBiasSeedK(const half* __restrict__ bias, int biasStride,
-                  uint16_t* __restrict__ seedOut, int n, int heads) {
+                  uint16_t* __restrict__ seedOut, int n, int heads)
+#if LF_OWN(0)
+{
   const int qb = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
   const int nq = (n + 127) >> 7;
@@ -314,6 +317,9 @@ certGridBiasSeedK(const half* __restrict__ bias, int biasStride,
     seedOut[outIdx + 1u] = gK1;
   }
 }
+#else
+;
+#endif
 
 // =========================================================================
 // 64 KB 1-BAR 2-Stage 128x2 BK=64 Certified Seeded Sparse Kernel
@@ -325,7 +331,9 @@ __global__ void __launch_bounds__(256, fitBlocks(2, 65536))
 certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, const uint16_t* __restrict__ seedKb,
     int n, int heads, float scale,
-    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 32, RR = 2, MT = 2, BK = 64, BQ = 128, LDK = 32, LDB = 64;
   constexpr int KV_STEP = 32, KV_K = 2, B_STEP = 32, B_K = 4;
@@ -703,6 +711,9 @@ certFlashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __res
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 constexpr int SEED_MAX_PAIRS = 2048;  // 2048 x 2 uint16_t = 8 KB (supports H=4, N <= 65536)
 constexpr size_t SEED_BUF_BYTES = (size_t)SEED_MAX_PAIRS * 2 * sizeof(uint16_t);

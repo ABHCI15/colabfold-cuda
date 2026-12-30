@@ -7,6 +7,7 @@
 // f16 rows are the ones the unfused path rounded; the products f32-accumulated as cuBLAS's, rounded to f16 once with the mask
 // (0 or 1, so that the mask before or after the rounding is the same value).
 #pragma once
+#include "kshard.h"
 namespace opmin {
 
 constexpr int CM = 64, O = 32, NC = 2 * O, R = 64, LDA = CM * 2 + 16, LDB = NC * 2 + 16;
@@ -14,7 +15,9 @@ constexpr size_t SMEM = (size_t)R * LDA + (size_t)CM * LDB;      // 9,216 + 9,21
 
 __global__ void __launch_bounds__(128, 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ wl,
-    const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
+    const half* __restrict__ wr, const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
+#if LF_OWN(2)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const size_t row0 = (size_t)blockIdx.x * R;
@@ -75,6 +78,9 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
     }
   }
 }
+#else
+;
+#endif
 
 // The same front end with the attention's LayerNorm of the rows written beside it (ATT; layerNormDualK's second output), four tiles of
 // 64 rows a block: on a small sm_120 card, where the trunk ran layerNormDualK, the two projections by cuBLAS and the mask pass. The
@@ -88,7 +94,9 @@ template <bool ATT>
 __global__ void __launch_bounds__(128, ATT ? 4 : 5)      // (two LayerNorms' weights held: 96 registers spill)
 in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, half* __restrict__ att,
      const float* __restrict__ lnS1, const float* __restrict__ lnO1, const half* __restrict__ wl, const half* __restrict__ wr,
-     const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
+     const float* __restrict__ mask, half* __restrict__ L, half* __restrict__ Rr, size_t rows)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -185,6 +193,9 @@ in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* 
     __syncthreads();
   }
 }
+#else
+;
+#endif
 #ifndef LF_OPM_IN12_SM89
 #define LF_OPM_IN12_SM89 1
 #endif

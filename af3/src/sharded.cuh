@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 // One fold across several GPUs, phase 2: the pair updates on a SHARDED pair - rank r holds pair rows [lo_r, hi_r) only
 // (its slab, n_r x n x C), shares of the 16-padded length so every slab boundary suits the FP8 GEMM's leading
 // dimensions. A kernel that touches only its own rows runs unchanged on a slab through a shifted base pointer
@@ -42,7 +43,9 @@ inline PeerSlabs peerSlabs(const mg::Shared& z, int n) {
 // a transpose, pushed: this rank's rows [j0, j0 + cols) of a slab (src, from row j0) written into column j0.. of every row i
 // of the other slab, in the part of the rank holding row i (the writes contiguous along j) - z^T home into z, or z out
 // into z^T (src z's rows, ps z^T's slabs, j0 this rank's first row)
-__global__ void pushTransposeK(PeerSlabs ps, const uint4* __restrict__ zT, int n, int j0, int cols, int vecs) {
+__global__ void pushTransposeK(PeerSlabs ps, const uint4* __restrict__ zT, int n, int j0, int cols, int vecs)
+#if LF_OWN(0)
+{
   const size_t total_ = (size_t)n * cols * vecs;
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < total_; t += (size_t)gridDim.x * blockDim.x) {
     const int v = (int)(t % vecs); const size_t rest = t / vecs; const int j = (int)(rest % cols), i = (int)((rest / cols + ps.rot) % n);
@@ -51,12 +54,17 @@ __global__ void pushTransposeK(PeerSlabs ps, const uint4* __restrict__ zT, int n
     ((uint4*)ps.p[p])[((size_t)(i - ps.lo[p]) * n + j0 + j) * vecs + v] = zT[((size_t)j * n + i) * vecs + v];
   }
 }
+#else
+;
+#endif
 
 // ...a chunk at a time: this rank's rows [lo, lo + rows) of z (src) at every rank's chunk k of its columns, into that
 // rank's z^T - rank p's chunk its columns [lo_p + k P_p, lo_p + min(rows_p, (k + 1) P_p)), P_p = ceil(rows_p / chunks)
 // (slot: each destination's chunk written from its slot's row 0 - a buffer of one chunk, not the share)
 __global__ void pushTransposeChunkK(PeerSlabs ps, const uint4* __restrict__ src, int n, int lo, int rows, int vecs, int k,
-                                    int chunks, int Pmax, int rank, bool slot = false) {
+                                    int chunks, int Pmax, int rank, bool slot = false)
+#if LF_OWN(0)
+{
   const size_t total_ = (size_t)ps.world * Pmax * rows * vecs;
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < total_; t += (size_t)gridDim.x * blockDim.x) {
     const int v = (int)(t % vecs); size_t rest = t / vecs;
@@ -68,6 +76,9 @@ __global__ void pushTransposeChunkK(PeerSlabs ps, const uint4* __restrict__ src,
     ((uint4*)ps.p[p])[((size_t)(slot ? jj : jl) * n + lo + i) * vecs + v] = src[((size_t)i * n + j) * vecs + v];
   }
 }
+#else
+;
+#endif
 // A push BESIDE work (on a side stream, overlapping a GEMM or an attention): a few SMs' worth of blocks striding over it,
 // so the work it overlaps keeps the rest of the card - with a block a 16-byte piece every SM held a slot for as long as
 // the transfer took, which over a real link is ~10x a simulated rank's local writes (NVLink fills from ~16 SMs: NCCL's
@@ -236,7 +247,9 @@ inline void releaseIfShort(int n, int C, std::initializer_list<const char*> name
 // when np and base pointers are 4-byte aligned (always true for FP8 triangle planes, where np % 16 == 0), with a
 // bank-conflict-free 1-byte fallback otherwise.
 __global__ void __launch_bounds__(256)
-transposePlanesF8InplaceK(uint8_t* __restrict__ pA, uint8_t* __restrict__ pB, int np, int gc) {
+transposePlanesF8InplaceK(uint8_t* __restrict__ pA, uint8_t* __restrict__ pB, int np, int gc)
+#if LF_OWN(0)
+{
   __shared__ union {
     struct { uint32_t a[32][8], b[32][8]; } u;
     struct { uint8_t a[32][36], b[32][36]; } s;
@@ -324,6 +337,9 @@ transposePlanesF8InplaceK(uint8_t* __restrict__ pA, uint8_t* __restrict__ pB, in
     __syncthreads();
   }
 }
+#else
+;
+#endif
 inline void launchTransposePlanesF8Inplace(void* pA, void* pB, int np, int gc) {
   if (np <= 1 || gc <= 0) return;
   const int nt = (np + 31) >> 5;
@@ -906,13 +922,18 @@ inline void triangleGenericOn(const mg::Shared& z, const float* mask, int n, int
 // bias[h][i][j] (or [h][j][i] when swapped) = scale * raw[q][h] for the pairs p0 + q, raw pair-major (a linear's)
 template <class TB>
 __global__ void biasFromFlatRowsK(const float* raw, TB* bias, size_t p0, size_t cnt, int n, int stride, int heads, bool swap,
-                                  float scale) {
+                                  float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * cnt) return;
   size_t q = t / heads; int h = (int)(t % heads);
   size_t p = p0 + q, a = p / n, b = p % n, i = swap ? b : a, j = swap ? a : b;
   bias[((size_t)h * n + i) * stride + j] = fromF<TB>(scale * raw[t]);
 }
+#else
+;
+#endif
 template <class T>
 inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
                                 bool swap) {

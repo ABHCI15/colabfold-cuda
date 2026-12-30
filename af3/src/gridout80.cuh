@@ -21,6 +21,7 @@
 //         TR_SCATTER (unfused fallback col).
 //       * 0 B stack / 0 B spills across sm_75..sm_120a, CUDA-12.8 explicit types, graph-capture safe.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -177,7 +178,9 @@ __host__ __device__ constexpr size_t i8Smem() {
 // Pack W_o [Wd, C] (row-major half) into [NT64][KC64][64][64] perm32-ordered int8 + float wScale[C].
 // Uses uint32_t bit-max so NaN/Inf (>= 0x7f800000u) strictly propagates and zeroes out bad columns.
 template <int Wd>
-__global__ void packGout80I8K(const half* __restrict__ Wo, int C, uint8_t* __restrict__ out) {
+__global__ void packGout80I8K(const half* __restrict__ Wo, int C, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   const int t = bidx >> 6, cl = bidx & 63;
@@ -205,12 +208,17 @@ __global__ void packGout80I8K(const half* __restrict__ Wo, int C, uint8_t* __res
     wScale[srcCol] = ok ? (mx * (1.f / 127.f)) : 0.f;
   }
 }
+#else
+;
+#endif
 
 template <int Wd, class OT, class PT, int LAYOUT, bool WHOLE_K>
 __global__ void __launch_bounds__(128, i8MinBlocks<Wd>())
 gridOutI8K80(const OT* __restrict__ O, const uint8_t* __restrict__ packedW,
              const float* __restrict__ outBias, PT* __restrict__ pair,
-             int C, int n, size_t r0, size_t chunkRows, size_t prs) {
+             int C, int n, size_t r0, size_t chunkRows, size_t prs)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_GRIDOUT80_I8_SM89 && __CUDA_ARCH__ == 890))
   constexpr int KS = Wd / 32, KC = Wd / 64;
   constexpr int WARP_X = 16 * Wd;
@@ -649,6 +657,9 @@ gridOutI8K80(const OT* __restrict__ O, const uint8_t* __restrict__ packedW,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // HOST DISPATCH & HELD-POOL WEIGHT CACHE (CUDA-12.8 explicit types, graph-safe)

@@ -16,6 +16,7 @@
 // shared memory and stored by TMA. (Direct 4-byte stores of the [rows, I] result cost 5% of an IntelliFold-2 trunk; ping-pong with a
 // ring a consumer and 128-column tiles was slower than one ring and 256.)
 #pragma once
+#include "kshard.h"
 #ifndef LF_GLU90_FUSED8
 // Opt in until H100 scoring checks the change in W2 reduction order.
 #define LF_GLU90_FUSED8 0
@@ -173,7 +174,9 @@ G90_DEVI void mbar_arrive_remote(uint64_t* bar, uint32_t peerRank) {
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
-__global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -275,10 +278,15 @@ __global__ void __launch_bounds__(NTHR, 1) glu90K(const __grid_constant__ Params
   if (t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // Upgraded 3-WG ping-pong BM=64 BN=256 glu90K: scaleD=0, MG=8 L2 swizzle, SWIZZLE_128B tm_o, early order[] release, __ldg.
 template <bool SWZ = true>
-__global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -395,12 +403,17 @@ __global__ void __launch_bounds__(NTHR, 1) glu90KOpt(const __grid_constant__ Par
   if (t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_GLU90_TU)
 // Fast templated LayerNorm stats: 8 lanes/row (4 rows/warp, 32 rows/CTA), coalesced LDG.128, 1-pass sum+sumsq, 0 spill.
 template <int C>
-__global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, float eps) {
+__global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, float eps)
+#if LF_OWN(0)
+{
   static_assert(C % 64 == 0, "C multiple of 64");
   constexpr int SL = C / 64;
   const int sub = threadIdx.x >> 3, lane8 = threadIdx.x & 7;
@@ -432,9 +445,14 @@ __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __res
     st[row] = make_float2(mean, rsqrtf(var + eps));
   }
 }
+#else
+;
+#endif
 
 // A warp computes (mean, rstd) for one row. Cache both vectors per lane through C=512.
-__global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
+__global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps)
+#if LF_OWN(0)
+{
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int l = threadIdx.x & 31;
   if (row >= rows) return;
@@ -485,10 +503,15 @@ __global__ void rowStatsK(const __nv_bfloat16* __restrict__ x, float2* __restric
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
 }
+#else
+;
+#endif
 
 // gamma W1 in the kernel's tile order, bf16, and its column sums (of those bf16 values) and beta W1: a thread an output column
 __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gamma, const float* __restrict__ beta, int C, int I,
-                      __nv_bfloat16* __restrict__ wt, float* __restrict__ colsum, float* __restrict__ bias) {
+                      __nv_bfloat16* __restrict__ wt, float* __restrict__ colsum, float* __restrict__ bias)
+#if LF_OWN(0)
+{
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= 2 * I) return;
   const int tile = n / BN, q = n % BN;
@@ -503,6 +526,9 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
   }
   colsum[n] = cs; bias[n] = bs;
 }
+#else
+;
+#endif
 
 // Where it runs: a compute capability 9.0 card built for sm_90a, the 64-channel K chunks and 64-column hidden halves whole, and a pair
 // big enough to fill the persistent grid
@@ -616,7 +642,9 @@ inline void up(const __nv_bfloat16* x, size_t rows, int C, int I, const std::str
 // Convert f32 rows [rows][C] -> bf16 rows + exact bf16-rounded (mean, rstd) in one pass (16 lanes/row, coalesced float4/uint2).
 template <int C>
 __global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __restrict__ xbf,
-                                  float2* __restrict__ st, long long rows, float eps) {
+                                  float2* __restrict__ st, long long rows, float eps)
+#if LF_OWN(0)
+{
   static_assert(C % 64 == 0, "C multiple of 64");
   constexpr int SL = C / 64;
   const long long row = (long long)blockIdx.x * 16 + (threadIdx.x >> 4);
@@ -651,6 +679,9 @@ __global__ void floatToBf16StatsK(const float* __restrict__ x, __nv_bfloat16* __
   for (int o = 8; o; o >>= 1) { q += __shfl_xor_sync(hwMask, q, o); }
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q * (1.f / (float)C) + eps));
 }
+#else
+;
+#endif
 
 inline bool use16Float(int C, int I, size_t rows) {
   static const bool on = hopperKernels() && !fp8Asked90();
@@ -776,7 +807,9 @@ G90_DEVI void decodeTile8(int tile, int tiles_m, int tiles_n, int& m0, int& n0) 
 #if !defined(LF_GLU90_TU)
 template <int C>
 __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ beta,
-                          uint8_t* __restrict__ out, long long rows) {
+                          uint8_t* __restrict__ out, long long rows)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int EPL = C / 32;
   const long long row = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -876,11 +909,16 @@ __global__ void lnPairE4K(const __nv_bfloat16* __restrict__ x, const float* __re
   }
 #endif
 }
+#else
+;
+#endif
 
 // Float32 input -> e4m3 LayerNorm for wide float MSA tracks (Mol-1 C=192, Chai-1 C=256).
 template <int C>
 __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict__ gamma,
-                           const float* __restrict__ beta, uint8_t* __restrict__ out, long long rows) {
+                           const float* __restrict__ beta, uint8_t* __restrict__ out, long long rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(C == 192 || C == 256 || C == 384, "lnFloatE4K width");
   const long long row = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -957,11 +995,16 @@ __global__ void lnFloatE4K(const float* __restrict__ x, const float* __restrict_
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
 template <bool OUT8>
-__global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Params8 p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Params8 p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int NST8 = OUT8 ? F8_NST8 : F8_NST16;
   constexpr int OUTB8 = OUT8 ? F8_OUTB8 : F8_OUTB16;
@@ -1082,9 +1125,14 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8K(const __grid_constant__ Par
   if (t == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 template <bool OUT8, bool CL2 = false>
-__global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__ Params8 p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__ Params8 p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int BM_C = 128, NST_C = 4, STG_C = (BM_C + BN) * F8_KC;
   constexpr int OUTB8 = OUT8 ? F8_OUTB8 : F8_OUTB16;
@@ -1219,6 +1267,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90Fp8CoopK(const __grid_constant__
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool OUT8>
 inline void launchFp8Up(Params8& p, size_t rows, int sms) {
@@ -1281,7 +1332,9 @@ inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (C: the 
 
 #if !defined(LF_GLU90_TU)
 // W1 [C][2I] half -> [2I][C] e4m3 in glu90 tile order (128a | 128b), scaled by s1
-__global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out, float s1, int C, int I) {
+__global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out, float s1, int C, int I)
+#if LF_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * I * C;
   if (idx >= tot) return;
@@ -1291,9 +1344,14 @@ __global__ void packW1e4K(const half* __restrict__ W1, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(W1[(size_t)k * 2 * I + col]) * s1);
   out[idx] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 // W2 [I][C] half -> [C][I] e4m3 (K-major for fp8GemmTN), scaled by s2
-__global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out, float s2, int I, int C) {
+__global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out, float s2, int I, int C)
+#if LF_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)I * C;
   if (idx >= tot) return;
@@ -1301,6 +1359,9 @@ __global__ void packW2e4K(const half* __restrict__ W2, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(W2[(size_t)k * C + c]) * s2);
   out[idx] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 inline bool use8(int C, int I, size_t rows) {
   const bool on = fp8Phase90();
@@ -1783,7 +1844,9 @@ G90_DEVI void chunkS16h(uint32_t (&acc)[BN_D / 4], uint64_t da, uint64_t db) {
 #if !defined(LF_GLU90_TU)
 template <int C>
 __global__ void lnPairF16K(const __nv_bfloat16* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ beta,
-                           half* __restrict__ out, long long rows) {
+                           half* __restrict__ out, long long rows)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int EPL = C / 32;
   const long long row = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -1882,8 +1945,13 @@ __global__ void lnPairF16K(const __nv_bfloat16* __restrict__ x, const float* __r
   }
 #endif
 }
+#else
+;
+#endif
 
-__global__ void packW1f16K(const half* __restrict__ W1, half* __restrict__ out, int C, int I) {
+__global__ void packW1f16K(const half* __restrict__ W1, half* __restrict__ out, int C, int I)
+#if LF_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * I * C;
   if (idx >= tot) return;
@@ -1892,19 +1960,29 @@ __global__ void packW1f16K(const half* __restrict__ W1, half* __restrict__ out, 
   const int col = q < HN ? tile * HN + q : I + tile * HN + (q - HN);
   out[idx] = W1[(size_t)k * 2 * I + col];
 }
+#else
+;
+#endif
 
-__global__ void packW2f16K(const half* __restrict__ W2, half* __restrict__ out, int I, int C) {
+__global__ void packW2f16K(const half* __restrict__ W2, half* __restrict__ out, int I, int C)
+#if LF_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)I * C;
   if (idx >= tot) return;
   const int c = (int)(idx / I), k = (int)(idx % I);
   out[idx] = W2[(size_t)k * C + c];
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
 template <bool OUT_BF16, bool CL2 = false>
-__global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_constant__ Params16H p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_constant__ Params16H p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int BM_C = 128, STG_U = (BM_C + BN) * KC * 2, NST_U = 4;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -2020,9 +2098,14 @@ __global__ void __launch_bounds__(NTHR, 1) glu90F16HaccCoopK(const __grid_consta
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int C>
-__global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_constant__ Params16H p) {
+__global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_constant__ Params16H p)
+#if LF_OWN(0)
+{
 #if LF_GLU90
   constexpr int BM_C = 128;
   constexpr int BN_D = (C == 256) ? 256 : (C / 2);
@@ -2130,6 +2213,9 @@ __global__ void __launch_bounds__(NTHR, 1) glu90DownF16HaccCoopK(const __grid_co
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_GLU90_TU)

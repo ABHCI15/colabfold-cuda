@@ -1,6 +1,7 @@
 // The trunk: embedder, template stack, MSA stack, pairformer, distogram.
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
+#include "kshard.h"
 #include <optional>
 #include "pairtrack.cuh"
 #include "tmpl90.cuh"
@@ -27,7 +28,9 @@ inline std::string MSA_DRAW = "slot";
 
 // acc += work - base (an update run on a copy of its input, added as a difference: chai-1's parallel blocks)
 template <class T>
-__global__ void scaleRowsK(T* x, const float* mask, size_t rows, int C, T* y = nullptr) {
+__global__ void scaleRowsK(T* x, const float* mask, size_t rows, int C, T* y = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if constexpr (std::is_same_v<T, half>) {
     if ((C & 7) == 0 && rows * (C >> 3) < (1ull << 32)) {
@@ -55,6 +58,9 @@ __global__ void scaleRowsK(T* x, const float* mask, size_t rows, int C, T* y = n
     if (y) y[t] = fromF<T>(toF(y[t]) * m);
   }
 }
+#else
+;
+#endif
 template <class T>
 inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullptr) {
   size_t gw = std::is_same_v<T, half> && (C & 7) == 0 && rows * (C >> 3) < (1ull << 32) ? rows * (C >> 3) : rows * C;
@@ -116,12 +122,19 @@ void parallelPairUpdates(float* pair, const float* mask, int n, int C, const std
 
 // (Y: the pair's 16-bit storage, or bf16 where a kernel set holds a pair of its own in it - tmpl64.cuh)
 template <class Y>
-__global__ void toBf16K(const float* x, Y* y, size_t n) {
+__global__ void toBf16K(const float* x, Y* y, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = fromF<Y>(x[i]);
 }
+#else
+;
+#endif
 template <class X>
-__global__ void fromBf16K(const X* x, float* y, size_t n) {
+__global__ void fromBf16K(const X* x, float* y, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) reinterpret_cast<float4*>(y)[i] = pairLd4<X>(reinterpret_cast<const float*>(x), i << 2);
@@ -129,10 +142,15 @@ __global__ void fromBf16K(const X* x, float* y, size_t n) {
   }
   if (i < n) y[i] = toF(x[i]);
 }
+#else
+;
+#endif
 // ---------------------------------------------------------------- embedder
 // pair[i][j] = left[i] + right[j] (+ optional constant row prev0[c] on pass 0)
 template <class PT = float>
-__global__ void outerSumK(const float* left, const float* right, float* pair, int n, int C, const float* prev0 = nullptr) {
+__global__ void outerSumK(const float* left, const float* right, float* pair, int n, int C, const float* prev0 = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -164,10 +182,15 @@ __global__ void outerSumK(const float* left, const float* right, float* pair, in
   }
   pairSt<PT>(pair, t, s);
 }
+#else
+;
+#endif
 // rows [r0, r0 + cnt) of the pair (as pair rows i*n+j) = left[i] + right[j] + add[row]
 template <class PT = float>
 __global__ void outerSumRowsK(const float* left, const float* right, const float* add, float* pair, size_t r0, size_t cnt,
-                              int n, int C) {
+                              int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -183,13 +206,18 @@ __global__ void outerSumRowsK(const float* left, const float* right, const float
   int c = (int)(t % C); size_t ij = r0 + t / C; size_t i = ij / n, j = ij % n;
   pairSt<PT>(pair, r0 * C + t, left[i * C + c] + right[j * C + c] + add[t]);
 }
+#else
+;
+#endif
 // AF3's relative encoding, 139 one-hot columns, folded straight into its projection: each
 // pair adds the four or five weight rows its one-hot selects.
 template <class PT = float>
 __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex, const int* asymId,
                                   const int* entityId, const int* symId, const float* Wpos, float* pair,
                                   int n, int C, int maxIdx, int maxChain, size_t t0 = 0, size_t tEnd = 0,
-                                  bool residueGate = false, const float* cyclicPeriod = nullptr) {
+                                  bool residueGate = false, const float* cyclicPeriod = nullptr)
+#if LF_OWN(0)
+{
   // [t0, tEnd): the elements this launch covers (a sharded pair's held rows); tEnd 0, all of them
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
@@ -241,6 +269,9 @@ __global__ void relativeEncodingK(const int* residueIndex, const int* tokenIndex
   if (sameEntity) v += Wpos[(size_t)(positionBins * 2) * C + c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+#else
+;
+#endif
 // chai-1's relative encoding (af3-any-model evoformer.py): two 67-class one-hots, the residue separation (same
 // chain: clip(ri_i - ri_j + 33, 0, 65), else 66) and the token separation (same residue of the same chain:
 // clip(ti_i - ti_j + 32, 0, 65), else 66), through a BIASED linear - its frozen single-chain token-pair columns
@@ -255,7 +286,9 @@ __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, cons
                                       const int* __restrict__ symId, const float* __restrict__ Wpos,
                                       const float* __restrict__ bias, const float* __restrict__ ce,
                                       const float* __restrict__ bond, const float* __restrict__ Wbond,
-                                      float* __restrict__ pair, int n, int C) {
+                                      float* __restrict__ pair, int n, int C)
+#if LF_OWN(0)
+{
   auto clip = [](int v) { return v < 0 ? 0 : (v > 65 ? 65 : v); };
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -305,6 +338,9 @@ __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, cons
   if (bond && Wbond) v += bond[ij] * Wbond[c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+#else
+;
+#endif
 // chai-1's MSA features (af3-any-model featurization.py create_msa_feat, chai1): 41 columns per row and token,
 // [is_paired | source one-hot (6; row 0 class 4, else 2) | deletion value | has deletion | one_hot(msa, 32)],
 // through a BIASED linear, plus the recycled single's projection. is_paired (af3-any-model 7cc3165): a homolog row of
@@ -312,19 +348,26 @@ __global__ void chaiRelativeEncodingK(const int* __restrict__ residueIndex, cons
 // whose row's first token's chain has one too - `chainHit` below; "covers more than one chain" marked every row of a
 // complex, since AF3 lays the unpaired rows side by side.
 __global__ void chaiChainHitK(const int* rows, const float* msaMask, const int* asymId, int* chainHit, size_t count, int n,
-                              int chains) {
+                              int chains)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count) return;
   size_t s = t / n; int k = (int)(t % n);
   if (msaMask[t] != 0 && rows[t] != 21) chainHit[s * chains + asymId[k]] = 1;
 }
+#else
+;
+#endif
 __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restrict__ deletion,
                               const float* __restrict__ msaMask, const int* __restrict__ asymId,
                               const int* __restrict__ chainHit, int chains, int pairedRows,
                               const int* __restrict__ isLigand, const float* __restrict__ Wmsa,
                               const float* __restrict__ bias, const float* __restrict__ fromSingle,
                               float* __restrict__ msa, size_t count, int n, int C,
-                              const int* __restrict__ source = nullptr, const int* __restrict__ pairedCell = nullptr) {
+                              const int* __restrict__ source = nullptr, const int* __restrict__ pairedCell = nullptr)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= count * c4) return;
@@ -372,6 +415,9 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
           + (code >= 0 && code < 32 ? Wmsa[(size_t)(9 + code) * C + c] : 0.f);
   msa[t] = v + fromSingle[(size_t)token * C + c];
 }
+#else
+;
+#endif
 // msa = one_hot(32) + clip(deletion) + atan(deletion/3)*2/pi, projected, plus the target
 // feature's projection broadcast over rows.
 // (width 35: an is_paired column, set on the query row (row < n) only where `pairedQuery` - boltz2
@@ -380,7 +426,9 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
 __global__ void msaEmbedK(const int* rows, const float* deletion, const float* Wmsa, const float* fromTarget,
                           float* msa, size_t count, int n, int C, int width, bool pairedQuery,
                           const float* dnMsa = nullptr, const int* isDna = nullptr, const int* queryDrawn = nullptr,
-                          const int* pairedCell = nullptr) {
+                          const int* pairedCell = nullptr)
+#if LF_OWN(0)
+{
   if (queryDrawn && !*queryDrawn) pairedQuery = false;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -420,6 +468,9 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
   if (dnMsa && isDna && code == 30 && isDna[token]) v += dnMsa[c];
   msa[t] = v + fromTarget[(size_t)token * C + c];
 }
+#else
+;
+#endif
 
 // CHAI_MSA_DEPTH is defined in deep_msa_plan.h.
 struct Trunk {
@@ -781,10 +832,15 @@ inline void pairToF32(Trunk& t) {
   CK(cudaFreeAsync(t.pair, STREAM)); t.pair = f; ++MEM_GEN;
   t.p16 = false;
 }
-__global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm, int n) {
+__global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm, int n)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij < (size_t)n * n) pm[ij] = seq[ij / (unsigned)n] * seq[ij % (unsigned)n];
 }
+#else
+;
+#endif
 // The MSA stack's activations, Smax x n x Cm in f32 (Smax: a native draw's S changes pass to pass): each pass embeds them afresh (embed) and nothing after the trunk reads them, so they
 // come from the pool and go back when the passes are done. Held to the fold's end they were its largest tensor where a model reads its
 // whole alignment: Mol-1 at 2,199 tokens with 15,569 rows, 26.3 GB beside a confidence head that was then refused 2.2 on a 48 GB L40S
@@ -947,7 +1003,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
 
 // a packed cell (msa_draw.h unpackMsaRow: the code a signed byte, then the deletion count, the mask bit, the paired
 // bit) into the trunk's four arrays, in place over the codes it was copied into: the same values unpackMsaRow writes
-__global__ void expandMsaCellsK(int* codes, float* deletion, float* mask, int* paired, size_t count) {
+__global__ void expandMsaCellsK(int* codes, float* deletion, float* mask, int* paired, size_t count)
+#if LF_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const int32_t v = codes[i];
@@ -956,11 +1014,16 @@ __global__ void expandMsaCellsK(int* codes, float* deletion, float* mask, int* p
   mask[i] = (float)((v >> 16) & 1);
   if (paired) paired[i] = (v >> 17) & 1;
 }
+#else
+;
+#endif
 
 // As in WARP's unpackMsaPoolK, read just the selected cells of the input's own device copy.
 // The draw holds S original row ids, optionally followed by S x chains donor ids and the token-to-chain map.
 __global__ void gatherMsaCellsK(const int32_t* pool, const int* draw, int chains, int n,
-                                int* codes, float* deletion, float* mask, int* paired, int* query) {
+                                int* codes, float* deletion, float* mask, int* paired, int* query)
+#if LF_OWN(0)
+{
   const unsigned j = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
   if (j >= (unsigned)n) return;
   const int own = draw[s];
@@ -978,6 +1041,9 @@ __global__ void gatherMsaCellsK(const int32_t* pool, const int* draw, int chains
   mask[i] = (float)((v >> 16) & 1);
   if (paired) paired[i] = row == own ? (v >> 17) & 1 : 0;
 }
+#else
+;
+#endif
 
 #ifndef LF_MSA_DEVICE_DRAW
 #define LF_MSA_DEVICE_DRAW 1
@@ -1097,12 +1163,17 @@ __device__ __forceinline__ uint32_t lfMix32(uint32_t x) {
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
   return x;
 }
-__global__ void mcDropoutK(float* x, size_t rows, int C, size_t row0, uint32_t key, uint32_t threshold, float scale) {
+__global__ void mcDropoutK(float* x, size_t rows, int C, size_t row0, uint32_t key, uint32_t threshold, float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   const uint32_t row = (uint32_t)(row0 + t / C), c = (uint32_t)(t % C);
   x[t] = lfMix32(lfMix32(key ^ row) + c) >= threshold ? x[t] * scale : 0.f;
 }
+#else
+;
+#endif
 inline void mcDropout(const Trunk& t, float* x, size_t rows, int C, size_t row0) {
   if (!t.mcOn) return;
   mcDropoutK<<<blocks(rows * C), 256, 0, STREAM>>>(x, rows, C, row0, lf::mcDropoutKey(t.drawSeed, t.pass), t.mcThreshold, t.mcScale);
@@ -1126,14 +1197,21 @@ inline void freeTrunk(Trunk& t) {
 
 template <class T> void rnaTemplateEmbedding(Trunk& t);
 template <class T> void templateEmbedding(Trunk& t, float* pairOut);     // adds its output into pairOut
-__global__ void onehotK(const int* idx, float* out, int n, int classes) {
+__global__ void onehotK(const int* idx, float* out, int n, int classes)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * classes) return;
   int c = (int)(t % classes); int v = idx[t / classes];
   out[t] = v == c ? 1.f : 0.f;
 }
+#else
+;
+#endif
 template <class PT = float>
-__global__ void bondEmbedK(float* pair, const float* bonds, const float* w, size_t pairs, int C, size_t t0 = 0) {
+__global__ void bondEmbedK(float* pair, const float* bonds, const float* w, size_t pairs, int C, size_t t0 = 0)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0 && (t0 & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x, c4 = (size_t)(C >> 2);
     if (t4 >= pairs * c4) return;
@@ -1145,6 +1223,9 @@ __global__ void bondEmbedK(float* pair, const float* bonds, const float* w, size
   size_t t = t0 + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < pairs * C) pairSt<PT>(pair, t, pairLd<PT>(pair, t) + bonds[t / C] * w[t % C]);
 }
+#else
+;
+#endif
 
 // boltz2's two extra z-init terms: token_bonds_type_embed[bond order] (row 0 on an unbonded pair,
 // trained non-zero) plus the contact conditioning's unspecified-restraint constant
@@ -1156,7 +1237,9 @@ __global__ void bondEmbedK(float* pair, const float* bonds, const float* w, size
 __host__ __device__ inline int boltzBondType(int code) { return code > 0 && code < 6 ? code + 1 : 0; }
 template <class PT = float>
 __global__ void bondTypeEmbedK(float* pair, const float* orders, const float* table, const float* unspecified,
-                               size_t pairs, int C, size_t t0 = 0) {
+                               size_t pairs, int C, size_t t0 = 0)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0 && (t0 & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x, c4 = (size_t)(C >> 2);
     if (t4 >= pairs * c4) return;
@@ -1173,6 +1256,9 @@ __global__ void bondTypeEmbedK(float* pair, const float* orders, const float* ta
   if (o < 0 || o >= 7) o = 0;
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + table[o * C + t % C] + unspecified[t % C]);
 }
+#else
+;
+#endif
 inline void bondTypeEmbed(float* pair, size_t pairs, int C, const std::string& pre, bool p16 = false, size_t first = 0) {
   // (first: the first pair this launch covers - a sharded pair's held rows - with `pairs` the end)
   if (!hasW(pre + "tokenBondsTypeEmbed")) return;
@@ -1213,7 +1299,9 @@ inline void layerNormPairRows(const float* pair, bool p16, size_t r0, TO* out, s
   else layerNorm2<float, TO>(pair + r0 * C, out, rows, C, scale, offset);
 }
 template <class PT, class TX>
-__global__ void pairAddK(float* pair, const TX* x, size_t n, const float* bias = nullptr, int C = 0) {
+__global__ void pairAddK(float* pair, const TX* x, size_t n, const float* bias = nullptr, int C = 0)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (!bias || (C & 3) == 0)) {
     if (i >= (n >> 2)) return;
@@ -1228,6 +1316,9 @@ __global__ void pairAddK(float* pair, const TX* x, size_t n, const float* bias =
   }
   if (i < n) pairSt<PT>(pair, i, pairLd<PT>(pair, i) + (bias ? toF(x[i]) + bias[i % C] : toF(x[i])));
 }
+#else
+;
+#endif
 // pair rows [r0, r0 + rows) += X W (X [rows, in] of T), chunked through a scratch product in bf16
 template <class T>
 inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t rows, int in, int C, const std::string& w) {
@@ -1243,7 +1334,9 @@ inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t 
 }
 // pair rows as f32, into a chunk (a reader with no bf16 form: the distogram)
 template <class X>
-__global__ void pairRowsF32K(const X* pair, float* out, size_t n) {
+__global__ void pairRowsF32K(const X* pair, float* out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) reinterpret_cast<float4*>(out)[i] = pairLd4<X>(reinterpret_cast<const float*>(pair), i << 2);
@@ -1251,6 +1344,9 @@ __global__ void pairRowsF32K(const X* pair, float* out, size_t n) {
   }
   if (i < n) out[i] = toF(pair[i]);
 }
+#else
+;
+#endif
 
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>
@@ -1452,7 +1548,9 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
 
 // ---------------------------------------------------------------- template stack
 // act[i][j] += row[j] + column[i]   (aatype one-hot projections, per axis)
-__global__ void addRowColumnK(float* act, const float* row, const float* col, int n, int C, size_t t0 = 0, size_t tEnd = 0) {
+__global__ void addRowColumnK(float* act, const float* row, const float* col, int n, int C, size_t t0 = 0, size_t tEnd = 0)
+#if LF_OWN(0)
+{
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1470,7 +1568,12 @@ __global__ void addRowColumnK(float* act, const float* row, const float* col, in
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   act[t] += row[(size_t)j * C + c] + col[(size_t)i * C + c];
 }
-__global__ void reluScaleK(float* x, float s, size_t n) {
+#else
+;
+#endif
+__global__ void reluScaleK(float* x, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) {
@@ -1481,19 +1584,29 @@ __global__ void reluScaleK(float* x, float s, size_t n) {
   }
   if (i < n) x[i] = fmaxf(0.f, x[i] * s);
 }
+#else
+;
+#endif
 // act += the geometry features of a real template slot: the distogram (one-hot bins) projected,
 // and five scalar features each times a per-channel weight (AF3's num_input_dims=0).
 // dense[r][idx[r][k]] = val[r][k] for every row's K (column, value) pairs, -1 a padding column
-__global__ void scatterRowsK(const int* idx, const float* val, float* dense, size_t rows, int K, int width) {
+__global__ void scatterRowsK(const int* idx, const float* val, float* dense, size_t rows, int K, int width)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * K) return;
   int c = idx[t];
   if (c >= 0) dense[(t / K) * width + c] = val[t];
 }
+#else
+;
+#endif
 // (the distogram as each pair's one-hot bin, -1 for none: its row of W0, the one term the one-hot's sum had)
 __global__ void templateGeometryK(float* act, const int* bin, const float* pb, const float* uv, const float* bb,
                                   const float* W0, const float* W1, const float* W4, const float* W5,
-                                  const float* W6, const float* W7, size_t pairs, int C, size_t t0 = 0) {
+                                  const float* W6, const float* W7, size_t pairs, int C, size_t t0 = 0)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0 && (t0 & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x, c4 = (size_t)(C >> 2);
     if (t4 >= pairs * c4) return;
@@ -1521,13 +1634,18 @@ __global__ void templateGeometryK(float* act, const int* bin, const float* pb, c
   v += pb[p] * W1[c] + uv[p * 3] * W4[c] + uv[p * 3 + 1] * W5[c] + uv[p * 3 + 2] * W6[c] + bb[p] * W7[c];
   act[t] += v;
 }
+#else
+;
+#endif
 // The template embedding, over the exporter's passes (built as the page's trunk builds them):
 // each pass's input is the query term plus - nine-projection embedder - its aatype one-hot
 // projected along each axis and, for a real template, its geometry, or - the fused embedder
 // (protenix2, boltz2, rf3) - its feature columns projected; then the stack's blocks (wrapped in a
 // residual under boltz2), the output LayerNorm, summed with the pass's repeat weight; the sum
 // divided by every slot, relu, projected.
-__global__ void tmplToHalfK(const float* x, half* y, size_t n) {
+__global__ void tmplToHalfK(const float* x, half* y, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) {
@@ -1540,7 +1658,12 @@ __global__ void tmplToHalfK(const float* x, half* y, size_t n) {
   }
   if (i < n) y[i] = __float2half(x[i]);
 }
-__global__ void scaleK(float* x, float s, size_t n) {
+#else
+;
+#endif
+__global__ void scaleK(float* x, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) {
@@ -1551,7 +1674,12 @@ __global__ void scaleK(float* x, float s, size_t n) {
   }
   if (i < n) x[i] = s * x[i];
 }
-__global__ void addScaledK(float* y, const float* x, float s, size_t n) {
+#else
+;
+#endif
+__global__ void addScaledK(float* y, const float* x, float s, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0) {
     if (i < (n >> 2)) {
@@ -1562,14 +1690,24 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
   }
   if (i < n) y[i] += s * x[i];
 }
+#else
+;
+#endif
 // the pair mask times same-chain (helixfold3's template stack, colabfold-jax TEMPLATE_STACK_MULTICHAIN_MASK)
-__global__ void sameChainMaskK(const float* __restrict__ pairMask, const int* __restrict__ asymId, float* out, int n) {
+__global__ void sameChainMaskK(const float* __restrict__ pairMask, const int* __restrict__ asymId, float* out, int n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n) return;
   int i = (int)(t / n), j = (int)(t % n);
   out[t] = asymId[i] == asymId[j] ? pairMask[t] : 0.f;
 }
-__global__ void dup64To128Bf16K(const float* __restrict__ src, P16* __restrict__ dst, size_t pairs) {
+#else
+;
+#endif
+__global__ void dup64To128Bf16K(const float* __restrict__ src, P16* __restrict__ dst, size_t pairs)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * 16) return;
   size_t r = t >> 4;
@@ -1580,7 +1718,12 @@ __global__ void dup64To128Bf16K(const float* __restrict__ src, P16* __restrict__
   reinterpret_cast<uint2*>(dst + r * 128)[c4] = o;
   reinterpret_cast<uint2*>(dst + r * 128 + 64)[c4] = o;
 }
-__global__ void extract128Bf16To64F32K(const P16* __restrict__ src, float* __restrict__ dst, size_t pairs) {
+#else
+;
+#endif
+__global__ void extract128Bf16To64F32K(const P16* __restrict__ src, float* __restrict__ dst, size_t pairs)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * 16) return;
   size_t r = t >> 4;
@@ -1590,11 +1733,16 @@ __global__ void extract128Bf16To64F32K(const P16* __restrict__ src, float* __res
   float2 b = p2f(*reinterpret_cast<const P162*>(&in2.y));
   reinterpret_cast<float4*>(dst + r * 64)[c4] = make_float4(a.x, a.y, b.x, b.y);
 }
+#else
+;
+#endif
 // Fused template entry: addRowColumnK + (BF16 convert or 64->128 BF16 duplicate), byte-exact.
 template <bool Pad>
 __global__ void __launch_bounds__(256, 8) templateEntry64K(
     const float* __restrict__ query, const float* __restrict__ row, const float* __restrict__ col,
-    P16* __restrict__ out, int n) {
+    P16* __restrict__ out, int n)
+#if LF_OWN(0)
+{
   const size_t p = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const size_t total = (size_t)n * n;
   if (p >= total) return;
@@ -1608,11 +1756,16 @@ __global__ void __launch_bounds__(256, 8) templateEntry64K(
   dst[lane] = h;
   if constexpr (Pad) dst[lane + 32] = h;
 }
+#else
+;
+#endif
 // Fused single-live-template exit: optional BF16/stride-128 read + 64-ch LayerNorm + repeat + ReLU(divisor), byte-exact.
 template <class T, int Stride = 64>
 __global__ void __launch_bounds__(256, 8) templateExit64K(
     const T* in, float* out, size_t rows,
-    const float* __restrict__ scale, const float* __restrict__ offset, float repeat, float divisor) {
+    const float* __restrict__ scale, const float* __restrict__ offset, float repeat, float divisor)
+#if LF_OWN(0)
+{
   const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -1637,41 +1790,76 @@ __global__ void __launch_bounds__(256, 8) templateExit64K(
     out[row * 64 + c] = fmaxf(0.f, (repeat * v) * divisor);
   }
 }
-__global__ void tmplDupVec64K(const float* src, float* dst, float s) {
+#else
+;
+#endif
+__global__ void tmplDupVec64K(const float* src, float* dst, float s)
+#if LF_OWN(0)
+{
   int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < 128) dst[i] = s * src[i & 63];
 }
-__global__ void tmplBlockDiag64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplBlockDiag64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 128) return;
   int r = t >> 7, c = t & 127;
   dst[t] = ((r < 64) == (c < 64)) ? src[(r & 63) * 64 + (c & 63)] : 0.f;
 }
-__global__ void tmplTriInterleaved64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplTriInterleaved64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 256) return;
   int r = t >> 8, col = t & 255, c = col >> 1, ab = col & 1;
   dst[t] = ((r < 64) == (c < 64)) ? src[(r & 63) * 128 + ((c & 63) << 1) + ab] : 0.f;
 }
-__global__ void tmplHeadTrans64K(const float* src, float* dst, float s) {
+#else
+;
+#endif
+__global__ void tmplHeadTrans64K(const float* src, float* dst, float s)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 128) return;
   int row = t >> 7, c = t & 127, h = row >> 5, d = row & 31;
   dst[t] = ((d < 16) == (c < 64)) ? (s * src[(h * 16 + (d & 15)) * 64 + (c & 63)]) : 0.f;
 }
-__global__ void tmplVProj64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplVProj64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 128) return;
   int c = t >> 7, col = t & 127, h = col >> 5, d = col & 31;
   dst[t] = ((c < 64) == (d < 16)) ? src[(c & 63) * 64 + h * 16 + (d & 15)] : 0.f;
 }
-__global__ void tmplBias64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplBias64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 4) return;
   int c = t >> 2, h = t & 3;
   dst[t] = 0.5f * src[(c & 63) * 4 + h];
 }
-__global__ void tmplTrans1_64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplTrans1_64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 128 * 1024) return;
   int c = t >> 10, col = t & 1023, gv = col >> 9, i = col & 511;
@@ -1680,7 +1868,12 @@ __global__ void tmplTrans1_64K(const float* src, float* dst) {
   else if (c >= 64 && i >= 128 && i < 256) v = src[(c - 64) * 256 + gv * 128 + (i - 128)];
   dst[t] = v;
 }
-__global__ void tmplTrans2_64K(const float* src, float* dst) {
+#else
+;
+#endif
+__global__ void tmplTrans2_64K(const float* src, float* dst)
+#if LF_OWN(0)
+{
   int t = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 512 * 128) return;
   int i = t >> 7, c = t & 127;
@@ -1689,6 +1882,9 @@ __global__ void tmplTrans2_64K(const float* src, float* dst) {
   else if (i >= 128 && i < 256 && c >= 64) v = src[(i - 128) * 64 + (c - 64)];
   dst[t] = v;
 }
+#else
+;
+#endif
 inline bool ensureTemplateC128Weights(const std::string& P, int nb) {
   static LF_TLS std::set<std::string> built;
   static LF_TLS std::vector<float*> allocs;
@@ -2151,24 +2347,39 @@ void templateEmbedding(Trunk& t, float* out) {
 
 // ---------------------------------------------------------------- MSA stack
 template <class T>
-__global__ void biasRowsK(T* x, const float* b, size_t rows, int C) {
+__global__ void biasRowsK(T* x, const float* b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] = fromF<T>(toF(x[t]) + b[t % C]);
 }
+#else
+;
+#endif
 // lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction (af2 has its twin)
-__global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
+__global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
   out[t] = lt[((size_t)s * L + i) * O + c];
 }
-__global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n) {
+#else
+;
+#endif
+__global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) {
     __nv_fp8_e4m3 e(__half2float(km[t]) * sc);
     out[t] = *reinterpret_cast<const uint8_t*>(&e);
   }
 }
+#else
+;
+#endif
 // OPM_SHALLOW is defined in deep_msa_plan.h.
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
@@ -2185,7 +2396,9 @@ __global__ void opmOutW8K(const half* km, uint8_t* out, float sc, size_t n) {
 #define LF_OPM0_HOIST 1
 #endif
 template <class PT>
-__global__ void opm0ReplayK(float* pair, const float* __restrict__ u, size_t total4, unsigned* ovf) {
+__global__ void opm0ReplayK(float* pair, const float* __restrict__ u, size_t total4, unsigned* ovf)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= total4) return;
   const size_t at = t << 2;
@@ -2212,6 +2425,9 @@ __global__ void opm0ReplayK(float* pair, const float* __restrict__ u, size_t tot
     *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
   }
 }
+#else
+;
+#endif
 namespace opm0 {
 inline bool usable(const Trunk& t) {
   return LF_OPM0_HOIST && !t.drawn && !t.native && !t.mcOn && !sharded(t) && mg::WORLD == 1 && (t.C & 3) == 0 && !t.opm0NoRoom
@@ -2799,7 +3015,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
 // P = LN(P; eps 0.1, scale, offset) over its G*K*K; pair += P Wout + b. f32 throughout: the sum grows with
 // the alignment's depth before the norm.
 // A half warp reads one row of eight groups, two float4s per group.
-__global__ void groupMajor8K(const float4* L, const float4* R, const float* mask, float4* Lg, float4* Rg, size_t chunkRows, size_t rows) {
+__global__ void groupMajor8K(const float4* L, const float4* R, const float* mask, float4* Lg, float4* Rg, size_t chunkRows, size_t rows)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t row = t / 16;
   if (row >= chunkRows) return;
@@ -2809,9 +3027,14 @@ __global__ void groupMajor8K(const float4* L, const float4* R, const float* mask
   Lg[dst] = make_float4(l.x * m, l.y * m, l.z * m, l.w * m);
   Rg[dst] = make_float4(r.x * m, r.y * m, r.z * m, r.w * m);
 }
+#else
+;
+#endif
 // [S][n][G*K] * msaMask[S][n] -> [G][S][n][K] for both L and R in one pass
 __global__ void groupMajorDualK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K) {
+                                float* __restrict__ Lg, float* __restrict__ Rg, int S, int n, int G, int K)
+#if LF_OWN(0)
+{
   if ((K & 3) == 0) {
     int K4 = K >> 2;
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2839,8 +3062,13 @@ __global__ void groupMajorDualK(const float* __restrict__ L, const float* __rest
   Lg[t] = L[srcIdx] * m;
   Rg[t] = R[srcIdx] * m;
 }
+#else
+;
+#endif
 // Pg [G][(i,k)][(j,l)] (bi query rows) -> out [(i,j)][(g,k,l)]
-__global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G, int K) {
+__global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G, int K)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((K & 3) == 0) {
     int K4 = K >> 2;
@@ -2857,11 +3085,16 @@ __global__ void groupedPermuteK(const float* P, float* out, int bi, int n, int G
   int j = (int)(r % n); int i = (int)(r / n);
   out[t] = P[(size_t)g * ((size_t)bi * K * n * K) + (((size_t)i * K + k) * n + j) * K + l];
 }
+#else
+;
+#endif
 // Fused permute + LayerNorm for G in {8, 16}, K=8 (per = G*64): one warp per (i, j) pair row, M = G/2 float4s per lane
 template <int G, class OutT = float>
 __global__ void __launch_bounds__(256, G == 8 ? 6 : 4)
 groupedPermuteNormK(const float* __restrict__ P, OutT* __restrict__ out, int bi, int n,
-                    const float* __restrict__ scale, const float* __restrict__ offset, float eps) {
+                    const float* __restrict__ scale, const float* __restrict__ offset, float eps)
+#if LF_OWN(0)
+{
   constexpr int M = G >> 1, PER = G * 64, PER4 = PER >> 2;
   constexpr float INV_N = 1.f / (float)PER;
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -2915,8 +3148,13 @@ groupedPermuteNormK(const float* __restrict__ P, OutT* __restrict__ out, int bi,
     }
   }
 }
+#else
+;
+#endif
 // LayerNorm over rows of width C with a given epsilon, affine (a warp a row)
-__global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, const float* offset, float eps) {
+__global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, const float* offset, float eps)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= (size_t)rows) return;
@@ -2929,10 +3167,15 @@ __global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, con
   float inv = rsqrtf(v / C + eps);
   for (int c = lane; c < C; c += 32) xr[c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
+#else
+;
+#endif
 // groupMajorDualK for rows [s0, s0 + sc) of an S-row alignment: L, R hold just those rows, Lg, Rg the whole group-major
 // [g][s][i][k] (groupedOuterProduct's blocked form)
 __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
-                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
+                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)sc * n * G * K) return;
   int k = (int)(t % K); size_t r = t / K;
@@ -2943,6 +3186,9 @@ __global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __
   size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
   Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
 }
+#else
+;
+#endif
 // Even a deep MSA can end in a short chunk that favors the original kernels.
 inline bool deepMsaChunk(int msaDepth, size_t chunkPositions) {
   return msaDepth >= 1024 && chunkPositions >= (1u << 17);
@@ -3075,7 +3321,9 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre, bool fast16) {
 // logits[h][i][j] from [ij][h] (or head-major [h][i][j] when headMajor), key mask, softmax over j, in place
 template <class T = float>
 __global__ void msaWeightsK(const float* flat, const float* keyMask, float* w, int n, int heads, int rows = 0,
-                            bool headMajor = false, T* outT = nullptr, int ldw = 0) {
+                            bool headMajor = false, T* outT = nullptr, int ldw = 0)
+#if LF_OWN(0)
+{
   // rows: the query rows flat holds (a sharded pair's held rows; 0, all n)
   size_t rowId = blockIdx.x;
   if (blockDim.x == 32 && n <= 256) {
@@ -3166,17 +3414,27 @@ __global__ void msaWeightsK(const float* flat, const float* keyMask, float* w, i
     for (int j = threadIdx.x; j < n; j += blockDim.x) out[j] *= inv;
   }
 }
+#else
+;
+#endif
 // (a WARP a token, a lane every 32nd row: a thread a token walked the S rows one dependent load after another - 0.26 ms a
 // call with 7,721 rows, 4.2 ms of a Boltz-2 fold for n floats. The same maximum, so the same bits)
-__global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
+__global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n)
+#if LF_OWN(0)
+{
   const int j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31; if (j >= n) return;
   float m = 0; for (int s = lane; s < S; s += 32) m = fmaxf(m, msaMask[(size_t)s * n + j]);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
   if (lane == 0) keyMask[j] = m;
 }
+#else
+;
+#endif
 // One warp masks and packs eight 32-wide heads for one (sequence, token).
-__global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, int S, int n, int np) {
+__global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, int S, int n, int np)
+#if LF_OWN(0)
+{
   int j = blockIdx.x * 8 + threadIdx.x / 32, s = blockIdx.y, c = threadIdx.x % 32;
   uint4 val = make_uint4(0, 0, 0, 0);
   if (j < n) {
@@ -3185,8 +3443,13 @@ __global__ void msaMaskedHeads8K(const uint4* v, const float* mask, uint4* out, 
   }
   out[(((size_t)(c / 4) * np + j) * S + s) * 4 + c % 4] = val;
 }
+#else
+;
+#endif
 template <class T>
-__global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np) {
+__global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np)
+#if LF_OWN(0)
+{
   // (np >= n positions a head, the rows past n zero: the GEMM's K padded with the weights' rows)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * np * heads * d) return;
@@ -3194,12 +3457,17 @@ __global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d,
   int j = (int)(rest % np); int h = (int)(rest / np);
   out[t] = j < n ? v[((size_t)s * n + j) * heads * d + h * d + e] : fromF<T>(0.f);
 }
+#else
+;
+#endif
 // ...16 bytes a thread (d a multiple of 8, 16-bit T): a thread a head's 8 elements, the index decomposed once in 32 bits
 // (the element-wise form's 64-bit divides, several an element, held a T4 at ~4 ms a call where an A100 took 0.1): Colab
 // T4, boltz2 5CAJ with a 1,024-row alignment, the pair 34.6 -> 15.2 per thousand of the untouched kernels' time, the fold
 // -1.8%, byte-identical
 template <class T>
-__global__ void msaVToHeadsV(const T* v, T* out, int S, int n, int heads, int d, int np) {
+__global__ void msaVToHeadsV(const T* v, T* out, int S, int n, int heads, int d, int np)
+#if LF_OWN(0)
+{
   const unsigned d8 = (unsigned)d / 8, groups = (unsigned)S * np * heads * d8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= groups) return;
@@ -3212,9 +3480,14 @@ __global__ void msaVToHeadsV(const T* v, T* out, int S, int n, int heads, int d,
   if (j < (unsigned)n) val = *reinterpret_cast<const uint4*>(v + ((size_t)s * n + j) * heads * d + h * d + e8 * 8);
   *reinterpret_cast<uint4*>(out + (((size_t)h * np + j) * S + s) * d + e8 * 8) = val;
 }
+#else
+;
+#endif
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>
-__global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, int heads, int d) {
+__global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, int heads, int d)
+#if LF_OWN(0)
+{
   const unsigned Wd8 = (unsigned)heads * d / 8, d8 = (unsigned)d / 8;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (unsigned)S * n * Wd8) return;
@@ -3241,15 +3514,23 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
   }
   *reinterpret_cast<uint4*>(out + at) = r;
 }
+#else
+;
+#endif
 // o [h][i][s][e] -> [s][i][h*d+e], times sigmoid(gate)
 template <class T>
-__global__ void msaFromHeadsK(const T* o, const T* gate, T* out, int S, int n, int heads, int d) {
+__global__ void msaFromHeadsK(const T* o, const T* gate, T* out, int S, int n, int heads, int d)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * n * heads * d) return;
   int c = (int)(t % (heads * d)); size_t si = t / (heads * d); int i = (int)(si % n), s = (int)(si / n);
   int h = c / d, e = c % d;
   out[t] = fromF<T>(toF(o[(((size_t)h * n + i) * S + s) * d + e]) * (1.f / (1.f + expf(-toF(gate[t])))));
 }
+#else
+;
+#endif
 
 // the two above where they apply (16-bit, d a multiple of 8, a count 32 bits hold), else the element-wise forms
 template <class T>
@@ -3270,7 +3551,9 @@ inline void msaFromHeads(const T* o, const T* gate, T* out, int S, int n, int he
 // columns for them updated, then every rank's columns all-gathered (the MSA is replicated)
 // o [h][ii][s][e] (ni tokens from i0) -> [s][ii][h*d+e], times sigmoid(gate[s][i0 + ii])
 template <class T>
-__global__ void msaFromHeadsRowsK(const T* o, const T* gate, T* out, int S, int n, int i0, int ni, int heads, int d) {
+__global__ void msaFromHeadsRowsK(const T* o, const T* gate, T* out, int S, int n, int i0, int ni, int heads, int d)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int Wd = heads * d;
   if (t >= (size_t)S * ni * Wd) return;
@@ -3279,13 +3562,21 @@ __global__ void msaFromHeadsRowsK(const T* o, const T* gate, T* out, int S, int 
   out[t] = fromF<T>(toF(o[(((size_t)h * ni + ii) * S + s) * d + e]) *
                     (1.f / (1.f + expf(-toF(gate[((size_t)s * n + i0 + ii) * Wd + c])))));
 }
+#else
+;
+#endif
 // msa[s][i0 + ii] += x[s][ii]
-__global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, int ni, int Cm) {
+__global__ void addMsaColsK(float* msa, const float* x, int S, int n, int i0, int ni, int Cm)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * ni * Cm) return;
   int c = (int)(t % Cm); size_t si = t / Cm; int ii = (int)(si % ni), s = (int)(si / ni);
   msa[((size_t)s * n + i0 + ii) * Cm + c] += x[t];
 }
+#else
+;
+#endif
 #ifndef LF_PWAL
 #define LF_PWAL 1
 #endif
@@ -3899,10 +4190,15 @@ void msaBlock(Trunk& t, int k, bool last) {
 }
 
 // ---------------------------------------------------------------- pairformer single track
-__global__ void logitsLayoutK(const float* flat, float* out, size_t pairs, int heads) {
+__global__ void logitsLayoutK(const float* flat, float* out, size_t pairs, int heads)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < pairs * heads) out[t] = flat[(t % pairs) * heads + t / pairs];
 }
+#else
+;
+#endif
 
 template <class T, int MAX_K = 8>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -3912,7 +4208,9 @@ __global__ void __launch_bounds__(256, MAX_K <= 4 ? 8 : MAX_K <= 8 ? 6 : 4)
 #endif
 singleSoftmaxWarpK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                    const float* __restrict__ seqMask, T* __restrict__ P,
-                   size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0) {
+                   size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0)
+#if LF_OWN(0)
+{
   if (!ld) ld = n;
   size_t rowId = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   if (rowId >= totalRows) return;
@@ -3946,12 +4244,17 @@ singleSoftmaxWarpK(const float* __restrict__ logits, const float* __restrict__ p
     if (j < ld) Pr[j] = fromF<T>(rv[k] * inv);
   }
 }
+#else
+;
+#endif
 
 template <class T, int K = 0>
 __global__ void __launch_bounds__(128, 16)
 singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                const float* __restrict__ seqMask, T* __restrict__ P,
-               int n, float scale, int ld = 0, size_t plStride = 0) {
+               int n, float scale, int ld = 0, size_t plStride = 0)
+#if LF_OWN(3)
+{
   // ld: the logits' and P's row stride (0: n), P's columns from n to ld written zero
   if (!ld) ld = n;
   size_t rowId = blockIdx.x;
@@ -4035,6 +4338,9 @@ singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairL
       P[rowId * ld + j] = j < n ? fromF<T>(expf(__ldg(L + j) * scale + __ldg(B + j) + 1e9f * (__ldg(seqMask + j) - 1.f) - mx) * inv) : fromF<T>(0.f);
   }
 }
+#else
+;
+#endif
 template <class T>
 inline void launchSingleSoftmax(const float* logits, const float* pairLogits, const float* seqMask, T* P,
                                 size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0) {
@@ -4067,7 +4373,9 @@ inline void launchSingleSoftmax(const float* logits, const float* pairLogits, co
     singleSoftmaxK<T><<<(unsigned)totalRows, 128, (n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(logits, pairLogits, seqMask, P, n, scale, ld, plStride);
 }
 template <class T>
-__global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {
+__global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0)
+#if LF_OWN(0)
+{
   if constexpr (std::is_same_v<T, half>) {
     if ((Wd & 7) == 0) {
       const unsigned Wd8 = (unsigned)Wd >> 3, nq = (unsigned)n * Wd8;
@@ -4095,9 +4403,14 @@ __global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {
   size_t i = t / Wd; int c = (int)(t % Wd);
   qkvg[i * 4 * Wd + c] = fromF<T>(toF(qkvg[i * 4 * Wd + c]) + b[c]);
 }
+#else
+;
+#endif
 #include "stattn.cuh"
 template <class T>
-__global__ void gateK(T* o, const T* qkvg, int n, int Wd, float gateBias = 0.f) {
+__global__ void gateK(T* o, const T* qkvg, int n, int Wd, float gateBias = 0.f)
+#if LF_OWN(0)
+{
   if constexpr (std::is_same_v<T, half>) {
     if ((Wd & 7) == 0) {
       const unsigned Wd8 = (unsigned)Wd >> 3, idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4121,6 +4434,9 @@ __global__ void gateK(T* o, const T* qkvg, int n, int Wd, float gateBias = 0.f) 
   size_t i = t / Wd; int c = (int)(t % Wd);
   o[t] = fromF<T>(toF(o[t]) * sigm(toF(qkvg[i * 4 * Wd + 3 * Wd + c]) + gateBias));
 }
+#else
+;
+#endif
 // (opus 9c2805c: the single track's attention in one kernel - query bias, Q K^T, pair logits + mask, online softmax, P V and gate.
 // A block is one head's 16 queries; warps split 64-key tiles with K/V resident in SMEM, ldmatrix.x2.trans for V, SMEM warp merge. AF3_ST_FUSED=0 off)
 __device__ __forceinline__ void stMma(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -4141,7 +4457,9 @@ __device__ __forceinline__ uint32_t stPack(float a, float b) {
 template <int D, bool STREAM_KV = false>
 __global__ void __launch_bounds__(STREAM_KV ? 128 : 256, STREAM_KV ? 5 : 1) singleAttnFusedK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
-    int n, int heads, float scale, float gateBias) {
+    int n, int heads, float scale, float gateBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D;
   const int Wd = heads * D, ld = 4 * Wd, h = blockIdx.y, NW = blockDim.x >> 5;
@@ -4281,6 +4599,9 @@ __global__ void __launch_bounds__(STREAM_KV ? 128 : 256, STREAM_KV ? 5 : 1) sing
   }
 #endif
 }
+#else
+;
+#endif
 // Persistent QG=3/4 (4 warps/group) + cp.async K/V + optional cp.async BPF single-track attention
 // (WARP C113 + ASTRA 4-warp/group QG3/4, 100% byte-exact with streamKV's 4-warp reduction order!):
 // Keeps each CTA on a contiguous head run (112 CTAs on 114 SMs = 7 CTAs/head, zero cross-head K/V refills),
@@ -4288,7 +4609,9 @@ __global__ void __launch_bounds__(STREAM_KV ? 128 : 256, STREAM_KV ? 5 : 1) sing
 template <int D, int QG = 4, bool BPF = true>
 __global__ void __launch_bounds__(128 * QG) singleAttnFusedPersK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, size_t plHead, const float* __restrict__ seqMask, half* __restrict__ o,
-    int n, int heads, float scale, float gateBias) {
+    int n, int heads, float scale, float gateBias)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D, NWK = 4, NW = NWK * QG;
   const int Wd = heads * D, ld = 4 * Wd;
@@ -4484,8 +4807,13 @@ __global__ void __launch_bounds__(128 * QG) singleAttnFusedPersK(const half* __r
   }
 #endif
 }
+#else
+;
+#endif
 // OpenDDE's refiner and confidence blocks add one precomputed [i][j] bias to every head's logits
-__global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int heads) {
+__global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int heads)
+#if LF_OWN(0)
+{
   size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((pairs & 3) == 0) {
     size_t p4 = pairs >> 2;
@@ -4504,6 +4832,9 @@ __global__ void addBiasHeadsK(float* pl, const float* bias, size_t pairs, int he
     for (int h = 0; h < heads; ++h) pl[(size_t)h * pairs + p] += b;
   }
 }
+#else
+;
+#endif
 inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const float* seqMask) {
   static const int env = 1;
   static const bool lnhOn = true;
@@ -5134,15 +5465,25 @@ void pairformerBlock(Trunk& t, int k
 // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
 // - not added, the output IS the new pair - in row chunks, at the pair's storage (bf16 under t.p16) on both sides
 template <class PT, class T>
-__global__ void pairRowsToK(const float* pair, size_t at, T* out, size_t n) {
+__global__ void pairRowsToK(const float* pair, size_t at, T* out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = fromF<T>(pairLd<PT>(pair, at + i));
 }
+#else
+;
+#endif
 template <class PT>
-__global__ void pairRowsFromK(const float* x, float* pair, size_t at, size_t n) {
+__global__ void pairRowsFromK(const float* x, float* pair, size_t at, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) pairSt<PT>(pair, at + i, x[i]);
 }
+#else
+;
+#endif
 template <class T>
 inline void pairWidthLinear(const float* src, float* dst, bool p16, size_t rows, int in, int out, const std::string& w) {
   if constexpr (std::is_same_v<T, float>) if (!p16) { linear<float, float>(src, dst, rows, in, out, w); return; }
@@ -5160,10 +5501,15 @@ inline void pairWidthLinear(const float* src, float* dst, bool p16, size_t rows,
 // ---------------------------------------------------------------- distogram
 // the half logits of `rows` pair rows: one linear (+ a trained bias: OpenDDE, boltz2, ...), or chai-1's MLP head
 // (LN, gelu(z W1 + b1), then W2 + b2; sokrypton/chai-lab@dgram), in row chunks
-__global__ void biasGeluRowsK(float* y, const float* b, size_t rows, int C) {
+__global__ void biasGeluRowsK(float* y, const float* b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) { float v = y[t] + b[t % C]; y[t] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
 }
+#else
+;
+#endif
 inline void distogramHalf(const float* pair, float* half_, size_t rows, int C, int bins) {
   const std::string D = "trunk.distogram.";
   if (hasW(D + "hidden")) {
@@ -5208,7 +5554,9 @@ inline void distogram(Trunk& t, float* logits) {
 // P(distance under the pair's contact threshold): the softmax mass of the first contactBins[ij]
 // bins (shared/af3/featurise/contact-classes.js), masked
 __global__ void contactProbsK(const float* logits, const int* contactBins, const float* pairMask, float* out,
-                              size_t pairs, int bins) {
+                              size_t pairs, int bins)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= pairs) return;
   const float* l = logits + ij * bins;
@@ -5218,10 +5566,15 @@ __global__ void contactProbsK(const float* logits, const int* contactBins, const
   for (int b = 0; b < bins; ++b) { float p = expf(l[b] - mx); total += p; if (b < contactBins[ij]) contact += p; }
   out[ij] = pairMask[ij] * contact / total;
 }
+#else
+;
+#endif
 // --recycle-tolerance: the RMS change of the distance each pair's distogram predicts, the page's criterion
 // (shared/af3/feature-convergence.js, expectedDistances and distanceChange): the expectation over the bin centres - the
 // open first and last bins at their breaks - written over `prev`, the squared change summed into acc
-__global__ void distogramChangeK(const float* logits, float* prev, double* acc, size_t pairs, int bins, bool first) {
+__global__ void distogramChangeK(const float* logits, float* prev, double* acc, size_t pairs, int bins, bool first)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   float sq = 0.f;
   if (ij < pairs) {
@@ -5242,6 +5595,9 @@ __global__ void distogramChangeK(const float* logits, float* prev, double* acc, 
   for (int o = 16; o; o >>= 1) sq += __shfl_xor_sync(~0u, sq, o);
   if ((threadIdx.x & 31) == 0 && sq > 0.f) atomicAdd(acc, (double)sq);
 }
+#else
+;
+#endif
 // this pass's change in angstroms (pass 0: none, -1), the pair's distogram computed again
 inline double distogramChange(Trunk& t, int pass) {
   int bins = (int)M.meta("trunk.distogram.bins");
@@ -5271,11 +5627,16 @@ inline float contactAngstroms(int a, int b) {
   static const float BY_KIND[3][3] = {{9, 7, 10}, {7, 5, 7}, {10, 7, 8}};   // [nucleic, ligand, protein]^2
   return BY_KIND[ka][kb];
 }
-__global__ void contactBinsK(const int* classes, const int* table, int* out, int n) {
+__global__ void contactBinsK(const int* classes, const int* table, int* out, int n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n) return;
   out[t] = table[classes[t / n] * CONTACT_CLASSES + classes[t % n]];
 }
+#else
+;
+#endif
 inline const int* contactBinsDevice(int n, int bins) {
   // AF3's distogram breaks (shared/af3/trunk/distogram-bins.js binEdges), as float32, for `bins` bins
   // (OpenDDE's run from 2.25 to 25.75 A: opendde/config/model_base.py)
@@ -5315,7 +5676,9 @@ distogramContactFused64K(const float* __restrict__ pair,
                          const int* __restrict__ contactBins,
                          const float* __restrict__ pairMask,
                          float* __restrict__ out,
-                         int n) {
+                         int n)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int W_STRIDE = 132;
   constexpr int X_STRIDE = 36;
@@ -5456,6 +5819,9 @@ distogramContactFused64K(const float* __restrict__ pair,
   (void)pair; (void)W; (void)bias; (void)symScale; (void)contactBins; (void)pairMask; (void)out; (void)n;
 #endif
 }
+#else
+;
+#endif
 template <class PT>
 inline bool launchContact64(const Trunk& t, const float* w, const float* bias, const int* contactBins,
                             float* out, int tiles) {

@@ -10,6 +10,7 @@
 // the update's relRMS from a float64 reference the same 2.1e-2 (the bf16 pair's rounding). The staged rows' 16-byte pieces are swizzled
 // by the row: laid 256 B apart unswizzled, a quad's eight rows shared a bank and the residual cost 0.025 ms of the 512^2 call.
 #pragma once
+#include "kshard.h"
 #include "tr90_ptx.cuh"
 
 namespace tr90 {
@@ -59,7 +60,9 @@ TR90_DEVI void chain(float (&acc)[32], uint64_t da, uint64_t db) {
 // MODE 2: AlphaFold 2's transition - ONE up-projection of I columns, a bias and a ReLU where the others have a's SiLU times b, and
 // a bias on the way out (p.b1 [I], p.b2 [C], read where they lie)
 template <int MODE, bool F32 = false>
-__global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Params p)
+#if LF_OWN(2)
+{
 #if LF_TR90
   constexpr bool W8 = MODE == 1, RELU = MODE == 2;
   constexpr int R_B = F32 ? BM * C * 4 : X_B;
@@ -440,12 +443,17 @@ __global__ void __launch_bounds__(NTHR, 1) trans90K(const __grid_constant__ Para
   if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // C = 64, I = 256 f32 rows (AF3/Boltz-2/Chai-1 MSA transition): all 96 KB of weights (W1a 32 KB + W1b 32 KB + W2 32 KB)
 // fit resident in shared memory, loaded once by TMA before the persistent loop; NW compute warpgroups (2 or 3),
 // double-buffered sR overlaps each tile's TMA store with the next tile's LayerNorm and wgmma.
 template <int NW = 2>
-__global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TR90
   constexpr int BM64 = NW * 64;
   constexpr uint32_t SLAB_B = (uint32_t)(NW * 8192);
@@ -604,6 +612,9 @@ __global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant
   if (wiw == 0 && lane == 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 
 // (opus) MSA attention's gated output projection + residual, then the MSA transition, one kernel (msaOutTrans64K): a warpgroup's tile
 // is 64 alignment rows s of ONE token i - oh [h][i][s][8] is s-contiguous there - so the f32 msa rows between the two (68 MB at 261
@@ -640,7 +651,9 @@ TR90_DEVI void pf3(const CUtensorMap* m, int c0, int c1, int c2) {
 // with nb as it was, no selects)
 TR90_DEVI uint32_t motP(uint32_t r) { return MOT_BANK == 2 ? ((r & ~5u) | ((r & 1u) << 2) | ((r & 4u) >> 2)) : r; }
 template <int NW>
-__global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_constant__ MotP p) {
+__global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_constant__ MotP p)
+#if LF_OWN(0)
+{
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u);
@@ -855,6 +868,9 @@ __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_const
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 // msa (f32 [S][n][64]) += oh sigmoid(gate) Wout, then the MSA transition on it - in place, one kernel. False where it does not run.
 inline bool runMsaOutTrans64(const half* oh, const half* gate, const half* Wout, float* msa, int S, int n,
                              const float* lnScale, const float* lnOffset, const half* W1, const half* W2) {
@@ -902,13 +918,18 @@ inline bool use(bool pair16, size_t rows, int Cin, int Iin) {
 }
 // W1 for the e4m3 up-projection: [I / 64 slices][64 a rows, then their 64 b rows][C (k)], at the largest power-of-two scale that keeps
 // it in range - made once a weight
-__global__ void packW1e4K(const half* __restrict__ w1t, uint8_t* __restrict__ out, float scale) {      // w1t: K-major [2I][C]
+__global__ void packW1e4K(const half* __restrict__ w1t, uint8_t* __restrict__ out, float scale)
+#if LF_OWN(0)
+{      // w1t: K-major [2I][C]
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 2 * I * C) return;
   const int k = e % C, r = (e / C) % 128, j = e / (C * 128);
   const __nv_fp8_e4m3 v(__half2float(w1t[(size_t)(r < 64 ? j * 64 + r : I + j * 64 + (r - 64)) * C + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 inline std::pair<const uint8_t*, float> w1e4(const half* W1) {
   static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> made;
   static LF_TLS bool hooked = false;

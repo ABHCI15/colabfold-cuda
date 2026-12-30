@@ -6,6 +6,7 @@
 // webgpu/af3/confidence/opendde-confidence.js. The layout, the structural batch (sbatch.*) and the
 // pair features come from the exporter, which runs the page's own structural-tokens.js.
 #pragma once
+#include "kshard.h"
 #include "confidence.cuh"
 
 constexpr int DDE_ROLES = 7;
@@ -69,35 +70,57 @@ struct Structural {
 
 // targetFeat[parent] + role embedding (the expander's s_inputs), or the parent's single
 __global__ void gatherParentK(const float* src, const int* parent, const int* role, const float* roleEmb, float* out,
-                              int n, int C) {
+                              int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * C) return;
   int i = (int)(t / C), c = (int)(t % C);
   out[t] = src[(size_t)parent[i] * C + c] + (roleEmb ? roleEmb[(size_t)role[i] * C + c] : 0.f);
 }
-__global__ void siluK(float* x, size_t n) {
+#else
+;
+#endif
+__global__ void siluK(float* x, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) { float v = x[i]; x[i] = v / (1.f + expf(-v)); }
 }
+#else
+;
+#endif
 // out = a + b + roleEmb[role]
 __global__ void singleStructK(float* out, const float* a, const float* b, const int* role, const float* roleEmb,
-                              int n, int C) {
+                              int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * C) return;
   int i = (int)(t / C), c = (int)(t % C);
   out[t] = a[t] + b[t] + roleEmb[(size_t)role[i] * C + c];
 }
+#else
+;
+#endif
 // where each structural pair stands once they are sorted by the matrix their two roles name, in order within one: the pairs of roles
 // (u, v) are u's tokens by v's tokens, so a pair's place is its matrix's first + (i's rank among u's) * (how many v's) + j's rank among v's
-__global__ void pairOrderK(int* order, const int* role, const int* rank, const int* count, const int* start, int n) {
+__global__ void pairOrderK(int* order, const int* role, const int* rank, const int* count, const int* start, int n)
+#if LF_OWN(0)
+{
   const size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   const int i = (int)(ij / n), j = (int)(ij % n), u = role[i], v = role[j];
   order[(size_t)start[u * DDE_ROLES + v] + (size_t)rank[i] * count[v] + rank[j]] = (int)ij;
 }
+#else
+;
+#endif
 // the residue pair under each structural pair, in matrix-group order
 __global__ void gatherPairSortedK(const float* pair, const int* order, const int* parent, float* out, int n, int nRes,
-                                  int C, size_t rows) {       // (rows: of `order`, from its pointer - a chunk of it)
+                                  int C, size_t rows)
+#if LF_OWN(0)
+{       // (rows: of `order`, from its pointer - a chunk of it)
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= rows * c4) return;
@@ -112,12 +135,17 @@ __global__ void gatherPairSortedK(const float* pair, const int* order, const int
   int ij = order[r], i = ij / n, j = ij % n;
   out[t] = pair[((size_t)parent[i] * nRes + parent[j]) * C + c];
 }
+#else
+;
+#endif
 // pair[ij] = gathered + projected + the five boolean-feature embeddings (the false row counts)
 template <class PT>
 __global__ void scatterPairK(PT* pair, const float* gathered, const float* projected, const int* order,
                              const int* sameParent, const int* twin, const int* prev, const int* next, const int* type,
                              const float* eSame, const float* eTwin, const float* ePrev, const float* eNext,
-                             const float* eType, int n, int C, size_t rows) {
+                             const float* eType, int n, int C, size_t rows)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= rows * c4) return;
@@ -148,20 +176,30 @@ __global__ void scatterPairK(PT* pair, const float* gathered, const float* proje
   pair[(size_t)ij * C + c] = (PT)(gathered[t] + projected[t] + eSame[sameParent[ij] * C + c] + eTwin[twin[ij] * C + c]
                                 + ePrev[prev[ij] * C + c] + eNext[next[ij] * C + c] + eType[type[ij] * C + c]);
 }
+#else
+;
+#endif
 __global__ void attentionBiasK(float* bias, const int* sameParent, const int* twin, const int* prev, const int* next,
                                const int* type, const float* bSame, const float* bTwin, const float* bPrev,
-                               const float* bNext, const float* bType, size_t pairs) {
+                               const float* bNext, const float* bType, size_t pairs)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= pairs) return;
   bias[ij] = bSame[0] * sameParent[ij] + bTwin[0] * twin[ij] + bPrev[0] * prev[ij] + bNext[0] * next[ij]
            + bType[type[ij]];
 }
+#else
+;
+#endif
 
 #if LF_STRUCTURAL_FAST && !LF_PAIR_FP16
 template <class SrcPT>
 __global__ void gatherRoleBlockK(const float* __restrict__ pair, const int* __restrict__ toks,
                                  const int* __restrict__ parent, P16* __restrict__ out,
-                                 int startA, int startB, int nB, size_t off, int nRes, int C, size_t cnt) {
+                                 int startA, int startB, int nB, size_t off, int nRes, int C, size_t cnt)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     const size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= cnt * c4) return;
@@ -191,6 +229,9 @@ __global__ void gatherRoleBlockK(const float* __restrict__ pair, const int* __re
   const size_t srcOff = ((size_t)parent[i] * (size_t)nRes + (size_t)parent[j]) * (size_t)C + (size_t)c;
   out[t] = f1p(pairLd<SrcPT>(pair, srcOff));
 }
+#else
+;
+#endif
 
 // (x + x W: the product in f32 and x added to it here. W + I in 16 bits would round the diagonal to 2^-8, and a 16-bit
 // product what is left where the two nearly cancel)
@@ -201,7 +242,9 @@ __global__ void scatterRoleBlockK(P16* __restrict__ pair, const P16* __restrict_
                                   const int* __restrict__ type,
                                   const float* __restrict__ eSame, const float* __restrict__ eTwin,
                                   const float* __restrict__ ePrev, const float* __restrict__ eNext,
-                                  const float* __restrict__ eType, int n, int C, size_t cnt) {
+                                  const float* __restrict__ eType, int n, int C, size_t cnt)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     const size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= cnt * c4) return;
@@ -238,6 +281,9 @@ __global__ void scatterRoleBlockK(P16* __restrict__ pair, const P16* __restrict_
       + eTwin[(size_t)twin[ij] * C + c] + ePrev[(size_t)prev[ij] * C + c]
       + eNext[(size_t)next[ij] * C + c] + eType[(size_t)type[ij] * C + c]);
 }
+#else
+;
+#endif
 
 #endif
 
@@ -508,7 +554,9 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
 // ---------------------------------------------------------------- OpenDDE's confidence head
 // pair + s1[j] + s2[i] + the distance's bin embedding (3.25 A up, 1.25 A bins, the last open) +
 // the raw distance's projection, off the per-token coordinates the sampler produced
-__global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, int n, int bins) {
+__global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, int n, int bins)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
@@ -521,6 +569,9 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
   distOut[ij] = distance;
   binOut[ij] = bin;
 }
+#else
+;
+#endif
 // Enable BF16 (PAIR16) OpenDDE confidence pairformer by default on bf16Tensor() GPUs (sm_80..sm_120a;
 // verified 0.000 A CA/Lig RMSD, pLDDT +/-0.01, pTM/ipTM +/-0.000, LF_SCRATCH_PROOF=2 PASS on A100 & A30).
 // Compile with -DLF_DDE_CONF_P16=0 to restore FP32 ddeConfidence pair.
@@ -531,7 +582,9 @@ template <class SrcT, class DstT>
 __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
                                  const float* __restrict__ s1, const float* __restrict__ s2,
                                  const float* __restrict__ distIn, const int* __restrict__ binIn,
-                                 const float* __restrict__ Wd, const float* __restrict__ Wraw, int n, int C) {
+                                 const float* __restrict__ Wd, const float* __restrict__ Wraw, int n, int C)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= (size_t)n * n * c4) return;
@@ -557,8 +610,13 @@ __global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
           + (bin >= 0 ? Wd[(size_t)bin * C + c] : 0.f) + distance * Wraw[c];
   pairSt<DstT>(dstPair, t, v);
 }
+#else
+;
+#endif
 __global__ void ddePairInitK(float* pair, const float* s1, const float* s2, const float* distIn, const int* binIn,
-                             const float* Wd, const float* Wraw, int n, int C) {
+                             const float* Wd, const float* Wraw, int n, int C)
+#if LF_OWN(0)
+{
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= (size_t)n * n * c4) return;
@@ -583,13 +641,21 @@ __global__ void ddePairInitK(float* pair, const float* s1, const float* s2, cons
   pair[t] += s1[(size_t)j * C + c] + s2[(size_t)i * C + c] + (bin >= 0 ? Wd[(size_t)bin * C + c] : 0.f)
            + distance * Wraw[c];
 }
+#else
+;
+#endif
 // plddt_weight [slot][c][bin] -> [c][slot * bins + bin], so one GEMM gives every slot's logits
-__global__ void slotMajorK(const float* w, float* out, int slots, int C, int bins) {
+__global__ void slotMajorK(const float* w, float* out, int slots, int C, int bins)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)slots * C * bins) return;
   int b = (int)(t % bins); size_t r = t / bins; int c = (int)(r % C), slot = (int)(r / C);
   out[(size_t)c * slots * bins + slot * bins + b] = w[t];
 }
+#else
+;
+#endif
 // tokens' coordinates, refined pair and single, s_inputs: all on the structural tokens.
 // Returns pLDDT per structural atom slot, PAE/PDE per structural pair, and the per-pair TM terms: the global one (d0
 // from `tmTokens`, the residue count pTM is reported over) and AF3's interface one (tmChainK: d0 from the residue

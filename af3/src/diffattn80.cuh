@@ -17,6 +17,7 @@
 // Runtime gate: bf16Kernels() && cc >= 80 && cc < 89 (strictly Ampere; Ada/Hopper/Blackwell/Turing take their existing paths byte-identically).
 // Compile-time kill switch: -DLF_DIFF_ATTN80=0 restores the verbatim flashGridHalf<48> / flashGrid2R<48> path.
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_DIFF_ATTN80
 #define LF_DIFF_ATTN80 1
@@ -269,7 +270,9 @@ __host__ __device__ constexpr size_t smem48(int MT, bool KV2B1) {
 template <int MT, bool KV2B1, int LAST = 48>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48(MT, KV2B1)))
 diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
-            half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias) {
+            half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 48, BK = 48, BQ = 64 * MT;
   constexpr uint32_t KV_BYTES = 9216u;
@@ -565,6 +568,9 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF_ATTN80_BK32
 __host__ __device__ constexpr size_t smem32(int MT) {
@@ -769,7 +775,9 @@ template <int MT, bool DO_SKIP>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 6 : 4, smem32(MT)))
 diffAttn32K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias,
-            float skipTau, unsigned* __restrict__ ovf) {
+            float skipTau, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ = 64 * MT;
   constexpr uint32_t KA_BYTES = 2048u, K_BYTES = 3072u, KV_BYTES = 6144u;
@@ -1037,13 +1045,18 @@ diffAttn32K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Peeled BK=32 Cross-(Head, Sample) Wave-Packed Pure-16bit Kernel (n >= 65 so a CTA spans <= 2 units)
 template <bool KV2B1, bool DO_SKIP>
 __global__ void __launch_bounds__(128, fitBlocks(KV2B1 ? 3 : 4, smem32Pack(KV2B1)))
 diffAttn32PackK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                 half* __restrict__ out, int n, int heads, int rows, float scale, const float* __restrict__ qBias,
-                float skipTau, unsigned* __restrict__ ovf) {
+                float skipTau, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ_W = 32;
   constexpr uint32_t KA_BYTES = 2048u, K_BYTES = 3072u, KV_BYTES = 6144u;
@@ -1361,6 +1374,9 @@ diffAttn32PackK(const half* __restrict__ qkvg, const half* __restrict__ bias, in
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 struct Bk32AttrState {
   int k1 = 0, k2 = 0, p2s = 0, pkv = 0;  // 0=unchecked, 1=ready (ptxVersion in [80,89)), -1=unavailable
@@ -1413,7 +1429,9 @@ __host__ __device__ constexpr size_t smem48Bias8(int MT) {
 __global__ void __launch_bounds__(128)
 quantBiasHalfToI8Perm16K(const half* __restrict__ biasHalf, int stride16,
                          int8_t* __restrict__ biasI8, half* __restrict__ biasSc, int stride8,
-                         int n, int heads) {
+                         int n, int heads)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
   const int row = (int)blockIdx.x * 4 + warp;
@@ -1486,11 +1504,16 @@ quantBiasHalfToI8Perm16K(const half* __restrict__ biasHalf, int stride16,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int MT>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48Bias8(MT)))
 diffAttn48Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
-                 int stride8, half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias) {
+                 int stride8, half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 48, BQ = 64 * MT;
   constexpr uint32_t KV_BYTES  = 9216u;
@@ -1756,6 +1779,9 @@ diffAttn48Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF_ATTN80_BK32
 __host__ __device__ constexpr size_t smem32Bias8(int MT) {
@@ -1770,7 +1796,9 @@ template <int MT, bool DO_SKIP>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 6 : 4, smem32Bias8(MT)))
 diffAttn32Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
                  int stride8, half* __restrict__ out, int n, int heads, int nq, float scale,
-                 const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf) {
+                 const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ = 64 * MT;
   constexpr uint32_t KA_BYTES = 2048u, K_BYTES = 3072u, KV_BYTES = 6144u;
@@ -2051,13 +2079,18 @@ diffAttn32Bias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Peeled BK=32 Wave-Packed Fused int8 perm16 pairBias (32.0 KB Full2S -> 4c/16w sm_80, 1 BAR/tile)
 template <bool DO_SKIP>
 __global__ void __launch_bounds__(128, fitBlocks(4, smem32PackBias8()))
 diffAttn32PackBias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ biasI8, const half* __restrict__ biasSc,
                      int stride8, half* __restrict__ out, int n, int heads, int rows, float scale,
-                     const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf) {
+                     const float* __restrict__ qBias, float skipTau, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 48, BK = 32, BQ_W = 32;
   constexpr uint32_t KA_BYTES = 2048u, K_BYTES = 3072u, KV_BYTES = 6144u;
@@ -2365,6 +2398,9 @@ diffAttn32PackBias8K(const half* __restrict__ qkvg, const int8_t* __restrict__ b
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline int& bias8Bk32Ready() {
   static LF_TLS int st = 0;  // 0=unchecked, 1=ready, -1=unavailable

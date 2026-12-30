@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
@@ -9,10 +10,12 @@ constexpr int cdistThreshold = 25;
 // [-2*x, |x|^2, 1] by [x, 1, |x|^2]^T. Cancellation can move a pair across
 // an open bin boundary, and leave a nonzero diagonal. Keep the reduction order
 // for three coordinates and prevent --use_fast_math from fusing the squares.
-__device__ float rnaNorm2(float x, float y, float z) {
+inline __device__ float rnaNorm2(float x, float y, float z) {
   return __fadd_rn(__fadd_rn(__fmul_rn(x, x), __fmul_rn(z, z)), __fmul_rn(y, y));
 }
-__global__ void rnaCdistRowsK(float* a, float* b, const float* xyz, int n) {
+__global__ void rnaCdistRowsK(float* a, float* b, const float* xyz, int n)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const float* p = xyz + 3 * i;
@@ -20,7 +23,12 @@ __global__ void rnaCdistRowsK(float* a, float* b, const float* xyz, int n) {
   for (int k = 0; k < 3; ++k) { a[5 * i + k] = -2.f * p[k]; b[5 * i + k] = p[k]; }
   a[5 * i + 3] = norm; a[5 * i + 4] = 1.f; b[5 * i + 3] = 1.f; b[5 * i + 4] = norm;
 }
-__global__ void rnaCdistBinsK(float* dist, float* bin, const float* xyz, const float* mask, int n, int bins) {
+#else
+;
+#endif
+__global__ void rnaCdistBinsK(float* dist, float* bin, const float* xyz, const float* mask, int n, int bins)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
@@ -36,6 +44,9 @@ __global__ void rnaCdistBinsK(float* dist, float* bin, const float* xyz, const f
   }
   dist[ij] = d; bin[ij] = code;
 }
+#else
+;
+#endif
 
 // One slot. The caller supplies 10*n floats for the two row matrices,
 // two n*n outputs and a handle already bound to stream.

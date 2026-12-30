@@ -13,6 +13,7 @@
 //
 // Opt-out: -DLF_TRANS128_I8_SM80=0 restores the 16-bit fusedTransitionK<128> path bit-for-bit.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -191,7 +192,9 @@ template <> __device__ __forceinline__ float4 t128_ld4<float>(const float* p, si
 
 // Pack W1 [128, 2*I] (cols 0..I-1 = W1a gate, cols I..2*I-1 = W1b value) into interleaved [nt=0..3][Wa 8, Wb 8][128 k]
 // stages (2 stages per NC=64 macro-chunk) with per-column invWa (with 0.5x folded in) and invWb appended.
-__global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__ out, int I) {
+__global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__ out, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int gCol = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
@@ -223,11 +226,16 @@ __global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__
   (void)W1; (void)out; (void)I;
 #endif
 }
+#else
+;
+#endif
 
 // Pack W2 [I, 128] into per-macro-chunk [128 c_phys][64 k_phys] int8 stages with offline nperm32 on output
 // columns (contiguous 8-col direct uint4 epilogue) and kperm32 on K (direct m16n8k32 A-fragment packing),
 // plus a 512 B per-column invW2[128] tail.
-__global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__ out, int I) {
+__global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__ out, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int cPhys = (int)blockIdx.x;
   const int cLog = t128_nperm32(cPhys);
@@ -264,6 +272,9 @@ __global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__
   (void)W2; (void)out; (void)I;
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Fused C=128 Pair Transition Kernel (Ampere sm_80..sm_88 INT8 IMMA, 0 spills)
@@ -271,7 +282,9 @@ __global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__
 template <class PT>
 __global__ void __launch_bounds__(256, 2)
 trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-            const unsigned char* __restrict__ Wq, size_t rows, int I) {
+            const unsigned char* __restrict__ Wq, size_t rows, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = (uint32_t)__cvta_generic_to_shared(smem);
@@ -557,6 +570,9 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
   (void)x; (void)lnScale; (void)lnOffset; (void)Wq; (void)rows; (void)I;
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_TRANS128_80_STANDALONE
 

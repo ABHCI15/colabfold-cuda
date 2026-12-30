@@ -3,6 +3,7 @@
 // FP16 sums. WARP's tok90_{7wg600,5s3q,6wg2q}_pv8tK (opus-55-opt-h100, 9c4de55c) with its launch rules; its unit is tokw8_tu.cu.
 // Hopper, 128 SMs or more, --fp8 --approx: LF_TOKW8, diffusion.cuh. Five samples, sixteen heads of 48.
 #pragma once
+#include "kshard.h"
 // Precision control. Leave P on the original byte grid and widen it for f16 PV.
 // Define across the diffusion, projection and attention translation units.
 #ifndef LF_TOKW8_V16
@@ -260,7 +261,9 @@ static_assert(Lay7WgVT::BYTES <= 232448, "Lay7WgVT smem");
 #define LF_TOKW8_NEXT7 0
 #endif
 template <bool E8, int LAST_W, bool QK8 = false, bool PV8_E5 = false>
-__global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay7WgVT;
   constexpr int NST = L::NST;
@@ -706,6 +709,9 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   }
 #endif
 }
+#else
+;
+#endif
 
 // ---- Gemini + ChatGPT #348 ALL-SS 5s3q_pv8tK (8a L=1400, QT==22, 128 CTAs = 1 FULL WAVE, -43.3% staged bytes!) ----
 // Layout: 4 rolling SW128 bias slots (32 KiB) + 2 x 48 KiB KV+VT slots (96 KiB, 1024-aligned!) + 15 SS Q tiles (90 KiB) = 218 KiB <= 227 KiB!
@@ -737,7 +743,9 @@ static_assert(Lay5s3qVT<true>::BYTES <= 232448, "Lay5s3qVT<true> smem");
 #define LF_TOKW8_NEXT5 0
 #endif
 template <bool E8, int LAST_W, bool W4 = false, bool QK8 = false, bool PV8_E5 = false>
-__global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5s3qVT<QK8>;
   constexpr int NB = L::NB, NKV = L::NKV, Q_B = L::Q_B;
@@ -1545,6 +1553,9 @@ __global__ void __launch_bounds__(Lay5s3qVT<QK8>::THREADS, 1) tok90_5s3q_pv8tK(c
   }
 #endif
 }
+#else
+;
+#endif
 
 // ---- Gemini + ChatGPT #469v2 6wg2q_pv8tK (L=1200 QT=19 8a2 QK8: 132 CTAs 1-wave, 6 consumer WGs x <=2 Q-blocks/WG, NB=6 DB bias!) ----
 struct Lay6Wg2qVT {
@@ -1568,7 +1579,9 @@ static_assert(Lay6Wg2qVT::BYTES <= 232448, "Lay6Wg2qVT #469v2 smem");
 #define LF_TOKW8_NEXT6 2
 #endif
 template <int LAST_W, bool PV8_E5 = false>
-__global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay6Wg2qVT;
   constexpr int NB = L::NB, NKV = L::NKV, Q_B = L::Q_B;
@@ -2060,6 +2073,9 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
   }
 #endif
 }
+#else
+;
+#endif
 inline CUtensorMap map3(CUtensorMapDataType t, const void* ptr, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
                         std::array<uint32_t, 3> box, CUtensorMapSwizzle sw, CUtensorMapL2promotion l2p) {
   CUtensorMap m;

@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 #define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
 #define LF_FLASH90_LINKED 1    // (flash90's units linked in: flash90.cuh launches theirs)
 #ifndef LF_PV_PHASE_TRACE
@@ -42,6 +45,7 @@
 #include "profile.cuh"
 #include "ofold_driver.h"
 
+#if LF_KSHARD == 0
 namespace ofo {
 bool graphsEnabled() { return GRAPHS; }
 bool guidanceActive() {
@@ -58,6 +62,7 @@ std::vector<float> runSampler(int steps, const std::vector<uint64_t>& seeds, con
   return ::sample(steps, seeds, mask, denoiseFn, gamma0, gammaMin, noiseScale, stepScale, onLevels, opt);
 }
 }  // namespace ofo
+#endif
 
 // --samples, --seed and --seeds: read strictly, as every port reads them (cpp/featurise/run_flags.h)
 using lf::samplesFlag;
@@ -3928,6 +3933,7 @@ static int foldMain(int argc, char** argv) {
 // `af3 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
+#if LF_KSHARD == 0
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
   processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
@@ -3961,3 +3967,4 @@ int main(int argc, char** argv) {
   }
   return foldMain(argc, argv);
 }
+#endif

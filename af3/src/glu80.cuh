@@ -12,6 +12,7 @@
 // folded weight's column order), so a thread holds a and b for the same hidden element. Both operands by cp.async through a ring of
 // STAGES in shared memory, mma.sync m16n8k16 bf16.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include "pair_tc5.cuh"
 #include "wide_tc5.cuh"
@@ -77,7 +78,9 @@ template <> G80_DEVI uint32_t pack2<half>(float lo, float hi) { __half2 v = __fl
 template <class OT, bool PLAIN = false, bool BS64 = false, bool HX = false, int ST = STAGES, bool RND = false>
 __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ wt,
                                                const float2* __restrict__ st, const float* __restrict__ cs, const float* __restrict__ bs,
-                                               OT* __restrict__ out, long long rows, int C, int I) {
+                                               OT* __restrict__ out, long long rows, int C, int I)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) uint8_t smem[];
   __nv_bfloat16* sm = reinterpret_cast<__nv_bfloat16*>(smem);        // [ST][(BM + BN) rows][LDS]: the pair's rows, then W's
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
@@ -213,9 +216,14 @@ __global__ void __launch_bounds__(NTHR, 2) upK(const __nv_bfloat16* __restrict__
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 // the rows' LayerNorm statistics, (mean, rstd): a warp a row, 8 channels a load, any C a multiple of 8 (cached in regs for C <= 512)
-__global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps) {
+__global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, long long rows, int C, float eps)
+#if LF_OWN(0)
+{
   const long long row = (long long)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int l = threadIdx.x & 31;
   if (row >= rows) return;
@@ -256,6 +264,9 @@ __global__ void rowStatsK(const P16* __restrict__ x, float2* __restrict__ st, lo
   for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
   if (l == 0) st[row] = make_float2(mean, rsqrtf(q / C + eps));
 }
+#else
+;
+#endif
 
 // a wide bf16 pair's triangle input on the B200's tensor cores (wide_tc5.cuh's triWideTc), its statistics first; true where it ran
 inline bool triWide(const float* pair, const float* mask, const float* scale, const float* offset, const half* Wp, const half* Wgate, const half* Wl,
@@ -272,7 +283,9 @@ inline bool triWide(const float* pair, const float* mask, const float* scale, co
 // gamma W1 bf16 in the kernel's column order, its columns' sums (of those bf16 values) and beta W1: a thread an output column. Column
 // n: tile n / 128, warp column (n % 128) / 64, then 32 of W1a and the matching 32 of W1b
 __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gamma, const float* __restrict__ beta, int C, int I,
-                      P16* __restrict__ wt, float* __restrict__ cs, float* __restrict__ bs) {
+                      P16* __restrict__ wt, float* __restrict__ cs, float* __restrict__ bs)
+#if LF_OWN(0)
+{
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= 2 * I) return;
   const int tile = n / BN, wcol = (n % BN) / 64, r = n % 64;
@@ -288,6 +301,9 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
   }
   cs[n] = sc; bs[n] = sb;
 }
+#else
+;
+#endif
 
 // Where it runs: a bf16 pair on compute capability 8.0 on other than 9.0 (Hopper's wgmma: glu90.cuh), the 32-channel K chunks and
 // 64-column hidden halves whole
@@ -331,7 +347,9 @@ inline void up(const P16* x, size_t rows, int C, int I, const std::string& pre, 
 }
 
 // PLAIN's weight: W1 [C][2I] f16 into the kernel's column order [2I][C] (foldK's, with no scale)
-__global__ void plainK(const half* __restrict__ W1, int C, int I, half* __restrict__ wt) {
+__global__ void plainK(const half* __restrict__ W1, int C, int I, half* __restrict__ wt)
+#if LF_OWN(0)
+{
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   if (n >= 2 * I) return;
   const int tile = n / BN, wcol = (n % BN) / 64, r = n % 64;
@@ -339,6 +357,9 @@ __global__ void plainK(const half* __restrict__ W1, int C, int I, half* __restri
   const int col = r < 32 ? h : I + h;
   for (int k = 0; k < C; ++k) wt[(size_t)n * C + k] = W1[(size_t)k * 2 * I + col];
 }
+#else
+;
+#endif
 // an Ampere card (compute capability 8.x), the K chunks and hidden halves whole
 inline bool usePlain(int C, int I) {
   static const int cc = ccMajor();
@@ -406,7 +427,9 @@ inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, 
 // token transformer's two 768-column projections where cuBLASLt's 128 x 128 tile (one block an SM) leaves its last wave mostly empty.
 template <int MR, int ST>
 __global__ void __launch_bounds__(128, 2) gemmK(const half* __restrict__ x, const half* __restrict__ wt, half* __restrict__ out,
-                                                int rows, int K, int N, float alpha) {
+                                                int rows, int K, int N, float alpha)
+#if LF_OWN(0)
+{
   constexpr int SE = (MR + BN) * LDS, PIECES = (MR + BN) * 4, NP = (PIECES + 127) / 128, MI = MR / 16, LDO = 80;
   static_assert(MR % 16 == 0 && 4 * 16 * LDO <= ST * SE * 2, "the output tiles fit in the stages");
   extern __shared__ __align__(16) uint8_t smem[];
@@ -484,6 +507,9 @@ __global__ void __launch_bounds__(128, 2) gemmK(const half* __restrict__ x, cons
     __syncwarp();
   }
 }
+#else
+;
+#endif
 // The tile's rows, or 0 for cuBLAS. An RTX PRO 4000 (70 SMs), 768 columns: where the 128 x 128 tile takes two or three waves and fills
 // under 3/4 of them, and cuBLASLt's 128 x 64 does not fit two waves (1,473 to 2,176 rows and 2,945 to 3,312), the height - 96, else 144 -
 // that puts every block in ONE wave of two an SM. A block's four projections in order: 1% less at 2,000 rows (400 tokens x 5 samples),

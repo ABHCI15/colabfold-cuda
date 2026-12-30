@@ -9,6 +9,7 @@
 //   5. Vectorized half2 dot product in selectTiles32K.
 //   6. 16.0 KB double-buffered SMEM, 64 threads (2 warps), 0 B stack/spills across sm_75/80/86.
 #pragma once
+#include "kshard.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -164,7 +165,9 @@ __device__ __forceinline__ uint32_t packH2(float a, float b) {
 // ----------------------------------------------------------------------------
 __global__ void prepStaticBiasRowMaxWK(const half* __restrict__ bias, int biasStride,
                                        half* __restrict__ bRowMax, half* __restrict__ bRowW32,
-                                       int nkPad, int n, int heads, int nk) {
+                                       int nkPad, int n, int heads, int nk)
+#if LF_OWN(0)
+{
   const int kb = (int)blockIdx.x;
   const int q  = (int)blockIdx.y;
   const int h  = (int)blockIdx.z;     // (its own axis: 16 heads x 4,096 rows is one more than an axis can launch)
@@ -187,10 +190,15 @@ __global__ void prepStaticBiasRowMaxWK(const half* __restrict__ bias, int biasSt
     bRowW32[idx] = __float2half(badNonNeg ? mx : (hasMass ? (e * (1.f / 32.f)) : 0.f));
   }
 }
+#else
+;
+#endif
 
 __global__ void prepStaticBiasTileMaxK(const half* __restrict__ bias, int biasStride,
                                        half* __restrict__ bMaxNat,
-                                       int n, int heads, int nq, int nk) {
+                                       int n, int heads, int nq, int nk)
+#if LF_OWN(0)
+{
   const int kb = (int)blockIdx.x;
   const int hq = (int)blockIdx.y;
   const int h  = hq / nq;
@@ -215,10 +223,15 @@ __global__ void prepStaticBiasTileMaxK(const half* __restrict__ bias, int biasSt
     bMaxNat[((size_t)h * (size_t)nq + (size_t)qb) * (size_t)nk + (size_t)kb] = __float2half(fm * BG_LN2);
   }
 }
+#else
+;
+#endif
 
 // Static per-fold PM=2 bias-marginal exp-weighted pooling weights: w[h, kb, lane] = softmax(mean_q(B[h, q, k]))
 __global__ void prepStaticBiasColWK(const half* __restrict__ bias, int biasStride,
-                                    float* __restrict__ bColW, int n, int heads, int nk) {
+                                    float* __restrict__ bColW, int n, int heads, int nk)
+#if LF_OWN(0)
+{
   const int kb   = (int)blockIdx.x;
   const int h    = (int)blockIdx.y;
   const int lane = (int)threadIdx.x;
@@ -242,6 +255,9 @@ __global__ void prepStaticBiasColWK(const half* __restrict__ bias, int biasStrid
   const float outW = (mx != mx) ? mx : ((z > 0.f) ? (w / z) : 0.f);
   bColW[((size_t)h * (size_t)nk + (size_t)kb) * 32u + (size_t)lane] = outW;
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 2. Per-Step Fresh L2-Coalesced PM=2 Pooling (all 16 heads share 192 KB L2 window!)
@@ -251,7 +267,9 @@ __global__ void poolQKV32K(const half* __restrict__ qkvg, const float* __restric
                            half* __restrict__ qBar, float* __restrict__ qRad,
                            half* __restrict__ kBar, float* __restrict__ kRad,
                            half* __restrict__ vBar,
-                           int n, int heads, int nk, int nkPad) {
+                           int n, int heads, int nk, int nkPad)
+#if LF_OWN(0)
+{
   const int h   = (int)blockIdx.x;
   const int rt  = (int)blockIdx.y;
   const int rl  = rt / nk;
@@ -335,6 +353,9 @@ __global__ void poolQKV32K(const half* __restrict__ qkvg, const float* __restric
     }
   }
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 3. Vectorized Per-Step Fresh Evolved Tile Selector (4 warps = 128 threads, 4 qbs/CTA!)
@@ -346,7 +367,9 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
                                uint8_t* __restrict__ actList,
                                uint64_t* __restrict__ actMask,
                                int heads, int nq, int nk, int nkPad,
-                               float scale, float cRad, float spreadMul, int minFine) {
+                               float scale, float cRad, float spreadMul, int minFine)
+#if LF_OWN(0)
+{
   // grid = ((nq + 3) / 4, rows * heads), 128 threads (4 warps): all 4 warps share K_bar in SMEM!
   const int rh   = (int)blockIdx.y;
   const int h    = rh % heads;
@@ -454,6 +477,9 @@ __global__ void selectTiles32K(const half* __restrict__ qBar, const float* __res
     emit(m0, 0); emit(m1, 32); emit(m2, 64); emit(m3, 96);
   }
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 4. V2 High-Throughput Tensor Core Attention Kernel (diffAttn48Bg80K):
@@ -468,7 +494,9 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
                 const uint8_t* __restrict__ actList,
                 const uint64_t* __restrict__ actMask,
                 half* __restrict__ out,
-                int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf) {
+                int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = sptr(smem);
@@ -857,6 +885,9 @@ diffAttn48Bg80K(const half* __restrict__ qkvg, const half* __restrict__ bias, in
   (void)n; (void)heads; (void)nq; (void)nk; (void)scale; (void)qBias; (void)ovf;
 #endif
 }
+#else
+;
+#endif
 
 // A physical Ampere card can also run an older PTX image whose kernel body above is empty.
 inline bool ready() {
@@ -869,7 +900,9 @@ inline bool ready() {
 // Ampere dense kernel still rounds Q*K to half before its FP32 P*V accumulation.
 // As in flashGridF32, one thread owns a query, including its running normalizer.
 __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half* out, int n,
-                            float scale, const float* qBias) {
+                            float scale, const float* qBias)
+#if LF_OWN(0)
+{
   constexpr int D = D_HEAD, Wd = HEADS * D, W4 = 4 * Wd, Q = 64;
   __shared__ float K[BK][D + 1], V[BK][D + 1];
   const int i = blockIdx.x * Q + threadIdx.x, h = blockIdx.y;
@@ -912,6 +945,9 @@ __global__ void denseRetryK(const half* qkvg, const half* bias, int stride, half
   for (int d = 0; d < D; ++d)
     out[(sample + i) * Wd + h * D + d] = __float2half((acc[d] * invSum) / (1.f + expf(-__half2float(gate[d]))));
 }
+#else
+;
+#endif
 
 inline cudaError_t prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
   const BlockPersistLayout l = blockPersistLayout(n);

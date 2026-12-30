@@ -6,6 +6,7 @@
 // pair, are neither written nor read back. The LayerNorm's add tree is opmin.cuh in8K's; products are f32-accumulated 16 k at a
 // time and rounded to f16 once, as cuBLAS's.
 #pragma once
+#include "kshard.h"
 #ifndef LF_TRI64_E12
 #define LF_TRI64_E12 1      // 0: the unfused kernels
 #endif
@@ -76,7 +77,9 @@ __device__ __forceinline__ float2 h2(float x, float y) { return __half22float2(_
 
 __global__ void __launch_bounds__(128, 2)
 inK(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnS, const float* __restrict__ lnO,
-    const half* __restrict__ wt, half* __restrict__ a, half* __restrict__ b, size_t cs, int n, int np, int tiles) {
+    const half* __restrict__ wt, half* __restrict__ a, half* __restrict__ b, size_t cs, int n, int np, int tiles)
+#if LF_OWN(2)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char *As = sm, *Bs = sm + (size_t)R * LDA, *Ts = Bs + (size_t)C * LDG;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -132,10 +135,15 @@ inK(const float* __restrict__ pair, const float* __restrict__ mask, const float*
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(128, 2)
 outK(const float* __restrict__ prod, const float* __restrict__ cnS, const float* __restrict__ cnO, const float* __restrict__ lnS,
-     const float* __restrict__ lnO, const half* __restrict__ wo, const half* __restrict__ wg, float* __restrict__ pair, size_t cs, int n, int np, int tiles) {
+     const float* __restrict__ lnO, const half* __restrict__ wo, const half* __restrict__ wg, float* __restrict__ pair, size_t cs, int n, int np, int tiles)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char *Ps = sm, *Bs = sm + (size_t)R * LDA, *Gs = Bs + (size_t)C * LDW;
   float* F = reinterpret_cast<float*>(Gs);      // (the product's tile, then, once normed into Ps, the pair's normed rows in its place)
@@ -220,6 +228,9 @@ outK(const float* __restrict__ prod, const float* __restrict__ cnS, const float*
     __syncthreads();
   }
 }
+#else
+;
+#endif
 // Graph-capture-safe one-time SMEM opt-in + PTX>=80 check for inK and outK.
 inline bool ready() {
   static LF_TLS int st = 0;      // 0: unchecked, 1: ready, -1: unavailable

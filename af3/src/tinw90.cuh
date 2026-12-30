@@ -6,6 +6,7 @@
 // accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
+#include "kshard.h"
 #ifndef LF_MOL1_TMA_LIVE
 #define LF_MOL1_TMA_LIVE 2
 #endif
@@ -91,7 +92,9 @@ struct PlaneParams : Params {
 #if !defined(LF_AF3_MAIN_TU)
 
 // f16 [pp][C] -> e4m3 at x16 (the LayerNorm'd plane; the rows past pp zero)
-__global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, size_t e8) {
+__global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, size_t e8)
+#if LF_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= e8) return;
   const uint4 v = __ldg(reinterpret_cast<const uint4*>(x) + i);
@@ -101,13 +104,18 @@ __global__ void planeE8K(const half* __restrict__ x, uint8_t* __restrict__ out, 
   for (int k = 0; k < 4; ++k) { const float2 f = __half22float2(h[k]); const __nv_fp8x2_e4m3 q(make_float2(f.x * 16.f, f.y * 16.f)); w[k] = *reinterpret_cast<const uint16_t*>(&q); }
   reinterpret_cast<uint2*>(out)[i] = make_uint2(w[0] | (w[1] << 16), w[2] | (w[3] << 16));
 }
+#else
+;
+#endif
 // the largest power of two that keeps the weights inside e4m3 (448), from their largest magnitude
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   const unsigned b = __ldg(mxBits);
   if (b >= 0x7F800000u) return __uint_as_float(0x7FC00000u);
   return b != 0u ? exp2f(floorf(log2f(448.f / __uint_as_float(b)))) : 1.f;
 }
-__global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e) {
+__global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e)
+#if LF_OWN(0)
+{
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) {
     const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
@@ -119,8 +127,13 @@ __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBit
   }
   if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(mxBits, m > 0x7F800000u ? 0x7FC00000u : m);
 }
+#else
+;
+#endif
 // triInGemmK's f16 tiles [NT][C (k)][128 (n)] -> e4m3 [NT][128 (n)][C (k)] at that scale
-__global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false) {
+__global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits, bool vectorGate = false)
+#if LF_OWN(0)
+{
   const float scale = scaleOf(mxBits);
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)NT * 128 * C) return;
@@ -132,6 +145,9 @@ __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int
   const __nv_fp8_e4m3 v(__half2float(w[((size_t)t * C + k) * 128 + col]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 #if LF_TINW90_W40K_STM
 // Pre-swizzle [NT][C (k)][128 (n)] directly into contiguous [NT][128 * C] blocks (40 KiB at C=320, 56 KiB at C=448):
@@ -140,7 +156,9 @@ __global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ o
 #if LF_TINW90_ZERO448
                                   , unsigned* __restrict__ gateRows
 #endif
-                                  ) {
+                                  )
+#if LF_OWN(0)
+{
   const float scale = scaleOf(mxBits);
 #if LF_TINW90_ZERO448
   unsigned active = 0;
@@ -183,6 +201,9 @@ __global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ o
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_GIN90
@@ -212,7 +233,9 @@ __device__ __forceinline__ uint32_t packB2(float lo, float hi) { uint32_t r; asm
 #endif
 
 template <int C, bool E8 = false>
-__global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using LY = Lay<C>;
@@ -345,6 +368,9 @@ __global__ void __launch_bounds__(NTHR, 1) tinw90K(const __grid_constant__ Param
   if (wg == 0 && wt == 0 && nIt == 0) barArrive(goBar);
 #endif
 }
+#else
+;
+#endif
 
 // ---- the second form: ROW TILES resident, the weights streamed. tinw90K reads the plane once a weight tile (20 times at 512
 // channels) and those reads come from memory, not L2 - the kernel sat at the memory's rate. Here each warpgroup holds one 64-row
@@ -579,7 +605,9 @@ template <int C> struct Lay16 {
 };
 
 template <int C, bool FUSE_LN = false, bool HACC = false>
-__global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p) {
+__global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ PlaneParams p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = Lay16<C>;
@@ -884,6 +912,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // Round-2 structural upgrade of tinw90F16K (100% bit-exact RS-WGMMA with A in registers):
 //   1. Inter-WG ping-pong (order[2]): wg0 runs product16 while wg1 runs store16 (sigmH + stmatrix + TMA store) + next-it fused LN.
@@ -918,7 +949,9 @@ __device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) 
 #define LF_TINW16_PP448 1
 #endif
 template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
-__global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
+__global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = Lay16PP<C>;
@@ -1283,6 +1316,9 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
   }
 #endif
 }
+#else
+;
+#endif
 
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8Asked90();
@@ -1410,7 +1446,9 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 }
 
 template <int C, bool E8 = false, class P = Params, bool FUSE_LN = false>
-__global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using LY = LayR<C>;
@@ -1703,6 +1741,9 @@ __global__ void __launch_bounds__(256, 1) tinw90RK(const __grid_constant__ P p) 
   }
 #endif
 }
+#else
+;
+#endif
 
 
 #if LF_GIN90
@@ -2005,7 +2046,9 @@ template <int C> struct Lay8_256 {
 };
 
 template <int C, bool T2_E8 = false>
-__global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = Lay8_256<C>;
@@ -2171,13 +2214,18 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256(const __grid_constant__ 
   }
 #endif
 }
+#else
+;
+#endif
 
 // Round-2 structural upgrade of tinw90Fp8K256:
 //   1. Inter-WG ping-pong (order[2]): wg0 runs WGMMA while wg1 runs 2x store8_256 + next-it fused LN (hiding epilogue & LN!).
 //   2. Odd trailing tile (C=320 NT=13, C=384 NT=15) uses m64n128k32 + 16 KB TMA load instead of wasting 128 dead OOB columns.
 //   3. Removes redundant barSync(1+wg) before wEmpty arrive (wgmma.wait_group.sync.aligned already syncs all 128 WG threads).
 template <int C, bool T2_E8 = false, bool PACK32 = false>
-__global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = Lay8_256<C>;
@@ -2498,6 +2546,9 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
   }
 #endif
 }
+#else
+;
+#endif
 
 #if LF_TINW90_W40K_STM
 // 3-WG wide 8-bit triangle input for C=320/448 (T2_E8=true):
@@ -2518,7 +2569,9 @@ template <int C, int NW = 3> struct LayW40K {
 };
 
 template <int C, int NW = 3>
-__global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayW40K<C, NW>;
@@ -2854,6 +2907,9 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
   if (wt == 0 && t2Pend) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #ifndef LF_TINW3

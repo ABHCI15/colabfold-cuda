@@ -11,13 +11,16 @@
 // a job names as the binder), the receptor its mol_type == 0 tokens - PROTEIN only, so a nucleic chain or a second
 // ligand is in neither set. The two ensembles' pred_value and sigmoid(logits) are averaged.
 #pragma once
+#include "kshard.h"
 #include "pairtrack.cuh"
 
 struct AffinityOut { float value = 0, logit = 0, prob = 0; };
 struct AffinityResult { AffinityOut m1, m2; float value = 0, prob = 0; };
 
 // how many of the edges a pair's distance is past: torch's (d.unsqueeze(-1) > boundaries).sum(-1)
-__global__ void affinityBinK(const float* xyz, int n, const float* edges, int ne, int* bins) {
+__global__ void affinityBinK(const float* xyz, int n, const float* edges, int ne, int* bins)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
@@ -28,63 +31,106 @@ __global__ void affinityBinK(const float* xyz, int n, const float* edges, int ne
   for (int e = 0; e < ne; ++e) b += d > edges[e];
   bins[ij] = b;
 }
+#else
+;
+#endif
 
-__global__ void affinityEmbedK(const int* bins, const float* table, float* out, size_t pairs, int C) {
+__global__ void affinityEmbedK(const int* bins, const float* table, float* out, size_t pairs, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * C) return;
   out[t] = table[(size_t)bins[t / C] * C + t % C];
 }
+#else
+;
+#endif
 
 // z[i][j] += row[i] + col[j]
-__global__ void affinityBroadcastK(float* z, const float* row, const float* col, int n, int C) {
+__global__ void affinityBroadcastK(float* z, const float* row, const float* col, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n * C) return;
   size_t ij = t / C; int c = (int)(t % C);
   z[t] += row[(ij / n) * C + c] + col[(ij % n) * C + c];
 }
+#else
+;
+#endif
 
 // a pair plane widened to f32 (the trunk's may be bf16) and multiplied by the cross mask
 template <class SRC>
-__global__ void affinitySelectK(const float* src, const float* m, float* dst, size_t pairs, int C) {
+__global__ void affinitySelectK(const float* src, const float* m, float* dst, size_t pairs, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < pairs * C) dst[t] = pairLd<SRC>(src, t) * m[t / C];
 }
+#else
+;
+#endif
 
-__global__ void affinityConcatK(const float* z, const float* e, float* out, size_t rows, int C) {
+__global__ void affinityConcatK(const float* z, const float* e, float* out, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 2 * C) return;
   size_t r = t / (2 * C); int c = (int)(t % (2 * C));
   out[t] = c < C ? z[r * C + c] : e[r * C + c - C];
 }
+#else
+;
+#endif
 
-__global__ void affinityMaskK(const float* binder, const float* receptor, float* m, int n, bool diagonal) {
+__global__ void affinityMaskK(const float* binder, const float* receptor, float* m, int n, bool diagonal)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
   float v = binder[i] * receptor[j] + receptor[i] * binder[j] + binder[i] * binder[j];
   m[ij] = (!diagonal && i == j) ? 0.f : v;
 }
+#else
+;
+#endif
 
 // sum(z * m) / (sum(m) + 1e-7) per channel
-__global__ void affinityMeanK(const float* z, const float* m, float* out, int n, int C) {
+__global__ void affinityMeanK(const float* z, const float* m, float* out, int n, int C)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   double acc = 0, den = 0;
   for (size_t ij = 0; ij < (size_t)n * n; ++ij) { acc += (double)z[ij * C + c] * m[ij]; den += m[ij]; }
   out[c] = (float)(acc / (den + 1e-7));
 }
+#else
+;
+#endif
 
-__global__ void affinityAddK(float* a, const float* b, size_t n) {
+__global__ void affinityAddK(float* a, const float* b, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) a[i] += b[i];
 }
+#else
+;
+#endif
 // y = relu?(y + bias), a vector
-__global__ void affinityBiasK(float* y, const float* b, int n, bool relu) {
+__global__ void affinityBiasK(float* y, const float* b, int n, bool relu)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= n) return;
   float v = y[c] + b[c];
   y[c] = relu && v < 0.f ? 0.f : v;
 }
+#else
+;
+#endif
 
 using AffinityTap = std::function<void(const std::string&, const float*, size_t)>;
 
@@ -196,7 +242,9 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
 // projection - so it is the trunk's s_inputs (s, n x C, in place) less the profile that read plus the head's (atom.cuh
 // targetFeatSumK's terms: the 31 profile rows, the deletion mean's, and Boltz's DN rows on a DNA token)
 __global__ void affinityInputsK(float* s, const float* profile, const float* delMean, const float* affProfile,
-                                const int* isDna, const float* wProf, const float* dnProf, int n, int C) {
+                                const int* isDna, const float* wProf, const float* dnProf, int n, int C)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * C) return;
   const int t = (int)(i / C), c = (int)(i % C);
@@ -206,6 +254,9 @@ __global__ void affinityInputsK(float* s, const float* profile, const float* del
   if (dnProf && isDna && isDna[t]) v += (affProfile[t * 31 + 30] - profile[t * 31 + 30]) * dnProf[c];
   s[i] += v;
 }
+#else
+;
+#endif
 
 // Both ensembles, averaged as boltz2.py averages them (pred_value, and the probabilities - not the logits).
 inline AffinityResult affinityHead(const float* trunkPair, const float* sInputs, const float* rep, const float* binder,

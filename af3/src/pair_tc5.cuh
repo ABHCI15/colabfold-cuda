@@ -9,6 +9,7 @@
 // columns 0..15 once q|k are drained; warps 4-7 drain them: q and gate f16 into `out` (gate + qb), k and v e4m3 into
 // kv8, the bias heads f16 (x log2 e) into [h][i][stride].
 #pragma once
+#include "kshard.h"
 #include "flash_tc5.cuh"
 #include "trim16_mode.h"
 #include "tc5pair2cta.h"
@@ -58,13 +59,18 @@ inline int f16WeightDropBits(int catBit) {
 #endif
 }
 template <bool Perm32 = false>
-__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int dropBits = 0) {
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int dropBits = 0)
+#if LF_OWN(0)
+{
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (unsigned)K * (unsigned)N) return;
   const unsigned n = e / (unsigned)K, k = e - n * (unsigned)K;
   const unsigned srcN = Perm32 ? ((n & ~31u) | (((n & 6u) << 2) | ((n >> 3) & 3u) << 1 | (n & 1u))) : n;
   t[e] = roundF16Drop(w[(size_t)k * N + srcN], dropBits);
 }
+#else
+;
+#endif
 template <bool Perm32 = false>
 inline const half* kMajor(const half* w, int K, int N) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
@@ -186,7 +192,9 @@ __device__ __forceinline__ void epiSync() { asm volatile("barrier.cta.sync 1, 12
 __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CUtensorMap mapO,
     const __grid_constant__ CUtensorMap mapK, const __grid_constant__ CUtensorMap mapV, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ WqT, int n, int a0, int A, int wa0, bool tr, const half* __restrict__ WbT,
-    half* __restrict__ bias, int heads, int stride, bool swap, const float* __restrict__ qb, bool qkvg) {
+    half* __restrict__ bias, int heads, int stride, bool swap, const float* __restrict__ qb, bool qkvg)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];
   uint64_t* bar = reinterpret_cast<uint64_t*>(sm + Lay::BAR);
@@ -393,6 +401,9 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
   }
 #endif
 }
+#else
+;
+#endif
 // gridInRaw's contract for its common AF3 form - a bf16 pair, C 128, kv8 (no vt8), calls covering whole grid rows (q0,
 // rows and the window multiples of n): true where it ran; false - the caller runs gridInK. qb as gridInRaw takes it:
 // indexed by the projected column (its gate quarter's from 3C)
@@ -439,7 +450,9 @@ struct Lay { static constexpr uint32_t A = 0, WP = 65536, WG = WP + 65536, WL = 
 }
 __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtensorMap mapP, const __grid_constant__ CUtensorMap mapT,
     const float* __restrict__ mask, const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ WpT,
-    const half* __restrict__ WgT, const half* __restrict__ WlT, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int n, int np, size_t cs, bool T) {
+    const half* __restrict__ WgT, const half* __restrict__ WlT, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, int n, int np, size_t cs, bool T)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using L = tri::Lay;
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -608,6 +621,9 @@ __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtens
   }
 #endif
 }
+#else
+;
+#endif
 // triIn256K's FP8 form at C 128 for a bf16 pair (the whole grid, rm.T the incoming direction's transposed read): true
 // where it ran
 inline bool triInTcRun(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp,
@@ -649,7 +665,9 @@ struct Lay { static constexpr uint32_t A = 0, W = 65536, WSTAGE = 49152, H = W +
 // A weight first encountered during capture still needs the one-CTA layout.
 // Like kMajor, read the pre-existing weight on an uncaptured stream and
 // finish the copy before publishing it. No host transfers or graph nodes.
-__global__ void coldChunksK(const half* w, half* d, bool up) {
+__global__ void coldChunksK(const half* w, half* d, bool up)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
   const int width = up ? C : HC;
@@ -658,6 +676,9 @@ __global__ void coldChunksK(const half* w, half* d, bool up) {
             : w[(p * HC + k) * C + r];
 #endif
 }
+#else
+;
+#endif
 inline half* coldChunks(const half* w, bool up) {
   CaptureRelaxed scope;
   struct Pending {
@@ -733,7 +754,9 @@ __device__ __forceinline__ void commitMc(uint64_t* m, uint16_t mask) {
 template <int CL>
 __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtensorMap mapX, const __grid_constant__ CUtensorMap mapW1,
     const __grid_constant__ CUtensorMap mapW2, const __grid_constant__ CUtensorMap mapW1s, const __grid_constant__ CUtensorMap mapW2s, __nv_bfloat16* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-    size_t rows) {
+    size_t rows)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using namespace trs;
   using L = trs::Lay;
@@ -936,6 +959,9 @@ __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtens
   }
 #endif
 }
+#else
+;
+#endif
 // fusedTransitionRaw's AF3 form (C 128, I 512, SwiGLU, no biases) for a bf16 pair: true where it ran
 inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const float* lnScale, const float* lnOffset, const half* W1,
                        const half* W2) {
@@ -988,7 +1014,9 @@ inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const
 // place in the pair tile and TMA store it back.
 namespace gout { struct Lay { static constexpr uint32_t A = 0, P = 65536, W = 131072, OB = W + 32768, BAR = OB + 512, BYTES = BAR + 256; }; }
 __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUtensorMap mapG, const __grid_constant__ CUtensorMap mapP,
-    const half* __restrict__ WoT, const float* __restrict__ ob, int n, int a0, int A) {
+    const half* __restrict__ WoT, const float* __restrict__ ob, int n, int a0, int A)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using L = gout::Lay;
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -1097,6 +1125,9 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
   }
 #endif
 }
+#else
+;
+#endif
 // gridOutRaw's form at C 128 for a bf16 pair, calls covering whole grid rows: true where it ran
 inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
 #if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 4)
@@ -1159,7 +1190,9 @@ struct Lay { static constexpr uint32_t STG = 98304, A = 0, T2 = 32768, PR = 6553
 __device__ __forceinline__ void lnSync() { asm volatile("barrier.cta.sync 3, 128;" ::: "memory"); }   // (warps 2-5)
 __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUtensorMap mapProd, const __grid_constant__ CUtensorMap mapT2,
     const __grid_constant__ CUtensorMap mapP, const float* __restrict__ cnScale, const float* __restrict__ cnOffset, const half* __restrict__ WoT,
-    const float* __restrict__ ob, int L, int Lp) {
+    const float* __restrict__ ob, int L, int Lp)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using T = tout::Lay;
   extern __shared__ __align__(1024) unsigned char sm[];
@@ -1315,6 +1348,9 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
   }
 #endif
 }
+#else
+;
+#endif
 // triangleOutRun's VEC form at C 128 (a bf16 product and pair, the whole plane): true where it ran
 inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wout, const half* t2,
                         float* pair, int L, int Lp, const float* ob) {

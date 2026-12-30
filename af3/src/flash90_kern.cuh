@@ -8,6 +8,7 @@
 // f16 pairs - which ARE the A fragments of O += P V (m64n32k16, V N-major as TMA laid it, the instruction's transposed B) and of the
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
+#include "kshard.h"
 #include "seer16_adapt.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -758,7 +759,9 @@ static_assert(RBLay<2, 4, 64, true, false, true, true, true>::BYTES <= 232448, "
 static_assert(RBLay<2, 4, 64, true, false, true, false, true>::BYTES <= 232448, "flash90 4s (D=64 Q8/G8 gated) smem");
 
 template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PEAKS = false, int EXP_FMA = 0>
-__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13) || (LONG_BIAS && QQ && BT == 10 && D == 32) || (RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && NST == 4 && BT == 4 && D == 32) || (D == 16 && R == 4 && !K8 && !Q8 && !GATED && (LONG_BIAS || (!RB && NST == 4))) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (K8 && Q8 && !GATED && !RB && !KEEP_KV && D == 32 && NST >= 5) || (NO_GATE && !RB && !KEEP_KV) || (LONG_BIAS && BT == 13) || (LONG_BIAS && QQ && BT == 10 && D == 32) || (RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && NST == 4 && BT == 4 && D == 32) || (D == 16 && R == 4 && !K8 && !Q8 && !GATED && (LONG_BIAS || (!RB && NST == 4))) || (MIXED && RB && ((NST == 4 && TAIL_K < BK && (K8 || TAIL_K == 16)) || (!K8 && !NO_GATE && NST == 3 && TAIL_K == 16)))) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   static_assert(!NO_GATE || (!GATED && !K8 && D == 32));
   static_assert(!CL2 || (MIXED && RB), "flash90 CL2 requires MIXED RB");
@@ -2269,5 +2272,8 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
   }
 #endif
 }
+#else
+;
+#endif
 
 }  // namespace fl90

@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 #include "nucleo_cdist.cuh"
 
 // ---------------------------------------------------------------- nucleo1's RnaTemplateEmbedder
@@ -10,7 +11,9 @@
 // inputs on each pass, including when a resident server reuses the buffer.
 template <class PT>
 __global__ void rnaTemplateActK(float* act, const float* pair, const float* row, const float* col, const float* dist, const float* bin,
-                                const float* linearD, const float* linearDRaw, int n, int C, int bins) {
+                                const float* linearD, const float* linearDRaw, int n, int C, int bins)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n * C) return;
   const int c = (int)(t % C); const size_t ij = t / C; const int i = (int)(ij / n), j = (int)(ij % n), b = (int)bin[ij];
@@ -18,6 +21,9 @@ __global__ void rnaTemplateActK(float* act, const float* pair, const float* row,
   if (b > 0 && b <= bins) { v += linearD[(size_t)(b - 1) * C + c]; }
   act[t] = v;
 }
+#else
+;
+#endif
 // Check a served input once, on the host, before preparing the device for this job.
 // In particular a bad later slot must fail before the first slot runs.
 inline void checkRnaTemplates() {

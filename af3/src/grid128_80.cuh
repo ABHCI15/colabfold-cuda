@@ -21,6 +21,7 @@
 //      - Prefetches all 4 pair uint4s before quant + IMMA; column direction (TR=true) uses
 //        contiguous-pair tile scheduling (pair[j, rStart+rl]) so 2/3 of HBM traffic is sequential.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -165,7 +166,9 @@ __device__ __forceinline__ uint32_t gr128_f2ToU32(float a, float b) {
 // + Wb(128,heads)N -> [4][16][32] sw32 int8 (2 KB) + wScale[512] f32 + wbScale[16] f32.
 __global__ void packGrid128InI8K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                  const half* __restrict__ Wv, const half* __restrict__ Wg,
-                                 const half* __restrict__ Wb, int heads, uint8_t* __restrict__ out) {
+                                 const half* __restrict__ Wb, int heads, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   float wv = 0.f;
@@ -208,9 +211,14 @@ __global__ void packGrid128InI8K(const half* __restrict__ Wq, const half* __rest
     }
   }
 }
+#else
+;
+#endif
 
 // Pack Wout(128,128) row-major -> [4][4][32][32] sw32/perm32 int8 (16 KB) + wScale[128] f32.
-__global__ void packGrid128OutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out) {
+__global__ void packGrid128OutI8K(const half* __restrict__ Wout, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int bidx = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   const int t = bidx >> 5, cl = bidx & 31;
@@ -233,6 +241,9 @@ __global__ void packGrid128OutI8K(const half* __restrict__ Wout, uint8_t* __rest
     wScale[srcCol] = (mx > 1e-30f && isfinite(mx)) ? mx * (1.f / 127.f) : 0.f;
   }
 }
+#else
+;
+#endif
 
 // ============================================================================
 // ZERO-XS DIRECT 4-LANE REGISTER LN + QUANTIZATION HELPERS
@@ -351,7 +362,9 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                const float* __restrict__ lnOffset, const uint8_t* __restrict__ packedW,
                const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                int n, int stride, int heads, bool swapBias,
-               size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf) {
+               size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int LDO = 36;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -579,6 +592,9 @@ gridIn128P8I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // GRID-IN KERNEL 2: Streaming BN=32 Fallback (100 KB sm_86: 11.3 KB SMEM, 4 blk/SM = 16w/SM)
@@ -590,7 +606,9 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                 const float* __restrict__ lnOffset, const uint8_t* __restrict__ packedW,
                 const float* __restrict__ gateBias, half* __restrict__ qkvgOut, half* __restrict__ bias,
                 int n, int stride, int heads, bool swapBias,
-                size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf) {
+                size_t q0, size_t count, size_t w0, size_t w1, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t smBase = gr128_sm(smem);
@@ -791,6 +809,9 @@ gridIn128S32I8K(const PT* __restrict__ pair, const float* __restrict__ lnScale,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // GRID-IN EXACT FP32 FALLBACK KERNEL (Device-predicated, CUDA-Graph safe)
@@ -852,7 +873,9 @@ gridIn128FixupK(const PT* __restrict__ pair, const float* __restrict__ lnScale,
                 half* __restrict__ qkvgOut, half* __restrict__ bias,
                 int n, int stride, int heads, bool swapBias,
                 size_t q0, size_t count, size_t w0, size_t w1,
-                const unsigned* __restrict__ ovf) {
+                const unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   if (!ovf || *ovf == 0u) return;
   const int warp = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
@@ -934,6 +957,9 @@ gridIn128FixupK(const PT* __restrict__ pair, const float* __restrict__ lnScale,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // GRID-OUT KERNEL: Persistent 16KB Wout + Zero-Xs + Zero-Ys + Contiguous-Pair tr=1
@@ -943,7 +969,9 @@ template <class PT, bool TR>
 __global__ void __launch_bounds__(128, 4)
 gridOut128I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ packedW,
               const float* __restrict__ ob, PT* __restrict__ pair,
-              int n, size_t q0, size_t rows) {
+              int n, size_t q0, size_t rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t smBase = gr128_sm(smem);
@@ -1075,6 +1103,9 @@ gridOut128I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ pac
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // HOST DISPATCH & WEIGHT CACHES (CUDA-12.8 explicit types, CaptureRelaxed safe)

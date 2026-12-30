@@ -1,6 +1,7 @@
 // The confidence head: pLDDT, PAE, PDE. Transcribed from cpu/af3/confidence/confidence.js.
 // f32 throughout - the WebGPU head pins f32 too, for accuracy, and it is four blocks.
 #pragma once
+#include "kshard.h"
 #include "trunk.cuh"
 #include "atom.cuh"
 #include "frames.cuh"
@@ -50,7 +51,9 @@ void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, con
 // the distogram bin of each pair (-1: none) and its squared distance, once a pair rather than once a
 // channel (a 39-step double-precision search per element was 24 ms of a 1044-token fold)
 __global__ void confidenceBinK(const float* beta, int n, int bins, float dmin, float dmax, bool caBins, int* binOut,
-                               float* sqOut, bool chaiBins = false) {
+                               float* sqOut, bool chaiBins = false)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
@@ -85,10 +88,15 @@ __global__ void confidenceBinK(const float* beta, int n, int bins, float dmin, f
   }
   binOut[ij] = bin; sqOut[ij] = sq;
 }
+#else
+;
+#endif
 template <class PT = float>
 __global__ void confidencePairInitK(float* pair, const float* left, const float* right, const int* binOf,
                                     const float* sqOf, const float* pairMask, const float* Wd, int n, int C,
-                                    const float* Wdist, bool caBins, bool unmasked = false, size_t t0 = 0, size_t tEnd = 0) {
+                                    const float* Wdist, bool caBins, bool unmasked = false, size_t t0 = 0, size_t tEnd = 0)
+#if LF_OWN(0)
+{
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -122,13 +130,18 @@ __global__ void confidencePairInitK(float* pair, const float* left, const float*
   if (!caBins && Wdist) v += sqrtf(sqOf[ij] + 1e-10f) * Wdist[c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+#else
+;
+#endif
 // Direct BF16 C=128 pair init: 1 warp per (i,j) pair (4 adjacent channels/lane), reading trunkPair once and
 // writing conf.pair once (eliminates the D2D pair copy; binOf/sqOf computed in parallel by confidenceBinK).
 __global__ void confidencePairInitDirect128K(float* __restrict__ dstPair, const float* __restrict__ srcPair,
                                              const float* __restrict__ left, const float* __restrict__ right,
                                              const int* __restrict__ binOf, const float* __restrict__ sqOf,
                                              const float* __restrict__ pairMask, const float* __restrict__ Wd,
-                                             const float* __restrict__ Wdist, int n, bool caBins, bool unmasked) {
+                                             const float* __restrict__ Wdist, int n, bool caBins, bool unmasked)
+#if LF_OWN(0)
+{
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const size_t ij = ((size_t)blockIdx.x << 3) + (size_t)warp;
   if (ij >= (size_t)n * n) return;
@@ -151,13 +164,18 @@ __global__ void confidencePairInitDirect128K(float* __restrict__ dstPair, const 
   const float4 p = pairLd4<P16>(srcPair, (ij << 7) + c);
   pairSt4<P16>(dstPair, (ij << 7) + c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
 }
+#else
+;
+#endif
 // AlphaFold 3's interface TM term (confidence_head.py's tmscore_adjusted_pae, its second): the same expectation of
 // 1 / (1 + (e / d0)^2) over the PAE distribution as the global term, with d0 from the pair's own chains - the chain's
 // tokens on the diagonal, the two chains' summed off it - in place of every token's. chain_pair_iptm (and chain_ptm,
 // its diagonal) are reduced from it, pTM and ipTM from the global one. A table of the bins' weights a chain pair
 // (chainTmTables); out[r] and logits [rows, bins] the pairs r0 + r of the n x n; chainOf -1: a padded token
 __global__ void tmChainK(const float* logits, float* out, size_t rows, size_t r0, int n, int bins, const int* chainOf,
-                         int nc, const float* tables) {
+                         int nc, const float* tables)
+#if LF_OWN(0)
+{
   const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   const size_t p = r0 + r;
@@ -171,13 +189,18 @@ __global__ void tmChainK(const float* logits, float* out, size_t rows, size_t r0
   for (int k = 0; k < bins; ++k) { const float e = expf(l[k] - mx); total += e; w += e * t[k]; }
   out[r] = w / total;
 }
+#else
+;
+#endif
 // Fused PAE expectation + global TM term + per-chain interface TM term for 64-bin non-symmetric logits:
 // one pass over [rows, 64] logits with float4 loads (exact same arithmetic as expectationK + tmChainK).
 __global__ void expectationTmChain64K(const float* __restrict__ logits, float* __restrict__ paeOut,
                                       const float* __restrict__ mask, size_t rows, size_t r0, int n,
                                       const float* __restrict__ centres, float* __restrict__ tmOut,
                                       const float* __restrict__ perBin, float* __restrict__ tmChainOut,
-                                      const int* __restrict__ chainOf, int nc, const float* __restrict__ tables) {
+                                      const int* __restrict__ chainOf, int nc, const float* __restrict__ tables)
+#if LF_OWN(0)
+{
   const size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   const float4* l0 = reinterpret_cast<const float4*>(logits + r * 64);
@@ -210,10 +233,15 @@ __global__ void expectationTmChain64K(const float* __restrict__ logits, float* _
   tmOut[r] = weighted2 / total;
   tmChainOut[r] = hasChain ? (wChain / total) : 0.f;
 }
+#else
+;
+#endif
 // expectation over bins of softmax(logits) . centres, optionally symmetrised (logits[ij] + logits[ji])
 __global__ void expectationK(const float* logits, float* out, const float* mask, size_t rows, int bins,
                              const float* centres, int symmetricN, float scale,
-                             float* out2 = nullptr, const float* centres2 = nullptr) {
+                             float* out2 = nullptr, const float* centres2 = nullptr)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (r >= rows) return;
   if (bins == 64) {
@@ -287,6 +315,9 @@ __global__ void expectationK(const float* logits, float* out, const float* mask,
   out[r] = weighted / total * scale * (mask ? mask[r] : 1.f);
   if (out2) out2[r] = weighted2 / total * scale;
 }
+#else
+;
+#endif
 
 inline LF_TLS bool CONF_HALF = false;   // the head's four pairformer blocks in f16
 // rf3's parameter-free LayerNorm over a WHOLE tensor, real rows only (mask per row), the mean
@@ -296,7 +327,9 @@ inline LF_TLS bool CONF_HALF = false;   // the head's four pairformer blocks in 
 // thread counting them over every pair was a serial loop of tokens^2)
 template <class PT = float>
 __global__ void maskedSumK(const float* x, const float* mask, size_t rows, int C, const double* mean, double* partial,
-                           double* livePartial) {
+                           double* livePartial)
+#if LF_OWN(0)
+{
   __shared__ double red[256], liveRed[256];
   double acc = 0, live = 0;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < rows * C; i += (size_t)gridDim.x * blockDim.x) {
@@ -313,8 +346,13 @@ __global__ void maskedSumK(const float* x, const float* mask, size_t rows, int C
   }
   if (threadIdx.x == 0) { partial[blockIdx.x] = red[0]; livePartial[blockIdx.x] = liveRed[0]; }
 }
+#else
+;
+#endif
 __global__ void globalStatK(const double* partial, const double* livePartial, int parts, int C, int vendorWidth,
-                            double* stat, int which) {
+                            double* stat, int which)
+#if LF_OWN(0)
+{
   if (threadIdx.x || blockIdx.x) return;
   double total = 0, live = 0; for (int k = 0; k < parts; ++k) { total += partial[k]; live += livePartial[k]; }
   double count = fmax(live * vendorWidth, 1.0);
@@ -324,11 +362,19 @@ __global__ void globalStatK(const double* partial, const double* livePartial, in
     stat[1] = 1.0 / sqrt(variance / count + 1e-5);
   }
 }
+#else
+;
+#endif
 template <class PT = float>
-__global__ void applyGlobalNormK(float* x, size_t n, const double* stat) {
+__global__ void applyGlobalNormK(float* x, size_t n, const double* stat)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) pairSt<PT>(x, i, (float)((pairLd<PT>(x, i) - stat[0]) * stat[1]));
 }
+#else
+;
+#endif
 template <class PT = float>
 inline void maskedGlobalNorm(float* x, const float* rowMask, size_t rows, int C, int vendorWidth) {
   const int parts = 512;
@@ -341,7 +387,9 @@ inline void maskedGlobalNorm(float* x, const float* rowMask, size_t rows, int C,
   applyGlobalNormK<PT><<<blocks(rows * C), 256, 0, STREAM>>>(x, rows * C, stat);
 }
 // rf3: left/right += (-mean / std) * (row 0 + row 1) of each absent projection (confidence_head.py target_feat_absent)
-__global__ void absentColumnsK(float* left, float* right, const float* wl, const float* wr, const double* stat, int n, int C) {
+__global__ void absentColumnsK(float* left, float* right, const float* wl, const float* wr, const double* stat, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * C) return;
   const int c = (int)(t % C);
@@ -349,16 +397,26 @@ __global__ void absentColumnsK(float* left, float* right, const float* wl, const
   left[t] += v * wl[c] + v * wl[C + c];
   right[t] += v * wr[c] + v * wr[C + c];
 }
-__global__ void clampK(float* x, float limit, size_t n) {
+#else
+;
+#endif
+__global__ void clampK(float* x, float limit, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = fminf(limit, fmaxf(-limit, x[i]));
 }
+#else
+;
+#endif
 // boltz2's re-embedded pair (after LN_z and the relative encoding): right[i] + left[j] off the
 // normalised s_inputs, its own 64-bin distance embedding (bounds evenly over 2..22 A), the bond
 // contact and bond-order terms and the contact conditioning's unspecified constant
 // each pair's distance bin, once (in double, as it always was): taken per ELEMENT - C times a pair, a double sqrt
 // and a 63-step double comparison loop each - it was 252 ms of one launch on a T4 at 510 tokens, whose FP64 runs at
 // 1/32 of its f32
-__global__ void reembedBinK(const float* beta, int* binOut, int n) {
+__global__ void reembedBinK(const float* beta, int* binOut, int n)
+#if LF_OWN(0)
+{
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (ij >= (size_t)n * n) return;
   int i = (int)(ij / n), j = (int)(ij % n);
@@ -372,10 +430,15 @@ __global__ void reembedBinK(const float* beta, int* binOut, int n) {
   while (bin < 63 && distance > 2.0 + 20.0 * bin / 62) ++bin;
   binOut[ij] = bin;
 }
+#else
+;
+#endif
 template <class PT = float>
 __global__ void reembedPairK(float* pair, const float* left, const float* right, const int* bins, const float* pairMask,
                              const float* Wd, const float* bonds, const float* orders, const float* wBond,
-                             const float* wBondType, const float* unspecified, int n, int C, size_t t0 = 0, size_t tEnd = 0) {
+                             const float* wBondType, const float* unspecified, int n, int C, size_t t0 = 0, size_t tEnd = 0)
+#if LF_OWN(0)
+{
   // [t0, tEnd): the elements this launch covers (a sharded pair's held rows); tEnd 0, all of them
   size_t end = tEnd ? tEnd : (size_t)n * n * C;
   if ((C & 3) == 0 && (t0 & 3) == 0 && (end & 3) == 0) {
@@ -412,8 +475,13 @@ __global__ void reembedPairK(float* pair, const float* left, const float* right,
           + (bonds ? bonds[ij] * wBond[c] : 0.f) + wBondType[(size_t)o * C + c] + unspecified[c];
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + v);
 }
+#else
+;
+#endif
 // prod[i][j][e] = a[i][e] b[j][e], rows i0.. of a chunk
-__global__ void outerProductRowsK(const float* a, const float* b, float* out, int i0, int rowsI, int n, int C) {
+__global__ void outerProductRowsK(const float* a, const float* b, float* out, int i0, int rowsI, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -427,32 +495,50 @@ __global__ void outerProductRowsK(const float* a, const float* b, float* out, in
   int e = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / n), j = (int)(ij % n);
   out[t] = a[(size_t)i * C + e] * b[(size_t)j * C + e];
 }
+#else
+;
+#endif
 // boltz2's split pair heads: the inter-chain logits where the two tokens' chains differ
 // rows [r0, r0 + cnt) of z + z^T, row-major
 template <class PT = float>
-__global__ void symmetriseRowsK(const float* z, float* out, size_t r0, size_t cnt, int T, int C) {
+__global__ void symmetriseRowsK(const float* z, float* out, size_t r0, size_t cnt, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   int c = (int)(t % C); size_t ij = r0 + t / C; size_t i = ij / T, j = ij % T;
   out[t] = pairLd<PT>(z, ij * C + c) + pairLd<PT>(z, (j * T + i) * C + c);
 }
+#else
+;
+#endif
 // the transposed pairs of [r0, r0 + cnt): out[(ij - r0) C + c] = z[ji C + c]
 template <class PT = float>
-__global__ void transposedRowsK(const float* z, float* out, size_t r0, size_t cnt, int T, int C) {
+__global__ void transposedRowsK(const float* z, float* out, size_t r0, size_t cnt, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   int c = (int)(t % C); size_t ij = r0 + t / C; size_t i = ij / T, j = ij % T;
   out[t] = pairLd<PT>(z, (j * T + i) * C + c);
 }
+#else
+;
+#endif
 // A chunk of contiguous pair rows, optionally summed with the same rows of an already transposed shard.
 template <class PT = float>
-__global__ void ownRowsK(const float* z, float* out, size_t r0, size_t cnt, int C, const float* other = nullptr) {
+__global__ void ownRowsK(const float* z, float* out, size_t r0, size_t cnt, int C, const float* other = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   size_t i = r0 * C + t;
   float v = pairLd<PT>(z, i);
   out[t] = other ? v + pairLd<PT>(other, i) : v;
 }
+#else
+;
+#endif
 // The PDE projection and its expectation have finished reading ln on STREAM before the PAE uses it.
 // Read either pair type directly into the norm. Only an unnormalised 16-bit pair needs explicit widening.
 inline const float* confidencePaeRows(const float* pair, bool p16, size_t r0, float* ln, size_t cnt, int C,
@@ -465,18 +551,28 @@ inline const float* confidencePaeRows(const float* pair, bool p16, size_t r0, fl
   return ln;
 }
 // a chunk's own logits from its inter-chain ones (interChainLogitsRowsK, into a chunk-sized buffer)
-__global__ void interChainLogitsChunkK(float* chunk, const float* inter, const int* asym, int n, int bins, size_t r0, size_t cnt) {
+__global__ void interChainLogitsChunkK(float* chunk, const float* inter, const int* asym, int n, int bins, size_t r0, size_t cnt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * bins) return;
   size_t ij = r0 + t / bins; int i = (int)(ij / n), j = (int)(ij % n);
   if (asym[i] != asym[j]) chunk[t] = inter[t];
 }
-__global__ void interChainLogitsK(float* logits, const float* inter, const int* asym, int n, int bins) {
+#else
+;
+#endif
+__global__ void interChainLogitsK(float* logits, const float* inter, const int* asym, int n, int bins)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n * bins) return;
   size_t ij = t / bins; int i = (int)(ij / n), j = (int)(ij % n);
   if (asym[i] != asym[j]) logits[t] = inter[t];
 }
+#else
+;
+#endif
 // p16: the pair and the trunk's pair bf16 (TRUNK_PAIR16) - and `pair` may BE the trunk's pair: its only read is the
 // row-wise LayerNorm, which a warp does row by row, reading a row before writing it
 // The head's target_feat projections (AF3's left and right, boltz2's four) are a fold's alone, the same for every sample: a
@@ -610,7 +706,9 @@ inline LF_TLS uint64_t HF3_CONF_SEED = 0;
 // under the root) exceeds, over every pair, masked or not
 template <class PT = float>
 __global__ void hf3PairInitK(PT* pair, const float* right, const float* left, const float* rep, const float* Wd,
-                             const float* bd, int n, int C) {
+                             const float* bd, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
@@ -621,15 +719,23 @@ __global__ void hf3PairInitK(PT* pair, const float* right, const float* left, co
   float v = ((toF(pair[t]) + right[(size_t)i * C + c]) + left[(size_t)j * C + c]) + (Wd[(size_t)bin * C + c] + bd[c]);
   pair[t] = fromF<PT>(v);
 }
+#else
+;
+#endif
 // act[q] = (broadcast token feature + the encoder's skip) * query mask (atom_cross_att_decoder's start)
 __global__ void hf3DecoderStartK(const float* proj, const int* t2qIdx, const float* t2qMask, const float* skip,
-                                 const float* qMask, float* act, size_t rows, int C, int dense) {
+                                 const float* qMask, float* act, size_t rows, int C, int dense)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t q = t / C; int c = (int)(t % C);
   float b = t2qMask[q] != 0.f ? proj[(size_t)(t2qIdx[q] / dense) * C + c] : 0.f;
   act[t] = (b + skip[t]) * qMask[q];
 }
+#else
+;
+#endif
 // HelixFold3's re-embedding: the confidence encoder over the augmented structure (/ sigma_data 16), conditioned on the
 // trunk single and the RAW trunk pair; then the pair from LN([token act | target_feat]) and the centre-atom distogram.
 // Returns the encoder, whose skips the pLDDT decoder reads
@@ -821,17 +927,27 @@ inline const int* atom37Index(int n, int dense) {
   CK(cudaMemcpy(d, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
   return d;
 }
-__global__ void gatherPlddt37K(const float* p37, const int* idx, float* out, int n, int dense, int bins) {
+__global__ void gatherPlddt37K(const float* p37, const int* idx, float* out, int n, int dense, int bins)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * dense * bins) return;
   int b = (int)(t % bins); size_t slot = t / bins; size_t token = slot / dense;
   out[t] = p37[(token * 37 + idx[slot]) * bins + b];
 }
+#else
+;
+#endif
 // chai-1's confidence triangle attention: each direction's output projection plus its transposed twin, summed in
 // place once (their two applications cancel to one at inference - af3-any-model modules.py, dual_output)
-__global__ void addInPlaceK(float* a, const float* b, size_t n) {
+__global__ void addInPlaceK(float* a, const float* b, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) a[i] += b[i];
 }
+#else
+;
+#endif
 inline void foldDualOutputs() {
   static LF_TLS bool done = false;
   if (done) return;
@@ -913,7 +1029,9 @@ __device__ __forceinline__ double tmWidenExact(float v) {
 
 __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* __restrict__ seqMask,
                                    const int* __restrict__ asym, const char* __restrict__ frame,
-                                   int n, double* __restrict__ meanOut, uint8_t* __restrict__ hasOut) {
+                                   int n, double* __restrict__ meanOut, uint8_t* __restrict__ hasOut)
+#if LF_OWN(0)
+{
   const int i = (int)blockIdx.x;
   if (i >= n) return;
   const int tid = (int)threadIdx.x;
@@ -1003,6 +1121,9 @@ __global__ void tmReduceRowsExactK(const float* __restrict__ term, const float* 
     }
   }
 }
+#else
+;
+#endif
 
 inline const char* frameMaskDevice(int n) {
   struct FrameMaskCache {

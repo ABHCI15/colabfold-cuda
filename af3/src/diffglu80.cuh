@@ -22,6 +22,7 @@
 //     rows >= 768, >= 85% wave fill on A100/A30), a single load-time pre-primed contiguous heldPool() slab
 //     with evict()-before-alloc + FORGET_HOOKS + clean OOM decline (0 lfFailJob/lfExit), and ptxVersion in [80, 89).
 #pragma once
+#include "kshard.h"
 #include "tc5diffup.h"
 
 #if LF_TC5_DIFF_UP && defined(LF_AF3_MAIN_TU)
@@ -109,7 +110,9 @@ DGLU80_DEV void mmaH(float (&c)[4], const uint32_t (&)[4], uint32_t, uint32_t) {
 // Tile nt covers hidden cols [nt*64 .. nt*64+63] with rows:
 //   0..31: W1a(nt*64+0..31), 32..63: W1b(nt*64+0..31), 64..95: W1a(nt*64+32..63), 96..127: W1b(nt*64+32..63).
 __global__ void __launch_bounds__(256)
-packW80K(const half* __restrict__ W, int C, int I, half* __restrict__ out) {
+packW80K(const half* __restrict__ W, int C, int I, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t N = (size_t)(2 * I);
   const size_t tot = (size_t)C * N;
@@ -127,6 +130,9 @@ packW80K(const half* __restrict__ W, int C, int I, half* __restrict__ out) {
   const int col = (loc < 32) ? h : (I + h);
   out[e] = W[(size_t)k * N + (size_t)col];
 }
+#else
+;
+#endif
 
 // 4-warp (2x2) exact FP16-input / FP32-accum HMMA mainloop for BN=128, BM in {96, 128, 160, 192}, ST in {2, 3, 4}.
 template <int BM, int ST>
@@ -268,7 +274,9 @@ DGLU80_DEV void upCtaCoords(int rows, int I, int& nt, int& m0) {
 template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
-            int rows, int C, int I) {
+            int rows, int C, int I)
+#if LF_OWN(5)
+{
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << SMEM
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN) * BK * 2, "upSwiglu80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -317,6 +325,9 @@ upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __res
   (void)X; (void)Wp; (void)out; (void)rows; (void)C; (void)I; __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF16_BOLTZ_UP_SM80
 // Pack row-major 3-branch W [C][3*I] into contiguous [I/32][C/32][96][32] SwiGLU3 tiles.
@@ -325,7 +336,9 @@ upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __res
 //   wn=1 (48..95): 48..63 Wa(16..31), 64..79 Wb(16..31), 80..95 Wu(16..31).
 // 1 CTA per (nt, kt) chunk, 256 threads, 0 integer divisions, 100% coalesced writes.
 __global__ void __launch_bounds__(256)
-packW3_80K(const half* __restrict__ W, int C, int I, half* __restrict__ out) {
+packW3_80K(const half* __restrict__ W, int C, int I, half* __restrict__ out)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int kc = C >> 5;
   const int bid = (int)blockIdx.x;
@@ -349,6 +362,9 @@ packW3_80K(const half* __restrict__ W, int C, int I, half* __restrict__ out) {
   (void)W; (void)C; (void)I; (void)out; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // 4-warp (2x2) exact FP16-input / FP32-accum HMMA mainloop for BN3=96 (3-branch SwiGLU),
 // BM in {96, 128, 160, 192, 224}, ST in {2, 3, 4}.
@@ -497,7 +513,9 @@ DGLU80_DEV void up3CtaCoords(int rows, int I, int& nt, int& m0) {
 template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwiglu3_80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
-              int rows, int C, int I) {
+              int rows, int C, int I)
+#if LF_OWN(0)
+{
   constexpr int LDO = 16;  // 4 warps * 16 rows * 16 halves * 2 B = 2,048 B; 0-conflict LDS.128
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN3) * BK * 2, "upSwiglu3_80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -545,6 +563,9 @@ upSwiglu3_80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __r
   (void)X; (void)Wp; (void)out; (void)rows; (void)C; (void)I; __trap();
 #endif
 }
+#else
+;
+#endif
 #endif  // LF_DIFF16_BOLTZ_UP_SM80
 
 #if LF_DIFFGLU80_SLAB_SM80

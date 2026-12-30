@@ -3,6 +3,7 @@
 // cores (fp8Tensor) at 128 channels; measured on a Colab RTX PRO 6000 (dev/af3.md,
 // "The pair track on e4m3 MMAs, on an FP8 card").
 #pragma once
+#include "kshard.h"
 #include "fp8pair.h"
 
 namespace f8a {
@@ -12,7 +13,9 @@ constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;      // (= fp8kern.cuh's: the 
 inline unsigned* pvHaccAcquire();   // defined in pairtrack.cuh right after flash.cuh (fl90::pvOvfDev / PV_HACC_*)
 #endif
 struct E4 { const F8* wt = nullptr; float inv = 1.f; };   // (not "W": the weight accessor W(name) is called below)
-__global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
+__global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
@@ -24,20 +27,33 @@ __global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* _
   }
   if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
+#else
+;
+#endif
 // an f16 [in][out] weight -> e4m3 [out][in] (K-contiguous) at scale s
-__global__ void f8aToF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s) {
+__global__ void f8aToF8TK(const half* __restrict__ w, F8* __restrict__ wt, int in, int out, float s)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)in * out) return;
   const int o = (int)(t / in), k = (int)(t % in);
   wt[t] = F8(__half2float(w[(size_t)k * out + o]) * s);
 }
+#else
+;
+#endif
 // tileTriIn's f16 tiles at 16 columns ([tile][k][16]) -> e4m3 [tile][16 n][C k] at scale s (5 C C entries)
-__global__ void f8aTriTilesK(const half* __restrict__ wt, F8* __restrict__ out, int C, float s) {
+__global__ void f8aTriTilesK(const half* __restrict__ wt, F8* __restrict__ out, int C, float s)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)5 * C * C) return;
   const int tile = (int)(t / ((size_t)16 * C)), rem = (int)(t % ((size_t)16 * C)), nn = rem / C, k = rem % C;
   out[t] = F8(__half2float(wt[(size_t)tile * C * 16 + (size_t)k * 16 + nn]) * s);
 }
+#else
+;
+#endif
 // the power-of-two scale that fills e4m3's range (448 / max|w| rounded down) of n halves at w, and its inverse
 inline float scaleOf(const half* w, size_t n, float& inv) {
   unsigned* dm = scratch<unsigned>("f8a.absmax", 1);

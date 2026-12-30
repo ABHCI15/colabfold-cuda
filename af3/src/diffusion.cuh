@@ -2,6 +2,7 @@
 // the atom decoder - and the sampler. Transcribed from cpu/af3/diffusion/diffusion.js
 // and diffusion-sampler.js.
 #pragma once
+#include "kshard.h"
 #include <cuda/annotated_ptr>
 #include "atom.cuh"
 #include "cyclic_policy.h"
@@ -146,7 +147,9 @@ constexpr float SIGMA_DATA = 16.f;
 __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, const int* tokenIndex,
                               const int* asymId, const int* entityId, const int* symId, float* out, int n,
                               int Cz, int maxIdx, int maxChain, size_t p0, size_t rows, bool residueGate = false,
-                              const float* cyclicPeriod = nullptr) {
+                              const float* cyclicPeriod = nullptr)
+#if LF_OWN(0)
+{
   int rel = (2 * maxIdx + 2) * 2 + 1 + (2 * maxChain + 2), width = Cz + rel;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * width) return;
@@ -165,17 +168,27 @@ __global__ void pairFeaturesK(const float* trunkPair, const int* residueIndex, c
   int c3 = positionBins * 2 + 1 + (sameEntity ? clamp(symId[i] - symId[j] + maxChain, 2 * maxChain) : 2 * maxChain + 1);
   out[t] = (k == c0 || k == c1 || k == c3 || (k == c2 && sameEntity)) ? 1.f : 0.f;
 }
-__global__ void concatK(const float* a, int wa, const float* b, int wb, float* out, int rows) {
+#else
+;
+#endif
+__global__ void concatK(const float* a, int wa, const float* b, int wb, float* out, int rows)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int w = wa + wb;
   if (t >= (size_t)rows * w) return;
   int r = (int)(t / w), c = (int)(t % w);
   out[t] = c < wa ? a[(size_t)r * wa + c] : b[(size_t)r * wb + (c - wa)];
 }
+#else
+;
+#endif
 // out[r] = [a[r] | b[r]] with zero columns at p0 and p1 (-1: none) of the padded row
 // [a | b] with a column inserted at p0 and at p1 (-1: none): zero, or with `tail` (2) b's last two columns, which then
 // take no place of their own
-__global__ void concatPadK(const float* a, int wa, const float* b, int wb, float* out, int rows, int p0, int p1, int tail = 0) {
+__global__ void concatPadK(const float* a, int wa, const float* b, int wb, float* out, int rows, int p0, int p1, int tail = 0)
+#if LF_OWN(0)
+{
   int w = wa + wb + (p0 >= 0) + (p1 >= 0) - tail;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)rows * w) return;
@@ -184,9 +197,17 @@ __global__ void concatPadK(const float* a, int wa, const float* b, int wb, float
   int src = c - (p0 >= 0 && c > p0) - (p1 >= 0 && c > p1);
   out[t] = src < wa ? a[(size_t)r * wa + src] : b[(size_t)r * wb + (src - wa)];
 }
-__global__ void addVectorK(float* x, const float* v, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void addVectorK(float* x, const float* v, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < rows * C) x[t] += v[t % C];
 }
+#else
+;
+#endif
 
 // The plain gated transition used by the conditioning: LN (scale, offset), SwiGLU, project.
 // (in row chunks: at 2088 tokens the pair's wide intermediate alone was 8.9 GB)
@@ -214,19 +235,31 @@ inline LF_TLS DiffusionCache DCACHE;
 
 // The step's noise level lives in device memory, so a captured step reads the current one.
 inline LF_TLS float* noiseParams = nullptr;
-__global__ void fourierK(const float* params, const float* w, const float* b, float* out, int nc) {
+__global__ void fourierK(const float* params, const float* w, const float* b, float* out, int nc)
+#if LF_OWN(0)
+{
   int k = blockIdx.x * blockDim.x + threadIdx.x; if (k >= nc) return;
   float tr = 0.25f * logf(params[0] / 16.f);
   out[k] = cosf(6.283185307179586f * (tr * w[k] + b[k]));
 }
-__global__ void fourierBatchK(const float* levels, const float* w, const float* b, float* out, int nc, int S) {
+#else
+;
+#endif
+__global__ void fourierBatchK(const float* levels, const float* w, const float* b, float* out, int nc, int S)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t >= (size_t)S * nc) return;
   int k = (int)(t % nc), s = (int)(t / nc);
   float tr = 0.25f * logf(levels[s] / 16.f);
   out[t] = cosf(6.283185307179586f * (tr * w[k] + b[k]));
 }
+#else
+;
+#endif
 // out[s][i][c] = base[i][c] + v[s][c]
-__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C) {
+__global__ void baseplusK(const float* __restrict__ base, const float* __restrict__ v, float* __restrict__ out, int S, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0) {
     int c4 = C >> 2;
@@ -244,6 +277,9 @@ __global__ void baseplusK(const float* __restrict__ base, const float* __restric
   int c = (int)(t % C); size_t si = t / C; int s = (int)(si / n), i = (int)(si % n);
   out[t] = base[(size_t)i * C + c] + v[(size_t)s * C + c];
 }
+#else
+;
+#endif
 // (a thread takes four channels where the kernel's own test lets it, so a quarter of the blocks: three in four came up only to leave. AVERAGE)
 inline void basePlus(const float* base, const float* v, float* out, int S, int n, int C) {
   const bool by4 = (C & 3) == 0 && (((uintptr_t)base | (uintptr_t)v | (uintptr_t)out) & 15) == 0;
@@ -269,7 +305,9 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
                                    const int* __restrict__ entityRank, const int* __restrict__ symRank,
                                    const float* __restrict__ Wp, const float* __restrict__ bias,
                                    const float* __restrict__ bonds, const float* __restrict__ Wb,
-                                   float* __restrict__ out, int n, int Cz, size_t p0, size_t r) {
+                                   float* __restrict__ out, int n, int Cz, size_t p0, size_t r)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int width = Czt + Cz;
   auto clip = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
@@ -330,6 +368,9 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
   if (bonds) v += bonds[ij] * Wb[c];
   out[t] = v;
 }
+#else
+;
+#endif
 // a dense rank of a per-token id (torch.unique(..., return_inverse=True)), uploaded once per input
 inline const int* denseRank(const std::string& key) {
   static LF_TLS std::map<std::string, std::pair<long, int*>> cache;     // (by the file's id: the next input takes the same segment)
@@ -372,7 +413,9 @@ pairCondLnFusedK(const P16* __restrict__ trunkPair16,
                  const int* __restrict__ asymId, const int* __restrict__ entityId, const int* __restrict__ symId,
                  const float* __restrict__ scale, const float* __restrict__ offset,
                  float* __restrict__ out, int n, int width, size_t p0, size_t rows,
-                 const float* __restrict__ cyclicPeriod = nullptr) {
+                 const float* __restrict__ cyclicPeriod = nullptr)
+#if LF_OWN(0)
+{
   constexpr int Cz = 128, maxIdx = 32, maxChain = 2, posBins = 66;
   const int lane = threadIdx.x & 31;
   const size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -430,6 +473,9 @@ pairCondLnFusedK(const P16* __restrict__ trunkPair16,
     y[c] = (x - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
   }
 }
+#else
+;
+#endif
 inline LF_TLS bool PAIR_MEGA_SKIP = false;
 inline Conditioning diffusionConditioning(const float* trunkSingle, const float* trunkPair,
                                           const float* targetFeat, float noiseLevel, int n,
@@ -579,7 +625,9 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
 // LN without affine, two-pass variance, to T
 template <class TO>
 __global__ void __launch_bounds__(256, 8)
-layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows, int C) {
+layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -593,6 +641,9 @@ layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows,
   float inv = rsqrtf(v / C + 1e-5f);
   for (int c = lane; c < C; c += 32) out[row * C + c] = fromF<TO>((x[c] - mean) * inv);
 }
+#else
+;
+#endif
 // [LN0(x) | 1] and [x | 1], rows of C+1: the inputs of the two conditioning GEMMs
 // cuBLAS's kernel choice moves with the ROW count, not just the shape: 68 rows computed as 80 run the
 // N = 768 projections 6.7 -> 5.1 us, 261 as 272 the N = 3072 ones 14.6 -> 12.1, and a multiple of 16
@@ -613,7 +664,9 @@ inline void zeroOnce(void* p, size_t bytes) {
 }
 template <class TO>
 __global__ void __launch_bounds__(256, 6)
-layerNormPlainOnesK(const float* __restrict__ in, TO* __restrict__ outNorm, TO* __restrict__ outRaw, size_t rows, int C, int Ca) {
+layerNormPlainOnesK(const float* __restrict__ in, TO* __restrict__ outNorm, TO* __restrict__ outRaw, size_t rows, int C, int Ca)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -654,13 +707,21 @@ layerNormPlainOnesK(const float* __restrict__ in, TO* __restrict__ outNorm, TO* 
     outNorm[base + c] = fromF<TO>(one); outRaw[base + c] = fromF<TO>(one);
   }
 }
+#else
+;
+#endif
 template <class T>
-__global__ void addQBiasTK(T* qkvg, const float* b, int n, int Wd) {
+__global__ void addQBiasTK(T* qkvg, const float* b, int n, int Wd)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * Wd) return;
   size_t k = (t / Wd) * 4 * Wd + (t % Wd);
   qkvg[k] = fromF<T>(toF(qkvg[k]) + b[t % Wd]);
 }
+#else
+;
+#endif
 // helixfold3's rotary embedding (colabfold-jax SEQ_INDEX_ROPE): q (its bias added first) and k of row r rotated by
 // position pos(r) - theta_i = 10000^(-2i/D) and angle pos * theta_i in float32, channel i paired with i + D/2 (the
 // converter permuted HelixFold3's interleaved pairs into halves). pos(r) = r % n for the token transformer (each
@@ -668,7 +729,9 @@ __global__ void addQBiasTK(T* qkvg, const float* b, int n, int Wd) {
 // cosf is an approximation that drifts at the angles a long chain reaches
 // (ropeTheta: atom.cuh)
 template <class T>
-__global__ void ropeQkK(T* qkvg, const float* qBias, size_t rows, int n, int Wd, int D, int ld) {
+__global__ void ropeQkK(T* qkvg, const float* qBias, size_t rows, int n, int Wd, int D, int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int half = D / 2;
   if (t >= rows * (size_t)(Wd / 2)) return;
@@ -682,8 +745,13 @@ __global__ void ropeQkK(T* qkvg, const float* qBias, size_t rows, int n, int Wd,
   q[a] = fromF<T>(qa * c - qb * s); q[b] = fromF<T>(qb * c + qa * s);
   k[a] = fromF<T>(ka * c - kb * s); k[b] = fromF<T>(kb * c + ka * s);
 }
+#else
+;
+#endif
 template <class T>
-__global__ void tokenSoftmaxTK(const float* logits, const float* pairLogits, const float* mask, T* P, int n, float scale) {
+__global__ void tokenSoftmaxTK(const float* logits, const float* pairLogits, const float* mask, T* P, int n, float scale)
+#if LF_OWN(0)
+{
   size_t rowId = blockIdx.x;
   const float* L = logits + rowId * n; const float* B = pairLogits + rowId * n;
   __shared__ float red[32];
@@ -707,20 +775,30 @@ __global__ void tokenSoftmaxTK(const float* logits, const float* pairLogits, con
   for (int j = threadIdx.x; j < n; j += blockDim.x)
     P[rowId * n + j] = fromF<T>(expf(L[j] * scale + 1e9f * (mask[j] - 1.f) + B[j] - mx) * inv);
 }
+#else
+;
+#endif
 template <class T>
-__global__ void gateTK(T* o, const T* qkvg, int n, int Wd) {
+__global__ void gateTK(T* o, const T* qkvg, int n, int Wd)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * Wd) return;
   size_t i = t / Wd; int c = (int)(t % Wd);
   o[t] = fromF<T>(toF(o[t]) * sigm(toF(qkvg[i * 4 * Wd + 3 * Wd + c])));
 }
+#else
+;
+#endif
 // One row a block: act += y * sigmoid(gate) (if y), then out = sigmoid(scale) * LN(act) + shift,
 // scale/shift/gate read at their row strides. Fuses a residual add with the next adaptive LN.
 template <class TO, bool RAW = false>
 __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, int ldg, const float* scale,
                                const float* shift, int lds, TO* out, int C, int period, bool noRes = false,
                                const float* scale2 = nullptr, const float* shift2 = nullptr, TO* out2 = nullptr,
-                               const float* y2 = nullptr, const float* gate2 = nullptr) {
+                               const float* y2 = nullptr, const float* gate2 = nullptr)
+#if LF_OWN(0)
+{
   extern __shared__ float row[];
   __shared__ float red[32];
   size_t r = blockIdx.x, pr = r % period;
@@ -755,6 +833,9 @@ __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, in
     if (out2) out2[r * C + c] = fromF<TO>(ADA(scale2[pr * lds + c]) * n + shift2[pr * lds + c]);
   }
 }
+#else
+;
+#endif
 // A block a row, one float4 a thread (C/4 threads), the row held in registers. TI: y, gate,
 // scale and shift (f16 on the fast path - half the bytes of a kernel that is all bytes).
 // (E8: the 768-wide f16 form's e4m3 `out` - a template parameter, not a runtime test)
@@ -979,7 +1060,9 @@ inline bool QKV_HAD256_SM89_MODEL = false;      // (set with DIFF_E8LT_ADA_OFF, 
 // sqrt(768) = 27.7, so only the shift can pass the ceiling, as it could before the rotation - by its third's norm now, where it was by one
 // channel. A value past it is held at 448, not wrapped; --define=LF_E8_SAT=1 counts them ("denoiser: QKV AdaLN (qkv8Sc)").
 // The norm's f16 rows as [thirds][256]: each third turned by H_256 / 16 (a warp a third) and rounded e4m3 at e8
-__global__ void __launch_bounds__(256) qkvHadRowsE8K(const half* __restrict__ x, uint8_t* __restrict__ x8, float e8, size_t thirds) {
+__global__ void __launch_bounds__(256) qkvHadRowsE8K(const half* __restrict__ x, uint8_t* __restrict__ x8, float e8, size_t thirds)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (t >= thirds) return;
@@ -992,9 +1075,14 @@ __global__ void __launch_bounds__(256) qkvHadRowsE8K(const half* __restrict__ x,
   auto q2 = [&](float a, float b) { const __nv_fp8x2_e4m3 e(make_float2(a * e8, b * e8)); return (uint32_t)(*reinterpret_cast<const uint16_t*>(&e)); };
   *reinterpret_cast<uint2*>(x8 + t * 256 + lane * 8) = make_uint2(q2(v[0], v[1]) | (q2(v[2], v[3]) << 16), q2(v[4], v[5]) | (q2(v[6], v[7]) << 16));
 }
+#else
+;
+#endif
 // The weight's input side turned the same way, [K][N] f16 to [K][N] f16 (a warp a column, its K channels in thirds): H_256 / 16 is symmetric
 // and its own inverse, so (x H)(H W) = x W before either is rounded. packDenW8 then packs the copy as it packs the weight.
-__global__ void __launch_bounds__(256) qkvHadWK(const half* __restrict__ w, half* __restrict__ out, int K, int N) {
+__global__ void __launch_bounds__(256) qkvHadWK(const half* __restrict__ w, half* __restrict__ out, int K, int N)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (n >= N) return;
   for (int k0 = 0; k0 < K; k0 += 256) {
@@ -1006,6 +1094,9 @@ __global__ void __launch_bounds__(256) qkvHadWK(const half* __restrict__ w, half
     for (int j = 0; j < 8; ++j) { out[(size_t)(k0 + lane * 8 + j) * N + n] = __float2half(v[j]); }
   }
 }
+#else
+;
+#endif
 #endif
 #if LF_RF3_DIFF_TOK
 // Token-grouped 5-sample dual-output AdaLN for parallel-attention/FFN blocks with FP8 e4m3 second output
@@ -1017,7 +1108,9 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
                       const half* __restrict__ scale, const half* __restrict__ shift, int lds, half* __restrict__ out,
                       int period, const half* __restrict__ scale2, const half* __restrict__ shift2, half* __restrict__ out2,
                       const half* __restrict__ y2, const half* __restrict__ gate2, float e8b,
-                      uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
+                      uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
+#if LF_OWN(2)
+{
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; scale2 += oN; shift2 += oN; if (gate) gate += oR; if (gate2) gate2 += oR; } }
   constexpr int NS = 5;
@@ -1151,6 +1244,9 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
     }
   }
 }
+#else
+;
+#endif
 #endif
 // sm_120 under 114 SMs, default mode: the adaptive LayerNorm before the MXFP8 transition (mx8diff12.h) writes that kernel's input - e4m3
 // and a UE8M0 scale a 32 channels - in place of the f16 rows, which nothing else reads. quantF16K's bytes from the same finite f16 values;
@@ -1207,7 +1303,9 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   const TI* __restrict__ scale2 = nullptr, const TI* __restrict__ shift2 = nullptr, TO* __restrict__ out2 = nullptr,
                   const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f, float e8b = 0.f,
                   uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr,
-                  __nv_bfloat16* __restrict__ actBfInit = nullptr, bool initF16 = false) {
+                  __nv_bfloat16* __restrict__ actBfInit = nullptr, bool initF16 = false)
+#if LF_OWN(5)
+{
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
   if constexpr (NW == 6 && std::is_same_v<TO, half> && std::is_same_v<TI, half>) {
@@ -1404,9 +1502,14 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     store4(out2 + (size_t)r * CC + c, sc2.x * nx + sh2.x, sc2.y * ny + sh2.y, sc2.z * nz + sh2.z, sc2.w * nw_ + sh2.w);
   }
 }
+#else
+;
+#endif
 // two f16 arrays [rows][K] to e4m3 at `sc` with their rows padded to Kp (zeros), eight elements a thread: the conditioning
 // products' operands (cuBLASLt's FP8 GEMM has no algorithm for a K of 392)
-__global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, size_t rows, int K, int Kp, float sc) {
+__global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, uint8_t* __restrict__ a8, uint8_t* __restrict__ b8, size_t rows, int K, int Kp, float sc)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned g8 = (unsigned)(Kp >> 3);
   if (t >= rows * g8) return;
@@ -1424,9 +1527,14 @@ __global__ void condE8K(const half* __restrict__ a, const half* __restrict__ b, 
   };
   cv(a, a8); cv(b, b8);
 }
+#else
+;
+#endif
 // A denoiser weight's e4m3 copy, [N][K] from the checkpoint's [K][N], at the largest power of two that keeps it in range. `perm`: its
 // rows in the order zy8out90.cuh's tiles write their columns (row n of the copy is the weight's srcRow(n))
-__global__ void denW8PermK(const half* __restrict__ km, uint8_t* __restrict__ out, float scale, int K, int N) {
+__global__ void denW8PermK(const half* __restrict__ km, uint8_t* __restrict__ out, float scale, int K, int N)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)K * N) return;
   const unsigned n = (unsigned)(e / K), k = (unsigned)(e - (size_t)n * K);
@@ -1434,24 +1542,39 @@ __global__ void denW8PermK(const half* __restrict__ km, uint8_t* __restrict__ ou
   const __nv_fp8_e4m3 v(__half2float(km[(size_t)src * K + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 // an e4m3 weight [N][K] with its rows in that order (its scales a row stay in the output's order)
-__global__ void rowsPerm8K(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int K, int N) {
+__global__ void rowsPerm8K(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int K, int N)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
   if (e >= (size_t)K * N) return;
   const unsigned n = (unsigned)(e / K), k = (unsigned)(e - (size_t)n * K);
   const unsigned src = (n & ~31u) | ((n & 6u) << 2) | (((n >> 3) & 3u) << 1) | (n & 1u);
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(in + (size_t)src * K + k);
 }
+#else
+;
+#endif
 // a K-major f16 weight [N][K] to e4m3 at `scale`, its rows padded to Kp
-__global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp) {
+__global__ void condW8K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t N, int K, int Kp)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= N * Kp) return;
   const size_t n = e / Kp; const int k = (int)(e - n * Kp);
   const __nv_fp8_e4m3 v(k < K ? __half2float(w[n * K + k]) * scale : 0.f);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 // [K, N] row-major f16 -> [N, K] row-major e4m3 at `scale` (OPUS c17d331: once per process for preG wRaw)
-__global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int K, int N) {
+__global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int K, int N)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)K * N;
   if (e >= tot) return;
@@ -1459,6 +1582,9 @@ __global__ void condW8TransK(const half* __restrict__ w, uint8_t* __restrict__ o
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[(size_t)n * K + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 inline size_t& diffE8ResidentBytes() {
   static LF_TLS size_t bytes = 0;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { bytes = 0; }), true);
@@ -1508,7 +1634,9 @@ inline std::pair<const uint8_t*, float> denW8(const half* w, int K, int N, bool 
 // Plain LayerNorm [rows, C] f32 -> half + global absmax(|in|) in dMaxBits (zero host sync)
 __global__ void __launch_bounds__(256, 6)
 preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t* __restrict__ dMaxBits, size_t rows, int C,
-              half* __restrict__ outRaw = nullptr, uint32_t* __restrict__ dNormBits = nullptr, uint32_t* __restrict__ dRawBits = nullptr) {
+              half* __restrict__ outRaw = nullptr, uint32_t* __restrict__ dNormBits = nullptr, uint32_t* __restrict__ dRawBits = nullptr)
+#if LF_OWN(0)
+{
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   const int lane = threadIdx.x & 31;
   float mx = 0.f, nMx = 0.f, rMx = 0.f;
@@ -1578,9 +1706,14 @@ preCondLnMaxK(const float* __restrict__ in, half* __restrict__ outNorm, uint32_t
     if (lane == 0 && (anyBad || rMx > 0.f)) atomicMax(dRawBits, anyBad ? 0x7fc00000u : __float_as_uint(rMx));
   }
 }
+#else
+;
+#endif
 // One-time weight L1 row-norm + bias absmax + nonfinite bound for preGLtGemm 16F safety proof (OPUS C108).
 // W is column-major [M, K] (W[k * M + m]), bias is [M].
-__global__ void preGWeightBoundK(const half* __restrict__ W, const half* __restrict__ bias, int M, int K, uint32_t* __restrict__ dOut) {
+__global__ void preGWeightBoundK(const half* __restrict__ W, const half* __restrict__ bias, int M, int K, uint32_t* __restrict__ dOut)
+#if LF_OWN(0)
+{
   const int m = (int)((size_t)blockIdx.x * blockDim.x + threadIdx.x);
   float l1f = 0.f, bmf = 0.f;
   int bad = 0;
@@ -1607,10 +1740,15 @@ __global__ void preGWeightBoundK(const half* __restrict__ W, const half* __restr
     if (anyBad) atomicOr(dOut + 2, 1u);
   }
 }
+#else
+;
+#endif
 // Device-side f32 -> e4m3 quantization using absmax in *dMaxBits, writing 1/scale to *dInvScale (zero host sync)
 __global__ void __launch_bounds__(256)
 preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
-               const uint32_t* __restrict__ dMaxBits, float* __restrict__ dInvScale, size_t elems4) {
+               const uint32_t* __restrict__ dMaxBits, float* __restrict__ dInvScale, size_t elems4)
+#if LF_OWN(0)
+{
   const float mx = __uint_as_float(*dMaxBits);
   const float sc = mx > 0.f ? (416.f / mx) : 1.f;
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1623,6 +1761,9 @@ preCondQuant8K(const float* __restrict__ in, uint8_t* __restrict__ out8,
                           ((uint32_t)*reinterpret_cast<const uint16_t*>(&e1) << 16);
   reinterpret_cast<uint32_t*>(out8)[i] = packed;
 }
+#else
+;
+#endif
 // Adjacent CTAs process the same token across samples, reusing its conditioning in cache.
 // Each warp covers 256 channels. Each load spans 128 consecutive channels so the FP32
 // residual uses full sectors on both reads and writes.
@@ -1638,7 +1779,9 @@ gatedAddAdaLnTokDualF16K(float* __restrict__ act, const half* __restrict__ y, co
                          const half* __restrict__ scale, const half* __restrict__ shift, int lds, half* __restrict__ out,
                          int period, const half* __restrict__ scale2, const half* __restrict__ shift2,
                          half* __restrict__ out2, const half* __restrict__ y2, const half* __restrict__ gate2,
-                         uint64_t aProp) {
+                         uint64_t aProp)
+#if LF_OWN(0)
+{
   { const ulonglong2 dtOff = *reinterpret_cast<const ulonglong2*>(LF_DT_OFF);
     scale += dtOff.x; shift += dtOff.x; gate += dtOff.y;
     scale2 += dtOff.x; shift2 += dtOff.x; gate2 += dtOff.y; }
@@ -1728,6 +1871,9 @@ gatedAddAdaLnTokDualF16K(float* __restrict__ act, const half* __restrict__ y, co
     }
   }
 }
+#else
+;
+#endif
 #endif
 template <bool RAW, bool Dual, bool PRE_COND = false, bool E8 = false, bool PRE_ACT = false, bool DUAL_Q8 = false, bool ACT16 = false, bool HAD = (LF_QKV_HAD256 == 1)>
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1739,7 +1885,9 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale, const half* shift, int lds, half* out, int period,
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
                       float e8 = 0.f, uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr,
-                      uint64_t aProp = 0) {
+                      uint64_t aProp = 0)
+#if LF_OWN(4)
+{
   constexpr int B = Dual ? 2 : 1;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
   auto ldAct4 = [&](size_t off) -> float4 {
@@ -1926,6 +2074,9 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
     }
   }
 }
+#else
+;
+#endif
 
 
 // (OPUS c1d5bbc4: bundle K_TOK x 5 independent 96-thread sample groups in one 480- or 960-thread CTA so
@@ -1999,7 +2150,9 @@ __global__ void __launch_bounds__(K_TOK * 480)
 #endif
 gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      float e8 = 0.f, uint64_t aProp = 0) {
+                      float e8 = 0.f, uint64_t aProp = 0)
+#if LF_OWN(1)
+{
   constexpr int NGRP = K_TOK * 5;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
   auto ldAct4 = [&](size_t off) -> float4 {
@@ -2123,6 +2276,9 @@ gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, 
     }
   }
 }
+#else
+;
+#endif
 
 // 1-warp-per-sample (32 thr = 24 elems/lane, 0 B SMEM, 0 CTA barriers) byte-exact bundled GAA (OPUS ec865ecc):
 // Uses 3 virtual warps (j=0..2 over v[2j], v[2j+1]) + level-by-level XOR 16,8,4,2 to match
@@ -2131,7 +2287,9 @@ template <bool RAW, int K_TOK, bool E8 = false, bool PRE_ALL = true, bool ACT16 
 __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : 4)
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
-                  float e8 = 0.f, uint64_t aProp = 0) {
+                  float e8 = 0.f, uint64_t aProp = 0)
+#if LF_OWN(1)
+{
   auto ldActBf = [&](size_t off) -> uint2 {
     const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
     uint2 u;
@@ -2279,6 +2437,9 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
     }
   }
 }
+#else
+;
+#endif
 
 // gatedAddAdaLnVecK's bytes (the gate by sigm) with a token's five samples in one block, a warp each (the shape of WARP's gatedAddAdaLnW32K V8 on
 // opus-55-opt-h100): a lane has eight neighbouring channels of three groups, and everything an earlier kernel wrote is read before
@@ -2288,7 +2449,9 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 template <int MODE, bool GH = false, int ADROP = 0, bool HAD = (LF_QKV_HAD256 == 1)>
 __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
-                 half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc) {
+                 half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
+#if LF_OWN(4)
+{
   constexpr bool RAW = false;                      // (ADA_EPS)
   uint64_t aPol = 0;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -2439,6 +2602,9 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
     }
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_QKV_PACK_MOMENTS
 #define LF_QKV_PACK_MOMENTS 0
@@ -2450,7 +2616,9 @@ template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, bool A2 =
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
-                  uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr) {
+                  uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
+#if LF_OWN(4)
+{
   constexpr int NS = 5;
   auto ldActBf = [&](size_t off) -> uint2 {
     const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
@@ -2818,6 +2986,9 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
     }
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_TOK_SM
 #define LF_TOK_SM 1
@@ -2830,7 +3001,9 @@ template <bool RAW, bool E8, bool DUAL_Q8 = false, bool HAD = (LF_QKV_HAD256 == 
 __global__ void __launch_bounds__(96, 10)
 gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
-                    uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr) {
+                    uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
+#if LF_OWN(2)
+{
   constexpr int NS = 5;
   __shared__ float4 sAct[NS][2][96];
   __shared__ uint2  sCond[4][96];
@@ -3017,6 +3190,9 @@ gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, in
     }
   }
 }
+#else
+;
+#endif
 
 // 8-adjacent-channel token-grid form of gatedAddAdaLnTokK (uint4 half/BF16 loads+stores, uint2 E4M3 stores).
 // (SIG: the gate by sigm, as gatedAddAdaLnVecK has it, so its bytes are that kernel's)
@@ -3025,7 +3201,9 @@ template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, int ADROP
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
-                    uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr) {
+                    uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
+#if LF_OWN(1)
+{
   constexpr int NS = NSV;
   auto ldActBf8 = [&](size_t off) -> uint4 {
     const uint4* ptr = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
@@ -3306,6 +3484,9 @@ gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, in
   }
   if constexpr (MX) adaMxPad(reinterpret_cast<uint32_t*>(dualSc), NS * period, (NS * period + 127) & ~127);
 }
+#else
+;
+#endif
 
 #include "pairmega90.cuh"
 inline LF_TLS float ADALN_E8B = 0.f;       // (set around a call: the 768-wide f16 form writes `out2` e4m3 at this scale)
@@ -3327,7 +3508,9 @@ template <bool RAW, bool Dual, bool ACT16 = false>
 __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
-                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2) {
+                      const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2)
+#if LF_OWN(0)
+{
   // (this step's rows of the conditioning precomputed for every level, as gatedAddAdaLnVecK takes them)
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
@@ -3478,6 +3661,9 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
     }
   }
 }
+#else
+;
+#endif
 
 
 #if defined(LF_AF3_MAIN_TU)
@@ -3494,7 +3680,9 @@ gatedAddAdaLnSamples80RhtK(float* __restrict__ act, const half* y, const half* g
                            const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
                            const half* scale2 = nullptr, const half* shift2 = nullptr,
                            int8_t* out8_2 = nullptr, float* outSc_2 = nullptr,
-                           const half* y2 = nullptr, const half* gate2 = nullptr) {
+                           const half* y2 = nullptr, const half* gate2 = nullptr)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
@@ -3624,6 +3812,9 @@ gatedAddAdaLnSamples80RhtK(float* __restrict__ act, const half* y, const half* g
   (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2;
 #endif
 }
+#else
+;
+#endif
 
 template <bool RAW, bool Dual, bool ACT16 = false>
 __global__ void __launch_bounds__(96, 8)
@@ -3632,7 +3823,9 @@ gatedAddAdaLnVec80RhtK(float* __restrict__ act, const half* y, const half* gate,
                        const half* scale2 = nullptr, const half* shift2 = nullptr,
                        int8_t* out8_2 = nullptr, float* outSc_2 = nullptr,
                        const half* y2 = nullptr, const half* gate2 = nullptr,
-                       __nv_bfloat16* __restrict__ actBfInit = nullptr) {
+                       __nv_bfloat16* __restrict__ actBfInit = nullptr)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (gate) gate += oR;
@@ -3756,6 +3949,9 @@ gatedAddAdaLnVec80RhtK(float* __restrict__ act, const half* y, const half* gate,
   (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; (void)actBfInit;
 #endif
 }
+#else
+;
+#endif
 #endif
 
 inline LF_TLS int8_t *ADALN_I8_OUT = nullptr, *ADALN_I8_OUT2 = nullptr;
@@ -3773,7 +3969,9 @@ __global__ void __launch_bounds__(96)
 gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                           const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
                           const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
-                          const half* y2, const half* gate2, half* out16 = nullptr) {
+                          const half* y2, const half* gate2, half* out16 = nullptr)
+#if LF_OWN(2)
+{
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
@@ -3933,6 +4131,9 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
   (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; (void)out16; __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF_I8_SM80 && LF_DIFF_I8_V2
 // Universal Ampere fused AdaLN + per-row INT8 quantizer for C=768 covering S=1, b=0 (y==nullptr), and period<195.
@@ -3944,7 +4145,9 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
                       const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
                       const half* y2, const half* gate2, half* out16 = nullptr,
-                      __nv_bfloat16* __restrict__ actBfInit = nullptr) {
+                      __nv_bfloat16* __restrict__ actBfInit = nullptr)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) {
@@ -4104,6 +4307,9 @@ gatedAddAdaLnVec80I8K(float* __restrict__ act, const half* y, const half* gate, 
   (void)scale2; (void)shift2; (void)out8_2; (void)outSc_2; (void)y2; (void)gate2; (void)out16; (void)actBfInit; __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // (the five samples of a token in one block, written for Hopper with nothing of Hopper's in it: Blackwell too - a B200's diffusion -10 ms of 420 at 400 tokens -
@@ -4843,7 +5049,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
 template <class TI>
 __global__ void addGatedStridedK(float* x, const TI* y, const TI* gate, int ld, size_t rows, int C, int period,
-                                 const TI* y2 = nullptr, const TI* gate2 = nullptr) {
+                                 const TI* y2 = nullptr, const TI* gate2 = nullptr)
+#if LF_OWN(0)
+{
   { const unsigned long long oR = LF_DT_OFF[1]; if (oR) { gate += oR; if (gate2) gate2 += oR; } }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && rows * C < (1ull << 32)) {
@@ -4871,9 +5079,14 @@ __global__ void addGatedStridedK(float* x, const TI* y, const TI* gate, int ld, 
   if (y2) v += toF(y2[t]) * sigm(toF(gate2[(size_t)pr * ld + c]));
   x[t] = v;
 }
+#else
+;
+#endif
 // out[k * n + i] = src[k * n + i] + v[i] (fused copy + broadcast add)
 __global__ void copyAddBroadcastK(const float* __restrict__ src, const float* __restrict__ v,
-                                  float* __restrict__ out, size_t n, size_t total) {
+                                  float* __restrict__ out, size_t n, size_t total)
+#if LF_OWN(0)
+{
   if ((n & 3) == 0 && (total & 3) == 0) {
     size_t t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n4 = n >> 2, tot4 = total >> 2;
     if (t4 >= tot4) return;
@@ -4885,26 +5098,39 @@ __global__ void copyAddBroadcastK(const float* __restrict__ src, const float* __
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < total) out[t] = src[t] + v[t < n ? t : t % n];
 }
+#else
+;
+#endif
 
 // Every block's conditioning projections as two matrices, built once on the host:
 //   cond' = LN0(cond) (no affine) -> [attn scale | attn shift | ffw scale | ffw shift] per block,
 //   the per-block LayerNorm scale folded into the weights (LN_s(x) W = LN0(x) diag(s) W);
 //   cond -> [attn zero gate | ffw zero gate] per block.
 // out[k][c] = scale[k] * W[k][c] and out[k][C + c] = scale[k] * Wshift[k][c], rows ld apart
-__global__ void foldCondK(float* out, size_t ld, const float* scale, const float* w, const float* wshift, int Cc, int C) {
+__global__ void foldCondK(float* out, size_t ld, const float* scale, const float* w, const float* wshift, int Cc, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)Cc * C) return;
   int k = (int)(t / C), c = (int)(t % C);
   out[k * ld + c] = scale[k] * w[t];
   out[k * ld + C + c] = scale[k] * wshift[t];
 }
+#else
+;
+#endif
 // flat [(i, j)][blocks * heads] -> block b's [h][i][stride] f16, log2(e)-scaled, zeros past n
-__global__ void flatToBiasHalfK(const float* flat, half* out, int block, int nblocks, int heads, int n, int stride) {
+__global__ void flatToBiasHalfK(const float* flat, half* out, int block, int nblocks, int heads, int n, int stride)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * n * stride) return;
   int j = (int)(t % stride); size_t rest = t / stride; int i = (int)(rest % n), h = (int)(rest / n);
   out[t] = __float2half(j < n ? flat[((size_t)i * n + j) * nblocks * heads + block * heads + h] * LOG2E : 0.f);
 }
+#else
+;
+#endif
 // every block of a super block at once over rows [i0, i0 + ri): the flat chunk's (i, j) rows (ps * heads floats, all its
 // blocks' heads) read whole through a 32-row tile, each block's [h][i][stride] written 32 columns a warp - where a thread
 // an output read one float of a 256-byte row, a launch a block (173 of a step's ~213 ms at 2,964 tokens streamed)
@@ -4916,7 +5142,9 @@ struct SuperBias {
   }
 };
 __global__ void flatToBiasSuperK(const float* __restrict__ flat, SuperBias out, int ps, int heads, int n, int stride, int i0,
-                                 int planeRows = 0) {
+                                 int planeRows = 0)
+#if LF_OWN(0)
+{
   // planeRows: the rows a head's plane holds (0: n) - a sharded pair's held query rows
   extern __shared__ float tileS[];                  // [32][ps * heads + 1]
   const int PH = ps * heads, LD = PH + 1, ii = blockIdx.y, j0 = blockIdx.x * 32;
@@ -4934,6 +5162,9 @@ __global__ void flatToBiasSuperK(const float* __restrict__ flat, SuperBias out, 
     dst[((size_t)h * (planeRows ? planeRows : n) + i0 + ii) * stride + j] = __float2half(tileS[jj * LD + c] * LOG2E);
   }
 }
+#else
+;
+#endif
 static __device__ __forceinline__ uint16_t diffF16x2ToE4m3x2(uint32_t h2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   uint16_t e;
@@ -4949,7 +5180,9 @@ static __device__ __forceinline__ uint16_t diffF16x2ToE4m3x2(uint32_t h2) {
 // projection and flatToBiasSuperK moved 42.7 GB a super block at 6,916 tokens, this 18.3)
 template <int CZ, int O, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ pn, const half* __restrict__ Wt, SuperBias out,
-                                                      int heads, int n, int stride, int i0, int planeRows = 0, int ldw = O) {
+                                                      int heads, int n, int stride, int i0, int planeRows = 0, int ldw = O)
+#if LF_OWN(0)
+{
   constexpr int LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = CZ / 16, NT = O / 8;
   static_assert(CZ % 16 == 0 && O % 16 == 0, "whole MMA tiles");
   extern __shared__ __align__(16) unsigned char smem[];
@@ -5012,13 +5245,18 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
     }
   }
 }
+#else
+;
+#endif
 // Bit-exact all-6-superblocks-in-1-pass pair bias projection on Hopper (AF3_PAIR_BIAS_ALL6):
 // reads pn16 ONCE (6x fewer HBM reads) and keeps all 6 super blocks' weights (108 KiB) resident in SMEM across tiles.
 struct PairBiasW6 { const half* w[6]; };
 struct PairBiasOut24 { half* p[24]; };
 template <bool BIAS_E8 = false>
 __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__ pn, PairBiasW6 W, PairBiasOut24 out,
-                                                        int heads, int n, int stride, int rowsB) {
+                                                        int heads, int n, int stride, int rowsB)
+#if LF_OWN(0)
+{
   constexpr int CZ = 128, O = 64, LDA = CZ + 8, LDW = O + 8, LDO = 64 + 8, KS = 8, NT = 8;
   extern __shared__ __align__(16) unsigned char smem[];
   half* WsAll = (half*)smem;
@@ -5100,10 +5338,15 @@ __global__ void __launch_bounds__(512, 1) pairBiasAll6K(const half* __restrict__
     }
   }
 }
+#else
+;
+#endif
 // layerNormSlowK into f16 (optional offset): the two-pass variance, the module's convention
 __global__ void __launch_bounds__(256, 8)
 layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t rows, int C,
-                   const float* __restrict__ scale, const float* __restrict__ offset = nullptr) {
+                   const float* __restrict__ scale, const float* __restrict__ offset = nullptr)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -5159,6 +5402,9 @@ layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t 
     out[row * C + c] = __float2half(y);
   }
 }
+#else
+;
+#endif
 inline LF_TLS half* PN16_GIVEN = nullptr;     // a streamed preparation's LayerNorm'd pair (prepareTransformer)
 // OpenDDE's structural-token attention bias [i][j] (the expander's, structural.cuh), added to every head's pair logits in
 // every diffusion transformer block, as genuine OpenDDE's DiffusionTransformer takes extra_attn_bias and af3-any-model's
@@ -5166,18 +5412,25 @@ inline LF_TLS half* PN16_GIVEN = nullptr;     // a streamed preparation's LayerN
 // 🔴 MISSING UNTIL 2026-12-04: the expander built it and only the refiner and the confidence head read it - against
 // genuine on CASP17 30zr (fp32, identical inputs) the denoiser's last-steps correction was 17% off (0.27% with it)
 inline LF_TLS const float* DIFF_EXTRA_BIAS = nullptr;
-__global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads) {
+__global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * heads) return;
   L[t] += B[t % pairs];
 }
+#else
+;
+#endif
 // Chunked f32 pair-logits writer for !DIFF_HALF when whole-pair dt.pn/dt.flat exceed CHUNK.
 // Off: --define=LF_DIFF_F32_PL_CHUNK=0
 #ifndef LF_DIFF_F32_PL_CHUNK
 #define LF_DIFF_F32_PL_CHUNK 1
 #endif
 __global__ void pairLogitsSliceK(const float* __restrict__ flat, float* __restrict__ out, const float* __restrict__ extraBias,
-                                 int block, int perSuper, int heads, int n, int i0, int rowsI) {
+                                 int block, int perSuper, int heads, int n, int i0, int rowsI)
+#if LF_OWN(0)
+{
   const size_t total = (size_t)heads * (size_t)rowsI * (size_t)n;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= total) return;
@@ -5190,14 +5443,22 @@ __global__ void pairLogitsSliceK(const float* __restrict__ flat, float* __restri
   if (extraBias) v += __ldg(extraBias + (size_t)(i0 + lr) * n + j);
   out[((size_t)h * n + (i0 + lr)) * n + j] = v;
 }
+#else
+;
+#endif
 // the f16 form: [h][i][stride], log2(e)-scaled, rows [0, rows) of n, columns past n left zero
-__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride) {
+__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * rows * stride) return;
   int j = (int)(t % stride), i = (int)((t / stride) % rows);
   if (j >= n) return;
   out[t] = __float2half(__half2float(out[t]) + B[(size_t)i * n + j] * LOG2E);
 }
+#else
+;
+#endif
 inline void addExtraBiasHalf(half* out, int heads, int n, int stride) {
   if (DIFF_EXTRA_BIAS && out) addExtraBiasHalfK<<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(out, DIFF_EXTRA_BIAS, heads, n, n, stride);
 }
@@ -5333,7 +5594,9 @@ inline bool qkHadSignsOk() {                      // (H^T H = 48 I: any two colu
   return true;
 }
 // [q | k | v | gate] (C, 4 x 16 x 48): each head's q and k columns times H48 / sqrt(48), the rest copied
-__global__ void qkHadQkvgK(const half* __restrict__ src, half* __restrict__ dst, int C, int wd, QkHadSigns sg) {
+__global__ void qkHadQkvgK(const half* __restrict__ src, half* __restrict__ dst, int C, int wd, QkHadSigns sg)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 4 * wd) return;
   const int col = (int)(t % (size_t)(4 * wd));
@@ -5345,7 +5608,12 @@ __global__ void qkHadQkvgK(const half* __restrict__ src, half* __restrict__ dst,
   for (int j = 0; j < 48; ++j) { const float x = __half2float(at[j]); v += ((neg >> j) & 1) ? -x : x; }
   dst[t] = __float2half(v * 0.14433756729740643f);
 }
-__global__ void qkHadBiasK(const float* __restrict__ src, float* __restrict__ dst, int n, float mul, QkHadSigns sg) {
+#else
+;
+#endif
+__global__ void qkHadBiasK(const float* __restrict__ src, float* __restrict__ dst, int n, float mul, QkHadSigns sg)
+#if LF_OWN(0)
+{
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   const int d = t % 48;
@@ -5354,6 +5622,9 @@ __global__ void qkHadBiasK(const float* __restrict__ src, float* __restrict__ ds
   for (int j = 0; j < 48; ++j) { const float x = src[t - d + j]; v += ((neg >> j) & 1) ? -x : x; }
   dst[t] = v * 0.14433756729740643f * mul;
 }
+#else
+;
+#endif
 struct Bias8Pack24 { const half* in[24]; uint8_t* out[24]; };
 __device__ __forceinline__ uint8_t biasCodeByte(float a) {
   if (!(a < 62.f)) return 0xFFu;
@@ -5378,7 +5649,9 @@ static __device__ __forceinline__ uint16_t biasW8Pair(float a, float b) {
 // One warp per [h, i] row, 4 warps/CTA, registers-only two-pass (single HBM read, coalesced 16B uint4 writes).
 // Covers stride8 <= 1536 (3 chunks of 16 elements per lane).
 __global__ void __launch_bounds__(128, 4)
-encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
+encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf)
+#if LF_OWN(0)
+{
   const int b = (int)blockIdx.y;
   const int row = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
   if (row >= 16 * n) return;
@@ -5462,6 +5735,9 @@ encodeBiasW8K(Bias8Pack24 bp, int n, int stride, int stride8, unsigned* ovf) {
     }
   }
 }
+#else
+;
+#endif
 inline bool tokw8Shape(int n, int heads, int nblocks) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads; (void)nblocks; return false;
@@ -6174,27 +6450,54 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 }
 
 // One-time weight scaling helpers for tok90 --approx 2-op ex2h2Tok05f5 (V/512 paired with *512 epilogue inverse).
-__global__ void scaleColScV512K(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd) {
+__global__ void scaleColScV512K(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < nvg) dst[i] = (i < wd) ? (src[i] * (1.f / 512.f)) : src[i];
 }
-__global__ void scaleColScMulK(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd, float mul) {
+#else
+;
+#endif
+__global__ void scaleColScMulK(const float* __restrict__ src, float* __restrict__ dst, int nvg, int wd, float mul)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < nvg) dst[i] = (i < wd) ? (src[i] * mul) : src[i];
 }
-__global__ void scaleColScRangeK(const float* __restrict__ src, float* __restrict__ dst, int n, int lo, int hi, float mul) {
+#else
+;
+#endif
+__global__ void scaleColScRangeK(const float* __restrict__ src, float* __restrict__ dst, int n, int lo, int hi, float mul)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = (i >= lo && i < hi) ? (src[i] * mul) : src[i];
 }
-__global__ void scaleColScQkVtK(const float* __restrict__ src, float* __restrict__ dst, int n, int wd, float qkMul, float vtMul) {
+#else
+;
+#endif
+__global__ void scaleColScQkVtK(const float* __restrict__ src, float* __restrict__ dst, int n, int wd, float qkMul, float vtMul)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = (i < 2 * wd) ? (src[i] * qkMul) : ((i < 3 * wd) ? (src[i] * vtMul) : src[i]);
 }
-__global__ void scaleVecF32K(const float* __restrict__ src, float* __restrict__ dst, int n, float mul) {
+#else
+;
+#endif
+__global__ void scaleVecF32K(const float* __restrict__ src, float* __restrict__ dst, int n, float mul)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = src[i] * mul;
 }
-__global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd) {
+#else
+;
+#endif
+__global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd)
+#if LF_OWN(0)
+{
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t total = (size_t)C * 4 * wd;
   if (idx >= total) return;
@@ -6203,6 +6506,9 @@ __global__ void scaleQkvgV512K(const half* __restrict__ src, half* __restrict__ 
   if (col >= 2 * wd && col < 3 * wd) v = __float2half(__half2float(v) * (1.f / 512.f));
   dst[idx] = v;
 }
+#else
+;
+#endif
 inline std::string qkvgWeightHad(const std::string& pre, int C, int Wd) {
   const std::string key = pre + ".qkvg_h48~";
   if (!WH.count(key)) {
@@ -6252,7 +6558,9 @@ inline std::string qkvgWeightV512(const std::string& pre, int C, int Wd) {
 }
 #include "chai_qkv_nogate.h"
 #if LF_CHAI_QKV_NOGATE
-__global__ void scaleQkvV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd) {
+__global__ void scaleQkvV512K(const half* __restrict__ src, half* __restrict__ dst, int C, int wd)
+#if LF_OWN(0)
+{
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t total = (size_t)C * 3 * wd;
   if (idx >= total) return;
@@ -6261,6 +6569,9 @@ __global__ void scaleQkvV512K(const half* __restrict__ src, half* __restrict__ d
   if (col >= 2 * wd) v = __float2half(__half2float(v) * (1.f / 512.f));
   dst[idx] = v;
 }
+#else
+;
+#endif
 inline std::string qkvWeightV512(const std::string& pre, int C, int Wd) {
   std::string key = pre + ".qkv_v512~";
   if (!WH.count(key)) {
@@ -6303,7 +6614,9 @@ inline std::string qkvWeightV512(const std::string& pre, int C, int Wd) {
 __global__ void __launch_bounds__(96)
 kqNormTok768K(half* __restrict__ qkvg, const float* __restrict__ qBias, const float* __restrict__ qs,
               const float* __restrict__ qo, const float* __restrict__ ks, const float* __restrict__ ko,
-              int period, int ns) {
+              int period, int ns)
+#if LF_OWN(0)
+{
   __shared__ float2 red3[2][3];
   const int token = (int)blockIdx.x, side = (int)blockIdx.y, tx = (int)threadIdx.x, c = tx * 8;
   const int warp = tx >> 5, lane = tx & 31;
@@ -6350,11 +6663,16 @@ kqNormTok768K(half* __restrict__ qkvg, const float* __restrict__ qBias, const fl
     *reinterpret_cast<uint4*>(row + c) = o8;
   }
 }
+#else
+;
+#endif
 #endif
 template <class T, int NW = 0>
 __global__ void __launch_bounds__((NW == 6 && std::is_same_v<T, half>) ? 96 : (NW ? NW * 32 : 1024), NW == 6 ? 8 : 1)
 kqNormVecK(T* __restrict__ qkvg, const float* __restrict__ qBias, const float* __restrict__ qs,
-           const float* __restrict__ qo, const float* __restrict__ ks, const float* __restrict__ ko, int Wd) {
+           const float* __restrict__ qo, const float* __restrict__ ks, const float* __restrict__ ko, int Wd)
+#if LF_OWN(0)
+{
   if constexpr (NW == 6 && std::is_same_v<T, half>) {
     __shared__ float2 red3[3];
     int side = blockIdx.y, tx = threadIdx.x, c = tx * 8;
@@ -6414,9 +6732,14 @@ kqNormVecK(T* __restrict__ qkvg, const float* __restrict__ qBias, const float* _
   store4(row + c, (x.x - m) * inv * s4.x + o4.x, (x.y - m) * inv * s4.y + o4.y,
          (x.z - m) * inv * s4.z + o4.z, (x.w - m) * inv * s4.w + o4.w);
 }
+#else
+;
+#endif
 template <class T>
 __global__ void __launch_bounds__(256) kqNormK(T* qkvg, const float* qBias, const float* qs, const float* qo,
-                                               const float* ks, const float* ko, int Wd) {
+                                               const float* ks, const float* ko, int Wd)
+#if LF_OWN(0)
+{
   __shared__ float redM[8], redV[8];
   int side = blockIdx.y, tx = threadIdx.x;
   T* x = qkvg + ((size_t)blockIdx.x * 4 + side) * Wd;
@@ -6441,6 +6764,9 @@ __global__ void __launch_bounds__(256) kqNormK(T* qkvg, const float* qBias, cons
   float inv = rsqrtf(blockSum(q, redV) / Wd + 1e-5f);
   for (int c = tx; c < Wd; c += 256) x[c] = fromF<T>((toF(x[c]) - mean) * inv * sc[c] + of[c]);
 }
+#else
+;
+#endif
 // super block sb's biases from the f16 LayerNorm'd pair, into the buffers its blocks share with every other
 // super block's (see TransformerCache::pn16): row chunks of the projection, laid out as the flash kernel reads
 inline void refreshSuperBlockBias(int sb, int n) {
@@ -6503,7 +6829,9 @@ inline PushRows pushRows(const mg::Shared& s, int n) {
   sh::rowsOf(n, mg::RANK, pr.lo, pr.hi); pr.hi = std::min(pr.hi, n);
   return pr;
 }
-__global__ void pushKvK(PushRows pr, const half* __restrict__ qkvg, int Wd) {
+__global__ void pushKvK(PushRows pr, const half* __restrict__ qkvg, int Wd)
+#if LF_OWN(0)
+{
   const int per = 2 * Wd / 8, rows = pr.hi - pr.lo;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (rows <= 0 || t >= (size_t)rows * per * (pr.world - 1)) return;
@@ -6511,8 +6839,13 @@ __global__ void pushKvK(PushRows pr, const half* __restrict__ qkvg, int Wd) {
   *(uint4*)((half*)pr.p[(pr.rank + k) % pr.world] + (size_t)row * 2 * Wd + (size_t)v * 8) =
     *(const uint4*)(qkvg + (size_t)row * 4 * Wd + Wd + (size_t)v * 8);
 }
+#else
+;
+#endif
 // the other ranks' k and v from this rank's inbox ([n][2 Wd]) into its qkvg (columns [Wd, 3Wd)), every row but its own
-__global__ void inboxKvK(const half* __restrict__ inbox, half* __restrict__ qkvg, int n, int Wd, int lo, int hi) {
+__global__ void inboxKvK(const half* __restrict__ inbox, half* __restrict__ qkvg, int n, int Wd, int lo, int hi)
+#if LF_OWN(0)
+{
   const int per = 2 * Wd / 8;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * per) return;
@@ -6520,17 +6853,27 @@ __global__ void inboxKvK(const half* __restrict__ inbox, half* __restrict__ qkvg
   if (row >= lo && row < hi) return;
   *(uint4*)(qkvg + (size_t)row * 4 * Wd + Wd + (size_t)v * 8) = *(const uint4*)(inbox + (size_t)row * 2 * Wd + (size_t)v * 8);
 }
+#else
+;
+#endif
 // ...and this rank's rows of a row-major f32 tensor (`width` floats a row) into every other rank's
-__global__ void pushRowsF32K(PushRows pr, const float* __restrict__ x, size_t width) {
+__global__ void pushRowsF32K(PushRows pr, const float* __restrict__ x, size_t width)
+#if LF_OWN(0)
+{
   const size_t rowsF = (size_t)(pr.hi - pr.lo) * width;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (pr.hi <= pr.lo || t >= rowsF * (pr.world - 1)) return;
   const size_t at = (size_t)pr.lo * width + t % rowsF;
   ((float*)pr.p[(pr.rank + 1 + (int)(t / rowsF)) % pr.world])[at] = x[at];
 }
+#else
+;
+#endif
 // ...and every other rank's rows of the transformer's output (f32 [n][C]), for the decoder
 struct PeerAct { const float* p[mg::MAX_RANKS]; int lo[mg::MAX_RANKS]; int world, rank; };
-__global__ void gatherActK(PeerAct pa, float* __restrict__ act, int n, int C) {
+__global__ void gatherActK(PeerAct pa, float* __restrict__ act, int n, int C)
+#if LF_OWN(0)
+{
   const int per = C / 4;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * per) return;
@@ -6540,6 +6883,9 @@ __global__ void gatherActK(PeerAct pa, float* __restrict__ act, int n, int C) {
   if (r == pa.rank) return;
   *(float4*)(act + (size_t)row * C + v * 4) = *(const float4*)(pa.p[r] + (size_t)row * C + v * 4);
 }
+#else
+;
+#endif
 // several GPUs on a sharded pair: the diffusion's tokens split over the ranks (diffusionTransformer, denoiseCore) - one
 // sample, the f16 path, and not rf3's block wiring (its transition reads the block's input; the queries alone split there)
 inline bool splitTokens() {
@@ -6628,7 +6974,9 @@ inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the re
 }
 #if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89
 // one flag a launch: any f16 in y[0, n) with an all-ones exponent (Inf, NaN) sets *flag
-__global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, unsigned* flag) {
+__global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, unsigned* flag)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * 256 + threadIdx.x, stride = (size_t)gridDim.x * 256;
   bool bad = false;
   if ((reinterpret_cast<uintptr_t>(y) & 15) == 0 && (n & 7) == 0) {
@@ -6644,6 +6992,9 @@ __global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, un
   }
   if (__any_sync(0xffffffffu, bad) && (threadIdx.x & 31) == 0) atomicExch(flag, 1u);
 }
+#else
+;
+#endif
 #endif
 // linear<T, T> for the token transformer's projections. `on`: diffBlk16Active() at a transformer of 768 channels, not sharded. Anything the
 // 16-bit form cannot take (a plan cuBLAS refuses, a first call inside a graph capture before the flag exists) is linear<>'s.
@@ -8736,7 +9087,9 @@ inline bool dec16On() { static const bool on = true; return on; }
 template <bool ADD, bool ACT16 = false, bool ACTF16 = false>
 __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x, const half* __restrict__ y, const half* gate, int ld,
                                                      int period, size_t rows, const float* __restrict__ scale,
-                                                     const float* __restrict__ offset, half* __restrict__ out, unsigned* f16Ovf = nullptr) {
+                                                     const float* __restrict__ offset, half* __restrict__ out, unsigned* f16Ovf = nullptr)
+#if LF_OWN(0)
+{
   if (ADD) { const unsigned long long oR = LF_DT_OFF[1]; if (oR) gate += oR; }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   size_t r, pr;
@@ -8797,6 +9150,9 @@ __global__ void __launch_bounds__(256) addLnHalf768K(const float* __restrict__ x
     *reinterpret_cast<uint2*>(out + r * 768 + c) = u;
   }
 }
+#else
+;
+#endif
 // The five samples' token transformer as TWO chains side by side on two streams (common.cuh's Side): DT_SPLIT samples on the main
 // stream, the rest beside them. The samples share only what they read, and a kernel whose last wave leaves SMs idle no longer
 // holds up the next. An RTX PRO 4000 Blackwell's whole diffusion, 3 | 2 against one chain with mx8diff12.h's 8-bit transition: 600
@@ -8882,7 +9238,9 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
                  TO* __restrict__ xq, TO* __restrict__ xk,
                  const half* __restrict__ s1_16 = nullptr, const __nv_bfloat16* __restrict__ h1_16 = nullptr,
                  const half* __restrict__ s2_16 = nullptr, const __nv_bfloat16* __restrict__ h2_16 = nullptr,
-                 __nv_bfloat16* __restrict__ actBf16 = nullptr) {
+                 __nv_bfloat16* __restrict__ actBf16 = nullptr)
+#if LF_OWN(0)
+{
   const size_t k = (size_t)blockIdx.x;
   const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31, c = lane << 2;
@@ -8943,6 +9301,9 @@ broadcastSkip2DK(const float* __restrict__ proj, const int* __restrict__ idx, co
   store4(xq + outOff, fmaf(a.x, n0, b.x),  fmaf(a.y, n1, b.y),  fmaf(a.z, n2, b.z),  fmaf(a.w, n3, b.w));
   store4(xk + outOff, fmaf(c2.x, n0, d.x), fmaf(c2.y, n1, d.y), fmaf(c2.z, n2, d.z), fmaf(c2.w, n3, d.w));
 }
+#else
+;
+#endif
 
 template <class TO = float, bool RAW = false>
 __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __restrict__ idx, const float* __restrict__ gmask,
@@ -8951,7 +9312,9 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
                                const float* __restrict__ s1 = nullptr, const float* __restrict__ h1 = nullptr,
                                const float* __restrict__ s2 = nullptr, const float* __restrict__ h2 = nullptr,
                                TO* __restrict__ xq = nullptr, TO* __restrict__ xk = nullptr, bool chained = false,
-                               const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr) {
+                               const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -9012,13 +9375,18 @@ __global__ void broadcastSkipK(const float* __restrict__ proj, const int* __rest
   float v = gmask[gq] != 0 ? proj[((size_t)((unsigned)idx[gq] / (unsigned)dense) + k * tokens) * C + c] : 0.f;
   act[t] = (v + skip[t]) * qMask[gq];
 }
+#else
+;
+#endif
 // upd[row] = LN(act[row] * qMask) W, W (C, 3): scaleByRowK, layerNormSlowK and linear in one pass
 template <class TY = float>
 __global__ void __launch_bounds__(128, 12)
 maskLnProject3K(const float* __restrict__ act, const float* __restrict__ qMask, size_t q1, size_t rows, int C,
                 const float* __restrict__ scale, const float* __restrict__ offset, const float* __restrict__ Wp,
                 float* __restrict__ upd, const TY* __restrict__ prevY = nullptr, const float* __restrict__ prevGate = nullptr,
-                const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr) {
+                const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -9070,6 +9438,9 @@ maskLnProject3K(const float* __restrict__ act, const float* __restrict__ qMask, 
   }
   if (lane == 0) { upd[row * 3] = y0; upd[row * 3 + 1] = y1; upd[row * 3 + 2] = y2; }
 }
+#else
+;
+#endif
 struct DecoderCache { std::vector<AtomBlockCache> blocks; int C, heads, D, perToken; };
 inline DecoderCache prepareDecoder(const EncoderOut& enc) {
   const std::string Dd = "diffusion.decoder";
@@ -9261,7 +9632,9 @@ __device__ inline void scalings(const float* params, float& skip, float& out, fl
 }
 // (over every sample's atoms: `total` atoms, the mask one sample's, `atoms` long)
 __global__ void scalePositionsK(const float* __restrict__ x, const float* __restrict__ mask, float* __restrict__ y,
-                                size_t total, size_t atoms, const float* __restrict__ params) {
+                                size_t total, size_t atoms, const float* __restrict__ params)
+#if LF_OWN(0)
+{
   size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= total) return;
   float skip, out, in; scalings(params, skip, out, in);
@@ -9269,8 +9642,13 @@ __global__ void scalePositionsK(const float* __restrict__ x, const float* __rest
   float m = mask[ma], s0 = x[a * 3] * m * in, s1 = x[a * 3 + 1] * m * in, s2 = x[a * 3 + 2] * m * in;
   y[a * 3] = s0; y[a * 3 + 1] = s1; y[a * 3 + 2] = s2;
 }
+#else
+;
+#endif
 __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict__ upd, const float* __restrict__ mask,
-                            float* __restrict__ o, size_t total, size_t atoms, const float* __restrict__ params) {
+                            float* __restrict__ o, size_t total, size_t atoms, const float* __restrict__ params)
+#if LF_OWN(0)
+{
   size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= total) return;
   float skip, out, in; scalings(params, skip, out, in);
@@ -9281,6 +9659,9 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
   o[i + 1] = (skip * x[i + 1] + out * upd[i + 1]) * m;
   o[i + 2] = (skip * x[i + 2] + out * upd[i + 2]) * m;
 }
+#else
+;
+#endif
 enum class DiffLow16 { Off, Full, Mixed, PrepOnly };
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
@@ -9609,7 +9990,9 @@ inline void preGLtGemm(const void* A, const void* B, half* C, const half* bias,
 __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t wordsH, size_t words8, int levels, int S,
                              const uint64_t* __restrict__ cn, uint64_t* __restrict__ cnWin,
                              const uint64_t* __restrict__ condT, uint64_t* __restrict__ condTWin,
-                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win) {
+                             const uint64_t* __restrict__ cond8, uint64_t* __restrict__ cond8Win)
+#if LF_OWN(0)
+{
   const int s = dStepIdx ? dStepIdx[0] : sHost;
   const size_t w = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // (an 8-byte word of the window)
   if (w < wordsH * levels) {
@@ -9623,6 +10006,9 @@ __global__ void preGWinCopyK(const int* __restrict__ dStepIdx, int sHost, size_t
     cond8Win[w] = cond8[level * words8 + w % words8];
   }
 }
+#else
+;
+#endif
 #ifndef LF_PREG_WIN12_SM80
 #define LF_PREG_WIN12_SM80 1
 #endif
@@ -10040,7 +10426,9 @@ inline AtomRange atomRangeFor(int tlo, int thi) {
   return { (int)(qmin / sh.queries), (int)(qmax / sh.queries) + 1, reach };
 }
 // every other rank's tokens' rows of a per-atom tensor ([tokens * dense][3] f32), read straight from it
-__global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int dense) {
+__global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int dense)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * dense * 3) return;
   const int token = (int)((t / ((size_t)dense * 3) + pa.lo[pa.rank]) % n);       // (from this rank's own tokens)
@@ -10050,6 +10438,9 @@ __global__ void gatherAtomRowsK(PeerAct pa, float* __restrict__ x, int n, int de
   const size_t at = (size_t)token * dense * 3 + t % ((size_t)dense * 3);
   x[at] = pa.p[r][at];
 }
+#else
+;
+#endif
 inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float noiseLevel) {
   int n = f.n, dense = (int)M.meta("batch.dense");
   size_t atoms = (size_t)n * dense, total = atoms * NS;
@@ -10169,13 +10560,18 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
 __global__ void stepPreCopyK(float* __restrict__ dstNoise, const float* __restrict__ srcNoise,
                              float4* __restrict__ dstSingle, const float4* __restrict__ srcSingle, size_t nSingle4,
                              float4* __restrict__ dstSnProj, const float4* __restrict__ srcSnProj, size_t nSnProj4,
-                             unsigned long long offN, unsigned long long offR) {
+                             unsigned long long offN, unsigned long long offR)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t == 0 && srcNoise) *dstNoise = *srcNoise;
   if (t == 0) { LF_DT_OFF[0] = offN; LF_DT_OFF[1] = offR; }
   if (t < nSingle4) dstSingle[t] = srcSingle[t];
   if (t < nSnProj4) dstSnProj[t] = srcSnProj[t];
 }
+#else
+;
+#endif
 // One denoiser call. After a first (allocating) call the step is captured as a CUDA graph and
 // replayed: about 300 small launches become one.
 // With `deviceLevel`, the noise level is read from device memory, so a caller can enqueue steps

@@ -7,6 +7,7 @@
 // instead of 6, Q K^T in three k-steps (two on desc64, one on desc32), P V in four m64n32k16 + four m64n16k16 (half the wgmmas),
 // and the row sum l in f32 ALU registers overlapped with P V (no mmaL or ONES buffer), freeing SMEM for NST = 4 stages.
 #pragma once
+#include "kshard.h"
 #include <atomic>
 #if !defined(LF_TOK90_TU)
 #include "flash90.cuh"
@@ -679,7 +680,9 @@ inline CUtensorMapL2promotion tokBL2p(int n) {
 
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
@@ -1039,6 +1042,9 @@ __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant
   }
 #endif
 }
+#else
+;
+#endif
 
 
 #ifndef LF_TOK90_SINGLE_SW128
@@ -1060,7 +1066,9 @@ template <int NST> struct LayS1 {
 };
 
 template <int NST, int MB, bool E8, bool SHORT_K>
-__global__ void __launch_bounds__(160, MB) tok90Single1K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(160, MB) tok90Single1K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayS1<NST>;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1335,6 +1343,9 @@ __global__ void __launch_bounds__(160, MB) tok90Single1K(const __grid_constant__
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int NST, int MB>
 inline void runSingle1(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
@@ -1399,7 +1410,9 @@ template <int NST, bool TAIL_SLOT = false> struct LayR2S {
 };
 
 template <int NST, bool E8, bool SHORT_K, bool SWZ, class P = Params, bool APPROX = false>
-__global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   constexpr bool TAIL_SLOT = std::is_same_v<P, R2TailParams>;
   static_assert(!TAIL_SLOT || SHORT_K, "tok90R2SingleK TAIL_SLOT requires SHORT_K");
@@ -1725,6 +1738,9 @@ __global__ void __launch_bounds__(2 * 128 + 32, 2) tok90R2SingleK(const __grid_c
   }
 #endif
 }
+#else
+;
+#endif
 
 // One-wave R=3, MB=2 Hopper token attention for 513..528 tokens (AF3_TOK_R3=1): all 3 WGs (384 threads)
 // are live consumers with no dedicated producer warp, giving 16 * 5 * 3 = 240 CTAs <= 264 slots (1 wave on 132 SMs)
@@ -1764,7 +1780,9 @@ struct LayR3W3 {
 };
 
 template <bool E8, class P = Params, bool N3 = false, int NTILES = 9, bool APPROX = false>
-__global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   constexpr bool TAIL_SLOT = std::is_same_v<P, R2TailParams>;
   static_assert(!N3 || TAIL_SLOT, "tok90R3OneWaveK N3 requires TAIL_SLOT");
@@ -2187,6 +2205,9 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   }
 #endif
 }
+#else
+;
+#endif
 
 #include "tok90r400.cuh"
 template <bool E8> struct KR400 { static auto k() { return r400::tok90R400_128ctaK<E8>; } };
@@ -2286,7 +2307,9 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
 // runs two or three consumer warpgroups. The gate loads into the stage freed at tiles - 3. (WARP's #817, 0b96854a: the same bytes as
 // tok90R2SingleK at all 192 lengths)
 template <bool E8, bool APPROX>
-__global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayR3W3;
   constexpr int R = L::R, Wd = 16 * D;
@@ -2549,6 +2572,9 @@ __global__ void __launch_bounds__(384, 2) tok90R3FullK(const __grid_constant__ P
   }
 #endif
 }
+#else
+;
+#endif
 
 #if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8) && !defined(LF_TOK90_HOT_UNIT)
 inline void runR3Full(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
@@ -2610,7 +2636,9 @@ struct LayR4W {
 // half the K/V traffic vs R=2 (160 CTAs), all 4 tiles + Q + G resident simultaneously with zero mid-kernel
 // __syncthreads() and full QK(t+1)/PV(t) pipelining (512 thr -> REG128 budget).
 template <bool E8, bool PV_HACC = false, bool APPROX = false>
-__global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant__ R2TailParams p) {
+__global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant__ R2TailParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayR4W;
   constexpr int R = L::R, Wd = 16 * D;
@@ -2913,6 +2941,9 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_TOK_L112_FULL
 #define LF_TOK_L112_FULL 1
@@ -2940,7 +2971,9 @@ using LayL112 = LayL112T<false>;
 // 7 CTAs/head x 16 heads = 112 CTAs (98.2% of 114 SMs, vs 80 CTAs in tok90R4OneWaveK).
 // Six 3-WG L-shaped CTAs share both bias and K/V across (sA,qA), (sB,qA), (sA,qB); seventh 2-WG CTA covers (4,1),(4,2).
 template <bool E8, bool PV_HACC = false, bool APPROX = false, bool FT = false>
-__global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2TailParams p) {
+__global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2TailParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayL112T<FT>;
   constexpr int Wd = 16 * D;
@@ -3280,6 +3313,9 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool E8, bool HA, bool AP, bool FT> struct KL112 { static auto k() { return tok90L112K<E8, HA, AP, FT>; } };
 TOK90_HOT_DECLARE(TOK90_HOT_L112)
@@ -3506,7 +3542,9 @@ static_assert(Lay2x2<false>::BYTES <= 232448, "tok90_2x2K shared memory");
 static_assert(Lay2x2<true>::BYTES <= 232448, "tok90_2x2K PIPE shared memory");
 
 template <bool E8 = false, int LAST_W = 64, bool PEAKS = true, bool DOKK = true, bool PIPE = false, bool EREL = false, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay2x2<PIPE>;
   constexpr int NST = L::NST;
@@ -4071,6 +4109,9 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
   }
 #endif
 }
+#else
+;
+#endif
 
 // 5-WG Multi-Sample Shared-Bias Token Attention (ChatGPT Board #75, AF3_TOK_5WG):
 // Covers 5 samples x 2 consecutive query tiles in TWO CTAs (5 active WGs/CTA: 2x2 + 1 sample-4 query, 52 KiB/stage x 3 + 60 KiB QG = 216 KiB).
@@ -4089,7 +4130,9 @@ struct Lay5Wg {
 static_assert(Lay5Wg::BYTES <= 232448, "tok90_5wgK shared memory");
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5Wg;
   constexpr int NST = L::NST;
@@ -4373,6 +4416,9 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
   }
 #endif
 }
+#else
+;
+#endif
 
 // 6-WG Multi-Sample Shared-Bias Token Attention with SS-WGMMA Q-in-SMEM (ChatGPT #177, AF3_TOK_6WG):
 // 7 WGs (896 thr -> 7 x 72 = 504 reg pool -> 24 producer + 6 x 80 consumers).
@@ -4449,7 +4495,9 @@ FL90_DEVI void tma4(uint32_t dst, const CUtensorMap* m, uint64_t* b, int c0, int
 #endif
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false>
-__global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixWgRectP p) {
+__global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixWgRectP p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay6Wg;
   constexpr int NST = L::NST;
@@ -4860,6 +4908,9 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
   }
 #endif
 }
+#else
+;
+#endif
 
 // 7-WG Producerless 72-Reg SS-WGMMA Token Attention for N in [577, 640] (QT=10, ChatGPT #182a, AF3_TOK_7WG_600):
 // 7 WGs x 72 regs = 504 <= 512 (no setmaxnreg, no dedicated producer WG). Distributed TMA across WGs with 2-stage
@@ -4919,7 +4970,9 @@ static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 #define LF_TOK_7WG_B8_PRE 1
 #endif
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p) {
+__global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay7Wg;
   constexpr int NST = L::NST;
@@ -5310,6 +5363,9 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
   }
 #endif
 }
+#else
+;
+#endif
 
 
 struct Lay7Wg60 {
@@ -5370,7 +5426,9 @@ FL90_DEVI void decodeCover7(int loc, int perH, int& tmpl, int& qBase) {
 #endif
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false>
-__global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __grid_constant__ SixWgParams p) {
+__global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __grid_constant__ SixWgParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay7Wg60;
   constexpr int NST = L::NST;
@@ -5727,6 +5785,9 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
   }
 #endif
 }
+#else
+;
+#endif
 
 
 // The two dispatch blocks in run2x2 below require usePvHacc. It is always false in the
@@ -5753,7 +5814,9 @@ struct Lay5s1q {
 static_assert(Lay5s1q::BYTES <= 232448, "Lay5s1q smem");
 
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false>
-__global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_5s1qK APPROX requires PV_HACC");
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s1qK LAST_W");
@@ -6045,6 +6108,9 @@ __global__ void __launch_bounds__(Lay5s1q::THREADS, 1) tok90_5s1qK(const __grid_
   }
 #endif
 }
+#else
+;
+#endif
 
 // Mixed 2-sample/3-bias (+ one 3-sample/2-bias) 112-CTA schedule for QT=7 (L=385..448, 35 (sample,qt) pairs/head).
 // Cuts per-head K/V streams 35->15 (total 16b TMA payload 3752->2800 KiB incl Q/G) on the exact same 112 CTAs x 5 WGs.
@@ -6085,7 +6151,9 @@ struct Lay5sM32 {
 static_assert(Lay5sM32::BYTES <= 232448, "Lay5sM32 smem");
 
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false>
-__global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_constant__ M32Params p) {
+__global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_constant__ M32Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_m32K APPROX requires PV_HACC");
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_m32K LAST_W");
@@ -6422,6 +6490,9 @@ __global__ void __launch_bounds__(Lay5sM32::THREADS, 1) tok90_m32K(const __grid_
   }
 #endif
 }
+#else
+;
+#endif
 
 // 4 of 5 consumer WGs share one bias LDSM across 2 samples via non-coalescing mov.b32, full S0/S1 QK/PV pipelining.
 struct Lay5s2q {
@@ -6444,7 +6515,9 @@ static_assert(Lay5s2q::BYTES <= 232448, "Lay5s2q smem");
 #define LF_TOK_5S2Q_POLB 1
 #endif
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_5s2qK APPROX requires PV_HACC");
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s2qK LAST_W");
@@ -6896,6 +6969,9 @@ __global__ void __launch_bounds__(Lay5s2q::THREADS, 1) tok90_5s2qK(const __grid_
   }
 #endif
 }
+#else
+;
+#endif
 
 // 5-sample x 3-Q-tile SW128 KV + compact SW32 Q token attention (QT=16 -> 96 CTAs, QT=19 -> 112 CTAs, QT=22 -> 128 CTAs).
 // WARP's 5s3q schedule. Bit 0 seeds both guaranteed query tiles before PDL.
@@ -6927,7 +7003,9 @@ static_assert(Lay5s3q_T<false>::BYTES <= 232448 && Lay5s3q_T<true>::BYTES <= 232
 #define LF_TOK_5S3Q_CLEAN 1
 #endif
 template <bool E8, int LAST_W, bool PV_HACC = true, bool APPROX = false, bool BIAS_E8 = false, bool SHORT_LAST = false>
-__global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   static_assert(!APPROX || PV_HACC, "tok90_5s3qK APPROX requires PV_HACC");
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "tok90_5s3qK LAST_W");
@@ -7397,6 +7475,9 @@ __global__ void __launch_bounds__(Lay5s3q_T<BIAS_E8>::THREADS, 1) tok90_5s3qK(co
   }
 #endif
 }
+#else
+;
+#endif
 
 static constexpr int VT_RAW = 48 * 64;             // 3,072 B per (sample, head, 64-key tile)
 static constexpr int VT_SLAB = 512 + VT_RAW;       // 3,584 B: 512 B permanent e4m3 ONES (0x20=0.125) + 3,072 B V^T
@@ -7444,7 +7525,9 @@ using Lay6WgVT = Lay6WgVT_T<false>;
 static_assert(Lay6WgVT_T<false>::BYTES <= 232448 && Lay6WgVT_T<true>::BYTES <= 232448, "Lay6WgVT smem");
 
 template <bool E8, int LAST_W, bool QK8 = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay6WgVT_T<QK8>;
   constexpr int NST = L::NST;
@@ -7775,6 +7858,9 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool QK8 = false>
 struct Lay5s1qVT_T {
@@ -7801,7 +7887,9 @@ using Lay5s1qVT = Lay5s1qVT_T<false>;
 static_assert(Lay5s1qVT_T<false>::BYTES <= 232448 && Lay5s1qVT_T<true>::BYTES <= 232448, "Lay5s1qVT smem");
 
 template <bool E8, int LAST_W, bool QK8 = false>
-__global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5s1qVT_T<QK8>;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
@@ -8126,6 +8214,9 @@ __global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK
   }
 #endif
 }
+#else
+;
+#endif
 
 struct Lay5sM32VT {
   static constexpr int NB = 4;
@@ -8157,7 +8248,9 @@ struct M32VtParams : VtParams {
 };
 
 template <int LAST_W>
-__global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const __grid_constant__ M32VtParams p) {
+__global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const __grid_constant__ M32VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5sM32VT;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
@@ -8453,6 +8546,9 @@ __global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const 
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool QK8 = false>
 struct Lay5s2qVT_T {
@@ -8479,7 +8575,9 @@ using Lay5s2qVT = Lay5s2qVT_T<false>;
 static_assert(Lay5s2qVT_T<false>::BYTES <= 232448 && Lay5s2qVT_T<true>::BYTES <= 232448, "Lay5s2qVT smem");
 
 template <bool E8, int LAST_W, bool QK8 = false, bool BIAS_E8 = false>
-__global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5s2qVT_T<QK8>;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
@@ -8859,6 +8957,9 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
   }
 #endif
 }
+#else
+;
+#endif
 
 template <bool QK8 = false>
 struct Lay5s3qVT_T {
@@ -8885,7 +8986,9 @@ using Lay5s3qVT = Lay5s3qVT_T<false>;
 static_assert(Lay5s3qVT_T<false>::BYTES <= 232448 && Lay5s3qVT_T<true>::BYTES <= 232448, "Lay5s3qVT smem");
 
 template <bool E8, int LAST_W, bool QK8 = false, bool BIAS_E8 = false, bool SHORT_LAST = false>
-__global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = Lay5s3qVT_T<QK8>;
   constexpr int NB = L::NB, NK = L::NK, NV = L::NV;
@@ -9285,6 +9388,9 @@ __global__ void __launch_bounds__(Lay5s3qVT_T<QK8>::THREADS, 1) tok90_5s3q_pv8tK
   }
 #endif
 }
+#else
+;
+#endif
 
 struct LayL112Vt {
   static constexpr int R = 3, THREADS = R * 128;
@@ -9303,7 +9409,9 @@ static_assert(LayL112Vt::BYTES <= 232448, "tok90L112Qk8VtK smem");
 // 7 CTAs/head x 16 heads = 112 CTAs (98.2% of 114 SMs), all 4 stages resident (154 KiB SMEM),
 // pre-PDL bias preload, E4M3 Q/K (mmaS8_SS) + E4M3 V^T (mmaO56_E8), full PV(t)/QK(t+1) overlap.
 #if !defined(LF_TOK90_TU) || defined(LF_TOK90_SPLIT_VT8)
-__global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const __grid_constant__ VtParams p) {
+__global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const __grid_constant__ VtParams p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   using L = LayL112Vt;
   constexpr int Wd = 16 * D;
@@ -9537,6 +9645,9 @@ __global__ void __launch_bounds__(LayL112Vt::THREADS, 1) tok90L112Qk8VtK(const _
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 template <bool E8, int LW, bool AP> struct KM32 { static auto k() { return tok90_m32K<E8, LW, true, AP>; } };
 template <bool E8, int LW, bool AP, bool BE8> struct K5s2q { static auto k() { return tok90_5s2qK<E8, LW, true, AP, BE8>; } };

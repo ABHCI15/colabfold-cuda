@@ -9,6 +9,7 @@
 // straight into A fragments of the second GEMM (the flash kernel's P trick), and accumulated into
 // the 16 x C output. The weights stream through shared memory, double-buffered.
 #pragma once
+#include "kshard.h"
 #include <functional>
 #include "fusedtriangle.cuh"
 #include "trans128_80.cuh"
@@ -71,7 +72,9 @@ inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
 // NC of W's COLUMNS and k its rows (W1: k = C, n = NC); true: NC of its ROWS and n all of them (W2: k = NC,
 // n = C). Kept and forgotten with transitionW1Tiles' tiles (the weights it derives from).
 __global__ void ftTileM8K(const half* __restrict__ W, int ld, int K, int NC, int cols, int nchunks, bool byRow,
-                          half* __restrict__ out) {
+                          half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (e >= (size_t)nchunks * K * cols) return;
   const int n4 = K / 4;
@@ -85,6 +88,9 @@ __global__ void ftTileM8K(const half* __restrict__ W, int ld, int K, int NC, int
   for (int q = 0; q < 4; ++q) v[q] = src[(size_t)q * ld];
   *reinterpret_cast<uint2*>(out + e) = *reinterpret_cast<const uint2*>(v);
 }
+#else
+;
+#endif
 inline const half* ftWeightsM8(const half* W, int ld, int K, int NC, int cols, int nchunks, bool byRow) {
   static LF_TLS std::map<std::tuple<const half*, int, int, int, int, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -173,7 +179,9 @@ template <class PT>
 __global__ void __launch_bounds__(256, 2)
 fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                         const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
-                        unsigned* __restrict__ pvOvf) {
+                        unsigned* __restrict__ pvOvf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int C = 128, NC = 32, W1B = C * NC * 2, STAGE = 3 * W1B;
   static_assert(2 * STAGE == 49152 && (size_t)8 * 16 * C * 2 <= 2 * STAGE, "48 KB dynamic smem for 2 blk/SM");
@@ -300,6 +308,9 @@ fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale
   if (__any_sync(0xffffffffu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #endif
 }
+#else
+;
+#endif
 
 inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
                                    const half* W1, const half* W2) {
@@ -357,7 +368,9 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
     const float* __restrict__ b1 = nullptr, const float* __restrict__ b2 = nullptr,
     const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr, const half* __restrict__ Wh = nullptr,
-    float* __restrict__ hOut = nullptr) {
+    float* __restrict__ hOut = nullptr)
+#if LF_OWN(2)
+{
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, KS = C / 16, NT = C / 8;
   constexpr size_t STAGE = ftStage<C, NC, RELU>();
@@ -670,6 +683,9 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     }
   }
 }
+#else
+;
+#endif
 
 // AF2's ReLU transition on Volta's OWN tensor core (sm_70's mma.m8n8k4), on the form fusedTransitionRaw picks for a
 // V100: one 16-row tile a warp, 16-column chunks of the intermediate, one weight stage. An m8n8k4 computes 16 rows
@@ -685,7 +701,9 @@ template <int C, int WARPS, class PT, bool RELU = true>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 fusedTransitionK8(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ W1t, const half* __restrict__ W2t, size_t rows, int I,
-    const float* __restrict__ b1, const float* __restrict__ b2, const half* __restrict__ W1bt = nullptr) {
+    const float* __restrict__ b1, const float* __restrict__ b2, const half* __restrict__ W1bt = nullptr)
+#if LF_OWN(0)
+{
 #if LF_M8N8K4
   constexpr int NC = 16, MT = 1, NST = 1;
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
@@ -847,6 +865,9 @@ fusedTransitionK8(float* __restrict__ x, const float* __restrict__ lnScale, cons
   (void)x; (void)lnScale; (void)lnOffset; (void)W1t; (void)W2t; (void)rows; (void)I; (void)b1; (void)b2; (void)W1bt;
 #endif
 }
+#else
+;
+#endif
 
 // AF2's pair transition (ReLU, C 128, 16-column chunks of the intermediate) for a SMALL pair, in warp sets (triInSK's
 // reason, fused256.cuh): a block is RW row tiles of 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of
@@ -867,7 +888,9 @@ template <int C, int RW, int SETS, class PT, bool RELU = true>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
-    const float* __restrict__ b1, const float* __restrict__ b2) {
+    const float* __restrict__ b1, const float* __restrict__ b2)
+#if LF_OWN(0)
+{
   constexpr int NC = 16, WARPS = RW * SETS, R = 16 * RW, NTS = 32 * RW, LDX = C + 8, KS = C / 16, NT = C / 8, LDY = C / 2 + 4;
   constexpr size_t STAGE = ftStage<C, NC, RELU>(), XB = (size_t)R * LDX * 2;
   static_assert(C == 128 && (C * (NC / 8)) % NTS == 0 && (NC * (C / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
@@ -1007,6 +1030,9 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
     }
   }
 }
+#else
+;
+#endif
 
 // AlphaFold 2's transition at C 256 (its MSA, bf16 rows - the MSA16 stack's) in one kernel. fusedTransitionK holds a
 // warp's whole 16 x C output, which at C 256 is 128 accumulators a lane beside the 64 of its LayerNorm'd rows (255
@@ -1025,7 +1051,9 @@ __host__ __device__ constexpr size_t ftSplitSmem() {
 template <int C, int WM, class PT>
 __global__ void __launch_bounds__(WM * 64) fusedTransitionSplitK(float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
-    const float* __restrict__ b1, const float* __restrict__ b2) {
+    const float* __restrict__ b1, const float* __restrict__ b2)
+#if LF_OWN(0)
+{
   constexpr int NC = FTS_NC, WARPS = 2 * WM, NTH = 32 * WARPS, R = 16 * WM, LDX = C + 8, KS = C / 16, NTO = C / 16, LDH = NC + 8;
   constexpr size_t XS = (size_t)R * LDX * 2 > (size_t)2 * R * LDH * 2 ? (size_t)R * LDX * 2 : (size_t)2 * R * LDH * 2;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
@@ -1124,6 +1152,9 @@ __global__ void __launch_bounds__(WM * 64) fusedTransitionSplitK(float* __restri
     __syncwarp();
   }
 }
+#else
+;
+#endif
 // x += ReLU(LN(x) W1 + b1) W2 + b2 at C 256 on bf16 rows, the split form above at WM 4; false where the device cannot
 // hold its block (99 KB)
 inline bool fusedTransitionSplit256(float* x, size_t rows, int I, const float* lnScale, const float* lnOffset, const half* W1,
@@ -1358,7 +1389,9 @@ template <bool UP> constexpr int AFFN_NST = UP ? 3 : 4;
 template <bool UP> constexpr int AFFN_BYTES = 64 * (128 + 8) * 2 + AFFN_NST<UP> * (int)(ftStage<128, AFFN_NC, false>() + (UP ? 128 * AFFN_NC * 2 : 0));
 template <bool UP = false>
 __global__ void __launch_bounds__(128, 1)
-atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
+atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I)
+#if LF_OWN(0)
+{
   constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST<UP>;
   constexpr size_t STAGE = ftStage<C, NC, false>() + (UP ? (size_t)C * NC * 2 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1468,6 +1501,9 @@ atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* 
     if (hh == 0) __syncwarp();
   }
 }
+#else
+;
+#endif
 // [a | b | u] W1 (boltz2's up-gated transition) as atomFfnK<true> streams it: three runs of NC-column tiles; kept a weight
 inline const half* upW1Tiles(const half* W1, int C, int I, int NC) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;

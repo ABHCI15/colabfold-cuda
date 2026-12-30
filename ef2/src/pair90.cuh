@@ -10,6 +10,7 @@
 // Both: persistent CTAs of three warpgroups (one producer, two consumers of 64 rows each), the pair bf16 (PAIR16) or f32.
 // The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's transition and trimul_native output kernel).
 #pragma once
+#include "../../af3/src/kshard.h"
 // Default-off fused Col gridAttention output projection (goutw90K<e4m3,256,256>) +
 // pairTransition (transIn90SRK<512/1024>) for C=256 sequential Hopper 8-bit blocks.
 // Eliminates the intermediate bf16 pair write+read (2 GB/block at L=1400) and Col goutw90K launches;
@@ -173,7 +174,9 @@ T90_DEVI void chainSS128_8(float (&d)[64], uint64_t da, uint64_t db) {
 // slice's a rows and b rows in ONE ring slot - at twice the tensor cores' rate; the down projection e4m3 as well (below)
 // TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
 template <bool ZB, bool W8 = false, int TIK = TI, bool TMA = false>
-__global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p) {
+__global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p)
+#if LF_OWN(3)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // [128 rows][256] f16 as 4 slabs of [128 rows][64 ch], 128-byte swizzled rows
@@ -499,12 +502,17 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // In-place bf16 + W8 transition keeping raw bf16 rows in sR (64 KB) alongside e4m3 sX (32 KB) and a 4-slot weight ring (128 KB):
 // eliminates the second HBM read of the pair in the epilogue (134 MB/call at 512, 537 MB/call at 1,024) and writes back by TMA store.
 // Bit-identical to transIn90K<true, true> (matches its f16 intermediate in LN -> e4m3).
 template <int TIK = TI, bool HAS_DST = false>
-__global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ TParams p) {
+__global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ TParams p)
+#if LF_OWN(2)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // [128 rows][256] e4m3: 2 slabs of 16 KB = 32 KB
@@ -709,6 +717,9 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_PAIR_GOUT_TRANS_256
 struct GoutTParams : TParams {
@@ -724,7 +735,9 @@ struct GoutTParams : TParams {
 //            arrive xEmpty after final W1 so producer prefetches next tile's x8 behind SwiGLU+W2+epilogue,
 //            add transition residual into sR and TMA-store once. Fits inside T_SMEM (231,552 B <= 232,448 B).
 template <int TIK = TI>
-__global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant__ GoutTParams p) {
+__global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant__ GoutTParams p)
+#if LF_OWN(4)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // [128 rows][256] e4m3: 2 slabs of 16 KB = 32 KB
@@ -1000,10 +1013,15 @@ __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 template <bool ZB>
-__global__ void __launch_bounds__(NTHR, 1) triOut90K(const __grid_constant__ OParams p) {
+__global__ void __launch_bounds__(NTHR, 1) triOut90K(const __grid_constant__ OParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // per consumer warpgroup: [256 ch][64 tok] bf16 as 4 boxes of [64 ch][64 tok] (8 KB)
@@ -1102,6 +1120,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOut90K(const __grid_constant__ OPa
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 
 // ---------------------------------------------------------------- the output kernel with the gate (a bf16 pair): out = z + (LN_c(X) W_o) * sigmoid(LN_in(z) W_og)
@@ -1234,7 +1255,9 @@ T90_DEVI void reduceAmaxWarp(float mx, float* dst) {
 }
 #endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
-__global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p)
+#if LF_OWN(1)
+{
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
   constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;
   constexpr bool EARLY = (E8M == 0);
@@ -1512,12 +1535,20 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   if (threadIdx.x == 0) __trap();
 #endif
 }
-__global__ void transposeHK(const half* __restrict__ in, int R, int C, half* __restrict__ out) {   // out[c][r] = in[r][c]
+#else
+;
+#endif
+__global__ void transposeHK(const half* __restrict__ in, int R, int C, half* __restrict__ out)
+#if LF_OWN(0)
+{   // out[c][r] = in[r][c]
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)R * C) return;
   const size_t c = e / R, r = e % R;
   out[e] = in[r * C + c];
 }
+#else
+;
+#endif
 inline half* transposed(const half* in, int R, int C) {
   half* out = wpool<half>((size_t)R * C);
   transposeHK<<<(unsigned)(((size_t)R * C + 255) / 256), 256, 0, STREAM>>>(in, R, C, out);
@@ -1528,7 +1559,9 @@ inline int smCount() { static const int s = [] { int d, n; CK(cudaGetDevice(&d))
 // ---------------------------------------------------------------- host: the pair transition, from 64 x 64 rows on Hopper (tri90::use's floor)
 inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)64 * 64; }
 // W1 [2 TI][CZ] half -> interleaved [TI/64][128 n (64a|64b)][CZ] e4m3 at `scale` for single-shot m64n128k32
-__global__ void transW1InterleavedE4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int TI) {
+__global__ void transW1InterleavedE4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, int TI)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * TI * CZ;
   if (e >= tot) return;
@@ -1538,15 +1571,25 @@ __global__ void transW1InterleavedE4K(const half* __restrict__ w, uint8_t* __res
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)srcR * CZ + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 // W1 [2 TI][CZ] e4m3 at `scale` (the largest power of two that keeps it in range), for diffusion.cuh
-__global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n) {
+__global__ void transW1e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
   const __nv_fp8_e4m3 v(__half2float(w[e]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 // W2 [CZ (n)][TI (k)] e4m3 at `scale`, a row's k in the order the kernel lays its gated slice (pack8K's)
-__global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n, int TI) {
+__global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out, float scale, size_t n, int TI)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= n) return;
   const int pos = (int)(e % TI), step = pos >> 5, ww = pos & 31, hh = ww >> 4, t = (ww >> 2) & 3, j = ww & 3;
@@ -1554,6 +1597,9 @@ __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out
   const __nv_fp8_e4m3 v(__half2float(w[e - pos + k]) * scale);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 struct TransW { half *w1 = nullptr, *w2 = nullptr; uint8_t *w1e = nullptr, *w2e = nullptr; float s1 = 1.f, s2 = 1.f; };
 inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
   static std::map<std::string, TransW> cache;
@@ -1897,7 +1943,9 @@ struct DualLay {
 };
 
 template <int E8M, int SLOTS>
-__global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__ DualParams p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__ DualParams p)
+#if LF_OWN(5)
+{
 #if LF_TRI90
   using Lay = DualLay<E8M, SLOTS>;
   constexpr bool E8G = Lay::E8G, E8P = Lay::E8P, FZ_SMEM = Lay::FZ_SMEM;
@@ -2141,6 +2189,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                        int L, int Lp, const std::string& Tn1, const std::string& Tn2) {
@@ -2223,7 +2274,9 @@ struct DualTransParams {
 constexpr size_t DT_SMEM = 65536 + 65536 + 32768 + 49152 + 10 * CZ * 4 + 256;
 static_assert(DT_SMEM <= 232448, "triOutDualTrans90K shared memory");
 
-__global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_constant__ DualTransParams p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_constant__ DualTransParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr int TIK = 512, WG_BYTES = 8192, PAIR_BYTES = 24576, SX_WG = 64 * CZ * 2, SX_BOX = 8192;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -2602,6 +2655,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool triOutDualTrans(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                             int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
@@ -2770,7 +2826,9 @@ constexpr size_t DT16_SMEM = 65536 + 65536 + 98304 + 256;
 static_assert(DT16_SMEM <= 232448, "triOutDualTrans90F16K shared memory");
 
 template <bool HAS_PACK>
-__global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90F16K(const __grid_constant__ DualTrans16Params p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90F16K(const __grid_constant__ DualTrans16Params p)
+#if LF_OWN(1)
+{
 #if LF_TRI90
   constexpr int TIK = 512, NHC = TIK / BH, SX_WG = 64 * CZ * 2, SX_BOX = 8192;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -3118,6 +3176,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90F16K(const __grid_co
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // (FoldBench, Chai-1 in 16-bit, two seeds, 276 interfaces: mean DockQ +0.0004 [-0.0079, +0.0082], share acceptable -0.36 points
 // [-1.20, 0]. --define=LF_TRIOUT_DUAL_TRANS16=0: two kernels)
@@ -3237,7 +3298,9 @@ struct FEdgeParams : FParams {
 template <class TP = __nv_bfloat16>
 __global__ void __launch_bounds__(128) packTailK(const TP* __restrict__ prod, TP* __restrict__ tProd,
                                                  const __nv_bfloat16* __restrict__ pair, __nv_bfloat16* __restrict__ tPair,
-                                                 int L, int Lp, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc, int ld = 0) {
+                                                 int L, int Lp, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc, int ld = 0)
+#if LF_OWN(0)
+{
   if (blockIdx.z >= CZ / 4) {
     const int ti = (int)blockIdx.y, lane = (int)threadIdx.x & 31;
     const int tj = (int)blockIdx.x * 128 + ((int)blockIdx.z - CZ / 4) * 4 + ((int)threadIdx.x >> 5);
@@ -3279,9 +3342,14 @@ __global__ void __launch_bounds__(128) packTailK(const TP* __restrict__ prod, TP
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict__ pair, const __nv_bfloat16* __restrict__ tPair,
-                                                       int L, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc) {
+                                                       int L, int body_i, int body_j, int rem, size_t halfN, size_t nTail, int tail_nc)
+#if LF_OWN(0)
+{
   const size_t k = (size_t)blockIdx.x * 8 + ((size_t)threadIdx.x >> 5);
   const int lane = (int)threadIdx.x & 31;
   if (k >= nTail) return;
@@ -3294,6 +3362,9 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
   reinterpret_cast<uint4*>(pair + ((size_t)i * L + j) * CZ)[lane] =
       reinterpret_cast<const uint4*>(tPair + ((size_t)ti * tail_nc + tj) * CZ)[lane];
 }
+#else
+;
+#endif
 
 // MODE: 0 = plain 2x64 tiles, 1 = packed tail (FTailParams), 2 = direct 8x16 right-edge tiles (FEdgeParams, no pack/unpack)
 // E8P: false = FP16 W_p (64-col on EDGE borrowing sX+48K via xRead, 32-col otherwise); true = FP8 W_p (64-col 2x32KB in sW for all MODE)
@@ -3303,7 +3374,9 @@ __global__ void __launch_bounds__(256) unpackPairTailK(__nv_bfloat16* __restrict
 #define LF_EF2_EARLYX 2
 #endif
 template <int MODE, typename P, bool E8P = false, bool P8 = false, bool EARLY_X = false, bool FAST_LN = false>
-__global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool TAIL = MODE == 1, EDGE = MODE == 2, WIDE64 = E8P || EDGE, BORROW_X = !E8P && EDGE;
   static_assert(!P8 || E8P);
@@ -3890,6 +3963,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f, float* amax = nullptr) {
   const int e8 = outputMode(L);
@@ -4123,7 +4199,9 @@ constexpr int OI_SMEM = 65536 + 3 * 32768 + 32768 + 2 * 3 * 4096 + 6 * 1024 + 25
 static_assert(OI_SMEM <= 232448, "triOutIn90K shared memory over sm_90's 227 KB");
 
 template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, bool FAST_LN = false>
-__global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OIEParams>;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -4522,6 +4600,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int Lp,
                       const std::string& OutN, const std::string& InN, float pScale, int ld = 0, float cnScale = 16.f, float lnScale = 16.f) {
@@ -4639,7 +4720,9 @@ T90_DEVI void f16_tma3s_h(const CUtensorMap* m, const void* src, int c0, int c1,
 #endif
 
 template <class P, int TIK = TI>
-__global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, FEdgeParams>;
   constexpr int NHC = TIK / BH;
@@ -5099,6 +5182,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90F16K(const __grid_consta
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
                           const std::string& TriN, const std::string& TransN, int TI_in = tri90::TI) {

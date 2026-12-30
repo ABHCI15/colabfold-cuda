@@ -10,6 +10,7 @@
 // The same skeleton as fusedtransition.cuh: a warp's 16 rows as MMA A fragments in registers, the
 // weights streamed through shared memory, outputs straight from the accumulators.
 #pragma once
+#include "kshard.h"
 // The small-pair kernels in warp sets (triInSK, gridInSK, triOutSK, gridOutSK, fusedTransitionSK, triOutWK,
 // transitionUpSK) and gridOutPK were measured on an A100 only, and on another card they would have replaced kernels
 // that were tuned there (an RTX PRO 6000's 16-warp forms, an L4's, a B200's): taken only on compute capability 8.0.
@@ -259,12 +260,17 @@ __device__ __forceinline__ void lnRowsToShared(const float* __restrict__ x, RowO
 // Tiled and swizzled (stageSw), a 1,044-token ESMFold2 trunk's three streaming kernels: triIn256K 1010 ->
 // 893 ms, transitionUpK 877 -> 737, triangleOutK 736 -> 687 - the trunk 3753 -> 3463 ms, byte-identical;
 // the tiling is a few microseconds a call, into scratch, so it costs no memory that persists
-__global__ void tileColumnsK(const half* __restrict__ W, int K, int ld, int col0, int cols, int NC, half* __restrict__ out) {
+__global__ void tileColumnsK(const half* __restrict__ W, int K, int ld, int col0, int cols, int NC, half* __restrict__ out)
+#if LF_OWN(0)
+{
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (e >= (size_t)K * cols) return;
   int c = (int)(e % NC); size_t rest = e / NC; int k = (int)(rest % K), t = (int)(rest / K);
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(W + (size_t)k * ld + col0 + t * NC + c);
 }
+#else
+;
+#endif
 inline void tileColumns(const half* W, int K, int ld, int col0, int cols, int NC, half* out) {
   size_t n8 = (size_t)K * cols / 8;
   tileColumnsK<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(W, K, ld, col0, cols, NC, out);
@@ -284,7 +290,9 @@ __device__ __forceinline__ int stageSw(int k, int c) {
 // tile is at (j * C) * NC whichever of the three it falls in, the second half 2 C^2 on
 constexpr size_t triInTileHalves(int C) { return (size_t)5 * C * C; }
 // (the three segments in one launch: ESMFold2's trunk at 261 tokens 214.2 -> 213.05 ms against three)
-__global__ void tileTriInK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, int NC, half* __restrict__ out) {
+__global__ void tileTriInK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, int NC, half* __restrict__ out)
+#if LF_OWN(0)
+{
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8, seg = (size_t)2 * C * C;
   if (e >= (size_t)5 * C * C) return;
   int part = e / seg < 2 ? (int)(e / seg) : 2;           // the projection's halves, then the gating linear
@@ -293,6 +301,9 @@ __global__ void tileTriInK(const half* __restrict__ Wpg, const half* __restrict_
   const half* src = part < 2 ? Wpg + (size_t)k * 4 * C + part * 2 * C + t * NC + c : Wg + (size_t)k * C + t * NC + c;
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(src);
 }
+#else
+;
+#endif
 inline void tileTriIn(const half* Wpg, const half* Wg, int C, int NC, half* out) {
   size_t n8 = (size_t)5 * C * C / 8;
   tileTriInK<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
@@ -302,7 +313,9 @@ inline void tileTriIn(const half* Wpg, const half* Wg, int C, int NC, half* out)
 // stage change - every block keeps the offset the [k][NC] form put it at - which is why the kernel's staging
 // arithmetic and its segment numbering stay untouched.
 __global__ void tileTriInM8K(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, int NC,
-                             half* __restrict__ out) {
+                             half* __restrict__ out)
+#if LF_OWN(0)
+{
   size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // one (stage, column, 4-k group)
   if (g >= (size_t)5 * C * C / 4) return;
   const int perStage = (C / 4) * NC, t = (int)(g / perStage), r = (int)(g % perStage);
@@ -316,12 +329,17 @@ __global__ void tileTriInM8K(const half* __restrict__ Wpg, const half* __restric
   half* d = out + (size_t)t * C * NC + (size_t)c * C + (((kb ^ ((c >> 2) & 3)) << 2));
   d[0] = s[0]; d[1] = s[rs]; d[2] = s[2 * rs]; d[3] = s[3 * rs];
 }
+#else
+;
+#endif
 inline void tileTriInM8(const half* Wpg, const half* Wg, int C, int NC, half* out) {
   size_t n4 = (size_t)5 * C * C / 4;
   tileTriInM8K<<<(unsigned)((n4 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
 }
 __global__ void tileTriIn3K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg,
-                            int C, int NC, half* __restrict__ out) {
+                            int C, int NC, half* __restrict__ out)
+#if LF_OWN(0)
+{
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8, seg = (size_t)2 * C * C;
   if (e >= (size_t)5 * C * C) return;
   int part = e / seg < 2 ? (int)(e / seg) : 2;
@@ -332,6 +350,9 @@ __global__ void tileTriIn3K(const half* __restrict__ Wp, const half* __restrict_
                               : Wg + (size_t)k * C + t * NC + c;
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(src);
 }
+#else
+;
+#endif
 inline const half* triInTiles(const half* Wp, const half* Wgate, const half* Wg, int C, int NC = 16) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -377,7 +398,9 @@ __host__ __device__ constexpr int tSw(int C, int n, int c) { return n * C + (c ^
 // of m8Runnable()'s kernel: [step][chunk][TI_NC n][C k], a step's two chunks adjacent so that the streaming
 // kernel copies 2 TI_NC C halves in one run. A thread one 16-byte piece: eight k of one column, which is
 // one 16-bit read a row of the source (a gather, but once a weight)
-__global__ void tileTriInTK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, half* __restrict__ out) {
+__global__ void tileTriInTK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (e >= (size_t)5 * C * C) return;
   const int jc = (int)(e / ((size_t)TI_NC * C)), rem = (int)(e - (size_t)jc * TI_NC * C);
@@ -391,6 +414,9 @@ __global__ void tileTriInTK(const half* __restrict__ Wpg, const half* __restrict
   for (int i = 0; i < 8; ++i) h[i] = p[(size_t)(k0 + i) * ld];
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
 }
+#else
+;
+#endif
 inline const half* triInTilesT(const half* Wpg, const half* Wg, int C) {
   static LF_TLS std::map<std::pair<const half*, const half*>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -414,7 +440,9 @@ inline const half* triInTilesT(const half* Wpg, const half* Wg, int C) {
 // Wq, triOutPK's Wout, the pair bias's projection: the streaming kernel then copies a chunk in one contiguous run,
 // and one global read at run time is one run of the source. A thread one 16-byte piece, eight k of one column -
 // a gather, but once a weight
-__global__ void tileColsTK(const half* __restrict__ W, int K, int ld, int cols, int NC, half* __restrict__ out) {
+__global__ void tileColsTK(const half* __restrict__ W, int K, int ld, int cols, int NC, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
   if (e >= (size_t)K * cols) return;
   const int j = (int)(e / ((size_t)NC * K)), rem = (int)(e - (size_t)j * NC * K);
@@ -425,6 +453,9 @@ __global__ void tileColsTK(const half* __restrict__ W, int K, int ld, int cols, 
   for (int i = 0; i < 8; ++i) h[i] = p[(size_t)(k0 + i) * ld];
   *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(h);
 }
+#else
+;
+#endif
 inline const half* gridInTilesT(const half* W, int K, int ld, int cols, int NC) {
   static LF_TLS std::map<std::tuple<const half*, int, int, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
@@ -452,7 +483,9 @@ template <int C, int WARPS, class TA, bool BIAS = false, class PT = float>
 __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wpg,
     const half* __restrict__ Wg, TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np,
-    size_t cs, const float* __restrict__ bias = nullptr) {
+    size_t cs, const float* __restrict__ bias = nullptr)
+#if LF_OWN(5)
+{
   // rows are the PADDED pair space (np x np, np a multiple of 8, which is what the contraction's
   // GEMM wants); a padding row maps to no pair and writes zeros
   const size_t pp = (size_t)np * np;
@@ -652,6 +685,9 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
     }
   }
 }
+#else
+;
+#endif
 
 // The optional unbiased half product needs an overflow flag. Reuse the unused argument slot
 // for that pointer. The biased AF2 path and all wide products keep their float bias parameter.
@@ -669,7 +705,9 @@ __device__ __forceinline__ void triOutReport(float sum, unsigned* ovf, bool lead
 template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux) {
+    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
+#if LF_OWN(3)
+{
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);                               // product elements in 16 bytes
   // SCL is the log2 of the divisor the product was scaled by before it was written here (0 where it was
@@ -751,6 +789,9 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
     }
   }
 }
+#else
+;
+#endif
 
 // triOutK as a PERSISTENT kernel: each block keeps the output projection in shared memory for
 // every tile it takes and prefetches its next product tile while it computes the current one
@@ -758,7 +799,9 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
 template <int C, int WARPS, class TP, bool BIAS = false, class PT = float, int SCL = 0>
 __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux) {
+    float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
+#if LF_OWN(5)
+{
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
   constexpr float divisor = (float)(1u << SCL);
@@ -957,6 +1000,9 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
     __syncthreads();                                                 // Xs and this stage are reused
   }
 }
+#else
+;
+#endif
 
 // triOutK for a SMALL pair, in warp sets (triInSK's reason, fused256.cuh): a block is RW row tiles of 16 and SETS sets
 // of RW warps - the product tile centre-normed once by all of them, then set k makes output columns k C / SETS .. and
@@ -968,7 +1014,9 @@ template <int C, int RW, int SETS, class TP> constexpr size_t triOutSSmem() {
 template <int C, int RW, int SETS, class TP, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutSK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias) {
+    float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias)
+#if LF_OWN(0)
+{
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP), WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16;
   constexpr int CS = C / SETS, NTC = CS / 8, LDY = CS + 4, TPR = NTH / R, CPT = C / TPR;
@@ -1089,6 +1137,9 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutSK(const TP* __restri
     pairSt4<PT>(pair, pe[i] * C + ec, v);
   }
 }
+#else
+;
+#endif
 constexpr int TI_WARPS = 8, TO_WARPS = 8;    // triInK: 8 warps fit two blocks an SM (1044 tokens: 828 -> 748 ms against 16)
 // rows a block, by size: a small input in the large tiles left most of the device idle (68 tokens:
 // 36 blocks of 256 rows on 108 SMs); the warps are the largest that still give two blocks an SM
@@ -1201,7 +1252,9 @@ template <int C, int N, int WARPS, class PT = float>
 __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wp, float* __restrict__ out, size_t rows,
     half* __restrict__ biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
-    const float* __restrict__ pairMask = nullptr, const float* __restrict__ rowBias = nullptr) {
+    const float* __restrict__ pairMask = nullptr, const float* __restrict__ rowBias = nullptr)
+#if LF_OWN(0)
+{
   static_assert(N % 16 == 0, "the column loop takes 16 at a time");
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, LDW = N + 8, KS = C / 16, LDO = R + 4;
   static_assert((size_t)N * LDO * 4 <= (size_t)R * LDX * 2, "Os fits in Xs");
@@ -1309,6 +1362,9 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
     }
   }
 }
+#else
+;
+#endif
 // (Hopper: the single track's pair logits on wgmma - lnh90.cuh, included below once the helpers it shares are)
 namespace lnh90 {
 inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias);
@@ -1393,7 +1449,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 #if LF_VSMOOTH_SM89
     , const float* __restrict__ vCorr = nullptr
 #endif
-    ) {
+    )
+#if LF_OWN(0)
+{
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   // (the f16 P V accumulators are an sm_89 / sm_120 form: gridInAt asks for those instantiations whatever the
   // architecture, so a Volta build compiles them too, but it never launches one - the overflow word they report
@@ -1934,6 +1992,9 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     }
   }
 }
+#else
+;
+#endif
 // pair[(j, r)] += (gathered[(r, j)] Wout) for output rows q0 .. q0+rows (the column direction)
 // WQ 4 (a T4's): the weight streamed through one buffer a quarter of K at a time (32 rows, 9 KB) where it was held whole (35 KB) -
 // the block 26 KB, two an SM where the 52 KB form held one (4 warps); each quarter's copy behind a barrier, the second block
@@ -1953,7 +2014,9 @@ __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4 && WQ == 4
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
-    float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob = nullptr) {
+    float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob = nullptr)
+#if LF_OWN(2)
+{
   // ob: the output projection's bias (AF2's and RoseTTAFold3's), or none
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -2160,13 +2223,18 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
     __syncwarp();
   }
 }
+#else
+;
+#endif
 // gridOutK kept resident: a block stages the weight ONCE and walks the row tiles blockIdx.x, + gridDim.x, ... - the
 // grid as many blocks as the card seats at once, where a block a tile restaged 35 KB of weight for every 17 KB of rows
 // and a call's time stepped with the count of waves. XST 2: the next tile's rows in flight behind this tile's GEMM
 template <int C, int WARPS, class PT, int XST, int MINB>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
-    float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob) {
+    float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob)
+#if LF_OWN(0)
+{
   constexpr int WD = C, R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = (half*)smem;
@@ -2288,6 +2356,9 @@ gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
     }
   }
 }
+#else
+;
+#endif
 #if LF_GATE_OUT_SM12
 // gridOutK with the gate made here (go12, GeForce Blackwell): `gathered` comes UNGATED and gate = sigmoid(LN(pair) Wg + qb) is
 // made from the very pair rows this kernel reads for the residual - LayerNormed by lnRowsToShared as gridInK takes them and
@@ -2307,7 +2378,9 @@ template <class PT>
 __global__ void __launch_bounds__(go12::GO_WARPS * 32, 1)
 gridOutGK(const half* __restrict__ gathered, const half* __restrict__ Wout, const half* __restrict__ Wq,
           const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const float* __restrict__ qb,
-          float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob) {
+          float* __restrict__ pair, int n, size_t q0, size_t rows, bool tr, const float* __restrict__ ob)
+#if LF_OWN(5)
+{
   constexpr int C = 128, NQ = 4 * C, WARPS = go12::GO_WARPS, NTH = 32 * WARPS, LDX = go12::GO_LDX, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = (half*)smem;                              // Wout [k][n]
@@ -2441,6 +2514,9 @@ gridOutGK(const half* __restrict__ gathered, const half* __restrict__ Wout, cons
     }
   }
 }
+#else
+;
+#endif
 #endif
 // gridInK for a SMALL pair, in warp sets (as triInSK, fused256.cuh: the card idle, a call one warp's chain): a block is
 // RW row tiles of 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them, then set k takes the weight's
@@ -2455,7 +2531,9 @@ template <int C, int NQ, int RW, int SETS, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ Wq, half* __restrict__ out, int n, size_t rows, bool tr, const half* __restrict__ Wb,
-    half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb, bool swap) {
+    half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb, bool swap)
+#if LF_OWN(4)
+{
   constexpr int NC = 32, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDY = NC + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)C * NC * 2, XB = (size_t)R * LDX * 2;
   constexpr int chunks = NQ / NC, steps = chunks / SETS;
@@ -2594,6 +2672,9 @@ gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, cons
     }
   }
 }
+#else
+;
+#endif
 // gridOutK for a SMALL pair in two warp sets (triOutSK's form): the gathered rows staged once, set k the output columns
 // k C / 2 .. and their residual. One 64-row tile a block.
 template <int C, int RW, int SETS> constexpr size_t gridOutSSmem() {
@@ -2602,7 +2683,9 @@ template <int C, int RW, int SETS> constexpr size_t gridOutSSmem() {
 template <int C, int RW, int SETS, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, float* __restrict__ pair, int n, size_t rows,
-          bool tr, const float* __restrict__ ob) {
+          bool tr, const float* __restrict__ ob)
+#if LF_OWN(0)
+{
   constexpr int WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, LDX = C + 8, LDW = C + 8, KS = C / 16;
   constexpr int CS = C / SETS, NTC = CS / 8, LDY = CS + 4;
   static_assert(C == 128 && NTC % 2 == 0 && (C * (C / 8)) % NTH == 0 && (R * (C / 8)) % NTH == 0, "whole pieces a thread");
@@ -2691,6 +2774,9 @@ gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, floa
     pairSt4<PT>(pair, (size_t)pe[i] * C + ec, v);
   }
 }
+#else
+;
+#endif
 #ifndef GI_T4_NC
 #define GI_T4_NC 32
 #endif

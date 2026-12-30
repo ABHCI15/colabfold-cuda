@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 #include "vsmooth_wide.h"
 #include "vsmooth_b2_rf3.h"
 #include "flash90_kern.cuh"
@@ -636,6 +637,7 @@ static inline bool shortTail(int sms) {
 #if defined(LF_FLASH90_TU)
 [[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads);
 #elif defined(LF_FLASH90_LINKED)
+#if LF_OWN(0)
 [[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads) {
   const std::string msg = std::string("flash90: ") + name + " item-index domain overflow (n=" +
                           std::to_string(n) + ", rows=" + std::to_string(rows) + ", heads=" + std::to_string(heads) + ")";
@@ -646,6 +648,9 @@ static inline bool shortTail(int sms) {
   }
   lfFailJob(msg);
 }
+#else
+[[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads);
+#endif
 #endif
 
 #if !defined(LF_FLASH90_LINKED)
@@ -860,7 +865,9 @@ inline void shortBias200(const Params& p, unsigned blocks) {
 }
 // OPUS ca76ec26 / 30143ced: Template-stack D=16 R=4 rows x TQ=2 query tiles (4D grouped K+V TMA, register Q/G, NST=4, QSLOTS=2, 198,752 B, EF14).
 template <int LAST, int EXP_FMA = 0>
-__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   constexpr int D = 16, NST = 4, QSLOTS = 2;
   constexpr int KV_ROW = BK * D * 4;
@@ -1164,8 +1171,13 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
   }
 #endif
 }
+#else
+;
+#endif
 template <int LAST, int EXP_FMA = 0>
-__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_FL90
   constexpr int D = 16, NST = 3;
   constexpr int KV_ROW = BK * D * 4;
@@ -1529,6 +1541,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_con
   }
 #endif
 }
+#else
+;
+#endif
 template <int LAST>
 inline void streamRows16_D16_4x4(const Params& p, int sms) {
   Params p2 = p;

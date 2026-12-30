@@ -7,6 +7,7 @@
 //                out8 [8][S][n][32] e4m3 (contiguous)
 //   3. msaOut8K: e4m3 wgmma over out8 against W_out/colScaleV -> residual f32 add into t.msa.
 #pragma once
+#include "kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -216,7 +217,9 @@ template <int CM>
 __global__ void packMsaWeightsK(const float* __restrict__ Wv, const float* __restrict__ Wg,
                                 const float* __restrict__ Wout, const float* __restrict__ gamma,
                                 half* __restrict__ WvSw, half* __restrict__ WgSw,
-                                uint8_t* __restrict__ WoutSw, float* __restrict__ dInvScale) {
+                                uint8_t* __restrict__ WoutSw, float* __restrict__ dInvScale)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   __shared__ float sRed[8];
   const int c = threadIdx.x; // 0..255
@@ -269,12 +272,17 @@ __global__ void packMsaWeightsK(const float* __restrict__ Wv, const float* __res
   }
 #endif
 }
+#else
+;
+#endif
 
 #if !defined(LF_MSAPWA90_TU)
 // Softmax over j into e4m3 [heads][n][n_pad] scaled by 256.f (0 for n <= j < n_pad, n_pad multiple of 32).
 __global__ void msaWeights8K(const float* __restrict__ flat, const float* __restrict__ keyMask,
                              float* __restrict__ wScratch, uint8_t* __restrict__ w8,
-                             int n, int n_pad, int heads, bool headMajor) {
+                             int n, int n_pad, int heads, bool headMajor)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   size_t rowId = blockIdx.x;
   if (blockDim.x == 32 && n <= 256) {
@@ -351,6 +359,9 @@ __global__ void msaWeights8K(const float* __restrict__ flat, const float* __rest
     o8[j] = j < n ? pack_e4m3_1(out[j] * inv256) : 0;
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -380,7 +391,9 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
         const float* __restrict__ msaMask,
         const half* __restrict__ WvSw, const half* __restrict__ WgSw,
         uint8_t* __restrict__ v8, uint8_t* __restrict__ sig8,
-        int S, int n, int n_pad) {
+        int S, int n, int n_pad)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int D = 32, KBLKS = CM / 64, WBYTES = KBLKS * 32768, XBYTES = KBLKS * 8192;
   extern __shared__ __align__(128) uint8_t sm[];
@@ -660,6 +673,9 @@ msaVg8K(const float* __restrict__ msa, const half* __restrict__ lnIn,
   }
 #endif
 }
+#else
+;
+#endif
 
 struct PwaParams {
   CUtensorMap tmW;     // [heads*n][n_pad] e4m3, box {128, 128}
@@ -672,7 +688,9 @@ struct PwaParams {
 
 // Kernel 2a: pwa90ResV_K (n <= 1024, V stays resident in SMEM across all ti tiles!)
 __global__ void __launch_bounds__(256, 2)
-pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
+pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM = 128, BN = 128, BK = 128, D = 32, SG = BN / D;
   constexpr int ABYTES = BM * BK, BBYTES = BN * BK;
@@ -820,10 +838,15 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Kernel 2b: pwa90StreamK (for large n > 1024, 2 ping-pong stages of A + B = 64 KB SMEM)
 __global__ void __launch_bounds__(256, 2)
-pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
+pwa90StreamK(const __grid_constant__ PwaParams p, int chunks)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM = 128, BN = 128, BK = 128, D = 32, SG = BN / D;
   constexpr int ABYTES = BM * BK, BBYTES = BN * BK, SBYTES = ABYTES + BBYTES;
@@ -942,10 +965,15 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Kernel 2a-ws (FP8): 3-WG warp-specialized pwa90ResVWs_K (4-stage sA ring + resident sB for n <= 1024, wgmma_wait1, bit-exact)
 __global__ void __launch_bounds__(384, 1)
-pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks) {
+pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM = 128, BN = 128, BK = 128, D = 32, SG = BN / D, NST = 4;
   constexpr int ABYTES = BM * BK, BBYTES = BN * BK;
@@ -1078,6 +1106,9 @@ pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // A flat tile can cross a sequence boundary. Keep the head stride S*n in
 // both layouts and use a wide index for the product and the final tail.
@@ -1096,7 +1127,9 @@ struct OutTiles {
 template <int CM>
 __global__ void __launch_bounds__(256, CM == 64 ? 3 : 2)
 msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
-         float* __restrict__ msa, const float* __restrict__ dInvScale, int S, int n) {
+         float* __restrict__ msa, const float* __restrict__ dInvScale, int S, int n)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int D = 32, WBYTES = CM * 256, WHALF = CM * 128;
   extern __shared__ __align__(128) uint8_t sm[];
@@ -1192,6 +1225,9 @@ msaOut8K(const uint8_t* __restrict__ out8, const uint8_t* __restrict__ WoutSw,
   }
 #endif
 }
+#else
+;
+#endif
 #else
 struct PwaParams {
   CUtensorMap tmW;
@@ -1372,7 +1408,9 @@ template <int CM>
 __global__ void packMsaWeights16K(const float* __restrict__ Wv, const float* __restrict__ Wg,
                                   const float* __restrict__ Wout,
                                   half* __restrict__ WvSw, half* __restrict__ WgSw,
-                                  half* __restrict__ WoutSw) {
+                                  half* __restrict__ WoutSw)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   const int c = threadIdx.x; // 0..255
   const int dst = (c & ~30) | ((c & 6) << 2) | ((c & 24) >> 2);
@@ -1395,11 +1433,16 @@ __global__ void packMsaWeights16K(const float* __restrict__ Wv, const float* __r
   }
 #endif
 }
+#else
+;
+#endif
 
 #if !defined(LF_MSAPWA90_TU)
 __global__ void msaWeights16K(const float* __restrict__ flat, const float* __restrict__ keyMask,
                               float* __restrict__ wScratch, half* __restrict__ w16,
-                              int n, int n_pad, int heads, bool headMajor) {
+                              int n, int n_pad, int heads, bool headMajor)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   const size_t rowId = blockIdx.x;
   if (blockDim.x == 32 && n <= 256) {
@@ -1476,6 +1519,9 @@ __global__ void msaWeights16K(const float* __restrict__ flat, const float* __res
     o16[j] = j < n ? __float2half_rn(out[j] * inv) : __float2half_rn(0.f);
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -1488,7 +1534,9 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
          const float* __restrict__ msaMask,
          const half* __restrict__ WvSw, const half* __restrict__ WgSw,
          half* __restrict__ v16, half* __restrict__ sig16,
-         int S, int n, int n_pad) {
+         int S, int n, int n_pad)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int D = 32, KBLKS = CM / 64, WBYTES = KBLKS * 32768, XBYTES = KBLKS * 8192;
   constexpr int VSTR = 72;                     // 72 halfs = 144 B per channel row (bank-conflict-free)
@@ -1772,6 +1820,9 @@ msaVg16K(const float* __restrict__ msa, const half* __restrict__ lnIn,
   }
 #endif
 }
+#else
+;
+#endif
 
 struct PwaParams16 {
   CUtensorMap tmW;   // [heads*n][n_pad] half, box {64, 128}, SW128B
@@ -1786,7 +1837,9 @@ struct PwaParams16 {
 // Uses wgmma_wait1() chunk pipelining so consecutive K-chunks overlap with zero WGMMA pipeline drains.
 template <int NWG, int MB>
 __global__ void __launch_bounds__(NWG * 128, MB)
-pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks) {
+pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM = NWG * 64, BN = 128, BK = 64, D = 32, SG = BN / D;
   constexpr int ABYTES = BM * BK * 2, BBYTES = BN * BK * 2;
@@ -1939,10 +1992,15 @@ pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Kernel 2b (FP16): pwa90Stream16K (n > 640, 2 ping-pong stages of A + B = 64 KB SMEM)
 __global__ void __launch_bounds__(256, 2)
-pwa90Stream16K(const __grid_constant__ PwaParams16 p, int chunks) {
+pwa90Stream16K(const __grid_constant__ PwaParams16 p, int chunks)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM = 128, BN = 128, BK = 64, D = 32, SG = BN / D;
   constexpr int ABYTES = BM * BK * 2, BBYTES = BN * BK * 2, SBYTES = ABYTES + BBYTES;
@@ -2066,10 +2124,15 @@ pwa90Stream16K(const __grid_constant__ PwaParams16 p, int chunks) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Kernel 2b-ws (FP16): 3-WG warp-specialized persistent pwa90Stream16WsK (BM=256, BN=128, NST=4, L2 ti2-inner, bit-exact)
 __global__ void __launch_bounds__(384, 1)
-pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTiles) {
+pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTiles)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int BM_HALF = 128, BM = 256, BN = 128, BK = 64, D = 32, SG = BN / D, NST = 4;
   constexpr int ABYTES = BM_HALF * BK * 2, BBYTES = BN * BK * 2, STAGE = 2 * ABYTES + BBYTES;
@@ -2225,13 +2288,18 @@ pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTil
   }
 #endif
 }
+#else
+;
+#endif
 
 // Kernel 3 (FP16): msaOut16K<CM>
 // Reads contiguous out16 [8][S][n][32] half, multiplies by W_out (half SW128B in SMEM), residual-adds to t.msa f32.
 template <int CM>
 __global__ void __launch_bounds__(256, CM == 64 ? 3 : 2)
 msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
-          float* __restrict__ msa, int S, int n) {
+          float* __restrict__ msa, int S, int n)
+#if LF_OWN(0)
+{
 #if LF_MPWA90
   constexpr int D = 32, WBYTES = CM * 256 * 2, WK = CM * 64 * 2;
   extern __shared__ __align__(128) uint8_t sm[];
@@ -2334,6 +2402,9 @@ msaOut16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
   }
 #endif
 }
+#else
+;
+#endif
 #else
 struct PwaParams16 {
   CUtensorMap tmW;

@@ -6,6 +6,7 @@
 //      + ffnUp + SwiGLU (+ optional UP gate) + ffnDown + either deferred f16 out OR in-place (act += out*tg)*postMask
 //      (384 threads, 0 spills; collapses all 6 encoder/decoder atom blocks into 3 kernels: atomQkv90LnK -> atomAttentionMMA -> atomFfn90LnK).
 #pragma once
+#include "kshard.h"
 #include "bf16x2.cuh"
 #include "../../ef2/src/atomffn90.cuh"
 #include "atomatt90_store.cuh"
@@ -93,7 +94,9 @@ __device__ __forceinline__ void mmaSS64(float (&d)[32], uint64_t da, uint64_t db
 #if !defined(LF_ATOM90_TU)
 // Pack 4 weights [128 k][128 n] -> [4][128 n][128 k] (0=W_q, 1=W_g, 2=W_k, 3=W_v)
 __global__ void packAtomQkv4WK(const half* __restrict__ wq, const half* __restrict__ wg,
-                               const half* __restrict__ wk, const half* __restrict__ wv, half* __restrict__ out) {
+                               const half* __restrict__ wk, const half* __restrict__ wv, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)4 * 128 * 128) return;
   const int k = (int)(t & 127);
@@ -102,10 +105,15 @@ __global__ void packAtomQkv4WK(const half* __restrict__ wq, const half* __restri
   const half* src = sl == 0 ? wq : sl == 1 ? wg : sl == 2 ? wk : wv;
   out[t] = src[(size_t)k * 128 + n];
 }
+#else
+;
+#endif
 
 // Pack W_tr2 [128][128] (slice 0) + W1 [128][3H] (slices 1..nChunks gate/val, plus u [nChunks][64 n][128 k])
 __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __restrict__ wup,
-                                    half* __restrict__ outUp, half* __restrict__ outU, int H) {
+                                    half* __restrict__ outUp, half* __restrict__ outU, int H)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)(2 * H + 128) * 128;
   if (t >= tot) return;
@@ -121,6 +129,9 @@ __global__ void packAtomFfnWAttUp3K(const half* __restrict__ wao, const half* __
     if (n < 64) outU[((size_t)ch * 64 + n) * 128 + k] = wup[(size_t)k * (3 * H) + 2 * H + ch * 64 + n];
   }
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -133,7 +144,9 @@ __device__ __forceinline__ int fastMod(int row, int q1, unsigned invQ);
 #endif
 
 template <bool PRE_NORMED, bool OUT8 = false>
-__global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p) {
+__global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ QkvLnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sXq = smem;
@@ -337,11 +350,16 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnK(const __grid_constant__ Q
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  NO_RES: Chai-1/RF3 parallel block where FFN norms the block input act and adds att*gate + ffn*tg at the end)
 template <bool UP, bool HAS_TR2, bool NO_RES = false>
-__global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
+__global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -687,6 +705,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #include "atomffn90t.cuh"
 #include "atomffn90_2cta.cuh"
@@ -856,7 +877,9 @@ inline bool useLn(int C, int H, size_t A) {
 }
 
 // W1 [128][3 H] = [a | b | u] (the row stride 3 H) -> the gate / value tiles as packAtomFfnWUpK lays them, and u [nChunks][64 n][128 k]
-__global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ outUp, half* __restrict__ outU, int H) {
+__global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ outUp, half* __restrict__ outU, int H)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * H * 128;
   if (t >= tot) return;
@@ -867,6 +890,9 @@ __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ 
   outUp[t] = w[(size_t)k * (3 * H) + col];
   if (n < 64) outU[((size_t)ch * 64 + n) * 128 + k] = w[(size_t)k * (3 * H) + 2 * H + ch * 64 + n];
 }
+#else
+;
+#endif
 
 inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,

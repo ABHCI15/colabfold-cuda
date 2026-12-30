@@ -13,6 +13,7 @@
 // by side into one [in, 3C] so the attention's projection stays one GEMM.
 // Loaded under `e/` (Model::loadBundle(dir, "e", nullptr, "esm2/blocks/")).
 #pragma once
+#include "../af3/src/kshard.h"
 #include "../af3/src/common.cuh"
 
 #ifndef LF_PLM_PERSIST_W16_CACHE
@@ -50,15 +51,22 @@ namespace esm2 {
 // to float16 into columns [col0, col0 + out) of a [in, ld] matrix. A row a blockIdx.y and columns across the
 // threads: per element there is no division left (the 64-bit ones of a flat index made this most of the
 // tower's time - 64 ms of Chai-1's target features on 6MRR)
-__global__ void expandColumnsK(const signed char* q, const float* scale, __half* w, int out, int g, int ld, int col0) {
+__global__ void expandColumnsK(const signed char* q, const float* scale, __half* w, int out, int g, int ld, int col0)
+#if LF_OWN(0)
+{
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (col >= out) return;
   w[(size_t)row * ld + col0 + col] = __float2half((float)q[(size_t)row * out + col] * scale[(size_t)(row / g) * out + col]);
 }
+#else
+;
+#endif
 // ...sixteen columns a thread where the shapes and addresses allow (plm/esmc.cuh's expandColumnsInt8V16K, with this
 // tower's side-by-side matrices): a 16-byte read of codes, the scales as float4, two 16-byte stores - the same numbers
 __global__ void expandColumns16K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
-                                 int out, int g, int ld, int col0, size_t groups) {
+                                 int out, int g, int ld, int col0, size_t groups)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= groups) return;
   const int o16 = out >> 4;
@@ -79,6 +87,9 @@ __global__ void expandColumns16K(const signed char* __restrict__ q, const float*
   dst[0] = *reinterpret_cast<const uint4*>(&h[0]);
   dst[1] = *reinterpret_cast<const uint4*>(&h[4]);
 }
+#else
+;
+#endif
 inline void expandColumns(const signed char* q, const float* scale, __half* w, int rows, int out, int g, int ld, int col0) {
   if ((out & 15) == 0 && (ld & 7) == 0 && (col0 & 7) == 0 && (((uintptr_t)q | (uintptr_t)scale | (uintptr_t)w) & 15) == 0) {
     const size_t groups = (size_t)rows * (out >> 4);
@@ -89,7 +100,9 @@ inline void expandColumns(const signed char* q, const float* scale, __half* w, i
 }
 template<bool MASKED = false>
 __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x,
-                       int rows, int C, float scale) {
+                       int rows, int C, float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 #if PLM_ESM2_OPT
   if ((C & 3) == 0 && (((uintptr_t)table | (uintptr_t)x) & 15) == 0) {
@@ -110,6 +123,9 @@ __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ ta
     x[i] = MASKED && id == 32 ? 0.f : table[(size_t)id * C + i % C] * scale;
   }
 }
+#else
+;
+#endif
 __device__ __forceinline__ void storeNorm4(float* yr, int c, float a, float b, float d, float e) {
   *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, d, e);
 }
@@ -122,7 +138,9 @@ __device__ __forceinline__ void storeNorm4(__half* yr, int c, float a, float b, 
 template <int V, class TY, bool ADD_BIAS>
 __global__ void __launch_bounds__(128)
 layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restrict__ bias,
-               const float* __restrict__ scale, const float* __restrict__ offset) {
+               const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   __shared__ float red[8];
   constexpr int C = V * 512;
   float* xr = x + (size_t)blockIdx.x * C;
@@ -169,10 +187,15 @@ layerNormWideK(float* __restrict__ x, TY* __restrict__ y, const float* __restric
                (v[k][3] - mean) * inv * sc.w + of.w);
   }
 }
+#else
+;
+#endif
 // Generic LayerNorm fallback for non-2560 widths, a warp a row, float32
 template <class TY>
 __global__ void layerNormK(const float* __restrict__ x, TY* __restrict__ y, int rows, int C,
-                           const float* __restrict__ scale, const float* __restrict__ offset) {
+                           const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(5)
+{
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;
   const float* xr = x + (size_t)row * C;
@@ -188,7 +211,12 @@ __global__ void layerNormK(const float* __restrict__ x, TY* __restrict__ y, int 
     else y[(size_t)row * C + c] = n;
   }
 }
-__global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -203,6 +231,9 @@ __global__ void biasK(float* __restrict__ y, const float* __restrict__ b, size_t
   const size_t total = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < total; i += stride) y[i] += b[i % (size_t)C];
 }
+#else
+;
+#endif
 template <class TY>
 inline void runLayerNorm(float* x, TY* y, int rows, int C, const float* scale, const float* offset,
                          const float* addBias = nullptr) {
@@ -224,7 +255,9 @@ inline void runLayerNorm(float* x, TY* y, int rows, int C, const float* scale, c
   layerNormK<TY><<<(rows + 7) / 8, 256, 0, STREAM>>>(x, y, rows, C, scale, offset);
 }
 #if !PLM_ESM2_OPT
-__global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+__global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -240,7 +273,12 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
   const size_t stride = (size_t)gridDim.x * blockDim.x;     // (a quarter of the grid where C is a multiple of four)
   for (size_t i = t; i < rows * (size_t)C; i += stride) { float v = y[i] + b[i % C]; y[i] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); }
 }
-__global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin, int rows, int heads, int C) {
+#else
+;
+#endif
+__global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin, int rows, int heads, int C)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
   int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
@@ -254,10 +292,15 @@ __global__ void ropeK(float* __restrict__ qkv, const float2* __restrict__ cosSin
   pk[0] = ak * cs.x - bk * cs.y;
   pk[32] = ak * cs.y + bk * cs.x;
 }
+#else
+;
+#endif
 #endif
 // Fused bias + exact GeLU + float16 conversion for FC1 -> FC2 input (h is not read after FC2).
 __global__ void biasGeluToHalfK(const float* __restrict__ h, const float* __restrict__ b, __half* __restrict__ y,
-                                size_t rows, int C) {
+                                size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   auto g = [](float v) { return 0.5f * v * (1.f + erff(v * 0.70710678118654752f)); };
   if ((C & 3) == 0 && (((uintptr_t)h | (uintptr_t)b) & 15) == 0 && ((uintptr_t)y & 7) == 0) {
@@ -275,6 +318,9 @@ __global__ void biasGeluToHalfK(const float* __restrict__ h, const float* __rest
   const size_t total = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < total; i += stride) y[i] = __float2half(g(h[i] + b[i % (size_t)C]));
 }
+#else
+;
+#endif
 // rotary on q and k inside the packed [rows, 3C] buffer: channel d with d + 32 of each 64-wide head
 __device__ __constant__ float ESM2_INV_FREQ[32] = {
   0x1.000000p+0f,  0x1.800000p-1f,  0x1.200000p-1f,  0x1.afc000p-2f,
@@ -306,7 +352,9 @@ __device__ __forceinline__ void esm2SincosD(double angle, float* sOut, float* cO
   *sOut = (float)sinA;
   *cOut = (float)cosA;
 }
-__global__ void esm2RopeTableK(float2* __restrict__ cosSin, int rows) {
+__global__ void esm2RopeTableK(float2* __restrict__ cosSin, int rows)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 32) return;
   int d = t & 31, row = t >> 5;
@@ -314,9 +362,14 @@ __global__ void esm2RopeTableK(float2* __restrict__ cosSin, int rows) {
   esm2SincosD((double)((float)row * ESM2_INV_FREQ[d]), &s, &c);
   cosSin[t] = make_float2(c, s);
 }
+#else
+;
+#endif
 // Fused q/k/v bias add + rotary on q and k inside packed [rows, 3C]. Bit-exact with biasK + ropeK.
 __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bias,
-                          const float2* __restrict__ cosSin, int rows, int heads, int C) {
+                          const float2* __restrict__ cosSin, int rows, int heads, int C)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
   const int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
@@ -337,13 +390,18 @@ __global__ void biasRopeK(float* __restrict__ qkv, const float* __restrict__ bia
   pv[0] += __ldg(bv);
   pv[32] += __ldg(bv + 32);
 }
+#else
+;
+#endif
 #if LF_ESM2_FLASH && PLM_ESM2_OPT && defined(LF_AF3_MAIN_TU)
 #if LF_ESM2_FLASH == 2
 // Same pairs and float expressions as biasRopeK, with the half conversion
 // at the store. No subsequent consumer needs the float QKV on this path.
 __global__ void biasRopePackK(const float* __restrict__ qkv, const float* __restrict__ bias,
                               const float2* __restrict__ cosSin, half* __restrict__ packed,
-                              int rows, int heads, int C) {
+                              int rows, int heads, int C)
+#if LF_OWN(0)
+{
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * heads * 32) return;
   const int d = t & 31, h = (t >> 5) % heads, row = t / (32 * heads);
@@ -367,9 +425,14 @@ __global__ void biasRopePackK(const float* __restrict__ qkv, const float* __rest
   packed[3 * C] = packed[3 * C + 32] = __float2half_rn(65504.f);
 }
 #else
+;
+#endif
+#else
 // After biasRopeK, one chain of unscaled [Q | K | V]. Saturate finite
 // overflow only, leaving NaNs and infinities visible to the caller.
-__global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ packed, int C) {
+__global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ packed, int C)
+#if LF_OWN(0)
+{
   const int c = (blockIdx.y * blockDim.x + threadIdx.x) * 2;
   if (c >= C) return;
   qkv += (size_t)blockIdx.x * 3 * C + c;
@@ -382,11 +445,16 @@ __global__ void packQkvgK(const float* __restrict__ qkv, half* __restrict__ pack
   }
   *reinterpret_cast<half2*>(packed + 3 * C) = __float2half2_rn(65504.f);  // sigm = 1
 }
+#else
+;
+#endif
 #endif
 #endif
 // 1-warp-per-row register-cached softmax for rows <= 32 * K_MAX (4 warps/CTA, zero barriers/SMEM).
 template <int K_MAX>
-__global__ void __launch_bounds__(128) softmaxWarpK(float* __restrict__ S, int rows, int totalRows, float scale) {
+__global__ void __launch_bounds__(128) softmaxWarpK(float* __restrict__ S, int rows, int totalRows, float scale)
+#if LF_OWN(0)
+{
   const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (r >= totalRows) return;
   const int lane = threadIdx.x & 31;
@@ -415,13 +483,18 @@ __global__ void __launch_bounds__(128) softmaxWarpK(float* __restrict__ S, int r
     if (j < rows) s[j] = sv[k] * inv;
   }
 }
+#else
+;
+#endif
 // Keep a score in the same thread through max, exp and normalisation. The 256-thread
 // stride and the two reductions stay in the streaming kernel's order.
 #ifndef LF_PLM_LONG_SOFTMAX
 #define LF_PLM_LONG_SOFTMAX 1
 #endif
 template <int K = 4>
-__global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
+__global__ void softmaxK(float* __restrict__ S, int rows, float scale)
+#if LF_OWN(0)
+{
   float* s = S + (size_t)blockIdx.x * rows;
   __shared__ float red[32];
   // Only the original K=4 kernel also handles rows too wide for registers.
@@ -484,6 +557,9 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
   float inv = __fdividef(1.f, red[0]);
   for (int j = threadIdx.x; j < rows; j += blockDim.x) s[j] *= inv;
 }
+#else
+;
+#endif
 inline void softmax(float* S, int rows, unsigned grid, float scale) {
 #if LF_PLM_LONG_SOFTMAX
   if (rows > 1024 && rows <= 8192) {
@@ -509,7 +585,9 @@ inline void runSoftmax(float* S, int rows, int totalRows, float scale) {
 #endif
   softmax(S, rows, (unsigned)totalRows, scale);
 }
-__global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+__global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)x & 15) == 0 && ((uintptr_t)y & 7) == 0) {
     size_t n4 = n >> 2;
@@ -524,6 +602,9 @@ __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y,
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) y[i] = __float2half(x[i]);
 }
+#else
+;
+#endif
 
 struct Tower { int layers, C, heads, ffn; float embedScale; };
 #if LF_ESM2_FP8_ENABLED

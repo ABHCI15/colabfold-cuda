@@ -25,6 +25,7 @@
 //   - Respects live::planes (K <= C) via liveAb64 = ceil(K / 16) (skips dead planes end-to-end).
 //   - 0 B stack / 0 B spills across sm_75..sm_120a, CUDA-12.8 explicit types, graph-capture safe.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -184,7 +185,9 @@ __device__ __forceinline__ float2 ti80_ld2f(const PT* p) {
 // silently turning a broken gate column into sigmoid(0) = 0.5 across served jobs.
 template <int C>
 __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
-                               const half* __restrict__ Wgl, uint8_t* __restrict__ out) {
+                               const half* __restrict__ Wgl, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   static_assert(supportedC(C), "wide C in {320, 384, 448, 512}");
   constexpr int NAB64 = C / 16;
   const int bidx = (int)blockIdx.x;  // 0 .. 5*C - 1
@@ -221,6 +224,9 @@ __global__ void packTriIn80I8K(const half* __restrict__ Wp, const half* __restri
     wScale[bidx] = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
   }
 }
+#else
+;
+#endif
 
 template <int C, class PT, bool WHOLE_K>
 __global__ void __launch_bounds__(128, minBlocks<C>())
@@ -228,7 +234,9 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
                    const float* __restrict__ sc, const float* __restrict__ of,
                    const uint8_t* __restrict__ packedW,
                    __nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b,
-                   half* __restrict__ t2, int n, int np, size_t cs, int liveAb64) {
+                   half* __restrict__ t2, int n, int np, size_t cs, int liveAb64)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   static_assert(supportedC(C), "wide C in {320, 384, 448, 512}");
   constexpr int KS = C / 32, KC = C / 64;
@@ -666,6 +674,9 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #endif  // LF_TRIIN80_I8 || LF_TRIIN80_STANDALONE
 

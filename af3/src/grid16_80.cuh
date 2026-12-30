@@ -36,6 +36,7 @@
 //   - gridBias16Tail80K<C, PT, TR>: high-occupancy bias-only tail kernel when VRAM forces multi-chunking
 //     (bit-identical bias to gridIn16RegFused80K).
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -344,7 +345,9 @@ __host__ __device__ constexpr bool widthFitsCard(int C, SmHoldsFn smHoldsFn) {
 template <int C>
 __global__ void packGridIn16_80K(const half* __restrict__ Wq, const half* __restrict__ Wk,
                                  const half* __restrict__ Wv, const half* __restrict__ Wg,
-                                 const half* __restrict__ Wb, int Wd, int heads, half* __restrict__ out) {
+                                 const half* __restrict__ Wb, int Wd, int heads, half* __restrict__ out)
+#if LF_OWN(0)
+{
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");
   constexpr int KC32 = C / 32;
   const size_t nQkv = (size_t)4 * (size_t)Wd * (size_t)C;
@@ -376,6 +379,9 @@ __global__ void packGridIn16_80K(const half* __restrict__ Wq, const half* __rest
     out[e] = (h < heads) ? Wb[(size_t)k * (size_t)heads + (size_t)h] : __float2half(0.f);
   }
 }
+#else
+;
+#endif
 
 template <int C, class PT, bool TR, bool ALL_REG, bool WHOLE_K, int STAGES>
 __global__ void __launch_bounds__(128, 2)
@@ -383,7 +389,9 @@ gridIn16RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
                     const half* __restrict__ packedW, const float* __restrict__ gateBias,
                     half* __restrict__ qkvgOut, half* __restrict__ bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
-                    uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1) {
+                    uint32_t q0, uint32_t count, uint32_t w0, uint32_t w1)
+#if LF_OWN(2)
+{
 #if defined(__CUDA_ARCH__) && (((LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || ((LF_GRIDIN16_80_SM89 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ == 890))
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");
   static_assert(!WHOLE_K || ALL_REG, "WHOLE_K requires ALL_REG");
@@ -673,13 +681,18 @@ gridIn16RegFused80K(const PT* __restrict__ pair, const float* __restrict__ sc, c
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int C, class PT, bool TR>
 __global__ void __launch_bounds__(128, 2)
 gridBias16Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, const float* __restrict__ of,
                   const half* __restrict__ packedW, half* __restrict__ bias,
                   int n, int stride, int heads, int Wd, bool swapBias,
-                  uint32_t q0, uint32_t count) {
+                  uint32_t q0, uint32_t count)
+#if LF_OWN(4)
+{
 #if defined(__CUDA_ARCH__) && (((LF_GRIDIN16_80 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || ((LF_GRIDIN16_80_SM89 || defined(LF_GRIDIN16_80_STANDALONE)) && __CUDA_ARCH__ == 890))
   static_assert(supportedC(C), "wide C in {256, 320, 384, 448, 512}");
   constexpr int KC = C / 32;
@@ -776,6 +789,9 @@ gridBias16Tail80K(const PT* __restrict__ pair, const float* __restrict__ sc, con
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #endif  // LF_GRIDIN16_80_ANY || defined(LF_GRIDIN16_80_STANDALONE)
 

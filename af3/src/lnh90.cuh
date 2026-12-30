@@ -3,6 +3,7 @@
 // streaming 64-row tiles through two stages of its own (TMA), the rows into registers by ldmatrix as the A fragments, the LayerNorm
 // there, one m64n16 product against the resident weight, the tile's [16 heads][64 rows] staged and stored by TMA.
 #pragma once
+#include "kshard.h"
 #include "gin90.cuh"
 
 namespace lnh90 {
@@ -18,7 +19,9 @@ struct Params {
 };
 
 template <bool OUT16 = false>
-__global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -156,6 +159,9 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, enough rows to fill the persistent blocks
 // outStride: per-head float stride in `out` (0 -> rows); only needs to be a multiple of 4 floats (16 B TMA stride alignment).
@@ -222,7 +228,9 @@ template <int CW, int RW, int NST> struct LayW {
 };
 
 template <int CW, int RW, int NST>
-__global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ ParamsW p) {
+__global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ ParamsW p)
+#if LF_OWN(1)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayW<CW, RW, NST>;
@@ -393,6 +401,9 @@ __global__ void __launch_bounds__(RW * 128, 1) lnh90WK(const __grid_constant__ P
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int CW>
 inline bool runWideImpl(const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, int heads
@@ -472,7 +483,9 @@ struct ParamsH8 {
 };
 
 template <bool TMA_OUT>
-__global__ void __launch_bounds__(NTHR, 1) lnh90H8K(const __grid_constant__ ParamsH8 p) {
+__global__ void __launch_bounds__(NTHR, 1) lnh90H8K(const __grid_constant__ ParamsH8 p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -624,6 +637,9 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90H8K(const __grid_constant__ Para
   }
 #endif
 }
+#else
+;
+#endif
 
 inline bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride) {
   static const bool hopper = hopperKernels();

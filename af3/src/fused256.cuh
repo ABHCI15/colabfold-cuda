@@ -8,6 +8,7 @@
 //                    the product read channel-major (the contraction's layout) and Wout streamed
 //                    through shared memory 32 output columns at a time
 #pragma once
+#include "kshard.h"
 #include "fusedtriangle.cuh"
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
 #include "toutw90.cuh"     // (Hopper: wide-pair 384/512-ch triangle output on wgmma)
@@ -71,7 +72,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1)
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
-    const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I) {
+    const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(3)
+{
   constexpr int RW = 16 * MT, R = RW * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
   auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
@@ -234,6 +237,9 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #endif
   }
 }
+#else
+;
+#endif
 
 // transitionUpK for a small pair, in warp sets (triInSK's reason): a block is RW row tiles of 16 and SETS sets of RW
 // warps - the rows LayerNorm'd once by all of them, then set k takes the intermediate's 16-column chunks k, k + SETS, ...
@@ -245,7 +251,9 @@ template <int C, int RW, int SETS> __host__ __device__ constexpr size_t transiti
 template <int C, int RW, int SETS, class PT, class TG>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 transitionUpSK(const float* __restrict__ x, const float* __restrict__ lnScale,
-    const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I) {
+    const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(0)
+{
   constexpr int NC = 16, WARPS = RW * SETS, R = 16 * RW, NTS = 32 * RW, LDX = C + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
   static_assert((C * (NC / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
@@ -310,6 +318,9 @@ transitionUpSK(const float* __restrict__ x, const float* __restrict__ lnScale,
     }
   }
 }
+#else
+;
+#endif
 // transitionUpK's weights as it streams them (see tileColumns): 2 C I halves, each half's
 // 32-column tiles [C][32] contiguous
 inline void tileTransitionUp(const half* W1, int C, int I, half* out) {
@@ -428,7 +439,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB)
 triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const T2* __restrict__ t2,
     float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}, int K = C,
-    bool m8tile = false) {   // ob: AF2's output bias; K: live output columns (LIVE only, else C); m8tile: Woutt is laid [col][k] by tileRowsM8
+    bool m8tile = false)
+#if LF_OWN(1)
+{   // ob: AF2's output bias; K: live output columns (LIVE only, else C); m8tile: Woutt is laid [col][k] by tileRowsM8
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
   // PADDED pair space, so eight consecutive rows are 16 contiguous, aligned bytes of a channel and the tile
@@ -1021,6 +1034,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 #endif
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- the triangle's input side
 // af3's triInK, re-laid for 256 channels: at its 32-column steps the weight stages (82 KB) sit
@@ -1098,7 +1114,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #if LF_TRIM16_SM89
     , unsigned* __restrict__ pvOvf = nullptr
 #endif
-    ) {   // m8tile: Wt is [col][k]
+    )
+#if LF_OWN(3)
+{   // m8tile: Wt is [col][k]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -1463,6 +1481,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #endif                                                                         // last read before this step's barrier)
   }
 }
+#else
+;
+#endif
 
 // The triangle's input kernel for a SMALL pair, where the card is idle and a call is one block's latency (68 residues:
 // 81 blocks on 108 SMs, each warp stalled three cycles in four on its own chain of MMAs): a block is RW row tiles of
@@ -1483,7 +1504,9 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1)
 triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs,
-    const float* __restrict__ bias) {
+    const float* __restrict__ bias)
+#if LF_OWN(5)
+{
   constexpr int NC = 16, CH = NC / 2, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
   constexpr size_t STAGE = (size_t)2 * C * LDW * 2, XB = (size_t)R * LDX * 2, TB = (size_t)2 * CH * LDT * sizeof(TA);
   constexpr int abSteps = C / CH, allSteps = abSteps + C / NC / 2, steps = allSteps / SETS;
@@ -1601,6 +1624,9 @@ triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     }
   }
 }
+#else
+;
+#endif
 
 // The triangle's output kernel for a small pair at ANY width, the weight streamed: triOutSK holds Wout whole (35 KB at
 // 128 channels; 135 KB at 256, ESMFold2's). A block is RW row tiles of 16 and SETS sets of RW warps: the product tile
@@ -1614,7 +1640,9 @@ template <int C, int RW, int SETS, class TP> __host__ __device__ constexpr size_
 template <int C, int RW, int SETS, class TP, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutWK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const half* __restrict__ t2,
-    float* __restrict__ pair, int n, int np, size_t cs) {
+    float* __restrict__ pair, int n, int np, size_t cs)
+#if LF_OWN(0)
+{
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP), NC = 16, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDP = R + PV, LDX = C + 8, KS = C / 16;
   constexpr int TPR = NTH / R, CPT = C / TPR, steps = C / NC / SETS;
@@ -1744,6 +1772,9 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutWK(const TP* __restri
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 // Volta's m8n8k4 takes its B operand as four CONTIGUOUS k of one output column, which a [k][NC] tile cannot
 // give (four rows, a stride apart) - so on a V100 the output projection's weights are laid [col][k] per
@@ -1753,7 +1784,9 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutWK(const TP* __restri
 // (The alternative - four ld.shared.u16 out of the [k][NC] tile - costs what the emulated ldmatrix costs,
 // 4 shuffles + 4 loads per four fragments: a wash, which is not what this port is for.)
 __global__ void tileRowsM8K(const half* __restrict__ W, int K, int col0, int cols, int NC, int ld,
-                            half* __restrict__ out) {
+                            half* __restrict__ out)
+#if LF_OWN(0)
+{
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;      // one (stage, column, 4-k group)
   if (e >= (size_t)K * cols) return;
   const int kb = (int)((e % (size_t)K) >> 2);
@@ -1764,6 +1797,9 @@ __global__ void tileRowsM8K(const half* __restrict__ W, int K, int col0, int col
   const half* s = W + (size_t)(4 * kb) * ld + col0 + col;
   d[0] = s[0]; d[1] = s[ld]; d[2] = s[2 * ld]; d[3] = s[3 * ld];
 }
+#else
+;
+#endif
 inline void tileRowsM8(const half* W, int K, int ld, int col0, int cols, int NC, half* out) {
   size_t n4 = (size_t)K * cols / 4;
   tileRowsM8K<<<(unsigned)((n4 + 255) / 256), 256, 0, STREAM>>>(W, K, col0, cols, NC, ld, out);

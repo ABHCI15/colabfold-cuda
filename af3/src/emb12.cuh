@@ -8,6 +8,7 @@
 // that. The LayerNorms walk the add tree of a warp a row as ln8.cuh does; the products accumulate 16 k (TF32: 8) at a time in f32,
 // as cuBLAS's do. No state is kept from pass to pass.
 #pragma once
+#include "kshard.h"
 #include "cyclic_policy.h"
 #ifndef LF_EMB12
 #define LF_EMB12 1      // 0: the separate kernels
@@ -110,7 +111,9 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
          const float* __restrict__ left, const float* __restrict__ right, const int* __restrict__ residueIndex,
          const int* __restrict__ tokenIndex, const int* __restrict__ asymId, const int* __restrict__ entityId,
          const int* __restrict__ symId, const float* __restrict__ Wpos, int n, bool residueGate,
-         const float* __restrict__ cyclicPeriod = nullptr) {
+         const float* __restrict__ cyclicPeriod = nullptr)
+#if LF_OWN(3)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW1 + warp * 16 * LDX;
@@ -164,12 +167,17 @@ recycleK(P16* __restrict__ pair, const float* __restrict__ lnS, const float* __r
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 constexpr int LDW2 = 144;
 template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ W,
-       const float* __restrict__ row, const float* __restrict__ col, float* __restrict__ act, int n) {
+       const float* __restrict__ row, const float* __restrict__ col, float* __restrict__ act, int n)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW2 + warp * 16 * LDX;
@@ -205,6 +213,9 @@ queryK(const P16* __restrict__ pair, const float* __restrict__ lnS, const float*
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 __device__ __forceinline__ void mmaTf32(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800      // (an sm_75 build compiles this file too)
@@ -221,7 +232,9 @@ constexpr int LDW3 = 272;                                // the weight turned, [
 template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, 1)
 exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float* __restrict__ lnO, const float* __restrict__ W,
-      P16* __restrict__ pair, size_t rows, float repeat, float divisor) {
+      P16* __restrict__ pair, size_t rows, float repeat, float divisor)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   unsigned char* X = sm + 128 * LDW3 + warp * 16 * LDX;
@@ -295,6 +308,9 @@ exitK(const float* __restrict__ act, const float* __restrict__ lnS, const float*
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 #ifndef LF_EMB12_WARPS
 #define LF_EMB12_WARPS 12

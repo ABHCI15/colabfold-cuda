@@ -7,6 +7,7 @@
 // atomQkv90K -> swaWindowMMAK -> atomFfn90K. The corresponding half-precision fallback uses ten,
 // or nine where the next block's RMS norm takes the final gated add.
 #pragma once
+#include "../../af3/src/kshard.h"
 #define LF_EF2_ATOMFFN90 1
 #ifndef LF_HOPPER_NO_SERIAL_WAITS
 #define LF_HOPPER_NO_SERIAL_WAITS 1
@@ -117,7 +118,9 @@ AF90_DEVI void mmaRS128(float (&d)[64], const uint32_t* a, uint64_t db) {
 
 #if !defined(LF_ATOM90_TU)
 // Pack W_qkvg [128 k][512 n] -> [4][128 n][128 k] (0=Q, 1=K, 2=V, 3=G)
-__global__ void packAtomQkvWK(const half* __restrict__ wqkvg, half* __restrict__ out) {
+__global__ void packAtomQkvWK(const half* __restrict__ wqkvg, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)4 * 128 * 128) return;
   const int k = (int)(t & 127);
@@ -125,9 +128,14 @@ __global__ void packAtomQkvWK(const half* __restrict__ wqkvg, half* __restrict__
   const int n = (int)(q & 127), ch = (int)(q >> 7);
   out[t] = wqkvg[(size_t)k * 512 + ch * 128 + n];
 }
+#else
+;
+#endif
 
 // Pack W_up [128][2H] -> [nChunks][128 n][128 k] (used by af3/src/atomffn90ln.cuh)
-__global__ void packAtomFfnWUpK(const half* __restrict__ w, half* __restrict__ out, int H) {
+__global__ void packAtomFfnWUpK(const half* __restrict__ w, half* __restrict__ out, int H)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * H * 128;
   if (t >= tot) return;
@@ -137,9 +145,14 @@ __global__ void packAtomFfnWUpK(const half* __restrict__ w, half* __restrict__ o
   const int srcCol = n < 64 ? (ch * 64 + n) : (H + ch * 64 + (n - 64));
   out[t] = w[(size_t)k * (2 * H) + srcCol];
 }
+#else
+;
+#endif
 
 // Pack W_attnOut [128][128] (slice 0) + W_up [128][2H] (slices 1..nChunks: rows 0..63 gate, 64..127 val) -> [nChunks+1][128 n][128 k]
-__global__ void packAtomFfnWAttUpK(const half* __restrict__ wao, const half* __restrict__ wup, half* __restrict__ out, int H) {
+__global__ void packAtomFfnWAttUpK(const half* __restrict__ wao, const half* __restrict__ wup, half* __restrict__ out, int H)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)(2 * H + 128) * 128;
   if (t >= tot) return;
@@ -154,8 +167,13 @@ __global__ void packAtomFfnWAttUpK(const half* __restrict__ wao, const half* __r
     out[t] = wup[(size_t)k * (2 * H) + col];
   }
 }
+#else
+;
+#endif
 
-__global__ void packAtomFfnWDnK(const half* __restrict__ wdn, half* __restrict__ out, int H) {
+__global__ void packAtomFfnWDnK(const half* __restrict__ wdn, half* __restrict__ out, int H)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)H * 128;
   if (t >= tot) return;
@@ -164,10 +182,15 @@ __global__ void packAtomFfnWDnK(const half* __restrict__ wdn, half* __restrict__
   const int j = (int)(q & 127), ch = (int)(q >> 7);
   out[t] = wdn[(size_t)(ch * 64 + k) * 128 + j];
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_ATOM90_TU)
-__global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ QkvParams p) {
+__global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ QkvParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -328,8 +351,13 @@ __global__ void __launch_bounds__(512, 1) atomQkv90K(const __grid_constant__ Qkv
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
-__global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;
@@ -635,6 +663,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90K(const __grid_constant__ Par
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool use(int C, int H, size_t A) {
   static const bool on = hopperKernels();

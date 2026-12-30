@@ -5,6 +5,7 @@
 // Same k16 f32 accumulation order as cuBLASLt -> byte-identical output.
 // Compile with -DLF_CTR400S=0 to fall back to cuBLASLt.
 #pragma once
+#include "kshard.h"
 #include "tc8_90.cuh"
 
 #ifndef LF_CTR400S
@@ -87,7 +88,9 @@ inline bool applies(int np, int ldA, size_t csA, int ldC, size_t csC,
 }
 
 template <int LAST_KS>
-__global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + OFF_BAR);
@@ -224,6 +227,9 @@ __global__ void __launch_bounds__(384, 1) contract4sK(const __grid_constant__ Pa
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 
 inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {

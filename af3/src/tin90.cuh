@@ -9,6 +9,7 @@
 // thereby permuted within each sixteen, a and b alike: the axis the contraction sums over), the gate staged f16, all three stored
 // by TMA out of the stage the tile came in.
 #pragma once
+#include "kshard.h"
 #include "tu_common.cuh"
 #include "trim16.h"
 #if !defined(LF_TIN90_TU)
@@ -185,7 +186,9 @@ __device__ __forceinline__ bool isWideEdge(const Params&) { return false; }
 __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
 template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false, bool E8 = false, bool RF3_TRIM = false>
-__global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p) {
+__global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
   using namespace tr90;
@@ -1101,6 +1104,9 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_TIN90_TU)
@@ -1164,12 +1170,17 @@ inline const half* packed4(const half* Wp, const half* Wgate) {
 }
 // ...from AlphaFold 2's layout: the projection and the gate as ONE [C][4 C] (a and b interleaved already: af2/src/fast.cuh's
 // interleaveTriK) and the gating linear's [C][C]
-__global__ void packConcatK(const half* __restrict__ wpg, const half* __restrict__ Wg, half* __restrict__ out) {
+__global__ void packConcatK(const half* __restrict__ wpg, const half* __restrict__ Wg, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 640u * C) return;
   const unsigned n = e / C, k = e - n * C;
   out[e] = n < 512u ? wpg[(size_t)k * 512 + n] : Wg[(size_t)k * C + (n - 512u)];
 }
+#else
+;
+#endif
 inline const half* packedConcat(const half* wpg, const half* Wg) {
   static LF_TLS std::map<const half*, half*> made;
   static LF_TLS bool hooked = false;
@@ -1184,7 +1195,9 @@ inline const half* packedConcat(const half* wpg, const half* Wg) {
 // Zero-sum LayerNorm algebraic fold (OPUS 6bdf5731): (z + 0.25) W' = z (gamma*W) + sum(beta*W)
 // since sum(z) = 0; eliminates all gamma/beta loads & affine FMAs in tin90K (both 8-bit and 16-bit).
 __global__ void foldZeroSum4iK(const half* __restrict__ Wp, const half* __restrict__ Wgate,
-                               const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+                               const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const int G = n >> 7, isGate = (n >> 6) & 1, r64 = n & 63;
   const float w = __half2float((isGate ? Wgate : Wp)[(size_t)k * 256 + (size_t)(64 * G + r64)]);
@@ -1198,6 +1211,9 @@ __global__ void foldZeroSum4iK(const half* __restrict__ Wp, const half* __restri
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
   dst[(size_t)n * C + k] = __float2half_rn(a + delta);
 }
+#else
+;
+#endif
 inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
     const half *wp, *wg; const float *g, *b;
@@ -1225,7 +1241,9 @@ inline const half* packed4iFolded(const half* Wp, const half* Wgate, const float
 
 template <bool HALF_G = false>
 __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
-                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+                                 const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const int P = n >> 6, isGate = (n >> 5) & 1, r32 = n & 31;
   const float w = __half2float((isGate ? Wgate : Wp)[(size_t)k * 256 + (size_t)(32 * P + r32)]);
@@ -1239,6 +1257,9 @@ __global__ void foldZeroSum4i64K(const half* __restrict__ Wp, const half* __rest
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
   dst[(size_t)n * C + k] = __float2half_rn(((HALF_G && isGate) ? 0.5f : 1.f) * (a + delta));
 }
+#else
+;
+#endif
 template <bool HALF_G = false>
 inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const float* g, const float* b) {
   struct Key {
@@ -1267,7 +1288,9 @@ inline const half* packed4iFolded64(const half* Wp, const half* Wgate, const flo
 // AlphaFold 2 biased zero-sum fold: folds left_norm_input (g, b) and AF2's interleaved projection/gate biases
 // [0..511] from triFusedWeights (wpg [C][4C] + bias [5C]) into K-major [512][C] for toutgTin90K16.
 __global__ void foldZeroSum4iBiasedK(const half* __restrict__ wpg, const float* __restrict__ g,
-                                     const float* __restrict__ b, const float* __restrict__ bias, half* __restrict__ dst) {
+                                     const float* __restrict__ b, const float* __restrict__ bias, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const int G = n >> 7, isGate = (n >> 6) & 1, r64 = n & 63;
   const int col = isGate * 256 + 64 * G + r64;
@@ -1283,6 +1306,9 @@ __global__ void foldZeroSum4iBiasedK(const half* __restrict__ wpg, const float* 
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3] + bn) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
   dst[(size_t)n * C + k] = __float2half_rn(a + delta);
 }
+#else
+;
+#endif
 inline const half* packed4iFoldedBiased(const half* wpg, const float* g, const float* b, const float* bias) {
   struct Key {
     const half* wpg; const float *g, *b, *bias;
@@ -1416,7 +1442,9 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n6
 
 #if !defined(LF_TIN90_TU)
 // ---- LNH (OPUS da55884f): single-track pair logits fused into the next block's first tin90K (trunk.cuh, scheduleSingleTrack)
-__global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst) {
+__global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(W[(size_t)k * 16 + n]);
   const float a = g[k] * w;
@@ -1430,6 +1458,9 @@ __global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g
   const int nb = n >> 3, gg = n & 7, ks = k >> 4, kk = k & 15, hf = kk >> 3, qq = (kk & 7) >> 1, e = kk & 1;
   dst[(size_t)((((nb * 8 + gg) * 4 + qq) * 8 + ks) * 2 + hf) * 2 + e] = __float2half_rn(a + delta);
 }
+#else
+;
+#endif
 inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   struct Key {
     const half* w; const float *g, *b;

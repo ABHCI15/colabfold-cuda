@@ -6,6 +6,7 @@
 //   chai-1: trunk.embedder.chaiRestraintTrunk (the z-init) and diffusion.conditioning.structurePairWeights rows
 //           149..162 (its structure pair, beside the trunk's)
 #pragma once
+#include "kshard.h"
 #include <functional>
 #include <map>
 #include <string>
@@ -19,13 +20,18 @@ struct ConstraintTable { const float* index = nullptr; const float* table = null
 // pair[p][c] += table[index[p]][c] over pairs [first, end), the pair stored float or bf16 (PT)
 template <class PT = float>
 __global__ void addConstraintTableK(float* pair, const float* __restrict__ index, const float* __restrict__ table,
-                                    size_t first, size_t end, int C) {
+                                    size_t first, size_t end, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, p = first + t / C;
   if (p >= end) return;
   int c = (int)(t % C);
   size_t at = p * C + c;
   pairSt<PT>(pair, at, pairLd<PT>(pair, at) + __ldg(table + (size_t)__ldg(index + p) * C + c));
 }
+#else
+;
+#endif
 template <class PT = float>
 inline void addConstraintTable(float* pair, const ConstraintTable& t, size_t first, size_t end, int C) {
   if (t.table == nullptr || end <= first) return;
@@ -33,12 +39,17 @@ inline void addConstraintTable(float* pair, const ConstraintTable& t, size_t fir
 }
 // ...into rows of a wider buffer: out[row][offset + c] += table[index[p0 + row]][c] (chai-1's structure pair rows)
 __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, const float* __restrict__ table,
-                                   size_t p0, size_t rows, int stride, int offset, int C) {
+                                   size_t p0, size_t rows, int stride, int offset, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t row = t / C; int c = (int)(t % C);
   out[row * stride + offset + c] += __ldg(table + (size_t)__ldg(index + p0 + row) * C + c);
 }
+#else
+;
+#endif
 #endif
 
 // the table for one site, rebuilt for each job (known by its file's id: the next job's is mapped at the same address, and takes the same segment)

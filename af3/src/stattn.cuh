@@ -6,6 +6,7 @@
 // the end; the head's keys and values whole in shared memory. The mask (1e9 (m - 1)), expf and the gate's sigmH are the
 // unfused kernels'; the probabilities enter P V unnormalised (f16) and are divided once at the end - an order-only change.
 #pragma once
+#include "kshard.h"
 namespace stattn {
 
 __device__ __forceinline__ void mma(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -29,7 +30,9 @@ __device__ __forceinline__ uint32_t pack(float a, float b) {
 template <int D>
 __global__ void __launch_bounds__(256) attnK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     const float* __restrict__ pl, const float* __restrict__ seqMask, half* __restrict__ o, int n, int heads, float scale,
-    float gateBias) {
+    float gateBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int KS = D;                          // key row stride in halves: 12 words at D = 24 - the fragment loads conflict-free
   const int Wd = heads * D, ld = 4 * Wd, NW = blockDim.x >> 5, h = blockIdx.y, NP = (n + 63) & ~63;
@@ -156,6 +159,9 @@ __global__ void __launch_bounds__(256) attnK(const half* __restrict__ qkvg, cons
   }
 #endif
 }
+#else
+;
+#endif
 
 // the dynamic shared memory: K and V padded to 64 rows, a warp's max, sum and P V (NW warps, at most 8)
 inline int warps(int n) { return std::min(8, ((n + 63) & ~63) / 64); }

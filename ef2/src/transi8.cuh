@@ -14,6 +14,7 @@
 // A block is 8 warps of 16 rows, the rows normed 32 at a time (four rounds); the weight chunks double-buffered, 35 KB a
 // block.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include "i8mma.cuh"
 
 namespace ti8 {
@@ -30,7 +31,9 @@ static_assert(CHUNK % 16 == 0 && STAGE % 16 == 0, "16-byte pieces");
 template <class PT, class TG, int MINB = 2>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I) {
+                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* stages = sm;
   half* Xs = (half*)(sm + STAGE);
@@ -125,9 +128,14 @@ transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
     }
   }
 }
+#else
+;
+#endif
 
 // W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks: once a weight
-__global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
+__global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I)
+#if LF_OWN(0)
+{
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
   __shared__ uint32_t m[C];
@@ -143,6 +151,9 @@ __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restr
   ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
+#else
+;
+#endif
 // W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
 inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
   quantiseW1K<<<2 * I, C, 0, STREAM>>>(w1h, q, I);
@@ -167,7 +178,9 @@ template <int CW, int WARPS, int NC> struct Geo {
 template <class PT, class TG, int CW, int WARPS, int NC, int MINB>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I) {
+                const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I)
+#if LF_OWN(3)
+{
   using G = Geo<CW, WARPS, NC>;
   constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;
   constexpr size_t STAGE = G::STAGE, CHUNK = G::CHUNK, WBYTES = G::WBYTES;
@@ -285,9 +298,14 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
     }
   }
 }
+#else
+;
+#endif
 
 // W1 [C][2I] f16 (the a half's I columns, then b's) quantised into the kernel's chunks: once a weight
-template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
+template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I)
+#if LF_OWN(0)
+{
   constexpr int C = CW; constexpr size_t CHUNK = (size_t)2 * NC * CW + (size_t)2 * NC * 4;
   static_assert(CW <= 1024, "a block a column, a thread a k");
   // a block an output column (C threads, one a k): the column's max |w| by a shared-memory reduction, then its s8 codes
@@ -305,6 +323,9 @@ template <int CW, int NC> __global__ void quantiseW1K(const half* __restrict__ w
   ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
+#else
+;
+#endif
 // W1 ([C][2I] f16 on the device: the gate half's columns, then b's) into `q` ((I / NC) * CHUNK bytes), on the device
 template <int CW, int NC> inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
   quantiseW1K<CW, NC><<<2 * I, CW, 0, STREAM>>>(w1h, q, I);
@@ -344,7 +365,9 @@ __host__ __device__ constexpr int swz(int n) { return NC == 16 ? (n >> 2) & 1 : 
 template <class PT>
 __global__ void __launch_bounds__(WARPS * 32, 3)
 transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
-              const unsigned char* __restrict__ Wq, size_t rows, int I) {
+              const unsigned char* __restrict__ Wq, size_t rows, int I)
+#if LF_OWN(0)
+{
   // dst: the rows the update is added to - x itself, or another pair's (Chai-1's parallel updates read the block's input)
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* stages = sm;
@@ -540,8 +563,13 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
     }
   }
 }
+#else
+;
+#endif
 // W1 [C][2I] f16 and W2 [I][C] f16 into the kernel's chunks, on the device: once a weight
-__global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I) {
+__global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int I)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x, k = threadIdx.x, h = col / I, j = (col % I) / NC, n = (col % I) % NC;
   __shared__ uint32_t mx_[C];
   const float w = __half2float(w1h[(size_t)k * 2 * I + col]);
@@ -556,11 +584,19 @@ __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict_
   ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
-__global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int I) {
+#else
+;
+#endif
+__global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int I)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x, n = threadIdx.x;                               // hidden row i, output column n
   half* d = reinterpret_cast<half*>(q + (size_t)(i / NC) * CHUNK + (size_t)2 * NC * C + INVB);
   d[n * NC + i % NC] = w2h[(size_t)i * C + n];
 }
+#else
+;
+#endif
 inline size_t packedBytes(int I) { return (size_t)(I / NC) * CHUNK; }
 inline void pack(const half* w1h, const half* w2h, unsigned char* q, int I) {
   packW1K<<<2 * I, C, 0, STREAM>>>(w1h, q, I);
@@ -601,7 +637,9 @@ static_assert(XS <= STAGE && CHUNK % 16 == 0 && STAGE % 16 == 0, "16-byte pieces
 __host__ __device__ constexpr int swz(int n) { return (n >> 1) & 3; }     // (four pieces a W2 row: ldmatrix's eight rows in eight banks)
 __global__ void __launch_bounds__(WARPS * 32, 3)
 transitionReluI8K(__nv_bfloat16* x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq,
-                  const float* __restrict__ b1, const float* __restrict__ b2, size_t rows, int Ih) {
+                  const float* __restrict__ b1, const float* __restrict__ b2, size_t rows, int Ih)
+#if LF_OWN(0)
+{
   using B16 = __nv_bfloat16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* stages = sm;
@@ -739,8 +777,13 @@ transitionReluI8K(__nv_bfloat16* x, const float* __restrict__ lnScale, const flo
     *pp = v;
   }
 }
+#else
+;
+#endif
 // W1 [C][I] f16 (two halves of Ih) and W2 [I][C] f16 into the kernel's chunks, on the device: once a weight
-__global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int Ih) {
+__global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict__ q, int Ih)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x, k = threadIdx.x, h = col / Ih, j = (col % Ih) / NC, n = (col % Ih) % NC;
   __shared__ uint32_t mx_[C];
   const float w = __half2float(w1h[(size_t)k * 2 * Ih + col]);
@@ -755,11 +798,19 @@ __global__ void packW1K(const half* __restrict__ w1h, unsigned char* __restrict_
   ch[((size_t)h * NC + n) * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)2 * NC * C)[h * NC + n] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
-__global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int Ih) {
+#else
+;
+#endif
+__global__ void packW2K(const half* __restrict__ w2h, unsigned char* __restrict__ q, int Ih)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x, n = threadIdx.x, h = i / Ih, ii = i % Ih;     // hidden row i (half h), output column n
   half* d = reinterpret_cast<half*>(q + (size_t)(ii / NC) * CHUNK + (size_t)2 * NC * C + INVB);
   d[n * 2 * NC + h * NC + ii % NC] = w2h[(size_t)i * C + n];
 }
+#else
+;
+#endif
 inline size_t packedBytes(int I) { return (size_t)(I / 2 / NC) * CHUNK; }
 inline void pack(const half* w1h, const half* w2h, unsigned char* q, int I) {
   packW1K<<<I, C, 0, STREAM>>>(w1h, q, I / 2);

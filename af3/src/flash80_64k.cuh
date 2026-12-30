@@ -26,6 +26,7 @@
 //   LF_FLASH80_64K_SKIP    : --approx ONLY: 0=off, 1=8.5 --approx (default; exact never skips)
 //   LF_FLASH80_64K_HYB_EXP : --approx ONLY: 0=pure hardware ex2h2, 1=25% HFMA2 minimax exp2 (default)
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_FLASH80_64K
 #define LF_FLASH80_64K 0
@@ -168,7 +169,9 @@ template <class OT, int SKIP_T10, int HYB_EXP>
 __global__ void __launch_bounds__(256, fitBlocks(2, 65536))
 flashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale,
-    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int D = 32, RR = 2, MT = 2, BK = 64, BQ = 128, LDK = 32, LDB = 64;
   constexpr int KV_STEP = 32, KV_K = 2, B_STEP = 32, B_K = 4;
@@ -521,6 +524,9 @@ flashGrid80_64k_128x2_bk64K(const half* __restrict__ qkvg, const half* __restric
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Probe loaded device code (ptxVersion in [80, 89)), 2-CTA/SM SMEM capacity (>= 128 KB/SM),
 // and set dynamic SMEM attributes for all 4 instantiations outside CUDA Graph capture.

@@ -14,6 +14,7 @@
 // Zero runtime env vars, 0 B stack/spills across sm_75/80/86, CUDA-Graph safe, LDD_LIBCUDA=0.
 // Formal Bean spec: af3/src/bean/trimul_mx_rhad64_i8.bean.
 #pragma once
+#include "kshard.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -95,7 +96,9 @@ __global__ void __launch_bounds__(256)
 quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
                     int8_t* __restrict__ Q,
                     float* __restrict__ S,
-                    int C, int N, int strideN, int Npad, int Kpad) {
+                    int C, int N, int strideN, int Npad, int Kpad)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
   const int sub = (int)(threadIdx.x & 7);
@@ -201,6 +204,9 @@ quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
   (void)X; (void)Q; (void)S; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad;
 #endif
 }
+#else
+;
+#endif
 
 // Coalesced SMEM-transposed Incoming RHad64 + BK=128 FP32-scale INT8 Quantizer.
 // Transpose 128 x 32 inputs via adjacent BF16 pairs in 8 KiB, then run RHad64 along k.
@@ -209,7 +215,9 @@ __global__ void __launch_bounds__(256)
 quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
                    int8_t* __restrict__ Q,
                    float* __restrict__ S,
-                   int C, int N, int strideN, int Npad, int Kpad) {
+                   int C, int N, int strideN, int Npad, int Kpad)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int cBase = (int)blockIdx.x * 32;
   const int kb    = (int)blockIdx.y;
@@ -347,6 +355,9 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
   (void)X; (void)Q; (void)S; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad;
 #endif
 }
+#else
+;
+#endif
 
 // 3-Stage cp.async 128x128 8-warp (4x2) Micro-Scaled BK=128 INT8 GEMM with fused FP32 rescale + BF16 epilogue.
 // Dynamic SMEM: 52,224 B (3 stages x 17,408 B). 0 B stack/spills on sm_80/86.
@@ -361,7 +372,9 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
 // for 32 < C <= 128, classification runs up to np <= 1536.
 __global__ void __launch_bounds__(256)
 scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
-                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha) {
+                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha)
+#if LF_OWN(0)
+{
   const int c = (int)blockIdx.x;
   const float* pa = sA + (size_t)c * (size_t)lenPerC;
   const float* pb = sB + (size_t)c * (size_t)lenPerC;
@@ -402,10 +415,15 @@ scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
     nfOut[c] = (uint8_t)(bad ? 1u : 0u);
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
-               uint8_t* __restrict__ deadCh, int C, float thr) {
+               uint8_t* __restrict__ deadCh, int C, float thr)
+#if LF_OWN(0)
+{
   __shared__ float smM[256];
   const int c = (int)threadIdx.x;
   const float m = (c < C && !nfIn[c] && isfinite(mIn[c])) ? mIn[c] : 0.f;
@@ -420,6 +438,9 @@ scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
     deadCh[c] = (!nfIn[c] && isfinite(mx) && mx > 0.f && thr > 0.f && (double)m < cut) ? 1u : 0u;
   }
 }
+#else
+;
+#endif
 #endif
 
 __global__ void __launch_bounds__(256, 1)
@@ -432,7 +453,9 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 #if LF_TRI_MX_M0
                       , const uint8_t* __restrict__ deadCh = nullptr
 #endif
-                      ) {
+                      )
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   const uint32_t sb = sptr(smem);
@@ -641,6 +664,9 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
   (void)C; (void)N; (void)strideY; (void)Npad; (void)Kpad; (void)alpha;
 #endif
 }
+#else
+;
+#endif
 
 inline bool eligible(int cc, int np, size_t cs, int C) {
   if (cc == 80 && np < LF_TRI_MX_RHAD64_MIN_NP_SM80) return false;

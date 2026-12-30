@@ -2,6 +2,7 @@
 // feed distinct rounded FP16 operands straight to the four projections.
 // The two MSA contracts are gopm8::inK8Tiled and msa8cm::vgToHeadsK.
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_MSA_OPM_VG90
 #define LF_MSA_OPM_VG90 0
@@ -23,7 +24,9 @@ __global__ void __launch_bounds__(256, 1)
 projectK(const float* __restrict__ msa, const float* __restrict__ mask,
          const float* s0w, const float* b0w, const float* s1w, const float* b1w,
          const half* lr, const half* vg, uint8_t* lt, uint8_t* rt,
-         half* vh, half* gate, int S, int Sp, int n, int ldw, float scale) {
+         half* vh, half* gate, int S, int Sp, int n, int ldw, float scale)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(16) unsigned char mem[];
   unsigned char* opm = mem + 3 * CM * B;
@@ -160,6 +163,9 @@ projectK(const float* __restrict__ msa, const float* __restrict__ mask,
   if (!threadIdx.x) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // This call takes the same whole-plane branch as layerNormDual2. Its
 // attention buffers span the OPM, as msaatt.ln does on the separate path.

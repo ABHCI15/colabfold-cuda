@@ -23,6 +23,7 @@
 //            STAGES=2 (C=448, 57.5 KB) or STAGES=3 (C=512, 97 KB when fitsSmem, else STAGES=2 65.5 KB).
 //          * Non-transposed ldsm4 (0 MT88 in GEMM), 0 SHFL epilogue, 0 B stack spills on all 7 arches.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -281,7 +282,9 @@ struct I8Cfg {
 };
 
 template <int C>
-__global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ dst) {
+__global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x;
   const int realCol = to80_nperm32(col);
   const int k = threadIdx.x;
@@ -303,13 +306,18 @@ __global__ void packI8K(const half* __restrict__ W, unsigned char* __restrict__ 
       (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(dst + (size_t)C * C)[realCol] = mx * (1.f / 127.f);
 }
+#else
+;
+#endif
 
 template <class PT, int C, bool LIVE, int MINB = I8Cfg<C>::MINB, int FIXED = 0>
 __global__ void __launch_bounds__(128, MINB)
 triOutI8K80(const __nv_bfloat16* __restrict__ prod,
             const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
             const unsigned char* __restrict__ Wq, const half* __restrict__ t2,
-            PT* __restrict__ pair, int L, int Lp, RectMap rm, int K) {
+            PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   // Mol-1's most compact products have one or two slabs. Stage only those
   // slabs, keeping C as the global weight stride and the norm denominator.
@@ -576,6 +584,9 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
   (void)prod; (void)cnScale; (void)cnOffset; (void)Wq; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K;
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // TRACK F16: Zero-Spill Exact FP16-Weight / F32-Accum HMMA.16816
@@ -592,7 +603,9 @@ struct F16Cfg {
 };
 
 template <int C>
-__global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst) {
+__global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)C * C) return;
   const int kk = (int)(e & 31);
@@ -605,13 +618,18 @@ __global__ void packF16K(const half* __restrict__ W, half* __restrict__ dst) {
   const int realK   = kb * 32 + kk;
   dst[e] = W[(size_t)realK * C + realCol];
 }
+#else
+;
+#endif
 
 template <class PT, int C, int WARPS, int STAGES, bool LIVE, int MINB = F16Cfg<C, WARPS, STAGES>::MINB, int FIXED = 0>
 __global__ void __launch_bounds__(32 * WARPS, MINB)
 triOutF16K80(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
              const half* __restrict__ Wp, const half* __restrict__ t2,
-             PT* __restrict__ pair, int L, int Lp, RectMap rm, int K) {
+             PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
+#if LF_OWN(4)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WIDTH = FIXED ? FIXED : C;
   using Cfg = F16Cfg<WIDTH, WARPS, STAGES>;
@@ -917,6 +935,9 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
   (void)prod; (void)cnScale; (void)cnOffset; (void)Wp; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K;
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_TRIOUT80_STANDALONE
 

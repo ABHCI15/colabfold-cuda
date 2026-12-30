@@ -11,6 +11,7 @@
 // O += P V and the row sum += P 1 (an N=16 product against a ones operand: column 0 the sum). S and P double buffered;
 // O rescaled lazily (FA4): ref = max - OFF, moved only where a tile's max passes the old by LAZY, P <= 2^(OFF+LAZY).
 #pragma once
+#include "kshard.h"
 #include <array>
 #include <cstdint>
 #include <cuda.h>      // CUtensorMap (the encoder is reached through the runtime: no -lcuda)
@@ -252,7 +253,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
 #if LF_FL8_SP_SEER_SM100 != 0
     , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
-    ) {
+    )
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using L = Lay<R>;
   constexpr int D = 32, MW = 4 * R, LW = TC_PERROW ? 5 * R : 4 * R + 1, TS = Cfg<R>::TS, SB = Cfg<R>::SB;
@@ -761,6 +764,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
   }
 #endif
 }
+#else
+;
+#endif
 
 // ---- the diffusion transformer's token attention on tcgen05 (flashTcH): flashGridHalf's contract at 48-wide heads -
 // f16 q, k, v and gate out of qkvg ([sample][token][4W]), the f16 pair bias (times log2 e) shared by the samples, f16 P,
@@ -782,7 +788,9 @@ struct Lay {
 constexpr int WARPS = 4 * R + 3;   // 4R softmax, the S products, the PV products, the loads
 }  // namespace th
 // V^T [row][W][NK] f16 from qkvg's v ([row][pos][4W] at 2W): a block 64 keys x 64 dims of one row through shared memory
-__global__ void __launch_bounds__(256) vtHK(const half* __restrict__ qkvg, half* __restrict__ vt, int n, int NK, int W) {
+__global__ void __launch_bounds__(256) vtHK(const half* __restrict__ qkvg, half* __restrict__ vt, int n, int NK, int W)
+#if LF_OWN(0)
+{
   __shared__ half t[64][66];
   const size_t r = blockIdx.z; const int k0 = blockIdx.x * 64, d0 = blockIdx.y * 64;
   for (int u = threadIdx.x; u < 64 * 32; u += 256) {
@@ -797,9 +805,14 @@ __global__ void __launch_bounds__(256) vtHK(const half* __restrict__ qkvg, half*
     if (d0 + dd < W) *reinterpret_cast<half2*>(vt + (r * W + d0 + dd) * (size_t)NK + k0 + kk) = __halves2half2(t[dd][kk], t[dd][kk + 1]);
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
-    float scale, const float* __restrict__ qBias) {
+    float scale, const float* __restrict__ qBias)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   using namespace th;
   using L = th::Lay;
@@ -1078,9 +1091,17 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
   }
 #endif
 }
+#else
+;
+#endif
 
 // whether this binary carries sm_100a code for the device it runs on (asked once, of the device)
-__global__ void probeK(int* o) { *o = LF_TC5A; }
+__global__ void probeK(int* o)
+#if LF_OWN(0)
+{ *o = LF_TC5A; }
+#else
+;
+#endif
 inline bool ready() {
   static LF_TLS int on = -1;
   if (on < 0) {

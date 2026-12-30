@@ -5,6 +5,7 @@
 // lie), the whole weight resident in shared memory (K-major, 128 KB, loaded once by TMA), four wgmma products of 128 columns a
 // tile (m64n128k16, both operands in shared memory), each staged and stored as whole 16-byte pieces.
 #pragma once
+#include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -106,7 +107,9 @@ template <int XS> GIN90_DEVI void chainB(float (&acc)[8], uint64_t da, uint64_t 
 // Q8 (with K8): the queries' block too, e4m3 of q x p.q8s - the attention's own scale over four, so flash90 loads the bytes
 // straight into its Q fragments (no bias on the pair attention's queries)
 template <int RW, int NB, bool K8 = false, bool Q8 = false>
-__global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Params p)
+#if LF_OWN(2)
+{
 #if LF_GIN90
   using namespace tr90;      // (its PTX helpers: barriers, TMA, the wgmma fences, the swizzle and the packs)
   using L = Lay<RW, NB, K8, Q8>;
@@ -332,6 +335,9 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
   if (wiw == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernel, a bf16 pair, f16 k and v, enough rows to fill the
 // persistent blocks

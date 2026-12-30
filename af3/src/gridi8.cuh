@@ -8,6 +8,7 @@
 // position (raw[pair][heads], the pair's natural order) - gridInK's arrangement: the first chunk's launch reads every
 // pair once for the bias, the others their own rows.
 #pragma once
+#include "kshard.h"
 #include "../../ef2/src/trii8.cuh"
 
 namespace gi8 {
@@ -22,7 +23,9 @@ template <class PT, int C = 256, int WARPS = 4>
 __global__ void __launch_bounds__(32 * WARPS, minBlocks<C>())
 rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
         const unsigned char* __restrict__ Wq, half* __restrict__ out, float* __restrict__ raw, int heads, int n, int tr,
-        unsigned q0, unsigned count, unsigned w0, unsigned w1, int N) {
+        unsigned q0, unsigned count, unsigned w0, unsigned w1, int N)
+#if LF_OWN(3)
+{
   constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(C % 32 == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces");
@@ -153,11 +156,16 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
     }
   }
 }
+#else
+;
+#endif
 
 // W [C][N] (f16, row k column n) and, with heads, the bias projection [C][16] (its columns padded) -> s8 tiles of 16
 // columns ([16][C] s8 then 16 f32 inverse scales, tri8's), the bias tile and a zero one after the N / 16 of W
 template <int C>
-__global__ void packK(const half* __restrict__ W, int N, const half* __restrict__ Wb, unsigned char* __restrict__ q) {
+__global__ void packK(const half* __restrict__ W, int N, const half* __restrict__ Wb, unsigned char* __restrict__ q)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x, wTiles = N / NC;
   __shared__ float mx_[C];
   const float w = T < wTiles ? __half2float(W[(size_t)k * N + col]) : (T == wTiles && Wb) ? __half2float(Wb[(size_t)k * NC + nn]) : 0.f;
@@ -174,6 +182,9 @@ __global__ void packK(const half* __restrict__ W, int N, const half* __restrict_
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
 }
+#else
+;
+#endif
 template <int C = 256> inline size_t packedBytes(int N) { return (size_t)(N / NC + 2) * Sz<C>::TILE; }
 template <int C = 256> inline void pack(const half* W, int N, const half* Wb, unsigned char* q) {
   packK<C><<<(N / NC + 2) * NC, C, 0, STREAM>>>(W, N, Wb, q);

@@ -4,6 +4,7 @@
 // An RTX PRO 4000, one sample, 200 steps: the diffusion -6 ms at 100 tokens, -7 at 200, -9 at 400. --define=LF_ATOM_FEW12=0: without it
 // MW: groups of four warps, 16 atoms each. 2: 32 atoms, 8 warps, three weight stages, the first loaded with the input; 4: 64 atoms, 16 warps, two.
 #pragma once
+#include "kshard.h"
 #ifndef LF_ATOM_FEW12
 #define LF_ATOM_FEW12 1
 #endif
@@ -14,7 +15,9 @@ template <int MW>
 __global__ void __launch_bounds__(MW * 128, 1)
 atomFfnFew12K(float* __restrict__ act, const half* __restrict__ y, const float* __restrict__ gate, const float* __restrict__ scale,
               const float* __restrict__ shift, const half* __restrict__ wTr2, const half* __restrict__ w1t, const half* __restrict__ w2,
-              const float* __restrict__ tg, const float* __restrict__ postMask, half* __restrict__ act16Out, int A, int q1, int I, int roundOut) {
+              const float* __restrict__ tg, const float* __restrict__ postMask, half* __restrict__ act16Out, int A, int q1, int I, int roundOut)
+#if LF_OWN(4)
+{
   constexpr int BM = MW * 16, NT = MW * 128, NC = 32, ST = MW == 2 ? 3 : 2, STG = 24576;
   constexpr bool EARLY = ST == 3;      // (stage 0 is free while the attention's output is projected)
   extern __shared__ __align__(16) uint8_t smem[];
@@ -171,6 +174,9 @@ atomFfnFew12K(float* __restrict__ act, const half* __restrict__ y, const float* 
     if (act16Out) *reinterpret_cast<uint2*>(act16Out + (size_t)row * 128 + c) = f4u2(xv.x, xv.y, xv.z, xv.w);
   }
 }
+#else
+;
+#endif
 
 template <int MW>
 inline void launchFfnFew12(float* act, const half* y, const float* gate, const float* scale, const float* shift, const half* wTr2, const half* w1t,

@@ -14,12 +14,15 @@
 // promoted into f32, and one per-plane factor alpha 2^(s_a + s_b) in the epilogue. Any non-finite input or subnormal-rounding overflow
 // stays non-finite in f32, and the epilogue's check raises fl90::pvOvfDev() (af3.cu's pvRedo reruns the group in f32, where this is off).
 #pragma once
+#include "kshard.h"
 #if LF_TRICONTRACT_H16_SM12
 namespace th16 {
 // ---------------------------------------------------------------- the weight-derived scales
 // sc[0, C): a's 2^-s, sc[C, 2C): b's, sc[2C, 3C): 2^(s_a + s_b). One warp a projection column (2C columns, a then b interleaved).
 __global__ void scalesK(const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ Wp, int C,
-                        float* __restrict__ sc, int* __restrict__ sh) {
+                        float* __restrict__ sc, int* __restrict__ sh)
+#if LF_OWN(0)
+{
   const int col = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)), lane = (int)threadIdx.x & 31;
   if (col >= 2 * C) return;
   float ss = 0.f, ob = 0.f;
@@ -44,10 +47,18 @@ __global__ void scalesK(const float* __restrict__ lnS, const float* __restrict__
   sc[side * C + c] = __uint_as_float((uint32_t)(127 - s) << 23);
   sh[side * C + c] = s;
 }
-__global__ void scalesJoinK(const int* __restrict__ sh, int C, float* __restrict__ sc) {
+#else
+;
+#endif
+__global__ void scalesJoinK(const int* __restrict__ sh, int C, float* __restrict__ sc)
+#if LF_OWN(0)
+{
   const int c = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (c < C) sc[2 * C + c] = __uint_as_float((uint32_t)(127 + sh[c] + sh[C + c]) << 23);
 }
+#else
+;
+#endif
 // the scales of a weight set, made once (eager: the first pass) and kept with the weights; nullptr in a capture before then
 inline const float* scales(const float* lnS, const float* lnO, const half* Wp, int C) {
   static LF_TLS std::map<const half*, float*> cache;
@@ -288,7 +299,9 @@ __device__ __forceinline__ void th16Tile(const CUtensorMap& mx, const CUtensorMa
 // sweeps its columns with GRP rows at a time)
 template <bool IN, class G>
 __global__ void __launch_bounds__(G::NTH, 1) th16K(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorMap my,
-    __nv_bfloat16* __restrict__ p, int np, size_t csC, float alpha, const float* __restrict__ epi, unsigned* __restrict__ ovfp) {
+    __nv_bfloat16* __restrict__ p, int np, size_t csC, float alpha, const float* __restrict__ epi, unsigned* __restrict__ ovfp)
+#if LF_OWN(0)
+{
 #if LF_TH16_DEVICE
   extern __shared__ unsigned char smraw[];
   const int tilesN = (np + G::BN - 1) / G::BN, tilesM = (np + G::BM - 1) / G::BM, lin = (int)blockIdx.x;
@@ -302,6 +315,9 @@ __global__ void __launch_bounds__(G::NTH, 1) th16K(const __grid_constant__ CUten
   th16Tile<IN, G>(mx, my, p, np, csC, alpha, epi, ovfp, tm * G::BM, tn * G::BN, (int)blockIdx.z, smraw);
 #endif
 }
+#else
+;
+#endif
 // ...and two: 128 x 256 tiles (GW) over the plane's columns but a last strip <= 128 wide, which takes 128 x 128 tiles (GN) - the wide
 // tile's L2 and ldmatrix economy without its tail (1,408 = 5 x 256 + 128: no column computed twice). Grid (wide tiles + strip, 1, K)
 __host__ __device__ inline void th16Split(int np, int& nW, int& strip) {   // the wide tiles' columns, and whether a 128-wide strip ends
@@ -311,7 +327,9 @@ __host__ __device__ inline void th16Split(int np, int& nW, int& strip) {   // th
 }
 template <bool IN, class GW, class GN>
 __global__ void __launch_bounds__(GW::NTH, 1) th16MK(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorMap my,
-    __nv_bfloat16* __restrict__ p, int np, size_t csC, float alpha, const float* __restrict__ epi, unsigned* __restrict__ ovfp) {
+    __nv_bfloat16* __restrict__ p, int np, size_t csC, float alpha, const float* __restrict__ epi, unsigned* __restrict__ ovfp)
+#if LF_OWN(0)
+{
 #if LF_TH16_DEVICE
   static_assert(GW::NTH == GN::NTH && GW::BN == 256 && GN::BN == 128 && GW::BM == GN::BM, "th16MK: one block shape, two tiles");
   extern __shared__ unsigned char smraw[];
@@ -321,6 +339,9 @@ __global__ void __launch_bounds__(GW::NTH, 1) th16MK(const __grid_constant__ CUt
   else th16Tile<IN, GN>(mx, my, p, np, csC, alpha, epi, ovfp, (lin - wide) * 128, nW * 256, (int)blockIdx.z, smraw);
 #endif
 }
+#else
+;
+#endif
 // the overflow flag (pvHaccAcquire's form): nullptr in a capture until an eager pass has fetched it, and under PV_HACC_OFF / HOLD
 // (af3.cu's f32 rerun), where the contraction stays on cuBLASLt and the planes bf16
 inline unsigned* acquire() {

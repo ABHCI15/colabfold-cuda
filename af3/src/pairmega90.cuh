@@ -5,6 +5,7 @@
 //   -> enc.tp (f32[n,n,16]) + ALL 24x16 dt.biasHalf (f16[16,n,stride]) directly from SMEM pn16!
 // Eliminates dt.pn16 (502 MB DRAM write + read + allocation at N=1400) and pairBiasAll6K completely.
 #pragma once
+#include "kshard.h"
 
 namespace pairmega {
 
@@ -43,7 +44,9 @@ static_assert(sizeof(MegaSmem) + 1024 <= 232448, "pairmega MegaSmem fits");
 // Prepack kernels (run once per process/weight-set, < 0.1 ms total)
 __global__ void packW0K(const float* __restrict__ W0, const float* __restrict__ sc0, const float* __restrict__ of0,
                         float* __restrict__ W0_main, float* __restrict__ W_rel,
-                        float* __restrict__ V_scale, float* __restrict__ V_off) {
+                        float* __restrict__ V_scale, float* __restrict__ V_off)
+#if LF_OWN(0)
+{
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 128 * 32) {
     const int kc = tid >> 12, rem = tid & 4095, out = rem >> 5, c32 = rem & 31;
@@ -64,9 +67,14 @@ __global__ void packW0K(const float* __restrict__ W0, const float* __restrict__ 
     V_off[tid] = vo;
   }
 }
+#else
+;
+#endif
 
 __global__ void packTransK(const float* __restrict__ W1raw, const float* __restrict__ W2raw,
-                           float* __restrict__ W1p, float* __restrict__ W2p) {
+                           float* __restrict__ W1p, float* __restrict__ W2p)
+#if LF_OWN(0)
+{
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 4 * 128 * 32) {
     const int s = tid >> 14, r1 = tid & 16383, kc = r1 >> 12, r2 = r1 & 4095, out = r2 >> 5, c32 = r2 & 31;
@@ -78,12 +86,17 @@ __global__ void packTransK(const float* __restrict__ W1raw, const float* __restr
     W2p[tid] = W2raw[(s * 64 + kc * 32 + c32) * 128 + out];
   }
 }
+#else
+;
+#endif
 
 __global__ void packTpBiasK(const float* __restrict__ WtpRaw, float* __restrict__ WtpP,
                             const half* __restrict__ wb0, const half* __restrict__ wb1,
                             const half* __restrict__ wb2, const half* __restrict__ wb3,
                             const half* __restrict__ wb4, const half* __restrict__ wb5,
-                            half* __restrict__ WbiasP) {
+                            half* __restrict__ WbiasP)
+#if LF_OWN(0)
+{
   const int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid < 4 * 16 * 32) {
     const int kc = tid >> 9, r1 = tid & 511, out = r1 >> 5, c32 = r1 & 31;
@@ -96,6 +109,9 @@ __global__ void packTpBiasK(const float* __restrict__ WtpRaw, float* __restrict_
     WbiasP[tid] = src[(hk * 64 + c64) * 64 + o64];
   }
 }
+#else
+;
+#endif
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -170,7 +186,9 @@ static __device__ __forceinline__ uint16_t f16x2ToE4m3x2(uint32_t h2) {
 }
 
 template <bool BIAS_E8 = false>
-__global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constant__ Params p)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ uint8_t smem_raw[];
   MegaSmem& sm = *reinterpret_cast<MegaSmem*>(smem_raw + ((1024u - ((uint32_t)__cvta_generic_to_shared(smem_raw) & 1023u)) & 1023u));
@@ -502,6 +520,9 @@ __global__ void __launch_bounds__(256, 1) pairCondMegaBiasK(const __grid_constan
   }
 #endif
 }
+#else
+;
+#endif
 
 inline void ensurePacked() {
   const std::string P = "diffusion.conditioning", E = "diffusion.encoder", T = "diffusion.transformer";

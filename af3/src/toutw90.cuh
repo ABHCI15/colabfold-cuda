@@ -9,6 +9,7 @@
 // Hits 75-86% of H100 PCIe's 1,940 GB/s HBM2e SOL (138 us C=384 / 191 us C=512 at L=261), 0 C751x warnings.
 // AF3_TOUTW90=0 disables (triangleOutK); =1 FP8 e4m3 (default); =2 exact FP16.
 #pragma once
+#include "kshard.h"
 #ifndef LF_TOUT_PR   // (8-bit output: the product slabs in a ring as deep as the bytes phase C will later use allow; 0 = two, the control)
 #define LF_TOUT_PR 1
 #endif
@@ -161,7 +162,9 @@ __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   return b != 0u ? exp2f(floorf(log2f(448.f / __uint_as_float(b)))) : 1.f;
 }
 
-__global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e) {
+__global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBits, size_t e)
+#if LF_OWN(0)
+{
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < e; i += (size_t)gridDim.x * blockDim.x) {
     const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
@@ -173,9 +176,14 @@ __global__ void absMaxK(const half* __restrict__ w, unsigned* __restrict__ mxBit
   }
   if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(mxBits, m > 0x7F800000u ? 0x7FC00000u : m);
 }
+#else
+;
+#endif
 
 // Wout [C (k)][C (n)] f16 -> [C (n)][C (k)] e4m3 at power-of-two scaleOf(mxBits)
-__global__ void packW8K(const half* __restrict__ w, uint8_t* __restrict__ out, int C, const unsigned* __restrict__ mxBits) {
+__global__ void packW8K(const half* __restrict__ w, uint8_t* __restrict__ out, int C, const unsigned* __restrict__ mxBits)
+#if LF_OWN(0)
+{
   const float sc = scaleOf(mxBits);
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= (size_t)C * (size_t)C) return;
@@ -183,6 +191,9 @@ __global__ void packW8K(const half* __restrict__ w, uint8_t* __restrict__ out, i
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * C + n]) * sc);
   out[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -837,7 +848,9 @@ __device__ __forceinline__ void epilogueFinishH(
 
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
-toutW90F16R2K(const __grid_constant__ Params p) {
+toutW90F16R2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
   constexpr bool USE_BURST = LF_TOUT16_BURST && (C <= 384);
@@ -1078,11 +1091,16 @@ toutW90F16R2K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
-toutW90F16R3K(const __grid_constant__ Params p) {
+toutW90F16R3K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
   constexpr bool USE_BURST = LF_TOUT16_BURST && (C <= 384);
@@ -1334,6 +1352,9 @@ toutW90F16R3K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #if LF_TOUTW90_B128_512
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -1473,7 +1494,9 @@ __device__ __forceinline__ void epilogueFinishB128H(
 
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
-toutW90F16R3B128K(const __grid_constant__ Params p) {
+toutW90F16R3B128K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(C % 128 == 0, "toutW90F16R3B128K requires C % 128 == 0");
   constexpr int NSL = C / 64, BN = 128, NBLK = C / BN, W_RING = 2;
@@ -1681,11 +1704,16 @@ toutW90F16R3B128K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 template <int C>
 __global__ void __launch_bounds__(128, 2)
-toutW90Fp8R2K(const __grid_constant__ Params p) {
+toutW90Fp8R2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, BN = C / 2, W_RING = (C <= 384 ? 3 : 2);
   constexpr int A_BYTES = NSL * 8192, A8_BYTES = NSL8 * 8192, W_STG = BN * 128;
@@ -1860,6 +1888,9 @@ toutW90Fp8R2K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 
 // =========================================================================
@@ -1867,7 +1898,9 @@ toutW90Fp8R2K(const __grid_constant__ Params p) {
 // =========================================================================
 template <int C>
 __global__ void __launch_bounds__(256, 1)
-toutW90F16V2K(const __grid_constant__ Params p) {
+toutW90F16V2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = 3;
   constexpr int A_WG = NSL * 8192, A_TOT = 2 * A_WG, W_STG = BN * 64 * 2;
@@ -2026,10 +2059,15 @@ toutW90F16V2K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int C>
 __global__ void __launch_bounds__(256, 1)
-toutW90Fp8V2K(const __grid_constant__ Params p) {
+toutW90Fp8V2K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, BN = C / 2, W_RING = 3;
   constexpr int A_WG = NSL * 8192, A_TOT = 2 * A_WG, A8_WG = NSL8 * 8192, W_STG = BN * 128;
@@ -2213,6 +2251,9 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 
 // =========================================================================
@@ -2220,7 +2261,9 @@ toutW90Fp8V2K(const __grid_constant__ Params p) {
 // =========================================================================
 template <int C, bool T2_E8 = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
-toutW90Fp8K(const __grid_constant__ Params p) {
+toutW90Fp8K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NSL8 = (C + 127) / 128, NBLK = (C + 127) / 128, W_RING = 3;
   constexpr int A_BYTES = NSL * 8192, A8_BYTES = NSL8 * 8192;
@@ -2569,6 +2612,9 @@ toutW90Fp8K(const __grid_constant__ Params p) {
   if (tid == 0) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 
 #if LF_TOUTW90_TIN8
 // =========================================================================
@@ -2643,7 +2689,9 @@ template <int C> struct LayFuse {
 
 template <int C, int N_OUT>
 __global__ void __launch_bounds__(LayFuse<C>::NTH, 1)
-toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
+toutTinW90Fp8K(const __grid_constant__ ParamsFuse p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = LayFuse<C>;
   constexpr int NW = L::NW, NTH = L::NTH;
@@ -3287,6 +3335,9 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
   if (wt == 0) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_TOUTW90_3CTA
@@ -3296,7 +3347,9 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
 // sP(0) prefetched into [16K..32K] right after Phase A transpose, before CenterNorm!
 template <int C>
 __global__ void __launch_bounds__(128, 3)
-toutW90Fp8K3Cta(const __grid_constant__ Params p) {
+toutW90Fp8K3Cta(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NBLK = (C + 127) / 128;
   constexpr bool TAIL = LF_TRI_KTAIL && (C & 127) != 0;
@@ -3516,6 +3569,9 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p) {
   if (tid == 0) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // =========================================================================
@@ -3523,7 +3579,9 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p) {
 // =========================================================================
 template <int C>
 __global__ void __launch_bounds__(128, 2)
-toutW90F16K(const __grid_constant__ Params p) {
+toutW90F16K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, NBLK = (C + 127) / 128, W_RING = 2;
   constexpr int A_BYTES = NSL * 8192, W_STG = 16384;
@@ -3704,6 +3762,9 @@ toutW90F16K(const __grid_constant__ Params p) {
   if (tid == 0) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 #endif
 }
+#else
+;
+#endif
 #if defined(LF_TOUTW90_TU)
 #define TW90_API
 #else

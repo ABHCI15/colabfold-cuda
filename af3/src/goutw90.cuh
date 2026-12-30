@@ -28,6 +28,7 @@
 // Build with --define=LF_GOUTW90=0 to turn it off; at 0 the call site in pairtrack.cuh keeps its
 // cuBLAS GEMM: that is the control arm, so the two benchmark arms come from one tree and differ by
 // one predicate. Every number quoted at the gate in pairtrack.cuh is such a pair.
+#include "kshard.h"
 #ifndef LF_GOUTW90
 #define LF_GOUTW90 1
 #endif
@@ -303,7 +304,9 @@ template <class OT, int KLO, bool SD0, bool HALF, int BK0> struct Seg<OT, KLO, K
 // double buffering gout90K carries is put back afterwards, measured.
 template <class OT, int C, int WD, int ROWS, int RG, int STG, bool WRES = true, int WBUF = 0, int KSP = 1,
           bool BOUS = false, bool NDIV = false, bool STATS = false>
-__global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayW<OT, C, WD, ROWS, RG, STG, WRES, WBUF, KSP>;
@@ -646,6 +649,9 @@ __global__ void __launch_bounds__(RG * 128, 1) goutw90K(const __grid_constant__ 
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 }  // namespace goutw90
 #endif

@@ -17,6 +17,7 @@
 //   (80 <= cc < 89); the W10 super-kernels, unchained, also run on an sm_120 under 114 SMs (LF_ATOM80_S5_SM12).
 //   Toggleable via -DLF_ATOM80=0 (master) or -DLF_ATOM80_S5=0 / -DLF_ATOM80_S5_SM12=0 / -DLF_ATOM80_ATT2H=0 / -DLF_ATOM80_CHAINED=0.
 #pragma once
+#include "kshard.h"
 #include <map>
 #include <set>
 #include <tuple>
@@ -123,7 +124,9 @@ __device__ __forceinline__ float adaEps() { return RAW ? 0.1f : 1e-5f; }
 // ch=4..7: side 0 = Wg[:, (ch-4)*32..+31], side 1 = Wv[:, (ch-4)*32..+31]
 __global__ void packAtomQkv80K(const half* __restrict__ wq, const half* __restrict__ wg,
                                const half* __restrict__ wk, const half* __restrict__ wv,
-                               half* __restrict__ out) {
+                               half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e8 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (e8 >= 8192) return;
   const int ch = (int)(e8 >> 10);
@@ -137,6 +140,9 @@ __global__ void packAtomQkv80K(const half* __restrict__ wq, const half* __restri
   const half* src = (side == 0) ? (part == 0 ? wq : wg) : (part == 0 ? wk : wv);
   reinterpret_cast<uint4*>(out)[e8] = *reinterpret_cast<const uint4*>(src + (size_t)k * 128 + col);
 }
+#else
+;
+#endif
 
 template <bool PRE_NORMED, bool RAW, bool CHAINED = false>
 __global__ void __launch_bounds__(256, fitBlocks(3, QKV80_SMEM))
@@ -148,7 +154,9 @@ atomQkvLn80K(float* __restrict__ act, const half* __restrict__ prevY, const floa
              const half* __restrict__ xqIn, const half* __restrict__ xkIn,
              const half* __restrict__ wQkv,
              half* __restrict__ qg, half* __restrict__ kv,
-             int A, int q1) {
+             int A, int q1)
+#if LF_OWN(3)
+{
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
   half* sXk = sXq + 64 * 128;
@@ -309,6 +317,9 @@ atomQkvLn80K(float* __restrict__ act, const half* __restrict__ prevY, const floa
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 template <bool UP, bool HAS_TR2, bool NO_RES, bool RAW, bool SACT>
 __global__ void __launch_bounds__(256, fitBlocks(2, ffn80Smem<UP, HAS_TR2, NO_RES, SACT>()))
@@ -318,7 +329,9 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
              half* __restrict__ out, half* __restrict__ attOut,
              const float* __restrict__ tg, const float* __restrict__ postMask,
              half* __restrict__ act16Out,
-             int A, int q1, int I, int roundOut) {
+             int A, int q1, int I, int roundOut)
+#if LF_OWN(4)
+{
   static_assert(!(SACT && NO_RES), "SACT only for !NO_RES");
   constexpr int NC = UP ? 16 : 32;
   constexpr int WORK_OFF = SACT ? 32768 : ((NO_RES && HAS_TR2) ? 16384 : 0);
@@ -795,6 +808,9 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
   }
 #endif
 }
+#else
+;
+#endif
 
 #include "atomfew12.cuh"
 struct QkvW10Args {
@@ -853,7 +869,9 @@ __device__ __forceinline__ void sampleRows(int warp, int q0, int q1, int c4,
 //   START_SRC == 2: fuse broadcastSkip (act = (proj[ai/dense] + skip) * stQm) + AdaLN + QKV
 template <bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(320, fitBlocks(2, QKV_W10_SMEM))
-atomQkvW10K(const QkvW10Args p) {
+atomQkvW10K(const QkvW10Args p)
+#if LF_OWN(3)
+{
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
@@ -1040,6 +1058,9 @@ atomQkvW10K(const QkvW10Args p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 struct FqW10Args {
   float* act;
@@ -1061,7 +1082,9 @@ struct FqW10Args {
 //   0 B stack / 0 B spills on sm_80, 8 bytes of stack on sm_120 (freshTid/freshBid prevents ptxas live-range hoisting across Phase 3).
 template <bool SACT, bool UP, bool FUSE_QKV, bool CHAINED>
 __global__ void __launch_bounds__(320, fitBlocks(2, ffnW10Smem<SACT>()))
-atomFfnW10K(const FqW10Args p) {
+atomFfnW10K(const FqW10Args p)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH__) && LF_ATOM80_S5_ARCH
   if constexpr (UP && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 890)) {
     (void)p;
@@ -1574,6 +1597,9 @@ atomFfnW10K(const FqW10Args p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 #undef LF_ATOM80_SAMPLE_DEVICE
 
@@ -1587,7 +1613,9 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
                const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask,
                size_t q1, const half* __restrict__ pairLogitsH, half* __restrict__ out,
                int heads, float scale, int subsets, float outScale,
-               const uint16_t* __restrict__ packedIds) {
+               const uint16_t* __restrict__ packedIds)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_ATOM80_SM89 && __CUDA_ARCH__ == 890) || (LF_ATOM80_ATT2H_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
   constexpr int D = 32, KEYS = 128, HALF_K = 64, LD = 32;
   __shared__ __align__(16) half Ks[2][KEYS * LD]; // 16 KB
@@ -1813,6 +1841,9 @@ atomAtt80_2H_K(const half* __restrict__ qg, const float* __restrict__ qBias,
   (void)pairLogitsH; (void)out; (void)heads; (void)scale; (void)subsets; (void)outScale; (void)packedIds;
 #endif
 }
+#else
+;
+#endif
 
 // The cards these are for: sm_80 and up without Hopper's own kernels, and not a B200. Warm, 400 and 1,000 tokens, five models, the
 // diffusion with them: A100 -1.0 to -3.4%, L40S -1.8 to -4.9%, RTX PRO 6000 -2.4 to -4.4%, B200 +0.1 to +5.0% (its atom kernels

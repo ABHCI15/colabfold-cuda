@@ -19,6 +19,7 @@
 //
 // Compile-time: build.sh --define=LF_LIVE_UNITS=0 keeps every unit (the control build).
 #pragma once
+#include "kshard.h"
 #include "bilinear_qk32.h"
 #include "liveplanes.cuh"
 #ifndef LF_LIVE_UNITS
@@ -33,7 +34,9 @@ inline double eps(bool f32) { return f32 ? -1. : lfmath::allowApprox() ? 1e-5 : 
 // h[i]: unit i's mean square hidden value (over 64 points of a standard normal). In double throughout: weight decay leaves weights
 // of 1e-20 and 1e-37, whose squares are zero in float
 __global__ void unitEnergyK(const float* __restrict__ W1, const float* __restrict__ gamma, const float* __restrict__ beta, int C, int I,
-                            double* __restrict__ h) {
+                            double* __restrict__ h)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= I) return;
   double va = 0, ma = 0, vb = 0, mb = 0;
@@ -48,23 +51,36 @@ __global__ void unitEnergyK(const float* __restrict__ W1, const float* __restric
   }
   h[i] = s / 64. * (vb + mb * mb);
 }
+#else
+;
+#endif
 // tot[c]: the energy the I units write to output channel c through W2 [I][C]
-__global__ void channelEnergyK(const float* __restrict__ W2, const double* __restrict__ h, int C, int I, double* __restrict__ tot) {
+__global__ void channelEnergyK(const float* __restrict__ W2, const double* __restrict__ h, int C, int I, double* __restrict__ tot)
+#if LF_OWN(0)
+{
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   double s = 0;
   for (int i = 0; i < I; ++i) { const double o = W2[(size_t)i * C + c]; s += h[i] * o * o; }
   tot[c] = s;
 }
+#else
+;
+#endif
 // share[i]: the largest share of an output channel's energy unit i carries
 __global__ void unitShareK(const float* __restrict__ W2, const double* __restrict__ h, const double* __restrict__ tot, int C, int I,
-                           double* __restrict__ share) {
+                           double* __restrict__ share)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= I) return;
   double s = 0;
   for (int c = 0; c < C; ++c) if (tot[c] > 0) { const double o = W2[(size_t)i * C + c]; s = fmax(s, h[i] * o * o / tot[c]); }
   share[i] = h[i] < 1e300 ? s : 1.;      // (what no weight should give: kept)
 }
+#else
+;
+#endif
 // the most of `share`'s units, largest first in `order`, whose omission together leaves out more than eps: the live ones
 inline int liveCount(const double* share, std::vector<int>& order, double eps) {
   std::iota(order.begin(), order.end(), 0);
@@ -75,7 +91,9 @@ inline int liveCount(const double* share, std::vector<int>& order, double eps) {
 }
 // the units `keep` names, gathered: W1's columns [C][2 I] -> [C][2 K], W2's rows [I][C] -> [K][C]
 __global__ void gatherUnitsK(const float* __restrict__ W1, const float* __restrict__ W2, const int* __restrict__ keep, int C, int I, int K,
-                             float* __restrict__ o1, float* __restrict__ o2) {
+                             float* __restrict__ o1, float* __restrict__ o2)
+#if LF_OWN(0)
+{
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < (size_t)3 * C * K; t += (size_t)gridDim.x * blockDim.x) {
     if (t < (size_t)2 * C * K) {
       const int c = (int)(t / (2 * K)), j = (int)(t % (2 * K));
@@ -86,6 +104,9 @@ __global__ void gatherUnitsK(const float* __restrict__ W1, const float* __restri
     }
   }
 }
+#else
+;
+#endif
 
 // segment `seg`'s wide transitions cut to their live units. Before scanZeroWeights (a layer left with no unit is a dead module) and
 // before any copy is derived from the weights.
@@ -173,7 +194,9 @@ inline void compactTransitions(int seg, bool f32) {
 // p[k]: plane k's size (the product of its operands' mean squares; a's column is the projection's 2 k, b's 2 k + 1); e[k] the same
 // through the centre scale
 __global__ void planeEnergyK(const float* __restrict__ Wp, const float* __restrict__ gamma, const float* __restrict__ beta,
-                             const float* __restrict__ center, int C, double* __restrict__ p, double* __restrict__ e) {
+                             const float* __restrict__ center, int C, double* __restrict__ p, double* __restrict__ e)
+#if LF_OWN(0)
+{
   const int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k >= C) return;
   double na = 0, nb = 0, ma = 0, mb = 0;
@@ -183,18 +206,28 @@ __global__ void planeEnergyK(const float* __restrict__ Wp, const float* __restri
   }
   p[k] = (na + ma * ma) * (nb + mb * mb); e[k] = p[k] * center[k] * center[k];
 }
+#else
+;
+#endif
 // the projection's (or its gate's) columns [C][2 C] in the new order; a stand-in's and an unused plane's zero
-__global__ void orderColumnsK(const float* __restrict__ W, const int* __restrict__ from, int C, float* __restrict__ out) {
+__global__ void orderColumnsK(const float* __restrict__ W, const int* __restrict__ from, int C, float* __restrict__ out)
+#if LF_OWN(0)
+{
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < (size_t)2 * C * C; t += (size_t)gridDim.x * blockDim.x) {
     const int j = (int)(t % (2 * C)), s = from[j >> 1];
     out[t] = s < 0 ? 0.f : W[t - j + 2 * s + (j & 1)];
   }
 }
+#else
+;
+#endif
 // the centre norm's scale and offset and the output projection's rows [C][C] in the new order, the stand-ins made: `live` planes,
 // then nU planes sharing U, then nV sharing V
 __global__ void orderRowsK(const float* __restrict__ gamma, const float* __restrict__ beta, const float* __restrict__ Wo,
                            const int* __restrict__ from, const int* __restrict__ gone, int nGone, int live, int nU, int nV, int C,
-                           float* __restrict__ oGamma, float* __restrict__ oBeta, float* __restrict__ oW) {
+                           float* __restrict__ oGamma, float* __restrict__ oBeta, float* __restrict__ oW)
+#if LF_OWN(0)
+{
   for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < C * C; t += gridDim.x * blockDim.x) {
     const int k = t / C, c = t % C;
     float w = 0.f, g = 0.f, b = 0.f;
@@ -208,17 +241,25 @@ __global__ void orderRowsK(const float* __restrict__ gamma, const float* __restr
     if (c == 0) { oGamma[k] = g; oBeta[k] = b; }
   }
 }
+#else
+;
+#endif
 
 // size[c]: the RMS of a triangle multiplication's update in output channel c, before its gate (at most 1): the planes' energies
 // `e` as the centre norm leaves them (it makes the C planes of a pair share C), and the constant its offset puts in the channel
 __global__ void updateSizeK(const float* __restrict__ Wo, const double* __restrict__ e, const double* __restrict__ p, const float* __restrict__ beta,
-                            int C, double* __restrict__ size) {
+                            int C, double* __restrict__ size)
+#if LF_OWN(0)
+{
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   double s = 0, m = 0, sum = 0;
   for (int k = 0; k < C; ++k) { const double o = Wo[(size_t)k * C + c]; s += e[k] * o * o; m += (double)beta[k] * o; sum += p[k]; }
   size[c] = sqrt((sum > 0 ? s * C / sum : 0.) + m * m);
 }
+#else
+;
+#endif
 // SPENT TRIANGLES: weight decay has taken whole updates too. Of 104 triangle multiplications a pass of Mol-1 ten write no channel an
 // update over 1e-3, and of Protenix-2's 96 eight, one of OpenDDE's (the others' largest channel 0.1 to 16) - under what a 16-bit
 // pair holds of a value of one. Their output projection is zeroed, which makes them dead modules (common.cuh). Small, not

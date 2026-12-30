@@ -11,6 +11,7 @@
 // and leave non-Ampere architectures (sm_75, sm_89, sm_90a, sm_100, sm_120) 100% untouched.
 // Compile with -DLF_PAIRFUSE80=0 to restore exact baseline dispatch.
 #pragma once
+#include "kshard.h"
 #include "pairh16_sm86.h"
 
 #ifndef LF_PAIRFUSE80
@@ -108,7 +109,9 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
            const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
            const half* __restrict__ WtIn,
            __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
-           int n, int np, size_t cs, int abLim) {
+           int n, int np, size_t cs, int abLim)
+#if LF_OWN(2)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;  // 8 KB
@@ -382,6 +385,9 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
   }
 #endif
 }
+#else
+;
+#endif
 
 // -----------------------------------------------------------------------------
 // Kernel 2: toutGin80K — TriOut(incoming) + GridRow In (+bias), C=128 PAIR16
@@ -395,7 +401,9 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
            const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
            const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
            half* __restrict__ qkvgOut, half* __restrict__ biasOut,
-           int n, int np, size_t cs, int heads, int biasStride) {
+           int n, int np, size_t cs, int heads, int biasStride)
+#if LF_OWN(2)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, NQ = 512, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, NC_G = 64;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;   // 8 KB
@@ -706,6 +714,9 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
   }
 #endif
 }
+#else
+;
+#endif
 
 // -----------------------------------------------------------------------------
 // Kernel 3: goutGin80K — GridRow Out + GridCol In (+bias), 8x8 2D Tile, C=128 PAIR16
@@ -718,7 +729,9 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
            const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
            const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
            half* __restrict__ qkvgCol, half* __restrict__ biasCol,
-           int n, int heads, int biasStride, bool swapBias) {
+           int n, int heads, int biasStride, bool swapBias)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;
   constexpr size_t ST_G = (size_t)C * NC_G * 2; // 16 KB (2 stages = 32 KB)
@@ -996,6 +1009,9 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
   }
 #endif
 }
+#else
+;
+#endif
 
 // -----------------------------------------------------------------------------
 // Kernel 4: goutTrans80K — GridCol Out + PairTransition (SwiGLU) [+ optional NH=16 single-track
@@ -1014,7 +1030,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
              const half* __restrict__ W1t, const half* __restrict__ W2,
              int n, size_t r0Chunk, size_t rowsChunk, int I,
              const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
-             const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
+             const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
+#if LF_OWN(4)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(NH == 0 || NH == 16, "goutTrans80K supports NH=0 or NH=16");
   constexpr int C = 128, NC = 16, KS = 8, NT = 16;
@@ -1425,6 +1443,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
   }
 #endif
 }
+#else
+;
+#endif
 
 // -----------------------------------------------------------------------------
 // V2 16-bit exact M=128 kernels (256t = 8 warps, 2 CTAs/SM = 16 warps/SM, 0 B spills)
@@ -1447,7 +1468,9 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
 #if LF_TRICONTRACT_H16_SM86
              , const float* __restrict__ oscSc = nullptr
 #endif
-             ) {
+             )
+#if LF_OWN(2)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;    // 8 KB
@@ -1764,6 +1787,9 @@ toutTin80V2K(const __nv_bfloat16* __restrict__ prod,
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_PAIRFUSE80_F16_V2_TOUTGIN
@@ -1774,7 +1800,9 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
              const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
              const half* __restrict__ Wq, const half* __restrict__ Wb, const float* __restrict__ qb,
              half* __restrict__ qkvgOut, half* __restrict__ biasOut,
-             int n, int np, size_t cs, int heads, int biasStride) {
+             int n, int np, size_t cs, int heads, int biasStride)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   constexpr int C = 128, NQ = 512, WARPS = 8, R = 128, NTH = 256, LDP = R + 8, KS = 8, NC_G = 64;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;   // 8 KB
@@ -2084,6 +2112,9 @@ toutGin80V2K(const __nv_bfloat16* __restrict__ prod,
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_PAIRFUSE80_F16_V2_GOUTGIN
@@ -2093,7 +2124,9 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
              const float* __restrict__ gLnScale, const float* __restrict__ gLnOffset,
              const half* __restrict__ WqCol, const half* __restrict__ WbCol, const float* __restrict__ qbCol,
              half* __restrict__ qkvgCol, half* __restrict__ biasCol,
-             int n, int heads, int biasStride, bool swapBias) {
+             int n, int heads, int biasStride, bool swapBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;
   constexpr size_t ST_G = (size_t)C * NC_G * 2; // 16 KB
@@ -2365,6 +2398,9 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_PAIRFUSE80_F16_V2_GOUTTRANS
@@ -2395,9 +2431,13 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
                const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
 #if LF_GOUTTRANS_H16_SM86
                const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr,
-               unsigned* __restrict__ h16Ovf = nullptr) {
+               unsigned* __restrict__ h16Ovf = nullptr)
 #else
-               const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
+               const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr)
+#endif
+#if LF_OWN(3)
+{
+#if !LF_GOUTTRANS_H16_SM86
   constexpr int H16 = 0;
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
@@ -2906,6 +2946,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
 #endif
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // -----------------------------------------------------------------------------

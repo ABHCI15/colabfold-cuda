@@ -16,6 +16,7 @@
 //
 // Formal Bean spec: af3/src/bean/opm_rhad64_i4.bean (fp=4aa458f3bec76c97).
 #pragma once
+#include "kshard.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -94,7 +95,9 @@ __device__ __forceinline__ uint32_t pack8_s4(const float (&v)[8], float inv) {
 // Output: row-major packed s4 Q4(Rpad, Kpad/2 B), FP32 scales S(Kpad/128, Rpad).
 __global__ void __launch_bounds__(256)
 quantOpmI4_128K(const half* __restrict__ X, uint32_t* __restrict__ Q4, float* __restrict__ S,
-                unsigned* __restrict__ ovf, int rows, int K, int ldX, int Rpad, int Kpad) {
+                unsigned* __restrict__ ovf, int rows, int K, int ldX, int Rpad, int Kpad)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ half smT[64][36];
   const int rBase = (int)blockIdx.x * 32;
@@ -176,6 +179,9 @@ quantOpmI4_128K(const half* __restrict__ X, uint32_t* __restrict__ Q4, float* __
   (void)X; (void)Q4; (void)S; (void)ovf; (void)rows; (void)K; (void)ldX; (void)Rpad; (void)Kpad;
 #endif
 }
+#else
+;
+#endif
 
 // 3-Stage cp.async 128x128 8-warp (4x2) Micro-Scaled BK=128 INT4 GEMM with fused FP16 epilogue.
 // Output: col-major P(M, N) ld=ldP directly in FP16 (0 B int32 temp buffer).
@@ -183,7 +189,9 @@ __global__ void __launch_bounds__(256, 1)
 opmI4_128x128_3st_128K(const uint32_t* __restrict__ A4, const uint32_t* __restrict__ B4,
                        const float* __restrict__ sA, const float* __restrict__ sB,
                        half* __restrict__ P, unsigned* __restrict__ ovf,
-                       int M, int N, int ldP, int Mpad, int Npad, int Kpad, float down) {
+                       int M, int N, int ldP, int Mpad, int Npad, int Kpad, float down)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   const uint32_t sb = sptr(smem);
@@ -368,6 +376,9 @@ opmI4_128x128_3st_128K(const uint32_t* __restrict__ A4, const uint32_t* __restri
   (void)M; (void)N; (void)ldP; (void)Mpad; (void)Npad; (void)Kpad; (void)down;
 #endif
 }
+#else
+;
+#endif
 
 inline bool eligible(int cc, int M, int N, int K) {
   return cc >= 80 && cc < 89 && M >= LF_OPM_RHAD64_I4_MIN_M && N >= 256 && K >= LF_OPM_RHAD64_I4_MIN_S && K <= 65536;

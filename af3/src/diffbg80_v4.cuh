@@ -14,6 +14,7 @@
 //   - 16 KiB double-buffered shared memory, 64 threads (2 warps).
 //   - Formal bean-lang 0.5.3 spec: af3/src/bean/diff_attn48_bg16_v4.bean.
 #pragma once
+#include "kshard.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -157,7 +158,9 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t u) {
 // 1 warp processes 2 adjacent BK=16 tiles (lanes 0..15 -> kb0, lanes 16..31 -> kb0+1)!
 __global__ void prepBiasRowMaxW16K(const half* __restrict__ bias, int biasStride,
                                    half* __restrict__ bRowMax, half* __restrict__ bRowW16,
-                                   int nkPad, int n, int heads, int nk) {
+                                   int nkPad, int n, int heads, int nk)
+#if LF_OWN(0)
+{
   const int kbPair = (int)blockIdx.x;
   const int q      = (int)blockIdx.y;
   const int h      = (int)blockIdx.z;
@@ -184,10 +187,15 @@ __global__ void prepBiasRowMaxW16K(const half* __restrict__ bias, int biasStride
     bRowW16[idx] = __float2half(badNonNeg ? mx : (hasMass ? (e * (1.f / 16.f)) : 0.f));
   }
 }
+#else
+;
+#endif
 
 __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride,
                                    float* __restrict__ bMaxNat,
-                                   int n, int heads, int nq, int nk) {
+                                   int n, int heads, int nq, int nk)
+#if LF_OWN(0)
+{
   const int kb = (int)blockIdx.x;
   const int hq = (int)blockIdx.y;
   const int h  = hq / nq;
@@ -215,10 +223,15 @@ __global__ void prepBiasTileMax16K(const half* __restrict__ bias, int biasStride
     bMaxNat[((size_t)h * (size_t)nq + (size_t)qb) * (size_t)nk + (size_t)kb] = fm;
   }
 }
+#else
+;
+#endif
 
 // Center per-(h, qb) tile maxima onto a finite common reference BEFORE multiplying by ln(2) and adding Q*K^T!
 // Fixes KITE #8155624673: uniform bias shifts (e.g. 0 -> 4) cancel identically to 0.0f without FP32 ULP erasure of near-ties.
-__global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk) {
+__global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk)
+#if LF_OWN(0)
+{
   const int qb   = (int)blockIdx.x;
   const int h    = (int)blockIdx.y;
   const int lane = (int)threadIdx.x;
@@ -238,9 +251,14 @@ __global__ void centerBiasTileMax16K(float* __restrict__ bMaxNat, int nq, int nk
     row[kb] = (row[kb] - sub) * BG_LN2;
   }
 }
+#else
+;
+#endif
 
 __global__ void prepBiasColW16K(const half* __restrict__ bias, int biasStride,
-                                float* __restrict__ bColW, int n, int heads, int nk) {
+                                float* __restrict__ bColW, int n, int heads, int nk)
+#if LF_OWN(0)
+{
   const int kbPair = (int)blockIdx.x;
   const int h      = (int)blockIdx.y;
   const int lane   = (int)threadIdx.x;
@@ -267,6 +285,9 @@ __global__ void prepBiasColW16K(const half* __restrict__ bias, int biasStride,
   const float outW = (mx != mx) ? mx : ((z > 0.f) ? (w / z) : 0.f);
   bColW[((size_t)h * (size_t)nk + (size_t)kb) * 16u + (size_t)r] = outW;
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 2. Per-Step Fresh Pooler: Q (QB=32 -> q96=[mean,std]), K/V (BK=16 -> k96=[mean,std] + PM=2 kBar, vBar)
@@ -277,7 +298,9 @@ poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
            const float* __restrict__ bColW,
            half* __restrict__ q96, half* __restrict__ k96,
            half* __restrict__ kBar, half* __restrict__ vBar,
-           int n, int heads, int nq, int nk, int nkPad) {
+           int n, int heads, int nq, int nk, int nkPad)
+#if LF_OWN(0)
+{
   const int h  = (int)blockIdx.x;
   const int rl = (int)blockIdx.z;
   const int qb = (int)blockIdx.y;
@@ -334,6 +357,9 @@ poolQKV16K(const half* __restrict__ qkvg, const float* __restrict__ qBias,
     vBar[((size_t)rh * (size_t)nkPad + (size_t)kb) * D_HEAD + d] = __float2half(vw);
   }
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 3. Tile selector for BK=16 (up to 256 tiles at N = 4096)
@@ -345,7 +371,9 @@ __global__ void __launch_bounds__(128)
 selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
                const float* __restrict__ bMaxNat,
                uint16_t* __restrict__ actCnt, uint8_t* __restrict__ actList, uint64_t* __restrict__ actMask,
-               int heads, int nq, int nk, float scale, int minFine) {
+               int heads, int nq, int nk, float scale, int minFine)
+#if LF_OWN(0)
+{
   const int h    = (int)blockIdx.y;
   const int rh   = (int)blockIdx.z * heads + h;
   const int tid  = (int)threadIdx.x;
@@ -485,6 +513,9 @@ selectTiles16K(const half* __restrict__ q96, const half* __restrict__ k96,
     }
   }
 }
+#else
+;
+#endif
 
 // ----------------------------------------------------------------------------
 // 4. V4 High-Throughput Tensor Core Attention Kernel (diffAttn48Bg16V4K):
@@ -500,7 +531,9 @@ diffAttn48Bg16V4K(const half* __restrict__ qkvg, const half* __restrict__ bias, 
                   const uint8_t* __restrict__ actList,
                   const uint64_t* __restrict__ actMask,
                   half* __restrict__ out,
-                  int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf) {
+                  int n, int heads, int nq, int nk, float scale, const float* __restrict__ qBias, unsigned* ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = sptr(smem);
@@ -900,6 +933,9 @@ diffAttn48Bg16V4K(const half* __restrict__ qkvg, const half* __restrict__ bias, 
   (void)n; (void)heads; (void)nq; (void)nk; (void)scale; (void)qBias; (void)ovf;
 #endif
 }
+#else
+;
+#endif
 
 inline bool ready() {
   cudaFuncAttributes a{};
@@ -909,7 +945,9 @@ inline bool ready() {
 
 // KITE-safe FP32 dense fallback kernel for PV_HACC overflow retries (exact -INFINITY skip + NaN-preserving invSum!)
 __global__ void denseRetryK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
-                            half* __restrict__ out, int n, float scale, const float* __restrict__ qBias) {
+                            half* __restrict__ out, int n, float scale, const float* __restrict__ qBias)
+#if LF_OWN(0)
+{
   const int q = (int)blockIdx.x * 64 + (int)threadIdx.x;
   const int h = (int)blockIdx.y;
   const int rl = (int)blockIdx.z;
@@ -957,6 +995,9 @@ __global__ void denseRetryK(const half* __restrict__ qkvg, const half* __restric
     oRow[d] = __float2half((acc[d] * invSum) / (1.f + expf(-g)));
   }
 }
+#else
+;
+#endif
 
 inline cudaError_t prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* persistBlk, cudaStream_t stream) {
   const BlockPersistLayout l = blockPersistLayout(n);

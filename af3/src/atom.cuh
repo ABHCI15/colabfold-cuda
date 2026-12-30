@@ -2,6 +2,7 @@
 // 384 atom columns of target_feat and runs again inside every denoiser call.
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
+#include "kshard.h"
 #include "pairtrack.cuh"
 #include "cyclic_period.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
@@ -36,33 +37,50 @@ inline LF_TLS bool ATOM_HALF = false;        // the atom blocks' GEMMs in f16
 // out[index] = mask ? source[indices[index]] : 0; over `ns` samples, sample k reading source rows
 // offset by k * srcRows
 __global__ void convertK(const int* idx, const float* mask, const float* src, float* out, int count, int C,
-                         size_t srcRows, int ns) {
+                         size_t srcRows, int ns)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)ns * count * C) return;
   size_t i = t / C; int c = (int)(t % C);
   int g = (int)(i % count); size_t k = i / count;
   out[t] = mask[g] != 0 ? src[((size_t)idx[g] + k * srcRows) * C + c] : 0.f;
 }
+#else
+;
+#endif
 inline void convert(const Gather& g, const float* src, float* out, int C, size_t srcRows = 0, int ns = 1) {
   convertK<<<blocks((size_t)ns * g.count * C), 256, 0, STREAM>>>(g.idx, g.mask, src, out, g.count, C, srcRows, ns);
 }
 // one channel, the index clamped to the source (a gather whose indices are written for another array: stock AF3's keys'
 // reference space, keysUidFromQueriesLayout off - a masked entry may point past the end)
-__global__ void convertClampK(const int* idx, const float* mask, const float* src, size_t srcLen, float* out, int count) {
+__global__ void convertClampK(const int* idx, const float* mask, const float* src, size_t srcLen, float* out, int count)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count) return;
   size_t i = (size_t)idx[t] < srcLen ? (size_t)idx[t] : srcLen - 1;
   out[t] = mask[t] != 0 ? src[i] : 0.f;
 }
-__global__ void intToFloatK(const int* __restrict__ in, float* __restrict__ out, size_t n) {
+#else
+;
+#endif
+__global__ void intToFloatK(const int* __restrict__ in, float* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = (float)in[i];
 }
+#else
+;
+#endif
 // LayerNorm with the TWO-PASS variance (this module's convention), optional scale/offset.
 template <int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST == 768 ? 4 : 6)
 layerNormSlowK(const float* in, float* out, size_t rows, int C,
-               const float* __restrict__ scale, const float* __restrict__ offset) {
+               const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(0)
+{
   int lane = threadIdx.x & 31;
   if constexpr (C_CONST == 16) {
     // 2 rows per warp (16 lanes per row, 1 float per lane): bit-identical butterfly reduction to 32-lane warp
@@ -113,6 +131,9 @@ layerNormSlowK(const float* in, float* out, size_t rows, int C,
   for (int c = lane; c < C; c += 32)
     y[c] = (x[c] - mean) * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
 }
+#else
+;
+#endif
 inline void layerNormSlow(const float* in, float* out, size_t rows, int C, const float* scale,
                           const float* offset) {
   if (C == 16) layerNormSlowK<16><<<(unsigned)((rows + 15) / 16), 256, 0, STREAM>>>(in, out, rows, 16, scale, offset);
@@ -129,7 +150,9 @@ inline const float* Wopt(const std::string& k) { return hasW(k) ? W(k) : nullptr
 __global__ void perAtomK(const float* pos, const float* mask, const int* element, const float* charge,
                          const int* nameChars, const float* Wpos, const float* Wmask, const float* Welem,
                          const float* Wcharge, const float* Wname, const float* bias, float* act,
-                         int rows, int C, bool rawCharge) {
+                         int rows, int C, bool rawCharge)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)rows * C) return;
   int r = (int)(t / C), c = (int)(t % C);
@@ -149,6 +172,9 @@ __global__ void perAtomK(const float* pos, const float* mask, const int* element
   v += name;
   act[t] = v * m;
 }
+#else
+;
+#endif
 // The reference embedding's prefix is "targetFeat.reference" for target_feat and
 // "atomReference" for the diffusion head; the two are the same tensors.
 inline float* perAtomConditioning(const std::string& ref, int rows) {
@@ -164,7 +190,9 @@ inline float* perAtomConditioning(const std::string& ref, int rows) {
 
 // ---------------------------------------------------------------- the encoder's pieces
 // x[r] *= m[r % period]
-__global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, size_t rows, int C, size_t period) {
+__global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, size_t rows, int C, size_t period)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)x) & 15) == 0) {
     int c4 = C >> 2;
@@ -181,7 +209,12 @@ __global__ void scaleByRowK(float* __restrict__ x, const float* __restrict__ m, 
   const size_t n = rows * (size_t)C, stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) x[i] *= m[(i / (size_t)C) % period];
 }
-__global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+#else
+;
+#endif
+__global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -194,8 +227,13 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = i; idx < n; idx += stride) y[idx] = x[idx] > 0 ? x[idx] : 0;
 }
+#else
+;
+#endif
 template <bool SIGM = false>
-__global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+__global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -217,6 +255,9 @@ __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b,
     y[idx] = r;
   }
 }
+#else
+;
+#endif
 
 struct AtomShape { int tokens, dense, subsets, queries, keys; };
 inline AtomShape atomShape() {
@@ -237,7 +278,9 @@ struct AtomBlockCache {
 __global__ void packAtomCondFqK(const float* __restrict__ qs, const float* __restrict__ qh, const float* __restrict__ ks,
                                 const float* __restrict__ kh, const float* __restrict__ fs, const float* __restrict__ fh,
                                 const float* __restrict__ zg, const float* __restrict__ tg, uint4* __restrict__ q, uint4* __restrict__ k,
-                                uint4* __restrict__ f, half* __restrict__ zg16, half* __restrict__ tg16, size_t n4) {
+                                uint4* __restrict__ f, half* __restrict__ zg16, half* __restrict__ tg16, size_t n4)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
   auto toH = [](float4 v) -> uint2 {
@@ -253,6 +296,9 @@ __global__ void packAtomCondFqK(const float* __restrict__ qs, const float* __res
   reinterpret_cast<uint2*>(zg16)[i] = toH(reinterpret_cast<const float4*>(zg)[i]);
   reinterpret_cast<uint2*>(tg16)[i] = toH(reinterpret_cast<const float4*>(tg)[i]);
 }
+#else
+;
+#endif
 #endif
 __global__ void packAtomCond16K(const float* __restrict__ qs, const float* __restrict__ qh,
                                 const float* __restrict__ ks, const float* __restrict__ kh,
@@ -261,7 +307,9 @@ __global__ void packAtomCond16K(const float* __restrict__ qs, const float* __res
                                 half* __restrict__ qs16, __nv_bfloat16* __restrict__ qh16,
                                 half* __restrict__ ks16, __nv_bfloat16* __restrict__ kh16,
                                 half* __restrict__ fs16, __nv_bfloat16* __restrict__ fh16,
-                                half* __restrict__ zg16, half* __restrict__ tg16, size_t n4) {
+                                half* __restrict__ zg16, half* __restrict__ tg16, size_t n4)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
   auto toH = [](float4 v) -> uint2 {
@@ -282,15 +330,23 @@ __global__ void packAtomCond16K(const float* __restrict__ qs, const float* __res
   reinterpret_cast<uint2*>(zg16)[i] = toH(reinterpret_cast<const float4*>(zg)[i]);
   reinterpret_cast<uint2*>(tg16)[i] = toH(reinterpret_cast<const float4*>(tg)[i]);
 }
+#else
+;
+#endif
 inline int atomC16Mode(size_t qRows) {
   static const int env = -1;
   if (!lfmath::allowApprox()) return 0;
   return env >= 0 ? env : (qRows >= 2560 ? 2 : 0);
 }
 // scale = LN_s(cond) W + b and shift = LN_s(cond) W' for one adaptive LayerNorm
-__global__ void addConstK(float* x, float v, size_t n) {
+__global__ void addConstK(float* x, float v, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] += v;
 }
+#else
+;
+#endif
 inline void adaCond(const float* cond, size_t rows, int C, int condC, const std::string& w, float* scale, float* shift) {
   if (ADA_RAW) {            // chai: the conditioning as it is, scale = cond Ws + 1 (no bias), shift = cond Wb
     linear<float, float>(cond, scale, rows, condC, C, w + "SingleCondScaleWeights");
@@ -369,7 +425,9 @@ template <class TO, bool RAW = false, class TY = float>
 __global__ void __launch_bounds__(128, 12)
 adaLnK(const float* __restrict__ x, const float* __restrict__ scale, const float* __restrict__ shift,
        TO* __restrict__ out, size_t rows, int C, size_t period,
-       float* __restrict__ act = nullptr, const TY* __restrict__ y = nullptr, const float* __restrict__ gate = nullptr) {
+       float* __restrict__ act = nullptr, const TY* __restrict__ y = nullptr, const float* __restrict__ gate = nullptr)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -408,6 +466,9 @@ adaLnK(const float* __restrict__ x, const float* __restrict__ scale, const float
     if (act) act[row * C + c] = xv + toF(y[row * C + c]) * gate[k];
   }
 }
+#else
+;
+#endif
 template <class TO, class TY = float>
 inline void adaLn(const float* x, const float* scale, const float* shift, TO* out, size_t rows, int C,
                   size_t period, float* act = nullptr, const TY* y = nullptr, const float* gate = nullptr) {
@@ -421,7 +482,9 @@ adaLnChained128K(float* __restrict__ x, const float* __restrict__ s1, const floa
                  const float* __restrict__ s2, const float* __restrict__ h2,
                  TO* __restrict__ o1, TO* __restrict__ o2, size_t rows, size_t period,
                  const TY* __restrict__ prevY = nullptr, const float* __restrict__ prevGate = nullptr,
-                 const float* __restrict__ rowMask = nullptr) {
+                 const float* __restrict__ rowMask = nullptr)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -453,6 +516,9 @@ adaLnChained128K(float* __restrict__ x, const float* __restrict__ s1, const floa
   store4(o2 + row * 128 + c0, c2.x * ((q0 - mean2) * inv2) + d.x, c2.y * ((q1 - mean2) * inv2) + d.y,
          c2.z * ((q2 - mean2) * inv2) + d.z, c2.w * ((q3 - mean2) * inv2) + d.w);
 }
+#else
+;
+#endif
 
 // (W 5: a block an atom, a warp each of its five samples - rows `period` apart that read the same conditioning)
 template <class TO, bool RAW = false, class TY = TO, int W = 4>
@@ -463,7 +529,9 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
         const TY* __restrict__ prevY = nullptr, const float* __restrict__ prevGate = nullptr,
         const float* __restrict__ rowMask = nullptr,
         const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ o3 = nullptr,
-        const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr) {
+        const TY* __restrict__ prevAtt = nullptr, const float* __restrict__ prevAttGate = nullptr)
+#if LF_OWN(3)
+{
   size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -523,6 +591,9 @@ adaLn2K(float* __restrict__ x, const float* __restrict__ s1, const float* __rest
     if (o3) o3[row * C + c] = fromF<TO>(s3[k] * n + h3[k]);
   }
 }
+#else
+;
+#endif
 #if defined(LF_AF3_MAIN_TU)
 #ifndef LF_ATOM_WIN6
 #define LF_ATOM_WIN6 1
@@ -578,7 +649,9 @@ template <class TO, bool RAW = false, class TY = TO, int W = 4>
 __global__ void __launch_bounds__(W * 32, W == 4 ? 12 : 9)
 gatedAddAdaLnRowsK(float* __restrict__ act, const TY* __restrict__ y, const float* __restrict__ gate,
                    const float* __restrict__ scale, const float* __restrict__ shift,
-                   TO* __restrict__ out, size_t rows, int C, size_t period) {
+                   TO* __restrict__ out, size_t rows, int C, size_t period)
+#if LF_OWN(0)
+{
   size_t row = W == 4 ? (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32 : (size_t)(threadIdx.x / 32) * period + blockIdx.x;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -609,10 +682,15 @@ gatedAddAdaLnRowsK(float* __restrict__ act, const TY* __restrict__ y, const floa
   float inv = rsqrtf(v / C + ADA_EPS);
   for (int c = lane; c < C; c += 32) out[row * C + c] = fromF<TO>(scale[pr + c] * ((a[c] - mean) * inv) + shift[pr + c]);
 }
+#else
+;
+#endif
 template <class TY = float>
 __global__ void addSigmoidGatedK(float* x, const TY* y, const float* gate, size_t n, size_t period,
                                  const float* rowMask = nullptr, int C = 128,
-                                 const TY* y2 = nullptr, const float* gate2 = nullptr) {
+                                 const TY* y2 = nullptr, const float* gate2 = nullptr)
+#if LF_OWN(0)
+{
   if ((n & 3) == 0 && (period & 3) == 0) {
     size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, n4 = n >> 2, p4 = period >> 2;
     if (i4 >= n4) return;
@@ -641,6 +719,9 @@ __global__ void addSigmoidGatedK(float* x, const TY* y, const float* gate, size_
     x[i] = v;
   }
 }
+#else
+;
+#endif
 template <class TY = float>
 inline void addSigmoidGated(float* x, const TY* y, const float* gate, size_t n, size_t period,
                             const float* rowMask = nullptr, int C = 128,
@@ -664,7 +745,9 @@ template <class T>
 __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kvAtomAll, const int* q2kIdx,
                                     const float* q2kMask, size_t q1, const float* qMask, const float* kMask,
                                     const float* pairLogits, T* out, int queries, int keys, int heads, int D,
-                                    bool keyMasked, int subsets, float outScale = 1.f, int ropeBase = -1) {
+                                    bool keyMasked, int subsets, float outScale = 1.f, int ropeBase = -1)
+#if LF_OWN(0)
+{
   // ropeBase >= 0: helixfold3's diffusion atom attention rotates q by the query's slot in its block and k by the key's
   // in its window clipped at the chain's start (colabfold-jax SEQ_INDEX_ROPE), ropeBase the first subset's index
   int s = blockIdx.x, ss = s % subsets, sample = s / subsets, h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -722,6 +805,9 @@ __global__ void atomAttentionFusedK(const T* qg, const float* qBias, const T* kv
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 // The same attention on the tensor cores, for the f16 path at D = 32, 128 keys, 32 queries:
 // two warps of 16 queries a (subset, head); S = Q K^T in registers (mma.sync m16n8k16), the pair
@@ -737,7 +823,9 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const float* __restrict__ qMask, const float* __restrict__ kMask,
     const float* __restrict__ pairLogits, half* __restrict__ out, int queries, int heads, bool keyMasked, float scale, int subsets,
-    float outScale = 1.f) {
+    float outScale = 1.f)
+#if LF_OWN(0)
+{
   static_assert(D == 32, "swizzled D=32");
   constexpr int LD = 32;
   __shared__ __align__(16) half Ks[KEYS * LD];
@@ -907,6 +995,9 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
 #endif
 }
+#else
+;
+#endif
 
 // 12-CTA/SM 4x32 online-softmax Hopper form of atomAttentionMMA<32, 128> (AF3_ATOM_ATT1W=0/1/2, AF3_ATOM_SUBFIRST=0/1):
 // Splits 128 keys into four 32-key quarters with double-buffered 2x32 SMEM (8 KB vs 16 KB -> +64 KB L1 cache!) and
@@ -922,7 +1013,9 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const float* __restrict__ qMask, const float* __restrict__ kMask,
     const float* __restrict__ pairLogits, half* __restrict__ out, int queries, int heads, bool keyMasked, float scale, int subsets,
-    float outScale = 1.f) {
+    float outScale = 1.f)
+#if LF_OWN(0)
+{
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, QK = 32;
   __shared__ __align__(16) half Ks[2][QK * LD];
@@ -1104,6 +1197,9 @@ atomAttentionMMAQ4(const half* __restrict__ qg, const float* __restrict__ qBias,
     *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
   }
 }
+#else
+;
+#endif
 
 // Hopper half-pairLogits + ex2.approx.f16x2 + zero-spill atom attention (adapted from OPUS dc38d56 + our 12-CTA/SM Q4 form;
 // AF3_ATOM_ATT_H2=1 default on Hopper, 0 disables). Cuts step-invariant pairLogits L2 traffic in half (float4 -> uint2),
@@ -1134,7 +1230,9 @@ __global__ void __launch_bounds__(64, 10)
 atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
-    float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr, int ord = 0) {
+    float outScale = 1.f, const uint16_t* __restrict__ packedIds = nullptr, int ord = 0)
+#if LF_OWN(3)
+{
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, HALF_K = KEYS / 2;
   __shared__ __align__(16) half Ks[KEYS * LD];
@@ -1435,6 +1533,9 @@ atomAttentionMMA1WH2(const half* __restrict__ qg, const float* __restrict__ qBia
     }
   }
 }
+#else
+;
+#endif
 
 // 12-CTA/SM Q4 online-softmax Hopper atom attention with half-pairLogits (uint2) + ex2.approx.f16x2 interleaved in P@V.
 template <int D, int KEYS, bool SUB_FIRST = true, bool DESC_H = false>
@@ -1446,7 +1547,9 @@ __global__ void __launch_bounds__(64, 12)
 atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBias,
     const half* __restrict__ kvAtomAll, const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask, size_t q1,
     const half* __restrict__ pairLogitsH, half* __restrict__ out, int queries, int heads, float scale, int subsets,
-    float outScale = 1.f) {
+    float outScale = 1.f)
+#if LF_OWN(4)
+{
   static_assert(D == 32 && KEYS == 128, "swizzled D=32, KEYS=128");
   constexpr int LD = 32, QK = 32;
   __shared__ __align__(16) half Ks[2][QK * LD];
@@ -1629,6 +1732,9 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
     *reinterpret_cast<uint32_t*>(out + (size_t)(i0 + 8u) * Wd + h * D + e) = r1;
   }
 }
+#else
+;
+#endif
 
 // rf3's q/k LayerNorm in an atom block: per atom row, q (with its bias, which the attention then
 // does not add again) and k each normalised over heads x dimension, scale and offset; a warp a row.
@@ -1637,7 +1743,9 @@ atomAttentionMMAQ4H2(const half* __restrict__ qg, const float* __restrict__ qBia
 template <class T>
 __global__ void __launch_bounds__(256, 8) atomKqNormK(T* __restrict__ qg, T* __restrict__ kv, const float* __restrict__ qBias,
     const float* __restrict__ qs, const float* __restrict__ qo, const float* __restrict__ ks,
-    const float* __restrict__ ko, size_t rows, int Wd) {
+    const float* __restrict__ ko, size_t rows, int Wd)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31, side = blockIdx.y;
   if (row >= rows) return;
@@ -1669,7 +1777,15 @@ __global__ void __launch_bounds__(256, 8) atomKqNormK(T* __restrict__ qg, T* __r
   for (int c = lane; c < Wd; c += 32)
     x[c] = fromF<T>((toF(x[c]) + (side ? 0.f : qBias[c]) - mean) * inv * sc[c] + of[c]);
 }
-__global__ void fillOnesK(float* x, size_t n) { size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = 1.f; }
+#else
+;
+#endif
+__global__ void fillOnesK(float* x, size_t n)
+#if LF_OWN(0)
+{ size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] = 1.f; }
+#else
+;
+#endif
 inline const float* ones(size_t n) {           // a device vector of ones, at least n long
   static LF_TLS float* o = nullptr; static LF_TLS size_t have = 0;
   if (n > have) { if (o) CK(cudaFree(o)); o = dalloc(n); fillOnesK<<<blocks(n), 256, 0, STREAM>>>(o, n); CK(cudaStreamSynchronize(STREAM)); have = n; }
@@ -2296,7 +2412,9 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
                           const float* __restrict__ Woff, const float* __restrict__ Wdist, const float* __restrict__ Wvalid,
                           TokenPairRows trunkPair, const int* __restrict__ tqIdx, const float* __restrict__ tqMask,
                           const int* __restrict__ tkIdx, const float* __restrict__ tkMask,
-                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded) {
+                          float* __restrict__ pair, int subsets, int queries, int keys, int Cp, int tokens, bool maskPadded)
+#if LF_OWN(0)
+{
   // (PER_AXIS: helixfold3's inverse distances, 1/(1 + d^2) per axis through a (3, Cp) projection - PER_AXIS_INV_SQ_DIST.
   //  A kernel of its own: the two sharing one regrouped every model's sum, which moved its last digit)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2353,13 +2471,18 @@ __global__ void atomPairK(const float* __restrict__ row, const float* __restrict
   if (trunkPair.world && tqMask[qi] != 0 && tkMask[ki] != 0) v += trunkPair.at(tqIdx[qi], tkIdx[ki], tokens, Cp)[c];
   pair[t] = v;
 }
+#else
+;
+#endif
 // chai-1's atom-pair term in place of AF3's offset/distance/valid one (af3-any-model atom_cross_attention.py):
 // feat = [one_hot(#(|d|^2 > e^2 for e in 0,1,2,3,4,5,6,8,12,16), or 11 where the two atoms share no reference
 // space; 12) | 1 / (1 + |d|^2) | valid], through a BIASED linear (14 -> Cp) - the bias on every pair
 __global__ void chaiAtomPairK(const float* row, const float* col, const float* qPos, const float* kPos,
                               const float* qUid, const float* kUid, const float* Wf, const float* bf, const float* trunkPair,
                               const int* tqIdx, const float* tqMask, const int* tkIdx, const float* tkMask,
-                              float* pair, int subsets, int queries, int keys, int Cp, int tokens) {
+                              float* pair, int subsets, int queries, int keys, int Cp, int tokens)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((Cp & 3) == 0) {
     size_t cp4 = (size_t)(Cp >> 2), total4 = (size_t)subsets * queries * keys * cp4;
@@ -2407,12 +2530,17 @@ __global__ void chaiAtomPairK(const float* row, const float* col, const float* q
   v += bf[c] + Wf[(size_t)idx * Cp + c] + Wf[(size_t)12 * Cp + c] / (1.f + sq) + (valid ? Wf[(size_t)13 * Cp + c] : 0.f);
   pair[t] = v;
 }
+#else
+;
+#endif
 // chai-1's atom attention mask: both atoms real AND in one reference space (one residue, or one ligand) -
 // chai-lab's block_atom_pair_mask, which get_blocked_atom_pair_dists ANDs with the same-ref-space mask IN PLACE
 // before the attention reads it. "Same token" agrees wherever a token is a residue (6MRR, nucleic acids) and
 // blinds every atom of a ligand or an atomised residue to the rest of its molecule: glycerol's bonds 0.29 A rms.
 __global__ void sameRefSpaceMaskK(float* pl, const float* qUid, const float* tqMask, const float* kUid, const float* tkMask,
-                                  int subsets, int heads, int queries, int keys) {
+                                  int subsets, int heads, int queries, int keys)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)subsets * heads * queries * keys) return;
   int key = (int)(t % keys); size_t rest = t / keys; int q = (int)(rest % queries); rest /= queries;
@@ -2420,9 +2548,14 @@ __global__ void sameRefSpaceMaskK(float* pl, const float* qUid, const float* tqM
   size_t qi = (size_t)s * queries + q, ki = (size_t)s * keys + key;
   if (!(tqMask[qi] != 0 && tkMask[ki] != 0 && qUid[qi] == kUid[ki])) pl[t] = -1e9f;
 }
+#else
+;
+#endif
 // flat [(s,q,k)][blocks*heads] -> per block [s][h][q][k]
 __global__ void atomLogitsLayoutK(const float* __restrict__ flat, float* __restrict__ out, int block, int nblocks, int subsets,
-                                  int heads, int queries, int keys) {
+                                  int heads, int queries, int keys)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * queries * keys;
   if (t >= total) return;
@@ -2443,6 +2576,9 @@ __global__ void atomLogitsLayoutK(const float* __restrict__ flat, float* __restr
   }
   out[t] = __ldg(flat + (((size_t)s * queries + q) * keys + key) * nblocks * heads + block * heads + h);
 }
+#else
+;
+#endif
 // per token: mean over its real atoms of relu(projected)
 // (over `rows` token rows of every sample, the mask read per sample's token: row % tokens)
 // aggregateK over convert(q2t, ...)'s output, without materialising it: the same sum in the same
@@ -2462,7 +2598,9 @@ encoderStart2DK(const float* __restrict__ qStart, const float* __restrict__ pos,
                 TO* __restrict__ xq, TO* __restrict__ xk,
                 const half* __restrict__ s1_16 = nullptr, const __nv_bfloat16* __restrict__ h1_16 = nullptr,
                 const half* __restrict__ s2_16 = nullptr, const __nv_bfloat16* __restrict__ h2_16 = nullptr,
-                __nv_bfloat16* __restrict__ actBf16 = nullptr) {
+                __nv_bfloat16* __restrict__ actBf16 = nullptr)
+#if LF_OWN(0)
+{
   const size_t k = (size_t)blockIdx.x;
   const size_t gq = (size_t)blockIdx.y * 8 + (size_t)(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31, c = lane << 2;
@@ -2532,6 +2670,9 @@ encoderStart2DK(const float* __restrict__ qStart, const float* __restrict__ pos,
   store4(xq + outOff, fmaf(a.x, n0, b.x),  fmaf(a.y, n1, b.y),  fmaf(a.z, n2, b.z),  fmaf(a.w, n3, b.w));
   store4(xk + outOff, fmaf(c2.x, n0, d.x), fmaf(c2.y, n1, d.y), fmaf(c2.z, n2, d.z), fmaf(c2.w, n3, d.w));
 }
+#else
+;
+#endif
 
 template <class TO = float, bool RAW = false>
 __global__ void encoderStartK(const float* __restrict__ qStart, const float* __restrict__ pos,
@@ -2541,7 +2682,9 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
               const float* __restrict__ s1 = nullptr, const float* __restrict__ h1 = nullptr,
               const float* __restrict__ s2 = nullptr, const float* __restrict__ h2 = nullptr,
               TO* __restrict__ xq = nullptr, TO* __restrict__ xk = nullptr, bool chained = false,
-              const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr) {
+              const float* __restrict__ s3 = nullptr, const float* __restrict__ h3 = nullptr, TO* __restrict__ tn = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2);
@@ -2628,9 +2771,14 @@ __global__ void encoderStartK(const float* __restrict__ qStart, const float* __r
   }
   act[t] = __ldg(qStart + gq * C + c) + v * __ldg(qMask + gq);
 }
+#else
+;
+#endif
 // (opus-55-opt-h100) the aggregation's projection in f16: the atoms' activations halved, the GEMM on f16 tensor cores (it was
 // TF32 at 41 us a step), the projected tensor half the bytes, gathered with its ReLU and mean here. AF3_AGGR16=0: f32
-__global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n4) {
+__global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n4)
+#if LF_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const float4 v = reinterpret_cast<const float4*>(x)[t];
@@ -2638,11 +2786,16 @@ __global__ void halveRowsK(const float* __restrict__ x, half* __restrict__ y, si
   uint2 o; o.x = *reinterpret_cast<const uint32_t*>(&a); o.y = *reinterpret_cast<const uint32_t*>(&b);
   reinterpret_cast<uint2*>(y)[t] = o;
 }
+#else
+;
+#endif
 // Warp-0 active-atom SMEM pack + 96-thread uint4 (8-half) gather: skips ~16/24 empty padding atoms per token.
 // Preloads step-invariant active atom index table and snProj before PDL_WAIT().
 __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int* __restrict__ idx,
                   const float* __restrict__ gmask, const float* __restrict__ atomMask,
-                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+                  float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj)
+#if LF_OWN(0)
+{
   __shared__ int sIdx[32];
   __shared__ int sN;
   __shared__ float sCnt;
@@ -2689,9 +2842,14 @@ __global__ void aggregateGatherHK8(const half* __restrict__ projected, const int
   float4* dst = reinterpret_cast<float4*>(out) + (size_t)token * (cp8 << 1) + (c8 << 1);
   dst[0] = r0; dst[1] = r1;
 }
+#else
+;
+#endif
 __global__ void aggregateGatherHK(const half* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
-                 float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj) {
+                 float* __restrict__ out, int tokens, int dense, int Cp, size_t q1, const float* __restrict__ snProj)
+#if LF_OWN(0)
+{
   const unsigned token = blockIdx.x, c4 = threadIdx.x, cp4 = (unsigned)(Cp >> 2);
   const unsigned k = token / (unsigned)tokens, tok = token - k * (unsigned)tokens;
   const size_t g0 = (size_t)tok * dense;
@@ -2712,10 +2870,15 @@ __global__ void aggregateGatherHK(const half* __restrict__ projected, const int*
   }
   reinterpret_cast<float4*>(out)[(size_t)token * cp4 + c4] = res;
 }
+#else
+;
+#endif
 __global__ void aggregateGatherK(const float* __restrict__ projected, const int* __restrict__ idx,
                  const float* __restrict__ gmask, const float* __restrict__ atomMask,
                  float* __restrict__ out, size_t rows, int tokens, int dense, int Cp, size_t q1,
-                 const float* __restrict__ snProj = nullptr) {
+                 const float* __restrict__ snProj = nullptr)
+#if LF_OWN(0)
+{
   if ((Cp & 3) == 0) {
     size_t cp4 = (size_t)(Cp >> 2);
     unsigned token, c4;
@@ -2770,8 +2933,13 @@ __global__ void aggregateGatherK(const float* __restrict__ projected, const int*
   if (snProj) res += snProj[(token % tokens) * Cp + c];
   out[t] = res;
 }
+#else
+;
+#endif
 __global__ void aggregateK(const float* tokenAtoms, const float* atomMask, float* out, size_t rows, int tokens,
-                           int dense, int Cp) {
+                           int dense, int Cp)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * Cp) return;
   size_t token = t / Cp; int c = (int)(t % Cp);
@@ -2783,6 +2951,9 @@ __global__ void aggregateK(const float* tokenAtoms, const float* atomMask, float
   }
   out[t] = count > 0 ? sum / count : 0.f;
 }
+#else
+;
+#endif
 
 // Per-block pair logits off a pair conditioning: LN (scale only), one projection to
 // blocks * heads, then laid out per block.
@@ -2818,7 +2989,9 @@ inline std::vector<float*> atomPairLogits(const std::string& P, const float* pai
 
 __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float* __restrict__ qMask,
                                        const float* __restrict__ kMask, float4* __restrict__ out,
-                                       int subsets, int heads, bool keyMasked) {
+                                       int subsets, int heads, bool keyMasked)
+#if LF_OWN(0)
+{
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
   if (idx >= total) return;
@@ -2839,10 +3012,15 @@ __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float
   out[idx] = make_float4((b0.x + mb(qm0, km.x)) * LOG2E, (b0.y + mb(qm0, km.y)) * LOG2E,
                          (b1.x + mb(qm1, km.x)) * LOG2E, (b1.y + mb(qm1, km.y)) * LOG2E);
 }
+#else
+;
+#endif
 __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const float* __restrict__ qMask,
                                           const float* __restrict__ kMask, uint2* __restrict__ out,
                                           int subsets, int heads, bool keyMasked,
-                                          const int* __restrict__ q2kIdx = nullptr, const float* __restrict__ q2kMask = nullptr) {
+                                          const int* __restrict__ q2kIdx = nullptr, const float* __restrict__ q2kMask = nullptr)
+#if LF_OWN(0)
+{
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)subsets * heads * 32 * 32;
   if (idx >= total) return;
@@ -2874,8 +3052,13 @@ __global__ void packAtomPairLogitsMMAK_H2(const float* __restrict__ pl, const fl
   out[idx] = make_uint2(pack2(cl(b0.x + mb(qm0, km.x)), cl(b0.y + mb(qm0, km.y))),
                         pack2(cl(b1.x + mb(qm1, km.x)), cl(b1.y + mb(qm1, km.y))));
 }
+#else
+;
+#endif
 __global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* __restrict__ q2kMask,
-                                   int* __restrict__ consecOut, int subsets) {
+                                   int* __restrict__ consecOut, int subsets)
+#if LF_OWN(0)
+{
   const int ss = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
   if (ss >= subsets) return;
@@ -2892,6 +3075,9 @@ __global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* 
   const unsigned allOk = __all_sync(~0u, ok);
   if (lane == 0) consecOut[ss] = allOk ? base : -1;
 }
+#else
+;
+#endif
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
@@ -3090,7 +3276,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
 // index built once, so each atom sums its own terms (deterministic, no atomics). Transcribed from
 // shared/af3/diffusion/chiral-gradient.js; b0, b1, b2 formed directly from the perturbed differences
 // without staging 4 x 3 unperturbed and 4 x 3 perturbed double coordinates per thread.
-__device__ double improperDihedralB(const double* b0, const double* b1, const double* b2) {
+inline __device__ double improperDihedralB(const double* b0, const double* b1, const double* b2) {
   const double eps = 1e-6;
   double length = sqrt(b1[0] * b1[0] + b1[1] * b1[1] + b1[2] * b1[2]) + eps;
   double invLen = 1.0 / length;
@@ -3103,7 +3289,9 @@ __device__ double improperDihedralB(const double* b0, const double* b1, const do
 }
 __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ positions, const int* __restrict__ centers,
     const float* __restrict__ angles, const int* __restrict__ offsets, const int* __restrict__ entries,
-    const int* __restrict__ active, size_t activeCount, float* __restrict__ grads, size_t atoms, int ns) {
+    const int* __restrict__ active, size_t activeCount, float* __restrict__ grads, size_t atoms, int ns)
+#if LF_OWN(0)
+{
   size_t group = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 2;
   int a = threadIdx.x & 3;
   if (group >= activeCount * ns) return;
@@ -3140,6 +3328,9 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
   }
   if (a < 3) grads[(k * atoms + atom) * 3 + a] = (float)g;
 }
+#else
+;
+#endif
 struct Chirality { int *centers, *offsets, *entries, *active; float* angles; size_t atoms, activeCount; int ns; };
 inline LF_TLS Chirality CHIRALITY{};                               // reset with each input of a batch
 inline const Chirality& chirality(size_t atoms) {           // the inverted index, once per input
@@ -3386,7 +3577,9 @@ inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix
 // MOVE to two trailing columns, 447 and 448, which the walk's joined DN rows read (af3_weights.h withDnRows;
 // af3-any-model's model.hf3_dn_columns). `isDna` is null for the 447.
 __global__ void targetFeatK(const int* aatype, const float* profile, const float* delMean, const float* atom,
-                            const int* isDna, float* out, int tokens) {
+                            const int* isDna, float* out, int tokens)
+#if LF_OWN(0)
+{
   const int width = 31 * 2 + 1 + 384 + (isDna ? 2 : 0);
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * width) return;
@@ -3401,6 +3594,9 @@ __global__ void targetFeatK(const int* aatype, const float* profile, const float
   else v = dna ? profile[token * 31 + 30] : 0.f;
   out[t] = v;
 }
+#else
+;
+#endif
 // boltz2's target_feat: the atom encoder's 384 columns PLUS six bias-free projections (restype,
 // [profile | deletion mean], mol type, cyclic, method = x-ray, modified), a sum rather than AF3's
 // concatenation
@@ -3408,7 +3604,9 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
                                const int* isDna, const int* isRna, const int* isLigand, const int* isModified,
                                const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
                                const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C,
-                               const float* cyclicPeriod = nullptr, const float* wCyclic = nullptr) {
+                               const float* cyclicPeriod = nullptr, const float* wCyclic = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -3427,12 +3625,17 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
   v += wMod[(isModified && isModified[token] ? 1 : 0) * C + c];
   tf[t] += v;
 }
+#else
+;
+#endif
 inline const int* flagDev(const std::string& k) { return M.has(k) ? Idev(k) : nullptr; }
 // chai-1's token features (af3-any-model model.py, create_target_feat_embedding): one_hot(aatype, 31) W + b
 // + [profile (31) | deletion_mean] W' (the ESM2 term is added after, as a GEMM)
 // + chai's DX restype (blob revision 3, absent before it) on a DNA token reading the unknown nucleotide (30)
 __global__ void chaiTokenFeatK(const int* aatype, const float* profile, const float* delMean, const float* Wt,
-                               const float* bt, const float* Wp, const float* dx, const int* isDna, float* out, int tokens, int C) {
+                               const float* bt, const float* Wp, const float* dx, const int* isDna, float* out, int tokens, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -3443,19 +3646,32 @@ __global__ void chaiTokenFeatK(const int* aatype, const float* profile, const fl
   v += delMean[token] * Wp[(size_t)31 * C + c];
   out[t] = v;
 }
-__global__ void concatColsK(const float* a, const float* b, float* out, size_t rows, int Ca, int Cb) {
+#else
+;
+#endif
+__global__ void concatColsK(const float* a, const float* b, float* out, size_t rows, int Ca, int Cb)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (Ca + Cb)) return;
   size_t r = t / (Ca + Cb); int c = (int)(t % (Ca + Cb));
   out[t] = c < Ca ? a[r * Ca + c] : b[r * Cb + c - Ca];
 }
+#else
+;
+#endif
 inline LF_TLS float* TARGET_FEAT_STRUCTURE = nullptr;     // chai-1's second projection: the diffusion module's target_feat
-__global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* out, int tokens, int E) {
+__global__ void gatherEsmRowsK(const float* rows, const int* tokenRow, float* out, int tokens, int E)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * E) return;
   int token = (int)(t / E), r = tokenRow[token];
   out[t] = r < 0 ? 0.f : rows[(size_t)r * E + t % E];
 }
+#else
+;
+#endif
 inline float* esmEmbeddings(int tokens, int& E, const std::string& plmOut) {
   esm2::Tower tw = esm2::tower();
   E = tw.C;

@@ -26,6 +26,7 @@
 //      CACHE.evict() BEFORE allocating any replacement slab, primed once before stream capture.
 //   5. Loaded-code portability: cudaFuncGetAttributes ptxVersion in [80, 89) + __CUDA_ARCH__ in [800, 890).
 #pragma once
+#include "kshard.h"
 
 // Default 0 until timed and scored alone. 1: sm_80 (A100/A30), OpenBind-0 and Boltz-2 --fp8. 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_DIFF16_SOL_SM80
@@ -378,7 +379,9 @@ D16_DEV void mainloop4wW8(const half* __restrict__ X, const uint8_t* __restrict_
 // =================================================================================================
 template <int BN_T>
 __global__ void __launch_bounds__(256)
-packF16SliceK(const half* __restrict__ W, int K, int ldW, int colOff, int N, half* __restrict__ out) {
+packF16SliceK(const half* __restrict__ W, int K, int ldW, int colOff, int N, half* __restrict__ out)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)K * (size_t)N;
   if (e >= tot) return;
@@ -391,6 +394,9 @@ packF16SliceK(const half* __restrict__ W, int K, int ldW, int colOff, int N, hal
   const int nt = (int)(r2 / (size_t)kc);
   out[e] = W[(size_t)(kt * 32 + k_in) * (size_t)ldW + (size_t)(colOff + nt * BN_T + row)];
 }
+#else
+;
+#endif
 
 // Pack column slice [colOff .. colOff + N) of row-major W [K][ldW] into [N/BN_T][K/32][BN_T][32] uint8
 // (biased +128, ldsm4 k-permuted) + wSc [N] float. SWIGLU2=true interleaves 32a + 32b per 64-col slice.
@@ -399,7 +405,9 @@ packF16SliceK(const half* __restrict__ W, int K, int ldW, int colOff, int N, hal
 template <int BN_T, bool SWIGLU2>
 __global__ void __launch_bounds__(256)
 packW8SliceK(const half* __restrict__ W, uint8_t* __restrict__ out, float* __restrict__ wSc,
-             int K, int ldW, int colOff, int N, int I) {
+             int K, int ldW, int colOff, int N, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int n = blockIdx.x;
   if (n >= N) return;
@@ -456,6 +464,9 @@ packW8SliceK(const half* __restrict__ W, uint8_t* __restrict__ out, float* __res
   (void)W; (void)out; (void)wSc; (void)K; (void)ldW; (void)colOff; (void)N; (void)I; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // Shared Pipelined Gated Residual Epilogue (FP32 act or BF16 ACT16 act, FP16-weight or W8A16 scaled;
@@ -593,7 +604,9 @@ template <int BM, int BN_T, int ST, int MINB, bool ACT16, bool L2KEEP>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearGatedAdd80K(const half* __restrict__ X, const half* __restrict__ Wp,
                   void* __restrict__ actPtr, const half* __restrict__ gate, int ldg,
-                  int rows, int K, int period, float alpha) {
+                  int rows, int K, int period, float alpha)
+#if LF_OWN(0)
+{
   static_assert(4 * 16 * (BN_T / 2 + 8) * 4 <= ST * (BM + BN_T) * BK * 2, "linearGatedAdd80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   gate += LF_DT_OFF[1];
@@ -618,6 +631,9 @@ linearGatedAdd80K(const half* __restrict__ X, const half* __restrict__ Wp,
   (void)X; (void)Wp; (void)actPtr; (void)gate; (void)ldg; (void)rows; (void)K; (void)period; (void)alpha; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Keep a per-thread vote over live half stores. Exponent 31 carries into
 // the sign bit of its lane. The low half cannot carry into the high one.
@@ -632,7 +648,9 @@ D16_DEV uint4 w8Watch(uint4 v, uint32_t& bad) {
 template <bool RAW, bool ACT16, bool L2KEEP>
 __global__ void __launch_bounds__(96)
 adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, const half* __restrict__ shift,
-             int lds, half* __restrict__ out, int period, unsigned* ovf) {
+             int lds, half* __restrict__ out, int period, unsigned* ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   {
     const unsigned long long oN = LF_DT_OFF[0];
@@ -738,6 +756,9 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
   (void)actPtr; (void)scale; (void)shift; (void)lds; (void)out; (void)period; (void)ovf; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // FP16-in / FP32-acc Linear GEMM (QKV 768->3072 OR Hybrid Q/K 768->1536 ldOut=3072)
@@ -745,7 +766,9 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
 template <int BM, int BN_T, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearQkv80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
-             int rows, int K, int N, int ldOut) {
+             int rows, int K, int N, int ldOut)
+#if LF_OWN(0)
+{
   constexpr int WN_COLS = BN_T / 2;
   constexpr int LDO = WN_COLS + 8;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN_T) * BK * 2, "linearQkv80K epilogue fits in SMEM");
@@ -798,6 +821,9 @@ linearQkv80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __re
   (void)X; (void)Wp; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // --approx W8A16 Kernels (O/W2+GatedAdd, QKV/Hybrid-QK Linear, 2-branch SwiGLU)
@@ -806,7 +832,9 @@ template <int BM, int BN_T, int ST, int MINB, bool ACT16, bool L2KEEP>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearGatedAddW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
                      void* __restrict__ actPtr, const half* __restrict__ gate, int ldg,
-                     int rows, int K, int period, float alpha) {
+                     int rows, int K, int period, float alpha)
+#if LF_OWN(0)
+{
   static_assert(4 * 16 * (BN_T / 2 + 8) * 4 <= ST * (BM * BK * 2 + BN_T * BK), "linearGatedAddW8_80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   gate += LF_DT_OFF[1];
@@ -831,11 +859,16 @@ linearGatedAddW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp,
   (void)X; (void)Wp; (void)wSc; (void)actPtr; (void)gate; (void)ldg; (void)rows; (void)K; (void)period; (void)alpha; __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int BM, int BN_T, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
-                half* __restrict__ out, int rows, int K, int N, int ldOut, unsigned* ovf) {
+                half* __restrict__ out, int rows, int K, int N, int ldOut, unsigned* ovf)
+#if LF_OWN(0)
+{
   constexpr int WN_COLS = BN_T / 2;
   constexpr int LDO = WN_COLS + 8;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM * BK * 2 + BN_T * BK), "linearQkvW8_80K epilogue fits in SMEM");
@@ -893,11 +926,16 @@ linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, cons
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; (void)ovf; __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
-               half* __restrict__ out, int rows, int C, int I, unsigned* ovf) {
+               half* __restrict__ out, int rows, int C, int I, unsigned* ovf)
+#if LF_OWN(0)
+{
   constexpr int LDO = 40;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM * BK * 2 + 128 * BK), "upSwigluW8_80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -955,6 +993,9 @@ upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)C; (void)I; (void)ovf; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // Host Dispatch, Wave-Matched Tile Selectors, Rule-5 ptxVersion Probes, and Single heldPool() Slab

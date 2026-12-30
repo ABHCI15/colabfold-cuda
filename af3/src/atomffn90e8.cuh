@@ -1,6 +1,7 @@
 // atomffn90e8.cuh - FP8 E4M3 Hopper (sm_90a) 2-CTA/SM atom QKV and FFN kernels (m64n64k32.f16.e4m3.e4m3).
 // Included inside namespace affn90 by atomffn90ln.cuh after atomffn90t.cuh.
 #pragma once
+#include "kshard.h"
 
 namespace e8 {
 
@@ -63,7 +64,9 @@ __device__ __forceinline__ uint32_t packE4m3x4F(float4 v, float inv) {
 // 1 warp per (slice, outChannel) -> 4*128 warps total
 __global__ void packAtomQkv4WE8K(const half* __restrict__ wq, const half* __restrict__ wg,
                                  const half* __restrict__ wk, const half* __restrict__ wv,
-                                 uint8_t* __restrict__ outW, half* __restrict__ outSc) {
+                                 uint8_t* __restrict__ outW, half* __restrict__ outSc)
+#if LF_OWN(0)
+{
   const int bid = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int sl = bid >> 7, n = bid & 127;
   const half* src = (sl == 0) ? wq : (sl == 1) ? wg : (sl == 2) ? wk : wv;
@@ -80,11 +83,16 @@ __global__ void packAtomQkv4WE8K(const half* __restrict__ wq, const half* __rest
   if (lane == 0) outSc[bid] = __float2half_rn(mx * (1.f / W_TGT));
   reinterpret_cast<uint32_t*>(outW + (size_t)bid * 128)[lane] = packE4m3x4F(v, inv);
 }
+#else
+;
+#endif
 
 // 1 warp per (slice, outChannel) -> (nChunks + hasTr2)*128 warps total.
 // For val channels (sl >= hasTr2 && n >= 64), folds H_INV into outSc so h = silu(g)*v is pre-scaled for E4M3.
 __global__ void packAtomFfnWUpE8K(const half* __restrict__ wao, const half* __restrict__ wup,
-                                  uint8_t* __restrict__ outW, half* __restrict__ outSc, int H, int hasTr2) {
+                                  uint8_t* __restrict__ outW, half* __restrict__ outSc, int H, int hasTr2)
+#if LF_OWN(0)
+{
   const int bid = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int sl = bid >> 7, n = bid & 127;
   const int k0 = lane * 4;
@@ -111,12 +119,17 @@ __global__ void packAtomFfnWUpE8K(const half* __restrict__ wao, const half* __re
   if (lane == 0) outSc[bid] = __float2half_rn(mx * (isVal ? (H_INV / W_TGT) : (1.f / W_TGT)));
   reinterpret_cast<uint32_t*>(outW + (size_t)bid * 128)[lane] = packE4m3x4F(v, inv);
 }
+#else
+;
+#endif
 
 // 1 warp per output channel j in 0..127: scans ALL H hidden channels for one shared per-output-channel scale,
 // then packs [nChunks][128 j][64 k_perm] e4m3 where k_perm = 16*w4 + 2*g + hi maps to h = ch*64 + 16*w4 + g + 8*hi
 // (matching zero-shuffle stmatrix.m8n8.x4.trans of [g, g+8] E4M3 pairs into sH SWIZZLE_64B).
 __global__ void packAtomFfnWDnE8K(const half* __restrict__ wdn, uint8_t* __restrict__ outW,
-                                  float* __restrict__ outSc, int H) {
+                                  float* __restrict__ outSc, int H)
+#if LF_OWN(0)
+{
   const int j = (int)blockIdx.x, lane = (int)threadIdx.x;
   const int nChunks = H >> 6;
   float mx = 0.f;
@@ -140,6 +153,9 @@ __global__ void packAtomFfnWDnE8K(const half* __restrict__ wdn, uint8_t* __restr
     reinterpret_cast<uint16_t*>(outW + ((size_t)ch * 128 + j) * 64)[lane] = e;
   }
 }
+#else
+;
+#endif
 #endif // !LF_ATOM90_TU
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -227,7 +243,9 @@ struct QkvE8Lay64 {
 };
 
 template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
-__global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__ QkvLnE8Params p) {
+__global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__ QkvLnE8Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90LnE8K S5 requires !PRE_NORMED");
   static_assert(!C16 || S5, "atomQkv90LnE8K C16 requires S5");
@@ -492,6 +510,9 @@ __global__ void __launch_bounds__(512, 2) atomQkv90LnE8K(const __grid_constant__
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // 2 CTAs/SM atom FFN (NA=64, 384 thr, setmaxnreg 24/104 -> 29,696 <= 30,720 reg pool, REG:80 STACK:0):
 //   C16=true  (8a): bf16 aRegB[8] + NST=3 -> 99.8 KiB SMEM (2 CTAs/SM = 199.7 KiB <= 228 KiB)
@@ -516,7 +537,9 @@ template <bool HAS_TR2, bool C16> struct FfnE8Lay64 {
 };
 
 template <bool HAS_TR2, bool FULL, bool S5, bool C16>
-__global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__ LnE8Params p) {
+__global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__ LnE8Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(!C16 || S5, "atomFfn90LnE8K C16 requires S5");
   using L = FfnE8Lay64<HAS_TR2, C16>;
@@ -952,6 +975,9 @@ __global__ void __launch_bounds__(384, 2) atomFfn90LnE8K(const __grid_constant__
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif // !LF_AF3_MAIN_TU
 
 } // namespace e8

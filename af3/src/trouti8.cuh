@@ -8,6 +8,7 @@
 // meaning: the blocked triangle's), not transposed or strided.
 // (included by fused256.cuh, after triangleOutK)
 #pragma once
+#include "kshard.h"
 #include "../../ef2/src/i8mma.cuh"
 
 namespace to8 {
@@ -25,7 +26,9 @@ template <int C = 256> constexpr size_t smem() { return Sz<C>::smem; }
 template <class PT, class T2, int C = 256, bool LIVE = false>
 __global__ void __launch_bounds__(NTH, C <= 256 ? 3 : 2)      // (512 channels: the rows' fragments alone are 128 registers)
 triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
-          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm, int K = C) {
+          const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm, int K = C)
+#if LF_OWN(5)
+{
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
@@ -264,10 +267,15 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     }
   }
 }
+#else
+;
+#endif
 
 // Wout [C][C] (f16, row k column n) -> C / 16 s8 tiles of 16 columns ([16][C] s8, then 16 f32 inverse scales)
 template <int C>
-__global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q) {
+__global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ float mx_[C];
   const float w = __half2float(W[(size_t)k * C + col]);
@@ -284,6 +292,9 @@ __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
 }
+#else
+;
+#endif
 // (the packed weight of each Wout, kept: a fold's forty-eight)
 template <int C> inline const unsigned char* packed(const half* Wout) {
   static LF_TLS std::map<const half*, unsigned char*> made;

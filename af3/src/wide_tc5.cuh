@@ -11,6 +11,7 @@
 // last rows). The even block issues the products; the results are double buffered in tensor memory (256 columns each), each
 // block's four epilogue warps taking its own 128 rows.
 #pragma once
+#include "kshard.h"
 
 namespace glutc {
 using namespace tc5a;
@@ -42,7 +43,9 @@ __device__ __forceinline__ void arriveEven(uint64_t* m) {
 #endif
 __device__ __forceinline__ float sigm(float g) { return 1.f / (1.f + __expf(-g)); }
 
-__global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];
   const int KCH = p.kch, NS = p.ns;
@@ -169,6 +172,9 @@ __global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params 
   }
 #endif
 }
+#else
+;
+#endif
 
 // where the pair transition takes this in place of the kernels built for one width (fused256.cuh's transitionUpK): 1.7 to 1.9 times
 // glu80::upK's speed at 192 to 512 channels, 200,000 rows to a million
@@ -222,7 +228,9 @@ struct TriParams {
 };
 __host__ __device__ constexpr uint32_t triSmem(int kch, int ns) { return (uint32_t)(kch + ns) * 16384 + 4096 + 512; }
 constexpr int TRI_NTHR = 320;     // (warps 0-3 the epilogue, 4-7 LN(x), 8 the loads, 9 the products)
-__global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__ TriParams p) {
+__global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__ TriParams p)
+#if LF_OWN(0)
+{
 #if LF_TC5A
   extern __shared__ __align__(1024) unsigned char sm[];
   const int KCH = p.kch, NS = p.ns;
@@ -457,6 +465,9 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
   }
 #endif
 }
+#else
+;
+#endif
 inline int triGroups(int C) { return C / 64 + (C + 255) / 256; }
 inline int triTiles(int np) { return (int)(((size_t)np * ((np + 31) / 32) + 7) / 8); }
 inline bool triUse(int n, int np, size_t cs, int C) {

@@ -21,6 +21,7 @@
 //
 // Bean spec: af3/src/bean/opm_had64_i8.bean
 #pragma once
+#include "kshard.h"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -89,7 +90,9 @@ __device__ __forceinline__ float opmStagedPeak(uint32_t uMax) {
 template <bool USE_HAD64>
 __global__ void __launch_bounds__(256)
 opmHad64Quant1PassK(const half* __restrict__ X, int8_t* __restrict__ Q,
-                    float* __restrict__ Sc, int S, int Sp, int M, int Mp) {
+                    float* __restrict__ Sc, int S, int Sp, int M, int Mp)
+#if LF_OWN(0)
+{
   extern __shared__ half smem[];
   const int tid = (int)threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
@@ -212,13 +215,18 @@ opmHad64Quant1PassK(const half* __restrict__ X, int8_t* __restrict__ Q,
     }
   }
 }
+#else
+;
+#endif
 
 // 2-pass coalesced quantizer for Sp > 1024 (constant 16 KB SMEM, handles ANY S up to 65536!).
 // Pass 1: Grid = (M / 16, (Sp + 511) / 512), 16 cols x up to 512 S-rows per CTA.
 template <bool USE_HAD64>
 __global__ void __launch_bounds__(256)
 opmHad64Pass1K(const half* __restrict__ X, half* __restrict__ H, uint32_t* __restrict__ uMaxArr,
-               int S, int Sp, int M) {
+               int S, int Sp, int M)
+#if LF_OWN(0)
+{
   __shared__ half smem[16 * 512];
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g8 = lane & 7, blk4 = lane >> 3;
@@ -313,10 +321,15 @@ opmHad64Pass1K(const half* __restrict__ X, half* __restrict__ H, uint32_t* __res
     if (lane == 0) atomicMax(uMaxArr + c0 + r, uMax);
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
-               int8_t* __restrict__ Q, float* __restrict__ Sc, int Sp, int M, int Mp) {
+               int8_t* __restrict__ Q, float* __restrict__ Sc, int Sp, int M, int Mp)
+#if LF_OWN(0)
+{
   const int r = (int)blockIdx.x;
   if (r >= Mp) return;
   const int n8 = Sp >> 3;
@@ -348,13 +361,18 @@ opmHad64Pass2K(const half* __restrict__ H, const uint32_t* __restrict__ uMaxArr,
     }
   }
 }
+#else
+;
+#endif
 
 // Vectorized int32 -> half rescale: P[r, c] = half(Pi32[r, c] * (SL[r] * down * SR[c]))
 // Supports 128-padded Pi32 stride Mp while writing exact unpadded M = n * O columns to P.
 __global__ void __launch_bounds__(256)
 opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
                      const float* __restrict__ SR, half* __restrict__ P,
-                     int rows, int M, int Mp, float down, unsigned* ovf = nullptr) {
+                     int rows, int M, int Mp, float down, unsigned* ovf = nullptr)
+#if LF_OWN(0)
+{
   const int r = (int)blockIdx.x;
   if (r >= rows) return;
   const float sl = SL[r] * down;
@@ -378,6 +396,9 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
   if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0) && !(threadIdx.x & 31))
     atomicExch(ovf, 1u);
 }
+#else
+;
+#endif
 
 #if LF_OPM_HAD64_SR4
 // Each sub-chunk has a multiple of 32 rows. Share the four right scales
@@ -385,7 +406,9 @@ opmRescaleI32ToHalfK(const int32_t* __restrict__ Pi32, const float* __restrict__
 __global__ void __launch_bounds__(256)
 opmRescale4RowsK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
                  const float* __restrict__ SR, half* __restrict__ P,
-                 int M, int Mp, float down, unsigned* ovf) {
+                 int M, int Mp, float down, unsigned* ovf)
+#if LF_OWN(0)
+{
   const int r = 4 * (int)blockIdx.x;
   const float4 l = reinterpret_cast<const float4*>(SL)[blockIdx.x];
   const float sl[4] = {l.x * down, l.y * down, l.z * down, l.w * down};
@@ -408,6 +431,9 @@ opmRescale4RowsK(const int32_t* __restrict__ Pi32, const float* __restrict__ SL,
   if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0) && !(threadIdx.x & 31))
     atomicExch(ovf, 1u);
 }
+#else
+;
+#endif
 #endif
 
 #endif  // LF_OPM_HAD64_I8 || LF_OPM_HAD64_STANDALONE

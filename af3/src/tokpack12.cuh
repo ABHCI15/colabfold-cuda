@@ -5,6 +5,7 @@
 // one wave. For the room (48 KB, two blocks an SM) K, V and the bias lie unpadded, and the bias has one stage, refilled behind a barrier
 // once the scores are seeded from it. The arithmetic is flashGridHalf's, in its order, on its 48-key tiles: the same bytes.
 // --define=LF_TOK_PACK12=0: off
+#include "kshard.h"
 #ifndef LF_TOK_PACK12
 #define LF_TOK_PACK12 1
 #endif
@@ -21,7 +22,9 @@ __device__ __forceinline__ int off(int row, int c8) { return row * 96 + ((c8 ^ (
 
 template <bool OUT8>
 __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
-    half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias) {
+    half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -203,6 +206,9 @@ __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ 
   }
 #endif
 }
+#else
+;
+#endif
 
 inline int blocksFor(int n, size_t units) { return (int)(((size_t)((n + 15) / 16) * units + WARPS - 1) / WARPS); }
 // taken where it needs fewer waves than flashGridHalf's four- and eight-warp blocks (tokWide12), all two an SM; a block spans two pairs at most from

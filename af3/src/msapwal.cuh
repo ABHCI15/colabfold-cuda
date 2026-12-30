@@ -11,6 +11,7 @@
 // weights' rows of each head and the rows' 64 channels by cp.async, the rows read by ldmatrix.trans), then the three
 // projections on the tensor cores out of shared memory, their weights read from the device in fragment order (pack).
 #pragma once
+#include "kshard.h"
 #ifndef LF_MSAPWAL_SM12
 #define LF_MSAPWAL_SM12 1   // RTX PRO 6000 trunk at 200 / 400 tokens: Chai-1 -16.0 / -8.6%, Boltz-2 -11.2 / -2.7%
 #endif
@@ -31,7 +32,9 @@ template <int D> struct Geo {
 };
 // W [K][Nw] f16 row-major -> a lane's B fragments of mma.m16n8k16 for the 8 columns from n0 and the 16 k from k0
 template <int D> __global__ void packK(const half* __restrict__ Wv, const half* __restrict__ Wg, const half* __restrict__ Wo,
-                                       uint2* __restrict__ Pv, uint2* __restrict__ Pg, uint2* __restrict__ Po) {
+                                       uint2* __restrict__ Pv, uint2* __restrict__ Pg, uint2* __restrict__ Po)
+#if LF_OWN(0)
+{
   using G = Geo<D>;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   auto frag = [](const half* W, int ld, int k0, int n) {
@@ -49,9 +52,14 @@ template <int D> __global__ void packK(const half* __restrict__ Wv, const half* 
     Po[e] = frag(Wo, CM, ks * 16 + (lane & 3) * 2, nt * 8 + (lane >> 2));
   }
 }
+#else
+;
+#endif
 template <int D, bool G_DIRECT = false>
 __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln, const half* __restrict__ w, const uint2* __restrict__ Pv,
-    const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask) {
+    const uint2* __restrict__ Pg, const uint2* __restrict__ Po, float* __restrict__ msa, int S, int n, int ldw, const float* __restrict__ mask)
+#if LF_OWN(1)
+{
   using G = Geo<D>;
   constexpr int LDG = G::LDG, WD = G::WD;
   constexpr size_t STAGE = G::STAGE;
@@ -222,6 +230,9 @@ __global__ void __launch_bounds__(HW * 32, 2) pwalK(const half* __restrict__ ln,
     }
   }
 }
+#else
+;
+#endif
 // whether this card, MSA width and head shape have the kernel: an Ampere-class card, eight heads over 64 channels, and heads
 // of 32 or wider (narrower, the sum on the rows is four or more times the products of the sum on the values)
 inline bool has(int Cm, int heads, int d, int n) {

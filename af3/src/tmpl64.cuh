@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -477,15 +478,22 @@ TMPL64_DEVI void runQkvgBiasFromFa(const uint32_t (&fa)[KS][4], uint8_t* sY0, ui
 // Weight packing kernels (original unpadded layouts -> resident 128B-friendly K-major)
 // ============================================================================
 // Pack [64, 64] (in, out) -> K-major [64 out][64 in]
-__global__ void packKMajor64K(const half* __restrict__ src, half* __restrict__ dst) {
+__global__ void packKMajor64K(const half* __restrict__ src, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 64 * 64) return;
   const int o = e >> 6, k = e & 63;
   dst[e] = src[k * 64 + o];
 }
+#else
+;
+#endif
 // Pack TriIn Wp[64, 128] + Wgate[64, 128] (interleaved 2c / 2c+1) -> K-major [256][64]:
 //   [0..63] = Wp even (a), [64..127] = Wg even (ga), [128..191] = Wp odd (b), [192..255] = Wg odd (gb)
-__global__ void packTriPg64K(const half* __restrict__ wp, const half* __restrict__ wg, half* __restrict__ dst) {
+__global__ void packTriPg64K(const half* __restrict__ wp, const half* __restrict__ wg, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
   const int n = e >> 6, k = e & 63;
@@ -493,9 +501,14 @@ __global__ void packTriPg64K(const half* __restrict__ wp, const half* __restrict
   const int col = 2 * c + (blk >> 1);
   dst[e] = (blk & 1) ? wg[k * 128 + col] : wp[k * 128 + col];
 }
+#else
+;
+#endif
 // Pack Q, K, V, G (Q, K, G are (out, in) [64, 64]; V is (in, out) [64, 64]) -> K-major [256][64]
 __global__ void packQkvg64K(const half* __restrict__ wq, const half* __restrict__ wk,
-                            const half* __restrict__ wv, const half* __restrict__ wg, half* __restrict__ dst) {
+                            const half* __restrict__ wv, const half* __restrict__ wg, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
   const int n = e >> 6, k = e & 63;
@@ -505,16 +518,26 @@ __global__ void packQkvg64K(const half* __restrict__ wq, const half* __restrict_
   else if (blk == 2) dst[e] = wv[k * 64 + o];
   else               dst[e] = wg[o * 64 + k];
 }
+#else
+;
+#endif
 // Pack pairBiasProjection [64, 4] (in, out) -> K-major [8][64] (rows 4..7 zero)
-__global__ void packBias64K(const half* __restrict__ wb, half* __restrict__ dst) {
+__global__ void packBias64K(const half* __restrict__ wb, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 8 * 64) return;
   const int h = e >> 6, k = e & 63;
   dst[e] = (h < 4) ? wb[k * 4 + h] : __float2half_rn(0.f);
 }
+#else
+;
+#endif
 // Pack transition1 [64, 256] (in, [a0..127 | b0..127]) -> K-major [256][64]:
 //   [0..63]=a[0..63], [64..127]=b[0..63], [128..191]=a[64..127], [192..255]=b[64..127]
-__global__ void packTransW1_64K(const half* __restrict__ w1, half* __restrict__ dst) {
+__global__ void packTransW1_64K(const half* __restrict__ w1, half* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 256 * 64) return;
   const int n = e >> 6, k = e & 63;
@@ -522,14 +545,22 @@ __global__ void packTransW1_64K(const half* __restrict__ w1, half* __restrict__ 
   const int col = (blk == 0) ? c : (blk == 1) ? (128 + c) : (blk == 2) ? (64 + c) : (192 + c);
   dst[e] = w1[k * 256 + col];
 }
+#else
+;
+#endif
 // Pack transition2 [128, 64] (in, out) -> two K-major BF16 slabs [2][64 out][64 k]:
 //   slab 0: k = 0..63, slab 1: k = 64..127 (BF16 matches m64n64k16.f32.bf16.bf16 -> overflow-free!)
-__global__ void packTransW2_64K(const half* __restrict__ w2, __nv_bfloat16* __restrict__ dst) {
+__global__ void packTransW2_64K(const half* __restrict__ w2, __nv_bfloat16* __restrict__ dst)
+#if LF_OWN(0)
+{
   const int e = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= 2 * 64 * 64) return;
   const int sl = e >> 12, rem = e & 4095, o = rem >> 6, k = rem & 63;
   dst[e] = __float2bfloat16(__half2float(w2[(sl * 64 + k) * 64 + o]));
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Proof Kernel #0: gin64K (standalone LN -> QKVG + bias, exact FP32 accum)
@@ -552,7 +583,9 @@ struct Gin64Lay {
 };
 
 template <int R, int NST, bool TR, bool SWAP>
-__global__ void __launch_bounds__(R * 128, 1) gin64K(const __grid_constant__ Gin64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) gin64K(const __grid_constant__ Gin64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = Gin64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -619,6 +652,9 @@ __global__ void __launch_bounds__(R * 128, 1) gin64K(const __grid_constant__ Gin
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Kernel #1: tin64K — TriOut (or standalone TriIn) LN -> a, b [64][Lp][Lp] bf16
@@ -643,7 +679,9 @@ struct Tin64Lay {
 };
 
 template <int R, int NST, bool TRANSPOSE>
-__global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = Tin64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -756,6 +794,9 @@ __global__ void __launch_bounds__(R * 128, 1) tin64K(const __grid_constant__ Tin
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Kernel #2: toutgTin64K — TriOut epilogue + residual + TriIn transposed a', b'
@@ -793,7 +834,9 @@ struct ToutgTin64Lay {
 };
 
 template <int R, int NST>
-__global__ void __launch_bounds__(R * 128, 1) toutgTin64K(const __grid_constant__ ToutgTin64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) toutgTin64K(const __grid_constant__ ToutgTin64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = ToutgTin64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -967,6 +1010,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutgTin64K(const __grid_constant_
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Kernel #3: toutGin64K — TriIn epilogue + residual + Row pairAttention1 QKVG + bias
@@ -1003,7 +1049,9 @@ struct ToutGin64Lay {
 };
 
 template <int R, int NST>
-__global__ void __launch_bounds__(R * 128, 1) toutGin64K(const __grid_constant__ ToutGin64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) toutGin64K(const __grid_constant__ ToutGin64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = ToutGin64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -1128,6 +1176,9 @@ __global__ void __launch_bounds__(R * 128, 1) toutGin64K(const __grid_constant__
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Kernel #4: goutgGin64K — Row pairAttention1 outProj + residual + Col pairAttention2 QKVG + bias
@@ -1162,7 +1213,9 @@ struct GoutgGin64Lay {
 };
 
 template <int R, int NST, bool SWAP>
-__global__ void __launch_bounds__(R * 128, 1) goutgGin64K(const __grid_constant__ GoutgGin64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) goutgGin64K(const __grid_constant__ GoutgGin64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = GoutgGin64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -1266,6 +1319,9 @@ __global__ void __launch_bounds__(R * 128, 1) goutgGin64K(const __grid_constant_
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Kernel #5: goutTrans64K — Col pairAttention2 outProj + residual + pairTransition (64->128->64 SwiGLU)
@@ -1298,7 +1354,9 @@ struct GoutTrans64Lay {
 };
 
 template <int R, int NST, bool TR_GATH>
-__global__ void __launch_bounds__(R * 128, 1) goutTrans64K(const __grid_constant__ GoutTrans64Params p) {
+__global__ void __launch_bounds__(R * 128, 1) goutTrans64K(const __grid_constant__ GoutTrans64Params p)
+#if LF_OWN(0)
+{
 #if LF_TMPL64
   using L = GoutTrans64Lay<R, NST>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -1463,6 +1521,9 @@ __global__ void __launch_bounds__(R * 128, 1) goutTrans64K(const __grid_constant
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 
 // ============================================================================
 // Host launchers (compiled when included inside af3/src with TMPL64_AF3_HOST)

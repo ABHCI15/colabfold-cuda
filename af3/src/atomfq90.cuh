@@ -8,6 +8,7 @@
 // between blocks is bf16, the conditioning f16 scales and bf16 shifts interleaved [q1][32] uint4; every product sums in f32.
 // Ported from opus-55-opt-h100 (5d1834fc, 28dfdfa2, 5635fa68; #774's rendezvous is Zhen Cao's, after Stanislav Moroz's audit).
 #pragma once
+#include "kshard.h"
 #include <map>
 
 namespace affn90 { namespace fq {
@@ -146,7 +147,9 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
 // then the start kernels' one-pass LayerNorm and the two conditioned rows, written straight into the tiles (and act to
 // memory, as the start kernel wrote it). The same expressions in the same order as the two kernels it replaces.
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
-__global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__ QkvStParams p) {
+__global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__ QkvStParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, FAST64 = true, S5 = true, G306B = true, ACT16_IN = false;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -569,11 +572,16 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // (UP: Boltz-2's conditioned transition; HAS_TR2: fuse Transition2 [128->128] into slice 0 of tm_up;
 //  FAST64: Hopper PDL + pre-PDL act/cond preload + REG_ACT + interleaved 2-pass LN + S5 sample-fastest 2.67x cond reuse)
 template <bool UP, bool HAS_TR2, bool FAST64 = false, bool S5 = false, bool G306B = false, bool COND16 = false, bool ACT16_IN = false, bool ACT16_OUT = false>
-__global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p) {
+__global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ LnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(!FAST64 || !UP, "atomFfn90LnK FAST64 requires !UP");
   static_assert(!S5 || FAST64, "atomFfn90LnK S5 requires FAST64");
@@ -1177,6 +1185,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // (fable #538) atomFfn90LnK<false, true, true, true, true, true, ACT16_IN, true> on the fold path (p.out == nullptr), followed on
 // the same 64 rows by the NEXT block's atomQkv90LnK<false, true, true, true, true, true>: the bf16 rows this kernel has just
@@ -1184,7 +1195,9 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 // WG1: gate then V). The Qkv weights ride the Ffn's staging ring: Q / gate / K / V at 80 / 112 / 144 / 176 KiB, asked for
 // as slots 1, 2, 3 are drained. Same arithmetic, the same rounding points and the same stores as the two kernels.
 template <bool ACT16_IN>
-__global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant__ LnQParams p) {
+__global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant__ LnQParams p)
+#if LF_OWN(0)
+{
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
 #if LF_TRI90
@@ -1928,6 +1941,9 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 struct Ln2Lay {
   static constexpr int O_S0 = SX_B, O_S1 = SX_B + STG_B;
@@ -1943,7 +1959,9 @@ static_assert(64 * 132 * 4 <= Ln2Lay::O_BARS && 2 * (Ln2Lay::SMEM + 1024) <= 233
 // and 24 KiB of weights a chunk where it has 48. Transition2's product, the residual, the LayerNorm and the epilogue are the
 // f16 form's. The slots keep their places (a chunk's up tile in the slot's first 16 KiB, its down tile at WUP_B).
 template <bool G306B, bool COND16, bool ACT16_IN, bool ACT16_OUT, bool E8 = false>
-__global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p) {
+__global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ LnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool S5 = true, FAST64 = true;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -2373,6 +2391,9 @@ __global__ void __launch_bounds__(256, 2) atomFfn90Ln2K(const __grid_constant__ 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 struct Q2Lay {
   static constexpr int O_XK = SX_B, O_WA = 2 * SX_B, O_WB = O_WA + WUP_B, O_S = O_WB + WUP_B;
@@ -2384,7 +2405,9 @@ static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory")
 
 // atomQkvSt90Ln2K (fable 12-21, #545b / #545c; gemini #588 COND16/ACT16_OUT/SKIP16/E8): atomQkvSt90LnK at two blocks an SM
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool OUT8 = false>
-__global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p) {
+__global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, ACT16_IN = false;
   constexpr bool S5 = !PRE_NORMED;
@@ -2717,6 +2740,9 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // (fable #538b) atomFfn90Ln2K<true, true, ACT16_IN, true, E8> on the fold path (p.out == nullptr), followed on the same 64
 // rows by the NEXT block's atomQkv90Ln2K<false, true, true, E8>: the bf16 rows this kernel has just stored are normed from
@@ -2726,7 +2752,9 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // (slot 0's down third + slot 1's head, free after chunk 3), warpgroup 0's output stage at 32 KiB. Two blocks an SM, 256
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
 template <bool ACT16_IN, bool E8, bool OUT8 = false>
-__global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p) {
+__global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p)
+#if LF_OWN(0)
+{
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
 #if LF_TRI90
@@ -3347,6 +3375,9 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // ---- launches: one block an SM while the tiles are one wave, two when they are more
 inline bool twoAnSm(int A) {

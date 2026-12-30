@@ -14,6 +14,7 @@
 // Zero runtime env vars, 0 B stack/spills across sm_75/80/86, CUDA-Graph safe, LDD_LIBCUDA=0.
 // Formal Bean spec: af3/src/bean/tri_had64_i8.bean.
 #pragma once
+#include "kshard.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -48,7 +49,9 @@ __device__ __forceinline__ uint32_t pack4_s8(float a, float b, float c, float d,
 // Propagates quiet NaN scale on any non-finite input element; outputs exact 0 on zero/tiny rows.
 __global__ void __launch_bounds__(128)
 quantOutHad64K(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
-               float* __restrict__ S, int totalRows, int np) {
+               float* __restrict__ S, int totalRows, int np)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __nv_bfloat16 smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -157,12 +160,17 @@ quantOutHad64K(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
   (void)X; (void)Q; (void)S; (void)totalRows; (void)np;
 #endif
 }
+#else
+;
+#endif
 
 // 1-pass fused transpose + Had64 (+ H_8 tail) quantizer for incoming (np <= 3072, smem = 8*np*2 B <= 48 KB).
 // Reads X[c, k, i0..i0+7] once via coalesced uint4 loads, transposes in SMEM, applies Had64 along k, writes Q_T[c, i, k].
 __global__ void __launch_bounds__(128)
 quantInHad64_1PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
-                    float* __restrict__ S, int C, int np) {
+                    float* __restrict__ S, int C, int np)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __nv_bfloat16 smem[];
   const int tid = threadIdx.x;
@@ -287,11 +295,16 @@ quantInHad64_1PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
   (void)X; (void)Q; (void)S; (void)C; (void)np;
 #endif
 }
+#else
+;
+#endif
 
 // 2-pass fused transpose + Had64 quantizer for very large incoming (3072 < np <= 6144, 4160 B static SMEM).
 __global__ void __launch_bounds__(128)
 quantInHad64_2PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
-                    float* __restrict__ S, int C, int np) {
+                    float* __restrict__ S, int C, int np)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __nv_bfloat16 sTile[32][65];
   const int tid = threadIdx.x;
@@ -441,12 +454,17 @@ quantInHad64_2PassK(const __nv_bfloat16* __restrict__ X, int8_t* __restrict__ Q,
   (void)X; (void)Q; (void)S; (void)C; (void)np;
 #endif
 }
+#else
+;
+#endif
 
 // Vectorized int32 -> bf16 rescale: Out[c, i, j] = bf16(Y[c, i, j] * (SA[c, i] * alpha * SB[c, j])).
 __global__ void __launch_bounds__(128)
 rescaleI32Bf16K(const int32_t* __restrict__ Y, const float* __restrict__ SA,
                 const float* __restrict__ SB, __nv_bfloat16* __restrict__ Out,
-                int np, float alpha) {
+                int np, float alpha)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int row = blockIdx.x;
   const int c = row / np;
@@ -469,6 +487,9 @@ rescaleI32Bf16K(const int32_t* __restrict__ Y, const float* __restrict__ SA,
   (void)Y; (void)SA; (void)SB; (void)Out; (void)np; (void)alpha;
 #endif
 }
+#else
+;
+#endif
 
 inline bool eligible(int cc, int np, size_t cs, int C) {
   return cc >= 80 && cc < 89 && np >= 576 && np <= 6144 && (np & 7) == 0 && cs == (size_t)np * np && C > 0;

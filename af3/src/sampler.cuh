@@ -1,6 +1,7 @@
 // AF3's EDM sampler around the denoiser, and the PDB the fold writes.
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
+#include "kshard.h"
 #include "confidence_output.cuh"
 #include "../../cpp/featurise/run_flags.h"
 #ifndef LF_SAMPLER_OPTIONS_ONLY
@@ -26,13 +27,20 @@
 #include <unistd.h>
 
 #include "sampler_shared.cuh"
-__global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float scale, size_t total) {
+__global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float scale, size_t total)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < total) x[i] = scale * gaussian(seeds[i / n3], 0, i % n3);
 }
+#else
+;
+#endif
 // one block of 1024 a sample (256 left a 1044-token fold's 25k atoms at 85 us a step), a fixed
 // reduction order so the centre is the same every run
-__global__ void __launch_bounds__(1024) centroidK(const float* x, const float* mask, size_t atoms, float* c) {
+__global__ void __launch_bounds__(1024) centroidK(const float* x, const float* mask, size_t atoms, float* c)
+#if LF_OWN(0)
+{
   __shared__ float s[4][32];
   const float* xs = x + (size_t)blockIdx.x * atoms * 3;         // one block a sample
   float a[4] = {0, 0, 0, 0};
@@ -54,12 +62,17 @@ __global__ void __launch_bounds__(1024) centroidK(const float* x, const float* m
     if (lane < 3) c[blockIdx.x * 3 + lane] = (lane == 0 ? a[0] : lane == 1 ? a[1] : a[2]) / (a[3] + 1e-6f);
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict__ x, float* __restrict__ noisy,
                                                               const float* __restrict__ mask, float* __restrict__ c,
                                                               const float* __restrict__ rot, const uint64_t* __restrict__ seeds,
                                                               uint32_t step, float injected, size_t atoms,
                                                               float* __restrict__ noisyKeep = nullptr,
-                                                              const float* __restrict__ denoised = nullptr, float scale = 0.f) {
+                                                              const float* __restrict__ denoised = nullptr, float scale = 0.f)
+#if LF_OWN(0)
+{
   __shared__ float s[4][32];
   __shared__ float ck[3];
   size_t k = blockIdx.x;
@@ -132,10 +145,15 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
     if (nk) { nk[i * 3] = nv0; nk[i * 3 + 1] = nv1; nk[i * 3 + 2] = nv2; }
   }
 }
+#else
+;
+#endif
 // The same step as two launches, for a sample of many atoms (the kernel above is ONE block a sample: 8,000 atoms' Gaussians on 1,024
 // threads): the centroid by that block's reduction (the same sums in the same order: the same bits), then the augmentation and the
 // noise an atom a thread over as many blocks as the atoms ask for.
-__global__ void __launch_bounds__(1024) centroidStepK(const float* __restrict__ x, const float* __restrict__ mask, float* __restrict__ c, size_t atoms) {
+__global__ void __launch_bounds__(1024) centroidStepK(const float* __restrict__ x, const float* __restrict__ mask, float* __restrict__ c, size_t atoms)
+#if LF_OWN(0)
+{
   __shared__ float s[4][32];
   size_t k = blockIdx.x;
   const float* xs = x + k * atoms * 3;
@@ -169,10 +187,15 @@ __global__ void __launch_bounds__(1024) centroidStepK(const float* __restrict__ 
     }
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(256) augmentNoiseK(float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
                                                      const float* __restrict__ c, const float* __restrict__ rot,
                                                      const uint64_t* __restrict__ seeds, uint32_t step, float injected, size_t atoms,
-                                                     float* __restrict__ noisyKeep = nullptr) {
+                                                     float* __restrict__ noisyKeep = nullptr)
+#if LF_OWN(0)
+{
   const size_t k = blockIdx.y;
   float* xs = x + k * atoms * 3;
   float* ns = noisy + k * atoms * 3;
@@ -207,6 +230,9 @@ __global__ void __launch_bounds__(256) augmentNoiseK(float* __restrict__ x, floa
     if (nk) { nk[i * 3] = nv0; nk[i * 3 + 1] = nv1; nk[i * 3 + 2] = nv2; }
   }
 }
+#else
+;
+#endif
 inline void centroidAugmentNoise(float* x, float* noisy, const float* mask, float* c, const float* rot, const uint64_t* seeds,
                                  int ns, uint32_t step, float injected, size_t atoms, float* noisyKeep = nullptr) {
   // (a GH200, the diffusion's 200 steps: 211.6 -> 210.7 ms at 256 tokens / ~2,000 atoms, 285.4 -> 281.5 at 512, 439.5 -> 431.7 at
@@ -216,10 +242,15 @@ inline void centroidAugmentNoise(float* x, float* noisy, const float* mask, floa
     augmentNoiseK<<<dim3((unsigned)((atoms + 255) / 256), ns), 256, 0, STREAM>>>(x, noisy, mask, c, rot, seeds, step, injected, atoms, noisyKeep);
   } else centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(x, noisy, mask, c, rot, seeds, step, injected, atoms, noisyKeep);
 }
-__global__ void eulerK(float* x, const float* noisy, const float* denoised, float scale, size_t n3) {
+__global__ void eulerK(float* x, const float* noisy, const float* denoised, float scale, size_t n3)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] = noisy[i] + scale * (noisy[i] - denoised[i]);
 }
+#else
+;
+#endif
 #ifndef LF_DIFF_LOW16_LOOP
 #define LF_DIFF_LOW16_LOOP 0
 #endif
@@ -236,7 +267,9 @@ eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const
 #else
                    unsigned long long condH
 #endif
-) {
+)
+#if LF_OWN(0)
+{
   __shared__ float s[4][32];
   const int sIdx = WITH_COND ? *dStepIdx : 0;
   const float scale = WITH_COND ? stepTab[sIdx].coef : fixedCoef;
@@ -291,6 +324,9 @@ eulerCentroidStepK(float* __restrict__ x, const float* __restrict__ noisy, const
     }
   }
 }
+#else
+;
+#endif
 // Multi-CTA-per-sample PDL kernel fusing maskLnProject3K + convertK + denoiseOutK + eulerCentroidStepK (AF3_DIFF_BND=1):
 // 128 dense atom slots/CTA, 256 threads (8 warps):
 //   - Pre-PDL: loads step-invariant lnScale/lnOffset/Wp + compacts active (q2tMask!=0) slots in SMEM (~42/128 active).
@@ -312,7 +348,9 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
 #else
                  unsigned long long condH
 #endif
-) {
+)
+#if LF_OWN(0)
+{
   __shared__ uint8_t sActSlot[128];
   __shared__ int sActQi[128];
   __shared__ float sU[128][3];
@@ -492,6 +530,9 @@ eulerMaskLnStepK(float* __restrict__ x, const float* __restrict__ noisy,
     }
   }
 }
+#else
+;
+#endif
 
 // Single-CTA-per-sample fused convertK + denoiseOutK + eulerCentroidStepK (AF3_STEP_FUSE=1):
 // replaces 3 serial kernels (convertK + denoiseOutK + eulerCentroidStepK) with ns CTAs x 1024 threads,
@@ -509,7 +550,9 @@ eulerConvertDenoiseStepK(float* __restrict__ x, const float* __restrict__ noisy,
 #else
                          unsigned long long condH
 #endif
-) {
+)
+#if LF_OWN(0)
+{
   __shared__ float s[4][32];
   const int sIdx = *dStepIdx;
   const float scale = stepTab[sIdx].coef;
@@ -575,6 +618,9 @@ eulerConvertDenoiseStepK(float* __restrict__ x, const float* __restrict__ noisy,
     }
   }
 }
+#else
+;
+#endif
 // Fused augmentNoiseK + stepPreCopyK (+ optional scalePositionsK) reading the current step index from device memory.
 __global__ void __launch_bounds__(256)
 augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, const float* __restrict__ mask,
@@ -587,7 +633,9 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
                        float4* __restrict__ dstSnProj, const float4* __restrict__ preSnProjBase, size_t nSnProj4,
                        unsigned long long stepOffN, unsigned long long stepOffR,
                        float* __restrict__ scaled = nullptr, const float* __restrict__ predMask = nullptr,
-                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0, int preSlot = -1) {
+                       const float4* __restrict__ partial = nullptr, unsigned ctasPerSample = 0, int preSlot = -1)
+#if LF_OWN(0)
+{
   PDL_WAIT();   // (in a body of several steps this kernel follows the step before's last kernel, which writes the step index)
   const int s = dStepIdx[0];
   if (partial && blockIdx.x == 0 && threadIdx.x == 0) dStepIdx[2] = s;
@@ -662,11 +710,16 @@ augmentAndPreCopyStepK(const float* __restrict__ x, float* __restrict__ noisy, c
     scPtr[i * 3 + 2] = n2 * am * inS;
   }
 }
+#else
+;
+#endif
 // the multistep update: the previous prediction moved into this step's frame (the rotation and shift augmentNoiseK
 // gave x, about x's centroid), extrapolated with this one, x' = noisy + scale (noisy - D) for
 // D = (1 + w) d - w previous; then this prediction kept as the next step's previous
 __global__ void multistepK(float* x, const float* noisy, const float* denoised, float* previous, const float* mask,
-                           const float* c, const float* rot, float scale, float w, size_t atoms, size_t total) {
+                           const float* c, const float* rot, float scale, float w, size_t atoms, size_t total)
+#if LF_OWN(0)
+{
   size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= total) return;
   size_t k = a / atoms; const float* r = rot + k * 12; const float* ck = c + k * 3;
@@ -679,30 +732,53 @@ __global__ void multistepK(float* x, const float* noisy, const float* denoised, 
     previous[a * 3 + d] = now;
   }
 }
+#else
+;
+#endif
 // x' = noisy + dt g1 (g1 = (noisy - D1) / tHat, kept), and the second call's input is x'
-__global__ void chaiEulerK(float* x, float* g1, const float* noisy, const float* d1, float tHat, float dt, size_t n3) {
+__global__ void chaiEulerK(float* x, float* g1, const float* noisy, const float* d1, float tHat, float dt, size_t n3)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n3) return;
   float g = (noisy[i] - d1[i]) / tHat;
   g1[i] = g; x[i] = noisy[i] + dt * g;
 }
+#else
+;
+#endif
 // x += dt ((x - D2) / level + g1) / 2 - the averaged correction ADDED to the Euler-updated point
-__global__ void chaiCorrectK(float* x, const float* d2, const float* g1, float level, float dt, size_t n3) {
+__global__ void chaiCorrectK(float* x, const float* d2, const float* g1, float level, float dt, size_t n3)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] += dt * ((x[i] - d2[i]) / level + g1[i]) * 0.5f;
 }
+#else
+;
+#endif
 // the exponential Heun step (chai-1's --chai-second-order on its default update): x' = noisy + (r - 1) (noisy - D1) - a point
 // at the step's own level, where the second call evaluates it (S 1, as chai-lab's first stage is plain Euler) - D1 kept, and
 // after the second call x = noisy + c (noisy - (D1 + D2) / 2), c = r^S - 1: with D2 = D1 the one-call exponential step
-__global__ void expHeun1K(float* x, float* keep, const float* noisy, const float* d1, float c, size_t n3) {
+__global__ void expHeun1K(float* x, float* keep, const float* noisy, const float* d1, float c, size_t n3)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n3) return;
   keep[i] = d1[i]; x[i] = noisy[i] + c * (noisy[i] - d1[i]);
 }
-__global__ void expHeun2K(float* x, const float* noisy, const float* d1, const float* d2, float c, size_t n3) {
+#else
+;
+#endif
+__global__ void expHeun2K(float* x, const float* noisy, const float* d1, const float* d2, float c, size_t n3)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n3) x[i] = noisy[i] + c * (noisy[i] - 0.5f * (d1[i] + d2[i]));
 }
+#else
+;
+#endif
 // chai-1's sampler (af3-any-model diffusion_head.py, chai1.py's): its schedule (sigma_max 80, rho 7, sigma_min 4e-4)
 // at the N MIDPOINTS t = (2k + 1) / 2N; per transition the augmentation, churn min(80 / N, sqrt 2 - 1) only
 // where 4e-4 <= sigma_prev <= 80 (the scaled sigma against chai's raw thresholds - the weights were sampled so),

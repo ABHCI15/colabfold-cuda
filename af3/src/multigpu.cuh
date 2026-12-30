@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 // One fold across several GPUs: one PROCESS a GPU (a rank), each with the port's single-device state as it is -
 // weights, scratch, streams, cuBLAS plans - and the pair split by rows between them. Ranks share buffers through CUDA
 // IPC (cudaIpcGetMemHandle; a peer's buffer is copied with cudaMemcpyAsync, which takes NVLink or PCIe peer-to-peer
@@ -393,7 +394,9 @@ inline void release(const std::vector<std::string>& prefixes, ReleaseMode mode =
 // The generation is counted ON THE DEVICE (gen, this rank's own), so a fence captured in a CUDA graph is a new fence at
 // every replay - every rank replays the same sequence, so their counts stay together.
 struct DevFlags { int* peer[MAX_RANKS]; int* gen; int world, rank; const volatile int* abort; };
-__global__ void arriveAndWaitK(DevFlags f) {
+__global__ void arriveAndWaitK(DevFlags f)
+#if LF_OWN(0)
+{
   const int t = threadIdx.x;
   __shared__ int gs;
   if (t == 0) gs = *f.gen + 1;
@@ -410,6 +413,9 @@ __global__ void arriveAndWaitK(DevFlags f) {
   if (t == 0) *f.gen = gen;
   __threadfence_system();
 }
+#else
+;
+#endif
 inline DevFlags devFlags() {
   static LF_TLS DevFlags f{};
   static LF_TLS bool made = false;
@@ -446,12 +452,17 @@ inline void hostFence() {
 // peer copy too - ran at a thirtieth of writing it (sharded.cuh's triangle). The fence before and after: every part
 // written, and no rank rewrites its part while another still reads it.
 struct PushPeers { uint4* p[MAX_RANKS]; int world, rank; };
-__global__ void pushPartK(PushPeers pp, size_t off16, size_t n16) {
+__global__ void pushPartK(PushPeers pp, size_t off16, size_t n16)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n16 * (pp.world - 1)) return;
   const size_t at = off16 + t % n16;
   pp.p[(pp.rank + 1 + (int)(t / n16)) % pp.world][at] = pp.p[pp.rank][at];
 }
+#else
+;
+#endif
 inline void allGather(const Shared& s, size_t off, size_t bytes) {
   if (off % 16 || bytes % 16) { fprintf(stderr, "mg::allGather: a part of %zu bytes at %zu, not on 16 bytes\n", bytes, off); lfExit(1); }
   fence();

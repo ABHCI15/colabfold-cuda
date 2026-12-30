@@ -18,6 +18,7 @@
 //
 // Bean spec: af3/src/bean/triin128_i8.bean
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -178,7 +179,9 @@ __device__ __forceinline__ void ti128_wht64_warp4(float (&v)[4], int lane) {
 // Separates zero/tiny (uMax <= 0x0d800000u -> wScale=0.f) from non-finite (uMax >= 0x7f800000u -> qNaN).
 template <bool USE_HAD64>
 __global__ void packTriIn128I8K(const half* __restrict__ Wp, const half* __restrict__ Wgate,
-                                const half* __restrict__ Wgl, uint8_t* __restrict__ out) {
+                                const half* __restrict__ Wgl, uint8_t* __restrict__ out)
+#if LF_OWN(0)
+{
   const int bidx = (int)blockIdx.x;  // 0 .. 639
   const int k    = (int)threadIdx.x; // 0 .. 127
   const int t = bidx >> 6, cl = bidx & 63;
@@ -231,6 +234,9 @@ __global__ void packTriIn128I8K(const half* __restrict__ Wp, const half* __restr
     wScale[bidx] = nonFinite ? ti128_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
   }
 }
+#else
+;
+#endif
 
 // 23.5 KB SMEM double-buffered BN=64 IMMA kernel (128 threads = 4 warps, 4 CTAs/SM = 16 warps/SM on sm_86)
 template <class PT, bool USE_HAD64>
@@ -239,7 +245,9 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
                   const float* __restrict__ sc, const float* __restrict__ of,
                   const uint8_t* __restrict__ packedW,
                   __nv_bfloat16* __restrict__ a, __nv_bfloat16* __restrict__ b,
-                  half* __restrict__ t2, int n, int np, size_t cs, int liveAb64) {
+                  half* __restrict__ t2, int n, int np, size_t cs, int liveAb64)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   constexpr size_t EPI_BASE = 16384;
   constexpr size_t META_BASE = 16384 + 6144;
@@ -485,6 +493,9 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #endif  // LF_TRIIN128_I8 || LF_TRIIN128_STANDALONE
 

@@ -6,6 +6,7 @@
 // In-place (p == x) holds because each 64-row block is stored only after all k tiles of those rows of x have been read.
 // Compile with -DLF_CTR16_PP=0 to fall back to tc16::contractRK.
 #pragma once
+#include "kshard.h"
 #include "tc8_90.cuh"
 
 #ifndef LF_CTR16_PP
@@ -185,7 +186,9 @@ CTRPP_DEVI void consumer(const Params& p, uint8_t* smem, int w, int wiw, int g, 
 }
 #endif
 
-__global__ void __launch_bounds__(384, 1) contractPPK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(384, 1) contractPPK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_TC8
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + OFF_BAR);
@@ -244,6 +247,9 @@ __global__ void __launch_bounds__(384, 1) contractPPK(const __grid_constant__ Pa
   consumer(p, smem, wg, wiw, lane >> 2, lane & 3, lead);
 #endif
 }
+#else
+;
+#endif
 
 inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                      const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {

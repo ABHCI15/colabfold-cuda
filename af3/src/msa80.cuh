@@ -10,6 +10,7 @@
 //      optional msaatt.ln when lnBlocked).
 // All sm_80+ PTX (cp.async, ldmatrix, mma.sync) is guarded for sm_75 (T4) portability; compile-time opt-out: -DLF_MSA80=0.
 #pragma once
+#include "kshard.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #ifndef __CUDACC_RTC__
@@ -54,7 +55,9 @@ constexpr size_t OPM_STAGE_HALVES = (size_t)OPM_BM * OPM_BK + (size_t)OPM_BK * O
 constexpr size_t OPM_OUT_SMEM = (size_t)OPM_STAGES * OPM_STAGE_HALVES * 2;              // 49,152 B (48 KB)
 
 // Pack outputW [1024][C] row-major into Wt [Groups][1024][128] (zero-padded for col >= C on C = 320, 448)
-__global__ void packOpmWOutK(const half* __restrict__ W, int C, half* __restrict__ Wt) {
+__global__ void packOpmWOutK(const half* __restrict__ W, int C, half* __restrict__ Wt)
+#if LF_OWN(0)
+{
   const int groups = (C + 127) >> 7;
   const size_t total = (size_t)groups * 1024 * 128;
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -66,6 +69,9 @@ __global__ void packOpmWOutK(const half* __restrict__ W, int C, half* __restrict
   const int col = (g << 7) + cl;
   Wt[e] = (col < C) ? W[(size_t)k * C + col] : __float2half(0.f);
 }
+#else
+;
+#endif
 
 // PT: __nv_bfloat16, __half, or float (pair storage); C in {128, 256, 320, 384, 448, 512}; AFTER: opmBiasAfterNorm
 template <class PT, int C, bool AFTER>
@@ -76,7 +82,9 @@ opmOut80K(const half* __restrict__ P, OpmWeight Wt, const float* __restrict__ bi
 opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* __restrict__ bias,
 #endif
           const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
-          int i0, int bi, int n, float up) {
+          int i0, int bi, int n, float up)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int GROUPS = (C + 127) / 128;
   const int grp = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % GROUPS);
@@ -262,6 +270,9 @@ opmOut80K(const half* __restrict__ P, const half* __restrict__ Wt, const float* 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 
 #if defined(LF_OPM_HAD64_I8) && LF_OPM_HAD64_I8 && defined(LF_OPM_HAD64_FUSED_OUT) && LF_OPM_HAD64_FUSED_OUT
@@ -276,7 +287,9 @@ __global__ void __launch_bounds__(256, 2)
 opmOutI32_80K(const int32_t* __restrict__ Pi32, const float* __restrict__ SL, const float* __restrict__ SR,
               const half* __restrict__ Wt, const float* __restrict__ bias,
               const float* __restrict__ norm, float* __restrict__ pair, float* __restrict__ keep,
-              int i0, int bi, int n, int Mp, float down, float up, unsigned* __restrict__ ovf) {
+              int i0, int bi, int n, int Mp, float down, float up, unsigned* __restrict__ ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int GROUPS = (C + 127) / 128;
   const int grp = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % GROUPS);
@@ -487,6 +500,9 @@ opmOutI32_80K(const int32_t* __restrict__ Pi32, const float* __restrict__ SL, co
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // =================================================================================================
@@ -504,7 +520,9 @@ __global__ void __launch_bounds__(128, CM == 128 ? 4 : 2)
 opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO,
            half* __restrict__ lnAtt, const float* __restrict__ attS, const float* __restrict__ attO,
            const half* __restrict__ wl, const half* __restrict__ wr, const float* __restrict__ mask,
-           half* __restrict__ L, half* __restrict__ Rr, size_t rows) {
+           half* __restrict__ L, half* __restrict__ Rr, size_t rows)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert(CM == 128 || CM == 192, "opmInWideK supports CM = 128 or 192");
   constexpr int O = 32, NC = 64, R = OPM_IN_R;
@@ -675,6 +693,9 @@ opmInWideK(const float* __restrict__ msa, const float* __restrict__ lnS, const f
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // 3. msaAtt128: Fused MPWA front end & back end for Protenix-2 (CM = 128, heads = 8, D = 32, Wd = 256)
@@ -691,7 +712,9 @@ constexpr size_t SMEM_OUT128 = 65536;  // 2 * (sO 8KB + sG 8KB) + 2 * sW(64x128 
 
 __global__ void __launch_bounds__(128, 2)
 vgToHeads128K(const half* __restrict__ ln, const half* __restrict__ Wv, const half* __restrict__ Wg,
-              half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw) {
+              half* __restrict__ vh, half* __restrict__ gate, int sc, int n, int ldw)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BT = 4, R = ATT128_R, CM = ATT128_CM, D = ATT128_D, WD = ATT128_WD, HL = 2;
   constexpr int LDA = ATT128_LDA, LDB = ATT128_LDB;
@@ -821,6 +844,9 @@ vgToHeads128K(const half* __restrict__ ln, const half* __restrict__ Wv, const ha
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Fused back end for CM = 128, heads = 8, D = 32, Wd = 256:
 //   msa[s][i][0..127] += (oh[h][i][s][e] * sigmoid(gate[s][i][h*32+e])) @ Wout[256][128]
@@ -828,7 +854,9 @@ vgToHeads128K(const half* __restrict__ ln, const half* __restrict__ Wv, const ha
 // Epilogue reuses the current stage's 32 KB (16 KB per col-half) for coalesced float4 RMW into msa.
 __global__ void __launch_bounds__(256, 2)
 fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
-                 const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n) {
+                 const half* __restrict__ Wout, float* __restrict__ msa, int sc, int n)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BT = 4, R = ATT128_R, CM = ATT128_CM, D = ATT128_D, WD = ATT128_WD, KC = 4;
   constexpr size_t STAGE_BYTES = 32768;  // sO (8 KB) + sG (8 KB) + sW (16 KB)
@@ -980,6 +1008,9 @@ fromHeadsOut128K(const half* __restrict__ oh, const half* __restrict__ gate,
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // =================================================================================================
 // Host Launchers (compiled only when integrated in af3; standalone verifier defines LF_MSA80_DEVICE_ONLY)

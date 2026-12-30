@@ -8,6 +8,7 @@
 //                             scale*log2e, the bias log2e).
 //   flashGridF32<D>           the precise path: one thread a query, f32 throughout.
 #pragma once
+#include "kshard.h"
 #include "common.cuh"
 #include "vsmooth_sm89.h"
 #include "vsmooth_sm100.h"
@@ -497,7 +498,9 @@ template <int D, int WARPS, bool MASKED = true, int BK = FA_BK, bool REG = false
 __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0,
-    int qlo = 0, int qhi = 0, int biasRows = 0) {
+    int qlo = 0, int qhi = 0, int biasRows = 0)
+#if LF_OWN(4)
+{
   // [qlo, qhi): the queries this launch computes (qhi 0: all n) - several GPUs, each its own query rows; biasRows: the
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
@@ -1008,6 +1011,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     }
   }
 }
+#else
+;
+#endif
 
 // The same attention for few blocks (a token transformer: one row, 16 heads, a few hundred
 // tokens - 80 blocks of 64 queries on 108 SMs). A block is 16 queries and KS warps, each warp
@@ -1020,7 +1026,9 @@ template <int D> __host__ __device__ constexpr size_t fsStage() {
 template <int D, int KS, bool MASKED = true>
 __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSplitHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
-    const float* qBias) {
+    const float* qBias)
+#if LF_OWN(2)
+{
   constexpr int BK = FS_BK, LDK = D + 8, LDB = BK + 8, LDO = D + 4;
   constexpr size_t STAGE = fsStage<D>();
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1446,6 +1454,9 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         __floats2half2_rn(O0 * invL * sigm(gv.x), O1 * invL * sigm(gv.y));
   }
 }
+#else
+;
+#endif
 template <int D, int KS>
 void flashSplitHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
@@ -1466,7 +1477,9 @@ void flashSplitHalfAt(const half* qkvg, const half* bias, int stride, const floa
 // The precise path: one thread a query row, f32 throughout, key tiles of 64 in shared memory.
 template <int D>
 __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __restrict__ bias, int biasStride,
-                             const float* __restrict__ mask, float* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale) {
+                             const float* __restrict__ mask, float* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale)
+#if LF_OWN(5)
+{
   constexpr int BQ = 64, BK = 64;
   __shared__ float Ks[BK][D + 1], Vs[BK][D + 1], Ms[BK];
   size_t b = blockIdx.y; int h = (int)(b % heads); size_t rl = b / heads, r = r0 + rl;
@@ -1506,10 +1519,15 @@ __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __rest
     for (int e = 0; e < D; ++e) op[e] = o[e] / l * (1.f / (1.f + expf(-gp[e])));
   }
 }
+#else
+;
+#endif
 
 __global__ void flashGridF32Generic(const float* __restrict__ qkvg, const float* __restrict__ bias, int biasStride,
                                     const float* __restrict__ mask, float* __restrict__ out, int n, int heads, int D,
-                                    size_t r0, bool tr, float scale) {
+                                    size_t r0, bool tr, float scale)
+#if LF_OWN(0)
+{
   size_t b = blockIdx.y; int h = (int)(b % heads); size_t rl = b / heads, r = r0 + rl;
   const int Wd = heads * D, W4 = 4 * Wd;
   const float* base = qkvg + rl * (size_t)n * W4 + h * D;
@@ -1535,6 +1553,9 @@ __global__ void flashGridF32Generic(const float* __restrict__ qkvg, const float*
   const float* gp = qi + 3 * Wd;
   for (int e = 0; e < D; ++e) op[e] = op[e] / l * (1.f / (1.f + expf(-gp[e])));
 }
+#else
+;
+#endif
 
 // TWO query tiles a warp (32 rows, BQ = 32 x WARPS), f16 scores, unmasked, dense rows, cp.async double-buffered:
 // every K and V fragment a warp loads from shared memory feeds both tiles' MMAs. With heads 32 wide the one-tile
@@ -1616,7 +1637,9 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, boo
           >
 __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, BK, MT, RR, ONE, A16>()) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
-    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(5)
+{
 #if LF_GRID48_FIXED80
   if constexpr (GRID48) {
     static_assert(D == 32 && BK == 48 && WARPS == 2 && RR == 2 && MT == 2 && !NB && !ONE && SPEC && A16);
@@ -2296,6 +2319,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
     }
   }
 }
+#else
+;
+#endif
 // the unmasked, dense 32-wide grid attention through flashGrid2R (4 warps, 48-key tiles): --bench-grid on the
 // A100 0.884 -> 0.753 ms at 500 tokens, 6.34 -> 5.02 at 1000 (80.7 -> 102 TFLOP/s), output relRMS 3.9e-4 from
 // the f32-score kernel's. Three or four tiles a warp spill (0.95-1.0 ms at 500); eight warps of one tile with
@@ -2348,7 +2374,9 @@ template <class OT = __nv_bfloat16>
 __global__ void __launch_bounds__(128, fitBlocks(3, 49152))
 flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
-    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(3)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;
   constexpr size_t STAGE = (size_t)RR * 2 * BK * LDK * 2 + (size_t)BQ * LDB * 2;
@@ -2646,10 +2674,13 @@ flashGrid2R64K(const half* __restrict__ qkvg, const half* __restrict__ bias,
   __trap();
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(32) fg2r64Sm80PlusProbeK() {}
 #else
-__global__ void fg2r64Sm80PlusProbeK() {}
+;
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__global__ void __launch_bounds__(32) fg2r64Sm80PlusProbeK() LF_PROBE
+#else
+__global__ void fg2r64Sm80PlusProbeK() LF_PROBE
 #endif
 template <class OT>
 inline bool fg2r64Ready(int bytes) {
@@ -2753,7 +2784,9 @@ template <class OT = __nv_bfloat16>
 __global__ void __launch_bounds__(128, 4)
 flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
-    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;
   constexpr size_t KV_STAGE = (size_t)RR * 2 * BK * LDK * 2;
@@ -3061,10 +3094,13 @@ flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
   __trap();
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
-__global__ void __launch_bounds__(32) fg2r64_40kSm80ProbeK() {}
 #else
-__global__ void fg2r64_40kSm80ProbeK() {}
+;
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ void __launch_bounds__(32) fg2r64_40kSm80ProbeK() LF_PROBE
+#else
+__global__ void fg2r64_40kSm80ProbeK() LF_PROBE
 #endif
 template <class OT>
 inline bool fg2r64_40kReady(int bytes) {
@@ -3391,7 +3427,9 @@ __device__ __forceinline__ uint32_t e4m3x2(uint32_t h) {    // two f16 -> two e4
 #endif
 // Vt8 [row][W][NK] from V8 [row][pos][W] (both e4m3): a block a 64-key group of one row, the group staged transposed
 // (rows of 65 bytes: a lane's sixteen dims land in eight banks) in that permuted order (above), padding zero
-__global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, uint8_t* __restrict__ Vt8, int n, int NK, int W) {
+__global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, uint8_t* __restrict__ Vt8, int n, int NK, int W)
+#if LF_OWN(0)
+{
   constexpr int LD = 65;
   extern __shared__ __align__(16) unsigned char vs[];             // [W][LD]
   const size_t r = blockIdx.y; const int k0 = blockIdx.x * 64, W16 = W / 16;
@@ -3417,8 +3455,13 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
     *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
   }
 }
+#else
+;
+#endif
 // K8 and V8 (e4m3, [pair][W]) out of a projection's f16 q, k, v, gate ([pair][4W]): the wide pair's, whose projection is cuBLAS's
-__global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8, uint8_t* __restrict__ V8, size_t pairs, int W) {
+__global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8, uint8_t* __restrict__ V8, size_t pairs, int W)
+#if LF_OWN(0)
+{
 #if LF_FP8_DEVICE
   const size_t u = (size_t)blockIdx.x * blockDim.x + threadIdx.x; const int W8 = W / 8;      // (eight channels a thread, K and V)
   if (u >= pairs * W8) return;
@@ -3429,6 +3472,9 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
   *reinterpret_cast<uint2*>(V8 + p * W + c) = make_uint2(e4m3x2(v.x) | e4m3x2(v.y) << 16, e4m3x2(v.z) | e4m3x2(v.w) << 16);
 #endif
 }
+#else
+;
+#endif
 // On small Ada GPUs the non-SPEC 4x1 path also runs in --approx. Four prepacked heads fit
 // 32-bit offsets below 1024 tokens. Make the head the low two bits of blockIdx.y so this
 // form has no runtime division, and reuse the sm_120 copy schedule and final tile.
@@ -3965,7 +4011,9 @@ __global__ void __launch_bounds__(384, 2) flash8Small89(const half* __restrict__
 #if LF_VSMOOTH_SM89
     , const float* __restrict__ vCorr = nullptr
 #endif
-    ) {
+    )
+#if LF_OWN(0)
+{
 #if F8_SMALL_DEVICE
   auto at = [](int rg, int& h, unsigned& qt, unsigned& rl) {
     h = blockIdx.y & 3; qt = blockIdx.x; rl = (blockIdx.y >> 2) * 3 + rg;
@@ -3980,6 +4028,9 @@ __global__ void __launch_bounds__(384, 2) flash8Small89(const half* __restrict__
       );
 #endif
 }
+#else
+;
+#endif
 #endif
 #if LF_GATE_OUT_SM12
 template <int WARPS, int BK, int MT, int RR, bool SPEC = false, bool NOGATE = false, bool LINES = false>     // (NOGATE: go12's, O / l ungated)
@@ -3995,7 +4046,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #if LF_VSMOOTH_SM89
     , const float* __restrict__ vCorr = nullptr
 #endif
-    ) {   // q8: the queries are e4m3 already (GRID_Q8)
+    )
+#if LF_OWN(1)
+{   // q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE
   auto at = [&](int rg, int& h, unsigned& qt, size_t& rl) {
     const size_t perHead = (rows + RR - 1) / RR;
@@ -4031,13 +4084,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         );
 #endif
 }
+#else
+;
+#endif
 #if LF_GRID_LINES
 // n mod 64 of 1 to 32 leaves the last tile of 64 queries half empty or more: the last two tiles are then one of 96, two grid rows a
 // block of the same twelve warps (without it 200 tokens gain 4.7%, not 11.2). Six grid rows go together, 2 x `full` blocks of 64 queries
 // a head and three of 96, so what they share stays in the L2
 template <bool SPEC>
 __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
-    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK, int heads, size_t rows) {
+    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK, int heads, size_t rows)
+#if LF_OWN(0)
+{
 #if F8_LINES_DEVICE
   const unsigned full = (n + 63) / 64 - 2, main = 2 * heads * full, v = blockIdx.x % (main + 3 * heads);
   const size_t six = (size_t)(blockIdx.x / (main + 3 * heads)) * 6;
@@ -4052,6 +4110,9 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 // GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): f16-accum P@V + lsum flash8 (--approx only).
 // 2x64x2x4 (BQ=64, BK=64, RR=4, 48 KB -> 2 blk/SM = 16 warps/SM), 1 __syncthreads()/tile, direct swizzled bias LDS,
@@ -4120,7 +4181,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
 #if LF_FL8_SP_SEER_SM12 != 0
     , const uint32_t* __restrict__ spBuf = nullptr, int spRowBase = 0
 #endif
-    ) {   // Q8: the queries are e4m3 already (GRID_Q8)
+    )
+#if LF_OWN(5)
+{   // Q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
   constexpr int D = 32, BK = 64, T = WARPS * RR * 32, BQ = WARPS * MT * 16, NT = 8, C8 = 8, C16 = 4;
   constexpr int SB = BQ * BK * 2 + 2 * RR * BK * 32;
@@ -4534,6 +4597,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #endif
 }
+#else
+;
+#endif
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc, bool q8 = false
@@ -4996,7 +5062,9 @@ template <bool Q8>
 __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
     const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
     half* __restrict__ seerQ, half* __restrict__ seerK,
-    int n, int rows, int tiles, float qs) {
+    int n, int rows, int tiles, float qs)
+#if LF_OWN(0)
+{
 #if LF_FP8_DEVICE && (defined(__CUDA_ARCH__) && ((LF_FL8_SP_SEER_SM100 && __CUDA_ARCH__ == 1000) || \
     (LF_FL8_SP_SEER_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))))
   const int t = (int)blockIdx.x, row = (int)blockIdx.y;
@@ -5056,6 +5124,9 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
   (void)qkvg; (void)K8; (void)seerQ; (void)seerK; (void)n; (void)rows; (void)tiles; (void)qs;
 #endif
 }
+#else
+;
+#endif
 
 #include "gin8h12_flags.h"
 struct BlackwellSelector {

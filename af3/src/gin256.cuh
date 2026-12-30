@@ -12,6 +12,7 @@
 // The pair bias is a seventeenth block of the same products (its heads the block's first columns): exact f32 dot
 // products in the LayerNorm's registers were tried and cost as much as the rest of the kernel.
 #pragma once
+#include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
@@ -109,7 +110,9 @@ template <int NB, bool K8Q8 = false, bool PACK = false, bool QK32 = false>
 #else
 template <int NB, bool K8Q8 = false, bool PACK = false>
 #endif
-__global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p) {
+__global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p)
+#if LF_OWN(2)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // [128 rows][256] e4m3 as 2 slabs of [128 rows][128 ch], 128-byte swizzled rows
@@ -495,6 +498,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // A WGMMA lane owns two columns in each group of eight. For byte outputs,
 // give it four consecutive channels across two such groups (H100A 081b0ca).
@@ -502,14 +508,21 @@ __device__ inline int gridByteColumn(int c, int nq) {
   const bool value = c >= nq / 2 && c < 3 * nq / 4;
   return value ? c : (c & ~15) + 2 * (c & 6) + ((c & 8) >> 2) + (c & 1);
 }
-__global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq) {
+__global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq)
+#if LF_OWN(0)
+{
   const int c = blockIdx.x, k = threadIdx.x;
   const int src = gridByteColumn(c, nq);
   const __nv_fp8_e4m3 v(__half2float(w[src * CZ + k]) * scale);
   out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 #if LF_BILINEAR_QK_D32_8 != 0
-__global__ void packGridBytesQk32K(const half* w, uint8_t* out, float scale) {
+__global__ void packGridBytesQk32K(const half* w, uint8_t* out, float scale)
+#if LF_OWN(0)
+{
   const int c = blockIdx.x, k = threadIdx.x;
   int src0;
   if (c < 128)      { src0 = (c >> 5) * 64 + (c & 31); }
@@ -519,6 +532,9 @@ __global__ void packGridBytesQk32K(const half* w, uint8_t* out, float scale) {
   const __nv_fp8_e4m3 v(__half2float(w[src * CZ + k]) * scale);
   out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 #endif
 
 // ---------------- 100% 16-bit (--no-fp8) 256-row fused grid-attention input projection ----------------
@@ -617,7 +633,9 @@ constexpr int W128_SMEM = W128_BM * CZ * 2 + W128_NSLOT * W128_SLOT + W128_STAGE
 static_assert(W128_SMEM <= 232448, "gin256F16W128 shared memory");
 
 template <int NB>
-__global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q16Params p) {
+__global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q16Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // 128 KB: 4 slabs of [256 rows][64 ch] fp16 (32 KB/slab)
@@ -847,6 +865,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // 100% 16-bit wide m64n128k16 + CLUSTER=2 TMA multicast weights (BM=128 per CTA, 256 rows/cluster -> half the WGMMA issues and L2 weight reads).
 // (BY: LF_Q16_BYTES's form, a kernel of its own: as a branch in this one it cost the other form 1.5 to 2% of Protenix-2's trunk)
@@ -858,7 +879,9 @@ template <int NB128, bool BY = false, bool QK32 = false>
 #else
 template <int NB128, bool BY = false>
 #endif
-__global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p) {
+__global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
 #if LF_BILINEAR_QK_D32 == 0
   constexpr bool QK32 = false;
@@ -1169,6 +1192,9 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_Q16_BYTES
 inline LF_TLS bool Q8_WRITTEN = false;      // (gridIn256F16's last launch stored its queries and gates as bytes: its caller tells flash90, Q_BYTES)

@@ -5,6 +5,7 @@
 // E4M3 quantized activations, and UE8M0 block scales to stock gatedAddAdaLn + quantF16VecK.
 // Opt out completely at compile time with -DLF_ADA_MX2_SM12=0 (0 SASS diff vs stock).
 #pragma once
+#include "kshard.h"
 #ifndef LF_ADA_MX2_SM12
 #define LF_ADA_MX2_SM12 1
 #endif
@@ -90,7 +91,9 @@ __global__ void __launch_bounds__(160, 4)
 gatedAddAdaLnW32MxK(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
                     const half* __restrict__ scale, const half* __restrict__ shift, int lds,
                     half* __restrict__ out, uint8_t* __restrict__ q8, uint32_t* __restrict__ sf,
-                    unsigned* __restrict__ ovf, int period, uint64_t aProp) {
+                    unsigned* __restrict__ ovf, int period, uint64_t aProp)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   auto ldActF4 = [&](size_t off) -> float4 {
     const float* ptr = act + off;
@@ -190,6 +193,9 @@ gatedAddAdaLnW32MxK(float* __restrict__ act, const half* __restrict__ y, const h
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Token-grid (96 threads = 3 warps, 1 CTA per token covering 5 samples) bit-exact fused AdaLN + MXFP8 quant.
 // Matches gatedAddAdaLnTokK<false, false, false, false, false> + mx8df2::quantF16VecK 0-ULP bit-for-bit.
@@ -198,7 +204,9 @@ __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const half* __restrict__ gate, int ldg,
                     const half* __restrict__ scale, const half* __restrict__ shift, int lds,
                     half* __restrict__ out, uint8_t* __restrict__ q8, uint32_t* __restrict__ sf,
-                    unsigned* __restrict__ ovf, int period, uint64_t aProp) {
+                    unsigned* __restrict__ ovf, int period, uint64_t aProp)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int NS = 5;
   auto ldActF4 = [&](size_t off) -> float4 {
@@ -321,6 +329,9 @@ gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const h
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 }  // namespace adamx2_12
 #endif

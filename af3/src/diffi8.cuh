@@ -17,6 +17,7 @@
 //   - Strict safety: active ONLY when int8Asked() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() >= 80 && ccOf() < 89;
 //     Boltz-2 (anyUp) keeps QKVg in exact FP16 (matching Hopper/Blackwell). Opt-out: --define=LF_DIFF_I8_SM80=0.
 #pragma once
+#include "kshard.h"
 #include <cstdint>
 #include <map>
 #include <tuple>
@@ -331,7 +332,9 @@ DI8_DEV void mmaS8(int (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __tr
 // Zero-SMEM 1-warp/row (4 rows/CTA) FP16 -> per-row INT8 quantizer for K in {768, 1536}.
 template <int K>
 __global__ void __launch_bounds__(128)
-quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows) {
+quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   static_assert(K % 256 == 0, "K multiple of 256");
   constexpr int VECS = K / 256;
@@ -412,11 +415,16 @@ quantRowI8K(const half* __restrict__ x, int8_t* __restrict__ out8, float* __rest
   (void)x; (void)out8; (void)outSc; (void)rows; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Generic 1-warp/row FP16 -> INT8 quantizer for any K a multiple of 64.
 template <int = 0>
 __global__ void __launch_bounds__(128)
-quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows, int K) {
+quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __restrict__ outSc, int rows, int K)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + warp;
@@ -495,6 +503,9 @@ quantRowI8GenK(const half* __restrict__ x, int8_t* __restrict__ out8, float* __r
   (void)x; (void)out8; (void)outSc; (void)rows; (void)K; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // One-time weight packer helper: transforms a single column W[:, col] (stride ldW) into wq[n, :] + wSc[n].
 // When LF_DIFF_I8_HAD256 && (K % 256 == 0), applies block-diagonal orthonormal H_256 along K (2 passes, 0 B spills).
@@ -568,7 +579,9 @@ DI8_DEV void packColI8Impl(const half* __restrict__ W, int8_t* __restrict__ dst,
 // When SWIGLU=true (N = 2*I), interleaves 32 columns of W1a and the matching 32 columns of W1b per 64-col warp slice.
 template <bool SWIGLU>
 __global__ void __launch_bounds__(256)
-packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I) {
+packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
@@ -583,12 +596,17 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
   (void)W; (void)wq; (void)wSc; (void)K; (void)N; (void)I; __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF_I8_V2
 // One-time weight packer for Boltz-2 3-branch SwiGLU (N = 3*I): interleaves 32 cols of a, 32 cols of b, 32 cols of u
 // per 96-column warp slice so each warp computes silu(a)*b*u purely in registers without writing wide[M, 3*I].
 __global__ void __launch_bounds__(256)
-packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I) {
+packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int K, int N, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
@@ -600,12 +618,17 @@ packWeightI8_3K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __re
   (void)W; (void)wq; (void)wSc; (void)K; (void)N; (void)I; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // One-time weight packer for a contiguous column slice [colOff .. colOff + N) of W [K][ldW] row-major half
 // (used for Boltz-2 Hybrid QKVg: Q,K stay exact FP16 while V,G [2*Wd .. 4*Wd) run in INT8 IMMA).
 __global__ void __launch_bounds__(256)
 packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc,
-                   int K, int ldW, int colOff, int N) {
+                   int K, int ldW, int colOff, int N)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   const int n = blockIdx.x;
   if (n >= N) return;
@@ -614,6 +637,9 @@ packWeightI8SliceK(const half* __restrict__ W, int8_t* __restrict__ wq, float* _
   (void)W; (void)wq; (void)wSc; (void)K; (void)ldW; (void)colOff; (void)N; __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // Check only the halves that reach live output rows. A rounded Inf can turn the
@@ -632,7 +658,9 @@ template <int BM, int BN, int WM, int WN, int ST, bool SWIGLU, int MINB>
 __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
         const int8_t* __restrict__ wt, const float* __restrict__ wSc,
-        half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf) {
+        half* __restrict__ out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf)
+#if LF_OWN(4)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
@@ -824,6 +852,9 @@ diffI8K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_DIFF_I8_V2
 // Fused Ampere INT8 IMMA 3-branch SwiGLU Up for Boltz-2: gated [rows, I] = silu(X Wa) * (X Wb) * (X Wu).
@@ -833,7 +864,9 @@ template <int BM, int BN, int WM, int WN, int ST, int MINB>
 __global__ void __launch_bounds__(WM * WN * 32, MINB)
 diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
                const int8_t* __restrict__ wt, const float* __restrict__ wSc,
-               half* __restrict__ out, int rows, int K, int N, int I, unsigned* ovf) {
+               half* __restrict__ out, int rows, int K, int N, int I, unsigned* ovf)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_DIFF_I8_ARCH_OK
   constexpr int BK = 64, NTHR = WM * WN * 32;
   constexpr uint32_t STAGE_BYTES = (uint32_t)((BM + BN) * BK);
@@ -992,6 +1025,9 @@ diffI8Swiglu3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
   __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 inline int smCount() {

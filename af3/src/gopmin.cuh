@@ -13,6 +13,7 @@
 //   plain (AlphaFold 3's / Boltz-2's 64 -> 32 + 32, L and R row-major [row][O]): f16 weights and normed rows, f32
 //     accumulation, f16 L and R - main's own arithmetic (its stacked projection is f16 on the fast path).
 #pragma once
+#include "kshard.h"
 namespace gopm {
 constexpr int CM = 64, K = 8, R = 64, LDA = CM * 2 + 16;
 constexpr int GT = 4;                       // (64-row tiles a grouped block: the weights' split once per 256 rows)
@@ -23,7 +24,9 @@ constexpr float LO_SCALE = 2048.f, LO_INV = 1.f / 2048.f;
 template <int O, bool GROUPED>
 __global__ void __launch_bounds__(128, GROUPED ? 2 : 6)
 inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* __restrict__ lnO, const void* __restrict__ wlv,
-    const void* __restrict__ wrv, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows) {
+    const void* __restrict__ wrv, const float* __restrict__ mask, half* __restrict__ Lg, half* __restrict__ Rg, size_t rows)
+#if LF_OWN(2)
+{
   constexpr int NC = 2 * O, LDB = NC * 2 + 16;
   extern __shared__ __align__(16) unsigned char sm[];
   unsigned char* As = sm; unsigned char* Bs = sm + (size_t)R * LDA;
@@ -131,6 +134,9 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
     }
   }
 }
+#else
+;
+#endif
 #ifndef LF_GOPM_IN
 #define LF_GOPM_IN 1
 #endif

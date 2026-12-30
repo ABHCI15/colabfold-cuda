@@ -10,6 +10,7 @@
 //                 and fused AdaLN -> RHT64 (K=768).
 //   0 (fallback): K_GRP=128 exact FP32 group rescale with 128x64 ST=3 8-warp IMMA.
 #pragma once
+#include "kshard.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -107,7 +108,9 @@ __device__ __forceinline__ unsigned warpMaxBits(unsigned u) {
 // ---- v3 K_GRP=K (768 or 1536) fast single-scale quantizer & weight packer ----
 template <int K_FIXED>
 __global__ void __launch_bounds__(256)
-quantRowRht64FixedK(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows) {
+quantRowRht64FixedK(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -148,11 +151,16 @@ quantRowRht64FixedK(const half* __restrict__ X, int8_t* __restrict__ Q, float* _
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int K_FIXED>
 __global__ void __launch_bounds__(256)
 packWeightRht64FullK(const half* __restrict__ W, int8_t* __restrict__ W8, float* __restrict__ WSc,
-                     int N, int swigluMode, int I) {
+                     int N, int swigluMode, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -191,6 +199,9 @@ packWeightRht64FullK(const half* __restrict__ W, int8_t* __restrict__ W8, float*
   }
 #endif
 }
+#else
+;
+#endif
 
 // ---- v3 K_GRP=K 128x128 ST=3 8-warp IMMA (118 regs, 0 B stack, 2 CTAs/SM, 0 inner-loop I2F) ----
 static constexpr int SMEM_STAGE_128 = 16384;
@@ -200,7 +211,9 @@ template <bool SWIGLU2>
 __global__ void __launch_bounds__(256, 2)
 diffRht64KFull_128x128K(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                         const int8_t* __restrict__ B, const float* __restrict__ BSc,
-                        half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha) {
+                        half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   constexpr int BM = 128, BN = 128, ST = 3;
@@ -318,10 +331,15 @@ diffRht64KFull_128x128K(const int8_t* __restrict__ A, const float* __restrict__ 
   }
 #endif
 }
+#else
+;
+#endif
 
 // ---- v2 K_GRP=128 fallback kernels (preserved behind LF_DIFF_I8_RHT64_KFULL=0) ----
 __global__ void __launch_bounds__(256)
-quantRowRht64_128K(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows, int K) {
+quantRowRht64_128K(const half* __restrict__ X, int8_t* __restrict__ Q, float* __restrict__ Sc, int rows, int K)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = (int)blockIdx.x * 8 + warp;
@@ -379,10 +397,15 @@ quantRowRht64_128K(const half* __restrict__ X, int8_t* __restrict__ Q, float* __
   }
 #endif
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 packWeightRht64_128K(const half* __restrict__ W, int8_t* __restrict__ W8, float* __restrict__ WSc,
-                     int K, int N, bool swiglu2, int I) {
+                     int K, int N, bool swiglu2, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int outCol = (int)blockIdx.x * 8 + warp;
@@ -433,6 +456,9 @@ packWeightRht64_128K(const half* __restrict__ W, int8_t* __restrict__ W8, float*
   }
 #endif
 }
+#else
+;
+#endif
 
 static constexpr int SMEM_STAGE_64 = 12288;
 static constexpr int SMEM_GEMM_64_ST3 = 3 * SMEM_STAGE_64;
@@ -441,7 +467,9 @@ template <bool SWIGLU2>
 __global__ void __launch_bounds__(256, 2)
 diffRht64Gemm128x64_8wK(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                         const int8_t* __restrict__ B, const float* __restrict__ BSc,
-                        half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha) {
+                        half* __restrict__ Out, int rows, int K, int N, int ldy, float alpha)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   constexpr int BM = 128, BN = 64, ST = 3;
@@ -558,6 +586,9 @@ diffRht64Gemm128x64_8wK(const int8_t* __restrict__ A, const float* __restrict__ 
   }
 #endif
 }
+#else
+;
+#endif
 
 
 // ---- v4 fused 3-branch SwiGLU (Boltz-2): gated [rows, I] = ((silu(X Wa) * (X Wb)) * (X Wu)) ----
@@ -569,7 +600,9 @@ static constexpr int SMEM_GEMM_SW3_ST3 = 3 * SMEM_STAGE_SW3; // 43,008 B
 __global__ void __launch_bounds__(256, 2)
 diffRht64KFull_Swiglu3_128x96K(const int8_t* __restrict__ A, const float* __restrict__ ASc,
                                const int8_t* __restrict__ B, const float* __restrict__ BSc,
-                               half* __restrict__ Out, int rows, int K, int N, int I) {
+                               half* __restrict__ Out, int rows, int K, int N, int I)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   extern __shared__ __align__(16) uint8_t smem[];
   constexpr int BM = 128, BN = 96, ST = 3;
@@ -670,6 +703,9 @@ diffRht64KFull_Swiglu3_128x96K(const int8_t* __restrict__ A, const float* __rest
   (void)A; (void)ASc; (void)B; (void)BSc; (void)Out; (void)rows; (void)K; (void)N; (void)I;
 #endif
 }
+#else
+;
+#endif
 
 inline bool ensureSmem(bool allowSet = false) {
   static LF_TLS int probedDev = -1;

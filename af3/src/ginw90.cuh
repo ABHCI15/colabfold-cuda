@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include "kshard.h"
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
@@ -706,7 +707,9 @@ GW90_DEVI void chunk16f16(float (&acc)[8], uint64_t da, uint64_t db) {
 #endif
 
 template <int C, bool K8Q8>
-__global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int CP = (C + 127) & ~127;  // 384 (320/384) or 512 (448/512)
   constexpr int KC = CP / 128;          // 3 or 4
@@ -1057,6 +1060,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Param
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 constexpr int SLOT8_256 = 256 * 128; // 32 KB per 256x128 e4m3 weight slot
 constexpr int NSL8_256 = 4, STGN8_256 = 2;
@@ -1071,7 +1077,9 @@ static_assert(smemBytes8_256<320>() <= 232448 && smemBytes8_256<384>() <= 232448
 // PACK (--approx, the gated 4 x 4 attention): a tile is 64 keys of one row, not 64 pairs in line. Keys and values go to the attention's own
 // 16 KB blocks, [row / 4][key tile][head]: four rows' e4m3 keys x4, then their e4m3 values / 16, transposed. Queries and gates: [pair][2 C] e4m3.
 template <int C, bool K8Q8, bool PP = false, bool PACK = false, bool VBIAS = false>
-__global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
   constexpr int CP = (C + 127) & ~127;
@@ -1430,6 +1438,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <int C> __host__ __device__ constexpr int nslot16() { return C <= 384 ? 4 : 3; }
 template <int C> __host__ __device__ constexpr int smemBytes16() {
@@ -1440,7 +1451,9 @@ static_assert(smemBytes16<320>() <= 232448 && smemBytes16<384>() <= 232448 &&
 
 // Pure 16-bit Hopper WGMMA (m64n128k16.f32.f16.f16, zero 8-bit ops) for wide-pair grid attention (--no-fp8).
 template <int C>
-__global__ void __launch_bounds__(NTHR, 1) ginw90F16K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) ginw90F16K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int CP = (C + 127) & ~127;
   constexpr int KC = C / 64;             // 5, 6, 7, or 8 slabs of 128 x 64 half (16 KB each)
@@ -1660,6 +1673,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K(const __grid_constant__ Pa
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 constexpr int SLOT256 = 256 * 64 * 2; // 32 KB per 256x64 f16 weight slot
 template <int C> __host__ __device__ constexpr int nslot16_256() { return C == 320 ? 4 : C <= 448 ? 3 : 2; }      // (320: a fourth weight slot is worth more than the second store buffer, -11%)
@@ -1674,10 +1690,14 @@ static_assert(smemBytes16_256<320>() <= 232448 && smemBytes16_256<384>() <= 2324
 #if LF_MOL1_SHORT320
 constexpr int SHORT320_LN_SMEM = BM * 320 * 2 + nslot16_256<320>() * 2048 + 256;
 template <int C, bool HACC = false, bool STAGE_X = false>
-__global__ void __launch_bounds__(NTHR, STAGE_X ? 2 : 1) ginw90F16K256(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, STAGE_X ? 2 : 1) ginw90F16K256(const __grid_constant__ Params p)
 #else
 template <int C, bool HACC = false>
-__global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__ Params p)
+#endif
+#if LF_OWN(0)
+{
+#if !LF_MOL1_SHORT320
   [[maybe_unused]] constexpr bool STAGE_X = false;
 #endif
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -2108,8 +2128,13 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
-__global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict__ dst, int C, int N, int secPad = 0) {
+__global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict__ dst, int C, int N, int secPad = 0)
+#if LF_OWN(0)
+{
   const int dstRows = secPad > 0 ? (4 * secPad) : N;
   const size_t tot = (size_t)dstRows * C;
   for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < tot; idx += (size_t)gridDim.x * blockDim.x) {
@@ -2125,8 +2150,13 @@ __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict
     dst[idx] = src[(size_t)k * N + col];
   }
 }
+#else
+;
+#endif
 
-__global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
+__global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out)
+#if LF_OWN(0)
+{
   unsigned m = 0u;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     const unsigned a = __float_as_uint(__half2float(w[i])) & 0x7FFFFFFFu;
@@ -2138,8 +2168,13 @@ __global__ void absMaxK(const half* __restrict__ w, size_t n, unsigned* __restri
   }
   if ((threadIdx.x & 31) == 0 && m != 0u) atomicMax(out, m > 0x7F800000u ? 0x7FC00000u : m);
 }
+#else
+;
+#endif
 
-__global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits, bool bytes = false, int secPad = 0) {
+__global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restrict__ dst, int C, int N, const unsigned* __restrict__ mxBits, bool bytes = false, int secPad = 0)
+#if LF_OWN(0)
+{
   const float sc = scaleOf(mxBits);
   const int dstRows = secPad ? (4 * secPad) : N;
   const size_t tot = (size_t)dstRows * C;
@@ -2168,12 +2203,17 @@ __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restri
 #endif
   }
 }
+#else
+;
+#endif
 
 #if LF_GINW90_W40K
 // Pre-swizzle [NQ][C] (C % 128 == 64) into contiguous [NB][128 * C] blocks:
 // K_FULL x 16 KiB SWIZZLE_128B slabs + 1 x 8 KiB SWIZZLE_64B tail slab (40 KiB at C=320, 56 KiB at C=448),
 // plus [16][C] bias block (K_FULL x 2 KiB SWIZZLE_128B + 1 KiB SWIZZLE_64B) for 1-op cp.async.bulk loads.
-__global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict__ w40k, int C, int NQ) {
+__global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict__ w40k, int C, int NQ)
+#if LF_OWN(0)
+{
   const size_t tot = (size_t)NQ * C;
   const int kFull = C >> 7;
   const size_t blkBytes = (size_t)128 * C;
@@ -2191,8 +2231,13 @@ __global__ void packSwz40KK(const uint8_t* __restrict__ w8, uint8_t* __restrict_
     w40k[(size_t)b * blkBytes + off] = w8[idx];
   }
 }
+#else
+;
+#endif
 
-__global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __restrict__ w40kb, int C) {
+__global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __restrict__ w40kb, int C)
+#if LF_OWN(0)
+{
   const int tot = 16 * C;
   const int kFull = C >> 7;
   for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < tot; idx += (int)(gridDim.x * blockDim.x)) {
@@ -2208,13 +2253,18 @@ __global__ void packSwz40KBiasK(const uint8_t* __restrict__ w8b, uint8_t* __rest
     w40kb[off] = w8b[idx];
   }
 }
+#else
+;
+#endif
 #endif
 #if LF_GINW90_COL_WRES && LF_GOUTW_LN90
 // Pre-swizzle [320][320] column-out E4M3 weight into 100 KiB contiguous resident SMEM layout:
 // b=0 (n=0..127): 40 KiB (2x16K SW128 + 8K SW64)
 // b=1 (n=128..255): 40 KiB (2x16K SW128 + 8K SW64)
 // b=2 (n=256..319): 20 KiB (2x8K SW128 + 4K SW64)
-__global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __restrict__ wOut) {
+__global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __restrict__ wOut)
+#if LF_OWN(0)
+{
   constexpr int C = 320, TOT = C * C;
   for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < TOT; idx += (int)(gridDim.x * blockDim.x)) {
     const int n = idx / C, k = idx - n * C;
@@ -2233,6 +2283,9 @@ __global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __re
     wOut[bBase + off] = w8[idx];
   }
 }
+#else
+;
+#endif
 #endif
 
 #if defined(LF_GINW90_TU)

@@ -2,6 +2,7 @@
 // Included inside af3/src/atom.cuh immediately after atom80.cuh.
 // -DLF_ATOM12_FQ=0 : disabled (pure-SASS bit-exact opt-out).
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_ATOM12_FQ
 #define LF_ATOM12_FQ 1
@@ -49,7 +50,9 @@ struct StartQkvW8Args {
 // for sm_120/sm_121 (43,008 B SMEM -> 2 CTAs/SM = 16 warps/SM, 0 B spills, exact-16-bit).
 template <bool RAW, bool CHAINED, int START_SRC>
 __global__ void __launch_bounds__(256, fitBlocks(3, QKV80_SMEM))
-atomStartQkv12K(const StartQkvW8Args p) {
+atomStartQkv12K(const StartQkvW8Args p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_ATOM12_FQ_ARCH
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
@@ -363,6 +366,9 @@ atomStartQkv12K(const StartQkvW8Args p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 struct FfnQkvW8Args {
   float* act;
@@ -382,7 +388,9 @@ static constexpr int FFN_QKV_W8_SMEM = 49152;
 // for sm_120/sm_121 (49,152 B SMEM -> 2 CTAs/SM = 16 warps/SM, 0 B spills, exact-16-bit).
 template <bool UP, bool HAS_TR2, bool NO_RES, bool RAW, bool CHAINED>
 __global__ void __launch_bounds__(256, fitBlocks(2, FFN_QKV_W8_SMEM))
-atomFfnQkv12K(const FfnQkvW8Args p) {
+atomFfnQkv12K(const FfnQkvW8Args p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && LF_ATOM12_FQ_ARCH
   static_assert(!(NO_RES && HAS_TR2), "NO_RES W8 fused path requires !HAS_TR2");
   constexpr int NC = UP ? 16 : 32;
@@ -901,6 +909,9 @@ atomFfnQkv12K(const FfnQkvW8Args p) {
   (void)p;
 #endif
 }
+#else
+;
+#endif
 
 inline bool sm12Ready() {
   const int cc = ccOf();

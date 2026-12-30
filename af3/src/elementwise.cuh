@@ -1,8 +1,11 @@
 // Element-wise and row kernels every port had its own copy of (af2, ef2, af3 - the same
 // computation under the same name, renamed variables apart), here once. Included by common.cuh.
 #pragma once
+#include "kshard.h"
 
-__global__ void addK(float* __restrict__ y, const float* __restrict__ x, size_t n) {
+__global__ void addK(float* __restrict__ y, const float* __restrict__ x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)y | (uintptr_t)x) & 15) == 0) {
     size_t n4 = n >> 2;
@@ -16,8 +19,13 @@ __global__ void addK(float* __restrict__ y, const float* __restrict__ x, size_t 
   const size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = t; i < n; i += stride) y[i] += x[i];
 }
+#else
+;
+#endif
 
-__global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+__global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)y | (uintptr_t)b) & 15) == 0) {
     int c4 = C >> 2;
@@ -35,6 +43,9 @@ __global__ void addBiasK(float* __restrict__ y, const float* __restrict__ b, siz
     y[i] += __ldg(b + c);
   }
 }
+#else
+;
+#endif
 
 // Match each vector path's number of workers. Slices can start on a scalar boundary.
 inline void launchAddK(float* y, const float* x, size_t n) {
@@ -46,7 +57,9 @@ inline void launchAddBiasK(float* y, const float* b, size_t rows, int C) {
   addBiasK<<<blocks(rows * (wide ? C >> 2 : C)), 256, 0, STREAM>>>(y, b, rows, C);
 }
 
-__global__ void symmetriseK(const float* z, float* out, int T, int C) {
+__global__ void symmetriseK(const float* z, float* out, int T, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t n = (size_t)T * T * C;
   if (t >= n) return;
@@ -62,16 +75,26 @@ __global__ void symmetriseK(const float* z, float* out, int T, int C) {
   }
   out[t] = z[t] + z[((size_t)j * T + i) * C + c];
 }
+#else
+;
+#endif
 
 // rows [r0, r0 + R) of z + z^T (the whole: symmetriseK)
-__global__ void symmetriseRowsK(const float* z, float* out, int T, int C, size_t r0, size_t R) {
+__global__ void symmetriseRowsK(const float* z, float* out, int T, int C, size_t r0, size_t R)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * T * C) return;
   int c = (int)(t % C); size_t ij = t / C; size_t i = r0 + ij / T, j = ij % T;
   out[t] = z[(i * T + j) * C + c] + z[(j * T + i) * C + c];
 }
+#else
+;
+#endif
 __global__ void gateMulAddK(float* __restrict__ pair, const float* __restrict__ out, const float* __restrict__ gate, size_t n,
-                            const float* __restrict__ outB = nullptr, const float* __restrict__ gateB = nullptr, int C = 0, int ld = 0) {
+                            const float* __restrict__ outB = nullptr, const float* __restrict__ gateB = nullptr, int C = 0, int ld = 0)
+#if LF_OWN(0)
+{
   if (!ld) ld = C;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)pair | (uintptr_t)out | (uintptr_t)gate | (uintptr_t)outB | (uintptr_t)gateB) & 15) == 0) {
@@ -106,9 +129,14 @@ __global__ void gateMulAddK(float* __restrict__ pair, const float* __restrict__ 
     pair[i] += ov / (1.f + __expf(-gv));
   }
 }
+#else
+;
+#endif
 
 __global__ void gateMulAddHK(float* __restrict__ pair, const float* __restrict__ out, const half* __restrict__ gate,
-                             size_t pairs, int C, int ld) {
+                             size_t pairs, int C, int ld)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)pair | (uintptr_t)out) & 15) == 0 && ((uintptr_t)gate & 7) == 0) {
     int c4 = C >> 2, ld4 = ld >> 2;
@@ -142,9 +170,14 @@ __global__ void gateMulAddHK(float* __restrict__ pair, const float* __restrict__
     pair[i] += out[i] / (1.f + __expf(-__half2float(gate[r * (size_t)ld + c])));
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256, 8)
-channelMajorToRowsTileK(const float* __restrict__ x, float* __restrict__ y, size_t pairs, int C) {
+channelMajorToRowsTileK(const float* __restrict__ x, float* __restrict__ y, size_t pairs, int C)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];
   size_t ij0 = (size_t)blockIdx.x * 32;
   int c0 = (int)blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
@@ -177,10 +210,15 @@ channelMajorToRowsTileK(const float* __restrict__ x, float* __restrict__ y, size
     if (r < pairs && c < C) y[r * C + c] = tile[tx][ty + k];
   }
 }
+#else
+;
+#endif
 
 template <class TY = half>
 __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ out, size_t pairs, int C,
-                             const float* __restrict__ scale, const float* __restrict__ offset, int L, int Lp) {
+                             const float* __restrict__ scale, const float* __restrict__ offset, int L, int Lp)
+#if LF_OWN(0)
+{
   extern __shared__ float tile[];               // [C][33]
   size_t r0 = (size_t)blockIdx.x * 32;
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -356,6 +394,9 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
     }
   }
 }
+#else
+;
+#endif
 
 // TI, TO: the rows' and the output's types (a bf16 MSA in, a bf16 transition input out: af2's MSA16)
 inline unsigned lnVGrid(size_t rows) { return (unsigned)((rows + 7) / 8); }
@@ -363,7 +404,9 @@ inline unsigned lnVGrid(size_t rows) { return (unsigned)((rows + 7) / 8); }
 template <int C, class TI = float, class TO = half, bool RELU = false>
 __global__ void __launch_bounds__(256, 8)
 layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const float* __restrict__ scale,
-            const float* __restrict__ offset, float oscale = 1.f) {
+            const float* __restrict__ offset, float oscale = 1.f)
+#if LF_OWN(0)
+{
   constexpr int VEC = C >= 128 ? 4 : C / 32, STEPS = C / (32 * VEC);
   constexpr bool F8O = std::is_same_v<TO, __nv_fp8_e4m3>;
   static_assert(!F8O || VEC == 4, "an e4m3 output is written four a word");
@@ -436,10 +479,15 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
     }
   }
 }
+#else
+;
+#endif
 // the outer product mean's permute and residual (af2 and af3 each had both)
 // [(bi, c), (j, e)] -> [(bi, j), (c, e)]
 template <class T>
-__global__ void opmPermuteK(const T* __restrict__ in, T* __restrict__ out, int Bi, int n, int O) {
+__global__ void opmPermuteK(const T* __restrict__ in, T* __restrict__ out, int Bi, int n, int O)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if constexpr (std::is_same_v<T, float>) {
     if ((O & 3) == 0) {
@@ -475,10 +523,15 @@ __global__ void opmPermuteK(const T* __restrict__ in, T* __restrict__ out, int B
   int j = (int)(rest % n); int bi = (int)(rest / n);
   out[t] = in[((size_t)bi * O + c) * ((size_t)n * O) + (size_t)j * O + e];
 }
+#else
+;
+#endif
 // Coalesced shared-memory tile for O == 32: each warp loads 4 consecutive j rows (32 float4 = 512B) of one c,
 // then all 256 threads write 256 contiguous float4s per j.
 __global__ void __launch_bounds__(256, 3)
-opmPermute32K(const float* __restrict__ in, float* __restrict__ out, int Bi, int n) {
+opmPermute32K(const float* __restrict__ in, float* __restrict__ out, int Bi, int n)
+#if LF_OWN(0)
+{
   __shared__ float4 tile[4][32][8];
   unsigned n4 = (unsigned)((n + 3) >> 2);
   int bi = (int)(blockIdx.x / n4);
@@ -504,8 +557,13 @@ opmPermute32K(const float* __restrict__ in, float* __restrict__ out, int Bi, int
     }
   }
 }
+#else
+;
+#endif
 // eight halves (16 bytes) a thread: O is a multiple of 8, so a run of e never straddles a row
-__global__ void opmPermuteHK(const half* __restrict__ Pm, half* __restrict__ X, int bi, int L, int O) {
+__global__ void opmPermuteHK(const half* __restrict__ Pm, half* __restrict__ X, int bi, int L, int O)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int O8 = O >> 3;
   size_t total8 = (size_t)bi * L * O * O8;
@@ -531,12 +589,17 @@ __global__ void opmPermuteHK(const half* __restrict__ Pm, half* __restrict__ X, 
   reinterpret_cast<uint4*>(X)[t] =
       reinterpret_cast<const uint4*>(Pm)[(((size_t)i * O + c) * ((size_t)L * O) + (size_t)j * O) / 8 + e8];
 }
+#else
+;
+#endif
 // pair[i][j] += (bias + x) / (1e-3 + norm[i][j])   (AF3: the bias inside the scale)
 template <class PT = float>
 // xs: x's scale back up (AF2's standard form contracts its rows scaled down by a power of two, to fit float16)
 // keep: optional f32 addend v written beside the add (trunk.cuh opm0: block 0's update re-added on later recycle passes)
 __global__ void opmAddK(float* pair, const float* x, const float* bias, const float* norm, size_t i0,
-                        int Bi, int n, int C, bool biasAfterNorm, float xs = 1.f, float normVal = 0.f, float* keep = nullptr) {
+                        int Bi, int n, int C, bool biasAfterNorm, float xs = 1.f, float normVal = 0.f, float* keep = nullptr)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), total4 = (size_t)Bi * n * c4;
@@ -595,3 +658,6 @@ __global__ void opmAddK(float* pair, const float* x, const float* bias, const fl
   if constexpr (std::is_same_v<PT, float>) pair[at] += v;
   else reinterpret_cast<PT*>(pair)[at] = fromF<PT>(toF(reinterpret_cast<PT*>(pair)[at]) + v);
 }
+#else
+;
+#endif

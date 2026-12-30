@@ -6,6 +6,7 @@
 // Every channel a launch; a, b or t2 may be null (the blocked triangle writes b whole, then a and t2 a rectangle - rm's
 // i0, J, j0 and size, triIn256K's meaning; no transposed or strided rectangle).
 #pragma once
+#include "../../af3/src/kshard.h"
 #ifndef LF_TRI8_WIDE_SM89
 #define LF_TRI8_WIDE_SM89 0
 #endif
@@ -33,7 +34,9 @@ template <class PT, class TA, int C = 256, int WARPS = 4, bool ONE = false, bool
 __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : C <= 384 ? 3 : 2)      // (512: the rows' fragments alone are 128 registers; 320 / 384 at three: -13% / -6% of the kernel, four and 448 at three behind)
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
-         half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C) {
+         half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C)
+#if LF_OWN(2)
+{
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(CH * R / 8 == NTH, "eight elements of each plane per thread");
@@ -239,10 +242,15 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     }
   }
 }
+#else
+;
+#endif
 
 // the f16 tiles (tileTriIn's at 16 columns: [tile][C][NC]) into s8 tiles, on the device: a block an output column
 template <int C>
-__global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q) {
+__global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q)
+#if LF_OWN(0)
+{
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   __shared__ uint32_t mx_[C];
   const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);
@@ -257,10 +265,15 @@ __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q
   t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
+#else
+;
+#endif
 #if LF_TRI8_WIDE_SM89
 template <int C>
 __global__ void packDirectK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
-                            unsigned char* __restrict__ q) {
+                            unsigned char* __restrict__ q)
+#if LF_OWN(0)
+{
   constexpr int ab = C / CH;
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   const half wh = T < ab ? Wp[(size_t)k * 2 * C + T * NC + nn]
@@ -279,6 +292,9 @@ __global__ void packDirectK(const half* __restrict__ Wp, const half* __restrict_
   t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
+#else
+;
+#endif
 template <int C = 256> inline void packDirect(const half* Wp, const half* Wgate, const half* Wgl, unsigned char* q) {
   packDirectK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(Wp, Wgate, Wgl, q);
 }
@@ -306,7 +322,9 @@ inline void primeSmem() {
 #endif
 // one plane's tiles from the f16 tiles: which = 0 a, 1 b
 template <int C>
-__global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict__ q, int which) {
+__global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict__ q, int which)
+#if LF_OWN(0)
+{
   constexpr int ab = C / CH, ab1 = C / NC;
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
   int srcT, srcN;
@@ -325,6 +343,9 @@ __global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict_
   t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __int_as_float(0x7fc00000) : (valid ? mx / 127.f : 0.f);
 }
+#else
+;
+#endif
 template <int C = 256> constexpr size_t packedOneBytes() { return (size_t)(3 * C / NC) * Sz<C>::TILE; }
 template <int C = 256> inline void packOne(const half* wt, unsigned char* q, bool planeB) { packOneK<C><<<(3 * C / NC) * NC, C, 0, STREAM>>>(wt, q, planeB ? 1 : 0); }
 template <int C = 256> constexpr size_t packedBytes() { return (size_t)Sz<C>::TILES * Sz<C>::TILE; }

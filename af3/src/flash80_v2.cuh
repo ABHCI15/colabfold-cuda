@@ -13,6 +13,7 @@
 //     existing paths.
 //   - Compile-time switch: -DLF_FLASH80_V2=0 compiles out completely.
 #pragma once
+#include "kshard.h"
 
 #ifndef LF_FLASH80_V2
 #define LF_FLASH80_V2 1
@@ -58,7 +59,9 @@ template <class OT>
 __global__ void __launch_bounds__(128, fitBlocks(4, 24576))
 flashGrid80_64x2K(const half* __restrict__ qkvg, const half* __restrict__ bias,
                   int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
-                  size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+                  size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
+#if LF_OWN(1)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 32, BQ = 64, LDK = 32, LDB = 32;
   constexpr int NT = 128, NTR = 64;
@@ -365,11 +368,14 @@ flashGrid80_64x2K(const half* __restrict__ qkvg, const half* __restrict__ bias,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__global__ void __launch_bounds__(32) fl80v2Sm80PlusProbeK() {}
+__global__ void __launch_bounds__(32) fl80v2Sm80PlusProbeK() LF_PROBE
 #else
-__global__ void fl80v2Sm80PlusProbeK() {}
+__global__ void fl80v2Sm80PlusProbeK() LF_PROBE
 #endif
 template <class OT>
 inline bool ready32(int bytes) {

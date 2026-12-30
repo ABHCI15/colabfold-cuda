@@ -4,6 +4,7 @@
 // - exitProj64<InT, Stride>: act [pairs, Stride] -> LN(64) -> repeat -> ReLU(divisor) -> FP16 * W_outLinear [64, 128]
 //   (wgmma m64n128k16.f32.f16.f16) -> residual add into pair BF16 [pairs, 128]. (--approx gated for FP16 matmul input)
 #pragma once
+#include "kshard.h"
 #include "tr90_ptx.cuh"
 
 namespace tmpl90 {
@@ -39,7 +40,9 @@ template <int OutMode>
 __global__ void __launch_bounds__(256, 2)
 entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ gamma, const float* __restrict__ beta,
              const half* __restrict__ wKM, const float* __restrict__ row, const float* __restrict__ col,
-             void* __restrict__ out, int n, int tiles) {
+             void* __restrict__ out, int n, int tiles)
+#if LF_OWN(0)
+{
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem;                               // 16,384 B: [2 k-slabs][64 n-rows][128 B] 128B swizzled
@@ -225,6 +228,9 @@ entryProj64K(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ g
   }
 #endif
 }
+#else
+;
+#endif
 
 // Fused template exit: act [pairs, Stride] -> LN(64) -> repeat -> ReLU(divisor) -> FP16 * W_outLinear [64, 128]
 // -> residual add into pair BF16 [pairs, 128].
@@ -233,7 +239,9 @@ template <class InT, int Stride>
 __global__ void __launch_bounds__(256, 2)
 exitProj64K(const InT* __restrict__ in, const float* __restrict__ scale, const float* __restrict__ offset,
             const half* __restrict__ wKM, __nv_bfloat16* __restrict__ pair, size_t pairs,
-            float repeat, float divisor, int tiles) {
+            float repeat, float divisor, int tiles)
+#if LF_OWN(0)
+{
 #if LF_TR90
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sW = smem;                               // 16,384 B: [128 n-rows][128 B (64 FP16)] 128B swizzled
@@ -365,6 +373,9 @@ exitProj64K(const InT* __restrict__ in, const float* __restrict__ scale, const f
   }
 #endif
 }
+#else
+;
+#endif
 
 inline int smCount() {
   static const int sms = [] { int d = 0, s = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, d)); return s; }();

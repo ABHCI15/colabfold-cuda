@@ -2,6 +2,7 @@
 // shared by the pairformer, the MSA stack and the template stack. Transcribed from
 // cpu/af3/trunk/pairformer.js; generic in channels, heads and head width.
 #pragma once
+#include "kshard.h"
 #include "q16bytes.h"
 #include "sparsegrid80.h"
 #include "sparsegrid80_d64.cuh"
@@ -68,7 +69,9 @@ inline LF_TLS bool RESIDUAL_UNTRANSPOSED = false;
 template <class TI, class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
 layerNormK(const TI* in, TO* out, size_t rows, int C, const float* __restrict__ scale,
-           const float* __restrict__ offset) {
+           const float* __restrict__ offset)
+#if LF_OWN(5)
+{
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -102,6 +105,9 @@ layerNormK(const TI* in, TO* out, size_t rows, int C, const float* __restrict__ 
   for (int c = lane; c < C; c += 32)
     y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
 }
+#else
+;
+#endif
 template <class TI, class TO>
 inline void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const float* scale, const float* offset) {
   unsigned nb = (unsigned)((rows + 7) / 8);
@@ -130,7 +136,9 @@ template <class TI, class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
 layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict__ out1, size_t rows, int C,
                const float* __restrict__ scale0, const float* __restrict__ offset0,
-               const float* __restrict__ scale1, const float* __restrict__ offset1) {
+               const float* __restrict__ scale1, const float* __restrict__ offset1)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -169,6 +177,9 @@ layerNormDualK(const TI* __restrict__ in, TO* __restrict__ out0, TO* __restrict_
     y1[c] = fromF<TO>(nrm * __ldg(scale1 + c) + __ldg(offset1 + c));
   }
 }
+#else
+;
+#endif
 template <class TI, class TO>
 void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
                     const std::string& scale0, const std::string& offset0,
@@ -187,7 +198,9 @@ void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
 template <class T, bool UP = false, int I_CONST = 0, bool E8 = false>
 __global__ void __launch_bounds__(I_CONST == 512 ? 64 : (I_CONST == 256 || I_CONST == 1024) ? 128 : I_CONST == 1536 ? 192 : I_CONST == 3072 ? 384 : 256,
                                   (I_CONST == 256 || I_CONST == 512 || I_CONST == 1024) ? 16 : I_CONST == 1536 ? 10 : I_CONST == 3072 ? 5 : 8)
-swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, int shift = 0, float e8 = 0.f) {
+swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, int shift = 0, float e8 = 0.f)
+#if LF_OWN(0)
+{
   const int II = I_CONST > 0 ? I_CONST : I, L = UP ? 3 * II : 2 * II;
   if constexpr (std::is_same_v<T, half>) {
     if constexpr (I_CONST == 256) {
@@ -301,6 +314,9 @@ swigluK(const T* __restrict__ wide, T* __restrict__ gated, size_t rows, int I, i
   if constexpr (UP) v *= toF(wide[r * L + 2 * I + i]);
   gated[t] = fromF<T>(v);
 }
+#else
+;
+#endif
 // the launch: an eighth of the threads for the vector path
 inline LF_TLS float SWIGLU_E8 = 0.f;      // (set around a call: the 1,536-wide f16 form writes e4m3 at this scale)
 template <class T>
@@ -416,7 +432,9 @@ inline LF_TLS TriProdE8State TRI_PROD8;
 template <class T>
 __global__ void __launch_bounds__(256, 6)
 triGateK(const T* __restrict__ pg, const float* __restrict__ mask, T* __restrict__ a, T* __restrict__ b, size_t r0, size_t rows, int C,
-         size_t pairs, int n, int np) {
+         size_t pairs, int n, int np)
+#if LF_OWN(0)
+{
   int tx = threadIdx.x, ty = threadIdx.y;
   size_t row0 = (size_t)blockIdx.x * 32;
   if constexpr (std::is_same_v<T, half>) {
@@ -572,11 +590,16 @@ triGateK(const T* __restrict__ pg, const float* __restrict__ mask, T* __restrict
     }
   }
 }
+#else
+;
+#endif
 // center_norm over the channels of a (c, pairs) array -> row-major, 32 pairs a block.
 template <class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST <= 64 && C_CONST > 0 ? 6 : C_CONST <= 256 && C_CONST > 0 ? 4 : C_CONST == 384 || C_CONST == 320 ? 3 : 2)
 centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, size_t rows, int C, size_t pairs,
-            const float* __restrict__ scale, const float* __restrict__ offset, int n, int np) {
+            const float* __restrict__ scale, const float* __restrict__ offset, int n, int np)
+#if LF_OWN(2)
+{
   extern __shared__ float T_[];
   __shared__ float ps[8][33], pss[8][33], mean[32], inv[32];
   const int CC = C_CONST > 0 ? C_CONST : C;
@@ -674,6 +697,9 @@ centerNormK(const float* __restrict__ prod, TO* __restrict__ out, size_t r0, siz
     }
   }
 }
+#else
+;
+#endif
 template <class TO>
 inline void launchCenterNorm(const float* prod, TO* out, size_t r0, size_t rows, int C, size_t pairs,
                              const float* scale, const float* offset, int n, int np) {
@@ -701,7 +727,9 @@ inline void launchCenterNorm(const float* prod, TO* out, size_t r0, size_t rows,
 // fit (IntelliFold-2's 512 channels on a T4: 67.5 KB)
 template <class TO>
 __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t rows, int C, size_t pairs,
-                                  const float* scale, const float* offset, int n, int np) {
+                                  const float* scale, const float* offset, int n, int np)
+#if LF_OWN(0)
+{
   __shared__ float ps[8][33], pss[8][33], mean[32], inv[32];
   size_t i0 = (size_t)blockIdx.x * 32; int tx = threadIdx.x, ty = threadIdx.y;
   size_t local = i0 + tx;
@@ -725,6 +753,9 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
       out[lr * C + c] = fromF<TO>((prod[(size_t)c * pairs + qa] - mean[ry]) * inv[ry] * scale[c] + offset[c]);
   }
 }
+#else
+;
+#endif
 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
 constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
@@ -879,7 +910,9 @@ inline const unsigned char* lookup(const std::string& pre, int C) {
 #endif
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
-gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
+gatedAddK(float* pair, const T* proj, const T* gate, size_t n)
+#if LF_OWN(0)
+{
   if constexpr (std::is_same_v<T, half> && std::is_same_v<PT, P16>) {
     if ((n & 7) == 0) {
       size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -913,6 +946,9 @@ gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) pairSt<PT>(pair, i, pairLd<PT>(pair, i) + toF(proj[i]) * sigm(toF(gate[i])));
 }
+#else
+;
+#endif
 // ---- the pair's rows in either element type (PAIR16): a row's address, a LayerNorm of rows, a product added in
 inline float* pairRow(float* pair, size_t row, int C) {
   return PAIR16 ? reinterpret_cast<float*>(reinterpret_cast<__nv_bfloat16*>(pair) + row * C) : pair + row * C;
@@ -920,7 +956,9 @@ inline float* pairRow(float* pair, size_t row, int C) {
 inline const float* pairRow(const float* pair, size_t row, int C) { return pairRow(const_cast<float*>(pair), row, C); }
 // pair16[r] += h[r] for rows of C halves (the bf16 pair's row-direction grid output, after its f16 GEMM)
 __global__ void __launch_bounds__(256, 6)
-addHalfToBf16K(P16* pair, const half* h, size_t n8) {
+addHalfToBf16K(P16* pair, const half* h, size_t n8)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n8) return;
   uint4 p = reinterpret_cast<uint4*>(pair)[i], a = reinterpret_cast<const uint4*>(h)[i];
@@ -932,6 +970,9 @@ addHalfToBf16K(P16* pair, const half* h, size_t n8) {
   }
   reinterpret_cast<uint4*>(pair)[i] = p;
 }
+#else
+;
+#endif
 inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int C, const std::string& w, const char* via) {
   // (in chunks: a whole pass's product would be a pair-sized f16 tensor, the bytes the bf16 pair saves)
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
@@ -958,7 +999,9 @@ inline void lnPairRows(const float* pair, size_t r0, TO* out, size_t rows, int C
 template <class PT, class TO, int C_CONST = 0>
 __global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
 lnPairRowsTransposedK(const PT* __restrict__ pair, TO* __restrict__ out, int n, int C, size_t r0, size_t rows,
-                      const float* __restrict__ scale, const float* __restrict__ offset) {
+                      const float* __restrict__ scale, const float* __restrict__ offset)
+#if LF_OWN(2)
+{
   const size_t idx = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   const size_t total = rows * (size_t)n;
   if (idx >= total) return;
@@ -1054,6 +1097,9 @@ lnPairRowsTransposedK(const PT* __restrict__ pair, TO* __restrict__ out, int n, 
   for (int c = lane; c < C; c += 32)
     y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
 }
+#else
+;
+#endif
 template <class PT, class TO>
 inline void launchLnPairRowsTransposed(const PT* pair, TO* out, int n, int C, size_t r0, size_t rows,
                                        const float* scale, const float* offset) {
@@ -1469,7 +1515,9 @@ __device__ __forceinline__ size_t rectPair(const TriRect& r, size_t q, int n) { 
 // and their mask - a warp a row
 template <class TO, class PT = float>
 __global__ void rectLayerNormK(const float* pair, const float* mask, TO* out, float* m, TriRect r, size_t q0, size_t cnt,
-                               int n, int C, const float* scale, const float* offset) {
+                               int n, int C, const float* scale, const float* offset)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= cnt) return;
@@ -1483,11 +1531,16 @@ __global__ void rectLayerNormK(const float* pair, const float* mask, TO* out, fl
     out[row * C + c] = fromF<TO>(((live ? pairLd<PT>(pair, p * C + c) : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
 }
+#else
+;
+#endif
 // one operand from a chunk's (rows, 2C) [projection | gate] rows, channel-major into the rectangle's
 // buffer at q0 + row - through a 32 x 32 tile, so the reads run along the channels and the writes along
 // the rows
 template <class T>
-__global__ void rectGateK(const T* pg, const float* m, T* out, size_t q0, size_t cnt, int C, size_t size) {
+__global__ void rectGateK(const T* pg, const float* m, T* out, size_t q0, size_t cnt, int C, size_t size)
+#if LF_OWN(0)
+{
   __shared__ float A[32][33];
   size_t row0 = (size_t)blockIdx.x * 32; int c0 = blockIdx.y * 32;
   int tx = threadIdx.x, ty = threadIdx.y;
@@ -1503,11 +1556,16 @@ __global__ void rectGateK(const T* pg, const float* m, T* out, size_t q0, size_t
     if (row < cnt && c < C) out[(size_t)c * size + q0 + row] = fromF<T>(A[tx][cy]);
   }
 }
+#else
+;
+#endif
 // center_norm of rows [q0, q0 + cnt) of a rectangle's product (channel-major), row-major out: the
 // channel-major tile read along the rows, 32 rows a block
 template <class TO>
 __global__ void rectCenterNormK(const float* prod, TO* out, size_t q0, size_t cnt, int C, size_t size,
-                                const float* scale, const float* offset) {
+                                const float* scale, const float* offset)
+#if LF_OWN(0)
+{
   __shared__ float ps[8][33], pss[8][33], mean[32], inv[32];
   size_t row0 = (size_t)blockIdx.x * 32; int tx = threadIdx.x, ty = threadIdx.y;
   size_t row = row0 + tx;
@@ -1529,25 +1587,38 @@ __global__ void rectCenterNormK(const float* prod, TO* out, size_t q0, size_t cn
       out[lr * C + c] = fromF<TO>((prod[(size_t)c * size + q0 + lr] - mean[ry]) * inv[ry] * scale[c] + offset[c]);
   }
 }
+#else
+;
+#endif
 // pair[at q] += t1 * sigmoid(t2) for the chunk's real rows
 template <class T, class PT = float>
-__global__ void rectGatedAddK(float* pair, const T* t1, const T* t2, TriRect r, size_t q0, size_t cnt, int n, int C) {
+__global__ void rectGatedAddK(float* pair, const T* t1, const T* t2, TriRect r, size_t q0, size_t cnt, int n, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= cnt * C) return;
   size_t row = t / C; int c = (int)(t % C);
   size_t p = rectPair(r, q0 + row, n);
   if (p != SIZE_MAX) pairSt<PT>(pair, p * C + c, pairLd<PT>(pair, p * C + c) + toF(t1[t]) * sigm(toF(t2[t])));
 }
+#else
+;
+#endif
 
 // [projection | gate] of ONE operand (side 0 = a, 1 = b) as a (C, 2C) matrix, from the interleaved (C, 2C)
 // projection and gate (column 2ch is a's channel ch, 2ch + 1 b's)
 template <class T>
-__global__ void operandWeightK(const T* proj, const T* gate, T* out, int C, int side) {
+__global__ void operandWeightK(const T* proj, const T* gate, T* out, int C, int side)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * C) return;
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
   out[t] = o < C ? proj[(size_t)k * 2 * C + 2 * o + side] : gate[(size_t)k * 2 * C + 2 * (o - C) + side];
 }
+#else
+;
+#endif
 template <class T = float>
 inline std::string operandWeight(const std::string& pre, int C, int side) {
   std::string key = pre + ".operand" + std::to_string(side) + "~";
@@ -1825,18 +1896,28 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 8);
 }
 // x rounded to bfloat16 and back, nearest even (jax.lax.reduce_precision(x, 8, 7))
-__global__ void roundBf16K(float* x, size_t n) {
+__global__ void roundBf16K(float* x, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) x[t] = __bfloat162float(__float2bfloat16_rn(x[t]));
 }
+#else
+;
+#endif
 // helixfold3's triangle biases (colabfold-jax TRIMUL_BIAS): [projection | gate]'s 4H, the output projection's and the
 // gating linear's C, each added to its GEMM's rows. A biased triangle runs the unfused forms only (the fused kernels
 // carry no bias), so these are its whole cost
 template <class T>
-__global__ void triBiasRowsK(T* x, const float* __restrict__ b, size_t rows, int C) {
+__global__ void triBiasRowsK(T* x, const float* __restrict__ b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] = fromF<T>(toF(x[t]) + b[t % C]);
 }
+#else
+;
+#endif
 inline bool triangleBiased(const std::string& pre) { return hasW(pre + ".projectionBias"); }
 inline std::string projectionGateBias(const std::string& pre, int H) {
   return concatColumns(pre + ".projectionGateBias~", 1, {{pre + ".projectionBias", 2 * H, false}, {pre + ".gateBias", 2 * H, false}});
@@ -4078,16 +4159,23 @@ inline unsigned* goutTransH16Acquire() {
 
 // act[r][j] = norm[j][r] for the column direction, 16 bytes a thread (C * elem a multiple of 16)
 __global__ void gatherTransposedK(const void* normV, void* actV, int n, int C, size_t r0, size_t R,
-                                  int elem) {
+                                  int elem)
+#if LF_OWN(0)
+{
   int chunks = C * elem / 16;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * n * chunks) return;
   int c = (int)(t % chunks); size_t rest = t / chunks; size_t j = rest % n; size_t r = r0 + rest / n;
   reinterpret_cast<uint4*>(actV)[t] = reinterpret_cast<const uint4*>(normV)[(j * n + r) * chunks + c];
 }
+#else
+;
+#endif
 // bias[h][i][stride], with zero padding past n.
 template <bool HeadMajor, class TB>
-__global__ void biasLayoutK(const float* raw, TB* bias, int n, int stride, int heads, bool swap, float scale) {
+__global__ void biasLayoutK(const float* raw, TB* bias, int n, int stride, int heads, bool swap, float scale)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];  // Pad the transposed read to avoid bank conflicts.
   int x = threadIdx.x, y = threadIdx.y;
   int rows = HeadMajor || swap ? 32 : 16;
@@ -4112,6 +4200,9 @@ __global__ void biasLayoutK(const float* raw, TB* bias, int n, int stride, int h
     bias[((size_t)h * n + i + k) * stride + j + x] = fromF<TB>(v);
   }
 }
+#else
+;
+#endif
 template <bool HeadMajor, class TB>
 inline void layoutBias(const float* raw, TB* bias, int n, int stride, int heads, bool swap, float scale) {
   int rows = HeadMajor || swap ? 32 : 16;
@@ -4124,13 +4215,18 @@ inline void layoutBias(const float* raw, TB* bias, int n, int stride, int heads,
 // padding columns are the caller's to zero
 template <class TB>
 __global__ void biasFromRawRowsK(const float* raw, TB* bias, size_t r0, size_t cnt, int n, int stride, int heads,
-                                 bool swap, float scale) {
+                                 bool swap, float scale)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * cnt) return;
   size_t h = t / cnt, q = t % cnt, p = r0 + q, a = p / n, b = p % n;      // pair p is (a, b)
   size_t i = swap ? b : a, j = swap ? a : b;
   bias[(h * n + i) * stride + j] = fromF<TB>(scale * raw[h * cnt + q]);
 }
+#else
+;
+#endif
 // a (C, k) weight zero-padded to (C, kp) columns
 inline std::string paddedColumns(const std::string& w, int C, int k, int kp) {
   return concatColumns(w + "~pad" + std::to_string(kp), C, {{w, k, false}, {"", kp - k, false}});
@@ -4138,7 +4234,9 @@ inline std::string paddedColumns(const std::string& w, int C, int k, int kp) {
 // pair[(r, j) or (j, r)] += out[r][j], eight channels a thread for bf16+f16 (else four)
 template <class PT = float, class TO = float>
 __global__ void __launch_bounds__(256, 6)
-addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, size_t r0, size_t R, bool tr) {
+addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, size_t r0, size_t R, bool tr)
+#if LF_OWN(0)
+{
   if constexpr (std::is_same_v<PT, P16> && std::is_same_v<TO, half>) {
     if ((C & 7) == 0) {
       int c8 = C >> 3;
@@ -4187,11 +4285,16 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
   v.x += o.x; v.y += o.y; v.z += o.z; v.w += o.w;
   pairSt4<PT>(pair, idx4 * 4, v);
 }
+#else
+;
+#endif
 #ifndef LF_VEC_GATE_BIAS
 #define LF_VEC_GATE_BIAS 1
 #endif
 template <class T>
-__global__ void addGateBiasK(T* __restrict__ qkvg, const float* __restrict__ bias, size_t rows, int Wd) {
+__global__ void addGateBiasK(T* __restrict__ qkvg, const float* __restrict__ bias, size_t rows, int Wd)
+#if LF_OWN(0)
+{
 #if LF_VEC_GATE_BIAS
   if constexpr (std::is_same_v<T, half> || std::is_same_v<T, float>) {
     if ((Wd & 3) == 0 && (((uintptr_t)qkvg | (uintptr_t)bias) & 15) == 0) {
@@ -4225,6 +4328,9 @@ __global__ void addGateBiasK(T* __restrict__ qkvg, const float* __restrict__ bia
   T& g = qkvg[r * ((size_t)Wd * 4) + (size_t)Wd * 3 + c];
   g = fromF<T>(toF(g) + bias[c]);
 }
+#else
+;
+#endif
 template <class T>
 inline void launchAddGateBias(T* qkvg, const float* bias, size_t rows, int Wd) {
   if (!rows || Wd <= 0) return;
@@ -4251,7 +4357,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 #if LF_STRUCTURAL_FAST
     , const float* __restrict__ extraBias = nullptr
 #endif
-    ) {
+    )
+#if LF_OWN(2)
+{
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem; half* Ws = Xs + R * C;
@@ -4478,6 +4586,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     }
   }
 }
+#else
+;
+#endif
 template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16 * warps * C * 2 + (size_t)C * 16 * 2; }
 // norm + head-major raw bias for C 64/256/384/512 (false: not this width, or the device's shared memory); ntr > 0: the
 // norm written transposed over an ntr x ntr grid (the column direction's rows, which a gather pass otherwise makes)
@@ -4544,7 +4655,9 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 // Parallel Chai-1 gridRow + gridCol output GEMM merge (K=2*Wd single GEMM into dst, halving dst DRAM traffic).
 __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restrict__ w2, uint8_t* __restrict__ out,
-                              float s1, float s2, int Wd, int C) {
+                              float s1, float s2, int Wd, int C)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)C * (2 * Wd);
   if (e >= tot) return;
@@ -4553,6 +4666,9 @@ __global__ void packJoinW2e4K(const half* __restrict__ w1, const half* __restric
   const __nv_fp8_e4m3 q(v);
   out[e] = *reinterpret_cast<const uint8_t*>(&q);
 }
+#else
+;
+#endif
 #include "grid80.cuh"
 #include "grid16_80.cuh"
 #include "gridout80.cuh"
@@ -4636,7 +4752,9 @@ inline bool gridChainF8(int n) {
 #include "gridin_wide_ada_host.cuh"
 #endif
 __global__ void wideVCorrK(const half* __restrict__ Wq, const float* __restrict__ beta,
-                           float* __restrict__ outV, float* __restrict__ outV16, int C, int Wd) {
+                           float* __restrict__ outV, float* __restrict__ outV16, int C, int Wd)
+#if LF_OWN(0)
+{
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= Wd) return;
   // fp8TriHopper() keeps the full half weights. Adjacent lanes read adjacent V
@@ -4647,6 +4765,9 @@ __global__ void wideVCorrK(const half* __restrict__ Wq, const float* __restrict_
   outV[j] = acc;
   outV16[j] = acc * 0.0625f;
 }
+#else
+;
+#endif
 static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, const float* beta, int C, int Wd) {
   struct Entry { float* v = nullptr; bool eager = false; };
   static LF_TLS std::map<std::tuple<const half*, const float*, int, int>, Entry> cache;
@@ -4671,7 +4792,9 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
 #if LF_VSMOOTH_WIDE_PLUS
 __global__ void wideVsmoothPlusK(const half* __restrict__ Wq, const half* __restrict__ Wo,
                                  const float* __restrict__ gamma, half* __restrict__ outWq,
-                                 half* __restrict__ outWo, int C, int Wd) {
+                                 half* __restrict__ outWo, int C, int Wd)
+#if LF_OWN(0)
+{
   __shared__ float sVrms[512], sRo[512], sLamV[512], sLamQK[512];
   __shared__ float sMo, sTauV;
   const int c = threadIdx.x;
@@ -4743,6 +4866,9 @@ __global__ void wideVsmoothPlusK(const half* __restrict__ Wq, const half* __rest
     }
   }
 }
+#else
+;
+#endif
 static inline std::pair<const half*, const half*> wideVsmoothPlusWeights(
     const half* Wq, const half* Wo, const float* gamma, int C, int Wd) {
   if (Wd > 512 || (Wd & 31) != 0) return {Wq, Wo};
@@ -4769,7 +4895,9 @@ static inline std::pair<const half*, const half*> wideVsmoothPlusWeights(
 #endif
 #if LF_VSMOOTH_SM100
 __global__ void wideVCorrSm100K(const half* __restrict__ Wq, const float* __restrict__ beta,
-                                float* __restrict__ outV, int C, int Wd) {
+                                float* __restrict__ outV, int C, int Wd)
+#if LF_OWN(0)
+{
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= Wd) return;
   const half* v = Wq + 2 * Wd + j;
@@ -4777,6 +4905,9 @@ __global__ void wideVCorrSm100K(const half* __restrict__ Wq, const float* __rest
   for (int k = 0; k < C; ++k) acc = fmaf(beta[k], __half2float(v[(size_t)k * 4 * Wd]), acc);
   outV[j] = lfVsmoothSm100Clamp(acc);
 }
+#else
+;
+#endif
 static inline const float* wideVCorrSm100(const half* Wq, const float* beta, int C, int Wd) {
   struct Entry { float* v = nullptr; bool eager = false; };
   static LF_TLS std::map<std::tuple<const half*, const float*, int, int>, Entry> cache;

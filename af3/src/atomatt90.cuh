@@ -7,6 +7,7 @@
 //   - Single-pass softmax over all 128 keys with ex2.approx.f16x2, followed by dense 8x m64n64k16 PV (no wgmma.sp clock droop!).
 //   - Reuses dead sK for overlapped cp.async gate staging and coalesced STG.128 (uint4) output writes.
 #pragma once
+#include "kshard.h"
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -150,7 +151,9 @@ __device__ __forceinline__ void mma_pv_dense_m64n64k16_h16(uint32_t (&d)[16], ui
 
 template <int ORD>
 __global__ void __launch_bounds__(128, 4)
-atomAtt2HDenseRsK(const __grid_constant__ Params p) {
+atomAtt2HDenseRsK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_ATOMATT90_SM90
   __shared__ __align__(1024) uint8_t sm[16384 + 16384 + 64];
   uint8_t* sK = sm;
@@ -344,11 +347,16 @@ atomAtt2HDenseRsK(const __grid_constant__ Params p) {
   *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8) * Wd + myH * 32 + tig * 8) = sr[(g + 8) * 4 + tig];
 #endif
 }
+#else
+;
+#endif
 
 // --approx FP16-accum variant (2x Hopper WGMMA TC rate on QK & PV, zero half2<->float2 logit conversions, 5 CTAs/SM).
 template <int ORD>
 __global__ void __launch_bounds__(128, 5)
-atomAtt2HDenseRsHaccK(const __grid_constant__ Params p) {
+atomAtt2HDenseRsHaccK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_ATOMATT90_SM90
   __shared__ __align__(1024) uint8_t sm[16384 + 16384 + 64];
   uint8_t* sK = sm;
@@ -558,11 +566,16 @@ atomAtt2HDenseRsHaccK(const __grid_constant__ Params p) {
   *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8) * Wd + myH2 * 32 + tig * 8) = sr[(g + 8) * 4 + tig];
 #endif
 }
+#else
+;
+#endif
 // LF_ATOM_WIN6: the same attention with every product and the softmax in f16 registers alone (80 a thread), six blocks an SM: no
 // table is read (the window rule gives the rows), the gates come while P V runs, the output goes out through stmatrix. The pair and
 // q biases are loaded in front of the PDL wait. A sum past 65,504 raises the fold's overflow flag, and the fold runs again in f32.
 // opus-55-opt-h100's atomAttentionWg90K<true, 6, true, true> (#949 and before), with a null q bias allowed.
-__global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ WinParams p) {
+__global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ WinParams p)
+#if LF_OWN(0)
+{
 #if LF_ATOMATT90_SM90
   extern __shared__ __align__(1024) uint8_t smem[];
   const int tid = threadIdx.x, wiw = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -695,6 +708,9 @@ __global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ W
   *reinterpret_cast<uint4*>(p.out + (size_t)(i0 + 8u) * 128 + h * 32 + tig * 8) = *reinterpret_cast<const uint4*>(rp + 512);
 #endif
 }
+#else
+;
+#endif
 #endif
 
 void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvAtomAll,

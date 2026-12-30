@@ -5,6 +5,7 @@
 // eliminating the [T, 2*Hd] f16 intermediate and keeping silu(gate)*val in FP32 before quantizing to e4m3.
 // Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
+#include "kshard.h"
 #include "chai_hn8_rht.h"
 
 #ifndef LF_E8UP_X6_WIDE
@@ -577,7 +578,9 @@ __device__ __forceinline__ uint2 xpose4x4_u16(uint32_t p0, uint32_t p1, uint32_t
 #if !defined(LF_AF3_MAIN_TU)
 template <int NW, int BN, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
-upSwiglu90K(const __grid_constant__ Params p) {
+upSwiglu90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 64 * NW, BK = 128, PARTS = BN == 96 ? 3 : 2, HALF = BN / PARTS;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -701,6 +704,9 @@ upSwiglu90K(const __grid_constant__ Params p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Persistent warp-specialized 2-WG (1 producer + 1 consumer, BM=64, BN=128|192, CTA_SM=2 -> 2*SMs persistent CTAs)
 // with pipelined wgmma_wait1() across K-chunks, M-fastest L2 weight reuse, and SWIZZLE_64B TMA 2D output stores.
@@ -715,7 +721,9 @@ struct PParams {
 
 template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
-upSwigluPers1K(const __grid_constant__ PParams p) {
+upSwigluPers1K(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   PDL_TRIGGER();
   constexpr int BM = 64, BK = 128, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
@@ -850,6 +858,9 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
   if (elect) tma_wait_all();
 #endif
 }
+#else
+;
+#endif
 
 // Persistent warp-specialized 100% FP16 SwiGLU up-projection (for --no-fp8):
 //   out[T, Hd] = f16(silu(x @ W_gate^T) * (x @ W_val^T) (* (x @ W_up^T)))
@@ -857,7 +868,9 @@ upSwigluPers1K(const __grid_constant__ PParams p) {
 // Eliminates the [T, 2*Hd|3*Hd] f16 intermediate and swigluK launch with zero quantization.
 template <int BN, int ST, bool HACC = false, int SP24 = 0>
 __global__ void __launch_bounds__(256, 2)
-upSwigluF16Pers1K(const __grid_constant__ PParams p) {
+upSwigluF16Pers1K(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   PDL_TRIGGER();
   constexpr int BM = 64, BK = 64, PARTS = (BN == 192 ? 3 : 2), HALF = BN / PARTS;
@@ -1044,6 +1057,9 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
   if constexpr (!(SP24 > 0 && HACC && BN == 128)) { if (elect) tma_wait_all(); }
 #endif
 }
+#else
+;
+#endif
 
 // Original C^T = W @ X^T fused SwiGLU up-projection with 8-row gate/val weight interleave:
 // In wgmma.m64n192k16 / m64n192k32, each thread holds row r0 (gate) and r0+8 (val) for the exact same two X-rows,
@@ -1052,7 +1068,9 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p) {
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x256 SwiGLU (512 thr, HACC=true <=104 regs, ST=4 = 224.125 KiB, peeled pr==0).
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
-upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
+upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -1215,12 +1233,17 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Persistent warp-specialized 2-math-WG + 1-TMA-WG FP16 128x256 SwiGLU (384 thr, ST=4 = 192.1 KiB, zero extra VRAM).
 // At L=1200 (T=6000): 47x12=564 tiles = 5 waves (99% fill, 163,840 vs 184,320 outputs/SM vs ZeroYPersistK).
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
-upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
+upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -1373,6 +1396,9 @@ upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 struct ExactCtParams {
   CUtensorMap tmW;
@@ -1410,7 +1436,9 @@ __device__ __forceinline__ void stepExactCtF16H(uint32_t (&acc)[BM / 4], uint32_
 // Hits 1-wave 7x16=112 at L=200 (<3,144,5>) and 1-wave 9x12=108 at L=400 (<4,224,3>).
 template <int NW, int BM, int ST>
 __global__ void __launch_bounds__(128 * NW, 1)
-upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p) {
+upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB, nch = 768 / BK;
   extern __shared__ __align__(1024) uint8_t sm[];
@@ -1525,6 +1553,9 @@ upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 struct CtParams {
   CUtensorMap tmW;
@@ -1551,7 +1582,9 @@ template <int BN, int SD> __device__ __forceinline__ void stepH(uint32_t (&d)[BN
 // PERM32 weight layout in packUpW16CtK gives zero-shuffle direct STG.128 (0 extra VRAM, 100% bit-exact).
 template <int KFIX = 0, bool PERM32 = true, bool HACC = false, int SP24 = 0, int NW = 3, int BN = 192>
 __global__ void __launch_bounds__(128 * NW, 1)
-upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
+upSwigluF16ZeroYK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert((BN == 192 || BN == 256) && (BN == 192 || SP24 == 0), "upSwigluF16ZeroYK tile");
   constexpr int BM = 64 * NW, BK = 64, ST = 4;
@@ -1731,11 +1764,16 @@ upSwigluF16ZeroYK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Persistent 4-stage 192x192 FP16 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 STACK:0, PERM32 direct STG.128, PDL weight preload).
 template <int KFIX = 0, bool PP = false, bool HACC = false, int SP24 = 0>
 __global__ void __launch_bounds__(512, 1)
-upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
+upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -2047,9 +2085,14 @@ upSwigluF16ZeroYPersistK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(384, 1)
-upSwigluF16CtK(const __grid_constant__ CtParams p) {
+upSwigluF16CtK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NW = 3, BM = 192, ST = 4, BW = 64 * NW, BK = 64;
   constexpr int WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB;
@@ -2141,10 +2184,15 @@ upSwigluF16CtK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8CtK(const __grid_constant__ CtParams p) {
+upSwigluE8CtK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NW = 3, BM = 192, ST = 4, BW = 64 * NW, BK = 128;
   constexpr int WB = BW * BK, XB = BM * BK, SB = WB + XB;
@@ -2235,13 +2283,18 @@ upSwigluE8CtK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Original ZeroY 3-WG FP8 C = X @ W^T fused SwiGLU (BM=192, BN=192 -> 96 FP8 cols, BK=128, ST=4, REG:128 BAR:1 STACK:0):
 // PERM64+32 weight layout writes 64 cols via 1x STG.128 + 32 cols via 1x STG.64 per row (0 STS.U8, 0 barriers, 0 TMA store!).
 // (BM_: 128 rows, two warp groups, or 256, four - WARP's one-wave forms, 2fa5efd8: where 192-row tiles leave SMs idle or take a second round)
 template <int KFIX = 0, int BM_ = 192>
 __global__ void __launch_bounds__(BM_ * 2, 1)
-upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
+upSwigluE8ZeroYK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = BM_, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -2351,11 +2404,16 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p) {
   storeRow(r1, 2);
 #endif
 }
+#else
+;
+#endif
 
 // Persistent 4-stage 192x192 FP8 ZeroY SwiGLU (512 thr, setmaxnreg 32/160, REG:128 BAR:1 STACK:0, PERM64+32 STG.128+64, MT_INNER).
 template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
-upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
+upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -2573,12 +2631,17 @@ upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // Weight-resident 192-column FP8 ZeroY SwiGLU (K=768, Hd=1536, 16 strips x (sms/16) CTAs = 128 CTAs on 132-SM H100).
 // Holds all 6 W panels (144 KiB) resident in SMEM + 3 private 2-slot X rings (48 KiB) + 18 mbarriers = 196,864 B (192.25 KiB).
 // Exact FP32 WGMMA accumulation, K-chunk order, and SwiGLU epilogue matching upSwigluE8ZeroYPersistK: 0-ULP bit-identical.
 __global__ void __launch_bounds__(512, 1)
-upSwigluE8WResK(const __grid_constant__ CtParams p) {
+upSwigluE8WResK(const __grid_constant__ CtParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BN = 192, BK = 128, NCH = 6, NS = 2, UPV = NCH / NS;
   constexpr int BB = BN * BK, XB = 64 * BK;
@@ -2728,11 +2791,16 @@ upSwigluE8WResK(const __grid_constant__ CtParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 // Persistent 4-stage 3-WG 192x256 FP8 ZeroY SwiGLU (384 thr, __launch_bounds__(384,1), m64n256k32.f32.e4m3.e4m3, PERM64 2x STG.128, PDL weight preload).
 // Cuts nTiles 16 -> 12 (-25% X bandwidth, 108/114 CTAs, exact 100% SHA-256 bit-identical to upSwigluE8ZeroYPersistK).
 template <int KFIX = 768, bool PP = true>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8_192x256WsPersistK(const __grid_constant__ PParams p) {
+upSwigluE8_192x256WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 128, ST = 4, NCH = KFIX >> 7;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -2937,12 +3005,17 @@ upSwigluE8_192x256WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 // All-6-X-panel resident FP8 192x256 SwiGLU (384 thr = 3 WGs, sA[0..5] = 144 KiB + sB[0..1] = 64 KiB = 208 KiB <= 227 KiB).
 // Each CTA owns 1 M-strip (m0) and nPerCta in {2,3,4,6} consecutive N-tiles of that strip (-50% to -75% X TMA loads),
 // with 1-chunk ping-pong overlap of WGMMA, TMA W loads, and 64-tanh storeRow. 100% SHA-256 bit-exact.
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8_192x256X6K(const __grid_constant__ PParams p) {
+upSwigluE8_192x256X6K(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 128, NCH = 6, ST_B = 2;
   constexpr int AB = BM * BK, BB = BN * BK; // 24 KiB, 32 KiB
@@ -3064,12 +3137,17 @@ upSwigluE8_192x256X6K(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 // Persistent warp-specialized 2-math-WG + 1-TMA-WG FP8 128x256 SwiGLU (384 thr, __launch_bounds__(384,1), ST=4 = 192.2 KiB,
 // m64n256k32.f32.e4m3.e4m3, PERM64 2x STG.128, 2-way ping-pong, pre-PDL weight preload).
 // Cuts slowest-SM work -11.1% at L=400 (16x12=192 tiles = 2 waves) and L=1200 (47x12=564 tiles = 5 waves), 100% SHA-256 bit-exact.
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p) {
+upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128, NCH = KFIX >> 7;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -3222,13 +3300,18 @@ upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 // X-resident persistent warp-specialized 2-math-WG + 1-TMA-WG FP8 128x256 SwiGLU (384 thr, K=768,
 // sA[0..5] = 96 KiB + sB[0..3] = 128 KiB = 224 KiB <= 227 KiB, ST_B=4 full 4-stage W ring!).
 // Each CTA owns 1 M-strip (all 6 X panels loaded once) x nPerCta consecutive N-tiles (-50% X TMA).
 // 100% SHA-256 bit-exact to upSwigluE8_128x256WsPersistK.
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8_128x256X6K(const __grid_constant__ PParams p) {
+upSwigluE8_128x256X6K(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128, NCH = KFIX >> 7;
   constexpr int AB = BM * BK, BB = BN * BK; // 16 KiB, 32 KiB
@@ -3371,13 +3454,18 @@ upSwigluE8_128x256X6K(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 
 #if !defined(LF_UPSWIGLU90_TU)
 #if LF_CHAI_HN8_RHT
 // Load-time orthonormal Sylvester Bent D_256 + WHT_256 / 16 rotation along K (256-ch blocks) for [K][N] half weights.
-__global__ void rht256BentColsK(const half* __restrict__ w, half* __restrict__ dst, int K, int N) {
+__global__ void rht256BentColsK(const half* __restrict__ w, half* __restrict__ dst, int K, int N)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (n >= N) return;
@@ -3409,6 +3497,9 @@ __global__ void rht256BentColsK(const half* __restrict__ w, half* __restrict__ d
     }
   }
 }
+#else
+;
+#endif
 inline const half* rhtBentSrc(const half* w, int K, int N) {
   half* tmp = scratch<half>("upsw.rhtW", (size_t)K * N);
   rht256BentColsK<<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(w, tmp, K, N);
@@ -3416,7 +3507,9 @@ inline const half* rhtBentSrc(const half* w, int K, int N) {
 }
 #endif
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 in PERM64 (128-row blocks -> 64 contiguous E4M3 cols = 1x STG.128)
-__global__ void packUpW8_256K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd) {
+__global__ void packUpW8_256K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * Hd * K;
   if (e >= tot) return;
@@ -3427,9 +3520,14 @@ __global__ void packUpW8_256K(const half* __restrict__ w, uint8_t* __restrict__ 
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (2 * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 // Transpose [K][2*Hd] half -> [2*Hd][K] half interleaved in 16-row tiles ([8 gate, 8 val]), optional PERM32 for ZeroY STG.128
-__global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, bool perm = true, int dropBits = 0) {
+__global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, bool perm = true, int dropBits = 0)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * Hd * K;
   if (e >= tot) return;
@@ -3445,9 +3543,14 @@ __global__ void packUpW16CtK(const half* __restrict__ w, half* __restrict__ dst,
   }
   dst[e] = ptc::roundF16Drop(w[(size_t)k * (2 * Hd) + col], dropBits);
 }
+#else
+;
+#endif
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 16-row tiles, optional PERM64+32 for ZeroY STG.128+64
-__global__ void packUpW8CtK(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, bool perm = true) {
+__global__ void packUpW8CtK(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, bool perm = true)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)2 * Hd * K;
   if (e >= tot) return;
@@ -3470,9 +3573,14 @@ __global__ void packUpW8CtK(const half* __restrict__ w, uint8_t* __restrict__ ds
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (2 * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 // Transpose [K][parts*Hd] half -> [parts*Hd][K] half interleaved in 32*parts-row tiles (exact, zero quantization)
-__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false, int dropBits = 0) {
+__global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, int K, int Hd, int parts = 2, bool perm32 = false, int dropBits = 0)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
@@ -3484,9 +3592,14 @@ __global__ void packUpW16K(const half* __restrict__ w, half* __restrict__ dst, i
   const int col = (sub >> 5) * Hd + t * 32 + p32;
   dst[e] = ptc::roundF16Drop(w[(size_t)k * (parts * Hd) + col], dropBits);
 }
+#else
+;
+#endif
 
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 interleaved in 64-row blocks ([32 gate, 32 val])
-__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2) {
+__global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd, int parts = 2)
+#if LF_OWN(0)
+{
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)parts * Hd * K;
   if (e >= tot) return;
@@ -3497,6 +3610,9 @@ __global__ void packUpW8K(const half* __restrict__ w, uint8_t* __restrict__ dst,
   const __nv_fp8_e4m3 v(__half2float(w[(size_t)k * (parts * Hd) + col]) * sc);
   dst[e] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#else
+;
+#endif
 
 inline bool use(int T, int K, int Hd) {
   const bool on = fp8Denoiser();
@@ -3626,7 +3742,9 @@ UPSW_IMPL void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, i
 // 3-WG ping-pong persistent 192x192 E4M3 SwiGLU-3 (PARTS=3: Boltz-2, 384 thr, ST=4 = 196.9 KiB, 0 spills, SHA-256 bit-exact).
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
-upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p) {
+upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4, HALF = 64, NCH = KFIX >> 7;
   constexpr int AB = BM * BK, BB = BN * BK, SB = AB + BB;
@@ -3773,12 +3891,17 @@ upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // 3-WG ping-pong persistent 192x192 FP16 SwiGLU-3 (PARTS=3: Boltz-2, 384 thr, ST=4 = 196.9 KiB, 0 spills).
 // HACC=false: FP32 accum (100% SHA-256 bit-exact); HACC=true: FP16 accum (--approx, 2x Tensor Core rate).
 template <int KFIX = 768, bool HACC = false>
 __global__ void __launch_bounds__(384, 1)
-upSwigluF16_3_192x192WsPersistK(const __grid_constant__ PParams p) {
+upSwigluF16_3_192x192WsPersistK(const __grid_constant__ PParams p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4, HALF = 64, NCH = KFIX >> 6;
   constexpr int AB = BM * BK * 2, BB = BN * BK * 2, SB = AB + BB;
@@ -3936,6 +4059,9 @@ upSwigluF16_3_192x192WsPersistK(const __grid_constant__ PParams p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 // the three-part widening (w8 from packUpW8(w, K, Hd, 3)): out8 = e4m3(silu(a) b u scOut)
 UPSW_IMPL void run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut) {
@@ -4098,7 +4224,9 @@ struct UpStrip16P {
 };
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
-upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p) {
+upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
   constexpr int AB = BM * BK * 2, AB128 = 128 * BK * 2, BB = BN * BK * 2;
@@ -4305,6 +4433,9 @@ upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_DG16_HYB192
 #define LF_DG16_HYB192 1
@@ -4317,7 +4448,9 @@ struct UpHybP {
 };
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
-upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
+upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BK = 64, AB = BM * BK * 2, BB256 = 256 * BK * 2, BB192 = 192 * BK * 2;
   constexpr int SB256 = AB + BB256, SB192 = AB + BB192;
@@ -4527,6 +4660,9 @@ upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 UPSW_IMPL void runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   constexpr int BM = 128, BN = 256, BK = 64, ST = 4, HALF = 128;

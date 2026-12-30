@@ -5,6 +5,7 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#include "kshard.h"
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
@@ -82,7 +83,9 @@ struct Params {
 #if defined(LF_GOUT90_HOT) || defined(LF_GOUT90_SPLIT_BIAS) || defined(LF_GOUT90_SPLIT_GIN) || defined(LF_GOUT90_SPLIT_GIN_BIAS)   // (not a template: its one definition is gout90_tu.cu's)
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p);
 #else
-__global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
@@ -164,6 +167,9 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #endif  // (LF_GOUT90_HOT)
 #else
 void tu_launchGout(const Params& p, int sms, cudaStream_t stream);
@@ -187,7 +193,9 @@ struct ParamsG {
 };
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <int RG, int NS>
-__global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ ParamsG p) {
+__global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ ParamsG p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayG<RG, NS>;
@@ -336,6 +344,9 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
   if (issuer) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
 }
+#else
+;
+#endif
 #else
 void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream);
 #endif
@@ -657,12 +668,22 @@ TR90_DEVI void mmaRS128h0(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo
 // so LF_E8_SAT's scan cannot see them: [0] LayerNorm bytes, [1] of them at the ceiling, [2] gated-activation bytes, [3] at the ceiling)
 #if defined(KB_ABL) && KB_ABL == 8
 __device__ unsigned long long GT_SAT[4];
-__global__ void gtSatReadK(unsigned long long* out) { for (int i = 0; i < 4; ++i) { out[i] = GT_SAT[i]; GT_SAT[i] = 0; } }
+__global__ void gtSatReadK(unsigned long long* out)
+#if LF_OWN(0)
+{ for (int i = 0; i < 4; ++i) { out[i] = GT_SAT[i]; GT_SAT[i] = 0; } }
+#else
+;
+#endif
 __device__ __forceinline__ int gtCeil(uint32_t u) { int c = 0; for (int k = 0; k < 4; ++k) c += ((u >> (8 * k)) & 0x7Fu) == 0x7Eu; return c; }
 #endif
 #if defined(KB_ABL) && KB_ABL == 9
 __device__ unsigned long long GT_CLK[8];
-__global__ void gtClkReadK(unsigned long long* out) { for (int i = 0; i < 8; ++i) { out[i] = GT_CLK[i]; GT_CLK[i] = 0; } }
+__global__ void gtClkReadK(unsigned long long* out)
+#if LF_OWN(0)
+{ for (int i = 0; i < 8; ++i) { out[i] = GT_CLK[i]; GT_CLK[i] = 0; } }
+#else
+;
+#endif
 #define GT_CLK_DECL unsigned long long gt_t = 0
 #define GT_CLK_START gt_t = clock64()
 #define GT_CLK_MARK(i) do { const unsigned long long gt_n = clock64(); if (elect && cw == 0) atomicAdd(&GT_CLK[i], gt_n - gt_t); gt_t = gt_n; } while (0)
@@ -836,7 +857,9 @@ TR90_DEVI void stTile128(uint32_t base, const uint32_t (&a0)[16], const uint32_t
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
 __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
                                  const float* __restrict__ g, const float* __restrict__ b, half* __restrict__ dst,
-                                 float kShift = 0.f, float vShift = 0.f, int dropBits = 0, float* __restrict__ dstVCorr = nullptr, bool deferKBias = false) {
+                                 float kShift = 0.f, float vShift = 0.f, int dropBits = 0, float* __restrict__ dstVCorr = nullptr, bool deferKBias = false)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -855,6 +878,9 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
   dst[(size_t)n * C + k] = ptc::roundF16Drop(__float2half_rn(a + delta), dropBits);
   if (deferV && k == 0) { dstVCorr[n - 256] = rowBi - vShift; }
 }
+#else
+;
+#endif
 inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b,
                                    float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, const float** vCorrOut = nullptr, bool deferKBias = false) {
   struct Key {
@@ -906,7 +932,9 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   return d;
 }
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
-__global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0) {
+__global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0)
+#if LF_OWN(0)
+{
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= 24 * 128 * 64) return;
   const int slot = idx >> 13, rem = idx & 8191, r = rem >> 6, c = rem & 63;
@@ -917,8 +945,13 @@ __global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict
     dst[idx] = ptc::roundF16Drop(w2[(size_t)(64 * j + c) * 128 + (size_t)r], dropBits);
   }
 }
+#else
+;
+#endif
 // Prepack F16 ReLU W1 [128][512] + W2 [512][128] into one contiguous half[16][128][64] in ring order (0 extra VRAM vs kMajor)
-__global__ void packF16RingReluK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0) {
+__global__ void packF16RingReluK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0)
+#if LF_OWN(0)
+{
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (idx >= 16 * 128 * 64) return;
   const int slot = idx >> 13, rem = idx & 8191, r = rem >> 6, c = rem & 63;
@@ -929,10 +962,15 @@ __global__ void packF16RingReluK(const half* __restrict__ w1, const half* __rest
     dst[idx] = ptc::roundF16Drop(w2[(size_t)(64 * j + c) * 128 + (size_t)r], dropBits);
   }
 }
+#else
+;
+#endif
 // Direct zero-sum shifted-LN (c = 0.25) pack for F16 SwiGLU ring: folds gmT/btT into W1 with zero extra allocation.
 // Launch <<<1536, 128>>>: blocks 0..1023 fold W1 column n across k=0..127; blocks 1024..1535 copy W2 unchanged.
 __global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __restrict__ w2,
-                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst, int dropBits = 0) {
+                                 const float* __restrict__ gmT, const float* __restrict__ btT, half* __restrict__ dst, int dropBits = 0)
+#if LF_OWN(0)
+{
   const int blk = (int)blockIdx.x, t = (int)threadIdx.x;
   if (blk < 1024) {
     const int n = blk, k = t;
@@ -951,8 +989,13 @@ __global__ void packF16RingFoldK(const half* __restrict__ w1, const half* __rest
     dst[(size_t)(3 * (k >> 6) + 2) * 8192 + (size_t)64 * r + (k & 63)] = ptc::roundF16Drop(w2[(size_t)k * 128 + r], dropBits);
   }
 }
+#else
+;
+#endif
 // w [N][K] f16 (kMajor) -> out [rows of rowBytes]: row (n0 + n) holds K e4m3 bytes of w[n][k0 + perm(k)] x scale, zero-padded
-__global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, int ldK, int k0, int rowBytes) {
+__global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, int ldK, int k0, int rowBytes)
+#if LF_OWN(0)
+{
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= N * rowBytes) return;
   const int n = i / rowBytes, k = i % rowBytes;
@@ -964,10 +1007,18 @@ __global__ void packE8K(const half* w, uint8_t* out, float scale, int N, int K, 
   }
   out[i] = v;
 }
-__global__ void absMaxBitsK(const half* w, size_t n, int* out) {
+#else
+;
+#endif
+__global__ void absMaxBitsK(const half* w, size_t n, int* out)
+#if LF_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) { const float a = fabsf(__half2float(w[i])); atomicMax(out, __float_as_int(a)); }
 }
+#else
+;
+#endif
 inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   static LF_TLS std::unordered_map<const half*, std::pair<uint8_t*, float>> cache;
   static LF_TLS int* dMx = nullptr;
@@ -1000,7 +1051,9 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
 __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
                              const float* __restrict__ g, const float* __restrict__ b,
                              uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi,
-                             float kShift = 0.f, float vShift = 0.f, float* __restrict__ dstVCorr = nullptr, bool deferKBias = false) {
+                             float kShift = 0.f, float vShift = 0.f, float* __restrict__ dstVCorr = nullptr, bool deferKBias = false)
+#if LF_OWN(0)
+{
   const int n = (int)blockIdx.x, k = (int)threadIdx.x;
   const float w = __half2float(src[(size_t)k * ldN + (size_t)(n0 + n)]);
   const float a = g[k] * w;
@@ -1033,6 +1086,9 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
     }
   }
 }
+#else
+;
+#endif
 struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; const float* vCorr = nullptr; };
 inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, bool deferKBias = false) {
   struct Key {
@@ -1125,7 +1181,9 @@ struct LayT3W2 {
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 template <bool RELU, typename PT = ParamsT, bool E8 = false, bool OPT = false, bool WPACK = false, bool FOLD = false, bool HACC_W2 = false>
-__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayT;
@@ -2142,6 +2200,9 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 // ---- goutTrans3K (claude, AF3_GT3=1): goutTrans90K's E8 + OPT + GT_ALU form on THREE consumer warpgroups. One weight pass
 // serves 192 positions (261 tokens: 3 passes of the transition's weights instead of 5). Each consumer owns two 16 KB slabs: P (its
 // pair tile, read for LayerNorm 1 and again for the residual, then released to the next tile's load, which runs under the whole
@@ -2179,7 +2240,9 @@ TR90_DEVI float2 ldsF2(const float* p) {
 // (AB: W1 from m1p, a quarter's gate and up in ONE m64n64k32 chain - half the n32 instructions, whose floor is 13.5 ns
 // against 18 for n64 - at the same 32 registers; the tanh no longer overlaps the up product)
 template <typename PT, bool AB = false, bool W1H = false, bool GO_E8 = false, bool W2RES = false, bool X_E8 = false>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   static_assert(!W2RES || (GO_E8 && AB), "goutTrans3K W2RES requires GO_E8 && AB");
   static_assert(!X_E8 || (GO_E8 && AB), "goutTrans3K X_E8 requires GO_E8 && AB");
@@ -3008,6 +3071,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_GT3_TIN8 && !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 // ---- goutTrans3TinK: fuses column gridOut + pairTransition with next-block outgoing tin90 (and optional inline LNH).
@@ -3015,7 +3081,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3K(const __grid_const
 // 100% resident across all tiles. Uses packed f16x2 LayerNorm across all 3 LNs (guarded to p.w1Ovf on live rows only),
 // FP32 acc[64] in Phases 1-2, single-commit FP32 W2, and overlapped P4OV Phase 4 with inline LNH global stores.
 template <typename PT, bool X_E8 = false>
-__global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3W2;
@@ -3767,6 +3835,9 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_ROWCOL8 && !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
@@ -3832,7 +3903,9 @@ TR90_DEVI void gt3bChain64(uint32_t (&d)[16], const uint32_t (&a)[4][4], uint32_
 //   - Accumulates dZ_row (Wout_row via WR_O) + dZ_col (resident sWout, SD=1) directly in FP32 acc[64] via exact power-of-2 ratio.
 //   - Exact FP32 LN2(Z_3) -> W1 (F16) + SwiGLU + resident W2 (FP32) -> Z_4 contiguous TMA store (+ optional exact FP32 LN_tin + W_tin + LNH).
 template <typename PT, bool FUSE_TIN>
-__global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3W2;
@@ -4634,6 +4707,9 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
@@ -4641,7 +4717,9 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
 // Keeps Wout and Wg in exact FP16 (preserving p.qb / p.ob support); streams W1 [512][128] & W2 [128][512] in e4m3
 // (PER = 2, 4 steps x 128 hidden in 64-col halves, XN_SCALE = 16, MID_SCALE = 8 matching af2/src/fp8pair.cuh).
 template <typename PT>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
@@ -5011,6 +5089,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_GOUT3_RELU_F16 && !defined(LF_AF3_MAIN_TU)
@@ -5018,7 +5099,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
 // Uses LayT3 (192 rows/CTA, -33% weight reads & waves), 16-slot packed F16 ring (single 16 KiB TMA/step), narrow last round,
 // ldTile128/stTile128, and exact FP32 gate/W1/W2/LN math matching goutTrans90K<true, gridbias90::Params<PT>> (SHA-256 bit-exact).
 template <typename PT>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
@@ -5434,12 +5517,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __gri
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 #if LF_GT3_RELU_HACC && LF_GOUT3_RELU_F16 && !defined(LF_AF3_MAIN_TU)
 // ---- goutTrans3ReluF16HaccK (NEON): opt-in HACC f16 WGMMA + W1/W2-overlapped 3-WG F16 ReLU+bias pair transition for cf-af2 (--approx).
 template <typename PT>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16HaccK(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16HaccK(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
@@ -5871,12 +5959,17 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16HaccK(const _
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // ---- goutTrans3F16K (NEON): pure-16-bit WPACK+FOLD on THREE consumer warpgroups (192 rows/CTA, -33% weight reads & waves).
 // Uses chainRS64h (m64n64k16.f16, 16 regs) for W1 gate/up and either f32 (64 regs, byte-exact to goutTrans90K WF) or f16 (32 regs, HACC_W2) for W2.
 template <typename PT, bool HACC_W2 = false, bool PP3 = false, bool KEEP_Y = false, bool RF3_TRIM = false, bool X8 = false>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
   static_assert(!X8 || HACC_W2, "X8 requires HACC_W2");
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -6468,13 +6561,18 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #if LF_ROWCOL16
 // ---- goutTrans3F16BothK: 16-bit parallel Row+Col pair-attention output + pairTransition (LayT3, 0 B extra SMEM, after bio-rat #1234 & WARP).
 //   - Reads pair Z_2 contiguously once (pt.tr = false); shared FP32 LN1(Z_2)+0.25 feeds folded Wg_row (WR_O[0..1]) and resident folded Wg_col (sWg).
 //   - Streams X_row (16 KiB contiguous) into uXw, gates into gR[8][4], overlaps X_col (16 KiB transposed) TMA into uXw behind Wg_col WGMMA.
 //   - Accumulates dZ_col (resident sWout, SD=0) + dZ_row (WR_O[2..3], SD=1) directly in FP16 accH[32], then adds Z_2 -> LN2 -> W1/W2 SwiGLU -> Z_4.
 template <typename PT, bool RF3_TRIM = false>
-__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16BothK(const __grid_constant__ PT p) {
+__global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16BothK(const __grid_constant__ PT p)
+#if LF_OWN(0)
+{
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
@@ -6987,6 +7085,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16BothK(const __gri
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 #else
 void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,

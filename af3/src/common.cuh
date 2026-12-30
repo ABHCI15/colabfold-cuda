@@ -1,5 +1,6 @@
 // Shared infrastructure: the exported model file, device weights, scratch, cuBLAS.
 #pragma once
+#include "kshard.h"
 #include <atomic>
 #include <cublas_v2.h>
 #include <cublasLt.h>
@@ -653,7 +654,9 @@ __global__ void __launch_bounds__(256, 8)
 bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ parts, float* __restrict__ out);
 #else
 __global__ void __launch_bounds__(256, 8)
-bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ parts, float* __restrict__ out) {
+bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ parts, float* __restrict__ out)
+#if LF_OWN(0)
+{
   __shared__ GPartD p;
   if (threadIdx.x == 0) p = parts[blockIdx.y];
   __syncthreads();
@@ -681,6 +684,9 @@ bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ part
     out[d] = v;
   }
 }
+#else
+;
+#endif
 #endif
 // A JSON value (enough of JSON for a config.json)
 struct Json {
@@ -738,7 +744,9 @@ __global__ void __launch_bounds__(256, 8)
 bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__ table, float* __restrict__ out);
 #else
 __global__ void __launch_bounds__(256, 8)
-bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__ table, float* __restrict__ out) {
+bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__ table, float* __restrict__ out)
+#if LF_OWN(0)
+{
   __shared__ BDecode d;
   if (threadIdx.x == 0) d = table[blockIdx.y];
   __syncthreads();
@@ -776,6 +784,9 @@ bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__
     out[dst + o] = v;
   }
 }
+#else
+;
+#endif
 #endif
 inline float hostHalf(const unsigned char* p) { __half_raw r; r.x = (unsigned short)(p[0] | (p[1] << 8)); return __half2float(__half(r)); }
 // model.idx/model.bin pairs, mapped: the input's directory and (af2, ef2 --weights=DIR) the weights'
@@ -3124,7 +3135,9 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n);
 #else
-__global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
+__global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
     size_t n4 = n >> 2;
@@ -3138,6 +3151,9 @@ __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_
   }
   if (t < n) y[t] = __float2half(x[t]);
 }
+#else
+;
+#endif
 #endif
 inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / t); }
 
@@ -3156,7 +3172,9 @@ inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --mult
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows);
 #else
-__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows) {
+__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows)
+#if LF_OWN(0)
+{
   unsigned long long c = 0, t = 0;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     if (plane && (i % plane) / rowLen >= liveRows) continue;
@@ -3165,6 +3183,9 @@ __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long lo
   if (c) atomicAdd(out, c);
   if (t) atomicAdd(out + 1, t);
 }
+#else
+;
+#endif
 #endif
 inline std::map<std::string, unsigned long long*>& e8SatSites() { static LF_TLS std::map<std::string, unsigned long long*> m; return m; }
 inline bool e8SatOn() { return LF_E8_SAT; }
@@ -3243,22 +3264,32 @@ inline void viewWeight(const std::string& k, const float* p, size_t n) { deviceW
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld);
 #else
-__global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld) {   // dst[c][o] = src[o][c]
+__global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld)
+#if LF_OWN(0)
+{   // dst[c][o] = src[o][c]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * width) return;
   int c = (int)(t / width), o = (int)(t % width);
   dst[c * ld + o] = src[(size_t)o * C + c];
 }
+#else
+;
+#endif
 #endif
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void transposeIntoHK(const half* src, half* dst, int C, int width, size_t ld);
 #else
-__global__ void transposeIntoHK(const half* src, half* dst, int C, int width, size_t ld) {   // dst[c][o] = src[o][c]
+__global__ void transposeIntoHK(const half* src, half* dst, int C, int width, size_t ld)
+#if LF_OWN(0)
+{   // dst[c][o] = src[o][c]
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * width) return;
   int c = (int)(t / width), o = (int)(t % width);
   dst[c * ld + o] = src[(size_t)o * C + c];
 }
+#else
+;
+#endif
 #endif
 template <class T>
 struct ConcatSpec {
@@ -3271,7 +3302,9 @@ __global__ void __launch_bounds__(256, 8)
 concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift);
 #else
 __global__ void __launch_bounds__(256, 8)
-concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift) {
+concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift)
+#if LF_OWN(0)
+{
   unsigned tu = (unsigned)(s.total >> 3);
   size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (tid >= (size_t)s.C * tu) return;
@@ -3296,22 +3329,32 @@ concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift) {
   }
   reinterpret_cast<uint4*>(dst)[tid] = val;
 }
+#else
+;
+#endif
 #endif
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void __launch_bounds__(256, 8)
 concatPad16HK(const half* __restrict__ src, half* __restrict__ dst, int C, int k);
 #else
 __global__ void __launch_bounds__(256, 8)
-concatPad16HK(const half* __restrict__ src, half* __restrict__ dst, int C, int k) {
+concatPad16HK(const half* __restrict__ src, half* __restrict__ dst, int C, int k)
+#if LF_OWN(0)
+{
   int tid = (int)blockIdx.x * blockDim.x + threadIdx.x;
   int c = tid >> 4, o = tid & 15;
   if (c >= C) return;
   dst[(size_t)c * 16 + o] = o < k ? src[(size_t)c * k + o] : half{};
 }
+#else
+;
+#endif
 #endif
 template <class T, bool TILE64 = false>
 __global__ void __launch_bounds__(256, 6)
-concatIntoK(ConcatSpec<T> s, T* __restrict__ dst) {
+concatIntoK(ConcatSpec<T> s, T* __restrict__ dst)
+#if LF_OWN(0)
+{
   int tx = threadIdx.x, ty = threadIdx.y;
   if constexpr (std::is_same_v<T, half> && TILE64) {
     int o0 = (int)blockIdx.x * 64, c0 = (int)blockIdx.y * 64;
@@ -3407,6 +3450,9 @@ concatIntoK(ConcatSpec<T> s, T* __restrict__ dst) {
     }
   }
 }
+#else
+;
+#endif
 inline LF_TLS std::set<half*> WH_POOL;
 inline const half* Wh(const std::string& k);
 inline std::string concatColumns(const std::string& key, int C, const std::vector<Part>& parts) {
@@ -3568,7 +3614,9 @@ convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_
 #else
 __global__ void __launch_bounds__(256, 8)
 convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_t* __restrict__ from,
-              const size_t* __restrict__ to, const size_t* __restrict__ len) {
+              const size_t* __restrict__ to, const size_t* __restrict__ len)
+#if LF_OWN(0)
+{
   size_t e = blockIdx.y, n = __ldg(len + e), tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t n4 = n >> 2;
   if (tid >= n4 && tid >= (n & 3)) return;
@@ -3585,6 +3633,9 @@ convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_
   size_t base = n4 << 2;
   if (tid < (n & 3)) h[base + tid] = __float2half(__ldg(f + base + tid));
 }
+#else
+;
+#endif
 #endif
 inline const half* segmentHalf(const std::string& k, const std::function<bool(const std::string&)>& skip = nullptr) {
   const Entry& e0 = M.at(k);
@@ -3639,7 +3690,9 @@ inline void warmSegmentHalf(int seg, const std::function<bool(const std::string&
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n);
 #else
-__global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
+__global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)in & 15) == 0) && (((uintptr_t)out & 7) == 0)) {
     size_t n4 = n >> 2;
@@ -3653,6 +3706,9 @@ __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict
   }
   if (t < n) out[t] = __float2bfloat16(in[t]);
 }
+#else
+;
+#endif
 #endif
 // a weight's bf16 copy (a GEMM whose operands and output are bf16: a product accumulated straight into a bf16 pair)
 inline const __nv_bfloat16* Wbf(const std::string& k) {
@@ -3816,12 +3872,17 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most);
 #else
-__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most) {
+__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (; i < n; i += stride)
     if (!(fabsf(w[i]) <= most)) { *out = 1; return; }      // (a NaN is not zero)
 }
+#else
+;
+#endif
 #endif
 inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
 inline bool isZeroWeight(const std::string& name) {
@@ -4338,10 +4399,15 @@ inline AsyncTap& TAP() { static LF_TLS AsyncTap* tap = new AsyncTap(); return *t
 #ifdef LF_OFOLD_DRIVER_TU
 __global__ void quantiseK(const float* in, unsigned char* out, size_t n, float scale);
 #else
-__global__ void quantiseK(const float* in, unsigned char* out, size_t n, float scale) {
+__global__ void quantiseK(const float* in, unsigned char* out, size_t n, float scale)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = (unsigned char)fminf(255.f, fmaxf(0.f, rintf(in[i] / scale)));
 }
+#else
+;
+#endif
 #endif
 // a file written whole: a temporary renamed into place, so a reader never sees half of one
 // --frames=<dir>: made where it is missing, its parents too (mkdir -p), as a fold's --out names a path the caller chose -
