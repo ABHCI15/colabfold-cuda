@@ -76,7 +76,7 @@ struct Params {
 };
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
-#if defined(LF_GOUT90_HOT)   // (not a template: its one definition is gout90_tu.cu's)
+#if defined(LF_GOUT90_HOT) || defined(LF_GOUT90_SPLIT_BIAS) || defined(LF_GOUT90_SPLIT_GIN) || defined(LF_GOUT90_SPLIT_GIN_BIAS)   // (not a template: its one definition is gout90_tu.cu's)
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p);
 #else
 __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Params p) {
