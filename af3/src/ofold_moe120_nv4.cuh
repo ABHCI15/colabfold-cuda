@@ -875,10 +875,20 @@ struct Nv4State {
 inline Nv4State& nv4St() { static LF_TLS Nv4State s; return s; }
 
 inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
-                            const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+                            const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid
+#if LF_OFOLD_TRI_ROUTE_FUSE
+                            , const PreRoute120* pre = nullptr
+#endif
+                            ) {
   if (EXACT || skip() || !groups || !st().ready() || !nv4St().ready()) return false;
   if ((C % 128) != 0 || (Hd % 64) != 0 || C < 128 || Hd < 64) return false;
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  constexpr int kWantQMode = (LF_OFOLD_MOE120_NV4_MODE == 2) ? 1 : 0;
+  if (pre && (!validPreRoute120(pre) || pre->qMode != kWantQMode)) return false;
+  if ((!pre && !x) || (((uintptr_t)(pre ? reinterpret_cast<const void*>(pre->xQ) : reinterpret_cast<const void*>(x)) | (uintptr_t)out) & 15u) != 0) return false;
+#else
   if ((((uintptr_t)x | (uintptr_t)out) & 15u) != 0) return false;
+#endif
   const L se = ff.sub("shared_expert");
   const Wp sw1 = se("gate_projection/weight"), sw2 = se("value_projection/weight"), sw3 = se("output_projection/weight");
   const Wp wRouter = ff("router/weight"), rbW = ff("routing_bias"), gbW = ff("global_routing_bias");
@@ -908,32 +918,53 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
                       + (size_t)C + (size_t)(C >> 4)
                       + (size_t)TOPK * ((size_t)C + (size_t)(C >> 5) + (size_t)(Hd >> 1) + (size_t)(Hd >> 4));
   if (fixed >= cap || perRow > cap - fixed) return false;
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+  const size_t calcPage = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t page = pre ? pre->page : calcPage;
+#else
+  const size_t page = calcPage;
+#endif
   const int maxBm = 128;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
   const size_t maxTileCap = (page * TOPK + (size_t)NE * 16 + 15u) / 16u;
   auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
-  const size_t nSel = align64(page * TOPK), nSlots = align64(maxSlots);
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t nSel = pre ? 0u : align64(page * TOPK);
+#else
+  const size_t nSel = align64(page * TOPK);
+#endif
+  const size_t nSlots = align64(maxSlots);
   PageBuffer<int> iBufPage(nMeta + nSel + nSlots);
   int* iBuf = iBufPage.p;
   if (!iBuf) return false;
   int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  PageBuffer<float> wselPage(pre ? 0u : align64(page * TOPK));
+  float* wsel = pre ? nullptr : wselPage.p;
+  if (!pre && !wsel) return false;
+#else
   PageBuffer<float> wselPage(align64(page * TOPK));
   float* wsel = wselPage.p;
   if (!wsel) return false;
+#endif
   const size_t nYbq = align64(maxSlots * (size_t)C), nYbsc = align64(maxSlots * (size_t)(C >> 5));
   PageBuffer<uint8_t> yBufPage(nYbq + nYbsc);
   uint8_t* yBuf = yBufPage.p;
   if (!yBuf) return false;
   uint8_t* YbQ = yBuf; uint8_t* YbSc = yBuf + nYbq;
 #if LF_OFOLD_MOE120_NV4_MODE == 1
-  const size_t nXq = align64(page * (size_t)C), nXsc = align64(page * (size_t)(C >> 5));
+  const size_t xQStride = (size_t)C, xScStride = (size_t)(C >> 5);
   const long long wUpSt = (long long)Hd * C, wsUpSt = (long long)Hd * (C >> 5);
 #else
-  const size_t nXq = align64(page * (size_t)(C >> 1)), nXsc = align64(page * (size_t)(C >> 4));
+  const size_t xQStride = (size_t)(C >> 1), xScStride = (size_t)(C >> 4);
   const long long wUpSt = (long long)Hd * (C >> 1), wsUpSt = (long long)Hd * (C >> 4);
+#endif
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t nXq = pre ? 0u : align64(page * xQStride), nXsc = pre ? 0u : align64(page * xScStride);
+#else
+  const size_t nXq = align64(page * xQStride), nXsc = align64(page * xScStride);
 #endif
   const size_t hbRows = std::max(maxSlots, (page + 127u) & ~size_t(127u));
   const size_t nHbq = align64(hbRows * (size_t)(Hd >> 1)), nHbsc = align64(hbRows * (size_t)(Hd >> 4));
@@ -945,19 +976,31 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
 
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
-    const float* xp = x + p0 * (size_t)C;
     float* op = out + p0 * (size_t)C;
     const float* vp = valid ? valid + p0 : nullptr;
     const int bm = 128;
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * bm) / bm);
-    zero(counts, NE * 4);
-#if LF_OFOLD_MOE120_NV4_MODE == 1
-    if (np < 4096u) routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
-    else            routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
-#else
-    if (np < 4096u) routeAndPrep120Nv4K<16><<<blocks(np, 16), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
-    else            routeAndPrep120Nv4K<32><<<blocks(np, 32), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
+#if LF_OFOLD_TRI_ROUTE_FUSE
+    if (pre) {
+      const size_t subIdx = p0 / page;
+      counts = pre->counts + subIdx * (size_t)NE;
+      sel = pre->sel + p0 * (size_t)TOPK;
+      wsel = pre->wsel + p0 * (size_t)TOPK;
+      xQ = pre->xQ + p0 * xQStride;
+      xSc = pre->xSc + p0 * xScStride;
+    } else
 #endif
+    {
+      const float* xp = x + p0 * (size_t)C;
+      zero(counts, NE * 4);
+#if LF_OFOLD_MOE120_NV4_MODE == 1
+      if (np < 4096u) routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
+      else            routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
+#else
+      if (np < 4096u) routeAndPrep120Nv4K<16><<<blocks(np, 16), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
+      else            routeAndPrep120Nv4K<32><<<blocks(np, 32), 128, 0, STREAM>>>(xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f, sel, wsel, counts, xQ, xSc, np, C);
+#endif
+    }
     moe80::scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, moe80::bmShiftOf(bm));
     moe80::assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
     const unsigned sTiles128 = (unsigned)((np + 127u) / 128u), sTiles64 = (unsigned)((np + 63u) / 64u);
