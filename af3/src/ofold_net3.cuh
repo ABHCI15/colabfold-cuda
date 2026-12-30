@@ -996,16 +996,59 @@ inline void tokenAttention(const L& a, const Ctx& c, const DenoiseCtx& d, int b,
   fr(unpacked);
 #endif
 }
+#ifndef LF_OFOLD_TOKCOND_HOIST
+#define LF_OFOLD_TOKCOND_HOIST 0
+#endif
+#if LF_OFOLD_TOKCOND_HOIST
+struct TokCondCache {
+  bool ready = false;
+  half *dsH = nullptr, *cmH = nullptr;
+  float* cm = nullptr;
+  half *outGateAllH = nullptr, *condGateAllH = nullptr, *adaAllAH = nullptr, *adaAllTH = nullptr;
+  bool hasBatched = false;
+  TokCondCache() = default;
+  TokCondCache(const TokCondCache&) = delete;
+  TokCondCache& operator=(const TokCondCache&) = delete;
+  TokCondCache(TokCondCache&&) = delete;
+  TokCondCache& operator=(TokCondCache&&) = delete;
+  ~TokCondCache() { release(); }
+  void release() {
+    if (outGateAllH) { fr(outGateAllH); outGateAllH = nullptr; }
+    if (condGateAllH) { fr(condGateAllH); condGateAllH = nullptr; }
+    if (adaAllAH) { fr(adaAllAH); adaAllAH = nullptr; }
+    if (adaAllTH) { fr(adaAllTH); adaAllTH = nullptr; }
+    if (dsH) { fr(dsH); dsH = nullptr; }
+    if (cm) { fr(cm); cm = nullptr; }
+    if (cmH) { fr(cmH); cmH = nullptr; }
+    ready = false;
+    hasBatched = false;
+  }
+};
+#endif
+
 // the token encoder (24 PairBiasedConditioned blocks) on h [NS*T, Ct], conditioned on ds [T, Cs]
-inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const float* ds, int NS) {
+inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const float* ds, int NS
+#if LF_OFOLD_TOKCOND_HOIST
+                         , TokCondCache* tc = nullptr
+#endif
+                         ) {
   const L te{"coordinate_denoiser/token_refiner/token_encoder/"};
   const size_t R = (size_t)NS * c.T;
 #if LF_OFOLD_FUSE_ELEM
   if (!EXACT && !HALF.empty()) {
+#if LF_OFOLD_TOKCOND_HOIST
+    const bool tcOwn = !(tc && tc->ready);
+    half* dsH = tcOwn ? tmp<half>((size_t)c.T * (size_t)d.Cs) : tc->dsH;
+    float* cm = tcOwn ? tmpf((size_t)c.T * (size_t)d.Cs) : tc->cm;
+    half* cmH = tcOwn ? tmp<half>((size_t)c.T * (size_t)d.Cs) : tc->cmH;
+    if (tcOwn) prepCond(ds, d.tokValidNS, dsH, cm, cmH, c.T, d.Cs);
+    if (tc && tcOwn) { tc->dsH = dsH; tc->cm = cm; tc->cmH = cmH; tc->ready = true; }
+#else
     half* dsH = tmp<half>((size_t)c.T * (size_t)d.Cs);
     float* cm = tmpf((size_t)c.T * (size_t)d.Cs);
     half* cmH = tmp<half>((size_t)c.T * (size_t)d.Cs);
     prepCond(ds, d.tokValidNS, dsH, cm, cmH, c.T, d.Cs);
+#endif
     half* nrmH = tmp<half>(R * (size_t)d.Ct);
     float* nrmF = nullptr;
     float* upd = tmpf(R * (size_t)d.Ct);
@@ -1025,6 +1068,28 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
                                                                     d.nTok, 2 * d.Ct, d.Cs)
                                 : nullptr;
       if (wAdaT) {
+#if LF_OFOLD_TOKCOND_HOIST
+        const bool needBatched = !(tc && tc->hasBatched);
+        half* outGateAllH = needBatched ? tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct)) : tc->outGateAllH;
+        half* condGateAllH = needBatched ? tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct)) : tc->condGateAllH;
+        half* adaAllAH = needBatched ? tmp<half>((size_t)c.T * (size_t)(d.nTok * 2 * d.Ct)) : tc->adaAllAH;
+        half* adaAllTH = needBatched ? tmp<half>((size_t)c.T * (size_t)(d.nTok * 2 * d.Ct)) : tc->adaAllTH;
+        if (needBatched) {
+          pairfuse80::gemmHalfOutRaw80(dsH, wOutAll.h, outGateAllH, c.T, d.Cs, d.nTok * d.Ct);
+          pairfuse80::gemmHalfOutRaw80(cmH, wCondAll.h, condGateAllH, c.T, d.Cs, d.nTok * d.Ct);
+          half* cLnH = tmp<half>((size_t)c.T * (size_t)d.Cs);
+          ln(ds, cLnH, c.T, d.Cs);
+          pairfuse80::gemmHalfOutRaw80(cLnH, wAdaA, adaAllAH, c.T, d.Cs, d.nTok * 2 * d.Ct);
+          ln(cm, cLnH, c.T, d.Cs);
+          pairfuse80::gemmHalfOutRaw80(cLnH, wAdaT, adaAllTH, c.T, d.Cs, d.nTok * 2 * d.Ct);
+          fr(cLnH);
+          if (tc) {
+            tc->outGateAllH = outGateAllH; tc->condGateAllH = condGateAllH;
+            tc->adaAllAH = adaAllAH; tc->adaAllTH = adaAllTH;
+            tc->hasBatched = true; tc->ready = true;
+          }
+        }
+#else
         half* outGateAllH = tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct));
         half* condGateAllH = tmp<half>((size_t)c.T * (size_t)(d.nTok * d.Ct));
         half* adaAllAH = tmp<half>((size_t)c.T * (size_t)(d.nTok * 2 * d.Ct));
@@ -1037,6 +1102,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
         ln(cm, cLnH, c.T, d.Cs);
         pairfuse80::gemmHalfOutRaw80(cLnH, wAdaT, adaAllTH, c.T, d.Cs, d.nTok * 2 * d.Ct);
         fr(cLnH);
+#endif
 #if LF_OFOLD_HALF_MOE_BRIDGE && LF_OFOLD_PAIRFUSE80_I8 && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_FLASH80_V2
         {
           bool useTokI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
@@ -1113,8 +1179,13 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
               }
               if (updH) fr(updH);
               fr(nrmI8); fr(nrmSc);
+#if LF_OFOLD_TOKCOND_HOIST
+              if (!tc) { fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH); fr(dsH); fr(cm); fr(cmH); }
+              fr(nrmH); fr(upd);
+#else
               fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
               fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(upd);
+#endif
               (void)te;
               return;
             }
@@ -1171,8 +1242,13 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
                                                   tp("conditioning_gate_projection/bias"), R, d.Ct, c.T, d.nTok * d.Ct);
           }
         }
+#if LF_OFOLD_TOKCOND_HOIST
+        if (!tc) { fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH); fr(dsH); fr(cm); fr(cmH); }
+        fr(nrmH); if (nrmF) fr(nrmF); fr(upd);
+#else
         fr(outGateAllH); fr(condGateAllH); fr(adaAllAH); fr(adaAllTH);
         fr(dsH); fr(cm); fr(cmH); fr(nrmH); if (nrmF) fr(nrmF); fr(upd);
+#endif
         (void)te;
         return;
       }
@@ -1258,7 +1334,12 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
       mulSigPeriodBias(h, upd, g, tp("conditioning_gate_projection/bias"), R, d.Ct, c.T);
     }
 #endif
+#if LF_OFOLD_TOKCOND_HOIST
+    if (!tc) { fr(dsH); fr(cm); fr(cmH); }
+    fr(nrmH); fr(nrmF); fr(upd); fr(g);
+#else
     fr(dsH); fr(cm); fr(cmH); fr(nrmH); fr(nrmF); fr(upd); fr(g);
+#endif
     (void)te;
     return;
   }
@@ -1420,8 +1501,14 @@ inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool high
   }
   float* h = tmpf(RT * d.Ct);
   copyD(h, initial, RT * d.Ct);
+#if LF_OFOLD_TOKCOND_HOIST
+  TokCondCache tokCond{};
+  if (highNoise) {
+    tokenEncoder(c, d, h, ds, NS, &tokCond);
+#else
   if (highNoise) {
     tokenEncoder(c, d, h, ds, NS);
+#endif
 #if LF_OFOLD_FUSE_ELEM
     const Wp lpw = tr("loop_projection/weight");
     if (!EXACT && lpw.h) {
@@ -1440,7 +1527,12 @@ inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool high
       fr(pn);
     }
   }
+#if LF_OFOLD_TOKCOND_HOIST
+  tokenEncoder(c, d, h, ds, NS, highNoise ? &tokCond : nullptr);
+  if (highNoise) tokCond.release();
+#else
   tokenEncoder(c, d, h, ds, NS);
+#endif
   {
     float* y = tmpf(RT * d.Ca);
 #if LF_OFOLD_FUSE_ELEM
@@ -1612,8 +1704,14 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   }
   float* h = tmpf(RT * d.Ct);
   copyD(h, initial, RT * d.Ct);          // loop(prev = 0) = initial (LN_w of zeros is zero)
+#if LF_OFOLD_TOKCOND_HOIST
+  TokCondCache tokCond{};
+  if (sigma >= 16.f) {                   // the high-noise pass: prev = run(initial); then initial + loop(LN(prev))
+    tokenEncoder(c, d, h, ds, NS, &tokCond);
+#else
   if (sigma >= 16.f) {                   // the high-noise pass: prev = run(initial); then initial + loop(LN(prev))
     tokenEncoder(c, d, h, ds, NS);
+#endif
 #if LF_OFOLD_FUSE_ELEM
     const Wp lpw = tr("loop_projection/weight");
     if (!EXACT && lpw.h) {
@@ -1632,7 +1730,12 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
       fr(pn);
     }
   }
+#if LF_OFOLD_TOKCOND_HOIST
+  tokenEncoder(c, d, h, ds, NS, sigma >= 16.f ? &tokCond : nullptr);
+  if (sigma >= 16.f) tokCond.release();
+#else
   tokenEncoder(c, d, h, ds, NS);
+#endif
   // the atom decoder
   {
     float* y = tmpf(RT * d.Ca);
