@@ -51,11 +51,18 @@ __host__ __device__ float biasValue(int layout, int head, int query, int key) {
   return -8.f;
 }
 
+__host__ __device__ float biasSample(int layout, int head, int query, int key) {
+  const bool lastQuery = query % 64 == 63 || query == tokens - 1;
+  const bool lastKey = key % 64 == 63 || key == tokens - 1;
+  // Place each maximum at the last live element to test reduction and tail bounds.
+  return biasValue(layout, head, query / 64, key / 64) - (lastQuery && lastKey ? 0.f : 1.f);
+}
+
 __global__ void fillBias(half* bias, int layout) {
-  const int row = blockIdx.x, head = row / tokens, query = row % tokens / 64;
+  const int row = blockIdx.x, head = row / tokens, query = row % tokens;
   auto* dst = bias + static_cast<size_t>(row) * stride;
   for (int col = threadIdx.x; col < stride; col += blockDim.x) {
-    dst[col] = col < tokens ? __float2half_rn(biasValue(layout, head, query, col / 64)) : __ushort_as_half(0x7e00u);
+    dst[col] = col < tokens ? __float2half_rn(biasSample(layout, head, query, col)) : __ushort_as_half(0x7e00u);
   }
 }
 
@@ -65,7 +72,7 @@ __global__ void fillMeans(half* q, half* k, int rows) {
   auto* kRow = k + static_cast<size_t>(row) * tiles * channels;
   const half nan = __ushort_as_half(0x7e00u);
   const float tail = rows == 11 ? -2.5f : -4.f;
-  const float v = row / 4 == groups - 1 ? tail : (rows == 9 && row / 4 == 1 ? -4.f : 0.f);
+  const float v = row / 4 == (rows - 1) / 4 ? tail : (rows == 9 && row / 4 == 1 ? -4.f : 0.f);
   for (int item = threadIdx.x; item < tiles * channels; item += blockDim.x) {
     const bool activeChannel = item % 32 == 0;
     qRow[item] = (row >= rows || (row == 0 && item == 0)) ? nan : __float2half_rn(activeChannel ? v : 0.f);
@@ -81,7 +88,7 @@ uint32_t bits(float value) {
 
 uint64_t expectedMask(int group, int head, int query, int rows, int layout) {
   if (group == 0) return full;
-  const int lastKey = group == groups - 1 || rows == 9 ? 2 : 0;
+  const int lastKey = group == (rows - 1) / 4 || rows == 9 ? 2 : 0;
   return chainFloor | (uint64_t{1} << lastKey) | (uint64_t{1} << 32) | (uint64_t{1} << peakTile(layout, head, query));
 }
 
@@ -103,12 +110,13 @@ void verifyBias(const std::vector<uint32_t>& maxima, int layout) {
 void verifyMasks(const std::vector<uint32_t>& mask, int rows, int layout) {
   check(mask[0] == 3u && mask[1] == 2u && mask[2] == tiles && mask[3] == heads, "wrong mask header");
   for (int i = 4; i < 16; ++i) check(mask[i] == 0u, "stale mask header");
+  const int liveGroups = (rows + 3) / 4;
   for (int group = 0; group < groups; ++group) {
     for (int h = 0; h < heads; ++h) {
       for (int query = 0; query < pitch; ++query) {
         const size_t i = 16 + 2 * ((group * heads + h) * pitch + query);
         const uint64_t got = uint64_t{mask[i + 1]} << 32 | mask[i];
-        const uint64_t want = query < tiles ? expectedMask(group, h, query, rows, layout) : guardMask;
+        const uint64_t want = group < liveGroups && query < tiles ? expectedMask(group, h, query, rows, layout) : guardMask;
         if (got != want) {
           std::fprintf(stderr, "rows=%d layout=%d group=%d head=%d query=%d got=%llx want=%llx\n", rows, layout,
                        group, h, query, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
@@ -155,6 +163,7 @@ int main() {
   run(11, 0, true, 0);
   run(9, 1, false, 0);  // Changed bias memory must leave the cached maxima live for this window.
   run(9, 1, true, 1);
+  run(5, 0, false, 1);  // The former third group's mask words must remain poisoned.
 
   ckCuda(cudaFree(masks));
   ckCuda(cudaFree(maxima));
