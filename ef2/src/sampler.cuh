@@ -16,6 +16,9 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8 && defined(LF_TEST_DN8_OVF) && LF_TEST_DN8_OVF
+#include <cstdlib>
+#endif
 #include "diffusion.cuh"
 
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
@@ -108,8 +111,11 @@ struct SampleGraphGuard {
   cudaGraphExec_t& graph;
   cudaStream_t stream;
   bool finished = false;
-  void finish() {
+  void drop() {
     if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
+  }
+  void finish() {
+    drop();
     finished = true;
   }
   ~SampleGraphGuard() noexcept {
@@ -509,14 +515,14 @@ struct SampleNoisePages {
   }
 };
 
-inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr) {
+inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr, bool allowDn8 = true) {
   const int S = (int)seeds.size();
   if (!S) return {};
   if (S > 5) {            // (the attention kernels take five rows of samples at most)
     std::vector<std::vector<float>> out;
     for (int k0 = 0; k0 < S; k0 += 5) {
       std::vector<uint64_t> wave(seeds.begin() + k0, seeds.begin() + std::min(S, k0 + 5));
-      for (auto& x : sampleBatch(d, s, wave, k0 == 0 ? stepsRun : nullptr)) out.push_back(std::move(x));
+      for (auto& x : sampleBatch(d, s, wave, k0 == 0 ? stepsRun : nullptr, allowDn8)) out.push_back(std::move(x));
     }
     return out;
   }
@@ -527,125 +533,195 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   const size_t estBytes = (size_t)S * ((size_t)A * 192 + (size_t)d.T * 64 * 1024);
   if (!LF_EF2_SAMPLES_BATCHED || !FAST || !d.flashBias || FRAME_HOOK || EF2_SPLIT || steps <= 0 || !roomFor(estBytes))
     return sampleMany(d, s, seeds, stepsRun);
-  SampleNoisePages pages(steps, (size_t)S * ((size_t)A * 3 * sizeof(float) + sizeof(StepFrame)));
-  // One high-water mark across jobs, even when the largest noise and frame
-  // arrays would have come from different batches. Frames need double alignment.
-  static LF_TLS char* storage = nullptr; static LF_TLS size_t capacity = 0;
-  const size_t noiseBytes = (size_t)(pages.slots + 1) * S * A * 3 * sizeof(float);
-  const size_t align = alignof(StepFrame);
-  const size_t framesAt = (noiseBytes + align - 1) / align * align;
-  const size_t need = framesAt + (size_t)pages.slots * S * sizeof(StepFrame);
-  if (need > capacity) {
-    if (storage) CK(cudaFreeHost(storage));
-    CK(cudaMallocHost(&storage, need));
-    capacity = need;
-  }
-  float* pinned = reinterpret_cast<float*>(storage);
-  StepFrame* pinnedFr = reinterpret_cast<StepFrame*>(storage + framesAt);
-
-  // Parallel per-sample RNG workers produce each step's frame + noise ahead of the GPU queue
-  std::vector<std::atomic<int>> ready(S);
-  for (int k = 0; k < S; ++k) ready[k].store(0, std::memory_order_relaxed);
-  std::vector<std::thread> workers;
-  workers.reserve(S);
-  float* initX = pinned + (size_t)pages.slots * S * A * 3;
-  // (joined on the way out too: a thread that cannot be started, or a step that throws, must not end the server)
-  struct Join {
-    std::vector<std::thread>& w;
-    SampleNoisePages& pages;
-    ~Join() {
-      pages.cancel();    // an interrupted launch can leave producers waiting for a future page
-      for (auto& th : w) if (th.joinable()) th.join();
-    }
-  } joinWorkers{workers, pages};
-  for (int k = 0; k < S; ++k) {
-    workers.emplace_back([&, k, noise = pinned, frames = pinnedFr] {
-      std::mt19937_64 rng(seeds[k]);
-      std::normal_distribution<double> N(0, 1);
-      float* x0 = initX + (size_t)k * A * 3;
-      for (int a = 0; a < A * 3; ++a) x0[a] = (float)(sched[0] * N(rng));
-      ready[k].store(1, std::memory_order_release);
-      for (int i = 0; i < steps; ++i) {
-        if (!pages.waitForSpace(i)) return;
-        const int slot = pages.slot(i);
-        double sig = sched[i], nxt = sched[i + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
-        double q[4]; for (auto& v : q) v = N(rng);
-        double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-        double qr = q[0] / qn, qi = q[1] / qn, qj = q[2] / qn, qk = q[3] / qn;
-        StepFrame& fr = frames[(size_t)slot * S + k];
-        fr.R[0] = 1 - 2 * (qj * qj + qk * qk); fr.R[1] = 2 * (qi * qj - qk * qr); fr.R[2] = 2 * (qi * qk + qj * qr);
-        fr.R[3] = 2 * (qi * qj + qk * qr);     fr.R[4] = 1 - 2 * (qi * qi + qk * qk); fr.R[5] = 2 * (qj * qk - qi * qr);
-        fr.R[6] = 2 * (qi * qk - qj * qr);     fr.R[7] = 2 * (qj * qk + qi * qr);     fr.R[8] = 1 - 2 * (qi * qi + qj * qj);
-        fr.sh[0] = N(rng); fr.sh[1] = N(rng); fr.sh[2] = N(rng);
-        double t = sig * (1 + gam);
-        double eps = s.noiseScale * sqrt(std::max(t * t - sig * sig, 0.0));
-        float* ns = noise + ((size_t)slot * S + k) * A * 3;
-        for (int a = 0; a < A * 3; ++a) ns[a] = (float)(eps * N(rng));
-        ready[k].store(i + 2, std::memory_order_release);
-      }
-    });
-  }
-  auto waitReady = [&](int target) {
-    for (int k = 0; k < S; ++k)
-      while (ready[k].load(std::memory_order_acquire) < target) std::this_thread::yield();
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8 && defined(LF_TEST_DN8_OVF) && LF_TEST_DN8_OVF
+  auto testDn8Ovf = []() {
+    const char* v = std::getenv("LF_TEST_DN8_OVF");
+    return v && v[0] && v[0] != '0';
   };
+#endif
+  for (bool tryDn8 = allowDn8; ; tryDn8 = false) {
+    bool dn8Ovf = false;
+    std::vector<float> flat;
+    {
+      SampleNoisePages pages(steps, (size_t)S * ((size_t)A * 3 * sizeof(float) + sizeof(StepFrame)));
+      // One high-water mark across jobs, even when the largest noise and frame
+      // arrays would have come from different batches. Frames need double alignment.
+      static LF_TLS char* storage = nullptr; static LF_TLS size_t capacity = 0;
+      const size_t noiseBytes = (size_t)(pages.slots + 1) * S * A * 3 * sizeof(float);
+      const size_t align = alignof(StepFrame);
+      const size_t framesAt = (noiseBytes + align - 1) / align * align;
+      const size_t need = framesAt + (size_t)pages.slots * S * sizeof(StepFrame);
+      if (need > capacity) {
+        if (storage) CK(cudaFreeHost(storage));
+        CK(cudaMallocHost(&storage, need));
+        capacity = need;
+      }
+      float* pinned = reinterpret_cast<float*>(storage);
+      StepFrame* pinnedFr = reinterpret_cast<StepFrame*>(storage + framesAt);
 
-  float* dx = scratch<float>("samp.dx", (size_t)S * A * 3);
-  float* dd = scratch<float>("samp.dd", (size_t)S * A * 3);
-  float* dn = scratch<float>("samp.noise", (size_t)S * A * 3);
-  StepFrame* dfr = scratch<StepFrame>("samp.frames", (size_t)S);
-  waitReady(1);
-  CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
-  cudaGraphExec_t graph = nullptr;
-  bool graphRefused = false;
-  SampleGraphGuard graphGuard{graph, STREAM};
-  for (int i = 0; i < steps; ++i) {
-    double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
-    pages.allowRefill(i);
-    const int slot = pages.slot(i);
-    waitReady(i + 2);
-    CK(cudaMemcpyAsync(dn, pinned + (size_t)slot * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
-    CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)slot * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
-    pages.afterCopies(i, STREAM);
-    samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
-    double t = sigma * (1 + gamma);
-    setLevel(d, (float)t);
-    if (i == 0 || graphRefused) denoiseAtLevel(d, dx, dd, false, S);
-    else {
-      if (!graph) {
-        const auto prevCaptured = SLOT_CAPTURED;
-#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
-        const char* const prevScribble = SCRIBBLE_LAST;
-#endif
-        cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd, false, S); });
-        if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
-          graphRefused = true;
-          SLOT_CAPTURED = prevCaptured;
-#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
-          SCRIBBLE_LAST = prevScribble;
-#endif
-          denoiseAtLevel(d, dx, dd, false, S);
-        } else {
-          CK(cudaGraphLaunch(graph, STREAM));
+      // Parallel per-sample RNG workers produce each step's frame + noise ahead of the GPU queue
+      std::vector<std::atomic<int>> ready(S);
+      for (int k = 0; k < S; ++k) ready[k].store(0, std::memory_order_relaxed);
+      std::vector<std::thread> workers;
+      workers.reserve(S);
+      float* initX = pinned + (size_t)pages.slots * S * A * 3;
+      // (joined on the way out too: a thread that cannot be started, or a step that throws, must not end the server)
+      struct Join {
+        std::vector<std::thread>& w;
+        SampleNoisePages& pages;
+        ~Join() {
+          pages.cancel();    // an interrupted launch can leave producers waiting for a future page
+          for (auto& th : w) if (th.joinable()) th.join();
         }
-      } else {
-        CK(cudaGraphLaunch(graph, STREAM));
+      } joinWorkers{workers, pages};
+      for (int k = 0; k < S; ++k) {
+        workers.emplace_back([&, k, noise = pinned, frames = pinnedFr] {
+          std::mt19937_64 rng(seeds[k]);
+          std::normal_distribution<double> N(0, 1);
+          float* x0 = initX + (size_t)k * A * 3;
+          for (int a = 0; a < A * 3; ++a) x0[a] = (float)(sched[0] * N(rng));
+          ready[k].store(1, std::memory_order_release);
+          for (int i = 0; i < steps; ++i) {
+            if (!pages.waitForSpace(i)) return;
+            const int slot = pages.slot(i);
+            double sig = sched[i], nxt = sched[i + 1], gam = s.churn && nxt > s.gammaMin ? s.gamma0 : 0;
+            double q[4]; for (auto& v : q) v = N(rng);
+            double qn = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            double qr = q[0] / qn, qi = q[1] / qn, qj = q[2] / qn, qk = q[3] / qn;
+            StepFrame& fr = frames[(size_t)slot * S + k];
+            fr.R[0] = 1 - 2 * (qj * qj + qk * qk); fr.R[1] = 2 * (qi * qj - qk * qr); fr.R[2] = 2 * (qi * qk + qj * qr);
+            fr.R[3] = 2 * (qi * qj + qk * qr);     fr.R[4] = 1 - 2 * (qi * qi + qk * qk); fr.R[5] = 2 * (qj * qk - qi * qr);
+            fr.R[6] = 2 * (qi * qk - qj * qr);     fr.R[7] = 2 * (qj * qk + qi * qr);     fr.R[8] = 1 - 2 * (qi * qi + qj * qj);
+            fr.sh[0] = N(rng); fr.sh[1] = N(rng); fr.sh[2] = N(rng);
+            double t = sig * (1 + gam);
+            double eps = s.noiseScale * sqrt(std::max(t * t - sig * sig, 0.0));
+            float* ns = noise + ((size_t)slot * S + k) * A * 3;
+            for (int a = 0; a < A * 3; ++a) ns[a] = (float)(eps * N(rng));
+            ready[k].store(i + 2, std::memory_order_release);
+          }
+        });
+      }
+      auto waitReady = [&](int target) {
+        for (int k = 0; k < S; ++k)
+          while (ready[k].load(std::memory_order_acquire) < target) std::this_thread::yield();
+      };
+
+      float* dx = scratch<float>("samp.dx", (size_t)S * A * 3);
+      float* dd = scratch<float>("samp.dd", (size_t)S * A * 3);
+      float* dn = scratch<float>("samp.noise", (size_t)S * A * 3);
+      StepFrame* dfr = scratch<StepFrame>("samp.frames", (size_t)S);
+      waitReady(1);
+      CK(cudaMemcpyAsync(dx, initX, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
+      cudaGraphExec_t graph = nullptr;
+      bool graphRefused = false;
+      SampleGraphGuard graphGuard{graph, STREAM};
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+      bool useDn8 = false;
+      if (tryDn8) {
+        struct RestoreGemm16 { bool was = GEMM16; ~RestoreGemm16() { GEMM16 = was; } } restoreGemm16;
+        GEMM16 = FAST;
+        const size_t dn8Bytes = (size_t)d.T * S * 4096 + ef2dn8Host::coldPackBytes();
+        useDn8 = ef2dn8Host::eligible(d.Ct, d.T * S, gHalf(d), EF2_QROWS != 0, estBytes + dn8Bytes);
+      }
+      bool inHi = false;
+      bool dn8SawHi = false;
+      if (useDn8) ef2dn8Host::resetOvf();
+#else
+      (void)tryDn8;
+#endif
+      for (int i = 0; i < steps; ++i) {
+        double sigma = sched[i], next = sched[i + 1], gamma = s.churn && next > s.gammaMin ? s.gamma0 : 0;
+        pages.allowRefill(i);
+        const int slot = pages.slot(i);
+        waitReady(i + 2);
+        CK(cudaMemcpyAsync(dn, pinned + (size_t)slot * S * A * 3, (size_t)S * A * 12, cudaMemcpyHostToDevice, STREAM));
+        CK(cudaMemcpyAsync(dfr, pinnedFr + (size_t)slot * S, (size_t)S * sizeof(StepFrame), cudaMemcpyHostToDevice, STREAM));
+        pages.afterCopies(i, STREAM);
+        samplerPreBatchK<<<(unsigned)S, 256, 0, STREAM>>>(dx, d.atoms.ctx.mask, dn, dfr, A);
+        double t = sigma * (1 + gamma);
+        setLevel(d, (float)t);
+        bool epochFirst = (i == 0);
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+        const bool wantHi = useDn8 && ef2dn8Host::wantHi(gamma, t);
+        if (wantHi != inHi) {
+          if (i > 0) {
+            CK(cudaStreamSynchronize(STREAM));
+            graphGuard.drop();
+            graphRefused = false;
+            if (inHi && !wantHi) {
+              uint32_t ovf = ef2dn8Host::readOvf();
+#if defined(LF_TEST_DN8_OVF) && LF_TEST_DN8_OVF
+              if (testDn8Ovf()) ovf = 1u;
+#endif
+              if (ovf) { dn8Ovf = true; break; }
+            }
+          }
+          inHi = wantHi;
+          epochFirst = true;
+        }
+        if (inHi) dn8SawHi = true;
+        ef2dn8Host::HiGuard hiGuard(inHi);
+#endif
+        if (epochFirst || graphRefused) denoiseAtLevel(d, dx, dd, false, S);
+        else {
+          if (!graph) {
+            const auto prevCaptured = SLOT_CAPTURED;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+            const char* const prevScribble = SCRIBBLE_LAST;
+#endif
+            cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseAtLevel(d, dx, dd, false, S); });
+            if (!lfInstantiateGraphOrRefuse(&graph, g, STREAM, true)) {
+              graphRefused = true;
+              SLOT_CAPTURED = prevCaptured;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+              SCRIBBLE_LAST = prevScribble;
+#endif
+              denoiseAtLevel(d, dx, dd, false, S);
+            } else {
+              CK(cudaGraphLaunch(graph, STREAM));
+            }
+          } else {
+            CK(cudaGraphLaunch(graph, STREAM));
+          }
+        }
+        rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
+        double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
+        samplerEulerK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, f, S * A * 3);
+      }
+      pages.cancel();
+      for (auto& th : workers) if (th.joinable()) th.join();
+      if (!dn8Ovf) {
+        flat.resize((size_t)S * A * 3);
+        CK(cudaMemcpyAsync(flat.data(), dx, (size_t)S * A * 12, cudaMemcpyDeviceToHost, STREAM));
+      }
+      CK(cudaStreamSynchronize(STREAM));
+      graphGuard.finish();
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+      if (useDn8 && dn8SawHi && !dn8Ovf) {
+        uint32_t ovf = ef2dn8Host::readOvf();
+#if defined(LF_TEST_DN8_OVF) && LF_TEST_DN8_OVF
+        if (testDn8Ovf()) ovf = 1u;
+#endif
+        if (ovf) dn8Ovf = true;
+      }
+#endif
+    }
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+    if (dn8Ovf) {
+      std::vector<float>().swap(flat);
+      releaseScratch({"tb.dn8x8", "tb.dn8xs", "tb.dn8gh8", "tb.dn8ghs", "dc.dn8x8", "dc.dn8xs"});
+      if (tryDn8) {
+        fprintf(stderr, "ef2dn8: overflow detected, retrying sample batch in exact FP16\n");
+        continue;
       }
     }
-    rigidAlignPolarK<float, float><<<(unsigned)S, 256, 0, STREAM>>>(dx, dd, d.atoms.ctx.mask, A);
-    double f = s.exponential ? pow(next / t, s.stepScale) - 1 : s.stepScale * (next - t) / t;
-    samplerEulerK<<<(unsigned)(((size_t)S * A * 3 + 255) / 256), 256, 0, STREAM>>>(dx, dd, f, S * A * 3);
+#endif
+    if (stepsRun) *stepsRun = steps;
+    std::vector<std::vector<float>> out(S);
+    for (int k = 0; k < S; ++k)
+      out[k].assign(flat.begin() + (size_t)k * A * 3, flat.begin() + (size_t)(k + 1) * A * 3);
+    return out;
   }
-  for (auto& th : workers) th.join();
-  std::vector<float> flat((size_t)S * A * 3);
-  CK(cudaMemcpyAsync(flat.data(), dx, (size_t)S * A * 12, cudaMemcpyDeviceToHost, STREAM));
-  CK(cudaStreamSynchronize(STREAM));
-  graphGuard.finish();
-  if (stepsRun) *stepsRun = steps;
-  std::vector<std::vector<float>> out(S);
-  for (int k = 0; k < S; ++k)
-    out[k].assign(flat.begin() + (size_t)k * A * 3, flat.begin() + (size_t)(k + 1) * A * 3);
-  return out;
 }
 // the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
