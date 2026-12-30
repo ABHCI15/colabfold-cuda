@@ -165,6 +165,13 @@ grep -q "code=compute_90" "$SB3/bin/nvcc.log" || { echo "FAIL: --archs=90a after
 build3 --archs=90a
 if grep -q "NVCC_ARGS" "$SB3/bin/nvcc.log"; then echo "FAIL: the same build twice compiled twice" >&2; exit 1; fi
 
+# A toolkit upgrade in place can leave every path and ptxas option unchanged.
+sed -i 's/V12.8.0/V12.8.1/' "$SB3/bin/nvcc"
+build3 --archs=90a
+grep -q -- '-c src/af3.cu' "$SB3/bin/nvcc.log" || { echo "FAIL: old executable after nvcc upgrade" >&2; exit 1; }
+build3 --archs=90a
+[ ! -s "$SB3/bin/nvcc.log" ] || { echo "FAIL: rebuilt again with the same nvcc" >&2; exit 1; }
+
 # Hide even a system nvcc. A stamped binary still works, but adding a fresh port must
 # report the missing compiler before g++ rebuilds the missing standalone object.
 (
