@@ -2682,6 +2682,37 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
 #endif
 }
 
+#if LF_OFOLD_MOE_LP
+inline void applyCarveout89() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return; }
+  static LF_TLS int s_done[64] = {};
+  if (s_done[dev] || capturingNow()) return;
+  auto setMax = [](const void* fn) {
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+  };
+  setMax((const void*)&triOutProjGateAddLn512K<false, false>);
+  setMax((const void*)&triOutProjGateAddLn512K<false, true>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<0>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<1>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, false>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, true>);
+#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
+  setMax((const void*)&triOutProjGateAddLn512K<true, false>);
+  setMax((const void*)&triOutProjGateAddLn512K<true, true>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<2>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, false>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, true>);
+#endif
+#if LF_OFOLD_HALF_MOE_BRIDGE
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<3>);
+#endif
+  s_done[dev] = 1;
+}
+#endif
+
 // Runtime loaded-code sm_80+ probe (8119b522 portability rule: T4-only binaries on A100 safely fall back to Wave-3).
 inline bool ready80() {
   int dev = 0;
@@ -2702,6 +2733,9 @@ inline bool ready80() {
     return false;
   }
   s_ready[dev] = (attr.ptxVersion >= 80) ? 1 : -1;
+#if LF_OFOLD_MOE_LP
+  if (s_ready[dev] > 0 && OFOLD_CARVEOUT) applyCarveout89();
+#endif
   return s_ready[dev] > 0;
 }
 
