@@ -19,6 +19,7 @@
 //   - 100% CUDA Graph capture safe, compile-time gated only, job-safe, free-memory-independent dispatch.
 #pragma once
 #include "ofold_net.cuh"
+#include "ofold_mx8_lt.cuh"
 
 // Wave-8 Move-37: Direct half* MoE bridge (MODE=3 triAttnEnd + masked half* LN + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_HALF_MOE_BRIDGE
@@ -2915,13 +2916,52 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   constexpr int C = 512;
   const size_t P = (size_t)T * (size_t)T;
   const int Hm = p.dim("left_projection/weight", 0);
-  const int Tp = (T + 7) & ~7;
-  const size_t P_pad = (size_t)Tp * (size_t)Tp;
-
   const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                            p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
   const int maxRows = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+  const int Tp = (T + 7) & ~7;
+  const size_t P_pad = (size_t)Tp * (size_t)Tp;
   half* ah = nullptr;
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
+  const int TpMx = (T + 31) & ~31;
+  const bool useTriMx8 = !EXACT && !mx8lt::userNoFp8() && wLR4 != nullptr && T >= 1024 && Hm == 128 &&
+                         mx8lt::st().ready() && (outgoing || maxRows >= 32) &&
+                         mx8lt::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF);
+  if (useTriMx8) {
+    const size_t P_pad_mx = (size_t)TpMx * (size_t)TpMx;
+    const int rowsPerPage = outgoing ? std::min(T, maxRows) : std::min(T, (maxRows / 32) * 32);
+    const size_t qMat = P_pad_mx;
+    const size_t sOne = mx8lt::sfSize(TpMx, TpMx);
+    mx8lt::TmpGuard<uint8_t> aQ((size_t)Hm * qMat);
+    mx8lt::TmpGuard<uint8_t> bQ((size_t)Hm * qMat);
+    mx8lt::TmpGuard<uint8_t> aSc((size_t)Hm * sOne);
+    mx8lt::TmpGuard<uint8_t> bSc((size_t)Hm * sOne);
+    CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+    CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+    mx8lt::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+    for (int r0 = 0; r0 < T;) {
+      int nr = std::min(rowsPerPage, T - r0);
+      if (outgoing && T - r0 > rowsPerPage && (size_t)(T - r0 - rowsPerPage) * (size_t)T < 128u) nr = (T - r0) / 2;
+      if (!outgoing && r0 + nr < T) nr = (nr / 32) * 32;
+      const size_t nRows = (size_t)nr * (size_t)T;
+      if (!gemmPreQuantI8<half>(xI8 + (size_t)r0 * (size_t)T * (size_t)C, xSc + (size_t)r0 * (size_t)T,
+                                wLR4, lr4.get(), nRows, C, 4 * Hm)) {
+        lfFailJob("ofold: gemmPreQuantI8 failed in triMultFused80I8 mx8 wLR4");
+      }
+      mx8lt::launchTriGatePermMx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+      r0 += nr;
+    }
+    lr4.reset();
+    mx8lt::TmpGuard<__nv_bfloat16> ubMx(P_pad_mx * (size_t)Hm);
+    if (!mx8lt::runGemm(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
+      lfFailJob("ofold: mx8lt triBgemmBf16 failed after fused triGatePermMx8");
+    }
+    aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+    ah = tmp<half>(P * (size_t)Hm);
+    lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
+  }
+  if (!ah) {
+#endif
 #if LF_OFOLD_TRIMULT80_I8
   if (!EXACT && T >= 128 && Hm == 128 && lin80::ready80() && (outgoing || maxRows >= 256)) {
     const int rowsPerPage = outgoing ? std::min(T, maxRows) : std::min(T, (maxRows / 256) * 256);
@@ -2981,6 +3021,9 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     launchTriTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
     fr(u);
   }
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
+  }
+#endif
 
   const size_t page = std::max<size_t>(256, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;

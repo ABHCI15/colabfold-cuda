@@ -1282,6 +1282,12 @@ inline int ofoldMain(int argc, char** argv) {
       job.recyclesGiven = job.samplesGiven = job.stepsGiven = false;
       bool jobSeed = false, jd = false, ja = false;
       for (auto& f : flags) {
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        if (f == "--no-fp8" && !f32 && !ofo::mx8lt::userNoFp8() && ofo::mx8lt::st().ready()) {
+          fprintf(stderr, "--no-fp8: this OFold server runs with MXFP8 enabled (LF_OFOLD_MX8_LT=1) - start one with --no-fp8 for this fold\n");
+          return 1;
+        }
+#endif
         if (int r = foldFlag(f, job, jobSeed, jd, ja)) { if (r < 0) return 1; }
         else if (int p = jobPrecisionFlag(f, f32)) { if (p < 0) return 1; }
         else { fprintf(stderr, "%s: not a flag a served OFold fold takes (--out, --samples, --steps, --recycles, --seed, "

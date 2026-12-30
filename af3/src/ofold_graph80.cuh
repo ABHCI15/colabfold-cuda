@@ -80,6 +80,9 @@ inline void primeAllReady() {
 #if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80
   (void)pairfuse80::ready80();
 #endif
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  (void)mx8lt::st().ready();
+#endif
 }
 
 inline uint64_t arenaEpochNow() {
