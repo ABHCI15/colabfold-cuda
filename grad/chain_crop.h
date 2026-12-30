@@ -198,7 +198,10 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   const int ref = pref[std::uniform_int_distribution<size_t>(0, pref.size() - 1)(rng)];
   std::vector<std::pair<double, int>> by;
   by.reserve(centres.size());
-  for (int t : centres) if (!e.isLigand[t]) by.push_back({d2(ref, t), t});
+  for (int t : centres) {
+    if (!e.isLigand[t] && (lig.empty() || !std::binary_search(lig.begin(), lig.end(), e.asym[t])))
+      by.push_back({d2(ref, t), t});
+  }
   std::stable_sort(by.begin(), by.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
     const bool aNan = std::isnan(a.first), bNan = std::isnan(b.first);
     if (aNan != bNan) return !aNan;

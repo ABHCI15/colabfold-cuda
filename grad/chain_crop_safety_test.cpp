@@ -107,5 +107,30 @@ int main() {
     }
   }
   std::printf("PASS HostCellGrid float-to-int64 overflow guard\n");
+
+  // 3. Mixed polymer/ligand chain (removed from poly into lig) must not consume polymer nChains quota
+  {
+    MockExample e;
+    e.n = 5;
+    e.dense = 1;
+    e.asym = {1, 2, 3, 100, 100};
+    e.isLigand = {0, 0, 0, 0, 1};
+    e.preferred = {100};
+    e.gm.assign(5, 1.0);
+    e.xt = {10, 0, 0,  20, 0, 0,  30, 0, 0,  0, 0, 0,  0, 0, 0};
+    MockLayout L;
+    L.atomized.assign(5, 0);
+    L.start = {0, 1, 2, 3, 4};
+    L.lddtRep = {0, 1, 2, 3, 4};
+
+    const auto kept = grad::chainCrop(e, L, rng, 2);
+    std::unordered_set<int> keptPoly;
+    for (int t : kept) {
+      if (e.asym[t] <= 3) keptPoly.insert(e.asym[t]);
+    }
+    require(keptPoly.size() == 2 && keptPoly.count(1) && keptPoly.count(2),
+            "mixed ligand chain 100 must not displace polymer chain 2 from nChains=2 quota");
+  }
+  std::printf("PASS mixed polymer/ligand chain nChains quota\n");
   return 0;
 }
