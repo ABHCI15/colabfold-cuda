@@ -872,6 +872,9 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_OB0_CONF16
+    OB0_CONF16_MODEL = m == "openbind0";
+#endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
     const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;

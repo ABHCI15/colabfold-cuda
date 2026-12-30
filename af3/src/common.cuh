@@ -2627,11 +2627,26 @@ inline bool fp8Asked90() {               // (the process's answer, which a stati
   static const bool on = (proc().fp8Asked || proc().hopper8) && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
+// Diagnostic: the OpenBind-0 confidence head alone in 16 bits under --fp8 on Hopper.
+// Keep fp8Asked90() process-wide. A server can change models, and a later seed
+// in the same job goes back to the 8-bit trunk after confidence.
+#ifndef LF_OB0_CONF16
+#define LF_OB0_CONF16 0
+#endif
+#if LF_OB0_CONF16
+inline LF_TLS bool OB0_CONF16_MODEL = false;
+#endif
+inline bool fp8Phase90() {
+#if LF_OB0_CONF16
+  if (OB0_CONF16_MODEL && MEM_PHASE[0] == 'c') return false;
+#endif
+  return fp8Asked90();
+}
 inline bool fp8TriHopper() {
   // (but Chai-1's confidence head: in 8-bit it read the same structures low, FoldBench's mean ranking score by 0.022 and pTM at
   // 400 and 600 tokens 0.708 and 0.543 where FP32 has 0.749 and 0.614; in 16-bit after the same trunk 0.751 and 0.616. No other
   // model's score moved that way)
-  return fp8Asked90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
+  return fp8Phase90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
 }
 // ...and in the denoiser, for every model but Chai-1: with its denoiser in 8-bit, FoldBench's mean DockQ fell by 0.014
 // [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%

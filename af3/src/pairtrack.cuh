@@ -6500,7 +6500,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = trOutWhole || trOutChunk;
       if (!wide8 && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
-        static const bool gridOut8 = fp8Asked90();
+        const bool gridOut8 = fp8Phase90();
         if (gridOut8 && g256K8 && !m && (D == 32 || D == 64) && (C % 16) == 0 && (Wd % 16) == 0 && prs <= (size_t)INT_MAX &&
             (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok)) {
           // Chai-1 reaches the E4M3 ceiling at 8 above ~500 tokens (H100A 8a82e3a); use 4 for Chai-1, 8 elsewhere.
@@ -7451,7 +7451,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::ROWCOL8 = {};
         const std::string trP0 = pre + ".pairTransition";
         if (gout90::ROWCOL8_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
-            hopperKernels() && fp8Asked90() && PAIR16 && bf16Tensor() &&
+            hopperKernels() && fp8Phase90() && PAIR16 && bf16Tensor() &&
             C == 128 && heads == 4 && D == 32 && n >= 385 &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && haccAllowed() &&
             gout90::FUSE_GIN.want && !gout90::FUSE_GIN.biasChain &&

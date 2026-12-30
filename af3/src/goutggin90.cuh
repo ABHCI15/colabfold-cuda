@@ -2826,7 +2826,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #endif
     return false;
   }
-  static const bool k8on = fp8Asked90();
+  const bool k8on = fp8Phase90();
   static const bool q8on = true;
   const bool k8 = k8on;
   const bool q8 = k8 && q8on && FUSE_GIN.qs > 0.f;

@@ -6604,7 +6604,7 @@ inline bool gtTinEdgeOn(int n) {
   return (n >= 577 && rem > 16 && rem <= 32) || (n >= LF_GT3_TIN8_MIN && rem > 0 && rem <= 16);
 }
 inline bool canFuseTin8(int n) {
-  static const bool e8On = fp8Asked90();
+  const bool e8On = fp8Phase90();
   const FuseTrans& ft = FUSE_TRANS;
   if (!e8On || !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !gt3Ab()) return false;
   if (hasW("trunk.embedder.helicoContact") || ft.relu || ft.b1 || ft.b2) return false;
@@ -6679,7 +6679,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   } else if (!FUSE_TRANS.active) return false;
   const fl90::GateOut& go = fl90::GATE_OUT;
   const FuseTrans& ft = FUSE_TRANS;
-  static const bool e8On = fp8Asked90();
+  const bool e8On = fp8Phase90();
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
   const bool e8 = e8On && e8Model && !ft.relu && !ft.b1 && !ft.b2;
 #if defined(LF_GOUT3_RELU_E8) && LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
