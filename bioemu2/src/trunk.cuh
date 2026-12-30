@@ -12,6 +12,13 @@
 #pragma once
 #include "attention.cuh"
 
+#ifndef LF_BIOEMU2_PWA_REUSE
+#define LF_BIOEMU2_PWA_REUSE 0
+#endif
+#if LF_BIOEMU2_PWA_REUSE < 0 || LF_BIOEMU2_PWA_REUSE > 1
+#error "LF_BIOEMU2_PWA_REUSE must be 0 or 1"
+#endif
+
 namespace be2 {
 
 inline const std::string IE = "input_embedder/atom_attention_encoder/";
@@ -426,12 +433,27 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     // align-1 kernel for the averaging (4.9 ms a call on 5CAJ).
     const int Tp = (T + 7) & ~7;
     const size_t Rp = (size_t)S * Tp;
+#if LF_BIOEMU2_PWA_REUSE
+    // Disjoint lifetimes on STREAM: mnh (last read by memcpy2D) -> vh (last read by wh*vh) -> og; mnp (last read by proj_g) -> oh.
+    static_assert(Cm <= Hh * Ch, "vh/oh reuse requires Cm <= Hh * Ch");
+    half* vh = scratch<half>("be2.pwa.vh", Rp * Hh * Ch);
+    half* oh = scratch<half>("be2.pwa.oh", Rp * Hh * Ch);
+    half* mnh = vh;
+#else
     half* mnh = scratch<half>("be2.pwa.mnh", R * Cm);
+#endif
     lnTo<half>(m, mnh, R, Cm, w("norm_m/weight"), w("norm_m/bias"));
+#if LF_BIOEMU2_PWA_REUSE
+    half* mnp = oh;
+#else
     half* mnp = scratch<half>("be2.pwa.mnp", Rp * Cm);
+#endif
     CK(cudaMemcpy2DAsync(mnp, (size_t)Tp * Cm * 2, mnh, (size_t)T * Cm * 2, (size_t)T * Cm * 2, S, cudaMemcpyDeviceToDevice, STREAM));
     if (Tp > T) CK(cudaMemset2DAsync(mnp + (size_t)T * Cm, (size_t)Tp * Cm * 2, 0, (size_t)(Tp - T) * Cm * 2, S, STREAM));
-    half* vh = scratch<half>("be2.pwa.vh", Rp * Hh * Ch); half* gh = scratch<half>("be2.pwa.gh", Rp * Hh * Ch);
+#if !LF_BIOEMU2_PWA_REUSE
+    half* vh = scratch<half>("be2.pwa.vh", Rp * Hh * Ch);
+#endif
+    half* gh = scratch<half>("be2.pwa.gh", Rp * Hh * Ch);
     const half* Wm = halfMirror<half>(w("proj_m/weight"), (size_t)Hh * Ch * Cm);
     const half* Wg = halfMirror<half>(w("proj_g/weight"), (size_t)Hh * Ch * Cm);
     const half* Wo = halfMirror<half>(w("proj_o/weight"), (size_t)Cm * Hh * Ch);
@@ -448,13 +470,19 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
     // the weights [h][i][j] padded to [h][Tp][Tp] with zeros: pad keys weigh nothing, pad queries give o = 0
     half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Tp * Tp);
     pwaToHalfPadK<<<blocks((size_t)Hh * Tp * Tp), 256, 0, STREAM>>>(wts, wh, T, Tp, Hh);
+#if !LF_BIOEMU2_PWA_REUSE
     half* oh = scratch<half>("be2.pwa.oh", Rp * Hh * Ch);
+#endif
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Tp, Ch * S, Tp, &one, wh, CUDA_R_16F, Tp, (long long)Tp * Tp,
                                   vh, CUDA_R_16F, Tp, (long long)Ch * Rp, &zero, oh, CUDA_R_16F, Tp, (long long)Ch * Rp, Hh,
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     // the gate, writing o back UNPADDED ([(h, c)][(s, i)], i < T), so proj_o is one GEMM into m (batched over s it took
     // an align-1 kernel, 2.4 ms a call against 0.7)
+#if LF_BIOEMU2_PWA_REUSE
+    half* og = vh;
+#else
     half* og = scratch<half>("be2.pwa.og", R * Hh * Ch);
+#endif
     pwaGateUnpadK<<<(unsigned)std::min<size_t>((size_t)Hh * Ch * S, 65535u * 8), 256, 0, STREAM>>>(oh, gh, og, T, Tp, S, Hh * Ch);
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, Wo, CUDA_R_16F, Hh * Ch, og, CUDA_R_16F, (int)R,
                     &one, m, CUDA_R_32F, Cm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
