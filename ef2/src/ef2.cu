@@ -226,6 +226,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // on for ESMFold2-Fast alone: 81 complexes, four seeds, passed there and missed the limit on the full model (FASTER.md)
   ef2tr12::OVF_HOLD = check || hasMsaEncoder() || !parcaeRecycle();
 #endif
+#if LF_EF2_TRANS89_PC
+  ef2tr89pc::resetJobOvf();
+#endif
   bool split = false;
   float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;
   bool zOwned = false;
@@ -500,11 +503,19 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto st = std::make_shared<msa16::Passes>();
       auto pass16 = [=](float*, int pass) { msa16::encodePass(*st, base, enc, sInputs, T, C, Si, seed, pass, depth, opts.msaMask); };
       pass16(nullptr, 0);
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+      {
+        bool ovf = false;
 #if LF_EF2_TRANS12
-      if (ef2tr12::overflowed()) {
-        fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
-        ef2tr12::OVF_OFF = true;
-        pass16(nullptr, 0);
+        if (ef2tr12::overflowed()) { ef2tr12::OVF_OFF = true; ovf = true; }
+#endif
+#if LF_EF2_TRANS89_PC
+        if (ef2tr89pc::overflowed()) { ef2tr89pc::OVF_OFF = true; ovf = true; }
+#endif
+        if (ovf) {
+          fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
+          pass16(nullptr, 0);
+        }
       }
 #endif
       EF2_ZI16 = enc;
@@ -520,12 +531,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto m0 = std::chrono::steady_clock::now();
       const int depth = opts.msaDepth;
       msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+      {
+        bool ovf = false;
 #if LF_EF2_TRANS12
-      if (ef2tr12::overflowed()) {
-        fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
-        ef2tr12::OVF_OFF = true;
-        zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
-        msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);
+        if (ef2tr12::overflowed()) { ef2tr12::OVF_OFF = true; ovf = true; }
+#endif
+#if LF_EF2_TRANS89_PC
+        if (ef2tr89pc::overflowed()) { ef2tr89pc::OVF_OFF = true; ovf = true; }
+#endif
+        if (ovf) {
+          fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
+          zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
+          msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);
+        }
       }
 #endif
       // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
@@ -576,13 +595,21 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
-#if LF_EF2_TRANS12
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
   {
-    bool ovf = ef2tr12::overflowed();
-    if (split && mg::WORLD > 1) ovf = mg::minOverRanks(ovf ? 0 : 1) == 0;
+    bool ovf = false;
+#if LF_EF2_TRANS12
+    bool ovf12 = ef2tr12::overflowed();
+    if (split && mg::WORLD > 1) ovf12 = mg::minOverRanks(ovf12 ? 0 : 1) == 0;
+    if (ovf12) { ef2tr12::OVF_OFF = true; ovf = true; }
+#endif
+#if LF_EF2_TRANS89_PC
+    bool ovfTr89 = ef2tr89pc::overflowed();
+    if (split && mg::WORLD > 1) ovfTr89 = mg::minOverRanks(ovfTr89 ? 0 : 1) == 0;
+    if (ovfTr89) { ef2tr89pc::OVF_OFF = true; ovf = true; }
+#endif
     if (ovf) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
-      ef2tr12::OVF_OFF = true;
 #if LF_EF2_TRIPROD8H_PROD8_SM89
       prodCalState().reset();
 #endif

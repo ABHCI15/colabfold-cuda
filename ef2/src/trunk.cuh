@@ -316,6 +316,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 #include "../../af3/src/tricontract.cuh"
 #include "ef2mx8.h"
 #include "ef2trans12host.cuh"
+#include "ef2trans89pchost.cuh"
 #include "fp8tri.cuh"
 #include "ef2triprod8h.h"
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
@@ -1167,6 +1168,9 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn, true, nullptr, tri90::TI, ef2SwScale(Tn)); return; }
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
   if (ef2tr12::run(pair, P, C, I, Tn)) return;
+#endif
+#if LF_EF2_TRANS89_PC && defined(LF_EF2_MAIN_TU)
+  if (ef2tr89pc::run(pair, P, C, I, Tn)) return;
 #endif
 #if LF_TC5_EF2_TRANS && defined(LF_EF2_MAIN_TU)
   if (tc5ef2tr::run(pair, P, C, I, Tn)) return;
