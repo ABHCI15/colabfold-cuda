@@ -875,7 +875,7 @@ __device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) 
 #define LF_TINW16_PRELD 1
 #endif
 #ifndef LF_TINW16_PP448
-#define LF_TINW16_PP448 0
+#define LF_TINW16_PP448 1
 #endif
 template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
