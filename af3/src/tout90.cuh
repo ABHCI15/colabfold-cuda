@@ -3679,7 +3679,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
 #if LF_AF2_TT16_HACC && !defined(LF_AF3_MAIN_TU)
-  const bool tt16Hacc = fl90::trunkHacc16() || (!out8 && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+  const bool tt16Hacc = fl90::trunkHacc16() || (!out8 && approxAllowed(2) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
 #else
   const bool tt16Hacc = fl90::trunkHacc16();
 #endif
