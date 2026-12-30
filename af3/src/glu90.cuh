@@ -2308,8 +2308,7 @@ inline void upDown16Hacc(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows
 }
 
 // Single-Pass Fused Wide-Pair 16-bit SwiGLU (separate TU: af3/src/glu90_wide.cu, ZERO FP8 ops).
-template <int C>
-inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int I, const std::string& pre) {
+inline std::pair<half*, half*> packedFusedWide16(const std::string& pre, int C, int I) {
   static LF_TLS std::map<std::string, std::pair<half*, half*>> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -2330,6 +2329,12 @@ inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size
     pw.second = poolAllocT<half>((size_t)I * C);
     launchPackFusedR3F16(W1, pw.first, W2, pw.second, C, I, STREAM);
   }
+  return pw;
+}
+
+template <int C>
+inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int I, const std::string& pre) {
+  const auto pw = packedFusedWide16(pre, C, I);
   constexpr int HW = C / 2;
   static const float hsc = 0.25f;
   CUtensorMap tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.first, {(uint64_t)C, (uint64_t)2 * I, 1},
@@ -2339,6 +2344,63 @@ inline void launchFusedWide16R3(const __nv_bfloat16* x, __nv_bfloat16* dst, size
   launchFusedWide16R3TU(C, tm_w1, tm_w2, x, dst, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                         hsc, 1.f / hsc, (long long)rows, I / 64, STREAM);
 }
+
+#if LF_GOUT16_GLU_WIDE && defined(LF_AF3_MAIN_TU)
+template <int C>
+inline void launchGoutFusedWide16R3(const __nv_bfloat16* g16, __nv_bfloat16* dst, size_t rows, int I,
+                                    const std::string& trPre, const std::string& outWName, unsigned* pvOvf) {
+  static LF_TLS std::map<std::string, half*> woutCache;
+  static LF_TLS bool woutHooked = false;
+  if (!woutHooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : woutCache) {
+        if (kv.second) CK(cudaFreeAsync(kv.second, STREAM));
+      }
+      woutCache.clear();
+    });
+    woutHooked = true;
+  }
+  auto& pwOut = woutCache[outWName];
+  if (!pwOut) {
+    const half* Wout = Wh(outWName);
+    pwOut = poolAllocT<half>((size_t)C * C);
+    launchPackWoutR3F16(Wout, pwOut, C, STREAM);
+    pdlMarkPack();
+  }
+  const auto pw = packedFusedWide16(trPre, C, I);
+  constexpr int HW = C / 2;
+  static const float hsc = 0.25f;
+  CUtensorMap tm_wout = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pwOut, {(uint64_t)C, (uint64_t)C, 1},
+                                   {(uint64_t)C * 2, (uint64_t)C * C * 2}, {64, (uint32_t)HW, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  CUtensorMap tm_w1 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.first, {(uint64_t)C, (uint64_t)2 * I, 1},
+                                 {(uint64_t)C * 2, (uint64_t)2 * I * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  CUtensorMap tm_w2 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw.second, {(uint64_t)I, (uint64_t)C, 1},
+                                 {(uint64_t)I * 2, (uint64_t)C * I * 2}, {64, (uint32_t)HW, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  launchGoutFusedWide16R3TU(C, tm_wout, tm_w1, tm_w2, g16, dst, W(trPre + ".inputLayerNormScale"),
+                            W(trPre + ".inputLayerNormOffset"), pvOvf, hsc, 1.f / hsc, (long long)rows, I / 64, STREAM);
+}
+
+inline bool tryGoutFusedWide16(const std::string& trPre, const std::string& outWName,
+                               const __nv_bfloat16* g16, __nv_bfloat16* dst, size_t rows, int C) {
+  if (C != 320 && C != 384) return false;
+  if (!hopperKernels() || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() || mg::WORLD > 1) return false;
+  if (isDeadTransition(trPre) || lastTrunkTransition(trPre) ||
+      !hasW(trPre + ".transition1") || !hasW(trPre + ".transition2") ||
+      hasW(trPre + ".transition1a") || hasW(trPre + ".transition1Bias") || hasW(trPre + ".transition2Bias") ||
+      !hasW(trPre + ".inputLayerNormScale") || !hasW(trPre + ".inputLayerNormOffset")) return false;
+  const size_t len = lenW(trPre + ".transition1");
+  if (!len || len % (2 * (size_t)C) || len / (2 * (size_t)C) > 32768 || lenW(trPre + ".transition2") != len / 2) return false;
+  const int I = (int)(len / (2 * (size_t)C));
+  if ((I % 64 != 0) || (I % HN != 0) || rows < 16384 || use8(C, I, rows)) return false;
+  if (lenW(outWName) != (size_t)C * C) return false;
+  if ((((uintptr_t)g16 | (uintptr_t)dst) & 15) != 0) return false;
+  unsigned* pvOvf = tr90::wideHaccFlag();
+  if (!pvOvf) return false;
+  if (C == 384) { launchGoutFusedWide16R3<384>(g16, dst, rows, I, trPre, outWName, pvOvf); return true; }
+  if (C == 320) { launchGoutFusedWide16R3<320>(g16, dst, rows, I, trPre, outWName, pvOvf); return true; }
+  return false;
+}
+#endif
 
 inline bool tryFusedWide16(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I, const std::string& pre) {
   static const bool on = true;

@@ -7094,9 +7094,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                       (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
           } else {
             bool didOutC = false;
+#if LF_GOUT16_GLU_WIDE && (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+            if (column && trOutWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+                !mg::splitting(pair) && Wd == C && (C == 320 || C == 384) &&
+                glu90::tryGoutFusedWide16(column->block + ".pairTransition", pre + ".outputProjection",
+                                          g16, reinterpret_cast<__nv_bfloat16*>(pair), prs, C)) {
+              column->done = true;
+              didOutC = true;
+            }
+#endif
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
-            didOutC = mx8w12::tryRunGout(pre, g16,
-                                            reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
+            if (!didOutC)
+              didOutC = mx8w12::tryRunGout(pre, g16,
+                                           reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
 #endif
 #if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
             if (!didOutC)
