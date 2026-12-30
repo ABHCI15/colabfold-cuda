@@ -80,10 +80,12 @@ int main(int argc, char** argv) {
          n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), candidateNonfinite);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   std::vector<float> t1, t2;
+  // The preflight ends with tok90. Every two repetitions of B/A, A/B balance slots and predecessor arms.
   for (int k = 0; k < reps; ++k)
-    for (int w = 0; w < 2; ++w) {
-      CK(cudaEventRecord(e0, STREAM)); for (int c = 0; c < 24; ++c) { if (w) neu(); else old(); } CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
-      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms / 24 * 1000);
+    for (int slot = 0; slot < 2; ++slot) {
+      const bool useTok90 = slot == (k & 1);
+      CK(cudaEventRecord(e0, STREAM)); for (int c = 0; c < 24; ++c) { if (useTok90) neu(); else old(); } CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
+      float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTok90 ? t2 : t1).push_back(ms / 24 * 1000);
     }
   printf("  median: flashGridHalf %.1f us a call, tok90 %.1f us\n", bench::medianTime(t1), bench::medianTime(t2));
   return 0;
