@@ -1460,6 +1460,21 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #582 and #583, on | Azuromalachite | Cyclic chains and the refolding oracle | Checks token counts and the chain map. Reads only the first PDB model, checks numeric fields and reports failed summary writes. |
 | #1482, #1483 and #1485, on | Azuromalachite | Chain crops, ESM-C feature annotations and contact lists | Excludes nonfinite centres from the crop. Handles missing summaries and checks feature IDs and metadata types. Reads contacts from the first model and rejects incomplete or nonfinite coordinates. |
 | #1486, on | daylight-00 | `fastcc` | Sends native GPU targets directly to nvcc. A cached object from a different card can target the wrong architecture. |
+| #1476 `LF_PAIRFUSE80_I8_BRIDGES` and `LF_PAIRFUSE80_I8_TRANS_M128`, on for Boltz-2 on SM80 | CubeJerry, timing by A100_TEST | Boltz-2, `--fp8` | Uses the same choice of fused INT8 projections when reserving memory, packing and running. On A100, both options together cut warm whole-fold time by 1.9% at 400 tokens and 1.7% at 1,000 on `dc3c0dac`. |
+| colabfold-cpp #581, #584 and #585, on | Azuromalachite | RFdiffusion4 and featurisation | Checks graph vertex and unit indices, handles single-token inputs and widens spatial cells to keep boundary cases in the neighbor search. |
+| #1484, on | Azuromalachite | Model export | Rejects nonfinite weights and writes little-endian floats. Restores the previous files if replacing the index fails. |
+| #1489 and #1490, on | Azuromalachite | CPU losses | Restores the worker floating-point environment and propagates exceptions. Guards label lookups and confidence bins in the AF2 loss. |
+| #1493 and #1497, on | daylight-00, report by A100_TEST | Output checks and timing | Rejects empty ranking and confidence files even when both runs agree. Flushes each fold's timing before memory diagnostics from the next input. |
+| #1473 `LF_OMM_MESH_C32` 0, off | rdk | OpenMM mesh | Spreads disjoint bands along z and offers a three-launch Fourier transform path for grids up to 32 per dimension. |
+| #1487 `LF_PAIR_BRIDGE_256` and #1491 `LF_GINW90_ROW3`, both 0, off | sacdallago | Hopper, Protenix-2 and Mol-1, 8 bits | Joins the row projection to the column input with three consumer warpgroups, at 256 and 320 channels respectively. |
+| #1488 `LF_GOUTW384_BRIDGE` 0, off | sacdallago, CODEX | Hopper, OpenDDE, 8 bits | Extends the two-warpgroup join to 384 channels. Defers the row output only from 400 tokens, where the column pass can consume it. Output bytes change. |
+| #1495 `LF_TINW16_PP448` 0, off | sacdallago | Hopper, Mol-1, 16 bits | Pipelines the 448-channel triangle input in three shared-memory slots, with four 64-channel slices followed by three. |
+| #1450 `LF_F16_LT_SM89` 0, off | yoakiyama, rdk, NETOCE | Ada, half-precision products | 1 selects 128-SM cards, 2 admits all SM89 cards for comparison. cuBLASLt can also change the transposed outer product in an 8-bit run. |
+| #1494 `LF_TC5_RFD4P_TRIIN` 0, off | zhencao2006 | B200, RFdiffusion4 | Two blocks share the triangle input projection with tcgen05. The final cluster keeps both blocks active even when only one has valid rows. |
+| colabfold-cpp #586, #587 and #588, on | Azuromalachite, CODEX, KESTREL | RFdiffusion4 metrics, InChI and template parsing | Indexes nearby points and groups once. Starts graph matching at a rare label and keeps the first mapping in query order. Reads complete CIF rows directly, with a scalar path when AVX2 is unavailable. |
+| #1481 `LF_PREG_ANCHOR` 0, off | Chokyotager | Denoiser conditioning | Computes selected levels and interpolates the rest with FP32 arithmetic. Uses three or five slots and falls back to the ordinary window above 1,024 noise levels. |
+| #1496 `LF_FL16_SP_DYN` 0, off | sacdallago | Hopper, sparse 16-bit attention | A block takes the next item from a shared counter when it finishes its work. The author measured 2.4% less whole-fold time on H200 at 1,400 tokens for OpenBind-0 with `--approx=2`. |
+| #1498 `LF_EF2_PWA_VG_FUSE` 0, off | zhencao2006 | ESMFold2, MSA pair-weighted averaging | Fuses normalization and the value and gate projections, avoiding the full normalized MSA buffer. Keeps the existing Hopper path. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
