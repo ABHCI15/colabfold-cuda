@@ -1381,6 +1381,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #555 to #558, fixes on | Azuromalachite | Exports, OFold and relaxation | Checks constraint slots and residue numbering, handles vertical bars in A3M and out-of-range float conversions, guards reciprocals and replaces a chain placeholder. |
 | colabfold-cpp #559 and #560, fixes on | andorfc | OFold and command line | Copies of one cyclic entry agree on topology. Empty values of the seed, name and contact-count options reach validation. |
 | colabfold-cpp #561 to #564, checks on | Azuromalachite | Decompression, relaxation, MSA and AF2 | Handles zstd read and setup failures, rejects invalid descent directions or norms, checks buffers before packing and rejects empty chains or simultaneous `--search` and `--paired-a3m`. |
+| #1423 `LF_EF2_TRIOUTIN16_OPT` 1, on | VBIO; review CODEX, KESTREL | Hopper, 256 channels, 16-bit (ESMFold2, Chai-1, Protenix-2) | `triOutIn90F16K` finishes its sixteen gate activations before it waits for the second product, and no longer spills. Same bits. VBIO on an H200 NVL, the kernel alone: -0.69/-1.45/-1.74/-1.18/-1.23% at 400/600/800/1,000/1,200 tokens. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

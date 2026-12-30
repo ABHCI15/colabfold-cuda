@@ -23,7 +23,7 @@ namespace tri90 {
 #define LF_EF2_HOPPER_WAVE_GEN 0
 #endif
 #ifndef LF_EF2_TRIOUTIN16_OPT
-#define LF_EF2_TRIOUTIN16_OPT 0
+#define LF_EF2_TRIOUTIN16_OPT 1
 #endif
 #if LF_EF2_TRIOUTIN16_OPT != 0 && LF_EF2_TRIOUTIN16_OPT != 1
 #error "LF_EF2_TRIOUTIN16_OPT must be 0 or 1"
