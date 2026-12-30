@@ -10,6 +10,8 @@
 //                 its head then left out of the step; the disordered set's diffusion terms over protein alone
 //   the update    Adam (0.9, 0.95), max lr 1.8e-3, no weight decay
 #pragma once
+#include <cstdint>
+#include <stdexcept>
 #include "cli.h"
 
 struct Of3Recipe {
