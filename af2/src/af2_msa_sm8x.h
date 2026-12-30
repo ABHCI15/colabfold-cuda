@@ -28,10 +28,14 @@
 #define LF_AF2_ATTN89 0
 #endif
 
+#if (LF_AF2_MSA_SM8X || LF_AF2_ATTN89) && !defined(LF_MSA8X_TU)
+#include <atomic>
+#endif
 namespace msa8x {
 
 #if LF_AF2_MSA_SM8X
-bool tu_ready(bool fp8Out = false);
+bool tu_ready();
+bool tu_readyF8();
 
 void tu_outLnColT16(int transMode, bool toHalf,
                     const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bias,
@@ -63,26 +67,65 @@ void tu_msaQkvg8(bool fuseLn,
 #endif
 
 #if !defined(LF_MSA8X_TU)
-inline bool on(bool fp8Out = false) {
+inline bool on() {
 #if LF_AF2_MSA_SM8X
-  // FP8 output is a distinct device specialization, even with LF_AF2_ATTN89 off.
-  static LF_TLS int ready[2] = {-1, -1};
-  int& st = ready[fp8Out];
-  if (st < 0) {
-    const int cc = ccOf();
-    st = ((cc == 89 || (!fp8Out && cc == 80)) && tu_ready(fp8Out)) ? 1 : 0;
+  const int cc = ccOf();
+  if (cc != 80 && cc != 89) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return st == 1;
+  if (dev < 0 || dev >= 64) return tu_ready();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = tu_ready() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2;
+#else
+  return false;
+#endif
+}
+
+inline bool onF8() {
+#if LF_AF2_MSA_SM8X && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+  if (ccOf() != 89) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return tu_readyF8();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = tu_readyF8() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2;
 #else
   return false;
 #endif
 }
 
 inline bool on8() {
-#if LF_AF2_ATTN89
-  static LF_TLS int st = -1;
-  if (st < 0) st = (ccOf() == 89 && tu_ready8()) ? 1 : 0;
-  return st == 1 && lfmath::allowApprox();
+#if LF_AF2_ATTN89 && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+  if (ccOf() != 89) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return tu_ready8() && lfmath::allowApprox();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = tu_ready8() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2 && lfmath::allowApprox();
 #else
   return false;
 #endif

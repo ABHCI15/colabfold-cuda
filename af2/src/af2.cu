@@ -1159,10 +1159,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   af2opm89::prepareModel();
 #endif
 #if LF_AF2_FLASH80
-  (void)flash80::on();
+  if (flash80::on()) (void)fl90::pvOvfDev();
 #endif
 #if LF_AF2_MSA_SM8X
   (void)msa8x::on();
+  (void)msa8x::onF8();
 #endif
 #if LF_AF2_ATTN89
   af2W8h::prepareModel();
@@ -1562,10 +1563,11 @@ static int foldMain(int argc, char** argv) {
   af2opm89::prepareModel();
 #endif
 #if LF_AF2_FLASH80
-  (void)flash80::on();
+  if (flash80::on()) (void)fl90::pvOvfDev();
 #endif
 #if LF_AF2_MSA_SM8X
   (void)msa8x::on();
+  (void)msa8x::onF8();
 #endif
 #if LF_AF2_ATTN89
   af2W8h::prepareModel();

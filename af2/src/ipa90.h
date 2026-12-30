@@ -20,6 +20,9 @@
 #define LF_AF2_IPA_SM8X_DEFAULT
 #endif
 
+#if LF_AF2_IPA_NONHOPPER && !defined(LF_IPA90_TU)
+#include <atomic>
+#endif
 namespace ipa90 {
 
 bool tu_nonHopperOk();
@@ -38,19 +41,37 @@ void tu_pairTermFast(const float* attn, const float* act2d, float* final_,
 
 #if !defined(LF_IPA90_TU)
 inline bool on() {
-#if LF_AF2_IPA_NONHOPPER && defined(LF_AF2_IPA_SM8X_DEFAULT)
-  // Match the two cards covered by the SM8x default. Preserve the existing
-  // wider probe for an explicit LF_AF2_IPA_NONHOPPER=1.
-  static const bool v = (LF_AF2_IPA90 != 0) &&
-      (hopperKernels() || ((ccOf() == 80 || ccOf() == 89) && tu_nonHopperOk()));
-#elif LF_AF2_IPA_NONHOPPER
-  static const bool v = (LF_AF2_IPA90 != 0) && (hopperKernels() || (ccMajor() >= 8 && tu_nonHopperOk()));
+#if LF_AF2_IPA_NONHOPPER
+  if (LF_AF2_IPA90 == 0) return false;
+  if (hopperKernels()) return true;
+  const int cc = ccOf();
+#if defined(LF_AF2_IPA_SM8X_DEFAULT)
+  if (cc != 80 && cc != 89) return false;
 #else
-  static const bool v = (LF_AF2_IPA90 != 0) && hopperKernels();
+  // Preserve the wider opt-in probe when the caller explicitly enables IPA.
+  if (cc < 80) return false;
 #endif
-  return v;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return tu_nonHopperOk();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = tu_nonHopperOk() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2;
+#else
+  return (LF_AF2_IPA90 != 0) && hopperKernels();
+#endif
 }
 #endif
 
 }  // namespace ipa90
+
+#if !defined(LF_IPA90_TU)
 #undef LF_AF2_IPA_SM8X_DEFAULT
+#endif

@@ -14,7 +14,8 @@ namespace attn89 {
 
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define LF_ATTN89_DEV 1
 constexpr float LOG2E = 1.4426950408889634f;
 
@@ -179,7 +180,7 @@ af2Flash8hK(const uint8_t* __restrict__ Q8,
       qa[m][0] = q4(qb, 4 * t);       qa[m][1] = q4(qb + 8, 4 * t);
       qa[m][2] = q4(qb, 16 + 4 * t);  qa[m][3] = q4(qb + 8, 16 + 4 * t);
       lh[m][0] = lh[m][1] = 0u;
-      mx[m] = asH2(0xF800F800u);
+      mx[m] = asH2(0xFC00FC00u);
 #pragma unroll
       for (int d = 0; d < 4; ++d) { o[m][d][0] = o[m][d][1] = 0u; }
     }
@@ -243,7 +244,7 @@ af2Flash8hK(const uint8_t* __restrict__ Q8,
       if (__any_sync(0xFFFFFFFFu, need)) {
         bm = maxU(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 1));
         bm = maxU(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 2));
-        const __half2 nm = __hmax2(mx[m], asH2(bm));
+        const __half2 nm = (jb == 0) ? asH2(bm) : __hmax2(mx[m], asH2(bm));
         const uint32_t sc = (jb == 0) ? 0u : ex2h2(asU32(__hsub2(mx[m], nm)));
         mx[m] = nm;
 #pragma unroll
@@ -750,13 +751,18 @@ gridOut8hK(const uint8_t* __restrict__ O8, const __nv_fp8_e4m3* __restrict__ W8,
 }
 
 bool tu_ready() {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Flash8hK<false>) != cudaSuccess || attr.ptxVersion != 89) {
+  cudaError_t err = cudaFuncGetAttributes(&attr, af2Flash8hK<false>);
+  if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 89) return false;
   auto setAttr = [](auto k, int bytes) -> bool {
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+    cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (e != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
@@ -765,6 +771,9 @@ bool tu_ready() {
   return setAttr(af2Flash8hK<false>, 49152) && setAttr(af2Flash8hK<true>, 32768) &&
          setAttr(af2GridIn8hK<__nv_bfloat16>, (int)GI8H_SMEM) && setAttr(af2GridIn8hK<float>, (int)GI8H_SMEM) &&
          setAttr(gridOut8hK<__nv_bfloat16>, (int)GO8H_SMEM) && setAttr(gridOut8hK<float>, (int)GO8H_SMEM);
+#else
+  return false;
+#endif
 }
 
 void tu_quantW8h(const half* W, __nv_fp8_e4m3* W8, int K, int N, int nQuarters,
@@ -805,13 +814,25 @@ bool tu_flash8hMsa(bool noBias,
                    uint8_t* out8,
                    int n, int NK, int heads, size_t rows,
                    unsigned* pvOvf, cudaStream_t stream) {
-  constexpr int BQ = 64, RR = 4;
-  dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
+  if (n <= 0 || rows == 0 || heads <= 0 || heads > 65535) return false;
+  constexpr int BQ = 64, RR = 4, D = 32;
   const int sw = (!noBias && n >= 3500) ? 4 : 0;
-  if (noBias) {
-    af2Flash8hK<true><<<grid, 256, 32768, stream>>>(Q8, K8, Vt8, G8, nullptr, 0, out8, n, NK, heads, rows, 0, pvOvf);
-  } else {
-    af2Flash8hK<false><<<grid, 256, 49152, stream>>>(Q8, K8, Vt8, G8, bias, biasStride, out8, n, NK, heads, rows, sw, pvOvf);
+  const size_t W = (size_t)heads * D;
+  const size_t rowStride = (size_t)n * W;
+  const size_t vtRowStride = W * (size_t)NK;
+  const size_t per = (size_t)(65535 / heads) * RR;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = (rows - at < per) ? (rows - at) : per;
+    const dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((r + RR - 1) / RR) * (size_t)heads));
+    const size_t off = at * rowStride;
+    const size_t vtOff = at * vtRowStride;
+    if (noBias) {
+      af2Flash8hK<true><<<grid, 256, 32768, stream>>>(
+          Q8 + off, K8 + off, Vt8 + vtOff, G8 + off, nullptr, 0, out8 + off, n, NK, heads, r, 0, pvOvf);
+    } else {
+      af2Flash8hK<false><<<grid, 256, 49152, stream>>>(
+          Q8 + off, K8 + off, Vt8 + vtOff, G8 + off, bias, biasStride, out8 + off, n, NK, heads, r, sw, pvOvf);
+    }
   }
   return true;
 }

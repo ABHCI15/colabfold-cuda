@@ -24,6 +24,10 @@
 #define LF_AF2_FLASH80 LF_AF2_SM8X
 #endif
 
+#if LF_AF2_FLASH80 && !defined(LF_FLASH80_TU)
+#include <atomic>
+#endif
+
 namespace flash80 {
 
 #if LF_AF2_FLASH80
@@ -36,19 +40,29 @@ bool tu_flash80(bool noBias, bool outBf16,
 
 #if !defined(LF_FLASH80_TU)
 inline bool on() {
-  static LF_TLS int st = -1;
-  if (st < 0) {
-    if (ccOf() != 80) {
-      st = 0;
-    } else {
-      int dev = 0, perSm = 0;
-      const bool memOk = (cudaGetDevice(&dev) == cudaSuccess) &&
-                         (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess) &&
-                         (perSm >= 150528);  // >= 3 * (49152 + 1024) on A100 164 KB SMEM/SM -> 3 blk/SM
-      st = (memOk && tu_ready()) ? 1 : 0;
-    }
+  if (ccOf() != 80) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return st == 1;
+  auto probe = [&]() -> bool {
+    int perSm = 0;
+    if (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    // >= 3 * (49152 + 1024) on A100 164 KB SMEM/SM -> 3 blk/SM
+    return (perSm >= 150528) && tu_ready();
+  };
+  if (dev < 0 || dev >= 64) return probe();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = probe() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2;
 }
 #endif
 #else
