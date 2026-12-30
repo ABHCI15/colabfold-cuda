@@ -1202,14 +1202,7 @@ flash8hAdaV2K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
 
 
 // ---------------------------------------------------------------- Host launchers
-#if LF_TRIATTN_ADA
-void launchPackQkvE4(int C, const half* Wqkvg, uint8_t* W8,
-                     float inv0, float inv1, float inv2, cudaStream_t stream) {
-  const size_t total = (size_t)3 * C * C;
-  packQkvE4K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(
-      Wqkvg, W8, C, 1.f / inv0, 1.f / inv1, 1.f / inv2);
-}
-
+// Outside the switches: launchFlash8hAdaV2 below has none.
 template <class K>
 static inline void setSmemForDevice(K kernel, int& cachedDev, size_t bytes, const char* name) {
   int dev = 0;
@@ -1226,6 +1219,14 @@ static inline void setSmemForDevice(K kernel, int& cachedDev, size_t bytes, cons
     }
     cachedDev = dev;
   }
+}
+
+#if LF_TRIATTN_ADA
+void launchPackQkvE4(int C, const half* Wqkvg, uint8_t* W8,
+                     float inv0, float inv1, float inv2, cudaStream_t stream) {
+  const size_t total = (size_t)3 * C * C;
+  packQkvE4K<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(
+      Wqkvg, W8, C, 1.f / inv0, 1.f / inv1, 1.f / inv2);
 }
 
 void launchGridInWide8H16(int C,
