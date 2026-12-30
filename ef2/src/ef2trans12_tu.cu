@@ -121,6 +121,18 @@ __device__ __forceinline__ void qmma8h(uint32_t* c, const uint32_t* a, uint32_t 
   __trap();
 #endif
 }
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+__device__ __forceinline__ void qmma8hZ(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if EF2TR89_DEV && EF2TR12_H16_TOOLKIT
+  asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
+      : "=r"(c[0]), "=r"(c[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0u), "r"(0u));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+  __trap();
+#endif
+}
+#endif
 #endif
 __device__ __forceinline__ void qmma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
@@ -213,6 +225,27 @@ packW2_E8K(const half* W2, uint8_t* W2_8, int I, float sc2) {
   const float raw = __half2float(W2[(size_t)k * C + col]);
   W2_8[idx] = isfinite(raw) ? (uint8_t)__nv_cvt_float_to_fp8(raw * sc2, __NV_SATFINITE, __NV_E4M3) : 0x7Fu;
 }
+
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+static __global__ void __launch_bounds__(256)
+maxL1_64W2K(const half* __restrict__ W2, int I, uint32_t* __restrict__ maxL1Out, unsigned* __restrict__ ovf) {
+  constexpr int C = 256;
+  const int nch = I / 64;
+  const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+  if (idx >= nch * C) return;
+  const int ch = idx / C;
+  const int col = idx - ch * C;
+  const int k0 = ch * 64;
+  float s = 0.f;
+  for (int k = 0; k < 64; ++k) {
+    const float v = __half2float(W2[(size_t)(k0 + k) * C + col]);
+    if (!isfinite(v)) { if (ovf) atomicExch(ovf, 1u); return; }
+    s += fabsf(v);
+  }
+  if (!isfinite(s)) { if (ovf) atomicExch(ovf, 1u); return; }
+  atomicMax(maxL1Out, __float_as_uint(s));
+}
+#endif
 
 // ---- Single-Pass Zero-Scratch E8_64_8W Kernel (2 CTA/SM = 16 warps/SM, 45,616 B, <=128 regs, 0 B spills) ----
 struct Cfg64_8W {
@@ -885,13 +918,32 @@ ef2Trans1PE8_64_8W_Sm89K(const uint8_t* w1, const uint8_t* w2,
 #pragma unroll
       for (int p = 0; p < W2_NP; ++p) {
         const int nt0 = wt * W2_N8 + 2 * p;
-        uint32_t b0[4];
-        ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 0));
-        qmma8f(acc[nt0],     hReg[0], b0[0], b0[1]);
-        qmma8f(acc[nt0 + 1], hReg[0], b0[2], b0[3]);
-        ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 1));
-        qmma8f(acc[nt0],     hReg[1], b0[0], b0[1]);
-        qmma8f(acc[nt0 + 1], hReg[1], b0[2], b0[3]);
+#if LF_EF2_MMA8H_SM89 && LF_EF2_TRANS_W2H_SM89 && EF2TR12_H16_TOOLKIT
+        if constexpr (H16_W1) {
+          uint32_t b0[4], b1[4], t0[2], t1[2];
+          ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 0));
+          ldsm4(b1, wT + offB(wn * W2_WN + p * 16, 1));
+          qmma8hZ(t0, hReg[0], b0[0], b0[1]);
+          qmma8hZ(t1, hReg[0], b0[2], b0[3]);
+          qmma8h(t0, hReg[1], b1[0], b1[1]);
+          qmma8h(t1, hReg[1], b1[2], b1[3]);
+          const float2 f00 = __half22float2(*reinterpret_cast<const half2*>(&t0[0]));
+          const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&t0[1]));
+          const float2 f10 = __half22float2(*reinterpret_cast<const half2*>(&t1[0]));
+          const float2 f11 = __half22float2(*reinterpret_cast<const half2*>(&t1[1]));
+          acc[nt0][0] += f00.x; acc[nt0][1] += f00.y; acc[nt0][2] += f01.x; acc[nt0][3] += f01.y;
+          acc[nt0 + 1][0] += f10.x; acc[nt0 + 1][1] += f10.y; acc[nt0 + 1][2] += f11.x; acc[nt0 + 1][3] += f11.y;
+        } else
+#endif
+        {
+          uint32_t b0[4];
+          ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 0));
+          qmma8f(acc[nt0],     hReg[0], b0[0], b0[1]);
+          qmma8f(acc[nt0 + 1], hReg[0], b0[2], b0[3]);
+          ldsm4(b0, wT + offB(wn * W2_WN + p * 16, 1));
+          qmma8f(acc[nt0],     hReg[1], b0[0], b0[1]);
+          qmma8f(acc[nt0 + 1], hReg[1], b0[2], b0[3]);
+        }
       }
     }
   }
@@ -1046,7 +1098,11 @@ bool ready(bool sm89) {
 bool packWeights(const half* dW1, const half* dW2, int I,
                  uint8_t* w1Dst, uint8_t* w2Dst,
                  PackedW& out, unsigned* dOvf, cudaStream_t packStream,
-                 uint32_t* dTmp3, bool sm89, bool* outNonFinite) {
+                 uint32_t* dTmp3, bool sm89, bool* outNonFinite
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+                 , bool w2Safe
+#endif
+                 ) {
   if (outNonFinite) *outNonFinite = false;
 #if !LF_EF2_TRANS89
   if (sm89) return false;
@@ -1054,22 +1110,32 @@ bool packWeights(const half* dW1, const half* dW2, int I,
   if (!dW1 || !dW2 || !w1Dst || !w2Dst || I < 64 || (I & 63) != 0) return false;
   if ((((uintptr_t)w1Dst | (uintptr_t)w2Dst) & 15) != 0) return false;
   const int nch = I / 64;
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  const size_t tmpN = w2Safe ? 4u : 3u;
+#else
+  const size_t tmpN = 3u;
+#endif
   uint32_t* tmp = dTmp3;
   bool ownedTmp = false;
   if (!tmp) {
-    if (cudaMalloc(&tmp, 3 * sizeof(uint32_t)) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (cudaMalloc(&tmp, tmpN * sizeof(uint32_t)) != cudaSuccess) { cudaGetLastError(); return false; }
     ownedTmp = true;
   }
-  if (cudaMemsetAsync(tmp, 0, 3 * sizeof(uint32_t), packStream) != cudaSuccess) {
+  if (cudaMemsetAsync(tmp, 0, tmpN * sizeof(uint32_t), packStream) != cudaSuccess) {
     cudaGetLastError();
     if (ownedTmp) cudaFree(tmp);
     return false;
   }
   absMaxHalfSafeK<<<256, 256, 0, packStream>>>(dW1, (size_t)C_WIDTH * 2 * I, tmp, tmp + 2);
   absMaxHalfSafeK<<<256, 256, 0, packStream>>>(dW2, (size_t)I * C_WIDTH, tmp + 1, tmp + 2);
-  uint32_t hTmp[3] = {};
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  if (w2Safe) {
+    maxL1_64W2K<<<(unsigned)(((size_t)nch * C_WIDTH + 255) / 256), 256, 0, packStream>>>(dW2, I, tmp + 3, tmp + 2);
+  }
+#endif
+  uint32_t hTmp[4] = {};
   const bool copyOk =
-      (cudaMemcpyAsync(hTmp, tmp, 3 * sizeof(uint32_t), cudaMemcpyDeviceToHost, packStream) == cudaSuccess) &&
+      (cudaMemcpyAsync(hTmp, tmp, tmpN * sizeof(uint32_t), cudaMemcpyDeviceToHost, packStream) == cudaSuccess) &&
       (cudaStreamSynchronize(packStream) == cudaSuccess);
   if (ownedTmp) cudaFree(tmp);
   if (!copyOk) {
@@ -1098,7 +1164,24 @@ bool packWeights(const half* dW1, const half* dW2, int I,
     return false;
   }
   const float sc1 = m1 > 0.f ? 448.f / m1 : 1.f;
-  const float sc2 = m2 > 0.f ? 448.f / m2 : 1.f;
+  float sc2 = m2 > 0.f ? 448.f / m2 : 1.f;
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  if (w2Safe) {
+    float maxL1 = 0.f;
+    memcpy(&maxL1, &hTmp[3], 4);
+    if (!std::isfinite(maxL1)) {
+      if (outNonFinite) *outNonFinite = true;
+      if (dOvf) {
+        const unsigned one = 1u;
+        (void)cudaMemcpyAsync(dOvf, &one, 4, cudaMemcpyHostToDevice, packStream);
+        (void)cudaStreamSynchronize(packStream);
+      }
+      return false;
+    }
+    // Power-of-2 downscale preserving E4M3 mantissas while guaranteeing K=64 FP16 accum <= 64,764 < 65,504.
+    for (int sh = 0; sh < 12 && maxL1 * sc2 > 136.f; ++sh) sc2 *= 0.5f;
+  }
+#endif
   packW1_E8K<<<(unsigned)(((size_t)nch * 128 * C_WIDTH + 255) / 256), 256, 0, packStream>>>(dW1, w1Dst, I, sc1);
   packW2_E8K<<<(unsigned)(((size_t)C_WIDTH * I + 255) / 256), 256, 0, packStream>>>(dW2, w2Dst, I, sc2);
   if (cudaStreamSynchronize(packStream) != cudaSuccess) { cudaGetLastError(); return false; }
@@ -1110,6 +1193,9 @@ bool packWeights(const half* dW1, const half* dW2, int I,
   pw.invS2 = 1.f / sc2;
   pw.I = I;
   pw.sm89 = sm89;
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  pw.w2Safe = w2Safe;
+#endif
   if (!sm89) {
     if (!encodeTma2d64B(&pw.tmW1, pw.w1, C_WIDTH, (uint64_t)nch * 128, 64, 128) ||
         !encodeTma2d64B(&pw.tmW2, pw.w2, (uint64_t)I, C_WIDTH, 64, 128)) {
@@ -1177,6 +1263,12 @@ void launchH16W1Sm89(const PackedW& pw, __nv_bfloat16* pair,
                      size_t rows, unsigned* dOvf, cudaStream_t stream) {
 #if LF_EF2_TRANS89 && EF2TR12_H16_TOOLKIT
   if (!pair || !lnScale || !lnOffset || rows == 0 || pw.I < 64 || (pw.I & 63) != 0 || !pw.sm89 || !pw.w1 || !pw.w2) return;
+#if LF_EF2_TRANS_W2H_SM89
+  if (!pw.w2Safe) {
+    launch(pw, pair, lnScale, lnOffset, rows, dOvf, stream);
+    return;
+  }
+#endif
   int dev = -1;
   const cudaError_t devErr = cudaGetDevice(&dev);
   const bool gotDev = (devErr == cudaSuccess && dev >= 0 && dev < 64);

@@ -120,7 +120,11 @@ inline bool overflowed() {
   return v != 0u;
 }
 
-inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf, bool sm89) {
+inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf, bool sm89
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+                                   , bool w2Safe = false
+#endif
+                                   ) {
   struct CacheEntry { PackedW pw; bool ok = false; bool nonFinite = false; };
   static LF_TLS std::map<std::string, CacheEntry> cache;
   static LF_TLS uint32_t* dTmp3 = nullptr;
@@ -136,10 +140,20 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
     });
     hooked = true;
   }
-  auto it = cache.find(Tn);
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  const std::string cacheKey = w2Safe ? (Tn + "#w2h") : Tn;
+#else
+  const std::string& cacheKey = Tn;
+#endif
+  auto it = cache.find(cacheKey);
   if (it != cache.end()) {
     const CacheEntry& ce = it->second;
-    if (ce.pw.I == I && ce.pw.sm89 == sm89) {
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+    const bool safeMatch = (ce.pw.w2Safe == w2Safe);
+#else
+    const bool safeMatch = true;
+#endif
+    if (ce.pw.I == I && ce.pw.sm89 == sm89 && safeMatch) {
       if (ce.ok) return &ce.pw;
       if (ce.nonFinite) {
         if (capturingNow()) return nullptr;
@@ -158,7 +172,12 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
   const half* dW2 = Fh(Tn + "transition2");
   if (!dW1 || !dW2) return nullptr;
 
-  if (!dTmp3 && keptMalloc(&dTmp3, 3 * sizeof(uint32_t)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  constexpr size_t tmpCap = 4 * sizeof(uint32_t);
+#else
+  constexpr size_t tmpCap = 3 * sizeof(uint32_t);
+#endif
+  if (!dTmp3 && keptMalloc(&dTmp3, tmpCap) != cudaSuccess) { cudaGetLastError(); return nullptr; }
   const size_t nch = (size_t)(I / 64);
   const size_t b1 = nch * 128 * C_WIDTH;
   const size_t b2 = (size_t)C_WIDTH * I;
@@ -177,7 +196,11 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
   bool nonFinite = false;
   {
     CaptureRelaxed scope;
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89, &nonFinite, w2Safe);
+#else
     ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89, &nonFinite);
+#endif
   }
   if (!ok) {
     CK(lfFree(w1Dst));
@@ -187,12 +210,15 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
       PackedW key{};
       key.I = I;
       key.sm89 = sm89;
-      cache[Tn] = CacheEntry{key, false, true};
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+      key.w2Safe = w2Safe;
+#endif
+      cache[cacheKey] = CacheEntry{key, false, true};
     }
     return nullptr;
   }
-  cache[Tn] = CacheEntry{pw, true, false};
-  return &cache[Tn].pw;
+  cache[cacheKey] = CacheEntry{pw, true, false};
+  return &cache[cacheKey].pw;
 }
 
 inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
@@ -207,7 +233,15 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
   if (!fitsSmem(needSmem) || !ensureReady(sm89)) return false;
   unsigned* ovf = ovfDev();
   if (!ovf) return false;
+#if LF_EF2_MMA8H_SM89 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  const bool recycles89 = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+  const bool useH16Sm89 = sm89 && !OVF_OFF && !OVF_HOLD && recycles89 && mma8hSm89Ok() && approxAllowed(2);
+#endif
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  const PackedW* pw = cachedWeights(Tn, I, ovf, sm89, useH16Sm89);
+#else
   const PackedW* pw = cachedWeights(Tn, I, ovf, sm89);
+#endif
   if (!pw) return false;
   OVF_USED = true;
 #if LF_EF2_TRANS12_H16W1 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
@@ -218,12 +252,9 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
   }
 #endif
 #if LF_EF2_MMA8H_SM89 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
-  {
-    const bool recycles89 = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
-    if (sm89 && !OVF_OFF && !OVF_HOLD && recycles89 && mma8hSm89Ok() && approxAllowed(2)) {
-      launchH16W1Sm89(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
-      return true;
-    }
+  if (useH16Sm89) {
+    launchH16W1Sm89(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+    return true;
   }
 #endif
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)

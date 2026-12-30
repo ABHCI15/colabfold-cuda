@@ -16,6 +16,15 @@
 #if LF_EF2_MMA8H_SM89 != 0 && LF_EF2_MMA8H_SM89 != 1
 #error "LF_EF2_MMA8H_SM89 must be 0 or 1"
 #endif
+#ifndef LF_EF2_TRANS_W2H_SM89
+#define LF_EF2_TRANS_W2H_SM89 0
+#endif
+#if LF_EF2_TRANS_W2H_SM89 != 0 && LF_EF2_TRANS_W2H_SM89 != 1
+#error "LF_EF2_TRANS_W2H_SM89 must be 0 or 1"
+#endif
+#if LF_EF2_TRANS_W2H_SM89 && !LF_EF2_MMA8H_SM89
+#warning "LF_EF2_TRANS_W2H_SM89=1 requires LF_EF2_MMA8H_SM89=1; ignoring"
+#endif
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -38,6 +47,9 @@ struct PackedW {
   float invS2 = 1.f;
   int I = 0;
   bool sm89 = false;
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+  bool w2Safe = false;
+#endif
 };
 
 #if LF_EF2_TRANS12
@@ -50,7 +62,11 @@ bool packWeights(const half* dW1, const half* dW2, int I,
                  uint8_t* w1Dst, uint8_t* w2Dst,
                  PackedW& out, unsigned* dOvf, cudaStream_t packStream,
                  uint32_t* dTmp3 = nullptr, bool sm89 = false,
-                 bool* outNonFinite = nullptr);
+                 bool* outNonFinite = nullptr
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+                 , bool w2Safe = false
+#endif
+                 );
 void launch(const PackedW& pw, __nv_bfloat16* pair,
             const float* lnScale, const float* lnOffset,
             size_t rows, unsigned* dOvf, cudaStream_t stream);
