@@ -5737,6 +5737,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #if LF_ROWCOL8
   gout90::ROWCOL8 = {};
 #endif
+#if LF_ROWCOL16
+  gout90::ROWCOL16 = {};
+#endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
   PAIR16 = false;
@@ -5744,12 +5747,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
   if (tight) {
-#if LF_GT3_TIN8 || LF_ROWCOL8
+#if LF_GT3_TIN8 || LF_ROWCOL8 || LF_ROWCOL16
 #if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
+    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
     else
 #endif
-      releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "tr.", "st.", "ada384.", "gt." });
+      releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tr.", "st.", "ada384.", "gt." });
 #else
 #if LF_GRID_QG_PACK
     if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });

@@ -1016,6 +1016,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_ROWCOL8
     gout90::ROWCOL8_MODEL = (m == "openbind0");
 #endif
+#if LF_ROWCOL16
+    gout90::ROWCOL16_MODEL = (m == "openbind0");
+#endif
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
@@ -3479,6 +3482,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_ROWCOL8
         gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+        gout90::ROWCOL16 = {};
 #endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};

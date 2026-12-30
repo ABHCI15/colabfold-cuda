@@ -1377,6 +1377,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_ROWCOL8
   gout90::ROWCOL8 = {};
 #endif
+#if LF_ROWCOL16
+  gout90::ROWCOL16 = {};
+#endif
   if (useConfFork) {
     if (tin90::LNH.want) tin90::lnhStandalone();
     ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
