@@ -148,6 +148,7 @@ triQuadProbeOutK(const __nv_bfloat16* __restrict__ A_lt,
   const float n4  = norm128(v2);
   const float n8  = norm128(v3);
   const float n16 = norm128(v4);
+  __syncthreads();  // Separate norm128(v4) reads of wr[4..7] from wr[0..19] reuse below
   float d2  = (n2 - n1) * (n2 - n1);
   float d4  = (n4 - n1) * (n4 - n1);
   float d8  = (n8 - n1) * (n8 - n1);
@@ -291,6 +292,7 @@ triQuadProbeInNormK(const float* __restrict__ scratch,
   const float n4  = norm128(v2);
   const float n8  = norm128(v3);
   const float n16 = norm128(v4);
+  __syncthreads();  // Separate norm128(v4) reads of wr[4..7] from wr[0..19] reuse below
   float d2  = (n2 - n1) * (n2 - n1);
   float d4  = (n4 - n1) * (n4 - n1);
   float d8  = (n8 - n1) * (n8 - n1);
