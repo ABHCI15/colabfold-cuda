@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace diffnative48 {
 namespace {
@@ -132,23 +133,25 @@ __global__ void __launch_bounds__(128, 4) diffNative48K(
       regB = *reinterpret_cast<const uint4*>(
           biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc);
     } else {
-      half tmp[8];
+      alignas(16) half tmp[8];
       const half* src = biasHead + (size_t)(q0 + (bRowOk ? bq : 0)) * (size_t)biasStride + kBase + bc;
 #pragma unroll
       for (int i = 0; i < 8; ++i) tmp[i] = (bRowOk && bc + i < nextVk) ? src[i] : __float2half(-6e4f);
-      regB = *reinterpret_cast<const uint4*>(tmp);
+      memcpy(&regB, tmp, sizeof(regB));
     }
   };
   auto storeBuf = [&](int buf) {
     if (!s0IsV) {
       *reinterpret_cast<uint4*>(&sK[buf][kOff48(s0Key, s0Col)]) = regKV0;
     } else {
-      const half* vh = reinterpret_cast<const half*>(&regKV0);
+      alignas(16) half vh[8];
+      memcpy(vh, &regKV0, sizeof(vh));
 #pragma unroll
       for (int i = 0; i < 8; ++i) sVT[buf][vtOff48(s0Col + i, s0Key)] = vh[i];
     }
     if (s1Active) {
-      const half* vh = reinterpret_cast<const half*>(&regKV1);
+      alignas(16) half vh[8];
+      memcpy(vh, &regKV1, sizeof(vh));
 #pragma unroll
       for (int i = 0; i < 8; ++i) sVT[buf][vtOff48(s1Col + i, s1Key)] = vh[i];
     }
@@ -231,10 +234,13 @@ __global__ void __launch_bounds__(128, 4) diffNative48K(
         }
       }
 
-      float p0 = exp2f(d8[0] - mx0), p1 = exp2f(d8[1] - mx0);
-      float p2 = exp2f(d8[2] - mx1), p3 = exp2f(d8[3] - mx1);
-      float p4 = exp2f(d8[4] - mx0), p5 = exp2f(d8[5] - mx0);
-      float p6 = exp2f(d8[6] - mx1), p7 = exp2f(d8[7] - mx1);
+      auto expSafe = [](float v, float mx) -> float {
+        return (mx == -INFINITY && v == -INFINITY) ? 0.f : exp2f(v - mx);
+      };
+      float p0 = expSafe(d8[0], mx0), p1 = expSafe(d8[1], mx0);
+      float p2 = expSafe(d8[2], mx1), p3 = expSafe(d8[3], mx1);
+      float p4 = expSafe(d8[4], mx0), p5 = expSafe(d8[5], mx0);
+      float p6 = expSafe(d8[6], mx1), p7 = expSafe(d8[7], mx1);
       sOwn0 += (p0 + p1) + (p4 + p5);
       sOwn1 += (p2 + p3) + (p6 + p7);
 
@@ -344,16 +350,20 @@ bool ready() {
 
   bool ok = false;
   int maj = 0, min = 0;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+  const cudaError_t eMaj = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+  const cudaError_t eMin = (eMaj == cudaSuccess)
+      ? cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev)
+      : eMaj;
+  if (eMaj == cudaSuccess && eMin == cudaSuccess) {
     if (maj == 7 && min == 0) {
       cudaFuncAttributes attr{};
       // Native sm_70 cubin (including multi-arch fatbins) has binaryVersion==70 or ptxVersion==70
       // AND allocates the real 10 KB static SMEM (lower-PTX empty stubs compile #else with sharedSizeBytes==0).
-      if (cudaFuncGetAttributes(&attr, diffNative48K) == cudaSuccess &&
-          (attr.ptxVersion == 70 || attr.binaryVersion == 70) &&
-          attr.sharedSizeBytes >= 4096u) {
-        ok = true;
+      const cudaError_t eAttr = cudaFuncGetAttributes(&attr, diffNative48K);
+      if (eAttr == cudaSuccess) {
+        if ((attr.ptxVersion == 70 || attr.binaryVersion == 70) && attr.sharedSizeBytes >= 4096u) {
+          ok = true;
+        }
       } else {
         (void)cudaGetLastError();
       }
