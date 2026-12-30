@@ -250,8 +250,8 @@ bash grad/run_gates.sh    # the training graph (hours; needs the reference envir
 
 - A baseline is one machine's. These were recorded on an A100, and a fold does not reproduce to the last digit on
   another GPU.
-- Each gate's `served` arm folds every case again on one long-running server, the way LocalFold's worker runs it,
-  and requires the identical structure.
+- The `served` arm of the af3, af2, ef2 and bioemu2 gates folds every case again on one long-running server, the way
+  LocalFold's worker runs it, and requires the identical structure.
 - `--write` re-records a baseline after a deliberate change.
 
 ## How it fits with LocalFold and colabfold-metal
