@@ -14,6 +14,7 @@
 #include <functional>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -934,6 +935,16 @@ __global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* _
   }
 }
 
+// NAEV95 (colabfold-agents#54#issuecomment-8222362722): 448.f / amax overflows to +Inf when
+// 0 < amax <= 448.f / FLT_MAX (~1.316e-36f), turning 0 * Inf into NaN and nonzero values into
+// +/-Inf -> E4M3 0x7f NaN. Clamp non-finite ratios to FLT_MAX (preserving bit-exact 448.f / amax
+// for normal weights, where |w * FLT_MAX| <= 448.f).
+inline float ef2QuantScale(float amax) {
+  if (!(amax > 0.f) || !std::isfinite(amax)) return 1.f;
+  const float sc = 448.f / amax;
+  return std::isfinite(sc) ? sc : std::numeric_limits<float>::max();
+}
+
 // Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize: w2[I][C] (f32) -> t[C][I] (e4m3).
 // Requires blockDim == dim3(32, 8).
 __global__ void __launch_bounds__(256)
@@ -1107,7 +1118,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         CK(cudaStreamSynchronize(STREAM));
         if (needW8) {
           float amax = 0.f; memcpy(&amax, &hBits[0], 4);
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          const float sc = ef2QuantScale(amax);
           F8* d = wpool<F8>((size_t)C * I);
           if (I > 0 && C > 0) {
             ef2QuantTransposeF32ToF8K<<<dim3((unsigned)((C + 31) / 32), (unsigned)((I + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
@@ -1117,7 +1128,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
         }
         if (needW1q) {
           float amax = 0.f; memcpy(&amax, &hBits[1], 4);
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          const float sc = ef2QuantScale(amax);
           F8* d = wpool<F8>((size_t)C * 2 * I);
           if (I > 0 && C > 0) {
             ef2QuantPackW1ToF8K<<<dim3((unsigned)((I / tf8::NC) * 2), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
