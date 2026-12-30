@@ -2685,8 +2685,11 @@ inline bool bf16Kernels() {
 #ifndef LF_GRID_Q8_SM89
 #define LF_GRID_Q8_SM89 1
 #endif
+#ifndef LF_GRID_Q8_SM121
+#define LF_GRID_Q8_SM121 0
+#endif
 #include "grid_qg_pack.h"
-#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
+#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210) || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
 #define LF_GRID_Q8_DEVICE 1
 #else
 #define LF_GRID_Q8_DEVICE 0
@@ -2696,6 +2699,8 @@ inline bool bf16Kernels() {
 // Empty probes have no useful register count. The launch bound is the tag.
 #if LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 890
 static __global__ void __launch_bounds__(32) gridQ8ProbeK() {}
+#elif LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1210
+static __global__ void __launch_bounds__(96) gridQ8ProbeK() {}
 #elif LF_GRID_Q8_DEVICE
 static __global__ void __launch_bounds__(64) gridQ8ProbeK() {}
 #else
@@ -2714,7 +2719,9 @@ inline bool gridQ8hBuilt() {
          (LF_GRID_Q8_SM89 && LF_GRID_Q8H_SM89 && gridQ8Image() == 32));
 }
 inline bool gridQ8Built() {
-  return LF_GRID_Q8 && (gridQ8Image() == 64 || (LF_GRID_Q8_SM89 && gridQ8Image() == 32));
+  return LF_GRID_Q8 && (gridQ8Image() == 64 ||
+         (LF_GRID_Q8_SM121 && gridQ8Image() == 96) ||
+         (LF_GRID_Q8_SM89 && gridQ8Image() == 32));
 }
 
 #ifndef LF_GRID_F32_APPROX_SM12
