@@ -3805,6 +3805,11 @@ static int foldMain(int argc, char** argv) {
         TCACHE.diffBg80V4Persist = nullptr; TCACHE.diffBg80V4Step = nullptr;
         TCACHE.diffBg80V4Ovf = nullptr; TCACHE.diffBg80V4MaxRows = 0; TCACHE.diffBg80V4MinRows = 0;
 #endif
+#if LF_DIFFLSE16
+        TCACHE.diffLse16On = false;
+        TCACHE.diffLse16BEff = nullptr; TCACHE.diffLse16Step = nullptr;
+        TCACHE.diffLse16MaxRows = 0;
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         pair_mla::endBlock();  // Templates and MSA can run before the next beginBlock.
 #endif

@@ -5850,43 +5850,6 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     }
   };
 #endif
-#if LF_DIFFLSE16
-  auto maybeInitDiffLse16 = [&] {
-    tc.diffLse16On = false;
-    tc.diffLse16BEff = nullptr;
-    tc.diffLse16Step = nullptr;
-    tc.diffLse16MaxRows = 0;
-    if (capturingNow()) return;
-    const int D = (int)M.meta(T + ".dimension");
-    const int maxRows = std::min(65535, std::max(NS, 5));
-    const bool ok = DIFF_HALF && difflse16::ON && sparseAllowed() &&
-                    !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
-                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
-                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES && (tc.stride & 7) == 0 &&
-                    difflse16::eligible(ccOf(), n, heads, D, maxRows) && difflse16::ready();
-    if (!ok) { releaseScratch({ "dt.dl16." }); return; }
-    const size_t blkB = difflse16::bEffBytes(n, heads);
-    const size_t persistB = blkB * (size_t)tc.nblocks;
-    const size_t stepB = difflse16::stepBytes(n, heads, maxRows);
-    float* bEff = scratch<float>("dt.dl16.beff", persistB / sizeof(float), false);
-    if (!bEff) return;
-    uint8_t* stepBuf = scratch<uint8_t>("dt.dl16.step", stepB, false);
-    if (!stepBuf) { releaseScratch({ "dt.dl16." }); return; }
-    for (int b = 0; b < tc.nblocks; ++b) {
-      if (!difflse16::prepStaticBias(tc.biasHalf[b], tc.stride,
-                                     reinterpret_cast<float*>(reinterpret_cast<char*>(bEff) + (size_t)b * blkB),
-                                     n, heads, STREAM)) {
-        releaseScratch({ "dt.dl16." });
-        return;
-      }
-    }
-    tc.diffLse16BEff = bEff;
-    tc.diffLse16Step = stepBuf;
-    tc.diffLse16MaxRows = maxRows;
-    tc.diffLse16On = true;
-  };
-#endif
 #if LF_DIFF_BG80_V4
   auto maybeInitDiffBg80V4 = [&] {
     tc.diffBg80V4On = false;
@@ -5920,6 +5883,43 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     for (int b = 0; b < tc.nblocks; ++b) {
       CK(diffbg80_v4::prepareBlock(tc.biasHalf[b], tc.stride, n, persist + (size_t)b * blkB, STREAM));
     }
+  };
+#endif
+#if LF_DIFFLSE16
+  auto maybeInitDiffLse16 = [&] {
+    tc.diffLse16On = false;
+    tc.diffLse16BEff = nullptr;
+    tc.diffLse16Step = nullptr;
+    tc.diffLse16MaxRows = 0;
+    if (capturingNow()) return;
+    const int D = (int)M.meta(T + ".dimension");
+    const int maxRows = (heads > 0) ? std::min(65535 / heads, std::max(NS, 5)) : 0;
+    const bool ok = DIFF_HALF && difflse16::ON && sparseAllowed() &&
+                    !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
+                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES && (tc.stride & 7) == 0 &&
+                    difflse16::eligible(ccOf(), n, heads, D, maxRows) && difflse16::ready();
+    if (!ok) { releaseScratch({ "dt.dl16." }); return; }
+    const size_t blkB = difflse16::bEffBytes(n, heads);
+    const size_t persistB = blkB * (size_t)tc.nblocks;
+    const size_t stepB = difflse16::stepBytes(n, heads, maxRows);
+    float* bEff = scratch<float>("dt.dl16.beff", persistB / sizeof(float), false);
+    if (!bEff) { releaseScratch({ "dt.dl16." }); return; }
+    uint8_t* stepBuf = scratch<uint8_t>("dt.dl16.step", stepB, false);
+    if (!stepBuf) { releaseScratch({ "dt.dl16." }); return; }
+    for (int b = 0; b < tc.nblocks; ++b) {
+      if (!difflse16::prepStaticBias(tc.biasHalf[b], tc.stride,
+                                     reinterpret_cast<float*>(reinterpret_cast<char*>(bEff) + (size_t)b * blkB),
+                                     n, heads, STREAM)) {
+        releaseScratch({ "dt.dl16." });
+        return;
+      }
+    }
+    tc.diffLse16BEff = bEff;
+    tc.diffLse16Step = stepBuf;
+    tc.diffLse16MaxRows = maxRows;
+    tc.diffLse16On = true;
   };
 #endif
   // (recomputing costs a step time - 2.3 s of a 2096-token fold - so only where every block's biases would
