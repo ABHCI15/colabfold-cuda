@@ -888,7 +888,9 @@ static int foldMain(int argc, char** argv) {
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
 #endif
 #if LF_TRI_F16_AB
-    TRI_F16_AB_MODEL = LF_TRI_F16_AB == 2 || m == "boltz2" || m == "rosettafold3";
+    TRI_F16_AB_R14 = LF_TRI_F16_AB == 1 && LF_TRI_OB0_SM70 && m == "openbind0" &&
+                     proc().noFp8 && !proc().f32 && proc().approx == 2 && ccOf() == 70;
+    TRI_F16_AB_MODEL = LF_TRI_F16_AB == 2 || m == "boltz2" || m == "rosettafold3" || TRI_F16_AB_R14;
 #endif
 #if LF_TRI_PURE32_I8
     trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&

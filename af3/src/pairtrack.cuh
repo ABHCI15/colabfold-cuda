@@ -2350,14 +2350,14 @@ inline bool tryProduct(const std::string& pre, bool outgoing, int np, size_t cs,
 // The product follows the operands: bf16 beside f16 operands is not a pair cuBLAS offers at all.
 // (Mainline 4275eac0 keeps the contraction's FP32 sum here instead; this branch keeps the f16 product,
 // which is the form measured faster, and sizes its divisor from the longest fold.)
-// It is scaled by 2^-S first (S = LF_TRI_AB_SCALE_LOG2, default 5), because f16 tops out at 65,504 while
+// It is scaled by 2^-S first (S = 6 for R14, otherwise LF_TRI_AB_SCALE_LOG2, default 5), because f16 tops out at 65,504 while
 // this product runs well past that on the longer folds; nothing scales it back, since its only reader is
 // the centre norm.  A LayerNorm is invariant under a uniform power-of-two scaling only if the epsilon
 // under its rsqrt shrinks with the variance - by 4^S - so the out kernel is told S (its SCL template
 // parameter) and the floor is 1e-5f / 4^SCL; left at 1e-5f it is not a rounding-level difference but a
 // different function of the same input.  The divisor is sized by the longest fold measured, not by the
 // shortest.
-template <class AB>
+template <class AB, int SCALE = LF_TRI_AB_SCALE_LOG2>
 inline void triangleFused128(float* pair, const float* mask, int n, int np, size_t cs, int C, const std::string& pre,
                              const std::string& pg, bool outgoing, float alpha, half* t2) {
   constexpr bool bf16ab = std::is_same_v<AB, __nv_bfloat16>;
@@ -2374,7 +2374,7 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
   // One knob for the divisor: the operand scale and the epsilon under the centre norm's rsqrt have to
   // come from the same number, or the norm stops being the same function of the data.  SCL is 0 on the
   // bf16 arm. A forced LF_TRI_AB_SCALE_LOG2=0 gives an unscaled probe for the overflow check.
-  constexpr int SCL = bf16ab ? 0 : LF_TRI_AB_SCALE_LOG2;
+  constexpr int SCL = bf16ab ? 0 : SCALE;
   constexpr float abScale = 1.f / (float)(1u << SCL);
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
   bool routed = false;
@@ -3214,9 +3214,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRI_F16_AB
       // Held jobs (multiple GPUs, frames or embeddings only) cannot replay a seed group.
       if (triF16Ab() && triFusedFits<half>() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-          (fl90::pvOvfSlot() || !capturingNow()))
-        triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
-      else
+          (fl90::pvOvfSlot() || !capturingNow())) {
+#if LF_TRI_F16_AB == 1 && LF_TRI_OB0_SM70
+        if (TRI_F16_AB_R14)
+          triangleFused128<half, 6>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
+        else
+#endif
+          triangleFused128<half>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
+      } else
 #endif
         triangleFused128<__nv_bfloat16>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
       return;

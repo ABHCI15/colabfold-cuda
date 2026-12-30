@@ -3412,13 +3412,16 @@ an fp32 emulation. On a V100 that kernel runs at 3.3 TFLOP/s where a native f16 
 and it is a tenth of a short fold's GPU time and a quarter of a long one's.
 
 `LF_TRI_F16_AB=1` (default) selects FP16 in the fused 128-channel path on sm_70 for Boltz-2 and RoseTTAFold3
-when the job can retry. The choice uses the model's own name. Set 0 to keep bf16, or 2 to try other models
+when the job can retry. It also selects OpenBind-0 on sm_70 with explicit `--no-fp8 --approx=2` at scale 6,
+as scored in [R14](https://github.com/sokrypton/colabfold-agents/issues/54#issuecomment-8225642090).
+Set `LF_TRI_OB0_SM70=0` to disable just this arm. The choice uses the model's own name.
+Set `LF_TRI_F16_AB=0` to keep bf16, or 2 to use the experimental global scale on all models
 on sm_70. The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536.
 Other cards keep their previous paths.
 The product follows the operands because bf16 beside f16
 operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
 `cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-S before it is
-written (`S = LF_TRI_AB_SCALE_LOG2`, default 5): f16 tops out at 65,504 and this product runs well past that on the
+written (S is 6 for R14, otherwise `LF_TRI_AB_SCALE_LOG2`, default 5). FP16 tops out at 65,504 and this product runs well past that on the
 longer folds. Nothing scales it back - its only reader is the centre norm - but the `1e-5f` under that norm's rsqrt
 must shrink with the variance, by 4^S, or the floor is 4^S times heavier relative to the data and the norm is a
 different function of the same input. So `S` travels to the out kernel as its `SCL` template parameter and the floor

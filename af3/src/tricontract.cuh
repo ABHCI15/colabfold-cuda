@@ -260,8 +260,8 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
   return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
 }
 // V100, fused 128-channel triangle. The operands and product use f16, the sum f32.
-// Pair storage is independent (P16 in pair16.h). 1 selects the models scored at scale 5,
-// 0 keeps bf16, 2 is the old all-model experiment on sm_70 (OpenBind-0 can still overflow).
+// Pair storage is independent (P16 in pair16.h). 1 selects the scored model/precision arms.
+// 0 keeps bf16. 2 uses the experimental global scale for all models on sm_70.
 #ifndef LF_TRI_F16_AB
 #define LF_TRI_F16_AB 1
 #endif
@@ -273,6 +273,12 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
 #define LF_TRI_AB_SCALE_LOG2 5
 #endif
 static_assert(LF_TRI_AB_SCALE_LOG2 >= 0 && LF_TRI_AB_SCALE_LOG2 < 32, "triangle scale needs a valid unsigned shift");
+// R14 used a separate scale on OpenBind-0. Preserve the old scale on
+// Boltz-2 and RoseTTAFold3, and the forced-scale experiments in mode 2.
+#ifndef LF_TRI_OB0_SM70
+#define LF_TRI_OB0_SM70 1
+#endif
+inline LF_TLS bool TRI_F16_AB_R14 = false;
 inline LF_TLS bool TRI_F16_AB_MODEL = false;
 inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 70; }
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
