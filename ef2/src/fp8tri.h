@@ -19,6 +19,12 @@
 #if LF_EF2_MMA8H_SM89 != 0 && LF_EF2_MMA8H_SM89 != 1
 #error "LF_EF2_MMA8H_SM89 must be 0 or 1"
 #endif
+#ifndef LF_EF2_LD_PAD32_SM89
+#define LF_EF2_LD_PAD32_SM89 0
+#endif
+#if LF_EF2_LD_PAD32_SM89 != 0 && LF_EF2_LD_PAD32_SM89 != 1
+#error "LF_EF2_LD_PAD32_SM89 must be 0 or 1"
+#endif
 namespace f8t {
 constexpr float XN_SCALE = 16.f, XN_SCALE_H = 0.5f;   // extra headroom for half sums, checked before E4M3 stores
 // (RectMap's fields, af3/src/fused256.cuh: a rectangle of the pair's rows, read transposed under T, the a/b steps this launch makes)
@@ -35,5 +41,9 @@ void launchAbsMaxHalf(const half* w, size_t n, unsigned* out, cudaStream_t strea
 // a, b e4m3 channel-major padded planes (their gated projections, masked); t2 the gating linear's raw output, e4m3
 cudaError_t launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair, const float* mask, const float* lnScale,
                       const float* lnOffset, const __nv_fp8_e4m3* Wt8, float inv, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, __nv_fp8_e4m3* t2,
-                      int n, int np, size_t cs, Rect rm, cudaStream_t stream);
+                      int n, int np, size_t cs, Rect rm, cudaStream_t stream
+#if LF_EF2_LD_PAD32_SM89
+                      , int ldAB = 0
+#endif
+                      );
 }

@@ -149,10 +149,14 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 // WARPS warps of MT 16-row tiles each; XROUNDS > 1: the rows normed R / XROUNDS at a time beside the stages (each
 // round's warps taking their fragments before the next), as triIn256K's rounds; XROUNDS 1: all the rows at once, the
 // stages and the a/b staging taking their memory afterwards
-template <int WARPS, int MT, int XROUNDS, class PT, bool HACC>
+template <int WARPS, int MT, int XROUNDS, class PT, bool HACC, bool SPLIT_LD = false>
 __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
-    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf) {
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf
+#if LF_EF2_LD_PAD32_SM89
+    , int ldAB = 0
+#endif
+    ) {
 #if LF_T8_DEVICE
   static_assert(MT == 1 || XROUNDS == 1, "row tiles a warp, or rounds");
   constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = R / XROUNDS;
@@ -229,6 +233,13 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
     }
   }
   const int lrBase = warp * (16 * MT) + g;
+#if LF_EF2_LD_PAD32_SM89
+  // For SPLIT_LD, R=128 <= np guarantees row0..row0+R-1 crosses at most one logical row boundary.
+  const unsigned i0Blk = SPLIT_LD ? (row0 / Jr) : 0u;
+  const unsigned j0Blk = SPLIT_LD ? (row0 - i0Blk * Jr) : 0u;
+  const size_t baseOffBlk = SPLIT_LD ? ((size_t)i0Blk * (unsigned)ldAB) : 0u;
+  const unsigned padDiff = SPLIT_LD ? (unsigned)(ldAB - np) : 0u;
+#endif
   float m0[MT], m1[MT];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
@@ -393,8 +404,21 @@ __device__ __forceinline__ void triIn8Body(const float* __restrict__ pair, const
       for (int t = (int)threadIdx.x; t < CH * (R / 8); t += NTH) {
         const int ch = t / (R / 8), rr = (t % (R / 8)) * 8;
         const unsigned row = row0 + rr;
+#if LF_EF2_LD_PAD32_SM89
+        const size_t rowLim = SPLIT_LD ? (size_t)pp : cs;
+        if (row < rowLim) {
+          size_t off;
+          if constexpr (SPLIT_LD) {
+            const unsigned d = j0Blk + (unsigned)rr;
+            off = baseOffBlk + d + (d >= Jr ? padDiff : 0u);
+          } else {
+            off = row;
+          }
+          const size_t at = (size_t)(j * CH + ch) * cs + off;
+#else
         if (row < cs) {
           const size_t at = (size_t)(j * CH + ch) * cs + row;
+#endif
           if constexpr (PACK_AB) {
             const uint4 v = Tab[ch * LDAB + rr / 8];
             if (a) *reinterpret_cast<uint2*>(a + at) = make_uint2(__byte_perm(v.x, v.y, 0x6420), __byte_perm(v.z, v.w, 0x6420));
@@ -436,6 +460,18 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8HalfK256(const float* 
     F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf) {
   triIn8Body<WARPS, MT, XROUNDS, PT, true>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
 }
+#if LF_EF2_LD_PAD32_SM89
+__global__ void __launch_bounds__(4 * 32, 3) triIn8LdK256(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, int ldAB) {
+  triIn8Body<4, 2, 1, __nv_bfloat16, false, true>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, nullptr, ldAB);
+}
+__global__ void __launch_bounds__(4 * 32, 3) triIn8HalfLdK256(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm, unsigned* ovf, int ldAB) {
+  triIn8Body<4, 2, 1, __nv_bfloat16, true, true>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf, ldAB);
+}
+#endif
 
 __global__ void triTiles8K(const half* __restrict__ wt, F8* __restrict__ out, int Cc, float s) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -459,8 +495,65 @@ size_t triIn8Smem256(int form) {
 }
 cudaError_t launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float* pair, const float* mask, const float* lnScale,
                       const float* lnOffset, const F8* Wt8, float inv, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
-                      cudaStream_t stream) {
+                      cudaStream_t stream
+#if LF_EF2_LD_PAD32_SM89
+                      , int ldAB
+#endif
+                      ) {
   cudaError_t status = cudaSuccess;
+#if LF_EF2_LD_PAD32_SM89
+  if (ldAB > 0 && ldAB != np) {
+    if (form != TILES4 || !pairBf16 || rm.J != 0 || ldAB < np || (ldAB & 15) || (np & 15) || np < 128) {
+      return cudaErrorInvalidValue;
+    }
+    const size_t pp = (size_t)np * np;
+    const size_t smem = smemOf<4, 2, 1>();
+    const unsigned grid = (unsigned)((pp + 127) / 128);
+#if LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+    if (ovf) {
+      const float alphaH = inv / XN_SCALE_H;
+      static thread_local size_t readyH = 0;
+#if LF_EF2_MMA8H_SM89
+      static std::atomic<int> hReadyLd[64]{};
+      int dev = -1;
+      const cudaError_t devErr = cudaGetDevice(&dev);
+      const bool gotDev = (devErr == cudaSuccess && dev >= 0 && dev < 64);
+      if (!gotDev && devErr != cudaSuccess) (void)cudaGetLastError();
+      int st = gotDev ? hReadyLd[dev].load(std::memory_order_acquire) : -1;
+      if (gotDev && st == 0) {
+        cudaFuncAttributes attr{};
+        int maxOptin = 0;
+        cudaError_t err = cudaFuncGetAttributes(&attr, triIn8HalfLdK256);
+        if (err == cudaSuccess) err = cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        const bool okAttr = (err == cudaSuccess && attr.ptxVersion >= 89 && attr.binaryVersion >= 89 &&
+                             attr.numRegs > 4 && attr.maxThreadsPerBlock >= 128 &&
+                             attr.localSizeBytes == 0 && (size_t)attr.sharedSizeBytes + smem <= (size_t)maxOptin);
+        if (okAttr) err = lf_fp8::smemOnce(triIn8HalfLdK256, readyH, smem);
+        if (okAttr && err == cudaSuccess) st = 1;
+        else { if (err != cudaSuccess) (void)cudaGetLastError(); st = -1; }
+        hReadyLd[dev].store(st, std::memory_order_release);
+      }
+      if (st != 1) {
+        static thread_local size_t readyLdFb = 0;
+        if ((status = lf_fp8::smemOnce(triIn8LdK256, readyLdFb, smem)) != cudaSuccess) return status;
+        triIn8LdK256<<<grid, 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, inv / XN_SCALE, a, b, t2, n, np, cs, rm, ldAB);
+        return status;
+      }
+      triIn8HalfLdK256<<<grid, 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alphaH, a, b, t2, n, np, cs, rm, ovf, ldAB);
+      return status;
+#else
+      if ((status = lf_fp8::smemOnce(triIn8HalfLdK256, readyH, smem)) != cudaSuccess) return status;
+      triIn8HalfLdK256<<<grid, 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alphaH, a, b, t2, n, np, cs, rm, ovf, ldAB);
+      return status;
+#endif
+    }
+#endif
+    static thread_local size_t readyLd = 0;
+    if ((status = lf_fp8::smemOnce(triIn8LdK256, readyLd, smem)) != cudaSuccess) return status;
+    triIn8LdK256<<<grid, 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, inv / XN_SCALE, a, b, t2, n, np, cs, rm, ldAB);
+    return status;
+  }
+#endif
   auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag, auto htag) {
     constexpr int WARPS = decltype(wtag)::value, MT = decltype(mtag)::value, XROUNDS = decltype(xtag)::value, MINB = decltype(btag)::value;
     constexpr bool HACC = decltype(htag)::value;
