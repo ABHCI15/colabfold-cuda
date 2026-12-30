@@ -583,6 +583,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (ovf) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
       ef2tr12::OVF_OFF = true;
+#if LF_EF2_TRIPROD8H_PROD8_SM89
+      prodCalState().reset();
+#endif
       if (split) z = shardedTrunkEf2(T, C, passes, seed, opts);
       else {
         if (EF2_PASS_MSA) EF2_PASS_MSA(zi, 0);

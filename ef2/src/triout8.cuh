@@ -201,7 +201,7 @@ triOut8K256(const __nv_fp8_e4m3* __restrict__ prod8, const float* __restrict__ c
 
 inline bool ready(int Lp) {
   if ((Lp & 15) != 0) return false;
-#if LF_EF2_PROD8_SM89
+#if LF_EF2_PROD8_SM89 || (defined(LF_EF2_TRIPROD8H_PROD8_SM89) && LF_EF2_TRIPROD8H_PROD8_SM89)
   static LF_TLS int stOk = -1;
   static LF_TLS int stDev = -1;
   int dev = -1;
