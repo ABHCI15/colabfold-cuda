@@ -1835,7 +1835,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                    { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                    l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3)));
-    p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
+#if LF_ROWCOL8
+    p.out = E8_BUF_ONLY ? static_cast<void*>(reinterpret_cast<uint8_t*>(out) + at * ors) : static_cast<void*>(out + at * ors);
+#else
+    p.out = out + at * ors;
+#endif
+    p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
     p.approx = approxExpAllowed();
