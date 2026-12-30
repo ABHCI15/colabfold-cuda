@@ -7,3 +7,6 @@
 #if LF_MOL1_SHORT320
 #include "ginw90_short320.cuh"
 #endif
+#if LF_TOUTW16_GIN16
+#include "toutgin16_90.cuh"
+#endif

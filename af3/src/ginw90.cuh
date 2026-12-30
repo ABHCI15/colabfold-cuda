@@ -16,6 +16,9 @@
 #ifndef LF_GOUT16_GIN_WIDE
 #define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
 #endif
+#ifndef LF_TOUTW16_GIN16
+#define LF_TOUTW16_GIN16 0         // 16-bit incoming TriIn -> Row-Attn fusion (C=320, Hopper)
+#endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
 #endif
@@ -2481,6 +2484,11 @@ inline half* getPackedWoutRow16(const half* wout, int C, bool okAlloc) {
   return pwOut;
 }
 #endif
+}  // namespace ginw90
+#if LF_TOUTW16_GIN16 && !defined(LF_GINW90_TU)
+#include "toutgin16_90.cuh"
+#endif
+namespace ginw90 {
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
                 int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr
@@ -2496,10 +2504,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_GOUT16_GIN_WIDE
                 , const RowInput16* fromRow16 = nullptr
 #endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+                , const DeferTout16* fromTout16 = nullptr
+#endif
                 ) {
   auto flushTout = [&] {
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
     if (fromTout && fromTout->flush) fromTout->flush(STREAM);
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if (fromTout16 && fromTout16->done && fromTout16->flush) fromTout16->flush(STREAM);
 #endif
   };
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
@@ -2508,7 +2522,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   const size_t wRows = whi < rows ? whi : rows;
   if (vs != 1.f && (fp8TriHopper() ? !(qScaleLog2e > 0.f) : mode16() < 2)) { fprintf(stderr, "ginw90: scaled V asked of a writer without it\n"); lfExit(1); }
   if (!fp8TriHopper()) {
-    flushTout();
+#if LF_TOUTW90_GIN8 && LF_GINW90_W40K
+    if (fromTout && fromTout->flush) fromTout->flush(STREAM);
+#endif
     const bool use256 = (mode16() >= 2);
     if (use256) {
       static std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
@@ -2568,6 +2584,46 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         return true;
       }
 #endif
+#if LF_TOUTW16_GIN16
+      if (fromTout16 && fromTout16->done) {
+        if (!hacc || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() ||
+            mg::WORLD != 1 || C != 320 || tr || q0 != 0 ||
+            rows != (size_t)n * n || wRows != rows || kvPack || vBias16 || !fromTout16->pvOvf) {
+          if (fromTout16->flush) fromTout16->flush(STREAM);
+        } else {
+          p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
+                              {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+          p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, (uint64_t)n, (uint64_t)n},
+                              {(uint64_t)NQ * 2, (uint64_t)n * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+#if LF_Q16_BYTES
+          if (q8s != 0.f) {
+            p.tm_vt = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * NQ), (uint64_t)n, (uint64_t)n},
+                                 {(uint64_t)(2 * NQ), (uint64_t)n * 2 * NQ}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
+          }
+#endif
+          const uint64_t plane = (uint64_t)fromTout16->Lp * (uint64_t)fromTout16->Lp;
+          ParamsTout16 pt{};
+          pt.g = p;
+          pt.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, fromTout16->prod,
+                                {(uint64_t)n, (uint64_t)n, (uint64_t)fromTout16->productsOut},
+                                {(uint64_t)fromTout16->Lp * 2, plane * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+          pt.mwOut = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fromTout16->wOutKMajor,
+                                {(uint64_t)C, (uint64_t)C, 1},
+                                {(uint64_t)C * 2, (uint64_t)C * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+          pt.gammaOut = fromTout16->gammaOut;
+          pt.betaOut = fromTout16->betaOut;
+          pt.pairOut = reinterpret_cast<__nv_bfloat16*>(fromTout16->pair);
+          pt.t2Out = reinterpret_cast<const uint8_t*>(fromTout16->t2);
+          pt.pvOvf = fromTout16->pvOvf;
+          pt.Lp = fromTout16->Lp;
+          pt.slabsOut = fromTout16->Kout / 64;
+          pt.tilesRow = (n + 63) / 64;
+          pt.totalTiles = n * pt.tilesRow;
+          launchF16ToutGinTU(C, tri90::smCount(), pt, STREAM);
+          return true;
+        }
+      }
+#endif
 #if LF_MOL1_SHORT320
       if (sh && sh->out && hacc && C == 320 && heads == 10 && q0 == 0 && wRows == rows &&
           rows == (size_t)n * n && bias && !gateBias && !kvPack && !vBias16 && vs == 1.f && q8s == 0.f &&
@@ -2596,6 +2652,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       launchF16_256TU(C, grid, hacc, p, STREAM);
       return true;
     }
+    flushTout();
     static std::map<std::pair<const half*, const half*>, half*> packed16;
     static const bool hook16 = (FORGET_HOOKS.push_back([] { packed16.clear(); }), true);
     (void)hook16;
@@ -2623,6 +2680,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   }
   static const int mode8 = 2;
   if (mode8 >= 2) {
+    flushTout();
     static std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
     static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
     (void)hook256;

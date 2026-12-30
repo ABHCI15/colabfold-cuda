@@ -2444,6 +2444,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TOUTW16_TIN16
     tinw90::FUSE_TOUT16 = {};
 #endif
+#if LF_TOUTW16_GIN16
+    ginw90::DEFER_GIN16 = {};
+#endif
     if (tin90::LNH.want) tin90::lnhStandalone();      // (the block before's pair logits, asked of this triangle: made before an update writes the pair - CODEX's finding)
     return;
   }
@@ -3006,7 +3009,25 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                                          {"toutgin.t2whole", cs * (size_t)C * sizeof(half)} });
         if (!privOutT2_16) tinw90::FUSE_TOUT16.privT2 = false;
       }
-      half* t2 = scratch<half>(privOutT2_16 ? "toutgin.t2whole" : "tri.t2whole", cs * C);
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+      const bool deferGin16 = !outgoing && C == 320 && bf16Tensor() &&
+                              ginw90::DEFER_GIN16.want && ginw90::DEFER_GIN16.C == C &&
+                              ginw90::DEFER_GIN16.L == n && ginw90::DEFER_GIN16.pair == pair &&
+                              leverForScratch("toutgin.priv", { {"toutgin.pbf", cs * (size_t)C * sizeof(__nv_bfloat16)},
+                                                                {"toutgin.t2whole", cs * (size_t)C * sizeof(half)} });
+      if (!outgoing && !deferGin16) ginw90::DEFER_GIN16 = {};
+#endif
+#if (LF_TOUTW16_TIN16 || LF_TOUTW16_GIN16) && defined(LF_AF3_MAIN_TU)
+      const bool usePrivT2_16 =
+#if LF_TOUTW16_TIN16
+          privOutT2_16 ||
+#endif
+#if LF_TOUTW16_GIN16
+          deferGin16 ||
+#endif
+          false;
+      half* t2 = scratch<half>(usePrivT2_16 ? "toutgin.t2whole" : "tri.t2whole", cs * C);
 #else
       half* t2 = scratch<half>("tri.t2whole", cs * C);
 #endif
@@ -3041,7 +3062,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           auto reservePlanes = [&](size_t count) {
             ab = scratch<__nv_bfloat16>("tri.abf", count);
             bb = scratch<__nv_bfloat16>("tri.bbf", count);
-            pb = scratch<__nv_bfloat16>("tri.pbf", count);
+            pb = scratch<__nv_bfloat16>(
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+                deferGin16 ? "toutgin.pbf" : "tri.pbf",
+#else
+                "tri.pbf",
+#endif
+                count);
           };
           reservePlanes(elems);
           if (products < K && ((uintptr_t)pb & 15)) {
@@ -3301,6 +3328,39 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               tinw90::FUSE_TOUT16.t2 = t2;
               tinw90::FUSE_TOUT16.done = true;
               return;
+            }
+          }
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320) {
+            if (!outgoing && deferGin16 && C == CC && PAIR16 && into(pair) == pair && (np & 7) == 0 && (K & 63) == 0 &&
+                ginw90::DEFER_GIN16.want && !ginw90::DEFER_GIN16.done &&
+                toutw90::WIDE_T2_E8_PTR == t2 &&
+                (((uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)pb) & 15) == 0) {
+              unsigned* pvOvf16 = tr90::wideHaccFlag();
+              if (pvOvf16) {
+                ginw90::DEFER_GIN16.Lp = np;
+                ginw90::DEFER_GIN16.Kout = K;
+                ginw90::DEFER_GIN16.productsOut = products;
+                ginw90::DEFER_GIN16.prod = pb;
+                ginw90::DEFER_GIN16.gammaOut = W(pre + ".centerNormScale");
+                ginw90::DEFER_GIN16.betaOut = W(pre + ".centerNormOffset");
+                ginw90::DEFER_GIN16.wOutOrig = Wh(pre + ".outputProjection");
+                ginw90::DEFER_GIN16.wOutKMajor = ptc::kMajor(Wh(pre + ".outputProjection"), CC, CC);
+                ginw90::DEFER_GIN16.t2 = t2;
+                ginw90::DEFER_GIN16.pvOvf = pvOvf16;
+                ginw90::DEFER_GIN16.flush = [](cudaStream_t) {
+                  if (ginw90::DEFER_GIN16.done) {
+                    const auto d = ginw90::DEFER_GIN16;
+                    ginw90::DEFER_GIN16 = {};
+                    toutw90::WIDE_T2_E8_PTR = d.t2;
+                    toutw90::run<320>(true, d.prod, d.gammaOut, d.betaOut, d.wOutOrig, d.t2, d.pair, d.L, d.Lp, d.Kout, d.productsOut);
+                  }
+                };
+                ginw90::DEFER_GIN16.done = true;
+                toutw90::WIDE_T2_E8_PTR = nullptr;
+                return;
+              }
             }
           }
 #endif
@@ -4918,6 +4978,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUTW90_GIN8
     toutw90::flushDeferGin8(STREAM);
 #endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if (ginw90::DEFER_GIN16.done && ginw90::DEFER_GIN16.flush) ginw90::DEFER_GIN16.flush(STREAM);
+#endif
     return;
   }
   size_t pairs = (size_t)n * n; int Wd = heads * D;
@@ -6259,6 +6322,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
   if (toutw90::DEFER_GIN8.done && (tr || !gw90 || g256 || C != 320)) toutw90::flushDeferGin8(STREAM);
 #endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+  if (ginw90::DEFER_GIN16.done && (tr || !gw90 || g256 || C != 320)) ginw90::DEFER_GIN16.flush(STREAM);
+#endif
   // (--fp8 on an A100, a bf16 pair of 256 to 512 channels: the LayerNorm, q, k, v, gate and the bias heads on the INT8 tensor cores -
   // gridi8.cuh - read from the pair in the attention's own order: no normed copy written, none gathered for the column direction.
   // Each chunk reads its own rows or columns of the live pair, which only that chunk writes)
@@ -6328,6 +6394,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUTW90_GIN8
   if (toutw90::DEFER_GIN8.done && (!gFused || tr || g256 || !std::is_same_v<T, half> || C != 320)) {
     toutw90::flushDeferGin8(STREAM);
+  }
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+  if (ginw90::DEFER_GIN16.done && (!gFused || tr || g256 || !std::is_same_v<T, half> || C != 320)) {
+    ginw90::DEFER_GIN16.flush(STREAM);
   }
 #endif
   T* norm = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : scratch<T>("grid.norm", pairs * C);
@@ -6976,10 +7047,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90
                              , (tr && bridge && bridge->row16.g16) ? &bridge->row16 : nullptr
+#elif LF_GOUT16_GIN_WIDE && LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+                             , nullptr
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+                             , (!tr && ginw90::DEFER_GIN16.done) ? &ginw90::DEFER_GIN16 : nullptr
 #endif
                              );
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
           if (toutInPtr) toutw90::DEFER_GIN8 = {};
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+          if (!tr && ginw90::DEFER_GIN16.done) ginw90::DEFER_GIN16 = {};
 #endif
 #if LF_PAIR_ROW90
           if (tr && made && bridge) {
@@ -7907,6 +7986,18 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                     W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
                                     MASK_ALL_ONES ? nullptr : mask, wIn,
                                     nullptr, nullptr, nullptr, pvOvf, false };
+#if LF_TOUTW16_GIN16
+            if constexpr (std::is_same_v<T, half>) {
+              const std::string gPre = pre + ".pairAttention1";
+              if (C == 320 && !LF_PAIR_FP16 && !releaseBetween && MASK_ALL_ONES && !tin90::LNH.want &&
+                  fl90::trunkHacc16() && ginw90::mode16() >= 2 && mg::WORLD == 1 &&
+                  M.has(gPre + ".heads") && !isDeadGridAttention(gPre) && !M.flag("trunk.dialect.bf16TriAttBias") &&
+                  (int)M.meta(gPre + ".heads") <= ginw90::MAX_HEADS &&
+                  (int)M.meta(gPre + ".dimension") * (int)M.meta(gPre + ".heads") == C) {
+                tinw90::FUSE_TOUT16.privT2 = true;
+              }
+            }
+#endif
           }
         }
       }
@@ -8260,6 +8351,34 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if constexpr (std::is_same_v<T, half>) {
+      const std::string tPre = pre + ".triangleMultiplicationIncoming";
+      const std::string gPre = pre + ".pairAttention1";
+      ginw90::DEFER_GIN16 = {};
+      const bool tinConflict16 =
+#if LF_TOUTW16_TIN16
+          tinw90::FUSE_TOUT16.done && !tinw90::FUSE_TOUT16.privT2;
+#else
+          false;
+#endif
+      if (!tinConflict16 && C == 320 && n >= 768 && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && PAIR16 && !LF_PAIR_FP16 &&
+          hopperKernels() && bf16Tensor() && !fp8TriHopper() && !fp8Asked90() && !fp8Tensor() &&
+          toutw90::willUseBytes16() && approxAllowed(2) && haccAllowed() && fl90::trunkHacc16() &&
+          ginw90::mode16() >= 2 && mg::WORLD == 1 && tr90::wideHaccFlag() != nullptr &&
+          !releaseBetween && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+          !TIGHT_STACK && MASK_ALL_ONES && !tin90::LNH.want &&
+          !isDeadTriangle(tPre) && M.has(gPre + ".heads") &&
+          !isDeadGridAttention(gPre) && !M.flag("trunk.dialect.bf16TriAttBias") &&
+          (int)M.meta(gPre + ".heads") <= ginw90::MAX_HEADS &&
+          (int)M.meta(gPre + ".dimension") * (int)M.meta(gPre + ".heads") == C) {
+        ginw90::DEFER_GIN16.want = true;
+        ginw90::DEFER_GIN16.C = C;
+        ginw90::DEFER_GIN16.L = n;
+        ginw90::DEFER_GIN16.pair = pair;
+      }
+    }
+#endif
   }
 #if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && LF_MPFA12_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
@@ -8297,12 +8416,18 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_TOUTW90_GIN8
   if (!toutw90::DEFER_GIN8.done) toutw90::DEFER_GIN8 = {};
 #endif
+#if LF_TOUTW16_GIN16
+  if (!ginw90::DEFER_GIN16.done) ginw90::DEFER_GIN16 = {};
+#endif
 #if AF3_OUTIN16
   OUTIN16 = {};
 #endif
   if (tin90::LNH.deferMode == 2) {
 #if LF_TOUTW90_GIN8
     toutw90::flushDeferGin8(STREAM);
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if (ginw90::DEFER_GIN16.done && ginw90::DEFER_GIN16.flush) ginw90::DEFER_GIN16.flush(STREAM);
 #endif
     tin90::lnhFlushDeferred();
   }
@@ -8549,6 +8674,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
 #if LF_TOUTW90_GIN8
     toutw90::flushDeferGin8(STREAM);
+#endif
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if (ginw90::DEFER_GIN16.done && ginw90::DEFER_GIN16.flush) ginw90::DEFER_GIN16.flush(STREAM);
 #endif
     tout90::FUSE_GIN = {};
     pairfuse80::FUSE_GIN = {};
