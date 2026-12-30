@@ -1,8 +1,50 @@
 # Faster AF3 builds for Hopper
 
-Use these optional tools for kernel experiments on a trusted Linux checkout. They compile for
-`sm_90a` and never launch the model. The regular build is still `bash build.sh`. Keep the tools
-and the CUDA sources at the same revision. Run the examples from the repository root in Bash.
+Use `bash build.sh af3 --incremental` as the primary fast-iteration build on Hopper, and use the
+optional tools in this directory for split builds, launcher checks, and remaining unsplit families.
+Keep the tools and the CUDA sources at the same revision. Run the examples from the repository root
+in Bash.
+
+## Native multi-TU incremental build (`build.sh`)
+
+AF3's largest Hopper kernel families are compiled as separate non-RDC translation units under
+`af3/src/*_tu.cu` (`atom90_tu.cu`, `tout90_tu.cu`, `goutggin90_tu.cu`, `tok90_{0..3}_tu.cu`,
+`flash90_stream{8,16}_{16,32,48,64}_tu.cu`, plus `fp8pair.cu`), linked with `af3.cu` directly via
+`g++` + `libcudart_static.a` (falling back to `nvcc` when `--nvcc-link` is passed, `NVCC_*`
+overrides are set, or `libcudart_static.a` is absent):
+
+```bash
+# Cold cache fill (bounded concurrency; keeps per-TU objects under .build/cf-af3/)
+bash build.sh af3 --incremental
+
+# Subsequent edit to af3.cu or a single moved family's private *_kernels.cuh / flash90_stream.cuh:
+# recompiles only the affected TU(s) and relinks cleanly (0 compiles / 0 links on no-op).
+bash build.sh af3 --incremental
+
+# One-unit reference build (folds the 15 split Hopper units back into af3.cu; fp8pair.cu stays separate):
+bash build.sh af3 --define=AF3_ONE_UNIT
+```
+
+Important build and editing notes:
+- **Keep both halves of any timing comparison on the same build route:** `build.sh` passes
+  `-Xptxas --split-compile=<K>` (ptxas-only split compilation), whereas `warp-split.py` passes
+  `nvcc --split-compile <K>` (which also splits `cicc` optimization threads and can change SASS
+  scheduling on a subset of kernels). Always compare native `build.sh` against native `build.sh`,
+  or `warp-split.py` against `warp-split.py` with identical `--split-compile`.
+- **Where to edit compile-time switch defaults:** shared `#ifndef` defaults (such as `AF3_BS8`,
+  `AF3_BS16`, `AF3_PREB_NEXT` in `flash90_dev.cuh`, and similar switches in `gout90_dev.cuh`,
+  `trans90_dev.cuh`, `flash_tc5_dev.cuh`) are read from `<family>_dev.cuh` / `<family>_decl.cuh`
+  first. Edit the default there, or pass `--define=NAME=VALUE` to `build.sh`.
+- **Moved families and `warp-quick.py`:** dispatchers whose kernels now live in native non-RDC
+  TUs (`atomffn`, `atomqkv`, `flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `gg`,
+  `tok3`, `tok3f`, `tok3vt`, `tok4`, `tok400`, `tok90`, `tt16`) are rebuilt directly with
+  `bash build.sh af3 --incremental`; `warp-quick.py` remains available for unsplit families.
+- **Verification helpers:**
+  - `python3 -B dev/opus/build/test-build-sh.py` exercises 19 `build.sh` scenarios (invocation
+    counting, zero-work consecutive `--incremental`, mid-compile edit fail-closed recovery, `CPATH`
+    shadowing, `--nvcc-link`, `--archs`, multi-port isolation, and duplicate device globals).
+  - `python3 -B dev/opus/build/check-device-globals.py .build/cf-af3/*.o` verifies zero duplicate
+    non-RDC `__device__`/`__constant__` definitions across translation units.
 
 ## Check launcher changes before sending a patch
 
@@ -13,7 +55,7 @@ python3 -B "$tools/check-launchers.py"
 
 This checks the launchers against the current source with Python 3.10+ and the initialized
 `cpp` submodule. No GPU or CUDA toolkit is needed. If a launcher changes, update its parser
-in `warp-quick.py` in the same patch. Use `--dispatcher tt16` to check just one route.
+in `warp-quick.py` in the same patch. Use `--dispatcher tin` to check just one route.
 A successful parse alone cannot establish that the generated CUDA compiles.
 
 Run `python3 -B "$tools/check-launchers.py" --compile` to catch missing declarations
@@ -77,13 +119,13 @@ work=$(mktemp -d)
 echo "Build directory $work"
 python3 -B "$tools/warp-split.py" --src "$PWD" --slot "$work/base" --parts 10 --jobs 4
 python3 -B "$tools/warp-split.py" --replay "$work/base"
-python3 -B "$tools/check-launchers.py" --relink "$work/base" --dispatcher tt16
+python3 -B "$tools/check-launchers.py" --relink "$work/base" --dispatcher tin
 ```
 
 The split writes `$work/base/cf-af3-sp`. Keep the whole directory. Replay checks how templates
 are assigned to objects and checks the device-global scan reports. The last command also
 compiles the host launcher and checks its dependencies against the matching split.
-Omit `--dispatcher tt16` to check every launcher. The source must still match the split.
+Omit `--dispatcher tin` to check every active launcher. The source must still match the split.
 
 If you plan to use `--host-only` later, add `--prepare-host-only` to the split
 build that creates the reference slot. This lets the standalone device pass
@@ -196,14 +238,14 @@ Neither mode runs the compiled programs.
 ## Rebuild a kernel
 
 Keep the same shell and build a control from the untouched checkout. This example replaces the
-three-warpgroup 16-bit triangle launcher and every specialization it references.
+incoming triangle projection launcher and every specialization it references.
 
 ```bash
 args=(--src "$PWD" --relink "$work/base" --object-cache "$work/objects"
-      --dispatcher tt16 --verify --sass -j 3)
+      --dispatcher tin --verify --sass -j 3)
 python3 -B "$tools/warp-quick.py" "${args[@]}" --cache "$work/control" --list
 python3 -B "$tools/warp-quick.py" "${args[@]}" --cache "$work/control"
-# After editing only the supported function in af3/src/tout90.cuh
+# After editing only the supported function in af3/src/tin90.cuh
 python3 -B "$tools/warp-quick.py" "${args[@]}" --cache "$work/trial"
 ```
 

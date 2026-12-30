@@ -144,8 +144,12 @@ def main():
     args = parser.parse_args()
     q = runpy.run_path(str(HERE / "warp-quick.py"))
     base = q["snapshot"](args.src)
-    functions, calls = [], []
+    functions, calls, active, moved = [], [], [], []
     for route in ROUTES:
+        if "moved_to_tu" in q and q["moved_to_tu"](base, route):
+            moved.append(route)
+            continue
+        active.append(route)
         for block, choices in cases(q, base, route):
             name = "setup" + str(len(functions))
             functions.append(f"int* {name}(bool ps, bool fz, bool two) {{\n" + block + "return kernel;\n}\n")
@@ -155,7 +159,8 @@ def main():
         src.write_text(PRELUDE + "".join(functions) + "int main(){\n" + "".join(calls) + "}\n")
         subprocess.run(["c++", "-std=c++17", str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
-    print(f"Passed {len(calls)} setup checks and block-size checks on {len(ROUTES)} dispatchers.")
+    extra = f" ({len(moved)} moved to native non-RDC TUs: {', '.join(moved)})" if moved else ""
+    print(f"Passed {len(calls)} setup checks and block-size checks on {len(active)} active dispatchers{extra}.")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@
 #include "common.cuh"
 #include <cstdint>
 
-constexpr float LOG2E = 1.4426950408889634f;
 // every token real (the batch's sequence mask all ones), so attention masks are all ones too and
 // the flash kernels can skip them; set from the batch
 inline LF_TLS bool MASK_ALL_ONES = false;
@@ -98,12 +97,6 @@ __device__ __forceinline__ void mma1688h(uint32_t* d, uint32_t a0, uint32_t a1, 
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(a1), "r"(b));
 #endif
-}
-__device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
-__device__ __forceinline__ uint32_t asU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
-__device__ __forceinline__ uint32_t pack2(float lo, float hi) {
-  half2 v = __floats2half2_rn(lo, hi);
-  return *reinterpret_cast<uint32_t*>(&v);
 }
 // every one of these carries a "memory" clobber: without it the compiler takes cp.async, the group wait and
 // ldmatrix for instructions that touch no memory and may schedule an ldmatrix ahead of the wait or the
@@ -234,20 +227,6 @@ template <int D, int WARPS, int BK = FA_BK> __host__ __device__ constexpr size_t
   return (size_t)2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * WARPS) * (BK + 8) * 2 + BK * 4;
 }
 
-// mask[r * n + j] (rows) or mask[j * n + r] (columns): the KEY's mask, the pair mask
-// transposed for the column direction; -1e9 where it is zero. MASKED false: every key is real
-// (a protein with no padding - the mask is all ones), so no mask is loaded or added and only the
-// last tile masks the keys past n (3-7% of this kernel).
-// (two exponentials in f16 - ONE PTX instruction, TWO SFU ones on sm_80: MUFU.EX2.F16 on each half)
-__device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750                     // (Volta: no f16 ex2 - two f32 ones)
-  float2 v = __half22float2(*reinterpret_cast<__half2*>(&x));
-  __half2 h = __floats2half2_rn(exp2f(v.x), exp2f(v.y));
-  return *reinterpret_cast<uint32_t*>(&h);
-#else
-  uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(x)); return y;
-#endif
-}
 constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
 // REG: the next key tile staged in REGISTERS while this one is computed, then stored into the one shared
 // buffer - for a device without cp.async (a T4), where the double buffer's "async" copies are synchronous
