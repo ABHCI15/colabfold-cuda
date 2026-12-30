@@ -599,7 +599,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
           trim16::dispatch([&](auto trimTag) {
             constexpr bool RF3 = decltype(trimTag)::value;
 #if LF_FL16_SP_SEER != 0
-            if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, false, RF3, SEER && !gridbias90::biased<PG>>>(), a, LayGG::K136_SMEM, p); }
+            if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, false, RF3, SEER && (!gridbias90::biased<PG> || LF_RF3_SEER16_COL)>>(), a, LayGG::K136_SMEM, p); }
 #else
             if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, false, RF3>>(), a, LayGG::K136_SMEM, p); }
 #endif
