@@ -28,7 +28,7 @@
 #define LF_MXFP8_WIDE256_CHAI 0      // (not scored)
 #endif
 #ifndef LF_MX8_UP_NV4_DN_SM12
-#define LF_MX8_UP_NV4_DN_SM12 0      // 1: opt-in --approx=2 MXFP8 Up + NVFP4 DownRes for C=512 on sm_120a
+#define LF_MX8_UP_NV4_DN_SM12 1      // 1: opt-in --approx=2 MXFP8 Up + NVFP4 DownRes for C=512 on sm_120a
 #endif
 #if LF_MX8_UP_NV4_DN_SM12 < 0 || LF_MX8_UP_NV4_DN_SM12 > 1
 #error "LF_MX8_UP_NV4_DN_SM12 must be 0 or 1"

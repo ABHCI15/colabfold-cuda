@@ -390,7 +390,7 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   uint8_t*  X8  = scratch<uint8_t>("tr.mx8wx",   chunk * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("tr.mx8wsfx", (size_t)(C / 64) * chunkP);
 #if LF_MX8_UP_NV4_DN_SM12
-  if (C == 512 && I >= 128 && (I % 128) == 0 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120) {
+  if (NV4_C512_MODEL && C == 512 && I >= 128 && (I % 128) == 0 && approxAllowed(2) && lfmath::allowApprox() && ccOf() == 120) {
     unsigned* ovf4 = nullptr;
     if (ensureUp8Dn4Ready(ovf4)) {
       const PackedUp8Dn4* p4 = weightsUp8Dn4(pre + ".up8dn4", W2, C, I, ovf4);

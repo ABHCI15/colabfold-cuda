@@ -3,7 +3,7 @@
 // for IntelliFold-2 (C=512, H=8, D=64, --approx=2). Default-OFF (0), zero getenv calls.
 #pragma once
 #ifndef LF_MPFA12_SM12
-#define LF_MPFA12_SM12 0
+#define LF_MPFA12_SM12 1
 #endif
 #if LF_MPFA12_SM12 < 0 || LF_MPFA12_SM12 > 1
 #error "LF_MPFA12_SM12 must be 0 or 1"

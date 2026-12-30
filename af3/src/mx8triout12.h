@@ -18,7 +18,7 @@
 #define LF_MXFP8_TRIOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
 #ifndef LF_TRIOUT_ROWIN_SM12
-#define LF_TRIOUT_ROWIN_SM12 0
+#define LF_TRIOUT_ROWIN_SM12 1
 #endif
 #if LF_TRIOUT_ROWIN_SM12 < 0 || LF_TRIOUT_ROWIN_SM12 > 1
 #error "LF_TRIOUT_ROWIN_SM12 must be 0 or 1"

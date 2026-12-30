@@ -37,7 +37,7 @@ inline bool ensureReady(int C, bool& shortWide, unsigned*& ovfOut, bool& useDeep
 #endif
   }
 #if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
-  if (nv4ReadyOut) *nv4ReadyOut = (nv4State == 1);
+  if (nv4ReadyOut) *nv4ReadyOut = nv4State == 1 && NV4_C512_MODEL;
 #endif
   useDeep = false;
 #if LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12 && LF_MXFP8_TRIIN_1PDEEP_SM12

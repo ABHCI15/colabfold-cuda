@@ -1019,6 +1019,7 @@ static int foldMain(int argc, char** argv) {
                                  (ccOf() == 80 && m == "boltz2" && int8Asked());
 #endif
     atom80::boltzW10Ready();
+    NV4_C512_MODEL = m == "intellifold2";
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
     mpfa12::MODEL_ON = (m == "intellifold2");
     if (!proc().f32 && mpfa12::MODEL_ON && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) (void)fl90::pvOvfDev();

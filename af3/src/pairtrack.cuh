@@ -24,6 +24,7 @@ struct Conf16Scope {
 };
 }  // namespace mpfa12
 #endif
+inline LF_TLS bool NV4_C512_MODEL = false;     // the 512-channel model whose NVFP4 steps are scored: IntelliFold-2, not OpenDDE-v2
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
 #include "gout_trans8h_ada.h"

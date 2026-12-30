@@ -21,7 +21,7 @@
 #define LF_MXFP8_TRIIN_1PWIDE_SM12 1  // single-pass zero-scratch C in {320, 384, 512} (0-ULP bit-exact to 2-pass)
 #endif
 #ifndef LF_TRIIN_NV4_SM12
-#define LF_TRIIN_NV4_SM12 0           // 1: opt-in --approx=2 NVFP4 1-pass C=512 triIn on sm_120a (zero RHT)
+#define LF_TRIIN_NV4_SM12 1           // 1: opt-in --approx=2 NVFP4 1-pass C=512 triIn on sm_120a (zero RHT)
 #endif
 #if LF_TRIIN_NV4_SM12 < 0 || LF_TRIIN_NV4_SM12 > 1
 #error "LF_TRIIN_NV4_SM12 must be 0 or 1"

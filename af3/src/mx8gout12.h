@@ -15,7 +15,7 @@
 #define LF_MXFP8_GOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the three models that passed, MXFP8_GOUT_MODEL; IntelliFold-2 did not)
 #endif
 #ifndef LF_GOUT_IF2_SM12
-#define LF_GOUT_IF2_SM12 0
+#define LF_GOUT_IF2_SM12 1
 #endif
 #if LF_GOUT_IF2_SM12 < 0 || LF_GOUT_IF2_SM12 > 1
 #error "LF_GOUT_IF2_SM12 must be 0 or 1"
