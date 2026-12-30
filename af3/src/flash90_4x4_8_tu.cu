@@ -31,6 +31,10 @@
 #define LF_FL8_3W 0
 #endif
 
+#ifndef LF_FL_SEER_BIAS_SKIP_RANK
+#define LF_FL_SEER_BIAS_SKIP_RANK 0
+#endif
+
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
 #if LF_FL_SP_SEER != 0 && defined(LF_FL8_4X4_HOT)
@@ -214,15 +218,27 @@ __global__ void __launch_bounds__(256, 4) biasMaskK(
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) gMax = fmaxf(gMax, __shfl_xor_sync(~0u, gMax, o));
     const float rel = (lane < tiles && myLse > -1e20f && gMax > -1e20f) ? (myLse - gMax) : -1e30f;
-    int rk = 0;
+#if LF_FL_SEER_BIAS_SKIP_RANK
+    const float tau = -0.1f * (float)LF_FL_SP_TAU_X10;
+    // The LSE above emits a finite score or the finite masked sentinel.
+    // Above that sentinel, a threshold keeping K keys includes the first K by rank.
+    uint32_t m = __ballot_sync(~0u, lane < tiles && rel >= tau);
+    if (!(tau > -1e30f) || __popc(m) < LF_FL_SP_MIN_K) {
+#endif
+      int rk = 0;
 #pragma unroll
-    for (int j = 0; j < tiles; ++j) {
-      const float vj = __shfl_sync(~0u, myLse, j);
-      rk += (vj > myLse) || (vj == myLse && j < lane);
+      for (int j = 0; j < tiles; ++j) {
+        const float vj = __shfl_sync(~0u, myLse, j);
+        rk += (vj > myLse) || (vj == myLse && j < lane);
+      }
+#if LF_FL_SEER_BIAS_SKIP_RANK
+      m |= __ballot_sync(~0u, lane < tiles && rk < LF_FL_SP_MIN_K);
     }
+#else
     const float tau = -0.1f * (float)LF_FL_SP_TAU_X10;
     const bool keep = (lane < tiles) && ((rel >= tau) || (rk < LF_FL_SP_MIN_K));
     uint32_t m = __ballot_sync(~0u, keep);
+#endif
     if constexpr ((LF_FL_SP_DIAG & 1) != 0) m |= (1u << qt);
     if constexpr ((LF_FL_SP_DIAG & 4) != 0) {
       if (qt > 0) m |= (1u << (qt - 1));
