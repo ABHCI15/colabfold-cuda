@@ -115,7 +115,7 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #define LF_FL_SEER_JOINT 1
 #endif
 #ifndef LF_FL_SEER_JOINT_MODELS
-#define LF_FL_SEER_JOINT_MODELS 3   // 1: OpenBind-0, 2: Boltz-2, 4: RosettaFold3 (each needs its own score)
+#define LF_FL_SEER_JOINT_MODELS 7   // 1: OpenBind-0, 2: Boltz-2, 4: RosettaFold3 (each needs its own score)
 #endif
 // With such masks, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
 #ifndef LF_FL16_SEER_NOPAIR
