@@ -1838,10 +1838,9 @@ static int foldMain(int argc, char** argv) {
       // Only the R4 default brings its own grid policy. Explicit experiments
       // keep their old length, card and LF_GRID_F32_APPROX_SM12 requirements.
 #if LF_SEER_SM12_AUTO
-      const bool wantSm12 = ccOf() == 120 && seerSm12Model && t.n >= 961;
+      const bool wantSm12 = seer::sm12AutoEligible(ccOf(), t.n, seerSm12Model);
 #else
-      const bool wantSm12 = (ccOf() == 120 || ccOf() == 121) &&
-          (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) && gridFp8Approx(128, t.n);
+      const bool wantSm12 = seer::sm12ExplicitEligible(ccOf(), LF_FL8_SP_SEER_SM12, seer8Model) && gridFp8Approx(128, t.n);
 #endif
       if (wantSm12
 #if LF_TRIATTN128_SM12 && LF_TA128_FUSED
