@@ -563,8 +563,8 @@ tsm64_agg_bias_k(
 // ---------------------------------------------------------------------------
 // Kernel 3: HMMA.16816.F32 True-Softmax 8-Row D=64 Selector (5 Tiers: K64..DENSE)
 //   - 1 CTA = (qb0..qb0+7, gh), 256 threads = 8 warps (1 warp per row r in RB=8!).
-//   - Static SMEM kept at 10,928 B by loading Q_sub in 2 halves of 32 dims into sTmp[8][512],
-//     then reusing sTmp[8][512] for [8, 64] K_row tiles!
+//   - Static SMEM kept at 13,344 B by loading Q_sub in 2 halves of 32 dims into sTmp[8][512],
+//     reusing sTmp[8][512] for [8, 64] K_row tiles, and unioning Pass-2 chunk scratch with Step 3-5 buffers!
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256, 3)
 tsm64_select_k(
@@ -604,13 +604,19 @@ tsm64_select_k(
 
   __shared__ __align__(16) half sTmp[D64_RB][512];                          // 8,192 B ([16,32] Q half -> [8,64] K tile)
   __shared__ float sLse2[D64_RB][16];                                       //   512 B
-  __shared__ float sRowCov[8][D64_RB][4];                                   // 1,024 B
-  __shared__ int sTop32[8][32];                                             // 1,024 B
-  __shared__ float sUnSelMax[8][4];                                         //   128 B
+  __shared__ union {
+    struct {
+      float sum[64][9];                                                     // 2,304 B (0-bank-conflict stride 9)
+      float maxv[64][9];                                                    // 2,304 B (0-bank-conflict stride 9)
+    } chunk;                                                                // 4,608 B (Pass 2 fixed-order reduction)
+    struct {
+      float rowCov[8][D64_RB][4];                                           // 1,024 B (Steps 4-5)
+      int top32[8][32];                                                     // 1,024 B (Steps 3-5)
+      float unSelMax[8][4];                                                 //   128 B (Steps 3-5)
+    } sel;                                                                  // 2,176 B
+  } sWork;                                                                  // 4,608 B
   __shared__ int sQbBad[8];                                                 //    32 B
-  __shared__ int sAnyKBad;
 
-  if (tid == 0) sAnyKBad = 0;
   if (tid < 8) {
     const int qb = qb0 + tid;
     int bad = 1;
@@ -634,10 +640,9 @@ tsm64_select_k(
   for (int kb = tid; kb < NK_BLK; kb += 256) {
     if (kbPtr[kb] != 0u) locKBad = 1;
   }
-  if (__any_sync(0xffffffffu, locKBad != 0) && lane == 0) atomicOr(&sAnyKBad, 1);
-  __syncthreads();
+  const int anyKBad = __syncthreads_or(locKBad != 0);
 
-  if (sAnyKBad != 0 || NK_BLK <= 8) {
+  if (anyKBad != 0 || NK_BLK <= 8) {
     if (tid < nQb) {
       BlkCnt[(size_t)gh * NQ_BLK + (qb0 + tid)] = 0u;
 #if LF_SPARSE_GRID80_D64_HIST
@@ -692,6 +697,14 @@ tsm64_select_k(
       sBsub[idx] = __float2half_rn(bv);
     }
   }
+  // Snapshot initial sQbBad live bits before the barrier so plain reads cannot
+  // overlap Pass 1's atomicOr(&sQbBad[...], 1) updates from other warps.
+  const int qi0 = g_m >> 1;
+  const int s0 = g_m & 1;
+  const int qi1 = (g_m + 8) >> 1;
+  const int s1 = (g_m + 8) & 1;
+  const bool live0 = rowLive && (qi0 < nQb) && (sQbBad[qi0] == 0);
+  const bool live1 = rowLive && (qi1 < nQb) && (sQbBad[qi1] == 0);
   __syncthreads();
 
   // Load warp r's [16, 64] Q_sub in two [16, 32] halves via sTmp[warp] -> qa[4][4] (16 regs).
@@ -736,12 +749,6 @@ tsm64_select_k(
   const float qNorm0 = sqrtf(fmaxf(0.0f, qNorm2_0));
   const float qNorm1 = sqrtf(fmaxf(0.0f, qNorm2_1));
 
-  const int qi0 = g_m >> 1;
-  const int s0 = g_m & 1;
-  const int qi1 = (g_m + 8) >> 1;
-  const int s1 = (g_m + 8) & 1;
-  const bool live0 = rowLive && (qi0 < nQb) && (sQbBad[qi0] == 0);
-  const bool live1 = rowLive && (qi1 < nQb) && (sQbBad[qi1] == 0);
   const half* sBsub0 = sBsub + (size_t)g_m * NK_BLK;
   const half* sBsub1 = sBsub + (size_t)(g_m + 8) * NK_BLK;
 
@@ -841,12 +848,11 @@ tsm64_select_k(
   }
   const float sprThr = 1.5f * (sprSum / (float)NK_BLK);
 
-  // Step 2 (Pass 2): Warp-staggered re-stream of L2-hot K_row -> zero SMEM atomic contention.
+  // Step 2 (Pass 2): Lockstep chunk-synchronized re-stream of L2-hot K_row with
+  // deterministic fixed-order (r = 0..7) FP32 sum & peak reduction (zero FP32 atomics).
   const int nKChunks = (NK_BLK + 7) >> 3;
   for (int iter = 0; iter < nKChunks; ++iter) {
-    int cIdx = iter + warp;
-    if (cIdx >= nKChunks) cIdx -= nKChunks;
-    const int kb0 = cIdx * 8;
+    const int kb0 = iter * 8;
 #pragma unroll
     for (int kp = 0; kp < 2; ++kp) {
       const int kr = kLoadRow0 + kp * 4;
@@ -893,15 +899,12 @@ tsm64_select_k(
     const float sp0A_o = __shfl_xor_sync(0xffffffffu, sp0A, 4);
     const float sp0B_o = __shfl_xor_sync(0xffffffffu, sp0B, 4);
     const float w0_o = __shfl_xor_sync(0xffffffffu, wSub0, 4);
-    if (live0 && s0 == 0) {
-      if (okA) {
-        atomicAdd(&sP_sum[qi0 * NK_BLK + kbA], wSub0 * p0A + w0_o * p0A_o);
-        atomicMax(&sP_max[qi0 * NK_BLK + kbA], __float_as_uint(0.50f * fmaxf(p0A, p0A_o) + 0.50f * fmaxf(sp0A, sp0A_o)));
-      }
-      if (okB) {
-        atomicAdd(&sP_sum[qi0 * NK_BLK + kbB], wSub0 * p0B + w0_o * p0B_o);
-        atomicMax(&sP_max[qi0 * NK_BLK + kbB], __float_as_uint(0.50f * fmaxf(p0B, p0B_o) + 0.50f * fmaxf(sp0B, sp0B_o)));
-      }
+    if (s0 == 0) {
+      const int bin0 = qi0 * 8 + 2 * t_n;
+      sWork.chunk.sum[bin0][warp]      = (live0 && okA) ? (wSub0 * p0A + w0_o * p0A_o) : 0.0f;
+      sWork.chunk.sum[bin0 + 1][warp]  = (live0 && okB) ? (wSub0 * p0B + w0_o * p0B_o) : 0.0f;
+      sWork.chunk.maxv[bin0][warp]     = (live0 && okA) ? (0.50f * fmaxf(p0A, p0A_o) + 0.50f * fmaxf(sp0A, sp0A_o)) : 0.0f;
+      sWork.chunk.maxv[bin0 + 1][warp] = (live0 && okB) ? (0.50f * fmaxf(p0B, p0B_o) + 0.50f * fmaxf(sp0B, sp0B_o)) : 0.0f;
     }
 
     float p1A = 0.0f, p1B = 0.0f, sp1A = 0.0f, sp1B = 0.0f;
@@ -922,18 +925,33 @@ tsm64_select_k(
     const float sp1A_o = __shfl_xor_sync(0xffffffffu, sp1A, 4);
     const float sp1B_o = __shfl_xor_sync(0xffffffffu, sp1B, 4);
     const float w1_o = __shfl_xor_sync(0xffffffffu, wSub1, 4);
-    if (live1 && s1 == 0) {
-      if (okA) {
-        atomicAdd(&sP_sum[qi1 * NK_BLK + kbA], wSub1 * p1A + w1_o * p1A_o);
-        atomicMax(&sP_max[qi1 * NK_BLK + kbA], __float_as_uint(0.50f * fmaxf(p1A, p1A_o) + 0.50f * fmaxf(sp1A, sp1A_o)));
-      }
-      if (okB) {
-        atomicAdd(&sP_sum[qi1 * NK_BLK + kbB], wSub1 * p1B + w1_o * p1B_o);
-        atomicMax(&sP_max[qi1 * NK_BLK + kbB], __float_as_uint(0.50f * fmaxf(p1B, p1B_o) + 0.50f * fmaxf(sp1B, sp1B_o)));
+    if (s1 == 0) {
+      const int bin1 = qi1 * 8 + 2 * t_n;
+      sWork.chunk.sum[bin1][warp]      = (live1 && okA) ? (wSub1 * p1A + w1_o * p1A_o) : 0.0f;
+      sWork.chunk.sum[bin1 + 1][warp]  = (live1 && okB) ? (wSub1 * p1B + w1_o * p1B_o) : 0.0f;
+      sWork.chunk.maxv[bin1][warp]     = (live1 && okA) ? (0.50f * fmaxf(p1A, p1A_o) + 0.50f * fmaxf(sp1A, sp1A_o)) : 0.0f;
+      sWork.chunk.maxv[bin1 + 1][warp] = (live1 && okB) ? (0.50f * fmaxf(p1B, p1B_o) + 0.50f * fmaxf(sp1B, sp1B_o)) : 0.0f;
+    }
+
+    __syncthreads();
+    if (tid < 64) {
+      const int qi = tid >> 3;
+      const int kbLoc = tid & 7;
+      const int kb = kb0 + kbLoc;
+      if (kb < NK_BLK) {
+        float accSum = 0.0f;
+        float accMax = 0.0f;
+#pragma unroll
+        for (int r = 0; r < D64_RB; ++r) {
+          accSum += sWork.chunk.sum[tid][r];
+          accMax = fmaxf(accMax, sWork.chunk.maxv[tid][r]);
+        }
+        sP_sum[qi * NK_BLK + kb] = accSum;
+        sP_max[qi * NK_BLK + kb] = __float_as_uint(accMax);
       }
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   // Step 3: Exact top-32 via O(NK_BLK) warp binary search + 15-step descending warp bitonic sort.
   const int nTop = min(D64_MAX_NK_KEEP, NK_BLK);
@@ -1034,7 +1052,7 @@ tsm64_select_k(
       const unsigned mTake = __ballot_sync(0xffffffffu, take);
       if (take) {
         const int dst = pos + __popc(mTake & (bit - 1u));
-        if (dst < nTop) sTop32[warp][dst] = idx;
+        if (dst < nTop) sWork.sel.top32[warp][dst] = idx;
       } else if (ok) {
         u32 = fmaxf(u32, evalBqMax(idx));
       }
@@ -1047,7 +1065,7 @@ tsm64_select_k(
       u32 = fmaxf(u32, __shfl_xor_sync(0xffffffffu, u32, off));
     }
 
-    int myKb = (lane < nTop) ? sTop32[warp][lane] : 0x7FFFFFFF;
+    int myKb = (lane < nTop) ? sWork.sel.top32[warp][lane] : 0x7FFFFFFF;
     float myKey = (lane < nTop) ? scPtr[myKb] : ninf;
 #pragma unroll
     for (int k = 2; k <= 32; k <<= 1) {
@@ -1065,7 +1083,7 @@ tsm64_select_k(
         }
       }
     }
-    sTop32[warp][lane] = myKb;
+    sWork.sel.top32[warp][lane] = myKb;
 
     const float myBm = (lane < nTop) ? evalBqMax(myKb) : ninf;
     float mTier = myBm;
@@ -1079,10 +1097,10 @@ tsm64_select_k(
       const float u24 = fmaxf(u32, m24_31);
       const float u16 = fmaxf(u24, m16_23);
       const float u8  = fmaxf(u16, m8_15);
-      sUnSelMax[warp][0] = u8;
-      sUnSelMax[warp][1] = u16;
-      sUnSelMax[warp][2] = u24;
-      sUnSelMax[warp][3] = u32;
+      sWork.sel.unSelMax[warp][0] = u8;
+      sWork.sel.unSelMax[warp][1] = u16;
+      sWork.sel.unSelMax[warp][2] = u24;
+      sWork.sel.unSelMax[warp][3] = u32;
     }
   }
   __syncthreads();
@@ -1121,7 +1139,7 @@ tsm64_select_k(
 #pragma unroll
       for (int tc = 0; tc < 8; ++tc) {
         const int rankIdx = tc * 4 + tLane;
-        const int kb = (rankIdx < nTop) ? sTop32[qi][rankIdx] : -1;
+        const int kb = (rankIdx < nTop) ? sWork.sel.top32[qi][rankIdx] : -1;
         float dot0 = 0.0f, dot1 = 0.0f;
         if (kb >= 0) {
           const uint4 kv = __ldg(reinterpret_cast<const uint4*>(kRowBase + (size_t)kb * D64_D + c0));
@@ -1156,10 +1174,10 @@ tsm64_select_k(
         }
       }
       if (lane == 0) {
-        sRowCov[qi][warp][0] = tierCov[0];
-        sRowCov[qi][warp][1] = tierCov[1];
-        sRowCov[qi][warp][2] = tierCov[2];
-        sRowCov[qi][warp][3] = tierCov[3];
+        sWork.sel.rowCov[qi][warp][0] = tierCov[0];
+        sWork.sel.rowCov[qi][warp][1] = tierCov[1];
+        sWork.sel.rowCov[qi][warp][2] = tierCov[2];
+        sWork.sel.rowCov[qi][warp][3] = tierCov[3];
       }
     }
   }
@@ -1190,7 +1208,7 @@ tsm64_select_k(
         for (int r = 0; r < nRows; ++r) {
 #pragma unroll
           for (int t = 0; t < 4; ++t) {
-            const float c = sRowCov[warp][r][t];
+            const float c = sWork.sel.rowCov[warp][r][t];
             mCov[t] += c;
             wCov[t] = fminf(wCov[t], c);
           }
@@ -1198,10 +1216,10 @@ tsm64_select_k(
 #pragma unroll
         for (int t = 0; t < 4; ++t) mCov[t] *= invR;
 
-        const float u8  = sUnSelMax[warp][0];
-        const float u16 = sUnSelMax[warp][1];
-        const float u24 = sUnSelMax[warp][2];
-        const float u32 = sUnSelMax[warp][3];
+        const float u8  = sWork.sel.unSelMax[warp][0];
+        const float u16 = sWork.sel.unSelMax[warp][1];
+        const float u24 = sWork.sel.unSelMax[warp][2];
+        const float u32 = sWork.sel.unSelMax[warp][3];
 
         if (cfgMinBlk <= 8 && 8 < NK_BLK &&
             mCov[0] >= thr64 && wCov[0] >= worst64 && u8 <= log2Gap) {
@@ -1225,7 +1243,7 @@ tsm64_select_k(
     }
     chosen = __shfl_sync(0xffffffffu, chosen, 0);
     if (chosen > 0) {
-      int myKb = (lane < chosen) ? sTop32[warp][lane] : 0x7FFFFFFF;
+      int myKb = (lane < chosen) ? sWork.sel.top32[warp][lane] : 0x7FFFFFFF;
 #pragma unroll
       for (int k = 2; k <= 32; k <<= 1) {
 #pragma unroll
