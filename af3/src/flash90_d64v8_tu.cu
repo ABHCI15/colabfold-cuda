@@ -12,7 +12,7 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 }
 #include "flash90_kern.cuh"
 #ifndef LF_FL64_SEER8
-#define LF_FL64_SEER8 0
+#define LF_FL64_SEER8 1
 #endif
 #include "flash90_long.h"
 #include <algorithm>

@@ -118,7 +118,7 @@
 #error "LF_FL64_SEER_JOINT requires LF_FL64_SEER=1"
 #endif
 #ifndef LF_FL64_SEER8
-#define LF_FL64_SEER8 0              // 1: fresh-every-call joint sparse packed-key 8-bit D=64 (Chai-1 d64v8, --approx=2 only)
+#define LF_FL64_SEER8 1              // 1: fresh-every-call joint sparse packed-key 8-bit D=64 (Chai-1 d64v8, --approx=2 --spatt only; passed FoldBench, round R11)
 #endif
 #ifndef LF_FL64_SEER8_MIN_N
 #define LF_FL64_SEER8_MIN_N 961      // length floor for packed-key 8-bit Chai-1
