@@ -303,7 +303,7 @@ mx8TriOut1PK(const __grid_constant__ CUtensorMap tmW, const uint4* sfW,
     const size_t srcOff = validL ? rowL : 0;
     for (int c = cLoad0; c < kLim; c += cStep)
 #if LF_MX8TRI_LIVE_SM12
-      cp16(Ps + sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && c < prodLim);
+      cp16(Ps + sw64_bf16(c, pLoad), (validL && c < prodLim) ? (prod + (size_t)c * stride + srcOff) : prod, validL && c < prodLim);
 #else
       cp16(Ps + sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL);
 #endif

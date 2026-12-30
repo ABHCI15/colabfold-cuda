@@ -184,7 +184,7 @@ fusedK(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorM
   if (warp == 1) {
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
                  :: "r"(sa(&addr)), "n"(cols) : "memory");
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (!tid) {
 #pragma unroll
@@ -241,7 +241,7 @@ fusedK(const __grid_constant__ CUtensorMap mx, const __grid_constant__ CUtensorM
 #pragma unroll
     for (int p = 0; p < 6; ++p)
       asm volatile("tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0,%1,%2,%3}, [%4];"
-                   : "=f"(f[p][0]), "=f"(f[p][1]), "=f"(f[p][2]), "=f"(f[p][3]) : "r"(src + p * R));
+                   : "=f"(f[p][0]), "=f"(f[p][1]), "=f"(f[p][2]), "=f"(f[p][3]) : "r"(src + p * R) : "memory");
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 #pragma unroll
     for (int h = 0; h < 3; ++h) {

@@ -101,7 +101,7 @@ D16_DEV void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory")
 template <int N> D16_DEV void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
 D16_DEV void ldsm4(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 D16_DEV void mmaH(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -524,7 +524,7 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(actPtr) + (size_t)r * 768 + c0 + col4;
           uint2 u;
           if constexpr (L2KEEP) {
-            asm("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep));
+            asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep) : "memory");
           } else {
             u = *reinterpret_cast<const uint2*>(p);
           }
@@ -532,8 +532,8 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
         } else {
           const float* p = reinterpret_cast<const float*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                : "=f"(av[it].x), "=f"(av[it].y), "=f"(av[it].z), "=f"(av[it].w) : "l"(p), "l"(keep));
+            asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=f"(av[it].x), "=f"(av[it].y), "=f"(av[it].z), "=f"(av[it].w) : "l"(p), "l"(keep) : "memory");
           } else {
             av[it] = *reinterpret_cast<const float4*>(p);
           }
@@ -556,7 +556,7 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           const uint2 u = f42bf2(av[it]);
           __nv_bfloat16* p = reinterpret_cast<__nv_bfloat16*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" :: "l"(p), "r"(u.x), "r"(u.y), "l"(keep) : "memory");
+            asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" :: "l"(p), "r"(u.x), "r"(u.y), "l"(keep) : "memory");
           } else {
             *reinterpret_cast<uint2*>(p) = u;
           }
@@ -567,8 +567,8 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           av[it].w += yv.w * sigm(__half2float(gh[3]));
           float* p = reinterpret_cast<float*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-                :: "l"(p), "f"(av[it].x), "f"(av[it].y), "f"(av[it].z), "f"(av[it].w), "l"(keep) : "memory");
+            asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(p), "f"(av[it].x), "f"(av[it].y), "f"(av[it].z), "f"(av[it].w), "l"(keep) : "memory");
           } else {
             *reinterpret_cast<float4*>(p) = av[it];
           }
@@ -650,7 +650,7 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
       const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(actPtr) + base + h * 128;
       uint2 u;
       if constexpr (L2KEEP) {
-        asm("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep));
+        asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep) : "memory");
       } else {
         u = *reinterpret_cast<const uint2*>(p);
       }
@@ -658,8 +658,8 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     } else {
       const float* p = reinterpret_cast<const float*>(actPtr) + base + h * 128;
       if constexpr (L2KEEP) {
-        asm("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(p), "l"(keep));
+        asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(p), "l"(keep) : "memory");
       } else {
         v[h] = *reinterpret_cast<const float4*>(p);
       }

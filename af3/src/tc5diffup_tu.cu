@@ -74,7 +74,7 @@ DU_DEV void read16(uint32_t addr, float* f) {
                "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
                : "=f"(f[0]), "=f"(f[1]), "=f"(f[2]), "=f"(f[3]), "=f"(f[4]), "=f"(f[5]), "=f"(f[6]), "=f"(f[7]),
                  "=f"(f[8]), "=f"(f[9]), "=f"(f[10]), "=f"(f[11]), "=f"(f[12]), "=f"(f[13]), "=f"(f[14]), "=f"(f[15])
-               : "r"(addr));
+               : "r"(addr) : "memory");
 }
 // Match common.cuh sigmH and pairtrack.cuh swigluK<half, false, 1536>.
 // Both branches pass through the original half GEMM output boundary first.

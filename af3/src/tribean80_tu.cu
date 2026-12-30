@@ -431,42 +431,42 @@ __device__ __forceinline__ unsigned int bean_smem_u32_ptr(const void* p) {
 __device__ __forceinline__ void bean_cp_async_cg_16(void* smem_dst, const void* gmem_src, bool pred) {
   unsigned int dst = bean_smem_u32_ptr(smem_dst);
   int src_bytes = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(gmem_src), "r"(src_bytes));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(gmem_src), "r"(src_bytes) : "memory");
 }
 __device__ __forceinline__ void bean_cp_async_cg_16_unpred(void* smem_dst, const void* gmem_src) {
   unsigned int dst = bean_smem_u32_ptr(smem_dst);
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem_src));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem_src) : "memory");
 }
 __device__ __forceinline__ void bean_cp_async_commit() {
-  asm volatile("cp.async.commit_group;\n");
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 template <int N> __device__ __forceinline__ void bean_cp_async_wait() {
-  asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 __device__ __forceinline__ void bean_ldmatrix_x4(unsigned int d[4], const void* smem_ptr) {
   unsigned int addr = bean_smem_u32_ptr(smem_ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr) : "memory");
 }
 __device__ __forceinline__ void bean_ldmatrix_x4_trans(unsigned int d[4], const void* smem_ptr) {
   unsigned int addr = bean_smem_u32_ptr(smem_ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr));
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(addr) : "memory");
 }
 __device__ __forceinline__ void bean_ldmatrix_x2(unsigned int d[2], const void* smem_ptr) {
   unsigned int addr = bean_smem_u32_ptr(smem_ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-      : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
+      : "=r"(d[0]), "=r"(d[1]) : "r"(addr) : "memory");
 }
 __device__ __forceinline__ void bean_ldmatrix_x2_trans(unsigned int d[2], const void* smem_ptr) {
   unsigned int addr = bean_smem_u32_ptr(smem_ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
-      : "=r"(d[0]), "=r"(d[1]) : "r"(addr));
+      : "=r"(d[0]), "=r"(d[1]) : "r"(addr) : "memory");
 }
 __device__ __forceinline__ void bean_ldmatrix_x1(unsigned int &d0, const void* smem_ptr) {
   unsigned int addr = bean_smem_u32_ptr(smem_ptr);
   asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
-      : "=r"(d0) : "r"(addr));
+      : "=r"(d0) : "r"(addr) : "memory");
 }
 #endif
 

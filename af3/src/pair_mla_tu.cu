@@ -1685,8 +1685,8 @@ int readyMask(int cc) {
       (void)cudaGetLastError(); return false;
     }
     if (smem <= 49152 && smem > 0) {
-      (void)cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-      (void)cudaGetLastError();
+      const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+      if (e != cudaSuccess && cudaPeekAtLastError() == e) (void)cudaGetLastError();
     }
     return true;
   };
