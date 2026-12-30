@@ -71,5 +71,22 @@ int main() {
     require(E.tok.size() == 2 && E.chains.size() == 2, "valid entry succeeds");
   }
   std::printf("PASS b2crop::entry bounds\n");
+
+  // 2. b2crop::crop() neighbourhood nSizes narrowing wrap & 2 * draw(nSizes) overflow UB guard
+  {
+    b2crop::Entry E;
+    E.tok = {{0, 1, {0, 0, 0}, true, 1}};
+    E.chains = {0};
+
+    expectThrows<std::invalid_argument>([&] {
+      (void)b2crop::crop(E, 4, 4, [](int k) { require(k > 0, "draw must never receive negative nSizes"); return 0; },
+                         -1, {-1, -1}, INT_MIN, INT_MAX);
+    }, "INT_MIN..INT_MAX range must throw instead of wrapping nSizes to INT_MIN");
+
+    // min=-2, max=INT_MAX-1 -> nSizes = 1073741825, drawIdx = 1073741824 -> 2 * drawIdx overflows int32!
+    const auto kept = b2crop::crop(E, 4, 4, [](int k) { return k - 1; }, -1, {-1, -1}, -2, INT_MAX - 1);
+    require(kept.size() == 1 && kept[0] == 0, "large negative-to-positive neighbourhood range must not overflow");
+  }
+  std::printf("PASS b2crop::crop neighbourhood int64 guard\n");
   return 0;
 }

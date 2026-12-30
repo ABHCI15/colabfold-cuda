@@ -887,8 +887,12 @@ inline std::vector<int> crop(const Entry& E,
   const auto& chains = E.chains;
   const auto& ifaces = E.ifaces;
   if (minNeighbourhood > maxNeighbourhood) throw std::invalid_argument("Empty neighbourhood size range");
-  const int nSizes = (int)(((int64_t)maxNeighbourhood - (int64_t)minNeighbourhood) / 2 + 1);
-  const int neighbourhood = minNeighbourhood + 2 * draw(nSizes);
+  const int64_t nSizes64 = ((int64_t)maxNeighbourhood - (int64_t)minNeighbourhood) / 2 + 1;
+  if (nSizes64 > (int64_t)INT32_MAX) throw std::invalid_argument("Neighbourhood size range overflows int32");
+  const int nSizes = (int)nSizes64;
+  const int drawIdx = draw(nSizes);
+  if (drawIdx < 0 || drawIdx >= nSizes) throw std::out_of_range("Neighbourhood draw out of range");
+  const int neighbourhood = (int)((int64_t)minNeighbourhood + 2LL * (int64_t)drawIdx);
 
   const int n = (int)tok.size();
   if (n <= 0) throw std::runtime_error("No valid tokens in structure");
