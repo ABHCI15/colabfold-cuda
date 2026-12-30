@@ -40,6 +40,8 @@ PREFIX_THROUGH = (
     '--dependency-output', '--dependency-target-name',
 )
 if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
+# The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
+if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): through()
 src_abs = os.path.abspath(srcs[0])
 src = os.path.realpath(src_abs)
 root = os.path.dirname(src)
