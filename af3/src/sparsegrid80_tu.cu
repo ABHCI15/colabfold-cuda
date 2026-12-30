@@ -28,6 +28,10 @@
 #define LF_SPARSE_GRID80_TRANSPOSE 0
 #endif
 
+#ifndef LF_SPARSE_GRID80_WIDE_BIAS_ROW
+#define LF_SPARSE_GRID80_WIDE_BIAS_ROW 0
+#endif
+
 // Opt-in selected-slot ballot for the SM80 fixed-WIDE register-list path.
 #ifndef LF_SPARSE_GRID80_WIDE_BALLOT_TAIL
 #define LF_SPARSE_GRID80_WIDE_BALLOT_TAIL 0
@@ -3375,6 +3379,19 @@ sparseFlash80K(
   const bool bOk0 = (q0 + bQi0) < n;
   const bool bOk1 = (q0 + bQi0 + 16) < n;
   const bool warpLive = (q0 + warp * 16) < n;
+  auto biasRow = [&](int q) -> const half* {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    if constexpr (LF_SPARSE_GRID80_WIDE_BIAS_ROW) {
+      // A fixed bias row index is below 65536. Its positive int halfword
+      // stride fits in 32 bits as bytes. The resulting offset can exceed 4 GiB.
+      const uint32_t row = uint32_t(h * n + q);
+      const uint32_t pitchBytes = uint32_t(biasStride) * uint32_t(sizeof(half));
+      const auto* bytes = reinterpret_cast<const char*>(bias);
+      return reinterpret_cast<const half*>(bytes + uint64_t(row) * pitchBytes);
+    }
+#endif
+    return bHead + size_t(q) * biasStride;
+  };
 
   auto issueSlab = [&](int slab, int st) {
     const uint32_t stOff = st ? (uint32_t)STAGE : 0u;
@@ -3391,8 +3408,8 @@ sparseFlash80K(
     }
     const int physK0 = loadBlk(slab * 8 + bKb) * 8;
     const uint32_t bSm0 = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)((bQi0 * 64 + ((bKb ^ (bQi0 & 7)) << 3)) * 2);
-    sgCp16z(bSm0, bHead + (size_t)(bOk0 ? (q0 + bQi0) : 0) * biasStride + physK0, bOk0);
-    sgCp16z(bSm0 + (uint32_t)(16 * 64 * 2), bHead + (size_t)(bOk1 ? (q0 + bQi0 + 16) : 0) * biasStride + physK0, bOk1);
+    sgCp16z(bSm0, biasRow(bOk0 ? q0 + bQi0 : 0) + physK0, bOk0);
+    sgCp16z(bSm0 + (uint32_t)(16 * 64 * 2), biasRow(bOk1 ? q0 + bQi0 + 16 : 0) + physK0, bOk1);
     sgCpCommit();
   };
 
