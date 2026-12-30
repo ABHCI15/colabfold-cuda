@@ -132,12 +132,18 @@ inline bool allocRowColInBufs(int n, int nPad, int rChunk, int allocPad, int bia
   const size_t needS = nCh * 8u * (size_t)allocPad;
   const size_t needB = 8u * (size_t)n * (size_t)biasStride;
   const bool want4 = (sf4Out && inv4Out && wantPreX4);
+  const size_t totalNeed = needX + needS * sizeof(uint16_t) + needB * sizeof(half) +
+                           (want4 ? (needS * sizeof(uint32_t) + prsPad * sizeof(float)) : 0u);
+  if (!roomFor(totalNeed, { "rci.x8", "rci.sf8", "rci.bias", "rci.sf4", "rci.inv4" })) return false;
   uint8_t* px = scratch<uint8_t>("rci.x8", needX, false);
   uint16_t* ps = scratch<uint16_t>("rci.sf8", needS, false);
   half* pb = scratch<half>("rci.bias", needB, false);
   uint32_t* ps4 = want4 ? scratch<uint32_t>("rci.sf4", needS, false) : nullptr;
   float* pi4 = want4 ? scratch<float>("rci.inv4", prsPad, false) : nullptr;
-  if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) return false;
+  if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) {
+    releaseScratchStream({ "rci." });
+    return false;
+  }
   x8 = px; sf8 = ps; bias = pb;
   if (sf4Out) *sf4Out = want4 ? ps4 : nullptr;
   if (inv4Out) *inv4Out = want4 ? pi4 : nullptr;
