@@ -91,34 +91,34 @@ inline const WOutWideMx8* packedWOutWideMx8(const half* wOut, int C) {
       int savedDev = -1;
       const bool haveSaved = (cudaGetDevice(&savedDev) == cudaSuccess);
       if (!haveSaved) (void)cudaGetLastError();
-      bool switched = false;
+      int curDev = haveSaved ? savedDev : -1;
       for (auto& [k, v] : cache) {
         if (!v.w8) continue;
         const int d = std::get<0>(k);
-        if (haveSaved && d == savedDev) {
-          if (v.fromPool) {
+        if (curDev != d) {
+          if (cudaSetDevice(d) != cudaSuccess) {
+            (void)cudaGetLastError();
+            continue;
+          }
+          curDev = d;
+        }
+        const bool onSaved = haveSaved && d == savedDev;
+        if (v.fromPool) {
+          if (onSaved) {
             CK(cudaFreeAsync(v.w8, STREAM));
           } else {
             CK(lfDeviceSynchronize());
-            CK(lfFree(v.w8));
-            DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > v.directBytes ? DIRECT_DEN_W8_BYTES - v.directBytes : 0;
-          }
-        } else if (cudaSetDevice(d) == cudaSuccess) {
-          switched = true;
-          CK(lfDeviceSynchronize());
-          if (v.fromPool) {
             CK(cudaFreeAsync(v.w8, nullptr));
             CK(cudaStreamSynchronize(nullptr));
-          } else {
-            CK(lfFree(v.w8));
-            DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > v.directBytes ? DIRECT_DEN_W8_BYTES - v.directBytes : 0;
           }
         } else {
-          (void)cudaGetLastError();
+          CK(lfDeviceSynchronize());
+          CK(lfFree(v.w8));
+          DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > v.directBytes ? DIRECT_DEN_W8_BYTES - v.directBytes : 0;
         }
         v = {};
       }
-      if (haveSaved && switched) {
+      if (haveSaved && curDev != savedDev) {
         if (cudaSetDevice(savedDev) != cudaSuccess) (void)cudaGetLastError();
       }
       cache.clear();
