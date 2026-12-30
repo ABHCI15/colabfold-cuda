@@ -4989,11 +4989,38 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
 #endif
 }
 
+#ifndef LF_GIN8H_SEER_SM12
+#define LF_GIN8H_SEER_SM12 0
+#endif
 struct BlackwellSelector {
   int n = 0, quantum = 0;
   bool tried = false, used = false, biasReady = false;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+  bool wantFuse = false;
+  float fuseQs = 0.f;
+  const half* fusedQkvg = nullptr;
+  const uint8_t* fusedK8 = nullptr;
+  int fusedN = 0, fusedRows = 0;
+  bool fusedQ8 = false;
+  float fusedQs = 0.f;
+  void clearFused() { fusedQkvg = nullptr; fusedK8 = nullptr; fusedN = 0; fusedRows = 0; fusedQ8 = false; fusedQs = 0.f; }
+#endif
 };
 inline LF_TLS BlackwellSelector BW_SELECTOR;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+struct BlackwellFuseScope {
+  bool prevWant;
+  float prevQs;
+  BlackwellFuseScope(bool w, float qs) : prevWant(BW_SELECTOR.wantFuse), prevQs(BW_SELECTOR.fuseQs) {
+    BW_SELECTOR.wantFuse = w;
+    BW_SELECTOR.fuseQs = qs;
+  }
+  ~BlackwellFuseScope() {
+    BW_SELECTOR.wantFuse = prevWant;
+    BW_SELECTOR.fuseQs = prevQs;
+  }
+};
+#endif
 
 // The mean writer and the selector live in separate translation units.
 // Verify both images before scheduling a sparse pass. A fatbin may carry
@@ -5029,8 +5056,19 @@ inline const uint32_t* blackwellMask(const half* qkvg, const uint8_t* K8, const 
   if (!job.used) return nullptr;
   auto& m = seer::metaDev16();
   const int tiles = (n + 63) / 64;
+#if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
+  const float qs = scale * LOG2E;
+  const bool meanDone = (job.fusedQkvg == qkvg && job.fusedK8 == K8 && job.fusedN == n &&
+                         job.fusedRows == (int)rows && job.fusedQ8 == q8 && job.fusedQs == qs);
+  job.clearFused();
+  if (!meanDone) {
+    auto mean = q8 ? seerMeanQKBlackwellK<true> : seerMeanQKBlackwellK<false>;
+    mean<<<dim3(tiles, (unsigned)rows), 128, 0, STREAM>>>(qkvg, K8, m.qMean, m.kMean, n, (int)rows, tiles, qs);
+  }
+#else
   auto mean = q8 ? seerMeanQKBlackwellK<true> : seerMeanQKBlackwellK<false>;
   mean<<<dim3(tiles, (unsigned)rows), 128, 0, STREAM>>>(qkvg, K8, m.qMean, m.kMean, n, (int)rows, tiles, scale * LOG2E);
+#endif
   seer::launchMeanSelectorBlackwellTU(bias, n, (int)rows, stride, LF_FL8_SEER_4K_K, seer::FL16_CHAIN_FLOOR_MASK,
                                       row0 == 0, m.qMean, m.kMean, m.bMax, m.spBuf64, STREAM);
   job.biasReady = true;

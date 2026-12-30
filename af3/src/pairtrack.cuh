@@ -5182,6 +5182,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
         const float* sm100VCorrUsed = nullptr;
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+        BW_SELECTOR.clearFused();
+        const int bwSpRowBasePre = (bwAlign && fl90::GATE_OUT.sparseOk && r0 % bwAlign == 0 &&
+                                    (rows % bwAlign == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1;
+        const bool bwSeerFuse12 = f8 && approxGrid && (ccOf() == 120 || ccOf() == 121) &&
+                                  bwSpRowBasePre >= 0 && BW_SELECTOR.n == n && BW_SELECTOR.quantum == 4 &&
+                                  (size_t)bwSpRowBasePre + rows <= (size_t)n && !(bwSpRowBasePre > 0 && !BW_SELECTOR.biasReady) &&
+                                  bias != nullptr && heads == seer::SELECTOR_HEADS && stride >= n && (stride & 7) == 0 &&
+                                  n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && (n + 63) / 64 >= 4 &&
+#if LF_GRID_QG_PACK
+                                  !GRID_Q8.qgPack &&
+#endif
+                                  !GRID_Q8.takesLines && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO;
+#endif
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
         seer_sm89::clearFused();
         const bool seerFuse128 = f8 && fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 && !g128I8 && !fusedRowGin && !fusedColGin && !fusedRowGinG8 &&
@@ -5328,6 +5342,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
               seer_sm89::FuseScope seerFuseScope1(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              BlackwellFuseScope bwFuseScope1(bwSeerFuse12, scale * LOG2E);
+#endif
               gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                         wideIn(pairs), vt8, r0 * n, r0 * n + prs
 #if LF_VSMOOTH_SM89
@@ -5345,6 +5362,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
               seer_sm89::FuseScope seerFuseScope2(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              BlackwellFuseScope bwFuseScope2(bwSeerFuse12, scale * LOG2E);
+#endif
               gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
 #if LF_VSMOOTH_SM89
                         , 0, SIZE_MAX, sm89VCorr
@@ -5358,6 +5378,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
           seer_sm89::FuseScope seerFuseScope3(seerFuse128, scale);
 #endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+          BlackwellFuseScope bwFuseScope3(bwSeerFuse12, scale * LOG2E);
+#endif
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     wideIn(pairs), vt8, r0 * n, r0 * n + prs
 #if LF_VSMOOTH_SM89
@@ -5367,6 +5390,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         } else {
 #if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
           seer_sm89::FuseScope seerFuseScope4(seerFuse128, scale);
+#endif
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+          BlackwellFuseScope bwFuseScope4(bwSeerFuse12, scale * LOG2E);
 #endif
           gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
 #if LF_VSMOOTH_SM89
@@ -5551,6 +5577,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+#if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+        BW_SELECTOR.clearFused();
+#endif
 #if LF_ROWCOL8
         if (fl90::E8_BUF_ONLY) {
           fl90::E8_BUF_ONLY = false;
