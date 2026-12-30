@@ -185,7 +185,7 @@ __global__ void opmSplitE4TK(const half* __restrict__ x, const float* __restrict
 // and projects, corrects and adds in one kernel (opm90); under --fp8 there (and where the depth is a multiple of 16) a and b are e4m3
 // (base: the pair read, where it is not the one written)
 #ifndef LF_EF2_OPM_IN_FUSE
-#define LF_EF2_OPM_IN_FUSE 0
+#define LF_EF2_OPM_IN_FUSE 1
 #endif
 #if LF_EF2_OPM_IN_FUSE != 0 && LF_EF2_OPM_IN_FUSE != 1
 #error "LF_EF2_OPM_IN_FUSE must be 0 or 1"

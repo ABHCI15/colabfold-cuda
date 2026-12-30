@@ -483,9 +483,10 @@ struct LayT {
 #ifndef LF_GT3_NARROW
 #define LF_GT3_NARROW 1
 #endif
-// (0: AlphaFold 2 with --fp8 on 81 complexes, two seeds: acceptable interfaces -0.8 points [-4.9, +3.5], one complex lost with both)
+// (AlphaFold 2 with --fp8 --approx=2 on 78 FoldBench complexes, six seeds: mean DockQ +0.007 [-0.001, +0.017], acceptable interfaces
+// +0.4 points [-0.7, +1.4]. An earlier score, two seeds and three other switches on with it: -0.8 points [-4.9, +3.5])
 #ifndef LF_GOUT3_RELU_E8
-#define LF_GOUT3_RELU_E8 0
+#define LF_GOUT3_RELU_E8 1
 #endif
 #ifndef LF_GOUT3_RELU_F16
 #define LF_GOUT3_RELU_F16 1
