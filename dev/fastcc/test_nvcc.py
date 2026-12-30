@@ -202,6 +202,10 @@ class FastccNvccTests(unittest.TestCase):
             ["-E", "-c", str(self.src), "-o", str(out)],
             ["--ptx", "-c", str(self.src), "-o", str(out)],
             ["--save-temps", "-c", str(self.src), "-o", str(out)],
+            ["-time", "timing.csv", "-c", str(self.src), "-o", str(out)],
+            ["--time=-", "-c", str(self.src), "-o", str(out)],
+            ["-fdevice-time-trace=trace", "-c", str(self.src), "-o", str(out)],
+            ["--fdevice-time-trace", "-", "-c", str(self.src), "-o", str(out)],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
