@@ -4465,7 +4465,7 @@ inline bool projectColumn90(const std::string& block, const goutw90::Params& gp,
   // Use transition()'s chunk boundaries and scaling, including the remainder.
   const size_t rowsPer = std::max<size_t>(glu90::BM, ((size_t)1 << 29) / I / glu90::BM * glu90::BM);
   for (size_t at = 0; at < rows; at += rowsPer)
-    glu90::upDownPrepared8(dst + at * C, std::min(rowsPer, rows - at), C, I, args.weights, 2.f, x8 + at * C, gated8);
+    glu90::upDownPrepared8(dst + at * C, std::min(rowsPer, rows - at), C, I, args.weights, (C == 384) ? 0.25f : 2.f, x8 + at * C, gated8);
   return true;
 }
 #else
@@ -6363,7 +6363,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           // (448: LF_GOUTW448. 512 and heads of 64, Chai-1's: LF_GOUTW_MORE. Nothing below reads the head width, runGated8 writes g8
           // for both; they wait for an accuracy score of their own. goutw90.cuh)
           const bool gwMore = (C == 512 || D == 64) && LF_GOUTW_MORE;
-          if (haccAllowed() && !trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || (LF_GOUTW384 && C == 384)) &&
+          if (haccAllowed() && !trOutChunk && Wd == C && (C == 256 || C == 320 || C == 512 || (LF_GOUTW448 && C == 448) || ((LF_GOUTW384 || LF_GOUTW384_BRIDGE) && C == 384)) &&
               ((D == 32 && C != 512) || gwMore) && gsms >= 132 && prs >= (size_t)LF_GOUTW_MINPRS) {
             goutw90::Params gp{};
             gp.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, g8, { (uint64_t)Wd, prs, 1 }, { (uint64_t)Wd, prs * Wd }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -6398,7 +6398,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_PAIR_COL_LN90
             if constexpr (std::is_same_v<T, half>) {
               if (column && trOutWhole && gpWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !mg::splitting(pair) &&
-                  n >= std::max<int>(256, LF_GOUTW_LN90_MIN) && D == 32 && (C == 320 || C == 448) && hopperKernels() && lfmath::allowApprox() &&
+                  n >= std::max<int>(256, LF_GOUTW_LN90_MIN) && D == 32 && (C == 320 || C == 448 || (LF_GOUTW384_BRIDGE && C == 384)) && hopperKernels() && lfmath::allowApprox() &&
 #if LF_GRIDIN16_TC5
                   !wide16.qkvg &&
 #endif
@@ -6414,7 +6414,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // N walks are the same as the joined projection's. Both halves
             // must have the packed, whole-plane layout.
             if (bridge && !tr && gpWhole && ginPacked && n >= 256 && D == 32 &&
-                (C == 448 || (C == 320 && (LF_GOUTW_RING320 || !LF_GOUTW_WALK)) || (LF_PAIR_BRIDGE_256 && C == 256)) &&
+                (C == 448 || (C == 320 && (LF_GOUTW_RING320 || !LF_GOUTW_WALK)) ||
+                 (LF_PAIR_BRIDGE_256 && C == 256) || (LF_GOUTW384_BRIDGE && C == 384 && n >= 400)) &&
                 !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !GRID_JOIN.want) {
               bridge->source = {g8, w8.first, gp.alpha};
               bridge->fallback = gp;
@@ -7235,7 +7236,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
 #if LF_PAIR_ROW90
     PairRow90 row90{};
-    PairRow90* bridge = !releaseBetween && !mg::splitting(pair) && (C == 320 || C == 448 || (LF_PAIR_BRIDGE_256 && C == 256)) &&
+    PairRow90* bridge = !releaseBetween && !mg::splitting(pair) &&
+                        (C == 320 || C == 448 || (LF_PAIR_BRIDGE_256 && C == 256) || (LF_GOUTW384_BRIDGE && C == 384)) &&
                         !isDeadGridAttention(pre + ".pairAttention2") ? &row90 : nullptr;
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge);
     stage("grid.row");

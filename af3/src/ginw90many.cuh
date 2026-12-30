@@ -12,6 +12,9 @@
 #ifndef LF_GINW90_FAST
 #define LF_GINW90_FAST 1
 #endif
+#ifndef LF_GOUTW384_BRIDGE
+#define LF_GOUTW384_BRIDGE 0
+#endif
 
 namespace ginw90 {
 #if LF_GINW90_W40K
@@ -373,7 +376,9 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     // The row-to-column join gathers strided columns. The column output
     // is already in physical pair order, so both of its maps are flat.
     if constexpr (JOIN) {
-      static_assert(PACK_E8 && (NW == 2 || (NW == 3 && C == 256)) && !VERIFY && (C == 256 || C == 320 || C == 448));
+      static_assert(PACK_E8 && !VERIFY &&
+                    ((NW == 3 && C == 256) ||
+                     (NW == 2 && (C == 320 || C == 448 || (LF_GOUTW384_BRIDGE && C == 384)))));
       auto* ready = bars + 2 * NSL + cw;
       const int p1 = COLUMN ? (int)wg0 : (int)prow, p2 = COLUMN ? 0 : (int)(kt * 64);
       if (elect) {
@@ -1530,6 +1535,9 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
   }
 #endif
   if (C == 320) launch(std::integral_constant<int, 320>{});
+#if LF_GOUTW384_BRIDGE
+  else if (C == 384) launch(std::integral_constant<int, 384>{});
+#endif
   else          launch(std::integral_constant<int, 448>{});
 }
 #endif
@@ -1773,6 +1781,9 @@ void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t strea
     ginw90ManyK<CC, 2, true, true, false, false, false, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
   };
   if (C == 320) launch(std::integral_constant<int, 320>{});
+#if LF_GOUTW384_BRIDGE
+  else if (C == 384) launch(std::integral_constant<int, 384>{});
+#endif
   else          launch(std::integral_constant<int, 448>{});
 }
 #endif

@@ -62,6 +62,9 @@
 #ifndef LF_GOUTW384
 #define LF_GOUTW384 0
 #endif
+#ifndef LF_GOUTW384_BRIDGE
+#define LF_GOUTW384_BRIDGE 0
+#endif
 namespace goutw90 {
 
 constexpr int WSLAB = 64 * 128 * 2;        // one weight slab: 64 k x 128 n f16 (gout90's TMA box)
