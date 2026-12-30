@@ -28,9 +28,9 @@
 #define LF_SPARSE_GRID80_TRANSPOSE 0
 #endif
 
-// Opt-in final-slab key mask for the SM80 fixed-WIDE register-list path.
-#ifndef LF_SPARSE_GRID80_WIDE_TAIL_MASK
-#define LF_SPARSE_GRID80_WIDE_TAIL_MASK 0
+// Opt-in selected-slot ballot for the SM80 fixed-WIDE register-list path.
+#ifndef LF_SPARSE_GRID80_WIDE_BALLOT_TAIL
+#define LF_SPARSE_GRID80_WIDE_BALLOT_TAIL 0
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -3331,6 +3331,14 @@ sparseFlash80K(
   auto loadBlk = [&](int idx) -> int { return sBlk[idx]; };
 #endif
 
+#if LF_SPARSE_GRID80_WIDE_BALLOT_TAIL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
+    LF_SPARSE_GRID80_WIDE_S32 == 3 && LF_SPARSE_GRID80_SBLK_REG
+  // The final physical block can occupy any selected slot.
+  const unsigned partialSlots = (n & 7) != 0
+      ? __ballot_sync(0xffffffffu, lane < NK_KEEP_T && myBlk == (n >> 3))
+      : 0u;
+#endif
+
   uint32_t rl = bRow + (uint32_t)rg;
   if ((size_t)rl >= rowsTotal) rl = (uint32_t)(rowsTotal - 1);
 
@@ -3419,17 +3427,19 @@ sparseFlash80K(
     uint32_t kb[2][4];
     sgLdsm4(kb[0], K + kLaneOff);
 
-#if LF_SPARSE_GRID80_WIDE_TAIL_MASK && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
+#if LF_SPARSE_GRID80_WIDE_BALLOT_TAIL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
     LF_SPARSE_GRID80_WIDE_S32 == 3 && LF_SPARSE_GRID80_SBLK_REG
-    // S32 Top-K emits distinct blocks in ascending order. If selected, the
-    // partial final key block is the last 8-key group of the last slab.
-    const int tail = n & 7;
-    if (slab == SLABS - 1 && tail != 0 && loadBlk(NK_KEEP_T - 1) == n / 8) {
-      if (tig * 2 >= tail) {
-        sh[7][0] = 0xFC00FC00u; sh[7][1] = 0xFC00FC00u;
-      } else if (tig * 2 + 1 >= tail) {
-        sh[7][0] = (sh[7][0] & 0xFFFFu) | 0xFC000000u;
-        sh[7][1] = (sh[7][1] & 0xFFFFu) | 0xFC000000u;
+    const unsigned partialInSlab = (partialSlots >> (slab * 8)) & 255u;
+    if (partialInSlab != 0u) {
+      const int tail = n & 7;
+      const unsigned bad = (tig * 2 >= tail ? 0x0000ffffu : 0u) |
+                           (tig * 2 + 1 >= tail ? 0xffff0000u : 0u);
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const unsigned bits = (partialInSlab & (1u << nt)) ? bad : 0u;
+        const unsigned minusInf = 0xfc00fc00u & bits;
+        sh[nt][0] = (sh[nt][0] & ~bits) | minusInf;
+        sh[nt][1] = (sh[nt][1] & ~bits) | minusInf;
       }
     }
 #else
