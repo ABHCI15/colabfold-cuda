@@ -23,6 +23,14 @@
 #ifndef LF_GINW90_FAST
 #define LF_GINW90_FAST 1
 #endif
+// Mol-1 FP8 pair-bias residual in spare columns. 1 selects C=320,
+// 2 selects C=448, 3 selects both. The default leaves all paths alone.
+#ifndef LF_GINW90_BIAS_RES
+#define LF_GINW90_BIAS_RES 0
+#endif
+#if LF_GINW90_BIAS_RES
+static_assert(LF_GINW90_BIAS_RES > 0 && LF_GINW90_BIAS_RES <= 3, "LF_GINW90_BIAS_RES: expected 0..3");
+#endif
 #ifndef LF_GINW90_W40K
 #define LF_GINW90_W40K 1
 #endif
@@ -146,6 +154,9 @@ struct Params {
   size_t q0, rows, wRows;
   int n, heads, stride, tiles;
   bool tr, swap;
+#if LF_GINW90_BIAS_RES
+  bool biasRes = false;
+#endif
   CUtensorMap tm_vt;           // (PACK: the values' halves of the blocks, as words [block][4][512], a 4 KB box: two heads)
   uint8_t* kvPack = nullptr;
 #if LF_VSMOOTH_WIDE
@@ -179,8 +190,30 @@ struct ParamsToutGin {
 };
 #endif
 
+#if LF_GINW90_BIAS_RES
+__host__ __device__ constexpr bool biasResShape(int c, int heads) {
+  return ((LF_GINW90_BIAS_RES & 1) && c == 320 && heads == 10) ||
+         ((LF_GINW90_BIAS_RES & 2) && c == 448 && heads == 14);
+}
+#endif
+
 #if !defined(LF_AF3_MAIN_TU)
 #define GW90_DEVI __device__ __forceinline__
+#if LF_GINW90_BIAS_RES
+// Each lane holds heads 2*q + {0,1} and the same two heads +8.
+// Restore only the first pair when its second pair is entirely padding.
+// Do this after the WGMMA wait and register fence, before invB and rounding.
+template <int C, int N>
+GW90_DEVI void restoreBias(const Params& p, float (&acc)[N], int q) {
+  static_assert(N >= 8);
+  if constexpr ((C == 320 && (LF_GINW90_BIAS_RES & 1)) || (C == 448 && (LF_GINW90_BIAS_RES & 2))) {
+    if (p.biasRes && 2 * q + 8 >= p.heads) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn(acc[i + 4], 0.0625f, acc[i]);
+    }
+  }
+}
+#endif
 GW90_DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 GW90_DEVI uint32_t swz128(uint32_t r, uint32_t cb) { return r * 128u + (cb ^ ((r & 7u) << 4)); }
 GW90_DEVI uint64_t smem_desc128(uint32_t s) { return ((uint64_t)(s >> 4) & 0x3fffULL) | (64ULL << 32) | (1ULL << 62); }
@@ -954,6 +987,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K(const __grid_constant__ Param
 
     auto storeBias = [&](float (&acc)[64]) {
       fence_regs(acc);
+#if LF_GINW90_BIAS_RES
+      restoreBias<C>(p, acc, q);
+#endif
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
@@ -1324,6 +1360,9 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Pa
 
     auto storeBias16 = [&](float (&acc)[8]) {
       fence_regs(acc);
+#if LF_GINW90_BIAS_RES
+      restoreBias<C>(p, acc, q);
+#endif
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
@@ -2064,6 +2103,16 @@ __global__ void packTransposeE4K(const half* __restrict__ src, uint8_t* __restri
     }
     __nv_fp8_e4m3 e(__half2float(src[(size_t)k * N + col]) * sc);
     dst[idx] = e.__x;
+#if LF_GINW90_BIAS_RES
+    // Only the bias call has no section padding and 10 or 14 rows.
+    // Both pack caches reserve >=16 rows. Fill independent of the job
+    // permission so the same packed weights are usable in every mode.
+    if (!secPad && !bytes && biasResShape(C, N) && n < 8 && n + 8 >= N) {
+      const float scaled = __half2float(src[(size_t)k * N + col]) * sc;
+      const __nv_fp8_e4m3 residual((scaled - static_cast<float>(e)) * 16.f);
+      dst[idx + (size_t)8 * C] = residual.__x;
+    }
+#endif
   }
 }
 
@@ -2331,6 +2380,9 @@ inline int mode16() {
   return m;
 }
 
+#if LF_GINW90_BIAS_RES
+inline LF_TLS bool BIAS_RES_MODEL = false;
+#endif
 inline bool use(int C, int NQ, size_t rows, int heads) {
   const bool on8 = fp8TriHopper();        // (asked each call: Chai-1's confidence head is in 16-bit under --fp8, and run() takes no 16-bit C = 256)
   const int m16 = mode16();
@@ -2471,6 +2523,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     }
     p.pair = reinterpret_cast<const __nv_bfloat16*>(pair);
     p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
+#if LF_GINW90_BIAS_RES
+    p.biasRes = bias && BIAS_RES_MODEL && biasResShape(C, heads);
+#endif
     p.mxQBits = pw.mx; p.mxBBits = pw.mx + 1; p.qScaleLog2e = qScaleLog2e; p.vs = vs;
     p.q0 = q0; p.rows = rows; p.wRows = wRows;
     p.n = n; p.heads = heads; p.stride = stride;
@@ -2620,6 +2675,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   }
   p.pair = reinterpret_cast<const __nv_bfloat16*>(pair);
   p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
+#if LF_GINW90_BIAS_RES
+  p.biasRes = bias && BIAS_RES_MODEL && biasResShape(C, heads);
+#endif
   p.mxQBits = pw.mx; p.mxBBits = pw.mx + 1; p.qScaleLog2e = qScaleLog2e;
   p.q0 = q0; p.rows = rows; p.wRows = wRows;
   p.n = n; p.heads = heads; p.stride = stride;

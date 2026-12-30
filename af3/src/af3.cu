@@ -883,6 +883,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";
 #endif
+#if LF_GINW90_BIAS_RES
+    ginw90::BIAS_RES_MODEL = m == "mol1" && proc().fp8Asked && fp8Asked90() &&
+                             approxAllowed(2) && !sparseAllowed();
+#endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
     const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;

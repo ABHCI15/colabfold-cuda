@@ -869,6 +869,9 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
     auto storeBias16 = [&](float (&acc)[8]) {
       fence_regs(acc);
+#if LF_GINW90_BIAS_RES
+      restoreBias<C>(p, acc, q);
+#endif
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const size_t row = wg0 + 16 * wiw + g + 8 * rr;
@@ -1449,6 +1452,9 @@ rowJoinGin320K(const __grid_constant__ Params p) {
       fence_regs(acc);
       __syncwarp();
       if (lane == 0) { mbar_arrive(bars + O_WE + s); }
+#if LF_GINW90_BIAS_RES
+      restoreBias<C>(p, acc, q);
+#endif
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const unsigned qa = prow;
@@ -2562,6 +2568,9 @@ toutGinW90Fp8K(const __grid_constant__ ParamsToutGin ptg) {
         fence_regs(acc);
         __syncwarp();
         if (lane == 0) { mbar_arrive(bars + O_WE + s); }
+#if LF_GINW90_BIAS_RES
+        restoreBias<C>(p, acc, q);
+#endif
 #pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
           const unsigned qa = prow;
