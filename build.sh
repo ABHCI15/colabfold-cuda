@@ -312,15 +312,37 @@ if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
   self_id="$(sha256sum < "$0")" || { wait; exit 1; }
 fi
 
-# NVCC's options files can change defines without changing the environment
-# or the dependencies printed by -M. Skip both stamp checks for these builds.
-nvcc_options_file=""
-case "${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
-  *-optf*|*--options-file*) nvcc_options_file=1 ;;
-esac
+# nvcc omits options files from -M. Hash plain file lists from the port's
+# working directory. Leave quoted, escaped and nested options to nvcc.
+nvcc_option_hashes() {
+  local flags word path
+  local -a words paths
+  for flags in "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}"; do
+    [[ "$flags" == *-optf* || "$flags" == *--options-file* ]] || continue
+    case "$flags" in *\"*|*\'*|*\\*|*$'\n'*|*$'\r'*) return 1 ;; esac
+    read -r -a words <<< "$flags"
+    set -- "${words[@]}"
+    while [ "$#" -gt 0 ]; do
+      word=$1; shift
+      case "$word" in
+        -optf|--options-file) [ "$#" -gt 0 ] || return 1; word=$1; shift ;;
+        -optf=*|--options-file=*) word=${word#*=} ;;
+        *) continue ;;
+      esac
+      [ -n "$word" ] || return 1
+      IFS=, read -r -a paths <<< "$word"
+      for path in "${paths[@]}"; do
+        [ -f "$path" ] || return 1
+        grep -qE -- '-optf|--options-file' < "$path"
+        [ "$?" = 1 ] || return 1
+        sha256sum < "$path" || return 1
+      done
+    done
+  done
+}
 
 objstamp() {
-  [ -z "$nvcc_options_file" ] || return 1
+  [ "$nvcc_env_key" != uncached ] || return 1
   local obj="$1" src="$2" dep="$3" text f found=""
   shift 3
   [ -s "$dep" ] && [ -s "$obj" ] || return 1
@@ -338,7 +360,7 @@ objstamp() {
   [ -n "$found" ] || return 1
   {
     # nvcc can also get defines or host-compiler overrides from the environment without changing its dependency list.
-    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "${NVCC_CCBIN+1}" "${NVCC_CCBIN-}" "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}" "$src" "$@" &&
+    printf '%s\0' "$self_id" "$nvcc_bin" "$nvcc_id" "$nvcc_env_key" "$src" "$@" &&
     sha256sum -- "$obj" "${files[@]}"
   } | sha256sum | cut -d' ' -f1
 }
@@ -379,9 +401,9 @@ define_key=""
 if [ ${#defines[@]} -gt 0 ]; then
   define_key="$(printf '%s\0' "${defines[@]}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
 fi
-nvcc_env_key=""
+nvcc_env_base=""
 if [ -n "${NVCC_CCBIN+x}" ] || [ -n "${NVCC_PREPEND_FLAGS-}" ] || [ -n "${NVCC_APPEND_FLAGS-}" ]; then
-  nvcc_env_key="$(printf '%s\0' "${NVCC_CCBIN+1}" "${NVCC_CCBIN-}" "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
+  nvcc_env_base="$(printf '%s\0' "${NVCC_CCBIN+1}" "${NVCC_CCBIN-}" "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
 fi
 building=(); ready=()
 for port in "${ports[@]}"; do
@@ -390,6 +412,11 @@ for port in "${ports[@]}"; do
   # Colab VM has two cores and three compiles, and the first fold waits only on its own port's binary
   prio=""; [ "$port" = af3 ] || prio="nice -n 10"
   out="$here/cf-$port"
+  nvcc_env_key="$nvcc_env_base"
+  case "${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
+    *-optf*|*--options-file*)
+      nvcc_env_key+="$(cd "$here/$port" && nvcc_option_hashes | sha256sum | cut -d' ' -f1)" || nvcc_env_key=uncached ;;
+  esac
   # (the stamp is the card AND the sources - every port includes af3/src's shared headers - so a
   # checkout that changed a kernel rebuilds rather than keep the last binary)
   # (and the weight walks in cpp/featurise, which af3 and af2 include)
@@ -446,7 +473,7 @@ for port in "${ports[@]}"; do
     # A runtime-only host can still compare every other field, including legacy stamps.
     saved="${BASH_REMATCH[1]}"
   fi
-  if [ -z "$nvcc_options_file" ] && [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
+  if [ "$nvcc_env_key" != uncached ] && [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical

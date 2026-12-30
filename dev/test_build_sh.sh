@@ -561,18 +561,31 @@ for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
   if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
 # Editing an options file need not change the command line or the header list.
+echo -DA=1 > "$SB4/af3/first"
 for mode in "" --incremental; do
   for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
-    if [ "$flags" = NVCC_PREPEND_FLAGS ]; then export "$flags=-optf $SB4/options"
-    else export "$flags=--options-file=$SB4/options"; fi
-    echo -DB=1 > "$SB4/options"
+    if [ "$flags" = NVCC_PREPEND_FLAGS ]; then export "$flags=-optf options"
+    else export "$flags=--options-file=$SB4/af3/first,$SB4/af3/options"; fi
+    echo -DB=1 > "$SB4/af3/options"
     run4 ${mode:+"$mode"}
-    echo -DB=2 > "$SB4/options"
+    want4 "initial options file in $flags $mode" 1 1 1
+    run4 ${mode:+"$mode"}
+    want4 "unchanged options file in $flags $mode" 0 0 0
+    echo -DB=2 > "$SB4/af3/options"
     run4 ${mode:+"$mode"}
     want4 "changed options file in $flags $mode" 1 1 1
     unset "$flags"
   done
 done
+# A nested file can change without touching its parent.
+export NVCC_PREPEND_FLAGS="--options-file options"
+echo "-optf child" > "$SB4/af3/options"
+echo -DB=1 > "$SB4/af3/child"
+run4 --incremental
+echo -DB=2 > "$SB4/af3/child"
+run4 --incremental
+want4 "changed nested options file" 1 1 1
+unset NVCC_PREPEND_FLAGS
 export NVCC_CCBIN=cc-a
 run4 --incremental
 want4 "set NVCC_CCBIN=cc-a" 1 1 1
