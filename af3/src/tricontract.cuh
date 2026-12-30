@@ -231,15 +231,18 @@ inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int
 }
 // A plane under 640 tokens there is a multiple of 16 as well (from 640 it is on every card): the odd multiples of 8 take 20 to 45% longer than the
 // next even one (584 0.37 ms, 592 0.29; 600 0.41, 608 0.29)
-// ...and on an RTX 4090 (sm_89, 128 SMs) from 257: at 128 channels the product at an odd multiple of 8 against the next even one's, us a
+// ...and on an RTX 4090 (sm_89, 128 SMs): at 128 channels the product at an odd multiple of 8 against the next even one's, us a
 // call, A^T B and A B^T: 408 258, 204 / 159, 157; 520 508, 410 / 346, 306; 568 630, 484 / 350, 340; 600 469, 464 / 460, 453. Level or a
-// little behind only at 328 to 376. 1: 128 SMs alone, 2: every sm_89 card, 0: off
+// little behind only at 328 to 376. From 401, the first plane that wins a fold: 408 and 568 take 2.0 and 3.9% off a whole fold here,
+// while 328 is 0.1% on a 142-SM RTX 6000 Ada (NETOCE) and nothing here - the product wins there and the fold does not notice.
+// 1: 128 SMs from 401, 2: every sm_89 card from 257, for experiments, 0: off
 #ifndef LF_TRI_PAD16_SM89
 #define LF_TRI_PAD16_SM89 1
 #endif
 inline bool triPlane16(int n) {
   return n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150) ||
-         (LF_TRI_PAD16_SM89 && n > 256 && ccOf() == 89 && (LF_TRI_PAD16_SM89 == 2 || gemm16Sms() == 128));
+         (LF_TRI_PAD16_SM89 && ccOf() == 89 &&
+          (LF_TRI_PAD16_SM89 == 2 ? n > 256 : n >= 401 && gemm16Sms() == 128));
 }
 inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = false) {
   if (m == n && n == k) if (const int t = bf16TileBig(nt, m, batch)) return t;
