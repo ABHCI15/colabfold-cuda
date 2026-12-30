@@ -22,8 +22,35 @@ namespace tri90 {
 #ifndef LF_EF2_HOPPER_WAVE_GEN
 #define LF_EF2_HOPPER_WAVE_GEN 0
 #endif
+#ifndef LF_EF2_TRIOUTIN16_OPT
+#define LF_EF2_TRIOUTIN16_OPT 0
+#endif
+#if LF_EF2_TRIOUTIN16_OPT != 0 && LF_EF2_TRIOUTIN16_OPT != 1
+#error "LF_EF2_TRIOUTIN16_OPT must be 0 or 1"
+#endif
 
 #if LF_TRI90
+#if LF_EF2_TRIOUTIN16_OPT
+// Forces ptxas to schedule all 16 MUFU.TANH ops in Phase 1 before wgmma.wait_group.sync.aligned 0.
+// zero_u MUST be guaranteed 0 at runtime (p.num_tiles < 0 inside tile loop); wait_group is unconditional.
+T90_DEVI void oi16_wgmma_wait0_after16(const float (&a)[16], uint32_t zero_u) {
+  uint32_t x = __float_as_uint(a[0]);
+#pragma unroll
+  for (int e = 1; e < 16; ++e) x ^= __float_as_uint(a[e]);
+  asm volatile(
+    "{\n"
+    "  .reg .b32 t;\n"
+    "  .reg .pred p;\n"
+    "  and.b32 t, %0, %1;\n"
+    "  setp.ne.u32 p, t, 0;\n"
+    "  @!p bra $L_oi16_wait_%=;\n"
+    "  nanosleep.u32 0;\n"
+    "$L_oi16_wait_%=:\n"
+    "  wgmma.wait_group.sync.aligned 0;\n"
+    "}\n"
+    :: "r"(x), "r"(zero_u) : "memory");
+}
+#endif
 T90_DEVI void oi16_ldsm_x4_t(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
@@ -74,6 +101,9 @@ T90_DEVI void oi16_ln_regs_ldg(uint32_t (&fa)[KS][4], const float* g, const floa
     d = bflo(fa[ks][3]) - mB; vb = fmaf(d, d, vb); d = bfhi(fa[ks][3]) - mB; vb = fmaf(d, d, vb);
   }
   const float rA = rsqrtf_(quad_sum(va) * (1.f / CZ) + eps), rB = rsqrtf_(quad_sum(vb) * (1.f / CZ) + eps);
+#if LF_EF2_TRIOUTIN16_OPT
+  __syncwarp();
+#endif
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k0 = 16 * ks + 2 * q;
@@ -295,6 +325,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
   const uint32_t sZ_u = smem_u32(sZ), sW_u = smem_u32(sW);
   const int rho0 = 64 * cw + 16 * wiw, bar = 1 + cw;
   const bool elect = wiw == 0 && lane == 0;
+#if LF_EF2_TRIOUTIN16_OPT
+  const uint32_t zero_u = (uint32_t)(p.num_tiles < 0);
+#endif
 
 #if LF_EF2_HOPPER_WAVE_GEN
   const bool idle = cw && p.half0 && nIter > 0 && (int)blockIdx.x + (nIter - 1) * (int)gridDim.x >= p.half0;
@@ -374,9 +407,13 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         float act[16];
 #pragma unroll
         for (int e = 0; e < 16; ++e) act[e] = fmaf(0.5f, tanhf_(ag[e] * 0.5f), 0.5f);
+#if LF_EF2_TRIOUTIN16_OPT
+        oi16_wgmma_wait0_after16(act, zero_u);
+#else
         fence_regs(act); asm volatile("" ::: "memory");
 
         wgmma_wait0();
+#endif
         fence_regs(ap);
         __syncwarp();
         if (lane == 0) {
