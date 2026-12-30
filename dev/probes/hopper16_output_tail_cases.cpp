@@ -81,10 +81,16 @@ void replay(const Params& p, Buffer& output, int wg, int h, int warpIndex, int g
   }
 }
 
-size_t check(int rows, int queries, size_t padding) {
-  const size_t positionStride = Heads * Channels + padding;
-  const size_t rowStride = (QueryBase + 64) * positionStride + padding;
-  Buffer output((RowBase + 5) * rowStride);
+struct Layout { size_t padding; bool transposed; };
+
+size_t check(int rows, int queries, Layout layout) {
+  constexpr size_t packed = Heads * Channels;
+  const size_t positionStride = layout.transposed ? (RowBase + rows) * packed : packed + layout.padding;
+  const size_t rowStride = layout.transposed ? packed : (QueryBase + 64) * positionStride + layout.padding;
+  // Reserve the full four-row tile area so compact-stride mistakes have
+  // guard words to land in even when the live row pitch is shorter.
+  const size_t words = layout.transposed ? (QueryBase + 65) * (RowBase + 4) * packed : (RowBase + 5) * rowStride;
+  Buffer output(words);
   const Params p{output.words.data(), RowBase + rows, QueryBase + queries, rowStride, positionStride};
   for (int row = 0; row < 4; ++row)
     for (int head = 0; head < Heads; ++head)
@@ -105,8 +111,9 @@ size_t check(int rows, int queries, size_t padding) {
     }
   }
   if (output.words != expected) {
-    std::fprintf(stderr, "FP16 output or guard mismatch with %d live rows, %d live queries, and %zu stride padding\n",
-                 rows, queries, padding);
+    std::fprintf(stderr, "FP16 output or guard mismatch with %d live rows, %d live queries, "
+                         "and %zu stride padding (%s)\n", rows, queries, layout.padding,
+                 layout.transposed ? "transposed" : "row-contiguous");
     assert(output.words == expected);
   }
   assert(output.count == size_t(rows * queries * Heads * Channels) / 8);
@@ -116,9 +123,9 @@ size_t check(int rows, int queries, size_t padding) {
 
 int main() {
   size_t stores = 0;
-  for (size_t padding : {0u, 16u})
+  for (const Layout layout : {Layout{0, false}, Layout{16, false}, Layout{0, true}})
     for (int rows = 0; rows <= 4; ++rows)
       for (int queries = 0; queries <= 64; ++queries)
-        stores += check(rows, queries, padding);
-  std::printf("650 FP16 tail layouts, %zu exact vector stores, %zu exact output words\n", stores, stores * 8);
+        stores += check(rows, queries, layout);
+  std::printf("975 FP16 tail layouts, %zu exact vector stores, %zu exact output words\n", stores, stores * 8);
 }
