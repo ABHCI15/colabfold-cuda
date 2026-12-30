@@ -127,6 +127,7 @@ triQuadProbeOutK(const __nv_bfloat16* __restrict__ A_lt,
     return;
   }
 
+  bool normOvf = false;
   auto norm128 = [&](float val) -> float {
     float m = val;
     #pragma unroll
@@ -140,7 +141,12 @@ triQuadProbeOutK(const __nv_bfloat16* __restrict__ A_lt,
     for (int off = 16; off > 0; off >>= 1) vv += __shfl_xor_sync(0xffffffffu, vv, off);
     if ((c & 31) == 0) wr[1 * 4 + (c >> 5)] = vv;
     __syncthreads();
-    return d * rsqrtf((wr[4] + wr[5] + wr[6] + wr[7]) * (1.0f / 128.0f) + 1e-5f);
+    const float varSum = wr[4] + wr[5] + wr[6] + wr[7];
+    if (!isfinite(mean) || !isfinite(varSum)) {
+      normOvf = true;
+      return 0.f;
+    }
+    return d * rsqrtf(varSum * (1.0f / 128.0f) + 1e-5f);
   };
 
   const float n1  = norm128(v0);
@@ -149,6 +155,16 @@ triQuadProbeOutK(const __nv_bfloat16* __restrict__ A_lt,
   const float n8  = norm128(v3);
   const float n16 = norm128(v4);
   __syncthreads();  // Separate norm128(v4) reads of wr[4..7] from wr[0..19] reuse below
+  if (normOvf) {
+    if (c == 0) {
+      if (pvOvf) atomicOr(pvOvf, 1u);
+      pixErr[0 * 64 + pix] = INFINITY;
+      pixErr[1 * 64 + pix] = INFINITY;
+      pixErr[2 * 64 + pix] = INFINITY;
+      pixErr[3 * 64 + pix] = INFINITY;
+    }
+    return;
+  }
   float d2  = (n2 - n1) * (n2 - n1);
   float d4  = (n4 - n1) * (n4 - n1);
   float d8  = (n8 - n1) * (n8 - n1);
@@ -271,6 +287,7 @@ triQuadProbeInNormK(const float* __restrict__ scratch,
     return;
   }
 
+  bool normOvf = false;
   auto norm128 = [&](float val) -> float {
     float m = val;
     #pragma unroll
@@ -284,7 +301,12 @@ triQuadProbeInNormK(const float* __restrict__ scratch,
     for (int off = 16; off > 0; off >>= 1) vv += __shfl_xor_sync(0xffffffffu, vv, off);
     if ((c & 31) == 0) wr[4 + (c >> 5)] = vv;
     __syncthreads();
-    return d * rsqrtf((wr[4] + wr[5] + wr[6] + wr[7]) * (1.0f / 128.0f) + 1e-5f);
+    const float varSum = wr[4] + wr[5] + wr[6] + wr[7];
+    if (!isfinite(mean) || !isfinite(varSum)) {
+      normOvf = true;
+      return 0.f;
+    }
+    return d * rsqrtf(varSum * (1.0f / 128.0f) + 1e-5f);
   };
 
   const float n1  = norm128(v0);
@@ -293,6 +315,16 @@ triQuadProbeInNormK(const float* __restrict__ scratch,
   const float n8  = norm128(v3);
   const float n16 = norm128(v4);
   __syncthreads();  // Separate norm128(v4) reads of wr[4..7] from wr[0..19] reuse below
+  if (normOvf) {
+    if (c == 0) {
+      if (pvOvf) atomicOr(pvOvf, 1u);
+      pixErr[0 * 64 + pix] = INFINITY;
+      pixErr[1 * 64 + pix] = INFINITY;
+      pixErr[2 * 64 + pix] = INFINITY;
+      pixErr[3 * 64 + pix] = INFINITY;
+    }
+    return;
+  }
   float d2  = (n2 - n1) * (n2 - n1);
   float d4  = (n4 - n1) * (n4 - n1);
   float d8  = (n8 - n1) * (n8 - n1);
@@ -431,12 +463,34 @@ struct LtCtx {
 };
 
 static thread_local LtCtx g_lt;
+static constexpr size_t MAX_CACHED_PLANS = 64u;
+
+static void destroyPlansOnly() {
+  for (auto& kv : g_lt.plans) {
+    if (kv.second.la) cublasLtMatrixLayoutDestroy(kv.second.la);
+    if (kv.second.lb) cublasLtMatrixLayoutDestroy(kv.second.lb);
+    if (kv.second.lc) cublasLtMatrixLayoutDestroy(kv.second.lc);
+    if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
+  }
+  g_lt.plans.clear();
+}
+
+static void destroyLtCtx() {
+  destroyPlansOnly();
+  if (g_lt.lt) {
+    cublasLtDestroy(g_lt.lt);
+    g_lt.lt = nullptr;
+  }
+  g_lt.dev = -1;
+}
 
 static int pickWantTile(int dev, int np) {
+  const cudaError_t prevErr = cudaPeekAtLastError();
   int major = 0, minor = 0, sms = 0;
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+    if (prevErr == cudaSuccess) (void)cudaGetLastError();
     return 0;
   }
   const int cc = major * 10 + minor;
@@ -451,20 +505,14 @@ static int pickWantTile(int dev, int np) {
 
 static SubPlan& getOrBuildPlan(bool outgoing, int np, int nLive, int S, int C, bool allowCreate) {
   static SubPlan kInvalid{};
+  const cudaError_t prevErr = cudaPeekAtLastError();
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return kInvalid;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (prevErr == cudaSuccess) (void)cudaGetLastError();
+    return kInvalid;
+  }
   if (g_lt.dev != dev) {
-    if (g_lt.lt) {
-      for (auto& kv : g_lt.plans) {
-        if (kv.second.la) cublasLtMatrixLayoutDestroy(kv.second.la);
-        if (kv.second.lb) cublasLtMatrixLayoutDestroy(kv.second.lb);
-        if (kv.second.lc) cublasLtMatrixLayoutDestroy(kv.second.lc);
-        if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
-      }
-      g_lt.plans.clear();
-      cublasLtDestroy(g_lt.lt);
-      g_lt.lt = nullptr;
-    }
+    destroyLtCtx();
     g_lt.dev = dev;
   }
   const auto key = std::make_tuple(outgoing ? 1 : 0, np, nLive, S, C);
@@ -472,6 +520,7 @@ static SubPlan& getOrBuildPlan(bool outgoing, int np, int nLive, int S, int C, b
   if (it != g_lt.plans.end()) return it->second;
   if (!allowCreate) return kInvalid;
 
+  if (g_lt.plans.size() >= MAX_CACHED_PLANS) destroyPlansOnly();
   if (!g_lt.lt && cublasLtCreate(&g_lt.lt) != CUBLAS_STATUS_SUCCESS) return kInvalid;
 
   SubPlan p{};
@@ -591,8 +640,12 @@ static bool probeReadyDev(int dev) {
 }  // namespace
 
 bool ready() {
+  const cudaError_t prevErr = cudaPeekAtLastError();
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (prevErr == cudaSuccess) (void)cudaGetLastError();
+    return false;
+  }
   return probeReadyDev(dev);
 }
 
@@ -637,6 +690,11 @@ void endFold() {
   std::memset(ST.slots, 0, sizeof(ST.slots));
 }
 
+void forget() {
+  endFold();
+  destroyLtCtx();
+}
+
 bool tryRun(cudaStream_t stream, bool outgoing, int np, size_t cs, int C, float alpha,
             const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
             unsigned char* workBuf, size_t workBytes, unsigned* pvOvf) {
@@ -676,9 +734,11 @@ bool tryRun(cudaStream_t stream, bool outgoing, int np, size_t cs, int C, float 
       triQuadProbeInAccumK<<<dim3(32, 4), 128, 0, stream>>>(A_lt, B_lt, dPrbScr, np, nLive);
       triQuadProbeInNormK<<<64, 128, 5u * 4u * sizeof(float), stream>>>(dPrbScr, dPixErr, pvOvf);
     }
+    if (cudaGetLastError() != cudaSuccess) return false;
     float hPix[4 * 64];
     if (cudaMemcpyAsync(hPix, dPixErr, sizeof(hPix), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) {
+      (void)cudaGetLastError();
       return false;
     }
 
@@ -744,7 +804,7 @@ bool tryRun(cudaStream_t stream, bool outgoing, int np, size_t cs, int C, float 
       packOutBothExactK<16><<<(unsigned)((tot + 255u) / 256u), 256, 0, stream>>>(
           A_lt, B_lt, dPackA, dPackB, np, nLive, C, sp.kExact, sp.ksPad);
     }
-    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    if (cudaGetLastError() != cudaSuccess) return false;
     return cublasLtMatmul(g_lt.lt, sp.op, &alpha, dPackA, sp.la, dPackB, sp.lb,
                           &zero, out, sp.lc, out, sp.lc, &sp.algo, nullptr, 0, stream) == CUBLAS_STATUS_SUCCESS;
   } else {
@@ -763,6 +823,7 @@ bool ready() { return false; }
 void beginFold(int, int, int, bool) {}
 void beginPass(int, int) {}
 void endFold() {}
+void forget() {}
 bool tryRun(cudaStream_t, bool, int, size_t, int, float,
             const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
             unsigned char*, size_t, unsigned*) { return false; }

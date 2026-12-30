@@ -68,6 +68,7 @@ struct State {
 };
 
 inline LF_TLS State ST{};
+inline LF_TLS bool modelOn = false;
 
 inline bool eligible(int cc, int nLive, int np, size_t cs, int C) {
   return cc >= 80 && C == 128 && nLive >= LF_TRI_QUAD_MIN_N && np >= nLive &&
@@ -91,6 +92,7 @@ bool ready();
 void beginFold(int nLive, int np, int C, bool enable);
 void beginPass(int pass, int lastPass);
 void endFold();
+void forget();
 
 // Attempts self-certifying strided-k contraction for triContractBf16.
 // Returns true if executed (stride > 1), false to fall back cleanly to stock dense cublasLtMatmul.
