@@ -11,6 +11,9 @@
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
 #endif
+#ifndef LF_RF3_SEER16_COL
+#define LF_RF3_SEER16_COL 0
+#endif
 
 struct FuseGin {
   bool want = false, done = false, swapBias = false, k8 = false, q8 = false, q16Pre = false;
@@ -3242,7 +3245,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #if LF_FL16_SP_SEER != 0
   else if (!gg3wg && ggK136_2 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 &&
            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && p.tt && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
-           n >= LF_FL16_SEER_MIN_N && n <= seer::MAX_N16 && !k8 && !q8 && ggFold && ggHacc && !biased &&
+           n >= LF_FL16_SEER_MIN_N && n <= seer::MAX_N16 && !k8 && !q8 && ggFold && ggHacc && (!biased || LF_RF3_SEER16_COL) &&
            (LF_FL16_SEER_BYTES != 0 || (!go.gatherE8 && !p.q16b))) {
     auto& sm = seer::metaDev16();
     p.seerQ = sm.qMean;
