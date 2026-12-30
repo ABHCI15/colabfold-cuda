@@ -569,11 +569,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-  if (haveWeights && fast) trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) gridwa::prepareModel();
@@ -662,11 +662,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
     if (fast) tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-    if (fast) trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
     if (fast) ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    if (fast) trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     if (fast) gridwa::prepareModel();
@@ -764,11 +764,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
     tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-    trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
     ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
