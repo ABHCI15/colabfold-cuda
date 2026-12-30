@@ -2615,6 +2615,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
     if (mc + 1 < mChunks) issueTr32(st ^ 1);
     const uint32_t stBase = sb + (uint32_t)st * (uint32_t)STAGE;
     auto swg = [&](float u, float v) { return u * sigmH(u) * v; };
+#if LF_GOUTTRANS_H16_SM86
+    [[maybe_unused]] uint32_t acch[NT][2] = {};      // (H16 & 4: this 32-row chunk of transition 2 in f16, then into acc)
+#endif
 #pragma unroll 1
     for (int sub = 0; sub < 2; ++sub) {
       const uint32_t aBase = stBase + (uint32_t)(sub * 8192);
@@ -2689,10 +2692,27 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
                        : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3])
                        : "r"(w2Base + offN) : "memory");
         }
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 4) != 0) {
+          gtMmaH(acch[et],     hh, f[cur][0], f[cur][1]);
+          gtMmaH(acch[et + 1], hh, f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(acc[et],     hh, f[cur][0], f[cur][1]);
         mma16816(acc[et + 1], hh, f[cur][2], f[cur][3]);
       }
     }
+#if LF_GOUTTRANS_H16_SM86
+    if constexpr ((H16 & 4) != 0) {
+#pragma unroll
+      for (int et = 0; et < NT; ++et) {
+        float c[4];
+        h16Bad |= gtToF32(acch[et], c);
+        acc[et][0] += c[0]; acc[et][1] += c[1]; acc[et][2] += c[2]; acc[et][3] += c[3];
+      }
+    }
+#endif
   }
 
   int eTid;
