@@ -41,7 +41,8 @@ struct PackedW {
 
 // Runtime probe: validates sm_120a/121a SASS via 32-thread launch-bound probe, resolves TMA encoder,
 // raises dynamic SMEM & sets MaxShared carveout. Safe on plain compute_120 PTX / non-Blackwell GPUs.
-bool ready();
+// When capturing=true, returns cached probe state only and declines if unprimed.
+bool ready(bool capturing = false);
 
 // Packs [ap, ag, bp, bg, gl] FP32 weights + optional raw LN (g, b) into MXFP8 + TMA map on `stream`.
 // Non-finite elements poison UE8M0 scale with 0xFF (NaN) instead of exiting.

@@ -154,11 +154,11 @@ __device__ __forceinline__ uint32_t e4x2(float a, float b) {
 }
 __device__ __forceinline__ uint32_t ldCsU32(const uint32_t* p) {
   uint32_t v;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 __device__ __forceinline__ void stCsU4(uint4* p, uint4 v) {
-  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 __device__ __forceinline__ void swapBit8(uint16_t (&x)[8], int bitMask, int xorLane, int lane) {
   const bool hi = (lane & xorLane) != 0;
@@ -548,8 +548,9 @@ triIn8_12K(const __grid_constant__ CUtensorMap tmW,
 #endif
 }
 
-bool ready() {
+bool ready(bool capturing) {
 #if !TI8_12_TOOLKIT
+  (void)capturing;
   return false;
 #else
   static thread_local int st[64];
@@ -560,6 +561,7 @@ bool ready() {
   if (devErr != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (dev < 0 || dev >= 64) return false;
   if (st[dev] >= 0) return st[dev] == 1;
+  if (capturing) return false;
   int maj = 0, minr = 0, maxSmem = 0;
   if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
@@ -571,10 +573,14 @@ bool ready() {
   const int cc = maj * 10 + minr;
   if ((cc != 120 && cc != 121) || (size_t)maxSmem < SMEM_BYTES) { st[dev] = 0; return false; }
   cudaFuncAttributes pa{};
-  if (cudaFuncGetAttributes(&pa, triin8ProbeK) != cudaSuccess ||
-      pa.maxThreadsPerBlock != 32 || pa.sharedSizeBytes < 2048 || pa.numRegs <= 4 ||
-      pa.ptxVersion != cc || pa.binaryVersion != cc) {
+  const cudaError_t paErr = cudaFuncGetAttributes(&pa, triin8ProbeK);
+  if (paErr != cudaSuccess) {
     (void)cudaGetLastError();
+    st[dev] = 0;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 || pa.sharedSizeBytes < 2048 || pa.numRegs <= 4 ||
+      pa.ptxVersion != cc || pa.binaryVersion != cc) {
     st[dev] = 0;
     return false;
   }
@@ -582,13 +588,18 @@ bool ready() {
   auto prep = [&](auto k) {
     cudaFuncAttributes ka{};
     int per = 0;
-    if (cudaFuncGetAttributes(&ka, k) != cudaSuccess || ka.numRegs <= 4 || ka.binaryVersion != cc) return false;
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BYTES) != cudaSuccess) return false;
-    if (cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) return false;
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 384, SMEM_BYTES) == cudaSuccess && per >= 1;
+    cudaError_t err = cudaFuncGetAttributes(&ka, k);
+    if (err != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (ka.numRegs <= 4 || ka.binaryVersion != cc) return false;
+    err = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_BYTES);
+    if (err != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    err = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (err != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 384, SMEM_BYTES);
+    if (err != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    return per >= 1;
   };
   if (!prep(triIn8_12K<false>) || !prep(triIn8_12K<true>)) {
-    (void)cudaGetLastError();
     st[dev] = 0;
     return false;
   }
@@ -601,12 +612,16 @@ bool packWeights(const float* ap, const float* ag, const float* bp, const float*
                  const float* lnW, const float* lnB, bool raw,
                  uint8_t* w8, uint16_t* sfW, PackedW& out, cudaStream_t stream) {
   (void)lnB; (void)raw;
-  if (!ap || !ag || !bp || !bg || !gl || !w8 || !sfW || !ready()) return false;
+  if (!ap || !ag || !bp || !bg || !gl || !w8 || !sfW || !ready(false)) return false;
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   const int total = W_ROWS * NK64;
   // Pass raw=0 because lnW is applied with centering in the prologue of triIn8_12K<true>
   packTriIn8K<<<(total + 255) / 256, 256, 0, stream>>>(ap, ag, bp, bg, gl, lnW, 0, w8, sfW);
   if (cudaPeekAtLastError() != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (!encode2D64B(&out.tmW, w8, C_DIM, W_ROWS, (uint32_t)BN)) return false;
+  if (!encode2D64B(&out.tmW, w8, C_DIM, W_ROWS, (uint32_t)BN)) {
+    if (cudaStreamSynchronize(stream) != cudaSuccess) (void)cudaGetLastError();
+    return false;
+  }
   out.w8 = w8;
   out.sfW = sfW;
   return true;
@@ -616,7 +631,8 @@ bool launch(const half* X, const float* mask, const PackedW& pw,
             half* a, half* b, half* t2,
             size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
             unsigned gn, unsigned gnp, cudaStream_t stream) {
-  if (!X || !a || !b || !t2 || pp < MIN_PAIRS || (stats && !lnW) || !ready()) return false;
+  if (!X || !a || !b || !t2 || pp < MIN_PAIRS || (stats && !lnW) || !ready(true)) return false;
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   const unsigned grid = (unsigned)((pp + (size_t)BM - 1u) / (size_t)BM);
   if (stats) {
     triIn8_12K<true><<<grid, 384, SMEM_BYTES, stream>>>(
@@ -625,7 +641,8 @@ bool launch(const half* X, const float* mask, const PackedW& pw,
     triIn8_12K<false><<<grid, 384, SMEM_BYTES, stream>>>(
         pw.tmW, X, mask, pw.sfW, a, b, t2, pp, cs, nullptr, nullptr, nullptr, gn, gnp);
   }
-  return cudaPeekAtLastError() == cudaSuccess;
+  if (cudaPeekAtLastError() != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  return true;
 }
 
 }  // namespace triin8_12
