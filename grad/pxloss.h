@@ -170,6 +170,14 @@ struct Of3FrameBasis {
     return B;
   }
 
+  inline bool isFinite() const noexcept {
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(e1[p]) || !std::isfinite(e2[p]) || !std::isfinite(e3[p]) || !std::isfinite(o[p]))
+        return false;
+    }
+    return true;
+  }
+
   inline void apply(const double* pt, double out[3]) const noexcept {
     const double d0 = pt[0] - o[0], d1 = pt[1] - o[1], d2 = pt[2] - o[2];
     out[0] = e1[0] * d0 + e1[1] * d1 + e1[2] * d2;
@@ -1071,20 +1079,31 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
 
   // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   std::vector<int> fiIdx, tjIdx;
+  std::vector<detail::Of3FrameBasis> bpList, btList;
   fiIdx.reserve((size_t)n);
   tjIdx.reserve((size_t)n);
+  bpList.reserve((size_t)n);
+  btList.reserve((size_t)n);
+  bool extremeCoords = false;
   for (int t = 0; t < n; ++t) {
     if ((size_t)t < F.has.size() && (size_t)t < F.f.size() && F.has[t] &&
         usable(F.f[t][0]) && usable(F.f[t][1]) && usable(F.f[t][2])) {
-      fiIdx.push_back(t);
+      const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)t]);
+      const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)t]);
+      if (bp.isFinite() && bt.isFinite()) {
+        for (int q = 0; q < 3; ++q) {
+          if (std::fabs(bp.o[q]) > 1e150 || std::fabs(bt.o[q]) > 1e150) extremeCoords = true;
+        }
+        fiIdx.push_back(t);
+        bpList.push_back(bp);
+        btList.push_back(bt);
+      }
     }
     if ((size_t)t < F.centre.size() && usable(F.centre[t])) {
       tjIdx.push_back(t);
     }
   }
   const size_t Mi = fiIdx.size(), Mj = tjIdx.size();
-  const double cnt = (double)Mi * (double)Mj;
-  const double den = 1e-6 + cnt;
   if (Mi == 0 || Mj == 0) return 0.0;
 
   std::vector<double> bound2((size_t)K + 1u);
@@ -1094,10 +1113,31 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   for (size_t v = 0; v < Mj; ++v) {
     const size_t c = (size_t)F.centre[(size_t)tjIdx[v]] * 3;
     for (int q = 0; q < 3; ++q) {
-      tXp[v * 3 + (size_t)q] = x[c + (size_t)q];
-      tXt[v * 3 + (size_t)q] = xt[c + (size_t)q];
+      const double xp = x[c + (size_t)q];
+      const double xq = xt[c + (size_t)q];
+      tXp[v * 3 + (size_t)q] = xp;
+      tXt[v * 3 + (size_t)q] = xq;
+      if (std::fabs(xp) > 1e150 || std::fabs(xq) > 1e150) extremeCoords = true;
     }
   }
+
+  size_t validPairs = Mi * Mj;
+  if (extremeCoords) {
+    validPairs = 0;
+    for (size_t u = 0; u < Mi; ++u) {
+      const auto& bp = bpList[u];
+      const auto& bt = btList[u];
+      for (size_t v = 0; v < Mj; ++v) {
+        double a[3], b[3];
+        bp.apply(&tXp[v * 3], a);
+        bt.apply(&tXt[v * 3], b);
+        const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+        if (!std::isnan(e2)) ++validPairs;
+      }
+    }
+    if (validPairs == 0) return 0.0;
+  }
+  const double den = 1e-6 + (double)validPairs;
 
   const double sc = scale / den;
   const double invStep = (double)K / 32.0;
@@ -1105,9 +1145,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   const double* const b2p = bound2.data();
   auto evalRow = [&](size_t u, double* ceRow, double* sumPtr) {
     const int i = fiIdx[u];
-    // Hoist frame i's orthonormal basis out of the inner j loop (exact IEEE-754 operations of of3::inFrame).
-    const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)i]);
-    const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)i]);
+    const auto& bp = bpList[u];
+    const auto& bt = btList[u];
     const size_t rowBase = (size_t)i * (size_t)n;
     for (size_t v = 0; v < Mj; ++v) {
       const int j = tjIdx[v];
@@ -1115,8 +1154,12 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
       bp.apply(&tXp[v * 3], a);
       bt.apply(&tXt[v * 3], b);
       const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+      if (std::isnan(e2)) {
+        if (ceRow) ceRow[v] = 0.0;
+        continue;
+      }
       int bin;
-      if (std::isnan(e2) || e2 <= b1) {
+      if (e2 <= b1) {
         bin = 0;
       } else if (e2 > bLast) {
         bin = K - 1;
