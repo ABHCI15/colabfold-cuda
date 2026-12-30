@@ -765,6 +765,9 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
+#if LF_FL16_SEER_GROUPS
+  __shared__ uint64_t picked[MAX_TILES16];
+#endif
   for (int qt = warp; qt < tiles; qt += 8) {
     uint64_t m = 0ull;
     if (denseGroup || kWant >= tiles) {
@@ -797,10 +800,42 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
       m = (m | chainFloor) & fullM;
       if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
     }
+#if LF_FL16_SEER_GROUPS
+    if (lane == 0) picked[qt] = m;
+#else
     if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+#endif
   }
+#if LF_FL16_SEER_GROUPS
+  // The row pin is shared across every query in this group. Storing it
+  // on both halves of a PAIR8 also handles a chunk spanning a boundary.
+  __syncthreads();
+  using Groups = fl90::Wide16Groups;
+  if (tid <= Groups::PAIR) {
+    const int q = Groups::start(tiles, tid);
+    const int width = tid == Groups::PAIR ? 2 : (tid >= Groups::TRIP ? 3 : 4);
+    if (q >= 0 && q + width <= tiles) {
+      uint64_t m = picked[q] | picked[q + 1];
+      if (width >= 3) m |= picked[q + 2];
+      if (width == 4) m |= picked[q + 3];
+      if (spDiag & 2u) {
+        const int first = (chunkRow0 + r0) >> 6, last = (chunkRow0 + rEnd - 1) >> 6;
+        m |= (1ull << first) | (1ull << last);
+        if (spDiag & 8u) {
+          if (first > 0) m |= 1ull << (first - 1);
+          if (last + 1 < tiles) m |= 1ull << (last + 1);
+        }
+      }
+      itemMask[maskBase + tid] = m;
+    }
+  }
+#endif
   if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+#if LF_FL16_SEER_GROUPS
+    spBuf[0] = Groups::TAG;
+#else
     spBuf[0] = 3u;
+#endif
     spBuf[1] = spDiag;
     spBuf[2] = (uint32_t)tiles;
     spBuf[3] = (uint32_t)heads;

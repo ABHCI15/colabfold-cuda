@@ -22,6 +22,26 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 
 namespace fl90 {
 
+#ifndef LF_FL16_SEER_GROUPS
+#define LF_FL16_SEER_GROUPS 0
+#endif
+#if LF_FL16_SEER_WIDE && LF_FL16_SEER_GROUPS
+// D32 gated selector only. Keep the same 64-word stride. One warp writes
+// all possible query groups once, before the host chooses the launch shape.
+// Quads always start at 4*i. Triples start 3, 5, 6, 9 or 12 tiles from
+// the end (including SplitTail). PAIR8 uses the last two on two row groups.
+struct Wide16Groups {
+  static constexpr unsigned TAG = 4;
+  static constexpr int TRIP = 16, PAIR = TRIP + 10;
+  __device__ static __forceinline__ int index(int tiles, int q, bool trip, bool pair) {
+    return pair ? PAIR : (trip ? TRIP + tiles - 3 - q : (q >> 2));
+  }
+  __device__ static __forceinline__ int start(int tiles, int i) {
+    return i == PAIR ? tiles - 2 : (i >= TRIP ? tiles - 3 - (i - TRIP) : 4 * i);
+  }
+};
+#endif
+
 // 0 and 1 build only E4M3 or E5M2. In mode 2 the host selects by model. E5M2 bypasses LF_FL8_4X4_TAILS.
 #ifndef LF_FL8_PV8_E5
 #define LF_FL8_PV8_E5 2
