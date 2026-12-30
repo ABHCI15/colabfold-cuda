@@ -324,7 +324,7 @@ class Module:
             k = self.items[i][0]
             if k in 'AM': continue                                      # written out where they are named
             j += 1                                                      # (the place among the items that are hashed)
-            if i == self.used_i: h.update(b'U\0' + b', '.join(ue) + b'\0')
+            if i == self.used_i: h.update(b'U\0' + b', '.join(ue) + b'\0' + (self.utail if ue else b'') + b'\0')
             elif i == annot:
                 c = b', '.join(b'!{' + self.mdx(n) + b'}' for n in ka)
                 if b'\x01' in c: dn.extend((j, q, n) for q, n in enumerate(P_DN.findall(c))); c = P_DN.sub(b'', c)
