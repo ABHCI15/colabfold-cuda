@@ -162,6 +162,44 @@ def rope_meta(cfg):
                                              cfg["max_position_embeddings"])) if kind == "llama3" else 0.0}
 
 
+def write_export(out_dir, entries, meta):
+    os.makedirs(out_dir, exist_ok=True)
+    lines, total = [], 0
+    bin_path = os.path.join(out_dir, "model.bin")
+    idx_path = os.path.join(out_dir, "model.idx")
+    bin_part = bin_path + ".part"
+    idx_part = idx_path + ".part"
+    try:
+        with open(bin_part, "wb") as f:
+            for name, arr in entries:
+                arr = np.ascontiguousarray(arr, dtype="<f4")
+                if not np.isfinite(arr).all():
+                    raise ValueError("non-finite values in %s" % name)
+                lines.append("t %s %d %d" % (name, f.tell() // 4, arr.size))
+                for k, dim in enumerate(arr.shape):
+                    lines.append("m %s#%d %d" % (name, k, dim))
+                lines.append("m %s#r %d" % (name, arr.ndim))
+                f.write(arr.tobytes())
+                total += arr.size
+            size = f.tell()
+        for k, x in meta.items():
+            if isinstance(x, float) and not np.isfinite(x):
+                raise ValueError("non-finite metadata value for %s" % k)
+        lines += ["m meta/%s %r" % (k, x) for k, x in meta.items()]
+        with open(idx_part, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(bin_part, bin_path)
+        os.replace(idx_part, idx_path)
+    except BaseException:
+        for part in (bin_part, idx_part):
+            try:
+                os.unlink(part)
+            except FileNotFoundError:
+                pass
+        raise
+    return total, size
+
+
 def main(argv=None):
     out_dir, src, nickname = parse_args(argv)
     prefix = "checkpoints/%s/hf" % nickname
@@ -179,10 +217,10 @@ def main(argv=None):
     HD, HQ, HKV = cfg["head_dim"], cfg["num_attention_heads"], cfg["num_key_value_heads"]
 
     def t(name):      # torch [out][in] -> [in][out], the layout ef2's gemm reads
-        return np.ascontiguousarray(T[name].T, dtype=np.float32)
+        return np.ascontiguousarray(T[name].T, dtype="<f4")
 
     def v(name):
-        return np.ascontiguousarray(T[name], dtype=np.float32)
+        return np.ascontiguousarray(T[name], dtype="<f4")
 
     entries = [("f/mfold/embed", v("model.embed_tokens.weight")),
                ("f/mfold/finalNorm", v("model.norm.weight")),
@@ -209,24 +247,7 @@ def main(argv=None):
     meta.update(rope_meta(cfg))
     meta.update(token_ids(path))
 
-    os.makedirs(out_dir, exist_ok=True)
-    lines, total = [], 0
-    bin_path = os.path.join(out_dir, "model.bin")
-    idx_path = os.path.join(out_dir, "model.idx")
-    with open(bin_path + ".part", "wb") as f:
-        for name, arr in entries:
-            lines.append("t %s %d %d" % (name, f.tell() // 4, arr.size))
-            for k, dim in enumerate(arr.shape):
-                lines.append("m %s#%d %d" % (name, k, dim))
-            lines.append("m %s#r %d" % (name, arr.ndim))
-            f.write(arr.tobytes())
-            total += arr.size
-        size = f.tell()
-    os.replace(bin_path + ".part", bin_path)
-    lines += ["m meta/%s %r" % (k, x) for k, x in meta.items()]
-    with open(idx_path + ".part", "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(idx_path + ".part", idx_path)
+    total, size = write_export(out_dir, entries, meta)
     print("wrote %s: %d tensors, %.3f G parameters, %.2f GB"
           % (out_dir, len(entries), total / 1e9, size / 1e9))
 
