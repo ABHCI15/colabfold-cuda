@@ -27,13 +27,17 @@ struct HostCellGrid {
     h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
     return h;
   }
-  static bool isGridable(double x, double y, double z) {
-    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
-           std::fabs(x) < LIMIT && std::fabs(y) < LIMIT && std::fabs(z) < LIMIT;
+  static bool isGridable(double x, double y, double z, double inv) {
+    constexpr double kMaxScaled = 4.5e18;  // safely below INT64_MAX so cx0 +/- 1 cannot overflow
+    return inv > 0.0 && std::isfinite(inv) &&
+           std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+           std::fabs(x) < LIMIT && std::fabs(y) < LIMIT && std::fabs(z) < LIMIT &&
+           std::fabs(x) * inv < kMaxScaled && std::fabs(y) * inv < kMaxScaled && std::fabs(z) * inv < kMaxScaled;
   }
   template <class PosFn>
   void build(size_t count, double cellSize, PosFn&& posFn) {
-    invCs = 1.0 / cellSize;
+    invCs = (std::isfinite(cellSize) && cellSize > 0.0) ? (1.0 / cellSize) : 0.0;
+    if (!std::isfinite(invCs)) invCs = 0.0;
     table.clear(); items.clear(); extreme.clear(); mask = 0;
     if (count == 0) return;
     struct Rec { int64_t cx, cy, cz; int idx; };
@@ -42,7 +46,7 @@ struct HostCellGrid {
     for (size_t i = 0; i < count; ++i) {
       double x = 0, y = 0, z = 0;
       const int idx = posFn(i, x, y, z);
-      if (!isGridable(x, y, z)) { extreme.push_back(idx); continue; }
+      if (!isGridable(x, y, z, invCs)) { extreme.push_back(idx); continue; }
       recs.push_back({(int64_t)std::floor(x * invCs), (int64_t)std::floor(y * invCs),
                       (int64_t)std::floor(z * invCs), idx});
     }
@@ -76,7 +80,7 @@ struct HostCellGrid {
   }
   template <class Fn>
   bool anyNeighbor(double x, double y, double z, Fn&& pred) const {
-    if (!isGridable(x, y, z)) {
+    if (!isGridable(x, y, z, invCs)) {
       for (int idx : items) if (pred(idx)) return true;
       for (int idx : extreme) if (pred(idx)) return true;
       return false;

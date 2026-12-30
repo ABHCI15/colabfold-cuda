@@ -91,5 +91,21 @@ int main() {
                                         "short L.lddtRep must throw");
   }
   std::printf("PASS chainCrop ligand proximity & per-token bounds\n");
+
+  // 2. HostCellGrid tiny/non-positive cellSize (float-to-int64 overflow UB guard)
+  {
+    for (double cs : {1e-12, 0.0, -5.0, (double)NAN, (double)INFINITY}) {
+      grad::HostCellGrid g;
+      g.build(2, cs, [](size_t i, double& x, double& y, double& z) {
+        x = (i == 0) ? 1e8 : 1e8 + 1.0;
+        y = 0.0;
+        z = 0.0;
+        return (int)i;
+      });
+      const bool hit = g.anyNeighbor(1e8, 0.0, 0.0, [](int idx) { return idx == 1; });
+      require(hit, "HostCellGrid fallback to extreme must still find exact neighbor without UB");
+    }
+  }
+  std::printf("PASS HostCellGrid float-to-int64 overflow guard\n");
   return 0;
 }
