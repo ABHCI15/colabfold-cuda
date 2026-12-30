@@ -1,12 +1,22 @@
 // mpfa12.h - GeForce RTX 50-series (sm_120a) producer-fused NVFP4 QK4 + MXFP8 PV8
 // (2t+8u+x zero-shuffle Vt8, RR=2, BQ2=128, BK=32, 3-stage pipeline) pair-grid attention
-// for IntelliFold-2 (C=512, H=8, D=64, --approx=2). Default-OFF (0), zero getenv calls.
+// for IntelliFold-2 (C=512, H=8, D=64, --approx=2). Requires the MXFP8 grid input producer.
 #pragma once
+// Read the grid switch here so both the standalone consumer and the producer see it first.
+#ifndef LF_MXFP8_GRID_SM12
+#define LF_MXFP8_GRID_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
+#endif
 #ifndef LF_MPFA12_SM12
 #define LF_MPFA12_SM12 1
 #endif
 #if LF_MPFA12_SM12 < 0 || LF_MPFA12_SM12 > 1
 #error "LF_MPFA12_SM12 must be 0 or 1"
+#endif
+
+// Without mx8grid12_tu.cu's producer there is no MPFA entry point to call.
+#if LF_MPFA12_SM12 && !LF_MXFP8_GRID_SM12
+#undef LF_MPFA12_SM12
+#define LF_MPFA12_SM12 0
 #endif
 
 #ifndef LF_MPFA12_RR3_SM12

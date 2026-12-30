@@ -6382,6 +6382,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   bool mx8PairIn = false;
 #if LF_MXFP8_GRID_BIAS_SM12
   bool mx8FuseBias = false;
+#elif LF_MPFA12_SM12
+  constexpr bool mx8FuseBias = false;  // MPFA can still use the separately prepared bias.
 #endif
   if constexpr (std::is_same_v<T, half>) {
     mx8PairIn = !rawBias && !gFused && !anyFused80 && !gridWaFull && !mg::splitting(pair) && !GRID_JOIN.want &&
@@ -7147,7 +7149,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               releaseScratchStream({ "mpfa." });
               mpfaBuf = {};
               if (!qkvgOut && retryChunkedFromMpfa()) return;
+#if LF_MXFP8_GRID_BIAS_SM12
               if (mpfaFuseBias) { emitFallbackBias(); mpfaFuseBias = false; }
+#endif
               if (!qkvgOut) qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);
             }
           }
