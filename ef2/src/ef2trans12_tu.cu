@@ -971,7 +971,8 @@ bool ready(bool sm89) {
 bool packWeights(const half* dW1, const half* dW2, int I,
                  uint8_t* w1Dst, uint8_t* w2Dst,
                  PackedW& out, unsigned* dOvf, cudaStream_t packStream,
-                 uint32_t* dTmp3, bool sm89) {
+                 uint32_t* dTmp3, bool sm89, bool* outNonFinite) {
+  if (outNonFinite) *outNonFinite = false;
 #if !LF_EF2_TRANS89
   if (sm89) return false;
 #endif
@@ -1001,6 +1002,7 @@ bool packWeights(const half* dW1, const half* dW2, int I,
     return false;
   }
   if (hTmp[2] != 0) {
+    if (outNonFinite) *outNonFinite = true;
     if (dOvf) {
       const unsigned one = 1u;
       (void)cudaMemcpyAsync(dOvf, &one, 4, cudaMemcpyHostToDevice, packStream);
@@ -1011,7 +1013,15 @@ bool packWeights(const half* dW1, const half* dW2, int I,
   float m1 = 0.f, m2 = 0.f;
   memcpy(&m1, &hTmp[0], 4);
   memcpy(&m2, &hTmp[1], 4);
-  if (!std::isfinite(m1) || !std::isfinite(m2)) return false;
+  if (!std::isfinite(m1) || !std::isfinite(m2)) {
+    if (outNonFinite) *outNonFinite = true;
+    if (dOvf) {
+      const unsigned one = 1u;
+      (void)cudaMemcpyAsync(dOvf, &one, 4, cudaMemcpyHostToDevice, packStream);
+      (void)cudaStreamSynchronize(packStream);
+    }
+    return false;
+  }
   const float sc1 = m1 > 0.f ? 448.f / m1 : 1.f;
   const float sc2 = m2 > 0.f ? 448.f / m2 : 1.f;
   packW1_E8K<<<(unsigned)(((size_t)nch * 128 * C_WIDTH + 255) / 256), 256, 0, packStream>>>(dW1, w1Dst, I, sc1);

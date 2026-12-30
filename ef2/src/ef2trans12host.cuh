@@ -97,7 +97,7 @@ inline bool overflowed() {
 }
 
 inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf, bool sm89) {
-  struct CacheEntry { PackedW pw; bool ok = false; };
+  struct CacheEntry { PackedW pw; bool ok = false; bool nonFinite = false; };
   static LF_TLS std::map<std::string, CacheEntry> cache;
   static LF_TLS uint32_t* dTmp3 = nullptr;
   static LF_TLS bool hooked = false;
@@ -113,7 +113,21 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
     hooked = true;
   }
   auto it = cache.find(Tn);
-  if (it != cache.end()) return (it->second.ok && it->second.pw.I == I && it->second.pw.sm89 == sm89) ? &it->second.pw : nullptr;
+  if (it != cache.end()) {
+    const CacheEntry& ce = it->second;
+    if (ce.pw.I == I && ce.pw.sm89 == sm89) {
+      if (ce.ok) return &ce.pw;
+      if (ce.nonFinite) {
+        if (capturingNow()) return nullptr;
+        OVF_USED = true;
+        if (ovf) {
+          static const unsigned one = 1u;
+          CK(cudaMemcpyAsync(ovf, &one, sizeof(one), cudaMemcpyHostToDevice, STREAM));
+        }
+      }
+    }
+    return nullptr;
+  }
   if (capturingNow()) return nullptr;
 
   const half* dW1 = Fh(Tn + "transition1");
@@ -136,18 +150,24 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
 
   PackedW pw{};
   bool ok = false;
+  bool nonFinite = false;
   {
     CaptureRelaxed scope;
-    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89);
+    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89, &nonFinite);
   }
   if (!ok) {
-    OVF_USED = true;  // preserve sticky overflow report if packWeights tripped *ovf
     CK(lfFree(w1Dst));
     CK(lfFree(w2Dst));
-    cache[Tn] = CacheEntry{PackedW{}, false};
+    if (nonFinite) {
+      OVF_USED = true;  // preserve sticky overflow report when packWeights flagged non-finite weights
+      PackedW key{};
+      key.I = I;
+      key.sm89 = sm89;
+      cache[Tn] = CacheEntry{key, false, true};
+    }
     return nullptr;
   }
-  cache[Tn] = CacheEntry{pw, true};
+  cache[Tn] = CacheEntry{pw, true, false};
   return &cache[Tn].pw;
 }
 
