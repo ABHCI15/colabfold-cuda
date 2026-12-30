@@ -88,6 +88,37 @@ void check(int n) {
     }
   }
 }
+
+template<class Word>
+void checkFloor(unsigned tag) {
+  Table<Word> table{};
+  table.header[0] = tag;
+  table.header[3] = heads;
+  const Params p{table.header, 1};
+  for (int tiles : {1, 2, 3, 6, 31, 32, 33, 63, 64}) {
+    if (tiles > int(8 * sizeof(Word))) continue;
+    table.header[2] = tiles;
+    const uint64_t live = tiles == 64 ? ~uint64_t{0} : bit(tiles) - 1;
+    const uint64_t floor = 7u & live, last = bit(tiles - 1);
+    auto checkWord = [&](uint64_t selected, uint64_t wanted) {
+      // Nonlive bits must neither reach the result nor count toward the minimum.
+      const Word dirty = static_cast<Word>(selected | ~live);
+      for (int i = 0; i < 4; ++i) table.words[0][0][i] = dirty;
+      const auto got = read<0>(p, tiles, 0, 0, 0, false, false);
+      if (got != wanted) std::fprintf(stderr, "floor tag=%u tiles=%d selected=%llx\n",
+                                      tag, tiles, static_cast<unsigned long long>(selected));
+      expect(got, wanted, tiles * 64, 0, 0, 0);
+    };
+    checkWord(0, floor);
+    checkWord(last, last | floor);
+    if (tiles >= 6) {
+      checkWord(bit(3) | last, bit(3) | last | floor);
+      // Exactly three selected keys must survive without adding any low keys.
+      const uint64_t three = bit(3) | bit(4) | last;
+      checkWord(three, three);
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -98,4 +129,9 @@ int main() {
   check<uint64_t, 2>(3872);
   check<uint64_t, 1>(3968);
   std::printf("PASS Hopper8 PAIR8 mask unions (%d checks)\n", checks);
+  const int unionChecks = checks;
+  checkFloor<uint32_t>(2);
+  checkFloor<uint64_t>(3);
+  checkFloor<uint64_t>(JointGroups::TAG);
+  std::printf("PASS Hopper8 live mask floor (%d checks)\n", checks - unionChecks);
 }
