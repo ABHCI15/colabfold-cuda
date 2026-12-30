@@ -49,7 +49,9 @@
 #endif
 // LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K (grid column output + pair transition; both the plain form and the
 // trans-heads form NH=16, whose own heads product stays f32) on sm_86 only, under
-// --approx=2, where the f16-sum mma runs at twice the f32-sum rate. A bit per product, so each can be timed alone:
+// --approx=2 and transition width I = 512 (the shape measured), where the f16-sum mma runs at twice the f32-sum rate (GeForce
+// Ampere; GA100 has no such split). Cards and graph safety: pairfuse80::goutTransH16Wanted, pairtrack.cuh. A bit per product,
+// so each can be timed alone (mask 6, both transition products, is the proposed form):
 //   1 the grid output (gathered x Wout, K = 128)    2 transition 1 (LN(z) x W1, K = 128, both SwiGLU halves)
 //   4 transition 2 (SwiGLU x W2, K = I: one f16 sum over all of K, widened to f32 for the residual add)
 // A non-finite 16-bit sum raises fl90's pvOvf flag and the fold runs again on the original kernel (PV_HACC_OFF).
@@ -2974,9 +2976,6 @@ struct FuseTransState {
   const half* Wh = nullptr;
   float* hOut = nullptr;
   bool keep16 = false;       // (skip the INT8 variant only, preserving the 16-bit fusion and its logits)
-#if LF_GOUTTRANS_H16_SM86
-  unsigned* h16Ovf = nullptr;   // (set by the caller for each launch: fl90's pvOvf flag when 16-bit sums may run, else null)
-#endif
 };
 
 inline LF_TLS FuseTinState FUSE_TIN;
@@ -3100,6 +3099,10 @@ inline bool h16TransPtxOk() {      // (the 16-bit-sum form, built for sm_86 itse
     ptx = (kernPtxIn(goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86>, 86, 89) && kernPtxIn(goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86>, 86, 89)) ? 86 : -1;
   return ptx >= 86;
 }
+// Defined in pairtrack.cuh after flash.cuh (fl90): whether a launch may hold 16-bit sums (no side effects), and the pvOvf
+// flag, which also marks PV_HACC_USED. runGoutTrans asks them only on its 16-bit launch path.
+inline bool goutTransH16Wanted(int I);
+inline unsigned* goutTransH16Acquire();
 #endif
 #endif
 
@@ -3399,13 +3402,18 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
     const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((rowsChunk + 15) / 16);
     if (m128WavesOk((size_t)gx * gy)) {
       const dim3 grid(gx, gy, 1u);
+#if LF_GOUTTRANS_H16_SM86
+      // (asked here, once the INT8 form, the V2 card and the wave check have chosen this kernel: the flag, and PV_HACC_USED with
+      //  it, only when a 16-bit-sum launch follows)
+      unsigned* const h16Ovf = goutTransH16Wanted(FUSE_TRANS.I) && h16TransPtxOk() ? goutTransH16Acquire() : nullptr;
+#endif
       if (FUSE_TRANS.hOut) {
 #if LF_GOUTTRANS_H16_SM86
-        if (FUSE_TRANS.h16Ovf && h16TransPtxOk()) {
+        if (h16Ovf) {
           goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
               gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
               W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
-              FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut, FUSE_TRANS.h16Ovf);
+              FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut, h16Ovf);
         } else
 #endif
         goutTrans80V2K<16><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
@@ -3414,10 +3422,10 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
             FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut);
       } else {
 #if LF_GOUTTRANS_H16_SM86
-        if (FUSE_TRANS.h16Ovf && h16TransPtxOk()) {
+        if (h16Ovf) {
           goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
               gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
-              W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I, nullptr, nullptr, nullptr, nullptr, FUSE_TRANS.h16Ovf);
+              W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I, nullptr, nullptr, nullptr, nullptr, h16Ovf);
         } else
 #endif
         goutTrans80V2K<0><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
