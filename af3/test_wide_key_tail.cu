@@ -24,7 +24,13 @@ template<class T> T* allocate(size_t count) {
   return p;
 }
 
-template<class T> void test(int n, bool transpose) {
+// Give each 16-byte gate transfer an eight-bit tag spread across its channels.
+bool openGate(int row, int query, int channel) {
+  const int tag = query + 17 * row + 37 * (channel / 8);
+  return (tag >> (channel % 8)) & 1;
+}
+
+template<class T> void test(int n, bool transpose, bool tagGate = false) {
   constexpr int rows = 3, heads = 4, width = heads * sg::D_HEAD;
   const int keep = sg::wideKKeep(n);
   const int tailStart = (n - 1) / sg::BK * sg::BK;
@@ -37,9 +43,15 @@ template<class T> void test(int n, bool transpose) {
   auto* meta = allocate<unsigned char>(sg::metaBytesWide(n, rows, heads));
   auto* overflow = allocate<unsigned>(1);
 
-  // Q, K and gate are zero. Only live keys in the final physical block carry V.
+  // Q and K are zero. Only live keys in the final physical block carry V.
   // V=3 exposes one extra zero-valued key after BF16 rounding at K192/live=3 or 6.
   std::fill_n(qkvg, 4 * elements, half(0.f));
+  if (tagGate) {
+    for (int r = 0; r < rows; ++r)
+      for (int q = 0; q < n; ++q)
+        for (int c = 0; c < width; ++c)
+          qkvg[((size_t(r) * n + q) * 4 + 3) * width + c] = half(openGate(r, q, c) ? 32.f : 0.f);
+  }
   for (int r = 0; r < rows; ++r)
     for (int k = tailStart; k < n; ++k)
       for (int c = 0; c < width; ++c)
@@ -72,15 +84,15 @@ template<class T> void test(int n, bool transpose) {
     std::exit(1);
   }
 
-  // Every selected logit is equal and sigmoid(0) = 1/2. The denominator
-  // counts only live selected keys, including an aligned block of eight.
+  // Every selected logit is equal. With the FP32 gate, 1 + exp(-32) rounds to 1.
   for (int r = 0; r < rows; ++r) {
     for (int q = 0; q < n; ++q) {
       const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
       for (int c = 0; c < width; ++c) {
         const bool selected = ((c / sg::D_HEAD + q / sg::WIDE_QB) % 2 == 0);
         const int value = 1 + (r + c) % 3;
-        const float expected = selected ? 0.5f * value * live / (keep - sg::BK + live) : 0.f;
+        const float gate = tagGate && openGate(r, q, c) ? 1.f : 0.5f;
+        const float expected = selected ? gate * value * live / (keep - sg::BK + live) : 0.f;
         const float got = float(out[pos * width + c]);
         if (got != float(T(expected))) {
           std::fprintf(stderr, "N=%d K=%d tr=%d row=%d q=%d c=%d got=%g expected=%g\n",
@@ -109,5 +121,7 @@ int main() {
       test<__nv_bfloat16>(n, true);
     }
   }
+  test<half>(609, true, true);
+  test<__nv_bfloat16>(1537, false, true);
   std::puts("fixed WIDE key tails passed");
 }
