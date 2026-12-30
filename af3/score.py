@@ -125,20 +125,25 @@ def _ca_chains(path):
     """CA records by chain in order of first appearance, from the first model only."""
     chains = {}
     with open(path) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             if line.startswith("ENDMDL"):
                 break
             if not line.startswith("ATOM") or line[12:16].strip() != "CA":
                 continue
             if len(line) < 27 or line[26] in "\r\n":
-                raise ValueError(f"truncated CA ATOM record in {path}: missing chain or residue columns")
+                raise ValueError(f"truncated CA ATOM record in {path}:{lineno}: missing chain or residue columns")
             out = chains.setdefault(line[21], {})
-            number = int(line[22:26])
+            try:
+                number = int(line[22:26])
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid CA residue number {line[22:26]!r} in {path}:{lineno}: chain {line[21]!r}"
+                ) from exc
             key = (number, line[26]) if line[26] != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
             res_tag = f"{number}{line[26].strip()}"
-            out[key] = (line[17:20], _parse_ca_coords(line, path, line[21], res_tag))
+            out[key] = (line[17:20], _parse_ca_coords(line, f"{path}:{lineno}", line[21], res_tag))
     return chains
 
 

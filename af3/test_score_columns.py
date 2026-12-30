@@ -57,14 +57,21 @@ class ScorePdbColumnTests(unittest.TestCase):
 
     def test_reports_named_parse_error_for_asterisks_and_truncated_line(self):
         stars = self.tmp / "stars.pdb"
-        stars.write_text(ca_line("B", 42, "********", 0.0, 0.0, ins="A"), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, r"invalid CA coordinate.*chain 'B' residue 42A"):
+        stars.write_text("REMARK first line\n" + ca_line("B", 42, "********", ins="A"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"invalid CA coordinate.*stars\.pdb:2: chain 'B' residue 42A"):
             score._ca_chains(stars)
 
         trunc = self.tmp / "trunc.pdb"
         trunc.write_text("ATOM      1  CA  ALA C   9       1.000   2.000\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, r"truncated CA ATOM record.*chain 'C' residue 9"):
+        with self.assertRaisesRegex(ValueError, r"truncated CA ATOM record.*trunc\.pdb:1: chain 'C' residue 9"):
             score._ca_chains(trunc)
+
+    def test_bad_residue_number_reports_source_line(self):
+        bad = self.tmp / "number.pdb"
+        line = ca_line("D", 10, 1.0)
+        bad.write_text(ca_line("D", 9, 2.0) + line[:22] + "abcd" + line[26:], encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"invalid CA residue number 'abcd'.*number\.pdb:2: chain 'D'"):
+            score._ca_chains(bad)
 
     def test_nonfinite_or_incomplete_record(self):
         pdb = self.tmp / "bad.pdb"
