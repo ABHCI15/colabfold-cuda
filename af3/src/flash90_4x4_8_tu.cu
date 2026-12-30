@@ -587,7 +587,10 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     // Each consumer item (quad or tail triple) shares one selection: the consumer unions its query tiles' masks anyway.
     // Same items as the consumer: nQuad quads of 4, then triples (qtp = ceil(tiles/4) items), one joint set an item.
     // (topK bit 24: the PAIR8 shape - quads, then the 2-tile tail pair - else quads, then triples; see launchMeanSelectorTU)
-    const int nGrp = (tiles + 3) >> 2, nQd = ((topK >> 24) & 1) ? nGrp : tiles - 3 * nGrp;
+    const int nGrp = (tiles + 3) >> 2;
+    // tiles - 3*nGrp is negative below 6 tiles (the consumer's own nQuad is too, and it never runs there):
+    // keep every item a quad, so qa and the group count stay in range if the length floor is ever lowered.
+    const int nQd = (((topK >> 24) & 1) || tiles < 6) ? nGrp : tiles - 3 * nGrp;
     const int kCap = min(max(jMax ? jMax : kWant, 2), tiles);
     for (int gq = wSub; gq < nGrp; gq += 2) {
       const int qa = gq < nQd ? gq * 4 : nQd * 4 + (gq - nQd) * 3, qb = min(tiles, gq < nQd ? qa + 4 : qa + 3);
