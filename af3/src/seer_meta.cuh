@@ -53,6 +53,9 @@
 #ifndef LF_FL16_SEER_WIDE
 #define LF_FL16_SEER_WIDE 0
 #endif
+#ifndef LF_FL16_SEER_NOPAIR
+#define LF_FL16_SEER_NOPAIR 0
+#endif
 #ifndef LF_FL16_SEER_WIDE_MODELS
 #define LF_FL16_SEER_WIDE_MODELS 7   // 1: protenix2, 2: mol1, 4: opendde
 #endif
