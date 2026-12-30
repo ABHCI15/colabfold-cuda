@@ -3059,9 +3059,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // an SM were level or behind at every length: 512 0.367-0.391, 1,024 2.33-2.49; a ring of two at four rows 0.391 / 2.40.)
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
 // Gated f16 Q, K, V and G at more than four heads (Mol-1, OpenDDE), V at GATE_OUT.vScale: the 4 x 4 kernel, bf16 out through the gates.
-// Opt-in sparse 22-tile comparison at the 1400/1408 boundary. Bit 0 uses
-// 64B K/V promotion, bit 1 no Q promotion, bit 2 head-major scheduling, bit 3 every sparse call and not only 22 tiles.
-// The bias map, item membership, and dense launches stay unchanged.
+// Sparse gated attention. Bit 0 uses 64 B K/V promotion, bit 1 disables Q
+// promotion, bit 2 selects head-major order, and bit 3 widens the trial to
+// every row-major sparse call. Bit 4 limits the order change to 22 tiles.
+// Mode 31 keeps mode 11's order at all other sizes. In particular SplitTail
+// assigns its triples by group number, so reordering can change mask unions.
 #ifndef LF_FL16_SEER_MAP22
 #define LF_FL16_SEER_MAP22 0
 #endif
@@ -3090,9 +3092,12 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   const bool rowDefault = (sms >= 132 && n <= 1400) || n <= 1280;
   int mode = 0;
 #if LF_FL16_SEER_MAP22 && LF_FL_SP_PASSES && LF_FL_SP_SEER && LF_FL16_SEER_WIDE
+  const bool at22 = (n + BK - 1) / BK == 22;
   if (p.spBuf && rowDefault && ((LF_FL16_SEER_MAP22 & 8) ||
-      (heads == 8 && (n + BK - 1) / BK == 22 && rows >= 5 && (((rows + 3) / 4) & 1) == 0)))
+      (heads == 8 && at22 && rows >= 5 && (((rows + 3) / 4) & 1) == 0))) {
     mode = LF_FL16_SEER_MAP22;
+    if ((mode & 16) && !at22) mode &= ~4;
+  }
 #endif
   const bool rowHeads = rowDefault && !(mode & 4);
   const auto l2 = l2pEnum(rowDefault && !(mode & 1) ? 3 : 1);
