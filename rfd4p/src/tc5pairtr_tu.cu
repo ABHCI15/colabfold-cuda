@@ -284,7 +284,9 @@ bool prepare(Maps& maps, int dev, const void* w1, const void* w2) {
       !attr(optin, cudaDevAttrMaxSharedMemoryPerBlockOptin) || optin < Bytes) return false;
   cudaFuncAttributes a{};
   if (!probe(cudaFuncGetAttributes(&a, pairTrK)) || a.binaryVersion != 100 || a.ptxVersion < 100 ||
-      a.numRegs <= 4 || a.maxThreadsPerBlock < Threads || a.sharedSizeBytes > (size_t)(optin - Bytes) ||
+      a.numRegs <= 4 || a.maxThreadsPerBlock < Threads ||
+      a.requiredClusterWidth != 2 || a.requiredClusterHeight != 1 || a.requiredClusterDepth != 1 ||
+      a.sharedSizeBytes > (size_t)(optin - Bytes) ||
       !probe(cudaFuncSetAttribute(pairTrK, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes))) return false;
 
   void* ptr = nullptr;
