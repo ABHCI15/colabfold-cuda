@@ -956,6 +956,10 @@ static int foldMain(int argc, char** argv) {
 #endif
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
+#if LF_TRANS256_HACC
+    // The first 256-channel transition may be recorded in a graph.
+    if (hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
+#endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")

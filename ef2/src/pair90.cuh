@@ -1628,13 +1628,16 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     if (residualTma) {
-#if LF_TRANS256_HACC && (defined(LF_AF3_MAIN_TU) || defined(LF_EF2_MAIN_TU))
-      if (!fp8TriHopper() && lfmath::allowApprox() && haccAllowed()) {
+#if LF_TRANS256_HACC && defined(LF_AF3_MAIN_TU)
+      // cf-af3 passes !last16 in allowF8. A Chai-1 FP8 job also runs
+      // confidence in 16 bits, so check the precision of the whole job.
+      if (allowF8 && !fp8Asked90() && lfmath::allowApprox() && fl90::trunkHacc16() && fl90::pvOvfSlot()) {
         // tw.w1 holds two [TI, CZ] planes. TMA lays the two 64-row slices
         // consecutively in shared memory, exactly where WGMMA expects them.
         const CUtensorMap halves = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.w1, {(uint64_t)CZ, (uint64_t)TI, 2},
                                         {(uint64_t)CZ * 2, (uint64_t)TI * CZ * 2}, {64, 64, 2}, CU_TENSOR_MAP_SWIZZLE_128B);
-        tu_launchTrans256Hacc(TI, halves, p.tm_w2, p.tm_o, p.x, p.gamma, p.beta, p.P, smCount(), STREAM);
+        fl90::PV_HACC_USED = true;
+        tu_launchTrans256Hacc(TI, halves, p.tm_w2, p.tm_o, p.x, p.gamma, p.beta, p.P, smCount(), fl90::pvOvfSlot(), STREAM);
         return;
       }
 #endif

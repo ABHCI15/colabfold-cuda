@@ -28,6 +28,6 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
 #if LF_TRANS256_HACC
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,
                            const CUtensorMap& tm_o, const void* x, const float* gamma,
-                           const float* beta, long long P, int sms, cudaStream_t s);
+                           const float* beta, long long P, int sms, unsigned* ovf, cudaStream_t s);
 #endif
 }  // namespace tri90

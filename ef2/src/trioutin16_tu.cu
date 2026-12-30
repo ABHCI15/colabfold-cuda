@@ -730,6 +730,7 @@ struct Trans256HaccP {
   long long P;
   int num_tiles;
   float eps, inv2;
+  unsigned* ovf;
 };
 
 constexpr int TH_BM = 128, TH_W1_STG = 32768, TH_W1_NST = 3, TH_W2_STG = 32768, TH_W2_NST = 2;
@@ -1097,14 +1098,22 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90HaccK(const __grid_constant_
     mbar_wait(residual + cw, t & 1);
     const uint32_t rl = (uint32_t)(64 * cw + 16 * wiw + g);
     const float inv2 = p.inv2;
+    // Neither MMA saturates. Non-finite inputs propagate through the
+    // half products to the final accumulator. Check only real output rows.
+    uint32_t bad0 = 0, bad1 = 0;
 #pragma unroll
     for (int nb = 0; nb < 32; ++nb) {
+      bad0 |= (out[2 * nb + 0] & 0x7c007c00u) + 0x04000400u;
+      bad1 |= (out[2 * nb + 1] & 0x7c007c00u) + 0x04000400u;
       const uint32_t off = (uint32_t)(nb >> 3) * 16384u + swz128(rl, (uint32_t)((nb & 7) * 16)) + 4u * q;
       uint32_t* r0 = reinterpret_cast<uint32_t*>(sX + off);
       uint32_t* r1 = r0 + 8 * 128 / 4;
       *r0 = thAddH2ToBf16(*r0, out[2 * nb + 0], inv2);
       *r1 = thAddH2ToBf16(*r1, out[2 * nb + 1], inv2);
     }
+    const bool bad = ((bad0 & 0x80008000u) && row0 + rl < p.P) ||
+                     ((bad1 & 0x80008000u) && row0 + rl + 8 < p.P);
+    if (__any_sync(0xffffffffu, bad) && lane == 0) atomicOr(p.ovf, 1u);
     fence_proxy_async();
     named_bar_sync(bar, 128);
     if (elect && row0 + 64 * cw < p.P) {
@@ -1153,8 +1162,8 @@ static void launchTrans256One(const Trans256HaccP& p, int sms, cudaStream_t s) {
 
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,
                            const CUtensorMap& tm_o, const void* x, const float* gamma,
-                           const float* beta, long long P, int sms, cudaStream_t s) {
-  Trans256HaccP p{ tm_w1, tm_w2, tm_o, x, gamma, beta, P, (int)((P + 127) / 128), 1e-5f, 4.f };
+                           const float* beta, long long P, int sms, unsigned* ovf, cudaStream_t s) {
+  Trans256HaccP p{ tm_w1, tm_w2, tm_o, x, gamma, beta, P, (int)((P + 127) / 128), 1e-5f, 4.f, ovf };
   if (TI == 512) launchTrans256One<512>(p, sms, s);
   else           launchTrans256One<1024>(p, sms, s);
 }
