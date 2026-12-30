@@ -3571,7 +3571,14 @@ sparseFlash80K(
                ((v.z & 0x7F80u) == 0x7F80u) | ((v.z & 0x7F800000u) == 0x7F800000u) |
                ((v.w & 0x7F80u) == 0x7F80u) | ((v.w & 0x7F800000u) == 0x7F800000u);
       }
-      *reinterpret_cast<uint4*>(out + (size_t)rl_ep * outRowStride + (size_t)i * outPosStride + (size_t)h * D + c) = v;
+      auto* dst = reinterpret_cast<uint4*>(out + (size_t)rl_ep * outRowStride + (size_t)i * outPosStride + (size_t)h * D + c);
+#if LF_SPARSE_GRID80_WIDE_VEC_STORE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+      // The launcher requires 16-byte alignment. Keep the uint4 store intact after checking its four words.
+      asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};" ::
+                   "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+      *dst = v;
+#endif
     }
   }
   if (__any_sync(0xffffffffu, bad != 0u) && lane == 0 && pvOvf) {
