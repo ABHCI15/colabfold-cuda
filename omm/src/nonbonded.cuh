@@ -407,7 +407,8 @@ struct Nonbonded {
     }
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
-        if (p.rcCoul < 0.0) omm::fail("omm: rcCoul %.4f must be nonnegative", p.rcCoul);
+        if (!std::isfinite(p.rcCoul) || p.rcCoul < 0.0) omm::fail("omm: rcCoul %.4f must be finite and nonnegative", p.rcCoul);
+        if (p.rcCoul >= rc) omm::fail("omm: rcCoul %.4f must be less than cutoff %.4f", p.rcCoul, rc);
         rcCoul = p.rcCoul;
         dualActive = (rcCoul > 0.0 && rcCoul < rc && !p.reactionField && !p.allPairs && !p.internalBox && !p.sorted && !p.dbl && !p.ljpme);
         if (dualActive && p.switchDist >= rc) omm::fail("omm: the switching distance %.4f nm is not under the cutoff %.4f", p.switchDist, rc);

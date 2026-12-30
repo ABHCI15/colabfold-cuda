@@ -1746,7 +1746,7 @@ private:
                   // engine and context, the list's every entry - not a sparse or direct force's few)
                   std::string fdef = "#define OMM_FUSE 0\n";
                   { const omm::Nonbonded& fe = *shared->links[0]->nb; const omm::PairConsts& EP = *fe.hPC;
-                    if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct) {
+                    if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct && !fe.dualOn()) {
                         char fb[1024]; snprintf(fb, sizeof fb, "#define OMM_FUSE 1\n#define OMM_ERC2 ((float) %.9g)\n#define OMM_EIRC2 ((float) %.9g)\n#define OMM_EIRC ((float) %.9g)\n#define OMM_KC ((float) %.9g)\n#define OMM_ESW %d\n#define OMM_ERSW ((float) %.9g)\n#define OMM_EISW ((float) %.9g)\n",
                                  EP.rc2, EP.inv_rc2, EP.inv_rc, EP.k_coul, EP.swOn, EP.rsw, EP.invSw);
                         fdef = fb; fdef += "__constant__ float OMM_PG[8] = {"; for (int q = 0; q < 8; q++) { char t[40]; snprintf(t, sizeof t, "(float) %.9g%s", EP.pg[q], q < 7 ? ", " : "};\n"); fdef += t; }
