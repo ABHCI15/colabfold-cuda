@@ -1129,6 +1129,7 @@ inline void singleProjections(const Denoiser& d) {
       if (ef2dn8Host::HI && C == 768 && !EF2_QROWS) {
         ef2dn8Host::runSingle(d.snScaledH, d.wAda, d.wOut, gh, T, C, n, d.entries * C);
       } else {
+        ef2dn8Host::PASS_OK = false;
 #endif
       ltGemm(d.snScaledH, d.wAda, gh, true, T, C, 2 * n * C, nullptr, false, 0.f, C, d.entries * C);
       ltGemm(d.snScaledH + (size_t)2 * T * C, d.wOut, gh + (size_t)2 * n * C, true, T, C, n * C, nullptr, false, 0.f, C, d.entries * C);
@@ -1315,6 +1316,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       ltGemm(xh, sp.wqk, qh, true, T, C, 2 * C, nullptr, false, 0.f, C, 4 * C);
       ef2dn8::launchI8Gemm(x8, xs, sp.wvg8, sp.vgSc, qh + 2 * C, T, 2 * C, C, 4 * C, ovf, STREAM);
     } else {
+      ef2dn8Host::PASS_OK = false;
 #endif
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/", nullptr, nullptr, nullptr, false, S);
@@ -1371,6 +1373,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       ef2dn8::launchUpSwiI8(x8, xs, wup.w8, wup.sc, gh8, ghs, T, C, Hd, ovf, STREAM);
       ef2dn8::launchDownBlk64(gh8, ghs, wdn.w8, wdn.sc, reinterpret_cast<half*>(o), T, C, Hd, ovf, STREAM);
     } else {
+      ef2dn8Host::PASS_OK = false;
 #endif
     if (oH && dgemm90::useF16Out(T, C, C))
       dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
@@ -1488,6 +1491,9 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   const int T0 = S > 1 ? T1 : 0, A0 = S > 1 ? A1 : 0;
   const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+  ef2dn8Host::PassGuard dn8Pass(DN_PART == 0 && !check && ef2dn8Host::HI && gHalf(d) && Ct == 768 && !EF2_QROWS && d.tokenBlocks > 0 && !capturingNow());
+#endif
   // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
 #ifndef LF_EF2_FORK
 #define LF_EF2_FORK 1      // (build.sh --define=LF_EF2_FORK=0: the one-stream control)
@@ -1547,6 +1553,9 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
       addK<<<blocks((Ct & 3) == 0 ? (size_t)T1 * (Ct >> 2) : (size_t)T1 * Ct), 256, 0, STREAM>>>(a + (size_t)s * T1 * Ct, st, (size_t)T1 * Ct);
   }
   for (int b = 0; b < d.tokenBlocks; ++b) tokenBlock(d, a, b, S);
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+  ef2dn8Host::markPackedPass();
+#endif
   float* pt = scratch<float>("dn.pt", (size_t)T * Ca);
   if (GEMM16) {
     half* ah = scratch<half>("dn.ah", (size_t)T * Ct);

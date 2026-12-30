@@ -10,11 +10,18 @@
 
 namespace ef2dn8Host {
 inline LF_TLS bool HI = false;
+inline LF_TLS bool PASS_OK = false;
 
 struct HiGuard {
   bool prev;
   explicit HiGuard(bool v) : prev(HI) { HI = v; }
   ~HiGuard() { HI = prev; }
+};
+
+struct PassGuard {
+  bool prev;
+  explicit PassGuard(bool v) : prev(PASS_OK) { PASS_OK = v; }
+  ~PassGuard() { PASS_OK = prev; }
 };
 
 struct ColW {
@@ -29,8 +36,9 @@ struct QkvSplitW {
 };
 
 inline int curDev() {
+  if (cudaPeekAtLastError() != cudaSuccess) return -1;
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return -1; }
+  if (cudaGetDevice(&dev) != cudaSuccess) return -1;
   return dev;
 }
 
@@ -41,7 +49,6 @@ inline uint32_t*& ovfSlot(int dev) {
     FORGET_HOOKS.push_back([] {
       int cur = 0;
       const bool haveCur = (cudaGetDevice(&cur) == cudaSuccess);
-      if (!haveCur) cudaGetLastError();
       for (auto& [dId, p] : slots) {
         if (!p) continue;
         if (!haveCur || cur == dId) {
@@ -49,8 +56,6 @@ inline uint32_t*& ovfSlot(int dev) {
         } else if (cudaSetDevice(dId) == cudaSuccess) {
           CK(lfFree(p));
           (void)cudaSetDevice(cur);
-        } else {
-          cudaGetLastError();
         }
       }
       slots.clear();
@@ -66,7 +71,11 @@ inline uint32_t* ovfDev() {
   uint32_t*& p = ovfSlot(dev);
   if (!p) {
     if (capturingNow()) return nullptr;
-    if (keptMalloc(&p, sizeof(uint32_t)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+    const cudaError_t rc = keptMalloc(&p, sizeof(uint32_t));
+    if (rc != cudaSuccess) {
+      if (rc == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+      return nullptr;
+    }
     CK(cudaMemsetAsync(p, 0, sizeof(uint32_t), STREAM));
   }
   return p;
@@ -90,6 +99,7 @@ inline uint32_t readOvf() {
 inline bool ready() {
   if (ccOf() < 80) return false;
   if (!fitsSmem(ef2dn8::SMEM_128)) return false;
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   const int dev = curDev();
   if (dev < 0) return false;
   static LF_TLS int stateDev = -1;
@@ -110,6 +120,13 @@ inline bool& packedFlag(int dev) {
     hooked = true;
   }
   return flags[dev];
+}
+
+inline void markPackedPass() {
+  if (!PASS_OK || capturingNow()) return;
+  if (cudaPeekAtLastError() != cudaSuccess) return;
+  const int dev = curDev();
+  if (dev >= 0) packedFlag(dev) = true;
 }
 
 inline size_t coldPackBytes() {
@@ -143,7 +160,6 @@ inline const ColW& getColW(const half* src, int K, int N, int srcLd, int srcColO
     e.w8 = wpool<int8_t>((size_t)N * K);
     e.sc = wpool<float>((size_t)N);
     ef2dn8::packRhadI8ColW(src, e.w8, e.sc, K, N, srcLd, srcColOff, STREAM);
-    packedFlag(dev) = true;
   }
   return e;
 }
@@ -160,7 +176,6 @@ inline const QkvSplitW& getQkvSplitW(const half* wqkvg, int C) {
     e.vgSc = wpool<float>((size_t)2 * C);
     ef2dn8::packQK16(wqkvg, e.wqk, C, STREAM);
     ef2dn8::packRhadI8ColW(wqkvg, e.wvg8, e.vgSc, C, 2 * C, 4 * C, 2 * C, STREAM);
-    packedFlag(dev) = true;
   }
   return e;
 }
@@ -175,7 +190,6 @@ inline const ColW& getUpSwiW(const half* wup, int K, int Hd) {
     e.w8 = wpool<int8_t>((size_t)2 * Hd * K);
     e.sc = wpool<float>((size_t)2 * Hd);
     ef2dn8::packUpSwiI8W(wup, e.w8, e.sc, K, Hd, STREAM);
-    packedFlag(dev) = true;
   }
   return e;
 }
@@ -190,7 +204,6 @@ inline const ColW& getDownBlk64W(const half* wdn, int Hd, int C) {
     e.w8 = wpool<int8_t>((size_t)C * Hd);
     e.sc = wpool<float>((size_t)(Hd >> 6) * C);
     ef2dn8::packDownBlk64I8W(wdn, e.w8, e.sc, Hd, C, STREAM);
-    packedFlag(dev) = true;
   }
   return e;
 }

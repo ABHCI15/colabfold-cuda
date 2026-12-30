@@ -590,11 +590,15 @@ dn8UpSwiI8K(const int8_t* A, const float* rs, const int8_t* B, const float* cs,
         const float2 vv = *reinterpret_cast<const float2*>(sV + sr * 64 + lane * 2);
         float a = gv.x * dnSigmTanh(gv.x) * vv.x;
         float b = gv.y * dnSigmTanh(gv.y) * vv.y;
-        if (!isfinite(a) || !isfinite(b)) bad = 1u;
         fwht64Warp(a, b, lane);
+        if (!isfinite(a) || !isfinite(b)) bad = 1u;
         float am = fmaxf(fabsf(a), fabsf(b));
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
+        if (!isfinite(am)) {
+          bad = 1u;
+          am = 0.f;
+        }
         const float invS = (am > 0.f) ? (127.f / am) : 0.f;
         if (lane == 0) ghScale[(size_t)ch * M + gm] = (am > 0.f) ? (am / 127.f) : 0.f;
         reinterpret_cast<uint16_t*>(gh8 + (size_t)gm * Hd + ch * 64)[lane] = pack2I8(a, b, invS);
@@ -778,15 +782,30 @@ dn8DownBlk64K(const int8_t* A, const float* rsBlk, const int8_t* B, const float*
 
 bool ready(int cc) {
   if (cc < 80) return false;
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   cudaFuncAttributes pa{}, a{};
-  if (cudaFuncGetAttributes(&pa, ef2Dn8ProbeK) != cudaSuccess || pa.maxThreadsPerBlock != 32) {
+  cudaError_t err = cudaFuncGetAttributes(&pa, ef2Dn8ProbeK);
+  if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (pa.maxThreadsPerBlock != 32) return false;
   auto ok = [&](auto* fn, size_t smem) {
     a = {};
-    return cudaFuncGetAttributes(&a, fn) == cudaSuccess && a.numRegs > 4 && a.ptxVersion >= 80 &&
-           (smem == 0 || cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess);
+    err = cudaFuncGetAttributes(&a, fn);
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (a.numRegs <= 4 || a.ptxVersion < 80) return false;
+    if (smem != 0) {
+      err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+    return true;
   };
   if (!ok(packRhadI8ColWK, 0) ||
       !ok(packUpSwiI8WK, 0) ||
@@ -805,7 +824,6 @@ bool ready(int cc) {
       !ok(dn8UpSwiI8K<64>, SMEM_64) ||
       !ok(dn8DownBlk64K<128>, SMEM_128) ||
       !ok(dn8DownBlk64K<64>, SMEM_64)) {
-    (void)cudaGetLastError();
     return false;
   }
   return true;

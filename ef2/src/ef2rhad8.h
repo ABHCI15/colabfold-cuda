@@ -5,6 +5,9 @@
 #ifndef LF_EF2_DN8
 #define LF_EF2_DN8 0
 #endif
+#if LF_EF2_DN8 < 0 || LF_EF2_DN8 > 7
+#error "LF_EF2_DN8 must be in 0..7"
+#endif
 #ifndef LF_EF2_DN8_SWITCH_MILLI
 #define LF_EF2_DN8_SWITCH_MILLI 0
 #endif
