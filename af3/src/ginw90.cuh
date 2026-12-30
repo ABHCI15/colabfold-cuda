@@ -39,7 +39,7 @@
 #define LF_TOUTW90_GIN8 1
 #endif
 #ifndef LF_PAIR_BRIDGE_256
-#define LF_PAIR_BRIDGE_256 0   // C=256 Row->Col PairRow90 bridge (3-WG, 100% bit-exact)
+#define LF_PAIR_BRIDGE_256 1   // C=256 Row->Col PairRow90 bridge (3-WG, 100% bit-exact)
 #endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
