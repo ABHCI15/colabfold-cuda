@@ -1804,6 +1804,14 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 }
 #endif
 #if LF_FL64_SEER != 0
+// D64 16-bit mean selector only. 1 = paired loads and a packed finite
+// check (WARP C363), 2 = wide selector's exact warp reductions.
+#ifndef LF_FL64_SEER_FAST
+#define LF_FL64_SEER_FAST 0
+#endif
+#if LF_FL64_SEER_FAST < 0 || LF_FL64_SEER_FAST > 3
+#error "LF_FL64_SEER_FAST must be 0, 1, 2 or 3"
+#endif
 // D=64 64-tile SeerAttention selector (Chai-1: H=4, D=64, W=256, 16-bit and 8-bit):
 // computes per-(rg4, head) 64-dim tile means directly from qkvg in 16.25 KiB SMEM (0 qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
@@ -1831,6 +1839,35 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
     float sq0 = 0.f, sq1 = 0.f, sk0 = 0.f, sk1 = 0.f;
     int cnt = 0;
+#if LF_FL64_SEER_FAST & 1
+    // Every row, token and head stride is even in halves. Keep the
+    // scalar loop for unaligned inputs. Only the channel ownership changes.
+    if (!F8 && (reinterpret_cast<uintptr_t>(qkvg) & 3u) == 0u) {
+      const int d = 2 * lane;
+      uint32_t bad = 0u;
+      for (int r = r0; r < rEnd; ++r) {
+        const size_t off = (size_t)r * rowStrideH + (size_t)h * 64u + d;
+#pragma unroll 4
+        for (int j = jStart; j < jEnd; ++j) {
+          const half* p = qkvg + off + (size_t)j * jStrideH;
+          const uint32_t q = *reinterpret_cast<const uint32_t*>(p);
+          const uint32_t k = *reinterpret_cast<const uint32_t*>(p + W);
+          // Even tokens skipped by the mean must force dense on NaN/Inf.
+          bad |= fl90::expCarry2_4(q) | fl90::expCarry2_4(k);
+          if ((j - jStart) % JSTRIDE != 0) continue;
+          const float2 qf = __half22float2(asH2(q)), kf = __half22float2(asH2(k));
+          sq0 += qf.x; sq1 += qf.y; sk0 += kf.x; sk1 += kf.y; ++cnt;
+        }
+      }
+      badInput |= (bad & 0x80008000u) != 0u;
+      const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+      sQ[t][d]     = __float2half_rn(sq0 * (inv * qScale));
+      sQ[t][d + 1] = __float2half_rn(sq1 * (inv * qScale));
+      sK[t][d]     = __float2half_rn(sk0 * inv);
+      sK[t][d + 1] = __float2half_rn(sk1 * inv);
+      continue;
+    }
+#endif
     for (int r = r0; r < rEnd; ++r) {
       const size_t rOffH = (size_t)r * rowStrideH;
       const size_t rOffB = (size_t)r * rowStrideB;
@@ -1883,22 +1920,49 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     if (denseGroup || kWant >= tiles) {
       m = fullM;
     } else {
-      float rem0 = scoreTile(qt, lane);
-      float rem1 = scoreTile(qt, lane + 32);
-      for (int sel = 0; sel < kWant; ++sel) {
-        float bestV = (rem1 > rem0) ? rem1 : rem0;
-        int bestI = (rem1 > rem0) ? (lane + 32) : lane;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-          const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
-          const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
-          if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+#if LF_FL64_SEER_FAST & 2
+      if constexpr (!F8) {
+        // score maps nonfinite inputs to the dense sentinel. Order the
+        // remaining FP32 values as unsigned keys, tying both signed zeros.
+        auto ordered = [](float x) {
+          unsigned u = __float_as_uint(x);
+          if (u == 0x80000000u) u = 0u;
+          return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        };
+        unsigned rem0 = ordered(scoreTile(qt, lane)), rem1 = ordered(scoreTile(qt, lane + 32));
+#pragma unroll 1
+        for (int sel = 0; sel < kWant; ++sel) {
+          const unsigned best = __reduce_max_sync(~0u, max(rem0, rem1));
+          if (best >= ordered(1e29f)) { m = fullM; break; }
+          if (best <= ordered(-1e29f)) break;
+          // Keep all score bits. Ties go to the smallest tile, including
+          // when both of this lane's candidates have the winning score.
+          const int idx = rem0 == best ? lane : rem1 == best ? lane + 32 : 64;
+          const int bestI = __reduce_min_sync(~0u, idx);
+          m |= 1ull << bestI;
+          if (lane == bestI) rem0 = 0u;
+          if (lane + 32 == bestI) rem1 = 0u;
         }
-        if (bestV >= 1e29f) { m = fullM; break; }
-        if (bestV <= -1e29f) break;
-        m |= (1ull << bestI);
-        if (lane == bestI) rem0 = -1e30f;
-        if (lane + 32 == bestI) rem1 = -1e30f;
+      } else
+#endif
+      {
+        float rem0 = scoreTile(qt, lane);
+        float rem1 = scoreTile(qt, lane + 32);
+        for (int sel = 0; sel < kWant; ++sel) {
+          float bestV = (rem1 > rem0) ? rem1 : rem0;
+          int bestI = (rem1 > rem0) ? (lane + 32) : lane;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+            if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+          }
+          if (bestV >= 1e29f) { m = fullM; break; }
+          if (bestV <= -1e29f) break;
+          m |= (1ull << bestI);
+          if (lane == bestI) rem0 = -1e30f;
+          if (lane + 32 == bestI) rem1 = -1e30f;
+        }
       }
       if (spDiag & 1u) {
         m |= (1ull << qt);
