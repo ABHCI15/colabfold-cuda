@@ -381,7 +381,7 @@ static bool archAttrOk(const cudaFuncAttributes& a) {
 }  // namespace
 
 bool ready(int cc, bool capturing) {
-  if (cc != 86 && cc != 87 && cc != 89) return false;
+  if (!admits(cc)) return false;
   initDevStates();
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess) {
