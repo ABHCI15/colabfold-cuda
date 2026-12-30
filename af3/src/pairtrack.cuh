@@ -5163,7 +5163,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
           seer_sm89::Scope seerSm89Arm8(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
                                          fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 &&
-                                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO, r0 == 0);
+                                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO, r0 == 0, (int)r0);
 #endif
           flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
 #if LF_GRID_QG_PACK
@@ -6356,7 +6356,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (!directDone) {
 #if LF_SEER_SM89 && LF_SEER_SM89_WIDE && defined(LF_AF3_MAIN_TU)
           seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
-                                          D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, r0 == 0);
+                                          D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, r0 == 0, (int)r0);
 #endif
           directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
