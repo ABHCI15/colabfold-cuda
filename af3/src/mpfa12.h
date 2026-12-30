@@ -76,6 +76,7 @@ bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, co
                           const void* tmW4 = nullptr, const uint32_t* sfW4 = nullptr,
                           const float* dScaleW4 = nullptr, uint8_t* x4 = nullptr,
                           uint32_t* sfX4 = nullptr, float* invAX4 = nullptr,
-                          int nv4Mask = 0, const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr);
+                          int nv4Mask = 0, const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr,
+                          cudaError_t* launchErr = nullptr);
 }  // namespace mpfa12
 #endif

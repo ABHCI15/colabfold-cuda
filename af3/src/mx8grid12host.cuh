@@ -494,7 +494,9 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
                               const half* Wb = nullptr, half* biasOut = nullptr,
                               int biasStride = 0, bool biasSwap = false, float biasScale = 1.f,
                               const uint8_t* preX8 = nullptr, const uint16_t* preSfX8 = nullptr,
-                              const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr) {
+                              const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr,
+                              cudaError_t* launchErr = nullptr) {
+  if (launchErr) *launchErr = cudaSuccess;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || ccOf() != 120 || C != 512 || Wd != 512) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (!pair || !lnScale || !lnOffset || !Wqkvg) return false;
@@ -502,7 +504,7 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
   if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  if (!capturingNow() && !mpfa12::producerReady(STREAM)) return false;
+  if (!mpfa12::producerReady(STREAM)) return false;
   const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
   if (!p) return false;
 #if LF_MXFP8_GRID_BIAS_SM12
@@ -515,26 +517,20 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
 #endif
   const int N = 4 * Wd;
   const size_t prsPad = b.rows * (size_t)b.nPad;
-  int rChunk = chunkRows(prsPad, C, N, false);
-  const int maxMpfaCap = 65536;
-  if (prsPad > (size_t)rChunk && prsPad <= (size_t)maxMpfaCap * 8) {
-    const size_t nChunks = (prsPad + (size_t)maxMpfaCap - 1) / (size_t)maxMpfaCap;
-    const size_t balanced = (((prsPad + nChunks - 1) / nChunks) + 127) & ~size_t(127);
-    if (balanced <= (size_t)maxMpfaCap) rChunk = (int)balanced;
-  }
+  const int rChunk = mpfaRChunkFor(b.n, b.nPad, C, Wd);
   const int allocPad = (rChunk + 127) & ~127;
-  uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
-  uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
-  if ((((uintptr_t)x8) & 15u) != 0) return false;
+  uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C, false);
+  uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad, false);
+  if (!x8 || !sfX || (((uintptr_t)x8) & 15u) != 0) return false;
   int nv4Mask = 0xF;
   const PackedGiNv4* pn = nullptr;
   uint8_t* x4 = nullptr; uint32_t* sfX4 = nullptr; float* invAX4 = nullptr;
   if (b.heads == 8 && b.useFp4 && b.useRht && N == 2048) {
     pn = packedWeightsGiNv4(pre + ".mx8gi12.nv4", Wqkvg, ovf);
     if (pn) {
-      x4 = scratch<uint8_t>("grid.nv4x", (size_t)allocPad * 256u);
-      sfX4 = scratch<uint32_t>("grid.nv4sfx", 8u * (size_t)allocPad);
-      invAX4 = scratch<float>("grid.nv4invax", (size_t)allocPad);
+      x4 = scratch<uint8_t>("grid.nv4x", (size_t)allocPad * 256u, false);
+      sfX4 = scratch<uint32_t>("grid.nv4sfx", 8u * (size_t)allocPad, false);
+      invAX4 = scratch<float>("grid.nv4invax", (size_t)allocPad, false);
       if (!x4 || !sfX4 || !invAX4 || (((uintptr_t)x4) & 15u) != 0) { pn = nullptr; nv4Mask = 0; }
     } else {
       nv4Mask = 0;
@@ -546,7 +542,7 @@ inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
                                                b, x8, sfX, r0, rChunk, ovf, STREAM, preX8, preSfX8,
                                                pn ? &pn->tmW4 : nullptr, pn ? pn->sfW4 : nullptr,
                                                pn ? pn->dScale : nullptr, x4, sfX4, invAX4,
-                                               nv4Mask, preSfX4, preInvAX4);
+                                               nv4Mask, preSfX4, preInvAX4, launchErr);
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
 }
