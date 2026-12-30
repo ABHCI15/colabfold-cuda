@@ -74,9 +74,10 @@ inline bool isWideC(int C) {
 }
 
 struct WOutWideMx8 {
-  wide_ada_slab::HeldSlab slab{};
   uint8_t* w8 = nullptr;
   uint32_t* sfW = nullptr;
+  size_t directBytes = 0;
+  bool fromPool = false;
 };
 
 inline const WOutWideMx8* packedWOutWideMx8(const half* wOut, int C) {
@@ -86,32 +87,42 @@ inline const WOutWideMx8* packedWOutWideMx8(const half* wOut, int C) {
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
+      if (cache.empty()) return;
+      // The device is the leading map key. Select it once per run, even
+      // when returning to the original device after a lower-numbered GPU.
       int savedDev = -1;
-      const bool haveSaved = (cudaGetDevice(&savedDev) == cudaSuccess);
-      if (!haveSaved) (void)cudaGetLastError();
-      for (auto& [k, v] : cache) {
-        if (!v.slab.ptr) continue;
-        const int d = std::get<0>(k);
-        if (haveSaved && d == savedDev) {
-          wide_ada_slab::freeHeldSlabOne(v.slab, false);
-        } else if (cudaSetDevice(d) == cudaSuccess) {
-          (void)cudaFree(v.slab.ptr);
-          if (v.slab.fromPool) {
-            MODEL_SLAB_HELD_BYTES = MODEL_SLAB_HELD_BYTES > v.slab.poolBytes ? MODEL_SLAB_HELD_BYTES - v.slab.poolBytes : 0;
+      CK(cudaGetDevice(&savedDev));
+      int currentDev = savedDev;
+      for (auto it = cache.begin(); it != cache.end();) {
+        const int d = std::get<0>(it->first);
+        if (currentDev != d) {
+          CK(cudaSetDevice(d));
+          currentDev = d;
+        }
+        // Only the original device can rely on ordering in STREAM.
+        // Foreign pool entries and direct allocations need a drain first.
+        const bool local = d == savedDev;
+        bool drained = false, waitPool = false;
+        do {
+          auto& v = (it++)->second;
+          if (!v.w8) continue;
+          if (!drained && (!local || !v.fromPool)) {
+            CK(lfDeviceSynchronize());
+            drained = true;
           }
-          v.slab = {};
-        } else {
-          (void)cudaGetLastError();
-        }
+          if (v.fromPool) {
+            CK(cudaFreeAsync(v.w8, local ? STREAM : nullptr));
+            waitPool = !local;
+          } else {
+            CK(lfFree(v.w8));
+            DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > v.directBytes ? DIRECT_DEN_W8_BYTES - v.directBytes : 0;
+          }
+        } while (it != cache.end() && std::get<0>(it->first) == d);
+        if (waitPool) CK(cudaStreamSynchronize(nullptr));
       }
-      if (haveSaved) {
-        int cur = -1;
-        if (cudaGetDevice(&cur) != cudaSuccess || cur != savedDev) {
-          (void)cudaGetLastError();
-          (void)cudaSetDevice(savedDev);
-        }
-      }
+      if (currentDev != savedDev) CK(cudaSetDevice(savedDev));
       cache.clear();
+      ++MEM_GEN;
     });
     hooked = true;
   }
@@ -122,13 +133,59 @@ inline const WOutWideMx8* packedWOutWideMx8(const half* wOut, int C) {
   const int Cpad = (C + 127) & ~127;
   const size_t wBytes = (size_t)Cpad * 1024u;
   const size_t sfBytes = (size_t)8u * (size_t)Cpad * sizeof(uint32_t);
-  WOutWideMx8 e;
-  if (!wide_ada_slab::allocHeldSlab(e.slab, wBytes + sfBytes) || !e.slab.ptr) return nullptr;
-  e.w8 = e.slab.ptr;
-  e.sfW = reinterpret_cast<uint32_t*>(e.slab.ptr + wBytes);
-  packWOutWideMx8(wOut, e.w8, e.sfW, C, STREAM, fl90::pvOvfSlot());
+  const size_t totalBytes = wBytes + sfBytes;
+
+  uint8_t* raw = nullptr;
+  bool fromPool = false;
+  size_t directBytes = 0;
+  ++MEM_GEN;
+  cudaError_t e = cudaMallocFromPoolAsync(&raw, totalBytes, heldPool(), STREAM);
+  if (e == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();
+    trimPool();
+    pages::trim();
+    e = cudaMallocFromPoolAsync(&raw, totalBytes, heldPool(), STREAM);
+  }
+  if (e == cudaSuccess) {
+    cudaPointerAttributes pat{};
+    const cudaError_t pe = cudaPointerGetAttributes(&pat, raw);
+    if (pe != cudaSuccess) (void)cudaGetLastError();
+    if (pe == cudaSuccess && pat.device == dev && (((uintptr_t)raw) & 15u) == 0) {
+      fromPool = true;
+    } else {
+      if (cudaFreeAsync(raw, STREAM) != cudaSuccess) (void)cudaGetLastError();
+      raw = nullptr;
+    }
+  } else if (e == cudaErrorMemoryAllocation || e == cudaErrorInvalidDevice || e == cudaErrorNotSupported) {
+    (void)cudaGetLastError();
+  } else {
+    CK(e);
+  }
+  if (!raw) {
+    e = keptMalloc(&raw, totalBytes);
+    if (e == cudaSuccess) {
+      if ((((uintptr_t)raw) & 15u) != 0) {
+        CK(lfDeviceSynchronize());
+        CK(lfFree(raw));
+        return nullptr;
+      }
+      directBytes = totalBytes;
+      DIRECT_DEN_W8_BYTES += totalBytes;
+    } else if (e == cudaErrorMemoryAllocation) {
+      (void)cudaGetLastError();
+      return nullptr;
+    } else {
+      CK(e);
+    }
+  }
+  WOutWideMx8 entry;
+  entry.w8 = raw;
+  entry.sfW = reinterpret_cast<uint32_t*>(raw + wBytes);
+  entry.directBytes = directBytes;
+  entry.fromPool = fromPool;
+  packWOutWideMx8(wOut, entry.w8, entry.sfW, C, STREAM, fl90::pvOvfSlot());
   pdlMarkPack();
-  return &(cache[key] = e);
+  return &(cache[key] = entry);
 }
 
 inline bool ensureReadyWide(unsigned*& ovfOut) {
