@@ -196,6 +196,39 @@ static Tables hostFromDump(const lf::Json& host) {
     throw std::runtime_error("bond_lower.8 and bond_upper.8 must be at least as long as bond_index");
   if (t.angleLower[9].size() < t.angleI.size() || t.angleUpper[9].size() < t.angleI.size())
     throw std::runtime_error("angle_lower.9 and angle_upper.9 must be at least as long as angle_index");
+  if (t.rbBond.size() < t.rbI.size() || t.rbAngle.size() < t.rbI.size() ||
+      t.rbUpper.size() < t.rbI.size() || t.rbLower.size() < t.rbI.size())
+    throw std::runtime_error("rdkit_bounds_* arrays must be at least as long as rdkit_bounds_index");
+  if (t.chiralOri.size() < t.chiral.size())
+    throw std::runtime_error("chiral_atom_orientations must be at least as long as chiral_atom_index");
+  if (t.stereoOri.size() < t.stereo.size())
+    throw std::runtime_error("stereo_bond_orientations must be at least as long as stereo_bond_index");
+  auto checkAtomIdx = [&](const std::vector<int>& v, const char* what) {
+    for (int idx : v) {
+      if (idx < 0 || idx >= t.nPad)
+        throw std::runtime_error(std::string(what) + " atom index out of range [0, nPad)");
+    }
+  };
+  auto checkQuadIdx = [&](const std::vector<std::array<int, 4>>& q, const char* what) {
+    for (const auto& quad : q) {
+      for (int idx : quad) {
+        if (idx < 0 || idx >= t.nPad)
+          throw std::runtime_error(std::string(what) + " atom index out of range [0, nPad)");
+      }
+    }
+  };
+  checkAtomIdx(t.clashI, "polymer_local_clash_index");
+  checkAtomIdx(t.clashJ, "polymer_local_clash_index");
+  checkAtomIdx(t.bondI, "bond_index");
+  checkAtomIdx(t.bondJ, "bond_index");
+  checkAtomIdx(t.angleI, "angle_index");
+  checkAtomIdx(t.angleJ, "angle_index");
+  checkAtomIdx(t.angleC, "angle_index");
+  checkAtomIdx(t.rbI, "rdkit_bounds_index");
+  checkAtomIdx(t.rbJ, "rdkit_bounds_index");
+  checkQuadIdx(t.chiral, "chiral_atom_index");
+  checkQuadIdx(t.stereo, "stereo_bond_index");
+  checkQuadIdx(t.planarImp, "planar_improper_index");
   exclusions(t);
   return t;
 }

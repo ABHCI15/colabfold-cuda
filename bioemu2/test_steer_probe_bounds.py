@@ -225,6 +225,34 @@ class TestSteerProbeBounds(unittest.TestCase):
                 ("short_poly_mask", {"polymer_steric_atom_mask": [1]}),
                 ("short_bond_lower", {"bond_lower.8": []}),
                 ("short_bond_upper", {"bond_upper.8": []}),
+                ("short_rb_bond", {
+                    "rdkit_bounds_index": [[0], [1]],
+                    "rdkit_bounds_bond_mask": [],
+                    "rdkit_bounds_angle_mask": [0],
+                    "rdkit_upper_bounds": [2.0],
+                    "rdkit_lower_bounds": [1.0],
+                }),
+                ("short_rb_upper", {
+                    "rdkit_bounds_index": [[0], [1]],
+                    "rdkit_bounds_bond_mask": [1],
+                    "rdkit_bounds_angle_mask": [0],
+                    "rdkit_upper_bounds": [],
+                    "rdkit_lower_bounds": [1.0],
+                }),
+                ("short_chiral_ori", {
+                    "chiral_atom_index": [[0], [1], [0], [1]],
+                    "chiral_atom_orientations": [],
+                }),
+                ("short_stereo_ori", {
+                    "stereo_bond_index": [[0], [1], [0], [1]],
+                    "stereo_bond_orientations": [],
+                }),
+                ("oob_bond_index", {"bond_index": [[0], [999]]}),
+                ("neg_bond_index", {"bond_index": [[-1], [1]]}),
+                ("oob_chiral_index", {
+                    "chiral_atom_index": [[0], [1], [0], [5]],
+                    "chiral_atom_orientations": [1],
+                }),
             ]
             for name, patch in short_cases:
                 topo = minimal_topology()
