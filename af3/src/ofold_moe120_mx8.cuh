@@ -946,6 +946,17 @@ inline bool probeKernel120(K k, const cudaDeviceProp& pr, int minThreads, int dy
   return true;
 }
 
+template <class T>
+struct ScratchBuf {
+  T* p = nullptr;
+  explicit ScratchBuf(size_t n) : p(n ? tmp<T>(n, true) : nullptr) {}
+  ScratchBuf(const ScratchBuf&) = delete;
+  ScratchBuf& operator=(const ScratchBuf&) = delete;
+  ~ScratchBuf() { if (p) fr(p); }
+  T* get() const { return p; }
+  explicit operator bool() const { return p != nullptr; }
+};
+
 struct WPack { uint8_t* q = nullptr; uint8_t* sc = nullptr; size_t rows = 0; int K = 0; bool ok = false; };
 struct State {
   std::map<std::tuple<const half*, size_t, int>, WPack> wCache;
@@ -1080,17 +1091,25 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
   const size_t nSel = align64(page * TOPK);
   const size_t nSlots = align64(maxSlots);
-  int* iBuf = tmp<int>(nMeta + nSel + nSlots);
-  int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
-  int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
-  float* wsel = tmpf(align64(page * TOPK));
-  __nv_bfloat16* Yb = tmp<__nv_bfloat16>(align64(maxSlots * (size_t)C));
+  ScratchBuf<int> iBufG(nMeta + nSel + nSlots);
+  if (!iBufG) return false;
+  ScratchBuf<float> wselG(align64(page * TOPK));
+  if (!wselG) return false;
+  ScratchBuf<__nv_bfloat16> ybG(align64(maxSlots * (size_t)C));
+  if (!ybG) return false;
   const size_t nXq = align64(page * (size_t)C);
   const size_t nXsc = align64(page * (size_t)(C >> 5));
   const size_t hbRows = std::max(maxSlots, (page + 63u) & ~size_t(63u));
   const size_t nHbq = align64(hbRows * (size_t)Hd);
   const size_t nHbsc = align64(hbRows * (size_t)(Hd >> 5));
-  uint8_t* qBuf = tmp<uint8_t>(nXq + nXsc + nHbq + nHbsc);
+  ScratchBuf<uint8_t> qBufG(nXq + nXsc + nHbq + nHbsc);
+  if (!qBufG) return false;
+  int* iBuf = iBufG.get();
+  int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
+  int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
+  float* wsel = wselG.get();
+  __nv_bfloat16* Yb = ybG.get();
+  uint8_t* qBuf = qBufG.get();
   uint8_t* xQ = qBuf; uint8_t* xSc = xQ + nXq; uint8_t* HbQ = xSc + nXsc; uint8_t* HbSc = HbQ + nHbq;
 
   for (size_t p0 = 0; p0 < P; p0 += page) {
@@ -1152,7 +1171,6 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
     }
     combine80Bf16K<<<blocks(np, 4), 128, 0, STREAM>>>(op, Yb, sel, wsel, vp, np, C);
   }
-  fr(iBuf); fr(wsel); fr(Yb); fr(qBuf);
   return true;
 #else
   // Isolated BF16-Yb-only ablation: stock FP16 routeAndPrep + groupedUp80V3K + BF16 groupedDown80Bf16K + combine80Bf16K.
@@ -1169,14 +1187,22 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
   const size_t nSel = align64(page * TOPK);
   const size_t nSlots = align64(maxSlots);
-  int* iBuf = tmp<int>(nMeta + nSel + nSlots);
-  int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
-  int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
-  float* wsel = tmpf(align64(page * TOPK));
-  __nv_bfloat16* Yb = tmp<__nv_bfloat16>(align64(maxSlots * (size_t)C));
+  ScratchBuf<int> iBufG(nMeta + nSel + nSlots);
+  if (!iBufG) return false;
+  ScratchBuf<float> wselG(align64(page * TOPK));
+  if (!wselG) return false;
+  ScratchBuf<__nv_bfloat16> ybG(align64(maxSlots * (size_t)C));
+  if (!ybG) return false;
   const size_t nXph = align64(page * (size_t)C);
   const size_t hbElems = align64(std::max(page * (size_t)Hd, maxSlots * (size_t)Hd));
-  half* hBuf = tmp<half>(nXph + hbElems);
+  ScratchBuf<half> hBufG(nXph + hbElems);
+  if (!hBufG) return false;
+  int* iBuf = iBufG.get();
+  int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
+  int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
+  float* wsel = wselG.get();
+  __nv_bfloat16* Yb = ybG.get();
+  half* hBuf = hBufG.get();
   half* xph = hBuf; half* Hb = xph + nXph;
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
@@ -1221,7 +1247,6 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
     }
     combine80Bf16K<<<blocks(np, 4), 128, 0, STREAM>>>(op, Yb, sel, wsel, vp, np, C);
   }
-  fr(iBuf); fr(wsel); fr(Yb); fr(hBuf);
   return true;
 #endif
 }
