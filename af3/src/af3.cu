@@ -491,8 +491,14 @@ static int foldMain(int argc, char** argv) {
                                  CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     cudaStreamSynchronize(s);
   };
-  struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
+  struct Warm { std::thread t[4]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
+#if LF_KSHARD_PRELOAD
+  cublasWarm.t[3] = std::thread([] {
+    if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));
+    lfShardLoadAll();
+  });
+#endif
   auto af3CondMatF32 = [](const std::string& name) {
     if (name.compare(0, 34, "diffusion.transformer.superBlocks.") != 0) return false;
     const size_t dot = name.rfind('.');
