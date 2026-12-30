@@ -17,8 +17,10 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <cstddef>
+#include <limits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lf {
@@ -131,16 +133,24 @@ inline bool solveDense(std::vector<double>& A, std::vector<double>& v, int m) {
 // One projection pass over the violated chiral centres. `quad` is 4 atom indices per centre,
 // `orient` its reference handedness, `buffer` the model's tolerance (0.6155 for protenix2).
 // Adds the step into `delta`, which is 3 doubles an atom, as Protenix's _project returns delta_x.
-// Return the active count or -1 on failure. The caller discards a failed step.
+// Return the active count or -1 on failure. Leaves `delta` untouched on failure.
 inline int projectChirality(const double* coords, size_t atoms,
                             const int* quad, const double* orient, size_t centres,
                             double buffer, double* delta, double eps = 1e-8) {
+  if (centres == 0) return 0;
+  if (!coords || !quad || !orient || !delta || atoms == 0) return -1;
+  if (centres > (size_t)std::numeric_limits<int>::max() ||
+      centres > std::numeric_limits<size_t>::max() / 4 ||
+      atoms > std::vector<double>{}.max_size() / 3 ||
+      !std::isfinite(buffer) || !std::isfinite(eps) || eps < 0.0)
+    return -1;
   std::vector<Dihedral> d(centres);
   std::vector<int> live;
   live.reserve(centres);
   for (size_t c = 0; c < centres; ++c) {
+    if (!std::isfinite(orient[c])) return -1;
     const int* q = quad + c * 4;
-    for (int a = 0; a < 4; ++a) if ((size_t)q[a] >= atoms) return -1;
+    for (int a = 0; a < 4; ++a) if (q[a] < 0 || (size_t)q[a] >= atoms) return -1;
     d[c] = dihedralPx(coords + (size_t)q[0] * 3, coords + (size_t)q[1] * 3,
                       coords + (size_t)q[2] * 3, coords + (size_t)q[3] * 3);
     // value = phi * orientation - buffer, active where it is negative
@@ -150,6 +160,7 @@ inline int projectChirality(const double* coords, size_t atoms,
   }
   const int m = (int)live.size();
   if (m == 0) return 0;
+  if ((size_t)m > std::vector<double>{}.max_size() / (size_t)m) return -1;
 
   // J J^T over shared atoms, and v
   std::vector<double> A((size_t)m * m, 0.0), v((size_t)m, 0.0);
@@ -172,16 +183,31 @@ inline int projectChirality(const double* coords, size_t atoms,
 
   if (!solveDense(A, v, m)) return -1;           // v now holds lambda
 
-  // dx = -J^T lambda, scattered back onto the atoms
+  // dx = -J^T lambda, staged on touched atoms so `delta` is never partially mutated on overflow/NaN
+  std::vector<int> touched;
+  touched.reserve((size_t)m * 4);
+  for (int a = 0; a < m; ++a) {
+    const int ca = live[(size_t)a];
+    for (int ia = 0; ia < 4; ++ia) touched.push_back(quad[(size_t)ca * 4 + ia]);
+  }
+  std::sort(touched.begin(), touched.end());
+  touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+  std::vector<double> staged(touched.size() * 3);
+  for (size_t k = 0; k < touched.size(); ++k)
+    for (int c = 0; c < 3; ++c) staged[k * 3 + c] = delta[(size_t)touched[k] * 3 + c];
   for (int a = 0; a < m; ++a) {
     const int ca = live[(size_t)a];
     const double lam = v[(size_t)a];
     for (int ia = 0; ia < 4; ++ia) {
       const int atom = quad[(size_t)ca * 4 + ia];
+      const size_t k = (size_t)(std::lower_bound(touched.begin(), touched.end(), atom) - touched.begin());
       for (int c = 0; c < 3; ++c)
-        delta[(size_t)atom * 3 + c] -= d[ca].g[ia][c] * orient[ca] * lam;
+        staged[k * 3 + c] -= d[ca].g[ia][c] * orient[ca] * lam;
     }
   }
+  for (double val : staged) if (!std::isfinite(val)) return -1;
+  for (size_t k = 0; k < touched.size(); ++k)
+    for (int c = 0; c < 3; ++c) delta[(size_t)touched[k] * 3 + c] = staged[k * 3 + c];
   return m;
 }
 
@@ -190,68 +216,117 @@ inline int projectChirality(const double* coords, size_t atoms,
 // affected atoms are put back on their ORIGINAL centre and radius of gyration, so a correction
 // cannot quietly inflate or shrink a chain. It runs inside every pass, not once at the end, and it
 // covers every centre's atoms - including centres that were not violated, which therefore move.
-inline void rescaleChains(const double* coords, size_t atoms, const int* quad, size_t centres,
+// Returns false (leaving `delta` untouched) on invalid counts or non-finite intermediate/output values.
+inline bool rescaleChains(const double* coords, size_t atoms, const int* quad, size_t centres,
                           const int* chainOf, double* delta) {
-  std::vector<char> touched(atoms, 0);
-  int chains = 0;
-  for (size_t c = 0; c < centres * 4; ++c) {
-    const int a = quad[c];
-    if (a < 0 || (size_t)a >= atoms) continue;
-    touched[(size_t)a] = 1;
-    chains = std::max(chains, chainOf[(size_t)a] + 1);
+  if (centres == 0) return true;
+  if (!coords || !quad || !chainOf || !delta || atoms == 0) return false;
+  if (centres > std::numeric_limits<size_t>::max() / 4 ||
+      atoms > std::vector<double>{}.max_size() / 3)
+    return false;
+  constexpr size_t UNSET = std::numeric_limits<size_t>::max();
+  std::vector<size_t> localChain(atoms, UNSET);
+  std::vector<int> chainIds;
+  for (size_t c = 0; c < centres; ++c) {
+    const int* q = quad + c * 4;
+    for (int v = 0; v < 4; ++v) {
+      const int a = q[v];
+      if (a < 0 || (size_t)a >= atoms) return false;
+      const int raw = chainOf[(size_t)a];
+      if (raw < 0) continue;
+      if (localChain[(size_t)a] == UNSET) {
+        localChain[(size_t)a] = 0;
+        chainIds.push_back(raw);
+      }
+    }
   }
-  if (chains <= 0) return;
-
-  std::vector<double> count((size_t)chains, 0.0);
-  std::vector<double> csum((size_t)chains * 3, 0.0), nsum((size_t)chains * 3, 0.0);
+  if (chainIds.empty()) return true;
+  std::sort(chainIds.begin(), chainIds.end());
+  chainIds.erase(std::unique(chainIds.begin(), chainIds.end()), chainIds.end());
+  const size_t chains = chainIds.size();
   for (size_t a = 0; a < atoms; ++a) {
-    if (!touched[a]) continue;
-    const size_t ch = (size_t)chainOf[a];
+    if (localChain[a] == UNSET) continue;
+    localChain[a] = (size_t)(std::lower_bound(chainIds.begin(), chainIds.end(), chainOf[a]) - chainIds.begin());
+  }
+
+  // Anchor each chain's original and moved coordinates at its first touched atom so centroids
+  // and radii of gyration remain translation-stable under large coordinate or delta offsets.
+  std::vector<char> hasRef(chains, 0);
+  std::vector<double> ref(chains * 3, 0.0), dRef(chains * 3, 0.0);
+  std::vector<double> count(chains, 0.0);
+  std::vector<double> csum(chains * 3, 0.0), dsum(chains * 3, 0.0);
+  for (size_t a = 0; a < atoms; ++a) {
+    if (localChain[a] == UNSET) continue;
+    const size_t ch = localChain[a];
+    if (!hasRef[ch]) {
+      hasRef[ch] = 1;
+      for (int c = 0; c < 3; ++c) {
+        if (!std::isfinite(coords[a * 3 + c]) || !std::isfinite(delta[a * 3 + c])) return false;
+        ref[ch * 3 + c] = coords[a * 3 + c];
+        dRef[ch * 3 + c] = delta[a * 3 + c];
+      }
+    }
     count[ch] += 1.0;
     for (int c = 0; c < 3; ++c) {
-      csum[ch * 3 + c] += coords[a * 3 + c];
-      nsum[ch * 3 + c] += coords[a * 3 + c] + delta[a * 3 + c];
+      const double x0 = coords[a * 3 + c];
+      const double dx = delta[a * 3 + c];
+      if (!std::isfinite(x0) || !std::isfinite(dx)) return false;
+      csum[ch * 3 + c] += x0 - ref[ch * 3 + c];
+      dsum[ch * 3 + c] += dx - dRef[ch * 3 + c];
     }
   }
-  std::vector<double> centre((size_t)chains * 3), nCentre((size_t)chains * 3);
-  for (int ch = 0; ch < chains; ++ch) {
-    const double n = std::max(count[(size_t)ch], 1.0);
+  std::vector<double> cMean(chains * 3), dMean(chains * 3);
+  for (size_t ch = 0; ch < chains; ++ch) {
+    const double n = std::max(count[ch], 1.0);
     for (int c = 0; c < 3; ++c) {
-      centre[(size_t)ch * 3 + c] = csum[(size_t)ch * 3 + c] / n;
-      nCentre[(size_t)ch * 3 + c] = nsum[(size_t)ch * 3 + c] / n;
+      cMean[ch * 3 + c] = csum[ch * 3 + c] / n;
+      dMean[ch * 3 + c] = dsum[ch * 3 + c] / n;
+      if (!std::isfinite(cMean[ch * 3 + c]) || !std::isfinite(dMean[ch * 3 + c])) return false;
     }
   }
 
-  std::vector<double> rg((size_t)chains, 0.0), nRg((size_t)chains, 0.0);
+  std::vector<double> rg(chains, 0.0), nRg(chains, 0.0);
   for (size_t a = 0; a < atoms; ++a) {
-    if (!touched[a]) continue;
-    const size_t ch = (size_t)chainOf[a];
+    if (localChain[a] == UNSET) continue;
+    const size_t ch = localChain[a];
     double d0 = 0.0, d1 = 0.0;
     for (int c = 0; c < 3; ++c) {
-      const double u = coords[a * 3 + c] - centre[ch * 3 + c];
-      const double v = coords[a * 3 + c] + delta[a * 3 + c] - nCentre[ch * 3 + c];
+      const double u = (coords[a * 3 + c] - ref[ch * 3 + c]) - cMean[ch * 3 + c];
+      const double v = u + ((delta[a * 3 + c] - dRef[ch * 3 + c]) - dMean[ch * 3 + c]);
+      if (!std::isfinite(u) || !std::isfinite(v)) return false;
       d0 += u * u;
       d1 += v * v;
     }
+    if (!std::isfinite(d0) || !std::isfinite(d1)) return false;
     rg[ch] += d0;
     nRg[ch] += d1;
   }
-  for (int ch = 0; ch < chains; ++ch) {
-    const double n = std::max(count[(size_t)ch], 1.0);
-    rg[(size_t)ch] /= n;
-    nRg[(size_t)ch] = std::fmax(nRg[(size_t)ch] / n, 1e-12);   // clamp_min(1e-12)
+  std::vector<double> scale(chains, 1.0);
+  for (size_t ch = 0; ch < chains; ++ch) {
+    const double n = std::max(count[ch], 1.0);
+    rg[ch] /= n;
+    nRg[ch] = std::fmax(nRg[ch] / n, 1e-12);   // clamp_min(1e-12)
+    scale[ch] = std::sqrt(rg[ch] / nRg[ch]);
+    if (!std::isfinite(rg[ch]) || !std::isfinite(nRg[ch]) || !std::isfinite(scale[ch])) return false;
   }
 
+  std::vector<double> nextDelta(atoms * 3);
   for (size_t a = 0; a < atoms; ++a) {
-    if (!touched[a]) continue;
-    const size_t ch = (size_t)chainOf[a];
-    const double scale = std::sqrt(rg[ch] / nRg[ch]);
+    if (localChain[a] == UNSET) continue;
+    const size_t ch = localChain[a];
     for (int c = 0; c < 3; ++c) {
-      const double nx = (coords[a * 3 + c] + delta[a * 3 + c] - nCentre[ch * 3 + c]) * scale
-                      + centre[ch * 3 + c];
-      delta[a * 3 + c] = nx - coords[a * 3 + c];
+      const double u = (coords[a * 3 + c] - ref[ch * 3 + c]) - cMean[ch * 3 + c];
+      const double v = u + ((delta[a * 3 + c] - dRef[ch * 3 + c]) - dMean[ch * 3 + c]);
+      const double nd = v * scale[ch] - u;
+      if (!std::isfinite(nd)) return false;
+      nextDelta[a * 3 + c] = nd;
     }
   }
+  for (size_t a = 0; a < atoms; ++a) {
+    if (localChain[a] == UNSET) continue;
+    for (int c = 0; c < 3; ++c) delta[a * 3 + c] = nextDelta[a * 3 + c];
+  }
+  return true;
 }
 
 // How many centres are violated at these coordinates. For reporting only: projectChiralityPasses
@@ -271,27 +346,62 @@ inline int countViolated(const double* coords, const int* quad, const double* or
 // engine.py _project: outer x inner passes, each re-derived at coords + delta, the correction
 // accumulated. Protenix ships 2 x 10. The passes are not one step repeated - every call re-reads
 // the dihedrals at the moved coordinates, which is why they converge rather than overshoot.
+// Leaves `delta` untouched on failure.
 inline int projectChiralityPasses(const double* coords, size_t atoms,
                                   const int* quad, const double* orient, size_t centres,
                                   const int* chainOf, double buffer, double* delta,
                                   int outer = 2, int inner = 10, bool scaleX = true) {
   if (outer <= 0 || inner <= 0 || centres == 0) return 0;
-  std::vector<double> at(atoms * 3), step(atoms * 3);
+  if (!coords || !quad || !orient || !delta || !std::isfinite(buffer)) return -1;
+  if (atoms == 0 || atoms > std::vector<double>{}.max_size() / 3 ||
+      centres > (size_t)std::numeric_limits<int>::max() ||
+      centres > std::numeric_limits<size_t>::max() / 4)
+    return -1;
+  std::vector<int> touched;
+  touched.reserve(std::min(centres * 4, atoms));
+  for (size_t c = 0; c < centres * 4; ++c) {
+    const int a = quad[c];
+    if (a < 0 || (size_t)a >= atoms) return -1;
+    touched.push_back(a);
+  }
+  std::sort(touched.begin(), touched.end());
+  touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+  const size_t size = atoms * 3;
+  std::vector<double> cur(size, 0.0), at(size, 0.0), step(size, 0.0);
+  for (int a : touched)
+    for (int c = 0; c < 3; ++c) cur[(size_t)a * 3 + c] = delta[(size_t)a * 3 + c];
   int lastLive = 0;
   for (int o = 0; o < outer; ++o) {
     for (int i = 0; i < inner; ++i) {
-      for (size_t k = 0; k < atoms * 3; ++k) at[k] = coords[k] + delta[k];
-      std::fill(step.begin(), step.end(), 0.0);
+      for (int a : touched) {
+        for (int c = 0; c < 3; ++c) {
+          const size_t k = (size_t)a * 3 + c;
+          at[k] = coords[k] + cur[k];
+          if (!std::isfinite(at[k])) return -1;
+          step[k] = 0.0;
+        }
+      }
       lastLive = projectChirality(at.data(), atoms, quad, orient, centres, buffer, step.data());
+      if (lastLive < 0) return -1;
       // With only this term projected, a zero step leaves the next pass identical.
-      if (lastLive <= 0) return lastLive;
-      if (scaleX && chainOf) rescaleChains(at.data(), atoms, quad, centres, chainOf, step.data());
-      for (size_t k = 0; k < atoms * 3; ++k) {
-        delta[k] += step[k];
-        if (!std::isfinite(delta[k])) return -1;
+      if (lastLive == 0) {
+        for (int a : touched)
+          for (int c = 0; c < 3; ++c) delta[(size_t)a * 3 + c] = cur[(size_t)a * 3 + c];
+        return 0;
+      }
+      if (scaleX && chainOf && !rescaleChains(at.data(), atoms, quad, centres, chainOf, step.data()))
+        return -1;
+      for (int a : touched) {
+        for (int c = 0; c < 3; ++c) {
+          const size_t k = (size_t)a * 3 + c;
+          cur[k] += step[k];
+          if (!std::isfinite(cur[k])) return -1;
+        }
       }
     }
   }
+  for (int a : touched)
+    for (int c = 0; c < 3; ++c) delta[(size_t)a * 3 + c] = cur[(size_t)a * 3 + c];
   return lastLive;
 }
 
@@ -431,6 +541,12 @@ inline bool pairGradientFlat(const std::vector<PairBound>& pairs, const float* x
   return true;
 }
 
+inline bool validPairBound(const PairBound& p) {
+  return !std::isnan(p.lower) && !std::isnan(p.upper) &&
+         !(std::isinf(p.lower) && p.lower > 0.0) &&
+         !(std::isinf(p.upper) && p.upper < 0.0);
+}
+
 // Rows in different connected components share no atom, so their J J^T blocks are
 // independent. Group once per table and preserve input order within each block.
 struct PairGroup {
@@ -438,7 +554,19 @@ struct PairGroup {
   std::vector<PairBound> pairs;
 };
 using PairGroups = std::vector<PairGroup>;
-inline PairGroups pairGroups(size_t atoms, const std::vector<PairBound>& compact, int bit) {
+inline PairGroups pairGroups(size_t atoms, const std::vector<PairBound>& compact, int bit,
+                             bool* ok = nullptr) {
+  if (ok) *ok = false;
+  if (atoms > (size_t)std::numeric_limits<int>::max()) return {};
+  bool anyActive = false;
+  for (const auto& p : compact) if (p.state & bit) {
+    anyActive = true;
+    if (p.i < 0 || p.j < 0 || (size_t)p.i >= atoms || (size_t)p.j >= atoms) return {};
+  }
+  if (!anyActive) {
+    if (ok) *ok = true;
+    return {};
+  }
   std::vector<int> parent(atoms), group(atoms, -1);
   for (size_t i = 0; i < atoms; ++i) parent[i] = (int)i;
   auto root = [&](int i) {
@@ -465,24 +593,58 @@ inline PairGroups pairGroups(size_t atoms, const std::vector<PairBound>& compact
     p.i = mapAtom(p.i); p.j = mapAtom(p.j);
     g.pairs.push_back(p);
   }
+  if (ok) *ok = true;
   return groups;
 }
 
 // Only violated pairs contribute a row. Each row has +r/|r| on i and -r/|r| on j.
 // Add the correction to step and report the active count, or -1 on a failed solve.
-inline int projectPairsMasked(const double* coords, const PairGroups& groups, double* step) {
+inline int projectPairsMasked(const double* coords, const PairGroups& groups, double* step, size_t atoms) {
+  if (atoms > std::vector<double>{}.max_size() / 3) return -1;
+  bool anyPairs = false;
+  for (const auto& block : groups) {
+    const auto& ids = block.atoms;
+    if (!block.pairs.empty()) {
+      anyPairs = true;
+      if (!coords || !step) return -1;
+    }
+    for (int id : ids) if (id < 0 || (size_t)id >= atoms) return -1;
+    for (const auto& p : block.pairs) {
+      if (p.i < 0 || p.j < 0 || (size_t)p.i >= ids.size() || (size_t)p.j >= ids.size()) return -1;
+      if (!validPairBound(p)) return -1;
+    }
+  }
+  if (!anyPairs) return 0;
+
+  // Stage only atoms touched by violated rows so satisfied blocks allocate nothing and cannot
+  // fail on unrelated NaNs in `step`, while keeping full rollback if any later block fails.
+  std::vector<int> touched;
+  std::vector<double> staged;
+  std::unordered_map<int, size_t> stagedIdx;
+  auto stageAtom = [&](int id) -> size_t {
+    auto it = stagedIdx.find(id);
+    if (it != stagedIdx.end()) return it->second;
+    const size_t u = touched.size();
+    stagedIdx.emplace(id, u);
+    touched.push_back(id);
+    for (int c = 0; c < 3; ++c) staged.push_back(step[3 * (size_t)id + c]);
+    return u;
+  };
+
   struct Row { int i, j; double u[3]; };
   std::vector<Row> rows;
   std::vector<double> rhs, A;
+  std::vector<char> used;
   int active = 0;
   for (const auto& block : groups) {
+    if (block.pairs.empty()) continue;
     const auto& ids = block.atoms;
     rows.clear(); rhs.clear();
     for (const auto& p : block.pairs) {
       Row row{p.i, p.j, {}};
       double n2 = 0;
       for (int c = 0; c < 3; ++c) {
-        row.u[c] = coords[3 * (size_t)ids[p.i] + c] - coords[3 * (size_t)ids[p.j] + c];
+        row.u[c] = coords[3 * (size_t)ids[(size_t)p.i] + c] - coords[3 * (size_t)ids[(size_t)p.j] + c];
         n2 += row.u[c] * row.u[c];
       }
       const double len = std::max(std::sqrt(n2), 1e-8);
@@ -500,11 +662,15 @@ inline int projectPairsMasked(const double* coords, const PairGroups& groups, do
     // (J^T J + eps I) dx = -J^T v. Matrix storage stays below (3*atoms)^2 doubles
     // even when every pair in a connected component is active.
     if (rows.size() > 3 * ids.size()) {
+      if (ids.size() > (size_t)std::numeric_limits<int>::max() / 3) return -1;
       const int d = (int)(3 * ids.size());
+      if ((size_t)d > std::vector<double>{}.max_size() / (size_t)d) return -1;
       A.assign((size_t)d * d, 0.0);
       std::vector<double> dx(d, 0.0);
+      used.assign(ids.size(), 0);
       for (int a = 0; a < m; ++a) {
         const Row& r = rows[a];
+        used[(size_t)r.i] = used[(size_t)r.j] = 1;
         const int i = 3*r.i, j = 3*r.j;
         for (int c = 0; c < 3; ++c) {
           dx[i+c] -= r.u[c] * rhs[a]; dx[j+c] += r.u[c] * rhs[a];
@@ -518,10 +684,14 @@ inline int projectPairsMasked(const double* coords, const PairGroups& groups, do
       }
       for (int i = 0; i < d; ++i) A[(size_t)i*d+i] += 1e-8;
       if (!solveDense(A, dx, d)) return -1;
-      for (size_t a = 0; a < ids.size(); ++a)
-        for (int c = 0; c < 3; ++c) step[3*(size_t)ids[a]+c] += dx[3*a+c];
+      for (size_t a = 0; a < ids.size(); ++a) {
+        if (!used[a]) continue;
+        const size_t u = stageAtom(ids[a]);
+        for (int c = 0; c < 3; ++c) staged[3 * u + c] += dx[3 * a + c];
+      }
       continue;
     }
+    if ((size_t)m > std::vector<double>{}.max_size() / (size_t)m) return -1;
     A.resize((size_t)m * m);
     for (int a = 0; a < m; ++a) {
       const Row& r = rows[a];
@@ -534,12 +704,20 @@ inline int projectPairsMasked(const double* coords, const PairGroups& groups, do
       A[(size_t)a*m+a] += 1e-8;
     }
     if (!solveDense(A, rhs, m)) return -1;
-    for (int a = 0; a < m; ++a)
+    for (int a = 0; a < m; ++a) {
+      const size_t ui = stageAtom(ids[(size_t)rows[a].i]);
+      const size_t uj = stageAtom(ids[(size_t)rows[a].j]);
       for (int c = 0; c < 3; ++c) {
         const double v = rows[a].u[c] * rhs[a];
-        step[3 * (size_t)ids[rows[a].i] + c] -= v;
-        step[3 * (size_t)ids[rows[a].j] + c] += v;
+        staged[3 * ui + c] -= v;
+        staged[3 * uj + c] += v;
       }
+    }
+  }
+  if (active > 0) {
+    for (double val : staged) if (!std::isfinite(val)) return -1;
+    for (size_t u = 0; u < touched.size(); ++u)
+      for (int c = 0; c < 3; ++c) step[3 * (size_t)touched[u] + c] = staged[u * 3 + c];
   }
   return active;
 }
@@ -553,31 +731,50 @@ struct Layout {
   bool init(const std::vector<int>& keys, int dense, const int* asym, size_t tokens,
             const std::vector<PairBound>& pairs = {}) {
     if (!asym || dense <= 0 || keys.size() % 4) return false;
-    slot = keys;
-    for (const auto& p : pairs) if (p.state) {
-      slot.push_back(p.i); slot.push_back(p.j);
+    if (keys.size() / 4 > (size_t)std::numeric_limits<int>::max()) return false;
+    Layout next;
+    next.slot = keys;
+    for (const auto& p : pairs) {
+      if ((p.state & ~3) != 0) return false;
+      if (p.state != 0) {
+        if (!validPairBound(p)) return false;
+        next.slot.push_back(p.i); next.slot.push_back(p.j);
+      }
     }
-    std::sort(slot.begin(), slot.end());
-    slot.erase(std::unique(slot.begin(), slot.end()), slot.end());
-    chain.resize(slot.size());
-    for (size_t i = 0; i < slot.size(); ++i) {
-      const size_t t = (size_t)slot[i] / (size_t)dense;
-      if (slot[i] < 0 || t >= tokens || asym[t] < 0) return false;
-      chain[i] = asym[t];
+    std::sort(next.slot.begin(), next.slot.end());
+    next.slot.erase(std::unique(next.slot.begin(), next.slot.end()), next.slot.end());
+    if (next.slot.size() > (size_t)std::numeric_limits<int>::max() ||
+        next.slot.size() > std::vector<double>{}.max_size() / 3)
+      return false;
+    std::vector<int> chainIds;
+    chainIds.reserve(next.slot.size());
+    next.chain.resize(next.slot.size());
+    for (size_t i = 0; i < next.slot.size(); ++i) {
+      if (next.slot[i] < 0) return false;
+      const size_t t = (size_t)next.slot[i] / (size_t)dense;
+      if (t >= tokens || asym[t] < 0) return false;
+      next.chain[i] = asym[t];
+      chainIds.push_back(asym[t]);
     }
-    auto at = [&](int i) { return (int)(std::lower_bound(slot.begin(), slot.end(), i) - slot.begin()); };
-    quad.resize(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) quad[i] = at(keys[i]);
+    std::sort(chainIds.begin(), chainIds.end());
+    chainIds.erase(std::unique(chainIds.begin(), chainIds.end()), chainIds.end());
+    for (int& cid : next.chain)
+      cid = (int)(std::lower_bound(chainIds.begin(), chainIds.end(), cid) - chainIds.begin());
+    auto at = [&](int i) { return (int)(std::lower_bound(next.slot.begin(), next.slot.end(), i) - next.slot.begin()); };
+    next.quad.resize(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) next.quad[i] = at(keys[i]);
     std::vector<PairBound> compact;
     for (auto p : pairs) if (p.state) {
       p.i = at(p.i); p.j = at(p.j);
       compact.push_back(p);
     }
-    angles.clear(); bonds.clear();
     if (!compact.empty()) {
-      angles = pairGroups(slot.size(), compact, 2);
-      bonds = pairGroups(slot.size(), compact, 1);
+      bool okAngles = false, okBonds = false;
+      next.angles = pairGroups(next.slot.size(), compact, 2, &okAngles);
+      next.bonds = pairGroups(next.slot.size(), compact, 1, &okBonds);
+      if (!okAngles || !okBonds) return false;
     }
+    *this = std::move(next);
     return true;
   }
 
@@ -586,36 +783,51 @@ struct Layout {
   bool project(const double* coords, const std::vector<double>& sign, double buffer, double* delta,
                int outer = 2, int inner = 10) const {
     if (sign.size() * 4 != quad.size()) return false;
+    if (outer <= 0 || inner <= 0 || slot.empty()) return true;
+    if (!coords || !delta) return false;
+    if (!quad.empty() && !std::isfinite(buffer)) return false;
     if (angles.empty() && bonds.empty())
       return projectChiralityPasses(coords, slot.size(), quad.data(), sign.data(),
                                     sign.size(), chain.data(), buffer, delta, outer, inner) >= 0;
     const size_t size = 3 * slot.size();
-    std::vector<double> at(size), step(size);
+    std::vector<double> nextDelta(delta, delta + size), at(size), step(size);
     for (int o = 0; o < outer; ++o) {
       if (projectChiralityPasses(coords, slot.size(), quad.data(), sign.data(),
-                                 sign.size(), chain.data(), buffer, delta, 1, inner) < 0) return false;
+                                 sign.size(), chain.data(), buffer, nextDelta.data(), 1, inner) < 0)
+        return false;
       for (int i = 0; i < inner; ++i) {
-        for (size_t k = 0; k < size; ++k) at[k] = coords[k] + delta[k];
+        for (size_t k = 0; k < size; ++k) {
+          at[k] = coords[k] + nextDelta[k];
+          if (!std::isfinite(at[k])) return false;
+        }
         std::fill(step.begin(), step.end(), 0.0);
-        const int a = projectPairsMasked(at.data(), angles, step.data());
+        const int a = projectPairsMasked(at.data(), angles, step.data(), slot.size());
         if (a < 0) return false;
-        if (a) for (size_t k = 0; k < size; ++k) at[k] += step[k];
-        const int b = projectPairsMasked(at.data(), bonds, step.data());
+        if (a) {
+          for (size_t k = 0; k < size; ++k) {
+            at[k] += step[k];
+            if (!std::isfinite(at[k])) return false;
+          }
+        }
+        const int b = projectPairsMasked(at.data(), bonds, step.data(), slot.size());
         if (b < 0) return false;
         if (!a && !b) break;
         for (size_t k = 0; k < size; ++k) {
-          delta[k] += step[k];
-          if (!std::isfinite(delta[k])) return false;
+          nextDelta[k] += step[k];
+          if (!std::isfinite(nextDelta[k])) return false;
         }
       }
     }
+    std::copy(nextDelta.begin(), nextDelta.end(), delta);
     return true;
   }
 
   // Reuse the two buffers across samples. Commit only a complete, finite projection.
   bool apply(float* x, const std::vector<double>& sign, double buffer,
              std::vector<double>& coords, std::vector<double>& delta) const {
+    if (&coords == &delta) return false;
     if (sign.size() * 4 != quad.size()) return false;
+    if (!slot.empty() && !x) return false;
     coords.resize(slot.size() * 3);
     for (size_t i = 0; i < slot.size(); ++i)
       for (size_t c = 0; c < 3; ++c) coords[3 * i + c] = x[3 * (size_t)slot[i] + c];
