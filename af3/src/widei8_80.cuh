@@ -217,9 +217,8 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
       }
 #pragma unroll
       for (int o = 8; o; o >>= 1) qd += shflXor16(qd, o);
-      const float var = qd * (1.f / (float)C);
-      const bool badVar = (__float_as_uint(var) & 0x7fffffffu) >= 0x7f800000u;
-      const float inv = badVar ? __int_as_float(0x7fc00000) : rsqrtf(var + 1e-5f);
+      const bool badVar = (__float_as_uint(qd) & 0x7fffffffu) >= 0x7f800000u;
+      const float inv = badVar ? __int_as_float(0x7fc00000) : rsqrtf(fmaf(qd, 1.f / (float)C, 1e-5f));      // (one rounding: a product by itself is a bit off at 320, 384 and 448 channels)
       uint32_t umx = 0u;
 #pragma unroll
       for (int kc = 0; kc < KC; ++kc) {
