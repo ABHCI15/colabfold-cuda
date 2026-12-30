@@ -238,12 +238,8 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
 #pragma unroll
     for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-#if __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
-    // Match outLn256 for a nonfinite variance on the additional targets.
-    const float inv = rsqrtf(q / OL_C + 1e-5f);
-#else
-    const float inv = rsqrtf(fmaxf(q * (1.f / 256.f), 0.f) + 1e-5f);
-#endif
+    // NAEV95 (colabfold-agents#54#issuecomment-8222362722): match outLn256 (do not swallow NaN variance via fmaxf).
+    const float inv = rsqrtf(q * (1.f / 256.f) + 1e-5f);
     size_t dstRow = mr;
     if constexpr (TRANS_MODE == 1) {
       const size_t sr = row / (size_t)L, ir = row - sr * (size_t)L;
@@ -503,7 +499,8 @@ outLn8K(const uint8_t* __restrict__ O8, const __nv_fp8_e4m3* __restrict__ W8, fl
 #pragma unroll
     for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-    const float inv = rsqrtf(fmaxf(q * (1.f / 256.f), 0.f) + 1e-5f);
+    // NAEV95: do not swallow NaN variance via fmaxf.
+    const float inv = rsqrtf(q * (1.f / 256.f) + 1e-5f);
     uint2 xo;
     uint16_t* xp = reinterpret_cast<uint16_t*>(&xo);
 #pragma unroll
@@ -585,7 +582,8 @@ msaQkvg8K(const __nv_bfloat16* __restrict__ msa, const __nv_fp8_e4m3* __restrict
 #pragma unroll
       for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
       for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-      const float inv = rsqrtf(fmaxf(q * (1.f / 256.f), 0.f) + 1e-5f);
+      // NAEV95: do not swallow NaN variance via fmaxf.
+      const float inv = rsqrtf(q * (1.f / 256.f) + 1e-5f);
       uint2 o2;
       uint16_t* op = reinterpret_cast<uint16_t*>(&o2);
 #pragma unroll

@@ -437,7 +437,8 @@ af2GridIn8hK(const float* __restrict__ pair, const float* __restrict__ lnScale, 
 #pragma unroll
         for (int k = 0; k < 4; ++k) { const float d = v[k] - mean; q += d * d; }
         for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-        const float inv = rsqrtf(fmaxf(q * (1.f / 128.f), 0.f) + 1e-5f);
+        // NAEV95 (colabfold-agents#54#issuecomment-8222362722): do not swallow NaN variance via fmaxf.
+        const float inv = rsqrtf(q * (1.f / 128.f) + 1e-5f);
         const int r = warp * 16 + base + b;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
