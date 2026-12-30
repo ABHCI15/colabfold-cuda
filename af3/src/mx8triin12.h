@@ -20,6 +20,12 @@
 #ifndef LF_MXFP8_TRIIN_1PWIDE_SM12
 #define LF_MXFP8_TRIIN_1PWIDE_SM12 1  // single-pass zero-scratch C in {320, 384, 512} (0-ULP bit-exact to 2-pass)
 #endif
+#ifndef LF_TRIIN_NV4_SM12
+#define LF_TRIIN_NV4_SM12 0           // 1: opt-in --approx=2 NVFP4 1-pass C=512 triIn on sm_120a (zero RHT)
+#endif
+#if LF_TRIIN_NV4_SM12 < 0 || LF_TRIIN_NV4_SM12 > 1
+#error "LF_TRIIN_NV4_SM12 must be 0 or 1"
+#endif
 #ifndef LF_MXFP8_TRIIN_1PBIG_SM12
 #define LF_MXFP8_TRIIN_1PBIG_SM12 1   // 1-CTA/SM BN=128 single-pass C in {384, 512} (BM=192/128, ST=3, 0 B spills)
 #endif
@@ -119,6 +125,20 @@ bool encodeWeightMap2P(CUtensorMap* out, const uint8_t* w8, int C);
 // Zero padding on C=320 and C=448. Elementwise !isfinite check traps into *ovf.
 void packWeights(const half* Wp, const half* Wgate, const half* Wgl,
                  uint8_t* w8, uint16_t* sfW, int C, unsigned* ovf, cudaStream_t stream);
+#if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+constexpr size_t SMEM_1P512_NV4 = 512u + 3u * 128u * 64u + 4u * 128u * 64u + 64u;
+static_assert(SMEM_1P512_NV4 <= 101376, "sm_120 NVFP4 triIn SMEM budget");
+bool nv4Ready(cudaStream_t stream);
+bool makeWeightMapNv4(CUtensorMap* out, const uint8_t* w4);
+bool packWeightsNv4(const half* Wp, const half* Wgate, const half* Wgl,
+                    uint8_t* w4, uint32_t* sfW4, float* dScale, unsigned* amaxBits,
+                    unsigned* ovf, cudaStream_t stream);
+bool launchNv4(bool pairBf16, bool tr,
+               const float* pair, const float* mask, const float* lnScale, const float* lnOffset,
+               const CUtensorMap* tmW4, const uint32_t* sfW4, const float* dScale,
+               __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
+               int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream);
+#endif
 
 // At C=320,384,512, null x8 requests the one-pass kernel when enabled.
 // A non-null x8 selects L2-chunked 2-pass MXFP8 wide triIn:
