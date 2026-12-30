@@ -3271,9 +3271,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "mx8wide12host.cuh"
 #endif
 #include "trans_wide_ada.h"
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-#include "trans_wide_ada_host.cuh"
-#endif
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
@@ -3393,6 +3390,9 @@ inline const unsigned char* lookup(const std::string& pre, int I) {
   return it->second.slab.ptr;
 }
 }  // namespace ti8f_sm89
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#include "trans_wide_ada_host.cuh"
 #endif
 // LF_TI8F_PREFER_SM89: does ti8f take this transition? Every condition the block below applies, in its order, so that a true
 // answer means the INT8 kernel runs and #691 may stand aside. Without the switch, or built without either path, always false.
