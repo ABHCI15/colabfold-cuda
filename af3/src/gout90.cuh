@@ -13,6 +13,9 @@
 #ifndef LF_O16_COL_BYTES
 #define LF_O16_COL_BYTES LF_Q8O8_16_FULL
 #endif
+#ifndef LF_GT3F16_BIAS
+#define LF_GT3F16_BIAS 0   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
+#endif
 #include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
 #include <cuda/annotated_ptr>
@@ -5438,16 +5441,29 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
   using L = LayT3;
-  constexpr bool EDGE = std::is_same_v<PT, ParamsTE>;
+  constexpr bool EDGE = std::is_base_of_v<ParamsTE, PT>;
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+  constexpr bool BIASED = gridbias90::biased<PT>;
+#endif
   constexpr int NHC = tr90::I / tr90::BH, PER = 3;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sWout = smem + L::WOUT_O;
   uint8_t* sWg = smem + L::WG_O;
   float* sGmG = reinterpret_cast<float*>(smem + L::F_O);
   float* sBtG = sGmG + gout90::C;
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+  float* sGmT = sBtG + gout90::C;
+  float* sBtT = sGmT + gout90::C;
+#endif
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
   uint64_t *xFull = bars, *pFull = bars + L::NCWG, *pEmpty = pFull + 1;
   uint64_t *wFull = pEmpty + 1, *wEmpty = wFull + L::NSLOT, *wRes = wEmpty + L::NSLOT;
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+  constexpr int BIAS_META_O = L::SMEM - 16;
+  static_assert(BIAS_META_O >= L::BAR_O + (L::NCWG + 2 + 2 * L::NSLOT + 1) * 8,
+                "grid bias metadata overlaps goutTrans3F16K barriers");
+  uint8_t* sBiasMeta = smem + BIAS_META_O;
+#endif
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
@@ -5473,6 +5489,13 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
   };
 
   if (tid < gout90::C) { sGmG[tid] = p.gmG[tid]; sBtG[tid] = p.btG[tid]; }
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+  if constexpr (BIASED) {
+    gridbias90::stage(sGmT, p.gateBias, tid);
+    gridbias90::stage(sBtT, p.outBias, tid);
+    gridbias90::stageMask(reinterpret_cast<unsigned*>(sBiasMeta), p.gateBias, p.outBias, tid);
+  }
+#endif
   if (tid == 0) {
     for (int c = 0; c < L::NCWG; ++c) barInit(xFull + c, 1);
     barInit(pFull, 1); barInit(pEmpty, 4 * L::NCWG);
@@ -5742,6 +5765,24 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       }
     } else {
     barWait(xFull + cw, it & 1);
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+    if constexpr (BIASED) {
+      auto sg = [](float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); };
+#pragma unroll
+      for (int nb = 0; nb < 16; ++nb) {
+        const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
+        const auto b = gridbias90::loadCachedPair<1>(sGmT, reinterpret_cast<const unsigned*>(sBiasMeta), 8 * nb + 2 * q);
+        const uint32_t xa = lds32(r0), xb = lds32(r0 + 8 * 128 / 4);
+        const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&xa));
+        const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&xb));
+        af[nb >> 1][(nb & 1) * 2]     = packH(a0.x * sg(gridbias90::addValue(acc[4 * nb],     b.lo, b.present)),
+                                              a0.y * sg(gridbias90::addValue(acc[4 * nb + 1], b.hi, b.present)));
+        af[nb >> 1][(nb & 1) * 2 + 1] = packH(a1.x * sg(gridbias90::addValue(acc[4 * nb + 2], b.lo, b.present)),
+                                              a1.y * sg(gridbias90::addValue(acc[4 * nb + 3], b.hi, b.present)));
+      }
+    } else
+#endif
+    {
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) {
       const uint32_t* r0 = reinterpret_cast<const uint32_t*>(sXw + (nb >> 3) * 8192 + swz(rl, (uint32_t)((nb & 7) * 16)) + 4 * q);
@@ -5756,6 +5797,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
       const __half2 g0 = __hfma2(h0, *reinterpret_cast<const __half2*>(&t0), h0), g1 = __hfma2(h1, *reinterpret_cast<const __half2*>(&t1), h1);
       af[nb >> 1][(nb & 1) * 2] = *reinterpret_cast<const uint32_t*>(&g0);
       af[nb >> 1][(nb & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&g1);
+    }
     }
     }
 #pragma unroll
@@ -5803,8 +5845,19 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
           v0 = packB(bflo(x0[nb]) + f0.x, bfhi(x0[nb]) + f0.y);
           v1 = packB(bflo(x1[nb]) + f1.x, bfhi(x1[nb]) + f1.y);
         } else {
-          v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
-          v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+          if constexpr (BIASED) {
+            const auto b = gridbias90::loadCachedPair<2>(sBtT, reinterpret_cast<const unsigned*>(sBiasMeta), 8 * nb + 2 * q);
+            v0 = packB(bflo(x0[nb]) + gridbias90::addValue(acc[4 * nb],     b.lo, b.present),
+                       bfhi(x0[nb]) + gridbias90::addValue(acc[4 * nb + 1], b.hi, b.present));
+            v1 = packB(bflo(x1[nb]) + gridbias90::addValue(acc[4 * nb + 2], b.lo, b.present),
+                       bfhi(x1[nb]) + gridbias90::addValue(acc[4 * nb + 3], b.hi, b.present));
+          } else
+#endif
+          {
+            v0 = packB(bflo(x0[nb]) + acc[4 * nb],     bfhi(x0[nb]) + acc[4 * nb + 1]);
+            v1 = packB(bflo(x1[nb]) + acc[4 * nb + 2], bfhi(x1[nb]) + acc[4 * nb + 3]);
+          }
         }
         x0[nb] = v0; x1[nb] = v1;
         if constexpr (KEEP_Y) { y0[nb] = v0; y1[nb] = v1; }

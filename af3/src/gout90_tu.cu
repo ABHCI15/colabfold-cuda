@@ -173,6 +173,20 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a4 = false, a5 = false, a6 = false;
   static const int gt3F16Env = -1;
   const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
+  if constexpr (gridbias90::biased<PT>) {
+    if (kind == 3 && p.hacc && useGt3F16) {
+      if (gatherE8) { fprintf(stderr, "goutTrans3F16K<bias>: gatherE8 unsupported\n"); std::exit(1); }
+      PT p3 = p;
+      p3.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
+      p3.narrow = gt3Narrow(p.tiles, sms);
+      static LF_TLS bool a3fb = false;
+      lf_tu::setSmemOnce((goutTrans3F16K<PT, false, true, false, false, false>), a3fb, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<bias,F32,PP>");
+      lf_tu::launchPdl((goutTrans3F16K<PT, false, true, false, false, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+      return;
+    }
+  }
+#endif
   if constexpr (!gridbias90::biased<PT>) {
     if (kind == 3 && p.hacc && useGt3F16) {
       PT p3 = p;
