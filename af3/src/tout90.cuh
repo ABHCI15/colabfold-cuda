@@ -12,6 +12,9 @@
 #ifndef LF_TOUTGIN16_NOEDGE
 #define LF_TOUTGIN16_NOEDGE 1
 #endif
+#ifndef LF_AF2_TT16_HACC
+#define LF_AF2_TT16_HACC 0
+#endif
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
@@ -3675,8 +3678,13 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.bfMask = (lfmath::allowApprox() && triBfMask > 0) ? 0xfffcfffcu : 0xffffffffu;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min((p.tiles + LayTT16::R - 1) / LayTT16::R, sms);
+#if LF_AF2_TT16_HACC && !defined(LF_AF3_MAIN_TU)
+  const bool tt16Hacc = fl90::trunkHacc16() || (!out8 && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+#else
+  const bool tt16Hacc = fl90::trunkHacc16();
+#endif
 #if defined(LF_AF3_MAIN_TU) || defined(LF_PAIR90_TU_SPLIT)
-  tu_launchToutTin16(useEdge, fold, fl90::trunkHacc16(), p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), out8);
+  tu_launchToutTin16(useEdge, fold, tt16Hacc, p, grid, STREAM, ((trunkPdlMask() & 2) != 0) && pdlUse(), out8);
 #else
   if (out8) {
     if (useEdge) {
@@ -3689,17 +3697,35 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
       trunkPdlLaunch<1>(toutgTin90K16<false, true, false, true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
     }
   } else if (useEdge) {
-    static LF_TLS bool attrE = false;
-    if (!attrE) { smemAttrNamed((toutgTin90K16<true, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
-                  smemAttrNamed((toutgTin90K16<true, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>"); attrE = true; }
-    if (fold) trunkPdlLaunch<1>(toutgTin90K16<true, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
-    else      trunkPdlLaunch<1>(toutgTin90K16<true, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+#if LF_AF2_TT16_HACC && !defined(LF_AF3_MAIN_TU)
+    if (fold && tt16Hacc) {
+      static LF_TLS bool attrEH = false;
+      if (!attrEH) { smemAttrNamed((toutgTin90K16<true, true, true>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F,H>"); attrEH = true; }
+      trunkPdlLaunch<1>(toutgTin90K16<true, true, true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    } else
+#endif
+    {
+      static LF_TLS bool attrE = false;
+      if (!attrE) { smemAttrNamed((toutgTin90K16<true, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
+                    smemAttrNamed((toutgTin90K16<true, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>"); attrE = true; }
+      if (fold) trunkPdlLaunch<1>(toutgTin90K16<true, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+      else      trunkPdlLaunch<1>(toutgTin90K16<true, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    }
   } else {
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttrNamed((toutgTin90K16<false, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16");
-                 smemAttrNamed((toutgTin90K16<false, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F>"); attr = true; }
-    if (fold) trunkPdlLaunch<1>(toutgTin90K16<false, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
-    else      trunkPdlLaunch<1>(toutgTin90K16<false, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+#if LF_AF2_TT16_HACC && !defined(LF_AF3_MAIN_TU)
+    if (fold && tt16Hacc) {
+      static LF_TLS bool attrH = false;
+      if (!attrH) { smemAttrNamed((toutgTin90K16<false, true, true>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F,H>"); attrH = true; }
+      trunkPdlLaunch<1>(toutgTin90K16<false, true, true>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    } else
+#endif
+    {
+      static LF_TLS bool attr = false;
+      if (!attr) { smemAttrNamed((toutgTin90K16<false, false>), (size_t)LayTT16::SMEM, "tout90::toutgTin90K16");
+                   smemAttrNamed((toutgTin90K16<false, true>),  (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F>"); attr = true; }
+      if (fold) trunkPdlLaunch<1>(toutgTin90K16<false, true>,  dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+      else      trunkPdlLaunch<1>(toutgTin90K16<false, false>, dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, p);
+    }
   }
 #endif
   FUSE_TIN16.done = true;
