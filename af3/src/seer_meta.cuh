@@ -427,10 +427,22 @@ inline MetaBuf16& metaDev16() {
   return m;
 }
 #if LF_FL8_SEER_WIDE
-// One allocation a job, before its first pass: the bias maxima of the tiles, then the masks [ceil(n/4)][heads][64].
+// One allocation on the first eager packed call. Bias maxima precede the masks [ceil(n/4)][heads][64].
 // Both stacks use the same stream, so each launch can reuse the maximum
 // allocation. Match each enabled head count exactly, never by capacity.
-struct MetaWide { float* bMax = nullptr; uint32_t* sp = nullptr; int n = 0, heads = 0, msaHeads = 0; };
+struct MetaWide {
+  float* bMax = nullptr;
+  uint32_t* sp = nullptr;
+  int n = 0, heads = 0, msaHeads = 0;
+  bool (*prepare)(int, int, int) = nullptr;
+  bool ready(int length, int h) {
+    if (length != n || (h != heads && h != msaHeads)) return false;
+    if (sp) return true;
+    const auto alloc = prepare;
+    prepare = nullptr;  // No retries after a refusal or inside capture.
+    return alloc && alloc(n, heads, msaHeads);
+  }
+};
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);

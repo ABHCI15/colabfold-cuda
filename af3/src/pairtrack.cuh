@@ -5352,7 +5352,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if (LF_FL8_SEER_WIDE & 4) && defined(LF_AF3_MAIN_TU)
         // Only the packed wide selector may skip MSA pair tiles. Keep the
         // bias-only fallback and all 128-channel paths on their old policy.
-        if (const auto& wide = seer::metaWide(); wide.sp && heads == wide.msaHeads) {
+        if (const auto& wide = seer::metaWide(); wide.n && heads == wide.msaHeads) {
           constexpr char prefix[] = "trunk.msaBlocks.";
           sparseBlock = n == wide.n && C == 448 && D == 32 && pre.compare(0, sizeof(prefix) - 1, prefix) == 0;
         }

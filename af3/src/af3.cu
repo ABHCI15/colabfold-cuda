@@ -1633,15 +1633,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL8_SEER_WIDE
     const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
         flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        fl90::prepareSeerWide(t.n, seerWideHeads, seerWideMsaHeads);
+        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seer8WideJob = false;
 #endif
     // Keep the previous selector outside the new policy. On allocation
     // refusal stay dense instead of trying the old fatal allocation.
     const bool seer8BoxJob = seer8Base && seer8Box && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
-    const bool seer8Job = seer8MeanJob || seer8BoxJob || seer8WideJob;
+    const bool seer8Job = seer8MeanJob || seer8BoxJob;
     if (seer8BoxJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
@@ -1693,6 +1692,10 @@ static int foldMain(int argc, char** argv) {
         seer::FL16_CHAIN_FLOOR_MASK = 0;
       }
     } seerGuard{seerMeanJob, trunkGraph};
+#if LF_FL8_SEER_WIDE
+    if (seer8WideJob)
+      seer::metaWide() = {nullptr, nullptr, t.n, seerWideHeads, seerWideMsaHeads, fl90::prepareSeerWide};
+#endif
 #if LF_FL16_SEER_WIDE
     if (seer16WideJob) {
       auto& mw = seer::metaDev16Wide();
@@ -1748,6 +1751,9 @@ static int foldMain(int argc, char** argv) {
       // while a smaller chunk at the same n uses 2x2. Ask the actual
       // consumer before splitting the graph for the final dense pass.
       bool seerJob = seer8Job || seer16Job;
+#if LF_FL8_SEER_WIDE
+      if (seer8WideJob && (pass == 0 || seer::metaWide().sp)) seerJob = true;
+#endif
 #if LF_FL16_SEER_WIDE
       if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
 #endif
