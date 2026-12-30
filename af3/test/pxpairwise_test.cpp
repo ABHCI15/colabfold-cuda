@@ -87,7 +87,7 @@ int main(){
     for (int j = i + 1; j < 8; ++j) dense.push_back({i,j,2,0.,0.5*(j-i)});
   }
   auto groups = pairGroups(8, dense, 2);
-  if (projectPairsMasked(line, groups, move) != 28) return 15;
+  if (projectPairsMasked(line, groups, move, 8) != 28) return 15;
   for (int i = 0; i < 8; ++i) {
     const double expected = -(i - 3.5) * 4 / (8 + 1e-8);
     if (!(std::fabs(move[3*i] - expected) < 2e-6) || move[3*i+1] || move[3*i+2]) return 16;
