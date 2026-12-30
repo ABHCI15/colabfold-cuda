@@ -227,6 +227,78 @@ class CheckIfConstexprTests(unittest.TestCase):
             with self.subTest(src=src):
                 self.assertEqual(self.mod.find(src), [], src)
 
+    def test_preprocessor_directive_with_parens_before_header(self):
+        bad = [
+            (
+                "if constexpr\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (A)\n"
+                "  for (int i = 0; i < 4; ++i) { f(); }\n",
+                [5],
+            ),
+            (
+                "if constexpr\n"
+                "#if defined(FOO)\n"
+                "  (A)\n"
+                "#else\n"
+                "  (B)\n"
+                "#endif\n"
+                "  for (int i = 0; i < 4; ++i) { f(); }\n",
+                [7],
+            ),
+            (
+                "if constexpr (A)\n"
+                "  for\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (int i = 0; i < 4; ++i) { f(); }\n",
+                [2],
+            ),
+            (
+                "if constexpr (A)\n"
+                "  while\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (cond) { f(); }\n",
+                [2],
+            ),
+            (
+                "if constexpr (A)\n"
+                "  switch\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (x) { default: f(); }\n",
+                [2],
+            ),
+            (
+                "if constexpr (A)\n"
+                "  if\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (x)\n"
+                "    for (int i = 0; i < 4; ++i) { f(); }\n",
+                [2],
+            ),
+        ]
+        for src, expected in bad:
+            with self.subTest(src=src):
+                self.assertEqual(self.mod.find(src), expected, src)
+
+        good = [
+            (
+                "if constexpr\n"
+                "#if defined(FOO)\n"
+                "#endif\n"
+                "  (A) {\n"
+                "    for (int i = 0; i < 4; ++i) { f(); }\n"
+                "  }\n"
+            ),
+        ]
+        for src in good:
+            with self.subTest(src=src):
+                self.assertEqual(self.mod.find(src), [], src)
+
 
 if __name__ == "__main__":
     unittest.main()
