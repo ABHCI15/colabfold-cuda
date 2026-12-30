@@ -6785,7 +6785,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                   std::is_same_v<T, half> && std::is_same_v<P16, __nv_bfloat16>;
           const bool seer8Want =
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
-              fl90::SPARSE_PASS && fl90::GATE_OUT.sparseOk && n >= 961 && n <= seer::MAX_N16;
+              fl90::SPARSE_PASS && fl90::GATE_OUT.sparseOk && n >= LF_FL64_SEER8_MIN_N && n <= seer::MAX_N16;
 #else
               false;
 #endif
