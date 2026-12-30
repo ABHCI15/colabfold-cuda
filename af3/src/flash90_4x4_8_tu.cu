@@ -701,7 +701,7 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
 }
 #if LF_FL16_SEER_WIDE != 0
 // Wide gated 16-bit 64-tile SeerAttention selector (heads in 5..16, D=32, whole or chunked):
-// computes per-(rg4, head) tile means directly from qkvg in 8 KiB SMEM (zero qMean/kMean HBM),
+// computes per-(rg4, head) tile means directly from qkvg in 8.25 KiB SMEM (zero qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
 template <bool QBYTES, int JSTRIDE>
 __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
@@ -719,7 +719,8 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
   const size_t jStrideB = 8u * W, rowStrideB = (size_t)n * jStrideB;
   __shared__ half sQ[MAX_TILES16][32];
-  __shared__ half sK[MAX_TILES16][32];
+  // A warp reads the same channel from consecutive key tiles. Offset each row by one extra bank.
+  __shared__ half sK[MAX_TILES16][32 + 2];
   bool badInput = false;
   for (int t = warp; t < tiles; t += 8) {
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
@@ -834,7 +835,7 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 #endif
 #if LF_FL64_SEER != 0
 // D=64 64-tile SeerAttention selector (Chai-1: H=4, D=64, W=256, 16-bit and 8-bit):
-// computes per-(rg4, head) 64-dim tile means directly from qkvg in 16 KiB SMEM (0 qMean/kMean HBM),
+// computes per-(rg4, head) 64-dim tile means directly from qkvg in 16.25 KiB SMEM (0 qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
 template <bool F8, int JSTRIDE>
 __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
@@ -853,7 +854,8 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
   const size_t rowStrideB = (size_t)n * jStrideB;
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
   __shared__ half sQ[MAX_TILES16][64];
-  __shared__ half sK[MAX_TILES16][64];
+  // A warp reads the same channel from consecutive key tiles. Offset each row by one extra bank.
+  __shared__ half sK[MAX_TILES16][64 + 2];
   bool badInput = false;
   for (int t = warp; t < tiles; t += 8) {
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
