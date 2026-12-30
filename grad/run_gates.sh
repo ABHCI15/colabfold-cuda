@@ -186,11 +186,28 @@ run grad/test-plm
 run grad/test-plm-f64
 run grad/test-af3-f64
 run grad/test-af3diff-f64
+families_run=0; families_skipped=0; skipped_families=""
 for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f32 protenix2" "model-intellifold2-int5 intellifold2" \
           "model-rosettafold3-int5 rosettafold3" "model-opendde-full-f32 opendde" "model-openbind0-f32 openbind0" \
           "model-mol1-f32 mol1" "model-chai1-f32 chai1"; do
   set -- $fb
-  if [ ! -d "$1" ]; then echo "== $2: no $1 here"; continue; fi
+  # The bundle directory named here first, as before; otherwise af3-any-model's blobs, which is where a
+  # checkout that has never held a LocalFold export keeps them. Without the fallback every family is skipped
+  # in silence and the suite still ends ALL GATES PASS - the counts below are what makes that visible.
+  bundle=$1
+  if [ ! -d "$bundle" ]; then
+    for alt in "af3am-$2" "$HOME/.cache/localfold/af3am-$2"; do
+      if [ -d "$alt" ]; then bundle=$alt; break; fi
+    done
+  fi
+  if [ ! -d "$bundle" ]; then
+    echo "== $2: no $1 here (nor af3am-$2)"
+    families_skipped=$((families_skipped + 1)); skipped_families="$skipped_families $2"
+    continue
+  fi
+  families_run=$((families_run + 1))
+  [ "$bundle" = "$1" ] || echo "== $2: $1 is absent, using $bundle"
+  set -- "$bundle" "$2"
   run grad/test-af3 --bundle=$1 --family=$2
   run grad/test-af3 --msa --bundle=$1 --family=$2
   run grad/test-af3diff --bundle=$1 --family=$2
@@ -524,5 +541,10 @@ for b in "${host_tests[@]}"; do
   fi
 done
 rm -rf "$HT"
+echo "families: $families_run run, $families_skipped skipped${skipped_families:+ ($skipped_families )}"
+if [ "$families_run" = 0 ]; then
+  echo "NO FAMILY BUNDLE FOUND: the whole AF3-lineage sweep was skipped, and the result below covers only the gates above it" >&2
+  fail=1
+fi
 [ $fail = 0 ] && echo "ALL GATES PASS" || echo "SOME GATE FAILED"
 exit $fail
