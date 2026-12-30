@@ -1223,13 +1223,13 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
       D.lddt = 1 - num / denLddt;
 
       if (wantDx && cnt > 0) {
-        // 3-thread L1-resident SoA scatter fusing 4-wide pipelined `/ denLddt` with exact (a, b) accumulation order.
+        // L1-resident SoA scatter fusing 4-wide pipelined `/ denLddt` with exact (a, b) accumulation order.
         std::vector<double> dx0(M), dx1(M), dx2(M);
         for (size_t a = 0; a < M; ++a) {
           const size_t l3 = live[a] * 3;
           dx0[a] = (*dx)[l3]; dx1[a] = (*dx)[l3 + 1]; dx2[a] = (*dx)[l3 + 2];
         }
-        of3::runLossParts(3, [&](int coord) {
+        auto scatter = [&](int coord) {
           double* __restrict__ dxa = (coord == 0) ? dx0.data() : (coord == 1) ? dx1.data() : dx2.data();
           for (size_t blk = 0; blk < nBlk; ++blk) {
             const auto& out = blocks[blk];
@@ -1259,6 +1259,12 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
               dxa[a] = dla;
             }
           }
+        };
+        // The coordinates are independent. Keep the preceding pass's host limit
+        // and do not start two more threads for a one-block input.
+        const int workers = std::min(3, T);
+        of3::runLossParts(workers, [&](int w) {
+          for (int coord = w; coord < 3; coord += workers) scatter(coord);
         });
         for (size_t a = 0; a < M; ++a) {
           const size_t l3 = live[a] * 3;
