@@ -1831,7 +1831,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   if constexpr (N3) {
-    __syncthreads();
+    if constexpr (NTILES == 7) { asm volatile("barrier.cta.sync 0, %0;\n" :: "r"(actWgs * 128) : "memory"); }
+    else                       { __syncthreads(); }
     if (tid == 0) issueTileS(2, 2, true);
   }
 
@@ -1954,7 +1955,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       fenceF(o0); fenceF(o1);
       if (t <= 3) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        __syncthreads();
+        asm volatile("barrier.cta.sync 0, %0;\n" :: "r"(actWgs * 128) : "memory");
         if (tid == 0) {
           if (t < 3) {
             issueTileS(t + 3, s, true);
