@@ -6338,7 +6338,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             // N walks are the same as the joined projection's. Both halves
             // must have the packed, whole-plane layout.
             if (bridge && !tr && gpWhole && ginPacked && n >= 256 && D == 32 &&
-                (C == 448 || (C == 320 && (LF_GOUTW_RING320 || !LF_GOUTW_WALK))) &&
+                (C == 448 || (C == 320 && (LF_GOUTW_RING320 || !LF_GOUTW_WALK)) || (LF_PAIR_BRIDGE_256 && C == 256)) &&
                 !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !GRID_JOIN.want) {
               bridge->source = {g8, w8.first, gp.alpha};
               bridge->fallback = gp;
@@ -7136,7 +7136,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
 #if LF_PAIR_ROW90
     PairRow90 row90{};
-    PairRow90* bridge = !releaseBetween && !mg::splitting(pair) && (C == 320 || C == 448) &&
+    PairRow90* bridge = !releaseBetween && !mg::splitting(pair) && (C == 320 || C == 448 || (LF_PAIR_BRIDGE_256 && C == 256)) &&
                         !isDeadGridAttention(pre + ".pairAttention2") ? &row90 : nullptr;
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge);
     stage("grid.row");

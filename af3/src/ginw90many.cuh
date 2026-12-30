@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
 
   // JOIN has two consumers. Match ginw90K256's 384-thread split.
   // (24 + 2 * 240) * 128 = 64,512 registers, averaging 168 per lane.
-  if constexpr (!COLUMN) setmaxnreg_inc<JOIN ? 240 : (NW == 4 ? 112 : 160)>();
+  if constexpr (!COLUMN) { setmaxnreg_inc<JOIN ? (NW == 3 ? 160 : 240) : (NW == 4 ? 112 : 160)>(); }
   const int cw = wg - 1, wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const int sg = lane >> 3, slane = lane & 7;
   const unsigned sgMask = 0xffu << (sg * 8);
@@ -373,7 +373,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     // The row-to-column join gathers strided columns. The column output
     // is already in physical pair order, so both of its maps are flat.
     if constexpr (JOIN) {
-      static_assert(PACK_E8 && NW == 2 && !VERIFY && (C == 320 || C == 448));
+      static_assert(PACK_E8 && (NW == 2 || (NW == 3 && C == 256)) && !VERIFY && (C == 256 || C == 320 || C == 448));
       auto* ready = bars + 2 * NSL + cw;
       const int p1 = COLUMN ? (int)wg0 : (int)prow, p2 = COLUMN ? 0 : (int)(kt * 64);
       if (elect) {
@@ -392,16 +392,18 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       for (int b = 0; b < KC; ++b) {
         float acc[64];
         products([&](int kc, uint64_t dx, uint64_t dw) {
-          if (!kc) chunk128s8z(acc, dx, dw);
-          else if (kc == KC - 1) chunk128s8Half(acc, dx, dw);
-          else chunk128s8<0>(acc, dx, dw);
+          if (!kc) { chunk128s8z(acc, dx, dw); }
+          else if constexpr ((C % 128) == 64) {
+            if (kc == KC - 1) { chunk128s8Half(acc, dx, dw); }
+            else { chunk128s8<0>(acc, dx, dw); }
+          } else { chunk128s8<0>(acc, dx, dw); }
         });
         fence_regs(acc);
         // Match goutw90K's increasing block order, BF16 rounding and
         // four-lane reduction. Only the 64 live columns of the tail exist.
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-          if (b == KC - 1 && j >= 8) break;
+          if constexpr ((C % 128) == 64) { if (b == KC - 1 && j >= 8) { break; } }
           auto* lo = reinterpret_cast<uint32_t*>(residual + (2 * b + j / 8) * 8192 +
                                                   swz128(y, (j & 7) * 16) + 4 * q);
           auto write = [&](uint32_t* dst, int elem, float& s, float& ss) {
@@ -1029,6 +1031,20 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
       ginw90ManyK<CC, 2, true, true, stats, false, VB, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
     });
   };
+#if LF_PAIR_BRIDGE_256
+  if (C == 256) {
+    using L = LayMany<256, 3, true, true>;
+    static_assert(L::SMEM <= 232448);
+    dispatchPackV(p, [&](auto tag) {
+      constexpr bool VB = decltype(tag)::value, stats = ginmoments::at(256);
+      static LF_TLS bool attr = false;
+      lf_tu::setSmemOnce((ginw90ManyK<256, 3, true, true, stats, false, VB, true>), attr,
+                         (size_t)L::SMEM, "ginw90::ginw90ManyK<256,row>");
+      ginw90ManyK<256, 3, true, true, stats, false, VB, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
+    });
+    return;
+  }
+#endif
   if (C == 320) launch(std::integral_constant<int, 320>{});
   else          launch(std::integral_constant<int, 448>{});
 }

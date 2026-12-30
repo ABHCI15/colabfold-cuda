@@ -32,6 +32,9 @@
 #ifndef LF_TOUTW90_GIN8
 #define LF_TOUTW90_GIN8 1
 #endif
+#ifndef LF_PAIR_BRIDGE_256
+#define LF_PAIR_BRIDGE_256 0   // C=256 Row->Col PairRow90 bridge (3-WG, 100% bit-exact)
+#endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
 #include "ginmoments.cuh"
@@ -2505,7 +2508,12 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         if (C == 320 && kvPack) useW40K();
 #endif
         lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+#if LF_PAIR_BRIDGE_256
+        const unsigned rowGrid = (C == 256) ? (unsigned)std::min(t3, sms) : grid;
+        launchE4_RowTU(C, rowGrid, p, STREAM);
+#else
         launchE4_RowTU(C, grid, p, STREAM);
+#endif
         return true;
       }
 #endif
