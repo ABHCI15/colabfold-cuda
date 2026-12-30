@@ -487,6 +487,42 @@ inline int mpfaRChunkFor(int n, int nPad, int C, int Wd) {
   }
   return (rChunk & ~127) > 0 ? (rChunk & ~127) : 128;
 }
+// Shared whole-pass VRAM budget for both mpfaFuseBias and mpfaWhole sites.
+// Accounts for actual Q/K/V packed+scale bytes (32+4 + 32+4 + 64+2 = 138 B/row/head/pad),
+// gate +128 pad, grid.gathered, grid.mx8* workspace, and NV4 workspace (when heads==8, Wd==512),
+// capping held credit per allocation in roomFor().
+inline bool mpfaWholeFits(int n, int C, int Wd, int heads) {
+  if (n <= 0 || n > 4096 || C <= 0 || Wd <= 0 || heads <= 0) return false;
+  const int nPad = (n + 31) & ~31;
+  const size_t prs = (size_t)n * (size_t)n;
+  const size_t rhN = (size_t)n * (size_t)heads * (size_t)nPad;
+  const int mpfaRc = mpfaRChunkFor(n, nPad, C, Wd);
+  const int mpfaAp = (mpfaRc + 127) & ~127;
+  const size_t qkBytes   = rhN * 32u;
+  const size_t qksBytes  = rhN * 4u;
+  const size_t vtBytes   = rhN * 64u;
+  const size_t vsBytes   = rhN * 2u;
+  const size_t gBytes    = (prs + 128u) * (size_t)Wd * sizeof(half);
+  const size_t gathBytes = prs * (size_t)Wd * sizeof(half);
+  const size_t x8Bytes   = (size_t)mpfaAp * (size_t)C;
+  const size_t sfxBytes  = (size_t)(C >> 6) * (size_t)mpfaAp * sizeof(uint16_t);
+  const bool needNv4 = (heads == 8 && (4 * Wd) == 2048);
+  const size_t x4Bytes   = needNv4 ? (size_t)mpfaAp * 256u : 0u;
+  const size_t sfx4Bytes = needNv4 ? 8u * (size_t)mpfaAp * sizeof(uint32_t) : 0u;
+  const size_t inv4Bytes = needNv4 ? (size_t)mpfaAp * sizeof(float) : 0u;
+  const size_t totalBytes = 2u * (qkBytes + qksBytes) + vtBytes + vsBytes + gBytes + gathBytes +
+                            x8Bytes + sfxBytes + x4Bytes + sfx4Bytes + inv4Bytes;
+  if (totalBytes > cardBytes() / 4) return false;
+  return roomFor(totalBytes, {
+    { "mpfa.q", qkBytes }, { "mpfa.qs", qksBytes },
+    { "mpfa.k", qkBytes }, { "mpfa.ks", qksBytes },
+    { "mpfa.vt", vtBytes }, { "mpfa.vs", vsBytes },
+    { "mpfa.g", gBytes }, { "grid.gathered", gathBytes },
+    { "grid.mx8x", x8Bytes }, { "grid.mx8sfx", sfxBytes },
+    { "grid.nv4x", x4Bytes }, { "grid.nv4sfx", sfx4Bytes },
+    { "grid.nv4invax", inv4Bytes }
+  });
+}
 inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
                               const float* lnScale, const float* lnOffset,
                               const half* Wqkvg, const float* gateBias,

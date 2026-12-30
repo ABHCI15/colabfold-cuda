@@ -6030,9 +6030,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           !gFused && !anyFused80 && !gridWaFull && !GRID_JOIN.want && !RESIDUAL_UNTRANSPOSED &&
           (size_t)n >= flashGrid2RDirectMinRows(n, heads, D) &&
           n > 0 && n <= 4096 && (stride & 7) == 0 && mx8g12::canFuseBias(pre, C, heads, n, stride, bias) &&
-          ((size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u <= cardBytes() / 4) &&
-          roomFor((size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u,
-                  { "mpfa.q", "mpfa.qs", "mpfa.k", "mpfa.ks", "mpfa.vt", "mpfa.vs", "mpfa.g" }) &&
+          mx8g12::mpfaWholeFits(n, C, Wd, heads) &&
           mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
         mpfaFuseBias = true;
         biasFused = true;
@@ -6158,17 +6156,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // cap below that ended at 724 tokens, 2^19 pairs)
   bool mpfaWhole = false;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-  {
-    const size_t mpfaBytesN = (size_t)n * (size_t)((n + 31) & ~31) * (size_t)heads * 128u + (size_t)n * (size_t)n * 2048u;
-    if (!GRID_JOIN.want && std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
-        mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-        ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 && PAIR16 && !outBias &&
-        MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) && mx8PairIn && !mx8FuseBias &&
-        n > 0 && n <= 4096 && (stride & 7) == 0 && mpfaBytesN <= cardBytes() / 4 &&
-        roomFor(mpfaBytesN, { "mpfa.q", "mpfa.qs", "mpfa.k", "mpfa.ks", "mpfa.vt", "mpfa.vs", "mpfa.g" }) &&
-        mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
-      mpfaWhole = true;
-    }
+  if (!GRID_JOIN.want && std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
+      mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 && PAIR16 && !outBias &&
+      MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) && mx8PairIn && !mx8FuseBias &&
+      n > 0 && n <= 4096 && (stride & 7) == 0 && mx8g12::mpfaWholeFits(n, C, Wd, heads) &&
+      mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
+    mpfaWhole = true;
   }
 #endif
   size_t maxR = (GRID_JOIN.want || mpfaWhole) ? (size_t)n : shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -6647,6 +6641,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (mpfaMade) {
               made = true;
             } else {
+              // Release all 7 mpfa.* buffers on stream before requesting full fallback grid.qkvg.
+              releaseScratchStream({ "mpfa." });
+              mpfaBuf = {};
               if (mpfaFuseBias) { emitFallbackBias(); mpfaFuseBias = false; }
               if (!qkvgOut) qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);
             }
