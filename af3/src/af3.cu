@@ -1007,10 +1007,11 @@ static int foldMain(int argc, char** argv) {
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
+    NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;     // (the RTX 5090, where the steps were scored together)
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
 #if LF_GOUT_IF2_SM12
                        // The ordinary MXFP8 output also runs on sm_121, where the IF2 stack is absent.
-                       || (m == "intellifold2" && ccOf() == 120 && approxAllowed(2) && lfmath::allowApprox())
+                       || (NV4_C512_MODEL && approxAllowed(2) && lfmath::allowApprox())
 #endif
                        ;
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
@@ -1019,7 +1020,6 @@ static int foldMain(int argc, char** argv) {
                                  (ccOf() == 80 && m == "boltz2" && int8Asked());
 #endif
     atom80::boltzW10Ready();
-    NV4_C512_MODEL = m == "intellifold2";
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
     mpfa12::MODEL_ON = (m == "intellifold2");
     if (!proc().f32 && mpfa12::MODEL_ON && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) (void)fl90::pvOvfDev();
