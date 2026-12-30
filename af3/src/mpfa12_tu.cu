@@ -494,7 +494,7 @@ mpfa64Mq2Rr3K(const uint8_t* __restrict__ qPack, const uint8_t* __restrict__ qSf
 #pragma unroll
     for (int qi = qi0; qi < BQ2; qi += Q_STEP) {
       const bool bOk = (q0 + qi < n) && (j0 + c8 * 8 < n);
-      cpAsync16Ca(sB + qi * 64 + (c8 ^ (qi & 3)) * 16,
+      cpAsync16Ca(sB + qi * 64 + (c8 ^ ((qi >> 1) & 3)) * 16,
                   bOk ? (bH + (size_t)(q0 + qi) * biasStride + j0 + c8 * 8) : bH, bOk);
     }
     cpCommit();
@@ -553,7 +553,7 @@ mpfa64Mq2Rr3K(const uint8_t* __restrict__ qPack, const uint8_t* __restrict__ qSf
       const int qr0 = mq * 64 + warp * 16 + g, qr1 = qr0 + 8;
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
-        const int c0 = (nt ^ (g & 3)) * 8 + t * 2;
+        const int c0 = (nt ^ (g >> 1)) * 8 + t * 2;
         const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(bS + qr0 * 32 + c0));
         const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(bS + qr1 * 32 + c0));
         s[nt][0] = b0.x; s[nt][1] = b0.y; s[nt][2] = b1.x; s[nt][3] = b1.y;
