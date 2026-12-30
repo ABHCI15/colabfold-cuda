@@ -979,6 +979,10 @@ static int foldMain(int argc, char** argv) {
     pairfuse80::BIAS_CHAIN_MODEL = m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
+    pairfuse80_i8::V2_MODEL_ON = (LF_PAIRFUSE80_I8_V2_ALL != 0) || (LF_PAIRFUSE80_I8_ALL != 0) ||
+                                 (LF_PAIRFUSE80_I8_BRIDGES >= 2) || (LF_PAIRFUSE80_I8_TRANS_M128 >= 2) ||
+                                 (LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE != 0) || (LF_PAIRFUSE80_I8_RHAD128 != 0) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());   // (6-seed FoldBench: sm_80 Boltz-2 alone; =2 or _V2_ALL=1 opts in sm_86/87 & other models)
 #ifndef LF_PAIRFUSE80_I8_SM89_RF3
 #define LF_PAIRFUSE80_I8_SM89_RF3 1
 #endif

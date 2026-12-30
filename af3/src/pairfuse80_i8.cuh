@@ -64,8 +64,13 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_ALL
 #define LF_PAIRFUSE80_I8_ALL 0
 #endif
+#ifndef LF_PAIRFUSE80_I8_V2_ALL
+#define LF_PAIRFUSE80_I8_V2_ALL 0
+#endif
+// Default LF_PAIRFUSE80_I8 (1): scored on sm_80 (A100/A30) Boltz-2 --fp8 (V2_MODEL_ON);
+// 0 disables (LF_PAIRFUSE80_I8=0 disables both), 2 (or _V2_ALL=1) opts in sm_86/sm_87 & other MODEL_ON models.
 #ifndef LF_PAIRFUSE80_I8_BRIDGES
-#define LF_PAIRFUSE80_I8_BRIDGES 0
+#define LF_PAIRFUSE80_I8_BRIDGES LF_PAIRFUSE80_I8
 #endif
 #ifndef LF_PAIRFUSE80_I8_RHAD128
 #define LF_PAIRFUSE80_I8_RHAD128 0
@@ -110,7 +115,7 @@ typedef unsigned long long size_t;
 #define LF_PAIRFUSE80_I8_TRANS_V2 LF_PAIRFUSE80_I8_ALL
 #endif
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128
-#define LF_PAIRFUSE80_I8_TRANS_M128 0
+#define LF_PAIRFUSE80_I8_TRANS_M128 LF_PAIRFUSE80_I8
 #endif
 #define LF_PAIRFUSE80_I8_TRANS_USES_V2 (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE || \
                                        LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
@@ -3379,6 +3384,19 @@ goutTrans80I8M128K(const half* __restrict__ gathered, const uint8_t* __restrict_
 
 inline bool MODEL_ON = false;
 inline bool SM89_MODEL_ON = false;      // (...and the models that keep their FoldBench score with it on RTX 40 and L40S)
+inline LF_TLS bool V2_MODEL_ON = false; // Ampere M=128 bridges + TRANS_M128 (default: sm_80 Boltz-2 alone)
+
+// True iff goutTrans80I8K uses the V2 HeldSlab admission path (warm + first-use + rescan).
+// False preserves the legacy warm-half + lever("pf80.goutTransI8") TransSlabHolder path
+// (default for unscored Ampere models, sm_86/sm_87 without explicit opt-in, and Ada sm_89).
+inline bool transUsesV2() {
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+  if (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2) return true;
+  return V2_MODEL_ON && ccOf() >= 80 && ccOf() < 89;
+#else
+  return false;
+#endif
+}
 // Hardware/compile/mode eligibility without PAIR16 so warm() can prime ptxReady + smemAttr
 // at model load time in a cold process (where PAIR16 is still false).
 inline bool eligible() {
@@ -3472,10 +3490,7 @@ struct SlabHolder {
 };
 #endif
 
-#if LF_PAIRFUSE80_I8_TRANS_USES_V2
-using TransSlabHolder = SlabHolder;
-#else
-struct TransSlabHolder {
+struct LegacyTransSlabHolder {
   uint8_t* ptr_ = nullptr;
   size_t   bytes = 0;
   bool     fromPool = false;
@@ -3518,7 +3533,6 @@ inline bool allocHeldPack(uint8_t*& p, size_t bytes, bool& fromPool) {
   p = nullptr;
   return false;
 }
-#endif
 
 struct PairPackEntry {
   const uint8_t* w0 = nullptr;
@@ -3526,7 +3540,10 @@ struct PairPackEntry {
 };
 
 struct PackCache {
-  TransSlabHolder transSlab;
+  LegacyTransSlabHolder transSlabLegacy;
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+  SlabHolder transSlabV2;
+#endif
   std::map<std::tuple<const half*, const half*, const half*, int>, PairPackEntry> trans;
   int transPtx = 0;
 #if LF_PAIRFUSE80_I8_TRANS_M128_ON
@@ -3550,7 +3567,13 @@ struct PackCache {
 #endif
   bool hooked = false;
 
-  void evictTrans() { transSlab.evict(); trans.clear(); }
+  void evictTrans() {
+    transSlabLegacy.evict();
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+    transSlabV2.evict();
+#endif
+    trans.clear();
+  }
 #if LF_PAIRFUSE80_I8_TIN
   void evictTin()   { tinSlab.evict();   tin.clear(); }
 #endif
@@ -3640,21 +3663,19 @@ inline bool ensureTransPtx() {
 }
 
 // Upfront admission/preparation for goutTrans80I8K / goutTrans80I8M128K:
-// - Without LF_PAIRFUSE80_I8_TRANS_USES_V2, preserves origin/faster's exact
-//   lever("pf80.goutTransI8", extra) + warm-half + 16-bit fallback behavior untouched so a job
-//   that only just fits today never fails and default --fp8 stays bit-exact.
-// - With LF_PAIRFUSE80_I8_TRANS_USES_V2, uses free-memory-independent
-//   load-time wide_ada_slab::HeldSlab (tracking MODEL_SLAB_HELD_BYTES), pre-builds the lookup
-//   map before allocating the GPU slab, evicts stale slabs before replacement, and cleanly
-//   declines on OOM (falling back to 16-bit pairfuse80 without failing the job or server).
-inline bool prepareGoutTrans(bool forceRescan = false) {
+// Both paths stay compiled in and are selected consistently by transUsesV2() at warm-up,
+// first use, and rescan:
+// - Legacy (!transUsesV2()): preserves origin/faster's exact lever("pf80.goutTransI8", extra) +
+//   warm-half + LegacyTransSlabHolder + 16-bit fallback behavior untouched (including memory
+//   accounting) for unscored Ampere models, sm_86/sm_87 without explicit opt-in, and Ada sm_89.
+// - V2 (transUsesV2()): uses free-memory-independent load-time wide_ada_slab::HeldSlab
+//   (tracking MODEL_SLAB_HELD_BYTES), pre-builds the lookup map before allocating the GPU slab,
+//   evicts stale slabs before replacement, and cleanly declines on OOM.
 #if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
-  if (!ensureTransPtx()) return false;
-#if !LF_PAIRFUSE80_I8_TRANS_USES_V2
-  (void)forceRescan;
+inline bool prepareGoutTransLegacy() {
   auto lit = LEVERS.find("pf80.goutTransI8");
   if (lit != LEVERS.end() && lit->second.decided)
-    return lit->second.taken && CACHE.transSlab.ptr() != nullptr;
+    return lit->second.taken && CACHE.transSlabLegacy.ptr() != nullptr;
   if (capturingNow()) return false;
 
   auto isWarmHalf = [](const std::string& k) -> bool {
@@ -3731,14 +3752,14 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
 
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
-  const size_t heldBytes = CACHE.transSlab.ptr() ? CACHE.transSlab.bytes : 0;
+  const size_t heldBytes = CACHE.transSlabLegacy.ptr() ? CACHE.transSlabLegacy.bytes : 0;
   const size_t extra = totalBytes > heldBytes ? totalBytes - heldBytes : 0;
   if (!lever("pf80.goutTransI8", extra)) {
     CACHE.evictTrans();
     return false;
   }
 
-  bool reuse = (CACHE.transSlab.ptr() != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
+  bool reuse = (CACHE.transSlabLegacy.ptr() != nullptr && CACHE.transSlabLegacy.bytes == totalBytes && CACHE.trans.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.trans.count(std::make_tuple(s.Wout, s.W1, s.W2, s.I))) { reuse = false; break; }
@@ -3764,14 +3785,17 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
     packTransW2I8K<<<128, 128, 0, STREAM>>>(s.W2, dTr, s.I);
     CACHE.trans[std::make_tuple(s.Wout, s.W1, s.W2, s.I)] = { dOut, dTr };
   }
-  CACHE.transSlab.ptr_ = slab;
-  CACHE.transSlab.bytes = totalBytes;
-  CACHE.transSlab.fromPool = fromPool;
-  CACHE.transSlab.prepared = true;
+  CACHE.transSlabLegacy.ptr_ = slab;
+  CACHE.transSlabLegacy.bytes = totalBytes;
+  CACHE.transSlabLegacy.fromPool = fromPool;
+  CACHE.transSlabLegacy.prepared = true;
   return true;
-#else
-  if (CACHE.transSlab.prepared && !forceRescan) return CACHE.transSlab.ptr() != nullptr;
-  if (capturingNow()) return CACHE.transSlab.ptr() != nullptr;
+}
+
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+inline bool prepareGoutTransV2(bool forceRescan) {
+  if (CACHE.transSlabV2.prepared && !forceRescan) return CACHE.transSlabV2.ptr() != nullptr;
+  if (capturingNow()) return CACHE.transSlabV2.ptr() != nullptr;
 
   struct BlockSpec {
     const half* Wout = nullptr;
@@ -3806,8 +3830,8 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
     const half* W1   = Wh(name);
     const half* W2   = Wh(w2Name);
     if (!Wout || !W1 || !W2) {
-      CACHE.trans.clear();
-      CACHE.transSlab.decline();
+      CACHE.evictTrans();
+      CACHE.transSlabV2.decline();
       return false;
     }
     auto key = std::make_tuple(Wout, W1, W2, I);
@@ -3816,21 +3840,21 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   }
   if (specs.empty()) {
     CACHE.evictTrans();
-    CACHE.transSlab.prepared = true;
+    CACHE.transSlabV2.prepared = true;
     return false;
   }
 
   size_t totalBytes = 0;
   for (const auto& s : specs) totalBytes += WOUT_PACKED_BYTES + transPackedBytes(s.I);
 
-  bool reuse = (CACHE.transSlab.ptr() != nullptr && CACHE.transSlab.bytes == totalBytes && CACHE.trans.size() == specs.size());
+  bool reuse = (CACHE.transSlabV2.ptr() != nullptr && CACHE.transSlabV2.bytes == totalBytes && CACHE.trans.size() == specs.size());
   if (reuse) {
     for (const auto& s : specs) {
       if (!CACHE.trans.count(std::make_tuple(s.Wout, s.W1, s.W2, s.I))) { reuse = false; break; }
     }
   }
   if (reuse) {
-    CACHE.transSlab.prepared = true;
+    CACHE.transSlabV2.prepared = true;
     return true;
   }
 
@@ -3838,7 +3862,7 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   CACHE.evictTrans();
   wide_ada_slab::HeldSlabGuard guard;
   if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
-    CACHE.transSlab.decline();
+    CACHE.transSlabV2.decline();
     return false;
   }
 
@@ -3856,11 +3880,22 @@ inline bool prepareGoutTrans(bool forceRescan = false) {
   }
   pdlMarkPack();
   CACHE.trans.swap(entries);
-  CACHE.transSlab.slab = guard.release();
-  CACHE.transSlab.bytes = totalBytes;
-  CACHE.transSlab.prepared = true;
+  CACHE.transSlabV2.slab = guard.release();
+  CACHE.transSlabV2.bytes = totalBytes;
+  CACHE.transSlabV2.prepared = true;
   return true;
+}
 #endif
+#endif
+
+inline bool prepareGoutTrans(bool forceRescan = false) {
+#if LF_PAIRFUSE80_I8_TRANS_ON && !LF_REG_STAGES
+  if (!ensureTransPtx()) return false;
+#if LF_PAIRFUSE80_I8_TRANS_USES_V2
+  if (transUsesV2()) return prepareGoutTransV2(forceRescan);
+#endif
+  (void)forceRescan;
+  return prepareGoutTransLegacy();
 #else
   (void)forceRescan;
   return false;
@@ -4143,20 +4178,20 @@ inline void warm() {
 #if LF_PAIRFUSE80_I8_TRANS_ON
   (void)ensureTransPtx();
 #if LF_PAIRFUSE80_I8_TRANS_USES_V2
-  if (fitsSmem(SMEM_GOUT_TRANS_I8)) (void)prepareGoutTrans();
+  if (transUsesV2() && fitsSmem(SMEM_GOUT_TRANS_I8)) (void)prepareGoutTrans();
 #endif
 #endif
 #if LF_PAIRFUSE80_I8_RHAD128
   if (!lfmath::allowApprox()) return;
 #endif
 #if LF_PAIRFUSE80_I8_TIN
-  if (ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
+  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GIN
-  if (ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
+  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GOUT_GIN
-  if (ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
+  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
 #endif
 #endif
 }
@@ -4171,7 +4206,7 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!lfmath::allowApprox()) return false;
 #endif
   const size_t ctas = (cs + 127) / 128;
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
+  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutTin()) return false;
   auto it = CACHE.tin.find(Wout);
   if (it == CACHE.tin.end() && !capturingNow() && prepareToutTin(/*forceRescan=*/true))
@@ -4199,7 +4234,7 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!lfmath::allowApprox()) return false;
 #endif
   const size_t ctas = (cs + 127) / 128;
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
+  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutGin()) return false;
   auto it = CACHE.tgin.find(Wout);
   if (it == CACHE.tgin.end() && !capturingNow() && prepareToutGin(/*forceRescan=*/true))
@@ -4228,7 +4263,7 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
 #endif
   const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
   const int np2d = (n + 7) & ~7;
-  if (!enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;
+  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;
   if (!prepareGoutGin()) return false;
   auto it = CACHE.ggin.find(WoutRow);
   if (it == CACHE.ggin.end() && !capturingNow() && prepareGoutGin(/*forceRescan=*/true))
@@ -4258,7 +4293,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   auto key = std::make_tuple(Wout, W1, W2, I);
   auto it = CACHE.trans.find(key);
 #if LF_PAIRFUSE80_I8_TRANS_USES_V2
-  if (it == CACHE.trans.end() && !capturingNow() && prepareGoutTrans(/*forceRescan=*/true))
+  if (transUsesV2() && it == CACHE.trans.end() && !capturingNow() && prepareGoutTrans(/*forceRescan=*/true))
     it = CACHE.trans.find(key);
 #endif
   if (it == CACHE.trans.end()) return false;
@@ -4266,7 +4301,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   const unsigned gx128 = (unsigned)((n + 7) / 8), gy128 = (unsigned)((rowsChunk + 15) / 16);
   const int npTrans = (n + 7) & ~7;
   const int ccM = ccOf();
-  const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && ccM >= 80 && ccM < 89) ||
+  const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && V2_MODEL_ON && ccM >= 80 && ccM < 89) ||
                           (LF_PAIRFUSE80_I8_SM89 && ccM == 89 && m128TransSm89());
   // The transition can run on a short final row chunk even for a large square.
   if (m128CardOk && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
