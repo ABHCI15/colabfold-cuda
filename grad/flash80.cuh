@@ -2035,7 +2035,7 @@ inline bool flash80DeviceOk(int dev, const void* fn, size_t minOptin) {
     cudaGetLastError();
     return false;
   }
-  return fa.ptxVersion >= 80 && fa.ptxVersion < 89;
+  return fa.ptxVersion >= 80 && fa.ptxVersion < maxCc;
 }
 
 template <class Fn>

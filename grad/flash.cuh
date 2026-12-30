@@ -2176,50 +2176,56 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
   if constexpr (D == 32 || D == 48) {
     const int dietMode = gradBwdDietMode();
     if (dietMode > 0 && narrow) {
-      static int dAttr[64] = {};
-      static bool dOkSep[64] = {}, dOkAl[64] = {};
+      static std::mutex dMu;
+      static std::array<std::atomic<uint8_t>, 64> dState{};
       int dDev = 0; GK(cudaGetDevice(&dDev));
       if (dDev >= 0 && dDev < 64) {
-      const int dIdx = dDev;
-      if (!dAttr[dIdx]) {
-        int maxOpt = 0;
-        GK(cudaDeviceGetAttribute(&maxOpt, cudaDevAttrMaxSharedMemoryPerBlockOptin, dDev));
-        constexpr size_t smSep = bwdBf1SSmem<D, false>();
-        if (smSep <= (size_t)maxOpt) {
-          int per = 0;
-          if (cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smSep) == cudaSuccess &&
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smSep) == cudaSuccess &&
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smSep) == cudaSuccess &&
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smSep) == cudaSuccess &&
-              cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, bwdBf1SK<D, DKV, false, false, false, false>, THREADS, smSep) == cudaSuccess && per >= 2) {
-            cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(bwdBf1SK<D, DKV, false, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            dOkSep[dIdx] = true;
-          } else cudaGetLastError();
-        }
-        if constexpr (D == 48) {
-          constexpr size_t smAl = bwdBf1SSmem<D, true>();
-          if (smAl <= (size_t)maxOpt) {
-            int per = 0;
-            if (cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smAl) == cudaSuccess &&
-                cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smAl) == cudaSuccess &&
-                cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smAl) == cudaSuccess &&
-                cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smAl) == cudaSuccess &&
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, bwdBf1SK<D, DKV, true, true, false, false>, THREADS, smAl) == cudaSuccess && per >= 3) {
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-              cudaFuncSetAttribute(bwdBf1SK<D, DKV, true, true, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-              dOkAl[dIdx] = true;
-            } else cudaGetLastError();
+      uint8_t st = dState[dDev].load(std::memory_order_acquire);
+      if (!(st & 0x80u)) {
+        std::lock_guard<std::mutex> hold(dMu);
+        st = dState[dDev].load(std::memory_order_relaxed);
+        if (!(st & 0x80u)) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          GK(cudaStreamIsCapturing(STREAM, &cs));
+          if (cs == cudaStreamCaptureStatusInvalidated) GK(cudaErrorStreamCaptureInvalidated);
+          if (cs != cudaStreamCaptureStatusActive) {
+            int maxOpt = 0;
+            GK(cudaDeviceGetAttribute(&maxOpt, cudaDevAttrMaxSharedMemoryPerBlockOptin, dDev));
+            auto prep4 = [&](auto k0, auto k1, auto k2, auto k3, size_t sm, int minPer) -> bool {
+              if (sm > (size_t)maxOpt) return false;
+              int per = 0;
+              auto setSmem = [&](auto k) -> bool {
+                const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+                if (e != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                return true;
+              };
+              auto setCarve = [&](auto k) -> bool {
+                const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                if (e != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                return true;
+              };
+              if (!setSmem(k0) || !setSmem(k1) || !setSmem(k2) || !setSmem(k3)) return false;
+              const cudaError_t oe = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k1, THREADS, sm);
+              if (oe != cudaSuccess) { (void)cudaGetLastError(); return false; }
+              if (per < minPer) return false;
+              return setCarve(k0) && setCarve(k1) && setCarve(k2) && setCarve(k3);
+            };
+            uint8_t nextSt = 0x80u;
+            if (prep4(bwdBf1SK<D, DKV, false, false, true, false>, bwdBf1SK<D, DKV, false, false, false, false>,
+                      bwdBf1SK<D, DKV, false, false, true, true>,  bwdBf1SK<D, DKV, false, false, false, true>,
+                      bwdBf1SSmem<D, false>(), 2)) nextSt |= 0x01u;
+            if constexpr (D == 48) {
+              if (prep4(bwdBf1SK<D, DKV, true, true, true, false>, bwdBf1SK<D, DKV, true, true, false, false>,
+                        bwdBf1SK<D, DKV, true, true, true, true>,  bwdBf1SK<D, DKV, true, true, false, true>,
+                        bwdBf1SSmem<D, true>(), 3)) nextSt |= 0x02u;
+            }
+            dState[dDev].store(nextSt, std::memory_order_release);
+            st = nextSt;
           }
         }
-        dAttr[dIdx] = 1;
       }
       if constexpr (D == 48) {
-        if (dietMode >= 2 && dOkAl[dIdx]) {
+        if (dietMode >= 2 && (st & 0x02u)) {
           auto launchAl = [&](auto hasDqoTag) {
             constexpr bool HQ = decltype(hasDqoTag)::value;
             (gen ? bwdBf1SK<D, DKV, true, true, true, HQ> : bwdBf1SK<D, DKV, true, true, false, HQ>)<<<(unsigned)grid, THREADS, bwdBf1SSmem<D, true>(), STREAM>>>(
@@ -2230,9 +2236,8 @@ inline void backwardBf(const Sdpa& a, const X* q, int ldq, const X* k, int ldk, 
           for (int j = 0; j < 2; ++j) if (fx[j]) fromFixedK<<<blocks(ext[j]), 256, 0, STREAM>>>(a.bias[j].grad, fx[j], ext[j]);
           return;
         }
-
       }
-      if (dOkSep[dIdx]) {
+      if (st & 0x01u) {
         auto launchSep = [&](auto hasDqoTag) {
           constexpr bool HQ = decltype(hasDqoTag)::value;
           (gen ? bwdBf1SK<D, DKV, false, false, true, HQ> : bwdBf1SK<D, DKV, false, false, false, HQ>)<<<(unsigned)grid, THREADS, bwdBf1SSmem<D, false>(), STREAM>>>(
