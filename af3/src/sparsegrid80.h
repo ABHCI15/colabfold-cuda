@@ -46,6 +46,9 @@
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 (default) opens the wide form on sm_86 too, the same kernel and choice as on sm_80
 //   LF_SPARSE_GRID80_WIDE_SM89   : 1 tries fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx (default 0)
+//   LF_SPARSE_GRID80_SBLK_REG    : 1 replaces __shared__ int sBlk[<=32] with 1 register/lane + __shfl_sync
+//                                  in sparseFlash80K/sparseFlash80AdaptK (0 B static SMEM -> 4 CTAs/SM
+//                                  on 164 KB sm_80 with 1 KB/CTA runtime reservation; default 0)
 //   LF_SPARSE_GRID80_WIDE_S32    : 1 enables CuBeans-evolved 4-lane register pooler (4.54x), 4-QB-tiled
 //                                  warp-bsearch top-K (3.35x), and sm_86 20 KB 4-CTA/SM BK_SLAB=32
 //                                  sparseFlash80S32K (1.30x vs 40 KB on 100 KB sm_86) for sm_80/sm_86
@@ -139,6 +142,9 @@
 // and 3 keep the 64-key attention kernel on both devices.
 #ifndef LF_SPARSE_GRID80_WIDE_S32
 #define LF_SPARSE_GRID80_WIDE_S32 3
+#endif
+#ifndef LF_SPARSE_GRID80_SBLK_REG
+#define LF_SPARSE_GRID80_SBLK_REG 0
 #endif
 #ifndef LF_SPARSE_GRID80_ADAPTIVE
 #define LF_SPARSE_GRID80_ADAPTIVE 0
