@@ -7661,6 +7661,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         // Both column consumers require gtFold. With GT_ALU=0 the row must
         // still update the pair here, before the column projection reads it.
         if (GT_ALU && gout90::ROWCOL16_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
+            !(sparseAllowed() && n >= LF_FL16_SEER_MIN_N) &&
             hopperKernels() && !fp8Asked90() && PAIR16 && bf16Tensor() &&
             C == 128 && heads == 4 && D == 32 && n >= 385 &&
             fl90::trunkHacc16() && !bytes16::active() &&
