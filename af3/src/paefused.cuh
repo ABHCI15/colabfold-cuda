@@ -150,29 +150,40 @@ paeFusedTf32K(const __grid_constant__ PaeTf32P p) {
 
     float meanA = 0.f, invA = 1.f, meanB = 0.f, invB = 1.f;
     if constexpr (HAS_LN) {
-      float sa = 0.f, ssa = 0.f, sb = 0.f, ssb = 0.f;
+      // NAEV95 (colabfold-agents#54#issuecomment-8222362722): two-pass centered variance avoids
+      // Inf-Inf=NaN on constant large rows (e.g. BF16 2^64) and catastrophic cancellation on
+      // high-mean FP32 rows (e.g. 16384/16385), matching stock two-pass layerNorm2.
+      float sa = 0.f, sb = 0.f;
       for (int c = q * 8; c < C; c += 32) {
         float4 fa0, fa1, fb0, fb1;
         loadRow8<PT>(p.pair, raSafe, C, c, fa0, fa1);
         loadRow8<PT>(p.pair, rbSafe, C, c, fb0, fb1);
-        sa  += (fa0.x + fa0.y) + (fa0.z + fa0.w) + (fa1.x + fa1.y) + (fa1.z + fa1.w);
-        ssa = fmaf(fa0.x, fa0.x, fmaf(fa0.y, fa0.y, fmaf(fa0.z, fa0.z, fmaf(fa0.w, fa0.w,
-              fmaf(fa1.x, fa1.x, fmaf(fa1.y, fa1.y, fmaf(fa1.z, fa1.z, fmaf(fa1.w, fa1.w, ssa))))))));
-        sb  += (fb0.x + fb0.y) + (fb0.z + fb0.w) + (fb1.x + fb1.y) + (fb1.z + fb1.w);
-        ssb = fmaf(fb0.x, fb0.x, fmaf(fb0.y, fb0.y, fmaf(fb0.z, fb0.z, fmaf(fb0.w, fb0.w,
-              fmaf(fb1.x, fb1.x, fmaf(fb1.y, fb1.y, fmaf(fb1.z, fb1.z, fmaf(fb1.w, fb1.w, ssb))))))));
+        sa += (fa0.x + fa0.y) + (fa0.z + fa0.w) + (fa1.x + fa1.y) + (fa1.z + fa1.w);
+        sb += (fb0.x + fb0.y) + (fb0.z + fb0.w) + (fb1.x + fb1.y) + (fb1.z + fb1.w);
       }
-      sa  += __shfl_xor_sync(0xffffffffu, sa, 1);  sa  += __shfl_xor_sync(0xffffffffu, sa, 2);
-      ssa += __shfl_xor_sync(0xffffffffu, ssa, 1); ssa += __shfl_xor_sync(0xffffffffu, ssa, 2);
-      sb  += __shfl_xor_sync(0xffffffffu, sb, 1);  sb  += __shfl_xor_sync(0xffffffffu, sb, 2);
-      ssb += __shfl_xor_sync(0xffffffffu, ssb, 1); ssb += __shfl_xor_sync(0xffffffffu, ssb, 2);
+      sa += __shfl_xor_sync(0xffffffffu, sa, 1); sa += __shfl_xor_sync(0xffffffffu, sa, 2);
+      sb += __shfl_xor_sync(0xffffffffu, sb, 1); sb += __shfl_xor_sync(0xffffffffu, sb, 2);
       const float invC = 1.f / (float)C;
-      meanA = sa * invC;
-      const float va = ssa * invC - meanA * meanA;
-      invA = rsqrtf(((va < 0.f) ? 0.f : va) + 1e-5f);
-      meanB = sb * invC;
-      const float vb = ssb * invC - meanB * meanB;
-      invB = rsqrtf(((vb < 0.f) ? 0.f : vb) + 1e-5f);
+      meanA = __fdiv_rn(sa, (float)C);
+      meanB = __fdiv_rn(sb, (float)C);
+      float va = 0.f, vb = 0.f;
+      for (int c = q * 8; c < C; c += 32) {
+        float4 fa0, fa1, fb0, fb1;
+        loadRow8<PT>(p.pair, raSafe, C, c, fa0, fa1);
+        loadRow8<PT>(p.pair, rbSafe, C, c, fb0, fb1);
+        const float da0 = fa0.x - meanA, da1 = fa0.y - meanA, da2 = fa0.z - meanA, da3 = fa0.w - meanA;
+        const float da4 = fa1.x - meanA, da5 = fa1.y - meanA, da6 = fa1.z - meanA, da7 = fa1.w - meanA;
+        va = fmaf(da0, da0, fmaf(da1, da1, fmaf(da2, da2, fmaf(da3, da3,
+             fmaf(da4, da4, fmaf(da5, da5, fmaf(da6, da6, fmaf(da7, da7, va))))))));
+        const float db0 = fb0.x - meanB, db1 = fb0.y - meanB, db2 = fb0.z - meanB, db3 = fb0.w - meanB;
+        const float db4 = fb1.x - meanB, db5 = fb1.y - meanB, db6 = fb1.z - meanB, db7 = fb1.w - meanB;
+        vb = fmaf(db0, db0, fmaf(db1, db1, fmaf(db2, db2, fmaf(db3, db3,
+             fmaf(db4, db4, fmaf(db5, db5, fmaf(db6, db6, fmaf(db7, db7, vb))))))));
+      }
+      va += __shfl_xor_sync(0xffffffffu, va, 1); va += __shfl_xor_sync(0xffffffffu, va, 2);
+      vb += __shfl_xor_sync(0xffffffffu, vb, 1); vb += __shfl_xor_sync(0xffffffffu, vb, 2);
+      invA = rsqrtf(va * invC + 1e-5f);
+      invB = rsqrtf(vb * invC + 1e-5f);
     }
 
     float acc[8][4];
