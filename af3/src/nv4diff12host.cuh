@@ -20,8 +20,16 @@ inline LF_TLS bool READY_CACHED = false;
 inline LF_TLS bool FORKS = false;  // RosettaFold3: transition runs beside attention (af3.cu)
 
 inline bool ensureReady(unsigned*& ovfOut) {
+  static LF_TLS int devCached = -1;
   static LF_TLS int state = -1;
   static LF_TLS unsigned* ovf = nullptr;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  if (dev != devCached) {
+    devCached = dev;
+    state = -1;
+    ovf = nullptr;
+  }
   if (state < 0) {
     if (capturingNow()) return false;
     state = ready() ? 1 : 0;
@@ -33,6 +41,23 @@ inline bool ensureReady(unsigned*& ovfOut) {
   if (!state || !ovf) return false;
   ovfOut = ovf;
   return true;
+}
+
+inline const half* tryWh(const std::string& wName) {
+  auto it = WH.find(wName);
+  if (it != WH.end()) return it->second;
+  if (capturingNow()) return nullptr;
+  return Wh(wName);
+}
+
+template <class T>
+inline T* tryScratch(const char* name, size_t count) {
+  if (capturingNow()) {
+    const auto it = SCRATCH.find(SCRATCH_NS ? std::string(SCRATCH_NS) + name : heldAs(name));
+    if (it == SCRATCH.end() || !it->second.first || it->second.second < count * sizeof(T))
+      return nullptr;
+  }
+  return scratch<T>(name, count, false);
 }
 
 // Strict gating: active ONLY under --fp8 --approx=2 on sm_120 / sm_121 (never --approx=0/1, --no-fp8, --f32).
@@ -111,14 +136,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
     return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const half* wPtr = Wh(wqName);
-  const WEntry* weVG = packedWeight(wPtr, C, nHalf, ldy, nHalf, 0, ovf);
+  const half* wPtr = tryWh(wqName);
+  const WEntry* weVG = wPtr ? packedWeight(wPtr, C, nHalf, ldy, nHalf, 0, ovf) : nullptr;
   if (!weVG) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
-  uint8_t* x4 = scratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(C >> 1));
-  uint2* sfX = scratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
+  uint8_t* x4 = tryScratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(C >> 1));
+  uint2* sfX = tryScratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
+  if (!x4 || !sfX) return false;
 
   if (capturingNow() && DT_FORK && !FORKS && !::M.flag("diffusion.transformer.noResidual") &&
       SCRATCH_NS == nullptr && STREAM != sideStream().s && wantQkvFork(M, nHalf, C)) {
@@ -164,14 +190,15 @@ inline bool runLinear(const half* X, half* Y, size_t rows, int inK, int outN, co
     return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const half* wPtr = Wh(wName);
-  const WEntry* we = packedWeight(wPtr, inK, outN, outN, 0, 0, ovf);
+  const half* wPtr = tryWh(wName);
+  const WEntry* we = wPtr ? packedWeight(wPtr, inK, outN, outN, 0, 0, ovf) : nullptr;
   if (!we) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
-  uint8_t* x4 = scratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(inK >> 1));
-  uint2* sfX = scratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(inK >> 7) * (size_t)Mp);
+  uint8_t* x4 = tryScratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(inK >> 1));
+  uint2* sfX = tryScratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(inK >> 7) * (size_t)Mp);
+  if (!x4 || !sfX) return false;
   fl90::PV_HACC_USED = true;
   quantF16H16(X, x4, sfX, M, Mp, inK, ovf, STREAM);
   return launchGemm(x4, sfX, we->w4, we->sf, Y, M, outN, inK, Mp, we->Np, outN, alpha, ovf, STREAM, SCRATCH_NS != nullptr);
@@ -188,21 +215,25 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
     return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const WEntry* we1 = packedWeight(Wh(w1Name), C, upCols, upCols, 0, 1, ovf);
-  const WEntry* we2 = we1 ? packedWeight(Wh(w2Name), I, C, C, 0, 0, ovf) : nullptr;
+  const half* w1Ptr = tryWh(w1Name);
+  const half* w2Ptr = w1Ptr ? tryWh(w2Name) : nullptr;
+  const WEntry* we1 = w2Ptr ? packedWeight(w1Ptr, C, upCols, upCols, 0, 1, ovf) : nullptr;
+  const WEntry* we2 = we1 ? packedWeight(w2Ptr, I, C, C, 0, 0, ovf) : nullptr;
   if (!we1 || !we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
-  uint8_t* x4 = scratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(C >> 1));
-  uint2* sfX = scratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
-  uint8_t* g4 = scratch<uint8_t>(isSide ? "dt.nv4g.s" : "dt.nv4g", (size_t)M * (size_t)(I >> 1));
-  uint2* sfG = scratch<uint2>(isSide ? "dt.nv4sfg.s" : "dt.nv4sfg", (size_t)(I >> 7) * (size_t)Mp);
+  uint8_t* x4 = tryScratch<uint8_t>(isSide ? "dt.nv4x.s" : "dt.nv4x", (size_t)M * (size_t)(C >> 1));
+  uint2* sfX = tryScratch<uint2>(isSide ? "dt.nv4sfx.s" : "dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
+  if (!x4 || !sfX) return false;
+  uint8_t* g4 = tryScratch<uint8_t>(isSide ? "dt.nv4g.s" : "dt.nv4g", (size_t)M * (size_t)(I >> 1));
+  uint2* sfG = tryScratch<uint2>(isSide ? "dt.nv4sfg.s" : "dt.nv4sfg", (size_t)(I >> 7) * (size_t)Mp);
+  if (!g4 || !sfG) return false;
   if (FORKS && !isSide && !capturingNow()) {
-    scratch<uint8_t>("dt.nv4x.s", (size_t)M * (size_t)(C >> 1));
-    scratch<uint2>("dt.nv4sfx.s", (size_t)(C >> 7) * (size_t)Mp);
-    scratch<uint8_t>("dt.nv4g.s", (size_t)M * (size_t)(I >> 1));
-    scratch<uint2>("dt.nv4sfg.s", (size_t)(I >> 7) * (size_t)Mp);
+    (void)scratch<uint8_t>("dt.nv4x.s", (size_t)M * (size_t)(C >> 1), false);
+    (void)scratch<uint2>("dt.nv4sfx.s", (size_t)(C >> 7) * (size_t)Mp, false);
+    (void)scratch<uint8_t>("dt.nv4g.s", (size_t)M * (size_t)(I >> 1), false);
+    (void)scratch<uint2>("dt.nv4sfg.s", (size_t)(I >> 7) * (size_t)Mp, false);
   }
   fl90::PV_HACC_USED = true;
   quantF16H16(tn, x4, sfX, M, Mp, C, ovf, STREAM);
@@ -223,15 +254,18 @@ inline bool runFusedFfw3(const half* tn, half* proj, size_t rows, int C, int I,
     return false;
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
-  const WEntry* we1 = packedWeight(Wh(w1Name), C, upCols, upCols, 0, 2, ovf);
-  const WEntry* we2 = we1 ? packedWeight(Wh(w2Name), I, C, C, 0, 0, ovf) : nullptr;
+  const half* w1Ptr = tryWh(w1Name);
+  const half* w2Ptr = w1Ptr ? tryWh(w2Name) : nullptr;
+  const WEntry* we1 = w2Ptr ? packedWeight(w1Ptr, C, upCols, upCols, 0, 2, ovf) : nullptr;
+  const WEntry* we2 = we1 ? packedWeight(w2Ptr, I, C, C, 0, 0, ovf) : nullptr;
   if (!we1 || !we2) return false;
   const int M = (int)rows;
   const int Mp = (M + 127) & ~127;
-  uint8_t* x4 = scratch<uint8_t>("dt.nv4x", (size_t)M * (size_t)(C >> 1));
-  uint2* sfX = scratch<uint2>("dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
-  uint8_t* g4 = scratch<uint8_t>("dt.nv4g", (size_t)M * (size_t)(I >> 1));
-  uint2* sfG = scratch<uint2>("dt.nv4sfg", (size_t)(I >> 7) * (size_t)Mp);
+  uint8_t* x4 = tryScratch<uint8_t>("dt.nv4x", (size_t)M * (size_t)(C >> 1));
+  uint2* sfX = tryScratch<uint2>("dt.nv4sfx", (size_t)(C >> 7) * (size_t)Mp);
+  uint8_t* g4 = tryScratch<uint8_t>("dt.nv4g", (size_t)M * (size_t)(I >> 1));
+  uint2* sfG = tryScratch<uint2>("dt.nv4sfg", (size_t)(I >> 7) * (size_t)Mp);
+  if (!x4 || !sfX || !g4 || !sfG) return false;
   fl90::PV_HACC_USED = true;
   quantF16H16(tn, x4, sfX, M, Mp, C, ovf, STREAM);
   return launchUpSwiglu3(x4, sfX, we1->w4, we1->sf, g4, sfG, M, I, C, Mp, we1->Np, ovf, STREAM) &&
