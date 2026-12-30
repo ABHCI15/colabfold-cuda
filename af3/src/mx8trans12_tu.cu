@@ -548,8 +548,15 @@ __device__ __forceinline__ void q4Transpose(uint32_t (&w)[4], int lane) {
   const uint32_t s1 = __shfl_xor_sync(~0u, o2 ? w[1] : w[3], 2);
   if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
 }
+#ifndef LF_SWZ_BANK_FIX2
+#define LF_SWZ_BANK_FIX2 0
+#endif
 __device__ __forceinline__ int sw128(int r, int c) { return r * 128 + (c ^ ((r & 7) << 3)); }
+#if LF_SWZ_BANK_FIX2
+__device__ __forceinline__ int sw16(int k, int c)  { return k * 16 + (c ^ (((k >> 2) & 1) << 3)); }
+#else
 __device__ __forceinline__ int sw16(int k, int c)  { return k * 16 + (c ^ ((k & 1) << 3)); }
+#endif
 // (c in steps of 4 or 8 halves: four neighbouring rows land on different banks for the 16 B and the 8 B accesses alike)
 __device__ __forceinline__ int zsw(int r, int c)   { return r * 128 + (c ^ ((r & 1) << 5) ^ ((r & 2) << 3)); }
 __device__ __forceinline__ float  ldGblF(const float* p)  { float  r; asm("ld.global.f32 %0, [%1];" : "=f"(r) : "l"(p)); return r; }
@@ -605,7 +612,11 @@ goutMx8Trans12K(const half* __restrict__ gathered, const half* __restrict__ Wout
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const int kk = k0 + it * 64;
+#if LF_SWZ_BANK_FIX2
+      cpAsync16(w + kk * 32 + (c0 ^ (((kk >> 1) & 3) << 3)), Wout + (size_t)kk * C + nC * 32 + c0, true);
+#else
       cpAsync16(w + kk * 32 + (c0 ^ ((kk & 3) << 3)), Wout + (size_t)kk * C + nC * 32 + c0, true);
+#endif
     }
     cpCommit();
   };
@@ -802,13 +813,21 @@ goutMx8Trans12K(const half* __restrict__ gathered, const half* __restrict__ Wout
     const half* w = WsStage(nC & 1);
     float acc[4][4] = {};
     uint32_t fb[2][4];
+#if LF_SWZ_BANK_FIX2
+    ldsm4tp(fb[0], w + kl * 32 + (cl ^ (((kl >> 1) & 3) << 3)));
+#else
     ldsm4tp(fb[0], w + kl * 32 + (cl ^ ((kl & 3) << 3)));
+#endif
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
       const int cur = s & 1, m = 2 * (s & 1);
       if (s + 1 < 16) {
         const int nk = ((s + 1) >> 1) * 16 + kl, nc = ((s + 1) & 1) * 16 + cl;
+#if LF_SWZ_BANK_FIX2
+        ldsm4tp(fb[cur ^ 1], w + nk * 32 + (nc ^ (((nk >> 1) & 3) << 3)));
+#else
         ldsm4tp(fb[cur ^ 1], w + nk * 32 + (nc ^ ((nk & 3) << 3)));
+#endif
       }
       mma16(acc[m],     ga[s >> 1], fb[cur][0], fb[cur][1]);
       mma16(acc[m + 1], ga[s >> 1], fb[cur][2], fb[cur][3]);

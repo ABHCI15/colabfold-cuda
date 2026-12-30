@@ -1015,6 +1015,9 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
   half* Gs = reinterpret_cast<half*>(smem); // [0..16KB)
   // Wout stages at [16..24KB) and [32..40KB) so nC==3 ([32..40KB)) overlaps Trans stage 0 ([16..28KB))!
   auto WsOut = [&](int st) { return reinterpret_cast<half*>(smem + (st == 0 ? 16384 : 32768)); };
+#ifndef LF_SWZ_BANK_FIX2
+#define LF_SWZ_BANK_FIX2 0
+#endif
   auto issueOut = [&](int nC, int st) {
     const int k0 = tid >> 2, c0 = (tid & 3) * 8;
     half* w = WsOut(st);
@@ -1022,7 +1025,11 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       const int kk = k0 + it * 32;
+#if LF_SWZ_BANK_FIX2
+      cpAsync16(w + kk * 32 + (c0 ^ (((kk >> 1) & 3) << 3)), s + (size_t)it * 32 * C, true);
+#else
       cpAsync16(w + kk * 32 + (c0 ^ ((kk & 3) << 3)), s + (size_t)it * 32 * C, true);
+#endif
     }
     cpCommit();
   };
@@ -1088,13 +1095,21 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
     const half* w = WsOut(nC & 1);
     float acc[4][4] = {};
     uint32_t fb[2][4];
+#if LF_SWZ_BANK_FIX2
+    ldsm4t(fb[0], w + kl * 32 + (cl ^ (((kl >> 1) & 3) << 3)));
+#else
     ldsm4t(fb[0], w + kl * 32 + (cl ^ ((kl & 3) << 3)));
+#endif
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
       const int cur = s & 1, m = 2 * (s & 1);
       if (s + 1 < 16) {
         const int nk = ((s + 1) >> 1) * 16 + kl, nc = ((s + 1) & 1) * 16 + cl;
+#if LF_SWZ_BANK_FIX2
+        ldsm4t(fb[cur ^ 1], w + nk * 32 + (nc ^ (((nk >> 1) & 3) << 3)));
+#else
         ldsm4t(fb[cur ^ 1], w + nk * 32 + (nc ^ ((nk & 3) << 3)));
+#endif
       }
       mma16816(acc[m],     xa[s >> 1], fb[cur][0], fb[cur][1]);
       mma16816(acc[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
