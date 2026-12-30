@@ -218,6 +218,8 @@ def check_outputs(port, flags, cold, out, server_flags=()):
         try:
             if not same_bytes(left, right):
                 problems.append(f"{suffix} differs from its cold fold")
+            elif os.path.getsize(left) == 0:
+                problems.append(f"{suffix}: empty output")
             elif suffix.endswith(("_summary_confidences.json", "_affinity.json")):
                 # The full confidences contain quadratic matrices. Keep their comparison streaming.
                 with open(left, encoding="utf-8") as f:
