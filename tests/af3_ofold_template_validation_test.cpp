@@ -224,7 +224,8 @@ int main() {
     const Outcome failed = serve(dir, []() -> std::string { lfFailJob("the job, by name"); });
     check(failed.end == End::JobFailed && failed.message == "the job, by name" && !failed.done, "harness: lfFailJob is the job's end", failed.text());
     const Outcome faulted = serve(dir, []() -> std::string { raise(SIGSEGV); return ""; });      // (SIGABRT under ASan)
-    check(faulted.end == End::ServerSignal, "harness: a fault is the server's end", faulted.text());
+    // (a signal, or the sanitizer's own exit: g++'s libasan leaves with _exit(1), without a .done)
+    check((faulted.end == End::ServerSignal || faulted.end == End::ServerExit) && !faulted.done, "harness: a fault is the server's end", faulted.text());
   }
 
   for (const Reader& r : READERS) {
