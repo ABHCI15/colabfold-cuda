@@ -25,9 +25,6 @@ namespace fl90 {
 #ifndef LF_FL16_SEER_GROUPS
 #define LF_FL16_SEER_GROUPS 0
 #endif
-#ifndef LF_FL_SEER_JOINT
-#define LF_FL_SEER_JOINT 0
-#endif
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 0
 #endif

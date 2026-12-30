@@ -1004,6 +1004,8 @@ static int foldMain(int argc, char** argv) {
 #endif
     fl90::PV8_E5_FROM = m == "mol1" ? LF_MOL1_PV8_E5_MIN_N : 0;
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3" || (LF_MOL1_PV8_E5 && m == "mol1")) && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
+    fl90::SEER_JOINT_MODEL = LF_FL_SEER_JOINT && (((LF_FL_SEER_JOINT_MODELS & 1) && m == "openbind0") || ((LF_FL_SEER_JOINT_MODELS & 2) && m == "boltz2") ||
+                                                  ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)

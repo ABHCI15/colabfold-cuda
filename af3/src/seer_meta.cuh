@@ -53,9 +53,6 @@
 #ifndef LF_FL16_SEER_WIDE
 #define LF_FL16_SEER_WIDE 0
 #endif
-#ifndef LF_FL16_SEER_NOPAIR
-#define LF_FL16_SEER_NOPAIR 0
-#endif
 #ifndef LF_FL16_SEER_WIDE_MODELS
 #define LF_FL16_SEER_WIDE_MODELS 7   // 1: protenix2, 2: mol1, 4: opendde
 #endif
@@ -106,9 +103,6 @@
 #endif
 #ifndef LF_FL8_SP_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
-#endif
-#ifndef LF_FL_SEER_JOINT
-#define LF_FL_SEER_JOINT 0      // 1: fresh-every-call joint per-item softmax-mass selector (F/T policy, --approx=2 only)
 #endif
 #ifndef LF_FL8_SEER_JOINT_F
 #define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)

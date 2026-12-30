@@ -2084,10 +2084,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
                     !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
 #if LF_FL_SEER_JOINT
-                    seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM)) {
+                    (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM) :
 #else
-                    seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM)) {
+                    (
 #endif
+                     seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM))) {
                   p.spBuf = seer::metaDev16().spBuf64;
                   p.spPrebuilt = true;
                   if ((LF_FL_SEER_L2 & 1) && n <= 1024)
@@ -2355,10 +2356,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                         p.rows == p.n && p.n >= LF_FL8_SEER_4K_MIN_N && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT
-                        seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, LF_FL8_SEER_4K_MIN_N)) {
+                        (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, LF_FL8_SEER_4K_MIN_N) :
 #else
-                        seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
+                        (
 #endif
+                         seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K))) {
                       p.spBuf = meanMask;
                       p.spPrebuilt = true;
                     }
