@@ -259,7 +259,6 @@ statsDiffVK(const PvI8Args p) {
 __global__ void __launch_bounds__(96)
 packDiffVK(const PvI8Args p) {
 #if PVI8_DEV
-  static constexpr int ROW_U32 = 13;  // 48/4 + 1 -> odd stride, 0 SMEM bank conflicts
   const int nk32 = p.nPad / 32;
   const int nTileK = (nk32 + 1) / 2;
   const int rb = (int)blockIdx.x;
@@ -305,7 +304,10 @@ packDiffVK(const PvI8Args p) {
   }
   __syncthreads();
 
-  __shared__ uint32_t smQ[32][ROW_U32];
+  // Bank-conflict-free layout (12*k + 8*(k>>3) + g = 416 words = 1,664 B):
+  // partitions the 32 SMEM banks into 8 disjoint 4-bank groups during the transpose
+  // and keeps every 2-word producer write 8-byte aligned for a single uint2 (STS.64).
+  __shared__ __align__(8) uint32_t smQ[416];
   const int uLane = tid % 6, tLane = tid / 6;  // 6 uint4/tok x 16 tok-lanes = 96 threads
   const int c0 = uLane * 8;
   float inv[8], bias[8];
@@ -344,15 +346,16 @@ packDiffVK(const PvI8Args p) {
         qLo = qPack4(f0.x, inv[0], bias[0], f0.y, inv[1], bias[1], f1.x, inv[2], bias[2], f1.y, inv[3], bias[3]);
         qHi = qPack4(f2.x, inv[4], bias[4], f2.y, inv[5], bias[5], f3.x, inv[6], bias[6], f3.y, inv[7], bias[7]);
       }
-      smQ[kk][uLane * 2 + 0] = qLo;
-      smQ[kk][uLane * 2 + 1] = qHi;
+      const int wOff = 12 * kk + 8 * (kk >> 3) + uLane * 2;
+      *reinterpret_cast<uint2*>(&smQ[wOff]) = make_uint2(qLo, qHi);
     }
     __syncthreads();
     const int half16 = c16 * 16;
     uint32_t outW[4];
 #pragma unroll
     for (int t4 = 0; t4 < 4; ++t4) {
-      const uint32_t v = smQ[half16 + 2 * t4 + permTokOff][cGrp];
+      const int kk = half16 + 2 * t4 + permTokOff;
+      const uint32_t v = smQ[12 * kk + 8 * (kk >> 3) + cGrp];
       const uint32_t r0 = __shfl_sync(~0u, v, baseLane + 0);
       const uint32_t r1 = __shfl_sync(~0u, v, baseLane + 2);
       const uint32_t r2 = __shfl_sync(~0u, v, baseLane + 4);

@@ -53,7 +53,7 @@ bean diffattn80_pvi8(
 //                  Split-K uint4 half2 MinMax statsDiffVK [rows*8 x ceil(Wd/128) CTAs = 240 CTAs at S=5 H=16] +
 //                  100%-coalesced uint4-in / 4x4 __byte_perm warp-transpose / perm32 uint4-out packDiffVK [96t, 2 KB SMEM])
 //   tiling       : MT=1 (BQ=64), BK=64, Full 2-Stage KV2B1=0 (26,624 B dyn SMEM, 0 B static SMEM)
-//   occupancy    : 154 regs, 0 B stack/spills -> 3 CTAs/SM sm_86/sm_89, 6 CTAs/SM sm_80 A100
+//   occupancy    : 159-161 regs, 0 B stack/spills -> 3 CTAs/SM sm_80/sm_86/sm_89
 //   mma_qk       : mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (seeded directly from biasI8)
 //   mma_pv       : mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 (4x rate, fused BK=64 tile-local FP32 acc)
 //   safety       : live-row-masked bitwise h2NonFin/isfinite pvOvf trap -> exact fl90::PV_HACC_OFF rerun contract
