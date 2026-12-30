@@ -7257,7 +7257,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_ROWCOL16
         gout90::ROWCOL16 = {};
         const std::string trP16 = pre + ".pairTransition";
-        if (gout90::ROWCOL16_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
+        // Both column consumers require gtFold. With GT_ALU=0 the row must
+        // still update the pair here, before the column projection reads it.
+        if (GT_ALU && gout90::ROWCOL16_MODEL && lfmath::allowApprox() && approxAllowed(2) &&
             hopperKernels() && !fp8Asked90() && PAIR16 && bf16Tensor() &&
             C == 128 && heads == 4 && D == 32 && n >= 385 &&
             fl90::trunkHacc16() && !bytes16::active() &&
