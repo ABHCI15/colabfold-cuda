@@ -134,7 +134,7 @@ __global__ void packRhadI8ColWK(const half* w, int8_t* w8, float* colScale,
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
   const bool nonFinite = (uMax >= 0x7f800000u);
-  const bool valid = !nonFinite && (uMax > 0x0d800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
   const float am = __uint_as_float(uMax);
   const float invS = valid ? (127.f / am) : 0.f;
   if (lane == 0) colScale[col] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
@@ -175,7 +175,7 @@ __global__ void packUpSwiI8WK(const half* wup, int8_t* w8, float* colScale, int 
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
   const bool nonFinite = (uMax >= 0x7f800000u);
-  const bool valid = !nonFinite && (uMax > 0x0d800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
   const float am = __uint_as_float(uMax);
   const float invS = valid ? (127.f / am) : 0.f;
   if (lane == 0) colScale[gcol] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
@@ -205,7 +205,7 @@ __global__ void packDownBlk64I8WK(const half* wdn, int8_t* w8, float* blkScale, 
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
   const bool nonFinite = (uMax >= 0x7f800000u);
-  const bool valid = !nonFinite && (uMax > 0x0d800000u);
+  const bool valid = !nonFinite && (uMax != 0u);
   const float am = __uint_as_float(uMax);
   const float invS = valid ? (127.f / am) : 0.f;
   if (lane == 0) blkScale[(size_t)bk * C + col] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
@@ -255,7 +255,7 @@ rhad64QuantRow768K(const half* x, int8_t* x8, float* xScale, int M, uint32_t* ov
 #pragma unroll
   for (int i = 1; i < 6; ++i) gmaxBits = max(gmaxBits, wmax[i]);
   const bool nonFinite = (gmaxBits >= 0x7f800000u);
-  const bool valid = !nonFinite && (gmaxBits > 0x0d800000u);
+  const bool valid = !nonFinite && (gmaxBits != 0u);
   if (nonFinite && threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
   const float gmax = __uint_as_float(gmaxBits);
   const float invS = valid ? (127.f / gmax) : 0.f;
@@ -365,8 +365,10 @@ dn8AdaLN768K(float* a, const half* g, const float* gb, const half* sh,
   uint32_t gmaxBits = wmax[0];
 #pragma unroll
   for (int i = 1; i < 6; ++i) gmaxBits = max(gmaxBits, wmax[i]);
+  // badStat is folded into nonFinite (and reported via *ovf) so bad LN stats fail closed; no subnormal (v/am)*127 branch.
+  // 0x02fe0000u = 127 * 2^-128 overflows 127.f/am; 0x02fe0001u rounds to FLT_MAX.
   const bool nonFinite = badStat || (gmaxBits >= 0x7f800000u);
-  const bool valid = !nonFinite && (gmaxBits > 0x0d800000u);
+  const bool valid = !nonFinite && (gmaxBits > 0x02fe0000u);
   if (nonFinite && threadIdx.x == 0 && ovf) atomicExch(ovf, 1u);
   const float gmax = __uint_as_float(gmaxBits);
   const float invS = valid ? (127.f / gmax) : 0.f;
@@ -615,7 +617,8 @@ dn8UpSwiI8K(const int8_t* A, const float* rs, const int8_t* B, const float* cs,
         for (int o = 16; o > 0; o >>= 1) uMax = max(uMax, __shfl_xor_sync(0xFFFFFFFFu, uMax, o));
         const bool nonFinite = (uMax >= 0x7f800000u);
         if (nonFinite) bad = 1u;
-        const bool valid = !nonFinite && (uMax > 0x0d800000u);
+        // 0x02fe0000u = 127 * 2^-128 overflows 127.f/am; 0x02fe0001u rounds to FLT_MAX.
+        const bool valid = !nonFinite && (uMax > 0x02fe0000u);
         const float am = __uint_as_float(uMax);
         const float invS = valid ? (127.f / am) : 0.f;
         if (lane == 0) ghScale[(size_t)ch * M + gm] = nonFinite ? dnQnan() : (valid ? (am / 127.f) : 0.f);
