@@ -46,7 +46,8 @@
 #ifndef LF_PAIRFUSE80_F16_V2_SM89
 #define LF_PAIRFUSE80_F16_V2_SM89 1
 #endif
-// LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K<0> (grid column output + pair transition) on sm_86 only, under
+// LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K (grid column output + pair transition; both the plain form and the
+// trans-heads form NH=16, whose own heads product stays f32) on sm_86 only, under
 // --approx=2, where the f16-sum mma runs at twice the f32-sum rate. A bit per product, so each can be timed alone:
 //   1 the grid output (gathered x Wout, K = 128)    2 transition 1 (LN(z) x W1, K = 128, both SwiGLU halves)
 //   4 transition 2 (SwiGLU x W2, K = I: one f16 sum over all of K, widened to f32 for the residual add)
@@ -2398,7 +2399,6 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80V2K supports NH=0 or NH=16");
-  static_assert(H16 == 0 || NH == 0, "16-bit sums in goutTrans80V2K<0> only");
   [[maybe_unused]] int h16Bad = 0;      // (a non-finite 16-bit sum in this thread)
   constexpr int C = 128, NC16 = 16, KS = 8, NT = 16;
   constexpr size_t STAGE = (size_t)6 * C * NC16 * 2; // 24 KB (2 stages = 48 KB)
@@ -3095,7 +3095,8 @@ inline bool v2TransPtxOk() {
 #if LF_GOUTTRANS_H16_SM86
 inline bool h16TransPtxOk() {      // (the 16-bit-sum form, built for sm_86 itself)
   static LF_TLS int ptx = 0;
-  if (!ptx && !capturingNow()) ptx = kernPtxIn(goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86>, 86, 89) ? 86 : -1;
+  if (!ptx && !capturingNow())
+    ptx = (kernPtxIn(goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86>, 86, 89) && kernPtxIn(goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86>, 86, 89)) ? 86 : -1;
   return ptx >= 86;
 }
 #endif
@@ -3398,6 +3399,14 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
     if (m128WavesOk((size_t)gx * gy)) {
       const dim3 grid(gx, gy, 1u);
       if (FUSE_TRANS.hOut) {
+#if LF_GOUTTRANS_H16_SM86
+        if (FUSE_TRANS.h16Ovf && h16TransPtxOk()) {
+          goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
+              gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+              W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
+              FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut, FUSE_TRANS.h16Ovf);
+        } else
+#endif
         goutTrans80V2K<16><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
             gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
             W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
