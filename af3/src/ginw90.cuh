@@ -1918,8 +1918,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       for (int h = 0; h < 4; ++h) { epilogue256H_q(accH, b, h); }
     };
 
+#ifndef LF_HOPPER_NO_SERIAL_WAITS2
+#define LF_HOPPER_NO_SERIAL_WAITS2 0
+#endif
     // Overlap all 4 epilogue quarters of prev behind kc = 0..3 of cur's m64n256k16 WGMMAs (0 runtime array indexing -> 0 spill, 0 C7514).
+#if LF_HOPPER_NO_SERIAL_WAITS2
+    auto runOverlap256H = [&](uint32_t (&cur)[64], uint32_t (&prev)[64], int prevB) __attribute__((always_inline)) {
+#else
     auto runOverlap256H = [&](uint32_t (&cur)[64], uint32_t (&prev)[64], int prevB) {
+#endif
       fence_regs_u64(prev);
       const int s0 = w % NSL;
       mbar_wait(wFull + s0, (w / NSL) & 1);
