@@ -20,6 +20,9 @@ else:
 FILES = ("interface_protein_protein_ost.csv", "interface_antibody_antigen_ost.csv", "interface_protein_peptide_ost.csv",
          "interface_protein_dna_dockqv2.csv", "interface_protein_rna_dockqv2.csv")
 CUT, MARGIN, DRAWS = 0.23, -2.0, 20000
+MIN_RANKED_TARGET_PCT = 80
+MIN_SCORED_LISTED_PCT = 80
+MIN_SCORED_TARGET_PCT = 25
 
 
 def same_lookup(runs):
@@ -98,13 +101,14 @@ def checked_pairs(pairs, wanted=None):
     return [(spec, a, b, same_targets(a + b, wanted)) for spec, a, b in parsed]
 
 
-def top(run, listed=None, wanted=None):
+def top(run, listed=None, wanted=None, ranked=None):
     """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
     sample); an interface that sample has no score for is reported, never taken from another sample, and so is every
     interface of a target none of whose samples has a finite ranking score. Every interface the run lists is added to `listed`"""
     out, seen = {}, set()
     with open(os.path.join(run, "eval/run/prediction_reference.csv"), newline="") as fp:
         best, unranked = top_samples(selected(csv.DictReader(fp), wanted))
+    if ranked is not None: ranked.update(best)
     if unranked: print(f"  {os.path.basename(os.path.normpath(run))}: {len(unranked)} targets without a finite ranking score, counted as unscored: {unranked[:4]}")
     for f in FILES:
         p = os.path.join(run, "eval/run/raw", f)
@@ -172,22 +176,52 @@ def main(pairs, wanted=None):
         if overlap := seen & runs:
             sys.exit(f"{min(overlap)}: run appears in more than one pooled pair")
         seen.update(runs)
-    for p, a, b, targets in parsed:
-        b = paired_by_seed(a, b, targets)
+    for p, a, b, requested in parsed:
+        b = paired_by_seed(a, b, requested)
         listed = [set() for _ in a]      # (each seed's interfaces, in either run)
-        A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r, listed[i], targets).items()} for rs in (a, b))
-        b = os.path.normpath(b[0])
+        ranked_a = [set() for _ in a]
+        ranked_b = [set() for _ in b]
+        A = {k + (i,): v for i, r in enumerate(a) for k, v in top(r, listed[i], requested, ranked_a[i]).items()}
+        B = {k + (i,): v for i, r in enumerate(b) for k, v in top(r, listed[i], requested, ranked_b[i]).items()}
+        b0 = os.path.normpath(b[0])
         keys = sorted(A.keys() | B.keys())
         if not A.keys() & B.keys(): sys.exit(f"{p}: no interface scored in both")
+        for run, ranked in (*zip(a, ranked_a), *zip(b, ranked_b)):
+            if len(ranked) * 100 < len(requested) * MIN_RANKED_TARGET_PCT:
+                sys.exit(f"{run}: only {len(ranked)} of {len(requested)} requested targets have a finite ranking_score "
+                         f"(need at least {MIN_RANKED_TARGET_PCT}%)")
         if len(keys) != len(A.keys() & B.keys()):         # (an unscored one is no acceptable one: dropping it would hide a loss)
-            print(f"  {os.path.basename(b)}: {len(keys) - len(A.keys() & B.keys())} interfaces scored in one run only, counted as not acceptable in the other")
-        neither = {k + (i,) for i, ks in enumerate(listed) for k in ks} - set(keys)
-        if neither: print(f"  {os.path.basename(b)}: {len(neither)} interfaces scored in neither run, left out: {sorted(neither)[:4]}")
+            print(f"  {os.path.basename(b0)}: {len(keys) - len(A.keys() & B.keys())} interfaces scored in one run only, counted as not acceptable in the other")
+        all_listed = {k + (i,) for i, ks in enumerate(listed) for k in ks}
+        neither = all_listed - set(keys)
+        if neither: print(f"  {os.path.basename(b0)}: {len(neither)} interfaces scored in neither run, left out: {sorted(neither)[:4]}")
+        for i, ks in enumerate(listed):
+            scored_i = {k[:3] for k in keys if k[3] == i}
+            neither_i = ks - scored_i
+            if ks and (len(ks) - len(neither_i)) * 100 < len(ks) * MIN_SCORED_LISTED_PCT:
+                sys.exit(f"{p}: {len(neither_i)} of {len(ks)} listed interfaces scored in neither run "
+                         f"(need at least {MIN_SCORED_LISTED_PCT}% scored)")
+            seed_targets = {k[0] for k in scored_i}
+            if len(seed_targets) * 100 < len(requested) * MIN_SCORED_TARGET_PCT:
+                sys.exit(f"{p}: only {len(seed_targets)} of {len(requested)} requested targets have a scored interface "
+                         f"(need at least {MIN_SCORED_TARGET_PCT}%)")
+            for arm_label, arm_run, arm_scores in (
+                ("reference run", a[i], A),
+                ("candidate run", b[i], B),
+            ):
+                scored_arm_i = {k[:3] for k in arm_scores if k[3] == i}
+                if ks and len(scored_arm_i) * 100 < len(ks) * MIN_SCORED_LISTED_PCT:
+                    sys.exit(f"{arm_run}: only {len(scored_arm_i)} of {len(ks)} listed interfaces scored in {arm_label} "
+                             f"(need at least {MIN_SCORED_LISTED_PCT}% scored)")
+                arm_targets = {k[0] for k in scored_arm_i}
+                if len(arm_targets) * 100 < len(requested) * MIN_SCORED_TARGET_PCT:
+                    sys.exit(f"{arm_run}: only {len(arm_targets)} of {len(requested)} requested targets have a scored interface "
+                             f"in {arm_label} (need at least {MIN_SCORED_TARGET_PCT}%)")
         targets = sorted({k[0] for k in keys}); at = {t: i for i, t in enumerate(targets)}
         x = np.zeros((len(targets), 3))                       # interfaces, acceptable by default, acceptable in the mode
         for k in keys: x[at[k[0]]] += (1, A.get(k, 0) >= CUT, B.get(k, 0) >= CUT)
         s = np.stack([x[rng.integers(len(x), size=(1000, len(x)))].sum(1) for _ in range(DRAWS // 1000)]).reshape(-1, 3)
-        models.append((os.path.basename(b), x.sum(0), s))
+        models.append((os.path.basename(b0), x.sum(0), s))
     def line(name, t, s):
         d = 100 * (s[:, 2] - s[:, 1]) / s[:, 0]; lo, hi = np.percentile(d, (2.5, 97.5))
         print(f"{name:32s} {int(t[0]):5d} interfaces  {100*t[1]/t[0]:5.1f}% -> {100*t[2]/t[0]:5.1f}%  {100*(t[2]-t[1])/t[0]:+5.2f} points  [{lo:+.2f}, {hi:+.2f}]")
