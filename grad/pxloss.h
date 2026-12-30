@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -680,28 +681,30 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
   const size_t hmask = hcap - 1;
   std::vector<detail::AtomSlotEntry> table(hcap);
 
-  for (int t = 0; t < n; ++t) {
-    const int ca = (int)asym[t], cr = (int)ri[t];
-    for (int k = 0; k < dense; ++k) {
-      const size_t i = (size_t)t * (size_t)dense + (size_t)k;
-      if (!(exists[i] > 0)) continue;
-      uint32_t packed = 0;
-      int len = 0;
-      for (int q = 0; q < 4; ++q) {
-        const int ch = (int)names[i * 4 + (size_t)q];
-        if (ch > 0) {
-          packed |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
-          ++len;
+  if (n > 0 && dense > 0) {
+    for (int t = 0; t < n; ++t) {
+      const int ca = (int)asym[t], cr = (int)ri[t];
+      for (int k = 0; k < dense; ++k) {
+        const size_t i = (size_t)t * (size_t)dense + (size_t)k;
+        if (!(exists[i] > 0)) continue;
+        uint32_t packed = 0;
+        int len = 0;
+        for (int q = 0; q < 4; ++q) {
+          const int ch = (int)names[i * 4 + (size_t)q];
+          if (ch > 0) {
+            packed |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
+            ++len;
+          }
         }
-      }
-      size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
-      while (true) {
-        auto& e = table[pos];
-        if (e.len < 0 || (e.asym == ca && e.ri == cr && e.nm == packed && e.len == len)) {
-          e = {ca, cr, packed, len, (int)i};
-          break;
+        size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
+        while (true) {
+          auto& e = table[pos];
+          if (e.len < 0 || (e.asym == ca && e.ri == cr && e.nm == packed && e.len == len)) {
+            e = {ca, cr, packed, len, (int)i};
+            break;
+          }
+          pos = (pos + 1) & hmask;
         }
-        pos = (pos + 1) & hmask;
       }
     }
   }
@@ -760,8 +763,15 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
     if (!(detail::parseSignedInt(p, lineEnd, c1) && detail::parseSignedInt(p, lineEnd, r1) &&
           detail::parseTokenSpan(p, lineEnd, a1Beg, a1Len) && detail::parseSignedInt(p, lineEnd, c2) &&
           detail::parseSignedInt(p, lineEnd, r2) && detail::parseTokenSpan(p, lineEnd, a2Beg, a2Len))) {
-      if (!permOnly) continue;
-      fprintf(stderr, "%s: malformed permutation bond: %.*s\n", path.c_str(), (int)(lineEnd - lineStart), lineStart);
+      fprintf(stderr, "%s: malformed %sbond: %.*s\n", path.c_str(), permOnly ? "permutation " : "",
+              (int)(lineEnd - lineStart), lineStart);
+      exit(1);
+    }
+    const char* extraBeg = nullptr;
+    size_t extraLen = 0;
+    if (detail::parseTokenSpan(p, lineEnd, extraBeg, extraLen) && extraBeg[0] != '#') {
+      fprintf(stderr, "%s: trailing tokens in %sbond: %.*s\n", path.c_str(), permOnly ? "permutation " : "",
+              (int)(lineEnd - lineStart), lineStart);
       exit(1);
     }
     const int pv = lookupSpan(c1, r1, a1Beg, a1Len), qv = lookupSpan(c2, r2, a2Beg, a2Len);
@@ -778,14 +788,36 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
 
 // a crop's: the bonds whose two tokens it keeps, at their new places
 inline Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& keep) {
-  std::vector<int> at((size_t)std::max(0, n), -1);
-  for (size_t a = 0; a < keep.size(); ++a) at[(size_t)keep[a]] = (int)a;
+  if (n < 0 || dense <= 0) {
+    throw std::invalid_argument("px::subset: requires n >= 0 and dense > 0");
+  }
+  std::vector<int> at((size_t)n, -1);
+  for (size_t a = 0; a < keep.size(); ++a) {
+    if (keep[a] < 0 || keep[a] >= n) {
+      throw std::invalid_argument("px::subset: keep index out of range");
+    }
+    at[(size_t)keep[a]] = (int)a;
+  }
   Bonds out;
   out.reserve(b.size());
+  const int maxTok = std::numeric_limits<int>::max() / dense;
   for (const auto& p : b) {
+    if (p[0] < 0 || p[1] < 0) {
+      throw std::invalid_argument("px::subset: negative bond atom slot");
+    }
     const int ti = p[0] / dense, tj = p[1] / dense;
+    if (ti >= n || tj >= n) {
+      throw std::invalid_argument("px::subset: bond atom slot out of range");
+    }
     if (at[(size_t)ti] < 0 || at[(size_t)tj] < 0) continue;
-    out.push_back({at[(size_t)ti] * dense + p[0] % dense, at[(size_t)tj] * dense + p[1] % dense});
+    const int ni = at[(size_t)ti], nj = at[(size_t)tj];
+    const int si = p[0] % dense, sj = p[1] % dense;
+    if (ni > maxTok || nj > maxTok ||
+        ni * dense > std::numeric_limits<int>::max() - si ||
+        nj * dense > std::numeric_limits<int>::max() - sj) {
+      throw std::invalid_argument("px::subset: remapped bond slot overflow");
+    }
+    out.push_back({ni * dense + si, nj * dense + sj});
   }
   return out;
 }
@@ -796,25 +828,54 @@ struct Value { double mean = 0, weighted = 0; };   // (the mean squared error, a
 inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm,
                   double t, double sd, double scale, std::vector<double>* dx) {
   Value v;
-  int live = 0;
-  for (const auto& p : b) live += gm[(size_t)p[0]] > 0 && gm[(size_t)p[1]] > 0;
-  if (!live) return v;
+  if (!(t > 0.0 && std::isfinite(t) && sd > 0.0 && std::isfinite(sd) && std::isfinite(scale))) return v;
   const double wt = (t * t + sd * sd) / ((t * sd) * (t * sd));
+  if (!std::isfinite(wt)) return v;
+  const size_t xAtoms = x.size() / 3, xtAtoms = xt.size() / 3;
+  const size_t dxAtoms = dx ? dx->size() / 3 : 0;
+  auto finiteXYZ = [](const std::vector<double>& xyz, size_t atom) {
+    const size_t k = atom * 3;
+    return std::isfinite(xyz[k]) && std::isfinite(xyz[k + 1]) && std::isfinite(xyz[k + 2]);
+  };
+  // Pair usability depends solely on coordinates and mask, never on gradient buffer storage.
+  auto usable = [&](int atom) {
+    if (atom < 0) return false;
+    const size_t a = (size_t)atom;
+    return a < gm.size() && gm[a] > 0 && a < xAtoms && a < xtAtoms &&
+           finiteXYZ(x, a) && finiteXYZ(xt, a);
+  };
+  struct LivePair { int i, j; double d[3]; double dp, e; };
+  std::vector<LivePair> livePairs;
+  livePairs.reserve(b.size());
+  size_t maxLiveAtom = 0;
   for (const auto& p : b) {
     const int i = p[0], j = p[1];
-    if (!(gm[(size_t)i] > 0 && gm[(size_t)j] > 0)) continue;
-    double d[3], dp = 0, dt = 0;
+    if (!(usable(i) && usable(j))) continue;
+    double d[3], dp = 0.0, dt = 0.0;
     for (int q = 0; q < 3; ++q) {
-      d[q] = x[(size_t)i * 3 + (size_t)q] - x[(size_t)j * 3 + (size_t)q]; dp += d[q] * d[q];
-      const double e = xt[(size_t)i * 3 + (size_t)q] - xt[(size_t)j * 3 + (size_t)q]; dt += e * e;
+      d[q] = x[(size_t)i * 3 + (size_t)q] - x[(size_t)j * 3 + (size_t)q];
+      dp += d[q] * d[q];
+      const double e = xt[(size_t)i * 3 + (size_t)q] - xt[(size_t)j * 3 + (size_t)q];
+      dt += e * e;
     }
-    dp = detail::sqrtNonNeg(dp); dt = detail::sqrtNonNeg(dt);
-    const double e = dp - dt;
-    v.mean += e * e / live;
-    if (dx && dp > 0)
+    dp = detail::sqrtNonNeg(dp);
+    dt = detail::sqrtNonNeg(dt);
+    if (!std::isfinite(dp) || !std::isfinite(dt)) continue;
+    const size_t hi = (size_t)std::max(i, j);
+    if (hi > maxLiveAtom) maxLiveAtom = hi;
+    livePairs.push_back({i, j, {d[0], d[1], d[2]}, dp, dp - dt});
+  }
+  const int live = (int)livePairs.size();
+  if (!live) return v;
+  if (dx && maxLiveAtom >= dxAtoms) {
+    throw std::invalid_argument("px::loss: gradient buffer dx is too small for live bond atoms");
+  }
+  for (const auto& lp : livePairs) {
+    v.mean += lp.e * lp.e / live;
+    if (dx && lp.dp > 0)
       for (int q = 0; q < 3; ++q) {
-        const double g = scale * wt * 2 * e / live * d[q] / dp;
-        (*dx)[(size_t)i * 3 + (size_t)q] += g; (*dx)[(size_t)j * 3 + (size_t)q] -= g;
+        const double g = scale * wt * 2 * lp.e / live * lp.d[q] / lp.dp;
+        (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
       }
   }
   v.weighted = wt * v.mean;
