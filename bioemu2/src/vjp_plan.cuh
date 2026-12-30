@@ -26,6 +26,7 @@ inline uint64_t VJP_JOB_EPOCH = 0;
 // -------------------- 1. Deterministic Job Maps (Epoch-keyed CSR, no TOK_START req) --------------------
 struct VjpMaps {
   uint64_t epoch = 0;
+  int boundDev = -1;
   int T = 0, N = 0;
   bool ctrInjective = true;
   bool valid = false;
@@ -51,18 +52,28 @@ struct VjpMaps {
   std::vector<float> fw, fb;
 
   void clear() {
+    int prevDev = -1;
+    bool switched = false;
+    if (boundDev >= 0 && cudaGetDevice(&prevDev) == cudaSuccess && prevDev != boundDev) {
+      switched = (cudaSetDevice(boundDev) == cudaSuccess);
+    }
     auto freep = [](int*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
     freep(atomRow); freep(atomTok); freep(realRow);
     freep(tokAtomOff); freep(tokAtomIdx);
     freep(rowAtomOff); freep(rowAtomIdx);
     freep(ctrTokOff); freep(ctrTokIdx); freep(ctrOfAtom);
     freep(atomMask); freep(tokPad); freep(atomPad); freep(ctrIdx);
+    if (switched && prevDev >= 0) (void)cudaSetDevice(prevDev);
     fw.clear(); fb.clear(); fourierF = 0; fwPtr = nullptr; fbPtr = nullptr; mSegs = 0;
+    boundDev = -1;
     epoch = 0; T = 0; N = 0; ctrInjective = true; valid = false;
   }
   void ensure(int T_, int N_, const float* fwDev, const float* fbDev, int F) {
-    if (valid && epoch == VJP_JOB_EPOCH && T == T_ && N == N_ && fourierF == F && fwPtr == fwDev && fbPtr == fbDev && mSegs == M.segs.size()) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) lfFailJob("BioEmu2 VJP: cudaGetDevice failed");
+    if (valid && boundDev == dev && epoch == VJP_JOB_EPOCH && T == T_ && N == N_ && fourierF == F && fwPtr == fwDev && fbPtr == fbDev && mSegs == M.segs.size()) return;
     clear();
+    boundDev = dev;
     T = T_; N = N_; epoch = VJP_JOB_EPOCH;
     const int* tok = M.i("token_idx_at_atom");
     const int* apad = M.i("atom_pad_mask");
@@ -650,26 +661,27 @@ __global__ void vjpAdaCondBwdCsrK(float* __restrict__ gc, const float* __restric
                                   const int* __restrict__ idx, int condR, int ldc, int oa, int ob,
                                   int R, int C) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
-  int cr = (int)blockIdx.y;
   int p = (int)blockIdx.z;
   if (c >= C) return;
-  double sa = 0.0, sb = 0.0;
-  if (off && idx) {
-    for (int k = off[cr]; k < off[cr + 1]; ++k) {
-      size_t row = (size_t)p * R + idx[k];
+  for (int cr = (int)blockIdx.y; cr < condR; cr += (int)gridDim.y) {
+    double sa = 0.0, sb = 0.0;
+    if (off && idx) {
+      for (int k = off[cr]; k < off[cr + 1]; ++k) {
+        size_t row = (size_t)p * R + idx[k];
+        float g = gy[row * C + c];
+        sa += (double)g * xhat[row * C + c];
+        sb += (double)g;
+      }
+    } else {
+      size_t row = (size_t)p * R + cr;
       float g = gy[row * C + c];
-      sa += (double)g * xhat[row * C + c];
-      sb += (double)g;
+      sa = (double)g * xhat[row * C + c];
+      sb = (double)g;
     }
-  } else {
-    size_t row = (size_t)p * R + cr;
-    float g = gy[row * C + c];
-    sa = (double)g * xhat[row * C + c];
-    sb = (double)g;
+    size_t base = ((size_t)p * condR + cr) * ldc;
+    gc[base + oa + c] += (float)sa;
+    gc[base + ob + c] += (float)sb;
   }
-  size_t base = ((size_t)p * condR + cr) * ldc;
-  gc[base + oa + c] += (float)sa;
-  gc[base + ob + c] += (float)sb;
 }
 
 __global__ void vjpGatedAddFwdF4K(const float* __restrict__ x, const float* __restrict__ h,
@@ -734,20 +746,21 @@ __global__ void vjpGateCondBwdCsrK(float* __restrict__ gc, const float* __restri
                                    const int* __restrict__ idx, int condR, int ldc, int og,
                                    int R, int C) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
-  int cr = (int)blockIdx.y;
   int p = (int)blockIdx.z;
   if (c >= C) return;
-  double s = 0.0;
-  if (off && idx) {
-    for (int k = off[cr]; k < off[cr + 1]; ++k) {
-      size_t row = (size_t)p * R + idx[k];
-      s += (double)gy[row * C + c] * h[row * C + c];
+  for (int cr = (int)blockIdx.y; cr < condR; cr += (int)gridDim.y) {
+    double s = 0.0;
+    if (off && idx) {
+      for (int k = off[cr]; k < off[cr + 1]; ++k) {
+        size_t row = (size_t)p * R + idx[k];
+        s += (double)gy[row * C + c] * h[row * C + c];
+      }
+    } else {
+      size_t row = (size_t)p * R + cr;
+      s = (double)gy[row * C + c] * h[row * C + c];
     }
-  } else {
-    size_t row = (size_t)p * R + cr;
-    s = (double)gy[row * C + c] * h[row * C + c];
+    gc[((size_t)p * condR + cr) * ldc + og + c] += (float)s;
   }
-  gc[((size_t)p * condR + cr) * ldc + og + c] += (float)s;
 }
 
 __global__ void vjpSwigluFwdF4K(const float* __restrict__ u, const float* __restrict__ v,
@@ -823,15 +836,16 @@ __global__ void vjpGatherCsrBwdK(float* __restrict__ gx, const float* __restrict
                                  const int* __restrict__ off, const int* __restrict__ idx,
                                  int srcR, int dstR, int C, bool acc) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
-  int s = (int)blockIdx.y;
   int p = (int)blockIdx.z;
   if (c >= C) return;
-  double sum = 0.0;
-  for (int k = off[s]; k < off[s + 1]; ++k) {
-    sum += (double)gy[((size_t)p * dstR + idx[k]) * C + c];
+  for (int s = (int)blockIdx.y; s < srcR; s += (int)gridDim.y) {
+    double sum = 0.0;
+    for (int k = off[s]; k < off[s + 1]; ++k) {
+      sum += (double)gy[((size_t)p * dstR + idx[k]) * C + c];
+    }
+    size_t o = ((size_t)p * srcR + s) * C + c;
+    gx[o] = acc ? (gx[o] + (float)sum) : (float)sum;
   }
-  size_t o = ((size_t)p * srcR + s) * C + c;
-  gx[o] = acc ? (gx[o] + (float)sum) : (float)sum;
 }
 
 // Concat [M, R, ca] + [M, R, cb] -> [M, R, ca+cb] and split backward
@@ -1126,19 +1140,21 @@ __global__ void vjpS2QReduceGUK(const float* __restrict__ gh, const float2* __re
                                 const int* __restrict__ off, const int* __restrict__ idx,
                                 float* __restrict__ gU, int M, int N, int T, int I) {
   int c4 = blockIdx.x * blockDim.x + threadIdx.x;
-  int t = (int)blockIdx.y, p = (int)blockIdx.z;
+  int p = (int)blockIdx.z;
   int i4 = I >> 2;
   if (c4 >= i4) return;
-  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-  for (int k = off[t]; k < off[t + 1]; ++k) {
-    int i = idx[k];
-    size_t row = (size_t)p * N + i;
-    float inv = atomIZ[row].x;
-    float4 g = reinterpret_cast<const float4*>(gh)[row * i4 + c4];
-    s0 = fmaf(inv, g.x, s0); s1 = fmaf(inv, g.y, s1);
-    s2 = fmaf(inv, g.z, s2); s3 = fmaf(inv, g.w, s3);
+  for (int t = (int)blockIdx.y; t < T; t += (int)gridDim.y) {
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    for (int k = off[t]; k < off[t + 1]; ++k) {
+      int i = idx[k];
+      size_t row = (size_t)p * N + i;
+      float inv = atomIZ[row].x;
+      float4 g = reinterpret_cast<const float4*>(gh)[row * i4 + c4];
+      s0 = fmaf(inv, g.x, s0); s1 = fmaf(inv, g.y, s1);
+      s2 = fmaf(inv, g.z, s2); s3 = fmaf(inv, g.w, s3);
+    }
+    reinterpret_cast<float4*>(gU)[((size_t)p * T + t) * i4 + c4] = make_float4(s0, s1, s2, s3);
   }
-  reinterpret_cast<float4*>(gU)[((size_t)p * T + t) * i4 + c4] = make_float4(s0, s1, s2, s3);
 }
 
 // Exact factored LN backward for q + compute atom m1, m2 (+ q-side JVP ttAcc)
@@ -1448,6 +1464,26 @@ inline unsigned gridTT(int R, int warpsPerBlk = 8) {
 inline unsigned gridTTF4(size_t n4) {
   return (unsigned)std::max<size_t>(1, std::min<size_t>(TT_SLOTS, (n4 + 255) / 256));
 }
+inline unsigned gridRowsY(int rows) {
+  return (unsigned)std::max(1, std::min(rows, 65535));
+}
+inline int chooseMicrobatch(int maxMb, size_t freeBytes, size_t totalBytes,
+                            size_t arenaHeldBytes, double estArenaPer, double estBatchBufPer = 0.0) {
+  maxMb = std::max(1, maxMb);
+  if (totalBytes == 0 || freeBytes == 0) return 1;
+  const size_t reserveBytes = std::min<size_t>(totalBytes / 10, (size_t)512 << 20);
+  const double rawFree = (freeBytes > reserveBytes) ? (double)(freeBytes - reserveBytes) : 0.0;
+  const double totalCap = (double)totalBytes * 0.55;
+  const double perArena = std::max(estArenaPer, 64e6);
+  const double perBuf = std::max(0.0, estBatchBufPer);
+  for (int m = maxMb; m >= 2; --m) {
+    const double needArena = perArena * (double)m;
+    const double needBuf = perBuf * (double)m;
+    const double needExtra = std::max(0.0, needArena - (double)arenaHeldBytes) + needBuf;
+    if (needArena + needBuf <= totalCap && needExtra <= rawFree) return m;
+  }
+  return 1;
+}
 
 inline void vjpTokenBiasExact(const float* z, const float* normW, const float* projZ, float* out, int T,
                               float* zn, float* proj, size_t chunk) {
@@ -1476,6 +1512,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
                                           const float* wDev, const float* condDev, const BatchSeedOf& seedOf) {
   static_assert(!USE_FACTOR || USE_JVP, "LF_BE2_VJP_FACTOR requires LF_BE2_VJP_JVP");
   if (M <= 0) return {};
+  if (M > 65535) lfFailJob("BioEmu2 VJP: microbatch exceeds CUDA grid limit " + std::to_string(M));
   if (d.layers <= 0 || d.layers > 16) lfFailJob("BioEmu2: invalid denoiser layer count " + std::to_string(d.layers));
   validateJobInputs(d.T, d.N);
   validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", -1, d.layers - 1);
@@ -1910,7 +1947,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
     float* ga = ARENA.get((size_t)M * T * Dt);
     vjpLinearBwd(gRo, pv(ro + "q_to_hidden/weight"), gq, M * N, Ca, Hd, false);
     float* gHa = ARENA.get((size_t)M * T * Hd);
-    vjpGatherCsrBwdK<<<dim3(blocks(Hd, 256), T, M), 256, 0, STREAM>>>(gHa, gRo, mp.tokAtomOff, mp.tokAtomIdx, T, N, Hd, false);
+    vjpGatherCsrBwdK<<<dim3(blocks(Hd, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gHa, gRo, mp.tokAtomOff, mp.tokAtomIdx, T, N, Hd, false);
     vjpLinearBwd(gHa, pv(ro + "s_to_hidden/weight"), ga, M * T, Dt, Hd, false);
 
     // Conditioning gradients (only allocated & used when JVP=0)
@@ -1985,8 +2022,8 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpGatedAddBwdF4K<<<dim3(gridTTF4((size_t)N * (Ca >> 2)), M), 256, 0, STREAM>>>(
         gq, s.sqOut, s.qc, T + 1, 2 * Dc + Ca, 2 * Dc, mp.atomRow, USE_JVP, nullptr, gStoQ, USE_JVP ? ttAcc : nullptr, M, N, Ca, false);
       if (!USE_JVP) {
-        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(gScn, ga, s.qsOut, nullptr, nullptr, T, 2 * Dc + Dt, 2 * Dc, T, Dt);
-        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), T + 1, M), 256, 0, STREAM>>>(gQc, gq, s.sqOut, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 2 * Dc + Ca, 2 * Dc, N, Ca);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gScn, ga, s.qsOut, nullptr, nullptr, T, 2 * Dc + Dt, 2 * Dc, T, Dt);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gQc, gq, s.sqOut, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 2 * Dc + Ca, 2 * Dc, N, Ca);
       }
 
       // 2. q_to_s_mixer backward -> accumulates into gq and ga
@@ -1997,12 +2034,12 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpAdaLnBwdF4K<<<dim3(gridTT(T), M), 256, 0, STREAM>>>(
         gQsIn, gTmp, s.qsXh, s.qsInv, s.scn, T, 2 * Dc + Dt, 0, Dc, nullptr, USE_JVP, USE_JVP ? ttAcc : nullptr, M, T, Dc, false);
       if (!USE_JVP) {
-        vjpAdaCondBwdCsrK<<<dim3(blocks(Dc, 256), T, M), 256, 0, STREAM>>>(gScn, gTmp, s.qsXh, nullptr, nullptr, T, 2 * Dc + Dt, 0, Dc, T, Dc);
+        vjpAdaCondBwdCsrK<<<dim3(blocks(Dc, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gScn, gTmp, s.qsXh, nullptr, nullptr, T, 2 * Dc + Dt, 0, Dc, T, Dc);
       }
       // Split gQsIn -> gq (via ctrTok CSR) and ga (direct)
       vjpSliceAccK<<<blocks((size_t)M * T * Dt), 256, 0, STREAM>>>(ga, gQsIn, Ca, Dc, Dt, M, T, Dt, true);
       vjpSliceAccK<<<blocks((size_t)M * T * Ca), 256, 0, STREAM>>>(gTmp, gQsIn, 0, Dc, Ca, M, T, Ca, false);
-      vjpGatherCsrBwdK<<<dim3(blocks(Ca, 256), N, M), 256, 0, STREAM>>>(gq, gTmp, mp.ctrTokOff, mp.ctrTokIdx, N, T, Ca, true);
+      vjpGatherCsrBwdK<<<dim3(blocks(Ca, 256), gridRowsY(N), M), 256, 0, STREAM>>>(gq, gTmp, mp.ctrTokOff, mp.ctrTokIdx, N, T, Ca, true);
 
       // 3. s_to_q_mixer backward -> accumulates into ga and gq
       const float* wS2Q1 = lv(cp + "s_to_q_mixer/fc1/weight", l);
@@ -2014,9 +2051,9 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
           gSqM, s.h1, s.h2, gSqU, gSqV, s.u1, s.u2, s.vb1, s.vb2, s.atomIZ, mp.atomTok, mp.atomPad,
           gSqDots, USE_JVP ? ttAcc : nullptr, M, N, T, I_s2q, USE_JVP);
         // Y1 = W1_a^T gU1 + W2_a^T gU2 (6x smaller than [M*N, 768]!)
-        vjpS2QReduceGUK<<<dim3(blocks(I_s2q >> 2, 128), T, M), 128, 0, STREAM>>>(gSqU, s.atomIZ, mp.tokAtomOff, mp.tokAtomIdx, gSqGU, M, N, T, I_s2q);
+        vjpS2QReduceGUK<<<dim3(blocks(I_s2q >> 2, 128), gridRowsY(T), M), 128, 0, STREAM>>>(gSqU, s.atomIZ, mp.tokAtomOff, mp.tokAtomIdx, gSqGU, M, N, T, I_s2q);
         sgemmNN(wS2Q1, Dc, gSqGU, I_s2q, gSqY1, Dt, Dt, M * T, I_s2q, 1.f, 0.f, true);
-        vjpS2QReduceGUK<<<dim3(blocks(I_s2q >> 2, 128), T, M), 128, 0, STREAM>>>(gSqV, s.atomIZ, mp.tokAtomOff, mp.tokAtomIdx, gSqGU, M, N, T, I_s2q);
+        vjpS2QReduceGUK<<<dim3(blocks(I_s2q >> 2, 128), gridRowsY(T), M), 128, 0, STREAM>>>(gSqV, s.atomIZ, mp.tokAtomOff, mp.tokAtomIdx, gSqGU, M, N, T, I_s2q);
         sgemmNN(wS2Q2, Dc, gSqGU, I_s2q, gSqY1, Dt, Dt, M * T, I_s2q, 1.f, 1.f, true);
         // gQ = W1_q^T gh1 + W2_q^T gh2
         sgemmNN(wS2Q1 + Dt, Dc, gSqU, I_s2q, gSqGQ, Ca, Ca, M * N, I_s2q, 1.f, 0.f, true);
@@ -2036,18 +2073,18 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
         vjpAdaLnBwdF4K<<<dim3(gridTT(N), M), 256, 0, STREAM>>>(
           gSqIn, gTmp, s.sqXh, s.sqInv, s.qc, T + 1, 2 * Dc + Ca, 0, Dc, mp.atomRow, USE_JVP, USE_JVP ? ttAcc : nullptr, M, N, Dc, false);
         if (!USE_JVP) {
-          vjpAdaCondBwdCsrK<<<dim3(blocks(Dc, 256), T + 1, M), 256, 0, STREAM>>>(gQc, gTmp, s.sqXh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 2 * Dc + Ca, 0, Dc, N, Dc);
+          vjpAdaCondBwdCsrK<<<dim3(blocks(Dc, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gQc, gTmp, s.sqXh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 2 * Dc + Ca, 0, Dc, N, Dc);
         }
         vjpSliceAccK<<<blocks((size_t)M * N * Ca), 256, 0, STREAM>>>(gq, gSqIn, Dt, Dc, Ca, M, N, Ca, true);
         vjpSliceAccK<<<blocks((size_t)M * N * Dt), 256, 0, STREAM>>>(gTmp, gSqIn, 0, Dc, Dt, M, N, Dt, false);
-        vjpGatherCsrBwdK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(ga, gTmp, mp.tokAtomOff, mp.tokAtomIdx, T, N, Dt, true);
+        vjpGatherCsrBwdK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(ga, gTmp, mp.tokAtomOff, mp.tokAtomIdx, T, N, Dt, true);
       }
 
       // 4. Token SwiGLU backward
       vjpGatedAddBwdF4K<<<dim3(gridTTF4((size_t)T * (Dt >> 2)), M), 256, 0, STREAM>>>(
         ga, s.tFfn, s.condT, T, 6 * Dt, 5 * Dt, nullptr, USE_JVP, nullptr, gA, USE_JVP ? ttAcc : nullptr, M, T, Dt, false);
       if (!USE_JVP) {
-        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(gCondT, ga, s.tFfn, nullptr, nullptr, T, 6 * Dt, 5 * Dt, T, Dt);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gCondT, ga, s.tFfn, nullptr, nullptr, T, 6 * Dt, 5 * Dt, T, Dt);
       }
       vjpLinearBwd(gA, lv(tp + "transition/fc3/weight", l), gUT, M * T, I_tok, Dt, false, true);
       vjpSwigluBwdF4K<<<blocks((size_t)M * T * (I_tok >> 2)), 256, 0, STREAM>>>(gUT, s.tU, s.tV, gUT, gVT, (size_t)M * T * I_tok);
@@ -2056,7 +2093,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpAdaLnBwdF4K<<<dim3(gridTT(T), M), 256, 0, STREAM>>>(
         ga, gTmp, s.t2Xh, s.t2Inv, s.condT, T, 6 * Dt, 3 * Dt, 4 * Dt, nullptr, USE_JVP, USE_JVP ? ttAcc : nullptr, M, T, Dt, true);
       if (!USE_JVP) {
-        vjpAdaCondBwdCsrK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(gCondT, gTmp, s.t2Xh, nullptr, nullptr, T, 6 * Dt, 3 * Dt, 4 * Dt, T, Dt);
+        vjpAdaCondBwdCsrK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gCondT, gTmp, s.t2Xh, nullptr, nullptr, T, 6 * Dt, 3 * Dt, 4 * Dt, T, Dt);
       }
 
       // 5. Token Attention backward
@@ -2065,7 +2102,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpGatedAddBwdF4K<<<dim3(gridTTF4((size_t)T * (Dt >> 2)), M), 256, 0, STREAM>>>(
         ga, s.tAo, s.condT, T, 6 * Dt, 2 * Dt, nullptr, USE_JVP, nullptr, gA, USE_JVP ? ttAcc : nullptr, M, T, Dt, false);
       if (!USE_JVP) {
-        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(gCondT, ga, s.tAo, nullptr, nullptr, T, 6 * Dt, 2 * Dt, T, Dt);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gCondT, ga, s.tAo, nullptr, nullptr, T, 6 * Dt, 2 * Dt, T, Dt);
       }
       vjpLinearBwd(gA, lv(tp + tb + "proj_o/weight", l), gTmp, M * T, Dt, Dt, false, true);
       vjpSigMulBwdF4K<<<blocks((size_t)M * T * (Dt >> 2)), 256, 0, STREAM>>>(gTmp, s.tGpre, s.tO, gGpreT, gOT, (size_t)M * T * Dt);
@@ -2079,14 +2116,14 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpAdaLnBwdF4K<<<dim3(gridTT(T), M), 256, 0, STREAM>>>(
         ga, gTmp, s.t1Xh, s.t1Inv, s.condT, T, 6 * Dt, 0, Dt, nullptr, USE_JVP, USE_JVP ? ttAcc : nullptr, M, T, Dt, true);
       if (!USE_JVP) {
-        vjpAdaCondBwdCsrK<<<dim3(blocks(Dt, 256), T, M), 256, 0, STREAM>>>(gCondT, gTmp, s.t1Xh, nullptr, nullptr, T, 6 * Dt, 0, Dt, T, Dt);
+        vjpAdaCondBwdCsrK<<<dim3(blocks(Dt, 256), gridRowsY(T), M), 256, 0, STREAM>>>(gCondT, gTmp, s.t1Xh, nullptr, nullptr, T, 6 * Dt, 0, Dt, T, Dt);
       }
 
       // 6. Atom SwiGLU backward
       vjpGatedAddBwdF4K<<<dim3(gridTTF4((size_t)N * (Ca >> 2)), M), 256, 0, STREAM>>>(
         gq, s.aFfn, s.condA, T + 1, 6 * Ca, 5 * Ca, mp.atomRow, USE_JVP, nullptr, gQ, USE_JVP ? ttAcc : nullptr, M, N, Ca, false);
       if (!USE_JVP) {
-        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), T + 1, M), 256, 0, STREAM>>>(gCondA, gq, s.aFfn, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 5 * Ca, N, Ca);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gCondA, gq, s.aFfn, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 5 * Ca, N, Ca);
       }
       vjpLinearBwd(gQ, lv(ap + "transition/fc3/weight", l), gUA, M * N, I_atom, Ca, false, true);
       vjpSwigluBwdF4K<<<blocks((size_t)M * N * (I_atom >> 2)), 256, 0, STREAM>>>(gUA, s.aU, s.aV, gUA, gVA, (size_t)M * N * I_atom);
@@ -2095,14 +2132,14 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpAdaLnBwdF4K<<<dim3(gridTT(N), M), 256, 0, STREAM>>>(
         gq, gTmp, s.a2Xh, s.a2Inv, s.condA, T + 1, 6 * Ca, 3 * Ca, 4 * Ca, mp.atomRow, USE_JVP, USE_JVP ? ttAcc : nullptr, M, N, Ca, true);
       if (!USE_JVP) {
-        vjpAdaCondBwdCsrK<<<dim3(blocks(Ca, 256), T + 1, M), 256, 0, STREAM>>>(gCondA, gTmp, s.a2Xh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 3 * Ca, 4 * Ca, N, Ca);
+        vjpAdaCondBwdCsrK<<<dim3(blocks(Ca, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gCondA, gTmp, s.a2Xh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 3 * Ca, 4 * Ca, N, Ca);
       }
 
       // 7. Atom Attention backward
       vjpGatedAddBwdF4K<<<dim3(gridTTF4((size_t)N * (Ca >> 2)), M), 256, 0, STREAM>>>(
         gq, s.aAo, s.condA, T + 1, 6 * Ca, 2 * Ca, mp.atomRow, USE_JVP, nullptr, gQ, USE_JVP ? ttAcc : nullptr, M, N, Ca, false);
       if (!USE_JVP) {
-        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), T + 1, M), 256, 0, STREAM>>>(gCondA, gq, s.aAo, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 2 * Ca, N, Ca);
+        vjpGateCondBwdCsrK<<<dim3(blocks(Ca, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gCondA, gq, s.aAo, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 2 * Ca, N, Ca);
       }
       vjpLinearBwd(gQ, lv(ap + ab + "proj_o/weight", l), gTmp, M * N, Ca, Ca, false, true);
       vjpSigMulBwdF4K<<<blocks((size_t)M * N * (Ca >> 2)), 256, 0, STREAM>>>(gTmp, s.aGpre, s.aO, gGpreA, gOA, (size_t)M * N * Ca);
@@ -2115,7 +2152,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
       vjpAdaLnBwdF4K<<<dim3(gridTT(N), M), 256, 0, STREAM>>>(
         gq, gTmp, s.a1Xh, s.a1Inv, s.condA, T + 1, 6 * Ca, 0, Ca, mp.atomRow, USE_JVP, USE_JVP ? ttAcc : nullptr, M, N, Ca, true);
       if (!USE_JVP) {
-        vjpAdaCondBwdCsrK<<<dim3(blocks(Ca, 256), T + 1, M), 256, 0, STREAM>>>(gCondA, gTmp, s.a1Xh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 0, Ca, N, Ca);
+        vjpAdaCondBwdCsrK<<<dim3(blocks(Ca, 256), gridRowsY(T + 1), M), 256, 0, STREAM>>>(gCondA, gTmp, s.a1Xh, mp.rowAtomOff, mp.rowAtomIdx, T + 1, 6 * Ca, 0, Ca, N, Ca);
       }
 
       // 8. Conditioning backward (only when JVP=0!)
@@ -2159,7 +2196,7 @@ inline BatchVjpResult denoiseVjpBatchImpl(const Denoiser& d, const float* xDev, 
     for (int p = 0; p < M; ++p)
       maskRowsK<<<blocks((size_t)T * 3), 256, 0, STREAM>>>(gTmp + (size_t)p * T * 3, gTmp + (size_t)p * T * 3, mp.tokPad, T, 3);
     float* gr = ARENA.get((size_t)M * N3);
-    vjpGatherCsrBwdK<<<dim3(1, N, M), 32, 0, STREAM>>>(gr, gTmp, mp.ctrTokOff, mp.ctrTokIdx, N, T, 3, false);
+    vjpGatherCsrBwdK<<<dim3(1, gridRowsY(N), M), 32, 0, STREAM>>>(gr, gTmp, mp.ctrTokOff, mp.ctrTokIdx, N, T, 3, false);
     vjpLinearBwd(gq, pv(af + "r_to_q_trans/weight"), gr, M * N, 3, Ca, true);
     vjpMaskScaleBwdK<<<dim3(gridTTF4(N3), M), 256, 0, STREAM>>>(gxDev, gr, xDev, mp.atomMask, (float)cInV, cInDot, N);
 

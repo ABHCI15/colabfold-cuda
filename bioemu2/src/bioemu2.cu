@@ -178,12 +178,12 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     std::vector<float> hxf(per), hcf(companions ? per : 0);
 #if LF_BE2_VJP_OPT
     const int optMaxMb = std::max(1, std::min(n, 8));
-    cudaDeviceProp optProp{}; int optDev = 0; size_t optTotalMem = 0;
-    if (cudaGetDevice(&optDev) == cudaSuccess && cudaGetDeviceProperties(&optProp, optDev) == cudaSuccess)
-      optTotalMem = optProp.totalGlobalMem;
+    size_t optFreeMem = 0, optTotalMem = 0;
+    const bool optMemOk = (cudaMemGetInfo(&optFreeMem, &optTotalMem) == cudaSuccess);
+    if (!optMemOk) (void)cudaGetLastError();
     const double optEstPer = 16.0 * (double)N * (LF_BE2_VJP_FACTOR ? 9000.0 : 14000.0) * 4.0;
-    const double optBudget = optTotalMem > 0 ? optTotalMem * 0.55 : (double)(8ULL << 30);
-    const int optMb = std::max(1, std::min(optMaxMb, (int)(optBudget / std::max(optEstPer, 64e6))));
+    const double optBufPer = (companions ? 2.0 : 1.0) * (double)per * 4.0;
+    int optMb = optMemOk ? be2vjp::chooseMicrobatch(optMaxMb, optFreeMem, optTotalMem, be2vjp::ARENA.held(), optEstPer, optBufPer) : 1;
     float *xbBatch = nullptr, *cbBatch = nullptr;
     auto freeBatchH = onExit([&] {
       const bool unwinding = std::uncaught_exceptions() > 0;
@@ -197,8 +197,22 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       }
       if (!unwinding) CK(err);
     });
-    xbBatch = dalloc((size_t)optMb * per);
-    cbBatch = companions ? dalloc((size_t)optMb * per) : nullptr;
+    auto tryAllocBatch = [&](int m) -> bool {
+      xbBatch = nullptr; cbBatch = nullptr;
+      if (cudaMalloc(&xbBatch, (size_t)m * per * 4) != cudaSuccess) {
+        (void)cudaGetLastError(); xbBatch = nullptr; return false;
+      }
+      if (companions && cudaMalloc(&cbBatch, (size_t)m * per * 4) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(xbBatch); xbBatch = nullptr; cbBatch = nullptr; return false;
+      }
+      return true;
+    };
+    if (optMb > 1 && !tryAllocBatch(optMb)) optMb = 1;
+    if (!xbBatch) {
+      xbBatch = dalloc((size_t)optMb * per);
+      cbBatch = companions ? dalloc((size_t)optMb * per) : nullptr;
+    }
     std::vector<float> hxb((size_t)optMb * per), hcb(companions ? (size_t)optMb * per : 0);
 #endif
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles* c, double tHat) {
@@ -208,7 +222,12 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       const std::vector<double> ones(specs.size(), 1.0);
 #if LF_BE2_VJP_OPT
       be2vjp::ARENA.onRelease = be2vjp::RESET_PLANS_HOOK;
-      const int mb = optMb;
+      size_t stepFreeMem = 0, stepTotalMem = 0;
+      const bool stepMemOk = (cudaMemGetInfo(&stepFreeMem, &stepTotalMem) == cudaSuccess);
+      if (!stepMemOk) (void)cudaGetLastError();
+      const int mb = stepMemOk
+          ? be2vjp::chooseMicrobatch(optMb, stepFreeMem, stepTotalMem, be2vjp::ARENA.held(), optEstPer, 0.0)
+          : 1;
       float* xb = xbBatch;
       float* cb = c ? cbBatch : nullptr;
       for (size_t p0 = 0; p0 < xs.size(); p0 += (size_t)mb) {

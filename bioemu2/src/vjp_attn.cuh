@@ -274,8 +274,9 @@ winAttnBwdKVK(BatchedAttnArgs a) {
       const int kl = it * 4 + warp;
       float ak = 0.f, av = 0.f;
       for (int qi = 0; qi < 32; ++qi) {
-        av = fmaf(sP[qi][kl], sG[qi][lane], av);
-        ak = fmaf(sDL[qi][kl], sQ[qi][lane], ak);
+        const float pv = sP[qi][kl], dl = sDL[qi][kl];
+        if (pv != 0.f) av = fmaf(pv, sG[qi][lane], av);
+        if (dl != 0.f) ak = fmaf(dl, sQ[qi][lane], ak);
       }
       gk[it] += ak;
       gv[it] += av;
@@ -302,6 +303,9 @@ tokAttnFwdK(BatchedAttnArgs a) {
   __shared__ float sV[32][49];
   __shared__ float sQ[32][49];
   __shared__ float sP[32][33];
+  __shared__ float sO[32][48];
+  __shared__ float sMx[32];
+  __shared__ float sSum[32];
   const int qt = (int)blockIdx.x, h = (int)blockIdx.y, p = (int)blockIdx.z;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int D = a.H * 48;
@@ -323,9 +327,13 @@ tokAttnFwdK(BatchedAttnArgs a) {
   }
   __syncthreads();
 
-  float mx[8], sum[8], o0[8] = {}, o1[8] = {};
 #pragma unroll
-  for (int it = 0; it < 8; ++it) { mx[it] = -INFINITY; sum[it] = 0.f; }
+  for (int it = 0; it < 8; ++it) {
+    const int qi = it * 4 + warp;
+    if (lane == 0) { sMx[qi] = -INFINITY; sSum[qi] = 0.f; }
+    sO[qi][lane] = 0.f;
+    if (lane < 16) sO[qi][32 + lane] = 0.f;
+  }
 
   const float* bHead = a.bias + (size_t)h * a.R * a.R;
   for (int k0 = 0; k0 < a.R; k0 += 32) {
@@ -359,17 +367,18 @@ tokAttnFwdK(BatchedAttnArgs a) {
       float tm = l;
 #pragma unroll
       for (int o = 16; o; o >>= 1) tm = fmaxNan(tm, __shfl_xor_sync(0xffffffffu, tm, o));
-      const float newMx = fmaxNan(mx[it], tm);
+      const float mxi = sMx[qi];
+      const float newMx = fmaxNan(mxi, tm);
       if (isnan(newMx) || newMx > -INFINITY) {
-        const float corr = isnan(newMx) ? NAN : ((mx[it] == -INFINITY) ? 0.f : expf(mx[it] - newMx));
+        const float corr = isnan(newMx) ? NAN : ((mxi == -INFINITY) ? 0.f : expf(mxi - newMx));
         const float pv = (isnan(newMx) || isnan(l)) ? NAN : ((l == -INFINITY) ? 0.f : expf(l - newMx));
         float psum = pv;
 #pragma unroll
         for (int o = 16; o; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
         sP[qi][lane] = pv;
-        mx[it] = newMx;
-        sum[it] = sum[it] * corr + psum;
-        o0[it] *= corr; o1[it] *= corr;
+        if (lane == 0) { sMx[qi] = newMx; sSum[qi] = sSum[qi] * corr + psum; }
+        sO[qi][lane] *= corr;
+        if (lane < 16) sO[qi][32 + lane] *= corr;
       } else {
         sP[qi][lane] = 0.f;
       }
@@ -386,7 +395,8 @@ tokAttnFwdK(BatchedAttnArgs a) {
           if (lane < 16) a1 = fmaf(pv, sV[kl][32 + lane], a1);
         }
       }
-      o0[it] += a0; o1[it] += a1;
+      sO[qi][lane] += a0;
+      if (lane < 16) sO[qi][32 + lane] += a1;
     }
     __syncthreads();
   }
@@ -396,10 +406,11 @@ tokAttnFwdK(BatchedAttnArgs a) {
     const int qi = it * 4 + warp;
     const int i = q0 + qi;
     if (i < a.R) {
-      const float inv = (sum[it] == 0.f) ? 0.f : (1.f / sum[it]);
-      a.out[((size_t)p * a.R + i) * D + h * 48 + lane] = o0[it] * inv;
-      if (lane < 16) a.out[((size_t)p * a.R + i) * D + h * 48 + 32 + lane] = o1[it] * inv;
-      if (lane == 0) a.lse[((size_t)p * a.R + i) * a.H + h] = make_float2(mx[it], inv);
+      const float sm = sSum[qi];
+      const float inv = (sm == 0.f) ? 0.f : (1.f / sm);
+      a.out[((size_t)p * a.R + i) * D + h * 48 + lane] = sO[qi][lane] * inv;
+      if (lane < 16) a.out[((size_t)p * a.R + i) * D + h * 48 + 32 + lane] = sO[qi][32 + lane] * inv;
+      if (lane == 0) a.lse[((size_t)p * a.R + i) * a.H + h] = make_float2(sMx[qi], inv);
     }
   }
 }
@@ -454,7 +465,13 @@ tokAttnBwdQK(BatchedAttnArgs a) {
   }
   __syncthreads();
 
-  float gq0[8] = {}, gq1[8] = {};
+  __shared__ float sGQ[32][48];
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int qi = it * 4 + warp;
+    sGQ[qi][lane] = 0.f;
+    if (lane < 16) sGQ[qi][32 + lane] = 0.f;
+  }
   const float* bHead = a.bias + (size_t)h * a.R * a.R;
   for (int k0 = 0; k0 < a.R; k0 += 32) {
 #pragma unroll
@@ -503,7 +520,8 @@ tokAttnBwdQK(BatchedAttnArgs a) {
           if (lane < 16) a1 = fmaf(dl, sK[kl][32 + lane], a1);
         }
       }
-      gq0[it] += a0; gq1[it] += a1;
+      sGQ[qi][lane] += a0;
+      if (lane < 16) sGQ[qi][32 + lane] += a1;
     }
     __syncthreads();
   }
@@ -513,8 +531,8 @@ tokAttnBwdQK(BatchedAttnArgs a) {
     const int qi = it * 4 + warp;
     const int i = q0 + qi;
     if (i < a.R) {
-      gqkvP[(size_t)i * 3 * D + h * 48 + lane] += gq0[it];
-      if (lane < 16) gqkvP[(size_t)i * 3 * D + h * 48 + 32 + lane] += gq1[it];
+      gqkvP[(size_t)i * 3 * D + h * 48 + lane] += sGQ[qi][lane];
+      if (lane < 16) gqkvP[(size_t)i * 3 * D + h * 48 + 32 + lane] += sGQ[qi][32 + lane];
     }
   }
 }
