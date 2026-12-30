@@ -21,6 +21,15 @@
 #ifndef LF_FL8_SEER_4K_MIN_N
 #define LF_FL8_SEER_4K_MIN_N 900
 #endif
+// Hopper only, experimental 577..768 band (WARP C367). Model bits as in
+// LF_FL_SEER8_MODELS, also requires joint selection on that model.
+// Test the unfiltered band first, without an early-pass density decision.
+#ifndef LF_FL8_SEER_SHORT
+#define LF_FL8_SEER_SHORT 0
+#endif
+#if LF_FL8_SEER_SHORT < 0 || LF_FL8_SEER_SHORT > 7
+#error "LF_FL8_SEER_SHORT must be a model mask in 0..7"
+#endif
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
 #endif
@@ -209,6 +218,11 @@
 #endif
 
 namespace seer {
+
+// The job gate checks the model before allocating the mean buffers. Both
+// producers and the selector must then admit the same interval.
+inline constexpr bool short8Band(int n) { return LF_FL8_SEER_SHORT && n >= 577 && n <= 768; }
+inline constexpr int mean8MinN(int n) { return short8Band(n) ? 577 : LF_FL8_SEER_4K_MIN_N; }
 
 #if LF_FL8_SEER_WIDE_CHAINS
 // Kernel arguments are copied into the graph. No per-launch allocations or

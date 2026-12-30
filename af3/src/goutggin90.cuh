@@ -3213,7 +3213,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   // Folded sparse columns take K136. A biased column may also pack explicit LN.
 #if LF_FL8_SP_SEER_4K != 0
   const bool mean8 = seer::metaDev16().spBuf64 != nullptr;
-  const bool seer8Size = mean8 ? (n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16)
+  const bool seer8Size = mean8 ? (n >= seer::mean8MinN(n) && n <= seer::MAX_N16)
                               : (n >= LF_FL_SP_MIN_N && n <= seer::MAX_N);
 #else
   const bool seer8Size = n >= LF_FL_SP_MIN_N && n <= seer::MAX_N;

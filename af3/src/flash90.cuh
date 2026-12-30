@@ -2439,16 +2439,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.spBuf = nullptr;
                     p.spPrebuilt = false;
                     if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
-                        p.rows == p.n && p.n >= LF_FL8_SEER_4K_MIN_N && p.n <= seer::MAX_N16 && p.heads == 4 &&
+                        p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT
-                        (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, LF_FL8_SEER_4K_MIN_N) :
+                        (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, seer::mean8MinN(p.n)) :
 #else
                         (
 #endif
                          seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K))) {
                       p.spBuf = meanMask;
                       p.spPrebuilt = true;
+#if LF_FL8_SEER_SHORT
+                      p.spJoint = SEER_JOINT_MODEL && seer::short8Band(p.n);
+#endif
                     }
                   } else
 #endif

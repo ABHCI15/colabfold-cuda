@@ -857,6 +857,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_SEER_SM12_AUTO
   bool seerSm12Model = false;
 #endif
+#if LF_FL8_SEER_SHORT && LF_FL8_SP_SEER_4K
+  bool seer8ShortModel = false;
+#endif
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
@@ -884,6 +887,9 @@ static int foldMain(int argc, char** argv) {
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
+#if LF_FL8_SEER_SHORT && LF_FL8_SP_SEER_4K
+    seer8ShortModel = (LF_FL8_SEER_SHORT & seerBit) != 0;
+#endif
 #if LF_SEER_SM12_AUTO
     seerSm12Model = seer8Model && (LF_FL8_SP_SEER_SM12_MODELS & seerBit);
 #endif
@@ -1710,7 +1716,11 @@ static int foldMain(int argc, char** argv) {
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
 #if LF_FL8_SP_SEER_4K != 0
     const bool wantMean8 = seer8Base && approxAllowed(2) && t.C == 128 &&
-        t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        (t.n >= LF_FL8_SEER_4K_MIN_N
+#if LF_FL8_SEER_SHORT
+         || (seer8ShortModel && fl90::SEER_JOINT_MODEL && seer::short8Band(t.n))
+#endif
+        ) && t.n <= seer::MAX_N16 &&
         fl90::pv8tWillConsume(t.n, 4, 32) && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
     const bool seer8MeanJob = wantMean8 && fl90::prepareSeer16(t.n);
 #else

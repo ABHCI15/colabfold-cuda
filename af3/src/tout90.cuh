@@ -2641,7 +2641,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   // Only the packed TU launches write both pieces of metadata.
 #if LF_FL8_SP_SEER_4K != 0
   const bool mean8 = seer::metaDev16().spBuf64 != nullptr;
-  const bool seer8Size = mean8 ? (L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16)
+  const bool seer8Size = mean8 ? (L >= seer::mean8MinN(L) && L <= seer::MAX_N16)
                               : (L >= LF_FL_SP_MIN_N && L <= seer::MAX_N);
 #else
   const bool seer8Size = L >= LF_FL_SP_MIN_N && L <= seer::MAX_N;

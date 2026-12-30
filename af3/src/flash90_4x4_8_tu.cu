@@ -4622,7 +4622,16 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
   static const int fl8Pair8 = 1;
   static const int fl4x4Pdl = -1;
   const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
-  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) : (p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
+  // Below 700, a selector alone builds a mask the dense consumer ignores.
+  // Switch only the launches carrying a ready joint mask. In particular,
+  // leave the final dense pass and allocation/refusal paths unchanged.
+#if LF_FL_SP_SEER && LF_FL8_SEER_SHORT && LF_FL8_4X4_OPT
+  const bool shortJoint = useV8tPack && p.spBuf && p.spPrebuilt && p.spJoint;
+#else
+  constexpr bool shortJoint = false;
+#endif
+  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) :
+                       (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
   const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && (LAST == 32) && ((qt1 & 3) == 1) && qt1 >= 9 && (useV8tPack || !useApprox);
