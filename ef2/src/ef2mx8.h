@@ -1,15 +1,22 @@
-// ef2mx8.h - Standalone GeForce RTX 5090 (sm_120a, 170 SMs) 0-BYTE MXFP8 unit-scale (kind::mxf8f6f4)
+// ef2mx8.h - Standalone Blackwell 0-BYTE MXFP8 unit-scale (kind::mxf8f6f4)
 // acceleration for cf-ef2 (Cycle 015 M3):
 //   1) mx8Tri12K: unit-scale (0x7F7F7F7Fu) triContractTN replacement for np > 512
 //   2) triIn8K256Mxu: unit-scale (0x7F7F) copy of f8t::triIn8K256<4,2,1,3,PT,false>
 //   3) transitionUpF8MxuK: unit-scale (0x7F7F) copy of tf8::transitionUpF8K<__nv_bfloat16,false>
 //   4) ef2Trans1PE8_64_8WMxuK: unit-scale (0x7F7F) copy of ef2tr12::ef2Trans1PE8_64_8WK (6B ESMFold2-Fast)
 //
-// Strictly isolated to ef2/src/ef2mx8_tu.cu (0 SASS change to PRO 6000 188-SM kernels, fp8tri.cu,
-// transf8.cuh, af3/, msap, bioemu2, or build.sh). Opt-in via --define=LF_EF2_MX8_SM12=1.
+// LF_EF2_MX8_SM12=1 selects the 170-SM GeForce RTX 5090 by default.
+// OR the extension bits to add devices. They have no effect without the master switch.
 #pragma once
 #ifndef LF_EF2_MX8_SM12
 #define LF_EF2_MX8_SM12 0
+#endif
+// 1 = sm_121a (GB10), 2 = other sm_120a GeForce, 4 = non-GeForce sm_120a.
+#ifndef LF_EF2_MX8_SM12_EXT
+#define LF_EF2_MX8_SM12_EXT 0
+#endif
+#if LF_EF2_MX8_SM12_EXT < 0 || LF_EF2_MX8_SM12_EXT > 7
+#error "LF_EF2_MX8_SM12_EXT must be in 0..7"
 #endif
 #ifndef LF_EF2_MX8TRI12_TAIL
 #define LF_EF2_MX8TRI12_TAIL 1
@@ -29,13 +36,13 @@ constexpr int READY_TRIIN = 1 << 2;
 constexpr int READY_TRANS = 1 << 3;
 constexpr int READY_EF2TR12 = 1 << 4;
 
-// Strict GeForce RTX 5090 SKU gate (cc == 120 && sms == 170 && "GeForce" in name).
+// Device eligibility only. initMask also checks the native image and shared memory.
 // Cached per device outside CUDA graph capture.
 bool geforce12();
 int initMask(cudaStream_t stream = nullptr);
 void warm(cudaStream_t stream = nullptr);
 
-// Returns 64-aligned Lp on GeForce RTX 5090 for L >= 640 (avoids ldA % 64 != 0 thrash cliff
+// Returns 64-aligned Lp with READY_48K for 640 <= L <= 65472 (avoids ldA % 64 != 0 thrash cliff
 // in mx8Tri12K while keeping np == ld == Lp and 0-BYTE exactness); else (L + 15) / 16 * 16.
 int triPadLp(int L, cudaStream_t stream = nullptr);
 
