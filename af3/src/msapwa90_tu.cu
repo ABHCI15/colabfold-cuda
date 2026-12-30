@@ -31,6 +31,9 @@ static inline void ensureAttr8() {
   CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_WS
   CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#if LF_MPWA_STREAM_WS
+  CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#endif
 #endif
   attrSet = true;
 }
@@ -71,9 +74,23 @@ void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaPa
     pwa90ResV_K<<<(unsigned)(pp.heads * nsg), 256, smemPwa, stream>>>(pp, chunks);
 #endif
   } else {
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+    if (n > 1536) {
+      static const int sms8 = [] { int dev = 0, s = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+      const int it2 = (n + 255) / 256;
+      const int totalTiles = pp.heads * it2 * nsg;
+      const int smemWs = 4 * 3 * 16384 + 128;
+      pwa90Stream8WsK<<<(unsigned)(totalTiles < sms8 ? totalTiles : sms8), 384, smemWs, stream>>>(pp, chunks, totalTiles);
+    } else {
+      const int smemStream = 2 * (128 * 128 + 128 * 128) + 64;
+      const int it = (n + 127) / 128;
+      pwa90StreamK<<<(unsigned)(pp.heads * it * nsg), 256, smemStream, stream>>>(pp, chunks);
+    }
+#else
     const int smemStream = 2 * (128 * 128 + 128 * 128) + 64;
     const int it = (n + 127) / 128;
     pwa90StreamK<<<(unsigned)(pp.heads * it * nsg), 256, smemStream, stream>>>(pp, chunks);
+#endif
   }
   if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, stream>>>(out8, WoutSw, msaC, dInvScale, sc, n);
   else          msaOut8K<128><<<gridOut, 256, smemOut128, stream>>>(out8, WoutSw, msaC, dInvScale, sc, n);
@@ -102,6 +119,9 @@ static inline void ensureAttr16() {
   CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
 #if LF_MPWA_WS
   CK(cudaFuncSetAttribute(pwa90Stream16WsK,    cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#if LF_MPWA_STREAM_WS
+  CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#endif
 #endif
   attrSet = true;
 }
@@ -147,8 +167,16 @@ void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOu
       const int smemWs = 4 * 3 * 16384 + 128;
       pwa90Stream16WsK<<<(unsigned)(totalTiles < sms16 ? totalTiles : sms16), 384, smemWs, stream>>>(pp, chunks, totalTiles);
     } else {
+#if LF_MPWA_STREAM_WS
+      static const int sms16L = [] { int dev = 0, s = 132; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+      const int it2 = (n + 255) / 256;
+      const int totalTiles = pp.heads * it2 * nsg;
+      const int smemWs = 4 * 3 * 16384 + 128;
+      pwa90Stream16WsLongK<<<(unsigned)(totalTiles < sms16L ? totalTiles : sms16L), 384, smemWs, stream>>>(pp, chunks, totalTiles);
+#else
       const int it = (n + 127) / 128;
       pwa90Stream16K<<<(unsigned)(pp.heads * it * nsg), 256, smemPwa, stream>>>(pp, chunks);
+#endif
     }
 #else
     const int it = (n + 127) / 128;

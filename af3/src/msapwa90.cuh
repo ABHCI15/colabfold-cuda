@@ -25,6 +25,10 @@ namespace mpwa90 {
 #define LF_MPWA_WS 1
 #endif
 
+#ifndef LF_MPWA_STREAM_WS
+#define LF_MPWA_STREAM_WS 0
+#endif
+
 #ifndef LF_MPWA_FLAT_OUT
 #define LF_MPWA_FLAT_OUT 1
 #endif
@@ -943,6 +947,165 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
 #endif
 }
 
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+// Kernel 2b-ws (FP8): 3-WG warp-specialized persistent pwa90Stream8WsK (BM=256, BN=128, BK=128, NST=4, h-outer L2 order, bit-exact)
+__global__ void __launch_bounds__(384, 1)
+pwa90Stream8WsK(const __grid_constant__ PwaParams p, int chunks, int totalTiles) {
+#if LF_MPWA90
+  constexpr int BM_HALF = 128, BM = 256, BN = 128, BK = 128, D = 32, SG = BN / D, NST = 4;
+  constexpr int ABYTES = BM_HALF * BK, BBYTES = BN * BK, STAGE = 2 * ABYTES + BBYTES;
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + NST * STAGE);
+  uint64_t* empty = full + NST;
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int it2 = (p.n + BM - 1) / BM;
+  const int nsg = (p.S + SG - 1) / SG;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmW), "l"(&p.tmV));
+    for (int i = 0; i < NST; ++i) { mbar_init(full + i, 1); mbar_init(empty + i, 2); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 2) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 256) {
+      int u = 0;
+      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+        const int ti2 = tile % it2;
+        const int sg  = (tile / it2) % nsg;
+        const int h   = tile / (it2 * nsg);
+        const int i0 = ti2 * BM, s0 = sg * SG;
+        const bool hasHi = (i0 + BM_HALF < p.n);
+        const int wRow0 = h * p.n + i0, vRow0 = (h * p.S + s0) * D;
+        const uint32_t tx = hasHi ? (uint32_t)STAGE : (uint32_t)(ABYTES + BBYTES);
+        for (int ch = 0; ch < chunks; ++ch, ++u) {
+          const int s = u & (NST - 1), lap = u >> 2;
+          if (u >= NST) mbar_wait(empty + s, (uint32_t)((lap - 1) & 1));
+          uint8_t* st = sm + s * STAGE;
+          mbar_expect(full + s, tx);
+          tma_load_2d(st,              &p.tmW, full + s, ch * BK, wRow0);
+          if (hasHi) tma_load_2d(st + ABYTES, &p.tmW, full + s, ch * BK, wRow0 + BM_HALF);
+          tma_load_2d(st + 2 * ABYTES, &p.tmV, full + s, ch * BK, vRow0);
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  const int g = lane >> 2, tig = lane & 3;
+  const bool lead = (wiw == 0 && lane == 0);
+  const uint32_t sBase = smem_u32(sm);
+  const uint32_t wgOff = (uint32_t)(wg * 64 * BK);
+  int u = 0;
+
+  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+    const int ti2 = tile % it2;
+    const int sg  = (tile / it2) % nsg;
+    const int h   = tile / (it2 * nsg);
+    const int i0 = ti2 * BM, s0 = sg * SG;
+    const bool hasHi = (i0 + BM_HALF < p.n);
+
+    float acc0[64], acc1[64];
+    int prevS;
+    {
+      const int s = u & (NST - 1), lap = u >> 2;
+      mbar_wait(full + s, (uint32_t)(lap & 1));
+      const uint32_t st = sBase + (uint32_t)(s * STAGE);
+      const uint32_t a0 = st + wgOff, a1 = a0 + ABYTES, b0 = st + 2 * ABYTES;
+      wgmma_fence();
+      wgmma_ss_n128k32_e4m3<0>(acc0, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      if (hasHi) {
+        wgmma_fence();
+        wgmma_ss_n128k32_e4m3<0>(acc1, desc_sw128(a1),      desc_sw128(b0));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 32), desc_sw128(b0 + 32));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 64), desc_sw128(b0 + 64));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 96), desc_sw128(b0 + 96));
+      }
+      wgmma_commit();
+      prevS = s;
+      ++u;
+    }
+    for (int ch = 1; ch < chunks; ++ch, ++u) {
+      const int s = u & (NST - 1), lap = u >> 2;
+      mbar_wait(full + s, (uint32_t)(lap & 1));
+      const uint32_t st = sBase + (uint32_t)(s * STAGE);
+      const uint32_t a0 = st + wgOff, a1 = a0 + ABYTES, b0 = st + 2 * ABYTES;
+      wgmma_fence();
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k32_e4m3<1>(acc0, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      if (hasHi) {
+        wgmma_fence();
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1),      desc_sw128(b0));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 32), desc_sw128(b0 + 32));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 64), desc_sw128(b0 + 64));
+        wgmma_ss_n128k32_e4m3<1>(acc1, desc_sw128(a1 + 96), desc_sw128(b0 + 96));
+      }
+      wgmma_commit();
+      wgmma_wait1();
+      if (lead) mbar_arrive(empty + prevS);
+      prevS = s;
+    }
+
+    auto storeHalf = [&](int rBase, float (&acc)[64], bool doWait) __attribute__((always_inline)) {
+      const int r0 = rBase + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+      uint2 sgR0[SG], sgR1[SG];
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs < p.S && r0 < p.n)
+          sgR0[ss] = __ldg(reinterpret_cast<const uint2*>(p.sig8 + (((size_t)h * p.S + sAbs) * p.n + r0) * D + tig * 8));
+        if (sAbs < p.S && r1 < p.n)
+          sgR1[ss] = __ldg(reinterpret_cast<const uint2*>(p.sig8 + (((size_t)h * p.S + sAbs) * p.n + r1) * D + tig * 8));
+      }
+      if (doWait) {
+        wgmma_wait0();
+        if (lead) mbar_arrive(empty + prevS);
+      }
+      wgmma_fence64(acc);
+      const float sc = p.scale;
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs >= p.S) continue;
+        const int b = ss * 16;
+        if (r0 < p.n) {
+          const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
+          uint32_t g0 = sgR0[ss].x, g1 = sgR0[ss].y;
+          uint16_t p0 = pack_e4m3x2(acc[b + 0]  * sc * (float)(g0 & 0xffu),        acc[b + 1]  * sc * (float)((g0 >> 8) & 0xffu));
+          uint16_t p1 = pack_e4m3x2(acc[b + 4]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 5]  * sc * (float)(g0 >> 24));
+          uint16_t p2 = pack_e4m3x2(acc[b + 8]  * sc * (float)(g1 & 0xffu),        acc[b + 9]  * sc * (float)((g1 >> 8) & 0xffu));
+          uint16_t p3 = pack_e4m3x2(acc[b + 12] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 13] * sc * (float)(g1 >> 24));
+          uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+          *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
+        }
+        if (r1 < p.n) {
+          const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
+          uint32_t g0 = sgR1[ss].x, g1 = sgR1[ss].y;
+          uint16_t p0 = pack_e4m3x2(acc[b + 2]  * sc * (float)(g0 & 0xffu),        acc[b + 3]  * sc * (float)((g0 >> 8) & 0xffu));
+          uint16_t p1 = pack_e4m3x2(acc[b + 6]  * sc * (float)((g0 >> 16) & 0xffu), acc[b + 7]  * sc * (float)(g0 >> 24));
+          uint16_t p2 = pack_e4m3x2(acc[b + 10] * sc * (float)(g1 & 0xffu),        acc[b + 11] * sc * (float)((g1 >> 8) & 0xffu));
+          uint16_t p3 = pack_e4m3x2(acc[b + 14] * sc * (float)((g1 >> 16) & 0xffu), acc[b + 15] * sc * (float)(g1 >> 24));
+          uint2 out = make_uint2((uint32_t)p0 | ((uint32_t)p1 << 16), (uint32_t)p2 | ((uint32_t)p3 << 16));
+          *reinterpret_cast<uint2*>(p.out8 + baseOff + tig * 8) = out;
+        }
+      }
+    };
+    storeHalf(i0, acc0, true);
+    if (hasHi) storeHalf(i0 + BM_HALF, acc1, false);
+  }
+#endif
+}
+#endif
+
 // Kernel 2a-ws (FP8): 3-WG warp-specialized pwa90ResVWs_K (4-stage sA ring + resident sB for n <= 1024, wgmma_wait1, bit-exact)
 __global__ void __launch_bounds__(384, 1)
 pwa90ResVWs_K(const __grid_constant__ PwaParams p, int chunks) {
@@ -1297,6 +1460,9 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     CK(cudaFuncSetAttribute(pwa90ResV_K,   cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 16384 + 8 * 16384 + 64));
     CK(cudaFuncSetAttribute(pwa90StreamK,  cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     CK(cudaFuncSetAttribute(pwa90ResVWs_K, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 16384 + 8 * 16384 + 128));
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+    CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#endif
     attrSet = true;
   }
   const int smemPwa = useResV ? (2 * 16384 + chunks * 16384 + 64) : smemStream;
@@ -1350,8 +1516,19 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
       pwa90ResV_K<<<(unsigned)(heads * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
 #endif
     } else {
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+      if (n > 1536) {
+        const int it2 = (n + 255) / 256;
+        const int totalTiles = heads * it2 * nsg;
+        pwa90Stream8WsK<<<(unsigned)(totalTiles < sm ? totalTiles : sm), 384, 4 * 3 * 16384 + 128, STREAM>>>(pp, chunks, totalTiles);
+      } else {
+        const int it = (n + 127) / 128;
+        pwa90StreamK<<<(unsigned)(heads * it * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
+      }
+#else
       const int it = (n + 127) / 128;
       pwa90StreamK<<<(unsigned)(heads * it * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
+#endif
     }
 
     if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
@@ -2226,6 +2403,168 @@ pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTil
 #endif
 }
 
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+// Kernel 2b-ws-long (FP16): 3-WG persistent pwa90Stream16WsLongK for n > 1280 (BM=256, BN=128, NST=4, h-outer L2 order, bit-exact)
+__global__ void __launch_bounds__(384, 1)
+pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int totalTiles) {
+#if LF_MPWA90
+  constexpr int BM_HALF = 128, BM = 256, BN = 128, BK = 64, D = 32, SG = BN / D, NST = 4;
+  constexpr int ABYTES = BM_HALF * BK * 2, BBYTES = BN * BK * 2, STAGE = 2 * ABYTES + BBYTES;
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(sm + NST * STAGE);
+  uint64_t* empty = full + NST;
+
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  const int it2 = (p.n + BM - 1) / BM;
+  const int nsg = (p.S + SG - 1) / SG;
+
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];\n prefetch.tensormap [%1];\n" :: "l"(&p.tmW), "l"(&p.tmV));
+    for (int i = 0; i < NST; ++i) { mbar_init(full + i, 1); mbar_init(empty + i, 2); }
+    fence_barrier_init();
+  }
+  __syncthreads();
+
+  if (wg == 2) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 256) {
+      int u = 0;
+      for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+        const int ti2 = tile % it2;
+        const int sg  = (tile / it2) % nsg;
+        const int h   = tile / (it2 * nsg);
+        const int i0 = ti2 * BM, s0 = sg * SG;
+        const bool hasHi = (i0 + BM_HALF < p.n);
+        const int wRow0 = h * p.n + i0, vRow0 = (h * p.S + s0) * D;
+        const uint32_t tx = hasHi ? (uint32_t)STAGE : (uint32_t)(ABYTES + BBYTES);
+        for (int ch = 0; ch < chunks; ++ch, ++u) {
+          const int s = u & (NST - 1), lap = u >> 2;
+          if (u >= NST) mbar_wait(empty + s, (uint32_t)((lap - 1) & 1));
+          uint8_t* st = sm + s * STAGE;
+          mbar_expect(full + s, tx);
+          tma_load_2d(st,              &p.tmW, full + s, ch * BK, wRow0);
+          if (hasHi) tma_load_2d(st + ABYTES, &p.tmW, full + s, ch * BK, wRow0 + BM_HALF);
+          tma_load_2d(st + 2 * ABYTES, &p.tmV, full + s, ch * BK, vRow0);
+        }
+      }
+    }
+    return;
+  }
+
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  const int g = lane >> 2, tig = lane & 3;
+  const bool lead = (wiw == 0 && lane == 0);
+  const uint32_t sBase = smem_u32(sm);
+  const uint32_t wgOff = (uint32_t)(wg * 64 * BK * 2);
+  int u = 0;
+
+  for (int tile = (int)blockIdx.x; tile < totalTiles; tile += (int)gridDim.x) {
+    const int ti2 = tile % it2;
+    const int sg  = (tile / it2) % nsg;
+    const int h   = tile / (it2 * nsg);
+    const int i0 = ti2 * BM, s0 = sg * SG;
+    const bool hasHi = (i0 + BM_HALF < p.n);
+
+    float acc0[64], acc1[64];
+    int prevS;
+    {
+      const int s = u & (NST - 1), lap = u >> 2;
+      mbar_wait(full + s, (uint32_t)(lap & 1));
+      const uint32_t st = sBase + (uint32_t)(s * STAGE);
+      const uint32_t a0 = st + wgOff, a1 = a0 + ABYTES, b0 = st + 2 * ABYTES;
+      wgmma_fence();
+      wgmma_ss_n128k16_f16<0>(acc0, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      if (hasHi) {
+        wgmma_fence();
+        wgmma_ss_n128k16_f16<0>(acc1, desc_sw128(a1),      desc_sw128(b0));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 32), desc_sw128(b0 + 32));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 64), desc_sw128(b0 + 64));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 96), desc_sw128(b0 + 96));
+      }
+      wgmma_commit();
+      prevS = s;
+      ++u;
+    }
+    for (int ch = 1; ch < chunks; ++ch, ++u) {
+      const int s = u & (NST - 1), lap = u >> 2;
+      mbar_wait(full + s, (uint32_t)(lap & 1));
+      const uint32_t st = sBase + (uint32_t)(s * STAGE);
+      const uint32_t a0 = st + wgOff, a1 = a0 + ABYTES, b0 = st + 2 * ABYTES;
+      wgmma_fence();
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0),      desc_sw128(b0));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 32), desc_sw128(b0 + 32));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 64), desc_sw128(b0 + 64));
+      wgmma_ss_n128k16_f16<1>(acc0, desc_sw128(a0 + 96), desc_sw128(b0 + 96));
+      if (hasHi) {
+        wgmma_fence();
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1),      desc_sw128(b0));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 32), desc_sw128(b0 + 32));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 64), desc_sw128(b0 + 64));
+        wgmma_ss_n128k16_f16<1>(acc1, desc_sw128(a1 + 96), desc_sw128(b0 + 96));
+      }
+      wgmma_commit();
+      wgmma_wait1();
+      if (lead) mbar_arrive(empty + prevS);
+      prevS = s;
+    }
+
+    auto storeHalf = [&](int rBase, float (&acc)[64], bool doWait) __attribute__((always_inline)) {
+      const int r0 = rBase + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
+      uint4 sgR0[SG], sgR1[SG];
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs < p.S && r0 < p.n)
+          sgR0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0) * D + tig * 8));
+        if (sAbs < p.S && r1 < p.n)
+          sgR1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1) * D + tig * 8));
+      }
+      if (doWait) {
+        wgmma_wait0();
+        if (lead) mbar_arrive(empty + prevS);
+      }
+      wgmma_fence64(acc);
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs >= p.S) continue;
+        const int b = ss * 16;
+        if (r0 < p.n) {
+          const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
+          const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].x));
+          const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].y));
+          const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].z));
+          const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].w));
+          *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+            pack_h2(acc[b + 0] * g0.x,  acc[b + 1] * g0.y),
+            pack_h2(acc[b + 4] * g1.x,  acc[b + 5] * g1.y),
+            pack_h2(acc[b + 8] * g2.x,  acc[b + 9] * g2.y),
+            pack_h2(acc[b + 12] * g3.x, acc[b + 13] * g3.y));
+        }
+        if (r1 < p.n) {
+          const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
+          const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].x));
+          const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].y));
+          const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].z));
+          const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].w));
+          *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+            pack_h2(acc[b + 2] * g0.x,  acc[b + 3] * g0.y),
+            pack_h2(acc[b + 6] * g1.x,  acc[b + 7] * g1.y),
+            pack_h2(acc[b + 10] * g2.x, acc[b + 11] * g2.y),
+            pack_h2(acc[b + 14] * g3.x, acc[b + 15] * g3.y));
+        }
+      }
+    };
+    storeHalf(i0, acc0, true);
+    if (hasHi) storeHalf(i0 + BM_HALF, acc1, false);
+  }
+#endif
+}
+#endif
+
 // Kernel 3 (FP16): msaOut16K<CM>
 // Reads contiguous out16 [8][S][n][32] half, multiplies by W_out (half SW128B in SMEM), residual-adds to t.msa f32.
 template <int CM>
@@ -2436,6 +2775,9 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     CK(cudaFuncSetAttribute(pwa90ResV16_K<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * 32768 + 10 * 16384 + 64));
     CK(cudaFuncSetAttribute(pwa90Stream16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, smemStream));
     CK(cudaFuncSetAttribute(pwa90Stream16WsK,    cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#if LF_MPWA_WS && LF_MPWA_STREAM_WS
+    CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
+#endif
     attrSet = true;
   }
   const int smemPwa = useResV ? (2 * (use4Wg ? 32768 : 16384) + chunks * 16384 + 64) : smemStream;
@@ -2488,8 +2830,14 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
         const int totalTiles = heads * it2 * nsg;
         pwa90Stream16WsK<<<(unsigned)(totalTiles < sm ? totalTiles : sm), 384, 4 * 3 * 16384 + 128, STREAM>>>(pp, chunks, totalTiles);
       } else {
+#if LF_MPWA_STREAM_WS
+        const int it2 = (n + 255) / 256;
+        const int totalTiles = heads * it2 * nsg;
+        pwa90Stream16WsLongK<<<(unsigned)(totalTiles < sm ? totalTiles : sm), 384, 4 * 3 * 16384 + 128, STREAM>>>(pp, chunks, totalTiles);
+#else
         const int it = (n + 127) / 128;
         pwa90Stream16K<<<(unsigned)(heads * it * nsg), 256, smemPwa, STREAM>>>(pp, chunks);
+#endif
       }
 #else
       const int it = (n + 127) / 128;
