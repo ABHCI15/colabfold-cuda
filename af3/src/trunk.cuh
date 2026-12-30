@@ -5557,9 +5557,121 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   return out;
 }
 
+// Mol-1 draws a different number of MSA rows on each pass. Capture only the
+// fixed-width part between the two adapters. Keep the draw, MSA and mixer eager.
+#ifndef LF_MOL1_NARROW_GRAPH
+#define LF_MOL1_NARROW_GRAPH 0
+#endif
+#if LF_MOL1_NARROW_GRAPH
+struct Mol1NarrowGraph {
+  cudaGraphExec_t exec = nullptr;
+  bool refused = false;
+  int launches = 0;
+  std::map<std::string, size_t> warm;
+  std::map<std::string, std::pair<void*, size_t>> held;
+  std::set<int> prevSlots;
+  uint64_t releases = 0;
+  const float *input = nullptr, *single = nullptr, *pairMask = nullptr, *seqMask = nullptr;
+
+  Mol1NarrowGraph() = default;
+  Mol1NarrowGraph(const Mol1NarrowGraph&) = delete;
+  Mol1NarrowGraph& operator=(const Mol1NarrowGraph&) = delete;
+  ~Mol1NarrowGraph() noexcept { if (exec) cudaGraphExecDestroy(exec); }
+
+  void drop() {
+    if (!exec) return;
+    CK(cudaGraphExecDestroy(exec));
+    exec = nullptr;
+    SLOT_CAPTURED.swap(prevSlots);
+    if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: %d launches\n", launches);
+  }
+
+  bool valid(const Trunk& t, const float* in) const {
+    if (in != input || t.single != single || t.pairMask != pairMask || t.seqMask != seqMask ||
+        SCRATCH_RELEASES != releases) return false;
+    // A larger intervening MSA can grow a shared scratch slot without
+    // incrementing SCRATCH_RELEASES. Check both its address and capacity.
+    for (const auto& [name, saved] : held) {
+      auto it = SCRATCH.find(name);
+      if (it == SCRATCH.end() || it->second != saved) return false;
+    }
+    return true;
+  }
+
+  template<class Body> void run(const Trunk& t, const float* in, Body body) {
+    if (exec && !valid(t, in)) {
+      if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: changed storage, continuing eagerly\n");
+      drop();
+      refused = true;
+    }
+    if (refused) { body(); return; }
+    // Complete any outstanding single-track work from the eager mixer
+    // outside capture. Its inputs are different on every pass.
+    if (tin90::LNH.want) tin90::lnhStandalone();
+    singleTrackJoin();
+    if (!exec) {
+      // Collect the actual names (including slot.* and @side) used by this
+      // section alone. Preserve the outer pass's accounting as well.
+      std::map<std::string, size_t> prefix;
+      prefix.swap(SCRATCH_ASKED);
+      auto restore = [&] {
+        for (const auto& [key, bytes] : prefix) {
+          auto& most = SCRATCH_ASKED[key];
+          most = std::max(most, bytes);
+        }
+      };
+      if (warm.empty()) {
+        body();
+        warm = SCRATCH_ASKED;
+        restore();
+        return;
+      }
+      // Never grow a buffer during capture. Decline if even an optional
+      // request of the eager narrow pass no longer fits.
+      for (const auto& [name, bytes] : warm) {
+        auto it = SCRATCH.find(name);
+        if (it == SCRATCH.end() || !it->second.first || it->second.second < bytes) {
+          if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: scratch %s no longer fits\n", name.c_str());
+          refused = true;
+          restore();
+          body();
+          return;
+        }
+      }
+      const bool fork = ST_FORK;
+      prevSlots = SLOT_CAPTURED;
+      pdlClearPack();
+      cudaGraph_t graph = lfCaptureJobGraph(STREAM, body);
+      if (!lfInstantiateGraphOrRefuse(&exec, graph, STREAM, true)) {
+        if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: insufficient graph memory\n");
+        SLOT_CAPTURED.swap(prevSlots);
+        ++SCRATCH_RELEASES;
+        refused = true;
+        ST_FORK = fork;
+        restore();
+        body();
+        return;
+      }
+      input = in; single = t.single; pairMask = t.pairMask; seqMask = t.seqMask;
+      releases = SCRATCH_RELEASES;
+      for (const auto& req : SCRATCH_ASKED) held.emplace(req.first, SCRATCH.at(req.first));
+      restore();
+    }
+    pdlClearPack();
+    CK(cudaGraphLaunch(exec, STREAM));
+    ++launches;
+    ST_FORK = false;   // the graph includes the last block's join
+  }
+};
+#endif
+
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
-void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
+void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam
+#if LF_MOL1_NARROW_GRAPH
+              , Mol1NarrowGraph* narrowGraph = nullptr
+#endif
+              ) {
   embed<T>(t, onSeam); stage("embed"); memReport("  trunk: embedded");
   size_t pairs = (size_t)t.n * t.n;
   // on a card short of room, the embedder's and template stack's scratch given back before the MSA
@@ -5650,12 +5762,21 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     pairWidthLinear<T>(t.pair, narrow, t.p16, pairs, t.C, Cn, "trunk.trunkPairIn");
     onSeam("trunk_in_pair", narrow, pairs * Cn);
     onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);
+#if LF_MOL1_NARROW_GRAPH
+    auto narrowBlocks = [&] {
+#endif
     for (int k = 0; k < blocks_; ++k)
       pairformerBlockAt<T>(narrow, t.single, t.pairMask, t.seqMask, t.n, Cn, t.Cs,
                            "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
     // (the last block's single track may still be on the second stream: joined here, as the other models' is below)
     if (tin90::LNH.want) tin90::lnhStandalone();
     ST_FORK = false; singleTrackJoin();
+#if LF_MOL1_NARROW_GRAPH
+    };
+    if (narrowGraph && Cn == 320 && blocks_ == 40 && !tight && !TIGHT_STACK && !capturingNow())
+      narrowGraph->run(t, narrow, narrowBlocks);
+    else narrowBlocks();
+#endif
     onSeam("trunk_out_pair", narrow, pairs * Cn);
     pairWidthLinear<T>(narrow, t.pair, t.p16, pairs, Cn, t.C, "trunk.trunkPairOut");
     PAIR16 = false;

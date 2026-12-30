@@ -1637,12 +1637,20 @@ static int foldMain(int argc, char** argv) {
     auto f0 = clock();
     // A recycle pass is ~1000 launches with identical shapes and pointers, so from the second pass on
     // it replays as one CUDA graph, captured from that pass (the first has sized every scratch buffer)
+#if LF_MOL1_NARROW_GRAPH
+    Mol1NarrowGraph molGraph;   // owned by this seed and this overflow attempt
+    Mol1NarrowGraph* narrowGraph = nullptr;
+#endif
     auto recyclePass = [&]() {
       if (!t.inPlaceRecycle && !recycleFromPair(t)) {   // (in place, the pair already is the recycled pair: see embed;
         prevRowWhole(t, "the recycle copy");                // recycleFromPair, embed's LN reads the pair before the sum)
         CK(cudaMemcpyAsync(t.prevPair, t.pair, pairs * t.C * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
       }
       CK(cudaMemcpyAsync(t.prevSingle, t.single, (size_t)t.n * t.Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
+#if LF_MOL1_NARROW_GRAPH
+      if (narrowGraph) runTrunk<half>(t, none, narrowGraph);
+      else
+#endif
       if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
     };
     // (the sampler's while loop, sampler.cuh: its eager step alone on the second stream costs nothing after it)
@@ -1765,6 +1773,14 @@ static int foldMain(int argc, char** argv) {
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
+#if LF_MOL1_NARROW_GRAPH && !defined(LF_SCRATCH_PROOF)
+    // A native draw rules out capture of the full pass. Leave that decision
+    // and its fixed-draw graph alone. Sparse plans can vary by pass.
+    if (fast && t.native && t.p16 && t.C == 448 && lastPass >= 3 && !t.mcOn && !trunkOracle &&
+        GRAPHS && !STAGES && !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 &&
+        hopperKernels() && !family.empty() && lf::weights::dialectNamed(family).t->name == std::string("mol1"))
+      narrowGraph = &molGraph;
+#endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
 #if LF_FL_SP_PASSES != 0
     const int flSpLimit = !sparseAllowed() ? 0 : (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
@@ -2187,6 +2203,10 @@ static int foldMain(int argc, char** argv) {
         // AF3-family model byte-identical, gate 49 ok; worth <1% of a fold on an A100)
         SCRATCH_ASKED.clear();
         TRI_PROD8.beginPass(0, fast && t.C == 128 && (prod8Tokens(t.n) || (t.n > 384 && t.n <= 400)) && lastPass > 0);
+#if LF_MOL1_NARROW_GRAPH
+        if (narrowGraph) runTrunk<half>(t, none, narrowGraph);
+        else
+#endif
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         recycledEagerly = true;
         afterPass(pass); if (converged(pass)) break; continue;
@@ -2252,6 +2272,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #endif
     TRI_PROD8.end();
+#if LF_MOL1_NARROW_GRAPH
+    molGraph.drop();
+#endif
     if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
