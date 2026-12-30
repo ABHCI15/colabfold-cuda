@@ -13,6 +13,15 @@
 #define LF_RFD4P_I8_TRANS80 0
 #endif
 
+#ifndef LF_RFD4P_TRANS8_SM89
+#define LF_RFD4P_TRANS8_SM89 0
+#endif
+#if LF_RFD4P_TRANS8_SM89 < 0 || LF_RFD4P_TRANS8_SM89 > 1
+#error "LF_RFD4P_TRANS8_SM89 must be 0 or 1"
+#endif
+
+#define LF_RFD4P_I8_TRANS_ANY (LF_RFD4P_I8_TRANS80 || LF_RFD4P_TRANS8_SM89)
+
 namespace rfd4p {
 namespace trans_i8_80 {
 

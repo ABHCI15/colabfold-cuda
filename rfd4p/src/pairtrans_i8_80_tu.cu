@@ -18,7 +18,7 @@
 namespace rfd4p {
 namespace trans_i8_80 {
 
-#if LF_RFD4P_I8_TRANS80
+#if LF_RFD4P_I8_TRANS_ANY
 
 namespace {
 
@@ -46,7 +46,7 @@ __device__ __forceinline__ float qnanF() {
   return __int_as_float(0x7fc00000);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_I8_TRANS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_TRANS8_SM89 && __CUDA_ARCH__ == 890))
 __device__ __forceinline__ float reluNanSafe(float x) {
   return (x <= 0.f) ? 0.f : x;
 }
@@ -207,7 +207,7 @@ packPairTransI8K(PackParams p) {
 template <int BM, int WARPS, int STAGES, int MINB>
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 pairTransI8K(RunParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_I8_TRANS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_TRANS8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(BM == WARPS * 8 && (WARPS == 4 || WARPS == 8) && (STAGES == 2 || STAGES == 3), "bad config");
   constexpr int NTH = WARPS * 32;
   constexpr size_t SH_BYTES = (size_t)BM * PT_H;
@@ -638,17 +638,39 @@ pairTransI8K(RunParams p) {
 #endif
 }
 
+int maxSmemPerSmPt() {
+  static thread_local int v = -1;
+  if (v < 0) {
+    int dev = 0, smem = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess) {
+      v = smem;
+    } else {
+      cudaGetLastError();
+      v = 0;
+    }
+  }
+  return v;
+}
+
 }  // namespace
 
 bool kernelReady() {
   static thread_local int ready = -1;
   if (ready < 0) {
-    cudaFuncAttributes a64{};
-    if (cudaFuncGetAttributes(&a64, pairTransI8K<64, 8, 3, 2>) != cudaSuccess) {
+    cudaFuncAttributes a64{}, a1{};
+    if (cudaFuncGetAttributes(&a64, pairTransI8K<64, 8, 3, 2>) != cudaSuccess ||
+        cudaFuncGetAttributes(&a1, pairTransI8K<64, 8, 3, 1>) != cudaSuccess) {
       cudaGetLastError();
       ready = 0;
     } else {
-      ready = (a64.ptxVersion >= 80 && a64.ptxVersion < 89) ? 1 : 0;
+      auto attrOk = [](const cudaFuncAttributes& a) {
+        const bool verOk = (LF_RFD4P_I8_TRANS80 && a.ptxVersion >= 80 && a.ptxVersion < 89 &&
+                            a.binaryVersion >= 80 && a.binaryVersion < 89) ||
+                           (LF_RFD4P_TRANS8_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89);
+        return verOk && a.maxThreadsPerBlock >= 256 && a.numRegs >= 32 && a.sharedSizeBytes <= 1024u;
+      };
+      ready = (attrOk(a64) && attrOk(a1)) ? 1 : 0;
     }
   }
   return ready == 1;
@@ -658,21 +680,48 @@ void packWeights(const PackParams& p, cudaStream_t stream) {
   packPairTransI8K<<<PT_H + PT_P, 64, 0, stream>>>(p);
 }
 
+static bool streamCapturingPt(cudaStream_t stream) {
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &st) != cudaSuccess) {
+    cudaGetLastError();
+    return true;
+  }
+  return st != cudaStreamCaptureStatusNone;
+}
+
 bool launch(const RunParams& p, cudaStream_t stream) {
   if (p.rows < PT_MIN_ROWS || !kernelReady()) return false;
-  static thread_local int attr64 = 0;
-  if (attr64 == 0) {
-    if (cudaFuncSetAttribute(pairTransI8K<64, 8, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+  const bool twoCta = maxSmemPerSmPt() >= 152576;
+  const unsigned grid = (unsigned)((p.rows + 63u) / 64u);
+  if (twoCta) {
+    static thread_local int attr64 = 0;
+    if (attr64 == 0) {
+      if (streamCapturingPt(stream)) return false;
+      if (cudaFuncSetAttribute(pairTransI8K<64, 8, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               (int)SMEM_BM64) != cudaSuccess) {
+        cudaGetLastError();
+        attr64 = -1;
+      } else {
+        attr64 = 1;
+      }
+    }
+    if (attr64 < 0) return false;
+    pairTransI8K<64, 8, 3, 2><<<grid, 256, SMEM_BM64, stream>>>(p);
+    return true;
+  }
+  static thread_local int attr64_1 = 0;
+  if (attr64_1 == 0) {
+    if (streamCapturingPt(stream)) return false;
+    if (cudaFuncSetAttribute(pairTransI8K<64, 8, 3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)SMEM_BM64) != cudaSuccess) {
       cudaGetLastError();
-      attr64 = -1;
+      attr64_1 = -1;
     } else {
-      attr64 = 1;
+      attr64_1 = 1;
     }
   }
-  if (attr64 < 0) return false;
-  const unsigned grid = (unsigned)((p.rows + 63u) / 64u);
-  pairTransI8K<64, 8, 3, 2><<<grid, 256, SMEM_BM64, stream>>>(p);
+  if (attr64_1 < 0) return false;
+  pairTransI8K<64, 8, 3, 1><<<grid, 256, SMEM_BM64, stream>>>(p);
   return true;
 }
 
