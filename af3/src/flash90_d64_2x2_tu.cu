@@ -22,21 +22,24 @@ namespace d64_2x2 {
 
 // F8=true  (8-bit):  NST=4 x 40 KiB = 160 KiB + 2 KiB ONES + 16 KiB Q + 16 KiB G/Y = 194 KiB <= 232,448 B.
 // F8=false (16-bit): NST=3 x 48 KiB = 144 KiB + 2 KiB ONES + 32 KiB Q + 32 KiB G   = 210 KiB <= 232,448 B.
-template <bool F8> struct Lay {
-  static constexpr int NST = F8 ? 4 : 3;
-  static constexpr int KROW = BK * 64 * (F8 ? 1 : 2);
+template <bool F8, bool QK32 = false> struct Lay {
+  static constexpr int NST = (F8 || QK32) ? 4 : 3;
+  static constexpr int KROW = BK * ((!F8 && QK32) ? 32 : 64) * (F8 ? 1 : 2);
   static constexpr int VROW = BK * 64 * 2;
-  static constexpr int KV_B = 2 * KROW + 2 * VROW;       // 24 KiB (F8) or 32 KiB (F16)
-  static constexpr int STG = 2 * BIAS_B + KV_B;          // 40 KiB (F8) or 48 KiB (F16)
-  static constexpr int Q_TILE = 2 * BQ * 64 * (F8 ? 1 : 2); // 8 KiB (F8) or 16 KiB (F16)
-  static constexpr int Q_SLOT = 2 * Q_TILE;              // 16 KiB (F8) or 32 KiB (F16)
+  static constexpr int G_ROW = BK * 64 * (F8 ? 1 : 2);
+  static constexpr int KV_B = 2 * KROW + 2 * VROW;       // 24 KiB (F8 or F16+QK32) or 32 KiB (F16)
+  static constexpr int STG = 2 * BIAS_B + KV_B;          // 40 KiB (F8 or F16+QK32) or 48 KiB (F16)
+  static constexpr int Q_TILE = 2 * KROW;                // 8 KiB (F8 or F16+QK32) or 16 KiB (F16)
+  static constexpr int Q_SLOT = 2 * Q_TILE;              // 16 KiB (F8 or F16+QK32) or 32 KiB (F16)
+  static constexpr int G_TILE = 2 * G_ROW;               // 8 KiB (F8) or 16 KiB (F16)
+  static constexpr int G_SLOT = 2 * G_TILE;              // 16 KiB (F8) or 32 KiB (F16)
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_Q = O_ONES + 2048;
   static constexpr int O_G = O_Q + Q_SLOT;
-  static constexpr int O_BARS = O_G + Q_SLOT;
+  static constexpr int O_BARS = O_G + G_SLOT;
   static constexpr int BYTES = O_BARS + (2 * NST + 4) * 8 + 64;
 };
-static_assert(Lay<true>::BYTES <= 232448 && Lay<false>::BYTES <= 232448, "flash90 D=64 2x2 smem");
+static_assert(Lay<true>::BYTES <= 232448 && Lay<false>::BYTES <= 232448 && Lay<false, true>::BYTES <= 232448, "flash90 D=64 2x2 smem");
 
 #if LF_FL90
 struct AccH {
@@ -94,18 +97,19 @@ FL90_DEVI void loadBias(uint32_t b0, int t, int n, int tig, uint32_t (&B)[16]) {
   }
 }
 
-template <bool F8, int N>
-FL90_DEVI void issueQK_RS(const uint32_t (&qa)[F8 ? 2 : 4][4], uint32_t kA, uint32_t (&S)[16]) {
+template <bool F8, int N, bool QK32 = false>
+FL90_DEVI void issueQK_RS(const uint32_t (&qa)[(F8 || QK32) ? 2 : 4][4], uint32_t kA, uint32_t (&S)[16]) {
   fenceR(S); wgFence();
   if constexpr (!F8) {
-    const uint64_t k0 = desc128(kA);
+    const uint64_t k0 = QK32 ? desc64(kA) : desc128(kA);
+    constexpr int NC = QK32 ? 2 : 4;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < NC; ++c) {
       const uint64_t k = k0 + 2ull * c;
-      if constexpr (N == 16) mmaSTail(reinterpret_cast<uint32_t(&)[4]>(S), qa[c], k);
-      else if constexpr (N == 32) mmaSHalf(reinterpret_cast<uint32_t(&)[8]>(S), qa[c], k);
-      else if constexpr (N == 48) mmaS48(reinterpret_cast<uint32_t(&)[12]>(S), qa[c], k);
-      else mmaS(S, qa[c], k);
+      if constexpr (N == 16) { mmaSTail(reinterpret_cast<uint32_t(&)[4]>(S), qa[c], k); }
+      else if constexpr (N == 32) { mmaSHalf(reinterpret_cast<uint32_t(&)[8]>(S), qa[c], k); }
+      else if constexpr (N == 48) { mmaS48(reinterpret_cast<uint32_t(&)[12]>(S), qa[c], k); }
+      else { mmaS(S, qa[c], k); }
     }
   } else {
     const uint64_t k0 = desc64(kA);
@@ -223,12 +227,19 @@ FL90_DEVI float2 e4pair(uint32_t u16) {
 #define LF_FL64_EARLY_QK 0
 #endif
 
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, bool HACCQ, int LAST, bool ROT = false, bool SPARSE = false, bool QK32 = false>
+#else
 template <bool F8, bool HACCQ, int LAST, bool ROT = false, bool SPARSE = false>
+#endif
 __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = Lay<F8>;
-  constexpr int NST = L::NST, KROW = L::KROW, VROW = L::VROW, KV_B = L::KV_B;
-  constexpr int Q_TILE = L::Q_TILE, STG = L::STG, O_Q = L::O_Q, O_G = L::O_G, O_BARS = L::O_BARS;
+#if LF_BILINEAR_QK_D32 == 0
+  constexpr bool QK32 = false;
+#endif
+  using L = Lay<F8, QK32>;
+  constexpr int NST = L::NST, KROW = L::KROW, VROW = L::VROW, G_ROW = L::G_ROW, KV_B = L::KV_B;
+  constexpr int Q_TILE = L::Q_TILE, G_TILE = L::G_TILE, STG = L::STG, O_Q = L::O_Q, O_G = L::O_G, O_BARS = L::O_BARS;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t *full = reinterpret_cast<uint64_t*>(smem + O_BARS), *empty = full + NST;
   uint64_t *qFull = empty + NST, *qEmpty = qFull + 1, *gFull = qEmpty + 1, *gEmpty = gFull + 1;
@@ -324,8 +335,13 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
         }
         const uint32_t qd = su(smem) + O_Q, gd = su(smem) + O_G;
         barExpect(qFull, (uint32_t)(kind * Q_TILE));
-        tma3(qd, F8 ? &p.mq8 : &p.mq, qFull, h * 64, q0, row0);
-        if (kind > 1) tma3(qd + Q_TILE, F8 ? &p.mq8 : &p.mq, qFull, h * 64, q0 + BQ, row0);
+        if constexpr (!F8 && QK32) {
+          tma3(qd, &p.mq, qFull, h * 32, q0, row0);
+          if (kind > 1) tma3(qd + Q_TILE, &p.mq, qFull, h * 32, q0 + BQ, row0);
+        } else {
+          tma3(qd, F8 ? &p.mq8 : &p.mq, qFull, h * 64, q0, row0);
+          if (kind > 1) tma3(qd + Q_TILE, F8 ? &p.mq8 : &p.mq, qFull, h * 64, q0 + BQ, row0);
+        }
         const uint32_t bytes = (uint32_t)(kind * BIAS_B + KV_B);
         const int gPrefetchT = max(0, nAct - 2);
         auto issueTile = [&](int t, int ti) {
@@ -335,6 +351,9 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
           if constexpr (F8) {
             tma3(st + 2 * BIAS_B, &p.mk8, full + s, 2 * W + h * 64, t * BK, row0);
             tma3(st + 2 * BIAS_B + 2 * KROW, &p.mq, full + s, 2 * W + h * 64, t * BK, row0);
+          } else if constexpr (QK32) {
+            tma3(st + 2 * BIAS_B, &p.mq, full + s, 128 + h * 32, t * BK, row0);
+            tma3(st + 2 * BIAS_B + 2 * KROW, &p.mk8, full + s, 256 + h * 64, t * BK, row0);
           } else {
             tma3(st + 2 * BIAS_B, &p.mq, full + s, W + h * 64, t * BK, row0);
             tma3(st + 2 * BIAS_B + 2 * KROW, &p.mq, full + s, 2 * W + h * 64, t * BK, row0);
@@ -344,12 +363,18 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
           if (++s == NST) { s = 0; ph ^= 1u; wrapped = true; }
           if (ti == gPrefetchT) {
             if (k >= 1) barWait(gEmpty, (uint32_t)(k - 1) & 1u);
-            barExpect(gFull, (uint32_t)(kind * Q_TILE));
-            const int gOff = F8 ? (6 * W + h * 64) : (3 * W + h * 64);
-            // The f16 Q and G maps differ only in swizzle. O_G is also 1024-byte aligned.
-            const auto* gm = (LF_FL64_GATE16_SWZ && !F8) ? &p.mq : &p.mg;
-            tma3(gd, gm, gFull, gOff, q0, row0);
-            if (kind > 1) tma3(gd + Q_TILE, gm, gFull, gOff, q0 + BQ, row0);
+            barExpect(gFull, (uint32_t)(kind * G_TILE));
+            if constexpr (!F8 && QK32) {
+              const auto* gm = LF_FL64_GATE16_SWZ ? &p.mk8 : &p.mg;
+              tma3(gd, gm, gFull, 512 + h * 64, q0, row0);
+              if (kind > 1) tma3(gd + G_TILE, gm, gFull, 512 + h * 64, q0 + BQ, row0);
+            } else {
+              const int gOff = F8 ? (6 * W + h * 64) : (3 * W + h * 64);
+              // The f16 Q and G maps differ only in swizzle. O_G is also 1024-byte aligned.
+              const auto* gm = (LF_FL64_GATE16_SWZ && !F8) ? &p.mq : &p.mg;
+              tma3(gd, gm, gFull, gOff, q0, row0);
+              if (kind > 1) tma3(gd + G_TILE, gm, gFull, gOff, q0 + BQ, row0);
+            }
           }
         };
         if constexpr (SPARSE) {
@@ -398,12 +423,25 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       continue;
     }
     const uint32_t qA = smBase + O_Q + (uint32_t)wgU * KROW;
-    uint32_t qa[F8 ? 2 : 4][4];
+    uint32_t qa[(F8 || QK32) ? 2 : 4][4];
     const int rr = warp * 16 + (lane & 15);
     if constexpr (F8) {
       const uint32_t sw = (uint32_t)((rr >> 1) & 3);
 #pragma unroll
       for (int c = 0; c < 2; ++c) ldsm4x(qa[c], qA + (uint32_t)rr * 64u + (((uint32_t)(2 * c + (lane >> 4)) ^ sw) << 4));
+    } else if constexpr (QK32) {
+      const uint32_t sw = (uint32_t)((rr >> 1) & 3);
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        ldsm4x(qa[c], qA + (uint32_t)rr * 64u + (((uint32_t)(2 * c + (lane >> 4)) ^ sw) << 4));
+        if (!p.qPre) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(asH2(qa[c][j]));
+            qa[c][j] = asU32(__floats2half2_rn(f.x * qs, f.y * qs));
+          }
+        }
+      }
     } else {
       const uint32_t sw = (uint32_t)(rr & 7);
 #pragma unroll
@@ -444,7 +482,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
         barWait(full + ns, nph);
         const uint32_t no = (uint32_t)ns * STG;
         loadBias<NW, decltype(nwLastTag)::value>(bA + no, t + 1, n, tig, nxt);
-        issueQK_RS<F8, NW>(qa, kA + no, nxt);
+        issueQK_RS<F8, NW, QK32>(qa, kA + no, nxt);
         if constexpr (EARLY) {
           // QK writes only nxt. PV still uses cur and V[s] and is now
           // the newest group, so wait for both before freeing stage s.
@@ -466,7 +504,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 
     barWait(full + s, ph);
     loadBias<64, false>(bA + (uint32_t)s * STG, 0, n, tig, S0);
-    issueQK_RS<F8, 64>(qa, kA + (uint32_t)s * STG, S0);
+    issueQK_RS<F8, 64, QK32>(qa, kA + (uint32_t)s * STG, S0);
     wgWait0(); fenceR(S0);
     runOne(S0, S1, 0, T{}, I64{}, T{}, I64{}, F{});
     int t = 1;
@@ -493,7 +531,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 #if LF_FL64_GATE16_SWZ
       // Each warp owns 16 rows. Four 8x8 matrices across a row strip give
       // each lane the same four pairs as the corresponding accumulator.
-      uint8_t* Gs = smem + O_G + wgU * KROW + warp * 2048;
+      uint8_t* Gs = smem + O_G + wgU * G_ROW + warp * 2048;
       const uint32_t ga = su(Gs) + (lane & 7) * 128 + (((lane >> 3) ^ (lane & 7)) << 4);
       uint32_t gate[2][2][4];
 #pragma unroll
@@ -503,7 +541,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       }
       __syncwarp();  // finish reading G before reusing this warp's slice
 #else
-      const half* Gs = reinterpret_cast<const half*>(smem + O_G + (uint32_t)wgU * KROW);
+      const half* Gs = reinterpret_cast<const half*>(smem + O_G + (uint32_t)wgU * G_ROW);
 #endif
 #pragma unroll
       for (int side = 0; side < 2; ++side) {
@@ -562,7 +600,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       readsDone(); if (lane == 0) barArrive(gEmpty);
     } else {
       // Read E4M3 gate from O_G SMEM, stage E4M3 output in-place in warp's 16x64B slice, then coalesced uint4 (16B) global store.
-      uint8_t* G8w = smem + O_G + (uint32_t)wgU * KROW + (uint32_t)warp * 1024u;
+      uint8_t* G8w = smem + O_G + (uint32_t)wgU * G_ROW + (uint32_t)warp * 1024u;
       uint32_t ga[8];
 #pragma unroll
       for (int et = 0; et < 8; ++et) {
@@ -619,10 +657,17 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 #endif
 }
 
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, bool HACCQ, int LAST, bool ROT, bool SPARSE = false, bool QK32 = false>
+static void launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x2x2K<F8, HACCQ, LAST, ROT, SPARSE, QK32>;
+  constexpr size_t SM = Lay<F8, QK32>::BYTES;
+#else
 template <bool F8, bool HACCQ, int LAST, bool ROT, bool SPARSE = false>
 static void launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
   auto kernel = stream64x2x2K<F8, HACCQ, LAST, ROT, SPARSE>;
   constexpr size_t SM = Lay<F8>::BYTES;
+#endif
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64_2x2: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
   };
@@ -652,8 +697,26 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 #if LF_FL64_SEER != 0
   if constexpr (HACCQ) {
     if (p.spBuf) {
+#if LF_BILINEAR_QK_D32 != 0
+      if constexpr (!F8) {
+        if (p.qk32) {
+          if (rot) launchOne<false, HACCQ, LAST, true, true, true>(p, grid, stream, usePdl);
+          else     launchOne<false, HACCQ, LAST, false, true, true>(p, grid, stream, usePdl);
+          return;
+        }
+      }
+#endif
       if (rot) launchOne<F8, HACCQ, LAST, true, true>(p, grid, stream, usePdl);
       else     launchOne<F8, HACCQ, LAST, false, true>(p, grid, stream, usePdl);
+      return;
+    }
+  }
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  if constexpr (!F8) {
+    if (p.qk32) {
+      if (rot) launchOne<false, HACCQ, LAST, true, false, true>(p, grid, stream, usePdl);
+      else     launchOne<false, HACCQ, LAST, false, false, true>(p, grid, stream, usePdl);
       return;
     }
   }

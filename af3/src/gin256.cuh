@@ -18,6 +18,7 @@
 #ifndef LF_GIN256_F16_ALU
 #define LF_GIN256_F16_ALU 1  // (gin256F16W128K: scoped gm/bt -> 0 spills, specialized Q/K/V/G blocks to cut dead FFMAs)
 #endif
+#include "bilinear_qk32.h"
 
 namespace tri90 {
 constexpr int Q_SLOT = 32768, Q_NSLOT = 4, Q_STAGE = NCWG * 2 * 16384, Q_HEADS = 16;
@@ -785,9 +786,19 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
 
 // 100% 16-bit wide m64n128k16 + CLUSTER=2 TMA multicast weights (BM=128 per CTA, 256 rows/cluster -> half the WGMMA issues and L2 weight reads).
 // (BY: LF_Q16_BYTES's form, a kernel of its own: as a branch in this one it cost the other form 1.5 to 2% of Protenix-2's trunk)
+#if LF_BILINEAR_QK_D32 != 0
+inline LF_TLS bool QK32_WRITTEN = false;
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+template <int NB128, bool BY = false, bool QK32 = false>
+#else
 template <int NB128, bool BY = false>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant__ Q16Params p) {
 #if LF_TRI90
+#if LF_BILINEAR_QK_D32 == 0
+  constexpr bool QK32 = false;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX = smem;                                     // 64 KB: 4 slabs of [128 rows][64 ch] fp16 (16 KB/slab)
   uint8_t* sW = sX + W128_BM * CZ * 2;                    // 128 KB: 2 slots of [128 n][256 k] fp16 (64 KB/slot)
@@ -938,9 +949,13 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16W128K(const __grid_constant_
         const bool gateCol = 64 * b64 >= p.gate0, gate = p.qb && gateCol;      // (Protenix-2's gates have no bias)
 #if LF_Q16_BYTES
         const bool bytes = BY && (gateCol || 192 * b64 < p.gate0);
-        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? (bytes ? p.q8s : p.qs) : bytes ? 16.f : 1.f;
+        const float m = QK32
+            ? ((64 * b64 < 128) ? p.qs : (64 * b64 >= 256 && 64 * b64 < 512) ? p.vs : 1.f)
+            : (96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? (bytes ? p.q8s : p.qs) : bytes ? 16.f : 1.f);
 #else
-        const float m = 96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f;
+        const float m = QK32
+            ? ((64 * b64 < 128) ? p.qs : (64 * b64 >= 256 && 64 * b64 < 512) ? p.vs : 1.f)
+            : (96 * b64 >= p.gate0 && 64 * b64 < p.gate0 ? p.vs : 192 * b64 < p.gate0 ? p.qs : 1.f);
 #endif
         uint32_t hA[8], hB[8];
 #if LF_GIN256_F16_ALU
@@ -1104,11 +1119,27 @@ inline void bytesOrder(half* dst, const half* src, int NQ) {
 }
 #endif
 inline bool gridIn256F16(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
-                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs, float q8s = 0.f) {
+                         int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi, float vs, float qs, float q8s = 0.f
+#if LF_BILINEAR_QK_D32 != 0
+                         , bool qk32 = false
+#endif
+                         ) {
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;
+#if LF_BILINEAR_QK_D32 != 0
+  QK32_WRITTEN = false;
+  static LF_TLS std::map<const half*, half*> packed16_qk32;
+#endif
   static LF_TLS std::map<const half*, half*> packed16[2];
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { packed16[0].clear(); packed16[1].clear(); }); hooked = true; }
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      packed16[0].clear(); packed16[1].clear();
+#if LF_BILINEAR_QK_D32 != 0
+      packed16_qk32.clear();
+#endif
+    });
+    hooked = true;
+  }
   static const bool w128On = true;
   const bool useW128 = w128On && NQ == 1024 && smCount() >= 114 && (smCount() & 1) == 0 && whi >= rows;
 #if LF_Q16_BYTES
@@ -1116,6 +1147,50 @@ inline bool gridIn256F16(const float* pair, const float* lnScale, const float* l
   Q8_WRITTEN = bytes;
 #else
   constexpr bool bytes = false; (void)q8s;
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  if (qk32 && useW128 && !bytes && heads == 4) {
+    half*& w16q = packed16_qk32[Wq];
+    if (!w16q) {
+      const half* km = ptc::kMajor(Wq, CZ, NQ);
+      const half* kb = ptc::kMajor(Wb, CZ, 16);
+      const size_t e768 = (size_t)768 * CZ, eb = (size_t)16 * CZ;
+      w16q = wpool<half>(e768 + (size_t)128 * CZ);
+      for (int h = 0; h < 4; ++h) {
+        CK(cudaMemcpyAsync(w16q + (size_t)(h * 32) * CZ, km + (size_t)(h * 64) * CZ, (size_t)32 * CZ * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+        CK(cudaMemcpyAsync(w16q + (size_t)(128 + h * 32) * CZ, km + (size_t)(256 + h * 64) * CZ, (size_t)32 * CZ * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+      }
+      CK(cudaMemcpyAsync(w16q + (size_t)256 * CZ, km + (size_t)512 * CZ, (size_t)512 * CZ * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+      CK(cudaMemcpyAsync(w16q + e768, kb, eb * sizeof(half), cudaMemcpyDeviceToDevice, STREAM));
+      CK(cudaMemsetAsync(w16q + e768 + eb, 0, (size_t)112 * CZ * sizeof(half), STREAM));
+    }
+    using tc5a::map3;
+    Q16Params p{};
+    p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16q, {(uint64_t)CZ, (uint64_t)768 + 128, 1}, {(uint64_t)CZ * 2, (uint64_t)(768 + 128) * CZ * 2}, {64, 128u, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    const size_t wRows = whi < rows ? whi : rows;
+    p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)768, wRows, 1}, {(uint64_t)768 * 2, wRows * 768 * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
+    p.q0 = q0; p.rows = rows; p.wRows = wRows;
+    p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.gate0 = 512; p.vs = vs; p.qs = qs;
+    p.tiles = (int)((rows + W128_BM - 1) / W128_BM);
+    static LF_TLS bool attrW128Q = false;
+    if (!attrW128Q) {
+      smemAttrNamed((gin256F16W128K<6, false, true>), (size_t)W128_SMEM, "tri90::gin256F16W128K<6, qk32>");
+      CK(cudaFuncSetAttribute((gin256F16W128K<6, false, true>), cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      attrW128Q = true;
+    }
+    int g = std::min((p.tiles + 1) & ~1, smCount() & ~1);
+    if (g < 2) g = 2;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = (unsigned)g; cfg.blockDim = NTHR; cfg.dynamicSmemBytes = W128_SMEM; cfg.stream = STREAM;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr; cfg.numAttrs = 1;
+    CK(cudaLaunchKernelEx(&cfg, (gin256F16W128K<6, false, true>), p));
+    QK32_WRITTEN = true;
+    return true;
+  }
 #endif
   half*& w16 = packed16[bytes][Wq];
   if (!w16) {
@@ -1193,8 +1268,16 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
 }
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
-                      float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f) {
-  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f, q8s);
+                      float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f
+#if LF_BILINEAR_QK_D32 != 0
+                      , bool qk32 = false
+#endif
+                      ) {
+  if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f, q8s
+#if LF_BILINEAR_QK_D32 != 0
+                                           , qk32
+#endif
+                                           );
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
   static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);

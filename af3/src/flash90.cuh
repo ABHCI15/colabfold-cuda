@@ -18,11 +18,14 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
-inline LF_TLS bool SEER_JOINT_MODEL = false;
+inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
 #if LF_FL16_SEER_ADAPT != 0
 inline LF_TLS int SP_PASS = 0;
 inline LF_TLS int SP_NBLKS = 48;
-#endif  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+inline LF_TLS bool QK32_ATTN = false;
+#endif
 #ifndef LF_ROWCOL8
 #define LF_ROWCOL8 1
 #endif
@@ -214,6 +217,9 @@ inline void resetJobPvHacc() {
 #endif
 #if LF_FL_SP_SEER != 0
   SEER_READY = false;
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  QK32_ATTN = false;
 #endif
 }
 #endif
@@ -1748,6 +1754,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const bool seerReady = SEER_READY;
   SEER_READY = false;
 #endif
+#if LF_BILINEAR_QK_D32 != 0
+  const bool qk32Attn = QK32_ATTN;
+  QK32_ATTN = false;
+#endif
   using L = RBLay<R, NST, D, false, false, false, false>;
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "flash90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
@@ -2942,12 +2952,35 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
         if (LF_FL64_2X2 && !p.noGate && !qBias && posS == 4 * W && sms >= 114 && qt1 >= 3 && (int)r >= 4) {
           Params q = p;
+#if LF_BILINEAR_QK_D32 != 0
+          if (qk32Attn) {
+            const size_t rowS3 = (size_t)n * 3 * W;
+            q.mq  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS3, { (uint64_t)3 * W, (uint64_t)n, r },
+                            { (uint64_t)3 * W * 2, (uint64_t)rowS3 * 2 }, { 32, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_64B,
+                            CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS3, { (uint64_t)3 * W, (uint64_t)n, r },
+                            { (uint64_t)3 * W * 2, (uint64_t)rowS3 * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                            CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.mg  = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS3, { (uint64_t)3 * W, (uint64_t)n, r },
+                            { (uint64_t)3 * W * 2, (uint64_t)rowS3 * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
+                            CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.qk32 = true;
+          } else {
+            q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                           { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
+                           CU_TENSOR_MAP_L2_PROMOTION_NONE);
+            q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
+                           { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
+                           CU_TENSOR_MAP_L2_PROMOTION_NONE);
+          }
+#else
           q.mq = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
                          { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_128B,
                          CU_TENSOR_MAP_L2_PROMOTION_NONE);
           q.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + at * rowS, { (uint64_t)4 * W, (uint64_t)n, r },
                          { (uint64_t)4 * W * 2, (uint64_t)rowS * 2 }, { 64, 64, 2 }, CU_TENSOR_MAP_SWIZZLE_NONE,
                          CU_TENSOR_MAP_L2_PROMOTION_NONE);
+#endif
           q.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                          { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                          n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
@@ -2960,8 +2993,15 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
           if (haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
               rowS == (size_t)n * 4 * W &&
+#if LF_BILINEAR_QK_D32 != 0
+              seer::launchD64MeanSelector(qkvg + at * (q.qk32 ? (size_t)n * 3 * W : rowS), bias, n, (int)r, GATE_OUT.row0 + (int)at,
+                                          stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM,
+                                          LF_FL64_SEER_MIN_N, LF_FL64_SEER_K, q.qk32)
+#else
               seer::launchD64MeanSelector(qkvg + at * rowS, bias, n, (int)r, GATE_OUT.row0 + (int)at,
-                                          stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM)) {
+                                          stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM)
+#endif
+              ) {
             q.spBuf = seer::metaDevD64().spBuf64;
             q.spPrebuilt = true;
           }
@@ -3190,6 +3230,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
 inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
   const bool qBytes = Q_BYTES; Q_BYTES = false;
+#if LF_BILINEAR_QK_D32 != 0
+  QK32_ATTN = false;
+#endif
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (stride % 8 || rows > (size_t)1 << 20) { fprintf(stderr, "flash90: gated 4 x 4: bias stride %d, %zu rows\n", stride, rows); lfExit(1); }
   GATE_OUT.att = true;
@@ -3266,6 +3309,10 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
   GATE_OUT.att = true;
   const float* vCorr = V_CORR;
   V_CORR = nullptr;
+#if LF_BILINEAR_QK_D32 != 0
+  const bool qk32Attn = QK32_ATTN;
+  QK32_ATTN = false;
+#endif
   const size_t W = (size_t)heads * D;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool rb = true;
@@ -3485,6 +3532,9 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           p.spBuf = seer::metaDevD64().spBuf64;
           p.spPrebuilt = true;
         }
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+        p.qk32 = qk32Attn;
 #endif
         launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;

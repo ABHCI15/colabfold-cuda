@@ -123,27 +123,35 @@ FL90_DEVI void loadBias(uint32_t b0, int t, int n, int tig, uint32_t (&B)[16]) {
     }
   }
 }
-template <bool F8, int N>
-FL90_DEVI void issueQK(uint32_t qA, uint32_t kA, uint32_t (&S)[16]) {      // S += Q K^T, 64 channels in two steps of e4m3, four of f16
+template <bool F8, int N, bool QK32 = false>
+FL90_DEVI void issueQK(uint32_t qA, uint32_t kA, uint32_t (&S)[16]) {      // S += Q K^T, 64 channels (or 32 when QK32)
   fenceR(S); wgFence();
   if constexpr (!F8) {
     const uint64_t q0 = desc128(qA), k0 = desc128(kA);
+    constexpr int NC = QK32 ? 2 : 4;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
+    for (int c = 0; c < NC; ++c) {
       const uint64_t q = q0 + 2ull * c, k = k0 + 2ull * c;
-      if constexpr (N == 16) mmaSTail_SS(S, q, k);
-      else if constexpr (N == 32) mmaSHalf_SS(S, q, k);
-      else if constexpr (N == 48) mmaS48_SS(S, q, k);
-      else mmaS_SS(S, q, k);
+      if constexpr (N == 16) { mmaSTail_SS(S, q, k); }
+      else if constexpr (N == 32) { mmaSHalf_SS(S, q, k); }
+      else if constexpr (N == 48) { mmaS48_SS(S, q, k); }
+      else { mmaS_SS(S, q, k); }
     }
     wgCommit();
     return;
   }
   const uint64_t q0 = desc64(qA), k0 = desc64(kA);
-  if constexpr (N == 16)      { mmaS8Tail_SS(S, q0, k0); mmaS8Tail_SS(S, q0 + 2ull, k0 + 2ull); }
-  else if constexpr (N == 32) { mmaS8Half_SS(S, q0, k0); mmaS8Half_SS(S, q0 + 2ull, k0 + 2ull); }
-  else if constexpr (N == 48) { mmaS8_48_SS(S, q0, k0);  mmaS8_48_SS(S, q0 + 2ull, k0 + 2ull); }
-  else                        { mmaS8_SS(S, q0, k0);     mmaS8_SS(S, q0 + 2ull, k0 + 2ull); }
+  if constexpr (QK32) {
+    if constexpr (N == 16)      { mmaS8Tail_SS(S, q0, k0); }
+    else if constexpr (N == 32) { mmaS8Half_SS(S, q0, k0); }
+    else if constexpr (N == 48) { mmaS8_48_SS(S, q0, k0); }
+    else                        { mmaS8_SS(S, q0, k0); }
+  } else {
+    if constexpr (N == 16)      { mmaS8Tail_SS(S, q0, k0); mmaS8Tail_SS(S, q0 + 2ull, k0 + 2ull); }
+    else if constexpr (N == 32) { mmaS8Half_SS(S, q0, k0); mmaS8Half_SS(S, q0 + 2ull, k0 + 2ull); }
+    else if constexpr (N == 48) { mmaS8_48_SS(S, q0, k0);  mmaS8_48_SS(S, q0 + 2ull, k0 + 2ull); }
+    else                        { mmaS8_SS(S, q0, k0);     mmaS8_SS(S, q0 + 2ull, k0 + 2ull); }
+  }
   wgCommit();
 }
 // softmaxPV8_4x4's folded exponentials and running peak (flash90_4x4_tu.cu), over the wider product
@@ -335,9 +343,16 @@ __host__ __device__ inline Items itemsOf(int n, int rows, int heads, bool pair) 
   return it;
 }
 
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false, bool QK32 = false>
+#else
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
+#endif
 __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
+#if LF_BILINEAR_QK_D32 == 0
+  constexpr bool QK32 = false;
+#endif
   using L = Lay<F8, PAIR, SPARSE>;
   constexpr int NST = L::NST, QS = L::QS, KROW = L::KROW, KV_B = L::KV_B, Q_TILE = L::Q_TILE, Q_SLOT = L::Q_SLOT;
   constexpr int KV0 = L::KV0, KV1 = L::KV1, STG = L::STG, O_Q = L::O_Q, O_BARS = L::O_BARS;
@@ -507,7 +522,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
       if constexpr (F8) softmaxPV<N, FIRST>(carry, a0, th0, bf0, ovf, 1u, desc64_1024(vA + so));
       else softmaxPV16<N, FIRST>(carry, a0, th0, bf0, ovf, 1u, descV16(vA + so, onesA));
       loadBias<N, CLAST>(bA + so, t, n, tig, next);
-      issueQK<F8, N>(qA + (uint32_t)KROW, kA + so + KROW, next);
+      issueQK<F8, N, QK32>(qA + (uint32_t)KROW, kA + so + KROW, next);
       wgWait0(); fenceR(next); a0.fence();
       if constexpr (!MORE) { __syncwarp(); if (lane == 0) barArrive(qEmpty + qs); }
       if constexpr (F8) softmaxPV<N, FIRST>(next, a1, th1, bf1, ovf, 4u, desc64_1024(vA + so) + (512ull >> 4));
@@ -517,7 +532,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         barWait(full + ns, nph);
         const uint32_t no = (uint32_t)ns * STG;
         loadBias<NW, decltype(nwLastTag)::value>(bA + no, t + 1, n, tig, carry);
-        issueQK<F8, NW>(qA, kA + no, carry);
+        issueQK<F8, NW, QK32>(qA, kA + no, carry);
         asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
         a1.fence();
         readsDone(); if (lane == 0) barArrive(empty + s);
@@ -532,7 +547,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     using I64 = std::integral_constant<int, 64>; using IL = std::integral_constant<int, LAST>;
     barWait(full + s, ph);
     loadBias<64, false>(bA + (uint32_t)s * STG, 0, n, tig, carry);
-    issueQK<F8, 64>(qA, kA + (uint32_t)s * STG, carry);
+    issueQK<F8, 64, QK32>(qA, kA + (uint32_t)s * STG, carry);
     wgWait0(); fenceR(carry);
     step(0, T{}, I64{}, F{}, T{}, I64{}, F{});
 #pragma unroll 1
@@ -549,9 +564,15 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
 #endif
 }
 
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false, bool QK32 = false>
+static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE, QK32>;
+#else
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
 static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE>;
+#endif
   constexpr size_t SM = Lay<F8, PAIR, SPARSE>::BYTES;
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64v8: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
@@ -575,10 +596,16 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
   if constexpr (F8) {
     if (p.spPrebuilt && p.spBuf) {
+#if LF_BILINEAR_QK_D32 != 0
+      if (p.qk32) { launchOne<true, LAST, PAIR, true, true>(p, sms, stream, usePdl); return; }
+#endif
       launchOne<true, LAST, PAIR, true>(p, sms, stream, usePdl);
       return;
     }
   }
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  if (p.qk32) { launchOne<F8, LAST, PAIR, false, true>(p, sms, stream, usePdl); return; }
 #endif
   launchOne<F8, LAST, PAIR, false>(p, sms, stream, usePdl);
 }

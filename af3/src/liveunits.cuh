@@ -19,6 +19,7 @@
 //
 // Compile-time: build.sh --define=LF_LIVE_UNITS=0 keeps every unit (the control build).
 #pragma once
+#include "bilinear_qk32.h"
 #include "liveplanes.cuh"
 #ifndef LF_LIVE_UNITS
 #define LF_LIVE_UNITS 1
@@ -315,4 +316,234 @@ inline void orderPlanes(int seg, bool f32) {
   (void)seg;
 #endif
 }
+
+// STATIC BILINEAR QK RANK-32 + OFFLINE H_32 (Chai-1 D=64 -> D_qk=32, --approx=2):
+// For trunk PairAttn layers with C=256, heads=4, D=64, computes the input-metric-weighted
+// bilinear SVD of diag(w) W_{Q,h}^T W_{K,h} diag(w) where w_c = sqrt(gamma_c^2 + beta_c^2).
+// When all 4 heads retain >= LF_BILINEAR_QK_D32_MIN_E (default 0.95) of Frobenius energy in
+// rank 32, replaces (W_{Q,h}, W_{K,h}) with balanced, Walsh-Hadamard (H_32) rotated rank-32
+// factors zero-padded in dims 32..63 so Q*K^T is unchanged up to the dropped tail.
+
+#if LF_BILINEAR_QK_D32 != 0
+inline LF_TLS std::set<std::string> BILINEAR_QK_D32;
+inline bool isQk32Layer(const std::string& pre) { return BILINEAR_QK_D32.count(pre) != 0; }
+
+inline void factorBilinearQkD32(int seg, bool f32) {
+  BILINEAR_QK_D32.clear();
+  if (f32 || !approxAllowed(2) || !M.flag("trunk.dialect.chaiAtomStack")) return;
+  auto entry = [&](const std::string& k) -> const Entry* {
+    auto it = M.index.find(k);
+    return it != M.index.end() && it->second.seg == seg && it->second.kind == 't' &&
+           it->second.devOffset != Model::DROPPED ? &it->second : nullptr;
+  };
+  const std::string sfx = ".qProjection";
+  std::vector<std::string> layers;
+  for (const auto& [name, e0] : M.index) {
+    if (name.size() <= sfx.size() || name.compare(name.size() - sfx.size(), sfx.size(), sfx) != 0) continue;
+    const std::string pre = name.substr(0, name.size() - sfx.size());
+    if (pre.rfind("trunk.pairformerBlocks.", 0) != 0) continue;
+    const bool isPA = (pre.size() > 15 && pre.compare(pre.size() - 15, 15, ".pairAttention1") == 0) ||
+                      (pre.size() > 15 && pre.compare(pre.size() - 15, 15, ".pairAttention2") == 0);
+    if (!isPA) continue;
+    if (!M.has(pre + ".heads") || (int)M.meta(pre + ".heads") != 4) continue;
+    if (!M.has(pre + ".dimension") || (int)M.meta(pre + ".dimension") != 64) continue;
+    if (entry(pre + ".qProjectionBias") || entry(pre + ".kProjectionBias")) continue;
+    const Entry *eg = entry(pre + ".actNormScale"), *eb = entry(pre + ".actNormOffset"),
+                *eq = entry(pre + ".qProjection"), *ek = entry(pre + ".kProjection");
+    if (!eg || eg->length != 256 || !eb || eb->length != 256 ||
+        !eq || eq->length != 256 * 256 || !ek || ek->length != 256 * 256) continue;
+    layers.push_back(pre);
+  }
+  if (layers.empty()) return;
+  std::sort(layers.begin(), layers.end());
+
+  const size_t nL = layers.size();
+  std::vector<float> hG(nL * 256), hB(nL * 256), hQ(nL * 256 * 256), hK(nL * 256 * 256);
+  for (size_t li = 0; li < nL; ++li) {
+    const std::string& pre = layers[li];
+    CK(cudaMemcpyAsync(hG.data() + li * 256, M.dev(pre + ".actNormScale"), 256 * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hB.data() + li * 256, M.dev(pre + ".actNormOffset"), 256 * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hQ.data() + li * 65536, M.dev(pre + ".qProjection"), 65536 * 4, cudaMemcpyDeviceToHost, STREAM));
+    CK(cudaMemcpyAsync(hK.data() + li * 65536, M.dev(pre + ".kProjection"), 65536 * 4, cudaMemcpyDeviceToHost, STREAM));
+  }
+  CK(cudaStreamSynchronize(STREAM));
+
+  auto qr256x64 = [](const double* A, double* Q, double* R) {
+    for (int i = 0; i < 64 * 64; ++i) R[i] = 0.0;
+    for (int i = 0; i < 256 * 64; ++i) Q[i] = A[i];
+    for (int j = 0; j < 64; ++j) {
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < j; ++i) {
+          double dot = 0.0;
+          for (int r = 0; r < 256; ++r) dot += Q[r * 64 + i] * Q[r * 64 + j];
+          R[i * 64 + j] += dot;
+          for (int r = 0; r < 256; ++r) Q[r * 64 + j] -= dot * Q[r * 64 + i];
+        }
+      }
+      double nrm = 0.0;
+      for (int r = 0; r < 256; ++r) nrm += Q[r * 64 + j] * Q[r * 64 + j];
+      nrm = std::sqrt(nrm);
+      R[j * 64 + j] = nrm;
+      if (nrm > 1e-30) {
+        const double inv = 1.0 / nrm;
+        for (int r = 0; r < 256; ++r) Q[r * 64 + j] *= inv;
+      } else {
+        for (int r = 0; r < 256; ++r) Q[r * 64 + j] = 0.0;
+      }
+    }
+  };
+  auto svd64 = [](double* A, double* V, double* S) {
+    for (int i = 0; i < 64 * 64; ++i) V[i] = 0.0;
+    for (int i = 0; i < 64; ++i) V[i * 64 + i] = 1.0;
+    for (int sweep = 0; sweep < 15; ++sweep) {
+      bool changed = false;
+      for (int p = 0; p < 64; ++p) {
+        for (int q = p + 1; q < 64; ++q) {
+          double a = 0.0, b = 0.0, c = 0.0;
+          for (int r = 0; r < 64; ++r) {
+            const double xp = A[r * 64 + p], xq = A[r * 64 + q];
+            a += xp * xp; b += xq * xq; c += xp * xq;
+          }
+          if (std::fabs(c) <= 1e-15 * std::sqrt(a * b + 1e-300)) continue;
+          changed = true;
+          const double tau = (b - a) / (2.0 * c);
+          const double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
+          const double cs = 1.0 / std::sqrt(1.0 + t * t), sn = t * cs;
+          for (int r = 0; r < 64; ++r) {
+            const double xp = A[r * 64 + p], xq = A[r * 64 + q];
+            A[r * 64 + p] = cs * xp - sn * xq; A[r * 64 + q] = sn * xp + cs * xq;
+          }
+          for (int r = 0; r < 64; ++r) {
+            const double vp = V[r * 64 + p], vq = V[r * 64 + q];
+            V[r * 64 + p] = cs * vp - sn * vq; V[r * 64 + q] = sn * vp + cs * vq;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+    for (int j = 0; j < 64; ++j) {
+      double nrm = 0.0;
+      for (int r = 0; r < 64; ++r) nrm += A[r * 64 + j] * A[r * 64 + j];
+      S[j] = std::sqrt(nrm);
+      const double inv = S[j] > 1e-30 ? 1.0 / S[j] : 0.0;
+      for (int r = 0; r < 64; ++r) A[r * 64 + j] *= inv;
+    }
+  };
+
+  double H32[32][32];
+  for (int i = 0; i < 32; ++i)
+    for (int j = 0; j < 32; ++j)
+      H32[i][j] = (__builtin_popcount(i & j) & 1) ? (-1.0 / std::sqrt(32.0)) : (1.0 / std::sqrt(32.0));
+
+  struct HeadSVD {
+    std::vector<double> Qq, Qk, U, V, S;
+    int ord[64];
+    HeadSVD() : Qq(256 * 64), Qk(256 * 64), U(64 * 64), V(64 * 64), S(64) {}
+  };
+  HeadSVD hs[4];
+  std::vector<double> A(256 * 64), B(256 * 64), Rq(64 * 64), Rk(64 * 64);
+  std::vector<double> Wq2(32 * 256), Wk2(32 * 256);
+  std::vector<float> qNew(65536), kNew(65536);
+  double w[256];
+
+  for (size_t li = 0; li < nL; ++li) {
+    const float* g = hG.data() + li * 256;
+    const float* b = hB.data() + li * 256;
+    float* Wq = hQ.data() + li * 65536;
+    float* Wk = hK.data() + li * 65536;
+    double wMax = 0.0;
+    for (int c = 0; c < 256; ++c) {
+      w[c] = std::sqrt((double)g[c] * (double)g[c] + (double)b[c] * (double)b[c]);
+      if (w[c] > wMax) wMax = w[c];
+    }
+    if (wMax <= 0.0) continue;
+    for (int c = 0; c < 256; ++c) if (w[c] < 1e-6 * wMax) w[c] = 0.0;
+
+    double minE = 1.0;
+    for (int h = 0; h < 4; ++h) {
+      for (int c = 0; c < 256; ++c) {
+        const double wc = w[c];
+        for (int d = 0; d < 64; ++d) {
+          A[c * 64 + d] = wc * (double)Wq[(h * 64 + d) * 256 + c];
+          B[c * 64 + d] = wc * (double)Wk[(h * 64 + d) * 256 + c];
+        }
+      }
+      qr256x64(A.data(), hs[h].Qq.data(), Rq.data());
+      qr256x64(B.data(), hs[h].Qk.data(), Rk.data());
+      for (int i = 0; i < 64; ++i) {
+        for (int j = 0; j < 64; ++j) {
+          double acc = 0.0;
+          for (int d = 0; d < 64; ++d) acc += Rq[i * 64 + d] * Rk[j * 64 + d];
+          hs[h].U[i * 64 + j] = acc;
+        }
+      }
+      svd64(hs[h].U.data(), hs[h].V.data(), hs[h].S.data());
+      for (int i = 0; i < 64; ++i) hs[h].ord[i] = i;
+      std::sort(hs[h].ord, hs[h].ord + 64, [&](int x, int y) { return hs[h].S[x] > hs[h].S[y]; });
+      double tot = 0.0, top32 = 0.0;
+      for (int i = 0; i < 64; ++i) {
+        const double s2 = hs[h].S[hs[h].ord[i]] * hs[h].S[hs[h].ord[i]];
+        tot += s2;
+        if (i < 32) top32 += s2;
+      }
+      const double eh = tot > 0.0 ? top32 / tot : 1.0;
+      if (eh < minE) minE = eh;
+    }
+    if (minE < LF_BILINEAR_QK_D32_MIN_E) continue;
+
+    bool fp16Ok = true;
+    std::fill(qNew.begin(), qNew.end(), 0.0f);
+    std::fill(kNew.begin(), kNew.end(), 0.0f);
+    for (int h = 0; h < 4 && fp16Ok; ++h) {
+      std::fill(Wq2.begin(), Wq2.end(), 0.0);
+      std::fill(Wk2.begin(), Wk2.end(), 0.0);
+      const double s0 = hs[h].S[hs[h].ord[0]];
+      for (int m = 0; m < 32; ++m) {
+        const int idx = hs[h].ord[m];
+        if (hs[h].S[idx] <= 1e-12 * s0) continue;
+        const double sm = std::sqrt(hs[h].S[idx]);
+        for (int c = 0; c < 256; ++c) {
+          if (w[c] == 0.0) continue;
+          double u = 0.0, v = 0.0;
+          for (int p = 0; p < 64; ++p) {
+            u += hs[h].Qq[c * 64 + p] * hs[h].U[p * 64 + idx];
+            v += hs[h].Qk[c * 64 + p] * hs[h].V[p * 64 + idx];
+          }
+          const double invW = sm / w[c];
+          u *= invW; v *= invW;
+          for (int r = 0; r < 32; ++r) {
+            Wq2[r * 256 + c] += H32[r][m] * u;
+            Wk2[r * 256 + c] += H32[r][m] * v;
+          }
+        }
+      }
+      for (int d = 0; d < 32 && fp16Ok; ++d) {
+        for (int c = 0; c < 256; ++c) {
+          const float qf = (float)Wq2[d * 256 + c];
+          const float kf = (float)Wk2[d * 256 + c];
+          if (!std::isfinite(qf) || std::fabs(qf) > 65504.f ||
+              !std::isfinite(kf) || std::fabs(kf) > 65504.f) {
+            fp16Ok = false;
+            break;
+          }
+          qNew[(h * 64 + d) * 256 + c] = qf;
+          kNew[(h * 64 + d) * 256 + c] = kf;
+        }
+      }
+    }
+    if (!fp16Ok) continue;
+    std::copy(qNew.begin(), qNew.end(), Wq);
+    std::copy(kNew.begin(), kNew.end(), Wk);
+    const std::string& pre = layers[li];
+    CK(cudaMemcpyAsync(const_cast<float*>(M.dev(pre + ".qProjection")), Wq, 65536 * 4, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(const_cast<float*>(M.dev(pre + ".kProjection")), Wk, 65536 * 4, cudaMemcpyHostToDevice, STREAM));
+    BILINEAR_QK_D32.insert(pre);
+  }
+  if (!BILINEAR_QK_D32.empty()) CK(cudaStreamSynchronize(STREAM));
+#ifdef LF_LIVE_UNITS_LOG
+  fprintf(stderr, "bilinear-qk-d32: %zu of %zu layers factored (minE>=%.2f)\n",
+          BILINEAR_QK_D32.size(), nL, (double)LF_BILINEAR_QK_D32_MIN_E);
+#endif
+}
+#endif
 }  // namespace live

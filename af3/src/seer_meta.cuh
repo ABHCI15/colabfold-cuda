@@ -9,6 +9,7 @@
 //                    with per-rg4 uncertain-row dense fallback (LF_FL_SP_SEER_FB_TAU=12 log2 units).
 #pragma once
 #include "seer16_adapt.h"
+#include "bilinear_qk32.h"
 
 #ifndef LF_FL_SP_SEER
 #define LF_FL_SP_SEER 1
@@ -563,7 +564,11 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 #if LF_FL64_SEER != 0
 void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                              int stride, int heads, int topK, uint64_t chainFloor,
-                             bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+                             bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream
+#if LF_BILINEAR_QK_D32 != 0
+                             , bool qk32 = false
+#endif
+                             );
 #endif
 #if LF_FL64_SEER8 != 0
 void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
@@ -789,7 +794,11 @@ inline MetaBufD64& metaDevD64() {
 #if LF_FL64_SEER != 0
 inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                   int stride, int heads, bool f8, float qScale, cudaStream_t stream,
-                                  int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
+                                  int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K
+#if LF_BILINEAR_QK_D32 != 0
+                                  , bool qk32 = false
+#endif
+                                  ) {
   auto& m = metaDevD64();
   if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
   const int rg4 = (rows + 3) / 4;
@@ -798,7 +807,11 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
       n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
   if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
   launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
-                          f8, qScale, m.bMax, m.spBuf64, stream);
+                          f8, qScale, m.bMax, m.spBuf64, stream
+#if LF_BILINEAR_QK_D32 != 0
+                          , qk32
+#endif
+                          );
   m.biasReady = m.used = true;
   return true;
 }
