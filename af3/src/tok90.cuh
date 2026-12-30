@@ -872,7 +872,8 @@ inline bool g8Takes(int n, int samples, int heads) {
   const bool qtGen3q = genB8G8 && (QT == 17 || QT == 18 || QT == 20 || QT == 21 || QT >= 23);
   const bool qt5s3q = (QT == 22 || QT == 16) || (tok5s3q800Env() > 0 && QT == 13) || qtGenW4 || qtGen3q;
   const bool useW4 = (tok5s3qW4Env() > 0 && (QT == 16 || (tok5s3q800Env() > 0 && QT == 13))) || qtGenW4;
-  if (tok5s3qEnv() > 0 && qt5s3q && sms >= 128 && !(!useW4 && last > 16 && last <= 32)) return true;
+  static const bool tokG8Lw32 = !(getenv("AF3_TOK_G8_LW32") && !atoi(getenv("AF3_TOK_G8_LW32")));
+  if (tok5s3qEnv() > 0 && qt5s3q && sms >= 128 && ((tokG8Lw32 && tok5s3qLw32Env() && tokB8Takes(n, heads)) || !(!useW4 && last > 16 && last <= 32))) return true;
   return false;
 #endif
 }

@@ -1203,7 +1203,8 @@ inline int trianglePlaneM(int n) {
   int np8 = (n + 15) / 16 * 16;
   {
     static const bool lp32 = !(getenv("AF3_LP32") && !atoi(getenv("AF3_LP32")));
-    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+    // (1,200: GENIE #1663, H100 SXM 8a2 dense -31.5 ms / -0.75% 6/6, --spatt -30.4 ms 4/4, bit-exact: 1,216 plane vs 1,200 in 1,280)
+    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008, 1200 };
     if (lp32 && fp8TriHopper())
       for (int v : faster32) if (v == np8) { np8 += 16; break; }
   }
