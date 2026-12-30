@@ -15,7 +15,7 @@
 // Eliminates the intermediate bf16 pair write+read (2 GB/block at L=1400) and Col goutw90K launches;
 // matches goutw90K + transIn90SRK bit-for-bit.
 #ifndef LF_PAIR_GOUT_TRANS_256
-#define LF_PAIR_GOUT_TRANS_256 0
+#define LF_PAIR_GOUT_TRANS_256 1
 #endif
 #include "triin90.cuh"
 #include "trioutin16.h"
