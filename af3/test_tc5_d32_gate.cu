@@ -6,6 +6,7 @@
 //   1. Forced BF16 kernel split parity for strided trOut=1 (720+8 at n=728, H=8).
 //   2. Gate + A16 fallback, FP16/BF16 orientation and sampled error at 8, 31, 32, 33 and 65 rows.
 //   3. Interleaved median timings for flashGrid2R(A16) vs flashTc32F16R3K across n in [192, 512], H in {4, 8, 10, 12}.
+#include "bench_timing.h"
 #include "src/common.cuh"
 #include "src/flash.cuh"
 #include "src/tc5attn2host.cuh"
@@ -251,9 +252,10 @@ int main() {
             float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); (doTc ? tTc : tFg).push_back(ms);
           }
         }
-        std::sort(tFg.begin(), tFg.end()); std::sort(tTc.begin(), tTc.end());
+        const double fgMs = bench::medianTime(tFg);
+        const double tcMs = bench::medianTime(tTc);
         std::printf("%-4d | %5d | %5d | %10.4f | %10.4f | %7.3fx | %10.3e | %10.3e\n",
-                    heads, n, trOut, tFg[reps / 2], tTc[reps / 2], tFg[reps / 2] / tTc[reps / 2], rmsFg, rmsTc);
+                    heads, n, trOut, fgMs, tcMs, fgMs / tcMs, rmsFg, rmsTc);
       }
       CK(cudaFree(qkvg)); CK(cudaFree(bias)); CK(cudaFree(oFg)); CK(cudaFree(oTc));
     }
