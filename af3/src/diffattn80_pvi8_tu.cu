@@ -720,8 +720,17 @@ bool ready(int cc) {
   std::lock_guard<std::mutex> lk(gReadyMu);
   const int cur2 = gReady[dev].load(std::memory_order_acquire);
   if (cur2 != 0) return cur2 > 0;
-  cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, diffAttnPvI8K) != cudaSuccess ||
+  auto okKernel = [](const void* fn) -> bool {
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) return false;
+    const bool archOk = (attr.binaryVersion >= 80 && attr.binaryVersion < 90) ||
+                        (attr.ptxVersion >= 80 && attr.ptxVersion < 90);
+    return archOk && attr.numRegs > 4;
+  };
+  if (!okKernel(reinterpret_cast<const void*>(diffAttnPvI8K)) ||
+      !okKernel(reinterpret_cast<const void*>(quantBiasPerm16K)) ||
+      !okKernel(reinterpret_cast<const void*>(statsDiffVK)) ||
+      !okKernel(reinterpret_cast<const void*>(packDiffVK)) ||
       cudaFuncSetAttribute(diffAttnPvI8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_PVI8) != cudaSuccess) {
     cudaGetLastError();
     gReady[dev].store(-1, std::memory_order_release);
@@ -744,6 +753,8 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
          int n, int heads, int rows, float scale,
          unsigned* ovf, cudaStream_t stream) {
   if (!qkvg || !biasI8Block || !out || !ws || !ovf || n <= 0 || heads <= 0 || rows <= 0 || rows > 65535) return false;
+  if (biasStride8 < n || (biasStride8 & 15) != 0) return false;
+  if ((((uintptr_t)qkvg | (uintptr_t)biasI8Block | (uintptr_t)out | (uintptr_t)ws) & 15u) != 0u) return false;
   const int nq = (n + BQ - 1) / BQ;
   if ((size_t)nq * (size_t)heads > 65535u) return false;
   const int np = nPad64(n);
