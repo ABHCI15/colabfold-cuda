@@ -559,6 +559,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) triwa::prepareModel();
 #endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) tri8_sm89::prepareModel();
+#endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) trans_wide_ada::prepareModel();
 #endif
@@ -595,12 +598,12 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
     CK(cudaStreamSynchronize(STREAM));
 #endif
     uint64_t used = 0;
     CK(cudaMemPoolGetAttribute(heldPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+#if LF_TRANS_WIDE_ADA || LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
     used = used > MODEL_SLAB_HELD_BYTES ? used - MODEL_SLAB_HELD_BYTES : 0;
 #endif
     return used;
@@ -639,6 +642,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) triwa::prepareModel();
+#endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+    if (fast) tri8_sm89::prepareModel();
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) trans_wide_ada::prepareModel();
@@ -731,6 +737,9 @@ static int foldMain(int argc, char** argv) {
   if (fast) {
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     triwa::prepareModel();
+#endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+    tri8_sm89::prepareModel();
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
