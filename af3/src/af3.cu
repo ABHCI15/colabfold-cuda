@@ -1715,6 +1715,24 @@ static int foldMain(int argc, char** argv) {
         if (trimul_pure32_i8::foldOn) { (void)scratch<unsigned char>(trimul_pure32_i8::workKey, need); (void)fl90::pvOvfDev(); }
       }
 #endif
+#if LF_TRI_QUAD
+      {
+        const int npFold = (t.n + 15) / 16 * 16;
+        const size_t need = triquad::scratchBytes(npFold, t.n, t.C);
+        bool wantQuad = approxAllowed(2) && fast && !sharded(t) && lastPass > 0 &&
+            !shortPair((size_t)t.n * t.n, t.C) &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            triquad::eligible(ccOf(), t.n, npFold, (size_t)npFold * npFold, t.C) &&
+            need <= cardBytes() / LF_TRI_QUAD_MEM_DIV &&
+            triquad::ready();
+        if (wantQuad) {
+          unsigned char* tqBuf = scratch<unsigned char>(triquad::workKey, need, false);
+          if (tqBuf) (void)fl90::pvOvfDev();
+          else wantQuad = false;
+        }
+        triquad::beginFold(t.n, npFold, t.C, wantQuad);
+      }
+#endif
     };
     if (loadEmbeddings) {
       trunkRoom();
@@ -2044,6 +2062,9 @@ static int foldMain(int argc, char** argv) {
       }
     }
 #endif
+#if LF_TRI_QUAD
+    struct TriQuadGuard { ~TriQuadGuard() { triquad::endFold(); } } triQuadGuard;
+#endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -2116,6 +2137,13 @@ static int foldMain(int argc, char** argv) {
         }
       }
 #endif
+#if LF_TRI_QUAD
+      if (triquad::ST.foldOn) {
+        // Keep lastPass 100% dense: split graph before lastPass.
+        if (pass == lastPass && trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        triquad::beginPass(pass, lastPass);
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -2143,6 +2171,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SEER_SM89
           (seerSm89Job && !trunkGraph && pass == lastPass) ||
+#endif
+#if LF_TRI_QUAD
+          (triquad::ST.foldOn && !trunkGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
           (seerJob && !trunkGraph && pass == lastPass) ||
@@ -2214,6 +2245,13 @@ static int foldMain(int argc, char** argv) {
       SCRATCH_ASKED.erase(trimul_pure32_i8::workKey);
       if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ trimul_pure32_i8::workKey });
     }
+#endif
+#if LF_TRI_QUAD
+    if (triquad::ST.foldOn) {
+      SCRATCH_ASKED.erase(triquad::workKey);
+      if ((size_t)t.S * t.n <= pairs) releaseScratchStream({ triquad::workKey });
+    }
+    triquad::endFold();
 #endif
 #if LF_TRI_CHROUTE_Q4
     if (LEVERS.erase(trimul_chroute_q4::workKey)) {
