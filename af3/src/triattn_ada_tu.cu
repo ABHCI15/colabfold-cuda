@@ -7,6 +7,8 @@
 #if LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
 #include <cuda_fp8.h>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 
 namespace ada {
@@ -1208,6 +1210,24 @@ void launchPackQkvE4(int C, const half* Wqkvg, uint8_t* W8,
       Wqkvg, W8, C, 1.f / inv0, 1.f / inv1, 1.f / inv2);
 }
 
+template <class K>
+static inline void setSmemForDevice(K kernel, int& cachedDev, size_t bytes, const char* name) {
+  int dev = 0;
+  cudaError_t e = cudaGetDevice(&dev);
+  if (e != cudaSuccess) {
+    std::fprintf(stderr, "%s: cudaGetDevice failed: %s\n", name, cudaGetErrorString(e));
+    std::exit(1);
+  }
+  if (cachedDev != dev) {
+    e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes);
+    if (e != cudaSuccess) {
+      std::fprintf(stderr, "%s: cudaFuncSetAttribute(%zu) failed: %s\n", name, bytes, cudaGetErrorString(e));
+      std::exit(1);
+    }
+    cachedDev = dev;
+  }
+}
+
 void launchGridInWide8H16(int C,
                           const float* pair, const float* lnScale, const float* lnOffset,
                           const uint8_t* W8, const half* Wq, float inv0, float inv1, float inv2,
@@ -1222,11 +1242,8 @@ void launchGridInWide8H16(int C,
     constexpr int CC = decltype(cTag)::value;
     constexpr int WW = decltype(wTag)::value;
     constexpr size_t sm = gridInWide8H16Smem<CC, WW>();
-    static thread_local bool attr = false;
-    if (!attr) {
-      cudaFuncSetAttribute(gridInWide8H16AdaK<CC, WW, __nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-      attr = true;
-    }
+    static thread_local int attrDev = -1;
+    setSmemForDevice(gridInWide8H16AdaK<CC, WW, __nv_bfloat16>, attrDev, sm, "gridInWide8H16AdaK");
     const unsigned grid = (totalTiles + (unsigned)WW - 1u) / (unsigned)WW;
     gridInWide8H16AdaK<CC, WW, __nv_bfloat16><<<grid, WW * 32, sm, stream>>>(
         pair, lnScale, lnOffset, W8, Wq, inv0, inv1, inv2, Wb, qb,
@@ -1252,11 +1269,8 @@ void launchGridInWide16Ada(bool qkvF32, int C,
     constexpr int WW = decltype(wTag)::value;
     constexpr bool F32 = decltype(f32Tag)::value;
     constexpr size_t sm = gridInWide16AdaSmem<CC, WW>();
-    static thread_local bool attr = false;
-    if (!attr) {
-      cudaFuncSetAttribute(gridInWide16AdaK<CC, WW, __nv_bfloat16, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-      attr = true;
-    }
+    static thread_local int attrDev = -1;
+    setSmemForDevice(gridInWide16AdaK<CC, WW, __nv_bfloat16, F32>, attrDev, sm, "gridInWide16AdaK");
     const unsigned grid = (totalTiles + (unsigned)WW - 1u) / (unsigned)WW;
     gridInWide16AdaK<CC, WW, __nv_bfloat16, F32><<<grid, WW * 32, sm, stream>>>(
         pair, lnScale, lnOffset, Wq, Wb, qb,
@@ -1290,11 +1304,8 @@ void launchFlash8hAdaV2(bool trOut, int rr, bool fmaExp,
     constexpr bool TR = decltype(trTag)::value;
     constexpr int BQ = 64;
     constexpr int SM = 2 * (BQ * 64 * 2 + RR * 4096);
-    static thread_local bool attr = false;
-    if (!attr) {
-      cudaFuncSetAttribute(flash8hAdaV2K<RR, FMA, __nv_bfloat16, TR, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SM);
-      attr = true;
-    }
+    static thread_local int attrDev = -1;
+    setSmemForDevice(flash8hAdaV2K<RR, FMA, __nv_bfloat16, TR, true>, attrDev, (size_t)SM, "flash8hAdaV2K");
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((rows + RR - 1) / RR) * (size_t)heads));
     flash8hAdaV2K<RR, FMA, __nv_bfloat16, TR, true><<<grid, 2 * RR * 32, SM, stream>>>(
         qg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, scale, nullptr, sw, pvOvf);
