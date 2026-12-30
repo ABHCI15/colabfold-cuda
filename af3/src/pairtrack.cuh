@@ -2930,6 +2930,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+            if (!(CC == 128 && C == 128 && HW == C &&
+                  pairh16_sm86_host::tryRunTriIn(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                 Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
+                                                 ab, bb, t2, n, np, cs, products)))
+#endif
 #if LF_TRIIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
             if (!(CC == 128 && C == 128 && HW == C && n <= 640 &&
                   triinh16::runImpl<__nv_bfloat16>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -6401,6 +6407,11 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           pairfuse80::FUSE_TIN.inOscSc = th16_sm86_host::scales(
               W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"), Wh(inPre + ".projection"), C);
         }
+#endif
+#if LF_PAIRH16_SM86
+        pairfuse80::FUSE_TIN.WpIn = Wh(inPre + ".projection");
+        pairfuse80::FUSE_TIN.WgateIn = Wh(inPre + ".gate");
+        pairfuse80::FUSE_TIN.WgIn = Wh(inPre + ".gatingLinear");
 #endif
       }
     }

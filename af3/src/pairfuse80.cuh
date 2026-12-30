@@ -2790,6 +2790,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
 // -----------------------------------------------------------------------------
 }  // namespace pairfuse80
 #include "pairfuse80_i8.cuh"
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+#include "pairh16_sm86_host.cuh"
+#endif
 namespace pairfuse80 {
 struct FuseTinState {
   bool want = false, done = false;
@@ -2805,6 +2808,11 @@ struct FuseTinState {
 #if LF_TRICONTRACT_H16_SM86
   const float* inOscSc = nullptr;
   bool oscDone = false;
+#endif
+#if LF_PAIRH16_SM86
+  const half* WpIn = nullptr;
+  const half* WgateIn = nullptr;
+  const half* WgIn = nullptr;
 #endif
 };
 struct FuseGinState {
@@ -2965,6 +2973,9 @@ inline bool v2TransPtxOk() {
 
 // Capture-safe one-time probe (called from af3.cu outside capture, no PAIR16 dependency).
 inline void warm() {
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  pairh16_sm86_host::warm();
+#endif
 #if LF_PAIRFUSE80 && !LF_REG_STAGES && (LF_PAIRFUSE80_F16_V2_TOUTTIN || LF_PAIRFUSE80_F16_V2_TOUTGIN || LF_PAIRFUSE80_F16_V2_GOUTGIN || LF_PAIRFUSE80_F16_V2_GOUTTRANS)
   if (!v2CardOk() || capturingNow()) return;
   (void)smCount();
@@ -3024,6 +3035,21 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     FUSE_TIN.cs = cs;
     return true;
   }
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  if (m128WavesOk((cs + 127) / 128) &&
+      pairh16_sm86_host::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
+                                       FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset,
+                                       FUSE_TIN.WpIn, FUSE_TIN.WgateIn, FUSE_TIN.WgIn,
+                                       aIn, bIn, n, np, cs, FUSE_TIN.abLim, Kout)) {
+    FUSE_TIN.done = true;
+    FUSE_TIN.a = aIn;
+    FUSE_TIN.b = bIn;
+    FUSE_TIN.t2 = t2;
+    FUSE_TIN.np = np;
+    FUSE_TIN.cs = cs;
+    return true;
+  }
+#endif
 #if LF_PAIRFUSE80_F16_V2_TOUTTIN
   if (v2CardOk() && fitsSmem(SMEM_TOUT_TIN_V2) && v2TinPtxOk()) {
     const size_t ctas128 = (cs + 127) / 128;
@@ -3094,6 +3120,16 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
     FUSE_GIN.done = true;
     return true;
   }
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  if (m128WavesOk((cs + 127) / 128) &&
+      pairh16_sm86_host::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
+                                       FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
+                                       FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
+                                       n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, Kout)) {
+    FUSE_GIN.done = true;
+    return true;
+  }
+#endif
 #if LF_PAIRFUSE80_F16_V2_TOUTGIN
   if (v2CardOk() && fitsSmem(SMEM_TOUT_GIN_V2) && v2GinPtxOk()) {
     const size_t ctas128 = (cs + 127) / 128;
@@ -3142,6 +3178,20 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
     FUSE_GOUT_GIN.stride = stride;
     return true;
   }
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  if (m128WavesOk((size_t)((n + 7) / 8) * ((n + 15) / 16)) &&
+      pairh16_sm86_host::tryRunGoutGin(gatheredRow, WoutRow, obRow, pair,
+                                       FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
+                                       FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,
+                                       qkvgCol, biasCol, n, heads, stride, FUSE_GOUT_GIN.swapBias)) {
+    FUSE_GOUT_GIN.done = true;
+    FUSE_GOUT_GIN.out = qkvgCol;
+    FUSE_GOUT_GIN.bias = biasCol;
+    FUSE_GOUT_GIN.heads = heads;
+    FUSE_GOUT_GIN.stride = stride;
+    return true;
+  }
+#endif
 #if LF_PAIRFUSE80_F16_V2_GOUTGIN
   if (v2AmpereCardOk() && fitsSmem(SMEM_GOUT_GIN_V2) && v2GoutGinPtxOk()) {
     const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
