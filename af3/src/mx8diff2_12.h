@@ -61,6 +61,12 @@ namespace mx8df2 {
 // Set once per loaded model in af3.cu without modifying MXFP8_MODEL (opmfused12 stays untouched).
 #if defined(LF_AF3_MAIN_TU)
 inline LF_TLS bool MODEL_ON = false;
+// Only Boltz-2 may bypass the ffwAToB exclusion for QKV and Out.
+#if LF_BZ2_MX8DF2_SM12
+inline LF_TLS bool BZ2_ON = false;
+#else
+inline constexpr bool BZ2_ON = false;
+#endif
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 inline bool approxMode();
 #endif

@@ -1088,10 +1088,11 @@ static int foldMain(int argc, char** argv) {
                      (LF_DIFF_I8_OPENDDE_V2_HYB && m == "opendde_v2") ||
                      (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
-    mx8df2::MODEL_ON = (m == "openbind0" || m == "rosettafold3" ||
-                        m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2" ||
-                        (LF_BZ2_MX8DF2_SM12 && m == "boltz2")) &&
-                       m != "chai1" && m != "helixfold3" && (LF_BZ2_MX8DF2_SM12 || m != "boltz2");
+#if LF_BZ2_MX8DF2_SM12
+    mx8df2::BZ2_ON = m == "boltz2";
+#endif
+    mx8df2::MODEL_ON = m == "openbind0" || m == "rosettafold3" || m == "opendde" ||
+                       m == "mol1" || m == "protenix2" || m == "intellifold2" || mx8df2::BZ2_ON;
     mx8df2::FORKS = m == "rosettafold3";
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
