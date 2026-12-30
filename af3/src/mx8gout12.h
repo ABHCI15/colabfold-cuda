@@ -14,6 +14,12 @@
 #ifndef LF_MXFP8_GOUT_SM12
 #define LF_MXFP8_GOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the three models that passed, MXFP8_GOUT_MODEL; IntelliFold-2 did not)
 #endif
+#ifndef LF_GOUT_IF2_SM12
+#define LF_GOUT_IF2_SM12 0
+#endif
+#if LF_GOUT_IF2_SM12 < 0 || LF_GOUT_IF2_SM12 > 1
+#error "LF_GOUT_IF2_SM12 must be 0 or 1"
+#endif
 #ifndef LF_MXFP8_GOUT_MIN_C
 #define LF_MXFP8_GOUT_MIN_C 256
 #endif
@@ -49,8 +55,21 @@ bool encodeWeightMap(CUtensorMap* out, uint8_t* w8, int K, int N);
 void packWeightsF32(const float* W, uint8_t* w8, uint16_t* sfW16, int K, int N, unsigned* ovf, cudaStream_t stream);
 
 // Launches single-pass zero-scratch TMA MXFP8 contiguous gridOut: pair[r, :] += g16[r, :] * Wout (r in [0, prs)).
+#if LF_GOUT_IF2_SM12
+bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
+                  const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream,
+                  const uint8_t* sfG8 = nullptr);
+bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
+                          const void* g16, void* pairDst, int n, int nPad, int rChunk, int allocPad,
+                          unsigned* ovf, const float* lnScale, const float* lnOffset,
+                          const void* wbT, void* preBias, int biasStride, bool biasSwap, float biasScale,
+                          uint8_t* preX8, uint16_t* preSfX8, cudaStream_t stream,
+                          uint32_t* preSfX4 = nullptr, float* preInvAX = nullptr,
+                          const uint8_t* sfG8 = nullptr, cudaError_t* launchErr = nullptr);
+#else
 bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
                   const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace mx8go12
 #endif

@@ -1005,7 +1005,11 @@ static int foldMain(int argc, char** argv) {
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
-    MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
+    MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
+#if LF_GOUT_IF2_SM12
+                       || (m == "intellifold2" && approxAllowed(2) && lfmath::allowApprox())
+#endif
+                       ;
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
 #if LF_ATOM80 && LF_ATOM80_S5 && LF_ATOM80_BOLTZ_W10
     atom80::BOLTZ_W10_MODEL_ON = (LF_ATOM80_BOLTZ_W10_ALL != 0) || (LF_ATOM80_BOLTZ_W10 >= 2) ||
@@ -1765,6 +1769,9 @@ static int foldMain(int argc, char** argv) {
       TRANS_HEADS = {};      // (a served job that threw inside a block leaves it armed with its own buffers)
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
       mx8w12::FUSE_GOUT = {};
+#endif
+#if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
+      mx8go12::ROW_COL_IN = {};
 #endif
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
       goutgin12::FUSE = {};
