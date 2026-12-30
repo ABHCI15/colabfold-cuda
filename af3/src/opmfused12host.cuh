@@ -149,14 +149,19 @@ inline bool ensureReadyWide(unsigned*& ovfOut) {
   return true;
 }
 
-inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half* R,
-                    const float* norm, bool after, bool keep0, int O) {
+inline bool wideCandidate(Trunk& t, int O) {
   const int n = t.n, S = t.S, C = t.C;
   const int cc = ccOf();
   if ((cc != 120 && cc != 121) || sharded(t) || O != 32 || !isWideC(C) || S <= OPM_SHALLOW || n < 1) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (!fp8Tensor() || !(MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2)) return false;
-  if (!(LF_OPM_FUSED_SM12 == 1 || lfmath::allowApprox())) return false;
+  return LF_OPM_FUSED_SM12 == 1 || lfmath::allowApprox();
+}
+
+inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half* R,
+                    const float* norm, bool after, bool keep0, int O) {
+  const int n = t.n, S = t.S, C = t.C;
+  if (!wideCandidate(t, O)) return false;
   if (!L || !R || !norm || !pairBase(t)) return false;
   if ((((uintptr_t)L | (uintptr_t)R) & 15u) != 0) return false;
   if (((uintptr_t)pairBase(t) & (t.p16 ? 7u : 15u)) != 0) return false;
@@ -170,9 +175,7 @@ inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half*
   const int nI = (n + 15) / 16, nJ = (n + 3) / 4;
   const int Sp = (S + 127) & ~127;
   if (nI > 65535 || nJ > 65535 || (size_t)nI * (size_t)nJ > 0x7FFFFFFFull || (size_t)(Sp >> 7) > 65535u) return false;
-  const size_t nRows = (size_t)nI * 512u + (size_t)nJ * 128u;
-  const size_t lrBytes = nRows * (size_t)Sp;
-  const size_t sfElems = (size_t)(Sp >> 7) * nRows;
+  const auto pack = wideOpmScratch(n, S);
 
   unsigned* ovf = nullptr;
   if (!ensureReadyWide(ovf)) return false;
@@ -184,10 +187,13 @@ inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half*
   if (!we || !we->w8 || !we->sfW) return false;
 
   releaseScratch({"opm.Pt", "opm.Pp", "opm.X"});
-  uint8_t* lrBuf = scratch<uint8_t>("opm.lr12", lrBytes);
-  uint32_t* sfBuf = scratch<uint32_t>("opm.sf12", sfElems);
-  if (!runWideMx8(C, t.p16, L, R, lrBuf, sfBuf, we->w8, we->sfW, bias, norm, pairBase(t), keep, n, S, after, ovf, STREAM))
+  uint8_t* lrBuf = scratch<uint8_t>("opm.lr12", pack.lrBytes);
+  uint32_t* sfBuf = scratch<uint32_t>("opm.sf12", pack.sfElems);
+  if (!runWideMx8(C, t.p16, L, R, lrBuf, sfBuf, we->w8, we->sfW, bias, norm, pairBase(t), keep, n, S, after, ovf, STREAM)) {
+    // A tensor map may still fail before launch. Give the buffers back before the fallback.
+    releaseScratch({"opm.lr12", "opm.sf12"});
     return false;
+  }
   fl90::PV_HACC_USED = true;
   if (keep) opm0::kept(t, true);
   return true;

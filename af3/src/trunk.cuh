@@ -2279,7 +2279,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   // LayerNorm left its 3.8 GB opm.Pt short on a 40 GB A100)
   const size_t perPlan = (size_t)n * O * O;
   const size_t biPlan = std::max<size_t>(1, std::min<size_t>((size_t)n, (size_t)CHUNK / perPlan));
-  const size_t contractBytes = 2 * biPlan * perPlan * sizeof(T) + biPlan * (size_t)n * C * sizeof(float);
+  size_t contractBytes = 2 * biPlan * perPlan * sizeof(T) + biPlan * (size_t)n * C * sizeof(float);
+#if LF_OPM_FUSED_SM12 && LF_OPM_FUSED_WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    if (opm12::wideCandidate(t, O))
+      contractBytes = std::max(contractBytes, wideOpmScratch(n, S).bytes());
+  }
+#endif
   const bool lnBlocked = !lnGiven && !projectedLR && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
                                               + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
   const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;

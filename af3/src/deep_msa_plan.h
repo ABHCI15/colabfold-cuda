@@ -40,6 +40,16 @@ constexpr size_t OPM12_MX_SMEM = 84048;
 constexpr size_t OPM12_H16_SMEM = 99920;
 #if LF_OPM_FUSED_WIDE_SM12
 constexpr size_t OPM12_MX_WIDE_SMEM = 91744;
+
+struct WideOpmScratch {
+  size_t lrBytes, sfElems;
+  size_t bytes() const { return lrBytes + sfElems * sizeof(uint32_t); }
+};
+inline WideOpmScratch wideOpmScratch(int n, int S) {
+  const size_t rows = ((size_t(n) + 15) / 16) * 512 + ((size_t(n) + 3) / 4) * 128;
+  const size_t blocks = (size_t(S) + 127) / 128;
+  return {rows * blocks * 128, rows * blocks};
+}
 #endif
 
 // Mirrors the draw-count computation in cpp/featurise/msa_draw.h lf::msaNativeRows().
@@ -174,13 +184,14 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
     }
 
     // GeForce Blackwell (sm_120/sm_121) single-kernel opm12 replaces opm.Pt/opm.Pp/opm.X when eligible.
-    const bool opm12Eligible =
-        (in.cc == 120 && in.C == 128 && (in.opm12Mx8 || in.opm12H16))
+    const bool opm12Eligible = in.fast && S > OPM_SHALLOW && !plainOpm8 && outerCh == 32;
 #if LF_OPM_FUSED_WIDE_SM12
-        || ((in.cc == 120 || in.cc == 121) && validOutC && in.C != 128 && in.opm12Mx8)
+    // runWide always packs both operands. Reserve the larger of that allocation and
+    // the chunked fallback, which can still run if the device or weight probe declines.
+    if (opm12Eligible && (in.cc == 120 || in.cc == 121) && validOutC && in.C != 128 && in.opm12Mx8)
+      contractWork = std::max(contractWork, (double)wideOpmScratch(in.n, S).bytes());
 #endif
-        ;
-    if (in.fast && S > OPM_SHALLOW && !plainOpm8 && outerCh == 32 && opm12Eligible) {
+    if (opm12Eligible && in.cc == 120 && in.C == 128 && (in.opm12Mx8 || in.opm12H16)) {
       const size_t nRows = ((size_t)(in.n + 15) / 16) * 512 + ((size_t)(in.n + 3) / 4) * 128;
       const size_t sp12 = (size_t)((S + 127) & ~127);
       const double opm12Extra = in.opm12Mx8
