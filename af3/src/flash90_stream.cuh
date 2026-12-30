@@ -26,9 +26,6 @@ namespace fl90 {
 // via p.mq8, scaled in-place in SMEM, and read via SS WGMMA so 2 accumulators fit inside setmaxnreg 32/112 (480<=480 pool).
 // Branchless odd-QT support (ChatGPT): when q0 + BQ >= n, producer loads q1 = q0 (valid Q/bias) and consumer's existing i < n
 // writeOut guard suppresses the dummy Q1 output -> zero C7511, zero R2UR, full wait1 overlap, and uniform 132-CTA load balance.
-#ifndef AF3_BS16
-#define AF3_BS16 1   // (gemini: bias-stationary EF24 quads in streamRows16_4x2K and streamRows16_4x4K LAST 48/64 [full-hold !SPLIT, half-hold SPLIT]; 0 = pre-C147 layout)
-#endif
 template <int LAST, bool ROW_HEADS, int EXP_FMA, bool ODD_SOLO, bool PV_HACC>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
@@ -4191,12 +4188,6 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
   }
 #endif
 }
-#ifndef AF3_BS8
-#define AF3_BS8 1   // (claude: bias-stationary 4x4 quads in streamRows8_4x4K, PV8 V8T forms; 0 = C146 layout)
-#endif
-#ifndef AF3_PREB_NEXT
-#define AF3_PREB_NEXT 1   // (claude) streamRows8_4x4K PV8: the last tile of a step loads the next step's first bias tile early (PreB form)
-#endif
 template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool PV8, bool V8T, bool BT, int QSL, bool PV8_E5>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
   constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)

@@ -20,9 +20,6 @@ namespace tc5a {
 #else
 #define LF_TC5A 0
 #endif
-#ifndef TC_SUSPEND
-#define TC_SUSPEND 0x989680
-#endif
 #define LF_TC5A_R32(r) "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
   "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]), \
   "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]), "=r"(r[22]), "=r"(r[23]), \
@@ -37,9 +34,6 @@ __device__ unsigned long long tcProf[16][8];   // [warp][slot] summed over block
 #else
 #define TCP_T(v)
 #define TCP_ADD(w, slot, v0)
-#endif
-#ifndef TC_PERROW
-#define TC_PERROW 1   // a product warp a row (the rows drift apart): 2048 tokens 325 -> 363 TFLOP/s, 4096 361 -> 405 (test_flash_tc5)
 #endif
 
 // PERSISTENT: a block an SM, each walking its share of the work items (head, query tile, row group) with its pipeline

@@ -19,12 +19,6 @@ namespace gout90 {
 // the two constants that already multiplied the accumulators (16 e8hg -> (4 / GSC) e8hg, 8 inv1 -> (16 / TSC) inv1). The f16
 // accumulators get more headroom. Compile time; the old forms are AF3_GT3_GSC 0.25f (gate rows) and AF3_GT3_TSC 2.f (W1 rows).
 // The values must be powers of two. HACC_ALL instances only (goutTrans3K HACC_ALL, goutTrans3TinE8K).
-#ifndef AF3_GT3_GSC
-#define AF3_GT3_GSC 0.03125f
-#endif
-#ifndef AF3_GT3_TSC
-#define AF3_GT3_TSC 0.03125f
-#endif
 inline int goutL2Mask() {
   static const int m = getenv("AF3_GOUT_L2") ? atoi(getenv("AF3_GOUT_L2")) : 3;
   return m;
@@ -292,21 +286,6 @@ inline void runGate(const half* gathered, const half* Wout, const float* ob, flo
   if (!attr) { CK(cudaFuncSetAttribute((goutg90K<RG, NS>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::SMEM)); attr = true; }
   goutg90K<RG, NS><<<(unsigned)std::min(p.tiles, sms), L::NTHR, L::SMEM, STREAM>>>(p);
 }
-#ifndef GT_XE
-#define GT_XE 1
-#endif
-#ifndef GT_ALU
-#define GT_ALU 1
-#endif
-#ifndef GT_HALF
-#define GT_HALF 1
-#endif
-#ifndef GT_PP
-#define GT_PP 1
-#endif
-#ifndef GT_PP16
-#define GT_PP16 1
-#endif
 inline LF_TLS FuseTrans FUSE_TRANS;
 inline LF_TLS RowCol ROWCOL;
 inline bool rowColEnv() { static const bool on = !(getenv("AF3_ROWCOL1") && !atoi(getenv("AF3_ROWCOL1"))); return on && lfmath::allowApprox2(); }

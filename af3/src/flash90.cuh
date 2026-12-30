@@ -4040,9 +4040,6 @@ inline void keepKV(const Params& p) {
   }
   trunkPdlLaunchMask<3>(trunkPdlMask(E8, p.n), kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
 }
-#ifndef AF3_BS16
-#define AF3_BS16 1   // (gemini: bias-stationary EF24 quads in streamRows16_4x2K and streamRows16_4x4K LAST 48/64 [full-hold !SPLIT, half-hold SPLIT]; 0 = pre-C147 layout)
-#endif
 template <int LAST>
 inline void streamRows16_4x2(const Params& p, int sms, bool useRh, bool oddSolo = false, int useHacc = -1, int efOverride = -1) {
   static const char* s16EfEnv = getenv("AF3_FL_S16_EF");
@@ -4672,12 +4669,6 @@ inline void streamRows8_4x3(const Params& p, int sms, bool useRh, int mode) {
   if (useRh) goEf(std::true_type{});
   else       goEf(std::false_type{});
 }
-#ifndef AF3_BS8
-#define AF3_BS8 1   // (claude: bias-stationary 4x4 quads in streamRows8_4x4K, PV8 V8T forms; 0 = C146 layout)
-#endif
-#ifndef AF3_PREB_NEXT
-#define AF3_PREB_NEXT 1   // (claude) streamRows8_4x4K PV8: the last tile of a step loads the next step's first bias tile early (PreB form)
-#endif
 
 // (#720) Two Q slots in the 8-bit 4x4 V8T kernel: by default for a tail of 33..48 keys from 1,089 to 1,408 tokens (one producer
 // warp; the 64-key tail has a warp for Q alone already). Same bytes. H100 SXM, R10 S5 T200, medians, warm folds: 1,200 tokens

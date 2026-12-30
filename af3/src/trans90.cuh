@@ -544,12 +544,6 @@ __global__ void __launch_bounds__(NW * 128, 1) trans64_90K(const __grid_constant
   if (wiw == 0 && lane == 0) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
 #endif
 }
-#ifndef MOT_PF
-#define MOT_PF 1
-#endif
-#ifndef MOT_BANK
-#define MOT_BANK 2
-#endif
 template <int NW>
 __global__ void __launch_bounds__(NW * 128, 1) msaOutTrans64K(const __grid_constant__ MotP p) {
 #if LF_TR90
