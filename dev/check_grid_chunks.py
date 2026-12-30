@@ -10,6 +10,8 @@ else:
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = r'''
+// This probe's correctness checks must run with a release CXX command too.
+#undef NDEBUG
 #include "af3/src/grid_chunks.h"
 #include <algorithm>
 #include <cassert>
