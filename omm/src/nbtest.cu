@@ -21,6 +21,9 @@ __global__ void toPosq(int n, const double* pos, const double* q, float4* posq) 
 
 static int run(int argc, char** argv) {
     std::string sys_path, out; NonbondedParams prm; bool shortOnly = false; int reps = 200; double scale = 1;
+#if LF_OMM_MESH_C32
+    std::string dumpMesh; bool meshStages = false;
+#endif
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i], v;
         if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: nbtest: --system requires a path\n"); return 1; } sys_path = v; }
@@ -37,6 +40,12 @@ static int run(int argc, char** argv) {
         else if (matchFlag(a, "--out=", v)) { if (v.empty()) { fprintf(stderr, "Error: nbtest: --out requires a path\n"); return 1; } out = v; }
         else if (matchFlag(a, "--reps=", v)) { if (!parseInt("nbtest", "--reps", v, 1, INT_MAX, reps)) return 1; }
         else if (matchFlag(a, "--scale=", v)) { if (!parseDouble("nbtest", "--scale", v, 0.0, true, scale)) return 1; }
+#if LF_OMM_MESH_C32
+        else if (matchFlag(a, "--mesh-bands=", v)) { if (v == "auto") prm.meshBands = -1; else if (!parseInt("nbtest", "--mesh-bands", v, -1, 32, prm.meshBands)) return 1; }
+        else if (a == "--mesh-sandwich") prm.meshSandwich = true;
+        else if (a == "--mesh-stages") meshStages = true;
+        else if (matchFlag(a, "--dump-mesh=", v)) dumpMesh = v;
+#endif
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
     if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
@@ -97,6 +106,70 @@ static int run(int argc, char** argv) {
     for (int r = 0; r < reps; r++) nb.pairs(false, s2);
     CK(cudaEventRecord(t1, s2)); CK(cudaEventSynchronize(t1)); float mp; CK(cudaEventElapsedTime(&mp, t0, t1));
     printf("nonbonded step (graph, forces only) %.1f us; pair kernel alone %.1f us; rebuild %.1f us\n", ms / reps * 1e3, mp / reps * 1e3, mr / 20 * 1e3);
+#if LF_OMM_MESH_C32
+    if (meshStages && nb.meshOn() && !prm.dbl) {
+        printf("  C032 config: rollBands=%d (Hn=%d RS=%d rb=%zu B, tileBytes=%zu B) sandwich=%d (swSmem=%zu B)\n",
+               nb.rollBands, nb.rollHn, nb.rollRS, nb.rollBytes, nb.tileBytes, (int)nb.sandwichOn, nb.sandwichSmem);
+        int occLeg = 0, occRoll = 0;
+        if (!nb.tileless) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occLeg, prm.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, nb.tileBytes);
+        if (nb.rollBands >= 2) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occRoll, prm.P == 5 ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>, 256, nb.rollBytes);
+        printf("  occ(CTAs/SM): legacy=%d roll=%d\n", occLeg, occRoll);
+        auto tOp = [&](auto fn) -> float {
+            for (int r = 0; r < 10; r++) fn();
+            CK(cudaStreamSynchronize(s2));
+            CK(cudaEventRecord(t0, s2));
+            for (int r = 0; r < reps; r++) fn();
+            CK(cudaEventRecord(t1, s2)); CK(cudaEventSynchronize(t1));
+            float m = 0; CK(cudaEventElapsedTime(&m, t0, t1));
+            return m / reps * 1e3f;
+        };
+        float tSpr = tOp([&]{ CK(cudaMemsetAsync(nb.grid, 0, (size_t)nb.ngrid * 4, s2)); nb.spread(nb.grid, nullptr, s2); });
+        float tFft = tOp([&]{
+            if (nb.sandwichOn) {
+                int nPen = nb.nm[1] * (nb.nm[2] / 2 + 1);
+                meshFwdYZ<<<nb.nm[0], 256, nb.sandwichSmem, s2>>>(nb.grid, nb.spec);
+                meshMidXWarp<<<(nPen + 3) / 4, 128, 0, s2>>>(nb.G, nb.spec);
+                meshInvYZ<<<nb.nm[0], 256, nb.sandwichSmem, s2>>>(nb.spec, nb.grid);
+            } else {
+                cufftSetStream(nb.fwd, s2); cufftSetStream(nb.inv_, s2);
+                cufftExecR2C(nb.fwd, nb.grid, nb.spec);
+                applyInfluence<false><<<(nb.nspec + 255u) / 256u, 256, 0, s2>>>(nb.nspec, nb.G, nb.spec, nb.energy);
+                cufftExecC2R(nb.inv_, nb.spec, nb.grid);
+            }
+        });
+        float tInt = tOp([&]{
+            if (prm.P == 5) interpolateForces<5><<<(nb.maxSlots + 127) / 128, 128, 0, s2>>>(nb.maxSlots, nb.spos, nb.slotAtom, nb.grid, nb.fslot);
+            else interpolateForces<6><<<(nb.maxSlots + 127) / 128, 128, 0, s2>>>(nb.maxSlots, nb.spos, nb.slotAtom, nb.grid, nb.fslot);
+        });
+        printf("  MESH STAGES: spread=%.2f us  fft+G+ifft=%.2f us  interp=%.2f us  total=%.2f us\n", tSpr, tFft, tInt, tSpr + tFft + tInt);
+        if (!dumpMesh.empty()) {
+            CK(cudaMemsetAsync(nb.grid, 0, (size_t)nb.ngrid * 4, s2));
+            nb.spread(nb.grid, nullptr, s2);
+            CK(cudaStreamSynchronize(s2));
+            std::vector<float> hg(nb.ngrid);
+            CK(cudaMemcpy(hg.data(), nb.grid, (size_t)nb.ngrid * 4, cudaMemcpyDeviceToHost));
+            FILE* fp = fopen(dumpMesh.c_str(), "wb");
+            if (fp) { fwrite(hg.data(), 4, nb.ngrid, fp); fclose(fp); }
+        }
+        // Isolated interp-only test (cgrid=deterministic grid, fresh zeroed fslot)
+        CK(cudaMemsetAsync(nb.grid, 0, (size_t)nb.ngrid * 4, s2));
+        nb.spread(nb.grid, nullptr, s2);
+        cufftSetStream(nb.fwd, s2); cufftSetStream(nb.inv_, s2);
+        cufftExecR2C(nb.fwd, nb.grid, nb.spec);
+        applyInfluence<false><<<(nb.nspec + 255u) / 256u, 256, 0, s2>>>(nb.nspec, nb.G, nb.spec, nb.energy);
+        cufftExecC2R(nb.inv_, nb.spec, nb.grid);
+        CK(cudaMemsetAsync(nb.fslot, 0, (size_t)nb.maxSlots * sizeof(float4), s2));
+        if (prm.P == 5) interpolateForces<5><<<(nb.maxSlots + 127) / 128, 128, 0, s2>>>(nb.maxSlots, nb.spos, nb.slotAtom, nb.grid, nb.fslot);
+        else interpolateForces<6><<<(nb.maxSlots + 127) / 128, 128, 0, s2>>>(nb.maxSlots, nb.spos, nb.slotAtom, nb.grid, nb.fslot);
+        CK(cudaStreamSynchronize(s2));
+        if (!out.empty()) {
+            std::vector<float4> hf(nb.maxSlots);
+            CK(cudaMemcpy(hf.data(), nb.fslot, (size_t)nb.maxSlots * sizeof(float4), cudaMemcpyDeviceToHost));
+            FILE* fp = fopen((out + ".interp").c_str(), "wb");
+            if (fp) { fwrite(hf.data(), sizeof(float4), nb.maxSlots, fp); fclose(fp); }
+        }
+    }
+#endif
     return 0;
 }
 
