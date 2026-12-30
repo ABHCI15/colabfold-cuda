@@ -259,7 +259,11 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
           else              { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 0, true>>(), a, "tout90::toutGin90K16<3,K136,H>"); }
         }
       } else {
+#if LF_AF2_SEER16 != 0 && LF_FL16_SP_SEER != 0
+        if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 2, false, false, false, false, false, 2, false, false, SEER>>(), a, "tout90::toutGin90K16<3,K136,P2>"); }
+#else
         if (pm == 2)      { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 2>>(), a, "tout90::toutGin90K16<3,K136,P2>"); }
+#endif
         else if (pm == 1) { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 1>>(), a, "tout90::toutGin90K16<3,K136,P1>"); }
         else              { static LF_TLS bool a = false; go(toutHotK<FTG<false, false, 3, true, 0>>(), a, "tout90::toutGin90K16<3,K136>"); }
       }

@@ -2672,7 +2672,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
 #if LF_FL16_SP_SEER != 0
   else if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
            FUSE_GIN.heads == 4 && !useEdge && p.kvPack && approxAllowed(2) && !fp8Asked90() &&
+#if LF_AF2_SEER16 != 0 && !defined(LF_AF3_MAIN_TU)
+           L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && !FUSE_GIN.k8 && !FUSE_GIN.q8 &&
+#else
            L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && tgHaccHost &&
+#endif
            (LF_FL16_SEER_BYTES != 0 || !p.q16b)) {
     auto& sm = seer::metaDev16();
     p.seerQ = sm.qMean;
