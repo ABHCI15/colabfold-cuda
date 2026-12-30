@@ -414,8 +414,10 @@ scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
   float mx = 0.f;
   for (int j = 0; j < C; ++j) { mx = fmaxf(mx, smM[j]); }
   if (c < C) {
-    const float cut = thr * mx;
-    deadCh[c] = (!nfIn[c] && isfinite(mx) && mx > 0.f && thr > 0.f && m < cut) ? 1u : 0u;
+    // mIn holds the product ||SA[c]||_2 * ||SB[c]||_2 (quadratic in operand magnitude),
+    // so apply thr^2 to keep thr in linear-scale units (thr=0.05 == 5% geometric-mean norm).
+    const double cut = (double)thr * (double)thr * (double)mx;
+    deadCh[c] = (!nfIn[c] && isfinite(mx) && mx > 0.f && thr > 0.f && (double)m < cut) ? 1u : 0u;
   }
 }
 #endif

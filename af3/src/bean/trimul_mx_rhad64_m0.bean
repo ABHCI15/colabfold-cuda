@@ -50,7 +50,7 @@ bean trimul_mx_rhad64_m0(
       let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
       rb
     }
-    let thr_m = thr * max_m
+    let thr_m = (thr * thr) * max_m
     par i in 0..NP {
       par j in 0..NP {
         if sqrt(ea) * sqrt(eb) >= thr_m {
