@@ -32,6 +32,19 @@ SB1="$TMP/sb1"
 make_sandbox "$SB1"
 cat > "$SB1/bin/g++" <<'EOF'
 #!/usr/bin/env bash
+bindir="$(dirname "$0")"
+for arg in "$@"; do
+  case "$arg" in
+    */standalone_tools.cpp)
+      echo compile >> "$bindir/host.calls"
+      [ ! -f "$bindir/host.fail" ] || exit 1 ;;
+    */tool_main.cpp)
+      dir="$(dirname "$arg")"
+      [ -f "$dir/standalone.o" ] && [ -s "$dir/standalone.o.stamp" ] || exit 1
+      [[ " $* " == *" $dir/standalone.o "* ]] || exit 1
+      echo link >> "$bindir/host.calls" ;;
+  esac
+done
 out=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
@@ -67,6 +80,29 @@ for probe in assign-probe superpose-probe; do
   PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
   [ -x "$exe" ] || { echo "FAIL: did not restore $probe" >&2; exit 1; }
 done
+
+# When cpp supplies the shared implementation, build it once and link the small tool entry against it.
+host="$SB1/cpp/featurise"
+touch "$host/standalone_tools.cpp" "$host/tool_main.cpp"
+host_build() { PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise; }
+trace="$SB1/bin/host.calls"
+host_build
+[ "$(cat "$trace")" = $'compile\nlink' ] || { echo "FAIL: shared object and tool build order" >&2; exit 1; }
+: > "$trace"
+host_build
+[ ! -s "$trace" ] || { echo "FAIL: cold work on an unchanged shared build" >&2; exit 1; }
+rm "$host/featurise"
+host_build
+[ "$(cat "$trace")" = link ] || { echo "FAIL: unnecessarily rebuilt the tool's object" >&2; exit 1; }
+: > "$trace"
+echo '// edited' >> "$host/standalone_tools.cpp"
+touch "$SB1/bin/host.fail"
+if host_build; then echo "FAIL: ignored a failed shared object" >&2; exit 1; fi
+[ "$(cat "$trace")" = compile ] || { echo "FAIL: linked a stale object" >&2; exit 1; }
+rm "$SB1/bin/host.fail"
+: > "$trace"
+host_build
+[ "$(cat "$trace")" = $'compile\nlink' ] || { echo "FAIL: failed shared build did not recover" >&2; exit 1; }
 
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
 SB2="$TMP/sb2"

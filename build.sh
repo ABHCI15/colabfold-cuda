@@ -231,29 +231,50 @@ includes() {
 # sources changed - g++, the host's only compiler need
 # (and every header those reach outside that folder: cpp/structure.h, rfd4p's cif.h)
 # Walk from the translation units we compile. The same directories also hold standalone tests.
-feat_src=("$here"/cpp/featurise/{featurise,standalone}.cpp)
+# The tools and the CUDA ports share standalone.o. Older cpp checkouts still build two independent programs.
+feat_dir="$here/cpp/featurise"
+standalone_src="$feat_dir/standalone.cpp"
+feat_src=("$feat_dir/featurise.cpp" "$standalone_src")
+tool_main="$feat_dir/tool_main.cpp"
+shared_tools=""
+if [ -f "$feat_dir/standalone_tools.cpp" ] && [ -f "$tool_main" ]; then
+  standalone_src="$feat_dir/standalone_tools.cpp"
+  feat_src+=("$standalone_src" "$tool_main")
+  shared_tools=1
+fi
 mapfile -t host_files < <(includes "${feat_src[@]}")
 # (--define reaches the featurisers too - a host switch such as LF_BOLTZ2_FORCE is read in cpp/featurise - so the
 #  stamp carries the defines as the ports' does through $define_key, or a second build with other defines would keep
 #  the first one's binary)
-fstamp="$( { cat "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" ${host_files[@]+"${host_files[@]}"}; printf '%s\0' ${defines[@]+"${defines[@]}"}; } | sha256sum | cut -c1-16)"
-fbin="$here/cpp/featurise/featurise"
-if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$here/cpp/featurise/featurise.cpp" -ldl -o "$fbin.building" >> "$log" 2>&1 \
+fstamp="$( { cat "$feat_dir"/*.h "$feat_dir"/*.inc "${feat_src[@]}" ${host_files[@]+"${host_files[@]}"}; printf '%s\0' ${defines[@]+"${defines[@]}"}; } | sha256sum | cut -c1-16)"
+fbin="$feat_dir/featurise"
+sobj="$feat_dir/standalone.o"
+build_featurise_tool() {
+  g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} "$@" -ldl -o "$fbin.building" >> "$log" 2>&1 \
     && : > "$fbin.stamp" && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
-    || { echo "FAILED the featurisers" >> "$log"; exit 1; } ) &
-  pids+=($!)
+    || { echo "FAILED the featurisers" >> "$log"; return 1; }
+}
+link_tool=""
+if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
+  if [ -n "$shared_tools" ]; then
+    link_tool=1
+  else
+    build_featurise_tool "$feat_dir/featurise.cpp" &
+    pids+=($!)
+  fi
 fi
-# ...and the same code as an object each port links (cpp/featurise/standalone.cpp: `af3 --job=...` featurises in
-# its own process), by the same g++ with the same flags - so a standalone fold reads the featuriser's own bytes
-sobj="$here/cpp/featurise/standalone.o"
 spid=""
 if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   rm -f "$sobj.stamp" || { wait; exit 1; }
-  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$here/cpp/featurise/standalone.cpp" -o "$sobj.building" >> "$log" 2>&1 \
-    && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
-    || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; } ) &
+  # Publish the object stamp as soon as the ports can link. The tool links in this same job, after the rename.
+  ( g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$standalone_src" -o "$sobj.building" >> "$log" 2>&1 \
+      && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
+      || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; }
+    if [ -n "$link_tool" ]; then build_featurise_tool "$tool_main" "$sobj"; fi ) &
   spid=$!; pids+=("$spid")
+elif [ -n "$link_tool" ]; then
+  build_featurise_tool "$tool_main" "$sobj" &
+  pids+=($!)
 fi
 for name in af3-featurise af2-featurise ef2-featurise bioemu2-featurise resolve-templates chem-probe fetch-weights msa-search; do
   dest="$here/cpp/featurise/$name"
