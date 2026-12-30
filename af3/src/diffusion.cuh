@@ -5388,6 +5388,15 @@ inline bool foldTransformerCondHalf() {
   return true;
 }
 
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+// --approx alone also permits half accumulation in a 16-bit job.
+// The precision of the projection GEMMs is independent of the P @ V operands.
+inline bool diffPvI8Allowed() {
+  return !DENOISER16 && !diffStep16() && !INT8_HELD &&
+         (ccOf() == 89 ? fp8Tensor() : int8Asked());
+}
+#endif
+
 inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr, bool keepBias16 = false) {
 #if LF_DIFF_ATTN80 && LF_DIFF_ATTN80_BK32
   if (DIFF_HALF && !capturingNow()) diffattn80::prepareBk32();
@@ -5510,16 +5519,17 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
   auto maybeInitPvI8 = [&] {
     tc.pvI8On = false; tc.pvI8Bias.clear(); tc.pvI8Stride = 0; tc.pvI8Ws = nullptr; tc.pvI8MaxRows = 0;
+    if (capturingNow()) return;  // never free packed bias or workspace in a capture
     size_t heldP = 0;
     for (auto& [k, v] : SCRATCH) if (!k.compare(0, 8, "dt.pvi8.")) heldP += v.second;
     const int D = (int)M.meta(T + ".dimension");
-    const bool ok = DIFF_HALF && lfmath::allowApprox() && haccAllowed() &&
+    const bool ok = DIFF_HALF && lfmath::allowApprox() && haccAllowed() && diffPvI8Allowed() &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     !keepBias16 && !tc.biasIsE8 && !tc.pn16 && tc.nblocks > 0 &&
                     tc.biasHalf.size() == (size_t)tc.nblocks &&
                     sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES &&
                     (tc.stride & 7) == 0 && diffattn80_pvi8::eligible(ccOf(), n, heads, D);
-    if (!ok || capturingNow() || !diffattn80_pvi8::ready(ccOf())) {
+    if (!ok || !diffattn80_pvi8::ready(ccOf())) {
       if (heldP) releaseScratch({ "dt.pvi8." });
       return;
     }
@@ -7663,7 +7673,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
 #if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
-        if (!dcDone && tc.pvI8On && lfmath::allowApprox() && haccAllowed() &&
+        if (!dcDone && tc.pvI8On && !blk16 && diffPvI8Allowed() && lfmath::allowApprox() && haccAllowed() &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !tc.biasIsE8 && !tc.pn16 &&
             !tok && !shardedQ && MASK_ALL_ONES && !vtBlk &&
             b < (int)tc.pvI8Bias.size() && tc.pvI8Bias[b] && NS > 0 && NS <= 65535 &&
@@ -7674,7 +7684,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           if ((int)NS > tc.pvI8MaxRows) {
             if (!capturingNow()) {
               wsPtr = scratch<uint8_t>("dt.pvi8.ws", diffattn80_pvi8::wsBytes((int)NS, heads, n), false);
-              if (wsPtr) { tc.pvI8Ws = wsPtr; tc.pvI8MaxRows = (int)NS; }
+              // scratchNamed gives up the previous allocation before trying to grow it.
+              tc.pvI8Ws = wsPtr;
+              tc.pvI8MaxRows = wsPtr ? (int)NS : 0;
+              if (!wsPtr) tc.pvI8On = false;  // fall back for the rest of this transformer
             } else {
               wsPtr = nullptr;
             }
