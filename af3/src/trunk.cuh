@@ -5746,10 +5746,10 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (tight) {
 #if LF_GT3_TIN8 || LF_ROWCOL8
 #if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
+    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
     else
 #endif
-      releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384.", "gt." });
+      releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "tr.", "st.", "ada384.", "gt." });
 #else
 #if LF_GRID_QG_PACK
     if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });

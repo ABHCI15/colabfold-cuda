@@ -4863,6 +4863,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // (a Hopper card, the chunk all three of its kernels': the gate made by the output kernel - flash90.cuh's GATE_OUT)
         static const bool gateOutOn = hopperKernels();
         fl90::GATE_OUT = fl90::GateOut{};
+#if LF_ROWCOL8
+        fl90::E8_BUF_ONLY = false;
+#endif
         fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
 #if LF_FL_SP_PASSES != 0
@@ -5143,16 +5146,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                          );
         }
 #endif
-#if LF_ROWCOL8
-        const bool useRowCol8Buf = !tr && whole && !lean && gout90::ROWCOL8.want;
-        half* gathered = scratch<half>(useRowCol8Buf ? "gridrow.gathered" : "grid.gathered", std::min(R, (size_t)n) * n * Wd);
-#else
-        half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
-#endif
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
                                       fl90::GATE_OUT.k8 && fl90::GATE_OUT.q8 && (lfmath::allowApprox() || gout90::ggE8F32On()) &&
                                       gout90::canConsumeGatherE8(n, tr, outBias != nullptr, gateBias != nullptr);
         fl90::GATE_OUT.gatherE8 = false;
+#if LF_ROWCOL8
+        fl90::E8_BUF_ONLY = false;
+        const bool useRowCol8Buf = !tr && whole && !lean && !f8 && PAIR16 && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO &&
+                                   gout90::ROWCOL8.want && fl90::rowCol8WillWriteE8(n, heads, D, rows);
+        if (gout90::ROWCOL8.want && !useRowCol8Buf) gout90::ROWCOL8 = {};
+        half* gathered = useRowCol8Buf
+            ? reinterpret_cast<half*>(scratch<uint8_t>("gridrow.gathered", pairs * (size_t)Wd))
+            : scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+        if (useRowCol8Buf) fl90::E8_BUF_ONLY = true;
+#else
+        half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
+#endif
 #if LF_O16_BYTES
         const bool o16b = whole && !f8 && PAIR16 && fl90::GATE_OUT.want && fl90::GATE_OUT.in && !fl90::GATE_OUT.k8 && !fl90::GATE_OUT.q8 && C == 128 && Wd == 128 &&
                           gout90::canConsumeO16(n, tr, outBias != nullptr, gateBias != nullptr);
@@ -5284,6 +5293,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+#if LF_ROWCOL8
+        if (fl90::E8_BUF_ONLY) {
+          fl90::E8_BUF_ONLY = false;
+          if (!fl90::GATE_OUT.gatherE8) {
+            fprintf(stderr, "grid attention: e8BufOnly buffer did not receive E8 gathered output (n=%d)\n", n);
+            lfExit(1);
+          }
+        }
+#endif
 #if LF_O16_BYTES == 2
         if (o16b && fl90::GATE_OUT.att) {
           static half* o8 = nullptr; static size_t room = 0;
@@ -5499,6 +5517,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) { fprintf(stderr, "grid attention: gin90 wrote no gate and no kernel after it made one\n"); lfExit(1); }
         fl90::GATE_OUT = fl90::GateOut{};
+#if LF_ROWCOL8
+        fl90::E8_BUF_ONLY = false;
+#endif
 #if LF_GATE_OUT_SM12
         if (go12::GATE_OUT12.in && (!go12::GATE_OUT12.att || !go12::GATE_OUT12.out)) {
           fprintf(stderr, "grid attention: gridInK wrote no gate and %s\n", go12::GATE_OUT12.att ? "gridOutGK did not make it" : "the attention read one");
@@ -5508,7 +5529,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
+#if LF_ROWCOL8
+      if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "gridrow.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
+#else
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
+#endif
       if (mg::splitting(pair)) mg::exchange(tr, n, C, PAIR16 ? 2 : 4, n, 1);
       return;
     }
@@ -6031,6 +6056,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool q8On = g256 ? g256Q8On : gw90Q8On;
         g256K8 = fp8TriHopper() && q8On && (D == 32 || D == 64) && MASK_ALL_ONES && !flashRegStaged() && !FLASH_QHI && fl90::use(n, rows);
         fl90::GATE_OUT = fl90::GateOut{};
+#if LF_ROWCOL8
+        fl90::E8_BUF_ONLY = false;
+#endif
 #if LF_FL_SP_PASSES != 0
         bool sparseBlock = fl90::pairformerSparseEligible(pre.c_str());
 #if LF_FL_SP_SEER != 0 && (LF_FL8_SEER_WIDE & 4) && defined(LF_AF3_MAIN_TU)
@@ -7166,7 +7194,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
             !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
             !releaseBetween && !TIGHT_STACK && !shortPair((size_t)n * n, C) && gridFusedFits() &&
             MASK_ALL_ONES && fl90::pv8Level() >= 6 && fl90::pv8tWillConsume(n, 4, 32) &&
-            lever("grid.rowcol8", (size_t)n * n * (size_t)(heads * D) * sizeof(half), {"gridrow.gathered"})) {
+            lever("grid.rowcol8", (size_t)n * n * (size_t)(heads * D), {"gridrow.gathered"})) {
           gout90::ROWCOL8.want = true;
         }
 #endif

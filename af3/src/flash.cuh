@@ -5096,6 +5096,9 @@ template <int D, int WARPS, int BK = FA_BK, bool REG = false,
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
   if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached row-sliced fallback (n=%d, rows=%zu)\n", n, rows); lfExit(1); }
+#endif
     for (size_t at = 0; at < rows; at += per)
       flashGridHalfRun<D, WARPS, BK, REG, MINB>(qkvg + at * n * 4 * heads * D, bias, stride, mask, out + at * n * heads * D, n, heads,
                                                 r0 + at, std::min(per, rows - at), tr, scale, qBias);
@@ -5108,6 +5111,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   }
   const int bytes = (REG ? 1 : 2) * faStage<D, WARPS, BK>();
   if (mask) {                    // a null mask: every key real (see MASKED)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached masked fallback (n=%d)\n", n); lfExit(1); }
+#endif
     setFlashSmem<D, WARPS, true, BK, REG, MINB>();
     flashGridHalf<D, WARPS, true, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
       qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias);
@@ -5120,6 +5126,12 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     }
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
     if (!fl90::GATE_OUT.in && !FLASH_QHI && tc5f16::flashTc16Run(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
+#endif
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) {
+      fprintf(stderr, "flashGrid: e8BufOnly reached non-flash90 fallback (n=%d, rows=%zu)\n", n, rows);
+      lfExit(1);
+    }
 #endif
     if (fl90::GATE_OUT.in && fl90::GATE_OUT.vScale != 1.f) {
       fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
@@ -5154,6 +5166,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     else flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     return;
   }
+#if LF_ROWCOL8
+  if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached flashGridHalf fallback (n=%d, D=%d)\n", n, D); lfExit(1); }
+#endif
   setFlashSmem<D, WARPS, false, BK, REG, MINB>();
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
@@ -5714,6 +5729,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 #endif
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached split fallback (n=%d)\n", n); lfExit(1); }
+#endif
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;
   }
@@ -5836,6 +5854,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 
       if constexpr (D == 32) {
         if (!flashRegStaged()) { flashGridHalfAt<D, 4, 48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); break; }
+#if LF_ROWCOL8
+        if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached reg-staged fallback (n=%d)\n", n); lfExit(1); }
+#endif
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }
       if constexpr (D == 64) {
