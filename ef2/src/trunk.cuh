@@ -497,7 +497,11 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
         bool triInDone = false;
 #if LF_EF2_TRIIN8_H16 && LF_EF2_TRANS12 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#if LF_EF2_MMA8H_SM89
+        const bool haccTriIn = !ef2tr12::OVF_OFF && (ccOf() == 120 || ef2tr12::mma8hSm89Ok()) && lfmath::allowApprox();
+#else
         const bool haccTriIn = !ef2tr12::OVF_OFF && ccOf() == 120 && lfmath::allowApprox();
+#endif
 #else
         const bool haccTriIn = false;
 #endif
