@@ -1,0 +1,64 @@
+// trilse16v2.bean - Formal CuBeans Specification of TriLSE16 v2 (Entropy-Adaptive 3-Term Static Bias)
+//
+// Discovered by 12,000-eval PTEMCSurrogateOptimizer (Adaptive Parallel Tempering + CMA-ME)
+// on real 1,384t/896t OpenBind-0 TriAttn dumps (train=p0/p1, held-out unseen=16 p2/p3 row+col dumps):
+//   #1591 TriLSE16 (B_lse, d=8.6, c_ent=0):
+//     19.6% cost (16.6% exact), valL2=14.4827, maxL2=229.8811, p99=0.6913
+//   TriLSE16 v2 ID=10 no-std (same 4-kernel pipeline, ZERO extra HBM/bytes/registers!):
+//     19.6% cost (16.6% exact), valL2= 0.1212, maxL2=  0.2041, p99=0.6626  (119x / 1,126x lower!)
+//
+// Universal Law (independently discovered on BOTH TriAttn D=32 and DiffAttn D=48 #1661!):
+//   B_eff[h, qw, kb] = w_lse*B_lse + w_mean*B_mean + w_std*B_std
+//   S[h, qw, kb]     = B_eff + w_qkm*(Q_mean . K_mid)*scale2 + alpha*(|Q_mean| . K_half)*scale2
+//   lse_off[h, qw]   = tau * log2(sum_kb 2^((S[h, qw, kb] - max_S) / tau))
+//   keep[h, qw, kb]  = S[h, qw, kb] >= (max_S + lse_off - (delta + c_ent * lse_off))
+//
+// ID=10 no-std parameters (default knobs keep #1591 exact 0-byte parity):
+//   w_lse=1.000, w_mean=0.421, w_std=-0.587, w_qkm=1.075, alpha=0.334,
+//   tau=1.406, delta=9.554, c_ent=-0.201
+//
+// End-to-end V100 sm_70 OpenBind-0 (R=3, S=5, T=200, seed=42, --no-fp8 --approx=2 --spatt):
+//   1400 (1,400t): 120.72s OFF -> 95.63s v2 -> 66.76s v2+TM16s6 (1.81x whole fold, 0/5 clashes)
+//   8aui (  896t):  42.02s OFF -> 37.02s v2 -> 29.13s v2+TM16s6 (1.44x whole fold, 0/5 clashes)
+//   8jgg (1,384t):  95.81s v2 -> 66.13s v2+TM16s6 (0/5 clashes, pLDDT 78.99, pTM 0.56, ipTM 0.53)
+
+bean trilse16v2_select(
+    B_lse:   f32[H, NB, NB],
+    B_mean:  f32[H, NB, NB],
+    B_std:   f32[H, NB, NB],
+    S_qk:    f32[H, NB, NB],   // w_qkm*(Q_mean . K_mid)*scale2 + alpha*(|Q_mean| . K_half)*scale2
+    w_lse:   f32,
+    w_mean:  f32,
+    w_std:   f32,
+    inv_tau: f32,
+    tau:     f32,
+    delta:   f32,
+    c_ent:   f32
+) -> (
+    keep: f32[H, NB, NB]
+) {
+  par h in 0..H {
+    par qw in 0..NB {
+      let mx = tile_fold kb in 0..NB using Max {
+        w_lse * B_lse[h, qw, kb] + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + S_qk[h, qw, kb]
+      }
+      let lse_sum = tile_fold kb in 0..NB using Sum {
+        let s = w_lse * B_lse[h, qw, kb] + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + S_qk[h, qw, kb]
+        exp((s - mx) * inv_tau)
+      }
+      let lse_off = tau * log(max(lse_sum, 1.0e-12))
+      let thr = mx + lse_off - (delta + c_ent * lse_off)
+      par kb in 0..NB {
+        let s = w_lse * B_lse[h, qw, kb] + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + S_qk[h, qw, kb]
+        if s >= thr {
+          keep[h, qw, kb] := 1.0
+        } else {
+          keep[h, qw, kb] := 0.0
+        }
+      }
+    }
+  }
+}

@@ -158,10 +158,12 @@ __device__ __forceinline__ void nativeD8Step32(
 }
 #endif
 
-// Kernel 1: Exact 16x16 log2(mean(2^B)) per (head, qw, kb) with NaN/Inf detection.
+// Kernel 1: Exact 16x16 bias summary wLse*B_lse + wMean*B_mean + wStd*B_std per (head, qw, kb)
+// with NaN/+Inf detection. When wMean==0 && wStd==0, reduces to exact #1591 B_lse.
 __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
     const half* __restrict__ bias, int biasStride,
-    float* __restrict__ bLse, int n, int heads, int nk) {
+    float* __restrict__ bLse, int n, int heads, int nk,
+    float wLse, float wMean, float wStd) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   const int kb = blockIdx.x, qw = blockIdx.y, h = blockIdx.z;
   if (kb >= nk || qw >= nk || h >= heads) return;
@@ -172,19 +174,35 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   const float v = ok ? __half2float(bias[((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride + (size_t)k]) : -INFINITY;
   // Treat NaN and +Inf as non-finite poison (while -Inf is a valid attention mask value).
   const bool bad = ok && (isnan(v) || (isinf(v) && v > 0.f));
+  const bool fin = ok && isfinite(v);
 
   float mx = v;
+  float bs = fin ? v : 0.f;
+  float bq = fin ? (v * v) : 0.f;
+  int bc = fin ? 1 : 0;
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+  for (int off = 16; off > 0; off >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    bs += __shfl_xor_sync(0xffffffffu, bs, off);
+    bq += __shfl_xor_sync(0xffffffffu, bq, off);
+    bc += __shfl_xor_sync(0xffffffffu, bc, off);
+  }
   const int anyBad = __any_sync(0xffffffffu, bad);
 
   __shared__ float sMax[8];
   __shared__ float sSum[8];
+  __shared__ float sBMean[8];
+  __shared__ float sBSq[8];
+  __shared__ int sBCnt[8];
   __shared__ int sBad;
   if (tid == 0) sBad = 0;
   __syncthreads();
   if ((tid & 31) == 0) {
-    sMax[tid >> 5] = mx;
+    const int w = tid >> 5;
+    sMax[w] = mx;
+    sBMean[w] = bs;
+    sBSq[w] = bq;
+    sBCnt[w] = bc;
     if (anyBad) atomicOr(&sBad, 1);
   }
   __syncthreads();
@@ -204,13 +222,23 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
     if (sBad) {
       outVal = NAN;
     } else {
-      float sum = 0.f;
+      float sum = 0.f, tBs = 0.f, tBq = 0.f;
+      int tBc = 0;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) sum += sSum[i];
+      for (int i = 0; i < 8; ++i) { sum += sSum[i]; tBs += sBMean[i]; tBq += sBSq[i]; tBc += sBCnt[i]; }
       const int qCnt = min(BK, n - qw * BK);
       const int kCnt = min(BK, n - kb * BK);
       const float cnt = (float)max(1, qCnt * kCnt);
-      outVal = (sum > 0.f) ? (bMax + log2f(sum / cnt)) : -1e9f;
+      const float lseVal = (sum > 0.f) ? (bMax + log2f(sum / cnt)) : -1e9f;
+      if (wMean == 0.f && wStd == 0.f) {
+        outVal = wLse * lseVal;
+      } else {
+        const float fcnt = (float)max(1, tBc);
+        const float bMean = (tBc > 0) ? (tBs / fcnt) : -1e9f;
+        const float bVar = (tBc > 0) ? fmaxf(tBq / fcnt - bMean * bMean, 0.f) : 0.f;
+        const float bStd = sqrtf(bVar);
+        outVal = (sum > 0.f) ? (wLse * lseVal + wMean * bMean + wStd * bStd) : -1e9f;
+      }
     }
     bLse[((size_t)h * (size_t)nk + (size_t)qw) * (size_t)nk + (size_t)kb] = outVal;
   }
@@ -300,7 +328,7 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
     const float* __restrict__ bLse, const unsigned* __restrict__ rowBad,
     uint64_t* __restrict__ tileMask,
     int n, int heads, int rows, int nk, int nq64, int r0Global,
-    float invTau, float tau, float delta,
+    float invTau, float tau, float delta, float cEnt,
     uint64_t cf0, uint64_t cf1, uint64_t cf2, uint64_t cf3) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   const int rh   = blockIdx.x;
@@ -444,8 +472,10 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
   badG |= __shfl_xor_sync(0xffffffffu, badG, 2);
   badG |= __shfl_xor_sync(0xffffffffu, badG, 8);
   const bool forceDense = (badG != 0u);
-  const float thr0 = forceDense ? -INFINITY : (mx0 + tau * log2f(fmaxf(sum0, 1e-12f)) - delta);
-  const float thr2 = forceDense ? -INFINITY : (mx2 + tau * log2f(fmaxf(sum2, 1e-12f)) - delta);
+  const float lseOff0 = tau * log2f(fmaxf(sum0, 1e-12f));
+  const float lseOff2 = tau * log2f(fmaxf(sum2, 1e-12f));
+  const float thr0 = forceDense ? -INFINITY : (mx0 + lseOff0 - (delta + cEnt * lseOff0));
+  const float thr2 = forceDense ? -INFINITY : (mx2 + lseOff2 - (delta + cEnt * lseOff2));
 
   const int ownKb  = min(nk - 1, max(0, (r0Global + row) >> 4));
   const int tailKb = nk - 1;
@@ -782,31 +812,36 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   }
 
   static constexpr float LOG2E_H = 1.4426950408889634f;
+  const float wQkm   = (float)LF_TRILSE16_QKM_MILLI * 1e-3f;
+  const float wLse   = (float)LF_TRILSE16_BLSE_MILLI * 1e-3f;
+  const float wMean  = (float)LF_TRILSE16_BMEAN_MILLI * 1e-3f;
+  const float wStd   = (float)LF_TRILSE16_BSTD_MILLI * 1e-3f;
   const float scale2 = scale * LOG2E_H;
   const float alpha  = (float)LF_TRILSE16_ALPHA_MILLI * 1e-3f;
   const float tau    = (float)LF_TRILSE16_TAU_MILLI * 1e-3f;
   const float invTau = 1.f / tau;
   const float delta  = (float)LF_TRILSE16_DELTA_MILLI * 1e-3f;
+  const float cEnt   = (float)LF_TRILSE16_CENT_MILLI * 1e-3f;
 
   const uint64_t cf0 = chainFloor4 ? chainFloor4[0] : 0ull;
   const uint64_t cf1 = chainFloor4 ? chainFloor4[1] : 0ull;
   const uint64_t cf2 = chainFloor4 ? chainFloor4[2] : 0ull;
   const uint64_t cf3 = chainFloor4 ? chainFloor4[3] : 0ull;
 
-  // Stage 1: Bias 16x16 log2-mean-exp
+  // Stage 1: Bias 16x16 evolved summary (wLse*B_lse + wMean*B_mean + wStd*B_std)
   dim3 gBias((unsigned)nk, (unsigned)nk, (unsigned)heads);
-  prepBiasLse16K<<<gBias, 256, 0, stream>>>(bias, stride, bLse, n, heads, nk);
+  prepBiasLse16K<<<gBias, 256, 0, stream>>>(bias, stride, bLse, n, heads, nk, wLse, wMean, wStd);
 
-  // Stage 2: Vectorized Q_mean16 + K_mid16 + K_half16 + Q/K/V NaN detect
+  // Stage 2: Vectorized Q_mean16 (scaled by wQkm) + K_mid16 + K_half16 + Q/K/V NaN detect
   const size_t totalTiles = rows * (size_t)heads * (size_t)nk;
   const unsigned gQK = (unsigned)((totalTiles + 63u) / 64u);
-  prepQKBox16K<<<gQK, 256, 0, stream>>>(qkvg, qBias, qMean, kMid, kHalf, rowBad, n, heads, iRows, nk, scale2, alpha);
+  prepQKBox16K<<<gQK, 256, 0, stream>>>(qkvg, qBias, qMean, kMid, kHalf, rowBad, n, heads, iRows, nk, scale2 * wQkm, alpha / (wQkm > 0.f ? wQkm : 1.f));
 
-  // Stage 3: Tensor-Core Zero-Sort 4-Warp LSE Selector (rows*heads in grid.x avoids 65535 grid.y cap!)
+  // Stage 3: Tensor-Core Zero-Sort 4-Warp Entropy-Adaptive LSE Selector
   dim3 gSel((unsigned)(iRows * heads), (unsigned)((nk + 63) / 64));
   selectTriLse16TCK<<<gSel, 128, 0, stream>>>(
       qMean, kMid, kHalf, bLse, rowBad, tileMask,
-      n, heads, iRows, nk, nq64, (int)r0, invTau, tau, delta, cf0, cf1, cf2, cf3);
+      n, heads, iRows, nk, nq64, (int)r0, invTau, tau, delta, cEnt, cf0, cf1, cf2, cf3);
 
   // Stage 4: Decoupled Zero-Spill Bitmask Volta m8n8k4 Attention
   dim3 gAttn((unsigned)nq64, (unsigned)(rp * heads));
