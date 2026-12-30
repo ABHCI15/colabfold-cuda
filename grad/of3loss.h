@@ -250,7 +250,11 @@ struct Layout {
   std::vector<int> headRows;                        // [n * dense]: a slot's row of the pLDDT and resolved logits; empty: its own
   size_t headRow(size_t i) const { return headRows.empty() ? i : headRows[i]; }
   size_t atoms() const { return n > 0 && dense > 0 ? (size_t)n * (size_t)dense : 0; }
-  bool nucleotide(int t) const { return dna[t] || rna[t]; }
+  bool nucleotide(int t) const {
+    if (t < 0) return false;
+    const size_t idx = (size_t)t;
+    return (idx < dna.size() && dna[idx]) || (idx < rna.size() && rna[idx]);
+  }
 };
 
 // the layout from the batch's per-slot atom names (four chars each, 32 subtracted, 0 for none) and its token types
@@ -543,8 +547,10 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
   live.reserve(A);
   for (size_t i = 0; i < A && i < L.exists.size(); ++i) {
     if (!L.exists[i]) continue;
-    const int tk = (int)(i / L.dense);
-    w[i] = 1 + W.dna * L.dna[tk] + W.rna * L.rna[tk] + W.ligand * L.ligand[tk];
+    const size_t tk = i / (size_t)L.dense;
+    w[i] = 1 + W.dna * (tk < L.dna.size() ? L.dna[tk] : 0)
+             + W.rna * (tk < L.rna.size() ? L.rna[tk] : 0)
+             + W.ligand * (tk < L.ligand.size() ? L.ligand[tk] : 0);
     m[i] = i < gm.size() && gm[i] > 0 && finiteXYZ(xt, (int)i) && finiteXYZ(x, (int)i);
     if (m[i] && (!lossAtom || (i < lossAtom->size() && (*lossAtom)[i] > 0))) live.push_back(i);
   }
@@ -566,13 +572,17 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
   // bond: atom pairs (l of a ligand token i, m of a polymer token j bonded to it), both resolved
   if (W.bond != 0 && !L.bondTok.empty()) {
     std::vector<std::pair<size_t, size_t>> pairs;
+    const size_t nEx = L.exists.size();
+    const size_t nLig = L.ligand.size();
+    const size_t nBt = L.bondTok.size();
     for (int i = 0; i < L.n; ++i) {
-      if (!L.ligand[i]) continue;
+      if ((size_t)i >= nLig || !L.ligand[i]) continue;
       for (int j = 0; j < L.n; ++j) {
-        if (L.ligand[j] || !L.bondTok[(size_t)i * L.n + j]) continue;
+        const size_t ij = (size_t)i * (size_t)L.n + (size_t)j;
+        if (((size_t)j < nLig && L.ligand[j]) || ij >= nBt || !L.bondTok[ij]) continue;
         for (int a = 0; a < L.dense; ++a) for (int b = 0; b < L.dense; ++b) {
-          const size_t l = (size_t)i * L.dense + a, mm = (size_t)j * L.dense + b;
-          if (L.exists[l] && L.exists[mm] && m[l] && m[mm]) pairs.push_back({l, mm});
+          const size_t l = (size_t)i * (size_t)L.dense + (size_t)a, mm = (size_t)j * (size_t)L.dense + (size_t)b;
+          if (l < nEx && mm < nEx && L.exists[l] && L.exists[mm] && m[l] && m[mm]) pairs.push_back({l, mm});
         }
       }
     }
@@ -1362,7 +1372,12 @@ inline void frames(const Layout& L, const std::vector<double>& x, const std::vec
 }
 // Algorithm 29: point x_j expressed in frame (a, b, c)
 inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, const double* pt, double out[3]) {
-  if (f[0] < 0 || f[1] < 0 || f[2] < 0) { out[0] = out[1] = out[2] = 0; return; }
+  const size_t nAtoms = x.size() / 3;
+  if (f[0] < 0 || f[1] < 0 || f[2] < 0 ||
+      (size_t)f[0] >= nAtoms || (size_t)f[1] >= nAtoms || (size_t)f[2] >= nAtoms) {
+    out[0] = out[1] = out[2] = 0;
+    return;
+  }
   const auto B = detail::FrameBasis::make(x, f);
   B.apply(pt, out);
 }
