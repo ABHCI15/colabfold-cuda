@@ -1860,7 +1860,7 @@ static int foldMain(int argc, char** argv) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
       const int* asym = M.i("batch.asymId");
-      struct ChainTiles { uint64_t mask = 0; bool full = false; };
+      struct ChainTiles { uint64_t mask = 0, full = 0; };
       std::map<int, ChainTiles> chains;
       for (int j0 = 0; j0 < t.n; j0 += 64) {
         const int j1 = std::min(t.n, j0 + 64);
@@ -1869,9 +1869,23 @@ static int foldMain(int argc, char** argv) {
           chains[asym[j]].mask |= 1ull << (j0 / 64);
           if (asym[j] != asym[j0]) same = false;
         }
-        if (same) chains[asym[j0]].full = true;
+        if (same) chains[asym[j0]].full |= 1ull << (j0 / 64);
       }
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
+#if LF_FL8_SEER_WIDE_CHAINS
+      if (seer8WideJob) {
+        auto& floor = seer::metaWide().floor;
+        floor.pinned = seer::FL16_CHAIN_FLOOR_MASK;
+        // Count only chains with their own whole tiles. Avoid dependence on
+        // asym ID ordering when there are too many to cover.
+        for (const auto& c : chains) {
+          if (!c.second.full) continue;
+          if (floor.count == seer::WideFloor::CAP) { floor.count = 0; break; }
+          floor.mask[floor.count++] = c.second.full;
+        }
+        if (floor.count < 2) floor.count = 0;
+      }
+#endif
     }
 #endif
 #endif

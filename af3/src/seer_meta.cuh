@@ -153,6 +153,14 @@
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 1      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
 #endif
+// After the wide 8-bit joint F/T selection, cover any unrepresented chains
+// with a whole tile. This can add keys beyond JOINT_MAX_K. Experimental.
+#ifndef LF_FL8_SEER_WIDE_CHAINS
+#define LF_FL8_SEER_WIDE_CHAINS 0
+#endif
+#if LF_FL8_SEER_WIDE_CHAINS && (!LF_FL8_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT)
+#error "LF_FL8_SEER_WIDE_CHAINS requires the wide 8-bit joint selector"
+#endif
 #ifndef LF_FL8_SEER_WIDE_JOINT_F
 #define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)
 #endif
@@ -201,6 +209,19 @@
 #endif
 
 namespace seer {
+
+#if LF_FL8_SEER_WIDE_CHAINS
+// Kernel arguments are copied into the graph. No per-launch allocations or
+// pointers back into the job whose graph is captured.
+struct WideFloor {
+  static constexpr int CAP = 8;
+  uint64_t pinned;
+  uint64_t mask[CAP];
+  int count;
+};
+#else
+using WideFloor = uint64_t;
+#endif
 
 static constexpr int MAX_N     = 2048;
 static constexpr int MAX_TILES = 32;
@@ -552,6 +573,9 @@ struct MetaWide {
   uint32_t* sp = nullptr;
   int n = 0, heads = 0, msaHeads = 0;
   bool (*prepare)(int, int, int) = nullptr;
+#if LF_FL8_SEER_WIDE_CHAINS
+  WideFloor floor{};
+#endif
   bool ready(int length, int h) {
     if (length != n || (h != heads && h != msaHeads)) return false;
     if (sp) return true;
@@ -562,7 +586,7 @@ struct MetaWide {
 };
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
-                          uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
                                int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {

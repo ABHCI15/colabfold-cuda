@@ -723,6 +723,11 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
 #if LF_FL_SEER_JOINT_4W < 0 || LF_FL_SEER_JOINT_4W > 7
 #error "LF_FL_SEER_JOINT_4W must be in 0..7"
 #endif
+static __host__ __device__ __forceinline__ uint64_t fixedFloor(uint64_t f) { return f; }
+#if LF_FL8_SEER_WIDE_CHAINS
+static __host__ __device__ __forceinline__ uint64_t fixedFloor(const WideFloor& f) { return f.pinned; }
+#endif
+
 #if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
 // Phase B writes a full warp of probabilities, including zeroes for
 // missing keys. Keep those columns even when only 16 query tiles fit.
@@ -808,15 +813,16 @@ __device__ __forceinline__ void jointPhaseB(
   }
 }
 
-template <int MAX_T, bool PAIR_HF>
+template <int MAX_T, bool PAIR_HF, class Floor>
 __device__ __forceinline__ void jointPhaseC(
     int blkIdx, int h, int rows, int chunkRow0, int rg4, int nLiveHf,
-    int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
+    int tiles, int heads, uint32_t spDiag, const Floor& floor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     int tid, int warp, int lane, bool writeChunkHeader, bool canSkipTrips, bool noPair,
     const float (*sW)[MAX_T][JointCTA<MAX_T>::cols], const uint32_t* sBad,
     uint32_t* __restrict__ spBuf) {
   using Groups = fl90::JointGroups;
+  const uint64_t chainFloor = fixedFloor(floor);
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
   const int kMin = min(max(minKeep, 3), tiles);
   const int kMax = min(max(maxKeep, kMin), tiles);
@@ -866,6 +872,25 @@ __device__ __forceinline__ void jointPhaseC(
       if (bestV > 0.f) { kept += bestV; }
     }
     if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+#if LF_FL8_SEER_WIDE_CHAINS
+    if constexpr (std::is_same_v<Floor, WideFloor>) {
+      // Add only to the completed mask. A mixed boundary tile does not
+      // stand in for either chain. Ties go to the lowest numbered key.
+      for (int c = 0; c < floor.count && m != fullM; ++c) {
+        const uint64_t keys = floor.mask[c] & fullM;
+        if (!keys || (m & keys)) continue;
+        if (!(keys & (keys - 1))) { m |= keys; continue; }
+        const unsigned k0 = ((keys >> lane) & 1ull) ? keyOf(p0) : 0u;
+        unsigned k1 = 0u;
+        if constexpr (MAX_T > 32) k1 = ((keys >> (lane + 32)) & 1ull) ? keyOf(p1) : 0u;
+        const unsigned bestK = __reduce_max_sync(~0u, max(k0, k1));
+        if (!bestK) continue;
+        const unsigned b0 = __ballot_sync(~0u, k0 == bestK);
+        const int bestI = b0 ? __ffs(b0) - 1 : 32 + __ffs(__ballot_sync(~0u, k1 == bestK)) - 1;
+        m |= 1ull << bestI;
+      }
+    }
+#endif
     return m & fullM;
   };
 
@@ -975,7 +1000,7 @@ __device__ __forceinline__ void jointPhaseC(
 template <int MAX_T, bool PAIR_HF>
 __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerWideJointMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
-    int n, int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
+    int n, int tiles, int heads, uint32_t spDiag, const __grid_constant__ WideFloor chainFloor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     uint32_t* __restrict__ spBuf) {
 #if LF_FL90
@@ -1209,7 +1234,7 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
 #endif
 }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
-                          uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
   const int tiles = (n + 63) / 64;
 #if LF_FL_SEER_WIDE_JOINT
   const int rg4 = (n + 3) / 4;
@@ -1256,7 +1281,7 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   }
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
-      q8, kv, bMax, n, tiles, heads, topK, chainFloor, spBuf);
+      q8, kv, bMax, n, tiles, heads, topK, fixedFloor(chainFloor), spBuf);
 }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12

@@ -92,7 +92,9 @@ inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
   const auto err = lfMalloc(&b, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores), n, pairHeads, msaHeads};
+  // MetaWide::ready already consumed prepare. Preserve the job metadata.
+  m.bMax = b;
+  m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
   return true;
 }
 inline void releaseSeerWide() {
@@ -3307,7 +3309,12 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           p.spBuf = nullptr;
           if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
-                                       seer::FL16_CHAIN_FLOOR_MASK, wide.bMax, wide.sp, STREAM);
+#if LF_FL8_SEER_WIDE_CHAINS
+                                       wide.floor,
+#else
+                                       seer::FL16_CHAIN_FLOOR_MASK,
+#endif
+                                       wide.bMax, wide.sp, STREAM);
             p.spBuf = wide.sp;
             p.spPrebuilt = true;
           }
