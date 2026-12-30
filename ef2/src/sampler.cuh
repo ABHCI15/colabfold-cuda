@@ -166,7 +166,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     setLevel(d, (float)t);
     // the first step runs as it is (every scratch buffer and cuBLAS plan made), the second is captured
     // and every later one replays it: ~350 launches a step become one (one GPU: on several a fence cannot be in a graph)
-    if (i == 0 || EF2_SPLIT || graphRefused) denoiseAtLevel(d, dx, dd);
+    if (i == 0 || ef2MultiSplit() || graphRefused) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
         const auto prevCaptured = SLOT_CAPTURED;
@@ -246,7 +246,7 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
     return out;
   };
   static const char* NS[8] = {nullptr, "@s1", "@s2", "@s3", "@s4", "@s5", "@s6", "@s7"};
-  if (!LF_EF2_SAMPLES_TOGETHER || K == 1 || FRAME_HOOK || EF2_SPLIT || steps <= 0) return inTurn();
+  if (!LF_EF2_SAMPLES_TOGETHER || K == 1 || FRAME_HOOK || ef2MultiSplit() || steps <= 0) return inTurn();
   // in waves of at most `lanes` samples (each sample's every step is its own arithmetic, whichever wave it walks in: the
   // same bytes), the first wave reporting the steps run
   auto inWaves = [&](int lanes) {
@@ -525,7 +525,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   const int steps = (int)sched.size() - 1;
   // Estimate extra device scratch for S samples before allocating the batch.
   const size_t estBytes = (size_t)S * ((size_t)A * 192 + (size_t)d.T * 64 * 1024);
-  if (!LF_EF2_SAMPLES_BATCHED || !FAST || !d.flashBias || FRAME_HOOK || EF2_SPLIT || steps <= 0 || !roomFor(estBytes))
+  if (!LF_EF2_SAMPLES_BATCHED || !FAST || !d.flashBias || FRAME_HOOK || ef2MultiSplit() || steps <= 0 || !roomFor(estBytes))
     return sampleMany(d, s, seeds, stepsRun);
   SampleNoisePages pages(steps, (size_t)S * ((size_t)A * 3 * sizeof(float) + sizeof(StepFrame)));
   // One high-water mark across jobs, even when the largest noise and frame
