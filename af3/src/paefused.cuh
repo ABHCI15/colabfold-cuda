@@ -163,7 +163,6 @@ paeFusedTf32K(const __grid_constant__ PaeTf32P p) {
       }
       sa += __shfl_xor_sync(0xffffffffu, sa, 1); sa += __shfl_xor_sync(0xffffffffu, sa, 2);
       sb += __shfl_xor_sync(0xffffffffu, sb, 1); sb += __shfl_xor_sync(0xffffffffu, sb, 2);
-      const float invC = 1.f / (float)C;
       meanA = __fdiv_rn(sa, (float)C);
       meanB = __fdiv_rn(sb, (float)C);
       float va = 0.f, vb = 0.f;
@@ -182,8 +181,8 @@ paeFusedTf32K(const __grid_constant__ PaeTf32P p) {
       }
       va += __shfl_xor_sync(0xffffffffu, va, 1); va += __shfl_xor_sync(0xffffffffu, va, 2);
       vb += __shfl_xor_sync(0xffffffffu, vb, 1); vb += __shfl_xor_sync(0xffffffffu, vb, 2);
-      invA = rsqrtf(va * invC + 1e-5f);
-      invB = rsqrtf(vb * invC + 1e-5f);
+      invA = rsqrtf(__fdiv_rn(va, (float)C) + 1e-5f);
+      invB = rsqrtf(__fdiv_rn(vb, (float)C) + 1e-5f);
     }
 
     float acc[8][4];
