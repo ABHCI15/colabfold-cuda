@@ -16,6 +16,7 @@
 #if defined(LF_AF3_MAIN_TU)
 #include "diffcluster80.h"
 #include "diff_qkv_mc_i8.h"
+#include "diffattn80_pvi8.h"
 #endif
 #ifndef LF_CHAI_DIFF_SM12
 #define LF_CHAI_DIFF_SM12 1
@@ -4706,6 +4707,13 @@ struct TransformerCache {
   int diffBg80V4MaxRows = 0;
   size_t diffBg80V4MinRows = 0;
 #endif
+#if LF_DIFF_ATTN80_PVI8
+  bool pvI8On = false;
+  std::vector<int8_t*> pvI8Bias;
+  int pvI8Stride = 0;
+  uint8_t* pvI8Ws = nullptr;
+  int pvI8MaxRows = 0;
+#endif
 };
 inline LF_TLS TransformerCache TCACHE;
 
@@ -5129,6 +5137,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80_V4
   tc.diffBg80V4On = false; tc.diffBg80V4Persist = nullptr; tc.diffBg80V4Step = nullptr; tc.diffBg80V4Ovf = nullptr; tc.diffBg80V4MaxRows = 0;
 #endif
+#if LF_DIFF_ATTN80_PVI8
+  tc.pvI8On = false; tc.pvI8Bias.clear(); tc.pvI8Stride = 0; tc.pvI8Ws = nullptr; tc.pvI8MaxRows = 0;
+#endif
   tc.stride = useBiasE8 ? diffusionBiasStrideE8(n) : diffusionBiasStride(n, heads);
   tc.pn16 = nullptr; tc.kept = 0; tc.oneBlock = false;      // (an earlier fold's, in a resident process)
   // Ask once per fold for all blocks' static int8 perm16 copies in named scratch ("dt.bh8.<b>")
@@ -5170,6 +5181,55 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.strideI8 = diffattn80::bias8Stride(n);
 #endif
   };
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+  auto maybeInitPvI8 = [&] {
+    tc.pvI8On = false; tc.pvI8Bias.clear(); tc.pvI8Stride = 0; tc.pvI8Ws = nullptr; tc.pvI8MaxRows = 0;
+    size_t heldP = 0;
+    for (auto& [k, v] : SCRATCH) if (!k.compare(0, 8, "dt.pvi8.")) heldP += v.second;
+    const int D = (int)M.meta(T + ".dimension");
+    const bool ok = DIFF_HALF && lfmath::allowApprox() && haccAllowed() &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    !keepBias16 && !tc.biasIsE8 && !tc.pn16 && tc.nblocks > 0 &&
+                    tc.biasHalf.size() == (size_t)tc.nblocks &&
+                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES &&
+                    (tc.stride & 7) == 0 && diffattn80_pvi8::eligible(ccOf(), n, heads, D);
+    if (!ok || capturingNow() || !diffattn80_pvi8::ready(ccOf())) {
+      if (heldP) releaseScratch({ "dt.pvi8." });
+      return;
+    }
+    const int initRows = 5;
+    const size_t blkB = diffattn80_pvi8::bias8BlockBytes(heads, n);
+    const size_t wsB  = diffattn80_pvi8::wsBytes(initRows, heads, n);
+    const size_t totalB = (size_t)tc.nblocks * blkB + wsB;
+    const size_t extra = totalB > heldP ? totalB - heldP : 0;
+    if (!lever("diff.pvi8", extra ? extra + ((size_t)256 << 20) : 0)) {
+      if (heldP) releaseScratch({ "dt.pvi8." });
+      return;
+    }
+    tc.pvI8Bias.assign(tc.nblocks, nullptr);
+    for (int b = 0; b < tc.nblocks; ++b) {
+      tc.pvI8Bias[b] = scratch<int8_t>("dt.pvi8.b." + std::to_string(b), blkB, false);
+      if (!tc.pvI8Bias[b]) {
+        LEVERS["diff.pvi8"].taken = false;
+        releaseScratch({ "dt.pvi8." });
+        tc.pvI8Bias.clear();
+        return;
+      }
+    }
+    tc.pvI8Ws = scratch<uint8_t>("dt.pvi8.ws", wsB, false);
+    if (!tc.pvI8Ws) {
+      LEVERS["diff.pvi8"].taken = false;
+      releaseScratch({ "dt.pvi8." });
+      tc.pvI8Bias.clear();
+      return;
+    }
+    for (int b = 0; b < tc.nblocks; ++b)
+      diffattn80_pvi8::quantizeBias8(tc.biasHalf[b], tc.stride, tc.pvI8Bias[b], n, heads, STREAM);
+    tc.pvI8Stride = diffattn80_pvi8::bias8Stride(n);
+    tc.pvI8MaxRows = initRows;
+    tc.pvI8On = true;
+  };
+#endif
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
   auto maybeInitOptA12 = [&] {
     tc.optA12On = false;
@@ -5426,6 +5486,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80_V4
       maybeInitDiffBg80V4();
 #endif
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+      maybeInitPvI8();
+#endif
       return;
     }
   }
@@ -5505,6 +5568,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #endif
 #if LF_DIFF_BG80_V4
   maybeInitDiffBg80V4();
+#endif
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+  maybeInitPvI8();
 #endif
 }
 
@@ -7058,6 +7124,34 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             } else {
               diffcluster80::runFast(qkvg, biasPtr, tc.stride, o, n, (int)NS, 1.f / sqrtf((float)D), qbPtr, b, dcPersist, dcTmp, STREAM);
               CK(cudaGetLastError());
+              dcDone = true;
+            }
+          }
+        }
+#endif
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+        if (!dcDone && tc.pvI8On && lfmath::allowApprox() && haccAllowed() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !tc.biasIsE8 && !tc.pn16 &&
+            !tok && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+            b < (int)tc.pvI8Bias.size() && tc.pvI8Bias[b] && NS > 0 && NS <= 65535 &&
+            (((uintptr_t)qkvg | (uintptr_t)o) & 15u) == 0 &&
+            !(capturingNow() && !fl90::pvOvfSlot()) &&
+            diffattn80_pvi8::eligible(ccOf(), n, heads, D)) {
+          uint8_t* wsPtr = tc.pvI8Ws;
+          if ((int)NS > tc.pvI8MaxRows) {
+            if (!capturingNow()) {
+              wsPtr = scratch<uint8_t>("dt.pvi8.ws", diffattn80_pvi8::wsBytes((int)NS, heads, n), false);
+              if (wsPtr) { tc.pvI8Ws = wsPtr; tc.pvI8MaxRows = (int)NS; }
+            } else {
+              wsPtr = nullptr;
+            }
+          }
+          unsigned* const ovf = wsPtr ? fl90::pvOvfDev() : nullptr;
+          if (wsPtr && ovf) {
+            fl90::PV_HACC_USED = true;
+            if (diffattn80_pvi8::run(qkvg, tc.pvI8Bias[b], tc.pvI8Stride,
+                                     kqNorm || rope ? nullptr : Wopt(B + ".qBias"),
+                                     o, wsPtr, n, heads, (int)NS, 1.f / sqrtf((float)D), ovf, STREAM)) {
               dcDone = true;
             }
           }
