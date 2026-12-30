@@ -77,7 +77,13 @@
 #ifndef LF_FL64_SEER_STRIDE
 #define LF_FL64_SEER_STRIDE 4
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0)
+#ifndef LF_FL8_SP_SEER_SM100
+#define LF_FL8_SP_SEER_SM100 0  // #1355, B200
+#endif
+#ifndef LF_FL8_SP_SEER_SM12
+#define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -422,6 +428,12 @@ struct MetaBuf16 {
   float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [MAX_RG4_16][4][64] u64 (2.1 MiB)
 };
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+bool meanSelectorBlackwellReady(int cc);
+void launchMeanSelectorBlackwellTU(const half* bias, int n, int rows, int stride, int topK, uint64_t chainFloor,
+                                    bool computeBias, half* qMean, const half* kMean, float* bMax,
+                                    uint32_t* spBuf, cudaStream_t stream);
+#endif
 inline MetaBuf16& metaDev16() {
   static LF_TLS MetaBuf16 m{};
   return m;

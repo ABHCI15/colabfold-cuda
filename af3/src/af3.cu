@@ -1694,13 +1694,49 @@ static int foldMain(int argc, char** argv) {
 #endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job;
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+    // Pick the consumer before allocating selector scratch or splitting graphs.
+    int bwAlign = 0;
+    if (fast && flSpLimit > 0 && t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        (t.n + 63) / 64 >= 4 && (ccOf() == 100 || ccOf() == 120 || ccOf() == 121) &&
+        fp8Attn() && approxAllowed(2) && lfmath::allowApprox() &&
+#if LF_FL_SP_QK
+        !qkJob &&
+#endif
+        !sharded(t) && recycleTolerance <= 0 && (MASK_ALL_ONES || !t.pairMask) &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == seer::SELECTOR_HEADS &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == 32 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+#if LF_FL8_SP_SEER_SM100
+      if (ccOf() == 100 && seer8Model && tc5a::ready()) bwAlign = 12;
+#endif
+#if LF_FL8_SP_SEER_SM12 && LF_FLASH8H_SM12 && LF_FP8_ATTN
+      // The FP32 grid path never enters flash8hSm12Dispatch.
+      if ((ccOf() == 120 || ccOf() == 121) && (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) &&
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+          !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+#endif
+          gridFp8Approx(128, t.n)) bwAlign = 4;
+#endif
+    }
+    const bool seerBwJob = bwAlign && blackwellSelectorReady(ccOf());
+#else
+    constexpr bool seerBwJob = false;
+#endif
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job || seerBwJob;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {
       bool active;
       cudaGraphExec_t& graph;
       ~SeerGuard() {
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+        BW_SELECTOR = {};
+#endif
         if (!active) return;
         if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
         CK(cudaDeviceSynchronize());
@@ -1726,6 +1762,9 @@ static int foldMain(int argc, char** argv) {
       md.pendingN = t.n;
       md.prepare = fl90::prepareSeerD64;
     }
+#endif
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+    if (seerBwJob) BW_SELECTOR = {t.n, bwAlign};
 #endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
@@ -1776,6 +1815,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL64_SEER
       if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
+#endif
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+      if (seerBwJob && (pass == 0 || BW_SELECTOR.used)) seerJob = true;
 #endif
       const bool wantFlSp = seerJob && pass < flSpLimit;
 #elif LF_FL_SP_QK

@@ -4270,6 +4270,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
           (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % spGroupRows;
 #endif
+#if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+      // Keep selector groups of four intact. tcgen05 also groups three rows
+      // per work item, so that consumer needs lcm(3, 4) = 12 rows per chunk.
+      const int bwAlign = f8 && fl90::SPARSE_PASS && BW_SELECTOR.n == n && !mg::splitting(pair) &&
+                          fl90::pairformerSparseEligible(pre.c_str()) && R >= (size_t)BW_SELECTOR.quantum
+                          ? BW_SELECTOR.quantum : 0;
+      BW_SELECTOR.biasReady = false;
+      if (bwAlign && R < (size_t)n) R -= R % bwAlign;
+#endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
       // Pick one Q/K width for the full grid, including a last chunk below MIN_BLOCKS.
@@ -4632,7 +4641,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
               , sm100VCorrUsed
 #endif
-              , approxGrid);
+              , approxGrid
+#if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+              , (bwAlign && fl90::GATE_OUT.sparseOk && r0 % bwAlign == 0 &&
+                 (rows % bwAlign == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1
+#endif
+              );
         }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         else if (spWide128 && !q8 && !fl90::GATE_OUT.in

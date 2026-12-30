@@ -405,7 +405,8 @@ template <bool BIAS_T>
 __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
     const half* __restrict__ bias, int n, int stride,
     float* __restrict__ bMax) {
-#if LF_FL90
+#if LF_FL90 || (defined(__CUDA_ARCH__) && ((LF_FL8_SP_SEER_SM100 && __CUDA_ARCH__ == 1000) || \
+    (LF_FL8_SP_SEER_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))))
   const int qt = blockIdx.x, kt = blockIdx.y, h = blockIdx.z;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int q0 = qt * 64, k0 = kt * 64;
@@ -445,7 +446,8 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     const half* __restrict__ seerK,
     const float* __restrict__ bMax,
     uint32_t* __restrict__ spBuf) {
-#if LF_FL90
+#if LF_FL90 || (defined(__CUDA_ARCH__) && ((LF_FL8_SP_SEER_SM100 && __CUDA_ARCH__ == 1000) || \
+    (LF_FL8_SP_SEER_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))))
   const int g = blockIdx.x;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
@@ -688,6 +690,34 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerWideMaskK<<<(n + 3) / 4, 32 * WIDE_WARPS, (size_t)tiles * (heads * 64 + 2) * sizeof(half), stream>>>(
       q8, kv, bMax, n, tiles, heads, topK, chainFloor, spBuf);
+}
+#endif
+#if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
+// Hopper's body is also live in Hopper PTX. Require a Blackwell image
+// here so the host can never accept an empty device stub.
+#if defined(__CUDA_ARCH__) && ((LF_FL8_SP_SEER_SM100 && __CUDA_ARCH__ == 1000) || \
+    (LF_FL8_SP_SEER_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
+static __global__ void __launch_bounds__(32) seerBlackwellProbeK() {}
+#else
+static __global__ void __launch_bounds__(1) seerBlackwellProbeK() {}
+#endif
+bool meanSelectorBlackwellReady(int cc) {
+  cudaFuncAttributes p{}, a{}, b{};
+  if (cudaFuncGetAttributes(&p, seerBlackwellProbeK) != cudaSuccess ||
+      cudaFuncGetAttributes(&a, biasMaxTile16K<false>) != cudaSuccess ||
+      cudaFuncGetAttributes(&b, seerRg4MeanMaskK) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  auto live = [cc](int v) { return cc == 100 ? v == 100 : (v == 120 || v == 121); };
+  return p.maxThreadsPerBlock == 32 && live(a.ptxVersion) && live(b.ptxVersion);
+}
+void launchMeanSelectorBlackwellTU(const half* bias, int n, int rows, int stride, int topK, uint64_t chainFloor,
+                                    bool computeBias, half* qMean, const half* kMean, float* bMax,
+                                    uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  if (computeBias) biasMaxTile16K<false><<<dim3(tiles, tiles, SELECTOR_HEADS), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerRg4MeanMaskK<<<(rows + 3) / 4, 256, 0, stream>>>(rows, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
 }
 #endif
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
