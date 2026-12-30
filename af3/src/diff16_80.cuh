@@ -726,7 +726,12 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     if constexpr (LF_DIFF16_GA_W8_SM80 != 0) bad |= w8ExponentCarry(packed.x) | w8ExponentCarry(packed.y);
     *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
   }
-  if (ovf && (bad & 0x80008000u)) atomicExch(ovf, 1u);
+  if constexpr (LF_DIFF16_GA_W8_SM80 != 0) {
+    if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
+  } else {
+    (void)bad;
+    (void)ovf;
+  }
 #else
   (void)actPtr; (void)scale; (void)shift; (void)lds; (void)out; (void)period; (void)ovf; __trap();
 #endif
@@ -881,7 +886,7 @@ linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, cons
     }
     if (mi + 1 < MI) __syncwarp();
   }
-  if (bad & 0x80008000u) atomicExch(ovf, 1u);
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
 #else
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; (void)ovf; __trap();
 #endif
@@ -943,7 +948,7 @@ upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const
       *reinterpret_cast<uint4*>(out + (size_t)(r0 + 8) * (size_t)I + c0 + c8) = w8Watch(*reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8), bad);
     if (mi + 1 < MI) __syncwarp();
   }
-  if (bad & 0x80008000u) atomicExch(ovf, 1u);
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
 #else
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)C; (void)I; (void)ovf; __trap();
 #endif
@@ -1013,15 +1018,27 @@ inline bool qkvActive() {
 // HOLD and OFF can change between a normal call, a retry and the next job.
 inline bool w8CanRetry() {
 #if defined(LF_FL90)
-  return sm80AmpereOk() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return sm80AmpereOk() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+         (!capturingNow() || fl90::pvOvfSlot() != nullptr);
 #else
   return false;
 #endif
 }
+inline unsigned* w8OvfDev() {
+#if defined(LF_FL90)
+  if (!fl90::pvOvfSlot() && capturingNow()) return nullptr;
+  return fl90::pvOvfDev();
+#else
+  return nullptr;
+#endif
+}
 inline unsigned* w8LaunchFlag() {
 #if defined(LF_FL90)
+  if (!w8CanRetry()) return nullptr;
+  unsigned* const ovf = w8OvfDev();
+  if (!ovf) return nullptr;
   fl90::PV_HACC_USED = true;
-  return fl90::pvOvfDev();
+  return ovf;
 #else
   return nullptr;
 #endif
@@ -1421,8 +1438,10 @@ template <int BM, int BN_T, int ST, int MINB>
 inline bool launchQkvW8(const half* X, const uint8_t* Wp, const float* wSc, half* out, int rows, int K, int N, int ldOut) {
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + BN_T * BK);
   if (!probeQkvW8<BM, BN_T, ST, MINB>()) return false;
+  unsigned* const ovf = w8LaunchFlag();
+  if (!ovf) return false;
   const unsigned ctas = (unsigned)((N / BN_T) * ((rows + BM - 1) / BM));
-  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut, w8LaunchFlag());
+  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut, ovf);
   return true;
 }
 
@@ -1437,8 +1456,10 @@ template <int BM, int ST, int MINB>
 inline bool launchUpW8(const half* X, const uint8_t* Wp, const float* wSc, half* out, int rows, int C, int I) {
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + 128 * BK);
   if (!probeUpW8<BM, ST, MINB>()) return false;
+  unsigned* const ovf = w8LaunchFlag();
+  if (!ovf) return false;
   const unsigned ctas = (unsigned)((I >> 6) * ((rows + BM - 1) / BM));
-  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I, w8LaunchFlag());
+  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I, ovf);
   return true;
 }
 
@@ -1708,6 +1729,7 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
   const auto [bm, bn] = selectGaTile(rows, big, useW8);
   if ((768 / bn) * ((rows + bm - 1) / bm) < gemm16Sms()) return false;
   if (!probeAdaLn(RAW, ACT16, l2keep)) return false;
+  if (useW8 && (!w8CanRetry() || !w8OvfDev())) return false;
 
   bool launched = false;
   if (useW8) {
@@ -1766,7 +1788,8 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
 #endif
   }
   if (!launched) return false;
-  unsigned* ovf = useW8 ? w8LaunchFlag() : nullptr;
+  unsigned* const ovf = useW8 ? w8LaunchFlag() : nullptr;
+  if (useW8 && !ovf) return false;
   if (l2keep) adaLnOnly80K<RAW, ACT16, true><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
   else        adaLnOnly80K<RAW, ACT16, false><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
   return true;

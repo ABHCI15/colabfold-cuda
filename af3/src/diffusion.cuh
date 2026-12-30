@@ -6736,7 +6736,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       diff16::probeUpW8Variant(krows, I);
     }
     if (hybQkBase) {
-      useDiff16HybQkW8 = diff16::hybQkW8Active() && diff16::hybQkShapeOk(krows, C, 2 * Wd, true) &&
+      useDiff16HybQkW8 = !diffStep16() && diff16::hybQkW8Active() && diff16::hybQkShapeOk(krows, C, 2 * Wd, true) &&
                          diff16::probeWideVariant(krows, 2 * Wd, true);
       useDiff16HybQk = useDiff16HybQkW8 ||
                        (diff16::hybQkActive() && diff16::hybQkShapeOk(krows, C, 2 * Wd, false) &&
