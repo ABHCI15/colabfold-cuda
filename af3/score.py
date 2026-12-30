@@ -68,7 +68,13 @@ def _median(xs):
 
 
 def _steps(order):
-    return [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
+    for xyz in order:
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError("non-finite coordinates")
+    steps = [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
+    if not all(math.isfinite(s) for s in steps):
+        raise ValueError("non-finite CA-CA step")
+    return steps
 
 
 def _ca_chains(path):
@@ -85,7 +91,10 @@ def _ca_chains(path):
             key = (number, line[26]) if line[26] != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
-            out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
+            xyz = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            if not all(math.isfinite(v) for v in xyz):
+                raise ValueError(f"non-finite coordinates in {path}: chain {line[21]!r} residue {number}{line[26].strip()}")
+            out[key] = (line[17:20], xyz)
     return chains
 
 
