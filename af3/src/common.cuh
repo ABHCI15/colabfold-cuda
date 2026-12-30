@@ -2329,7 +2329,13 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<ScratchU
       // Do not pool its credits with a different (e.g. fallback) layout.
       if (sized || l.sized) {
         if (bytes > l.reserved) { l.held.assign(held); l.sized = sized; }
-      } else l.held.insert(l.held.end(), held);
+      } else {
+        // Repeated blocks can ask for the same layout. othersReserved credits only
+        // the first occurrence; keep logical names distinct even if they share a slot today.
+        for (const auto& h : held)
+          if (std::none_of(l.held.begin(), l.held.end(), [&](const ScratchUse& old) { return old.name == h.name; }))
+            l.held.push_back(h);
+      }
       l.reserved = std::max(l.reserved, bytes);
     }
   }
