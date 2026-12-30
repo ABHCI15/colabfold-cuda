@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -26,13 +27,17 @@ struct HostCellGrid {
     h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
     return h;
   }
-  static bool isGridable(double x, double y, double z) {
-    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
-           std::fabs(x) < LIMIT && std::fabs(y) < LIMIT && std::fabs(z) < LIMIT;
+  static bool isGridable(double x, double y, double z, double inv) {
+    constexpr double kMaxScaled = 4.5e18;  // safely below INT64_MAX so cx0 +/- 1 cannot overflow
+    return inv > 0.0 && std::isfinite(inv) &&
+           std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+           std::fabs(x) < LIMIT && std::fabs(y) < LIMIT && std::fabs(z) < LIMIT &&
+           std::fabs(x) * inv < kMaxScaled && std::fabs(y) * inv < kMaxScaled && std::fabs(z) * inv < kMaxScaled;
   }
   template <class PosFn>
   void build(size_t count, double cellSize, PosFn&& posFn) {
-    invCs = 1.0 / cellSize;
+    invCs = (std::isfinite(cellSize) && cellSize > 0.0) ? (1.0 / cellSize) : 0.0;
+    if (!std::isfinite(invCs)) invCs = 0.0;
     table.clear(); items.clear(); extreme.clear(); mask = 0;
     if (count == 0) return;
     struct Rec { int64_t cx, cy, cz; int idx; };
@@ -41,7 +46,7 @@ struct HostCellGrid {
     for (size_t i = 0; i < count; ++i) {
       double x = 0, y = 0, z = 0;
       const int idx = posFn(i, x, y, z);
-      if (!isGridable(x, y, z)) { extreme.push_back(idx); continue; }
+      if (!isGridable(x, y, z, invCs)) { extreme.push_back(idx); continue; }
       recs.push_back({(int64_t)std::floor(x * invCs), (int64_t)std::floor(y * invCs),
                       (int64_t)std::floor(z * invCs), idx});
     }
@@ -75,7 +80,7 @@ struct HostCellGrid {
   }
   template <class Fn>
   bool anyNeighbor(double x, double y, double z, Fn&& pred) const {
-    if (!isGridable(x, y, z)) {
+    if (!isGridable(x, y, z, invCs)) {
       for (int idx : items) if (pred(idx)) return true;
       for (int idx : extreme) if (pred(idx)) return true;
       return false;
@@ -111,6 +116,11 @@ struct HostCellGrid {
 template <class ExampleT, class LayoutT>
 inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19937_64& rng, int nChains = 20) {
   if (e.n <= 0) return {};
+  const size_t nTok = (size_t)e.n;
+  if (e.asym.size() < nTok || e.isLigand.size() < nTok ||
+      L.atomized.size() < nTok || L.start.size() < nTok || L.lddtRep.size() < nTok) {
+    throw std::invalid_argument("grad::chainCrop: per-token array shorter than e.n");
+  }
   std::vector<int> all(e.n); for (int t = 0; t < e.n; ++t) all[t] = t;
   std::vector<int> poly, lig;
   poly.reserve(64); lig.reserve(64);
@@ -188,7 +198,10 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   const int ref = pref[std::uniform_int_distribution<size_t>(0, pref.size() - 1)(rng)];
   std::vector<std::pair<double, int>> by;
   by.reserve(centres.size());
-  for (int t : centres) if (!e.isLigand[t]) by.push_back({d2(ref, t), t});
+  for (int t : centres) {
+    if (!e.isLigand[t] && (lig.empty() || !std::binary_search(lig.begin(), lig.end(), e.asym[t])))
+      by.push_back({d2(ref, t), t});
+  }
   std::stable_sort(by.begin(), by.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
     const bool aNan = std::isnan(a.first), bNan = std::isnan(b.first);
     if (aNan != bNan) return !aNan;
@@ -210,14 +223,15 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   }
   std::unordered_set<int> keepChains(chosen.begin(), chosen.end());
   for (int c : e.preferred) keepChains.insert(c);
-  if (!lig.empty() && !chosen.empty()) {
+  if (!lig.empty() && !chosen.empty() && e.dense > 0) {
     // Bin resolved atoms of chosen polymer chains on a 5.01 A grid (matches exact v <= 25.0).
+    const size_t nAtoms = std::min(e.gm.size(), e.xt.size() / 3);
     std::vector<int> chosenAtoms;
     for (int s = 0; s < e.n; ++s) {
       if (!seen.count(e.asym[s])) continue;
       for (int b = 0; b < e.dense; ++b) {
         const size_t j = (size_t)s * (size_t)e.dense + (size_t)b;
-        if (e.gm[j] > 0) chosenAtoms.push_back((int)j);
+        if (j < nAtoms && e.gm[j] > 0) chosenAtoms.push_back((int)j);
       }
     }
     HostCellGrid atomGrid;
@@ -237,7 +251,7 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
         if (near) break;
         for (int a = 0; a < e.dense && !near; ++a) {
           const size_t i = (size_t)t * (size_t)e.dense + (size_t)a;
-          if (!(e.gm[i] > 0)) continue;
+          if (i >= nAtoms || !(e.gm[i] > 0)) continue;
           const double ax = e.xt[i * 3 + 0], ay = e.xt[i * 3 + 1], az = e.xt[i * 3 + 2];
           near = atomGrid.anyNeighbor(ax, ay, az, [&](int j) {
             const double dx = ax - e.xt[(size_t)j * 3 + 0];
