@@ -155,6 +155,43 @@ static Example makeInterleaved(int chains, int tokPerChain, int paired, int tota
   return e;
 }
 
+// The fixtures above leave msaDel at 0 - the value an unwritten cell has - on the last token of every span, and
+// give no chain a span longer than one token unless it is its only span. Here three chains are cut into spans of
+// 5, 4, 3, 6, 2 and 1 tokens, and every cell a chain owns holds a deletion value, a mask and a paired-cell byte that
+// are not the defaults. Some rows are a chain's by mask but all gap, or by residue but masked out: not its rows.
+// (contiguous: the same rows over three chains of one span each, which the step reads by another path)
+static Example makeSplitSpans(int paired, int unpaired, bool contiguous = false) {
+  Example e;
+  const int spanChain[6] = {0, 1, 0, 2, 1, 2}, spanLen[6] = {5, 4, 3, 6, 2, 1};
+  const int wholeLen[3] = {8, 6, 7};
+  if (contiguous) for (int c = 0; c < 3; ++c) e.asym.insert(e.asym.end(), wholeLen[c], c * 5 + 2);
+  else for (int s = 0; s < 6; ++s) e.asym.insert(e.asym.end(), spanLen[s], spanChain[s] * 5 + 2);
+  e.n = (int)e.asym.size();
+  e.P = paired + unpaired;
+  e.msaCode.assign((size_t)e.P * e.n, 21);
+  e.msaDel.assign((size_t)e.P * e.n, 0.f);
+  e.msaMask.assign((size_t)e.P * e.n, 0.f);
+  e.msaPaired.assign((size_t)e.P, 0);
+  e.msaPairedCell.assign((size_t)e.P * e.n, 0);
+  for (int r = 0; r < e.P; ++r) {
+    const int i = r - paired;
+    if (r < paired) e.msaPaired[r] = 1;
+    for (int t = 0; t < e.n; ++t) {
+      const int chain = (e.asym[t] - 2) / 5;
+      const bool own = r < paired || chain == i % 3 || (i % 4 == 0 && chain == (i + 1) % 3);
+      if (!own) continue;
+      const size_t at = (size_t)r * e.n + t;
+      e.msaCode[at] = (r * 7 + t) % 20;
+      e.msaDel[at] = 0.5f + 0.01f * (float)((r * 31 + t) % 97);
+      e.msaMask[at] = 1.f;
+      e.msaPairedCell[at] = (unsigned char)(1 + (r + t) % 250);
+      if (r >= paired && i % 11 == 5) e.msaCode[at] = 21;      // masked in, but a gap
+      if (r >= paired && i % 13 == 7) e.msaMask[at] = 0.f;     // a residue, but masked out
+    }
+  }
+  return e;
+}
+
 static Example makeDisordered(int n, int dense) {
   Example e;
   e.n = n;
@@ -170,6 +207,87 @@ static Example makeDisordered(int n, int dense) {
     else if (t % 17 == 0) e.isLigand[t] = 1;
   }
   return e;
+}
+
+// The step as it stood before the single-pass rewrite (492e0df1^): one scan of every token for each chain and each
+// row, and a token-by-token copy. The hashes below are printed, not compared, so this is what holds msaStep to
+// "bit-exact": every field of the Example, and the generator's next draw.
+static void referenceMsaStep(Example& e, std::mt19937_64& gen) {
+  const int n = e.n;
+  int paired = 0; while (paired < e.P && e.msaPaired[paired]) ++paired;
+  const int lim = std::max(0, 16384 - paired);
+  std::vector<int> chains; for (int t = 0; t < n; ++t) if (!std::count(chains.begin(), chains.end(), e.asym[t])) chains.push_back(e.asym[t]);
+  std::vector<std::vector<int>> chainKept(chains.size());
+  int maxUnpaired = 0;
+  for (size_t ci = 0; ci < chains.size(); ++ci) {
+    const int c = chains[ci];
+    std::vector<int> rows;
+    for (int r = paired; r < e.P; ++r) {
+      bool own = false;
+      for (int t = 0; t < n && !own; ++t) own = e.asym[t] == c && e.msaMask[(size_t)r * n + t] > 0 && e.msaCode[(size_t)r * n + t] != 21;
+      if (own) rows.push_back(r);
+    }
+    if (rows.empty() || lim == 0) continue;
+    const int k = std::uniform_int_distribution<int>(1, (int)rows.size())(gen);
+    std::vector<int> idx(rows.size()); for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+    for (int i = 0; i < k; ++i) std::swap(idx[i], idx[std::uniform_int_distribution<int>(i, (int)idx.size() - 1)(gen)]);
+    idx.resize(k); std::sort(idx.begin(), idx.end()); if ((int)idx.size() > lim) idx.resize(lim);
+    chainKept[ci].reserve(idx.size());
+    for (int i : idx) chainKept[ci].push_back(rows[i]);
+    maxUnpaired = std::max(maxUnpaired, (int)chainKept[ci].size());
+  }
+  const int newP = paired + maxUnpaired;
+  std::vector<int> code((size_t)newP * n, 21);
+  std::vector<float> del((size_t)newP * n, 0.f), mask((size_t)newP * n, 0.f);
+  std::vector<char> pr((size_t)newP, 0);
+  std::vector<unsigned char> cell(e.msaPairedCell.empty() ? 0 : (size_t)newP * n, 0);
+  for (int r = 0; r < paired; ++r) {
+    pr[r] = e.msaPaired[r];
+    std::copy_n(&e.msaCode[(size_t)r * n], n, &code[(size_t)r * n]);
+    std::copy_n(&e.msaDel[(size_t)r * n], n, &del[(size_t)r * n]);
+    std::copy_n(&e.msaMask[(size_t)r * n], n, &mask[(size_t)r * n]);
+    if (!cell.empty()) std::copy_n(&e.msaPairedCell[(size_t)r * n], n, &cell[(size_t)r * n]);
+  }
+  for (size_t ci = 0; ci < chains.size(); ++ci) {
+    const int c = chains[ci];
+    for (size_t j = 0; j < chainKept[ci].size(); ++j) {
+      const int srcR = chainKept[ci][j], dstR = paired + (int)j;
+      for (int t = 0; t < n; ++t) {
+        if (e.asym[t] != c) continue;
+        code[(size_t)dstR * n + t] = e.msaCode[(size_t)srcR * n + t];
+        del[(size_t)dstR * n + t] = e.msaDel[(size_t)srcR * n + t];
+        mask[(size_t)dstR * n + t] = e.msaMask[(size_t)srcR * n + t];
+        if (!cell.empty()) cell[(size_t)dstR * n + t] = e.msaPairedCell[(size_t)srcR * n + t];
+      }
+    }
+  }
+  e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask); e.msaPaired.swap(pr); e.msaPairedCell.swap(cell); e.P = newP;
+}
+
+static int failures = 0, checks = 0;
+static void expect(bool ok, const char* what, const char* name, unsigned long long seed) {
+  ++checks;
+  if (ok) return;
+  ++failures;
+  std::fprintf(stderr, "FAIL %s: %s (seed %llu)\n", name, what, seed);
+}
+
+// Field by field rather than by hash, so a failure names what moved. The floats are compared as bytes.
+template <class T> static bool sameBytes(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
+}
+static void expectMsaStep(const Of3Recipe& recipe, const char* name, const Example& src, uint64_t seed) {
+  Example got = src, want = src;
+  std::mt19937_64 genGot(seed), genWant(seed);
+  recipe.msaStep(got, genGot);
+  referenceMsaStep(want, genWant);
+  expect(got.n == want.n && got.P == want.P, "n or P differs from the reference step", name, seed);
+  expect(sameBytes(got.msaCode, want.msaCode), "msaCode differs from the reference step", name, seed);
+  expect(sameBytes(got.msaDel, want.msaDel), "msaDel differs from the reference step", name, seed);
+  expect(sameBytes(got.msaMask, want.msaMask), "msaMask differs from the reference step", name, seed);
+  expect(sameBytes(got.msaPaired, want.msaPaired), "msaPaired differs from the reference step", name, seed);
+  expect(sameBytes(got.msaPairedCell, want.msaPairedCell), "msaPairedCell differs from the reference step", name, seed);
+  expect(genGot() == genWant(), "the generator was advanced differently from the reference step", name, seed);
 }
 
 int main(int argc, char** argv) {
@@ -189,12 +307,17 @@ int main(int argc, char** argv) {
       std::mt19937_64 gen(seed);
       recipe.msaStep(e, gen);
       std::printf("%s=%016llx\n", name, (unsigned long long)hashExample(e, gen));
+      // (the printed seed, then others: k and the rows drawn differ with each)
+      expectMsaStep(recipe, name, src, seed);
+      for (uint64_t s = 1; s <= 8; ++s) expectMsaStep(recipe, name, src, seed * 1000 + s);
     };
     chk("block6", makeBlockDiag(6, 64, 16, 336, false), 42);
     chk("block6_cell", makeBlockDiag(6, 64, 16, 336, true), 1337);
     chk("block4_sparse", makeBlockDiag(4, 64, 8, 256, true, true), 99);
     chk("interleaved", makeInterleaved(4, 32, 4, 508), 7);
     chk("single", makeBlockDiag(1, 256, 4, 1024, false), 2025);
+    chk("split_spans", makeSplitSpans(3, 90), 11);
+    chk("gap_rows", makeSplitSpans(3, 90, true), 13);
 
     // Edge cases: empty P, empty n, all-paired, empty-chain rows, lim == 0
     {
@@ -203,12 +326,27 @@ int main(int argc, char** argv) {
       std::mt19937_64 g(1);
       recipe.msaStep(emptyP, g);
       std::printf("emptyP=%016llx\n", (unsigned long long)hashExample(emptyP, g));
+      {
+        Example src; src.n = 10; src.P = 0; src.asym.assign(10, 0);
+        expectMsaStep(recipe, "emptyP", src, 1);
+        std::mt19937_64 fresh(1);
+        recipe.msaStep(src, fresh);
+        expect(src.P == 0 && src.n == 10 && fresh() == std::mt19937_64(1)(), "an empty MSA was changed or drew", "emptyP", 1);
+      }
 
       Example emptyN;
       emptyN.n = 0; emptyN.P = 4; emptyN.msaPaired = {1, 0, 0, 0};
       std::mt19937_64 g2(2);
       recipe.msaStep(emptyN, g2);
       std::printf("emptyN=%016llx\n", (unsigned long long)hashExample(emptyN, g2));
+      {
+        // (not through the reference step, which takes the address of row 0 of an empty matrix)
+        Example src; src.n = 0; src.P = 4; src.msaPaired = {1, 0, 0, 0};
+        std::mt19937_64 fresh(2);
+        recipe.msaStep(src, fresh);
+        expect(src.P == 1 && src.msaPaired == std::vector<char>{1} && src.msaCode.empty() && fresh() == std::mt19937_64(2)(),
+               "no tokens: the paired row was not kept alone, or it drew", "emptyN", 2);
+      }
 
       Example limZero;
       limZero.n = 4; limZero.P = 16385; limZero.asym = {0, 0, 1, 1};
@@ -219,7 +357,14 @@ int main(int argc, char** argv) {
       limZero.msaPaired[16384] = 0;
       std::mt19937_64 g3(3);
       recipe.msaStep(limZero, g3);
-      std::printf("limZero_P=%d rng=%016llx\n", limZero.P, (unsigned long long)g3());
+      const uint64_t drawZero = g3();
+      std::printf("limZero_P=%d rng=%016llx\n", limZero.P, (unsigned long long)drawZero);
+      // 16384 paired rows leave no room: the unpaired row goes, the paired block stays as it was, and nothing is drawn.
+      expect(limZero.P == 16384, "a full paired block did not drop the unpaired row", "limZero", 3);
+      expect(drawZero == std::mt19937_64(3)(), "a full paired block drew from the generator", "limZero", 3);
+      expect(limZero.msaPaired == std::vector<char>(16384, 1) && limZero.msaCode == std::vector<int>((size_t)16384 * 4, 1) &&
+             limZero.msaDel == std::vector<float>((size_t)16384 * 4, 0.f) && limZero.msaMask == std::vector<float>((size_t)16384 * 4, 1.f),
+             "a full paired block was not kept as it was", "limZero", 3);
 
       Example limExact;
       limExact.n = 4; limExact.P = 16384; limExact.asym = {0, 0, 1, 1};
@@ -229,7 +374,12 @@ int main(int argc, char** argv) {
       limExact.msaPaired.assign(limExact.P, 1);
       std::mt19937_64 g4(4);
       recipe.msaStep(limExact, g4);
-      std::printf("limExact_P=%d rng=%016llx\n", limExact.P, (unsigned long long)g4());
+      const uint64_t drawExact = g4();
+      std::printf("limExact_P=%d rng=%016llx\n", limExact.P, (unsigned long long)drawExact);
+      expect(limExact.P == 16384 && drawExact == std::mt19937_64(4)(), "an all-paired MSA was changed or drew", "limExact", 4);
+      expect(limExact.msaPaired == std::vector<char>(16384, 1) && limExact.msaCode == std::vector<int>((size_t)16384 * 4, 1) &&
+             limExact.msaDel == std::vector<float>((size_t)16384 * 4, 0.f) && limExact.msaMask == std::vector<float>((size_t)16384 * 4, 1.f),
+             "an all-paired MSA was not kept as it was", "limExact", 4);
     }
 
     // Check begin() disordered lossAtom (including dense == 0)
@@ -241,10 +391,21 @@ int main(int argc, char** argv) {
       uint64_t h = 14695981039346656037ULL;
       mix(h, ex.lossAtom.data(), ex.lossAtom.size() * sizeof(double));
       std::printf("begin_dis=%016llx\n", (unsigned long long)h);
+      // A disordered example's loss is the protein's alone: every atom slot of a protein token, none of the others.
+      std::vector<double> want(dis.atoms(), 0.0);
+      int proteinTokens = 0;
+      for (int t = 0; t < dis.n; ++t) {
+        if (dis.isDna[t] || dis.isRna[t] || dis.isLigand[t]) continue;
+        ++proteinTokens;
+        for (int k = 0; k < dis.dense; ++k) want[(size_t)t * dis.dense + k] = 1.0;
+      }
+      expect(proteinTokens > 0 && proteinTokens < dis.n, "the fixture does not mix protein with other tokens", "begin_dis", 5);
+      expect(ex.lossAtom == want, "lossAtom is not 1 on protein tokens and 0 elsewhere", "begin_dis", 5);
 
       const Example dis0 = makeDisordered(16, 0);
       auto ex0 = recipe.begin(dis0, dis0, lay, g, false);
       std::printf("begin_dis0_sz=%zu\n", ex0.lossAtom.size());
+      expect(ex0.lossAtom.empty(), "dense == 0 left atoms in lossAtom", "begin_dis0", 5);
     }
 
     // Check templateDraw, optimizer finetune3, configure, setWeight
@@ -254,6 +415,26 @@ int main(int argc, char** argv) {
       uint64_t h = 14695981039346656037ULL;
       mix(h, td.data(), td.size() * sizeof(int));
       std::printf("templateDraw=%016llx\n", (unsigned long long)h);
+      // One seed can draw k = 0, and then the hash above is of nothing. Over many seeds: at most four, each a
+      // different template of the l, every count from 0 to 4 seen, and each template drawn at least once.
+      bool sizes[5] = {}, drawn[12] = {};
+      for (uint64_t seed = 1; seed <= 256; ++seed) {
+        std::mt19937_64 gs(seed);
+        const std::vector<int> t = recipe.templateDraw(12, 32, gs);
+        bool ok = t.size() <= 4;
+        for (size_t i = 0; ok && i < t.size(); ++i) {
+          ok = t[i] >= 0 && t[i] < 12 && std::count(t.begin(), t.end(), t[i]) == 1;
+          if (ok) drawn[t[i]] = true;
+        }
+        expect(ok, "more than four templates, a repeated one, or one out of range", "templateDraw", seed);
+        if (ok) sizes[t.size()] = true;
+        // Fewer than five tokens, or no templates: none, and nothing drawn.
+        std::mt19937_64 gf(seed), gz(seed);
+        expect(recipe.templateDraw(12, 4, gf).empty() && gf() == std::mt19937_64(seed)(), "a chain under five tokens drew", "templateDraw", seed);
+        expect(recipe.templateDraw(0, 32, gz).empty() && gz() == std::mt19937_64(seed)(), "no templates, yet it drew", "templateDraw", seed);
+      }
+      expect(std::count(sizes, sizes + 5, true) == 5, "not every count from 0 to 4 was drawn in 256 seeds", "templateDraw", 0);
+      expect(std::count(drawn, drawn + 12, true) == 12, "a template was never drawn in 256 seeds", "templateDraw", 0);
     }
   }
 
@@ -298,6 +479,10 @@ int main(int argc, char** argv) {
       auto ex = recipe.begin(bdis, bdis, lay, g, false);
       return (uint64_t)ex.lossAtom[0] + ex.lossAtom.size();
     });
+  }
+  if (dump || !bench) {
+    std::printf("%d checks, %d failed\n", checks, failures);
+    if (failures) return 1;
   }
   return 0;
 }
