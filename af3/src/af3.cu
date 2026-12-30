@@ -1094,6 +1094,19 @@ static int foldMain(int argc, char** argv) {
                   (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
                   tribg16::ready();
 #endif
+#if LF_SPARSE_GRID80_D64
+    const bool d64SparseModel = (m == "chai1") || (LF_SPARSE_GRID80_D64 >= 2);
+    sparsegrid80_d64::ON = lfmath::allowApprox() && d64SparseModel &&
+                           sparsegrid80_d64::ready() && sparsegrid80_d64::prepareCfg(STREAM);
+    if (sparsegrid80_d64::ON) {
+      (void)fl90::pvOvfDev();  // allocate before graph capture
+      static LF_TLS bool d64Hooked = false;
+      if (!d64Hooked) {
+        FORGET_HOOKS.push_back([] { sparsegrid80_d64::releaseCfg(); ++MEM_GEN; });
+        d64Hooked = true;
+      }
+    }
+#endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
     const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
@@ -1949,6 +1962,12 @@ static int foldMain(int argc, char** argv) {
       }
     } seerSm89Guard{seerSm89Buf, trunkGraph};
 #endif
+#if LF_SPARSE_GRID80_D64
+    struct D64PassGuard {
+      bool on;
+      ~D64PassGuard() { if (on) sparsegrid80_d64::setPassConfig(false, STREAM); }
+    } d64PassGuard{sparsegrid80_d64::ON};
+#endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -1956,6 +1975,12 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+#if LF_SPARSE_GRID80_D64
+      if (sparsegrid80_d64::ON) {
+        if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
+        sparsegrid80_d64::setPassConfig(pass == lastPass, STREAM);
+      }
+#endif
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
       if (pass == pair_mla::LATE_PASS_MIN && trunkGraph &&
           pair_mla::lateEligible(fast, t.p16, t.n, t.C, !(MASK_ALL_ONES || !t.pairMask),
