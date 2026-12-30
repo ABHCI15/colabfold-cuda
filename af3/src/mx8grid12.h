@@ -38,6 +38,12 @@
 #ifndef LF_MXFP8_GRID_1PBIG_H12_MIN_N
 #define LF_MXFP8_GRID_1PBIG_H12_MIN_N 400  // BM=192 wave-tail guard for C in {320, 384} when heads > 8 (avoids 3.1-wave L=336 regression; wins 10/10 at L>=400)
 #endif
+#ifndef LF_GI4_NW8_ST2_SM12
+#define LF_GI4_NW8_ST2_SM12 0  // 1: ST=2, NW=8 (16 w/SM, 32,832 B, REG:128, 0-BYTE) for mx8GridInMpfa512Nv4St3K
+#endif
+#if LF_GI4_NW8_ST2_SM12 != 0 && LF_GI4_NW8_ST2_SM12 != 1
+#error "LF_GI4_NW8_ST2_SM12 must be 0 or 1"
+#endif
 #ifndef LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N
 #define LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N 600  // BM=128 -> BM=160 crossover for C=448 (when LF_MXFP8_GRID_1PBIG_448_SM12=1)
 #endif
