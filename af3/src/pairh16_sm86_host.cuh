@@ -15,8 +15,100 @@ struct Conf16Scope {
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
+// Non-fatal lazy weight slab allocator in heldPool() (no per-layer stream sync, no MODEL_SLAB_HELD_BYTES bump
+// so RESIDENT_CACHE_BYTES = (held - initialHeld) + DIRECT_DEN_W8_BYTES stays symmetric across --serve / batch jobs).
+struct LazySlab {
+  uint8_t* ptr = nullptr;
+  bool     fromPool = false;
+  size_t   directBytes = 0;
+};
+
+inline bool allocLazySlab(LazySlab& out, size_t bytes) {
+  out = {};
+  if (!bytes) return true;
+  if (capturingNow()) return false;
+  ++MEM_GEN;
+  cudaError_t e = cudaMallocFromPoolAsync(&out.ptr, bytes, heldPool(), STREAM);
+  if (e == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();
+    trimPool();
+    pages::trim();
+    e = cudaMallocFromPoolAsync(&out.ptr, bytes, heldPool(), STREAM);
+  }
+  if (e == cudaSuccess) {
+    if ((((uintptr_t)out.ptr) & 255u) != 0) {
+      CK(cudaFreeAsync(out.ptr, STREAM));
+      out = {};
+      return false;
+    }
+    out.fromPool = true;
+    out.directBytes = 0;
+    return true;
+  }
+  if (e != cudaErrorMemoryAllocation) CK(e);
+  (void)cudaGetLastError();
+  e = keptMalloc(&out.ptr, bytes);
+  if (e == cudaSuccess) {
+    if ((((uintptr_t)out.ptr) & 255u) != 0) {
+      CK(lfDeviceSynchronize());
+      CK(lfFree(out.ptr));
+      out = {};
+      return false;
+    }
+    out.fromPool = false;
+    out.directBytes = bytes;
+    DIRECT_DEN_W8_BYTES += bytes;
+    return true;
+  }
+  if (e != cudaErrorMemoryAllocation) CK(e);
+  (void)cudaGetLastError();
+  out = {};
+  return false;
+}
+
+inline void freeLazySlabOne(LazySlab& s) {
+  if (!s.ptr) return;
+  if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
+  if (s.fromPool) {
+    CK(cudaFreeAsync(s.ptr, STREAM));
+  } else {
+    CK(lfDeviceSynchronize());
+    CK(lfFree(s.ptr));
+    DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > s.directBytes ? DIRECT_DEN_W8_BYTES - s.directBytes : 0;
+  }
+  s = {};
+  ++MEM_GEN;
+}
+
+template <class VisitFn>
+inline void freeLazySlabs(VisitFn&& visit) {
+  if (capturingNow()) CK(cudaErrorStreamCaptureUnsupported);
+  bool anyPool = false, anyDirect = false;
+  visit([&](LazySlab& s) {
+    if (!s.ptr) return;
+    if (s.fromPool) {
+      CK(cudaFreeAsync(s.ptr, STREAM));
+      s = {};
+      anyPool = true;
+    } else {
+      anyDirect = true;
+    }
+  });
+  if (anyDirect) {
+    CK(lfDeviceSynchronize());
+    visit([&](LazySlab& s) {
+      if (s.ptr && !s.fromPool) {
+        CK(lfFree(s.ptr));
+        DIRECT_DEN_W8_BYTES = DIRECT_DEN_W8_BYTES > s.directBytes ? DIRECT_DEN_W8_BYTES - s.directBytes : 0;
+        s = {};
+      }
+    });
+  }
+  if (anyPool || anyDirect) ++MEM_GEN;
+}
+
 struct TriInPack {
-  wide_ada_slab::HeldSlab slab;
+  LazySlab slab;
   half* wtSc = nullptr;
   float* colUnsc = nullptr;
   const half *wp = nullptr, *wgate = nullptr, *wg = nullptr;
@@ -24,7 +116,7 @@ struct TriInPack {
 };
 
 struct WoutPack {
-  wide_ada_slab::HeldSlab slab;
+  LazySlab slab;
   half* woutSc = nullptr;
   float* colUnsc = nullptr;
   const half* wout = nullptr;
@@ -32,7 +124,7 @@ struct WoutPack {
 };
 
 struct WqPack {
-  wide_ada_slab::HeldSlab slab;
+  LazySlab slab;
   half* wqSc = nullptr;
   float* colUnsc = nullptr;
   const half* wq = nullptr;
@@ -48,11 +140,11 @@ struct Cache {
   void ensureHook() {
     if (hooked) return;
     FORGET_HOOKS.push_back([this] {
-      wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+      freeLazySlabs([&](auto&& fn) {
         for (auto& [k, p] : triIn) fn(p.slab);
         for (auto& [k, p] : wout) fn(p.slab);
         for (auto& [k, p] : wq) fn(p.slab);
-      }, false);
+      });
       triIn.clear();
       wout.clear();
       wq.clear();
@@ -96,13 +188,13 @@ inline const TriInPack* getTriIn(const half* Wp, const half* Wgate, const half* 
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.triIn.end()) {
-    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
+    freeLazySlabOne(it->second.slab);
     CACHE.triIn.erase(it);
   }
   const size_t wtB = align256(pairh16_sm86::TRIIN_WT_ELEMS * sizeof(half));
   const size_t totB = wtB + align256(pairh16_sm86::TRIIN_SC_ELEMS * sizeof(float));
-  wide_ada_slab::HeldSlab slab;
-  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  LazySlab slab;
+  if (!allocLazySlab(slab, totB)) return nullptr;
   half* wtSc = reinterpret_cast<half*>(slab.ptr);
   float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packTriIn(Wp, Wgate, Wg, lnS, lnO, wtSc, colUnsc, STREAM);
@@ -121,13 +213,13 @@ inline const WoutPack* getWout(const half* Wout, const float* cnS, const float* 
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.wout.end()) {
-    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
+    freeLazySlabOne(it->second.slab);
     CACHE.wout.erase(it);
   }
   const size_t wtB = align256(pairh16_sm86::WOUT_WT_ELEMS * sizeof(half));
   const size_t totB = wtB + align256(pairh16_sm86::WOUT_SC_ELEMS * sizeof(float));
-  wide_ada_slab::HeldSlab slab;
-  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  LazySlab slab;
+  if (!allocLazySlab(slab, totB)) return nullptr;
   half* woutSc = reinterpret_cast<half*>(slab.ptr);
   float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packWout(Wout, cnS, cnO, woutSc, colUnsc, STREAM);
@@ -146,13 +238,13 @@ inline const WqPack* getWq(const half* Wq, const float* lnS, const float* lnO) {
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.wq.end()) {
-    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
+    freeLazySlabOne(it->second.slab);
     CACHE.wq.erase(it);
   }
   const size_t wtB = align256(pairh16_sm86::WQ_WT_ELEMS * sizeof(half));
   const size_t totB = wtB + align256(pairh16_sm86::WQ_SC_ELEMS * sizeof(float));
-  wide_ada_slab::HeldSlab slab;
-  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  LazySlab slab;
+  if (!allocLazySlab(slab, totB)) return nullptr;
   half* wqSc = reinterpret_cast<half*>(slab.ptr);
   float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packWq(Wq, lnS, lnO, wqSc, colUnsc, STREAM);
