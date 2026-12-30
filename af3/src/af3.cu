@@ -1630,6 +1630,29 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool wantMean8 = false, seer8MeanJob = false;
 #endif
+#if LF_FL8_SP_SEER_SM12 != 0 && LF_FL_SEER_MEAN64 && LF_FLASH8H_SM12 && LF_FP8_ATTN
+    const bool seer8Sm12Model = (LF_FL8_SP_SEER_SM12 >= 2) ? true : seer8Model;
+    const bool seer8Sm12HeadsOk =
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == seer::SELECTOR_HEADS &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == 32;
+    const bool wantMean8Sm12 = seer8Sm12Model && seer8Sm12HeadsOk && fast &&
+        (ccOf() == 120 || ccOf() == 121) && fp8Attn() &&
+        approxAllowed(2) && gridFp8Approx(t.C, t.n) && flSpLimit > 0 &&
+        t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+        !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+#endif
+        !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        (MASK_ALL_ONES || !t.pairMask) && seer::meanSelectorSm12Ready() &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+    const bool seer8Sm12Job = wantMean8Sm12 && fl90::prepareSeer16(t.n);
+#else
+    constexpr bool seer8Sm12Job = false;
+#endif
 #if LF_FL8_SEER_WIDE
     const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
         flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
@@ -1640,7 +1663,7 @@ static int foldMain(int argc, char** argv) {
     // Keep the previous selector outside the new policy. On allocation
     // refusal stay dense instead of trying the old fatal allocation.
     const bool seer8BoxJob = seer8Base && seer8Box && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
-    const bool seer8Job = seer8MeanJob || seer8BoxJob;
+    const bool seer8Job = seer8MeanJob || seer8Sm12Job || seer8BoxJob;
     if (seer8BoxJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
@@ -1677,7 +1700,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob || seer16WideJob || seerD64Job;
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8Sm12Job || seer8WideJob || seer16WideJob || seerD64Job;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {
