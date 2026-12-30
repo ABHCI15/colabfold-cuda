@@ -28,6 +28,11 @@
 #define LF_SPARSE_GRID80_TRANSPOSE 0
 #endif
 
+// Opt-in final-slab key mask for the SM80 fixed-WIDE register-list path.
+#ifndef LF_SPARSE_GRID80_WIDE_TAIL_MASK
+#define LF_SPARSE_GRID80_WIDE_TAIL_MASK 0
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define SPARSEGRID80_DEV 1
 #else
@@ -3414,6 +3419,20 @@ sparseFlash80K(
     uint32_t kb[2][4];
     sgLdsm4(kb[0], K + kLaneOff);
 
+#if LF_SPARSE_GRID80_WIDE_TAIL_MASK && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && \
+    LF_SPARSE_GRID80_WIDE_S32 == 3 && LF_SPARSE_GRID80_SBLK_REG
+    // S32 Top-K emits distinct blocks in ascending order. If selected, the
+    // partial final key block is the last 8-key group of the last slab.
+    const int tail = n & 7;
+    if (slab == SLABS - 1 && tail != 0 && loadBlk(NK_KEEP_T - 1) == n / 8) {
+      if (tig * 2 >= tail) {
+        sh[7][0] = 0xFC00FC00u; sh[7][1] = 0xFC00FC00u;
+      } else if (tig * 2 + 1 >= tail) {
+        sh[7][0] = (sh[7][0] & 0xFFFFu) | 0xFC000000u;
+        sh[7][1] = (sh[7][1] & 0xFFFFu) | 0xFC000000u;
+      }
+    }
+#else
     if ((n & 7) != 0) {
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
@@ -3426,6 +3445,7 @@ sparseFlash80K(
         }
       }
     }
+#endif
 
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
