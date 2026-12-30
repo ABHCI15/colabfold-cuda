@@ -266,6 +266,11 @@ __global__ void __launch_bounds__(256, 4) biasMaskK(
 #endif
 }
 
+// A/B the box selector's full-bias and invalid-metadata bypass.
+#ifndef LF_FL_SEER_FULL_MASK_SHORTCUT
+#define LF_FL_SEER_FULL_MASK_SHORTCUT 0
+#endif
+
 // v2 Selector Stage 2: Per-rg4 SeerAttention Top-K U #886 mask writer (buf[0]==2, 1,048,640 B spBufDev).
 __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
     int n, int tiles, int topK, uint32_t spDiag,
@@ -324,6 +329,14 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
   const size_t maskBase = (size_t)(g * 4 + h) * 32u;
 
   for (int qt = wSub; qt < tiles; qt += 2) {
+#if LF_FL_SEER_FULL_MASK_SHORTCUT
+    // The union cannot prune a tile when this group's fallback or the bias mask is dense.
+    uint32_t m = denseGroup ? fullM : (mask886[h * MAX_TILES + qt] & fullM);
+    if (m == fullM) {
+      if (lane == 0) itemMask[maskBase + (size_t)qt] = m;
+      continue;
+    }
+#endif
     float uSeer = -1e30f;
     float mSeer = -1e30f;
     if (lane < tiles) {
@@ -350,8 +363,12 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
       const float vj = __shfl_sync(~0u, uSeer, j);
       rk += (vj > uSeer) || (vj == uSeer && j < lane);
     }
+#if LF_FL_SEER_FULL_MASK_SHORTCUT
+    m |= __ballot_sync(~0u, (lane < tiles) && (rk < topK));
+#else
     const uint32_t mTopK = __ballot_sync(~0u, (lane < tiles) && (rk < topK));
     uint32_t m = denseGroup ? fullM : ((mTopK | mask886[h * MAX_TILES + qt]) & fullM);
+#endif
     if constexpr (LF_FL_SP_SEER_FB_TAU > 0) {
       // Per-rg4 uncertain-row dense fallback (zero consumer changes):
       // Compare best kept tile's midpoint mSeer against best unkept tile's upper bound uSeer.
