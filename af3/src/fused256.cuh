@@ -32,9 +32,11 @@
 #ifndef LF_TRICONTRACT_H16_SM12
 #define LF_TRICONTRACT_H16_SM12 1
 #endif
-// --approx: the same per-channel scale for th16_sm86's f16-accumulate contraction (#1343). 0 off (the default); 1 on sm_86, sm_87
-// and sm_89 (#1343's opt-in); 2 on sm_86 alone. Which cards: th16_sm86::admits(), in th16_sm86.h.
-#ifndef LF_TRICONTRACT_H16_SM86
+// The AF3 driver and th16_sm86_tu.cu must see the same default. Other
+// programs also include fused256.cuh and keep their original kernels.
+#if defined(LF_AF3_MAIN_TU)
+#include "th16_sm86.h"
+#elif !defined(LF_TRICONTRACT_H16_SM86)
 #define LF_TRICONTRACT_H16_SM86 0
 #endif
 

@@ -1573,6 +1573,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #619, on | g-rexceltech | Input checks | Require complete dialect, numbering and bond comparisons before reporting a pass. |
 | colabfold-cpp #621, #625, #629, on | kierandidi, Azuromalachite | Alignments and AF3 export | Handle chain copies and nucleic alignment boundaries. Check column counts, profile ranges and alignment caps. |
 | colabfold-cpp #628, #632, #633, on | NAEV95 | JSON, AF2 weights and OFold inputs | Guard truncated JSON, correct higher-rank slice offsets and validate fused shapes. Normalize OFold component keys and order frames consistently with missing distances. |
+| #1343 and #1448 `LF_TRICONTRACT_H16_SM86` 3, on for R8 | Chokyotager, yoakiyama (HOMIE), integration by CODEX | OpenBind-0 on SM86 with explicit `--no-fp8 --approx=2` | Use scaled FP16 triangle products in either attention mode. R8 used batch 44, where long jobs could select sparse attention automatically. On the RTX 3090, 150 targets over six paired seeds gave mean DockQ change −0.0076 [−0.0191, +0.0005]. Ligand success changed by 0.0 points for the top sample and +0.4 across all five. HOMIE measured 2.12% less whole time at 1,000 tokens. Mode 0 disables it, 1 and 2 keep their broader opt-in behavior. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

@@ -872,6 +872,10 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRICONTRACT_H16_SM86 == 3
+    // R8 used explicit --no-fp8. Automatic precision can also run 16-bit on Ampere.
+    th16_sm86::r8 = m == "openbind0" && proc().noFp8 && proc().approx == 2;
+#endif
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";
 #endif

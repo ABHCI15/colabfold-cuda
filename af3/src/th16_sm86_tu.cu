@@ -1,6 +1,6 @@
 // th16_sm86_tu.cu - Standalone TU for CuBeans-evolved sm_86/sm_89 4-CTA/SM HMMA.16816.F16 TriMul.
 //
-// Gated strictly behind LF_TRICONTRACT_H16_SM86 (default 0: compiles to empty stubs, 0 kernels).
+// LF_TRICONTRACT_H16_SM86=0 compiles only stubs. See th16_sm86.h for the default and the two broader opt-ins.
 // Bean v0.5.3 spec: af3/src/bean/th16_sm86.bean
 //
 // CuBeans-evolved @cuda schedule (128x64x32, 4x1 warps = 128 threads, ST=2 cp.async.cg,
