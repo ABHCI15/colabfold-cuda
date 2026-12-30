@@ -696,6 +696,7 @@ struct Nonbonded {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         } }
 #if LF_OMM_MESH_C32
+        origTileless = tileless;
         rollBands = 0; rollHn = 0; rollRS = 0; rollBytes = 0;
         if (p.meshBands != 0 && nm[2] >= p.P) {
             size_t rollRoom = (size_t)optin;
@@ -707,18 +708,20 @@ struct Nonbonded {
             size_t& rm = rollMax[dev & 63];
             int legOcc = 0;
             const void* lk = (p.P == 5) ? (const void*)spreadTile<5> : (const void*)spreadTile<6>;
-            if (!tileless) (void)cudaOccupancyMaxActiveBlocksPerMultiprocessor(&legOcc, lk, 256, tileBytes);
+            if (!origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&legOcc, lk, 256, tileBytes));
             int pick = 0;
             if (p.meshBands > 0) {
                 pick = std::max(2, std::min(p.meshBands, 32));
-            } else if (tileless || legOcc <= 1) {
+            } else if (origTileless || legOcc <= 1) {
                 const void* rk = (p.P == 5) ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>;
                 for (int nb = 2; nb <= 16; nb++) {
                     int Hn = (nm[2] + nb - 1) / nb, RS = Hn | 1;
                     size_t rb = (size_t)tileW * tileW * RS * 4;
                     if (rb > rollRoom) continue;
+                    ensureRollAttr(rb, rm);
                     int occ = 0;
-                    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, rk, 256, rb) == cudaSuccess && occ >= 4) {
+                    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, rk, 256, rb));
+                    if (occ >= 4) {
                         pick = nb; break;
                     }
                 }
@@ -727,13 +730,7 @@ struct Nonbonded {
                 int Hn = (nm[2] + pick - 1) / pick, RS = Hn | 1;
                 size_t rb = (size_t)tileW * tileW * RS * 4;
                 if (rb <= rollRoom) {
-                    if (rb > rm) {
-                        rm = rb;
-                        for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
-                            CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rm));
-                            CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-                        }
-                    }
+                    ensureRollAttr(rb, rm);
                     rollBands = pick; rollHn = Hn; rollRS = RS; rollBytes = rb;
                     tileless = false;
                 }
@@ -747,7 +744,7 @@ struct Nonbonded {
                 size_t swRoom = (size_t)optin;
                 for (const void* k : {(const void*)meshFwdYZ, (const void*)meshInvYZ}) {
                     cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k));
-                    swRoom = std::min(swRoom, (size_t)optin > fa.sharedSizeBytes ? (size_t)optin - fa.sharedSizeBytes : (size_t)0);
+                    swRoom = std::min(swRoom, fa.maxDynamicSharedSizeBytes > 0 ? (size_t)fa.maxDynamicSharedSizeBytes : (size_t)0);
                 }
                 if (sb <= swRoom) {
                     if (!hSWC) CK(cudaMallocHost(&hSWC, sizeof(SandwichConsts)));
@@ -837,6 +834,7 @@ struct Nonbonded {
         if (!prm.dbl && tw > tileW) { tileless = true;
 #if LF_OMM_MESH_C32
             rollBands = 0;
+            origTileless = true;
 #endif
         }   // (the box reshaped past the tile set up for it: no tiles from here)
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
@@ -1043,8 +1041,17 @@ struct Nonbonded {
     // a mesh's spread on sMesh (wt: each slot's weight, in place of its charge): the tiles, then any past their room
     int* spill = nullptr;
 #if LF_OMM_MESH_C32
+    static void ensureRollAttr(size_t need, size_t& rm) {
+        if (need <= rm) return;
+        for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)need));
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        }
+        rm = need;
+    }
     int rollBands = 0, rollHn = 0, rollRS = 0;
     size_t rollBytes = 0;
+    bool origTileless = false;
     bool sandwichOn = false;
     size_t sandwichSmem = 0;
 #endif

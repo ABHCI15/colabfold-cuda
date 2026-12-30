@@ -108,11 +108,11 @@ static int run(int argc, char** argv) {
     printf("nonbonded step (graph, forces only) %.1f us; pair kernel alone %.1f us; rebuild %.1f us\n", ms / reps * 1e3, mp / reps * 1e3, mr / 20 * 1e3);
 #if LF_OMM_MESH_C32
     if (meshStages && nb.meshOn() && !prm.dbl) {
-        printf("  C032 config: rollBands=%d (Hn=%d RS=%d rb=%zu B, tileBytes=%zu B) sandwich=%d (swSmem=%zu B)\n",
-               nb.rollBands, nb.rollHn, nb.rollRS, nb.rollBytes, nb.tileBytes, (int)nb.sandwichOn, nb.sandwichSmem);
+        printf("  C032 config: rollBands=%d (Hn=%d RS=%d rb=%zu B, tileBytes=%zu B, origTileless=%d) sandwich=%d (swSmem=%zu B)\n",
+               nb.rollBands, nb.rollHn, nb.rollRS, nb.rollBytes, nb.tileBytes, (int)nb.origTileless, (int)nb.sandwichOn, nb.sandwichSmem);
         int occLeg = 0, occRoll = 0;
-        if (!nb.tileless) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occLeg, prm.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, nb.tileBytes);
-        if (nb.rollBands >= 2) cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occRoll, prm.P == 5 ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>, 256, nb.rollBytes);
+        if (!nb.origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occLeg, prm.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, nb.tileBytes));
+        if (nb.rollBands >= 2) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occRoll, prm.P == 5 ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>, 256, nb.rollBytes));
         printf("  occ(CTAs/SM): legacy=%d roll=%d\n", occLeg, occRoll);
         auto tOp = [&](auto fn) -> float {
             for (int r = 0; r < 10; r++) fn();

@@ -100,7 +100,7 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
         const int cells = Wx * Wy * RS;
         for (int i = threadIdx.x; i < cells; i += blockDim.x) rtile[i] = 0;
         __syncthreads();
-        const uint32_t bBit = 1u << b;
+        const uint32_t bBit = useMask ? (1u << b) : 0u;
         for (int ch = 0; ch < nCh; ch++) {
             if (useMask && (cbMask[ch] & bBit) == 0u) continue;
             const int base = ch * SPCH, fEnd = min(total, base + SPCH);
