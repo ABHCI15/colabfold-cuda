@@ -88,6 +88,7 @@ SB3="$TMP/sb3"
 make_sandbox "$SB3"
 mkdir -p "$SB3/af3/src" "$SB3/ef2/src" "$SB3/cpp/af3/src" "$SB3/cpp/bioemu2/src" "$SB3/plm"
 touch "$SB3/af3/src/af3.cu" "$SB3/af3/src/a.cuh" "$SB3/af3/src/a.h" \
+      "$SB3/ef2/src"/trioutin16{.h,_tu.cu} \
       "$SB3/ef2/src/a.inc" "$SB3/ef2/src/triin90.cuh" "$SB3/ef2/src/pair90.cuh" "$SB3/ef2/src/atomffn90.cuh" \
       "$SB3/cpp/a.h" "$SB3/cpp/af3/src/a.cuh" "$SB3/cpp/bioemu2/src/a.h" "$SB3/plm/a.cuh"
 cp "$SB1/bin/g++" "$SB3/bin/g++"
@@ -112,6 +113,21 @@ if grep -q "compute_," "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_80,code=co
   echo "FAIL: trailing space in --archs broke gencode: $(cat "$SB3/bin/nvcc.log")" >&2
   exit 1
 fi
+
+# A searchable directory can pass -x with a matching stamp. Neither mv nor ln
+# should install anything inside a directory occupying an output name.
+for dest in "$SB3"/{cf-af3,cpp/featurise/{featurise,fetch-weights,standalone.o},cpp/rfd4p/featurise/assign-probe}; do
+  mv "$dest" "$dest.saved"
+  mkdir "$dest"
+  echo keep > "$dest/featurise"
+  if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 >/dev/null 2>&1; then
+    echo "FAIL: accepted a directory at $dest" >&2; exit 1
+  fi
+  grep -qx keep "$dest/featurise"
+  rm "$dest/featurise"
+  rmdir "$dest"
+  mv "$dest.saved" "$dest"
+done
 
 : > "$SB3/bin/nvcc.log"
 rm -f "$SB3/cf-af3" "$SB3/cf-af3.arch"
@@ -341,6 +357,7 @@ printf '#include "shared.cuh"\n'                     > "$SB4/af3/src/af3.cu"
 printf '#include "shared.cuh"\n#include "only_one.cuh"\n' > "$SB4/af3/src/tu_one.cu"
 printf '#include "shared.cuh"\n'                     > "$SB4/af3/src/tu_two.cu"
 touch "$SB4/af3/src/a.h" \
+      "$SB4/ef2/src"/trioutin16{.h,_tu.cu} \
       "$SB4/ef2/src/a.inc" "$SB4/ef2/src/triin90.cuh" "$SB4/ef2/src/pair90.cuh" "$SB4/ef2/src/atomffn90.cuh" \
       "$SB4/cpp/a.h" "$SB4/cpp/af3/src/a.cuh" "$SB4/cpp/bioemu2/src/a.h" "$SB4/plm/a.cuh"
 cp "$SB1/bin/g++" "$SB4/bin/g++"
@@ -566,6 +583,7 @@ CUDA_ABS="$(cd "$CUDA_SPACE/lib64" && pwd -P)"
 make_sandbox "$SB5"
 mkdir -p "$SB5/af3/src" "$SB5/ef2/src" "$SB5/cpp/af3/src" "$SB5/cpp/bioemu2/src" "$SB5/plm"
 touch "$SB5/af3/src/af3.cu" "$SB5/af3/src/a.h" "$SB5/af3/src/a.cuh" \
+      "$SB5/ef2/src"/trioutin16{.h,_tu.cu} \
       "$SB5/ef2/src/a.inc" "$SB5/ef2/src/triin90.cuh" "$SB5/ef2/src/pair90.cuh" "$SB5/ef2/src/atomffn90.cuh" \
       "$SB5/cpp/a.h" "$SB5/cpp/af3/src/a.cuh" "$SB5/cpp/bioemu2/src/a.h" "$SB5/plm/a.cuh"
 cat > "$SB5/bin/g++" <<'EOF'
