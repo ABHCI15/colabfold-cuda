@@ -58,9 +58,10 @@ Development notes are in [`dev/`](dev/README.md).
 - **`g++`** with C++17 (g++ 9 or newer); **`curl`** and **`gzip`** for the weight downloads and the alignment search;
   and **libzstd** (`libzstd1`, already installed on most distributions), which reads the AlphaFold 3-lineage and
   BioEmu2 weights.
-- **Disk for the weights**, downloaded the first time a model is used into `~/.cache/localfold`: 74-117 MB for an
-  AlphaFold 2 model, about 350 MB for ESMFold2's default model, and for an AlphaFold 3-lineage model about twice its
-  290-800 MB download, since it is kept compressed and decompressed (Chai-1's ESM2 language model adds about 5 GB).
+- **Disk for the weights**, downloaded the first time a model is used into `~/.cache/localfold`: a 91 MB download for
+  an AlphaFold 2 model, about 690 MB for ESMFold2's default model (172 MB and its ESM-C 600M tower's 519 MB), and for an
+  AlphaFold 3-lineage model about twice its 230-800 MB download, since it is kept compressed and decompressed (Chai-1's
+  ESM2 language model adds about 5 GB).
   ESMFold2's two large released models add about 6.5 GB; BioEmu2 about 1 GB; RFD4-Proteina about 470 MB.
 - Python 3 only to run the gates (the regression tests).
 
@@ -70,7 +71,7 @@ Development notes are in [`dev/`](dev/README.md).
 git clone --recursive https://github.com/sokrypton/colabfold-cuda
 cd colabfold-cuda
 bash build.sh                       # ./cf-af3, ./cf-af2 and ./cf-ef2 for the GPU in this machine
-bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
+bash build.sh bioemu2 rfd4p msap mfold plm    # the others, by name, when you want them
 ```
 
 - A build takes a few minutes (about 3 on a many-core machine, longer on a two-core Colab VM). `build.sh` says what it

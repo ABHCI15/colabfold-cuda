@@ -25,7 +25,9 @@ work here and the traps that cost time more than once.
   (`featurise/check_dialects.py` holds the dialects to af3-any-model's `model_config.py`), `crosslinkers.inc` is
   generated there from af3-any-model (`featurise/gen_crosslinkers.py`). Nothing downstream writes them: LocalFold's
   `tools/check-native-tables.mjs` holds the web's copies to `featurise dump-tables` (cpp/README.md).
-- **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
+- **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary that fetches them and both backends. `cf-msap`
+  and `cf-mfold` fetch nothing and take no `--weights-dir`: each reads the export beside the binary (`weights/`,
+  `weights/mfold/`), or `--weights=<dir>`.
 - **A change is gated here, then LocalFold bumps its `cuda/` pin** and runs `npm run test:native`,
   `test:featurise` and `test:standalone` against it.
 

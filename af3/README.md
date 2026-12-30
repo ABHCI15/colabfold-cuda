@@ -424,7 +424,7 @@ compilation. `cf-af3` was measured on 2026-11-30 and the references in November 
 
 ## Checking it
 
-`python3 af3/gate.py` folds 6MRR from its sequence through every model but Chai-1, plus AlphaFold 3 on ligands, a
+`python3 af3/gate.py` folds 6MRR from its sequence through every model but Chai-1 and Nucleo, plus AlphaFold 3 on ligands, a
 modified residue, DNA, a glycan, AlphaFold 3's kitchen-sink job, 5CAJ with its alignment, and 5CAJ and
 barnase-barstar with their crystals as templates. It scores each against the deposited structure and holds its RMSD,
 mean pLDDT and pTM to `af3/gate-baseline.json`; it also folds every case again on one resident server and holds each
