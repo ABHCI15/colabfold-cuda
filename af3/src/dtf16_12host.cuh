@@ -113,11 +113,14 @@ inline bool canRun(const half* X, const half* Y, size_t rows, int K, int N, cons
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
   if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < sms) return false;
   const half* wPtr = nullptr;
-  if (capturingNow()) {
-    auto it = WH.find(wName);
-    if (it == WH.end()) return false;
+  auto it = WH.find(wName);
+  if (it != WH.end()) {
     wPtr = it->second;
   } else {
+    if (capturingNow()) return false;
+    // Check room for both WH[wName] and packedSlice before materializing wName in WH.
+    const size_t bytes = (size_t)N * (size_t)K * sizeof(half);
+    if (!roomFor(2u * bytes)) return false;
     wPtr = Wh(wName);
   }
   return wPtr && packedSlice(wPtr, K, N, N, 0) != nullptr;

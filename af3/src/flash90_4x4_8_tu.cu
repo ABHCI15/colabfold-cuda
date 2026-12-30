@@ -574,8 +574,9 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
       if (r >= n) break;
       const uint8_t* qr = q8 + ((size_t)r * n + t * 64) * (size_t)(2 * W) + col;
       const uint8_t* kr = kv + (((size_t)g * tiles + t) * heads + (col >> 5)) * 16384u + rr * 2048;
+      constexpr int step = LF_FL8_SEER_WIDE_ALL ? 1 : 2;
 #pragma unroll 1
-      for (int tok = rr & 1; tok < len; tok += 2, ++cnt) {
+      for (int tok = LF_FL8_SEER_WIDE_ALL ? 0 : (rr & 1); tok < len; tok += step, ++cnt) {
         const uint4 qv = load(qr + (size_t)tok * (2 * W));
         // Each group of four tokens swaps the two 16-byte halves of K.
         const uint4 kw = load(kr + tok * 32 + ((col & 31) ^ ((tok & 4) << 2)));
@@ -701,7 +702,7 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
 }
 #if LF_FL16_SEER_WIDE != 0
 // Wide gated 16-bit 64-tile SeerAttention selector (heads in 5..16, D=32, whole or chunked):
-// computes per-(rg4, head) tile means directly from qkvg in 8 KiB SMEM (zero qMean/kMean HBM),
+// computes per-(rg4, head) tile means directly from qkvg in 8.25 KiB SMEM (zero qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
 template <bool QBYTES, int JSTRIDE>
 __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
@@ -719,7 +720,8 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
   const size_t jStrideB = 8u * W, rowStrideB = (size_t)n * jStrideB;
   __shared__ half sQ[MAX_TILES16][32];
-  __shared__ half sK[MAX_TILES16][32];
+  // A warp reads the same channel from consecutive key tiles. Offset each row by one extra bank.
+  __shared__ half sK[MAX_TILES16][32 + 2];
   bool badInput = false;
   for (int t = warp; t < tiles; t += 8) {
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
@@ -764,6 +766,9 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
+#if LF_FL16_SEER_GROUPS
+  __shared__ uint64_t picked[MAX_TILES16];
+#endif
   for (int qt = warp; qt < tiles; qt += 8) {
     uint64_t m = 0ull;
     if (denseGroup || kWant >= tiles) {
@@ -796,10 +801,42 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
       m = (m | chainFloor) & fullM;
       if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
     }
+#if LF_FL16_SEER_GROUPS
+    if (lane == 0) picked[qt] = m;
+#else
     if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+#endif
   }
+#if LF_FL16_SEER_GROUPS
+  // The row pin is shared across every query in this group. Storing it
+  // on both halves of a PAIR8 also handles a chunk spanning a boundary.
+  __syncthreads();
+  using Groups = fl90::Wide16Groups;
+  if (tid <= Groups::PAIR) {
+    const int q = Groups::start(tiles, tid);
+    const int width = tid == Groups::PAIR ? 2 : (tid >= Groups::TRIP ? 3 : 4);
+    if (q >= 0 && q + width <= tiles) {
+      uint64_t m = picked[q] | picked[q + 1];
+      if (width >= 3) m |= picked[q + 2];
+      if (width == 4) m |= picked[q + 3];
+      if (spDiag & 2u) {
+        const int first = (chunkRow0 + r0) >> 6, last = (chunkRow0 + rEnd - 1) >> 6;
+        m |= (1ull << first) | (1ull << last);
+        if (spDiag & 8u) {
+          if (first > 0) m |= 1ull << (first - 1);
+          if (last + 1 < tiles) m |= 1ull << (last + 1);
+        }
+      }
+      itemMask[maskBase + tid] = m;
+    }
+  }
+#endif
   if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+#if LF_FL16_SEER_GROUPS
+    spBuf[0] = Groups::TAG;
+#else
     spBuf[0] = 3u;
+#endif
     spBuf[1] = spDiag;
     spBuf[2] = (uint32_t)tiles;
     spBuf[3] = (uint32_t)heads;
@@ -834,7 +871,7 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 #endif
 #if LF_FL64_SEER != 0
 // D=64 64-tile SeerAttention selector (Chai-1: H=4, D=64, W=256, 16-bit and 8-bit):
-// computes per-(rg4, head) 64-dim tile means directly from qkvg in 16 KiB SMEM (0 qMean/kMean HBM),
+// computes per-(rg4, head) 64-dim tile means directly from qkvg in 16.25 KiB SMEM (0 qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
 template <bool F8, int JSTRIDE>
 __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
@@ -853,7 +890,8 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
   const size_t rowStrideB = (size_t)n * jStrideB;
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
   __shared__ half sQ[MAX_TILES16][64];
-  __shared__ half sK[MAX_TILES16][64];
+  // A warp reads the same channel from consecutive key tiles. Offset each row by one extra bank.
+  __shared__ half sK[MAX_TILES16][64 + 2];
   bool badInput = false;
   for (int t = warp; t < tiles; t += 8) {
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
@@ -3067,7 +3105,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
     lp4(k, dim3((unsigned)g), dim3(640), smSp, p, balSp, st, stream, pdlUse);
   };
 #endif
-  if (p.gate8) {           // (gated models - 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
+  if (p.gate8) {           // (gated models - 8, 10, 12 and 14 heads: f16 V, e4m3 out through the gates)
     constexpr size_t GLUT_B = (LF_FLASH90_GATED_LUT != 0) ? 1024u : 0u;
     auto launch = [&](auto k, int g, size_t sm, bool& ready) {
       const size_t smG = (sm + GLUT_B <= 232448u) ? (sm + GLUT_B) : sm;

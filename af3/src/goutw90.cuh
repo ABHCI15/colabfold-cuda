@@ -50,7 +50,7 @@
 #define LF_GOUTW_MINPRS 360000   // (rows of the output product from which this kernel is asked for: 600 tokens)
 #endif
 #ifndef LF_GOUTW_MORE
-#define LF_GOUTW_MORE 0      // (512 channels, OpenDDE-v2 and IntelliFold-2, trunk -0.3% at 1,000 tokens; and heads of 64, Chai-1: untimed)
+#define LF_GOUTW_MORE 0      // (512 channels, OpenDDE-v2 and IntelliFold-2, trunk -0.3% at 1,000 tokens; and heads of 64, Chai-1: slower, +0.6 to +0.8% on GENIE's H100)
 #endif
 #ifndef LF_GOUTW448
 #define LF_GOUTW448 0        // (448 channels, the weights a slab at a time)

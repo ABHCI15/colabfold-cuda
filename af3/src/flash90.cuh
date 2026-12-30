@@ -90,7 +90,8 @@ inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
 }
 inline void releaseSeerWide() {
   auto& m = seer::metaWide();
-  if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; m = {}; }
+  if (m.sp) { CK(lfFree(m.bMax)); ++MEM_GEN; }
+  m = {};
 }
 #endif
 inline void releaseSeer16() {
@@ -3168,9 +3169,9 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #if LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
-        if (auto& wide = seer::metaWide(); wide.sp) {
+        if (auto& wide = seer::metaWide(); wide.n) {
           p.spBuf = nullptr;
-          if (sparse && n == wide.n && (heads == wide.heads || heads == wide.msaHeads) && qt1 <= seer::MAX_TILES16) {
+          if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
                                        seer::FL16_CHAIN_FLOOR_MASK, wide.bMax, wide.sp, STREAM);
             p.spBuf = wide.sp;

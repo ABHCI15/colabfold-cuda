@@ -844,7 +844,9 @@ static int foldMain(int argc, char** argv) {
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
 #if LF_FL8_SEER_WIDE
-    seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 : ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 : 0;
+    seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 :
+                    ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 :
+                    ((LF_FL8_SEER_WIDE & 8) && m == "protenix2") ? 8 : 0;
     seerWideMsaHeads = ((LF_FL8_SEER_WIDE & 4) && m == "mol1") ? 14 : 0;
 #endif
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
@@ -1631,15 +1633,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL8_SEER_WIDE
     const bool seer8WideJob = (seerWideHeads > 0 || seerWideMsaHeads > 0) && fast && hopperKernels() && fp8Asked90() && lfmath::allowApprox() && approxAllowed(2) &&
         flSpLimit > 0 && !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        fl90::prepareSeerWide(t.n, seerWideHeads, seerWideMsaHeads);
+        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
 #else
     constexpr bool seer8WideJob = false;
 #endif
     // Keep the previous selector outside the new policy. On allocation
     // refusal stay dense instead of trying the old fatal allocation.
     const bool seer8BoxJob = seer8Base && seer8Box && !wantMean8 && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N;
-    const bool seer8Job = seer8MeanJob || seer8BoxJob || seer8WideJob;
+    const bool seer8Job = seer8MeanJob || seer8BoxJob;
     if (seer8BoxJob) {
       (void)fl90::spBufDev();
       (void)seer::metaDev();
@@ -1691,6 +1692,10 @@ static int foldMain(int argc, char** argv) {
         seer::FL16_CHAIN_FLOOR_MASK = 0;
       }
     } seerGuard{seerMeanJob, trunkGraph};
+#if LF_FL8_SEER_WIDE
+    if (seer8WideJob)
+      seer::metaWide() = {nullptr, nullptr, t.n, seerWideHeads, seerWideMsaHeads, fl90::prepareSeerWide};
+#endif
 #if LF_FL16_SEER_WIDE
     if (seer16WideJob) {
       auto& mw = seer::metaDev16Wide();
@@ -1746,6 +1751,9 @@ static int foldMain(int argc, char** argv) {
       // while a smaller chunk at the same n uses 2x2. Ask the actual
       // consumer before splitting the graph for the final dense pass.
       bool seerJob = seer8Job || seer16Job;
+#if LF_FL8_SEER_WIDE
+      if (seer8WideJob && (pass == 0 || seer::metaWide().sp)) seerJob = true;
+#endif
 #if LF_FL16_SEER_WIDE
       if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
 #endif
@@ -2278,6 +2286,24 @@ static int foldMain(int argc, char** argv) {
     };
     std::vector<float> xs = runSampler();
     if (NS && xs.empty()) return 1;
+    // A coordinate that is not a number must stop here: the heads drop a NaN distance and score such a sample like any
+    // other, so it was written, and ranked, as a structure. Returns the first such sample of `xs`, or -1.
+    auto badSample = [&]() -> int {
+      const size_t per = mask.size();
+      if (!per) return -1;
+      for (size_t s = 0; s + per * 3 <= xs.size(); s += per * 3)
+        for (size_t a = 0; a < per; ++a)
+          if (mask[a] > 0.5f)
+            for (int d = 0; d < 3; ++d) {
+              uint32_t bits; std::memcpy(&bits, &xs[s + a * 3 + d], 4);     // (-use_fast_math must not fold the test away)
+              if ((bits & 0x7f800000u) == 0x7f800000u) return (int)(s / (per * 3));
+            }
+      return -1;
+    };
+    auto badCoordinates = [&](size_t run) {
+      lfFailJob("Error: seed " + std::to_string((unsigned long long)runs[run].first) + ", sample " + std::to_string(runs[run].second) +
+                ": the diffusion gave coordinates that are not finite");
+    };
 #if LF_PV_PHASE_TRACE
     // Sample the sticky flag before any confidence work, including the
     // single-GPU path. Reading it here leaves the retry decision unchanged.
@@ -2298,9 +2324,11 @@ static int foldMain(int argc, char** argv) {
     // streaming and multi-GPU jobs keep their existing group-level handling.
     const bool retryStages = NS && !pvRedo && !structural && !tapFrames && !repl && !dealt &&
         mg::WORLD == 1 && keptLo < 0 && !sharded(t) && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
-    if (retryStages && fl90::pvOverflowed()) {
-      fprintf(stderr, "warning: seed %llu: sampler overflow, retrying batch beginning at sample %d with wide accumulators\n",
-              (unsigned long long)runs[c0].first, runs[c0].second);
+    const bool stageOver = retryStages && fl90::pvOverflowed(), stageBad = retryStages && badSample() >= 0;
+    if (stageOver || stageBad) {
+      fprintf(stderr, "warning: seed %llu: %s, retrying batch beginning at sample %d with wide accumulators\n",
+              (unsigned long long)runs[c0].first, stageOver ? "sampler overflow" : "coordinates that are not finite",
+              runs[c0].second);
       ++pvStageRedone;
       WideRetry wide;
       // Overflow may come from preparation itself. Drop the narrow graph
@@ -2320,6 +2348,7 @@ static int foldMain(int argc, char** argv) {
       NS = (int)mySeeds.size();
       xs = runSampler();
       if (xs.empty()) return 1;
+      if (const int b = badSample(); b >= 0) badCoordinates(c0 + b);     // (no other arithmetic left to try)
     }
 #endif
     if (dealt) {
@@ -2335,6 +2364,7 @@ static int foldMain(int argc, char** argv) {
       mg::hostFence();           // (no rank writes its slots again before every rank has read them)
       NS = (int)cn;
     }
+    const int badX = badSample();                 // (every rank's samples are in `xs` by now)
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
@@ -2498,6 +2528,12 @@ static int foldMain(int argc, char** argv) {
       }
       xk = std::move(xr);
     };
+    if (badX >= 0) {                 // (before any file is written)
+      if (atomsRead.valid()) atomsRead.wait();
+      renderContacts();
+      if (retryGroup("sampler")) break;       // (an overflow is behind it: the whole group again, in wide arithmetic)
+      badCoordinates(c0 + badX);
+    }
     if (noConfidence) {
       if (retryGroup("sampler")) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.

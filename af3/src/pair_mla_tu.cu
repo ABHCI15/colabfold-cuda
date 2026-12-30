@@ -1680,7 +1680,7 @@ int readyMask(int cc) {
   auto cfg = [](auto k, int minPtx, size_t smem) -> bool {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if (a.ptxVersion < minPtx) return false;
+    if (a.ptxVersion < minPtx || a.numRegs <= 4) return false;
     if (smem > 49152 && cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) {
       (void)cudaGetLastError(); return false;
     }
@@ -1690,7 +1690,7 @@ int readyMask(int cc) {
     }
     return true;
   };
-  if (cc >= 80) {
+  if (cc == 80 || cc == 86 || cc == 89 || cc == 120 || cc == 121) {
     const bool ok16 = cfg(toutGin80MlaK, 80, SMEM_TOUT_GIN_MLA) &&
                       cfg(gridIn16MlaK<true>, 80, SMEM_GRIDIN_MLA) &&
                       cfg(gridIn16MlaK<false>, 80, SMEM_GRIDIN_MLA) &&
