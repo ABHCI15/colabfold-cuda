@@ -472,6 +472,10 @@ struct LayT {
 #ifndef LF_GT3_NARROW
 #define LF_GT3_NARROW 1
 #endif
+// (0: AlphaFold 2 with --fp8 on 81 complexes, two seeds: acceptable interfaces -0.8 points [-4.9, +3.5], one complex lost with both)
+#ifndef LF_GOUT3_RELU_E8
+#define LF_GOUT3_RELU_E8 0
+#endif
 #ifndef LF_GOUT3_RELU_F16
 #define LF_GOUT3_RELU_F16 1
 #endif
@@ -4632,10 +4636,6 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
 }
 #endif
 
-// (0: AlphaFold 2 with --fp8 on 81 complexes, two seeds: acceptable interfaces -0.8 points [-4.9, +3.5], one complex lost with both)
-#ifndef LF_GOUT3_RELU_E8
-#define LF_GOUT3_RELU_E8 0
-#endif
 #if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
 // ---- goutTrans3ReluE8K: 3-consumer-WG Hopper FP8 e4m3 ReLU+bias pair transition for cf-af2 (128->512->128)
 // Keeps Wout and Wg in exact FP16 (preserving p.qb / p.ob support); streams W1 [512][128] & W2 [128][512] in e4m3
@@ -7122,7 +7122,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   const bool e8On = fp8Phase90();
   const bool e8Model = !hasW("trunk.embedder.helicoContact");      // (Helico carries its contact table; asked each call - a server may change models)
   const bool e8 = e8On && e8Model && !ft.relu && !ft.b1 && !ft.b2;
-#if defined(LF_GOUT3_RELU_E8) && LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
+#if LF_GOUT3_RELU_E8 && !defined(LF_AF3_MAIN_TU)
   const bool e8Relu = e8On && e8Model && ft.relu;
 #else
   constexpr bool e8Relu = false;
