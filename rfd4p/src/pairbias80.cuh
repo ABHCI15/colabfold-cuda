@@ -24,6 +24,9 @@
 #ifndef LF_RFD4P_PAIRBIAS80_SM89
 #define LF_RFD4P_PAIRBIAS80_SM89 0
 #endif
+#if LF_RFD4P_PAIRBIAS80_SM89 < 0 || LF_RFD4P_PAIRBIAS80_SM89 > 1
+#error "LF_RFD4P_PAIRBIAS80_SM89 must be 0 or 1"
+#endif
 
 #define LF_RFD4P_PB80_ANY (LF_RFD4P_PAIRBIAS80 || LF_RFD4P_PAIRBIAS80_SM89)
 
@@ -309,9 +312,14 @@ inline bool ready80() {
     state = 0;
     return false;
   }
-  const bool ptxOk = (LF_RFD4P_PAIRBIAS80 && a.ptxVersion >= 80 && a.ptxVersion < 89) ||
-                     (LF_RFD4P_PAIRBIAS80_SM89 && a.ptxVersion == 89);
-  state = ptxOk ? 1 : 0;
+  const bool verOk = (LF_RFD4P_PAIRBIAS80 && a.ptxVersion >= 80 && a.ptxVersion < 89 &&
+                      a.binaryVersion >= 80 && a.binaryVersion < 89) ||
+                     (LF_RFD4P_PAIRBIAS80_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89);
+  constexpr size_t minStaticSmem = (size_t)((HEADS + 7) / 8) * C * 16 +
+                                   (size_t)WARPS * STAGES * 2048 +
+                                   (size_t)WARPS * HEADS * 32;
+  state = (verOk && a.maxThreadsPerBlock >= WARPS * 32 && a.numRegs >= 32 &&
+           a.sharedSizeBytes >= minStaticSmem) ? 1 : 0;
   return state != 0;
 #else
   return false;
