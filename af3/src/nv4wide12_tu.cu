@@ -1087,7 +1087,7 @@ nv4Wide1Pass256K(const __grid_constant__ CUtensorMap tmW1, const __grid_constant
           for (int mt = 0; mt < MT; ++mt) {
             ldsm4(aReg[mt], xT + offA(mt, kk));
             const uint32_t saAddr = sfXBase + (uint32_t)((rA_sf + mt * 16) * 8 + kk * 4);
-            asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(sA[mt]) : "r"(saAddr));
+            asm volatile("ld.shared.u32 %0, [%1];\n" : "=r"(sA[mt]) : "r"(saAddr) : "memory");
           }
           const uint32_t* sf1K = reinterpret_cast<const uint32_t*>(sf1Base) + kk;
           uint32_t b[4];
@@ -1198,7 +1198,7 @@ nv4Wide1Pass256K(const __grid_constant__ CUtensorMap tmW1, const __grid_constant
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         const uint32_t addr = sfHBase + (uint32_t)((rA_sf + mt * 16) * 8);
-        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n" : "=r"(sH_sf[mt].x), "=r"(sH_sf[mt].y) : "r"(addr));
+        asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n" : "=r"(sH_sf[mt].x), "=r"(sH_sf[mt].y) : "r"(addr) : "memory");
         ldsm4(hReg[0][mt], sH_u + offA(mt, 0));
         ldsm4(hReg[1][mt], sH_u + offA(mt, 1));
       }

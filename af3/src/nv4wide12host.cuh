@@ -150,8 +150,14 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   const bool can2P = ((mask & TWO_PASS_BIT) != 0) && fitsSmem(SMEM_2P);
   if (!try1P && !can2P) return false;
 
-  const half* W1 = Wh(pre + ".transition1");
-  const half* W2 = Wh(pre + ".transition2");
+  auto tryWh = [](const std::string& k) -> const half* {
+    auto it = WH.find(k);
+    if (it != WH.end()) return it->second;
+    if (capturingNow()) return nullptr;
+    return Wh(k);
+  };
+  const half* W1 = tryWh(pre + ".transition1");
+  const half* W2 = tryWh(pre + ".transition2");
   const float* sc = W(pre + ".inputLayerNormScale");
   const float* of = W(pre + ".inputLayerNormOffset");
   if (!W1 || !W2 || !sc || !of || (((uintptr_t)sc | (uintptr_t)of) & 15u) != 0) return false;
@@ -172,10 +178,19 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
   const size_t chunkP = (chunk + 127u) & ~size_t(127);
   const size_t Cp = (size_t)padK128(C);
   const size_t Ip = (size_t)padK128(I);
-  uint8_t* X4  = scratch<uint8_t>("tr.nv4wx",   chunk * (Cp / 2u));
-  uint2*   sfX = scratch<uint2>("tr.nv4wsfx",   (Cp / 128u) * chunkP);
-  uint8_t* G4  = scratch<uint8_t>("tr.nv4wg",   chunk * (Ip / 2u));
-  uint2*   sfG = scratch<uint2>("tr.nv4wsfg",   (Ip / 128u) * chunkP);
+  auto tryScratch = [](const char* name, size_t count, size_t elemBytes) -> void* {
+    if (capturingNow()) {
+      const auto it = SCRATCH.find(SCRATCH_NS ? std::string(SCRATCH_NS) + name : heldAs(name));
+      if (it == SCRATCH.end() || !it->second.first || it->second.second < count * elemBytes)
+        return nullptr;
+    }
+    return scratch<uint8_t>(name, count * elemBytes, false);
+  };
+  uint8_t* X4  = static_cast<uint8_t*>(tryScratch("tr.nv4wx",   chunk * (Cp / 2u), 1));
+  uint2*   sfX = static_cast<uint2*>(  tryScratch("tr.nv4wsfx", (Cp / 128u) * chunkP, sizeof(uint2)));
+  uint8_t* G4  = static_cast<uint8_t*>(tryScratch("tr.nv4wg",   chunk * (Ip / 2u), 1));
+  uint2*   sfG = static_cast<uint2*>(  tryScratch("tr.nv4wsfg", (Ip / 128u) * chunkP, sizeof(uint2)));
+  if (!X4 || !sfX || !G4 || !sfG) return false;
   const bool ok = launch2P(x, dst, sc, of, p->w1_4, p->sf1, p->w2_4, p->sf2,
                            X4, sfX, G4, sfG, rows, chunk, C, I, ovf, STREAM);
   if (ok) {

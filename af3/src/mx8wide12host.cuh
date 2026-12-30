@@ -346,7 +346,8 @@ inline bool canArmGout(const std::string& attPre, const std::string& trPre,
   if (lfmath::allowApprox()) return false;
 #endif
 #if LF_WIDE_NVFP4_SM12
-  if (approxAllowed(2) && C >= ((ccOf() == 121) ? 320 : 384)) {
+  if (approxAllowed(2) && C >= ((ccOf() == 121) ? 320 : 384) &&
+      nv4w12::eligiblePrefix(trPre) && fitsSmem(nv4w12::SMEM_2P)) {
     int nvMask = 0;
     unsigned* nvOvf = nullptr;
     if (nv4w12::ensureReady(nvMask, nvOvf) && (nvMask & nv4w12::TWO_PASS_BIT)) return false;
