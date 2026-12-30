@@ -1,4 +1,5 @@
 // c++ -std=c++17 tests/scratch_release_test.cpp -o /tmp/scratch-release && /tmp/scratch-release
+#undef NDEBUG  // Keep these checks active under release build flags.
 #include "../af3/src/scratch_release.h"
 #include <cassert>
 
