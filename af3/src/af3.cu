@@ -1073,6 +1073,12 @@ static int foldMain(int argc, char** argv) {
                   (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
                   tribg16::ready();
 #endif
+#if LF_TRILSE16
+    trilse16::ON = approxAllowed(2) && lfmath::allowApprox() && !proc().f32 &&
+                   (LF_TRILSE16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
+                   trilse16::ready();
+    trilse16::clearChainFloor();
+#endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
     const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
@@ -1895,6 +1901,35 @@ static int foldMain(int argc, char** argv) {
         buf = nullptr;
       }
     } seerSm89Guard{seerSm89Buf, trunkGraph};
+#endif
+#if LF_TRILSE16
+    trilse16::clearChainFloor();
+    struct TriLse16Guard {
+      ~TriLse16Guard() { trilse16::clearChainFloor(); }
+    } triLse16Guard;
+    if (trilse16::ON && t.n >= LF_TRILSE16_MIN_N && t.n <= trilse16::MAX_N && !sharded(t) &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      // Pin every BK=16 tile touched by a small chain (ligands, metal ions, modified residues)
+      // that does not occupy any full unmixed 64-token tile.
+      const int* asym = M.i("batch.asymId");
+      struct ChainTiles16 { uint64_t mask[trilse16::MASK_WORDS] = {0ull, 0ull, 0ull, 0ull}; bool full64 = false; };
+      std::map<int, ChainTiles16> chains16;
+      for (int j0 = 0; j0 < t.n; j0 += 64) {
+        const int j1 = std::min(t.n, j0 + 64);
+        bool same = (j1 == j0 + 64);
+        for (int j = j0; j < j1; ++j) {
+          const int kb = j >> 4;
+          chains16[asym[j]].mask[kb >> 6] |= 1ull << (kb & 63);
+          if (asym[j] != asym[j0]) same = false;
+        }
+        if (same) chains16[asym[j0]].full64 = true;
+      }
+      for (const auto& c : chains16) {
+        if (!c.second.full64) {
+          for (int w = 0; w < trilse16::MASK_WORDS; ++w) trilse16::CHAIN_FLOOR[w] |= c.second.mask[w];
+        }
+      }
+    }
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs

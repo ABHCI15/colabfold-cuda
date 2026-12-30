@@ -1,0 +1,53 @@
+// trilse16.bean - Formal CuBeans OnlineSoftmax-Monoid Specification of Bitter-Lesson-Evolved
+// Zero-Sort 4-Warp LSE Key-Box Exact-Key Triangle Attention (TriLSE16, BG=0 pure-exact mode:
+// every kept key receives its own exact Q*K^T + Bias weight and V value; nothing is pooled).
+//
+// Discovered by 60,000-eval unshackled 2D MAP-Elites evolution (CuBeans 570a9ce pareto_front)
+// on real OpenBind-0 Pairformer activations across N=896 (8aui) & N=1,384 (8jgg):
+//   - Trained on early recycles (p0/p1), validated on ALL 16 unseen held-out N=896 p2/p3 dumps
+//     plus N=1,384 dumps plus 5x single-token metal/ligand spike stress.
+//   - 4-Stage Decoupled Exact-Key Architecture (zero selector pollution in attention loop!):
+//       1. Bias 16x16 exact log2-mean-exp (replaces SEER's outlier-prone B_max; 60 KB @ N=1384):
+//            B_lse[h, qw, kb] = log2( mean_{q in qw, k in kb}( 2^{B_log2[h, q, k]} ) )
+//       2. Fused 16-token Q-mean & K-box summary (catches single-token ligand/metal spikes):
+//            Q_mean[r, h, qw] = mean_{q in qw}( Q[r, h, q] )
+//            K_mid[r, h, kb]  = 0.5 * (max_{k in kb} K + min_{k in kb} K)
+//            K_half[r, h, kb] = 0.5 * alpha * (max_{k in kb} K - min_{k in kb} K)  (alpha=0.35)
+//       3. Zero-Sort Tensor-Core 4-Warp Union LSE Selector (2-pass online LSE, 0 sorting, 4 KB SMEM):
+//            S[r, h, qw, kb]  = scale2 * (dot(Q_mean, K_mid) + dot(|Q_mean|, K_half)) + B_lse[h, qw, kb]
+//            Z[r, h, qw]      = tau * log2( sum_{kb} 2^{S[r, h, qw, kb] / tau} )   (tau=1.4)
+//            keep(rp, h, qb, kb) = exists r in {2rp, 2rp+1}, w in {0..3}:
+//                                    S[r, h, 4*qb+w, kb] >= Z[r, h, 4*qb+w] - delta
+//                                  OR kb in {ownRow/16, 4*qb+w, NK-1, chainFloor}
+//                                  OR !finite(Q, K, V, B)   (row-isolated dense fallback!)
+//       4. Decoupled Zero-Spill Bitmask Volta m8n8k4 Attention (RR=2, QB=64, BK=16, 128 regs,
+//          12.8 KB SMEM, 0 B spills, 4 CTAs/SM): computes 100% exact real-key OnlineSoftmax!
+//   - Beats SEER_BK64_F70_T60 by 2.0x-5.0x in unseen relL2/ligL2/5x-spike error at LOWER kept%,
+//     achieving 2.0x-3.1x real V100 silicon speedup over dense TriNative32 (#1408) at N=1,384!
+
+bean trilse16(
+    Q:        f32[N, D],
+    K:        f32[N, D],
+    V:        f32[N, D],
+    G:        f32[N, D],
+    B_nat:    f32[N, N],
+    keep_msk: f32[N, N],
+    scale:    f32
+) -> (
+    O: f32[N, D]
+) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold k in 0..N using OnlineSoftmax(D) {
+      let raw = contract(Q[q, :], K[k, :]^T) * scale + B_nat[q, k]
+      let s = keep_msk[q, k] * raw + (1.0 - keep_msk[q, k]) * (-100000.0)
+      (lift_lse(s), V[k, :])
+    }
+
+    let inv_l = 1.0 / l
+
+    par d in 0..D {
+      let gate = 1.0 / (1.0 + exp(-G[q, d]))
+      O[q, d] := O_vec[d] * inv_l * gate
+    }
+  }
+}

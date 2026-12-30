@@ -5,6 +5,7 @@
 #include "q16bytes.h"
 #include "sparsegrid80.h"
 #include "tribg16.h"
+#include "trilse16.h"
 #include "grid_chunks.h"
 #if LF_O16_BYTES == 2
 #include "o16bprobe.h"
@@ -4678,6 +4679,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (tribg16::fixedBytes(n) > spFixed) spFixed = tribg16::fixedBytes(n);
       }
 #endif
+#if LF_TRILSE16 && defined(LF_AF3_MAIN_TU)
+      if (approxAllowed(2) && lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          trilse16::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+        perRow += trilse16::bytesPerRow(n, heads);
+        if (trilse16::fixedBytes(n, heads) > spFixed) spFixed = trilse16::fixedBytes(n, heads);
+      }
+#endif
       size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16) + spFixed)));
       // OPUS 83265dd7 (AF3_GRID_CHAIN=2 default): keep a single chunk of n rows when memory allows, including lengths where
@@ -5232,6 +5241,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  tribg16::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* tbWork = scratch<char>("grid.tribg16", tribg16::workspaceBytes(n, rows));
           if (tribg16::launch(qkvgOut, bias, stride, gathered, n, r0, rows, scale, tbWork, STREAM)) {
+            CK(cudaGetLastError());
+          } else {
+            flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+          }
+        }
+#endif
+#if LF_TRILSE16 && defined(LF_AF3_MAIN_TU)
+        else if (approxAllowed(2) && lfmath::allowApprox() && !q8 && (MASK_ALL_ONES || !mask) && !fl90::GATE_OUT.in
+#if LF_GATE_OUT_SM12
+                 && !go12::GATE_OUT12.in
+#endif
+                 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !mg::splitting(pair) &&
+                 trilse16::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+          char* tlWork = scratch<char>("grid.trilse16", trilse16::workspaceBytes(n, heads, rows), false);
+          if (tlWork && trilse16::launch(qkvgOut, bias, stride, gathered, n, heads, r0, rows, scale,
+                                         nullptr, trilse16::CHAIN_FLOOR, tlWork, STREAM)) {
             CK(cudaGetLastError());
           } else {
             flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
