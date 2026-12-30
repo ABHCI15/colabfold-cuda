@@ -3,15 +3,15 @@
 //
 // Separate translation unit (fg2r64_ada_tu.cu) so af3.o SASS is untouched across every architecture
 // and --define=LF_FG2R64_ADA=0 compiles out completely (0 symbols emitted, 0-line af3.o SASS diff).
-// Pure sm_89 mma.sync + cp.async + ldmatrix (ZERO TMA, ZERO spills across all 7 architectures).
+// F32 and A16 use mma.sync, cp.async and ldmatrix on Ada and optionally Ampere.
 //
 // Precision tiers:
 //   1) Exact FP32-PV (default ON via LF_FG2R64_ADA=1 across --no-fp8, --fp8, --fp8 --approx, and confidence heads):
-//      - n < 768  (fg2r64Ada16K<F32>): WARPS=4, MT=1, RR=2, BQ=64, BK=32, 40 KB SMEM -> 2 CTAs/SM
+//      - n < 768  (fg2r64Ada16K<F32>): WARPS=4, MT=1, RR=2, BQ=64, BK=32, 40 KB SMEM (launch bounds: 2 CTAs/SM)
 //        (16 warps/SM, 2x stock occupancy), <= 128 regs, 0 B spills, -50% Bias reads (RR=2 vs stock RR=1),
 //        zero-pad XOR-swizzled K/V/B, coalesced uint4 Q prologue (when !qBias), overlapped cp.async Gate
 //        prefetch, peeled last tile, zero-TC HADD2 per-tile lsum, exact FP32 PV accumulation.
-//      - n >= 768 (fg2r64AdaF32WideK): WARPS=4, MT=2, RR=1, BQ=128, BK=32, 32 KB SMEM -> 3 CTAs/SM
+//      - n >= 768 (fg2r64AdaF32WideK): WARPS=4, MT=2, RR=1, BQ=128, BK=32, 32 KB SMEM (launch bounds: 3 CTAs/SM)
 //        (12 warps/SM = 1.5x stock <4,32,2,1> occupancy), <= 168 regs, 0 B spills, same 2x K/V reuse
 //        (BQ=128) as stock, zero-pad XOR-swizzled K/V/B, coalesced uint4 Q prologue, overlapped cp.async
 //        Gate prefetch, peeled last tile, zero-TC HADD2 per-tile lsum, exact FP32 PV accumulation.
@@ -31,6 +31,14 @@
 #pragma once
 #ifndef LF_FG2R64_ADA
 #define LF_FG2R64_ADA 1
+#endif
+// F32 and optional A16 share this Ampere mask. E8 remains sm_89-only.
+// 0 = off, 1 = sm_86/sm_87, 2 = sm_80, 3 = both groups.
+#ifndef LF_FG2R64_ADA_SM8X
+#define LF_FG2R64_ADA_SM8X 0
+#endif
+#if LF_FG2R64_ADA_SM8X < 0 || LF_FG2R64_ADA_SM8X > 3
+#error "LF_FG2R64_ADA_SM8X must be in 0..3"
 #endif
 #ifndef LF_FG2R64_ADA_E8
 #define LF_FG2R64_ADA_E8 0                                   // (on once FoldBench has scored it: Chai-1 and IntelliFold-2, --fp8 --approx)
@@ -79,7 +87,7 @@ constexpr size_t A16_SMEM = 2 * A16_STAGE;                                      
 enum Mode : int { MODE_F32 = 0, MODE_A16 = 1, MODE_E8 = 2 };
 
 // Load-time probe + dynamic SMEM attribute configuration outside CUDA Graph capture.
-// Verifies cc == 89, per-SM SMEM >= 100 KB, and native sm_89 device code (ptxVersion == 89).
+// Check the device, compiled targets and shared memory limits for each tier.
 void warm();
 
 // Fast cached readiness mask (bit 0 = F32, bit 1 = A16, bit 2 = E8). Safe inside CUDA Graph capture

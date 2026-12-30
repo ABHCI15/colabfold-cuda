@@ -5560,8 +5560,17 @@ inline bool flashGrid2R64AdaTry(const half* qkvg, const half* bias, int stride, 
                                 size_t rs, size_t ps, size_t ors, size_t ops) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
+#if LF_FG2R64_ADA_SM8X
+    const int cc = ccOf();
+    const bool ccOk = cc == 89 || ((LF_FG2R64_ADA_SM8X & 1) && (cc == 86 || cc == 87)) ||
+                      ((LF_FG2R64_ADA_SM8X & 2) && cc == 80);
+    if (!ccOk || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
+      return false;
+#else
     if (ccOf() != 89 || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
       return false;
+#endif
+#line 5520
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) return false;
     if (qBias && (((uintptr_t)qBias & 3u) != 0)) return false;
