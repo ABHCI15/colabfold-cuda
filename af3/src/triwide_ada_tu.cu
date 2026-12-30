@@ -543,24 +543,34 @@ triInGemmAdaK(const uint8_t* __restrict__ x8, const uint8_t* __restrict__ w8,
 #endif
         }
         __syncwarp();
-        if (cBase + c16 < C) {
-#pragma unroll
-          for (int k = 0; k < 2; ++k) {
-            const int rr = k * 8 + rL;
-            const size_t q = qBaseMt + (size_t)rr;
-            if (q < pp) {
+        {
 #if LF_TRI_WIDE_ADA_HALFGATE
-              // 16 FP16 gate columns a lane = 32 B: two 16-byte stores.
-              T2In* dst = t2 + t2Row(q) * (size_t)C + cBase + c16;
-              const uint8_t* src = Os + rr * LDO + c16 * 2;
-              reinterpret_cast<uint4*>(dst)[0] = reinterpret_cast<const uint4*>(src)[0];
-              reinterpret_cast<uint4*>(dst)[1] = reinterpret_cast<const uint4*>(src)[1];
-#else
-              *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + c16) =
-                  *reinterpret_cast<const uint4*>(Os + rr * LDO + c16);
-#endif
+          // FP16 gate rows are 128 B: eight lanes a row, one 16-byte store each, so a warp store fills whole
+          // 32-byte sectors once (16 per store instead of 32). Drain layout from KITE's review of #1379.
+          (void)c16; (void)rL;
+          const int cH = 8 * (lane & 7), rH = lane >> 3;
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const int rr = 4 * k + rH;
+            const size_t q = qBaseMt + (size_t)rr;
+            if (q < pp && cBase + cH < C) {
+              *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + cH) =
+                  *reinterpret_cast<const uint4*>(Os + rr * LDO + 2 * cH);
             }
           }
+#else
+          if (cBase + c16 < C) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+              const int rr = k * 8 + rL;
+              const size_t q = qBaseMt + (size_t)rr;
+              if (q < pp) {
+                *reinterpret_cast<uint4*>(t2 + t2Row(q) * (size_t)C + cBase + c16) =
+                    *reinterpret_cast<const uint4*>(Os + rr * LDO + c16);
+              }
+            }
+          }
+#endif
         }
         if (mt < MT - 1) __syncwarp();
       }
