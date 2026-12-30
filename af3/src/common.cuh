@@ -3861,10 +3861,15 @@ inline LF_TLS bool F32_TF32 = false;
 #ifndef LF_F16_LT
 #define LF_F16_LT 1
 #endif
+// ...and on Ada (#307, rdk), where it is asked for: 1 an RTX 4090 (128 SMs), where it is measured - OpenBind-0 --no-fp8, paired
+// folds: -3.5, -3.6, -2.3% at 200, 400 and 1,000 tokens, all of it in the diffusion; 2 every sm_89 card, for a comparison without
+// editing this line - a 142-SM RTX 6000 Ada is -3.8, -4.2, -2.0% there (NETOCE); 0 off, the default until paired scores decide.
+// Not only 16-bit jobs: trunk.cuh's transposed outer product is a half path, so an 8-bit job's bytes move too.
 #ifndef LF_F16_LT_SM89
 #define LF_F16_LT_SM89 0
 #endif
 inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
+inline bool f16LtAda() { return LF_F16_LT_SM89 && ccOf() == 89 && (LF_F16_LT_SM89 == 2 || gemm16Sms() == 128); }
 // A small card's tiles for an m x n product, the cheapest first: the waves of blocks each fills on its SMs, times a wave's cost against
 // tile 20's (128 x 128) - 23 and 24 (128 x 256, 256 x 128) 1.8, 18 (128 x 64) 0.64. On an RTX PRO 4000 (70 SMs) it names the fastest
 // offer, or one within 3% of it, at 768 and 3,072 out and 208 to 7,008 rows
@@ -3892,7 +3897,7 @@ inline int f16Wide89(size_t rows, int in, int out) {
 }
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
                      int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f) {
-  if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128) || (!tb && first && f16Wide89(n, k, m) == first))) return false;
+  if (!LF_F16_LT || !(ccMajor() == 12 || f16LtAda() || (!tb && first && f16Wide89(n, k, m) == first))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int, int>, Plan> plans;
@@ -3970,7 +3975,7 @@ inline bool gemm16LtLinear(size_t rows, int in, int out) {
   const bool big = gemm16Sms() >= 150;
   // (one sample's rows, 200 to 999, a small card: 768 -> 3,072 takes 5 to 31% less, 384 -> 1,536 5 to 39%, 768 -> 768 7 to 25% from 400;
   // 1,536 in keeps cuBLAS's pick, which splits k at some of these and so has other last digits)
-  if (LF_F16_TILES && !big && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+  if (LF_F16_TILES && !big && (ccOf() == 120 || f16LtAda()) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
   if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
 }
@@ -4005,9 +4010,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
-    if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
+    if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || f16LtAda()) && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
-                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || f16LtAda()) ? 0 : gemm16First(out, (int)rows))) return;
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (const int t89 = transposed || beta != 0.f ? 0 : f16Wide89(rows, in, out);
         t89 && gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, t89)) return;
