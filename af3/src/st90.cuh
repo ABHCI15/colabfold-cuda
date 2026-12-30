@@ -13,24 +13,26 @@
 #ifndef LF_ST90_RAGGED
 #define LF_ST90_RAGGED 0
 #endif
-#if LF_ST90_RAGGED < 0 || LF_ST90_RAGGED > 2
-#error "LF_ST90_RAGGED must be 0, 1 or 2"
+#if LF_ST90_RAGGED < 0 || LF_ST90_RAGGED > 3
+#error "LF_ST90_RAGGED must be 0, 1, 2 or 3"
 #endif
 
 namespace st90 {
 
 void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl);
+            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl, half* pad = nullptr);
+// (LF_ST90_RAGGED=3: `pad`, heads x n x roundup8(n) halves from the caller's scratch, lets an odd n copy the logits into
+// TMA-aligned rows; nullptr, or any even n, takes the direct kernel)
 
 #if !defined(LF_ST90_TU)
 inline bool run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-                int n, int heads, float scale, float gateBias) {
+                int n, int heads, float scale, float gateBias, half* pad = nullptr) {
   if (heads != 16 || (!LF_ST90_RAGGED && (n & 7) != 0) || (plHead & 7) != 0 || n < 64 || n > 4096) return false;
 #if LF_ST90_RAGGED
   if (plHead < (size_t)n * n) return false;
 #endif
   const bool usePdl = ((trunkPdlMask() & (1 << 6)) != 0) && pdlUse();
-  tu_run(qkvg, qBias, pl, plHead, out, n, heads, scale, gateBias, STREAM, usePdl);
+  tu_run(qkvg, qBias, pl, plHead, out, n, heads, scale, gateBias, STREAM, usePdl, pad);
   return true;
 }
 #endif
