@@ -1,22 +1,19 @@
 // trimul_mx_rhad64_m0.bean - Formal CuBeans Specification for
 // Micro-Scaled BK=128 Rademacher-Had64 INT8 Triangle Contraction with
-// 4-us Zero-Read Scale-Norm Dead-Channel Skip (M0=0).
+// Approximate Scale-Norm Product Dead-Channel Skip (M0=0).
 //
-// Discovered via 6,000-eval unshackled CuBeans PT-EMC all-token evolution
-// (evolve_trimul_alltok_sm86.py) on real OpenBind-0 dumps (2e7z train; unseen 1sx3 & 5lc8 val):
-//   - All-token (zero stride-k drop) preserves 100% of protein, ATP, and Mg2+ atoms
-//     (unlike even-index M2 dropping which crashed 2e7z_atp_mg ipTM 0.872 -> 0.801).
-//   - Scale-norm dead-channel gating reuses the already-emitted BK=128 FP32 max-abs scales
-//     (4 us, zero extra HBM read of A/B, zero sort, zero gather/scatter, zero int32 buffer):
-//       m[c] = min(||SA[c]||_2, ||SB[c]||_2)
-//       dead[c] = (m[c] < thr * max_k m[k]) && all_finite(SA[c], SB[c])
-//   - Because max-abs scale-norm penalizes single-entry spikes less than L2 norm, it achieves
-//     8x-9x lower LN error than exact L2 norm at thr=0.05 across all 3 proteins:
-//       2e7z (759t):  LN=0.00192 (mx=0.0108) vs exact L2 0.00368
-//       1sx3 (1056t): LN=0.00050 (mx=0.0019) vs exact L2 0.00394
-//       5lc8 (1344t): LN=0.00090 (mx=0.0050) vs exact L2 0.00802
-//   - On non-dead channels, computes exact micro-scaled BK=128 RHad64 INT8 IMMA with fused
-//     BF16 epilogue; dead channels zero-fill their tile directly (zero cp.async / ldmatrix / IMMA).
+// Domain & nonfinite contract (PLUMB #1690 review):
+//   - Stated mathematical domain below assumes finite SA, SB with finite squared/product
+//     reductions ||SA[c]||_2 * ||SB[c]||_2 (computed in double in CUDA).
+//   - On the CUDA path (af3/src/trimul_mx_rhad64.cuh), any channel with nonfinite input
+//     scale or nonfinite reduction (including finite inputs whose sum-of-squares/product
+//     overflows float) is forced live (deadCh[c] = 0) and excluded from max_m so NaN/Inf
+//     always propagates and finite neighbors are never zeroed by an infinite maximum.
+//   - Because scale-norm product is an upper bound (not exact output norm), M0 skips are
+//     approximate; the product ||SA[c]||_2 * ||SB[c]||_2 is invariant under reciprocal
+//     rescaling (SA/s, SB*s) of the two operands.
+//   - When thr == 0.0, no channel is skipped (strictly keeps chunking/launch count fixed
+//     for timing controls).
 //
 // Production CUDA implementation: af3/src/trimul_mx_rhad64.cuh behind opt-in
 // LF_TRI_MX_RHAD64_I8=1 -DLF_TRI_MX_M0=1 (default OFF: 0).
@@ -41,7 +38,7 @@ bean trimul_mx_rhad64_m0(
       let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
       rb
     }
-    min(sqrt(ea), sqrt(eb))
+    sqrt(ea) * sqrt(eb)
   }
   par c in 0..C {
     let ea = tile_fold kb in 0..NK using Sum {
@@ -55,7 +52,7 @@ bean trimul_mx_rhad64_m0(
     let thr_m = thr * max_m
     par i in 0..NP {
       par j in 0..NP {
-        if min(sqrt(ea), sqrt(eb)) >= thr_m {
+        if sqrt(ea) * sqrt(eb) >= thr_m {
           let acc = tile_fold kb in 0..NK using Sum {
             let dot = tile_fold k in 0..BK using Sum {
               f32(A8[c, i, kb, k]) * f32(B8[c, j, kb, k])

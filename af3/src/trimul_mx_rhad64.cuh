@@ -351,21 +351,26 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
 // 3-Stage cp.async 128x128 8-warp (4x2) Micro-Scaled BK=128 INT8 GEMM with fused FP32 rescale + BF16 epilogue.
 // Dynamic SMEM: 52,224 B (3 stages x 17,408 B). 0 B stack/spills on sm_80/86.
 #if LF_TRI_MX_M0
-// 2-stage coalesced BK=128 scale-norm dead-channel classifier (100% CUDA-Graph & NaN-safe!):
-// Stage 1: <<<C, 256>>> reduces per-channel ||SA[c]||_2, ||SB[c]||_2 across all SMs (~0.03 ms!).
+// 2-stage coalesced BK=128 scale-norm approximate dead-channel classifier (100% CUDA-Graph & NaN/overflow-safe!):
+// Stage 1: <<<C, 256>>> reduces per-channel ||SA[c]||_2, ||SB[c]||_2 across all SMs.
+// Uses reciprocal-rescaling-invariant product ||SA[c]||_2 * ||SB[c]||_2 (via double/finite check)
+// and excludes any channel with nonfinite input OR nonfinite squared/product reduction from both
+// skipping and max computation (PLUMB #1690 review!).
+// Note: when C <= 32, chunkOf(C, np) == C even for np > 1536, so C <= 32 stays classified up to np <= 6144;
+// for 32 < C <= 128, classification runs up to np <= 1536.
 __global__ void __launch_bounds__(256)
 scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
                  float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC) {
   const int c = (int)blockIdx.x;
   const float* pa = sA + (size_t)c * (size_t)lenPerC;
   const float* pb = sB + (size_t)c * (size_t)lenPerC;
-  float ea = 0.f, eb = 0.f;
+  double ea = 0.0, eb = 0.0;
   int nf = 0;
   for (int i = (int)threadIdx.x; i < lenPerC; i += 256) {
     const float va = pa[i], vb = pb[i];
     if (!isfinite(va) || !isfinite(vb)) { nf = 1; }
-    ea += va * va;
-    eb += vb * vb;
+    ea += (double)va * (double)va;
+    eb += (double)vb * (double)vb;
   }
   #pragma unroll
   for (int o = 16; o >= 1; o >>= 1) {
@@ -373,19 +378,24 @@ scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
     eb += __shfl_xor_sync(~0u, eb, o);
     nf |= __shfl_xor_sync(~0u, nf, o);
   }
-  __shared__ float smA[8], smB[8];
+  __shared__ double smA[8], smB[8];
   __shared__ int smNF[8];
   const int w = (int)threadIdx.x >> 5;
   const int l = (int)threadIdx.x & 31;
   if (l == 0) { smA[w] = ea; smB[w] = eb; smNF[w] = nf; }
   __syncthreads();
   if (threadIdx.x == 0) {
-    float tA = 0.f, tB = 0.f;
+    double tA = 0.0, tB = 0.0;
     int tNF = 0;
     #pragma unroll
     for (int i = 0; i < 8; ++i) { tA += smA[i]; tB += smB[i]; tNF |= smNF[i]; }
-    mOut[c] = tNF ? 0.f : fminf(sqrtf(tA), sqrtf(tB));
-    nfOut[c] = (uint8_t)(tNF ? 1u : 0u);
+    const double nA = sqrt(tA);
+    const double nB = sqrt(tB);
+    const double pr = nA * nB;
+    const float mf = (float)pr;
+    const int bad = (tNF != 0) || !isfinite(tA) || !isfinite(tB) || !isfinite(pr) || !isfinite(mf);
+    mOut[c] = bad ? 0.f : mf;
+    nfOut[c] = (uint8_t)(bad ? 1u : 0u);
   }
 }
 
@@ -394,13 +404,14 @@ scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
                uint8_t* __restrict__ deadCh, int C, float thr) {
   __shared__ float smM[256];
   const int c = (int)threadIdx.x;
-  const float m = (c < C) ? mIn[c] : 0.f;
+  const float m = (c < C && !nfIn[c] && isfinite(mIn[c])) ? mIn[c] : 0.f;
   if (c < 256) { smM[c] = m; }
   __syncthreads();
   float mx = 0.f;
   for (int j = 0; j < C; ++j) { mx = fmaxf(mx, smM[j]); }
   if (c < C) {
-    deadCh[c] = (!nfIn[c] && m < thr * mx) ? 1u : 0u;
+    const float cut = thr * mx;
+    deadCh[c] = (!nfIn[c] && isfinite(mx) && mx > 0.f && thr > 0.f && m < cut) ? 1u : 0u;
   }
 }
 #endif
