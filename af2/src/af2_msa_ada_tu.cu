@@ -1345,7 +1345,7 @@ bool readySm12(int dev, int cc) {
   auto check = [&](auto kernel, int threads, size_t bytes) {
     cudaFuncAttributes a{};
     return probeOk(cudaFuncGetAttributes(&a, kernel)) &&
-           a.binaryVersion == cc && a.ptxVersion == cc && a.numRegs > 4 &&
+           a.binaryVersion == cc && a.ptxVersion >= cc && a.numRegs > 4 &&
            a.maxThreadsPerBlock == threads && a.sharedSizeBytes + bytes <= (size_t)limit &&
            probeOk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes)) &&
            probeOk(cudaFuncGetAttributes(&a, kernel)) && a.maxDynamicSharedSizeBytes >= (int)bytes;
