@@ -586,22 +586,27 @@ inline void tmplSlotFeaturesBwd(TemplateEmbedder& m, const TemplateSlot& sl, con
     }
   }
   const size_t smem = (size_t)(62 + m.bins) * 64 * sizeof(real);
-  int dev = 0, maxOptin = 48 * 1024;
+  // Per host thread and DA. A change of device invalidates both cached settings.
+  static thread_local int cachedDevice = -1, maxOptin = 0;
+  static thread_local bool optedIn = false;
   if (m.Ct == 64 && n > 0) {
-    static int optinCache[64] = {};
+    int dev;
     GK(cudaGetDevice(&dev));
-    if (dev >= 0 && dev < 64 && optinCache[dev] > 0) maxOptin = optinCache[dev];
-    else {
-      GK(cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-      if (dev >= 0 && dev < 64) optinCache[dev] = maxOptin;
+    if (dev != cachedDevice) {
+      int limit;
+      GK(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+      maxOptin = std::min(80 * 1024, limit);
+      optedIn = false;
+      cachedDevice = dev;
     }
   }
-  if (m.Ct == 64 && n > 0 && smem <= std::min<size_t>(80 * 1024, (size_t)maxOptin)) {
+  if (m.Ct == 64 && n > 0 && smem <= (size_t)maxOptin) {
     Scratch sc;
-    static int smemOk[64] = {};
-    if (smem > 48 * 1024 && (dev < 0 || dev >= 64 || smem > (size_t)smemOk[dev])) {
-      GK(cudaFuncSetAttribute(tmplFeatBwd64K<DA>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-      if (dev >= 0 && dev < 64) smemOk[dev] = (int)smem;
+    if (smem > 48 * 1024 && !optedIn) {
+      // The function attribute is shared. Always set the same ceiling on this
+      // device so a smaller launch cannot lower it under another worker.
+      GK(cudaFuncSetAttribute(tmplFeatBwd64K<DA>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxOptin));
+      optedIn = true;
     }
     const int js = std::max(1, std::min(4, 1024 / n)), G = std::min(n * js, 1024), R = 68 + m.bins;
     real* part = ARENA.get((size_t)G * R * 64);
