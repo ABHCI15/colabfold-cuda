@@ -62,10 +62,15 @@ int main() {
         return 0;
       }
       if (input == "bad-model-key") {
+        (void)roomFor(4096, {"serve.test"});
         (void)M.at("no_such_model_key");
         return 0;
       }
       if (input == "good-job") {
+        if (!ROOM_ANSWERED.empty()) {
+          std::fputs("new job inherited the previous job's room checks\n", stderr);
+          return 2;
+        }
         assert(TAP().slots.empty());  // the failed writer's slots were released
         TAP().reserve(2, 64);
         TAP().shrink(512);            // two slots rounded to 256 bytes each

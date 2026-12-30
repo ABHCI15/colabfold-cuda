@@ -3021,6 +3021,7 @@ inline void serveJobs(const std::string& dir, const char* name,
     auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
+    ROOM_ANSWERED.clear();             // A capture may replay only this job's eager room checks.
     auto runFold = [&]() {
       try { return fold(input, flags); }
       catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
