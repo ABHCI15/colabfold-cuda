@@ -722,7 +722,7 @@ struct GoutTParams : TParams {
 //            then updates sR in-place with exact __fadd_rn(pair, __fmul_rn(gout, alpha)) -> bf16.
 //   Phase 2: Consumer WGs lds128 updated pair from sR -> LN -> e4m3 sX, run exact transIn90SRK W1/SwiGLU/W2,
 //            arrive xEmpty after final W1 so producer prefetches next tile's x8 behind SwiGLU+W2+epilogue,
-//            add transition residual into sR and TMA-store once. Fits inside T_SMEM (231,680 B <= 232,448 B).
+//            add transition residual into sR and TMA-store once. Fits inside T_SMEM (231,552 B <= 232,448 B).
 template <int TIK = TI>
 __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant__ GoutTParams p) {
 #if LF_TRI90
@@ -732,7 +732,7 @@ __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant
   uint8_t* sW = sR + T_BM * CZ * 2;                       // 4 slots of 32 KB = 128 KB
   float* sG = reinterpret_cast<float*>(sW + T_NSLOT_SR * T_SLOT);
   float* sB = sG + CZ;
-  uint64_t* bars = reinterpret_cast<uint64_t*>(sB + CZ);  // 256 B available; use 12 barriers (96 B)
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sB + CZ);  // 128 B available; use 12 barriers (96 B)
   uint64_t* wFull = bars;                                 // 4
   uint64_t* wEmpty = bars + T_NSLOT_SR;                   // 4
   uint64_t* xFull = bars + 2 * T_NSLOT_SR;                // 1
