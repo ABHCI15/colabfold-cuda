@@ -1568,7 +1568,7 @@ static int foldMain(int argc, char** argv) {
         t.C == 128 && t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
         !M.flag("trunk.dialect.bf16TriAttBias") && gridFusedFits() &&
 #if LF_TRIATTN128_SM12 && LF_TA128_FUSED
-        !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n) &&
+        !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
 #endif
         !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
