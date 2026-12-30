@@ -135,6 +135,39 @@ class PairedRunnerTest(unittest.TestCase):
         self.assertIn("benchmark executable changed during comparison", completed.stderr)
         self.assertEqual(self.log.read_text(), "A\nB\nB\n")
 
+    def run_repeated_case(self, changes, separate=False):
+        cases = [CASE]
+        results = [RESULT]
+        if separate:
+            cases.append(("grid80", 602, 9, "ranked"))
+            results.append({**RESULT, "n": 602})
+        cases.append(CASE)
+        results.append({**RESULT, "ms": [5., 6., 7.], **changes})
+        responses = [json.dumps(result) for result in results for _ in range(2)]
+        arguments = [case for case in cases for _ in range(2)]
+        baseline = self.binary("A", responses, arguments)
+        candidate = self.binary("B", responses, arguments)
+        return self.invoke_cli(baseline, candidate, *cases)
+
+    def test_cli_keeps_new_timings_for_a_repeated_case(self):
+        completed = self.run_repeated_case({})
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        first, second = json.loads(completed.stdout)["cases"]
+        self.assertEqual(first["case"], second["case"])
+        self.assertEqual(second["pairs"][0]["baseline"]["ms"], [5., 6., 7.])
+
+    def test_cli_refuses_output_drift_between_repeated_cases(self):
+        completed = self.run_repeated_case({"output": "d" * 16})
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("fingerprints changed across repeated cases", completed.stderr)
+
+    def test_cli_refuses_selection_drift_between_nonadjacent_repeats(self):
+        completed = self.run_repeated_case({"selection": "d" * 16}, separate=True)
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("fingerprints changed across repeated cases", completed.stderr)
+
 
 class ResultValidationTest(unittest.TestCase):
     def test_rejects_wrong_case_and_sample_count(self):
