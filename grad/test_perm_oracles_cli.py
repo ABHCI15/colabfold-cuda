@@ -214,19 +214,23 @@ class PermOraclesCliTests(unittest.TestCase):
                 write_boltz2_entry(case_dir)
                 if with_sibling:
                     (case_dir / "crop_summary.txt").write_text("not a directory\n", encoding="utf-8")
+                    (case_dir / "crop_backup").mkdir()
                 proc = self._run_oracle("boltz2_sym_oracle.py", case_dir)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertNotIn("PASS", proc.stdout)
 
-    def test_boltz2_ignores_crop_prefixed_sibling_file(self):
+    def test_boltz2_ignores_non_dir_and_non_numeric_siblings_and_sorts_numerically(self):
         case_dir = self.tmp / "boltz_sibling"
         write_boltz2_entry(case_dir)
-        add_boltz2_crop(case_dir, "crop0")
+        for name in ("crop10", "crop0", "crop2"):
+            add_boltz2_crop(case_dir, name)
         (case_dir / "crop_summary.txt").write_text("summary\n", encoding="utf-8")
+        (case_dir / "crop_backup").mkdir()
         proc = self._run_oracle("boltz2_sym_oracle.py", case_dir)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("crop0:", proc.stdout)
         self.assertIn("PASS", proc.stdout)
+        lines = [line.split()[0] for line in proc.stdout.splitlines() if line.startswith("crop")]
+        self.assertEqual(lines, ["crop0:", "crop2:", "crop10:"])
 
     def test_protenix_fails_when_no_case_directories_exist(self):
         for with_sibling in (False, True):

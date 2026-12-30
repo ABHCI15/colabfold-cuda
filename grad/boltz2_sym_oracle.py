@@ -53,7 +53,11 @@ structure.atoms["is_present"] = gm[slots] > 0
 structure.atoms["coords"] = xt[slots]
 structure.bonds = np.zeros(0, dtype=[("chain_1", int), ("chain_2", int), ("res_1", int), ("res_2", int), ("atom_1", int), ("atom_2", int)])
 
-crops = sorted(c for c in os.listdir(D) if c.startswith("crop") and os.path.isdir(os.path.join(D, c)))
+crops = sorted(
+    (c for c in os.listdir(D) if c.startswith("crop") and c[4:].isascii() and c[4:].isdigit()
+     and os.path.isdir(os.path.join(D, c))),
+    key=lambda c: int(c[4:]),
+)
 if not crops:
     print(f"no crop directories found in {D}", file=sys.stderr)
     sys.exit(1)
