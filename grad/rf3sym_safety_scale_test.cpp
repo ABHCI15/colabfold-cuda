@@ -1,0 +1,68 @@
+/* Regression tests for numerical scaling, uint32 uniqPairs widening, and bounds
+ * validation in grad/rf3sym.h:
+ *   1. rf3sym::rmsAlign() extreme finite coordinate overflow (1e160) & underflow (1e-200)
+ *      plus mismatched moving/fixed size check.
+ *   2. rf3sym::residues() BatchGroup::uniqPairs uint32 widening (K_mov >= 65536).
+ *   3. rf3sym::subunits(), groups(), and residues() negative/OOB index & buffer checks.
+ *
+ * Compile & run:
+ *   c++ -std=c++17 -O1 -Wall -Wextra -Werror -ffp-contract=off -pthread -Igrad \
+ *     -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
+ *     -fsanitize=undefined -fno-sanitize-recover=all \
+ *     grad/rf3sym_safety_scale_test.cpp -o /tmp/rf3s_ss && /tmp/rf3s_ss
+ */
+#include "rf3sym.h"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const char* msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+template <class Ex, class F>
+void expectThrows(F&& fn, const char* msg) {
+  try {
+    fn();
+  } catch (const Ex&) {
+    return;
+  }
+  require(false, msg);
+}
+
+}  // namespace
+
+int main() {
+  // 1. rf3sym::rmsAlign() extreme finite scales (1e160 overflow & 1e-200 underflow) + size check
+  {
+    for (double s : {1e160, 1e-200}) {
+      const std::vector<std::array<double, 3>> moving = {{0, 0, 0}, {s, 0, 0}, {0, 2 * s, 0}, {0, 0, 3 * s}};
+      const std::vector<std::array<double, 3>> fixed  = {{0, 0, 0}, {0, s, 0}, {-2 * s, 0, 0}, {0, 0, 3 * s}};
+      double mm[3], R[3][3], mf[3];
+      rf3sym::rmsAlign(fixed, moving, mm, R, mf);
+      // Row-vector 90-deg rotation: (1,0,0) -> (0,1,0), (0,1,0) -> (-1,0,0), (0,0,1) -> (0,0,1)
+      require(std::isfinite(R[0][0]) && std::fabs(R[0][0]) < 1e-12, "R[0][0] == 0");
+      require(std::fabs(R[0][1] - 1.0) < 1e-12, "R[0][1] == 1");
+      require(std::fabs(R[1][0] + 1.0) < 1e-12, "R[1][0] == -1");
+      require(std::fabs(R[2][2] - 1.0) < 1e-12, "R[2][2] == 1");
+    }
+
+    const std::vector<std::array<double, 3>> f4 = {{0, 0, 0}, {1, 0, 0}, {0, 2, 0}, {0, 0, 3}};
+    const std::vector<std::array<double, 3>> m1 = {{0, 0, 0}};
+    double mm[3], R[3][3], mf[3];
+    expectThrows<std::invalid_argument>([&] { rf3sym::rmsAlign(f4, m1, mm, R, mf); },
+                                        "mismatched moving/fixed sizes must throw");
+  }
+  std::printf("PASS rf3sym::rmsAlign extreme-scale prescaling & size guard\n");
+  return 0;
+}

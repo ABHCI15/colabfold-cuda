@@ -123,6 +123,7 @@ inline void svd3(const double input[3][3], double U[3][3], double S[3], double V
 // _rms_align(fixed, moving): the moving's mean, R (row vectors times R: x' = (x - mean_moving) R + mean_fixed), the fixed's mean
 inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std::vector<std::array<double, 3>>& moving,
                      double mm[3], double R[3][3], double mf[3]) {
+  if (moving.size() != fixed.size()) throw std::invalid_argument("rf3sym::rmsAlign: moving and fixed sizes differ");
   const size_t n = fixed.size();
   for (int q = 0; q < 3; ++q) { mm[q] = 0; mf[q] = 0; }
   if (n == 0) {
@@ -130,8 +131,41 @@ inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std:
     return;
   }
   for (size_t i = 0; i < n; ++i) for (int q = 0; q < 3; ++q) { mm[q] += moving[i][q] / n; mf[q] += fixed[i][q] / n; }
+  double maxM = 0.0, maxF = 0.0;
+  bool allFin = std::isfinite(mm[0]) && std::isfinite(mm[1]) && std::isfinite(mm[2]) &&
+                std::isfinite(mf[0]) && std::isfinite(mf[1]) && std::isfinite(mf[2]);
+  for (size_t a = 0; a < n && allFin; ++a) {
+    for (int q = 0; q < 3; ++q) {
+      const double dm = std::fabs(moving[a][q] - mm[q]);
+      const double df = std::fabs(fixed[a][q] - mf[q]);
+      if (!std::isfinite(dm) || !std::isfinite(df)) { allFin = false; break; }
+      if (dm > maxM) maxM = dm;
+      if (df > maxF) maxF = df;
+    }
+  }
+  const bool needScale = allFin && ((maxM > 1e140 || (maxM > 0.0 && maxM < 1e-140)) ||
+                                    (maxF > 1e140 || (maxF > 0.0 && maxF < 1e-140)));
   double C[3][3] = {{0}};
-  for (size_t a = 0; a < n; ++a) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) C[i][k] += (moving[a][i] - mm[i]) * (fixed[a][k] - mf[k]);
+  if (!needScale) {
+    for (size_t a = 0; a < n; ++a)
+      for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k)
+          C[i][k] += (moving[a][i] - mm[i]) * (fixed[a][k] - mf[k]);
+  } else {
+    int expM = 0, expF = 0;
+    if (maxM > 0.0) std::frexp(maxM, &expM);
+    if (maxF > 0.0) std::frexp(maxF, &expF);
+    for (size_t a = 0; a < n; ++a) {
+      double dm[3], df[3];
+      for (int q = 0; q < 3; ++q) {
+        dm[q] = std::ldexp(moving[a][q] - mm[q], -expM);
+        df[q] = std::ldexp(fixed[a][q] - mf[q], -expF);
+      }
+      for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k)
+          C[i][k] += dm[i] * df[k];
+    }
+  }
   double U[3][3], S[3], V[3][3];
   svd3(C, U, S, V);
   // (torch's svd returns Vh: R = U Vh = U V^T, its sign fixed by det)
