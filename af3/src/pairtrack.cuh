@@ -2301,8 +2301,14 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
 inline int gridBiasStride(int n) {
   static const int env = getenv("AF3_GBIAS_ALIGN") ? atoi(getenv("AF3_GBIAS_ALIGN")) : 0;
   static const bool hop = hopperKernels();
+  // (fable: the padded pitch ran only to 1,408; above it the pitch fell back to 8 halves, so at every length whose row is not a
+  // multiple of 16 halves each second bias row starts mid-sector again. To flFastMax now: GH200 warm trunk, bytes equal,
+  // 8-bit 1,416 -.8..-1.1 pct, 1,700 -1.1, 2,040 -.7; 16-bit -.3..-.4 / -.8..-1.0 / -.5..-.6; 1,472 (a multiple of 64) level.
+  // AF3_GBIAS_MAXN=1408: the old bound.)
+  static const int maxEnv = getenv("AF3_GBIAS_MAXN") ? atoi(getenv("AF3_GBIAS_MAXN")) : -1;
+  const int maxN = maxEnv >= 0 ? maxEnv : fl90::flFastMax(true);
   const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
-              : (!hop || n > std::min(fl90::flFastMax(true), 1408)) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;   // (Hopper, to 1,408 = 1,400's 22 tiles)
+              : (!hop || n > maxN) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;   // (Hopper)
   // (claude: 64 halves - 128-byte rows - not 32: in Bench7 it moves only 600 (608 -> 640) and 800 (800 -> 832); 1000 / 1200 / 1400
   // were 128-byte rows at 32 already. H100 SXM ABAB, the same bytes: 600 8b / 16b -2.9 / -2.8 ms, 800 8b / 16b -6.5 / -10.1 ms;
   // GH200 800 8b -9.8, 600 16b -4.0)
