@@ -1571,7 +1571,27 @@ static bool designsFlag(const char* arg, int& count) {
   return true;
 }
 
+// `--metrics=<file.json>` names the file a design's metrics are written to, and `--refold` refolds what passes
+// their filters (generate(): one test of o.metrics around both). A blank name wrote no metrics and a --refold
+// without them refolded nothing, each with a design written and exit 0 - so both are refused, by a --job= before
+// its featuriser runs and by the fold.
+static bool metricsFlagsOk(int argc, char** argv) {
+  bool metrics = false, refold = false;
+  for (int i = 1; i < argc; ++i) {
+    if (!strncmp(argv[i], "--metrics=", 10)) {
+      if (!argv[i][10]) { fprintf(stderr, "--metrics= names no file\n"); return false; }
+      metrics = true;
+    } else if (!strcmp(argv[i], "--refold") || !strncmp(argv[i], "--refold=", 9)) refold = true;
+  }
+  if (refold && !metrics) {
+    fprintf(stderr, "--refold needs --metrics=<file.json>: it refolds the designs that pass the metrics' filters\n");
+    return false;
+  }
+  return true;
+}
+
 int foldMain(int argc, char** argv) {
+  if (!metricsFlagsOk(argc, argv)) return 1;
   Opts o;
   o.dir = argv[1];
   // one precision path; --f32 is the float32 reference path the stage oracles hold to 1e-5, for the gates
@@ -1621,6 +1641,7 @@ int foldMain(int argc, char** argv) {
 // to disk because that is what the port reads and what a second run can reuse; what is gone is
 // the second process and the Node it needed.
 int jobMain(int argc, char** argv) {
+  if (!metricsFlagsOk(argc, argv)) return 1;      // (before the featuriser runs, not after)
   std::string job, weights, int8, outDir, weightsDir;
   std::vector<std::string> keep;
   for (int i = 1; i < argc; ++i) {
