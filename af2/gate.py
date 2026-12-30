@@ -159,7 +159,7 @@ def multi_arm(startup_timeout=300):
     import shutil
     import time
     sys.path.insert(0, os.path.dirname(HERE))
-    from served import compare, split, weights, TOL_RMS, TOL_MAX
+    from served import compare, split, stop_server, weights, TOL_RMS, TOL_MAX
     cases = {c[0]: c for c in fold_cases()}
     lanes = [("model_1_ptm", "6mrr"), ("model_3_ptm", "5caj-seq-model3")]
     root = os.path.join(TMP, "multi")
@@ -225,17 +225,10 @@ def multi_arm(startup_timeout=300):
                 if not ok:
                     problems.append(f"--multi {model} {name}: {got if isinstance(got, str) else f'rms {got[0]:.3f} A from its cold fold'}")
         finally:
-            if proc.poll() is None:
-                for k in range(len(lanes)):
-                    q = os.path.join(root, f"jobs-{k}", "~quit")
-                    with open(q + ".tmp", "w") as f:
-                        f.write("quit\n")
-                    os.rename(q + ".tmp", q + ".job")
-                try:
-                    proc.wait(60)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            jobs = [os.path.join(root, f"jobs-{k}") for k in range(len(lanes))]
+            shutdown_error = stop_server(proc, *jobs)
+    if shutdown_error:
+        problems.append(f"cf-af2 --multi: {shutdown_error}")
     # a lane that cannot start (its foldMain returns 1: an unknown flag) ends the whole process, nonzero
     os.makedirs(os.path.join(root, "dead-0")); os.makedirs(os.path.join(root, "dead-1"))
     try:

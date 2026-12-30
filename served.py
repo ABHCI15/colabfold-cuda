@@ -310,13 +310,14 @@ def _read_text(path):
         return f.read()
 
 
-def stop_server(proc, jobs):
+def stop_server(proc, jobs, *other_lanes):
     """Return a shutdown error even if the last job already wrote a successful .done."""
     code = proc.poll()
     if code is None:
-        with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-            f.write("quit\n")
-        os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
+        for directory in (jobs, *other_lanes):
+            with open(os.path.join(directory, "~quit.tmp"), "w") as f:
+                f.write("quit\n")
+            os.rename(os.path.join(directory, "~quit.tmp"), os.path.join(directory, "~quit.job"))
         try:
             code = proc.wait(60)
         except subprocess.TimeoutExpired:
