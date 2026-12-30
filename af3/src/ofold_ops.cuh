@@ -1316,8 +1316,8 @@ inline int currentDeviceCc() {
 inline bool useW6OnDevice(int mode) {
   if (mode == 0) return false;
   const int cc = currentDeviceCc();
-  if (mode == 2) return cc == 80 || cc == 86 || cc == 87;
-  return cc >= 80;
+  if (mode == 2) return cc == 80 || cc == 86 || cc == 87;  // Ampere only (validated default)
+  return cc >= 80;  // mode 1 (or any non-zero != 2): all sm_80+, unvalidated outside Ampere
 }
 }  // namespace ofo
 #include "ofold_flash80.cuh"
