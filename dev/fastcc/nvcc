@@ -37,7 +37,7 @@ PREFIX_THROUGH = (
     '-optf', '--options-file', '@',
     '-ccbin', '--compiler-bindir',
     '-Xcompiler', '--compiler-options', '-Xpreprocessor', '--preprocessor-options',
-    '--keep-dir', '-keep-dir', '--time',
+    '--keep-dir', '-keep-dir', '--time', '-time', '--fdevice-time-trace', '-fdevice-time-trace',
     '-MF', '-MT', '-MQ',
     '--generate-dependencies', '--generate-nonsystem-dependencies',
     '--dependency-output', '--dependency-target-name',
