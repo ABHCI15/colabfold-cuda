@@ -1694,6 +1694,10 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
     half* xnh = scratch<half>("esmc.xnh", R * C);
     layerNorm<half>(x, xnh, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+    // (#681 is reached only in the PLM_ESMC_OPT=0 reference build: `fp8` above is
+    //  (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1, so with #714 on - the default - a half
+    //  tower on the e4m3 copy takes the fp8 branch and never arrives here. TOWER_FP8 == 1 is the
+    //  weights' copy, not the activations', which is why an e4m3 tower and a half path agree)
     const bool fusedGlu = LF_ESMC_FP8_SWIGLU && TOWER_FP8 == 1 && ccOf() == 90 && e.ffn > 0 && (e.ffn & 3) == 0;
     if (fusedGlu) towerGemmFp8(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, true);
     else towerGemmPre(xnh, B + "fc1/weights", h, R, C, 2 * e.ffn);
