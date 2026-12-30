@@ -7646,7 +7646,38 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     }
 #endif
   }
+#if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && LF_MPFA12_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
+  if constexpr (std::is_same_v<T, half>) {
+    mx8to12::TRI_ROW_IN = {};
+    if (PAIR16 && C == 512 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
+        mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        ccOf() == 120 && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) && !RESIDUAL_INTO &&
+        !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && M.has(pre + ".pairAttention1.heads") &&
+        !isDeadGridAttention(pre + ".pairAttention1") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && !hasW(pre + ".pairAttention1.gatingQueryBias") &&
+        (int)M.meta(pre + ".pairAttention1.heads") == 8 && (int)M.meta(pre + ".pairAttention1.dimension") == 64) {
+      const std::string rp = pre + ".pairAttention1";
+      const int nPadR = (n + 31) & ~31, strR = gridBiasStride(n);
+      const int rcR = mx8g12::mpfaRChunkFor(n, nPadR, 512, 512), apR = (rcR + 127) & ~127;
+      unsigned* ovfR = nullptr;
+      if (mx8g12::ensureReady(ovfR) && (strR & 7) == 0 && (size_t)n * (size_t)nPadR <= (size_t)0x7FFFFFFFu) {
+        const auto* pbR = mx8g12::packedBiasWeights(rp + ".mx8gb12", Wh(rp + ".pairBiasProjection"), 512, 8, ovfR);
+        uint8_t* px8 = nullptr; uint16_t* psf8 = nullptr; half* pbOut = nullptr;
+        uint32_t* psf4 = nullptr; float* pinv4 = nullptr;
+        if (pbR && mx8to12::allocTriRowInBufs(n, nPadR, rcR, apR, strR, true, px8, psf8, pbOut, &psf4, &pinv4)) {
+          mx8to12::RowInDesc rd{n, nPadR, rcR, apR, strR, LOG2E,
+                               W(rp + ".actNormScale"), W(rp + ".actNormOffset"),
+                               pbR->wbT, pbOut, px8, psf8, psf4, pinv4};
+          mx8to12::TRI_ROW_IN = { true, false, (const void*)pair, n, rd };
+        }
+      }
+    }
+  }
+#endif
   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
+#if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && defined(LF_AF3_MAIN_TU)
+  if (!mx8to12::TRI_ROW_IN.done) mx8to12::TRI_ROW_IN = {};
+#endif
 #if LF_TOUTW90_GIN8
   if (!toutw90::DEFER_GIN8.done) toutw90::DEFER_GIN8 = {};
 #endif
@@ -7806,6 +7837,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     stage("grid.row");
 #else
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg); stage("grid.row");
+#endif
+#if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && defined(LF_AF3_MAIN_TU)
+    mx8to12::TRI_ROW_IN = {};
 #endif
     if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
 #if LF_TOUTW90_GIN8

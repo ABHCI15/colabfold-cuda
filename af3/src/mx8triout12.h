@@ -17,6 +17,12 @@
 #ifndef LF_MXFP8_TRIOUT_SM12
 #define LF_MXFP8_TRIOUT_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
+#ifndef LF_TRIOUT_ROWIN_SM12
+#define LF_TRIOUT_ROWIN_SM12 0
+#endif
+#if LF_TRIOUT_ROWIN_SM12 < 0 || LF_TRIOUT_ROWIN_SM12 > 1
+#error "LF_TRIOUT_ROWIN_SM12 must be 0 or 1"
+#endif
 #if LF_MXFP8_TRIOUT_SM12
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -54,6 +60,26 @@ void packWeights(const half* Wout, uint8_t* w8, uint4* sfW, int C, unsigned* ovf
 //   pair[pe] += (centerNorm(prod) @ Wout) * sigmoid(t2)
 // where pair has compile-time P16 storage (BF16 default, FP16 when -DLF_PAIR_FP16=1).
 // use8W selects 8-warp R=128 (2-round Ps) on C in {448, 512}; otherwise 4-warp R=64.
+#if LF_TRIOUT_ROWIN_SM12
+struct RowInDesc {
+  int n = 0, nPad = 0, rChunk = 0, allocPad = 0, biasStride = 0;
+  float biasScale = 1.f;
+  const float* lnScale = nullptr;
+  const float* lnOffset = nullptr;
+  const half* wbT = nullptr;
+  half* preBias = nullptr;
+  uint8_t* preX8 = nullptr;
+  uint16_t* preSfX8 = nullptr;
+  uint32_t* preSfX4 = nullptr;
+  float* preInvAX = nullptr;
+};
+bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
+                 const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                 const half* t2, void* pair,
+                 int L, int Lp, RectDesc rm, int K, const RowInDesc& ri,
+                 unsigned* ovf, cudaStream_t stream);
+#endif
+
 void launch(int C, bool use8W,
             const CUtensorMap* tmW, const uint4* sfW,
             const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,

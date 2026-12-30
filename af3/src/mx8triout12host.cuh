@@ -18,6 +18,64 @@ struct Conf16Scope {
   Conf16Scope& operator=(const Conf16Scope&) = delete;
 };
 
+#if LF_TRIOUT_ROWIN_SM12
+struct TriRowInArm {
+  bool want = false, done = false;
+  const void* pair = nullptr;
+  int n = 0;
+  RowInDesc ri{};
+};
+inline LF_TLS TriRowInArm TRI_ROW_IN{};
+
+inline bool allocTriRowInBufs(int n, int nPad, int rChunk, int allocPad, int biasStride,
+                              bool wantPreX4,
+                              uint8_t*& x8, uint16_t*& sf8, half*& bias,
+                              uint32_t** sf4Out = nullptr, float** inv4Out = nullptr) {
+  struct Pool { uint8_t* x8=nullptr; uint16_t* sf8=nullptr; half* bias=nullptr; uint32_t* sf4=nullptr; float* inv4=nullptr; size_t cX=0, cS=0, cB=0, cS4=0, cA4=0; };
+  static LF_TLS std::map<int, Pool> pools;
+  static LF_TLS bool hk = false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (!hk) {
+    FORGET_HOOKS.push_back([] {
+      int curDev = 0;
+      if (cudaGetDevice(&curDev) != cudaSuccess) { (void)cudaGetLastError(); return; }
+      auto it = pools.find(curDev);
+      if (it == pools.end()) return;
+      auto& pl = it->second;
+      if (pl.x8) CK(lfFree(pl.x8)); if (pl.sf8) CK(lfFree(pl.sf8)); if (pl.bias) CK(lfFree(pl.bias));
+      if (pl.sf4) CK(lfFree(pl.sf4)); if (pl.inv4) CK(lfFree(pl.inv4));
+      pools.erase(it);
+    });
+    hk = true;
+  }
+  Pool& pl = pools[dev];
+  const size_t prsPad = (size_t)n * (size_t)nPad;
+  const size_t nCh = (prsPad + (size_t)rChunk - 1u) / (size_t)rChunk;
+  const size_t needX = prsPad * 512u, needS = nCh * 8u * (size_t)allocPad, needB = 8u * (size_t)n * (size_t)biasStride;
+  const bool want4 = (sf4Out && inv4Out && wantPreX4);
+  if (pl.cX < needX || pl.cS < needS || pl.cB < needB || (want4 && (pl.cS4 < needS || pl.cA4 < prsPad))) {
+    if (capturingNow()) return false;
+    if (pl.x8) CK(lfFree(pl.x8)); if (pl.sf8) CK(lfFree(pl.sf8)); if (pl.bias) CK(lfFree(pl.bias));
+    if (pl.sf4) CK(lfFree(pl.sf4)); if (pl.inv4) CK(lfFree(pl.inv4));
+    pl = {};
+    CK(keptMalloc(&pl.x8, needX));
+    CK(keptMalloc(&pl.sf8, needS * sizeof(uint16_t)));
+    CK(keptMalloc(&pl.bias, needB * sizeof(half)));
+    pl.cX = needX; pl.cS = needS; pl.cB = needB;
+    if (want4) {
+      CK(keptMalloc(&pl.sf4, needS * sizeof(uint32_t)));
+      CK(keptMalloc(&pl.inv4, prsPad * sizeof(float)));
+      pl.cS4 = needS; pl.cA4 = prsPad;
+    }
+  }
+  x8 = pl.x8; sf8 = pl.sf8; bias = pl.bias;
+  if (sf4Out) *sf4Out = want4 ? pl.sf4 : nullptr;
+  if (inv4Out) *inv4Out = want4 ? pl.inv4 : nullptr;
+  return true;
+}
+#endif
+
 struct Packed {
   uint8_t* w8 = nullptr;
   uint4* sfW = nullptr;
@@ -123,6 +181,15 @@ inline bool run(const __nv_bfloat16* prod, const float* cnScale, const float* cn
   const bool use8W = (ccOf() == 120 && C >= 448);
   const RectDesc rd{rm.i0, rm.J, rm.j0, rm.size, rm.stride};
   fl90::PV_HACC_USED = true;
+#if LF_TRIOUT_ROWIN_SM12
+  const bool wantTriRi = (TRI_ROW_IN.want && !TRI_ROW_IN.done && C == 512 && K == 512 && use8W && !rm.J &&
+                          pLim == K && L == TRI_ROW_IN.n && (const void*)pair == TRI_ROW_IN.pair);
+  if (wantTriRi && launchRowIn(&p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K,
+                               TRI_ROW_IN.ri, ovf, STREAM)) {
+    TRI_ROW_IN.done = true;
+    return true;
+  }
+#endif
   launch(C, use8W, &p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K, pLim, ovf, STREAM);
   return true;
 }
