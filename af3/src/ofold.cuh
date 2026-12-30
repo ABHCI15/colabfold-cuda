@@ -706,6 +706,9 @@ inline int foldOne(const Opts& o) {
 #endif
 #if LF_OFOLD_PAIRFUSE80_V3
   pairfuse80::ready80();
+#if LF_OFOLD_MOE_LP
+  if (OFOLD_CARVEOUT) pairfuse80::applyCarveout89();
+#endif
 #endif
 #if LF_OFOLD_GRAPH_V2
   graph80::primeAllReady();
@@ -1038,6 +1041,15 @@ inline int foldFlag(const std::string& a, Opts& o, bool& seedGiven, bool& defaul
   else if (!a.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", a.c_str() + 8, o.steps, 1, 100000)) return -1; o.stepsGiven = true; }
   else if (!a.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", a.c_str() + 11, o.recycles, 0, 1000)) return -1; o.recyclesGiven = true; }
   else if (!a.compare(0, 13, "--oracle-bar=")) { if (!lf::doubleFlag("--oracle-bar", a.c_str() + 13, ORACLE_BAR, 0)) return -1; }
+#if LF_OFOLD_MOE_LP
+  else if (!a.compare(0, 11, "--ofold-lp=")) {
+    int m = -1;
+    if (!lf::intFlag("--ofold-lp", a.c_str() + 11, m, 0, 2)) return -1;
+    OFOLD_LP_MODE = m;
+  }
+  else if (a == "--ofold-w6-attn") OFOLD_W6_ATTN = true;
+  else if (a == "--ofold-trunk-i8") OFOLD_TRUNK_ONLY_I8 = true;
+#endif
   else if (a == "--defaults") defaults = true;
   else if (a == "--af3-defaults") af3Defaults = true;
   else if (a == "--fold") {}
@@ -1083,22 +1095,48 @@ inline bool dropF32(const std::string& k) {
 inline void weightsF16() {
   const std::string pre = "w/";
   int seg = -1;
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  std::set<std::string> packedKeys;
+  if (OFOLD_LP_MODE == 1) moe80::collectAndPackMoeI8FromF32(packedKeys);
+  auto skipPacked = [&](const std::string& n) { return OFOLD_COMPACT && packedKeys.count(n) > 0; };
+#endif
   for (auto& [name, e] : M.index) {
     if (e.kind != 't' || name.compare(0, pre.size(), pre)) continue;
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+    if (skipPacked(name)) { seg = e.seg; continue; }
+    HALF[name] = segmentHalf(name, skipPacked);
+#else
     HALF[name] = segmentHalf(name);
+#endif
     seg = e.seg;
   }
   if (seg < 0) return;
   for (auto& [name, h] : HALF) if (dropF32(name)) F32_DROPPED.insert(name);
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (OFOLD_COMPACT) {
+    for (const auto& name : packedKeys) F32_DROPPED.insert(name);
+  }
+#endif
   const size_t freed = compactWeights(seg, [](const std::string& k) { return F32_DROPPED.count(k) > 0; });
   size_t halves = 0;
   for (auto& [name, h] : HALF) halves += (M.len(name) + 7) / 8 * 8;
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (OFOLD_COMPACT && !packedKeys.empty()) {
+    printf("weights in f16: %.2f GB + packed MoE: %.2f GB (and %.2f GB of float32 kept, %.2f GB dropped)\n",
+           halves * 2 / 1e9, moe80::packedMoeRegistry().slabBytes / 1e9,
+           M.segs[seg].deviceBytes / 1e9, freed / 1e9);
+  } else
+#endif
   printf("weights in f16: %.2f GB (and %.2f GB of float32 kept, %.2f GB dropped)\n", halves * 2 / 1e9,
          M.segs[seg].deviceBytes / 1e9, freed / 1e9);
 }
 inline int ofoldMain(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
+#if LF_OFOLD_MOE_LP
+  bool doProfile = false;
+  std::string profileTrace;
+#endif
   if (argc < 2 || (!strncmp(argv[1], "--", 2))) {
     fprintf(stderr, "usage: cf-af3 <input dir> --family=ofold --weights=<dir> [--out=fold.pdb] [--seed=N] [--samples=N] "
                     "[--steps=N] [--recycles=N] [--defaults] [--f32] [--serve=<dir>]\n");
@@ -1114,11 +1152,23 @@ inline int ofoldMain(int argc, char** argv) {
     else if (a == "--wait-input") waitInput = true;
     else if (a == "--wait-input=0") waitInput = waitForever = true;
     else if (a == "--detach-output") detach = true;
+#if LF_OFOLD_MOE_LP
+    else if (a == "--ofold-compact") OFOLD_COMPACT = true;
+    else if (a == "--ofold-carveout") OFOLD_CARVEOUT = true;
+    else if (a == "--profile") doProfile = true;
+    else if (!a.compare(0, 16, "--profile-trace=")) { doProfile = true; profileTrace = a.substr(16); }
+#endif
     else if (int r = foldFlag(a, o, seedGiven, defaults, af3Defaults)) { if (r < 0) return 1; }
     else { fprintf(stderr, "Error: %s is not a flag OFold takes\n", argv[i]); return 1; }
   }
   if (weights.empty()) { fprintf(stderr, "--weights=<dir holding ofold*.bin.zst>\n"); return 1; }
   if (!settle(o, defaults, af3Defaults)) return 1;
+#if LF_OFOLD_MOE_LP
+  if (OFOLD_COMPACT && (f32 || OFOLD_LP_MODE != 1)) {
+    fprintf(stderr, "Error: --ofold-compact requires --ofold-lp=1 and cannot be used with --f32\n");
+    return 1;
+  }
+#endif
   EXACT = f32;
   auto ts = std::chrono::steady_clock::now();
   M.loadBundle(weights, "w");
@@ -1127,7 +1177,11 @@ inline int ofoldMain(int argc, char** argv) {
   for (int i = 0; i < (int)M.segs.size(); ++i) {
     auto& s = M.segs[i];
     // (256 MiB more: the FP32 weights that stay are copied while both are live, and the copies are padded)
-    if (!f32 && pages::cardFree() < s.deviceBytes + s.deviceBytes / 2 + ((size_t)256 << 20)) {
+    size_t extraLp = 0;
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+    if (OFOLD_LP_MODE == 1 && !OFOLD_COMPACT) extraLp = s.deviceBytes / 4 + ((size_t)256 << 20);
+#endif
+    if (!f32 && pages::cardFree() < s.deviceBytes + s.deviceBytes / 2 + extraLp + ((size_t)256 << 20)) {
       int dev, concurrent;
       CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, dev));
@@ -1148,12 +1202,21 @@ inline int ofoldMain(int argc, char** argv) {
     fprintf(stderr, "%s is not OFold's blob (no diffuser/~/ofold/pairformer_stack)\n", weights.c_str()); return 1;
   }
   if (!f32) weightsF16();
+#if LF_OFOLD_MOE_LP && LF_OFOLD_PAIRFUSE80_V3
+  if (!f32 && OFOLD_CARVEOUT) pairfuse80::applyCarveout89();
+#endif
 #if LF_OFOLD_FLASH80
   ofoldFlash80::ready();
 #elif LF_OFOLD_FLASH80_V2
   ofoldFlash80::readyV2();
 #endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
+#if LF_OFOLD_MOE_LP
+  if (doProfile) {
+    if (!profileTrace.empty()) ::prof::tracePath = profileTrace.c_str();
+    ::prof::init();
+  }
+#endif
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten
   auto run = [&](Opts& job, bool jobSeed, bool wait, bool forever) -> int {
     if (wait) {
@@ -1187,14 +1250,35 @@ inline int ofoldMain(int argc, char** argv) {
     else {
       // an explicit --seed wins over the job's modelSeeds (the featuriser's ofold.seed), as every family's
       if (!jobSeed && M.has("ofold.seed")) job.seed = (uint64_t)M.meta("ofold.seed");
+#if LF_OFOLD_MOE_LP
+      if (doProfile) {
+        ::prof::Window trace;
+        trace.start();
+        code = foldOne(job);
+        trace.stop(40);
+      } else {
+        code = foldOne(job);
+      }
+#else
       code = foldOne(job);
+#endif
     }
     return code;
   };
   if (!serveDir.empty()) {
     const Opts server = o; const bool seed0 = seedGiven;
+#if LF_OFOLD_MOE_LP
+    const int lp0 = OFOLD_LP_MODE;
+    const bool w6Attn0 = OFOLD_W6_ATTN;
+    const bool trunkI80 = OFOLD_TRUNK_ONLY_I8;
+#endif
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts job = server; job.dir = input; job.out = "fold.pdb";
+#if LF_OFOLD_MOE_LP
+      OFOLD_LP_MODE = lp0;
+      OFOLD_W6_ATTN = w6Attn0;
+      OFOLD_TRUNK_ONLY_I8 = trunkI80;
+#endif
       job.recyclesGiven = job.samplesGiven = job.stepsGiven = false;
       bool jobSeed = false, jd = false, ja = false;
       for (auto& f : flags) {
@@ -1204,6 +1288,16 @@ inline int ofoldMain(int argc, char** argv) {
                                "the sampler's, --defaults, --af3-defaults); the rest are the server's\n", f.c_str()); return 1; }
       }
       if (!settle(job, jd, ja)) return 1;
+#if LF_OFOLD_MOE_LP
+      if (lp0 != 1 && OFOLD_LP_MODE == 1) {
+        fprintf(stderr, "Error: server started with --ofold-lp=%d cannot switch a served job to --ofold-lp=1 (MoE weights were not packed at startup)\n", lp0);
+        return 1;
+      }
+      if (OFOLD_COMPACT && (f32 || OFOLD_LP_MODE != 1)) {
+        fprintf(stderr, "Error: --ofold-compact server requires --ofold-lp=1 and cannot switch to --ofold-lp=%d or --f32\n", OFOLD_LP_MODE);
+        return 1;
+      }
+#endif
       return run(job, jobSeed || seed0, false, false);
     }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;

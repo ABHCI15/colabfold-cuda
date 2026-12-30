@@ -3674,6 +3674,9 @@ inline void gemmTN16(const half* A, const half* B, float* C, int m, int n, int k
 #if OL80_HAS_I8
 
 inline bool i8Eligible(size_t rows, int in, int out) {
+#if LF_OFOLD_MOE_LP
+  if (OFOLD_TRUNK_ONLY_I8 && OFOLD_IN_DIFFUSION > 0) return false;
+#endif
 #if LF_OFOLD_LIN80_I8_V3
   if (rows < 128 || rows > (size_t)INT_MAX || (in % 16 != 0) || (out % 16 != 0)) return false;
   return (in >= 256 && out >= 256) || (in == 128 && out >= 512);

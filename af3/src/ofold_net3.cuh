@@ -1342,6 +1342,9 @@ inline void resetGraphAndArena() {
 }
 inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool highNoise, const SigmaParams* dParams,
                         float* out, int NS) {
+#if LF_OFOLD_MOE_LP
+  ScopedDiffusion diffGuard;
+#endif
   const L p{"coordinate_denoiser/"};
   const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
   float* x = tmpf(R * 3);
@@ -1528,6 +1531,9 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   else denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
   return;
 #else
+#if LF_OFOLD_MOE_LP
+  ScopedDiffusion diffGuard;
+#endif
   const L p{"coordinate_denoiser/"};
   const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
   float* x = tmpf(R * 3);

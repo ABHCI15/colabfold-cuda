@@ -4600,6 +4600,464 @@ ofoldFlash80V2RR2K(ofoldFlash80::AttnP16 p) {
 }
 
 // ============================================================================
+
+#if LF_OFOLD_MOE_LP
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <bool ANTI_CSE>
+__device__ __forceinline__ void w6DecodeRR2_64(int numRP, int Lq, int& rp, int& q0, int& h) {
+  constexpr int RPG = 8;
+  unsigned bx = blockIdx.x, by = blockIdx.y;
+  if constexpr (ANTI_CSE) {
+    asm volatile("" : "+r"(bx), "+r"(by));
+  }
+  const int nqBlk = (Lq + 63) >> 6;
+  const int stripSz = RPG * nqBlk;
+  const int strip = (int)bx / stripSz;
+  const int rem = (int)bx - strip * stripSz;
+  const int rp0 = strip * RPG;
+  const int curG = (numRP - rp0 < RPG) ? (numRP - rp0) : RPG;
+  const int qb = rem / curG;
+  rp = rp0 + (rem - qb * curG);
+  q0 = qb << 6;
+  h = (int)by;
+}
+#endif
+
+// 48 KB 2-CTA/SM RR=2 Shared-Bias D=32 Kernel for sm_89 / sm_120a (100 KiB SMEM/SM).
+// Preserves exact V2RR2K arithmetic (FP16 QK^T + biasH, exact FP32 PV, hRise=4.0, w6Ex2Deg3).
+template <bool HAS_MASK>
+__global__ void __launch_bounds__(256, 2)
+ofoldFlash80V2RR2_48K(ofoldFlash80::AttnP16 p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int D = 32, RR = 2, MT = 1, BK = 64, BQ = 64;
+  constexpr uint32_t KV_BYTES = (uint32_t)(RR * 2 * BK * D * 2);  // 16,384 B
+  constexpr uint32_t B_BYTES  = (uint32_t)(BQ * BK * 2);          //  8,192 B
+  constexpr uint32_t STAGE    = KV_BYTES + B_BYTES;               // 24,576 B
+  static_assert(2 * STAGE == 49152, "48 KB exact 2-stage SMEM");
+  extern __shared__ __align__(16) unsigned char dynSmem[];
+  __shared__ uint32_t maskBitsS[2][RR][2];
+
+  const int tid = (int)threadIdx.x;
+  const int rg = tid >> 7;
+  const int tr = tid & 127;
+  const int warp = tr >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int tig = lane & 3;
+  const uint32_t smBase = sptr(dynSmem);
+
+  const int numRP = (p.B + 1) >> 1;
+  const int Lq = p.Lq;
+  const int Lk = p.Lk;
+
+  uint32_t bQMask, kvOff, mOff = 0u;
+  size_t bOff;
+  uint32_t qa[MT][2][4];
+  {
+    int rp, q0, h;
+    w6DecodeRR2_64<false>(numRP, Lq, rp, q0, h);
+    const int rlRaw = rp * 2 + rg;
+    const int rl = (rlRaw < p.B) ? rlRaw : (p.B - 1);
+    const int kvRow0 = tr >> 2;
+    const int kvC8   = tr & 3;
+    const int bRow0  = tid >> 3;
+    const int bC8    = tid & 7;
+    bQMask = (((q0 + bRow0)      < Lq) ? 1u : 0u)
+           | (((q0 + bRow0 + 32) < Lq) ? 2u : 0u);
+    kvOff = (uint32_t)(((size_t)rl * (size_t)Lk + (size_t)kvRow0) * (size_t)p.ldk + (size_t)h * D + kvC8 * 8);
+    bOff  = (size_t)h * (size_t)p.bH + (size_t)((q0 + bRow0 < Lq) ? (q0 + bRow0) : 0) * (size_t)p.bQ + (size_t)bC8 * 8u;
+    if constexpr (HAS_MASK) mOff = (uint32_t)((long long)(rl % p.mP) * p.mB);
+    const half* kbBase = p.k + kvOff;
+    const half* vbBase = p.v + kvOff;
+    const half* bBase  = p.biasH + bOff;
+
+    const uint32_t kSt0 = smBase + (uint32_t)(rg * 2 * BK * D * 2);
+    const uint32_t vSt0 = kSt0 + (uint32_t)(BK * D * 2);
+    const uint32_t bSt0 = smBase + KV_BYTES;
+    const bool full0 = (BK <= Lk);
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int r = kvRow0 + it * 32;
+      const uint32_t off = (uint32_t)(offA32(r, kvC8) * 2);
+      if (full0) {
+        v2CpAsync16Full(kSt0 + off, kbBase + (size_t)(it * 32) * (size_t)p.ldk);
+        v2CpAsync16Full(vSt0 + off, vbBase + (size_t)(it * 32) * (size_t)p.ldv);
+      } else {
+        const bool ok = r < Lk;
+        v2CpAsync16Pred(kSt0 + off, ok ? (kbBase + (size_t)(it * 32) * (size_t)p.ldk) : kbBase, ok);
+        v2CpAsync16Pred(vSt0 + off, ok ? (vbBase + (size_t)(it * 32) * (size_t)p.ldv) : vbBase, ok);
+      }
+    }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int qr = bRow0 + it * 32;
+      const bool ok = (((bQMask >> it) & 1u) != 0u) && (full0 || (bC8 * 8 < Lk));
+      v2CpAsync16Pred(bSt0 + (uint32_t)(w6OffB64(qr, bC8) * 2),
+                      ok ? (bBase + (long long)(it * 32) * p.bQ) : bBase, ok);
+    }
+    if constexpr (HAS_MASK) {
+      const float* maskBatch = p.mask + mOff;
+      if (tr < 64) {
+        const bool ok = (tr < Lk) && (maskBatch[tr] != 0.f);
+        const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+        if ((tr & 31) == 0) maskBitsS[0][rg][tr >> 5] = bits;
+      }
+    }
+    v2CpAsyncCommit();
+
+    const float scaleLog2e = rsqrtf(32.f) * kLog2e;
+    const half* qb = p.q + (size_t)rl * (size_t)Lq * (size_t)p.ldq + (size_t)h * D;
+    const float* qBiasH = p.qBias ? (p.qBias + (size_t)h * D) : nullptr;
+    half* Qs = reinterpret_cast<half*>(dynSmem + STAGE) + (size_t)rg * BQ * D;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int r = kvRow0 + it * 32;
+      const int qi = q0 + r;
+      uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+      if (qi < Lq) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(qb + (size_t)qi * (size_t)p.ldq + kvC8 * 8);
+        float2 f0 = __half22float2(v2AsH2(raw.x));
+        float2 f1 = __half22float2(v2AsH2(raw.y));
+        float2 f2 = __half22float2(v2AsH2(raw.z));
+        float2 f3 = __half22float2(v2AsH2(raw.w));
+        if (qBiasH) {
+          const float4 b0 = *reinterpret_cast<const float4*>(qBiasH + kvC8 * 8);
+          const float4 b1 = *reinterpret_cast<const float4*>(qBiasH + kvC8 * 8 + 4);
+          f0.x += b0.x; f0.y += b0.y; f1.x += b0.z; f1.y += b0.w;
+          f2.x += b1.x; f2.y += b1.y; f3.x += b1.z; f3.y += b1.w;
+        }
+        packed.x = v2AsU32(__float22half2_rn(make_float2(f0.x * scaleLog2e, f0.y * scaleLog2e)));
+        packed.y = v2AsU32(__float22half2_rn(make_float2(f1.x * scaleLog2e, f1.y * scaleLog2e)));
+        packed.z = v2AsU32(__float22half2_rn(make_float2(f2.x * scaleLog2e, f2.y * scaleLog2e)));
+        packed.w = v2AsU32(__float22half2_rn(make_float2(f3.x * scaleLog2e, f3.y * scaleLog2e)));
+      }
+      *reinterpret_cast<uint4*>(Qs + offA32(r, kvC8)) = packed;
+    }
+    __syncthreads();
+
+    const uint32_t qSm = smBase + STAGE + (uint32_t)(rg * BQ * D * 2);
+    const int c8hi = lane >> 4;
+    const int qr = warp * 16 + (lane & 15);
+    ldsm4(qa[0][0], qSm + (uint32_t)(offA32(qr, c8hi) * 2));
+    ldsm4(qa[0][1], qSm + (uint32_t)(offA32(qr, 2 + c8hi) * 2));
+  }
+
+  auto issueStage = [&](int j0, int st, bool fullTile) {
+    int tidI = (int)threadIdx.x;
+    asm volatile("" : "+r"(tidI));
+    const int rgI = tidI >> 7, trI = tidI & 127;
+    const int kvRow0 = trI >> 2, kvC8 = trI & 3;
+    const int bRow0 = tidI >> 3, bC8 = tidI & 7;
+    const uint32_t stBase = smBase + (st ? STAGE : 0u);
+    const uint32_t kSt = stBase + (uint32_t)(rgI * 2 * BK * D * 2);
+    const uint32_t vSt = kSt + (uint32_t)(BK * D * 2);
+    const uint32_t bSt = stBase + KV_BYTES;
+    const size_t jOff = (size_t)kvOff + (size_t)j0 * (size_t)p.ldk;
+    const half* kPtr = p.k + jOff;
+    const half* vPtr = p.v + jOff;
+    const half* bBaseI = p.biasH + bOff;
+    const half* bPtr = bBaseI + j0;
+    const size_t kStep = (size_t)32 * (size_t)p.ldk;
+    const long long bStep = 32LL * p.bQ;
+    if (fullTile) {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const uint32_t off = (uint32_t)(offA32(kvRow0 + it * 32, kvC8) * 2);
+        v2CpAsync16Full(kSt + off, kPtr);
+        v2CpAsync16Full(vSt + off, vPtr);
+        kPtr += kStep; vPtr += kStep;
+      }
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const bool ok = ((bQMask >> it) & 1u) != 0u;
+        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : bBaseI, ok);
+        bPtr += bStep;
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int r = kvRow0 + it * 32;
+        const bool ok = (j0 + r) < Lk;
+        const uint32_t off = (uint32_t)(offA32(r, kvC8) * 2);
+        v2CpAsync16Pred(kSt + off, ok ? kPtr : p.k, ok);
+        v2CpAsync16Pred(vSt + off, ok ? vPtr : p.v, ok);
+        kPtr += kStep; vPtr += kStep;
+      }
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const bool ok = (((bQMask >> it) & 1u) != 0u) && ((j0 + bC8 * 8) < Lk);
+        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : bBaseI, ok);
+        bPtr += bStep;
+      }
+    }
+    if constexpr (HAS_MASK) {
+      if (trI < 64) {
+        const float* maskBatch = p.mask + mOff;
+        const int mj = j0 + trI;
+        const bool ok = (mj < Lk) && (maskBatch[mj] != 0.f);
+        const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+        if ((trI & 31) == 0) maskBitsS[st][rgI][trI >> 5] = bits;
+      }
+    }
+    v2CpAsyncCommit();
+  };
+
+  const int numTiles = (Lk + BK - 1) / BK;
+  float o[4][4] = {};
+  float l0 = 0.f, l1 = 0.f;
+  __half2 mxh = v2AsH2(0xFC00FC00u);
+  const __half2 hRise = __float2half2_rn(4.f);
+
+  auto computeTile = [&](int st, bool isFirst, bool isLast, int j0) {
+    int laneC = (int)threadIdx.x & 31;
+    asm volatile("" : "+r"(laneC));
+    const int kRowL = laneC & 7;
+    const int kC8 = laneC >> 3;
+    const int vRowBase = ((laneC >> 3) & 1) * 8 + (laneC & 7);
+    const int vC = laneC >> 4;
+    const uint32_t stBase = smBase + (st ? STAGE : 0u);
+    const uint32_t kBase = stBase + (uint32_t)(rg * 2 * BK * D * 2);
+    const uint32_t vBase = kBase + (uint32_t)(BK * D * 2);
+    const uint32_t bBase = stBase + KV_BYTES;
+
+    uint32_t sh[8][2];
+    const int brow = warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+#pragma unroll
+    for (int nt = 0; nt < 8; nt += 2) {
+      uint32_t r4[4];
+      ldsm4(r4, bBase + (uint32_t)(w6OffB64(brow, nt + (lane >> 4)) * 2));
+      sh[nt][0] = r4[0]; sh[nt][1] = r4[1];
+      sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
+    }
+
+    uint32_t ka[2][4];
+    ldsm4(ka[0], kBase + (uint32_t)(offA32(kRowL, kC8) * 2));
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int c = nt & 1;
+      if (nt + 1 < 8) ldsm4(ka[c ^ 1], kBase + (uint32_t)(offA32((nt + 1) * 8 + kRowL, kC8) * 2));
+      v2Mma16816f16(sh[nt], qa[0][0], ka[c][0], ka[c][1]);
+      v2Mma16816f16(sh[nt], qa[0][1], ka[c][2], ka[c][3]);
+    }
+
+    if constexpr (HAS_MASK) {
+      const uint32_t mLo = maskBitsS[st][rg][0];
+      const uint32_t mHi = maskBitsS[st][rg][1];
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const uint32_t mb = (nt < 4) ? mLo : mHi;
+        const int bit = (nt & 3) * 8 + tig * 2;
+        const uint32_t keep = (((mb >> bit) & 1u) ? 0x0000ffffu : 0u) |
+                              (((mb >> (bit + 1)) & 1u) ? 0xffff0000u : 0u);
+        const uint32_t ninf = (~keep) & 0xFC00FC00u;
+        sh[nt][0] = (sh[nt][0] & keep) | ninf;
+        sh[nt][1] = (sh[nt][1] & keep) | ninf;
+      }
+    } else if (isLast) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int jA = j0 + nt * 8 + tig * 2;
+        const uint32_t keep = (jA < Lk ? 0x0000ffffu : 0u) | ((jA + 1) < Lk ? 0xffff0000u : 0u);
+        const uint32_t ninf = (~keep) & 0xFC00FC00u;
+        sh[nt][0] = (sh[nt][0] & keep) | ninf;
+        sh[nt][1] = (sh[nt][1] & keep) | ninf;
+      }
+    }
+
+    __half2 x0 = v2AsH2(sh[0][0]), x1 = v2AsH2(sh[0][1]);
+#pragma unroll
+    for (int nt = 1; nt < 8; ++nt) {
+      x0 = __hmax2_nan(x0, v2AsH2(sh[nt][0]));
+      x1 = __hmax2_nan(x1, v2AsH2(sh[nt][1]));
+    }
+    uint32_t bm = v2AsU32(__hmax2_nan(v2AsH2(__byte_perm(v2AsU32(x0), v2AsU32(x1), 0x5410u)),
+                                      v2AsH2(__byte_perm(v2AsU32(x0), v2AsU32(x1), 0x7632u))));
+    const uint32_t overBits = v2AsU32(__hgtu2(__hsub2(v2AsH2(bm), mxh), hRise));
+
+    if (isFirst || __any_sync(0xffffffffu, overBits != 0u)) {
+      bm = v2AsU32(__hmax2_nan(v2AsH2(bm), v2AsH2(__shfl_xor_sync(0xffffffffu, bm, 1))));
+      bm = v2AsU32(__hmax2_nan(v2AsH2(bm), v2AsH2(__shfl_xor_sync(0xffffffffu, bm, 2))));
+      const __half2 nm = isFirst ? v2AsH2(bm) : __hmax2_nan(mxh, v2AsH2(bm));
+      if (!isFirst) {
+        const float2 mf = __half22float2(mxh);
+        const float2 nf = __half22float2(nm);
+        const float c0 = (mf.x == -INFINITY && !isnan(nf.x)) ? 0.f : exp2f(mf.x - nf.x);
+        const float c1 = (mf.y == -INFINITY && !isnan(nf.y)) ? 0.f : exp2f(mf.y - nf.y);
+        l0 *= c0;
+        l1 *= c1;
+#pragma unroll
+        for (int et = 0; et < 4; ++et) {
+          o[et][0] *= c0; o[et][1] *= c0;
+          o[et][2] *= c1; o[et][3] *= c1;
+        }
+      }
+      mxh = nm;
+    }
+
+    uint32_t mu = v2AsU32(mxh);
+    if ((mu & 0xffffu) == 0xFC00u) mu &= 0xffff0000u;
+    if ((mu >> 16) == 0xFC00u)     mu &= 0x0000ffffu;
+    const __half2 h0 = v2AsH2(__byte_perm(mu, mu, 0x1010u));
+    const __half2 h1 = v2AsH2(__byte_perm(mu, mu, 0x3232u));
+
+    __half2 pSumH0 = v2AsH2(0u), pSumH1 = v2AsH2(0u);
+    uint32_t va0[4], va1[4];
+    ldsm4t(va0, vBase + (uint32_t)(offA32(vRowBase, vC) * 2));
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int vRow = t * 16 + vRowBase;
+      ldsm4t(va1, vBase + (uint32_t)(offA32(vRow, 2 + vC) * 2));
+      const int nA = 2 * t;
+      const int nB = 2 * t + 1;
+      uint32_t pa[4];
+      pa[0] = v2Ex2HwH2(v2AsU32(__hsub2(v2AsH2(sh[nA][0]), h0)));
+      pa[1] = v2Ex2HwH2(v2AsU32(__hsub2(v2AsH2(sh[nA][1]), h1)));
+      pa[2] = v2Ex2HwH2(v2AsU32(__hsub2(v2AsH2(sh[nB][0]), h0)));
+      pa[3] = w6Ex2Deg3(v2AsU32(__hsub2(v2AsH2(sh[nB][1]), h1)));
+      pSumH0 = __hadd2(pSumH0, __hadd2(v2AsH2(pa[0]), v2AsH2(pa[2])));
+      pSumH1 = __hadd2(pSumH1, __hadd2(v2AsH2(pa[1]), v2AsH2(pa[3])));
+      mma16816f32(o[0], pa, va0[0], va0[1]);
+      mma16816f32(o[1], pa, va0[2], va0[3]);
+      if (t + 1 < 4) ldsm4t(va0, vBase + (uint32_t)(offA32((t + 1) * 16 + vRowBase, vC) * 2));
+      mma16816f32(o[2], pa, va1[0], va1[1]);
+      mma16816f32(o[3], pa, va1[2], va1[3]);
+    }
+    const float2 ps0 = __half22float2(pSumH0);
+    const float2 ps1 = __half22float2(pSumH1);
+    float s0 = ps0.x + ps0.y;
+    float s1 = ps1.x + ps1.y;
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+    s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+    s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+    l0 += s0;
+    l1 += s1;
+  };
+
+  for (int tile = 0; tile < numTiles - 1; ++tile) {
+    const int st = tile & 1;
+    v2CpAsyncWait<0>();
+    __syncthreads();
+    const int nj0 = (tile + 1) * BK;
+    issueStage(nj0, st ^ 1, nj0 + BK <= Lk);
+    computeTile(st, tile == 0, false, tile * BK);
+  }
+
+  const int lastTile = numTiles - 1;
+  const int lastSt = lastTile & 1;
+  v2CpAsyncWait<0>();
+  __syncthreads();
+  const bool hasG = (p.g != nullptr);
+  if (hasG) {
+    int rpG, q0G, hG;
+    w6DecodeRR2_64<true>(numRP, Lq, rpG, q0G, hG);
+    const int rlG = (rpG * 2 + rg < p.B) ? (rpG * 2 + rg) : (p.B - 1);
+    const int kvRow0 = tr >> 2, kvC8 = tr & 3;
+    const half* gb = p.g + (size_t)rlG * (size_t)Lq * (size_t)p.ldg + (size_t)hG * D;
+    const uint32_t gSt = smBase + ((lastSt ^ 1) ? STAGE : 0u) + (uint32_t)(rg * BQ * D * 2);
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int r = kvRow0 + it * 32;
+      const bool ok = (q0G + r) < Lq;
+      v2CpAsync16Pred(gSt + (uint32_t)((r * D + kvC8 * 8) * 2),
+                      gb + (size_t)(ok ? (q0G + r) : 0) * (size_t)p.ldg + kvC8 * 8, ok);
+    }
+    v2CpAsyncCommit();
+  }
+  computeTile(lastSt, numTiles == 1, (lastTile * BK + BK) > Lk, lastTile * BK);
+
+  if (hasG) v2CpAsyncWait<0>();
+  __syncthreads();
+  int rpE, q0E, hE;
+  w6DecodeRR2_64<true>(numRP, Lq, rpE, q0E, hE);
+  const int rlRaw = rpE * 2 + rg;
+  if (rlRaw >= p.B) return;
+
+  const half* Gs = reinterpret_cast<const half*>(dynSmem + ((lastSt ^ 1) ? STAGE : 0u)) + (size_t)rg * BQ * D;
+  const bool outHalf = (p.oH != nullptr);
+  const float qNan = __int_as_float(0x7fc00000);
+  if (outHalf) {
+    half* Ys = reinterpret_cast<half*>(dynSmem + (lastSt ? STAGE : 0u)) + (size_t)(tid >> 5) * 16 * (D + 8);
+    const float2 mf = __half22float2(mxh);
+    const bool bad0 = isnan(mf.x) || (isinf(mf.x) && mf.x > 0.f) || isnan(l0) || isinf(l0);
+    const bool bad1 = isnan(mf.y) || (isinf(mf.y) && mf.y > 0.f) || isnan(l1) || isinf(l1);
+    const float inv0 = bad0 ? qNan : ((l0 == 0.f) ? 0.f : (1.f / l0));
+    const float inv1 = bad1 ? qNan : ((l1 == 0.f) ? 0.f : (1.f / l1));
+    const int r0 = warp * 16 + g;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const int c = et * 8 + tig * 2;
+      float v00 = bad0 ? qNan : (o[et][0] * inv0);
+      float v01 = bad0 ? qNan : (o[et][1] * inv0);
+      float v10 = bad1 ? qNan : (o[et][2] * inv1);
+      float v11 = bad1 ? qNan : (o[et][3] * inv1);
+      if (hasG) {
+        const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(Gs + r0 * D + c));
+        const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(Gs + r1 * D + c));
+        v00 *= v2SigmF(g0.x); v01 *= v2SigmF(g0.y);
+        v10 *= v2SigmF(g1.x); v11 *= v2SigmF(g1.y);
+      }
+      *reinterpret_cast<__half2*>(Ys + g * (D + 8) + c)       = __float22half2_rn(make_float2(v00, v01));
+      *reinterpret_cast<__half2*>(Ys + (g + 8) * (D + 8) + c) = __float22half2_rn(make_float2(v10, v11));
+    }
+    __syncwarp();
+    half* outBase = p.oH + (size_t)rlRaw * (size_t)Lq * (size_t)p.ldo + (size_t)hE * D;
+#pragma unroll
+    for (int rBase = 0; rBase < 16; rBase += 8) {
+      const int r = rBase + g;
+      const int c = tig * 8;
+      const int qi = q0E + warp * 16 + r;
+      if (qi < Lq) {
+        *reinterpret_cast<uint4*>(outBase + (size_t)qi * (size_t)p.ldo + c) =
+            *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+      }
+    }
+  } else {
+    const float2 mf = __half22float2(mxh);
+    const bool bad0 = isnan(mf.x) || (isinf(mf.x) && mf.x > 0.f) || isnan(l0) || isinf(l0);
+    const bool bad1 = isnan(mf.y) || (isinf(mf.y) && mf.y > 0.f) || isnan(l1) || isinf(l1);
+    const float inv0 = bad0 ? qNan : ((l0 == 0.f) ? 0.f : (1.f / l0));
+    const float inv1 = bad1 ? qNan : ((l1 == 0.f) ? 0.f : (1.f / l1));
+    const int r0 = warp * 16 + g;
+    const int r1 = r0 + 8;
+    const int i0 = q0E + r0;
+    const int i1 = q0E + r1;
+    if (i0 < Lq) {
+      float* of0 = p.oF + ((size_t)rlRaw * (size_t)Lq + i0) * (size_t)p.ldo + (size_t)hE * D;
+#pragma unroll
+      for (int et = 0; et < 4; ++et) {
+        const int c = et * 8 + tig * 2;
+        float v0 = bad0 ? qNan : (o[et][0] * inv0);
+        float v1 = bad0 ? qNan : (o[et][1] * inv0);
+        if (hasG) {
+          const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(Gs + r0 * D + c));
+          v0 *= v2SigmF(g0.x); v1 *= v2SigmF(g0.y);
+        }
+        *reinterpret_cast<float2*>(of0 + c) = make_float2(v0, v1);
+      }
+    }
+    if (i1 < Lq) {
+      float* of1 = p.oF + ((size_t)rlRaw * (size_t)Lq + i1) * (size_t)p.ldo + (size_t)hE * D;
+#pragma unroll
+      for (int et = 0; et < 4; ++et) {
+        const int c = et * 8 + tig * 2;
+        float v0 = bad1 ? qNan : (o[et][2] * inv1);
+        float v1 = bad1 ? qNan : (o[et][3] * inv1);
+        if (hasG) {
+          const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(Gs + r1 * D + c));
+          v0 *= v2SigmF(g1.x); v1 *= v2SigmF(g1.y);
+        }
+        *reinterpret_cast<float2*>(of1 + c) = make_float2(v0, v1);
+      }
+    }
+  }
+#else
+  (void)p;
+#endif
+}
+#endif  // LF_OFOLD_MOE_LP
+
 // 2) Max-Mode 64 KB RR=2 Shared-Bias D=32 Kernel (+ Optional CertFlash80 __hgeu2 Skip)
 //    CERT_TAU == 0: 100% dense shared-bias RR=2 HACC (0 skipped tiles).
 //    CERT_TAU  > 0: Diagonal + Top-2 bias-seeded cyclic bijection (W6CertTileMap) +
@@ -6181,7 +6639,9 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
   __shared__ __align__(16) half smem0[64 * 64];  // 8,192 B: K[0..63] -> V[64..127]
   __shared__ __align__(16) half smem1[64 * 64];  // 8,192 B: V[0..63] -> O staging
   __shared__ __align__(16) half smem2[64 * 64];  // 8,192 B: Q[0..31] -> K[64..127] -> G[0..31]
+#if !LF_OFOLD_MOE_LP
   __shared__ uint32_t maskBitsS[4];
+#endif
 
   const int tid = (int)threadIdx.x;
   const int warp = tid >> 5;
@@ -6251,6 +6711,7 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
     }
     *reinterpret_cast<uint4*>(smem2 + v2SwizElem8<64>(r, c8, 32)) = packed;
   }
+#if !LF_OFOLD_MOE_LP
   if constexpr (HAS_MASK) {
     const float* maskBatch = p.mask + (long long)(b % p.mP) * p.mB;
     const int jA = warp * 64 + lane;
@@ -6262,6 +6723,7 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
       maskBitsS[warp * 2 + 1] = bB;
     }
   }
+#endif
   __syncthreads();
 
   uint32_t qa[4][4];
@@ -6290,10 +6752,21 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
   const half* bRow0 = p.biasH + boHead + (long long)i0c * p.bQ + tig * 2;
   const half* bRow1 = p.biasH + boHead + (long long)i1c * p.bQ + tig * 2;
 
+#if LF_OFOLD_MOE_LP
+  uint32_t m0 = 0xffffffffu, m1 = 0xffffffffu, m2 = 0xffffffffu, m3 = 0xffffffffu;
+  if constexpr (HAS_MASK) {
+    const float* maskBatch = p.mask + (long long)(b % p.mP) * p.mB;
+    m0 = __ballot_sync(0xffffffffu, (lane < Lk) && (maskBatch[lane] != 0.f));
+    m1 = __ballot_sync(0xffffffffu, (lane + 32 < Lk) && (maskBatch[lane + 32] != 0.f));
+    m2 = __ballot_sync(0xffffffffu, (lane + 64 < Lk) && (maskBatch[lane + 64] != 0.f));
+    m3 = __ballot_sync(0xffffffffu, (lane + 96 < Lk) && (maskBatch[lane + 96] != 0.f));
+  }
+#else
   const uint32_t m0 = HAS_MASK ? maskBitsS[0] : 0xffffffffu;
   const uint32_t m1 = HAS_MASK ? maskBitsS[1] : 0xffffffffu;
   const uint32_t m2 = HAS_MASK ? maskBitsS[2] : 0xffffffffu;
   const uint32_t m3 = HAS_MASK ? maskBitsS[3] : 0xffffffffu;
+#endif
 
   const int kRowL = lane & 7;
   const int kC8 = lane >> 3;
@@ -6679,8 +7152,103 @@ localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
 #endif
 }
 
+inline bool useW6FlashNow() {
+#if LF_OFOLD_MOE_LP
+  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || (ofo::OFOLD_W6_ATTN && ofo::currentDeviceCc() >= 80);
+#else
+  return ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6);
+#endif
+}
+
+#if LF_OFOLD_MOE_LP
+inline bool readyW6RR2_48K() {
+  int dev = 0, perSm = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+  static LF_TLS int state[64] = {};
+  if (state[dev] != 0) return state[dev] > 0;
+  if (capturingNow()) return false;
+  if (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
+      (size_t)perSm < (size_t)2 * 49152u) {
+    cudaGetLastError();
+    state[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes a0{}, a1{};
+  bool ok = cudaFuncGetAttributes(&a0, ofoldFlash80V2RR2_48K<true>) == cudaSuccess &&
+            cudaFuncGetAttributes(&a1, ofoldFlash80V2RR2_48K<false>) == cudaSuccess &&
+            a0.ptxVersion >= 80 && a1.ptxVersion >= 80 && a0.numRegs > 4 && a1.numRegs > 4;
+  if (ok) {
+    ok = cudaFuncSetAttribute(ofoldFlash80V2RR2_48K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess &&
+         cudaFuncSetAttribute(ofoldFlash80V2RR2_48K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess;
+    if (ok) {
+      if (cudaFuncSetAttribute(ofoldFlash80V2RR2_48K<true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+      if (cudaFuncSetAttribute(ofoldFlash80V2RR2_48K<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) cudaGetLastError();
+    }
+  }
+  if (!ok) {
+    cudaGetLastError();
+    state[dev] = -1;
+    return false;
+  }
+  state[dev] = 1;
+  return true;
+}
+#endif
+
 // Static hardware capability probe for 64 KB RR=2 kernels (>= 2 CTAs/SM on 164 KB sm_80).
 inline bool readyW6RR2() {
+#if LF_OFOLD_MOE_LP
+  int dev = 0, perSm = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+  static LF_TLS int stateBuf[64] = {};
+  int& state = stateBuf[dev];
+  if (state != 0) return state > 0;
+  if (capturingNow()) return false;
+  if (cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
+      (size_t)perSm < (size_t)2 * 65536u) {
+    cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  cudaFuncAttributes a0{}, a1{};
+#if LF_OFOLD_FLASH80_HACC
+  bool ok = cudaFuncGetAttributes(&a0, ofoldFlash80HaccRR2K<true, 0>) == cudaSuccess &&
+            cudaFuncGetAttributes(&a1, ofoldFlash80HaccRR2K<false, 0>) == cudaSuccess &&
+            a0.ptxVersion >= 80 && a1.ptxVersion >= 80 && a0.numRegs > 4 && a1.numRegs > 4;
+#if LF_OFOLD_FLASH80_W6_CERT
+  if (ok) {
+    cudaFuncAttributes ac0{}, ac1{};
+    ok = cudaFuncGetAttributes(&ac0, ofoldFlash80HaccRR2K<true, LF_OFOLD_FLASH80_W6_CERT_TAU>) == cudaSuccess &&
+         cudaFuncGetAttributes(&ac1, ofoldFlash80HaccRR2K<false, LF_OFOLD_FLASH80_W6_CERT_TAU>) == cudaSuccess &&
+         ac0.ptxVersion >= 80 && ac1.ptxVersion >= 80 && ac0.numRegs > 4 && ac1.numRegs > 4;
+  }
+#endif
+  if (ok) {
+    ok = cudaFuncSetAttribute(ofoldFlash80HaccRR2K<true, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess &&
+         cudaFuncSetAttribute(ofoldFlash80HaccRR2K<false, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess;
+#if LF_OFOLD_FLASH80_W6_CERT
+    ok = ok &&
+         cudaFuncSetAttribute(ofoldFlash80HaccRR2K<true, LF_OFOLD_FLASH80_W6_CERT_TAU>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess &&
+         cudaFuncSetAttribute(ofoldFlash80HaccRR2K<false, LF_OFOLD_FLASH80_W6_CERT_TAU>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess;
+#endif
+  }
+#else
+  bool ok = cudaFuncGetAttributes(&a0, ofoldFlash80V2RR2K<true>) == cudaSuccess &&
+            cudaFuncGetAttributes(&a1, ofoldFlash80V2RR2K<false>) == cudaSuccess &&
+            a0.ptxVersion >= 80 && a1.ptxVersion >= 80 && a0.numRegs > 4 && a1.numRegs > 4;
+  if (ok) {
+    ok = cudaFuncSetAttribute(ofoldFlash80V2RR2K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess &&
+         cudaFuncSetAttribute(ofoldFlash80V2RR2K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess;
+  }
+#endif
+  if (!ok) {
+    cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  state = 1;
+  return true;
+#else
   static LF_TLS int state = -1;
   if (state >= 0) return state == 1;
   if (capturingNow()) return false;
@@ -6730,12 +7298,64 @@ inline bool readyW6RR2() {
   }
   state = 1;
   return true;
+#endif
 }
 
 #endif  // LF_OFOLD_FLASH80_W6
 
 // Rule 5 (loaded-code portability): probe cudaFuncGetAttributes ptxVersion >= 80 outside capture.
 inline bool readyV2() {
+#if LF_OFOLD_MOE_LP
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+  static LF_TLS int stateBuf[64] = {};
+  int& state = stateBuf[dev];
+  if (state != 0) return state > 0;
+  if (capturingNow()) return false;
+  cudaFuncAttributes a{};
+#if LF_OFOLD_FLASH80_HACC
+  cudaError_t err = cudaFuncGetAttributes(&a, ofoldFlash80HaccK<32, 4, 2, 64, 3, true, 4>);
+#else
+  cudaError_t err = cudaFuncGetAttributes(&a, ofoldFlash80V2K<32, 4, 64, 3, true, true, 4>);
+#endif
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  bool ok = (a.ptxVersion >= 80 && a.numRegs > 4);
+#if LF_OFOLD_FLASH80_W6
+  if (ok && (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || ofo::currentDeviceCc() >= 80)) {
+    cudaFuncAttributes aw{}, aw2{};
+#if LF_OFOLD_FLASH80_HACC
+    err = cudaFuncGetAttributes(&aw, localAtomFlash80W6K<true, true>);
+    cudaError_t err2 = cudaFuncGetAttributes(&aw2, ofoldFlash80HaccW6K<48, 4, 2, 64, 3, true, false, 0, 3>);
+#else
+    err = cudaFuncGetAttributes(&aw, localAtomFlash80W6K<false, true>);
+    cudaError_t err2 = cudaFuncGetAttributes(&aw2, ofoldFlash80V2W6K<48, 4, 2, 64, 3, true, false, 3>);
+#endif
+    if (err != cudaSuccess || err2 != cudaSuccess) { cudaGetLastError(); ok = false; }
+    else ok = (aw.ptxVersion >= 80 && aw2.ptxVersion >= 80 && aw.numRegs > 4 && aw2.numRegs > 4);
+  }
+#endif
+#if LF_OFOLD_FLASH80_V4
+  if (ok && !(ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) || ofo::currentDeviceCc() >= 80)) {
+    cudaFuncAttributes a4{};
+#if LF_OFOLD_FLASH80_HACC
+    err = cudaFuncGetAttributes(&a4, localAtomFlash80K<true, true>);
+#else
+    err = cudaFuncGetAttributes(&a4, localAtomFlash80K<false, true>);
+#endif
+    if (err != cudaSuccess) { cudaGetLastError(); ok = false; }
+    else ok = (a4.ptxVersion >= 80 && a4.numRegs > 4);
+  }
+#endif
+  state = ok ? 1 : -1;
+#if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
+  if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
+  if (state == 1 && ofo::currentDeviceCc() >= 80) (void)readyW6RR2_48K();
+#endif
+#else
   static LF_TLS int state = -1;
   if (state >= 0) return state == 1;
   if (capturingNow()) return false;
@@ -6747,7 +7367,7 @@ inline bool readyV2() {
 #endif
   if (err != cudaSuccess) {
     cudaGetLastError();
-    state = 0;
+    state = -1;
     return false;
   }
   bool ok = (a.ptxVersion >= 80);
@@ -6777,9 +7397,10 @@ inline bool readyV2() {
     else ok = (a4.ptxVersion >= 80);
   }
 #endif
-  state = ok ? 1 : 0;
+  state = ok ? 1 : -1;
 #if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
   if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
+#endif
 #endif
 #if LF_OFOLD_FLASH80_SPARSE
   if (state == 1) (void)readySparse();
@@ -6811,7 +7432,7 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   if (p.D == 32) {
 #if LF_OFOLD_FLASH80_W6
-    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
+    if (useW6FlashNow()) {
       auto makeGridRR2 = [&]() -> dim3 {
         const unsigned nq = (unsigned)((p.Lq + 127) / 128);
         const unsigned numRP = (unsigned)((p.B + 1) / 2);
@@ -6878,6 +7499,23 @@ inline void launch16Masked(const AttnP16& p) {
         ofoldFlash80V2RR2K<HAS_MASK><<<makeGridRR2(), 256, 65536, STREAM>>>(p);
         return;
       }
+#if LF_OFOLD_MOE_LP
+      if (ofo::OFOLD_W6_ATTN && LF_OFOLD_FLASH80_W6_RR2 != 0 && p.bP == 1 && p.B >= 16 && p.ldk == p.ldv &&
+          p.bQ >= 0 && p.bH >= 0 && p.mB >= 0 &&
+          ((p.bQ | p.bH) & 7) == 0 &&
+          (size_t)p.Lq * (size_t)p.bQ <= (size_t)p.bH &&
+          (((uintptr_t)p.q | (uintptr_t)p.k | (uintptr_t)p.v | (uintptr_t)p.oH |
+            (uintptr_t)p.biasH | (uintptr_t)p.g | (uintptr_t)p.qBias) & 15u) == 0 &&
+          (size_t)p.B * (size_t)p.Lk * (size_t)p.ldk <= 0x7fffffffu &&
+          (size_t)p.H * (size_t)p.bH <= 0x7fffffffu &&
+          (!HAS_MASK || (size_t)p.mP * (size_t)p.mB <= 0x7fffffffu) &&
+          readyW6RR2_48K()) {
+        const unsigned nq64 = (unsigned)((p.Lq + 63) / 64);
+        const unsigned numRP64 = (unsigned)((p.B + 1) / 2);
+        ofoldFlash80V2RR2_48K<HAS_MASK><<<dim3(nq64 * numRP64, (unsigned)p.H, 1u), 256, 49152, STREAM>>>(p);
+        return;
+      }
+#endif
       const size_t n8W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 127) / 128);
       const size_t n4W6 = (size_t)p.B * (size_t)p.H * (size_t)((p.Lq + 63) / 64);
       if (n8W6 >= 320) {
@@ -6913,7 +7551,7 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   } else if (p.D == 48) {
 #if LF_OFOLD_FLASH80_W6
-    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) {
+    if (useW6FlashNow()) {
       if (p.Lq <= 16) {
 #if LF_OFOLD_FLASH80_HACC
         ofoldFlash80HaccW6K<48, 1, 1, 32, 3, HAS_MASK, false, 0, 8><<<makeGrid(16), 32, 0, STREAM>>>(p);
@@ -7013,7 +7651,7 @@ inline void launch16Masked(const AttnP16& p) {
 #endif
   } else {  // D == 64 (localAtomAttention: Lq=32, Lk=128)
 #if LF_OFOLD_FLASH80_W6
-    if (ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6) && p.Lq <= 32 && p.Lk <= 128) {
+    if (useW6FlashNow() && p.Lq <= 32 && p.Lk <= 128) {
       const bool sampleSwiz = (p.bP > 0 && p.B > p.bP && (p.B % p.bP) == 0);
       const int nw = sampleSwiz ? p.bP : p.B;
       const int ns = sampleSwiz ? (p.B / p.bP) : 1;
