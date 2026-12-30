@@ -2313,7 +2313,7 @@ inline const uint8_t* getColWres320(const uint8_t* w8) {
 #define LF_GINW16_RS 1                   // (384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256)
 #endif
 #if !defined(LF_GINW16_RS320)
-#define LF_GINW16_RS320 1                // (320-ch Mol-1 16-bit non-approx RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK)
+#define LF_GINW16_RS320 0                // (320-ch Mol-1 16-bit non-approx RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK)
 #endif
 struct PackedW {
   uint8_t* w8 = nullptr;
