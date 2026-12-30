@@ -7,6 +7,9 @@
 #ifndef LF_EF2_TRANS89
 #define LF_EF2_TRANS89 1
 #endif
+#ifndef LF_EF2_TRANS12_H16W1
+#define LF_EF2_TRANS12_H16W1 0
+#endif
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -44,5 +47,10 @@ bool packWeights(const half* dW1, const half* dW2, int I,
 void launch(const PackedW& pw, __nv_bfloat16* pair,
             const float* lnScale, const float* lnOffset,
             size_t rows, unsigned* dOvf, cudaStream_t stream);
+#if LF_EF2_TRANS12_H16W1
+void launchH16W1(const PackedW& pw, __nv_bfloat16* pair,
+                 const float* lnScale, const float* lnOffset,
+                 size_t rows, unsigned* dOvf, cudaStream_t stream);
+#endif
 #endif
 }  // namespace ef2tr12
