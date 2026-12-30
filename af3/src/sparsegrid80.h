@@ -44,6 +44,7 @@
 //   LF_SPARSE_GRID80_WIDE_K_LONG : kept keys for wide kernel when N > 1536 (e.g. 2x structural.refine),
 //                                  multiple of 64 in [64, 256] (default 192)
 //   LF_SPARSE_GRID80_WIDE_REUSE_BIAS: reuse private bias summaries across row chunks in one grid (default 0)
+//   LF_SPARSE_GRID80_WIDE_VEC_STORE: emit 16-byte output stores in the fixed compute_80 kernel (default 0)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 (default) opens the wide form on sm_86 too, the same kernel and choice as on sm_80
 //   LF_SPARSE_GRID80_WIDE_SM89   : 1 (default) opens fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx
@@ -125,6 +126,9 @@
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_REUSE_BIAS
 #define LF_SPARSE_GRID80_WIDE_REUSE_BIAS 0
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_VEC_STORE
+#define LF_SPARSE_GRID80_WIDE_VEC_STORE 0
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_HYB_EXP
 #define LF_SPARSE_GRID80_WIDE_HYB_EXP 2
