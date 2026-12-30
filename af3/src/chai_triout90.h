@@ -1,5 +1,5 @@
 // Single-pass shared-weight dual triangle output + 512-wide pair transition for Chai-1 on Hopper (sm_90a).
-// Built in af3/src/chai_triout90_tu.cu, guarded by LF_CHAI_SHARED_TRIOUT (16-bit, default 1; --define=LF_CHAI_SHARED_TRIOUT=0 disables),
+// Built in af3/src/chai_triout90_tu.cu, guarded by LF_CHAI_SHARED_TRIOUT (16-bit --no-fp8 jobs only, default 1; --define=LF_CHAI_SHARED_TRIOUT=0 disables),
 // LF_CHAI_SHARED_TRIOUT8 (8-bit, default 0), and LF_AF3_MAIN_TU.
 // --define=LF_CHAI_SHARED_TRIOUT8=1 adds the 8-bit path; =0/=0 emits zero symbols and keeps tri90::triOutDualTrans{16,}.
 #pragma once
