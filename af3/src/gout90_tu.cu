@@ -444,7 +444,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     trim16::dispatch([&](auto trimTag) {
       constexpr bool RF3 = decltype(trimTag)::value;
       if (pk) {
-#if LF_FL16_SP_SEER != 0 && defined(LF_FL16_SEER_BYTES) && LF_FL16_SEER_BYTES != 0
+#if LF_FL16_SP_SEER != 0 && LF_FL16_SEER_BYTES != 0
         static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3, SEER>>(), a, LayGG::K136_SMEM, p);
 #else
         static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p);
@@ -458,7 +458,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     if (!(ggFold && ggHacc && ggK136 && pk && !goE8)) { fprintf(stderr, "tu_launchGoutGin: O stored as bytes wants the packed 16-bit-sum form\n"); exit(1); }
     trim16::dispatch([&](auto trimTag) {
       constexpr bool RF3 = decltype(trimTag)::value;
-#if LF_FL16_SP_SEER != 0 && defined(LF_FL16_SEER_BYTES) && LF_FL16_SEER_BYTES != 0
+#if LF_FL16_SP_SEER != 0 && LF_FL16_SEER_BYTES != 0
       static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3, SEER>>(), a, LayGG::K136_SMEM, p);
 #else
       static LF_TLS bool a = false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true, false, 2, false, true, true, RF3>>(), a, LayGG::K136_SMEM, p);

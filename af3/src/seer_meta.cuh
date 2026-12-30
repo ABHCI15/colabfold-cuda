@@ -15,6 +15,10 @@
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
+// The byte producer, the grid-out launcher and the sparse dispatcher must agree.
+#ifndef LF_FL16_SEER_BYTES
+#define LF_FL16_SEER_BYTES 0
+#endif
 #ifndef LF_FL8_SP_SEER_4K
 #define LF_FL8_SP_SEER_4K 1   // --approx=2 in 8 bits; FoldBench, twelve seeds, DockQ x100: OpenBind-0 +0.44 [-0.07, +1.17], Boltz-2 +0.04, RoseTTAFold3 -0.01
 #endif
