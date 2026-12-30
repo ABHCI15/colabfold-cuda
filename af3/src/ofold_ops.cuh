@@ -35,13 +35,13 @@ namespace ofo {
 #ifndef LF_OFOLD_TRIMULT80_I8
 #define LF_OFOLD_TRIMULT80_I8 0
 #endif
-// Runtime --fp8 pruned INT8+RHad64 path on Ampere (sm_80/86/87); default-off (0).
+// Runtime --fp8 pruned INT8+RHad64 path on Ampere (sm_80/86/87), taken only when a fold asks with --fp8.
 // When 0: zero extra templates, zero binary-size or behavior change across all cards and modes.
 // When 1: explicit --fp8 on supported Ampere activates MOE80_I8 W6 + LIN80_I8_V3 + PAIRFUSE80_I8
 // + RHAD64_I8 + HALF_MOE_BRIDGE + PAIRFUSE80_V3_ALLN (excluding TRIMULT80_I8 and HACC/SPARSE),
 // while default (no --fp8), --no-fp8, --f32, and unsupported devices stay on the exact 16-bit/f32 path.
 #ifndef LF_OFOLD_RUNTIME_FP8
-#define LF_OFOLD_RUNTIME_FP8 0
+#define LF_OFOLD_RUNTIME_FP8 1
 #endif
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
