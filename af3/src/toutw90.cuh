@@ -152,6 +152,9 @@ struct ParamsFuse {
 #ifndef LF_HOPPER_NO_SERIAL_WAITS
 #define LF_HOPPER_NO_SERIAL_WAITS 1
 #endif
+#ifndef LF_HOPPER_NO_SERIAL_WAITS2
+#define LF_HOPPER_NO_SERIAL_WAITS2 0
+#endif
 __device__ __forceinline__ float scaleOf(const unsigned* mxBits) {
   const unsigned b = __ldg(mxBits);
   if (b >= 0x7F800000u) return __uint_as_float(0x7FC00000u);
@@ -2412,6 +2415,48 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     float acc[64];
     constexpr bool TAIL = LF_TRI_KTAIL && (C & 127) != 0;            // (320/448: the last K chunk and the last N block half zero fill)
     const bool tailN = TAIL && nb == NBLK - 1;
+#if LF_HOPPER_NO_SERIAL_WAITS2
+    if constexpr (!LIVE && (C == 320 || C == 448)) {
+      auto runFixedK = [&](auto tailNTag) __attribute__((always_inline)) {
+        constexpr bool TN = decltype(tailNTag)::value;
+        auto stepK = [&](auto ksTag) __attribute__((always_inline)) {
+          constexpr int KS = decltype(ksTag)::value;
+          const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
+          mbar_wait(bW + cur, ph);
+          const uint32_t aK = sA_u + (uint32_t)(KS * 8192), wK = sW_u + (uint32_t)(cur * 16384);
+          constexpr bool TK = TAIL && (KS == NSL8 - 1);
+          constexpr int SD = (KS == 0) ? 0 : 1;
+          if constexpr (TN) {
+            if constexpr (TK) { stepFp8X<SD, 2, true>(acc, aK, wK); }
+            else              { stepFp8X<SD, 4, true>(acc, aK, wK); }
+          } else {
+            if constexpr (TK) { stepFp8X<SD, 2, false>(acc, aK, wK); }
+            else              { stepFp8<SD>(acc, aK, wK); }
+          }
+          if constexpr (KS >= 2) {
+            const int oldT = wTick - 2, nxtT = oldT + W_RING;
+            if ((nxtT / NSL8) < NBLK) {
+              wgmma_wait<2>();
+              if (tid == 0) {
+                const int rslot = oldT % W_RING;
+                mbar_expect(bW + rslot, 16384);
+                ld2Last(sW + rslot * 16384, &p.mw, bW + rslot, (nxtT % NSL8) * 128, (nxtT / NSL8) * 128);
+              }
+            }
+          }
+          ++wTick;
+        };
+        stepK(std::integral_constant<int, 0>{});
+        stepK(std::integral_constant<int, 1>{});
+        if constexpr (NSL8 > 2) { stepK(std::integral_constant<int, 2>{}); }
+        if constexpr (NSL8 > 3) { stepK(std::integral_constant<int, 3>{}); }
+        wgmma_wait<0>();
+      };
+      if (tailN) { runFixedK(std::true_type{}); }
+      else       { runFixedK(std::false_type{}); }
+    } else
+#endif
+    {
     {
       const int cur = wTick % W_RING, ph = (wTick / W_RING) & 1;
       mbar_wait(bW + cur, ph);
@@ -2475,6 +2520,7 @@ toutW90Fp8K(const __grid_constant__ Params p) {
     }
 #endif
     wgmma_wait<0>();
+    }
     if (tid == 0) {
 #pragma unroll
       for (int e = 2; e >= 1; --e) {
@@ -2947,6 +2993,16 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
         mbar_wait(bars + O_WOF + st, ph);
         const uint32_t wK = sWout_u + st * 16384u;
         float acc[64];
+#if LF_HOPPER_NO_SERIAL_WAITS2
+        if constexpr (tailK) {
+          if (tailN) { stepFp8X<0, 2, true>(acc, sAout_u, wK); wgmma_wait<0>(); }
+          else       { stepFp8X<0, 2, false>(acc, sAout_u, wK); wgmma_wait<0>(); }
+        } else {
+          if (tailN) { stepFp8X<0, 4, true>(acc, sAout_u, wK); wgmma_wait<0>(); }
+          else       { stepFp8<0>(acc, sAout_u, wK); wgmma_wait<0>(); }
+        }
+        fenceF_fuse(acc);
+#else
         if constexpr (tailK) {
           if (tailN) { stepFp8X<0, 2, true>(acc, sAout_u, wK); } else { stepFp8X<0, 2, false>(acc, sAout_u, wK); }
         } else {
@@ -2954,6 +3010,7 @@ toutTinW90Fp8K(const __grid_constant__ ParamsFuse p) {
         }
         wgmma_wait<0>();
         fenceF_fuse(acc);
+#endif
         if (lane == 0) { mbar_arrive(bars + O_WOE + st); }
         ++wOutIdx;
 
@@ -3398,6 +3455,18 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p) {
     mbar_wait(bW + cur, wPh);
     float acc[64];
     const uint32_t wK = sW_u + (uint32_t)(cur * 16384);
+#if LF_HOPPER_NO_SERIAL_WAITS2
+    if (tailK) {
+      stepFp8X<0, 2, tailN>(acc, sA_u, wK);
+      wgmma_wait<0>();
+    } else if constexpr (tailN) {
+      stepFp8X<0, 4, true>(acc, sA_u, wK);
+      wgmma_wait<0>();
+    } else {
+      stepFp8<0>(acc, sA_u, wK);
+      wgmma_wait<0>();
+    }
+#else
     if (tailK) {
       stepFp8X<0, 2, tailN>(acc, sA_u, wK);
     } else if constexpr (tailN) {
@@ -3406,6 +3475,7 @@ toutW90Fp8K3Cta(const __grid_constant__ Params p) {
       stepFp8<0>(acc, sA_u, wK);
     }
     wgmma_wait<0>();
+#endif
     if constexpr (NB + 2 < NBLK) {
       if (tid == 0) {
         mbar_expect(bW + cur, 16384u);

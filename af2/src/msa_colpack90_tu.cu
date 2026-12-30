@@ -22,6 +22,9 @@
 #ifndef LF_AF2_COLPACK90_NOSPILL
 #define LF_AF2_COLPACK90_NOSPILL 1  // (eliminate msaColFlash90F16PackK<1,1> register spill on sm_90a; same bytes)
 #endif
+#ifndef LF_HOPPER_NO_SERIAL_WAITS2
+#define LF_HOPPER_NO_SERIAL_WAITS2 0
+#endif
 #include "../../af3/src/tu_common.cuh"
 #include "msa_colpack90.h"
 #include <algorithm>
@@ -1348,6 +1351,67 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
 #endif
     const float2 pf = APPROX ? make_float2(0.f, 0.f) : __half22float2(peaks);
     fenceR(o); fenceR(l);
+#if LF_HOPPER_NO_SERIAL_WAITS2
+    if constexpr (!AHEAD && APPROX) {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], bf0);
+        S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], bf0);
+        S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], bf1);
+        S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], bf1);
+        asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+      }
+      wgFence();
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        const uint64_t vd = (2ull << 62) | (32ull << 32) | (uint64_t)(start + (uint32_t)kk * (64u - (64u << 16)));
+        mmaOL_H16(l, o, S + 4 * kk, vd);
+      }
+    } else if constexpr (!AHEAD && !APPROX) {
+#pragma unroll
+      for (int g2 = 0; g2 < 2; ++g2) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int kk = g2 * 2 + j;
+          const float2 a0 = __half22float2(asH2(S[4 * kk + 0])), a1 = __half22float2(asH2(S[4 * kk + 1]));
+          const float2 a2 = __half22float2(asH2(S[4 * kk + 2])), a3 = __half22float2(asH2(S[4 * kk + 3]));
+          S[4 * kk + 0] = packH(ex2f(a0.x - pf.x), ex2f(a0.y - pf.x));
+          S[4 * kk + 1] = packH(ex2f(a1.x - pf.y), ex2f(a1.y - pf.y));
+          S[4 * kk + 2] = packH(ex2f(a2.x - pf.x), ex2f(a2.y - pf.x));
+          S[4 * kk + 3] = packH(ex2f(a3.x - pf.y), ex2f(a3.y - pf.y));
+          asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+        }
+        wgFence();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int kk = g2 * 2 + j;
+          const uint64_t vd = (2ull << 62) | (32ull << 32) | (uint64_t)(start + (uint32_t)kk * (64u - (64u << 16)));
+          mmaOL_H16(l, o, S + 4 * kk, vd);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) {
+        if constexpr (APPROX) {
+          S[4 * kk + 0] = ex2h2Fold192s(S[4 * kk + 0], bf0);
+          S[4 * kk + 2] = ex2h2Fold192s(S[4 * kk + 2], bf0);
+          S[4 * kk + 1] = ex2h2Fold192s(S[4 * kk + 1], bf1);
+          S[4 * kk + 3] = ex2h2Fold192s(S[4 * kk + 3], bf1);
+        } else {
+          const float2 a0 = __half22float2(asH2(S[4 * kk + 0])), a1 = __half22float2(asH2(S[4 * kk + 1]));
+          const float2 a2 = __half22float2(asH2(S[4 * kk + 2])), a3 = __half22float2(asH2(S[4 * kk + 3]));
+          S[4 * kk + 0] = packH(ex2f(a0.x - pf.x), ex2f(a0.y - pf.x));
+          S[4 * kk + 1] = packH(ex2f(a1.x - pf.y), ex2f(a1.y - pf.y));
+          S[4 * kk + 2] = packH(ex2f(a2.x - pf.x), ex2f(a2.y - pf.x));
+          S[4 * kk + 3] = packH(ex2f(a3.x - pf.y), ex2f(a3.y - pf.y));
+        }
+        asm volatile("" : "+r"(S[4 * kk + 0]), "+r"(S[4 * kk + 1]), "+r"(S[4 * kk + 2]), "+r"(S[4 * kk + 3]) :: "memory");
+        wgFence();
+        const uint64_t vd = (2ull << 62) | (32ull << 32) | (uint64_t)(start + (uint32_t)kk * (64u - (64u << 16)));
+        mmaOL_H16(l, o, S + 4 * kk, vd);
+      }
+    }
+#else
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
       if constexpr (APPROX) {
@@ -1368,6 +1432,7 @@ msaColFlash90F16PackK(const __grid_constant__ ColFlashF16PackParams p) {
       const uint64_t vd = (2ull << 62) | (32ull << 32) | (uint64_t)(start + (uint32_t)kk * (64u - (64u << 16)));
       mmaOL_H16(l, o, S + 4 * kk, vd);
     }
+#endif
     wgCommit();
   };
 
