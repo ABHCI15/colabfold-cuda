@@ -527,12 +527,11 @@ static int foldMain(int argc, char** argv) {
   if (haveWeights) {
     M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast);
 #if LF_BILINEAR_QK_D32 != 0
-    // Explicit policy: skip resident --serve (shared weights across jobs/precisions), non-Chai-1 families,
-    // non-Hopper / <114-SM GPUs, --f32, and --approx < 2 before reading or mutating any weights.
-    // On single-run CLI Chai-1 --approx=2, rewritten factors are zero-padded in dims 32..63 so short inputs
-    // (<192 / fallback D=64 kernels) still evaluate the exact rank-32 Q*K^T cleanly without layout mismatch.
-    if (serveDir.empty() && fast && hopperKernels() && tri90::smCount() >= 114 &&
-        lfmath::allowApprox() && approxAllowed(2) &&
+    // Only mutate one-shot 16-bit weights. A 64-wide fallback, including one on
+    // a short input, still consumes the zero-padded rank-32 approximation.
+    live::BILINEAR_QK_D32.clear();
+    if (serveDir.empty() && launchWorld == 1 && fast && !proc().f32 && approxAllowed(2) &&
+        hopperKernels() && !fp8Asked90() && tri90::smCount() >= 114 && !(tri90::smCount() & 1) &&
         M.flag("trunk.dialect.chaiAtomStack") &&
         (family.empty() || lf::weights::dialectNamed(family).t->name == std::string("chai1")))
       live::factorBilinearQkD32(0, !fast);

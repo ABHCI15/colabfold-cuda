@@ -451,6 +451,9 @@ inline void factorBilinearQkD32(int seg, bool f32) {
     const float* b = hB.data() + li * 256;
     float* Wq = hQ.data() + li * 65536;
     float* Wk = hK.data() + li * 65536;
+    const auto finiteValue = [](double x) { return std::isfinite(x); };
+    if (!std::all_of(g, g + 256, finiteValue) || !std::all_of(b, b + 256, finiteValue) ||
+        !std::all_of(Wq, Wq + 65536, finiteValue) || !std::all_of(Wk, Wk + 65536, finiteValue)) continue;
     double wMax = 0.0;
     for (int c = 0; c < 256; ++c) {
       w[c] = std::sqrt((double)g[c] * (double)g[c] + (double)b[c] * (double)b[c]);
@@ -459,6 +462,7 @@ inline void factorBilinearQkD32(int seg, bool f32) {
     if (wMax <= 0.0) continue;
     for (int c = 0; c < 256; ++c) if (w[c] < 1e-6 * wMax) w[c] = 0.0;
 
+    bool valid = true;
     double minE = 1.0;
     for (int h = 0; h < 4; ++h) {
       for (int c = 0; c < 256; ++c) {
@@ -478,6 +482,8 @@ inline void factorBilinearQkD32(int seg, bool f32) {
         }
       }
       svd64(hs[h].U.data(), hs[h].V.data(), hs[h].S.data());
+      // A NaN would violate the ordering required by the sort.
+      if (!std::all_of(hs[h].S.begin(), hs[h].S.end(), finiteValue)) { valid = false; break; }
       for (int i = 0; i < 64; ++i) hs[h].ord[i] = i;
       std::sort(hs[h].ord, hs[h].ord + 64, [&](int x, int y) { return hs[h].S[x] > hs[h].S[y]; });
       double tot = 0.0, top32 = 0.0;
@@ -486,10 +492,11 @@ inline void factorBilinearQkD32(int seg, bool f32) {
         tot += s2;
         if (i < 32) top32 += s2;
       }
+      if (!std::isfinite(tot)) { valid = false; break; }
       const double eh = tot > 0.0 ? top32 / tot : 1.0;
       if (eh < minE) minE = eh;
     }
-    if (minE < LF_BILINEAR_QK_D32_MIN_E) continue;
+    if (!valid || minE < LF_BILINEAR_QK_D32_MIN_E) continue;
 
     bool fp16Ok = true;
     std::fill(qNew.begin(), qNew.end(), 0.0f);
