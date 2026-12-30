@@ -13,9 +13,13 @@
 // The tables are the dump's own host tables (tools/oracle/dump_bioemu2_topology.py), as the JavaScript checks read
 // them, so a difference is in the potentials or the sampler and never in a table. Built with the featuriser's flags
 // (g++ -std=c++17 -O2 -ffp-contract=off).
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <random>
 
 #include "../cpp/featurise/json.h"
@@ -60,12 +64,45 @@ static std::vector<double> flat(const lf::Json& v) {
 }
 static std::vector<int> ints(const std::vector<double>& v) { return std::vector<int>(v.begin(), v.end()); }
 
+static const lf::Json& reqKey(const lf::Json& obj, const char* k) {
+  if (!obj.isObject()) throw std::runtime_error(std::string("expected JSON object for key ") + k);
+  const lf::Json* v = obj.get(k);
+  if (!v) throw std::runtime_error(std::string("missing key ") + k);
+  return *v;
+}
+static const lf::Json& reqObj(const lf::Json& obj, const char* k) {
+  const lf::Json& v = reqKey(obj, k);
+  if (!v.isObject()) throw std::runtime_error(std::string("key ") + k + " must be an object");
+  return v;
+}
+static const lf::Json& reqArr(const lf::Json& obj, const char* k) {
+  const lf::Json& v = reqKey(obj, k);
+  if (!v.isArray()) throw std::runtime_error(std::string("key ") + k + " must be an array");
+  return v;
+}
+static double reqNum(const lf::Json& obj, const char* k) {
+  const lf::Json& v = reqKey(obj, k);
+  if (!v.isNumber() || !std::isfinite(v.n)) throw std::runtime_error(std::string("key ") + k + " must be a finite number");
+  return v.n;
+}
+static int parsePositiveInt(const char* s, const char* what) {
+  if (!s || !*s) throw std::runtime_error(std::string(what) + " must be a positive integer");
+  errno = 0;
+  char* end = nullptr;
+  const long long v = std::strtoll(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0' || v <= 0 || v > INT_MAX)
+    throw std::runtime_error(std::string(what) + " must be a positive integer, not '" + s + "'");
+  return (int)v;
+}
+
 // the dump's host tables (hostTables applied for the default potentials, as the dump records them)
 static Tables hostFromDump(const lf::Json& host) {
-  auto F = [&](const char* k) { const lf::Json* v = host.get(k); if (!v) throw std::runtime_error(std::string("no ") + k); return flat(*v); };
+  if (!host.isObject()) throw std::runtime_error("steer.host must be an object");
+  auto F = [&](const char* k) { return flat(reqKey(host, k)); };
   auto rowsOf = [&](const char* k) {
+    const lf::Json& arr = reqArr(host, k);
     std::vector<std::vector<int>> out;
-    for (auto& r : host.get(k)->a) out.push_back(ints(flat(r)));
+    for (auto& r : arr.a) out.push_back(ints(flat(r)));
     return out;
   };
   Tables t;
@@ -75,22 +112,46 @@ static Tables hostFromDump(const lf::Json& host) {
   t.radius = F("atom_vdw_radius");
   t.chainSizes = ints(F("chain_sizes"));
   auto sp = rowsOf("symmetric_chain_pairs");
-  if (sp.size() == 2) { t.pairA = sp[0]; t.pairB = sp[1]; }
+  if (sp.size() == 2) {
+    if (sp[0].size() != sp[1].size()) throw std::runtime_error("symmetric_chain_pairs rows must have equal length");
+    t.pairA = sp[0]; t.pairB = sp[1];
+  } else if (!sp.empty()) {
+    throw std::runtime_error("symmetric_chain_pairs must have 0 or 2 rows");
+  }
   t.interMask = ints(F("interchain_steric_atom_mask"));
   t.polyMask = ints(F("polymer_steric_atom_mask"));
   for (double k : F("interchain_bonded_pair_key")) t.interKeys.insert((long long)k);
   for (double k : F("polymer_bonded_pair_key")) t.polyKeys.insert((long long)k);
-  auto cl = rowsOf("polymer_local_clash_index"); t.clashI = cl[0]; t.clashJ = cl[1];
-  auto bi = rowsOf("bond_index"); t.bondI = bi[0]; t.bondJ = bi[1];
-  auto ai = rowsOf("angle_index"); t.angleI = ai[0]; t.angleJ = ai[1]; t.angleC = ai[2];
+  auto cl = rowsOf("polymer_local_clash_index");
+  if (cl.size() != 2 || cl[0].size() != cl[1].size()) throw std::runtime_error("polymer_local_clash_index must have 2 equal rows");
+  t.clashI = cl[0]; t.clashJ = cl[1];
+  auto bi = rowsOf("bond_index");
+  if (bi.size() != 2 || bi[0].size() != bi[1].size()) throw std::runtime_error("bond_index must have 2 equal rows");
+  t.bondI = bi[0]; t.bondJ = bi[1];
+  auto ai = rowsOf("angle_index");
+  if (ai.size() != 3 || ai[0].size() != ai[1].size() || ai[0].size() != ai[2].size())
+    throw std::runtime_error("angle_index must have 3 equal rows");
+  t.angleI = ai[0]; t.angleJ = ai[1]; t.angleC = ai[2];
   auto rb = rowsOf("rdkit_bounds_index");
-  if (rb.size() == 2) { t.rbI = rb[0]; t.rbJ = rb[1]; }
+  if (rb.size() == 2) {
+    if (rb[0].size() != rb[1].size()) throw std::runtime_error("rdkit_bounds_index rows must have equal length");
+    t.rbI = rb[0]; t.rbJ = rb[1];
+  } else if (!rb.empty()) {
+    throw std::runtime_error("rdkit_bounds_index must have 0 or 2 rows");
+  }
   t.rbBond = ints(F("rdkit_bounds_bond_mask")); t.rbAngle = ints(F("rdkit_bounds_angle_mask"));
   t.rbUpper = F("rdkit_upper_bounds"); t.rbLower = F("rdkit_lower_bounds");
   auto quads = [&](const char* k) {
     std::vector<std::array<int, 4>> out;
     auto r = rowsOf(k);
-    if (r.size() == 4) for (size_t c = 0; c < r[0].size(); ++c) out.push_back({r[0][c], r[1][c], r[2][c], r[3][c]});
+    if (r.size() == 4) {
+      const size_t n = r[0].size();
+      if (r[1].size() != n || r[2].size() != n || r[3].size() != n)
+        throw std::runtime_error(std::string(k) + " rows must have equal length");
+      for (size_t c = 0; c < n; ++c) out.push_back({r[0][c], r[1][c], r[2][c], r[3][c]});
+    } else if (!r.empty()) {
+      throw std::runtime_error(std::string(k) + " must have 0 or 4 rows");
+    }
     return out;
   };
   t.chiral = quads("chiral_atom_index"); t.chiralOri = ints(F("chiral_atom_orientations"));
@@ -120,7 +181,8 @@ int main(int argc0, char** argv0) {
       if (a.compare(0, 9, "--shrink=") == 0) {
         char* end = nullptr;
         shrink = strtod(a.c_str() + 9, &end);
-        if (a.size() == 9 || *end || !(shrink > 0)) throw std::runtime_error("--shrink= takes a positive factor, not '" + a.substr(9) + "'");
+        if (a.size() == 9 || *end || !std::isfinite(shrink) || !(shrink > 0))
+          throw std::runtime_error("--shrink= takes a positive finite factor, not '" + a.substr(9) + "'");
       } else if (a == "--compact") compact = true;
       else if (a.compare(0, 2, "--") == 0) throw std::runtime_error("unknown flag " + a + " (--shrink=<factor>, --compact)");
       else words.push_back(argv0[i]);
@@ -132,15 +194,19 @@ int main(int argc0, char** argv0) {
     if (compact && what != "toy") throw std::runtime_error("--compact is toy's");
     if (what == "potentials" && argc == 3) {
       lf::Json dump = load(argv[2]);
-      const lf::Json& steer = *dump.get("steer");
-      Tables t = hostFromDump(*steer.get("host"));
+      const lf::Json& steer = reqObj(dump, "steer");
+      Tables t = hostFromDump(reqObj(steer, "host"));
       const auto specs = defaultSpecs();
       std::vector<std::vector<double>> frames;
-      for (auto& f : dump.get("coords")->a) frames.push_back(flat(f));
+      for (auto& f : reqArr(dump, "coords").a) {
+        auto coords = flat(f);
+        if (coords.size() < (size_t)t.nPad * 3) throw std::runtime_error("coords frame shorter than 3 * nPad");
+        frames.push_back(std::move(coords));
+      }
       std::cout << "{\"times\":[";
       bool first = true;
-      for (auto& at : steer.get("times")->a) {
-        const double tt = at.get("t")->n;
+      for (auto& at : reqArr(steer, "times").a) {
+        const double tt = reqNum(at, "t");
         StepParams p = stepParameters(tt, specs);
         std::cout << (first ? "" : ",") << "{\"t\":" << tt << ",\"interval\":[";
         auto iv = guidanceInterval(tt, specs);
@@ -172,21 +238,70 @@ int main(int argc0, char** argv0) {
     if (what == "sample" && argc == 4) {
       lf::Json dump = load(argv[2]);
       lf::Json topo = load(argv[3]);
-      Tables t = hostFromDump(*topo.get("steer")->get("host"));
+      Tables t = hostFromDump(reqObj(reqObj(topo, "steer"), "host"));
       std::vector<double> mask(t.pad.begin(), t.pad.end());
-      const int P = (int)dump.get("particles")->n, steps = (int)dump.get("steps")->n;
+      const double pNum = reqNum(dump, "particles"), sNum = reqNum(dump, "steps");
+      if (!(pNum >= 1.0 && pNum <= (double)INT_MAX) || !(sNum >= 1.0 && sNum <= (double)INT_MAX))
+        throw std::runtime_error("particles and steps must be positive integers");
+      const int P = (int)pNum, steps = (int)sNum;
       const lf::Json* gd = dump.get("gd_steps");
-      const std::vector<double> ref = flat(*dump.get("ref"));
-      const lf::Json& D = *dump.get("draws");
+      if (gd && !gd->isNull() && (!gd->isNumber() || !std::isfinite(gd->n) || gd->n < 0 || gd->n > (double)INT_MAX))
+        throw std::runtime_error("gd_steps must be a non-negative finite number");
+      const std::vector<double> ref = flat(reqKey(dump, "ref"));
+      if (ref.size() < (size_t)t.nPad * 3) throw std::runtime_error("ref shorter than 3 * nPad");
+      const lf::Json& D = reqObj(dump, "draws");
+      const lf::Json& x0Arr = reqArr(D, "x0");
+      const lf::Json& rotArr = reqArr(D, "rot");
+      const lf::Json& transArr = reqArr(D, "trans");
+      const lf::Json& epsArr = reqArr(D, "eps");
+      const lf::Json& uniArr = reqArr(D, "uniform");
       Draws draws;
-      draws.x0 = [&] { Particles x; for (auto& p : D.get("x0")->a) x.push_back(flat(p)); return x; };
+      draws.x0 = [&] {
+        Particles x;
+        for (auto& p : x0Arr.a) {
+          auto v = flat(p);
+          if (v.size() > ref.size() || v.size() < (size_t)t.nPad * 3)
+            throw std::runtime_error("draws.x0 particle length mismatch");
+          x.push_back(std::move(v));
+        }
+        if ((int)x.size() != P) throw std::runtime_error("draws.x0 particle count mismatch");
+        return x;
+      };
       draws.step = [&](int k, std::vector<std::array<double, 9>>& rot, std::vector<std::array<double, 3>>& trans, Particles& eps) {
         rot.clear(); trans.clear(); eps.clear();
-        for (auto& r : D.get("rot")->a[k].a) { auto v = flat(r); std::array<double, 9> a; std::copy(v.begin(), v.end(), a.begin()); rot.push_back(a); }
-        for (auto& r : D.get("trans")->a[k].a) { auto v = flat(r); trans.push_back({v[0], v[1], v[2]}); }
-        for (auto& e : D.get("eps")->a[k].a) eps.push_back(flat(e));
+        if (k < 0 || (size_t)k >= rotArr.a.size() || !rotArr.a[(size_t)k].isArray())
+          throw std::runtime_error("draws.rot missing step " + std::to_string(k));
+        if (k < 0 || (size_t)k >= transArr.a.size() || !transArr.a[(size_t)k].isArray())
+          throw std::runtime_error("draws.trans missing step " + std::to_string(k));
+        if (k < 0 || (size_t)k >= epsArr.a.size() || !epsArr.a[(size_t)k].isArray())
+          throw std::runtime_error("draws.eps missing step " + std::to_string(k));
+        for (auto& r : rotArr.a[(size_t)k].a) {
+          auto v = flat(r);
+          if (v.size() != 9)
+            throw std::runtime_error("draws.rot entry must have 9 elements, got " + std::to_string(v.size()));
+          std::array<double, 9> a;
+          std::copy(v.begin(), v.end(), a.begin());
+          rot.push_back(a);
+        }
+        for (auto& r : transArr.a[(size_t)k].a) {
+          auto v = flat(r);
+          if (v.size() != 3)
+            throw std::runtime_error("draws.trans entry must have 3 elements, got " + std::to_string(v.size()));
+          trans.push_back({v[0], v[1], v[2]});
+        }
+        for (auto& e : epsArr.a[(size_t)k].a) {
+          auto v = flat(e);
+          if (v.size() < (size_t)t.nPad * 3) throw std::runtime_error("draws.eps entry shorter than 3 * nPad");
+          eps.push_back(std::move(v));
+        }
+        if ((int)rot.size() != P || (int)trans.size() != P || (int)eps.size() != P)
+          throw std::runtime_error("draws.step particle count mismatch at step " + std::to_string(k));
       };
-      draws.uniform = [&](int k, int) { return flat(D.get("uniform")->a[k]); };
+      draws.uniform = [&](int k, int) {
+        if (k < 0 || (size_t)k >= uniArr.a.size())
+          throw std::runtime_error("draws.uniform missing step " + std::to_string(k));
+        return flat(uniArr.a[(size_t)k]);
+      };
       const double SD = 16;
       Denoise toy = [&](const Particles& x, double sigma, const Particles*) {
         const double c = (SD * SD) / (sigma * sigma + SD * SD);
@@ -201,7 +316,7 @@ int main(int argc0, char** argv0) {
       bool first = true;
       for (auto [name, interval] : {std::pair<const char*, int>{"edm_gd", 0}, {"edm_fk", 3}}) {
         SteerSettings o;
-        o.steps = steps; o.stepScale = 1.5; o.resamplingInterval = interval; o.gdSteps = gd ? (int)gd->n : 20;
+        o.steps = steps; o.stepScale = 1.5; o.resamplingInterval = interval; o.gdSteps = (gd && !gd->isNull()) ? (int)gd->n : 20;
         std::vector<TraceRow> trace;
         Particles x = steeredSample(toy, t, mask, P, draws, o, defaultSpecs(), nullptr, &trace);
         std::cout << (first ? "" : ",") << "\"" << name << "\":{\"x\":[";
@@ -246,9 +361,12 @@ int main(int argc0, char** argv0) {
     }
     if (what == "bench" && argc == 3) {          // (each potential's gradient, timed: where the host's time goes)
       lf::Json dump = load(argv[2]);
-      Tables t = hostFromDump(*dump.get("steer")->get("host"));
+      Tables t = hostFromDump(reqObj(reqObj(dump, "steer"), "host"));
       const auto specs = defaultSpecs();
-      std::vector<double> x = flat(dump.get("coords")->a[0]);
+      const lf::Json& coords = reqArr(dump, "coords");
+      if (coords.a.empty()) throw std::runtime_error("coords is empty");
+      std::vector<double> x = flat(coords.a[0]);
+      if (x.size() < (size_t)t.nPad * 3) throw std::runtime_error("coords[0] shorter than 3 * nPad");
       // (a denoised estimate early in sampling is a COLLAPSED molecule: the sample shrunk toward its centre, which is
       // where the overlap sums are dense)
       if (shrink > 0) for (auto& v : x) v *= shrink;
@@ -265,10 +383,14 @@ int main(int argc0, char** argv0) {
     }
     if (what == "toy" && argc == 4) {            // (a whole steered run on the toy denoiser, random draws: its cost)
       lf::Json dump = load(argv[2]);
-      Tables t = hostFromDump(*dump.get("steer")->get("host"));
+      Tables t = hostFromDump(reqObj(reqObj(dump, "steer"), "host"));
       std::vector<double> mask(t.pad.begin(), t.pad.end());
-      const std::vector<double> ref = flat(dump.get("coords")->a[0]);
+      const lf::Json& coords = reqArr(dump, "coords");
+      if (coords.a.empty()) throw std::runtime_error("coords is empty");
+      const std::vector<double> ref = flat(coords.a[0]);
       const int P = 5, n = (int)mask.size();
+      if (ref.size() < (size_t)n * 3) throw std::runtime_error("coords[0] shorter than 3 * nPad");
+      const int toySteps = parsePositiveInt(argv[3], "steps");
       std::mt19937_64 g(1);
       std::normal_distribution<double> Nd(0, 1);
       Draws draws;
@@ -284,7 +406,7 @@ int main(int argc0, char** argv0) {
         for (size_t p = 0; p < x.size(); ++p) for (int i = 0; i < n * 3; ++i) out[p][i] = c * x[p][i] + (1 - c) * ref[i];
         return out;
       };
-      SteerSettings o; o.steps = atoi(argv[3]); o.stepScale = 1.5;
+      SteerSettings o; o.steps = toySteps; o.stepScale = 1.5;
       auto t0 = std::chrono::steady_clock::now();
       steeredSample(toy, t, mask, P, draws, o, defaultSpecs());
       printf("%d steps, %d particles: %.1f s\n", o.steps, P, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
