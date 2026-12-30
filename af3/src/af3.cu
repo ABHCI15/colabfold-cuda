@@ -1440,6 +1440,7 @@ static int foldMain(int argc, char** argv) {
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
   const bool loadEmbeddings = !loadPairPath.empty();
+  FIT_ONE_RUN = seedList.size() * samples == 1;     // (foldFits: a Hopper card's 8-bit line is higher for one run)
   if (mg::WORLD == 1 && !embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   const int pairCh = (int)M.meta("trunk.embedder.pairChannels");
   Trunk pairProbe{}; pairProbe.n = tokens; pairProbe.C = pairCh;

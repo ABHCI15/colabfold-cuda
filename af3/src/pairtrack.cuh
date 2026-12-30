@@ -1813,9 +1813,28 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   releaseScratch({ "trib." });
   if (mg::splitting(pair)) mg::exchange(!outgoing, n, C, PAIR16 ? 2 : 4, np, 16);
 }
+// ...and on a Hopper card in 8 bits (its default), whose 8-bit triangle was the whole-plane one alone: a fold short of
+// room ran this blocked form on bf16 operands, its whole b (2 bytes a value, the bf16 pair's own size again) what set
+// the longest fold and squeezed the blocks beside it to their floor. The e4m3 form above holds b at half that. H100
+// 80 GB, OpenBind-0, --fp8, one pass, 20 steps, before -> after (faster @ 6e9ecc08): at 11,175 tokens b 32.0 -> 16.0 GB,
+// the two triangles 110 -> 54 s and the fold 13.8 -> 10.0 min; at 6,000 under --memory=30 the two triangles 17.3 ->
+// 11.9 s and the fold 112 -> 102 s; the longest fold the check lets through 11,200 -> 13,557 tokens for one sample
+// (13,532 folded in 16.1 min) and -> 13,168 for several (TRIB8_HOPPER_FIT_TIMES, trunk.cuh). The whole-plane 8-bit
+// triangle rounds a and b to e4m3 already; this is the same rounding where the fold is short of room. FoldBench
+// (colabfold-agents-foldbench @ 6d1173c, faster @ 39f3ac11, H100, OpenBind-0, 150 targets x seeds 201-212, the blocked
+// path forced on every target): mean DockQ -0.0047 [-0.0137, +0.0043] and the acceptable share +0.30 points [-0.92,
+// +1.51] against --no-fp8; -0.0014 [-0.0048, +0.0020] and -0.30 [-0.92, +0.26] against the same blocks with bf16
+// operands. One GPU and 128 channels: what was measured. --no-fp8 keeps its bytes. Off; build.sh
+// --define=LF_TRIB8_HOPPER=1 turns it on (with LF_CONF_VIA_HOST=1 for the higher line of several samples).
+#ifndef LF_TRIB8_HOPPER
+#define LF_TRIB8_HOPPER 0
+#endif
+inline bool trib8Hopper(int C) {
+  return LF_TRIB8_HOPPER && C == 128 && mg::WORLD == 1 && fp8TriHopper();
+}
 inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                                  bool divideByLength, int np) {
-  if (fp8Tensor()) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
+  if (fp8Tensor() || trib8Hopper(C)) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
   using B16 = __nv_bfloat16;
   const size_t cs = (size_t)np * np;
   const int K = live::planes(pre, C);
