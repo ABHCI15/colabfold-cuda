@@ -16,6 +16,54 @@ struct Packed {
   const half* wSrc = nullptr;
   int K = 0, N = 0;
 };
+#if LF_MPFA12_SM12
+struct PackedGiNv4 {
+  uint8_t* w4 = nullptr;
+  uint32_t* sfW4 = nullptr;
+  float* dScale = nullptr;
+  unsigned* amax = nullptr;
+  CUtensorMap tmW4{};
+  const half* wSrc = nullptr;
+};
+inline const PackedGiNv4* packedWeightsGiNv4(const std::string& key, const half* W, unsigned* ovf) {
+  auto freeE = [](PackedGiNv4& v) {
+    if (v.w4) CK(lfFree(v.w4));
+    if (v.sfW4) CK(lfFree(v.sfW4));
+    if (v.dScale) CK(lfFree(v.dScale));
+    if (v.amax) CK(lfFree(v.amax));
+    v = {};
+  };
+  static LF_TLS std::map<std::string, PackedGiNv4> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([freeE] {
+      for (auto& [k, v] : cache) freeE(v);
+      cache.clear();
+    });
+    hooked = true;
+  }
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.wSrc == W) return &it->second;
+  if (capturingNow()) return nullptr;
+  if (!nv4GiReady(STREAM)) return nullptr;
+  if (it != cache.end()) {
+    freeE(it->second);
+    cache.erase(it);
+  }
+  PackedGiNv4 e; e.wSrc = W;
+  CK(keptMalloc(&e.w4, 2048u * 256u));
+  CK(keptMalloc(&e.sfW4, 16u * 8u * 128u * sizeof(uint32_t)));
+  CK(keptMalloc(&e.dScale, 4u * sizeof(float)));
+  CK(keptMalloc(&e.amax, 4u * sizeof(unsigned)));
+  const bool ok = packWeightsNv4(W, e.w4, e.sfW4, e.dScale, e.amax, ovf, STREAM) &&
+                  encodeWeightMapNv4(&e.tmW4, e.w4);
+  if (!ok) {
+    freeE(e);
+    return nullptr;
+  }
+  return &(cache[key] = e);
+}
+#endif
 
 inline bool supportedK(int K) {
   return K == 256 || K == 320 || K == 384 || K == 448 || K == 512;
@@ -269,7 +317,7 @@ inline bool runGridOutTrChunk(const std::string& pre, const P16* g16, const half
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
   if (C < LF_MXFP8_GRID_MIN_C || C <= 0 || (C % 64) != 0 || !supportedK(Wd)) return false;
-  if (!g16 || !Wout || !pairRaw || n <= 0 || rows == 0 || rows >= (size_t)n) return false;
+  if (!g16 || !Wout || !pairRaw || n <= 0 || rows == 0 || rows > (size_t)n) return false;
   if (prs < 16384 || prs > (size_t)INT32_MAX || !fitsSmem(SMEM)) return false;
   if (lenW(pre + ".outputProjection") != (size_t)Wd * (size_t)C) return false;
   if ((((uintptr_t)g16 | (uintptr_t)pairRaw) & 15u) != 0) return false;
@@ -421,6 +469,84 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   const bool ok = launchGridInPairBias(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                        pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                        x8, sfX, n, N, Wd, rChunk, ovf, STREAM);
+  if (ok) fl90::PV_HACC_USED = true;
+  return ok;
+}
+#endif
+
+#if LF_MPFA12_SM12
+inline int mpfaRChunkFor(int n, int nPad, int C, int Wd) {
+  const int N = 4 * Wd;
+  const size_t prsPad = (size_t)n * (size_t)nPad;
+  int rChunk = chunkRows(prsPad, C, N, false);
+  const int maxMpfaCap = 65536;
+  if (prsPad > (size_t)rChunk && prsPad <= (size_t)maxMpfaCap * 8) {
+    const size_t nChunks = (prsPad + (size_t)maxMpfaCap - 1) / (size_t)maxMpfaCap;
+    const size_t balanced = (((prsPad + nChunks - 1) / nChunks) + 127) & ~size_t(127);
+    if (balanced <= (size_t)maxMpfaCap) rChunk = (int)balanced;
+  }
+  return (rChunk & ~127) > 0 ? (rChunk & ~127) : 128;
+}
+inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
+                              const float* lnScale, const float* lnOffset,
+                              const half* Wqkvg, const float* gateBias,
+                              mpfa12::Buffers b, size_t r0, int C, int Wd, bool tr,
+                              const half* Wb = nullptr, half* biasOut = nullptr,
+                              int biasStride = 0, bool biasSwap = false, float biasScale = 1.f,
+                              const uint8_t* preX8 = nullptr, const uint16_t* preSfX8 = nullptr,
+                              const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr) {
+  if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || ccOf() != 120 || C != 512 || Wd != 512) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
+  if (!pair || !lnScale || !lnOffset || !Wqkvg) return false;
+  if ((((uintptr_t)pair) & 15u) != 0 || (((uintptr_t)lnScale | (uintptr_t)lnOffset) & 7u) != 0) return false;
+  if (gateBias && (((uintptr_t)gateBias) & 7u) != 0) return false;
+  unsigned* ovf = nullptr;
+  if (!ensureReady(ovf)) return false;
+  if (!capturingNow() && !mpfa12::producerReady(STREAM)) return false;
+  const Packed* p = packedWeights(pre + ".mx8gi12", Wqkvg, C, 4 * Wd, ovf);
+  if (!p) return false;
+#if LF_MXFP8_GRID_BIAS_SM12
+  if (Wb && biasOut) {
+    const PackedBias* pb = packedBiasWeights(pre + ".mx8gb12", Wb, C, b.heads, ovf);
+    if (!pb) return false;
+    b.biasWbT = pb->wbT; b.biasOut = biasOut; b.biasStride = biasStride;
+    b.biasSwap = biasSwap; b.biasScale = biasScale;
+  }
+#endif
+  const int N = 4 * Wd;
+  const size_t prsPad = b.rows * (size_t)b.nPad;
+  int rChunk = chunkRows(prsPad, C, N, false);
+  const int maxMpfaCap = 65536;
+  if (prsPad > (size_t)rChunk && prsPad <= (size_t)maxMpfaCap * 8) {
+    const size_t nChunks = (prsPad + (size_t)maxMpfaCap - 1) / (size_t)maxMpfaCap;
+    const size_t balanced = (((prsPad + nChunks - 1) / nChunks) + 127) & ~size_t(127);
+    if (balanced <= (size_t)maxMpfaCap) rChunk = (int)balanced;
+  }
+  const int allocPad = (rChunk + 127) & ~127;
+  uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
+  uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
+  if ((((uintptr_t)x8) & 15u) != 0) return false;
+  int nv4Mask = 0xF;
+  const PackedGiNv4* pn = nullptr;
+  uint8_t* x4 = nullptr; uint32_t* sfX4 = nullptr; float* invAX4 = nullptr;
+  if (b.heads == 8 && b.useFp4 && b.useRht && N == 2048) {
+    pn = packedWeightsGiNv4(pre + ".mx8gi12.nv4", Wqkvg, ovf);
+    if (pn) {
+      x4 = scratch<uint8_t>("grid.nv4x", (size_t)allocPad * 256u);
+      sfX4 = scratch<uint32_t>("grid.nv4sfx", 8u * (size_t)allocPad);
+      invAX4 = scratch<float>("grid.nv4invax", (size_t)allocPad);
+      if (!x4 || !sfX4 || !invAX4 || (((uintptr_t)x4) & 15u) != 0) { pn = nullptr; nv4Mask = 0; }
+    } else {
+      nv4Mask = 0;
+    }
+  } else {
+    nv4Mask = 0;
+  }
+  const bool ok = mpfa12::launchGridInPairMpfa(tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                               b, x8, sfX, r0, rChunk, ovf, STREAM, preX8, preSfX8,
+                                               pn ? &pn->tmW4 : nullptr, pn ? pn->sfW4 : nullptr,
+                                               pn ? pn->dScale : nullptr, x4, sfX4, invAX4,
+                                               nv4Mask, preSfX4, preInvAX4);
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
 }

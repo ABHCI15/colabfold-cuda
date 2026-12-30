@@ -960,6 +960,10 @@ static int foldMain(int argc, char** argv) {
                                  (ccOf() == 80 && m == "boltz2" && int8Asked());
 #endif
     atom80::boltzW10Ready();
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+    mpfa12::MODEL_ON = (m == "intellifold2");
+    if (!proc().f32 && mpfa12::MODEL_ON && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) (void)fl90::pvOvfDev();
+#endif
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
