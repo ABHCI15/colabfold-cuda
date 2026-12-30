@@ -60,7 +60,7 @@ void replay(const Params& p, Buffer& output, int wg, int h, int warpIndex, int g
   // the dependent shuffle. Only the final pass can write output.
   for (size_t pass = 0; pass <= operands.size(); ++pass) {
     for (int laneIndex = 0; laneIndex < 4; ++laneIndex) {
-      const int tid = 32 * warpIndex + 4 * group + laneIndex, lane = tid & 31;
+      const int tid = 128 * wg + 32 * warpIndex + 4 * group + laneIndex, lane = tid & 31;
 #include "output_lanes.inc"
       uint32_t r[4];
       for (int et = 0; et < 4; ++et)
