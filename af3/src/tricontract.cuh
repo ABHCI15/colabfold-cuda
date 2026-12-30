@@ -214,6 +214,25 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
   if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m >= 304 && m <= 576) return {18, 0, false};
   return {0, 0, false};
 }
+// 80-SM consumer Ada (sm_89, timed on stock RTX 4080 SUPER, fmla32=1, CUDA 12.8.1; extends #576's small-Ada selector):
+// Strictly scoped to measured gemm16Sms()==80, BF16 inputs/output (CUDA_R_16BF), C=128, !fp8Tensor(), !proc().f32,
+// and lfmath::allowApprox() (tile-order change is non-byte-exact at 304/400/1000/1089).
+// Default OFF (--define=LF_BF16_TRI_SM89_MID=1 enables).
+#ifndef LF_BF16_TRI_SM89_MID
+#define LF_BF16_TRI_SM89_MID 0
+#endif
+inline Bf16Sm89Pick bf16TileSm89Mid(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, int batch,
+                                    cudaDataType abd, cudaDataType cd) {
+  (void)ta; (void)tb;
+  if (!LF_BF16_TRI_SM89_MID || !lfmath::allowApprox() || proc().f32 || fp8Tensor() ||
+      abd != CUDA_R_16BF || cd != CUDA_R_16BF || m != n || n != k || (m & 15) != 0 || batch != 128 ||
+      ccOf() != 89 || gemm16Sms() != 80)
+    return {0, 0, false};
+  if (m >= 304 && m <= 464) return {15, 0, false};
+  if (m >= 528 && m <= 688 && ((m - 1) & 127) < 64) return {18, 0, false};
+  if ((m >= 1008 && m <= 1168 && ((m - 1) & 127) >= 64) || m == 1408) return {20, 0, false};
+  return {0, 0, false};
+}
 // Ampere sm_86 (<=72 SMs, e.g. RTX A4000 48 SMs): cuBLAS default batched pick stays on 64x128 (tile 17)
 // across np=512..1408, losing 1.10-1.44x vs zero-workspace cuBLASLt tiles 20 (128x128) and 24 (256x128).
 // An RTX 3090 (82 SMs) too, with the same table: OpenBind-0 --no-fp8 --approx, 1,000 tokens, 12 mirrored pairs,
@@ -297,7 +316,8 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
                       cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k, batch);
-  const Bf16Sm89Pick pick = s89.tile ? s89 : bf16TileSm86(ta, tb, m, nn, k);
+  const Bf16Sm89Pick m89 = s89.tile ? s89 : bf16TileSm89Mid(ta, tb, m, nn, k, batch, abd, cd);
+  const Bf16Sm89Pick pick = m89.tile ? m89 : bf16TileSm86(ta, tb, m, nn, k);
   const int tile = pick.tile ? pick.tile : bf16Tile(m, nn, k, lda == ldb && ldb == ldc ? lda : 0, batch, ta == CUBLAS_OP_N);
   if (tile || (double)m * nn * k >= oneChannelFrom()) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
@@ -965,7 +985,9 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   }
 #endif
   const float zero = 0.f;
-  if (bf16TileBig(!outgoing, np, C) || (bf16Tile(np, np, np, np, C) && tri16At(np))) {
+  if (bf16TileBig(!outgoing, np, C) || (bf16Tile(np, np, np, np, C) && tri16At(np)) ||
+      (LF_BF16_TRI_SM89_MID && np >= 304 && np <= 352 &&
+       bf16TileSm89Mid(outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, np, np, np, C, abd, cd).tile)) {
     if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C, abd, cd);
     else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
     return;
