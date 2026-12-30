@@ -98,5 +98,23 @@ int main() {
             "zero-axis gradients must be exact 0.0");
   }
   std::printf("PASS px::loss overflow-free zero-axis gradients\n");
+
+  // 3. px::paeLoss() extreme finite frame coords overflowing Of3FrameBasis::make to NaN
+  {
+    px::Frames F;
+    F.has = {1, 0};
+    F.f = {{0, 1, 2}, {-1, -1, -1}};
+    F.centre = {1, 3};
+    const std::vector<double> x = {1e308, 0.0, 0.0,  -1e308, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 100.0};
+    const std::vector<double> xt = {1.0, 0.0, 0.0,   0.0, 0.0, 0.0,     0.0, 1.0, 0.0,  0.0, 0.0, 0.0};
+    const std::vector<double> gm = {1.0, 1.0, 1.0, 1.0};
+    const int K = 64;
+    const std::vector<double> logits(2 * 2 * K, 0.0);
+    std::vector<double> g(2 * 2 * K, 0.0);
+    const double loss = px::paeLoss(F, 2, x, xt, gm, logits.data(), K, 1.0, g.data());
+    require(loss == 0.0, "overflowed NaN frame basis must be excluded rather than mapped to bin 0");
+    for (double gv : g) require(gv == 0.0, "excluded NaN frame must emit zero gradient");
+  }
+  std::printf("PASS px::paeLoss extreme finite frame basis guard\n");
   return 0;
 }
