@@ -4034,6 +4034,18 @@ inline float diffLow16ModelLevel(const std::string& m) {
   if (m == "rosettafold3") return (on & 16) ? 0.1f : 0.f;
   return (on & 32) ? 4.f : 0.f;
 }
+// Default per-model low-noise 16-bit threshold when LF_DIFF_LOW16_LEVEL < 0.
+// Hopper uses per-model levels across models; Ampere opt-in RosettaFold3 INT8
+// (#597, LF_DIFF_I8_RF3 / LF_DIFF_I8_RF3_HYB) enables RosettaFold3's 0.1 A
+// floor so low-noise steps finish in 16 bits without altering any other model.
+inline float diffLow16AutoLevel(const std::string& m, int cc, bool bf16Ok = true) {
+  if (LF_DIFF_LOW16_LEVEL >= 0) return 0.f;
+  if (cc == 90) return diffLow16ModelLevel(m);
+  if (LF_DIFF_I8_SM80 && (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) &&
+      bf16Ok && cc >= 80 && cc < 89 && m == "rosettafold3")
+    return diffLow16ModelLevel(m);
+  return 0.f;
+}
 #ifndef LF_DIFF_LOW16_PREP_ONLY
 #define LF_DIFF_LOW16_PREP_ONLY 0
 #endif
