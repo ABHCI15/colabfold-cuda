@@ -352,6 +352,23 @@ with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
                "--truth", str(truth), "--ost", str(ost_dir)]
         return run, cmd, env
 
+    def test_incomplete_ranking_table_cannot_change_the_top_sample(self):
+        header = "seed,sample,ranking_score\n"
+        first = header + "42,0,0.1\n"
+        for text in ("", header, "seed,sample\n42,0\n", first + "42,1", first + "42,1,",
+                     first + "42,1,   ", first + "42,,0.9", first + "   ,1,0.9"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                run, cmd, env = self._build_single_sample_layout(Path(td), seeds="42")
+                pred = run / "pred" / "T1"
+                for i in (0, 1):
+                    (pred / f"T1_sample{i}.cif").write_text("V1")
+                (pred / "T1_ranking_scores.csv").write_text(text)
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("T1_ranking_scores.csv", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual((run / "eval" / "lookup.txt").read_text().strip(), "scoring in progress")
+
     def test_single_sample_seed_normalization(self):
         cases = [
             ("42", "42"),
