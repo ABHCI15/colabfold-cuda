@@ -4,6 +4,7 @@
 #pragma once
 #include "q16bytes.h"
 #include "sparsegrid80.h"
+#include "sparsegrid80_d64.cuh"
 #include "tribg16.h"
 #include "grid_chunks.h"
 #if LF_O16_BYTES == 2
@@ -6044,6 +6045,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     spWideFixed = sparsegrid80::fixedBytesWide(n, heads);
   }
 #endif
+#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
+  const bool spD64 = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
+                     (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
+                     MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
+                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                     sparsegrid80_d64::eligible(ccOf(), n, heads, D, n, pre.c_str());
+  if (spD64) {
+    spWidePerRow = sparsegrid80_d64::bytesPerRow(n, heads);
+    perRow += spWidePerRow;
+    spWideFixed = sparsegrid80_d64::fixedBytes(n, heads);
+  }
+#endif
   // (a tail chunk below minDirectRows falls back from flashGrid2RDirect to grid.out16 while the prior chunk's larger
   // qkvg/gathered buffers stay in scratch; reserve that worst-case tail out16 buffer up front)
   const size_t tailOutReserve = (LF_GRID_DIRECT && directOut && minDirectRows > 1)
@@ -6099,6 +6112,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     }
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
     if (spWide && R < (size_t)n && R > (size_t)sparsegrid80::WIDE_RB) R -= R % sparsegrid80::WIDE_RB;
+#endif
+#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
+    if (spD64 && R < (size_t)n && R > (size_t)sparsegrid80_d64::D64_RB) R -= R % sparsegrid80_d64::D64_RB;
 #endif
 #if LF_FLASH64_V8T_LONG
     // Only the whole pair takes the packed D=64 route. Keep the original row budget for chunks,
@@ -6716,6 +6732,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
+#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
+        if (!directDone && spD64 && !m && (R >= (size_t)n || R % sparsegrid80_d64::D64_RB == 0) &&
+            (r0 % sparsegrid80_d64::D64_RB == 0) && (rows % sparsegrid80_d64::D64_RB == 0 || r0 + rows == (size_t)ghi) &&
+            sparsegrid80_d64::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80_d64::metaBytes(n, rows, heads));
+          if (sparsegrid80_d64::launch<P16>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut,
+                                            spMeta, fl90::pvOvfDev(), STREAM)) {
+            fl90::PV_HACC_USED = true;
+            CK(cudaGetLastError());
+            directDone = true;
+          }
+        }
+#endif
         if (!directDone) {
 #if LF_SEER_SM89 && LF_SEER_SM89_WIDE && defined(LF_AF3_MAIN_TU)
           seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
@@ -6843,6 +6872,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
     if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
+#if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
+    if (spD64) releaseScratchStream({ "grid.sp.meta" });
+#endif
   }
 #endif
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
