@@ -507,27 +507,27 @@ struct State {
 inline State& st() { static LF_TLS State s; return s; }
 
 inline cublasStatus_t runGemmStatus(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
-                                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
+                                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt, float beta = 0.f) {
   auto& s = st();
   if (!s.ready() || !sA || !sB) return CUBLAS_STATUS_NOT_SUPPORTED;
   State::Plan* pl = s.getPlan(m, n, kp, batch, dt, sA, sB);
   if (!pl) return CUBLAS_STATUS_NOT_SUPPORTED;
-  const float one = 1.f, zero = 0.f;
+  const float one = 1.f;
   cublasStatus_t stA = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sA, sizeof(sA));
   if (stA != CUBLAS_STATUS_SUCCESS) return stA;
   cublasStatus_t stB = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sB, sizeof(sB));
   if (stB != CUBLAS_STATUS_SUCCESS) return stB;
-  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &zero, C, pl->lc, C, pl->lc,
+  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &beta, C, pl->lc, C, pl->lc,
                         &pl->algo, nullptr, 0, STREAM);
 }
 
 inline bool runGemm(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
-                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
-  return runGemmStatus(m, n, kp, batch, A, sA, B, sB, C, dt) == CUBLAS_STATUS_SUCCESS;
+                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt, float beta = 0.f) {
+  return runGemmStatus(m, n, kp, batch, A, sA, B, sB, C, dt, beta) == CUBLAS_STATUS_SUCCESS;
 }
 
 inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH, void* Y,
-                          size_t rows, int in, int out, cudaDataType dtOut) {
+                          size_t rows, int in, int out, cudaDataType dtOut, float beta = 0.f) {
   if (EXACT || skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return false;
   if ((((uintptr_t)wH | (uintptr_t)Y) & 15u) != 0 || !xQ || !xSc) return false;
   if ((double)out * (double)rows * (double)in < 1.0e9) return false;
@@ -535,7 +535,7 @@ inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH,
   if (!st().ready() || !st().ensurePlan(out, n, in, 1, dtOut)) return false;
   const State::WPack* wp = st().getWeight(wH, out, in);
   if (!wp) return false;
-  return runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut);
+  return runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut, beta);
 }
 
 inline bool gemmHalf(const half* X, const half* wH, void* Y, size_t rows, int in, int out,
