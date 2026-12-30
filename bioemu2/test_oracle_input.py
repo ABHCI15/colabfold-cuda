@@ -56,8 +56,101 @@ class OracleInputTests(unittest.TestCase):
 
             self.assertEqual(open(bin_path, "rb").read(), orig_bin)
             self.assertEqual(open(idx_path).read(), orig_idx)
-            self.assertFalse(os.path.exists(os.path.join(out_dir, "model.bin.tmp")))
-            self.assertFalse(os.path.exists(os.path.join(out_dir, "model.idx.tmp")))
+            self.assertEqual(sorted(os.listdir(out_dir)), ["model.bin", "model.idx"])
+
+    def test_js_float_of_preserves_intentional_nan_string_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = os.path.join(tmp, "out")
+            dump_path = os.path.join(tmp, "dump.json")
+            with open(dump_path, "w", encoding="utf-8") as f:
+                json.dump({"stages": {"seq": "1a 2", "sigma": 0.5}}, f)
+
+            with mock.patch.object(sys, "argv", ["oracle_input.py", dump_path, out_dir]):
+                oracle_input.main()
+
+            with open(os.path.join(out_dir, "model.idx"), encoding="utf-8") as f:
+                idx_lines = f.read().splitlines()
+            self.assertEqual(idx_lines, ["t o/seq 0 4", "m o/sigma 0.5"])
+            with open(os.path.join(out_dir, "model.bin"), "rb") as f:
+                vals = struct.unpack("<4f", f.read())
+            self.assertEqual(vals[0], 1.0)
+            self.assertNotEqual(vals[1], vals[1])  # intentional NaN from js_float_of('a')
+            self.assertEqual(vals[2], 0.0)
+            self.assertEqual(vals[3], 2.0)
+
+    def _write_valid_dump(self, tmp):
+        dump_path = os.path.join(tmp, "dump.json")
+        with open(dump_path, "w", encoding="utf-8") as f:
+            json.dump({"stages": {"new_stage": [1.5, 2.5, 3.5], "sigma": 2.0}}, f)
+        return dump_path
+
+    def test_second_replace_failure_restores_existing_pair_cleanly(self):
+        for exc_type, after_rename in ((OSError, False), (KeyboardInterrupt, False), (KeyboardInterrupt, True)):
+            with self.subTest(exc=exc_type.__name__, after_rename=after_rename):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = os.path.join(tmp, "out")
+                    os.makedirs(out_dir)
+                    bin_path = os.path.join(out_dir, "model.bin")
+                    idx_path = os.path.join(out_dir, "model.idx")
+                    orig_bin = struct.pack("<2f", 42.0, 99.0)
+                    orig_idx = "t o/prev 0 2\n"
+                    with open(bin_path, "wb") as f:
+                        f.write(orig_bin)
+                    with open(idx_path, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(orig_idx)
+                    dump_path = self._write_valid_dump(tmp)
+
+                    real_replace = os.replace
+                    tripped = False
+
+                    def fail_idx_publish(src, dst):
+                        nonlocal tripped
+                        if not tripped and os.path.abspath(os.fspath(dst)) == os.path.abspath(idx_path):
+                            tripped = True
+                            if after_rename:
+                                real_replace(src, dst)
+                            raise exc_type("simulated model.idx replace failure")
+                        return real_replace(src, dst)
+
+                    with mock.patch.object(sys, "argv", ["oracle_input.py", dump_path, out_dir]):
+                        with mock.patch.object(os, "replace", side_effect=fail_idx_publish):
+                            with self.assertRaises(exc_type):
+                                oracle_input.main()
+
+                    self.assertTrue(tripped)
+                    with open(bin_path, "rb") as f:
+                        self.assertEqual(f.read(), orig_bin)
+                    with open(idx_path, encoding="utf-8") as f:
+                        self.assertEqual(f.read(), orig_idx)
+                    self.assertEqual(sorted(os.listdir(out_dir)), ["model.bin", "model.idx"])
+
+    def test_second_replace_failure_cleans_up_fresh_directory(self):
+        for exc_type, after_rename in ((OSError, False), (KeyboardInterrupt, True)):
+            with self.subTest(exc=exc_type.__name__, after_rename=after_rename):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = os.path.join(tmp, "fresh")
+                    idx_path = os.path.join(out_dir, "model.idx")
+                    dump_path = self._write_valid_dump(tmp)
+
+                    real_replace = os.replace
+                    tripped = False
+
+                    def fail_idx_publish(src, dst):
+                        nonlocal tripped
+                        if not tripped and os.path.abspath(os.fspath(dst)) == os.path.abspath(idx_path):
+                            tripped = True
+                            if after_rename:
+                                real_replace(src, dst)
+                            raise exc_type("simulated model.idx replace failure")
+                        return real_replace(src, dst)
+
+                    with mock.patch.object(sys, "argv", ["oracle_input.py", dump_path, out_dir]):
+                        with mock.patch.object(os, "replace", side_effect=fail_idx_publish):
+                            with self.assertRaises(exc_type):
+                                oracle_input.main()
+
+                    self.assertTrue(tripped)
+                    self.assertEqual(os.listdir(out_dir), [])
 
 
 if __name__ == "__main__":

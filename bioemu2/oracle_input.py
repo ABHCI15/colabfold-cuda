@@ -12,7 +12,10 @@ import base64
 import json
 import math
 import os
+from pathlib import Path
+import shutil
 import sys
+import tempfile
 
 
 def js_number(v):
@@ -59,14 +62,14 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("usage: oracle_input.py <dump.json> <out dir>")
     dump_path, out = sys.argv[1:]
-    with open(dump_path) as f:
+    with open(dump_path, encoding="utf-8") as f:
         stages = json.load(f)["stages"]
-    os.makedirs(out, exist_ok=True)
-    lines, offset = [], 0
-    bin_tmp = os.path.join(out, "model.bin.tmp")
-    idx_tmp = os.path.join(out, "model.idx.tmp")
-    try:
-        with open(bin_tmp, "wb") as fd:
+    out_path = Path(out)
+    out_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path) as tmp:
+        stage = Path(tmp)
+        lines, offset = [], 0
+        with (stage / "model.bin").open("wb") as fd:
             for key, value in stages.items():
                 if key.startswith(("feats.", "smiles.")) or key == "atom_keys":
                     continue
@@ -88,15 +91,34 @@ def main():
                     data.byteswap()
                 fd.write(data.tobytes())
                 offset += len(data)
-        with open(idx_tmp, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(bin_tmp, os.path.join(out, "model.bin"))
-        os.replace(idx_tmp, os.path.join(out, "model.idx"))
-    except BaseException:
-        for tmp_path in (bin_tmp, idx_tmp):
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        raise
+        (stage / "model.idx").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+        undo = []
+
+        def move(src, dest):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src, dest))
+            os.replace(src, dest)
+
+        index, data_path = out_path / "model.idx", out_path / "model.bin"
+        # Only new files belong in the automatically cleaned staging directory.
+        previous = Path(tempfile.mkdtemp(prefix=".oracle-backup-", dir=out_path))
+        try:
+            for dest in (index, data_path):
+                if dest.is_file():
+                    move(dest, previous / dest.name)
+            move(stage / "model.bin", data_path)
+            move(stage / "model.idx", index)
+        except BaseException:
+            try:
+                for src, dest in reversed(undo):
+                    if not src.exists():
+                        os.replace(dest, src)
+            except OSError as error:
+                raise OSError(f"oracle rollback failed. Remaining backups are in {previous}") from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
     print(f"{len(lines)} oracle entries -> {out}")
 
 
