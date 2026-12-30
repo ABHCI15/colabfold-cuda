@@ -107,6 +107,42 @@ ComplexCase makeComplex(int nProt, int nRna, double spacing, uint32_t seed) {
   return c;
 }
 
+// plddtLoss as it stood before any grid (87a8f991, as grad/boltz2loss_perf_parity_test.cpp carries it): every
+// representative atom against the whole R set, 30 A for a nucleotide and 15 A otherwise. The digest below is printed,
+// not compared, so this is what holds the grids and the SoA filter to "bit-exact".
+template <class R> double referencePlddtLoss(const b2::Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                             const std::vector<double>& gm, const R* logits, int K, size_t stride,
+                                             double scale, double* g, int* neighbours30) {
+  const of3::Layout& L = *B.L;
+  const int n = B.n;
+  std::vector<std::pair<int, bool>> rset;
+  for (int t = 0; t < n; ++t) if (B.polymer[t] && B.center[t] >= 0 && gm[B.center[t]] > 0) rset.push_back({B.center[t], L.nucleotide(t)});
+  std::vector<int> bin(n, -1);
+  double cnt = 0;
+  for (int t = 0; t < n; ++t) {
+    const int l = B.rep[t];
+    if (l < 0 || !(gm[l] > 0)) continue;
+    double s = 0, c = 0;
+    for (auto [m, nuc] : rset) {
+      if (m == l) continue;
+      const double dg = b2::dist(xt, l, m);
+      if (!(dg < (nuc ? 30 : 15))) continue;
+      if (nuc && dg >= 15) ++*neighbours30;     // (a pair only the nucleotide cutoff keeps)
+      const double d = std::fabs(dg - b2::dist(x, l, m));
+      s += 0.25 * ((d < 0.5) + (d < 1) + (d < 2) + (d < 4)); c += 1;
+    }
+    if (c == 0) continue;
+    const float norm = 1.0f / (1e-10f + (float)c), lddt = norm * (1e-10f + (float)s);
+    bin[t] = std::min(K - 1, (int)std::floor(lddt * (float)K));
+    cnt += 1;
+  }
+  const double den = 1e-7 + cnt;
+  double sum = 0;
+  for (int t = 0; t < n; ++t)
+    if (bin[t] >= 0) sum += of3::crossEntropy(logits + t * stride, K, bin[t], scale / den, g ? g + t * stride : nullptr);
+  return sum / den;
+}
+
 }  // namespace
 
 int main() {
@@ -126,6 +162,7 @@ int main() {
   };
 
   uint64_t digest = 14695981039346656037ULL;
+  int failures = 0, checks = 0;
   double plddt3072Ms = 0.0, plddtMixMs = 0.0, plddtCompactMs = 0.0;
   for (int ci = 0; ci < 4; ++ci) {
     ComplexCase c = makeComplex(configs[ci].prot, configs[ci].rna, configs[ci].spacing, 1001u + (uint32_t)ci);
@@ -134,6 +171,35 @@ int main() {
     const double lp = b2::plddtLoss(c.B, c.x, c.xt, c.gm, c.plddtLogits.data(), 50, stride, 1.0, gPlddt.data());
     fnvMix(digest, &lp, sizeof(lp));
     fnvMix(digest, gPlddt.data(), gPlddt.size() * sizeof(double));
+
+    // The loss and every gradient entry, bit for bit against the reference.
+    {
+      std::vector<double> gRef(c.plddtLogits.size(), 0.0);
+      int neighbours30 = 0;
+      const double lpRef = referencePlddtLoss(c.B, c.x, c.xt, c.gm, c.plddtLogits.data(), 50, stride, 1.0, gRef.data(), &neighbours30);
+      ++checks;
+      if (std::memcmp(&lp, &lpRef, sizeof(lp)) != 0) {
+        ++failures;
+        std::fprintf(stderr, "FAIL config %d: plddtLoss %.17g, reference %.17g\n", ci, lp, lpRef);
+      }
+      size_t differing = 0, first = 0;
+      for (size_t i = 0; i < gRef.size(); ++i)
+        if (std::memcmp(&gPlddt[i], &gRef[i], sizeof(double)) != 0 && !differing++) first = i;
+      ++checks;
+      if (differing) {
+        ++failures;
+        std::fprintf(stderr, "FAIL config %d: %zu of %zu gradient entries differ from the reference, the first at %zu (%.17g, reference %.17g)\n",
+                     ci, differing, gRef.size(), first, gPlddt[first], gRef[first]);
+      }
+      // A fixture with no loss, or with no pair between 15 and 30 A of a nucleotide, would hold nothing to the
+      // nucleotide cutoff: the reference and a 15 A scan would agree on it.
+      ++checks;
+      if (!(lpRef > 0) || neighbours30 == 0) {
+        ++failures;
+        std::fprintf(stderr, "FAIL config %d: the fixture does not exercise the nucleotide cutoff (loss %.17g, %d pairs in 15-30 A)\n",
+                     ci, lpRef, neighbours30);
+      }
+    }
 
     if (ci == 3 || ci == 2) {
       b2::DiffusionWeights W;
@@ -164,6 +230,11 @@ int main() {
 
   std::printf("DIGEST=0x%016llx RNA3072_MS=%.3f MIX3072_MS=%.3f COMPACT512_MS=%.3f\n",
               (unsigned long long)digest, plddt3072Ms, plddtMixMs, plddtCompactMs);
+  std::printf("%d checks, %d failed\n", checks, failures);
+  if (failures) {
+    std::printf("FAIL boltz2loss_nucr_grid_perf_parity_test\n");
+    return 1;
+  }
   std::printf("PASS boltz2loss_nucr_grid_perf_parity_test\n");
   return 0;
 }

@@ -74,7 +74,58 @@ def test_small_defaults_driver_wiring():
     assert '"meta/lmDropout"' in walk_src, f"{WALK_H} must override meta/lmDropout to 0"
 
 
+def test_small_walk_metadata():
+    """Point 1 of the header, on the walk itself: the wiring test above only finds the key's name in the source."""
+    cpp = f'''
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+#include "walks.inc"
+#include "{WALK_H}"
+
+int main() {{
+  for (bool lm600m : {{true, false}}) {{
+    const long long width = lm600m ? 1152 : 960, states = lm600m ? 37 : 31;
+    const std::map<std::string, std::vector<long long>> shapes = {{
+      {{"lm/combine", {{states}}}},
+      {{"lm/lm_norm.scale", {{width}}}},
+      {{"lm/lm_norm.offset", {{width}}}},
+      {{"lm/lm_projection.weights", {{width, 256}}}},
+      {{"diffuser/distogram_head/half_logits/weights", {{256, 128}}}},
+      {{"diffuser/distogram_head/half_logits/bias", {{128}}}},
+      {{"diffuser/confidence_head/~_boltz2_reembed/distogram_feat_project/weights", {{128, 256}}}},
+      {{"diffuser/confidence_head/distogram_boundaries", {{127}}}},
+    }};
+    std::cout << "=== " << (lm600m ? "lm600m" : "lm300m") << "\\n";
+    for (const auto& line : walk_esmfold2_small(shapes, lm600m)) std::cout << line << "\\n";
+  }}
+  return 0;
+}}
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        src, exe = Path(tmp) / "walk.cc", Path(tmp) / "walk"
+        src.write_text(cpp)
+        subprocess.run(["c++", "-std=c++17", "-I", str(INC_DIR), str(src), "-o", str(exe)], check=True)
+        dump = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    walks = {}
+    for line in dump.splitlines():
+        if line.startswith("=== "):
+            walks[line[4:]] = meta = {}
+        elif line.startswith("m meta/"):
+            _, key, value = line.split()
+            # A key emitted twice would leave the answer to whichever line the loader reads last.
+            assert key not in meta, f"{WALK_H} emits {key} twice"
+            meta[key] = float(value)
+    assert sorted(walks) == ["lm300m", "lm600m"], sorted(walks)
+    expected = {"meta/lmDropout": 0.0, "meta/loops": 3.0, "meta/msaFeatures": 0.0, "meta/samplerSteps": 15.0}
+    for model, meta in walks.items():
+        for key, value in expected.items():
+            assert meta.get(key) == value, f"{WALK_H} ({model}): expected {key} == {value:g}, got {meta.get(key)}"
+
+
 if __name__ == "__main__":
     test_small_defaults_driver_wiring()
     test_small_defaults_helpers()
+    test_small_walk_metadata()
     print(f"OK: {DRIVER.relative_to(ROOT.parent)}")
