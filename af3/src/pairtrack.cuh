@@ -4304,6 +4304,9 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_CHAIN_F8_HI_SM12
 #define LF_GRID_CHAIN_F8_HI_SM12 1
 #endif
+#ifndef LF_GRID_REUSE_TG8_SM89
+#define LF_GRID_REUSE_TG8_SM89 0
+#endif
 #if LF_GRID_QG_PACK
 inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
 #endif
@@ -4468,6 +4471,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
                    , glu90::ColumnTransition* column = nullptr
 #endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                   , bool haveTgG8 = false
+#endif
                    ) {
 #if LF_FL_SP_PASSES && LF_FL_SP_SEER && defined(LF_AF3_MAIN_TU)
   // A later chunk must never borrow a bias summary from another grid.
@@ -4617,7 +4623,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
       const bool lean = shortPair(pairs, C) || mg::splitting(pair);
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+      const bool reuseTg8 = haveTgG8 && tr && f8 && !fusedGin && !lean &&
+                            !SCRATCH_NS && !mg::splitting(pair) &&
+                            C == 128 && Wd == 128 && wantQgPack && kv8CanHalf;
+      const char* qkvgScratch = reuseTg8 ? "tg.qkvg" : (haveTgQkvg && !f8 && !lean ? "tg.qkvg" : "grid.qkvg");
+      const char* kv8Scratch = reuseTg8 ? "tg.kv8" : "grid.kv8";
+#else
       const char* qkvgScratch = haveTgQkvg && !f8 && !lean ? "tg.qkvg" : "grid.qkvg";
+#endif
       const bool g128I8 = !fusedGin && !f8 && !lean && grid128_80::prepare(pre, heads, pairs, tr);
       std::string qkvg = g128I8 ? std::string() : qkvgWeight(pre, C, Wd, true);
       std::string wb = g128I8 ? std::string() : paddedColumns(pre + ".pairBiasProjection", C, heads, 16);
@@ -4701,8 +4715,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
       // launch split and redundant pair reads/LN across extra chunks (bit-identical on bf16 pair; --define=LF_GRID_CHAIN_F8=0 disables).
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+      if (gridChainF8(n) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
+          C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
+#else
       if (gridChainF8(n) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
+#endif
         const size_t nk = ((size_t)n + 63) / 64 * 64;
 #if LF_GRID_QG_PACK
         const size_t bytes = (size_t)n * n * ((qStrideAlloc + (size_t)Wd) * 2 + (size_t)(kv8CanHalf ? Wd : 2 * Wd)) +
@@ -4710,9 +4729,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
         const size_t bytes = (size_t)n * n * (5 * Wd * 2 + 2 * Wd) + (size_t)n * Wd * nk + 128 * 4 * Wd * sizeof(half);
 #endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+        if (reuseTg8) {
+          const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.tg8.conf" : "grid.chain.tg8";
+          if (leverForScratch(key, { {"tg.qkvg", ((size_t)n * n + 128) * qStrideAlloc * sizeof(half)},
+                                     {"tg.kv8", (size_t)n * n * (size_t)Wd},
+                                     {"attn.vt8", (size_t)n * Wd * nk},
+                                     {"grid.gathered", (size_t)n * n * (size_t)Wd * sizeof(half)} }))
+            R = n;
+        } else {
+          const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.conf" : "grid.chain";
+          if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
+            R = n;
+        }
+#else
         const char* key = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.chain.conf" : "grid.chain";
         if (lever(key, bytes, {"grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8"}))
           R = n;
+#endif
       }
       // Completed producers already reserved the whole grid, including gathered.
       // A second leverRows can shrink after allocation even at n <= 2048. Chunking
@@ -4814,7 +4848,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedColGin12 && r0 == 0 && prs == pairs) ? goutgin12::FUSE.kv8
 #endif
-#if LF_GRID_QG_PACK
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                     : f8 ? scratch<uint8_t>((reuseTg8 && kv8AllocBytes <= pairs * (size_t)Wd) ? kv8Scratch : "grid.kv8", kv8AllocBytes) : nullptr;
+#elif LF_GRID_QG_PACK
                      : f8 ? scratch<uint8_t>("grid.kv8", kv8AllocBytes) : nullptr;
 #else
                      : f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
@@ -7134,6 +7170,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
 #endif
     }
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+    const bool haveTgG8 = f8a::FUSE_GIN_G8.done && f8a::FUSE_GIN_G8.n == n &&
+                          f8a::FUSE_GIN_G8.qgPack && !SCRATCH_NS && !mg::splitting(pair);
+#endif
 #if LF_PAIR_ROW90
     PairRow90 row90{};
     PairRow90* bridge = !releaseBetween && !mg::splitting(pair) && (C == 320 || C == 448) &&
@@ -7367,6 +7407,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
 #if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
                      , releaseBetween ? nullptr : &column
+#endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                     , haveTgG8
 #endif
                      );
     stage("grid.col");
