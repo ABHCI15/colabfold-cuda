@@ -21,6 +21,9 @@
 #ifndef LF_AF2_TOUT_TIN8
 #define LF_AF2_TOUT_TIN8 1     // (build.sh af2 --define=LF_AF2_TOUT_TIN8=0: 2-WG tin90 + unfused --fp8 outgoing tout/incoming tin)
 #endif
+#ifndef LF_AF2_MULTI_VSMOOTH
+#define LF_AF2_MULTI_VSMOOTH 0 // opt-in V-Smooth (deferVBias + V8T=2) for AF2 Multimer dense --fp8 (8a0/8a2)
+#endif
 #define LF_PAIR90_TU_SPLIT 1   // (af3's tout90_tu.cu and gout90_tu.cu are linked in - build.sh)
 #include <cstdio>
 #include <cstdlib>
@@ -650,6 +653,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // residues, --fp8 --approx, eight seeds, mean pLDDT -7.4 against --fp8 [-10.2, -4.7]. Their values stay f16. The multimer
   // models did not lose there (+0.5), and were scored on 81 complexes with the form on.
   fl90::PV8T_REFUSED = !LF_AF2_PV8T && !multimer;
+#if LF_AF2_MULTI_VSMOOTH
+  fl90::VSMOOTH_MODEL_ON = multimer && !fl90::PV8T_REFUSED;
+#endif
   if (dropout.enabled && multimer) {
     fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n");
     return 1;
@@ -1696,6 +1702,10 @@ static int foldMain(int argc, char** argv) {
         (void)fl90::pvOverflowed();
         fl90::resetJobPvHacc();
         fl90::PV_HACC_HOLD = false;
+#if LF_AF2_MULTI_VSMOOTH
+        fl90::VSMOOTH_MODEL_ON = false;
+        fl90::V_CORR = nullptr;
+#endif
         PAIR16 = AF2_P16 = MSA16 = false;
         fl90::GATE_OUT = {};
         tout90::FUSE_GIN = {};
