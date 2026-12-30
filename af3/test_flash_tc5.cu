@@ -67,9 +67,10 @@ static int mainH(int argc, char** argv) {
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
+  // The preflight ends with tcgen05. Every two repetitions of B/A, A/B balance slots and predecessor arms.
   for (int k = 0; k < reps; ++k)
     for (int slot = 0; slot < 2; ++slot) {
-      const bool useTc = ((k + slot) & 1) != 0;
+      const bool useTc = slot == (k & 1);
       CK(cudaEventRecord(e0, STREAM)); if (useTc) tc(); else mma(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTc ? t2 : t1).push_back(ms);
     }
@@ -149,9 +150,10 @@ int main(int argc, char** argv) {
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
+  // The preflight ends with tcgen05. Every two repetitions of B/A, A/B balance slots and predecessor arms.
   for (int k = 0; k < reps; ++k) {
     for (int slot = 0; slot < 2; ++slot) {
-      const bool useTc = ((k + slot) & 1) != 0;
+      const bool useTc = slot == (k & 1);
       CK(cudaEventRecord(e0, STREAM)); if (useTc) tc(); else f8(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTc ? t2 : t1).push_back(ms);
     }

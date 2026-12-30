@@ -67,9 +67,10 @@ int main(int argc, char** argv) {
          n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), nonfin);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   std::vector<float> t1, t2;
+  // The preflight ends with tok90. Every two repetitions of B/A, A/B balance slots and predecessor arms.
   for (int k = 0; k < reps; ++k)
     for (int slot = 0; slot < 2; ++slot) {
-      const bool useTok90 = ((k + slot) & 1) != 0;
+      const bool useTok90 = slot == (k & 1);
       CK(cudaEventRecord(e0, STREAM)); for (int c = 0; c < 24; ++c) { if (useTok90) neu(); else old(); } CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (useTok90 ? t2 : t1).push_back(ms / 24 * 1000);
     }
