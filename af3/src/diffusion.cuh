@@ -5626,7 +5626,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     tc.optA12On = false;
     tc.optA12Persist = nullptr;
     const int D = (int)M.meta(T + ".dimension");
-    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 &&
+    const bool ok = DIFF_HALF && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks && sh::DLO < 0 && mg::WORLD == 1 &&
                     MASK_ALL_ONES && (tc.stride & 7) == 0 && opta48_sm12::eligible(ccOf(), n, heads, D);
@@ -5660,7 +5660,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     if (capturingNow()) return;
     const int D = (int)M.meta(T + ".dimension");
     const int maxRows = std::max(NS, 5);
-    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+    const bool ok = DIFF_HALF && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
                     tc.diffBg80MinRows <= (size_t)maxRows &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
@@ -5695,7 +5695,7 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     if (capturingNow()) return;
     const int D = (int)M.meta(T + ".dimension");
     const int maxRows = std::min(65535, std::max(NS, 5));
-    const bool ok = DIFF_HALF && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+    const bool ok = DIFF_HALF && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
                     tc.diffBg80V4MinRows <= (size_t)maxRows &&
                     !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
@@ -6935,7 +6935,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           !tc.diffBg80On && !tc.diffBg80Used &&
 #endif
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-          !(lfmath::allowApprox() && DC_ROOM_OK && diffcluster80::eligible(ccOf(), n, heads, D)) &&
+          !(sparseAllowed() && DC_ROOM_OK && diffcluster80::eligible(ccOf(), n, heads, D)) &&
 #endif
           D == 48 && C == 768 && Wd == 768 && (tc.stride & 7) == 0 && krows >= 64 && grows >= 256 &&
           flashGrid2R48L2Sm12QkvOnlyReady(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, W(B + ".qBias"))) {
@@ -7575,7 +7575,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if (tc.pn16 && tc.oneBlock) refreshBlockBias(b, n);
       else if (tc.pn16 && b % perSuper == 0 && b / perSuper >= tc.kept) refreshSuperBlockBias(b / perSuper, n);
 #if LF_DIFF_OPTA12 && defined(LF_AF3_MAIN_TU)
-      const bool optA12Try = tc.optA12On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+      const bool optA12Try = tc.optA12On && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
                              MASK_ALL_ONES && !vtBlk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                              tc.optA12Persist && tc.biasHalf[b] &&
                              (((uintptr_t)qkvg | (uintptr_t)tc.biasHalf[b]) & 15u) == 0;
@@ -7683,7 +7683,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               qkvg, biasPtr, tc.stride, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"));
           dcDone = true;
         }
-        if (!dcDone && tc.diffBg80V4On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+        if (!dcDone && tc.diffBg80V4On && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tc.diffBg80V4Ovf &&
             MASK_ALL_ONES && !vtBlk && tc.diffBg80V4Persist && tc.diffBg80V4Step && biasPtr &&
             NS > 0 && NS <= tc.diffBg80V4MaxRows &&
@@ -7705,7 +7705,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
               qkvg, biasPtr, tc.stride, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"));
           dcDone = true;
         }
-        if (!dcDone && tc.diffBg80On && lfmath::allowApprox() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+        if (!dcDone && tc.diffBg80On && sparseAllowed() && !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && tc.diffBg80Ovf &&
             MASK_ALL_ONES && !vtBlk && tc.diffBg80Persist && tc.diffBg80Step && biasPtr &&
             (int)NS <= tc.diffBg80MaxRows &&
@@ -7721,7 +7721,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-        if (!dcDone && lfmath::allowApprox() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
+        if (!dcDone && sparseAllowed() && DC_ROOM_OK && !tc.biasIsE8 && biasPtr && !shardedQ && MASK_ALL_ONES && !vtBlk &&
             diffcluster80::eligible(ccOf(), n, heads, D) && DC_STEP_CALL >= 0) {
           static LF_TLS int dcState = -1;
           if (dcState < 0 && !capturingNow()) {
@@ -9965,7 +9965,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
   bool dcNeedRef = false;
-  if (lfmath::allowApprox() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
+  if (sparseAllowed() && diffcluster80::eligible(ccOf(), f.n, 16, 48)) {
     const int dcCurCall = f.dcCalls++;
     if (!f.dcRoomChecked || newShape) {
       const int nBlocks = M.has("diffusion.transformer.blocks") ? (int)M.meta("diffusion.transformer.blocks") : 24;

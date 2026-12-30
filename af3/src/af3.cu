@@ -989,9 +989,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_CERTFLASH80_GRID
     // Keep the OpenBind-0 and Boltz-2 dense fallback (including early
     // blocks) intact while scoring this path on RoseTTAFold-3.
-    certflash80_grid::MODEL_ON = m == "rosettafold3" ||
-        (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2"));
-    if (certflash80_grid::MODEL_ON && lfmath::allowApprox()) certflash80_grid::warm();
+    certflash80_grid::MODEL_ON = sparseAllowed() && (m == "rosettafold3" ||
+        (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2")));
+    if (certflash80_grid::MODEL_ON) certflash80_grid::warm();
 #endif
     // (OpenBind-0 takes them on Hopper since FoldBench on six fresh seeds: mean DockQ +0.0012 [-0.0077, +0.0112]. Boltz-2 missed in the
     // same test, -0.0074 [-0.0203, +0.0040], and keeps the milder settings: FASTER.md)
@@ -1113,7 +1113,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #endif
 #if LF_TRIBG16
-    tribg16::ON = lfmath::allowApprox() &&
+    tribg16::ON = sparseAllowed() &&
                   (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
                   tribg16::ready();
 #endif
