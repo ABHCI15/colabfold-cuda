@@ -5954,6 +5954,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_WHOLE
 #define LF_GRID_WHOLE 1
 #endif
+#ifndef LF_GRID90_STREAM_WHOLE
+#define LF_GRID90_STREAM_WHOLE 0
+#endif
   constexpr bool gridWhole = LF_GRID_WHOLE;
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
@@ -5997,6 +6000,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::d64v8Takes(n, heads) && !shortPair(pairs, C)) {
       const size_t packedRow = (size_t)n * 5 * Wd * sizeof(T);
       if (packedRow * n <= cardBytes() / 5 && leverRows("grid.rows", packedRow, n, baseSpare + tailOutReserve) >= (size_t)n)
+        R = n;
+    }
+#endif
+#if LF_GRID90_STREAM_WHOLE
+    // Hopper gFused (gw90/g256) never allocates grid.norm, grid.rawbias, or grid.act;
+    // its whole-pass scratch is grid.qkvg (4*Wd) + grid.gathered/g8 (<=Wd).
+    // Keep the original row budget for chunks; only lift to the whole pass when all n rows fit.
+    if (R < (size_t)n && gFused && PAIR16 && !outBias && MASK_ALL_ONES) {
+      const size_t g90PerRow = (size_t)n * (5 * Wd * sizeof(T));
+      const bool g90StreamOk = streamNorm && !GRID_JOIN.want && !capturingNow() &&
+                               g90PerRow * (size_t)n <= cardBytes() / 4;
+      const bool g90GridOk = gridWhole && !shortPair(pairs, C) &&
+                             g90PerRow * (size_t)n <= cardBytes() / 5;
+      if ((g90StreamOk || g90GridOk) &&
+          leverRows("grid.rows", g90PerRow, n, baseSpare + tailOutReserve) >= (size_t)n)
         R = n;
     }
 #endif
@@ -6684,10 +6702,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
+#if LF_GRID90_STREAM_WHOLE
+  const bool g90StreamRelease = gFused && PAIR16 && !outBias && MASK_ALL_ONES && streamNorm && !GRID_JOIN.want;
+  if ((anyStreamWhole || g90StreamRelease) && R >= (size_t)n && !capturingNow()) {
+    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+#if LF_PAIR_ROW90
+    if (g90StreamRelease && !(bridge && bridge->source.x)) releaseScratchStream({ "grid.gathered8" });
+#else
+    if (g90StreamRelease) releaseScratchStream({ "grid.gathered8" });
+#endif
+    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
+  }
+#else
   if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
     if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
   }
+#endif
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
 
