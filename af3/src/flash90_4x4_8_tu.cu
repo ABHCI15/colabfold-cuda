@@ -1,4 +1,10 @@
 #include <cstdlib>
+#ifndef LF_SEER_JSEL
+#define LF_SEER_JSEL 0   // joint SEER selection per 4x4 consumer item (mass percent, e.g. 90); 0 compiles it out: stock bytes
+#endif
+#ifndef LF_SEER_JK
+#define LF_SEER_JK 0     // its tile cap (0 = the selector's top-K)
+#endif
 #ifndef LF_FL8_GSMEM
 #define LF_FL8_GSMEM 2
 #endif
@@ -559,8 +565,10 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
   const size_t maskBase = (size_t)(g * 4 + h) * (size_t)MAX_TILES16;
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
-  const int jPct = (topK >> 8) & 255;      // GENIE trial: joint quad selection, mass percent (0 = stock)
+#if LF_SEER_JSEL
+  const int jPct = (topK >> 8) & 255;      // joint selection per consumer item: mass percent (0 = stock)
   const int jMax = (topK >> 16) & 255;
+#endif
   const int kWant = min(max(topK & 255, 3), tiles);
   auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
     if (kt >= tiles) return -1e30f;
@@ -574,6 +582,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
+#if LF_SEER_JSEL
   if (jPct) {
     // Each consumer item (quad or tail triple) shares one selection: the consumer unions its query tiles' masks anyway.
     // Same items as the consumer: nQuad quads of 4, then triples (qtp = ceil(tiles/4) items), one joint set an item.
@@ -591,8 +600,8 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
         float mx = fmaxf(r0, r1);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        const float e0 = (r0 > -1e29f && r0 < 1e29f) ? __expf(r0 - mx) : 0.f;
-        const float e1 = (r1 > -1e29f && r1 < 1e29f) ? __expf(r1 - mx) : 0.f;
+        const float e0 = (r0 > -1e29f && r0 < 1e29f) ? exp2f(r0 - mx) : 0.f;
+        const float e1 = (r1 > -1e29f && r1 < 1e29f) ? exp2f(r1 - mx) : 0.f;
         float sum = e0 + e1;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -641,6 +650,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
       }
     }
   } else
+#endif
   for (int qt = wSub; qt < tiles; qt += 2) {
     uint64_t m = 0ull;
     if (denseGroup || kWant >= tiles) {
@@ -900,9 +910,14 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
   if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 > MAX_RG4_16) return;
   if (biasT) biasMaxTile16K<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
-  static const int jsel = getenv("GENIE_JSEL") ? atoi(getenv("GENIE_JSEL")) : 0;
-  static const int jk = getenv("GENIE_JK") ? atoi(getenv("GENIE_JK")) : 0;
-  const int topKArg = (jsel > 0 && jsel < 100) ? ((topK & 255) | (jsel << 8) | ((jk & 255) << 16)) : topK;
+#if LF_SEER_JSEL
+  // (built in: GENIE_JSEL / GENIE_JK override the compiled percent and cap for screening arms; 0 = stock selection)
+  static const int jsel = getenv("GENIE_JSEL") ? atoi(getenv("GENIE_JSEL")) : LF_SEER_JSEL;
+  static const int jk = std::min(std::max(getenv("GENIE_JK") ? atoi(getenv("GENIE_JK")) : LF_SEER_JK, 0), 64);
+  const int topKArg = (jsel > 0 && jsel < 100) ? ((topK & 255) | (jsel << 8) | (jk << 16)) : topK;
+#else
+  const int topKArg = topK;
+#endif
   seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topKArg, 2u, chainFloor, qMean, kMean, bMax, spBuf);
 }
 #if LF_FL_SEER_JOINT

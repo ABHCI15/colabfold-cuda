@@ -154,13 +154,19 @@ inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS bool SEER_READY = false;
 #endif
 
+#ifndef LF_FL_SP_EXTRA
+#define LF_FL_SP_EXTRA 0   // more sparse grid-attention stacks (see pairformerSparseEligible); 0 compiles it out: stock bytes
+#endif
 inline bool pairformerSparseEligible(const char* pre) {
   if (!pre) return false;
-  // GENIE trial: GENIE_SPX bit 1 = trunk.msaBlocks.*, bit 2 = trunk.template.blocks.*, bit 4 = pairformer blocks 0..SKIP_B-1
-  static const int spx = getenv("GENIE_SPX") ? atoi(getenv("GENIE_SPX")) : 0;
+#if LF_FL_SP_EXTRA
+  // Extra sparse stacks: bit 1 = trunk.msaBlocks.*, bit 2 = trunk.template.blocks.*, bit 4 = pairformer blocks 0..SKIP_B-1
+  // (built in: GENIE_SPX overrides the compiled mask for screening arms)
+  static const int spx = getenv("GENIE_SPX") ? atoi(getenv("GENIE_SPX")) : LF_FL_SP_EXTRA;
   if ((spx & 1) && strncmp(pre, "trunk.msaBlocks.", 16) == 0) return true;
   if ((spx & 2) && strncmp(pre, "trunk.template.blocks.", 22) == 0) return true;
   if ((spx & 4) && strncmp(pre, "trunk.pairformerBlocks.", 23) == 0) return true;
+#endif
   constexpr char kPref[] = "trunk.pairformerBlocks.";
   for (int i = 0; i < 23; ++i) if (pre[i] != kPref[i]) return false;
   const char* p = pre + 23;
