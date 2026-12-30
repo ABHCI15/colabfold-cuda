@@ -107,10 +107,23 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
 #ifndef LF_FL16_SEER_WIDE
-#define LF_FL16_SEER_WIDE 0 // --approx=2, wide gated D=32 models (Protenix-2/Mol-1/OpenDDE) 64-tile SeerAttention
+#define LF_FL16_SEER_WIDE 1 // --approx=2, gated D=32. Bits 1 Protenix-2, 2 Mol-1, 4 OpenDDE
 #endif
-#ifndef LF_FL64_SEER
-#define LF_FL64_SEER 0      // --approx=2, D=64 (Chai-1) 64-tile SeerAttention in stream64x2x2K
+// One set of key tiles for a group of query tiles, in place of six a query tile (four-head pair attention, --approx=2). FoldBench on H100,
+// 12 seeds, DockQ x100: OpenBind-0 -0.20 [-0.66, +0.29] in 8 bits, +0.57 [-0.45, +2.13] in 16; Boltz-2 -0.00 [-0.23, +0.20] and +0.04 [-0.04, +0.13].
+#ifndef LF_FL_SEER_JOINT
+#define LF_FL_SEER_JOINT 1
+#endif
+#ifndef LF_FL_SEER_JOINT_MODELS
+#define LF_FL_SEER_JOINT_MODELS 7   // 1: OpenBind-0, 2: Boltz-2, 4: RosettaFold3 (each needs its own score)
+#endif
+// With such masks, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
+#ifndef LF_FL16_SEER_NOPAIR
+#define LF_FL16_SEER_NOPAIR 1
+#endif
+#include "seer_d64.h"
+#ifndef LF_FL64_SEER_JOINT
+#define LF_FL64_SEER_JOINT 0
 #endif
 #ifndef LF_FL_SP_SEER_K
 #define LF_FL_SP_SEER_K 8
@@ -211,6 +224,7 @@ struct Params {
   uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
   bool qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)
   bool out8 = false;         // (LF_O16_BYTES: 16b ungated row-attention output written as e4m3 in GATHER_E8 channel order)
+  bool spJoint = false;      // (joint masks for the 16b path or the short 8b experiment)
   int qHp = 0;               // (head-major packed Q: row stride per head; 0 = interleaved [row][pos][4*D])
   float vShift = 0.f;        // (--approx 16b V shift folded into Wv; subtracted in writeOut4x4 after 1/l normalization)
   const uint8_t* gate8 = nullptr;   // (gated 4 x 4: qkvg's rows as bytes, a row [n][8 W], the gates e4m3 x16 in its last quarter's head)

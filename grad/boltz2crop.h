@@ -777,6 +777,16 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
                    const std::vector<double>& xt, const std::vector<double>& gm) {
   Entry E;
   if (n <= 0) return E;
+  if (dense < 0) throw std::invalid_argument("b2crop::entry: negative dense slot count");
+  if (!asym || !res) throw std::invalid_argument("b2crop::entry: null asym or res pointer");
+  if (center.size() < (size_t)n) throw std::invalid_argument("b2crop::entry: center shorter than n");
+  if (dense > 0) {
+    if ((size_t)n > SIZE_MAX / (size_t)dense) throw std::invalid_argument("b2crop::entry: n * dense overflows size_t");
+    const size_t totalSlots = (size_t)n * (size_t)dense;
+    if (exists.size() < totalSlots || gm.size() < totalSlots || xt.size() / 3 < totalSlots) {
+      throw std::invalid_argument("b2crop::entry: exists/gm/xt buffer shorter than n * dense");
+    }
+  }
   E.tok.resize((size_t)n);
 
   constexpr double CUTOFF = 5.0;
@@ -819,6 +829,9 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
     Token k{a, res[t], {0, 0, 0}, false, 0};
     const int c = center[(size_t)t];
     if (c >= 0) {
+      if ((size_t)c >= gm.size() || (size_t)c >= xt.size() / 3) {
+        throw std::out_of_range("b2crop::entry: center atom index out of range");
+      }
       const size_t c3 = (size_t)c * 3;
       k.c = {xtData[c3], xtData[c3 + 1], xtData[c3 + 2]};
       k.resolved = gmData[(size_t)c] > 0;
@@ -874,8 +887,12 @@ inline std::vector<int> crop(const Entry& E,
   const auto& chains = E.chains;
   const auto& ifaces = E.ifaces;
   if (minNeighbourhood > maxNeighbourhood) throw std::invalid_argument("Empty neighbourhood size range");
-  const int nSizes = (int)(((int64_t)maxNeighbourhood - (int64_t)minNeighbourhood) / 2 + 1);
-  const int neighbourhood = minNeighbourhood + 2 * draw(nSizes);
+  const int64_t nSizes64 = ((int64_t)maxNeighbourhood - (int64_t)minNeighbourhood) / 2 + 1;
+  if (nSizes64 > (int64_t)INT32_MAX) throw std::invalid_argument("Neighbourhood size range overflows int32");
+  const int nSizes = (int)nSizes64;
+  const int drawIdx = draw(nSizes);
+  if (drawIdx < 0 || drawIdx >= nSizes) throw std::out_of_range("Neighbourhood draw out of range");
+  const int neighbourhood = (int)((int64_t)minNeighbourhood + 2LL * (int64_t)drawIdx);
 
   const int n = (int)tok.size();
   if (n <= 0) throw std::runtime_error("No valid tokens in structure");
@@ -1188,8 +1205,18 @@ inline std::vector<int> crop(const Entry& E,
       for (size_t jb = 0; jb < nb; ++jb) if (hit20B[jb]) cand.push_back(b[jb]);
     }
     if (cand.empty()) {
-      double nearest = dist(tok[(size_t)a.front()].c, tok[(size_t)b.front()].c);
-      for (int s : a) for (int t : b) nearest = std::min(nearest, dist(tok[(size_t)s].c, tok[(size_t)t].c));
+      double nearest = INFINITY;
+      bool anyNonNan = false;
+      for (int s : a) {
+        for (int t : b) {
+          const double d = dist(tok[(size_t)s].c, tok[(size_t)t].c);
+          if (!std::isnan(d) && (!anyNonNan || d < nearest)) {
+            nearest = d;
+            anyNonNan = true;
+          }
+        }
+      }
+      if (!anyNonNan) nearest = dist(tok[(size_t)a.front()].c, tok[(size_t)b.front()].c);
       throw std::runtime_error("No centre pair < 20 A for interface " + std::to_string(f.first) + "-" + std::to_string(f.second)
                                + " (resolved centres " + std::to_string(a.size()) + "/" + std::to_string(b.size())
                                + ", nearest " + std::to_string(nearest) + " A)");

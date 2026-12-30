@@ -15,6 +15,7 @@
 
 struct ConstraintTable { const float* index = nullptr; const float* table = nullptr; int entries = 0; };
 
+#ifdef __CUDACC__
 // pair[p][c] += table[index[p]][c] over pairs [first, end), the pair stored float or bf16 (PT)
 template <class PT = float>
 __global__ void addConstraintTableK(float* pair, const float* __restrict__ index, const float* __restrict__ table,
@@ -38,6 +39,7 @@ __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, 
   size_t row = t / C; int c = (int)(t % C);
   out[row * stride + offset + c] += __ldg(table + (size_t)__ldg(index + p0 + row) * C + c);
 }
+#endif
 
 // the table for one site, rebuilt for each job (known by its file's id: the next job's is mapped at the same address, and takes the same segment)
 inline ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
@@ -48,12 +50,28 @@ inline ConstraintTable constraintTableFor(const std::string& site, const std::st
   auto it = cache.find(site);
   if (it != cache.end() && it->second.first == id) return it->second.second.first;
   lf::ContactTable t = build();     // (first: it can refuse the job, which must not leave the map with freed pointers)
-  if (it != cache.end()) for (float* d : it->second.second.second) CK(cudaFree(d));
+  if (it != cache.end()) {
+    std::vector<float*> old = std::move(it->second.second.second);
+    cache.erase(it);
+    cudaError_t firstErr = cudaSuccess;
+    for (float* d : old) {
+      cudaError_t err = cudaFree(d);
+      if (firstErr == cudaSuccess && err != cudaSuccess) firstErr = err;
+    }
+    if (firstErr != cudaSuccess) CK(firstErr);
+  }
   float* index = upload(t.index.data(), t.index.size());
-  float* table = upload(t.table.data(), t.table.size());
-  ConstraintTable out{index, table, t.entries};
-  cache[site] = {id, {out, {index, table}}};
-  return out;
+  float* table = nullptr;
+  try {
+    table = upload(t.table.data(), t.table.size());
+    ConstraintTable out{index, table, t.entries};
+    cache[site] = {id, {out, {index, table}}};
+    return out;
+  } catch (...) {
+    if (table) cudaFree(table);
+    if (index) cudaFree(index);
+    throw;
+  }
 }
 inline std::vector<float> hostCopy(const std::string& k) { const float* p = M.f(k); return std::vector<float>(p, p + M.len(k)); }
 

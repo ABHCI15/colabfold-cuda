@@ -76,6 +76,29 @@ class PoolTopTests(unittest.TestCase):
             self.assertEqual(pool.paired_by_seed(a, [runs["b", 1], runs["b", 0]]), [runs["b", 0], runs["b", 1]])
             self.assertEqual(pool.paired_by_seed(a[:1], [runs["b", 1]]), [runs["b", 1]])
 
+    def test_invalid_dockq_score_rejected(self):
+        for bad in ("nan", "NaN", "inf", "-inf", "-0.01", "1.01", "corrupt"):
+            with self.subTest(dockq=bad), tempfile.TemporaryDirectory() as tmp:
+                run = os.path.join(tmp, "bad-run")
+                _write_run(
+                    run,
+                    ref_rows=[["8abc", "42", "0", "0.90"]],
+                    raw_rows=[["8abc", "A", "B", "42", "0", bad]],
+                )
+                with self.assertRaisesRegex(ValueError, "dockq_score"):
+                    pool.top(run)
+
+    def test_blank_dockq_score_remains_unscored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, listed = os.path.join(tmp, "blank-run"), set()
+            _write_run(
+                run,
+                ref_rows=[["8abc", "42", "0", "0.90"], ["8xyz", "42", "0", "0.90"]],
+                raw_rows=[["8abc", "A", "B", "42", "0", "   "], ["8xyz", "A", "B", "42", "0", "0.70"]],
+            )
+            self.assertEqual(pool.top(run, listed), {("8xyz", "A", "B"): 0.70})
+            self.assertEqual(listed, {("8abc", "A", "B"), ("8xyz", "A", "B")})
+
 
 if __name__ == "__main__":
     unittest.main()

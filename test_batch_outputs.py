@@ -53,6 +53,16 @@ class BatchOutputs(unittest.TestCase):
                 (folder / "cold_sample0_confidences.json").write_text("{}")
                 (folder / "cold_sample1_confidences.json").write_text(" " * (1 << 20) + "{}")
             self.assertEqual(run("full"), [])
+            # The same failed write in both runs must not count as a match.
+            for suffix in ("_ranking_scores.csv", "_sample0_confidences.json"):
+                paths = [folder / ("cold" + suffix) for folder in (root, replay_dir)]
+                original = paths[0].read_bytes()
+                for path in paths:
+                    path.write_bytes(b"")
+                with self.subTest(suffix=suffix):
+                    self.assertEqual(run("full"), [f"fold (batched): {suffix}: empty output"])
+                for path in paths:
+                    path.write_bytes(original)
             with (replay_dir / "cold_sample1_confidences.json").open("ab") as f:
                 f.write(b" ")
             self.assertEqual(run("full"), ["fold (batched): _sample1_confidences.json differs from its cold fold"])

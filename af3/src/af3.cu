@@ -569,11 +569,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-  if (haveWeights && fast) trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) gridwa::prepareModel();
@@ -662,11 +662,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
     if (fast) tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-    if (fast) trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
     if (fast) ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    if (fast) trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     if (fast) gridwa::prepareModel();
@@ -764,11 +764,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
     tri8_sm89::prepareModel();
 #endif
-#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-    trans_wide_ada::prepareModel();
-#endif
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
     ti8f_sm89::prepareModel();
+#endif
+#if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+    trans_wide_ada::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
@@ -854,11 +854,17 @@ static int foldMain(int argc, char** argv) {
 #define LF_FL_SEER16_MODELS 7
 #endif
   int seerWideHeads = 0, seerWideMsaHeads = 0;
+#if LF_SEER_SM12_AUTO
+  bool seerSm12Model = false;
+#endif
+#if LF_FL8_SEER_SHORT && LF_FL8_SP_SEER_4K
+  bool seer8ShortModel = false;
+#endif
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
   bool seerD64Model = false;
 #endif
 #endif
@@ -866,6 +872,16 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_OB0_CONF16
+    OB0_CONF16_MODEL = m == "openbind0";
+#endif
+#if LF_GRID90_STREAM_WHOLE_MODELS
+    const int streamBit = m == "mol1" ? 1 : m == "opendde" ? 2 : 0;
+    GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
+#endif
+#if LF_TRI_F16_AB
+    TRI_F16_AB_MODEL = LF_TRI_F16_AB == 2 || m == "boltz2" || m == "rosettafold3";
+#endif
 #if LF_TRI_PURE32_I8
     trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&
         lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86);
@@ -878,6 +894,12 @@ static int foldMain(int argc, char** argv) {
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
+#if LF_FL8_SEER_SHORT && LF_FL8_SP_SEER_4K
+    seer8ShortModel = (LF_FL8_SEER_SHORT & seerBit) != 0;
+#endif
+#if LF_SEER_SM12_AUTO
+    seerSm12Model = seer8Model && (LF_FL8_SP_SEER_SM12_MODELS & seerBit);
+#endif
 #if LF_FL8_SEER_WIDE
     seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 :
                     ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 :
@@ -889,7 +911,7 @@ static int foldMain(int argc, char** argv) {
     const int wideBit = m == "protenix2" ? 1 : m == "mol1" ? 2 : m == "opendde" ? 4 : 0;
     seer16WideModel = (LF_FL16_SEER_WIDE_MODELS & wideBit) != 0;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
     seerD64Model = (m == "chai1");
 #endif
 #endif
@@ -898,11 +920,16 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRIATTN128_SM12
     triattn128sm12::MODEL = ((LF_TRIATTN128_SM12 & 1) && m == "openbind0") || ((LF_TRIATTN128_SM12 & 2) && m == "boltz2") || ((LF_TRIATTN128_SM12 & 4) && m == "rosettafold3");
 #endif
+#if !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+    ddeproj89::MODEL_ON = false;
+    if (m == "opendde" && ccOf() == 89 && gemm16Sms() == 128 && mg::WORLD == 1 && fitsSmem(ddeproj89::SHARED))
+      CK(ddeproj89::probe(ddeproj89::MODEL_ON));
+#endif
     MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
     // (IntelliFold-2: 30 folds of 30 of FoldBench's overflowed them on an H100, in 8 and in 16 bits, and ran again with f32 sums; none of 10 did
     // on an A100, a B200, an L40S or an RTX PRO 6000.
     // --define=LF_IF2_HACC=1: tried first, as in the other models)
-    DIFF_LOW16_MODEL = LF_DIFF_LOW16_LEVEL < 0 && ccOf() == 90 ? diffLow16ModelLevel(m) : 0.f;
+    DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
@@ -928,6 +955,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
+#if LF_ATOM80 && LF_ATOM80_S5 && LF_ATOM80_BOLTZ_W10
+    atom80::BOLTZ_W10_MODEL_ON = (LF_ATOM80_BOLTZ_W10_ALL != 0) || (LF_ATOM80_BOLTZ_W10 >= 2) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());
+#endif
     atom80::boltzW10Ready();
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
@@ -958,9 +989,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_CERTFLASH80_GRID
     // Keep the OpenBind-0 and Boltz-2 dense fallback (including early
     // blocks) intact while scoring this path on RoseTTAFold-3.
-    certflash80_grid::MODEL_ON = m == "rosettafold3" ||
-        (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2"));
-    if (certflash80_grid::MODEL_ON && lfmath::allowApprox()) certflash80_grid::warm();
+    certflash80_grid::MODEL_ON = sparseAllowed() && (m == "rosettafold3" ||
+        (LF_CERTFLASH80_GRID_OB_B2 && (m == "openbind0" || m == "boltz2")));
+    if (certflash80_grid::MODEL_ON) certflash80_grid::warm();
 #endif
     // (OpenBind-0 takes them on Hopper since FoldBench on six fresh seeds: mean DockQ +0.0012 [-0.0077, +0.0112]. Boltz-2 missed in the
     // same test, -0.0074 [-0.0203, +0.0040], and keeps the milder settings: FASTER.md)
@@ -979,6 +1010,8 @@ static int foldMain(int argc, char** argv) {
     pairfuse80::BIAS_CHAIN_MODEL = m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
+    pairfuse80_i8::V2_MODEL_ON = (LF_PAIRFUSE80_I8_V2_ALL != 0) || (LF_PAIRFUSE80_I8_ALL != 0) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());   // (6-seed FoldBench: sm_80 Boltz-2 alone; =2, per-bridge, RHAD128, or _V2_ALL=1 opt in locally)
 #ifndef LF_PAIRFUSE80_I8_SM89_RF3
 #define LF_PAIRFUSE80_I8_SM89_RF3 1
 #endif
@@ -999,8 +1032,20 @@ static int foldMain(int argc, char** argv) {
 #endif
     fl90::PV8_E5_FROM = m == "mol1" ? LF_MOL1_PV8_E5_MIN_N : 0;
     fl90::PV8_E5_MODEL = m == "openbind0" || ((m == "boltz2" || m == "rosettafold3" || (LF_MOL1_PV8_E5 && m == "mol1")) && lfmath::allowApprox());   // (FoldBench, six seeds each: FASTER.md)
+    fl90::SEER_JOINT_MODEL = LF_FL_SEER_JOINT && (((LF_FL_SEER_JOINT_MODELS & 1) && m == "openbind0") || ((LF_FL_SEER_JOINT_MODELS & 2) && m == "boltz2") ||
+                                                  ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
+#if LF_ROWCOL8
+    gout90::ROWCOL8_MODEL = (m == "openbind0");
+#endif
+#if LF_ROWCOL16
+    gout90::ROWCOL16_MODEL = (m == "openbind0");
+#endif
+#if LF_VSMOOTH_WIDE_PLUS
+    fl90::VSMOOTH_WIDE_MODEL_ON = (m == "mol1" || m == "opendde");
+#else
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
 #endif
@@ -1023,8 +1068,14 @@ static int foldMain(int argc, char** argv) {
 #endif
     if (ccOf() == 89) (void)fl90::pvOvfDev();      // (for OpenDDE too: its first ask allocates, and may otherwise fall inside a capture)
 #endif
+    // (said once a process: up to batch 48 --approx=2 took the sparse forms by itself)
+    static const bool denseSaid = [] {
+      if (approxAllowed(2) && !sparseAllowed()) fprintf(stderr, "--approx=2: dense attention (add --spatt to allow the sparse form)\n");
+      return true;
+    }();
+    (void)denseSaid;
 #if LF_SPARSE_GRID80
-    sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
+    sparsegrid80::ON = sparseAllowed() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
     if (LF_SPARSE_GRID80_QB16 && sparsegrid80::ON) (void)fl90::pvOvfDev();  // before graph capture
 #if LF_SPARSE_GRID80_WIDE_SM80
 #ifndef LF_SPARSE_GRID80_WIDE_RF3
@@ -1052,19 +1103,38 @@ static int foldMain(int argc, char** argv) {
     // apply Adaptive-K (K in {128, 192, 256, dense}) to the remaining D=32 dense AF3 models under --approx.
     const bool wideAdaptModel = !wideFixedModel &&
         (m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2");
-    sparsegrid80::WIDE_ADAPT_ON = lfmath::allowApprox() && wideAdaptModel && sparsegrid80::wideAdaptReady();
-    sparsegrid80::WIDE_ON = (lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady()) ||
+    sparsegrid80::WIDE_ADAPT_ON = sparseAllowed() && wideAdaptModel && sparsegrid80::wideAdaptReady();
+    sparsegrid80::WIDE_ON = (sparseAllowed() && wideFixed && sparsegrid80::wideReady()) ||
                             sparsegrid80::WIDE_ADAPT_ON;
 #else
-    sparsegrid80::WIDE_ON = lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady();
+    sparsegrid80::WIDE_ON = sparseAllowed() && wideFixed && sparsegrid80::wideReady();
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
 #endif
 #if LF_TRIBG16
-    tribg16::ON = lfmath::allowApprox() &&
+    tribg16::ON = sparseAllowed() &&
                   (LF_TRIBG16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
                   tribg16::ready();
+#endif
+#if LF_SPARSE_GRID80_D64
+    const bool d64SparseModel = (m == "chai1") || (LF_SPARSE_GRID80_D64 >= 2);
+    sparsegrid80_d64::ON = sparseAllowed() && d64SparseModel &&
+                           sparsegrid80_d64::ready() && sparsegrid80_d64::prepareCfg(STREAM);
+    if (sparsegrid80_d64::ON) {
+      (void)fl90::pvOvfDev();  // allocate before graph capture
+      static LF_TLS bool d64Hooked = false;
+      if (!d64Hooked) {
+        FORGET_HOOKS.push_back([] { sparsegrid80_d64::releaseCfg(); ++MEM_GEN; });
+        d64Hooked = true;
+      }
+    }
+#endif
+#if LF_TRILSE16
+    trilse16::ON = sparseAllowed() && !proc().f32 &&
+                   (LF_TRILSE16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
+                   trilse16::ready();
+    trilse16::clearChainFloor();
 #endif
     const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
     const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
@@ -1074,6 +1144,10 @@ static int foldMain(int argc, char** argv) {
     const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
+#if LF_DIFF16_ANY_SM80
+    diff16::SOL_MODEL_ON = (LF_DIFF16_SOL_SM80_ALL != 0) || (LF_DIFF16_SOL_SM80 >= 2) ||
+                           (ccOf() == 80 && (m == "openbind0" || m == "boltz2") && int8Asked());
+#endif
 #if LF_DIFF_I8_SM80
     if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89)))
       (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
@@ -1088,13 +1162,24 @@ static int foldMain(int argc, char** argv) {
                      (LF_DIFF_I8_OPENDDE_V2_HYB && m == "opendde_v2") ||
                      (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
-    mx8df2::MODEL_ON = (m == "openbind0" || m == "rosettafold3" ||
-                        m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
-                       m != "chai1" && m != "helixfold3" && m != "boltz2";
+#if LF_BZ2_MX8DF2_SM12
+    mx8df2::BZ2_ON = m == "boltz2";
+#endif
+    mx8df2::MODEL_ON = m == "openbind0" || m == "rosettafold3" || m == "opendde" ||
+                       m == "mol1" || m == "protenix2" || m == "intellifold2" || mx8df2::BZ2_ON;
     mx8df2::FORKS = m == "rosettafold3";
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    mx8df2::APPROX_READY = (LF_MX8DF2_APPROX_ALL_SM12 || m == "openbind0") && mx8df2::warmApprox();
+    mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
 #endif
+#endif
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    nv4df12::MODEL_ON = (m == "openbind0" || m == "rosettafold3" || m == "boltz2" ||
+                         m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
+                        m != "chai1" && m != "helixfold3";
+    nv4df12::FORKS = m == "rosettafold3";
+    nv4df12::READY_CACHED = nv4df12::warm();
+    if (LF_DIFF_LOW16_LEVEL < 0 && nv4df12::READY_CACHED && mg::WORLD == 1 && framesDir.empty() && !embeddingsOnly)
+      DIFF_LOW16_MODEL = (m == "mol1") ? 0.1f : diffLow16ModelLevel(m);
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
@@ -1644,7 +1729,7 @@ static int foldMain(int argc, char** argv) {
     trunkRoom();
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
 #if LF_FL_SP_PASSES != 0
-    const int flSpLimit = (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
+    const int flSpLimit = !sparseAllowed() ? 0 : (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_QK
     // The full packed 8-bit path chooses its selector before graph capture. Keep the final pass dense.
@@ -1667,7 +1752,11 @@ static int foldMain(int argc, char** argv) {
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
 #if LF_FL8_SP_SEER_4K != 0
     const bool wantMean8 = seer8Base && approxAllowed(2) && t.C == 128 &&
-        t.n >= LF_FL8_SEER_4K_MIN_N && t.n <= seer::MAX_N16 &&
+        (t.n >= LF_FL8_SEER_4K_MIN_N
+#if LF_FL8_SEER_SHORT
+         || (seer8ShortModel && fl90::SEER_JOINT_MODEL && seer::short8Band(t.n))
+#endif
+        ) && t.n <= seer::MAX_N16 &&
         fl90::pv8tWillConsume(t.n, 4, 32) && M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
     const bool seer8MeanJob = wantMean8 && fl90::prepareSeer16(t.n);
 #else
@@ -1708,13 +1797,18 @@ static int foldMain(int argc, char** argv) {
 #else
     constexpr bool seer16WideJob = false;
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+    // A packed 8-bit experiment also enables SPARSE_PASS. Keep its 16-bit
+    // fallback dense unless the user explicitly requested LF_FL64_SEER.
+    const bool d64PackedOnly = LF_FL64_SEER_AUTO && fp8Asked90();
     const bool seerD64Job = seerD64Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         hopperKernels() && flSpLimit > 0 && t.C == 256 &&
-        t.n >= LF_FL64_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
-        LF_FL64_2X2 && LF_FLASH64_PVHACC && gemm16Sms() >= 114 &&
-        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+        gemm16Sms() >= 114 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        ((LF_FL64_SEER != 0 && !d64PackedOnly && t.n >= LF_FL64_SEER_MIN_N && LF_FL64_2X2 && LF_FLASH64_PVHACC) ||
+         (LF_FL64_SEER8 != 0 && t.n >= LF_FL64_SEER8_MIN_N && fp8Asked90()));
 #else
     constexpr bool seerD64Job = false;
 #endif
@@ -1741,12 +1835,19 @@ static int foldMain(int argc, char** argv) {
       if (ccOf() == 100 && seer8Model && tc5a::ready()) bwAlign = 12;
 #endif
 #if LF_FL8_SP_SEER_SM12 && LF_FLASH8H_SM12 && LF_FP8_ATTN
-      // The FP32 grid path never enters flash8hSm12Dispatch.
-      if ((ccOf() == 120 || ccOf() == 121) && (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) &&
-#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
-          !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+      // Only the R4 default brings its own grid policy. Explicit experiments
+      // keep their old length, card and LF_GRID_F32_APPROX_SM12 requirements.
+#if LF_SEER_SM12_AUTO
+      const bool wantSm12 = ccOf() == 120 && seerSm12Model && t.n >= 961;
+#else
+      const bool wantSm12 = (ccOf() == 120 || ccOf() == 121) &&
+          (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) && gridFp8Approx(128, t.n);
 #endif
-          gridFp8Approx(128, t.n)) bwAlign = 4;
+      if (wantSm12
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+          && !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16)
+#endif
+      ) bwAlign = 4;
 #endif
     }
     const bool seerBwJob = bwAlign && blackwellSelectorReady(ccOf());
@@ -1762,6 +1863,9 @@ static int foldMain(int argc, char** argv) {
       ~SeerGuard() {
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
         BW_SELECTOR = {};
+#if LF_SEER_SM12_AUTO
+        SEER_SM12_GRID_N = -1;
+#endif
 #endif
         if (!active) return;
         if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
@@ -1782,21 +1886,27 @@ static int foldMain(int argc, char** argv) {
       mw.prepare = fl90::prepareSeer16Wide;
     }
 #endif
-#if LF_FL64_SEER
+#if LF_FL64_SEER || LF_FL64_SEER8
     if (seerD64Job) {
       auto& md = seer::metaDevD64();
       md.pendingN = t.n;
       md.prepare = fl90::prepareSeerD64;
+      md.packedOnly = d64PackedOnly;
     }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
-    if (seerBwJob) BW_SELECTOR = {t.n, bwAlign};
+    if (seerBwJob) {
+      BW_SELECTOR = {t.n, bwAlign};
+#if LF_SEER_SM12_AUTO
+      if (bwAlign == 4) SEER_SM12_GRID_N = t.n;
+#endif
+    }
 #endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
       // Keep every tile touched by a chain without a whole, unmixed 64-token tile.
       const int* asym = M.i("batch.asymId");
-      struct ChainTiles { uint64_t mask = 0; bool full = false; };
+      struct ChainTiles { uint64_t mask = 0, full = 0; };
       std::map<int, ChainTiles> chains;
       for (int j0 = 0; j0 < t.n; j0 += 64) {
         const int j1 = std::min(t.n, j0 + 64);
@@ -1805,12 +1915,134 @@ static int foldMain(int argc, char** argv) {
           chains[asym[j]].mask |= 1ull << (j0 / 64);
           if (asym[j] != asym[j0]) same = false;
         }
-        if (same) chains[asym[j0]].full = true;
+        if (same) chains[asym[j0]].full |= 1ull << (j0 / 64);
       }
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
+#if LF_FL8_SEER_WIDE_CHAINS
+      if (seer8WideJob) {
+        auto& floor = seer::metaWide().floor;
+        floor.pinned = seer::FL16_CHAIN_FLOOR_MASK;
+        // Count only chains with their own whole tiles. Avoid dependence on
+        // asym ID ordering when there are too many to cover.
+        for (const auto& c : chains) {
+          if (!c.second.full) continue;
+          if (floor.count == seer::WideFloor::CAP) { floor.count = 0; break; }
+          floor.mask[floor.count++] = c.second.full;
+        }
+        if (floor.count < 2) floor.count = 0;
+      }
+#endif
     }
 #endif
 #endif
+#endif
+#if LF_SEER_SM89
+    void* seerSm89Buf = nullptr;
+    bool seerSm89Job = false;
+    seer_sm89::SPARSE_PASS = false;
+    seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+    const int seerPairD = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+        ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
+    if (ccOf() == 89 && fast && approxAllowed(2) && sparseAllowed() && lastPass > 0 &&
+        t.n >= LF_SEER_SM89_MIN_N && t.n <= LF_SEER_SM89_MAX_N &&
+        ((t.C == 128 && fp8Attn()) || (LF_SEER_SM89_WIDE && (t.C == 256 || t.C == 320) && seerPairD == 32)) &&
+        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      const size_t sb = seer_sm89::metaBytesFor(t.n, t.C);
+      bool ready = roomFor(sb) && seer_sm89::ready();
+#if LF_SEER_SM89_WIDE && LF_FG2R_L2_SM89
+      if (ready && t.C != 128) ready = fg2rl2::readySparse(89);
+#else
+      if (t.C != 128) ready = false;
+#endif
+      if (ready) {
+        ++MEM_GEN;
+        const auto err = lfMalloc(&seerSm89Buf, sb);
+        if (err == cudaErrorMemoryAllocation) {
+          (void)cudaGetLastError();
+          seerSm89Buf = nullptr;
+        } else {
+          CK(err);
+          seer_sm89::bindMeta(seerSm89Buf, t.n, t.C);
+          seer_sm89::meta().wideReady = t.C != 128;
+          (void)fl90::pvOvfDev();
+#if LF_SEER_SM89_FUSE_GIN
+          seer_sm89::meta().ginReady = t.C == 128 ? seer_sm89::readyGridInP16()
+                                                   : (t.C == 256 && seer_sm89::readyGridIn16());
+#endif
+          const int* asym = M.i("batch.asymId");
+          struct ChainTiles89 { uint64_t mask = 0; bool full = false; };
+          std::map<int, ChainTiles89> chains;
+          for (int j0 = 0; j0 < t.n; j0 += 64) {
+            const int j1 = std::min(t.n, j0 + 64);
+            bool same = (j1 == j0 + 64);
+            for (int j = j0; j < j1; ++j) {
+              chains[asym[j]].mask |= 1ull << (j0 / 64);
+              if (asym[j] != asym[j0]) same = false;
+            }
+            if (same) chains[asym[j0]].full = true;
+          }
+          for (const auto& c : chains) if (!c.second.full) seer_sm89::CHAIN_FLOOR_MASK |= c.second.mask;
+          seerSm89Job = true;
+        }
+      }
+    }
+    struct SeerSm89Guard {
+      void*& buf;
+      cudaGraphExec_t& graph;
+      ~SeerSm89Guard() {
+        seer_sm89::SPARSE_PASS = false;
+        seer_sm89::ARMED = false;
+        seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+#if LF_SEER_SM89_FUSE_GIN
+        seer_sm89::FUSE_WANT = false;
+        seer_sm89::FUSE_SCALE = 0.f;
+        seer_sm89::clearFused();
+#endif
+        if (!buf) return;
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        CK(cudaDeviceSynchronize());
+        seer_sm89::meta() = seer_sm89::MetaBuf{};
+        CK(lfFree(buf));
+        ++MEM_GEN;
+        buf = nullptr;
+      }
+    } seerSm89Guard{seerSm89Buf, trunkGraph};
+#endif
+#if LF_SPARSE_GRID80_D64
+    struct D64PassGuard {
+      bool on;
+      ~D64PassGuard() { if (on) sparsegrid80_d64::setPassConfig(false, STREAM); }
+    } d64PassGuard{sparsegrid80_d64::ON};
+#endif
+#if LF_TRILSE16
+    trilse16::clearChainFloor();
+    struct TriLse16Guard {
+      ~TriLse16Guard() { trilse16::clearChainFloor(); }
+    } triLse16Guard;
+    if (trilse16::ON && t.n >= LF_TRILSE16_MIN_N && t.n <= trilse16::MAX_N && !sharded(t) &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      // Pin every BK=16 tile touched by a small chain (ligands, metal ions, modified residues)
+      // that does not occupy any full unmixed 64-token tile.
+      const int* asym = M.i("batch.asymId");
+      struct ChainTiles16 { uint64_t mask[trilse16::MASK_WORDS] = {0ull, 0ull, 0ull, 0ull}; bool full64 = false; };
+      std::map<int, ChainTiles16> chains16;
+      for (int j0 = 0; j0 < t.n; j0 += 64) {
+        const int j1 = std::min(t.n, j0 + 64);
+        bool same = (j1 == j0 + 64);
+        for (int j = j0; j < j1; ++j) {
+          const int kb = j >> 4;
+          chains16[asym[j]].mask[kb >> 6] |= 1ull << (kb & 63);
+          if (asym[j] != asym[j0]) same = false;
+        }
+        if (same) chains16[asym[j0]].full64 = true;
+      }
+      for (const auto& c : chains16) {
+        if (!c.second.full64) {
+          for (int w = 0; w < trilse16::MASK_WORDS; ++w) trilse16::CHAIN_FLOOR[w] |= c.second.mask[w];
+        }
+      }
+    }
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
@@ -1819,6 +2051,12 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
+#if LF_SPARSE_GRID80_D64
+      if (sparsegrid80_d64::ON) {
+        if (pass == 0) (void)sparsegrid80_d64::prepareCfg(STREAM);
+        sparsegrid80_d64::setPassConfig(pass == lastPass, STREAM);
+      }
+#endif
 #if LF_PAIR_MLA && LF_PAIR_MLA_LATE && defined(LF_AF3_MAIN_TU)
       if (pass == pair_mla::LATE_PASS_MIN && trunkGraph &&
           pair_mla::lateEligible(fast, t.p16, t.n, t.C, !(MASK_ALL_ONES || !t.pairMask),
@@ -1839,7 +2077,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL16_SEER_WIDE
       if (seer16WideJob && (pass == 0 || seer::metaDev16Wide().used)) seerJob = true;
 #endif
-#if LF_FL64_SEER
+#if LF_FL64_SEER || LF_FL64_SEER8
       if (seerD64Job && (pass == 0 || seer::metaDevD64().used)) seerJob = true;
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
@@ -1867,6 +2105,17 @@ static int foldMain(int argc, char** argv) {
         fl90::SPARSE_PASS = wantFlSp;
       }
 #endif
+#if LF_SEER_SM89
+      {
+        const bool wantSm89Sp = seerSm89Job && pass < lastPass;
+        if (pass == 0) {
+          seer_sm89::SPARSE_PASS = wantSm89Sp;
+        } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          seer_sm89::SPARSE_PASS = wantSm89Sp;
+        }
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -1891,6 +2140,9 @@ static int foldMain(int argc, char** argv) {
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
           (qkJob && !trunkGraph && pass == lastPass) ||
+#endif
+#if LF_SEER_SM89
+          (seerSm89Job && !trunkGraph && pass == lastPass) ||
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
           (seerJob && !trunkGraph && pass == lastPass) ||
@@ -1933,6 +2185,21 @@ static int foldMain(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
+#endif
+#if LF_SEER_SM89
+    seer_sm89::SPARSE_PASS = false;
+    seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+#if LF_SEER_SM89_FUSE_GIN
+    seer_sm89::FUSE_WANT = false;
+    seer_sm89::FUSE_SCALE = 0.f;
+    seer_sm89::clearFused();
+#endif
+    if (seerSm89Buf) {
+      seer_sm89::meta() = seer_sm89::MetaBuf{};
+      CK(lfFree(seerSm89Buf));
+      ++MEM_GEN;
+      seerSm89Buf = nullptr;
+    }
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
@@ -2201,13 +2468,23 @@ static int foldMain(int argc, char** argv) {
     MEM_PHASE = "diffusion";
     LEVER_FLOOR = 0;
     releaseScratch();
-    DIFF_BIAS_E8_ROWS5 = (seedGroups[gi].size() * (size_t)samples == 5);
+    // Diagnostic for five-sample Chai-1. Keep the existing trunk grouping,
+    // but give the denoiser the shape of a standalone seed. The initial
+    // preparation and every later batch must agree on this shape.
+#ifndef LF_CHAI_SEED_BATCH
+#define LF_CHAI_SEED_BATCH 0
+#endif
+    const bool oneSeedBatch = LF_CHAI_SEED_BATCH && samples == 5 && seedGroups[gi].size() > 1 &&
+        mg::WORLD == 1 && !sharded(t) && !structural && !loadEmbeddings && !tapFrames &&
+        !noConfidence && !t.drawn && !mcPossible && M.flag("trunk.dialect.chaiMsaFeatures");
+    const size_t groupRows = oneSeedBatch ? (size_t)samples : seedGroups[gi].size() * (size_t)samples;
+    DIFF_BIAS_E8_ROWS5 = (groupRows == 5);
 #if LF_DIFF_BG80
     // NS is set after preparation. diff.batchAll can only increase the first batch.
-    TCACHE.diffBg80MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+    TCACHE.diffBg80MinRows = std::min(batchRuns, groupRows);
 #endif
 #if LF_DIFF_BG80_V4
-    TCACHE.diffBg80V4MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+    TCACHE.diffBg80V4MinRows = std::min(batchRuns, groupRows);
 #endif
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
@@ -2293,8 +2570,9 @@ static int foldMain(int argc, char** argv) {
     // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
-    size_t perBatch = batchRuns;
-    if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
+    // runs is seed-major. Do not let diff.batchAll join these batches.
+    size_t perBatch = oneSeedBatch ? groupRows : batchRuns;
+    if (!oneSeedBatch && runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
@@ -3030,6 +3308,7 @@ static int foldMain(int argc, char** argv) {
            !pvRedone && pvStageRedone ? " (pv-redo: repeated only the affected stages)" :
 #endif
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
+    fflush(stdout);  // Keep the next input's --mem diagnostics from splitting this line in a combined log.
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
@@ -3338,8 +3617,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         goutgin12::FUSE = {};
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
         gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+        gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+        gout90::ROWCOL16 = {};
 #endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};
@@ -3404,6 +3689,15 @@ int main(int argc, char** argv) {
   if (ofold) {
     auto& s = processSettingsHeld();
     if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    ofo::mx8lt::userNoFp8() = s.noFp8;
+#endif
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    ofo::dmx8::userNoFp8() = s.noFp8;
+#endif
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    ofo::moe120::userNoFp8() = s.noFp8;
+#endif
     s.noFp8 = true;
     s.fp8Asked = s.hopper8 = false;
     s.approx = 0;

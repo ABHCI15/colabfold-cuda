@@ -51,8 +51,18 @@ __device__ __forceinline__ uint32_t sgAsU32(__half2 h) {
   return u;
 }
 
+#ifndef LF_SWZ_BANK_FIX2
+#define LF_SWZ_BANK_FIX2 0
+#endif
 __device__ __forceinline__ int sgKvSwizzle(int r, int c) {
   return r * 32 + (c ^ (((r >> 1) & 3) << 3));
+}
+__device__ __forceinline__ int sgBiasSw32(int r, int c8) {
+#if LF_SWZ_BANK_FIX2
+  return r * 32 + ((c8 ^ ((r >> 1) & 3)) << 3);
+#else
+  return r * 32 + ((c8 ^ (r & 3)) << 3);
+#endif
 }
 
 __device__ __forceinline__ void sgCp16(uint32_t dst, const void* src) {
@@ -571,7 +581,7 @@ sparseFlash80S32K(
       sgCp16z(dstK + (uint32_t)(BK_SLAB * D * 2), ok ? (p + Wd) : base, ok);
     }
     const int physK0 = sBlk[slab * 4 + bKb] * 8;
-    const uint32_t bSm = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)((bQi * 32 + ((bKb ^ (bQi & 3)) << 3)) * 2);
+    const uint32_t bSm = smBase + stOff + (uint32_t)KV_BYTES + (uint32_t)(sgBiasSw32(bQi, bKb) * 2);
     const half* bPtr = bOk ? (bHead + (size_t)(q0 + bQi) * biasStride + physK0) : bHead;
     sgCp16z(bSm, bPtr, bOk);
     sgCpCommit();
@@ -620,7 +630,7 @@ sparseFlash80S32K(
 #pragma unroll
     for (int nt = 0; nt < 4; nt += 2) {
       uint32_t r4[4];
-      sgLdsm4(r4, B + (uint32_t)((brow * 32 + (((nt + (lane >> 4)) ^ (brow & 3)) << 3)) * 2));
+      sgLdsm4(r4, B + (uint32_t)(sgBiasSw32(brow, nt + (lane >> 4)) * 2));
       sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
     }
 

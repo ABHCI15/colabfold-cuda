@@ -25,11 +25,8 @@ namespace fl90 {
 #ifndef LF_FL16_SEER_GROUPS
 #define LF_FL16_SEER_GROUPS 0
 #endif
-#ifndef LF_FL_SEER_JOINT
-#define LF_FL_SEER_JOINT 0
-#endif
 #ifndef LF_FL_SEER_WIDE_JOINT
-#define LF_FL_SEER_WIDE_JOINT 0
+#define LF_FL_SEER_WIDE_JOINT 1
 #endif
 #if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
 // Joint per-item 64-bit tile masks (TAG=5), sharing the 64-word stride of spBuf64.
@@ -169,6 +166,10 @@ struct BalSched {
 #endif
 #ifndef LF_FL8_4X4_OPT
 #define LF_FL8_4X4_OPT 1
+#endif
+// The host selects the pair-only kernel and its extern template with this switch too.
+#ifndef LF_FL8_EPILOGUE_OPT
+#define LF_FL8_EPILOGUE_OPT 1
 #endif
 #ifndef LF_FL16_4X4_OPT
 #define LF_FL16_4X4_OPT 1
@@ -1247,9 +1248,6 @@ FL90_DEVI float2 e4x2fWord(uint32_t w, bool hi) {
 #endif
 #ifndef LF_FL8_VCORR_PRE
 #define LF_FL8_VCORR_PRE 1
-#endif
-#ifndef LF_FL8_EPILOGUE_OPT
-#define LF_FL8_EPILOGUE_OPT 1
 #endif
 // The gate words of one writeOut4x4 call (GATED == 1, or GATED == 2 with E4M3 p.qBytes), loaded ahead so an item's
 // loads are all in flight before its first store: p.out and p.gate8 may alias as far as the compiler knows, so

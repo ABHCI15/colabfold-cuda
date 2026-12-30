@@ -67,7 +67,9 @@ inline void primeAllReady() {
 #endif
 #if (defined(LF_OFOLD_MOE80) && LF_OFOLD_MOE80) || \
     (defined(LF_OFOLD_MOE80_V2) && LF_OFOLD_MOE80_V2) || \
-    (defined(LF_OFOLD_MOE80_I8) && LF_OFOLD_MOE80_I8)
+    (defined(LF_OFOLD_MOE80_V3) && LF_OFOLD_MOE80_V3) || \
+    (defined(LF_OFOLD_MOE80_I8) && LF_OFOLD_MOE80_I8) || \
+    (defined(LF_OFOLD_MOE_LP) && LF_OFOLD_MOE_LP)
   (void)moe80::ready80();
 #endif
 #if (defined(LF_OFOLD_LIN80) && LF_OFOLD_LIN80) || \
@@ -77,6 +79,9 @@ inline void primeAllReady() {
 #endif
 #if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80
   (void)pairfuse80::ready80();
+#endif
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  (void)mx8lt::st().ready();
 #endif
 }
 
@@ -96,7 +101,20 @@ inline const void* weightIdentityPtr() {
 inline uint64_t weightIdentityTag() {
   const uintptr_t p = reinterpret_cast<uintptr_t>(weightIdentityPtr());
   const uint64_t nh = (uint64_t)HALF.size();
+#if LF_OFOLD_MOE_LP
+  uint64_t tag = ((uint64_t)p) ^ (nh * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)OFOLD_LP_MODE * 0xbf58476d1ce4e5b9ull);
+  tag ^= ((uint64_t)(OFOLD_COMPACT ? 1 : 0) * 0x94d049bb133111ebull);
+  tag ^= ((uint64_t)(OFOLD_CARVEOUT ? 1 : 0) * 0x2545f4914f6cdd1dull);
+  tag ^= ((uint64_t)(OFOLD_W6_ATTN ? 1 : 0) * 0x517cc1b727220a95ull);
+  tag ^= ((uint64_t)(OFOLD_TRUNK_ONLY_I8 ? 1 : 0) * 0x9e3779b185ebca87ull);
+#if LF_OFOLD_MOE80_W6
+  const auto& reg = moe80::packedMoeRegistry();
+  tag ^= reinterpret_cast<uintptr_t>(reg.slab) ^ (reg.generation * 0xd6e8feb86659fd93ull);
+#endif
+  return tag;
+#else
   return ((uint64_t)p) ^ (nh * 0x9e3779b97f4a7c15ull);
+#endif
 }
 
 // Job-safe device allocation helper (zero lfExit(1)).

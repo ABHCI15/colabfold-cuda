@@ -92,6 +92,11 @@ if ! _fastcc_w=$(mktemp -d); then
   unset _fastcc_cc _fastcc_src _fastcc_clean_path _fastcc_real _fastcc_dir _fastcc_r _fastcc_w
   return 1 2>/dev/null || exit 1
 fi
+# mktemp may preserve a relative TMPDIR. Keep both wrappers on PATH after cd.
+case "$_fastcc_w" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+  *) _fastcc_w="$PWD/$_fastcc_w" ;;
+esac
 if ! mkdir -p -- "$_fastcc_w/bin" || ! install -m 755 -- "$_fastcc_src/nvcc" "$_fastcc_w/bin/nvcc"; then
   rm -rf -- "$_fastcc_w"
   unset _fastcc_cc _fastcc_src _fastcc_clean_path _fastcc_real _fastcc_dir _fastcc_r _fastcc_w
@@ -99,11 +104,11 @@ if ! mkdir -p -- "$_fastcc_w/bin" || ! install -m 755 -- "$_fastcc_src/nvcc" "$_
 fi
 [ ! -e "$_fastcc_r/extras" ] || ln -s -- "$_fastcc_r/extras" "$_fastcc_w/extras"
 [ ! -e "$_fastcc_r/bin/ptxas" ] || ln -s -- "$_fastcc_r/bin/ptxas" "$_fastcc_w/bin/ptxas"
-# build.sh locates libcudart_static.a relative to this wrapper for its direct g++ link.
-for _fastcc_libdir in lib64 targets lib; do
-  [ ! -d "$_fastcc_r/$_fastcc_libdir" ] || ln -s -- "$_fastcc_r/$_fastcc_libdir" "$_fastcc_w/$_fastcc_libdir"
+# build.sh finds cuda.h for the mixed GPU probe and libcudart_static.a relative to nvcc.
+for _fastcc_subdir in include lib64 targets lib; do
+  [ ! -d "$_fastcc_r/$_fastcc_subdir" ] || ln -s -- "$_fastcc_r/$_fastcc_subdir" "$_fastcc_w/$_fastcc_subdir"
 done
-unset _fastcc_libdir
+unset _fastcc_subdir
 if [ -n "$_fastcc_cc" ]; then
   if ! printf '#!/bin/bash\n[[ "$*" == *compute_cap* ]] && echo %s\nexit 0\n' "$_fastcc_cc" > "$_fastcc_w/bin/nvidia-smi" \
     || ! chmod 755 -- "$_fastcc_w/bin/nvidia-smi"; then

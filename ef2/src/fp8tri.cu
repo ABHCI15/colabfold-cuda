@@ -14,6 +14,7 @@
 #include <cuda_fp8.h>
 #include <cstdint>
 #include <cstddef>
+#include <atomic>
 #include <type_traits>
 #include "fp8tri.h"
 #include "../../af3/src/fp8smem.cuh"
@@ -469,9 +470,48 @@ cudaError_t launchTriIn8_256(int form, bool pairBf16, unsigned* ovf, const float
     const float alpha = inv / (HACC ? XN_SCALE_H : XN_SCALE);
     static thread_local size_t ready = 0;
     if constexpr (HACC) {
+#if LF_EF2_MMA8H_SM89
+      static std::atomic<int> hReady[64]{};
+      int dev = -1;
+      const cudaError_t devErr = cudaGetDevice(&dev);
+      const bool gotDev = (devErr == cudaSuccess && dev >= 0 && dev < 64);
+      if (!gotDev && devErr != cudaSuccess) (void)cudaGetLastError();
+      int st = gotDev ? hReady[dev].load(std::memory_order_acquire) : -1;
+      if (gotDev && st == 0) {
+        cudaFuncAttributes a{};
+        int maxOptin = 0;
+        cudaError_t err = cudaFuncGetAttributes(&a, triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>);
+        if (err == cudaSuccess) {
+          err = cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        }
+        const bool okAttr = (err == cudaSuccess && a.ptxVersion >= 89 && a.binaryVersion >= 89 &&
+                             a.numRegs > 4 && a.maxThreadsPerBlock >= 32 * WARPS &&
+                             a.localSizeBytes == 0 && (size_t)a.sharedSizeBytes + smem <= (size_t)maxOptin);
+        if (okAttr) {
+          err = lf_fp8::smemOnce(triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>, ready, smem);
+        }
+        if (okAttr && err == cudaSuccess) {
+          st = 1;
+        } else {
+          if (err != cudaSuccess) (void)cudaGetLastError();
+          st = -1;
+        }
+        hReady[dev].store(st, std::memory_order_release);
+      }
+      if (st != 1) {
+        static thread_local size_t readyFallback = 0;
+        if ((status = lf_fp8::smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, false>, readyFallback, smem)) != cudaSuccess) return;
+        triIn8K256<WARPS, MT, XROUNDS, MINB, PT, false><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+          pair, mask, lnScale, lnOffset, Wt8, inv / XN_SCALE, a, b, t2, n, np, cs, rm);
+        return;
+      }
+      triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+        pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
+#else
       if ((status = lf_fp8::smemOnce(triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT>, ready, smem)) != cudaSuccess) return;
       triIn8HalfK256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
         pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm, ovf);
+#endif
     } else {
       if ((status = lf_fp8::smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, ready, smem)) != cudaSuccess) return;
       triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(

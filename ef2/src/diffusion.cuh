@@ -15,6 +15,9 @@
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
 #include "../../af3/src/denoisegemm90.cuh" // (Hopper TMA+wgmma denoiser GEMMs: q/k/v/g, outProj)
+#if defined(LF_EF2_MAIN_TU)
+#include "ef2rhad8host.cuh"
+#endif
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -676,6 +679,19 @@ inline int EF2_QLO = 0, EF2_QROWS = 0;
 // the row-split paths taken this fold: several GPUs - or ONE card short of room for a released model's whole pairs,
 // which folds as a single rank of them (ef2.cu)
 inline bool EF2_SPLIT = false;
+#ifndef LF_EF2_SPLIT1_BATCH
+#define LF_EF2_SPLIT1_BATCH 0
+#endif
+inline bool ef2MultiSplit() { return LF_EF2_SPLIT1_BATCH ? (EF2_SPLIT && mg::WORLD > 1) : EF2_SPLIT; }
+inline bool ef2MultiQ() { return LF_EF2_SPLIT1_BATCH ? (EF2_QROWS > 0 && mg::WORLD > 1) : (EF2_QROWS > 0); }
+// Level 1 batches single-card row splits only. Level 2 also admits the
+// requested DN8 bits if this rank holds all queries of one sample. Keep
+// all three projections, admission and the cold-pack guard in agreement.
+// makeDenoiser still uses EF2_QROWS for the allocated bias layout.
+inline bool ef2Dn8Sharded(int tokens) {
+  if (LF_EF2_SPLIT1_BATCH != 2 || !EF2_QROWS) return EF2_QROWS != 0;
+  return ef2MultiQ() || EF2_QLO != 0 || EF2_QROWS != tokens;
+}
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
 __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1122,8 +1138,17 @@ inline void singleProjections(const Denoiser& d) {
         d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
     if (gHalf(d)) {
       half* gh = reinterpret_cast<half*>(d.G);
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 4)
+      if (ef2dn8Host::HI && C == 768 && !ef2Dn8Sharded(d.T)) {
+        ef2dn8Host::runSingle(d.snScaledH, d.wAda, d.wOut, gh, T, C, n, d.entries * C);
+      } else {
+        ef2dn8Host::PASS_OK = false;
+#endif
       ltGemm(d.snScaledH, d.wAda, gh, true, T, C, 2 * n * C, nullptr, false, 0.f, C, d.entries * C);
       ltGemm(d.snScaledH + (size_t)2 * T * C, d.wOut, gh + (size_t)2 * n * C, true, T, C, n * C, nullptr, false, 0.f, C, d.entries * C);
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 4)
+      }
+#endif
       return;
     }
     gemmHPre(d.snScaledH, d.wAda, d.G, T, C, 2 * n * C, 0.f, 1.f, C, d.entries * C);
@@ -1277,6 +1302,35 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
     // by the adaptive LayerNorm's fused residual add - f32 rows before
     const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 2)
+    std::string wq = concatColumns("f/" + B + "attention/qkvg~", C, {{"f/" + B + "attention/queryWeights", C, false},
+                                                                     {"f/" + B + "attention/kvWeights", 2 * C, false},
+                                                                     {"f/" + B + "attention/gateWeights", C, false}});
+    half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
+    const bool dn8Vg = ef2dn8Host::HI && gHalf(d) && C == 768 && !ef2Dn8Sharded(d.T);
+    if (dn8Vg) {
+      int8_t* x8 = scratch<int8_t>("tb.dn8x8", (size_t)T * C);
+      float* xs = scratch<float>("tb.dn8xs", (size_t)T);
+      uint32_t* ovf = ef2dn8Host::ovfDev();
+      auto hp = [&](const float* q) { return reinterpret_cast<const half*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
+      if (b == 0) {
+        ef2dn8::launchAdaLN768(false, true, false, a, hp(d.G + (size_t)(4 * b) * C),
+                               F(B + "attention/adaln/gateBias"), hp(d.G + (size_t)(4 * b + 1) * C),
+                               xh, x8, xs, d.entries * C, nullptr, nullptr, nullptr, T1, S, ovf, STREAM);
+      } else {
+        std::string Bp = "diffusion/tokenBlocks/" + std::to_string(b - 1) + "/";
+        ef2dn8::launchAdaLN768(true, true, oH, a, hp(d.G + (size_t)(4 * b) * C),
+                               F(B + "attention/adaln/gateBias"), hp(d.G + (size_t)(4 * b + 1) * C),
+                               xh, x8, xs, d.entries * C, o,
+                               hp(d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C), F(Bp + "transition/outGateBias"),
+                               T1, S, ovf, STREAM);
+      }
+      const ef2dn8Host::QkvSplitW& sp = ef2dn8Host::getQkvSplitW(Wh(wq), C);
+      ltGemm(xh, sp.wqk, qh, true, T, C, 2 * C, nullptr, false, 0.f, C, 4 * C);
+      ef2dn8::launchI8Gemm(x8, xs, sp.wvg8, sp.vgSc, qh + 2 * C, T, 2 * C, C, 4 * C, ovf, STREAM);
+    } else {
+      ef2dn8Host::PASS_OK = false;
+#endif
     if (b == 0) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/", nullptr, nullptr, nullptr, false, S);
     } else {
@@ -1284,11 +1338,13 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/",
                   o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"), oH, S);
     }
+#if !(defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 2))
     std::string wq = concatColumns("f/" + B + "attention/qkvg~", C, {{"f/" + B + "attention/queryWeights", C, false},
                                                                      {"f/" + B + "attention/kvWeights", 2 * C, false},
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
+#endif
     if (dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
@@ -1297,13 +1353,41 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
       toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
     }
-    mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 2)
+    }
+#endif
+    mg::Shared* ohS = ef2MultiQ() ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    if (ef2MultiQ()) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T1, Hh, D, 0, S, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 1)
+    int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
+    const bool dn8Ffn = ef2dn8Host::HI && oH && gHalf(d) && C == 768 && Hd == 1536 && !ef2Dn8Sharded(d.T);
+    if (dn8Ffn) {
+      int8_t* x8 = scratch<int8_t>("tb.dn8x8", (size_t)T * C);
+      float* xs = scratch<float>("tb.dn8xs", (size_t)T);
+      int8_t* gh8 = scratch<int8_t>("tb.dn8gh8", (size_t)T * Hd);
+      float* ghs = scratch<float>("tb.dn8ghs", (size_t)(Hd >> 6) * T);
+      uint32_t* ovf = ef2dn8Host::ovfDev();
+      const ef2dn8Host::ColW& wao = ef2dn8Host::getColW(Fh(B + "attention/outWeights"), C, C, C, 0);
+      ef2dn8::quantRow768(oh, x8, xs, T, ovf, STREAM);
+      ef2dn8::launchI8Gemm(x8, xs, wao.w8, wao.sc, reinterpret_cast<half*>(o), T, C, C, C, ovf, STREAM);
+      auto hp = [&](const float* q) { return reinterpret_cast<const half*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
+      ef2dn8::launchAdaLN768(true, false, true, a, hp(d.G + (size_t)(4 * b + 2) * C),
+                             F(B + "transition/adaln/gateBias"), hp(d.G + (size_t)(4 * b + 3) * C),
+                             nullptr, x8, xs, d.entries * C, o,
+                             hp(d.G + (size_t)(4 * nb + 2 * b) * C), F(B + "attention/outGateBias"),
+                             T1, S, ovf, STREAM);
+      const ef2dn8Host::ColW& wup = ef2dn8Host::getUpSwiW(Fh(B + "transition/swishWeights"), C, Hd);
+      const ef2dn8Host::ColW& wdn = ef2dn8Host::getDownBlk64W(Fh(B + "transition/outWeights"), Hd, C);
+      ef2dn8::launchUpSwiI8(x8, xs, wup.w8, wup.sc, gh8, ghs, T, C, Hd, ovf, STREAM);
+      ef2dn8::launchDownBlk64(gh8, ghs, wdn.w8, wdn.sc, reinterpret_cast<half*>(o), T, C, Hd, ovf, STREAM);
+    } else {
+      ef2dn8Host::PASS_OK = false;
+#endif
     if (oH && dgemm90::useF16Out(T, C, C))
       dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
     else if (oH && tokProj90(oh, Fh(B + "attention/outWeights"), reinterpret_cast<half*>(o), T, C, C)) {}
@@ -1311,7 +1395,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
                 o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, S);
+#if !(defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 1))
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
+#endif
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
     if (oH && upsw90::useF16(T, C, Hd)) {
       const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
@@ -1332,6 +1418,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
       if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
       else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
     }
+#if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 1)
+    }
+#endif
     if (b + 1 == nb) {
       if (oH && (C & 3) == 0 && (ld & 3) == 0)
         gateAddK<true, true><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (size_t)(4 * nb + 2 * b + 1) * C),
@@ -1362,9 +1451,9 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     gemm(x, W(wq), qkvg, T, C, 4 * C);
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
     toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
-    mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
+    mg::Shared* ohS = ef2MultiQ() ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
-    if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
+    if (ef2MultiQ()) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
     flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
@@ -1415,6 +1504,9 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   const int T0 = S > 1 ? T1 : 0, A0 = S > 1 ? A1 : 0;
   const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+  ef2dn8Host::PassGuard dn8Pass(DN_PART == 0 && !check && ef2dn8Host::HI && gHalf(d) && Ct == 768 && !ef2Dn8Sharded(d.T) && d.tokenBlocks > 0 && !capturingNow());
+#endif
   // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
 #ifndef LF_EF2_FORK
 #define LF_EF2_FORK 1      // (build.sh --define=LF_EF2_FORK=0: the one-stream control)
@@ -1474,6 +1566,9 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
       addK<<<blocks((Ct & 3) == 0 ? (size_t)T1 * (Ct >> 2) : (size_t)T1 * Ct), 256, 0, STREAM>>>(a + (size_t)s * T1 * Ct, st, (size_t)T1 * Ct);
   }
   for (int b = 0; b < d.tokenBlocks; ++b) tokenBlock(d, a, b, S);
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
+  ef2dn8Host::markPackedPass();
+#endif
   float* pt = scratch<float>("dn.pt", (size_t)T * Ca);
   if (GEMM16) {
     half* ah = scratch<half>("dn.ah", (size_t)T * Ct);

@@ -218,6 +218,8 @@ def check_outputs(port, flags, cold, out, server_flags=()):
         try:
             if not same_bytes(left, right):
                 problems.append(f"{suffix} differs from its cold fold")
+            elif os.path.getsize(left) == 0:
+                problems.append(f"{suffix}: empty output")
             elif suffix.endswith(("_summary_confidences.json", "_affinity.json")):
                 # The full confidences contain quadratic matrices. Keep their comparison streaming.
                 with open(left, encoding="utf-8") as f:
@@ -310,13 +312,14 @@ def _read_text(path):
         return f.read()
 
 
-def stop_server(proc, jobs):
+def stop_server(proc, jobs, *other_lanes):
     """Return a shutdown error even if the last job already wrote a successful .done."""
     code = proc.poll()
     if code is None:
-        with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-            f.write("quit\n")
-        os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
+        for directory in (jobs, *other_lanes):
+            with open(os.path.join(directory, "~quit.tmp"), "w") as f:
+                f.write("quit\n")
+            os.rename(os.path.join(directory, "~quit.tmp"), os.path.join(directory, "~quit.job"))
         try:
             code = proc.wait(60)
         except subprocess.TimeoutExpired:
@@ -327,7 +330,7 @@ def stop_server(proc, jobs):
         return f"server exited with status {code}"
 
 
-def served(port, server, cases, tmp, startup_timeout=300):
+def served(port, server, cases, tmp, startup_timeout=300, job_timeout=1800):
     if not cases:
         return [f"{port}: no cases to run"]
     problems = []
@@ -365,12 +368,15 @@ def served(port, server, cases, tmp, startup_timeout=300):
                 with open(job + ".tmp", "w") as f:
                     f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
                 os.rename(job + ".tmp", job + ".job")
+                deadline = time.monotonic() + job_timeout
                 while not os.path.exists(job + ".done"):
                     if proc.poll() is not None:
                         said = _read_text(job + ".log").strip() if os.path.exists(job + ".log") else ""
                         print(f"  served #{k + 1:<2d} {name:24s} the server died", flush=True)
                         return problems + [f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
                                            f" the {port} server died: {(said or _read_text(log_path))[-400:]}"]
+                    if time.monotonic() >= deadline:
+                        return problems + [f"{name} (served #{k + 1}): {port} job timeout after {job_timeout}s"]
                     time.sleep(0.01)
                 raw_code = _read_text(job + ".done")
                 try:

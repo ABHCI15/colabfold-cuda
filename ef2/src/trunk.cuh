@@ -272,6 +272,9 @@ inline void rowsTransition(float* x, size_t P, int C, const std::string& Tn) {
   }
 }
 inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { rowsTransition(pair, (size_t)L * L, C, Tn); }
+#if defined(LF_EF2_MAIN_TU) && !defined(LF_EF2_TEST_COUNTERS)
+#include "tc5ef2msa.cuh"
+#endif
 // the MSA encoder's 128-channel MSA transition (ESMFold2.1's: 128 -> 512 -> 128 over S x T f32 rows) in af3's one kernel - the LN,
 // the widening, SwiGLU and the narrowing with the residual, f16 operands and f32 sums, the [rows, 2I] widening and [rows, I] gated
 // rows never written (~7.4 GB of a 5CAJ fold with its alignment; the GH200 branch's 1dc76fb5: the MSA encoder 14.8 -> 10.1 ms
@@ -280,6 +283,11 @@ template <class TM>            // (TM: f32 rows, or bf16 - msa16.cuh - which hav
 inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
   constexpr bool B16 = std::is_same_v<TM, __nv_bfloat16>;
   const int I = (int)dimOf("f/" + Tn + "transition2", 0);
+#if LF_TC5_EF2_MSA_TRANS && defined(LF_EF2_MAIN_TU) && !defined(LF_EF2_TEST_COUNTERS)
+  if constexpr (B16) {
+    if (tc5ef2msa::run(m, R, Cm, I, Tn)) return;
+  }
+#endif
   if constexpr (B16) if (tr90::run(true, reinterpret_cast<float*>(m), R, Cm, I, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"),
                                    Fh(Tn + "transition1"), Fh(Tn + "transition2"))) return;      // (Hopper)
   if (FAST && Cm == 128 && I % 16 == 0) {
@@ -497,7 +505,11 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
         bool triInDone = false;
 #if LF_EF2_TRIIN8_H16 && LF_EF2_TRANS12 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#if LF_EF2_MMA8H_SM89
+        const bool haccTriIn = !ef2tr12::OVF_OFF && (ccOf() == 120 || ef2tr12::mma8hSm89Ok()) && lfmath::allowApprox();
+#else
         const bool haccTriIn = !ef2tr12::OVF_OFF && ccOf() == 120 && lfmath::allowApprox();
+#endif
 #else
         const bool haccTriIn = false;
 #endif

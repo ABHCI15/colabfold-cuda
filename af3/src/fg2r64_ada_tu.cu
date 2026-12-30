@@ -1,7 +1,5 @@
-// fg2r64_ada_tu.cu - Ada Lovelace (sm_89) 2-CTA/SM zero-spill 64-wide pair grid attention.
-// Guarded strictly by #if LF_FG2R64_ADA (empty TU when 0) and device body guarded by
-// __CUDA_ARCH__ == 890 so multi-arch builds (sm_75,80,86,89,90a,100a,120a) stay 100% clean
-// with 0 B stack / 0 B spills on every architecture.
+// fg2r64_ada_tu.cu - 64-wide pair grid attention on Ada and selected Ampere targets.
+// Disabled device targets emit stubs. Check the image before enabling a tier.
 #include "fg2r64_ada.h"
 #if LF_FG2R64_ADA
 #include <algorithm>
@@ -32,7 +30,11 @@ static_assert((size_t)E8_WARPS * RR * 16 * D * 2 <= E8_SMEM, "E8 epilogue fits S
 static_assert((size_t)RR * A16_BQ * D * 2 <= A16_STAGE, "A16 Q and Gate fit in idle stage");
 static_assert((size_t)A16_WARPS * RR * 16 * D * 2 <= A16_STAGE, "A16 epilogue fits idle stage");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#define FG2R64_ADA_F32_ARCH(arch) \
+  ((arch) == 890 || ((LF_FG2R64_ADA_SM8X & 1) && ((arch) == 860 || (arch) == 870)) || \
+   ((LF_FG2R64_ADA_SM8X & 2) && (arch) == 800))
+
+#if defined(__CUDA_ARCH__) && FG2R64_ADA_F32_ARCH(__CUDA_ARCH__)
 #define FG2R64_ADA_DEV 1
 #define FG2R64_ADA_MINB 2
 #define FG2R64_ADA_MINB3 3
@@ -48,7 +50,7 @@ static_assert((size_t)A16_WARPS * RR * 16 * D * 2 <= A16_STAGE, "A16 epilogue fi
 #define FG2R64_ADA_E8_CUDA_OK 0
 #endif
 
-#if FG2R64_ADA_DEV && LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
 #define FG2R64_ADA_E8_DEV 1
 #else
 #define FG2R64_ADA_E8_DEV 0
@@ -1273,9 +1275,12 @@ static std::atomic<int> s_mask[MAX_DEVS] = {
 };
 
 template <class Fn>
-static bool cfgKernel(Fn fn, size_t smem) {
+static bool cfgKernel(Fn fn, size_t smem, int cc, int minPtx) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.binaryVersion != 89 || a.ptxVersion < 89 || a.numRegs <= 4) {
+  // A compatible binary can still come from a disabled virtual target.
+  if (!FG2R64_ADA_F32_ARCH(cc * 10) || cudaFuncGetAttributes(&a, fn) != cudaSuccess ||
+      a.numRegs <= 4 || a.ptxVersion < minPtx || a.ptxVersion > a.binaryVersion ||
+      a.binaryVersion > cc || !FG2R64_ADA_F32_ARCH(a.ptxVersion * 10)) {
     (void)cudaGetLastError();
     return false;
   }
@@ -1289,41 +1294,46 @@ static bool cfgKernel(Fn fn, size_t smem) {
 static int probeAndConfigure(int dev) {
   int maj = 0, min = 0, perSm = 0, maxOpt = 0;
   if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-      maj * 10 + min != 89 ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  const int cc = maj * 10 + min;
+  if (!FG2R64_ADA_F32_ARCH(cc * 10) ||
       cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&maxOpt, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return 0;
   }
+  const int minPtx = (cc == 89) ? 89 : 80;
   int mask = 0;
   if ((size_t)perSm >= (size_t)2 * (F32_SMEM + 1024) && (size_t)maxOpt >= F32_SMEM &&
       (size_t)perSm >= (size_t)3 * (F32W_SMEM + 1024) &&
-      cfgKernel(fg2r64Ada16K<half, false, F32_WARPS, F32_MT, false>, F32_SMEM) &&
-      cfgKernel(fg2r64Ada16K<half, true,  F32_WARPS, F32_MT, false>, F32_SMEM) &&
-      cfgKernel(fg2r64Ada16K<__nv_bfloat16, false, F32_WARPS, F32_MT, false>, F32_SMEM) &&
-      cfgKernel(fg2r64Ada16K<__nv_bfloat16, true,  F32_WARPS, F32_MT, false>, F32_SMEM) &&
-      cfgKernel(fg2r64AdaF32WideK<half, false>, F32W_SMEM) &&
-      cfgKernel(fg2r64AdaF32WideK<half, true>,  F32W_SMEM) &&
-      cfgKernel(fg2r64AdaF32WideK<__nv_bfloat16, false>, F32W_SMEM) &&
-      cfgKernel(fg2r64AdaF32WideK<__nv_bfloat16, true>,  F32W_SMEM)) {
+      cfgKernel(fg2r64Ada16K<half, false, F32_WARPS, F32_MT, false>, F32_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<half, true,  F32_WARPS, F32_MT, false>, F32_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<__nv_bfloat16, false, F32_WARPS, F32_MT, false>, F32_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<__nv_bfloat16, true,  F32_WARPS, F32_MT, false>, F32_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64AdaF32WideK<half, false>, F32W_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64AdaF32WideK<half, true>,  F32W_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64AdaF32WideK<__nv_bfloat16, false>, F32W_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64AdaF32WideK<__nv_bfloat16, true>,  F32W_SMEM, cc, minPtx)) {
     mask |= 1;
   }
 #if LF_FG2R64_ADA_A16
   if ((size_t)perSm >= (size_t)2 * (A16_SMEM + 1024) && (size_t)maxOpt >= A16_SMEM &&
-      cfgKernel(fg2r64Ada16K<half, false, A16_WARPS, A16_MT, true>, A16_SMEM) &&
-      cfgKernel(fg2r64Ada16K<half, true,  A16_WARPS, A16_MT, true>, A16_SMEM) &&
-      cfgKernel(fg2r64Ada16K<__nv_bfloat16, false, A16_WARPS, A16_MT, true>, A16_SMEM) &&
-      cfgKernel(fg2r64Ada16K<__nv_bfloat16, true,  A16_WARPS, A16_MT, true>, A16_SMEM)) {
+      cfgKernel(fg2r64Ada16K<half, false, A16_WARPS, A16_MT, true>, A16_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<half, true,  A16_WARPS, A16_MT, true>, A16_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<__nv_bfloat16, false, A16_WARPS, A16_MT, true>, A16_SMEM, cc, minPtx) &&
+      cfgKernel(fg2r64Ada16K<__nv_bfloat16, true,  A16_WARPS, A16_MT, true>, A16_SMEM, cc, minPtx)) {
     mask |= 2;
   }
 #endif
 #if LF_FG2R64_ADA_E8 && FG2R64_ADA_E8_CUDA_OK
-  if ((size_t)perSm >= (size_t)2 * (E8_SMEM + 1024) && (size_t)maxOpt >= E8_SMEM &&
-      cfgKernel(fg2r64AdaE8hK<half, false>, E8_SMEM) &&
-      cfgKernel(fg2r64AdaE8hK<half, true>,  E8_SMEM) &&
-      cfgKernel(fg2r64AdaE8hK<__nv_bfloat16, false>, E8_SMEM) &&
-      cfgKernel(fg2r64AdaE8hK<__nv_bfloat16, true>,  E8_SMEM)) {
+  if (cc == 89 && (size_t)perSm >= (size_t)2 * (E8_SMEM + 1024) && (size_t)maxOpt >= E8_SMEM &&
+      cfgKernel(fg2r64AdaE8hK<half, false>, E8_SMEM, cc, 89) &&
+      cfgKernel(fg2r64AdaE8hK<half, true>,  E8_SMEM, cc, 89) &&
+      cfgKernel(fg2r64AdaE8hK<__nv_bfloat16, false>, E8_SMEM, cc, 89) &&
+      cfgKernel(fg2r64AdaE8hK<__nv_bfloat16, true>,  E8_SMEM, cc, 89)) {
     mask |= 4;
   }
 #endif

@@ -808,9 +808,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     ef2AddBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(z, p16, n);
   } else {
     float* stack = tight ? z : scratch<float>("trunk.stack", P * C);
-    static float* heldBuf = nullptr; static size_t heldHave = 0;     // (pinned, kept for the process, grown as needed)
+    static LF_TLS float* heldBuf = nullptr; static LF_TLS size_t heldHave = 0;     // (pinned, kept for the thread, grown as needed)
     if (tight && heldHave < P * C) {
-      if (heldBuf) CK(cudaFreeHost(heldBuf));
+      if (heldBuf) {
+        CK(cudaFreeHost(heldBuf));
+        heldBuf = nullptr;
+        heldHave = 0;
+      }
       if (cudaMallocHost(&heldBuf, P * C * 4) != cudaSuccess) {
         fprintf(stderr, "cannot pin %.2f GB of host memory for the confidence head's residual\n", P * C * 4 / 1e9); lfExit(1);
       }

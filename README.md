@@ -40,7 +40,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
 | `cf-af2 --relax` | AlphaFold 2's amber relax on the GPU; also an OpenMM plugin for molecular dynamics (omm) | [`omm/`](omm/README.md) |
-| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open, plus sparse autoencoder features from ESM-C | [`plm/`](plm/README.md) |
+| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open, masked log probabilities from ESM-C and ESM2, and sparse autoencoder features from ESM-C | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 
 `build.sh` builds the `cf-` commands into the top of the checkout. The starred training commands, omm's
@@ -165,7 +165,7 @@ card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, H100,
 forms of the largest matrix products, an approximation `--no-fp8` turns off. On a Hopper card (H100, H200, GH200) that is
 `cf-af3`, `cf-af2` and `cf-ef2`. An A100 folds in 16-bit; there `--fp8` asks for INT8 forms in `cf-af3` and ESMFold2-Fast.
 
-The same flags name the same mode on every card with FP8, and on the `opus-55-opt-h100` branch:
+On `faster`, the same flags name the same mode on every card with FP8.
 
 | Mode | Flags |
 |---|---|
@@ -173,6 +173,11 @@ The same flags name the same mode on every card with FP8, and on the `opus-55-op
 | 16-bit | `--no-fp8` |
 | 8-bit with approximations | `--approx=2` |
 | 16-bit with approximations | `--no-fp8 --approx=2` |
+| either, sparse attention allowed as well | add `--spatt` |
+
+`--spatt` lets `cf-af3` leave out the attention keys that weigh least, in long inputs, for the models and cards where that passed
+its accuracy test. It is a permission: it changes neither the precision nor the level, and needs `--approx=2`.
+Without it attention is dense. (Before batch 49 `--approx=2`, and on an A100 `--approx`, allowed it by themselves.)
 
 `--fp8` is still accepted, and on an A100 it is what asks for 8-bit. What differs between commands is the weights and that
 FP8 default:

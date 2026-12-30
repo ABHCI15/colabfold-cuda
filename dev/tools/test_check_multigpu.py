@@ -32,6 +32,49 @@ class CheckMultiGpuTest(unittest.TestCase):
                 self.assertEqual(cm.gpu_count(), expected)
                 smi.assert_not_called()
 
+    def test_peak_follows_cuda_rank_order(self):
+        def get_uuid(buf, device):
+            buf.raw = bytes([device.value]) * 16
+            return 0
+
+        def get_device(ptr, rank):
+            ptr._obj.value = 2 - rank
+            return 0
+
+        driver = types.SimpleNamespace(cuInit=lambda _: 0, cuDeviceGet=get_device, cuDeviceGetUuid_v2=get_uuid)
+        with mock.patch.object(cm.ctypes, "CDLL", return_value=driver):
+            self.assertEqual(cm.rank_uuids(1), {"GPU-02020202-0202-0202-0202-020202020202"})
+            driver.cuDeviceGetUuid_v2 = lambda buf, device: 1
+            self.assertEqual(cm.rank_uuids(1), set())
+
+    def test_peak_uses_only_the_requested_cuda_ranks(self):
+        smi = types.SimpleNamespace(returncode=0, stdout="0, GPU-a, 8000\n1, GPU-b, 512\n")
+        with mock.patch.object(cm.subprocess, "run", return_value=smi):
+            self.assertEqual(cm.memory_used({"GPU-b"}), {1: 512})
+            self.assertEqual(cm.memory_used({"GPU-b", "GPU-a"}), {0: 8000, 1: 512})
+            self.assertEqual(cm.memory_used({"GPU-missing"}), {})
+            self.assertEqual(cm.memory_used({"GPU-b", "GPU-missing"}), {})
+
+    def test_wall_excludes_monitor_shutdown(self):
+        now = 0.0
+
+        def finish(*args):
+            nonlocal now
+            now += 0.5
+
+        def run(*args, **kwargs):
+            nonlocal now
+            now += 0.1
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cm, "Peak") as peak, \
+             mock.patch.object(cm.subprocess, "run", side_effect=run), \
+             mock.patch.object(cm.time, "monotonic", lambda: now), mock.patch.object(cm.time, "time", lambda: now):
+            peak.return_value.__exit__.side_effect = finish
+            result = cm.fold(types.SimpleNamespace(model=""), 1, [], Path(td) / "out.pdb")
+            peak.assert_called_once_with(1)
+            self.assertEqual(result["wall_s"], 0.1)
+
     def test_fold_removes_stale_output_and_rejects_empty_file(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "5caj-1.pdb"

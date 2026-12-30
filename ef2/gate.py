@@ -101,6 +101,50 @@ def fold_cases():
     ]
 
 
+def check_pdb_atoms(pdb):
+    """Verify every ATOM/HETATM record in pdb has parseable, unshifted, finite XYZ coordinates and collect residue codes."""
+    atoms, codes = 0, set()
+    with open(pdb) as f:
+        for lineno, line in enumerate(f, 1):
+            raw = line.rstrip("\r\n")
+            if not raw.startswith(("ATOM", "HETATM")):
+                continue
+            if len(raw) < 54:
+                return None, f"truncated {raw[:6].strip()} record on line {lineno}"
+            for idx, (axis, field) in enumerate((("x", raw[30:38]), ("y", raw[38:46]), ("z", raw[46:54]))):
+                if not field.strip():
+                    return None, f"missing {axis} coordinate on line {lineno}"
+                try:
+                    val = float(field)
+                except ValueError:
+                    return None, f"invalid {axis} coordinate {field!r} on line {lineno}"
+                if not math.isfinite(val):
+                    return None, f"non-finite {axis} coordinate {field.strip()!r} on line {lineno}"
+                nxt = raw[38 + 8 * idx : 39 + 8 * idx]
+                if nxt and (nxt.isdigit() or nxt == ".") and (field[-1].isdigit() or field[-1] == "."):
+                    dot = field.find(".")
+                    if dot < 0 or dot > 4:
+                        return None, f"shifted {axis} coordinate columns on line {lineno}"
+            if raw[54:].strip():
+                for label, tok in (("occupancy", raw[54:60].strip()), ("B-factor", raw[60:66].strip())):
+                    if tok:
+                        try:
+                            v = float(tok)
+                        except ValueError:
+                            return None, f"shifted/invalid {label} {tok!r} on line {lineno}"
+                        if not math.isfinite(v):
+                            return None, f"non-finite {label} {tok!r} on line {lineno}"
+                if raw[66:72].strip():
+                    return None, f"shifted tail columns on line {lineno}"
+            atoms += 1
+            code = raw[17:20].strip().upper()
+            if code:
+                codes.add(code)
+    if atoms == 0:
+        return None, "PDB has no ATOM/HETATM records"
+    return codes, None
+
+
 def run_fold(name, inputs, ref, codes=None):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
@@ -111,8 +155,13 @@ def run_fold(name, inputs, ref, codes=None):
     m = re.search(r"mean pLDDT ([\d.]+)\s+pTM (\S+)", text)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(1)):
+        return {"error": f"invalid pLDDT {m.group(1)}"}
     if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
         return {"error": f"invalid pTM {m.group(2)}"}
+    seen_codes, pdb_err = check_pdb_atoms(pdb)
+    if pdb_err:
+        return {"error": pdb_err}
     rmsd = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
@@ -126,24 +175,33 @@ def run_fold(name, inputs, ref, codes=None):
     timing = re.search(r"sampler ([\d.]+) ms", text)
     got = {"rmsd": rmsd, "plddt": float(m.group(1)), "ptm": m.group(2), "ms": float(timing.group(1)) if timing else None}
     if codes:
+        req_codes = [c.strip().upper() for c in codes.split(",") if c.strip()]
+        missing_codes = [c for c in req_codes if c not in NUCLEIC_CODES and c not in seen_codes]
+        if missing_codes:
+            return {"error": f"missing requested component(s) in PDB: {', '.join(missing_codes)}"}
+        req_nuc = [c for c in req_codes if c in NUCLEIC_CODES]
+        if req_nuc and not any(c in seen_codes for c in req_nuc):
+            return {"error": f"missing requested nucleic component(s) in PDB: {', '.join(req_nuc)}"}
         b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes],
                            capture_output=True, text=True)
         if b.returncode:
             btext = (b.stdout + b.stderr).strip()
             msg = btext.splitlines()[-1] if btext else f"exit {b.returncode}"
             return {"error": "bonds: " + msg}
-        want_cls = set()
-        for code in codes.split(","):
-            c = code.strip().upper()
-            if c:
-                want_cls.add("nucleic" if c in NUCLEIC_CODES else "ligand")
-        for cls in ("ligand", "nucleic"):
+        want_cls = {"nucleic" if c in NUCLEIC_CODES else "ligand" for c in req_codes}
+        for cls in ("mainchain", "sidechain", "peptide", "ligand", "nucleic"):
             v = re.search(rf"\b{cls}\s+(\S+)", b.stdout)
-            if v and re.fullmatch(r"\d+(?:\.\d+)?", v.group(1)):
-                got[cls] = float(v.group(1))
+            if v:
+                tok = v.group(1)
+                if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+                    if cls in ("ligand", "nucleic"):
+                        got[cls] = float(tok)
+                elif tok == "-" and cls not in want_cls:
+                    continue
+                else:
+                    return {"error": f"bonds: missing or invalid {cls} RMS ({tok})"}
             elif cls in want_cls:
-                raw = v.group(1) if v else "missing"
-                return {"error": f"bonds: missing or invalid {cls} RMS ({raw})"}
+                return {"error": f"bonds: missing or invalid {cls} RMS (missing)"}
     if name == "kras-sotorasib":           # the declared covalent bond, Cys12 SG to the ligand's C25
         atoms = {}
         with open(pdb) as f:
@@ -166,7 +224,11 @@ def run_fold(name, inputs, ref, codes=None):
         missing = [k for k in ("SG", "C25") if k not in atoms]
         if missing:
             return {"error": f"missing covalent bond atom(s): {', '.join(missing)}"}
-        got["covalent"] = round(sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5, 2)
+        raw_dist = sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5
+        if not (0.5 <= raw_dist < 2.2):
+            return {"error": f"covalent bond SG-C25 out of range ({raw_dist:.3f} A, expected [0.5, 2.2))"}
+        got["covalent_raw"] = raw_dist
+        got["covalent"] = round(raw_dist, 2)
     return got
 
 
@@ -315,11 +377,15 @@ def main():
     write = "--write" in sys.argv
     folds = fold_cases()
     only = parse_only(sys.argv, folds)
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE, encoding="utf-8") as f:
+            base = json.load(f)
     if METAL and os.path.exists(A100):
-        a100 = json.load(open(A100))
+        with open(A100, encoding="utf-8") as f:
+            a100 = json.load(f)
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
-    failed = 0
+    failed, recorded = 0, 0
     if not only or "folds" in only or any(c[0] in only for c in folds):
         for case in folds:
             name, inputs, ref = case[:3]
@@ -342,11 +408,14 @@ def main():
                           round(abs(got["rmsd"] - want["rmsd"]), 3) <= rmsd_tol)
                 for cls in ("ligand", "nucleic"):        # bond rms may move 0.01 A
                     if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
-                if "covalent" in want: ok = ok and got.get("covalent", 99) < 2.2     # bonded, not merely near
+                if "covalent" in want:
+                    cov = got.get("covalent_raw", got.get("covalent"))
+                    ok = ok and isinstance(cov, (int, float)) and 0.5 <= cov < 2.2
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:
                 base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "covalent") if k in got}
+                recorded += 1
             extra = "".join(f"{k} {got[k]:.3f}  " for k in ("ligand", "nucleic", "covalent") if k in got)
             rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
             ms = f"{got['ms']:7.1f} ms" if got.get("ms") is not None else "      - ms"
@@ -373,12 +442,20 @@ def main():
         failed += batch_arm()
     if not only or "samples" in only:
         failed += samples_arm()
-    if write and not failed:
-        tmp = BASELINE + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
-        os.replace(tmp, BASELINE)
-        print(f"wrote {BASELINE}")
+    if write:
+        if failed:
+            print(f"not writing {BASELINE} ({failed} case(s) failed)")
+        elif recorded:
+            tmp = BASELINE + ".part"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+                os.replace(tmp, BASELINE)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+            print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
         sys.exit(1)

@@ -13,6 +13,7 @@ arm folds them again as one --batch a model, a broken line among them, each held
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -197,6 +198,34 @@ def cases():
     return out
 
 
+def ofold_6mrr_error(pdb):
+    """Catch #1511 even when both the baseline and candidate used the affected compiler."""
+    from af3 import bonds
+
+    # This fixture is one complete, consecutive protein chain. Include even long
+    # breaks here. The general bond report deliberately omits them for gapped inputs.
+    try:
+        with open(pdb, encoding="utf-8") as f:
+            residues = bonds.parse_pdb_residues(f.read())
+        if len(residues) != len(SEQ_6MRR):
+            return f"OFold backbone has {len(residues)} residues, expected {len(SEQ_6MRR)}"
+        bad = 0
+        for a, b in zip(residues, residues[1:]):
+            if a["chain"] != b["chain"] or b["number"] != a["number"] + 1:
+                return "OFold backbone is not one consecutive chain"
+            length = bonds.distance(a["atoms"]["C"], b["atoms"]["N"])
+            if not math.isfinite(length):
+                return "OFold backbone has a non-finite C-N length"
+            bad += abs(length - bonds.PEPTIDE_ANGSTROMS) > 0.15
+    except (KeyError, ValueError, OSError) as exc:
+        return f"invalid OFold backbone ({exc})"
+    # A gross failure guard only. Broken Blackwell runs exceed 88%.
+    total = len(residues) - 1
+    if 2 * bad > total:
+        return f"OFold backbone has {bad}/{total} C-N lengths off by more than 0.15 A (see #1511)"
+    return None
+
+
 def run(name, model, inputs, fold, ref, codes=None):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
@@ -212,6 +241,10 @@ def run(name, model, inputs, fold, ref, codes=None):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
     if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
         return {"error": f"invalid pTM {m.group(2)}"}
+    if name == "ofold-6mrr":
+        error = ofold_6mrr_error(pdb)
+        if error:
+            return {"error": error}
     r = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(HERE, "score.py"), pdb, *ref], capture_output=True, text=True)

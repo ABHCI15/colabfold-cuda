@@ -733,8 +733,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   static const bool e8Qkv = true;
   if (useE8 && !retry && e8Qkv && !prevY && !prevAtt && A >= 80) {
     struct PackedE8 { uint8_t* w = nullptr; half* sc = nullptr; };
-    static std::map<const half*, PackedE8> packedE8;
-    static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
+    static LF_TLS std::map<const half*, PackedE8> packedE8;
+    static LF_TLS const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
     (void)hookE8;
     auto& pk = packedE8[wq];
     const bool fresh = !pk.w;
@@ -760,8 +760,8 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
 #else
   (void)useE8;
 #endif
-  static std::map<const half*, half*> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static LF_TLS std::map<const half*, half*> packed;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   half*& pw = packed[wq];
   const bool fresh = !pw;   // (packed just now: launched the ordinary way, the weight TMA must not run ahead of the pack)
@@ -785,7 +785,7 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   tu_launchQkvLn(p, A, q1, preNormed, fresh, STREAM, pdlOn());
   return;
 #else
-  static bool attr = false;
+  static LF_TLS bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute(atomQkv90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
@@ -882,8 +882,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80 &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) {
     struct PackedE8 { uint8_t *up = nullptr, *dn = nullptr; half* upSc = nullptr; float* dnSc = nullptr; };
-    static std::map<const half*, PackedE8> packedE8;
-    static const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
+    static LF_TLS std::map<const half*, PackedE8> packedE8;
+    static LF_TLS const bool hookE8 = (FORGET_HOOKS.push_back([] { packedE8.clear(); }), true);
     (void)hookE8;
     const int nChunks = H / 64;
     const bool hasTr2 = wtr2 != nullptr;
@@ -917,8 +917,8 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   (void)useE8;
 #endif
   struct Packed { half *up = nullptr, *dn = nullptr, *u = nullptr; bool hasTr2 = false; };
-  static std::map<const half*, Packed> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static LF_TLS std::map<const half*, Packed> packed;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   const int nChunks = H / 64;
   const bool hasTr2 = wtr2 != nullptr;
@@ -953,7 +953,7 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
 #else
   constexpr int SM0_0 = SX_B + 4 * STG_B + 256, SM0_1 = SM0_0 + SX_B;
   constexpr int SM1_0 = SX_B + 3 * (STG_B + 16384) + 256, SM1_1 = SM1_0 + SX_B;
-  static bool attr = false;
+  static LF_TLS bool attr = false;
   if (!attr) {
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));

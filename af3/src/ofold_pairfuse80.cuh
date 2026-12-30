@@ -19,6 +19,7 @@
 //   - 100% CUDA Graph capture safe, compile-time gated only, job-safe, free-memory-independent dispatch.
 #pragma once
 #include "ofold_net.cuh"
+#include "ofold_mx8_lt.cuh"
 
 // Wave-8 Move-37: Direct half* MoE bridge (MODE=3 triAttnEnd + masked half* LN + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_HALF_MOE_BRIDGE
@@ -2682,6 +2683,37 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
 #endif
 }
 
+#if LF_OFOLD_MOE_LP
+inline void applyCarveout89() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return; }
+  static LF_TLS int s_done[64] = {};
+  if (s_done[dev] || capturingNow()) return;
+  auto setMax = [](const void* fn) {
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
+  };
+  setMax((const void*)&triOutProjGateAddLn512K<false, false>);
+  setMax((const void*)&triOutProjGateAddLn512K<false, true>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<0>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<1>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, false>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, true>);
+#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
+  setMax((const void*)&triOutProjGateAddLn512K<true, false>);
+  setMax((const void*)&triOutProjGateAddLn512K<true, true>);
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<2>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, false>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, true>);
+#endif
+#if LF_OFOLD_HALF_MOE_BRIDGE
+  setMax((const void*)&triAttnEndOutProjTransposedBridge512K<3>);
+#endif
+  s_done[dev] = 1;
+}
+#endif
+
 // Runtime loaded-code sm_80+ probe (8119b522 portability rule: T4-only binaries on A100 safely fall back to Wave-3).
 inline bool ready80() {
   int dev = 0;
@@ -2702,6 +2734,9 @@ inline bool ready80() {
     return false;
   }
   s_ready[dev] = (attr.ptxVersion >= 80) ? 1 : -1;
+#if LF_OFOLD_MOE_LP
+  if (s_ready[dev] > 0 && OFOLD_CARVEOUT) applyCarveout89();
+#endif
   return s_ready[dev] > 0;
 }
 
@@ -2777,47 +2812,129 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   constexpr int C = 512;
   const size_t P = (size_t)T * (size_t)T;
   const int Hm = p.dim("left_projection/weight", 0);
-  const int Tp = (T + 7) & ~7;
-  const size_t P_pad = (size_t)Tp * (size_t)Tp;
-
-  half* lh = tmp<half>(P_pad * (size_t)Hm);
-  half* rh = tmp<half>(P_pad * (size_t)Hm);
-#if LF_OFOLD_LIN80
-  const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
-                                           p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
-  if (wLR4) {
-    const int rowsPerPage = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))));
-    half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
-    for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
-      const int nr = std::min(rowsPerPage, T - r0);
-      lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
-      const int nrGrid = (r0 + nr == T) ? (Tp - r0) : nr;
-      dim3 grid((Tp + 31) / 32, nrGrid, (Hm + 31) / 32);
-      lin80::triGatePerm16LRK<<<grid, dim3(32, 8), 0, STREAM>>>(lh, rh, lr4, mask2, r0, nr, T, Tp, Hm);
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  const half* wLR4Dmx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                              p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+  const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+  const int TpMx = (T + 31) & ~31;
+  const bool useTriMx8 = !EXACT && !dmx8::skip() && wLR4Dmx != nullptr && T >= 416 && Hm == 128 &&
+                         dmx8::st().ready() && (outgoing || maxRowsDmx >= 32) &&
+                         dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF);
+  bool useReuseX = useTriMx8 && maxRowsDmx >= 128 && P <= 1600000u &&
+                   ((C & 31) == 0) && (((uintptr_t)x & 15u) == 0);
+  dmx8::TmpGuard<uint8_t> xQ(useReuseX ? P * (size_t)C : 0);
+  dmx8::TmpGuard<uint8_t> xSc(useReuseX ? dmx8::sfSize((int)P, C) : 0);
+  if (useReuseX) {
+    if (!xQ || !xSc) {
+      useReuseX = false;
+      xQ.reset();
+      xSc.reset();
+    } else {
+      dmx8::launchQuantRowHalf(x, xQ.get(), xSc.get(), P, C);
     }
-    fr(lr4);
-  } else
+  }
+#endif
+  int Tp = (T + 7) & ~7;
+  size_t P_pad = (size_t)Tp * (size_t)Tp;
+  half* ah = nullptr;
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  if (useTriMx8) {
+    const int rowsPerPage = useReuseX ? std::min(T, (maxRowsDmx / 128) * 128)
+                                      : (outgoing ? std::min(T, maxRowsDmx) : std::min(T, (maxRowsDmx / 32) * 32));
+    const size_t qMat = (size_t)TpMx * (size_t)TpMx;
+    const size_t P_padMx = qMat;
+    const size_t sOne = dmx8::sfSize(TpMx, TpMx);
+    dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat);
+    dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat);
+    dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne);
+    dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne);
+    dmx8::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+    bool mxOk = (bool)aQ && (bool)bQ && (bool)aSc && (bool)bSc && (bool)lr4;
+    if (mxOk) {
+      CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      for (int r0 = 0; r0 < T;) {
+        int nr = std::min(rowsPerPage, T - r0);
+        if (!useReuseX && !outgoing && r0 + nr < T) nr = (nr / 32) * 32;
+        const size_t rowOff = (size_t)r0 * (size_t)T;
+        const size_t nRows = (size_t)nr * (size_t)T;
+        if (!(useReuseX && ((rowOff & 127u) == 0u) &&
+              dmx8::gemmPreQuantX(xQ.get() + rowOff * (size_t)C, xSc.get() + dmx8::sfRowOff(rowOff, C),
+                                  wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F))) {
+          lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Dmx, lr4.get(), nRows, C, 4 * Hm);
+        }
+        dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+        r0 += nr;
+      }
+      lr4.reset();
+      dmx8::TmpGuard<__nv_bfloat16> ubMx(P_padMx * (size_t)Hm);
+      if (!ubMx) {
+        mxOk = false;
+      } else {
+        const cublasStatus_t stMx =
+            dmx8::runGemmStatus(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF);
+        if (stMx == CUBLAS_STATUS_NOT_SUPPORTED) {
+          mxOk = false;
+        } else if (stMx != CUBLAS_STATUS_SUCCESS) {
+          lfFailJob("ofold: dmx8 triBgemmBf16 failed");
+        } else {
+          aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+          ah = tmp<half>(P * (size_t)Hm);
+          dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
+              ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
+          Tp = TpMx;
+          P_pad = P_padMx;
+        }
+      }
+    }
+    if (!mxOk) {
+      useReuseX = false;
+      xQ.reset();
+      xSc.reset();
+    }
+  }
+  if (!ah)
 #endif
   {
-    half* aH = tmp<half>(P * (size_t)Hm);
-    half* agH = tmp<half>(P * (size_t)Hm);
-    gemmHalfOut80(x, p("left_projection/weight"), aH, P, C, Hm);
-    gemmHalfOut80(x, p("left_gate_projection/weight"), agH, P, C, Hm);
-    launchTriGatePerm16Half(lh, aH, agH, mask2, T, Tp, Hm);
-    gemmHalfOut80(x, p("right_projection/weight"), aH, P, C, Hm);
-    gemmHalfOut80(x, p("right_gate_projection/weight"), agH, P, C, Hm);
-    launchTriGatePerm16Half(rh, aH, agH, mask2, T, Tp, Hm);
-    fr(aH); fr(agH);
+    half* lh = tmp<half>(P_pad * (size_t)Hm);
+    half* rh = tmp<half>(P_pad * (size_t)Hm);
+#if LF_OFOLD_LIN80
+    const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                             p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+    if (wLR4) {
+      const int rowsPerPage = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))));
+      half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+      for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
+        const int nr = std::min(rowsPerPage, T - r0);
+        lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
+        const int nrGrid = (r0 + nr == T) ? (Tp - r0) : nr;
+        dim3 grid((Tp + 31) / 32, nrGrid, (Hm + 31) / 32);
+        lin80::triGatePerm16LRK<<<grid, dim3(32, 8), 0, STREAM>>>(lh, rh, lr4, mask2, r0, nr, T, Tp, Hm);
+      }
+      fr(lr4);
+    } else
+#endif
+    {
+      half* aH = tmp<half>(P * (size_t)Hm);
+      half* agH = tmp<half>(P * (size_t)Hm);
+      gemmHalfOut80(x, p("left_projection/weight"), aH, P, C, Hm);
+      gemmHalfOut80(x, p("left_gate_projection/weight"), agH, P, C, Hm);
+      launchTriGatePerm16Half(lh, aH, agH, mask2, T, Tp, Hm);
+      gemmHalfOut80(x, p("right_projection/weight"), aH, P, C, Hm);
+      gemmHalfOut80(x, p("right_gate_projection/weight"), agH, P, C, Hm);
+      launchTriGatePerm16Half(rh, aH, agH, mask2, T, Tp, Hm);
+      fr(aH); fr(agH);
+    }
+
+    float* u = tmpf(P_pad * (size_t)Hm);
+    bgemm16_80(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
+               !outgoing, outgoing, Tp, Tp, Tp);
+    fr(lh); fr(rh);
+
+    ah = tmp<half>(P * (size_t)Hm);
+    launchTriTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
+    fr(u);
   }
-
-  float* u = tmpf(P_pad * (size_t)Hm);
-  bgemm16_80(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
-             !outgoing, outgoing, Tp, Tp, Tp);
-  fr(lh); fr(rh);
-
-  half* ah = tmp<half>(P * (size_t)Hm);
-  launchTriTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
-  fr(u);
 
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;
@@ -2833,6 +2950,11 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   const bool fuseBias = (nextBiasW != nullptr && (nextBiasTH != nullptr || nextBiasF != nullptr));
   for (size_t r0 = 0; r0 < P; r0 += page) {
     const size_t n = std::min(page, P - r0);
+#if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    if (!(useReuseX && ((r0 & 127u) == 0u) &&
+          dmx8::gemmPreQuantX(xQ.get() + r0 * (size_t)C, xSc.get() + dmx8::sfRowOff(r0, C),
+                              p("gate_projection/weight").h, g, n, C, C, CUDA_R_16F)))
+#endif
     gemmHalfOut80(x + r0 * (size_t)C, p("gate_projection/weight"), g, n, C, C);
 #if LF_OFOLD_PAIRFUSE80_V3
     if (fuseOutProj) {
@@ -2881,13 +3003,52 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   constexpr int C = 512;
   const size_t P = (size_t)T * (size_t)T;
   const int Hm = p.dim("left_projection/weight", 0);
-  const int Tp = (T + 7) & ~7;
-  const size_t P_pad = (size_t)Tp * (size_t)Tp;
-
   const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                            p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
   const int maxRows = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+  const int Tp = (T + 7) & ~7;
+  const size_t P_pad = (size_t)Tp * (size_t)Tp;
   half* ah = nullptr;
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
+  const int TpMx = (T + 31) & ~31;
+  const bool useTriMx8 = !EXACT && !mx8lt::userNoFp8() && wLR4 != nullptr && T >= 1024 && Hm == 128 &&
+                         mx8lt::st().ready() && (outgoing || maxRows >= 32) &&
+                         mx8lt::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF);
+  if (useTriMx8) {
+    const size_t P_pad_mx = (size_t)TpMx * (size_t)TpMx;
+    const int rowsPerPage = outgoing ? std::min(T, maxRows) : std::min(T, (maxRows / 32) * 32);
+    const size_t qMat = P_pad_mx;
+    const size_t sOne = mx8lt::sfSize(TpMx, TpMx);
+    mx8lt::TmpGuard<uint8_t> aQ((size_t)Hm * qMat);
+    mx8lt::TmpGuard<uint8_t> bQ((size_t)Hm * qMat);
+    mx8lt::TmpGuard<uint8_t> aSc((size_t)Hm * sOne);
+    mx8lt::TmpGuard<uint8_t> bSc((size_t)Hm * sOne);
+    CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+    CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+    mx8lt::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+    for (int r0 = 0; r0 < T;) {
+      int nr = std::min(rowsPerPage, T - r0);
+      if (outgoing && T - r0 > rowsPerPage && (size_t)(T - r0 - rowsPerPage) * (size_t)T < 128u) nr = (T - r0) / 2;
+      if (!outgoing && r0 + nr < T) nr = (nr / 32) * 32;
+      const size_t nRows = (size_t)nr * (size_t)T;
+      if (!gemmPreQuantI8<half>(xI8 + (size_t)r0 * (size_t)T * (size_t)C, xSc + (size_t)r0 * (size_t)T,
+                                wLR4, lr4.get(), nRows, C, 4 * Hm)) {
+        lfFailJob("ofold: gemmPreQuantI8 failed in triMultFused80I8 mx8 wLR4");
+      }
+      mx8lt::launchTriGatePermMx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+      r0 += nr;
+    }
+    lr4.reset();
+    mx8lt::TmpGuard<__nv_bfloat16> ubMx(P_pad_mx * (size_t)Hm);
+    if (!mx8lt::runGemm(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
+      lfFailJob("ofold: mx8lt triBgemmBf16 failed after fused triGatePermMx8");
+    }
+    aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+    ah = tmp<half>(P * (size_t)Hm);
+    lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
+  }
+  if (!ah) {
+#endif
 #if LF_OFOLD_TRIMULT80_I8
   if (!EXACT && T >= 128 && Hm == 128 && lin80::ready80() && (outgoing || maxRows >= 256)) {
     const int rowsPerPage = outgoing ? std::min(T, maxRows) : std::min(T, (maxRows / 256) * 256);
@@ -2947,6 +3108,9 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     launchTriTransposeLnToHalf(u, ah, T, Tp, Hm, p("output_norm/weight"), p("output_norm/bias"));
     fr(u);
   }
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
+  }
+#endif
 
   const size_t page = std::max<size_t>(256, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;

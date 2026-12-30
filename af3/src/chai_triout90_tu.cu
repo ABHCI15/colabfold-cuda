@@ -10,6 +10,8 @@
 #if LF_CHAI_SHARED_TRIOUT || LF_CHAI_SHARED_TRIOUT8
 #define LF_EF2_BUILD 1
 #define LF_TRI90_KERNELS_ONLY 1
+#include <mutex>
+#include <set>
 #include "tu_common.cuh"
 #include "../../ef2/src/triin90.cuh"
 
@@ -24,7 +26,7 @@ T90_DEVI void sts128(uint32_t a, uint4 v) {
 }
 T90_DEVI uint4 lds128(uint32_t a) {
   uint4 v;
-  asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
+  asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a) : "memory");
   return v;
 }
 T90_DEVI void sts64(uint32_t a, uint2 v) {
@@ -32,12 +34,24 @@ T90_DEVI void sts64(uint32_t a, uint2 v) {
 }
 T90_DEVI uint2 lds64(uint32_t a) {
   uint2 v;
-  asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(a));
+  asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(a) : "memory");
   return v;
+}
+T90_DEVI float2 dt_lds64f(uint32_t a) {
+  float2 v;
+  asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];\n" : "=f"(v.x), "=f"(v.y) : "r"(a) : "memory");
+  return v;
+}
+T90_DEVI void dt_ldsm_x4(uint32_t (&r)[4], uint32_t a) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 T90_DEVI void ldsm_x4_t(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
+}
+T90_DEVI uint32_t h2_nonfinite(uint32_t h) {
+  return (uint32_t)(((h & 0x7c00u) == 0x7c00u) || ((h & 0x7c000000u) == 0x7c000000u));
 }
 T90_DEVI float silu(float a) { return a * sigm(a); }
 T90_DEVI uint32_t add_h2(uint32_t a, uint32_t b) {
@@ -302,8 +316,8 @@ T90_DEVI void chai_ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* 
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k0 = 16 * ks + 2 * q;
-    const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
-    const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+    const float2 g0 = dt_lds64f(smem_u32(sG) + 4u * k0), c0 = dt_lds64f(smem_u32(sB) + 4u * k0);
+    const float2 g1 = dt_lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = dt_lds64f(smem_u32(sB) + 4u * k0 + 32u);
     fa[ks][0] = pack_h2(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, c0.y));
     fa[ks][1] = pack_h2(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, c0.y));
     fa[ks][2] = pack_h2(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, c1.y));
@@ -336,8 +350,8 @@ T90_DEVI void chai_ln_regs8(uint32_t (&fe)[KS / 2][4], uint32_t (&fa)[KS][4], co
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k0 = 16 * ks + 2 * q;
-    const float2 g0 = lds64f(smem_u32(sG) + 4u * k0), c0 = lds64f(smem_u32(sB) + 4u * k0);
-    const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+    const float2 g0 = dt_lds64f(smem_u32(sG) + 4u * k0), c0 = dt_lds64f(smem_u32(sB) + 4u * k0);
+    const float2 g1 = dt_lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = dt_lds64f(smem_u32(sB) + 4u * k0 + 32u);
     const uint32_t a = cvt_e4m3x2_f32(fmaf((bflo(fa[ks][0]) - mA) * rA, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][0]) - mA) * rA, g0.y, actScale * c0.y)) |
                        (cvt_e4m3x2_f32(fmaf((bflo(fa[ks][2]) - mA) * rA, g1.x, actScale * c1.x), fmaf((bfhi(fa[ks][2]) - mA) * rA, g1.y, actScale * c1.y)) << 16);
     const uint32_t b = cvt_e4m3x2_f32(fmaf((bflo(fa[ks][1]) - mB) * rB, g0.x, actScale * c0.x), fmaf((bfhi(fa[ks][1]) - mB) * rB, g0.y, actScale * c0.y)) |
@@ -352,7 +366,7 @@ T90_DEVI void ln_frag_ldg(uint32_t (&fa)[KS][4], uint32_t sA, int rho0, const fl
   const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
-    ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+    dt_ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
   }
   ln_regs_ldg(fa, g, b, lane, eps);
 }
@@ -393,19 +407,34 @@ void verifySharedDeviceWeights(const float* gi1, const float* gi2,
       dDiff);
 }
 
-static inline CUtensorMap makeMap3p(CUtensorMapDataType t, const void* ptr,
-                                    std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
-                                    std::array<uint32_t, 3> box, CUtensorMapSwizzle sw,
-                                    CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_NONE) {
-  CUtensorMap m{};
+static lf_tu::TmaEncodeFn getTmaEncoder() {
+  static const lf_tu::TmaEncodeFn fn = []() -> lf_tu::TmaEncodeFn {
+    void* p = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+#if CUDART_VERSION >= 12050
+    cudaError_t e = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000, cudaEnableDefault, &q);
+#else
+    cudaError_t e = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q);
+#endif
+    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || !p) {
+      cudaGetLastError();
+      return nullptr;
+    }
+    return reinterpret_cast<lf_tu::TmaEncodeFn>(p);
+  }();
+  return fn;
+}
+
+static bool encodeMap3p(CUtensorMap* m, CUtensorMapDataType t, const void* ptr,
+                        std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
+                        std::array<uint32_t, 3> box, CUtensorMapSwizzle sw,
+                        CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_NONE) {
+  lf_tu::TmaEncodeFn enc = getTmaEncoder();
+  if (!enc || !ptr) return false;
   const cuuint32_t es[3] = {1, 1, 1};
-  CUresult r = lf_tu::tmaEncoder()(&m, t, 3, const_cast<void*>(ptr), dims.data(), strides.data(), box.data(), es,
-                                   CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (r != CUDA_SUCCESS) {
-    fprintf(stderr, "chai_dt90: cuTensorMapEncodeTiled 3D err %d\n", (int)r);
-    exit(1);
-  }
-  return m;
+  CUresult r = enc(m, t, 3, const_cast<void*>(ptr), dims.data(), strides.data(), box.data(), es,
+                   CU_TENSOR_MAP_INTERLEAVE_NONE, sw, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  return r == CUDA_SUCCESS;
 }
 
 // ============================================================================
@@ -415,6 +444,7 @@ static inline CUtensorMap makeMap3p(CUtensorMapDataType t, const void* ptr,
 struct ChaiDualTrans16Params {
   CUtensorMap tm_x1, tm_x2, tm_z, tm_x1_p, tm_x2_p, tm_z_p, tm_w, tm_tw1, tm_tw2, tm_o, tm_o_p;
   const float *gi, *bi, *go, *bo, *gtr, *btr;
+  unsigned* pvOvf;
   int nr, nc, full_j, full_tiles, num_tiles, pack;
   float eps;
 };
@@ -605,12 +635,32 @@ chaiTriOutDualTrans90F16K(const __grid_constant__ ChaiDualTrans16Params p) {
             sts128(sX_u + fxSlotOff16(cw, tidWg, ks), make_uint4(fxTmp[ks][0], fxTmp[ks][1], fxTmp[ks][2], fxTmp[ks][3]));
           }
         } else {
+          uint32_t ovfA = 0u, ovfB = 0u;
 #pragma unroll
           for (int ks = 0; ks < KS; ++ks) {
             const uint32_t a = sX_u + fxSlotOff16(cw, tidWg, ks);
             const uint4 u = lds128(a);
-            sts128(a, make_uint4(add_h2(u.x, fxTmp[ks][0]), add_h2(u.y, fxTmp[ks][1]),
-                                 add_h2(u.z, fxTmp[ks][2]), add_h2(u.w, fxTmp[ks][3])));
+            const uint32_t s0 = add_h2(u.x, fxTmp[ks][0]);
+            const uint32_t s1 = add_h2(u.y, fxTmp[ks][1]);
+            const uint32_t s2 = add_h2(u.z, fxTmp[ks][2]);
+            const uint32_t s3 = add_h2(u.w, fxTmp[ks][3]);
+            ovfA |= h2_nonfinite(s0) | h2_nonfinite(s2);
+            ovfB |= h2_nonfinite(s1) | h2_nonfinite(s3);
+            sts128(a, make_uint4(s0, s1, s2, s3));
+          }
+          int i0_, j0_; bool pk_; decodeTile(tile, i0_, j0_, pk_);
+          const int rA = 16 * wiw + (lane >> 2), rB = rA + 8;
+          bool vA, vB;
+          if (!pk_) {
+            vA = (i0_ + cw < p.nr) && (j0_ + rA < p.nc);
+            vB = (i0_ + cw < p.nr) && (j0_ + rB < p.nc);
+          } else {
+            const int col = 64 / p.pack;
+            vA = (i0_ + cw * p.pack + rA / col < p.nr) && (j0_ + (rA % col) < p.nc);
+            vB = (i0_ + cw * p.pack + rB / col < p.nr) && (j0_ + (rB % col) < p.nc);
+          }
+          if (__any_sync(0xffffffffu, (vA && ovfA != 0u) || (vB && ovfB != 0u))) {
+            if (lane == 0 && p.pvOvf) atomicOr(p.pvOvf, 1u);
           }
         }
       }
@@ -646,7 +696,7 @@ chaiTriOutDualTrans90F16K(const __grid_constant__ ChaiDualTrans16Params p) {
         for (int h = 0; h < 4; ++h) {
           uint32_t r[4];
           const uint32_t sw = swz128(row, (uint32_t)(32 * h + 16 * (m >> 1)));
-          ldsm_x4(r, rbase + sw);
+          dt_ldsm_x4(r, rbase + sw);
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int u = 8 * h + 2 * j;
@@ -779,7 +829,7 @@ chaiTriOutDualTrans90F16K(const __grid_constant__ ChaiDualTrans16Params p) {
         const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
         const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
         uint32_t r[4];
-        ldsm_x4(r, sX_u + off);
+        dt_ldsm_x4(r, sX_u + off);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j], bfhi(r[j]) + out[8 * h + 2 * j + 1]);
@@ -809,11 +859,36 @@ chaiTriOutDualTrans90F16K(const __grid_constant__ ChaiDualTrans16Params p) {
 #endif
 }
 
-void launch16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
+static bool ensureSmemReady16(cudaStream_t s) {
+  static std::mutex mu;
+  static std::set<int> ready;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (ready.count(dev)) return true;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+  std::lock_guard<std::mutex> lk(mu);
+  if (ready.count(dev)) return true;
+  if (cudaFuncSetAttribute(chaiTriOutDualTrans90F16K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)DT16_SMEM) != cudaSuccess ||
+      cudaFuncSetAttribute(chaiTriOutDualTrans90F16K<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)DT16_SMEM) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  ready.insert(dev);
+  return true;
+}
+
+bool launch16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
               const half* wp, const half* tw1, const half* tw2,
               const float* gi, const float* bi, const float* go, const float* bo,
-              const float* gtr, const float* btr,
+              const float* gtr, const float* btr, unsigned* pvOvf,
               uint64_t nr, uint64_t nc, uint64_t pr, uint64_t pc, int sms, cudaStream_t s) {
+  if (!prod1 || !prod2 || !pair || !output || !wp || !tw1 || !tw2 || !gi || !bi || !go || !bo || !gtr || !btr || !pvOvf || sms <= 0)
+    return false;
+  if (!ensureSmemReady16(s)) return false;
   const int tiles_j = (int)((nc + BJ - 1) / BJ);
   const int rem = (int)nc & 63, full_j_cand = (int)nc / BJ;
   int pack = 1;
@@ -823,38 +898,32 @@ void launch16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pai
   const int full_tiles = (int)((nr + BI - 1) / BI) * full_j;
   const int edge_tiles = (pack > 1) ? (int)((nr + 2 * pack - 1) / (2 * pack)) : 0;
   ChaiDualTrans16Params p{};
-  p.tm_x1 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_x2 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_z  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, BI},
-                      CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-  p.tm_o  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  if (!encodeMap3p(&p.tm_x1, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_x2, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_z,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, BI},
+                   CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+  if (!encodeMap3p(&p.tm_o,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
   if (pack > 1) {
     const uint32_t col = (uint32_t)(64 / pack);
-    p.tm_x1_p = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.tm_x2_p = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.tm_z_p  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack},
-                          CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-    p.tm_o_p  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (!encodeMap3p(&p.tm_x1_p, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)) return false;
+    if (!encodeMap3p(&p.tm_x2_p, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)) return false;
+    if (!encodeMap3p(&p.tm_z_p,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack},
+                     CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B)) return false;
+    if (!encodeMap3p(&p.tm_o_p,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
   }
-  p.tm_w   = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1},
-                       CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  p.tm_tw1 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw1, {(uint64_t)CZ, (uint64_t)2 * TIK, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * TIK * CZ * 2}, {64, 64, 1},
-                       CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  p.tm_tw2 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw2, {(uint64_t)TIK, (uint64_t)CZ, 1}, {(uint64_t)TIK * 2, (uint64_t)CZ * TIK * 2}, {64, 256, 1},
-                       CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-  p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gtr = gtr; p.btr = btr;
+  if (!encodeMap3p(&p.tm_w,   CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 64, 1},
+                   CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+  if (!encodeMap3p(&p.tm_tw1, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw1, {(uint64_t)CZ, (uint64_t)2 * TIK, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * TIK * CZ * 2}, {64, 64, 1},
+                   CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+  if (!encodeMap3p(&p.tm_tw2, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw2, {(uint64_t)TIK, (uint64_t)CZ, 1}, {(uint64_t)TIK * 2, (uint64_t)CZ * TIK * 2}, {64, 256, 1},
+                   CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B)) return false;
+  p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gtr = gtr; p.btr = btr; p.pvOvf = pvOvf;
   p.nr = (int)nr; p.nc = (int)nc; p.full_j = full_j; p.full_tiles = full_tiles; p.num_tiles = full_tiles + edge_tiles; p.pack = pack;
   p.eps = 1e-5f;
   const unsigned gridSz = (unsigned)std::min(p.num_tiles, sms);
-  if (pack > 1) {
-    static thread_local bool attrP = false;
-    lf_tu::setSmemOnce(chaiTriOutDualTrans90F16K<true>, attrP, DT16_SMEM, "chai_dt90::chaiTriOutDualTrans90F16K<pack>");
-    chaiTriOutDualTrans90F16K<true><<<gridSz, NTHR, DT16_SMEM, s>>>(p);
-  } else {
-    static thread_local bool attr = false;
-    lf_tu::setSmemOnce(chaiTriOutDualTrans90F16K<false>, attr, DT16_SMEM, "chai_dt90::chaiTriOutDualTrans90F16K");
-    chaiTriOutDualTrans90F16K<false><<<gridSz, NTHR, DT16_SMEM, s>>>(p);
-  }
+  if (pack > 1) chaiTriOutDualTrans90F16K<true><<<gridSz, NTHR, DT16_SMEM, s>>>(p);
+  else          chaiTriOutDualTrans90F16K<false><<<gridSz, NTHR, DT16_SMEM, s>>>(p);
+  return true;  // The caller checks the launch. Never fall back after submitting an in-place update.
 }
 #endif
 
@@ -865,6 +934,7 @@ void launch16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pai
 struct ChaiDualTransParams {
   CUtensorMap tm_x1, tm_x2, tm_z, tm_x1_p, tm_x2_p, tm_z_p, tm_w, tm_w8, tm_tw1, tm_tw2, tm_o, tm_o_p;
   const float *gi, *bi, *go, *bo, *gtr, *btr;
+  unsigned* pvOvf;
   int nr, nc, full_j, full_tiles, num_tiles, pack;
   float invG, invTr1, invTr2, eps;
 };
@@ -1086,7 +1156,7 @@ chaiTriOutDualTrans90K(const __grid_constant__ ChaiDualTransParams p) {
         uint32_t fzTmp[KS][4];
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-          ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
+          dt_ldsm_x4(fzTmp[ks], sZ_u + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((m & 2) ? 8 : 0)) * 2)));
         }
         chai_ln_regs8(ez, fzTmp, sGi, sBi, lane, p.eps);
       }
@@ -1122,22 +1192,50 @@ chaiTriOutDualTrans90K(const __grid_constant__ ChaiDualTransParams p) {
 #pragma unroll
           for (int j = 0; j < 4; ++j) fx15[j] = fxTmp[15][j];
         } else {
+          uint32_t ovfA = 0u, ovfB = 0u;
 #pragma unroll
           for (int ks = 0; ks < 12; ++ks) {
             const uint32_t a = sW_u + (uint32_t)(cw * 24576 + ks * 2048 + tidWg * 16);
             const uint4 u = lds128(a);
-            sts128(a, make_uint4(add_h2(u.x, fxTmp[ks][0]), add_h2(u.y, fxTmp[ks][1]),
-                                 add_h2(u.z, fxTmp[ks][2]), add_h2(u.w, fxTmp[ks][3])));
+            const uint32_t s0 = add_h2(u.x, fxTmp[ks][0]);
+            const uint32_t s1 = add_h2(u.y, fxTmp[ks][1]);
+            const uint32_t s2 = add_h2(u.z, fxTmp[ks][2]);
+            const uint32_t s3 = add_h2(u.w, fxTmp[ks][3]);
+            ovfA |= h2_nonfinite(s0) | h2_nonfinite(s2);
+            ovfB |= h2_nonfinite(s1) | h2_nonfinite(s3);
+            sts128(a, make_uint4(s0, s1, s2, s3));
           }
 #pragma unroll
           for (int ks = 12; ks < 15; ++ks) {
             const uint32_t a = sFxTail_u + (uint32_t)(cw * 6144 + (ks - 12) * 2048 + tidWg * 16);
             const uint4 u = lds128(a);
-            sts128(a, make_uint4(add_h2(u.x, fxTmp[ks][0]), add_h2(u.y, fxTmp[ks][1]),
-                                 add_h2(u.z, fxTmp[ks][2]), add_h2(u.w, fxTmp[ks][3])));
+            const uint32_t s0 = add_h2(u.x, fxTmp[ks][0]);
+            const uint32_t s1 = add_h2(u.y, fxTmp[ks][1]);
+            const uint32_t s2 = add_h2(u.z, fxTmp[ks][2]);
+            const uint32_t s3 = add_h2(u.w, fxTmp[ks][3]);
+            ovfA |= h2_nonfinite(s0) | h2_nonfinite(s2);
+            ovfB |= h2_nonfinite(s1) | h2_nonfinite(s3);
+            sts128(a, make_uint4(s0, s1, s2, s3));
           }
-#pragma unroll
-          for (int j = 0; j < 4; ++j) fx15[j] = add_h2(fx15[j], fxTmp[15][j]);
+          fx15[0] = add_h2(fx15[0], fxTmp[15][0]);
+          fx15[1] = add_h2(fx15[1], fxTmp[15][1]);
+          fx15[2] = add_h2(fx15[2], fxTmp[15][2]);
+          fx15[3] = add_h2(fx15[3], fxTmp[15][3]);
+          ovfA |= h2_nonfinite(fx15[0]) | h2_nonfinite(fx15[2]);
+          ovfB |= h2_nonfinite(fx15[1]) | h2_nonfinite(fx15[3]);
+          const int rA = 16 * wiw + (lane >> 2), rB = rA + 8;
+          bool vA, vB;
+          if (!packed) {
+            vA = (i0 + cw < p.nr) && (j0 + rA < p.nc);
+            vB = (i0 + cw < p.nr) && (j0 + rB < p.nc);
+          } else {
+            const int col = 64 / p.pack;
+            vA = (i0 + cw * p.pack + rA / col < p.nr) && (j0 + (rA % col) < p.nc);
+            vB = (i0 + cw * p.pack + rB / col < p.nr) && (j0 + (rB % col) < p.nc);
+          }
+          if (__any_sync(0xffffffffu, (vA && ovfA != 0u) || (vB && ovfB != 0u))) {
+            if (lane == 0 && p.pvOvf) atomicOr(p.pvOvf, 1u);
+          }
         }
       }
       uint32_t fx[KS][4];
@@ -1170,7 +1268,7 @@ chaiTriOutDualTrans90K(const __grid_constant__ ChaiDualTransParams p) {
         for (int h = 0; h < 2; ++h) {
           const int col = 32 * b + 16 * h + 8 * (m >> 1), row = rho0 + r8 + 8 * (m & 1);
           uint32_t r4[4];
-          ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
+          dt_ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
           rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
         }
         wgmma_wait1(); fence_regs(ag);
@@ -1247,7 +1345,7 @@ chaiTriOutDualTrans90K(const __grid_constant__ ChaiDualTransParams p) {
       const uint32_t col = (uint32_t)(16 * (h & 3) + 8 * (m >> 1));
       const uint32_t off = (uint32_t)(h >> 2) * CHUNK_BYTES + swz128(row, 2u * col);
       uint32_t r[4];
-      ldsm_x4(r, sX_u + off);
+      dt_ldsm_x4(r, sX_u + off);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         r[j] = pack_bf16(bflo(r[j]) + out[8 * h + 2 * j] * p.invTr2, bfhi(r[j]) + out[8 * h + 2 * j + 1] * p.invTr2);
@@ -1276,12 +1374,36 @@ chaiTriOutDualTrans90K(const __grid_constant__ ChaiDualTransParams p) {
 #endif
 }
 
-void launch8(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
+static bool ensureSmemReady8(cudaStream_t s) {
+  static std::mutex mu;
+  static std::set<int> ready;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (ready.count(dev)) return true;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+  std::lock_guard<std::mutex> lk(mu);
+  if (ready.count(dev)) return true;
+  if (cudaFuncSetAttribute(chaiTriOutDualTrans90K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)DT_SMEM) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  ready.insert(dev);
+  return true;
+}
+
+bool launch8(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
              const half* wp, const uint8_t* w8, const uint8_t* tw1e, const uint8_t* tw2e,
              float sg, float trS1, float trS2,
              const float* gi, const float* bi, const float* go, const float* bo,
-             const float* gtr, const float* btr,
+             const float* gtr, const float* btr, unsigned* pvOvf,
              uint64_t nr, uint64_t nc, uint64_t pr, uint64_t pc, int sms, cudaStream_t s) {
+  if (!prod1 || !prod2 || !pair || !output || !wp || !w8 || !tw1e || !tw2e || !gi || !bi || !go || !bo || !gtr || !btr || !pvOvf || sms <= 0)
+    return false;
+  if (!ensureSmemReady8(s)) return false;
   const int tiles_j = (int)((nc + BJ - 1) / BJ);
   const int rem = (int)nc & 63, full_j_cand = (int)nc / BJ;
   int pack = 1;
@@ -1291,27 +1413,26 @@ void launch8(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair
   const int full_tiles = (int)((nr + BI - 1) / BI) * full_j;
   const int edge_tiles = (pack > 1) ? (int)((nr + 2 * pack - 1) / (2 * pack)) : 0;
   ChaiDualTransParams p{};
-  p.tm_x1 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_x2 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_z  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_o  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  if (!encodeMap3p(&p.tm_x1, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_x2, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_z,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_o,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, BJ, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
   if (pack > 1) {
     const uint32_t col = (uint32_t)(64 / pack);
-    p.tm_x1_p = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.tm_x2_p = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    p.tm_z_p  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_o_p  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B);
+    if (!encodeMap3p(&p.tm_x1_p, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod1, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)) return false;
+    if (!encodeMap3p(&p.tm_x2_p, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod2, {pc, pr, (uint64_t)CZ}, {pc * 2, pc * pr * 2}, {col, (uint32_t)pack, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)) return false;
+    if (!encodeMap3p(&p.tm_z_p,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+    if (!encodeMap3p(&p.tm_o_p,  CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, output, {(uint64_t)CZ, nc, nr}, {(uint64_t)CZ * 2, nc * CZ * 2}, {64, col, (uint32_t)pack}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
   }
-  p.tm_w   = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_w8  = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_tw1 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw1e, {(uint64_t)CZ, (uint64_t)2 * TIK, 1}, {(uint64_t)CZ, (uint64_t)2 * TIK * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_tw2 = makeMap3p(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw2e, {(uint64_t)TIK, (uint64_t)CZ, 1}, {(uint64_t)TIK, (uint64_t)CZ * TIK}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
-  p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gtr = gtr; p.btr = btr;
+  if (!encodeMap3p(&p.tm_w,   CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_w8,  CU_TENSOR_MAP_DATA_TYPE_UINT8, w8, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ, (uint64_t)2 * CZ * CZ}, {128, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_tw1, CU_TENSOR_MAP_DATA_TYPE_UINT8, tw1e, {(uint64_t)CZ, (uint64_t)2 * TIK, 1}, {(uint64_t)CZ, (uint64_t)2 * TIK * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B)) return false;
+  if (!encodeMap3p(&p.tm_tw2, CU_TENSOR_MAP_DATA_TYPE_UINT8, tw2e, {(uint64_t)TIK, (uint64_t)CZ, 1}, {(uint64_t)TIK, (uint64_t)CZ * TIK}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B)) return false;
+  p.gi = gi; p.bi = bi; p.go = go; p.bo = bo; p.gtr = gtr; p.btr = btr; p.pvOvf = pvOvf;
   p.nr = (int)nr; p.nc = (int)nc; p.full_j = full_j; p.full_tiles = full_tiles; p.num_tiles = full_tiles + edge_tiles; p.pack = pack;
   p.invG = 1.f / (16.f * sg); p.invTr1 = 1.f / (16.f * trS1); p.invTr2 = 1.f / (4.f * trS2); p.eps = 1e-5f;
-  static thread_local bool attr = false;
-  lf_tu::setSmemOnce(chaiTriOutDualTrans90K, attr, DT_SMEM, "chai_dt90::chaiTriOutDualTrans90K");
   chaiTriOutDualTrans90K<<<(unsigned)std::min(p.num_tiles, sms), NTHR, DT_SMEM, s>>>(p);
+  return true;  // The caller checks the launch. Never fall back after submitting an in-place update.
 }
 #endif
 

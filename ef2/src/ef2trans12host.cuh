@@ -66,10 +66,34 @@ inline unsigned* ovfDev() {
   return d;
 }
 
+// Exclude L4 (58 SMs, 16F/32F~1.035x) and datacenter L40/L40S/RTX 6000 Ada (142 SMs, fmla32=0).
+inline bool mma8hSm89Ok() {
+#if LF_EF2_MMA8H_SM89 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  if (!LF_EF2_TRANS89 || ccOf() != 89) return false;
+  static LF_TLS int stDev = -1;
+  static LF_TLS int stOk = -1;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  if (stDev != dev || stOk < 0) {
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    stOk = (sms >= 60 && sms != 142) ? 1 : 0;
+    stDev = dev;
+  }
+  return stOk == 1;
+#else
+  return false;
+#endif
+}
+
 // OVF_HOLD excludes the fused transition on the full model. The older E4M3
 // kernels can still report to the same rerun. OVF_OFF disables all three.
 inline unsigned* halfSumsOvf() {
-  if (OVF_OFF || ccOf() != 120 || !lfmath::allowApprox()) return nullptr;
+  if (OVF_OFF || !lfmath::allowApprox()) return nullptr;
+  if (ccOf() != 120 && !mma8hSm89Ok()) return nullptr;
   unsigned* d = ovfDev();
   if (d) OVF_USED = true;
   return d;
@@ -97,7 +121,7 @@ inline bool overflowed() {
 }
 
 inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf, bool sm89) {
-  struct CacheEntry { PackedW pw; bool ok = false; };
+  struct CacheEntry { PackedW pw; bool ok = false; bool nonFinite = false; };
   static LF_TLS std::map<std::string, CacheEntry> cache;
   static LF_TLS uint32_t* dTmp3 = nullptr;
   static LF_TLS bool hooked = false;
@@ -113,7 +137,21 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
     hooked = true;
   }
   auto it = cache.find(Tn);
-  if (it != cache.end()) return (it->second.ok && it->second.pw.I == I && it->second.pw.sm89 == sm89) ? &it->second.pw : nullptr;
+  if (it != cache.end()) {
+    const CacheEntry& ce = it->second;
+    if (ce.pw.I == I && ce.pw.sm89 == sm89) {
+      if (ce.ok) return &ce.pw;
+      if (ce.nonFinite) {
+        if (capturingNow()) return nullptr;
+        OVF_USED = true;
+        if (ovf) {
+          static const unsigned one = 1u;
+          CK(cudaMemcpyAsync(ovf, &one, sizeof(one), cudaMemcpyHostToDevice, STREAM));
+        }
+      }
+    }
+    return nullptr;
+  }
   if (capturingNow()) return nullptr;
 
   const half* dW1 = Fh(Tn + "transition1");
@@ -136,18 +174,24 @@ inline const PackedW* cachedWeights(const std::string& Tn, int I, unsigned* ovf,
 
   PackedW pw{};
   bool ok = false;
+  bool nonFinite = false;
   {
     CaptureRelaxed scope;
-    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89);
+    ok = packWeights(dW1, dW2, I, w1Dst, w2Dst, pw, ovf, pStream, dTmp3, sm89, &nonFinite);
   }
   if (!ok) {
-    OVF_USED = true;  // preserve sticky overflow report if packWeights tripped *ovf
     CK(lfFree(w1Dst));
     CK(lfFree(w2Dst));
-    cache[Tn] = CacheEntry{PackedW{}, false};
+    if (nonFinite) {
+      OVF_USED = true;  // preserve sticky overflow report when packWeights flagged non-finite weights
+      PackedW key{};
+      key.I = I;
+      key.sm89 = sm89;
+      cache[Tn] = CacheEntry{key, false, true};
+    }
     return nullptr;
   }
-  cache[Tn] = CacheEntry{pw, true};
+  cache[Tn] = CacheEntry{pw, true, false};
   return &cache[Tn].pw;
 }
 
@@ -171,6 +215,15 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
   if (!OVF_OFF && !OVF_HOLD && recycles && ccOf() == 120 && approxAllowed(2)) {
     launchH16W1(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
     return true;
+  }
+#endif
+#if LF_EF2_MMA8H_SM89 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+  {
+    const bool recycles89 = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
+    if (sm89 && !OVF_OFF && !OVF_HOLD && recycles89 && mma8hSm89Ok() && approxAllowed(2)) {
+      launchH16W1Sm89(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+      return true;
+    }
   }
 #endif
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)

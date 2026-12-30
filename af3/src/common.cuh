@@ -184,6 +184,7 @@ struct ProcessSettings {
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
   int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
+  bool spatt = false;            // --spatt: the approximations may include sparse pair attention (sparseAllowed())
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -213,6 +214,9 @@ inline int approxFlagLevel(const char* f) {
   return f[9] - '0';
 }
 inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
+// --spatt: a permission, not a level. Beside --approx=2 a fold may take sparse pair attention where its model, card and length have it;
+// without it every head reads every key. It raises neither the level nor the precision, and is refused below level 2.
+// (WARP's flag, one meaning on every card. Up to batch 48 --approx itself was that permission.)
 inline bool fp8Tensor();
 inline bool fp8Asked90();
 inline int ccOf();
@@ -257,6 +261,10 @@ inline int jobPrecisionFlag(const std::string& f, bool f32) {
     }
     return 1;
   }
+  if (f == "--spatt") {
+    if (!processSettingsHeld().spatt) { fprintf(stderr, "--spatt: this server folds with dense attention - start one with --spatt for this fold\n"); return -1; }
+    return 1;
+  }
   if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
@@ -299,10 +307,11 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
   for (int i = 1; i < argc; ++i) client |= !strncmp(argv[i], "--server=", 9);
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
+    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || !strcmp(argv[i], "--spatt") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
     else if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
     else if (!strcmp(argv[i], "--fp8")) { s.noFp8 = false; s.fp8Asked = true; }
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--spatt")) s.spatt = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
@@ -313,11 +322,14 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
     else argv[kept++] = argv[i];
   }
   if (s.f32 && s.approx > 0) { fprintf(stderr, "--approx=%d with --f32: the float32 reference takes no approximation\n", s.approx); exit(2); }
+  if (s.spatt && s.approx < 2) { fprintf(stderr, "--spatt needs --approx=2: it allows the sparse attention of that level\n"); exit(2); }
   argc = kept;
   argv[argc] = nullptr;
 }
 // May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
 inline bool approxAllowed(int level) { return proc().approx >= level; }
+// May it leave attention keys out (--approx=2 --spatt)?
+inline bool sparseAllowed() { return proc().spatt && proc().approx >= 2; }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of
@@ -2627,11 +2639,26 @@ inline bool fp8Asked90() {               // (the process's answer, which a stati
   static const bool on = (proc().fp8Asked || proc().hopper8) && !proc().noFp8 && !proc().f32 && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
   return on;
 }
+// Diagnostic: the OpenBind-0 confidence head alone in 16 bits under --fp8 on Hopper.
+// Keep fp8Asked90() process-wide. A server can change models, and a later seed
+// in the same job goes back to the 8-bit trunk after confidence.
+#ifndef LF_OB0_CONF16
+#define LF_OB0_CONF16 0
+#endif
+#if LF_OB0_CONF16
+inline LF_TLS bool OB0_CONF16_MODEL = false;
+#endif
+inline bool fp8Phase90() {
+#if LF_OB0_CONF16
+  if (OB0_CONF16_MODEL && MEM_PHASE[0] == 'c') return false;
+#endif
+  return fp8Asked90();
+}
 inline bool fp8TriHopper() {
   // (but Chai-1's confidence head: in 8-bit it read the same structures low, FoldBench's mean ranking score by 0.022 and pTM at
   // 400 and 600 tokens 0.708 and 0.543 where FP32 has 0.749 and 0.614; in 16-bit after the same trunk 0.751 and 0.616. No other
   // model's score moved that way)
-  return fp8Asked90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
+  return fp8Phase90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
 }
 // ...and in the denoiser, for every model but Chai-1: with its denoiser in 8-bit, FoldBench's mean DockQ fell by 0.014
 // [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%
@@ -2714,13 +2741,16 @@ inline bool gridQ8Built() {
 #ifndef LF_GRID_F32_APPROX_SM89_MAX_N
 #define LF_GRID_F32_APPROX_SM89_MAX_N 767
 #endif
+// A live SM120 selector uses the companion grid path of its scored arm.
+// Set only after both kernel images are checked. Cleared by the group guard.
+inline LF_TLS int SEER_SM12_GRID_N = -1;
 // Local choice for FP8 pair attention. Leave the job's approximation
 // level alone for triangles, transitions, OPM and the denoiser.
 // Use the full token count, including when processing a subset of rows.
 // With at least 128 Ada SMs, the FP32 BFW path starts at 768 tokens.
 inline bool gridFp8Approx(int pairC, int n) {
   return lfmath::allowApprox() && !(pairC == 128 &&
-         ((LF_GRID_F32_APPROX_SM12 && ccOf() == 120) ||
+         ((LF_GRID_F32_APPROX_SM12 && ccOf() == 120 && n != SEER_SM12_GRID_N) ||
           (LF_GRID_F32_APPROX_SM89 && ccOf() == 89 && n <= LF_GRID_F32_APPROX_SM89_MAX_N)));
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
@@ -3861,10 +3891,15 @@ inline LF_TLS bool F32_TF32 = false;
 #ifndef LF_F16_LT
 #define LF_F16_LT 1
 #endif
+// ...and on Ada (#307, rdk), where it is asked for: 1 an RTX 4090 (128 SMs), where it is measured - OpenBind-0 --no-fp8, paired
+// folds: -3.5, -3.6, -2.3% at 200, 400 and 1,000 tokens, all of it in the diffusion; 2 every sm_89 card, for a comparison without
+// editing this line - a 142-SM RTX 6000 Ada is -3.8, -4.2, -2.0% there (NETOCE); 0 off, the default until paired scores decide.
+// Not only 16-bit jobs: trunk.cuh's transposed outer product is a half path, so an 8-bit job's bytes move too.
 #ifndef LF_F16_LT_SM89
 #define LF_F16_LT_SM89 0
 #endif
 inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
+inline bool f16LtAda() { return LF_F16_LT_SM89 && ccOf() == 89 && (LF_F16_LT_SM89 == 2 || gemm16Sms() == 128); }
 // A small card's tiles for an m x n product, the cheapest first: the waves of blocks each fills on its SMs, times a wave's cost against
 // tile 20's (128 x 128) - 23 and 24 (128 x 256, 256 x 128) 1.8, 18 (128 x 64) 0.64. On an RTX PRO 4000 (70 SMs) it names the fastest
 // offer, or one within 3% of it, at 768 and 3,072 out and 208 to 7,008 rows
@@ -3892,7 +3927,7 @@ inline int f16Wide89(size_t rows, int in, int out) {
 }
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
                      int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f) {
-  if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128) || (!tb && first && f16Wide89(n, k, m) == first))) return false;
+  if (!LF_F16_LT || !(ccMajor() == 12 || f16LtAda() || (!tb && first && f16Wide89(n, k, m) == first))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int, int>, Plan> plans;
@@ -3970,7 +4005,7 @@ inline bool gemm16LtLinear(size_t rows, int in, int out) {
   const bool big = gemm16Sms() >= 150;
   // (one sample's rows, 200 to 999, a small card: 768 -> 3,072 takes 5 to 31% less, 384 -> 1,536 5 to 39%, 768 -> 768 7 to 25% from 400;
   // 1,536 in keeps cuBLAS's pick, which splits k at some of these and so has other last digits)
-  if (LF_F16_TILES && !big && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+  if (LF_F16_TILES && !big && (ccOf() == 120 || f16LtAda()) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
   if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
 }
@@ -4005,9 +4040,9 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
-    if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
+    if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || f16LtAda()) && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
-                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || f16LtAda()) ? 0 : gemm16First(out, (int)rows))) return;
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (const int t89 = transposed || beta != 0.f ? 0 : f16Wide89(rows, in, out);
         t89 && gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, t89)) return;

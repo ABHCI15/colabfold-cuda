@@ -77,6 +77,7 @@ struct DeepMsaInputs {
   int lastPass = 0;
   std::vector<uint64_t> seeds;
   double freeBytes = 0, spareKeptBytes = 0, pendingBytes = 0, shortPairRoom = 0, pendingCache = 0;
+  bool chaiGroupedHalf = false;  // All grouped OPM blocks guarantee at most half-sized L and R.
 };
 
 struct DeepMsaPlan {
@@ -220,6 +221,26 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
   plan.baselineBytes = in.pendingBytes + msa + (in.chai ? operands : 0.0) + pair +
                        std::min<double>(4.0 * pair, in.spareKeptBytes);
   plan.needBytes = std::max(plan.mandatoryBytes, plan.baselineBytes);
+  // Reconsider only a refusal. Never change the room, clamp or levers of an
+  // already admitted input. Keep the full LN allowance even though shortPair
+  // gives gopm.* back before msaatt.*. A padded 8-bit operand also fits this
+  // half-sized bound because rows > 1024 and Sp8 rounds up by at most 63.
+  bool groupedRetry = false;
+  if (plan.needBytes > in.freeBytes && in.chaiGroupedHalf && in.chai && !in.native &&
+      in.fast && in.ccMajor >= 8 && in.Cm == 64 && outerCh == 64 && in.n > 0 && in.C > 0) {
+    const double lrHalf = 2.0 * rows * in.n * outerCh * 2;
+    const double lnHalf = (double)rows * in.n * in.Cm * 2;
+    // P, Pp and X share one chunk budget (at least one row), G=K=8.
+    const double oneRow = (double)in.n * (2.0 * 8 * 8 * 8 + in.C);
+    const double work = 4.0 * std::max<double>(in.chunkElems, oneRow);
+    const double reserve = lrHalf + lnHalf + work + in.pendingCache;
+    if (reserve < operands) {
+      plan.mandatoryBytes -= operands - reserve;
+      plan.baselineBytes -= operands - reserve;
+      plan.needBytes = std::max(plan.mandatoryBytes, plan.baselineBytes);
+      groupedRetry = true;
+    }
+  }
   if (plan.needBytes > in.freeBytes) {
     plan.fits = false;
     return plan;
@@ -228,7 +249,12 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
   const double chaiLn = in.chai ? (double)rows * in.n * in.Cm * (in.fast ? 2 : 4) : 0.0;
   plan.leftBytes = in.shortPairRoom - in.pendingBytes - msa - operands - chaiLn;
   plan.ordinaryBytes = (in.pairMixer ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
-  if (plan.leftBytes >= plan.ordinaryBytes) {
+  if (groupedRetry) {
+    // Force shortPair for every pass and retry. In particular, release the
+    // previous pair scratch before grouped OPM and the operands after it.
+    plan.clampShortPair = true;
+    plan.clampRem = 1;
+  } else if (plan.leftBytes >= plan.ordinaryBytes) {
     plan.deepMsaFloor = (size_t)(operands + plan.ordinaryBytes) + (size_t)in.pendingCache;
   } else {
     // Below ordinary room: bound shortPair()'s room for the whole input (kept across per-seed

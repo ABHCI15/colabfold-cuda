@@ -30,7 +30,7 @@ Entries (f/ prefix, as cuda/ef2's F() reads them):
   msap/finalPwa/..., msap/finalMsaTransition/..., msap/lm/..., msap/cbContact/..., msap/confindContact/...
   meta: msaHeads 8, msaHeadWidth 32, depth 22, contactLayer 15, confindContactLayer 18, opmLambdaInit/<l>
 """
-import glob, math, os, sys
+import glob, math, os, pathlib, shutil, sys, tempfile
 import numpy as np
 
 FILES = ("model_cuex.bin", "contact.bin", "confind_contact.bin")
@@ -85,7 +85,12 @@ def main(argv=None):
         return np.concatenate([w[..., h:], w[..., :h]], axis=-1)
 
     entries = []
-    def put(name, arr): entries.append(("f/" + name, np.ascontiguousarray(arr, dtype=np.float32)))
+    def put(name, arr):
+        with np.errstate(over="ignore"):
+            a = np.ascontiguousarray(arr, dtype="<f4")
+        if not np.isfinite(a).all():
+            raise ValueError(f"f/{name}: contains non-finite float32 values")
+        entries.append(("f/" + name, a))
     meta = {}
 
     C, CM, HEADS, HW = 256, 464, 8, 32
@@ -111,14 +116,23 @@ def main(argv=None):
         def inter(w):                                                # [2C][C] (a's rows, then b's) -> [C][2C] interleaved
             a, b = w[:C].T, w[C:].T
             if incoming: a, b = b, a
-            x = np.empty((w.shape[1], 2 * C), np.float32); x[:, 0::2] = a; x[:, 1::2] = b
+            x = np.empty((w.shape[1], 2 * C), "<f4"); x[:, 0::2] = a; x[:, 1::2] = b
             return x
         put(out + "leftNormInputScale", t(prefix + "norm_in.weight")); put(out + "leftNormInputOffset", t(prefix + "norm_in.bias"))
         put(out + "projection", inter(t(prefix + "p_in.weight"))); put(out + "gate", inter(t(prefix + "g_in.weight")))
         put(out + "centerNormScale", t(prefix + "norm_out.weight")); put(out + "centerNormOffset", t(prefix + "norm_out.bias"))
         put(out + "outputProjection", lin(prefix + "p_out.weight")); put(out + "gatingLinear", lin(prefix + "g_out.weight"))
 
-    depth = 1 + max(int(k.split(".")[2]) for k in sd if k.startswith("core_stack.layers."))
+    layer_indices = []
+    for k in sd:
+        if k.startswith("core_stack.layers."):
+            parts = k.split(".")
+            if len(parts) < 3 or not parts[2].isdigit():
+                raise ValueError(f"malformed core_stack layer key: {k!r}")
+            layer_indices.append(int(parts[2]))
+    if not layer_indices:
+        raise ValueError("checkpoint missing core_stack.layers.* tensors")
+    depth = 1 + max(layer_indices)
     for l in range(depth):
         P, O = f"core_stack.layers.{l}.", f"msap/blocks/{l}/"
         pwa(P + "0.", O + "pwa/")
@@ -152,26 +166,48 @@ def main(argv=None):
 
     meta.update({"msaHeads": HEADS, "msaHeadWidth": HW, "depth": depth, "contactLayer": 15, "confindContactLayer": 18,
                  "pairChannels": C, "msaChannels": CM})
-    os.makedirs(out_dir, exist_ok=True)
-    lines = []
-    lines = []
-    bin_part = os.path.join(out_dir, "model.bin.part")
-    idx_part = os.path.join(out_dir, "model.idx.part")
-    try:
-        with open(bin_part, "wb") as f:
+    for k, v in meta.items():
+        if isinstance(v, (float, np.floating)) and not math.isfinite(float(v)):
+            raise ValueError(f"meta/{k}: non-finite metadata value {v!r}")
+    out_path = pathlib.Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path) as tmp:
+        stage = pathlib.Path(tmp)
+        lines = []
+        with (stage / "model.bin").open("wb") as f:
             for name, arr in entries:
                 lines.append(f"t {name} {f.tell() // 4} {arr.size}")         # (in 4-byte elements: model.idx's unit)
                 for k, dim in enumerate(arr.shape): lines.append(f"m {name}#{k} {dim}")
                 lines.append(f"m {name}#r {arr.ndim}")
                 f.write(arr.tobytes())
         lines += [f"m meta/{k} {v!r}" for k, v in meta.items()]
-        with open(idx_part, "w") as f: f.write("\n".join(lines) + "\n")
-        os.replace(bin_part, os.path.join(out_dir, "model.bin"))
-        os.replace(idx_part, os.path.join(out_dir, "model.idx"))
-    except BaseException:
-        for p in (bin_part, idx_part):
-            if os.path.exists(p): os.remove(p)
-        raise
+        (stage / "model.idx").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+        undo = []
+
+        def move(src, dest):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src, dest))
+            os.replace(src, dest)
+
+        index, data = out_path / "model.idx", out_path / "model.bin"
+        previous = pathlib.Path(tempfile.mkdtemp(prefix=".export-backup-", dir=out_path))
+        try:
+            for dest in (index, data):
+                if dest.is_file():
+                    move(dest, previous / dest.name)
+            move(stage / "model.bin", data)
+            move(stage / "model.idx", index)
+        except BaseException:
+            try:
+                for src, dest in reversed(undo):
+                    if not src.exists():
+                        os.replace(dest, src)
+            except OSError as error:
+                raise OSError(f"export rollback failed. Remaining backups are in {previous}") from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
     print(f"{out_dir}: {len(entries)} tensors, {sum(a.size for _, a in entries) / 1e6:.1f} M parameters, depth {depth}")
 
 

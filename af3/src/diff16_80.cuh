@@ -27,8 +27,12 @@
 //   5. Loaded-code portability: cudaFuncGetAttributes ptxVersion in [80, 89) + __CUDA_ARCH__ in [800, 890).
 #pragma once
 
+// Default 0 until timed and scored alone. 1: sm_80 (A100/A30), OpenBind-0 and Boltz-2 --fp8. 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_DIFF16_SOL_SM80
 #define LF_DIFF16_SOL_SM80 0
+#endif
+#ifndef LF_DIFF16_SOL_SM80_ALL
+#define LF_DIFF16_SOL_SM80_ALL 0
 #endif
 #ifndef LF_DIFF16_GA_SM80
 #define LF_DIFF16_GA_SM80 LF_DIFF16_SOL_SM80
@@ -101,7 +105,7 @@ D16_DEV void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory")
 template <int N> D16_DEV void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
 D16_DEV void ldsm4(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 D16_DEV void mmaH(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -524,7 +528,7 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(actPtr) + (size_t)r * 768 + c0 + col4;
           uint2 u;
           if constexpr (L2KEEP) {
-            asm("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep));
+            asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep) : "memory");
           } else {
             u = *reinterpret_cast<const uint2*>(p);
           }
@@ -532,8 +536,8 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
         } else {
           const float* p = reinterpret_cast<const float*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                : "=f"(av[it].x), "=f"(av[it].y), "=f"(av[it].z), "=f"(av[it].w) : "l"(p), "l"(keep));
+            asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                         : "=f"(av[it].x), "=f"(av[it].y), "=f"(av[it].z), "=f"(av[it].w) : "l"(p), "l"(keep) : "memory");
           } else {
             av[it] = *reinterpret_cast<const float4*>(p);
           }
@@ -556,7 +560,7 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           const uint2 u = f42bf2(av[it]);
           __nv_bfloat16* p = reinterpret_cast<__nv_bfloat16*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" :: "l"(p), "r"(u.x), "r"(u.y), "l"(keep) : "memory");
+            asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" :: "l"(p), "r"(u.x), "r"(u.y), "l"(keep) : "memory");
           } else {
             *reinterpret_cast<uint2*>(p) = u;
           }
@@ -567,8 +571,8 @@ D16_DEV void epilogueGatedAdd(float (&acc)[BM / 32][BN_T / 16][4], uint8_t* smem
           av[it].w += yv.w * sigm(__half2float(gh[3]));
           float* p = reinterpret_cast<float*>(actPtr) + (size_t)r * 768 + c0 + col4;
           if constexpr (L2KEEP) {
-            asm("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-                :: "l"(p), "f"(av[it].x), "f"(av[it].y), "f"(av[it].z), "f"(av[it].w), "l"(keep) : "memory");
+            asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                         :: "l"(p), "f"(av[it].x), "f"(av[it].y), "f"(av[it].z), "f"(av[it].w), "l"(keep) : "memory");
           } else {
             *reinterpret_cast<float4*>(p) = av[it];
           }
@@ -650,7 +654,7 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
       const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(actPtr) + base + h * 128;
       uint2 u;
       if constexpr (L2KEEP) {
-        asm("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep));
+        asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(u.x), "=r"(u.y) : "l"(p), "l"(keep) : "memory");
       } else {
         u = *reinterpret_cast<const uint2*>(p);
       }
@@ -658,8 +662,8 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     } else {
       const float* p = reinterpret_cast<const float*>(actPtr) + base + h * 128;
       if constexpr (L2KEEP) {
-        asm("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(p), "l"(keep));
+        asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+                     : "=f"(v[h].x), "=f"(v[h].y), "=f"(v[h].z), "=f"(v[h].w) : "l"(p), "l"(keep) : "memory");
       } else {
         v[h] = *reinterpret_cast<const float4*>(p);
       }
@@ -726,7 +730,12 @@ adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, co
     if constexpr (LF_DIFF16_GA_W8_SM80 != 0) bad |= w8ExponentCarry(packed.x) | w8ExponentCarry(packed.y);
     *reinterpret_cast<uint2*>(out + base + h * 128) = packed;
   }
-  if (ovf && (bad & 0x80008000u)) atomicExch(ovf, 1u);
+  if constexpr (LF_DIFF16_GA_W8_SM80 != 0) {
+    if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
+  } else {
+    (void)bad;
+    (void)ovf;
+  }
 #else
   (void)actPtr; (void)scale; (void)shift; (void)lds; (void)out; (void)period; (void)ovf; __trap();
 #endif
@@ -881,7 +890,7 @@ linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, cons
     }
     if (mi + 1 < MI) __syncwarp();
   }
-  if (bad & 0x80008000u) atomicExch(ovf, 1u);
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
 #else
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldOut; (void)ovf; __trap();
 #endif
@@ -943,7 +952,7 @@ upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const
       *reinterpret_cast<uint4*>(out + (size_t)(r0 + 8) * (size_t)I + c0 + c8) = w8Watch(*reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8), bad);
     if (mi + 1 < MI) __syncwarp();
   }
-  if (bad & 0x80008000u) atomicExch(ovf, 1u);
+  if (ovf && __any_sync(0xffffffffu, (bad & 0x80008000u) != 0u) && lane == 0) atomicOr(ovf, 1u);
 #else
   (void)X; (void)Wp; (void)wSc; (void)out; (void)rows; (void)C; (void)I; (void)ovf; __trap();
 #endif
@@ -964,6 +973,8 @@ inline bool has164kSmem() {
   static const bool big = smHolds(2, (size_t)4 * (192 + 128) * BK * 2);  // 80 KB x 2 <= 164 KB
   return big;
 }
+
+inline LF_TLS bool SOL_MODEL_ON = false;  // set at model load in af3.cu (default: sm_80 openbind0/boltz2 --fp8)
 
 #if LF_DIFF16_TC5
 // As with ccOf(), the loaded image is fixed per rank. Pass the address across the
@@ -996,7 +1007,7 @@ inline bool gaActive() {
   if (ccOf() == 100) return tc5Ready();
 #endif
 #if LF_DIFF16_GA_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
@@ -1004,7 +1015,7 @@ inline bool gaActive() {
 
 inline bool qkvActive() {
 #if LF_DIFF16_QKV_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
@@ -1013,15 +1024,27 @@ inline bool qkvActive() {
 // HOLD and OFF can change between a normal call, a retry and the next job.
 inline bool w8CanRetry() {
 #if defined(LF_FL90)
-  return sm80AmpereOk() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return sm80AmpereOk() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+         (!capturingNow() || fl90::pvOvfSlot() != nullptr);
 #else
   return false;
 #endif
 }
+inline unsigned* w8OvfDev() {
+#if defined(LF_FL90)
+  if (!fl90::pvOvfSlot() && capturingNow()) return nullptr;
+  return fl90::pvOvfDev();
+#else
+  return nullptr;
+#endif
+}
 inline unsigned* w8LaunchFlag() {
 #if defined(LF_FL90)
+  if (!w8CanRetry()) return nullptr;
+  unsigned* const ovf = w8OvfDev();
+  if (!ovf) return nullptr;
   fl90::PV_HACC_USED = true;
-  return fl90::pvOvfDev();
+  return ovf;
 #else
   return nullptr;
 #endif
@@ -1044,7 +1067,7 @@ inline bool gaW8Active() {
 
 inline bool hybQkActive() {
 #if LF_DIFF16_HYBQK_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
@@ -1421,8 +1444,10 @@ template <int BM, int BN_T, int ST, int MINB>
 inline bool launchQkvW8(const half* X, const uint8_t* Wp, const float* wSc, half* out, int rows, int K, int N, int ldOut) {
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + BN_T * BK);
   if (!probeQkvW8<BM, BN_T, ST, MINB>()) return false;
+  unsigned* const ovf = w8LaunchFlag();
+  if (!ovf) return false;
   const unsigned ctas = (unsigned)((N / BN_T) * ((rows + BM - 1) / BM));
-  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut, w8LaunchFlag());
+  linearQkvW8_80K<BM, BN_T, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, K, N, ldOut, ovf);
   return true;
 }
 
@@ -1437,8 +1462,10 @@ template <int BM, int ST, int MINB>
 inline bool launchUpW8(const half* X, const uint8_t* Wp, const float* wSc, half* out, int rows, int C, int I) {
   constexpr size_t smem = (size_t)ST * (size_t)(BM * BK * 2 + 128 * BK);
   if (!probeUpW8<BM, ST, MINB>()) return false;
+  unsigned* const ovf = w8LaunchFlag();
+  if (!ovf) return false;
   const unsigned ctas = (unsigned)((I >> 6) * ((rows + BM - 1) / BM));
-  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I, w8LaunchFlag());
+  upSwigluW8_80K<BM, ST, MINB><<<ctas, NTHR, smem, STREAM>>>(X, Wp, wSc, out, rows, C, I, ovf);
   return true;
 }
 
@@ -1708,6 +1735,7 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
   const auto [bm, bn] = selectGaTile(rows, big, useW8);
   if ((768 / bn) * ((rows + bm - 1) / bm) < gemm16Sms()) return false;
   if (!probeAdaLn(RAW, ACT16, l2keep)) return false;
+  if (useW8 && (!w8CanRetry() || !w8OvfDev())) return false;
 
   bool launched = false;
   if (useW8) {
@@ -1766,7 +1794,8 @@ inline bool runLinearGatedAddAdaLnT(const half* X, const half* W, void* actPtr, 
 #endif
   }
   if (!launched) return false;
-  unsigned* ovf = useW8 ? w8LaunchFlag() : nullptr;
+  unsigned* const ovf = useW8 ? w8LaunchFlag() : nullptr;
+  if (useW8 && !ovf) return false;
   if (l2keep) adaLnOnly80K<RAW, ACT16, true><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
   else        adaLnOnly80K<RAW, ACT16, false><<<dim3((unsigned)ns, (unsigned)period), 96u, 0, STREAM>>>(actPtr, scale, shift, lds, out, period, ovf);
   return true;

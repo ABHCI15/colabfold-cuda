@@ -109,6 +109,12 @@ inline void prepareModel() {
     if (w1Len == 0 || (w1Len % (2 * (size_t)C)) != 0) continue;
     const int I = (int)(w1Len / (2 * (size_t)C));
     if (I <= 0 || (I & 31) != 0 || lenW(pre + ".transition2") != (size_t)I * (size_t)C) continue;
+#if LF_TI8F_PREFER_SM89 && LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+    // Skip C=256 transitions already claimed by ti8f_sm89 so both slabs are not allocated at load time.
+    if (C == ti8::C && (I % ti8f::NC) == 0 && adaInt8Eligible(pre) &&
+        smHolds(2, ti8f::smem()) && ti8f_sm89::lookup(pre, I) != nullptr)
+      continue;
+#endif
     targets.push_back({pre, C, I});
   }
 

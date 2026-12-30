@@ -62,6 +62,9 @@ struct PermInput {
 // R, t minimising sum w |R a_i + t - b_i|^2 (weightedAlign's quaternion method), applied to points
 struct Rigid { double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, t[3] = {0, 0, 0}; };
 inline Rigid fit(const std::vector<std::array<double, 3>>& a, const std::vector<std::array<double, 3>>& b, const std::vector<double>& w) {
+  if (b.size() != a.size() || w.size() != a.size()) {
+    throw std::invalid_argument("of3::fit: a, b, and w sizes must match");
+  }
   std::vector<double> A(a.size() * 3), B(b.size() * 3);
   for (size_t i = 0; i < a.size(); ++i) for (int q = 0; q < 3; ++q) { A[i * 3 + q] = a[i][q]; B[i * 3 + q] = b[i][q]; }
   Rigid r; weightedAlign(A, B, w, r.R, r.t); return r;
@@ -339,6 +342,10 @@ inline std::vector<int> swappableEntitiesImpl(const PermInput& P, int& numKindsO
   if (orderOut) orderOut->clear();
   if (identityOrderOut) *identityOrderOut = true;
   if (P.n <= 0) return {};
+  if (P.ent.size() < (size_t)P.n || P.sym.size() < (size_t)P.n ||
+      P.molTok.size() < (size_t)P.n || P.ri.size() < (size_t)P.n) {
+    throw std::invalid_argument("of3::swappableEntities: PermInput token vector shorter than P.n");
+  }
 
   bool alreadySorted = true;
   for (int t = 1; t < P.n; ++t) {
@@ -517,6 +524,24 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     gmOut.assign(outSlots, 0);
     if (report) *report = "";
     return;
+  }
+  if (D < 0) throw std::invalid_argument("of3::permuteTruth: negative dense slot count");
+  if (P.asym.size() < (size_t)P.n || P.ligand.size() < (size_t)P.n || P.centre.size() < (size_t)P.n) {
+    throw std::invalid_argument("of3::permuteTruth: PermInput per-token vector shorter than P.n");
+  }
+  for (int t : keep) {
+    if (t < 0 || t >= P.n) throw std::out_of_range("of3::permuteTruth: keep token index out of range");
+  }
+  if (D > 0) {
+    if ((size_t)P.n > SIZE_MAX / (size_t)D || (size_t)m > SIZE_MAX / (size_t)D) {
+      throw std::invalid_argument("of3::permuteTruth: slot count overflows size_t");
+    }
+    const size_t totalSlots = (size_t)P.n * (size_t)D;
+    const size_t cropSlots = (size_t)m * (size_t)D;
+    if (P.name.size() < totalSlots || P.gm.size() < totalSlots ||
+        P.xt.size() / 3 < totalSlots || xp.size() / 3 < cropSlots) {
+      throw std::invalid_argument("of3::permuteTruth: atom buffer shorter than required slot count");
+    }
   }
 
   int numKinds = 0;

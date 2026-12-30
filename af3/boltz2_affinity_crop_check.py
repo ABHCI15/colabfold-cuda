@@ -28,8 +28,9 @@ inp = load_input(record=record, target_dir=res / "predictions", msa_dir=res / "p
                  extra_mols_dir=res / "processed" / "mols", affinity=True)
 tok = Boltz2Tokenizer().tokenize(inp)
 cropped = AffinityCropper().crop(tok, max_tokens=256, max_atoms=2048)
-theirs = sorted((int(t["asym_id"]), int(t["res_idx"])) for t in cropped.tokens if t["mol_type"] != 3)
-lig_theirs = sum(1 for t in cropped.tokens if t["mol_type"] == 3)
+theirs_all = [(int(t["asym_id"]), int(t["res_idx"]), int(t["mol_type"] == 3)) for t in cropped.tokens]
+theirs = [(a, r) for a, r, is_lig in theirs_all if not is_lig]
+lig_theirs = sum(is_lig for _, _, is_lig in theirs_all)
 
 # every token's centre (Boltz's center_coords), one per token in Boltz's token order
 centres = np.array([t["center_coords"] for t in tok.tokens], dtype=np.float32)
@@ -61,11 +62,11 @@ assert T == len(tok.tokens), (T, len(tok.tokens))
 def name_at(get, flat):
     return "".join(chr(int(v) + 32) for v in get("batch.refAtomNameChars")[flat * 4:flat * 4 + 4] if v)
 
+missing = []
 if "--atoms" in sys.argv[7:]:
     atoms = tok.structure.atoms
     mask = get("batch.refMask")
     coords = np.zeros((T, D, 3), np.float32)
-    missing = []
     for t, bt in enumerate(tok.tokens):
         theirs_t = atoms[bt["atom_idx"]:bt["atom_idx"] + bt["atom_num"]]
         by_name = {str(a["name"]): a["coords"] for a in theirs_t}
@@ -79,7 +80,7 @@ if "--atoms" in sys.argv[7:]:
                 coords[t, a] = by_name[name_at(get, t * D + a)]
             else:
                 missing.append((t, name_at(get, t * D + a)))
-                coords[t, a] = bt["center_coords"]
+                coords[t, a] = np.nan
     print(f"atoms: {len(missing)} of our live slots have no atom of that name in Boltz's token {missing[:8]}")
 else:
     coords = np.repeat(centres[:, None, :], D, axis=1).astype(np.float32)   # every slot of a token at its centre
@@ -92,12 +93,41 @@ if p.returncode != 0:
     detail = (p.stderr or p.stdout).strip()[-300:]
     raise SystemExit(f"featurise crop failed (exit {p.returncode})" + (f": {detail}" if detail else ""))
 get, meta = entries(w / "crop")
+meta_tokens = meta("batch.tokens")
+expected_tokens = int(meta_tokens) if math.isfinite(meta_tokens) and meta_tokens == int(meta_tokens) and meta_tokens >= 0 else -1
 asym, resi, lig = get("batch.asymId"), get("batch.residueIndex"), get("batch.isLigand")
-ours = sorted((int(a) - 1, int(r) - 1) for a, r, l in zip(asym, resi, lig) if not l)
-print(f"Boltz keeps {len(theirs)} polymer tokens + {lig_theirs} ligand; ours {len(ours)} + {int(lig.sum())}")
-same = ours == theirs and lig_theirs == int(lig.sum())
-print("identical" if same else
-      f"DIFFER: only Boltz {sorted(set(theirs) - set(ours))[:20]}  only ours {sorted(set(ours) - set(theirs))[:20]}")
+def integral_finite(arr):
+    return np.issubdtype(arr.dtype, np.integer) or bool(np.all(np.isfinite(arr)) and np.all(arr == np.trunc(arr)))
+
+
+lengths_ok = expected_tokens >= 0 and len(asym) == len(resi) == len(lig) == expected_tokens
+lig_ok = bool(np.all(np.isfinite(lig)) and np.all((lig == 0) | (lig == 1)))
+ids_ok = integral_finite(asym) and integral_finite(resi)
+if lengths_ok and lig_ok and ids_ok:
+    ours_all = [(int(a) - 1, int(r) - 1, int(l)) for a, r, l in zip(asym, resi, lig)]
+    ours = [(a, r) for a, r, is_lig in ours_all if not is_lig]
+    lig_ours = sum(is_lig for _, _, is_lig in ours_all)
+    print(f"Boltz keeps {len(theirs)} polymer tokens + {lig_theirs} ligand; ours {len(ours)} + {lig_ours}")
+    same = ours_all == theirs_all
+    if same:
+        print("identical")
+    elif sorted(ours_all) == sorted(theirs_all):
+        idx = next(i for i, (a, b) in enumerate(zip(theirs_all, ours_all)) if a != b)
+        print(f"DIFFER: token order differs at index {idx} (Boltz {theirs_all[idx]} vs ours {ours_all[idx]})")
+    elif set(ours_all) == set(theirs_all):
+        print(f"DIFFER: token multiplicities differ (Boltz {len(theirs_all)} vs ours {len(ours_all)})")
+    else:
+        print(f"DIFFER: only Boltz {sorted(set(theirs_all) - set(ours_all))[:20]}  only ours {sorted(set(ours_all) - set(theirs_all))[:20]}")
+else:
+    same = False
+    reasons = []
+    if not lengths_ok:
+        reasons.append(f"array lengths asym={len(asym)} resi={len(resi)} lig={len(lig)} batch.tokens={meta_tokens}")
+    if not lig_ok:
+        reasons.append("non-binary or non-finite batch.isLigand")
+    if not ids_ok:
+        reasons.append("non-integral or non-finite batch.asymId/batch.residueIndex")
+    print("DIFFER: " + "; ".join(reasons))
 
 off = []
 if "--atoms" in sys.argv[7:]:   # each token's centre: ours (CA, C1', a ligand's atom) against Boltz's center_coords
@@ -106,10 +136,13 @@ if "--atoms" in sys.argv[7:]:   # each token's centre: ours (CA, C1', a ligand's
     nuc = get("batch.isDna") + get("batch.isRna")
     for t, bt in enumerate(tok.tokens):
         want = "" if lig[t] else "C1'" if nuc[t] else "CA"
-        a = next(a for a in range(D) if mask[t * D + a] > 0 and (not want or name_at(get, t * D + a) == want))
+        a = next((a for a in range(D) if mask[t * D + a] > 0 and (not want or name_at(get, t * D + a) == want)), None)
+        if a is None:
+            off.append((t, bt["res_name"], f"missing {want or 'atom'}"))
+            continue
         d = float(np.linalg.norm(coords[t, a] - bt["center_coords"]))
         if not math.isfinite(d) or d > 1e-4:
             off.append((t, bt["res_name"], round(d, 3) if math.isfinite(d) else d))
     print(f"centres: {T - len(off)} of {T} tokens at Boltz's center_coords" + (f"; off {off[:10]}" if off else ""))
-if not same or off:
+if not same or off or missing:
     sys.exit(1)

@@ -93,6 +93,8 @@ def encoder_params(checkpoint):
 def quantize(matrix):
     """Match colabfold-jax converters/quantise.py for ESM3's 128-row-aligned matrices."""
     x = matrix.float().numpy()
+    if not np.isfinite(x).all():
+        raise ValueError("non-finite values in quantized tensor")
     norm = np.linalg.norm(x.astype(np.float64))
     for rows in (128, 64, 32, 16):
         blocks = x.reshape(-1, rows, x.shape[1])
@@ -101,7 +103,7 @@ def quantize(matrix):
         q = np.rint(blocks / scale[:, None, :]).clip(-127, 127).astype(np.int8)
         error = blocks - q * scale[:, None, :]
         if rows == 16 or np.linalg.norm(error.astype(np.float64)) <= 0.01 * norm:
-            return q.reshape(x.shape), scale
+            return q.reshape(x.shape), np.asarray(scale, dtype="<f4")
 
 
 def write_bundle(params, destination, int8):
@@ -118,11 +120,17 @@ def write_bundle(params, destination, int8):
                 if int8 and key.startswith("blocks/") and key.endswith("/weights"):
                     q, scale = quantize(tensor)
                     record(stream, key, q)
-                    record(stream, key + "__q_scale", scale)
+                    record(stream, key + "__q_scale", np.asarray(scale, dtype="<f4"))
                 elif tensor.dtype == torch.bfloat16:
-                    record(stream, key, tensor.view(torch.uint16).numpy().astype("<u2", copy=False))
+                    raw = tensor.view(torch.uint16).numpy().astype("<u2", copy=False)
+                    if ((raw & 0x7f80) == 0x7f80).any():
+                        raise ValueError(f"non-finite values in {key}")
+                    record(stream, key, raw)
                 else:
-                    record(stream, key, tensor.float().numpy().astype("<f4", copy=False))
+                    arr = tensor.float().numpy().astype("<f4", copy=False)
+                    if not np.isfinite(arr).all():
+                        raise ValueError(f"non-finite values in {key}")
+                    record(stream, key, arr)
         bundle.rename(destination)
 
 

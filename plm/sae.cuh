@@ -1,7 +1,7 @@
 // One Biohub ESM-C SAE per cf-plm invocation. Only residue rows reach the encoder.
 #pragma once
 #include "esmc.cuh"
-#include "../cpp/featurise/json.h"
+#include "safetensors.cuh"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/device/device_segmented_radix_sort.cuh>
@@ -9,45 +9,13 @@
 #include <future>
 
 namespace sae {
-using lf::Json;
 
-inline void require(bool ok, const std::string& what) {
-  if (!ok) throw std::runtime_error("--sae: " + what);
-}
-
-inline const Json& field(const Json& obj, const std::string& name) {
-  auto* v = obj.get(name);
-  require(v, "missing " + name);
-  return *v;
-}
-
-inline size_t integer(const Json& v, size_t limit, const std::string& name) {
-  require(v.isNumber() && v.n >= 0 && v.n <= limit && v.n == std::floor(v.n), "invalid " + name);
-  return (size_t)v.n;
-}
-
-inline Json readObject(std::ifstream& in, uint64_t bytes, const std::string& path) {
-  require(bytes && bytes <= (1 << 20), "invalid JSON size in " + path);
-  std::string text(bytes, ' ');
-  require(bool(in.read(text.data(), bytes)), "truncated " + path);
-  try {
-    auto obj = lf::JsonReader(text, true).parse();
-    if (!obj.isObject()) throw std::runtime_error("expected a JSON object");
-    return obj;
-  } catch (const std::exception& e) {
-    throw std::runtime_error("--sae: " + path + ": " + e.what());
-  }
-}
-
-// Validate even the skipped decoder. Offsets in safetensors are relative to the data area.
-struct Snapshot {
+struct Snapshot : plm::SafeTensors {
   int width, features, k, layer;
   bool difference = false;
   uint64_t fingerprint = 14695981039346656037ull;
-  std::ifstream shard;
-  std::map<std::string, size_t> positions;
 
-  Snapshot(const std::string& dir, int C, int last, int requested) : width(C) {
+  Snapshot(const std::string& dir, int C, int last, int requested) : SafeTensors("--sae"), width(C) {
     std::string path = dir + "/config.json";
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     require(bool(f), "cannot read " + path);
@@ -78,51 +46,15 @@ struct Snapshot {
     require(available.count(layer), "--layer=" + std::to_string(layer) + " is not in available_layers");
     difference = difference && layer > 0;
 
-    path = dir + "/layer_" + std::to_string(layer) + ".safetensors";
-    shard.open(path, std::ios::binary | std::ios::ate);
-    require(bool(shard), "cannot read " + path);
-    const std::streamoff end = shard.tellg();
-    shard.seekg(0);
-    uint64_t len;
-    require(end >= 8 && shard.read(reinterpret_cast<char*>(&len), 8) && len <= (uint64_t)end - 8,
-            "invalid header in " + path);
-    auto header = readObject(shard, len, path);
-    const size_t base = 8 + len, bytes = (size_t)end - base;
-    // All dimensions below are bounded by the tower width and a positive int.
+    open(dir + "/layer_" + std::to_string(layer) + ".safetensors");
+    // Validate even the skipped decoder.
     const std::map<std::string, std::vector<int>> shapes = {
       {"W_enc", {C, features}}, {"W_dec", {features, C}}, {"b_dec", {C}}, {"idf", {features}}, {"max", {features}}};
-    std::vector<std::pair<size_t, size_t>> spans;
-    for (const auto& [name, v] : header.o) {
-      if (name == "__metadata__") {
-        require(v.isObject(), "invalid __metadata__");
-        for (const auto& entry : v.o) require(entry.second.isString(), "invalid __metadata__ value");
-        continue;
-      }
+    for (const auto& [name, pos] : positions) {
       require(shapes.count(name), "unexpected tensor " + name);
-      require(field(v, "dtype").s == "F32", name + " must be F32");
-      const auto& shape = field(v, "shape");
-      const auto& dims = shapes.at(name);
-      require(shape.isArray() && shape.a.size() == dims.size(), "wrong rank for " + name);
-      size_t n = sizeof(float);
-      for (size_t i = 0; i < dims.size(); ++i) {
-        require(integer(shape.a[i], INT_MAX, name) == (size_t)dims[i], "wrong shape for " + name);
-        n *= dims[i];
-      }
-      const auto& pair = field(v, "data_offsets");
-      require(pair.isArray() && pair.a.size() == 2, "invalid data_offsets for " + name);
-      size_t a = integer(pair.a[0], bytes, name), b = integer(pair.a[1], bytes, name);
-      require(b >= a && b - a == n, "wrong byte count for " + name);
-      spans.emplace_back(a, b);
-      positions[name] = base + a;
+      checkShape(name, shapes.at(name));
     }
     for (auto name : {"W_enc", "b_dec"}) require(positions.count(name), std::string("missing ") + name);
-    std::sort(spans.begin(), spans.end());
-    size_t at = 0;
-    for (auto [a, b] : spans) {
-      require(a == at, "overlapping tensors or gap in " + path);
-      at = b;
-    }
-    require(at == bytes, "unclaimed data in " + path);
   }
 
   // Mix W_enc then b_dec, independent of filenames and optional statistics.

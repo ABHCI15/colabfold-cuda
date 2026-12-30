@@ -1,0 +1,37 @@
+// preg_anchor.bean - Formal CuBeans Algorithmic Specification for
+// Adaptive Temporal Anchor Compression with Folded-Rademacher Sketch & Gram-Optimal Affine Lerp
+// for Diffusion Transformer Conditioning (LF_PREG_ANCHOR, all sm_75..sm_120a).
+//
+// Discovered by unshackled Stage-1 CuBeans PT-EMC evolution (3,000+ evals on real OpenBind-0
+// 2e7z ATP+Mg2+ [ligand-protected] & unseen 1sx3 1,050t 200-step conditioning trajectories,
+// using exact float64 [S, S] Gram matrices):
+//   1. Runtime-observable 1-pass coalesced zero-atomic Folded-Rademacher P=1024 double sketch
+//      Z[s, p] = sum_m sgn(m, p) * X[s, m*1024 + p] over cn[S, n*Cc] and condT[S, n*Cc],
+//      yielding exact cancellation-free Gram matrices M_n = Z_n Z_n^T, M_r = Z_r Z_r^T.
+//   2. Automatic discontinuity detection (vel[s] > 3.5 * median(vel) -> anchors both s and s+1,
+//      zero hardcoded step indices) + greedy max-interpolation-residual anchor selection until
+//      every step has X-space affine residual <= tau (0.0022), capped at K_max = min(48, S/3).
+//   3. Exact FP16 preGLtGemm evaluated ONLY at the K anchors (batched 3-at-a-time in a zero-waste
+//      5-slot ring buffer, or 3-slot compact fallback), reducing GEMMs by ~4.5-5.5x with zero
+//      quantization noise (gNorm RMS ~0.0006, 2e7z ATP+Mg2+ ligand max ~0.0019).
+//   4. Non-anchor steps reconstructed via Gram-optimal 2-anchor affine combination:
+//        t*[s] = clamp(<X[s]-X[a], X[b]-X[a]> / ||X[b]-X[a]||^2, 0, 1)
+//        Y[s, i] = (1 - t*[s]) * Y[a, i] + t*[s] * Y[b, i]
+//      preserving bias b identically (weights sum to 1) in a single fused streaming FP32-lerp kernel
+//      (BS=256, ILP=1, ld.global.cs + st.global.cs, 0 B spills, live bitwise pvOvf).
+//
+// Production CUDA implementation: af3/src/preg_anchor.h + af3/src/preg_anchor_tu.cu
+// behind opt-in LF_PREG_ANCHOR=0 (default OFF, --approx gated).
+
+bean preg_anchor_lerp2(
+    A:   f16[M],
+    B:   f16[M],
+    w0:  f32[1],
+    w1:  f32[1]
+) -> (
+    Out: f16[M]
+) {
+  par i in 0..M {
+    Out[i] := f16(f32(A[i]) * w0[0] + f32(B[i]) * w1[0])
+  }
+}

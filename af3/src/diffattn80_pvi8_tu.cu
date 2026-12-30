@@ -6,7 +6,9 @@
 //
 // Pareto winner discovered by CuBeans Stage-2 PT-EMC evolution (fp=adb0254f):
 //   - MT=1 (BQ=64), BK=64, KV2B1=0 (Full 2-Stage 26,624 B dyn SMEM, 0 B static SMEM, 1 BAR/tile)
-//   - 154 regs, 0 B stack/spills -> 3 CTAs/SM on sm_86/sm_89, 6 CTAs/SM on sm_80 A100
+//   - 154 regs, 0 B stack/spills in the original build. Check the register limit as well as SMEM.
+//     A100_TEST's sm_80 build used 156 regs per thread. Four 128-thread blocks would need
+//     79,872 registers before allocation rounding, so the A100's 65,536 limit allows at most three.
 //   - 100% full-compute (zero tile skip, linear tile order) with fused BK=64 tile-local P_tile in [0..255]
 //   - Live-row-masked bitwise non-finite pvOvf trap (exact fl90::PV_HACC_OFF rerun contract)
 #include "diffattn80_pvi8.h"
@@ -44,6 +46,8 @@ constexpr uint32_t Q_BYTES  = (uint32_t)(BQ * 96);
 constexpr uint32_t ST_BYTES = KV_BYTES + B_BYTES;
 constexpr size_t SMEM_PVI8 = (size_t)((2u * ST_BYTES > (ST_BYTES + Q_BYTES)) ? (2u * ST_BYTES) : (ST_BYTES + Q_BYTES));
 
+[[maybe_unused]] constexpr int V_CHUNKS = 8;
+
 struct PvI8Args {
   const half*   qkvg;
   const int8_t* biasI8Perm16;
@@ -52,7 +56,8 @@ struct PvI8Args {
   half*         out;
   int8_t*       vI8T;
   float*        vSc;
-  float*        vMu;  // [0]: vMu [rh,48], [1]: vInv [rh,48]
+  float*        vMu;
+  half2*        partMnMx;  // [2, rows * V_CHUNKS, Wd/2] (min then max)
   unsigned*     ovf;
   int n, nPad, heads, rows, biasStride8;
   float scale;
@@ -189,55 +194,56 @@ quantBiasPerm16K(const half* __restrict__ biasHalf, int stride16,
 }
 
 // ============================================================================
-// 2. Single-pass per-channel V mean/min/max stats + bitwise pvOvf check
+// 2. Split-K Coalesced uint4 half2 MinMax V stats + bitwise pvOvf check
+//    Grid: (rows * V_CHUNKS, ceil(Wd / 128)) -> 240 CTAs at S=5 H=16.
 // ============================================================================
 __global__ void __launch_bounds__(256)
 statsDiffVK(const PvI8Args p) {
 #if PVI8_DEV
-  const int rh = (int)blockIdx.x;
-  const int rl = rh / p.heads, h = rh % p.heads;
+  const int rc = (int)blockIdx.x;
+  const int rl = rc / V_CHUNKS, ck = rc % V_CHUNKS;
+  const int cBase = (int)blockIdx.y * 128;
   const int tid = (int)threadIdx.x;
+  const int cLane = tid & 15, tLane = tid >> 4;
   const int Wd = p.heads * D, W4 = 4 * Wd;
-  const half* vBase = p.qkvg + (size_t)rl * (size_t)p.n * W4 + 2 * Wd + h * D;
+  const int cOff = cBase + cLane * 8;
+  const half* vRow = p.qkvg + (size_t)rl * (size_t)p.n * W4 + 2 * Wd;
+  const int tStart = (ck * p.n) / V_CHUNKS;
+  const int tEnd   = ((ck + 1) * p.n) / V_CHUNKS;
 
-  __shared__ float sV[240 * 2], sMn[240 * 2], sMx[240 * 2];
+  __half2 mn0 = __float2half2_rn(65504.f), mn1 = mn0, mn2 = mn0, mn3 = mn0;
+  __half2 mx0 = __float2half2_rn(-65504.f), mx1 = mx0, mx2 = mx0, mx3 = mx0;
   uint32_t bad = 0u;
-  if (tid < 240) {
-    const int c2 = tid % 24, grp = tid / 24;
-    float sv0 = 0.f, sv1 = 0.f, mn0 = 1e30f, mn1 = 1e30f, mx0 = -1e30f, mx1 = -1e30f;
-    for (int t = grp; t < p.n; t += 10) {
-      const uint32_t raw = *reinterpret_cast<const uint32_t*>(vBase + (size_t)t * W4 + c2 * 2);
-      if (h2NonFin(raw)) bad = 1u;
-      const float2 vv = __half22float2(asH2(raw));
-      sv0 += vv.x; sv1 += vv.y;
-      mn0 = fminf(mn0, vv.x); mn1 = fminf(mn1, vv.y);
-      mx0 = fmaxf(mx0, vv.x); mx1 = fmaxf(mx1, vv.y);
+  if (cOff < Wd) {
+    for (int t = tStart + tLane; t < tEnd; t += 16) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(vRow + (size_t)t * W4 + cOff);
+      if (h2NonFin(raw.x) || h2NonFin(raw.y) || h2NonFin(raw.z) || h2NonFin(raw.w)) bad = 1u;
+      const __half2 h0 = asH2(raw.x), h1 = asH2(raw.y), h2 = asH2(raw.z), h3 = asH2(raw.w);
+      mn0 = __hmin2(mn0, h0); mx0 = __hmax2(mx0, h0);
+      mn1 = __hmin2(mn1, h1); mx1 = __hmax2(mx1, h1);
+      mn2 = __hmin2(mn2, h2); mx2 = __hmax2(mx2, h2);
+      mn3 = __hmin2(mn3, h3); mx3 = __hmax2(mx3, h3);
     }
-    sV[tid * 2] = sv0; sV[tid * 2 + 1] = sv1;
-    sMn[tid * 2] = mn0; sMn[tid * 2 + 1] = mn1;
-    sMx[tid * 2] = mx0; sMx[tid * 2 + 1] = mx1;
   }
+  __shared__ __half2 sMn[16][64], sMx[16][64];
+  const int c4 = cLane * 4;
+  sMn[tLane][c4 + 0] = mn0; sMn[tLane][c4 + 1] = mn1; sMn[tLane][c4 + 2] = mn2; sMn[tLane][c4 + 3] = mn3;
+  sMx[tLane][c4 + 0] = mx0; sMx[tLane][c4 + 1] = mx1; sMx[tLane][c4 + 2] = mx2; sMx[tLane][c4 + 3] = mx3;
   if (__syncthreads_or(bad != 0u)) {
     if (tid == 0 && p.ovf) atomicOr(p.ovf, 1u);
   }
-  const size_t statStride = (size_t)p.rows * (size_t)p.heads * 48u;
-  float* vInvOut = p.vMu + statStride;
-  if (tid < 48) {
-    float sv = 0.f, mn = 1e30f, mx = -1e30f;
+  if (tid < 64 && (cBase + tid * 2) < Wd) {
+    __half2 rMn = sMn[0][tid], rMx = sMx[0][tid];
 #pragma unroll
-    for (int g = 0; g < 10; ++g) {
-      const int idx = g * 48 + tid;
-      sv += sV[idx]; mn = fminf(mn, sMn[idx]); mx = fmaxf(mx, sMx[idx]);
+    for (int r = 1; r < 16; ++r) {
+      rMn = __hmin2(rMn, sMn[r][tid]);
+      rMx = __hmax2(rMx, sMx[r][tid]);
     }
-    const float mv = (p.n > 0) ? (sv / (float)p.n) : 0.f;
-    const float am = fmaxf(mx - mv, mv - mn);
-    const bool ok = (am > 1e-8f && !fNonFin(am) && !fNonFin(mv));
-    if (fNonFin(mv) || fNonFin(am)) {
-      if (p.ovf) atomicOr(p.ovf, 1u);
-    }
-    p.vMu[(size_t)rh * 48 + tid] = fNonFin(mv) ? 0.f : mv;
-    vInvOut[(size_t)rh * 48 + tid] = ok ? (127.0f / am) : 0.f;
-    p.vSc[(size_t)rh * 48 + tid] = ok ? (am / (127.0f * 255.0f)) : 0.f;
+    const size_t wd2 = (size_t)(Wd >> 1);
+    const size_t outBase = (size_t)(rl * V_CHUNKS + ck) * wd2 + (size_t)((cBase >> 1) + tid);
+    const size_t tot = (size_t)p.rows * (size_t)V_CHUNKS * wd2;
+    p.partMnMx[outBase] = rMn;
+    p.partMnMx[tot + outBase] = rMx;
   }
 #else
   (void)p;
@@ -246,53 +252,122 @@ statsDiffVK(const PvI8Args p) {
 }
 
 // ============================================================================
-// 3. Coalesced perm32 int8 V packer (uint4 stores, 0 B spills)
+// 3. Coalesced uint4-in -> 4x4 __byte_perm transpose -> coalesced perm32 uint4-out
+//    V packer (NH=1, KT=2 -> 96 threads, 2 KB SMEM).
+//    Reduces V_CHUNKS partial (min, max) directly in-CTA (exact midpoint affine
+//    quantization vMu = 0.5*(mn+mx), vAm = 0.5*(mx-mn), zero extra reduce kernel).
 // ============================================================================
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(96)
 packDiffVK(const PvI8Args p) {
 #if PVI8_DEV
-  const int rh = (int)blockIdx.x, kb = (int)blockIdx.y;
-  const int rl = rh / p.heads, h = rh % p.heads;
-  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int nk32 = p.nPad / 32;
+  const int nTileK = (nk32 + 1) / 2;
+  const int rb = (int)blockIdx.x;
+  const int rl = rb / nTileK, tkb = rb % nTileK;
+  const int h = (int)blockIdx.y;
+  const int rh = rl * p.heads + h;
+  const int tid = (int)threadIdx.x;
   const int Wd = p.heads * D, W4 = 4 * Wd;
-  const half* vBase = p.qkvg + (size_t)rl * (size_t)p.n * W4 + 2 * Wd + h * D;
-  const size_t statStride = (size_t)p.rows * (size_t)p.heads * 48u;
-  const float* vMuH  = p.vMu + (size_t)rh * 48;
-  const float* vInvH = p.vMu + statStride + (size_t)rh * 48;
+  const size_t wd2 = (size_t)(Wd >> 1);
+  const size_t tot = (size_t)p.rows * (size_t)V_CHUNKS * wd2;
 
-  __shared__ float sMuV[48], sInvV[48];
-  __shared__ int8_t sVt[48][33];
-  if (tid < 48) { sMuV[tid] = vMuH[tid]; sInvV[tid] = vInvH[tid]; }
-  __syncthreads();
-
-  const int t0 = kb * 32;
-  if (lane < 24) {
-    const int c = lane * 2;
-    const float m0 = sMuV[c], m1 = sMuV[c + 1], i0 = sInvV[c], i1 = sInvV[c + 1];
+  __shared__ float sInv[48], sBias[48];
+  if (tid < 24) {
+    const size_t c2 = (size_t)h * 24u + (size_t)tid;
+    __half2 mn = __float2half2_rn(65504.f), mx = __float2half2_rn(-65504.f);
 #pragma unroll
-    for (int it = 0; it < 8; ++it) {
-      const int lt = warp * 8 + it, tok = t0 + lt;
-      if (tok < p.n) {
-        const float2 fv = __half22float2(*reinterpret_cast<const half2*>(vBase + (size_t)tok * W4 + c));
-        sVt[c][lt] = cvtS8((fv.x - m0) * i0); sVt[c + 1][lt] = cvtS8((fv.y - m1) * i1);
-      } else {
-        sVt[c][lt] = 0; sVt[c + 1][lt] = 0;
+    for (int ck = 0; ck < V_CHUNKS; ++ck) {
+      const size_t idx = (size_t)(rl * V_CHUNKS + ck) * wd2 + c2;
+      mn = __hmin2(mn, p.partMnMx[idx]);
+      mx = __hmax2(mx, p.partMnMx[tot + idx]);
+    }
+    const float2 fmn = __half22float2(mn), fmx = __half22float2(mx);
+    const float mu0 = 0.5f * (fmn.x + fmx.x), am0 = 0.5f * (fmx.x - fmn.x);
+    const float mu1 = 0.5f * (fmn.y + fmx.y), am1 = 0.5f * (fmx.y - fmn.y);
+    const bool ok0 = (am0 > 1e-8f && !fNonFin(am0) && !fNonFin(mu0));
+    const bool ok1 = (am1 > 1e-8f && !fNonFin(am1) && !fNonFin(mu1));
+    const float inv0 = ok0 ? (127.0f / am0) : 0.f;
+    const float inv1 = ok1 ? (127.0f / am1) : 0.f;
+    sInv[tid * 2 + 0]  = inv0;
+    sInv[tid * 2 + 1]  = inv1;
+    sBias[tid * 2 + 0] = ok0 ? (-mu0 * inv0) : 0.f;
+    sBias[tid * 2 + 1] = ok1 ? (-mu1 * inv1) : 0.f;
+    if (tkb == 0) {
+      if (fNonFin(mu0) || fNonFin(am0) || fNonFin(mu1) || fNonFin(am1)) {
+        if (p.ovf) atomicOr(p.ovf, 1u);
       }
+      const size_t gOff = (size_t)rh * 48u + (size_t)(tid * 2);
+      p.vMu[gOff + 0] = fNonFin(mu0) ? 0.f : mu0;
+      p.vMu[gOff + 1] = fNonFin(mu1) ? 0.f : mu1;
+      p.vSc[gOff + 0] = ok0 ? (am0 / (127.0f * 255.0f)) : 0.f;
+      p.vSc[gOff + 1] = ok1 ? (am1 / (127.0f * 255.0f)) : 0.f;
     }
   }
   __syncthreads();
-  const int nk32 = p.nPad / 32;
-  int8_t* vDst = p.vI8T + ((size_t)rh * nk32 + kb) * 48 * 32;
-  if (tid < 96) {
-    const int ch = tid >> 1, half16 = (tid & 1) * 16;
-    uint32_t w[4];
+
+  // Bank-conflict-free layout (12*k + 8*(k>>3) + g = 416 words = 1,664 B):
+  // partitions the 32 SMEM banks into 8 disjoint 4-bank groups during the transpose
+  // and keeps every 2-word producer write 8-byte aligned for a single uint2 (STS.64).
+  __shared__ __align__(8) uint32_t smQ[416];
+  const int uLane = tid % 6, tLane = tid / 6;  // 6 uint4/tok x 16 tok-lanes = 96 threads
+  const int c0 = uLane * 8;
+  float inv[8], bias[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { inv[i] = sInv[c0 + i]; bias[i] = sBias[c0 + i]; }
+
+  const half* vBase = p.qkvg + (size_t)rl * (size_t)p.n * W4 + 2 * Wd + h * D + c0;
+  const int ch = tid >> 1, c16 = tid & 1;
+  const int cGrp = ch >> 2, sub = ch & 3;
+  const int baseLane = (tid & 24) | c16;
+  const int permTokOff = ((sub & 2) << 2) | (sub & 1);  // exact perm32 order: {0, 1, 8, 9}
+  const uint32_t sel01 = 0x0040u + (uint32_t)sub * 0x0011u;
+
+  auto qPack4 = [](float v0, float inv0, float b0, float v1, float inv1, float b1,
+                   float v2, float inv2, float b2, float v3, float inv3, float b3) -> uint32_t {
+    const uint32_t q0 = (uint32_t)(uint8_t)cvtS8(fmaf(v0, inv0, b0));
+    const uint32_t q1 = (uint32_t)(uint8_t)cvtS8(fmaf(v1, inv1, b1));
+    const uint32_t q2 = (uint32_t)(uint8_t)cvtS8(fmaf(v2, inv2, b2));
+    const uint32_t q3 = (uint32_t)(uint8_t)cvtS8(fmaf(v3, inv3, b3));
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+  };
+
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int kb = tkb * 2 + pass;
+    if (kb >= nk32) break;
+    const int k0 = kb * 32;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int kk = tLane + it * 16, tk = k0 + kk;
+      uint32_t qLo = 0u, qHi = 0u;
+      if (tk < p.n) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(vBase + (size_t)tk * W4);
+        const float2 f0 = __half22float2(asH2(raw.x)), f1 = __half22float2(asH2(raw.y));
+        const float2 f2 = __half22float2(asH2(raw.z)), f3 = __half22float2(asH2(raw.w));
+        qLo = qPack4(f0.x, inv[0], bias[0], f0.y, inv[1], bias[1], f1.x, inv[2], bias[2], f1.y, inv[3], bias[3]);
+        qHi = qPack4(f2.x, inv[4], bias[4], f2.y, inv[5], bias[5], f3.x, inv[6], bias[6], f3.y, inv[7], bias[7]);
+      }
+      const int wOff = 12 * kk + 8 * (kk >> 3) + uLane * 2;
+      *reinterpret_cast<uint2*>(&smQ[wOff]) = make_uint2(qLo, qHi);
+    }
+    __syncthreads();
+    const int half16 = c16 * 16;
+    uint32_t outW[4];
 #pragma unroll
     for (int t4 = 0; t4 < 4; ++t4) {
-      const int o0 = half16 + 2 * t4, o1 = o0 + 1, o2 = o0 + 8, o3 = o0 + 9;
-      w[t4] = (uint32_t)(uint8_t)sVt[ch][o0] | ((uint32_t)(uint8_t)sVt[ch][o1] << 8) |
-              ((uint32_t)(uint8_t)sVt[ch][o2] << 16) | ((uint32_t)(uint8_t)sVt[ch][o3] << 24);
+      const int kk = half16 + 2 * t4 + permTokOff;
+      const uint32_t v = smQ[12 * kk + 8 * (kk >> 3) + cGrp];
+      const uint32_t r0 = __shfl_sync(~0u, v, baseLane + 0);
+      const uint32_t r1 = __shfl_sync(~0u, v, baseLane + 2);
+      const uint32_t r2 = __shfl_sync(~0u, v, baseLane + 4);
+      const uint32_t r3 = __shfl_sync(~0u, v, baseLane + 6);
+      const uint32_t b01 = __byte_perm(r0, r1, sel01);
+      const uint32_t b23 = __byte_perm(r2, r3, sel01);
+      outW[t4] = __byte_perm(b01, b23, 0x5410u);
     }
-    *reinterpret_cast<uint4*>(vDst + ch * 32 + (tid & 1) * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+    int8_t* vDst = p.vI8T + ((size_t)rh * (size_t)nk32 + (size_t)kb) * (48u * 32u);
+    *reinterpret_cast<uint4*>(vDst + ch * 32 + c16 * 16) = make_uint4(outW[0], outW[1], outW[2], outW[3]);
+    if (pass == 0) __syncthreads();
   }
 #else
   (void)p;
@@ -720,10 +795,18 @@ bool ready(int cc) {
   std::lock_guard<std::mutex> lk(gReadyMu);
   const int cur2 = gReady[dev].load(std::memory_order_acquire);
   if (cur2 != 0) return cur2 > 0;
-  cudaFuncAttributes attr{};
+  auto okKernel = [](const void* fn) -> bool {
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) return false;
+    return attr.ptxVersion >= 80 && attr.ptxVersion < 90 &&
+           attr.binaryVersion >= 80 && attr.binaryVersion < 90 &&
+           attr.numRegs > 4;
+  };
   // (below compute_80 the kernels hold only a trap: a fatbin that stops at an older target must not take this path)
-  if (cudaFuncGetAttributes(&attr, diffAttnPvI8K) != cudaSuccess ||
-      attr.ptxVersion < 80 || attr.ptxVersion >= 90 || attr.binaryVersion < 80 || attr.binaryVersion >= 90 ||
+  if (!okKernel(reinterpret_cast<const void*>(diffAttnPvI8K)) ||
+      !okKernel(reinterpret_cast<const void*>(statsDiffVK)) ||
+      !okKernel(reinterpret_cast<const void*>(packDiffVK)) ||
+      !okKernel(reinterpret_cast<const void*>(quantBiasPerm16K)) ||
       cudaFuncSetAttribute(diffAttnPvI8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_PVI8) != cudaSuccess) {
     cudaGetLastError();
     gReady[dev].store(-1, std::memory_order_release);
@@ -745,13 +828,20 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
          const float* qBias, half* out, uint8_t* ws,
          int n, int heads, int rows, float scale,
          unsigned* ovf, cudaStream_t stream) {
+  auto isAligned16 = [](const void* ptr) -> bool {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
+  };
   if (!qkvg || !biasI8Block || !out || !ws || !ovf || n <= 0 || heads <= 0 || rows <= 0 || rows > 65535) return false;
+  if (!isAligned16(qkvg) || !isAligned16(biasI8Block) || !isAligned16(out) || !isAligned16(ws)) return false;
+  if (biasStride8 < bias8Stride(n) || (biasStride8 & 15) != 0) return false;
   const int nq = (n + BQ - 1) / BQ;
   if ((size_t)nq * (size_t)heads > 65535u) return false;
   const int np = nPad64(n);
+  const int Wd = heads * D;
   const size_t rh = (size_t)rows * (size_t)heads;
   const size_t vI8B = align256(rh * (size_t)(np / 32) * 48u * 32u);
   const size_t scB  = align256(rh * 48u * sizeof(float));
+  const size_t muB  = align256(rh * 48u * sizeof(float));
 
   PvI8Args a{};
   a.qkvg = qkvg;
@@ -759,15 +849,16 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
   a.biasSc = reinterpret_cast<const half*>(biasI8Block + bias8DataBytes(heads, n));
   a.qBias = qBias;
   a.out = out;
-  a.vI8T = reinterpret_cast<int8_t*>(ws);
-  a.vSc  = reinterpret_cast<float*>(ws + vI8B);
-  a.vMu  = reinterpret_cast<float*>(ws + vI8B + scB);
+  a.vI8T     = reinterpret_cast<int8_t*>(ws);
+  a.vSc      = reinterpret_cast<float*>(ws + vI8B);
+  a.vMu      = reinterpret_cast<float*>(ws + vI8B + scB);
+  a.partMnMx = reinterpret_cast<half2*>(ws + vI8B + scB + muB);
   a.ovf  = ovf;
   a.n = n; a.nPad = np; a.heads = heads; a.rows = rows; a.biasStride8 = biasStride8;
   a.scale = scale;
 
-  statsDiffVK<<<(unsigned)rh, 256, 0, stream>>>(a);
-  packDiffVK<<<dim3((unsigned)rh, (unsigned)(np / 32)), 128, 0, stream>>>(a);
+  statsDiffVK<<<dim3((unsigned)(rows * V_CHUNKS), (unsigned)((Wd + 127) / 128)), 256, 0, stream>>>(a);
+  packDiffVK<<<dim3((unsigned)(rows * (np / 64)), (unsigned)heads), 96, 0, stream>>>(a);
   const dim3 grid((unsigned)(nq * heads), (unsigned)rows);
   diffAttnPvI8K<<<grid, 128, SMEM_PVI8, stream>>>(a);
   return true;

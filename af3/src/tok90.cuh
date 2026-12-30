@@ -1831,7 +1831,8 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   if constexpr (N3) {
-    __syncthreads();
+    if constexpr (NTILES == 7) { asm volatile("barrier.cta.sync 0, %0;\n" :: "r"(actWgs * 128) : "memory"); }
+    else                       { __syncthreads(); }
     if (tid == 0) issueTileS(2, 2, true);
   }
 
@@ -1954,7 +1955,7 @@ __global__ void __launch_bounds__(384, 2) tok90R3OneWaveK(const __grid_constant_
       fenceF(o0); fenceF(o1);
       if (t <= 3) {
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-        __syncthreads();
+        asm volatile("barrier.cta.sync 0, %0;\n" :: "r"(actWgs * 128) : "memory");
         if (tid == 0) {
           if (t < 3) {
             issueTileS(t + 3, s, true);
@@ -2248,6 +2249,12 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
 
 #ifndef LF_TOK_R3_FULL
 #define LF_TOK_R3_FULL 1
+#endif
+#ifndef LF_TOK_R3_FULL9
+#define LF_TOK_R3_FULL9 0
+#endif
+#if LF_TOK_R3_FULL9 < 0 || LF_TOK_R3_FULL9 > 1
+#error LF_TOK_R3_FULL9 must be 0 or 1
 #endif
 // Three query tiles a block, 7 to 9 query tiles (385-576 tokens), the last tile's 64 keys whole and masked: LayR3W3's three stages, two
 // blocks an SM, 240 blocks - one wave from 120 SMs, where tok90R2SingleK's 320 took two. Query groups 3+2+2, 3+3+2 or 3+3+3, so a block
@@ -10036,8 +10043,14 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   // OOB tail warpgroups skip all TMAs and exit early.
   if (sms >= 114 && rows == 5 && heads == 16) {
     if constexpr (!QKV) {
-      if (tokR3 && sms >= 132 && n >= 513 && n <= 528)
+      if (tokR3 && sms >= 132 && n >= 513 && n <= 528) {
+#if LF_TOK_R3_FULL9
+        // Diagnose the short ninth tile with the same masked 64-key path as 529-576.
+        return runR3Full(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+#else
         return runR3OneWave<9>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+#endif
+      }
       static const int tokR3_400 = 1;
       if (tokR3 && (tokR3_400 >= 2 || (tokR3_400 == 1 && sms >= 132)) && n >= 385 && n <= 400)
         return runR3OneWave<7>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);

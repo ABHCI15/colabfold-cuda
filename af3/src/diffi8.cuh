@@ -51,8 +51,8 @@
 #define LF_DIFF_I8_OB0_HYB 1
 #endif
 // Opt-in switches for FoldBench / A100 evaluation of additional models on Ampere --fp8:
-//   LF_DIFF_I8_RF3=1            : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1)
-//   LF_DIFF_I8_RF3_HYB=1        : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_RF3=1            : enable RosettaFold3 (full INT8 QKVg unless LF_DIFF_I8_RF3_HYB=1; auto-enables 0.1 A low16 on sm_80..sm_88 when LF_DIFF_LOW16_LEVEL < 0)
+//   LF_DIFF_I8_RF3_HYB=1        : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G (auto-enables 0.1 A low16 on sm_80..sm_88 when LF_DIFF_LOW16_LEVEL < 0)
 //   LF_DIFF_I8_MOL1=1           : enable Mol-1 (full INT8 QKVg unless LF_DIFF_I8_MOL1_HYB=1)
 //   LF_DIFF_I8_MOL1_HYB=1       : enable Mol-1 with Hybrid FP16 Q/K + INT8 V/G
 //   LF_DIFF_I8_OPENDDE_V2=1     : enable OpenDDE-v2 (full INT8 QKVg unless LF_DIFF_I8_OPENDDE_V2_HYB=1)

@@ -6,11 +6,14 @@
 namespace st90 {
 
 constexpr int D = 24, DP = 32, BQ = 64, BK = 64, NST = 3;
-constexpr int BIAS_B = BQ * BK * 2;          // 8,192 B (SW128)
-constexpr int KV_B   = BK * DP * 2;          // 4,096 B (SW64)
-constexpr int STG    = BIAS_B + 2 * KV_B;    // 16,384 B
-constexpr int BARS   = NST * STG;            // 49,152 B
-constexpr int BYTES  = BARS + NST * 8 + 1024; // 50,200 B -> up to 4 CTAs/SM
+constexpr int KV_B = BK * DP * 2;
+template <bool DIRECT> struct Layout {
+  static constexpr int bias = DIRECT ? 0 : BQ * BK * 2;
+  static constexpr int stage = bias + 2 * KV_B;
+  static constexpr int bars = NST * stage;
+  static constexpr int bytes = bars + NST * 8 + 1024;
+};
+static_assert(Layout<false>::bytes == 50200 && Layout<true>::bytes == 25624);
 
 struct Params {
   CUtensorMap mb;            // half pair logits [n][n][16], pre-scaled by log2e, SW128 {64,64,1}
@@ -20,6 +23,10 @@ struct Params {
   half* out;                 // [n][Wd]
   int n, heads;
   float scale, gateBias;
+#if LF_ST90_RAGGED
+  const half* pl;
+  size_t plHead;
+#endif
 };
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -111,9 +118,17 @@ static __device__ __forceinline__ float sigmF(float x) {
 }
 #endif
 
+#if LF_ST90_RAGGED
+template <int LAST_W, bool DIRECT = false>
+#else
 template <int LAST_W>
+#endif
 __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if !LF_ST90_RAGGED
+  constexpr bool DIRECT = false;
+#endif
+  constexpr int BIAS_B = Layout<DIRECT>::bias, STG = Layout<DIRECT>::stage, BARS = Layout<DIRECT>::bars;
   static_assert(LAST_W == 16 || LAST_W == 32 || LAST_W == 48 || LAST_W == 64, "st90K LAST_W");
   extern __shared__ uint8_t smem_raw[];
   uint8_t* smem = smem_raw + ((1024u - (su(smem_raw) & 1023u)) & 1023u);
@@ -157,7 +172,7 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
     const int s = t % NST;
     const uint32_t st = smBase + (uint32_t)(s * STG);
     barExpect(full + s, BIAS_B + 2u * 64u * D * 2u);
-    tma3(st, &p.mb, full + s, t * BK, q0, h);
+    if constexpr (!DIRECT) tma3(st, &p.mb, full + s, t * BK, q0, h);
     tma2(st + BIAS_B, &p.mkv, full + s, Wd + h * D, t * BK);
     tma2(st + BIAS_B + KV_B, &p.mkv, full + s, 2 * Wd + h * D, t * BK);
   };
@@ -189,17 +204,42 @@ __global__ void __launch_bounds__(128, 4) st90K(const __grid_constant__ Params p
     constexpr int N = decltype(widthTag)::value;
     constexpr bool IS_LAST = decltype(lastTag)::value;
     const int s = t % NST;
+    uint32_t S[N / 4];
+#if LF_ST90_RAGGED
+    if constexpr (DIRECT) {
+      // Each lane owns two adjacent keys in rows r0 and r1 of each m16n8
+      // fragment. Fetch those pairs before waiting for the K and V copies.
+      // With an odd pitch a pair can straddle words. Never load across an
+      // edge, even for a lane the last-tile mask below will overwrite.
+      const half* head = p.pl + (size_t)h * p.plHead;
+      auto pair = [&](int r, int j) __attribute__((always_inline)) -> uint32_t {
+        if (r >= n || (IS_LAST && j >= n)) return 0u;
+        const half* x = head + (size_t)r * n + j;
+        if ((n & 1) == 0) return asU32(__ldg(reinterpret_cast<const __half2*>(x)));
+        const half a = __ldg(x);
+        const half b = IS_LAST && j + 1 >= n ? __float2half_rn(0.f) : __ldg(x + 1);
+        return asU32(__halves2half2(a, b));
+      };
+#pragma unroll
+      for (int nb = 0; nb < N / 8; ++nb) {
+        const int j = t * BK + nb * 8 + tig * 2;
+        S[2 * nb] = pair(r0, j);
+        S[2 * nb + 1] = pair(r1, j);
+      }
+    }
+#endif
     barWait(full + s, (uint32_t)(t / NST) & 1u);
 
     const uint32_t st = smBase + (uint32_t)(s * STG);
     const uint32_t stK = st + BIAS_B, stV = stK + KV_B;
 
-    uint32_t S[N / 4];
+    if constexpr (!DIRECT) {
 #pragma unroll
-    for (int nb = 0; nb < N / 8; nb += 2) {
-      uint32_t r4[4];
-      ldsm4x(r4, st + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
-      S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      for (int nb = 0; nb < N / 8; nb += 2) {
+        uint32_t r4[4];
+        ldsm4x(r4, st + brow * 128 + ((((nb + bkb) ^ (brow & 7))) << 4));
+        S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
+      }
     }
     if constexpr (IS_LAST) {
 #pragma unroll
@@ -290,6 +330,12 @@ void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead,
             int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl) {
   Params p{};
   const auto bL2 = n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
+#if LF_ST90_RAGGED
+  const bool useDirect = (n & 7) || LF_ST90_RAGGED == 2;
+  if (useDirect) {
+    p.pl = pl; p.plHead = plHead;
+  } else
+#endif
   {
     const cuuint64_t dims[3] = { (cuuint64_t)n, (cuuint64_t)n, (cuuint64_t)heads };
     const cuuint64_t strides[2] = { (cuuint64_t)n * 2, (cuuint64_t)plHead * 2 };
@@ -311,10 +357,19 @@ void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead,
   const int qt = (n + BQ - 1) / BQ;
   const int last = (n - 1) % BK + 1;
   auto go = [&](auto lwTag) {
+#if LF_ST90_RAGGED
+    if (useDirect) {
+      auto kernel = st90K<decltype(lwTag)::value, true>;
+      static LF_TLS bool readyDirect = false;
+      lf_tu::setSmemOnce(kernel, readyDirect, Layout<true>::bytes, "st90::st90K direct");
+      lf_tu::launchPdl(kernel, dim3((unsigned)(heads * qt)), dim3(128), Layout<true>::bytes, stream, usePdl, p);
+      return;
+    }
+#endif
     auto kernel = st90K<decltype(lwTag)::value>;
     static LF_TLS bool ready = false;
-    lf_tu::setSmemOnce(kernel, ready, (size_t)BYTES, "st90::st90K");
-    lf_tu::launchPdl(kernel, dim3((unsigned)(heads * qt)), dim3(128), (size_t)BYTES, stream, usePdl, p);
+    lf_tu::setSmemOnce(kernel, ready, Layout<false>::bytes, "st90::st90K");
+    lf_tu::launchPdl(kernel, dim3((unsigned)(heads * qt)), dim3(128), Layout<false>::bytes, stream, usePdl, p);
   };
   if (last <= 16)      go(std::integral_constant<int, 16>{});
   else if (last <= 32) go(std::integral_constant<int, 32>{});

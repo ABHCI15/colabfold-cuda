@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -167,6 +168,14 @@ struct Of3FrameBasis {
     B.e3[1] = B.e1[2] * B.e2[0] - B.e1[0] * B.e2[2];
     B.e3[2] = B.e1[0] * B.e2[1] - B.e1[1] * B.e2[0];
     return B;
+  }
+
+  inline bool finite() const noexcept {
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(e1[p]) || !std::isfinite(e2[p]) || !std::isfinite(e3[p]) || !std::isfinite(o[p]))
+        return false;
+    }
+    return true;
   }
 
   inline void apply(const double* pt, double out[3]) const noexcept {
@@ -680,28 +689,30 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
   const size_t hmask = hcap - 1;
   std::vector<detail::AtomSlotEntry> table(hcap);
 
-  for (int t = 0; t < n; ++t) {
-    const int ca = (int)asym[t], cr = (int)ri[t];
-    for (int k = 0; k < dense; ++k) {
-      const size_t i = (size_t)t * (size_t)dense + (size_t)k;
-      if (!(exists[i] > 0)) continue;
-      uint32_t packed = 0;
-      int len = 0;
-      for (int q = 0; q < 4; ++q) {
-        const int ch = (int)names[i * 4 + (size_t)q];
-        if (ch > 0) {
-          packed |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
-          ++len;
+  if (n > 0 && dense > 0) {
+    for (int t = 0; t < n; ++t) {
+      const int ca = (int)asym[t], cr = (int)ri[t];
+      for (int k = 0; k < dense; ++k) {
+        const size_t i = (size_t)t * (size_t)dense + (size_t)k;
+        if (!(exists[i] > 0)) continue;
+        uint32_t packed = 0;
+        int len = 0;
+        for (int q = 0; q < 4; ++q) {
+          const int ch = (int)names[i * 4 + (size_t)q];
+          if (ch > 0) {
+            packed |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
+            ++len;
+          }
         }
-      }
-      size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
-      while (true) {
-        auto& e = table[pos];
-        if (e.len < 0 || (e.asym == ca && e.ri == cr && e.nm == packed && e.len == len)) {
-          e = {ca, cr, packed, len, (int)i};
-          break;
+        size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
+        while (true) {
+          auto& e = table[pos];
+          if (e.len < 0 || (e.asym == ca && e.ri == cr && e.nm == packed && e.len == len)) {
+            e = {ca, cr, packed, len, (int)i};
+            break;
+          }
+          pos = (pos + 1) & hmask;
         }
-        pos = (pos + 1) & hmask;
       }
     }
   }
@@ -760,8 +771,15 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
     if (!(detail::parseSignedInt(p, lineEnd, c1) && detail::parseSignedInt(p, lineEnd, r1) &&
           detail::parseTokenSpan(p, lineEnd, a1Beg, a1Len) && detail::parseSignedInt(p, lineEnd, c2) &&
           detail::parseSignedInt(p, lineEnd, r2) && detail::parseTokenSpan(p, lineEnd, a2Beg, a2Len))) {
-      if (!permOnly) continue;
-      fprintf(stderr, "%s: malformed permutation bond: %.*s\n", path.c_str(), (int)(lineEnd - lineStart), lineStart);
+      fprintf(stderr, "%s: malformed %sbond: %.*s\n", path.c_str(), permOnly ? "permutation " : "",
+              (int)(lineEnd - lineStart), lineStart);
+      exit(1);
+    }
+    const char* extraBeg = nullptr;
+    size_t extraLen = 0;
+    if (detail::parseTokenSpan(p, lineEnd, extraBeg, extraLen) && extraBeg[0] != '#') {
+      fprintf(stderr, "%s: trailing tokens in %sbond: %.*s\n", path.c_str(), permOnly ? "permutation " : "",
+              (int)(lineEnd - lineStart), lineStart);
       exit(1);
     }
     const int pv = lookupSpan(c1, r1, a1Beg, a1Len), qv = lookupSpan(c2, r2, a2Beg, a2Len);
@@ -778,14 +796,36 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
 
 // a crop's: the bonds whose two tokens it keeps, at their new places
 inline Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& keep) {
-  std::vector<int> at((size_t)std::max(0, n), -1);
-  for (size_t a = 0; a < keep.size(); ++a) at[(size_t)keep[a]] = (int)a;
+  if (n < 0 || dense <= 0) {
+    throw std::invalid_argument("px::subset: requires n >= 0 and dense > 0");
+  }
+  std::vector<int> at((size_t)n, -1);
+  for (size_t a = 0; a < keep.size(); ++a) {
+    if (keep[a] < 0 || keep[a] >= n) {
+      throw std::invalid_argument("px::subset: keep index out of range");
+    }
+    at[(size_t)keep[a]] = (int)a;
+  }
   Bonds out;
   out.reserve(b.size());
+  const int maxTok = std::numeric_limits<int>::max() / dense;
   for (const auto& p : b) {
+    if (p[0] < 0 || p[1] < 0) {
+      throw std::invalid_argument("px::subset: negative bond atom slot");
+    }
     const int ti = p[0] / dense, tj = p[1] / dense;
+    if (ti >= n || tj >= n) {
+      throw std::invalid_argument("px::subset: bond atom slot out of range");
+    }
     if (at[(size_t)ti] < 0 || at[(size_t)tj] < 0) continue;
-    out.push_back({at[(size_t)ti] * dense + p[0] % dense, at[(size_t)tj] * dense + p[1] % dense});
+    const int ni = at[(size_t)ti], nj = at[(size_t)tj];
+    const int si = p[0] % dense, sj = p[1] % dense;
+    if (ni > maxTok || nj > maxTok ||
+        ni * dense > std::numeric_limits<int>::max() - si ||
+        nj * dense > std::numeric_limits<int>::max() - sj) {
+      throw std::invalid_argument("px::subset: remapped bond slot overflow");
+    }
+    out.push_back({ni * dense + si, nj * dense + sj});
   }
   return out;
 }
@@ -796,25 +836,61 @@ struct Value { double mean = 0, weighted = 0; };   // (the mean squared error, a
 inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm,
                   double t, double sd, double scale, std::vector<double>* dx) {
   Value v;
-  int live = 0;
-  for (const auto& p : b) live += gm[(size_t)p[0]] > 0 && gm[(size_t)p[1]] > 0;
-  if (!live) return v;
+  if (!(t > 0.0 && std::isfinite(t) && sd > 0.0 && std::isfinite(sd) && std::isfinite(scale))) return v;
   const double wt = (t * t + sd * sd) / ((t * sd) * (t * sd));
+  if (!std::isfinite(wt)) return v;
+  const size_t xAtoms = x.size() / 3, xtAtoms = xt.size() / 3;
+  const size_t dxAtoms = dx ? dx->size() / 3 : 0;
+  auto finiteXYZ = [](const std::vector<double>& xyz, size_t atom) {
+    const size_t k = atom * 3;
+    return std::isfinite(xyz[k]) && std::isfinite(xyz[k + 1]) && std::isfinite(xyz[k + 2]);
+  };
+  // Pair usability depends solely on coordinates and mask, never on gradient buffer storage.
+  auto usable = [&](int atom) {
+    if (atom < 0) return false;
+    const size_t a = (size_t)atom;
+    return a < gm.size() && gm[a] > 0 && a < xAtoms && a < xtAtoms &&
+           finiteXYZ(x, a) && finiteXYZ(xt, a);
+  };
+  struct LivePair { int i, j; double d[3]; double dp, e; };
+  std::vector<LivePair> livePairs;
+  livePairs.reserve(b.size());
+  size_t maxLiveAtom = 0;
   for (const auto& p : b) {
     const int i = p[0], j = p[1];
-    if (!(gm[(size_t)i] > 0 && gm[(size_t)j] > 0)) continue;
-    double d[3], dp = 0, dt = 0;
+    if (!(usable(i) && usable(j))) continue;
+    double d[3], dp = 0.0, dt = 0.0;
     for (int q = 0; q < 3; ++q) {
-      d[q] = x[(size_t)i * 3 + (size_t)q] - x[(size_t)j * 3 + (size_t)q]; dp += d[q] * d[q];
-      const double e = xt[(size_t)i * 3 + (size_t)q] - xt[(size_t)j * 3 + (size_t)q]; dt += e * e;
+      d[q] = x[(size_t)i * 3 + (size_t)q] - x[(size_t)j * 3 + (size_t)q];
+      dp += d[q] * d[q];
+      const double e = xt[(size_t)i * 3 + (size_t)q] - xt[(size_t)j * 3 + (size_t)q];
+      dt += e * e;
     }
-    dp = detail::sqrtNonNeg(dp); dt = detail::sqrtNonNeg(dt);
-    const double e = dp - dt;
-    v.mean += e * e / live;
-    if (dx && dp > 0)
+    dp = detail::sqrtNonNeg(dp);
+    dt = detail::sqrtNonNeg(dt);
+    if (!std::isfinite(dp) || !std::isfinite(dt)) continue;
+    const size_t hi = (size_t)std::max(i, j);
+    if (hi > maxLiveAtom) maxLiveAtom = hi;
+    livePairs.push_back({i, j, {d[0], d[1], d[2]}, dp, dp - dt});
+  }
+  const int live = (int)livePairs.size();
+  if (!live) return v;
+  if (dx && maxLiveAtom >= dxAtoms) {
+    throw std::invalid_argument("px::loss: gradient buffer dx is too small for live bond atoms");
+  }
+  const double sw2 = scale * wt * 2;
+  const bool sw2Finite = std::isfinite(sw2);
+  for (const auto& lp : livePairs) {
+    v.mean += lp.e * lp.e / live;
+    if (dx && lp.dp > 0)
       for (int q = 0; q < 3; ++q) {
-        const double g = scale * wt * 2 * e / live * d[q] / dp;
-        (*dx)[(size_t)i * 3 + (size_t)q] += g; (*dx)[(size_t)j * 3 + (size_t)q] -= g;
+        if (sw2Finite) {
+          const double g = sw2 * lp.e / live * lp.d[q] / lp.dp;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        } else if (lp.e != 0.0 && lp.d[q] != 0.0) {
+          const double g = (scale * (2.0 * lp.e / live) * (lp.d[q] / lp.dp)) * wt;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        }
       }
   }
   v.weighted = wt * v.mean;
@@ -836,6 +912,17 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   F.has.assign((size_t)std::max(0, n), 0);
   F.centre.assign((size_t)std::max(0, n), -1);
   if (n <= 0) return F;
+  if (D < 0) throw std::invalid_argument("px::frames: negative dense slot count");
+  if (L.atomized.size() < (size_t)n) {
+    throw std::invalid_argument("px::frames: Layout atomized vector shorter than n");
+  }
+  if (D > 0 && (size_t)n > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("px::frames: n * dense overflows size_t");
+  }
+  const size_t A = L.atoms();
+  if (L.exists.size() < A) {
+    throw std::invalid_argument("px::frames: Layout exists shorter than n * dense");
+  }
 
   // Build CSR reference-space -> finite existing atom slots only for reference spaces actually queried by atomized tokens.
   detail::FlatIntMap uidMap;
@@ -847,8 +934,20 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   };
   {
     int atomizedCnt = 0;
-    for (int t = 0; t < n; ++t) if (L.atomized[t] && L.start[t] >= 0) ++atomizedCnt;
+    for (int t = 0; t < n; ++t) {
+      if (!L.atomized[t]) {
+        if ((size_t)t >= L.protein.size()) throw std::invalid_argument("px::frames: Layout protein vector shorter than n");
+        continue;
+      }
+      if ((size_t)t >= L.start.size()) throw std::invalid_argument("px::frames: Layout start vector shorter than n");
+      const int b = L.start[t];
+      if (b >= 0) {
+        if ((size_t)b >= A) throw std::out_of_range("px::frames: Layout start index out of range");
+        ++atomizedCnt;
+      }
+    }
     if (atomizedCnt > 0) {
+      if (!uid || !refPos || !refMask) throw std::invalid_argument("px::frames: null ref pointer for atomized token");
       uidMap.init((size_t)std::max(16, atomizedCnt));
       for (int t = 0; t < n; ++t) {
         if (!L.atomized[t]) continue;
@@ -869,7 +968,6 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         uidMap.findOrInsert(uid[b], (int)uidTotalCount.size(), ins);
         if (ins) { uidTotalCount.push_back(0); uidFinCount.push_back(0); }
       }
-      const size_t A = L.atoms();
       std::vector<int> matchedSlots;
       std::vector<int> matchedIds;
       matchedSlots.reserve((size_t)atomizedCnt * 2);
@@ -1010,20 +1108,31 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
 
   // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   std::vector<int> fiIdx, tjIdx;
+  std::vector<detail::Of3FrameBasis> bpList, btList;
   fiIdx.reserve((size_t)n);
   tjIdx.reserve((size_t)n);
+  bpList.reserve((size_t)n);
+  btList.reserve((size_t)n);
+  bool extremeCoords = false;
   for (int t = 0; t < n; ++t) {
     if ((size_t)t < F.has.size() && (size_t)t < F.f.size() && F.has[t] &&
         usable(F.f[t][0]) && usable(F.f[t][1]) && usable(F.f[t][2])) {
-      fiIdx.push_back(t);
+      const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)t]);
+      const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)t]);
+      if (bp.finite() && bt.finite()) {
+        for (int q = 0; q < 3; ++q) {
+          if (std::fabs(bp.o[q]) > 1e150 || std::fabs(bt.o[q]) > 1e150) extremeCoords = true;
+        }
+        fiIdx.push_back(t);
+        bpList.push_back(bp);
+        btList.push_back(bt);
+      }
     }
     if ((size_t)t < F.centre.size() && usable(F.centre[t])) {
       tjIdx.push_back(t);
     }
   }
   const size_t Mi = fiIdx.size(), Mj = tjIdx.size();
-  const double cnt = (double)Mi * (double)Mj;
-  const double den = 1e-6 + cnt;
   if (Mi == 0 || Mj == 0) return 0.0;
 
   std::vector<double> bound2((size_t)K + 1u);
@@ -1033,10 +1142,31 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   for (size_t v = 0; v < Mj; ++v) {
     const size_t c = (size_t)F.centre[(size_t)tjIdx[v]] * 3;
     for (int q = 0; q < 3; ++q) {
-      tXp[v * 3 + (size_t)q] = x[c + (size_t)q];
-      tXt[v * 3 + (size_t)q] = xt[c + (size_t)q];
+      const double xp = x[c + (size_t)q];
+      const double xq = xt[c + (size_t)q];
+      tXp[v * 3 + (size_t)q] = xp;
+      tXt[v * 3 + (size_t)q] = xq;
+      if (std::fabs(xp) > 1e150 || std::fabs(xq) > 1e150) extremeCoords = true;
     }
   }
+
+  size_t validPairs = Mi * Mj;
+  if (extremeCoords) {
+    validPairs = 0;
+    for (size_t u = 0; u < Mi; ++u) {
+      const auto& bp = bpList[u];
+      const auto& bt = btList[u];
+      for (size_t v = 0; v < Mj; ++v) {
+        double a[3], b[3];
+        bp.apply(&tXp[v * 3], a);
+        bt.apply(&tXt[v * 3], b);
+        const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+        if (!std::isnan(e2)) ++validPairs;
+      }
+    }
+    if (validPairs == 0) return 0.0;
+  }
+  const double den = 1e-6 + (double)validPairs;
 
   const double sc = scale / den;
   const double invStep = (double)K / 32.0;
@@ -1044,9 +1174,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   const double* const b2p = bound2.data();
   auto evalRow = [&](size_t u, double* ceRow, double* sumPtr) {
     const int i = fiIdx[u];
-    // Hoist frame i's orthonormal basis out of the inner j loop (exact IEEE-754 operations of of3::inFrame).
-    const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)i]);
-    const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)i]);
+    const auto& bp = bpList[u];
+    const auto& bt = btList[u];
     const size_t rowBase = (size_t)i * (size_t)n;
     for (size_t v = 0; v < Mj; ++v) {
       const int j = tjIdx[v];
@@ -1054,8 +1183,12 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
       bp.apply(&tXp[v * 3], a);
       bt.apply(&tXt[v * 3], b);
       const double e2 = (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
+      if (std::isnan(e2)) {
+        if (ceRow) ceRow[v] = 0.0;
+        continue;
+      }
       int bin;
-      if (std::isnan(e2) || e2 <= b1) {
+      if (e2 <= b1) {
         bin = 0;
       } else if (e2 > bLast) {
         bin = K - 1;

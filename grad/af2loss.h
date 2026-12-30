@@ -1002,6 +1002,13 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
 
 template <bool Overwrite>
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
+  if (K <= 0) return 0.0;
+  if (!logits || label < 0 || label >= K) {
+    if constexpr (Overwrite) {
+      if (g) std::fill_n(g, K, 0.0);
+    }
+    return 0.0;
+  }
   int peak = 0;
   double mx = logits[0];
   for (int k = 1; k < K; ++k) {
@@ -1286,7 +1293,7 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
     }
     part[(size_t)w] = s;
   });
-  if (dX && W > 0) {
+  if (dX && W > 0 && nP > 0) {
     for (size_t q = 0; q < (size_t)nP * 3; ++q) dX[q] += 0.0;
     for (int w = 0; w < W; ++w) {
       const double* wx = dXp.data() + (size_t)w * M * 3;
@@ -1764,8 +1771,8 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
 // lddt.lddt, per residue, on CA
 inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
   const int L = T.L;
-  std::vector<double> out(L);
-  if (L <= 0) return out;
+  if (L <= 0) return {};
+  std::vector<double> out((size_t)L);
   std::vector<double> pCa((size_t)L * 3), tCa((size_t)L * 3), mCa((size_t)L);
   bool gridOk = (L >= 48);
   bool binaryMask = true;
@@ -2194,7 +2201,8 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     for (int i = 0; i < L; ++i) {
       const double m = T.mask37[(size_t)i * 37 + 1];
       if (m == 0) { std::fill_n(&G.plddt[(size_t)i * 50], 50, 0.0); continue; }
-      const int bin = std::min((int)std::floor(out.lddtCa[i] * 50), 49);
+      const double scaled = out.lddtCa[i] * 50.0;
+      const int bin = !(scaled >= 0.0) ? 0 : (scaled >= 49.0 ? 49 : (int)std::floor(scaled));
       s += m * detail::softmaxXentCore<true>(P.plddt + (size_t)i * 50, 50, bin, W.plddt * m / den,
                                              &G.plddt[(size_t)i * 50]);
     }

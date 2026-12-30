@@ -156,9 +156,11 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     Denoiser de = exact ? exact() : Denoiser{};
     auto freeFkc = onExit([&] {
       be2vjp::ARENA.release();
+      be2vjp::resetJobPlans();
       if (exact) freeDenoiser(de);
     });
     const Denoiser& dv = exact ? de : d;
+#if !LF_BE2_VJP_OPT
     float *xd = nullptr, *cd = nullptr;
     auto freeXd = onExit([&] {
       const bool unwinding = std::uncaught_exceptions() > 0;
@@ -175,11 +177,104 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     xd = dalloc(per);
     cd = companions ? dalloc(per) : nullptr;
     std::vector<float> hxf(per), hcf(companions ? per : 0);
+#else
+    const int optMaxMb = std::max(1, std::min(n, 8));
+    const double optEstPer = 16.0 * (double)N * (LF_BE2_VJP_FACTOR ? 9000.0 : 14000.0) * 4.0;
+    const double optBufPer = (companions ? 2.0 : 1.0) * (double)per * 4.0;
+    auto fitBatch = [&](int limit, double bufferPer) {
+      if (limit <= 1) return 1;
+      size_t avail = 0, total = 0;
+      // Memory queries may also report an earlier asynchronous failure.
+      CK(cudaPeekAtLastError());
+      CK(cudaMemGetInfo(&avail, &total));
+      return be2vjp::chooseMicrobatch(limit, avail, total, be2vjp::ARENA.held(), optEstPer, bufferPer);
+    };
+    int optMb = fitBatch(optMaxMb, optBufPer);
+    float *xbBatch = nullptr, *cbBatch = nullptr;
+    auto freeBatchH = onExit([&] {
+      const bool unwinding = std::uncaught_exceptions() > 0;
+      cudaError_t err = cudaStreamSynchronize(STREAM);
+      for (float** p : {&xbBatch, &cbBatch}) {
+        if (*p) {
+          const cudaError_t fe = cudaFree(*p);
+          *p = nullptr;
+          if (err == cudaSuccess) err = fe;
+        }
+      }
+      if (!unwinding) CK(err);
+    });
+    auto tryAllocBatch = [&](float*& buf) -> bool {
+      float* p = nullptr;
+      const cudaError_t err = cudaMalloc(&p, (size_t)optMb * per * sizeof(float));
+      if (err == cudaErrorMemoryAllocation) {
+        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+        return false;
+      }
+      CK(err);
+      buf = p;
+      return true;
+    };
+    if (optMb > 1 && (!tryAllocBatch(xbBatch) || (companions && !tryAllocBatch(cbBatch)))) {
+      if (xbBatch) CK(cudaFree(xbBatch));
+      xbBatch = nullptr;
+      optMb = 1;
+    }
+    if (!xbBatch) {
+      xbBatch = dalloc((size_t)optMb * per);
+      cbBatch = companions ? dalloc((size_t)optMb * per) : nullptr;
+    }
+    std::vector<float> hxb((size_t)optMb * per), hcb(companions ? (size_t)optMb * per : 0);
+#endif
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles* c, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
       DenoisedGrad r;
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
+#if LF_BE2_VJP_OPT
+      be2vjp::ARENA.onRelease = be2vjp::RESET_PLANS_HOOK;
+      const int mb = fitBatch(optMb, 0.0);
+      float* xb = xbBatch;
+      float* cb = c ? cbBatch : nullptr;
+      for (size_t p0 = 0; p0 < xs.size(); p0 += (size_t)mb) {
+        const int curM = (int)std::min<size_t>((size_t)mb, xs.size() - p0);
+        for (int pm = 0; pm < curM; ++pm) {
+          const size_t p = p0 + pm;
+          for (size_t i = 0; i < per; ++i) hxb[(size_t)pm * per + i] = (float)xs[p][i];
+          if (c) {
+            for (int a = 0; a < N; ++a) {
+              const size_t base = (size_t)a * 3, dst = (size_t)pm * per + base;
+              if (mask[a]) {
+                hcb[dst]     = (float)(*c)[p][base];
+                hcb[dst + 1] = (float)(*c)[p][base + 1];
+                hcb[dst + 2] = (float)(*c)[p][base + 2];
+              } else {
+                hcb[dst] = hcb[dst + 1] = hcb[dst + 2] = 0.f;
+              }
+            }
+          }
+        }
+        CK(cudaMemcpyAsync(xb, hxb.data(), (size_t)curM * per * 4, cudaMemcpyHostToDevice, STREAM));
+        if (c) CK(cudaMemcpyAsync(cb, hcb.data(), (size_t)curM * per * 4, cudaMemcpyHostToDevice, STREAM));
+        be2vjp::BatchVjpResult bv = be2vjp::denoiseVjpBatchImpl<LF_BE2_VJP_JVP != 0, LF_BE2_VJP_FACTOR != 0>(
+            dv, xb, curM, sigma, nullptr, c ? cb : nullptr,
+            [&](int pm, const float* denP, float* gDP, double& up) {
+              std::vector<double> dd(denP, denP + per), gD(per, 0.0);
+              auto e = energies(dd.data(), t, prm, specs, gD.data(), &ones);
+              double s = 0; for (double ev : e) s += ev;
+              up = s;
+              for (size_t i = 0; i < per; ++i) gDP[i] = (float)gD[i];
+            });
+        for (int pm = 0; pm < curM; ++pm) {
+          r.u += bv.u[pm];
+          const float* dp = bv.den.data() + (size_t)pm * per;
+          const float* gp = bv.gx.data() + (size_t)pm * per;
+          r.den.emplace_back(dp, dp + per);
+          r.gx.emplace_back(gp, gp + per);
+          r.gs.push_back(bv.gs[pm]);
+        }
+        held = std::max(held, bv.bytes);
+      }
+#else
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
         CK(cudaMemcpyAsync(xd, hxf.data(), per * 4, cudaMemcpyHostToDevice, STREAM));
@@ -209,6 +304,7 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         r.gs.push_back(v.gs);
         held = std::max(held, v.bytes);
       }
+#endif
       vjpMs += ms(t0);
       return r;
     };
@@ -524,6 +620,7 @@ static int foldInput(const Opts& given) {
       for (float** p : {&sInit, &zInit, &sInputs, &s, &z})
         if (*p) { (void)cudaFree(*p); *p = nullptr; }
       releaseScratch();
+      be2vjp::resetJobPlans();
       SAMPLER_COND.forget();
       GEMM_HALF = false;
     }
@@ -654,6 +751,7 @@ static int foldInput(const Opts& given) {
     }
     if (FAST_PATH) freeDenoiser(dre);
     be2vjp::ARENA.release();
+    be2vjp::resetJobPlans();
     if (M.has("o/denoise_dyn.x")) {
       float* cc = upload(oracleTensor("o/denoise_dyn.coords_cond", xyz), xyz);
       setDynamics(dr, (float)M.meta("o/denoise_dyn.dt"), cc);

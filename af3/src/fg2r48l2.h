@@ -18,6 +18,16 @@
 #ifndef LF_FG2R48_L2_SM89
 #define LF_FG2R48_L2_SM89 1
 #endif
+// Ampere half output (gated or QKV_ONLY). 0 off (default), 1 sm_86/87, 2 sm_80, 3 both.
+// SM12=0 disables the entire TU. Ampere dispatch uses FP32 P*V even with --approx.
+// E4M3 output stays on sm_89/120/121 and E4M3 bias stays on sm_89.
+#ifndef LF_FG2R48_L2_SM8X
+#define LF_FG2R48_L2_SM8X 0
+#endif
+#if LF_FG2R48_L2_SM8X < 0 || LF_FG2R48_L2_SM8X > 3
+#error "LF_FG2R48_L2_SM8X must be in 0..3"
+#endif
+#line 21
 #ifndef LF_DIFF_BIAS_E8_SM89
 #define LF_DIFF_BIAS_E8_SM89 0
 #endif
@@ -36,15 +46,34 @@ constexpr int WARPS = 4;
 constexpr int MT = 2;
 constexpr int BQ = 16 * MT * WARPS;                                // 128 queries/CTA
 constexpr int BK = 48;
-constexpr int MINB = 2;                                            // 2 CTAs/SM = 8 warps/SM in 100 KB SMEM
+constexpr int MINB = 2;                                            // 2 CTAs/SM in 100 KB SMEM
 constexpr size_t KV_BYTES = (size_t)BK * D * 2;                    // 4,608 B per matrix (K or V, zero pad)
 constexpr size_t STAGE = 2 * KV_BYTES + (size_t)BQ * BK * 2;       // 21,504 B
 constexpr size_t SMEM = 2 * STAGE;                                 // 43,008 B (42.0 KB)
 
-// Returns true iff native sm_120/sm_121 device code is present (ptxVersion >= 120) and dynamic SMEM is
-// configured for all 4 instantiations ({F32, A16} x {uint8_t, half}). Call once outside CUDA graph capture.
+// Check the loaded code and configure dynamic SMEM outside graph capture.
+// Probe both P*V variants for half on Ampere, and for both outputs on Ada and Blackwell.
 bool ready(int cc);
 
+#if LF_FG2R48_L2_SM8X
+// nvcc lists virtual targets in ascending order. Omit the Ampere caller if
+// even the lowest target is newer, retaining it for mixed or unknown lists.
+#define FG2R48L2_FIRST_IMPL(first, ...) first
+#define FG2R48L2_FIRST(...) FG2R48L2_FIRST_IMPL(__VA_ARGS__, 0)
+#if !defined(__CUDA_ARCH_LIST__) || FG2R48L2_FIRST(__CUDA_ARCH_LIST__) <= 870
+#define FG2R48L2_SM8X_HOST 1
+void launchHalfSm8x(bool qkvOnly, const half* qkvg, const half* bias, int biasStride, half* out,
+                    int n, int heads, float scale, const float* qBias, size_t rows,
+                    cudaStream_t stream);
+#else
+#define FG2R48L2_SM8X_HOST 0
+#endif
+#undef FG2R48L2_FIRST
+#undef FG2R48L2_FIRST_IMPL
+#else
+#define FG2R48L2_SM8X_HOST 0
+#endif
+#line 48
 void launchOut8(bool useA16, const half* qkvg, const half* bias, int biasStride, uint8_t* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 unsigned* pvOvf, cudaStream_t stream);

@@ -82,6 +82,10 @@ __device__ __forceinline__ int sw128(int r, int c) { return r * 128 + (c ^ ((r &
 __device__ __forceinline__ int swx8(int r, int c)  { return r * 128 + ((((c >> 4) ^ (r & 7)) << 4) | (c & 15)); }
 __device__ __forceinline__ int w2h(int k, int c)   { return k * 128 + (c ^ ((k & 7) << 3)); }
 __device__ __forceinline__ bool badH2(uint32_t u)  { return ((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u); }
+__device__ __forceinline__ uint32_t packH2(float a, float b) {
+  const __half2 h = __floats2half2_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
 #ifndef LF_SWZ64_BANK_FIX
 #define LF_SWZ64_BANK_FIX 0
 #endif
@@ -120,10 +124,6 @@ __device__ __forceinline__ uint4 ldGblU4(const void* p) {
   return r;
 }
 __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }
-__device__ __forceinline__ uint32_t packH2(float a, float b) {
-  const __half2 h = __floats2half2_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
 // 0-bank-conflict Zmid swizzle for STS.128, LDS.64 (LN8), and LDS.128
 __device__ __forceinline__ int zsw(int r, int c) { return r * 128 + (c ^ (((r & 1) << 5) | ((r & 2) << 3))); }
 // 0-bank-conflict 4 KB [128][16] half stage swizzle for ldsm4t
@@ -133,17 +133,25 @@ __device__ __forceinline__ int sw16(int k, int c) {
 #endif
 
 #if LF_GOUT_TRANS8H_ADA
+template <int NH>
 __global__ void __launch_bounds__(256, 2)
 goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout, const float* __restrict__ ob,
                 float* __restrict__ pairF,
                 const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
                 const __nv_fp8_e4m3* __restrict__ W1t, const half* __restrict__ W2h,
-                int n, size_t r0Chunk, size_t rowsChunk, int I, float s1, unsigned* __restrict__ pvOvf) {
+                int n, size_t r0Chunk, size_t rowsChunk, int I, float s1, unsigned* __restrict__ pvOvf
+#if LF_GOUT_TRANS8H_HEADS_ADA
+                , const float* __restrict__ hScale, const float* __restrict__ hOffset,
+                const half* __restrict__ Wh, float* __restrict__ hOut
+#endif
+                ) {
 #if GOUT_T8H_ADA_DEV
-  constexpr int C = 128, NC = 16, WARPS = 8, KS = 8, R = 16 * WARPS, RL_TILE = R / 8;
+  static_assert(NH == 0 || NH == 16, "goutTrans8hAdaK supports NH == 0 or NH == 16");
+  constexpr int C = 128, NC = 16, WARPS = 8, KS = 8, R = 16 * WARPS, RL_TILE = R / 8, LDH = 24;
   constexpr size_t ZBYTES = (size_t)R * C * 2;                       // 32,768 B
   constexpr size_t WSTG   = (size_t)2 * NC * C + (size_t)NC * C * 2; //  8,192 B
   static_assert(ZBYTES + 2 * WSTG == SMEM, "exact 48 KB SMEM for 2 blk/SM");
+  static_assert((size_t)C * LDH * 2 <= WSTG && (size_t)16 * 8 * 17 * 4 <= ZBYTES, "NH=16 Wh and Os fit dead SMEM");
   extern __shared__ __align__(16) unsigned char smem[];
   P16* const pair = reinterpret_cast<P16*>(pairF);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -182,6 +190,14 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
     cpAsync16(S2 + w2h(kk, col2), W2h + ((size_t)c * NC + kk) * C + col2, true);
     cpCommit();
   };
+#if LF_GOUT_TRANS8H_HEADS_ADA
+  auto issueHeads = [&](int st) {
+    half* Hs = WsOut(st);
+    const int kh = tid >> 1, ch = (tid & 1) * 8;
+    cpAsync16(Hs + kh * LDH + ch, Wh + (size_t)kh * 16 + ch, true);
+    cpCommit();
+  };
+#endif
 
   // Prologue: load Gs [128][128] + Wout(0)
   {
@@ -319,6 +335,9 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
   for (int c = 0; c < nch; ++c) {
     cpWait<0>(); __syncthreads();
     if (c + 1 < nch) issueTr(c + 1, (c & 1) ^ 1);
+#if LF_GOUT_TRANS8H_HEADS_ADA
+    else if constexpr (NH > 0) issueHeads((c & 1) ^ 1);
+#endif
     const unsigned char* S = smem + ZBYTES + (size_t)(c & 1) * WSTG;
     const half* S2 = reinterpret_cast<const half*>(S + 2 * NC * C);
     uint32_t ha[2][2] = {}, hb[2][2] = {};
@@ -358,48 +377,212 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
       uint32_t ov[4] = { acch[nC * 4 + 0][h], acch[nC * 4 + 1][h], acch[nC * 4 + 2][h], acch[nC * 4 + 3][h] };
       q4Transpose(ov, lane);
       if (!live[h]) continue;
-      if (badH2(ov[0]) || badH2(ov[1]) || badH2(ov[2]) || badH2(ov[3])) { ovf = true; continue; }
-      const uint4 zm = *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g + 8 * h, cBase));
-      const uint32_t zs[4] = {zm.x, zm.y, zm.z, zm.w};
-      uint32_t o[4];
+      const int zOff = sw128(warp * 16 + g + 8 * h, cBase);
+      if constexpr (NH == 0) {
+        if (badH2(ov[0]) || badH2(ov[1]) || badH2(ov[2]) || badH2(ov[3])) { ovf = true; continue; }
+        const uint4 zm = *reinterpret_cast<const uint4*>(Zmid + zOff);
+        const uint32_t zs[4] = {zm.x, zm.y, zm.z, zm.w};
+        uint32_t o[4];
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        const float2 z = p2f(*reinterpret_cast<const P162*>(&zs[s]));
-        const float2 d = __half22float2(*reinterpret_cast<const __half2*>(&ov[s]));
-        const P162 b = f2p(z.x + d.x, z.y + d.y);
-        o[s] = *reinterpret_cast<const uint32_t*>(&b);
+        for (int s = 0; s < 4; ++s) {
+          const float2 z = p2f(*reinterpret_cast<const P162*>(&zs[s]));
+          const float2 d = __half22float2(*reinterpret_cast<const __half2*>(&ov[s]));
+          const P162 b = f2p(z.x + d.x, z.y + d.y);
+          o[s] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+        *reinterpret_cast<uint4*>(pair + pIdx[h] * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
+      } else {
+        const uint4 zm = *reinterpret_cast<const uint4*>(Zmid + zOff);
+        const uint32_t zs[4] = {zm.x, zm.y, zm.z, zm.w};
+        uint32_t o[4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          if (badH2(ov[2 * u]) || badH2(ov[2 * u + 1])) {
+            ovf = true;
+            o[2 * u]     = zs[2 * u];
+            o[2 * u + 1] = zs[2 * u + 1];
+          } else {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+              const int s = 2 * u + e;
+              const float2 z = p2f(*reinterpret_cast<const P162*>(&zs[s]));
+              const float2 d = __half22float2(*reinterpret_cast<const __half2*>(&ov[s]));
+              const P162 b = f2p(z.x + d.x, z.y + d.y);
+              o[s] = *reinterpret_cast<const uint32_t*>(&b);
+            }
+          }
+        }
+        const uint4 out4 = make_uint4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<uint4*>(pair + pIdx[h] * C + cBase) = out4;
+        *reinterpret_cast<uint4*>(Zmid + zOff) = out4;
       }
-      *reinterpret_cast<uint4*>(pair + pIdx[h] * C + cBase) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
+#if LF_GOUT_TRANS8H_HEADS_ADA
+  // Phase 4 (NH == 16): Exact lnHeadsK<128, 16, 8, P16> off Z_new in Zmid SMEM
+  if constexpr (NH > 0) {
+    __syncwarp();
+    auto reduceScalar = [&](float (&u)[8]) {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 2);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) u[k] += __shfl_xor_sync(~0u, u[k], 1);
+      const float v[4] = { u[0] + u[4], u[1] + u[5], u[2] + u[6], u[3] + u[7] };
+      return (v[0] + v[2]) + (v[1] + v[3]);
+    };
+    float meanH[2], invH[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const bool ok = live[h];
+      const int r = warp * 16 + g + 8 * h;
+      float su[8] = {};
+#pragma unroll
+      for (int nC = 0; nC < 4; ++nC) {
+        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + sw128(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t zs[4] = { zw.x, zw.y, zw.z, zw.w };
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float2 f = p2f(*reinterpret_cast<const P162*>(&zs[s]));
+          su[2 * s] += f.x; su[2 * s + 1] += f.y;
+        }
+      }
+      const float mn = reduceScalar(su) / C;
+      float qu[8] = {};
+#pragma unroll
+      for (int nC = 0; nC < 4; ++nC) {
+        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + sw128(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t zs[4] = { zw.x, zw.y, zw.z, zw.w };
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float2 f = p2f(*reinterpret_cast<const P162*>(&zs[s]));
+          const float dx = f.x - mn, dy = f.y - mn;
+          qu[2 * s] += dx * dx; qu[2 * s + 1] += dy * dy;
+        }
+      }
+      meanH[h] = mn;
+      const float sumSq = reduceScalar(qu);
+      ovf |= ok && !isfinite(sumSq);
+      invH[h] = rsqrtf(sumSq / C + 1e-5f);
+    }
+    uint32_t xaH[KS][4];
+#pragma unroll
+    for (int nC = 0; nC < 4; ++nC) {
+      const int cBase = nC * 32 + tig * 8;
+      const uint4 z0 = live[0] ? *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g, cBase))     : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 z1 = live[1] ? *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g + 8, cBase)) : make_uint4(0u, 0u, 0u, 0u);
+      const uint32_t zs0[4] = { z0.x, z0.y, z0.z, z0.w };
+      const uint32_t zs1[4] = { z1.x, z1.y, z1.z, z1.w };
+      uint32_t hA[4], hB[4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float2 sc2 = __ldg(reinterpret_cast<const float2*>(hScale + cBase + 2 * s));
+        const float2 of2 = __ldg(reinterpret_cast<const float2*>(hOffset + cBase + 2 * s));
+        const float2 v0 = p2f(*reinterpret_cast<const P162*>(&zs0[s]));
+        const float2 v1 = p2f(*reinterpret_cast<const P162*>(&zs1[s]));
+        hA[s] = live[0] ? packH2((v0.x - meanH[0]) * invH[0] * sc2.x + of2.x, (v0.y - meanH[0]) * invH[0] * sc2.y + of2.y) : 0u;
+        hB[s] = live[1] ? packH2((v1.x - meanH[1]) * invH[1] * sc2.x + of2.x, (v1.y - meanH[1]) * invH[1] * sc2.y + of2.y) : 0u;
+      }
+      q4Transpose(hA, lane);
+      q4Transpose(hB, lane);
+      xaH[2 * nC][0]     = hA[0]; xaH[2 * nC][1]     = hB[0]; xaH[2 * nC][2]     = hA[1]; xaH[2 * nC][3]     = hB[1];
+      xaH[2 * nC + 1][0] = hA[2]; xaH[2 * nC + 1][1] = hB[2]; xaH[2 * nC + 1][2] = hA[3]; xaH[2 * nC + 1][3] = hB[3];
+    }
+    cpWait<0>(); __syncthreads();
+    const half* Hs = WsOut(((nch - 1) & 1) ^ 1);
+    float ho[2][4] = {};
+    uint32_t fh[2][4];
+    ldsm4t(fh[0], Hs + kl * LDH + cl);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const int cur = ks & 1;
+      if (ks + 1 < KS) ldsm4t(fh[cur ^ 1], Hs + ((ks + 1) * 16 + kl) * LDH + cl);
+      mma16816(ho[0], xaH[ks], fh[cur][0], fh[cur][1]);
+      mma16816(ho[1], xaH[ks], fh[cur][2], fh[cur][3]);
+    }
+    float* Os = reinterpret_cast<float*>(smem); // [16 heads][8 j_loc][17 rl_loc] = 8,704 B
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int h0 = nt * 8 + tig * 2;
+      Os[(h0 * 8 + g) * 17 + warp * 2]           = ho[nt][0];
+      Os[((h0 + 1) * 8 + g) * 17 + warp * 2]     = ho[nt][1];
+      Os[(h0 * 8 + g) * 17 + warp * 2 + 1]       = ho[nt][2];
+      Os[((h0 + 1) * 8 + g) * 17 + warp * 2 + 1] = ho[nt][3];
+    }
+    __syncthreads();
+    const size_t totalRows = (size_t)nu * nu;
+    const int rl_loc = tid & 15;
+    const size_t rl = (size_t)blockIdx.y * RL_TILE + (unsigned)rl_loc;
+    if (rl < rowsChunk) {
+      const size_t iGlob = r0Chunk + rl;
+      const int grp = tid >> 4;
+#pragma unroll
+      for (int it = 0; it < 8; ++it) {
+        const int idx = it * 16 + grp;
+        const int hd = idx >> 3, j_loc = idx & 7;
+        const unsigned jGlob = blockIdx.x * 8u + (unsigned)j_loc;
+        if (jGlob < nu) {
+          hOut[(size_t)hd * totalRows + (size_t)jGlob * nu + iGlob] = Os[(hd * 8 + j_loc) * 17 + rl_loc];
+        }
+      }
+    }
+  }
+#endif
   if (__any_sync(0xFFFFFFFFu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
 #else
   (void)gathered; (void)Wout; (void)ob; (void)pairF; (void)lnScale; (void)lnOffset;
   (void)W1t; (void)W2h; (void)n; (void)r0Chunk; (void)rowsChunk; (void)I; (void)s1; (void)pvOvf;
+#if LF_GOUT_TRANS8H_HEADS_ADA
+  (void)hScale; (void)hOffset; (void)Wh; (void)hOut;
+#endif
 #endif
 }
 
 bool ready() {
 #if (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208
-  cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, goutTrans8hAdaK) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-  if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 &&
-      cudaFuncSetAttribute(goutTrans8hAdaK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess)
-    return true;
-  (void)cudaGetLastError();
+  auto one = [](auto* k) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (a.binaryVersion == 89 && a.ptxVersion >= 89 && a.numRegs > 4 && a.maxThreadsPerBlock >= 256 &&
+        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess)
+      return true;
+    (void)cudaGetLastError();
+    return false;
+  };
+  return one(goutTrans8hAdaK<0>)
+#if LF_GOUT_TRANS8H_HEADS_ADA
+         && one(goutTrans8hAdaK<16>)
 #endif
+      ;
+#else
   return false;
+#endif
 }
 
 void launch(const half* gathered, const half* Wout, const float* ob,
             float* pair, const float* lnScale, const float* lnOffset,
             const __nv_fp8_e4m3* W1t, const half* W2h,
             int n, size_t r0Chunk, size_t rowsChunk, int I, float s1,
-            unsigned* pvOvf, cudaStream_t stream) {
+            unsigned* pvOvf,
+#if LF_GOUT_TRANS8H_HEADS_ADA
+            const float* hScale, const float* hOffset, const half* Wh, float* hOut,
+#endif
+            cudaStream_t stream) {
   if (rowsChunk == 0 || n <= 0) return;
   dim3 grid((unsigned)((n + 7) / 8), (unsigned)((rowsChunk + 15) / 16));
-  goutTrans8hAdaK<<<grid, 256, SMEM, stream>>>(gathered, Wout, ob, pair, lnScale, lnOffset, W1t, W2h,
-                                               n, r0Chunk, rowsChunk, I, s1, pvOvf);
+#if LF_GOUT_TRANS8H_HEADS_ADA
+  if (hOut) {
+    goutTrans8hAdaK<16><<<grid, 256, SMEM, stream>>>(gathered, Wout, ob, pair, lnScale, lnOffset, W1t, W2h,
+                                                     n, r0Chunk, rowsChunk, I, s1, pvOvf,
+                                                     hScale, hOffset, Wh, hOut);
+    return;
+  }
+  goutTrans8hAdaK<0><<<grid, 256, SMEM, stream>>>(gathered, Wout, ob, pair, lnScale, lnOffset, W1t, W2h,
+                                                  n, r0Chunk, rowsChunk, I, s1, pvOvf,
+                                                  hScale, hOffset, Wh, hOut);
+#else
+  goutTrans8hAdaK<0><<<grid, 256, SMEM, stream>>>(gathered, Wout, ob, pair, lnScale, lnOffset, W1t, W2h,
+                                                  n, r0Chunk, rowsChunk, I, s1, pvOvf);
+#endif
 }
 #endif  // LF_GOUT_TRANS8H_ADA
 

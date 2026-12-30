@@ -26,6 +26,14 @@
 #ifndef LF_MXFP8_TRIIN_1P448_SM12
 #define LF_MXFP8_TRIIN_1P448_SM12 1   // one block an SM, one pass at 448 channels (BM=128 8w / BM=160 10w, three stages, no spills)
 #endif
+#ifndef LF_MXFP8_TRIIN_1P448_4W_SM12
+#define LF_MXFP8_TRIIN_1P448_4W_SM12 0  // 1: 0-ULP 4x4 (16w/SM) BM=128 ST=3 single-pass C=448 via mx8TriIn1PWideK (4x32-col pack)
+#endif
+#if LF_MXFP8_TRIIN_1P448_4W_SM12 && LF_MXFP8_TRIIN_1P448_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && LF_MXFP8_TRIIN_1PBIG_SM12
+#define LF_MX8TI12_448_4W 1
+#else
+#define LF_MX8TI12_448_4W 0
+#endif
 #ifndef LF_MXFP8_TRIIN_1P448_MIN_N
 #ifdef LF_MXFP8_TRIIN_1PWIDE_MIN_N
 #define LF_MXFP8_TRIIN_1P448_MIN_N LF_MXFP8_TRIIN_1PWIDE_MIN_N

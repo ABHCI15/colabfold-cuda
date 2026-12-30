@@ -11,6 +11,9 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r;
 }
 #include "flash90_kern.cuh"
+#ifndef LF_FL64_SEER8
+#define LF_FL64_SEER8 0
+#endif
 #include "flash90_long.h"
 #include <algorithm>
 #include <cstdio>
@@ -21,14 +24,16 @@ namespace d64v8 {
 
 // F8: two rows' keys, their values, then the values' ninth group of eight channels, 2^-4 (a stage's own: a descriptor's groups lie one
 // stride apart). FP16: the same without it, the ones once for all stages, where the descriptor's other stride points.
-template <bool F8, bool PAIR> struct Lay {
+template <bool F8, bool PAIR, bool SPARSE = false> struct Lay {
   static constexpr int NST = F8 ? 3 : 2, QS = F8 ? 2 : 1, EB = F8 ? 1 : 2;
   static constexpr int KROW = BK * 64 * EB, KV_B = 4 * KROW, ONES_B = F8 ? 1024 : 0;
   static constexpr int KV0 = F8 ? 4 * BIAS_B + (PAIR ? ONES_B : 0) : (PAIR ? 6 : 4) * BIAS_B, KV1 = 2 * BIAS_B, STG = KV0 + KV_B + ONES_B;
   static constexpr int Q_TILE = 2 * BQ * 64 * EB, Q_SLOT = 4 * Q_TILE;
-  static constexpr int O_ONES = NST * STG, O_Q = O_ONES + (F8 ? 0 : 2048), O_BARS = O_Q + QS * Q_SLOT, BYTES = O_BARS + 2 * (NST + QS) * 8;
+  static constexpr int O_ONES = NST * STG, O_Q = O_ONES + (F8 ? 0 : 2048), O_BARS = O_Q + QS * Q_SLOT;
+  static constexpr int BYTES = O_BARS + 2 * (NST + QS) * 8 + (SPARSE ? QS * 4 : 0);
 };
-static_assert(Lay<true, true>::BYTES <= 232448 && Lay<false, true>::BYTES <= 232448, "flash90 D=64 four by two smem");
+static_assert(Lay<true, true>::BYTES <= 232448 && Lay<false, true>::BYTES <= 232448 &&
+              Lay<true, true, true>::BYTES <= 232448, "flash90 D=64 four by two smem");
 
 #if LF_FL90
 struct Acc {                               // (64 channels and the weights' sum, FP16: columns 64 to 71 all read the ones)
@@ -43,13 +48,25 @@ struct Acc {                               // (64 channels and the weights' sum,
     l[0] = asU32(__hmul2(asH2(l[0]), asH2(c0u)));
     l[1] = asU32(__hmul2(asH2(l[1]), asH2(c1u)));
   }
+#ifndef LF_FL64_PV8_E5
+#define LF_FL64_PV8_E5 0  // E5M2 attention weights (WARP #1103d) for Chai-1 D=64 8a2 (PV8_SLACK 2 -> 12)
+#endif
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) {
+#if LF_FL64_PV8_E5
+    asm volatile("wgmma.mma_async.sync.aligned.m64n72k32.f16.e5m2.e4m3 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17}, {%18,%19,%20,%21}, %22, 1, 1, 1;\n"
+                 : "+r"(o[0]), "+r"(o[1]), "+r"(o[2]), "+r"(o[3]), "+r"(o[4]), "+r"(o[5]), "+r"(o[6]), "+r"(o[7]),
+                   "+r"(o[8]), "+r"(o[9]), "+r"(o[10]), "+r"(o[11]), "+r"(o[12]), "+r"(o[13]), "+r"(o[14]), "+r"(o[15]),
+                   "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+#else
     asm volatile("wgmma.mma_async.sync.aligned.m64n72k32.f16.e4m3.e4m3 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17}, {%18,%19,%20,%21}, %22, 1, 1, 1;\n"
                  : "+r"(o[0]), "+r"(o[1]), "+r"(o[2]), "+r"(o[3]), "+r"(o[4]), "+r"(o[5]), "+r"(o[6]), "+r"(o[7]),
                    "+r"(o[8]), "+r"(o[9]), "+r"(o[10]), "+r"(o[11]), "+r"(o[12]), "+r"(o[13]), "+r"(o[14]), "+r"(o[15]),
                    "+r"(l[0]), "+r"(l[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+#endif
   }
   FL90_DEVI void mma16(const uint32_t* a, uint64_t b) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n72k16.f16.f16.f16 "
@@ -71,12 +88,16 @@ FL90_DEVI uint64_t desc64_1024(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fff
 // (2^(1+d) has codes 4, 2, 1). Add three exponent steps to put those
 // weights in the normal range. The common factor of eight cancels in O/l.
 // Reduce the lazy peak margin by three too, keeping 88 + 8*2.5 = 108 (weight 96).
-constexpr float PV8_SLACK = 2.f;   // plus 0.5 below 1024
+constexpr float PV8_SLACK = LF_FL64_PV8_E5 ? 12.f : 2.f;   // plus 0.5 below 1024
+constexpr float PV8_MAXC  = LF_FL64_PV8_E5 ? 2034.f : 2038.f;
 FL90_DEVI uint32_t foldB(uint32_t c) {
-  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00580058u)); return b;
+  constexpr uint32_t m = LF_FL64_PV8_E5 ? 0x80048004u : 0x80088008u;
+  constexpr uint32_t a = LF_FL64_PV8_E5 ? 0x00200020u : 0x00580058u;
+  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(m), "r"(a)); return b;
 }
 FL90_DEVI uint32_t code8(uint32_t s, uint32_t b) {
-  uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b)); return r;
+  constexpr uint32_t m = LF_FL64_PV8_E5 ? 0x00040004u : 0x00080008u;
+  uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(m), "r"(b)); return r;
 }
 FL90_DEVI uint32_t prmtEven(uint32_t a, uint32_t b) {
   uint32_t r; asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b)); return r;
@@ -139,8 +160,8 @@ FL90_DEVI void softmaxPV(uint32_t (&S)[16], Acc& acc, __half2& threshold, uint32
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) { cOld = h2floor(__hsub2(threshold, __float2half2_rn(PV8_SLACK))); both = __hmax2_nan(both, cOld); }
     const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
+    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= PV8_MAXC)) ovfMask |= ovfBitLo;
+    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= PV8_MAXC)) ovfMask |= (ovfBitLo << 1);
     const __half2 cNew = __floats2half2_rn((nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
                                            (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
     if constexpr (!IS_FIRST) {
@@ -314,15 +335,16 @@ __host__ __device__ inline Items itemsOf(int n, int rows, int heads, bool pair) 
   return it;
 }
 
-template <bool F8, int LAST, bool PAIR>
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
-  using L = Lay<F8, PAIR>;
+  using L = Lay<F8, PAIR, SPARSE>;
   constexpr int NST = L::NST, QS = L::QS, KROW = L::KROW, KV_B = L::KV_B, Q_TILE = L::Q_TILE, Q_SLOT = L::Q_SLOT;
   constexpr int KV0 = L::KV0, KV1 = L::KV1, STG = L::STG, O_Q = L::O_Q, O_BARS = L::O_BARS;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t *empty = full + NST, *qFull = empty + NST, *qEmpty = qFull + QS;
+  uint32_t* spMeta = reinterpret_cast<uint32_t*>(qEmpty + QS);
   const int tid = threadIdx.x, wg = tid >> 7, lane = tid & 31;
   const int n = p.n, heads = p.heads, tiles = (n + BK - 1) / BK;
   if (tid == 0) {
@@ -333,10 +355,14 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
   if constexpr (!F8) {
     if (tid < 512) reinterpret_cast<uint32_t*>(smem + L::O_ONES)[tid] = asU32(__float2half2_rn(1.f / p.outSc));
   } else if (tid < L::ONES_B / 4) {
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0
+#endif
+    const uint32_t ones8 = (LF_FLASH64_V8T_LONG && n > 2047) ? 0x10101010u : 0x18181818u;
 #pragma unroll
     for (int s = 0; s < NST; ++s) {
-      reinterpret_cast<uint32_t*>(smem + s * STG + KV0 + KV_B)[tid] = 0x18181818u;
-      if constexpr (PAIR) reinterpret_cast<uint32_t*>(smem + s * STG + KV1 + KV_B)[tid] = 0x18181818u;
+      reinterpret_cast<uint32_t*>(smem + s * STG + KV0 + KV_B)[tid] = ones8;
+      if constexpr (PAIR) { reinterpret_cast<uint32_t*>(smem + s * STG + KV1 + KV_B)[tid] = ones8; }
     }
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
@@ -361,6 +387,28 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     kind = qi < it.quads ? 4 : 3;
     q0 = 4 * qi * BQ;
     return true;
+  };
+  auto getItemMask = [&](int q0, int row0, int h, int kind) -> uint64_t {
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+    if constexpr (!SPARSE) { return ~0ull; }
+    const uint32_t* buf = p.spBuf;
+    const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+    if (!buf || heads != 4 || tiles > 64 || (unsigned)row0 >= (unsigned)p.rows ||
+        (unsigned)h >= 4u || buf[0] != 6u || buf[2] != (uint32_t)tiles ||
+        buf[3] != 4u || buf[5] != (uint32_t)p.rows) return fullM;
+    const uint32_t g4 = (uint32_t)(row0 >> 2);
+    const uint32_t slot = (PAIR && kind == 2) ? 32u
+        : ((((uint32_t)((row0 >> 1) & 1)) << 4) | (uint32_t)(q0 >> 8));
+    const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
+    uint64_t m = m64[(((size_t)g4 * 4u + (size_t)h) << 6) + (size_t)slot];
+    m &= fullM;
+    if ((n & 63) != 0) m |= (1ull << (tiles - 1));
+    if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+    return m;
+#else
+    (void)q0; (void)row0; (void)h; (void)kind;
+    return ~0ull;
+#endif
   };
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
@@ -391,6 +439,12 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         };
         const int qs = QS == 2 ? k & 1 : 0; const uint32_t qPh = (uint32_t)(QS == 2 ? k >> 1 : k) & 1u;
         if (k >= QS) barWait(qEmpty + qs, qPh ^ 1u);
+        uint64_t spRem = 0ull;
+        if constexpr (SPARSE) {
+          spRem = getItemMask(q0, row0, h, kind);
+          *reinterpret_cast<volatile uint32_t*>(spMeta + qs) = (uint32_t)__popcll(spRem);
+          __threadfence_block();
+        }
         const uint32_t qd = su(smem) + O_Q + (uint32_t)qs * Q_SLOT;
         barExpect(qFull + qs, (uint32_t)((kind == 3 ? 3 : 4) * Q_TILE));
         tma3(qd, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, q0, row0);
@@ -398,8 +452,17 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         const bool two = PAIR && kind == 2;
         if (kind != 2 || two) tma3(qd + 2 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 : q0 + 2 * BQ, two ? row0 + 2 : row0);
         if (kind != 3) tma3(qd + 3 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 + BQ : q0 + 3 * BQ, two ? row0 + 2 : row0);
+        if constexpr (SPARSE) {
 #pragma unroll 1
-        for (int t = 0; t < tiles; ++t) stage(t);
+          while (spRem) {
+            const int t = __ffsll((long long)spRem) - 1;
+            spRem &= spRem - 1ull;
+            stage(t);
+          }
+        } else {
+#pragma unroll 1
+          for (int t = 0; t < tiles; ++t) stage(t);
+        }
       }
     }
     return;
@@ -416,9 +479,10 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
   for (int k = 0; itemAt(k, q0, row0, h, kind); ++k) {
     const int qs = QS == 2 ? k & 1 : 0; const uint32_t qPh = (uint32_t)(QS == 2 ? k >> 1 : k) & 1u;
     barWait(qFull + qs, qPh);
+    const int nAct = SPARSE ? (int)(*reinterpret_cast<volatile uint32_t*>(spMeta + qs)) : tiles;
     if (kind == 3 && wg == 3) {
 #pragma unroll 1
-      for (int t = 0; t < tiles; ++t, ++u) {
+      for (int t = 0; t < nAct; ++t, ++u) {
         const int s = (int)(u % NST);
         barWait(full + s, (u / NST) & 1u);
         __syncwarp(); if (lane == 0) barArrive(empty + s);
@@ -472,10 +536,10 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     wgWait0(); fenceR(carry);
     step(0, T{}, I64{}, F{}, T{}, I64{}, F{});
 #pragma unroll 1
-    for (int t = 1; t < tiles - 2; ++t) step(t, F{}, I64{}, F{}, T{}, I64{}, F{});
+    for (int t = 1; t < nAct - 2; ++t) step(t, F{}, I64{}, F{}, T{}, I64{}, F{});
     step(tiles - 2, F{}, I64{}, F{}, T{}, IL{}, T{});
     step(tiles - 1, F{}, IL{}, T{}, F{}, IL{}, T{});
-    u += tiles;
+    u += nAct;
     const int outRow = row0 + ((two && wgU >= 2) ? 2 : 0), qOut = q0 + tq * BQ;
     writeOut<F8>(p, outRow, h, qOut, warp, g, tig, a0, ovf, 1u);
     writeOut<F8>(p, outRow + 1, h, qOut, warp, g, tig, a1, ovf, 4u);
@@ -485,10 +549,10 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
 #endif
 }
 
-template <bool F8, int LAST, bool PAIR>
-static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
-  auto kernel = stream64x4x2K<F8, LAST, PAIR>;
-  constexpr size_t SM = Lay<F8, PAIR>::BYTES;
+template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
+static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE>;
+  constexpr size_t SM = Lay<F8, PAIR, SPARSE>::BYTES;
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64v8: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
   };
@@ -504,6 +568,19 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
     cfg.attrs = at; cfg.numAttrs = 1;
     check(cudaLaunchKernelEx(&cfg, kernel, p), "cudaLaunchKernelEx");
   } else kernel<<<grid, 640, SM, stream>>>(p);
+}
+
+template <bool F8, int LAST, bool PAIR>
+static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+  if constexpr (F8) {
+    if (p.spPrebuilt && p.spBuf) {
+      launchOne<true, LAST, PAIR, true>(p, sms, stream, usePdl);
+      return;
+    }
+  }
+#endif
+  launchOne<F8, LAST, PAIR, false>(p, sms, stream, usePdl);
 }
 }  // namespace d64v8
 

@@ -261,12 +261,28 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
     const int qt0 = q0 >> 6;
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
     if (!buf || heads != 4 || tiles > 64 || (unsigned)row0 >= (unsigned)p.rows ||
-        (unsigned)h >= 4u || (unsigned)qt0 >= (unsigned)tiles || buf[0] != 3u ||
+        (unsigned)h >= 4u || (unsigned)qt0 >= (unsigned)tiles ||
+#if LF_FL64_SEER_JOINT != 0
+        (buf[0] != 3u && buf[0] != 5u) ||
+#else
+        buf[0] != 3u ||
+#endif
         buf[2] != (uint32_t)tiles || buf[3] != 4u ||
         (buf[5] == 0u ? (p.rows != n) : (buf[5] != (uint32_t)p.rows))) return fullM;
-    const uint32_t spDiag = buf[1];
     const uint32_t g = (uint32_t)(row0 >> 2);
     const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
+#if LF_FL64_SEER_JOINT != 0
+    if (buf[0] == 5u) {
+      const uint32_t sub = (uint32_t)((row0 >> 1) & 1);
+      const uint32_t qi = (uint32_t)(qt0 >> 1);
+      uint64_t m = m64[(((g * 4u + (uint32_t)h) << 6) + (sub << 5) + qi)];
+      m &= fullM;
+      if ((n & 63) != 0) m |= (1ull << (tiles - 1));
+      if (__popcll(m) < 3) m = (m | 7ull) & fullM;
+      return m;
+    }
+#endif
+    const uint32_t spDiag = buf[1];
     const uint64_t* base = m64 + (((g * 4u + (uint32_t)h) << 6) + (uint32_t)qt0);
     uint64_t m = base[0];
     if (kind > 1 && qt0 + 1 < qt) m |= base[1];

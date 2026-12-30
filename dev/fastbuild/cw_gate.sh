@@ -172,7 +172,7 @@ cw_gate_ii() {
   local f hit
   [ $# -gt 0 ] || { echo "no preprocessed file to check"; return 0; }
   for f in "$@"; do
-    if hit=$(LC_ALL=C grep -a -m 1 -n -o -F -e incbin -e .include -- "$f" 2>/dev/null); then
+    if hit=$(LC_ALL=C grep -a -i -m 1 -n -o -F -e incbin -e .include -- "$f" 2>/dev/null); then
       hit=${hit%%$'\n'*}
       echo "assembler directive that reads a file (${hit#*:}) in $f, line ${hit%%:*}"; return 0
     elif [ $? != 1 ]; then

@@ -1,7 +1,7 @@
 // fg2r48l2_tu.cu - GeForce/Workstation Blackwell (sm_120 / sm_121, Ada sm_89-ready) 2-CTA/SM 42 KB
 // 48-wide token diffusion attention (uint8_t E4M3 x2 and half outputs; exact FP32 and 2x HMMA.F16 P*V).
-// Guarded strictly by #if LF_FG2R48_L2_SM12 (empty TU when 0) and device body guarded by sm_89/sm_120/sm_121
-// so multi-arch builds need no TMA. Opt-in Ada E8 trades some spills for a third resident CTA.
+// LF_FG2R48_L2_SM12=0 disables the TU. Ampere supports unpacked half output with half bias.
+// Multi-arch builds need no TMA. Opt-in Ada E8 trades some spills for a third resident CTA.
 #include "fg2r48l2.h"
 #if LF_FG2R48_L2_SM12
 #include <algorithm>
@@ -19,11 +19,24 @@ constexpr size_t E8_SMEM = 2 * E8_STAGE;
 static_assert(3 * (E8_SMEM + 1024) <= 101376, "3 E8 CTAs/SM in 100 KB SMEM");
 static_assert((size_t)WARPS * 16 * 96 <= E8_SMEM, "swizzled epilogue fits E8 stages");
 
+#define FG2R48L2_SM8X_ARCH(arch) \
+  (((LF_FG2R48_L2_SM8X & 1) && ((arch) == 860 || (arch) == 870)) || ((LF_FG2R48_L2_SM8X & 2) && (arch) == 800))
+#if FG2R48L2_SM8X_HOST
+// Eight warps cover 128 queries with one 16-row accumulator tile per warp.
+constexpr int SM8X_WARPS = BQ / 16;
+static_assert(SM8X_WARPS * 16 * 96 <= SMEM, "Ampere epilogue fits stages");
+#endif
 #if defined(__CUDA_ARCH__) && ((LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890) || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#define FG2R48L2_FP8_DEV 1
+#else
+#define FG2R48L2_FP8_DEV 0
+#endif
+#if FG2R48L2_FP8_DEV || (defined(__CUDA_ARCH__) && FG2R48L2_SM8X_ARCH(__CUDA_ARCH__))
 #define FG2R48L2_DEV 1
 #else
 #define FG2R48L2_DEV 0
 #endif
+#line 27
 
 #if FG2R48L2_DEV
 constexpr float LOG2E = 1.4426950408889634f;
@@ -82,6 +95,7 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t u) {
   asm("ex2.approx.f16x2 %0, %1;" : "=r"(r) : "r"(u));
   return r;
 }
+#if FG2R48L2_FP8_DEV
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t h2) {
   uint16_t r;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(r) : "r"(h2));
@@ -91,16 +105,21 @@ __device__ __forceinline__ uint2 e4m3Pack8(const uint4 h) {
   return make_uint2(e4m3x2(h.x) | (e4m3x2(h.y) << 16), e4m3x2(h.z) | (e4m3x2(h.w) << 16));
 }
 
+#endif
+#line 94
 // Zero-pad bank-conflict-free 6-chunk (96 B/row = 24 banks/row) XOR swizzle for D=48 K/V, BK=48 Bias, and epilogue Os
 __device__ __forceinline__ uint32_t kv48ByteOff(int row, int c8) {
   return (uint32_t)(row * 96 + ((c8 ^ ((row >> 2) & 1)) << 4));
 }
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+#if __CUDA_ARCH__ == 890
 __device__ __forceinline__ uint32_t e4m3x2ToF16x2(uint16_t e2) {
   uint32_t h2;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(e2));
   return h2;
 }
+#endif
+#line 104
 __device__ __forceinline__ uint32_t b8ByteOff(int row, int c16) {
   return (uint32_t)(row * 48 + (c16 << 4));
 }
@@ -122,18 +141,27 @@ template <class OT, bool A16, bool PACK = false, bool QKV_ONLY = false>
 #endif
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 __global__ void __launch_bounds__(WARPS * 32, (BIAS_E8 && !PACK ? 3 : MINB))
+#elif defined(__CUDA_ARCH__) && FG2R48L2_SM8X_ARCH(__CUDA_ARCH__)
+__global__ void __launch_bounds__(SM8X_WARPS * 32, MINB)
 #else
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
+#line 128
 fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         int n, int heads, float scale, const float* qBias, size_t rowsTotal, unsigned* pvOvf) {
 #if FG2R48L2_DEV
 #if !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89)
   constexpr bool BIAS_E8 = false;
 #endif
+#if FG2R48L2_FP8_DEV
   if constexpr (PACK && !(__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))) return;      // (launched on sm_120 / sm_121 / sm_89 only)
   if constexpr (BIAS_E8 && !(LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890)) return;
   if constexpr (QKV_ONLY && !(__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) { return; }
+#else
+  if constexpr (std::is_same_v<OT, half> && !PACK && !BIAS_E8) {
+  constexpr int WARPS = SM8X_WARPS, MT = 1;
+#endif
+#line 137
   constexpr int NT = WARPS * 32;
   constexpr bool OUT8 = std::is_same_v<OT, uint8_t>;
   constexpr int KV_CHUNKS = (PACK ? 2 : 1) * BK * 6;
@@ -237,7 +265,11 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           cpAsync16(K + kvOff[k], kvCur[k], true);
           cpAsync16(V + kvOff[k], kvCur[k] + Wd, true);
         }
-        kvCur[k] += kvStep;
+#if !FG2R48L2_FP8_DEV
+        if (kvJ[k] < n - j0 - BK)
+#endif
+          kvCur[k] += kvStep;
+#line 241
       }
       }
       if constexpr (PART & 2) {
@@ -249,12 +281,20 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           bCur8[k] += BK;
         } else {
           cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
-          bCur[k] += BK;
+#if !FG2R48L2_FP8_DEV
+          if (bC[k] < n - j0 - BK)
+#endif
+            bCur[k] += BK;
         }
 #else
+#line 255
         cpAsync16(B + bOff[k], bRow[k] ? bCur[k] : biasHead, bRow[k]);
-        bCur[k] += BK;
+#if !FG2R48L2_FP8_DEV
+        if (bC[k] < n - j0 - BK)
 #endif
+          bCur[k] += BK;
+#endif
+#line 258
       }
       cpCommit();
       }
@@ -289,7 +329,13 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
   using All = std::integral_constant<int, 3>;
   issue(0, 0, All{});
 
+#if FG2R48L2_FP8_DEV
   const bool warpLive = q0 + warp * 16 * MT < n;
+#else
+  // Both warps of a 32-query group participate even when its second half is padding.
+  const bool warpLive = q0 + (warp >> 1) * 32 < n;
+#endif
+#line 293
   uint32_t qa[MT][3][4];
   {
     auto q2 = [&](int i, int e) -> uint32_t {
@@ -333,7 +379,7 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
     uint32_t sh[MT][6][2];
     auto seed = [&](uint32_t B) {
       if constexpr (BIAS_E8) {
-#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89 && __CUDA_ARCH__ == 890
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
           const int r0 = warp * 16 * MT + mt * 16 + g, r1 = r0 + 8;
@@ -416,7 +462,17 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
         bool over = false;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) over |= (t0_[mt] > mx[mt][0] + SPEC_RISE) || (t1_[mt] > mx[mt][1] + SPEC_RISE);
+#if FG2R48L2_FP8_DEV
         full = __any_sync(0xFFFFFFFFu, over);
+#else
+        // Match the two-tile warp vote in flashGrid2R. Barrier 0 is reserved for the CTA.
+        int vote;
+        asm volatile("{ .reg .pred p, q; setp.ne.s32 p, %1, 0; "
+                     "barrier.red.or.pred q, %2, 64, p; selp.s32 %0, 1, 0, q; }"
+                     : "=r"(vote) : "r"((int)over), "r"(1 + (warp >> 1)) : "memory");
+        full = vote != 0;
+#endif
+#line 420
       }
       uint32_t vb[2][4];
       ldsm4t(vb[0], V + kv48ByteOff(vRowL, vCAdd));
@@ -429,10 +485,21 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           t1 = fmaxf(t1, __shfl_xor_sync(0xFFFFFFFFu, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(0xFFFFFFFFu, t1, 2));
           if ((i0 < n && !isfinite(t0) && t0 != -INFINITY) || (i1 < n && !isfinite(t1) && t1 != -INFINITY)) bad = 1u;
           if (tile == 0) {
+#if FG2R48L2_FP8_DEV
             mx[mt][0] = fmaxf(t0, -65504.f);
             mx[mt][1] = fmaxf(t1, -65504.f);
+#else
+            mx[mt][0] = __half2float(__float2half(t0));
+            mx[mt][1] = __half2float(__float2half(t1));
+#endif
           } else {
+#if FG2R48L2_FP8_DEV
             const float n0 = fmaxf(mx[mt][0], t0), n1 = fmaxf(mx[mt][1], t1);
+#else
+            const float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0)));
+            const float n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
+#endif
+#line 436
             const float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
             mx[mt][0] = n0; mx[mt][1] = n1;
             if constexpr (A16) {
@@ -465,8 +532,14 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
           lo0[mt] = __float2half2_rn(m0 - __half2float(h0));
           lo1[mt] = __float2half2_rn(m1 - __half2float(h1));
         } else {
+#if FG2R48L2_FP8_DEV
           hi0[mt] = __float2half2_rn(mx[mt][0]);
           hi1[mt] = __float2half2_rn(mx[mt][1]);
+#else
+          hi0[mt] = __float2half2_rn(mx[mt][0] + 0.f);
+          hi1[mt] = __float2half2_rn(mx[mt][1] + 0.f);
+#endif
+#line 470
         }
       }
 
@@ -601,12 +674,23 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
       if (i >= n) continue;
       OT* to = out + (rl * (size_t)n + (size_t)i) * Wd + (size_t)h * D + c8 * 8;
       const uint4 y = *reinterpret_cast<const uint4*>(Os + kv48ByteOff(r, c8));
+#if FG2R48L2_FP8_DEV
       if constexpr (OUT8) *reinterpret_cast<uint2*>(to) = e4m3Pack8(y);
-      else *reinterpret_cast<uint4*>(to) = y;
+      else
+#endif
+        *reinterpret_cast<uint4*>(to) = y;
+#line 606
     }
     __syncwarp();
   }
+#if FG2R48L2_FP8_DEV
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#else
+  (void)bad;
+  (void)pvOvf;
+  }
+#endif
+#line 610
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)out; (void)n; (void)heads;
   (void)scale; (void)qBias; (void)rowsTotal; (void)pvOvf;
@@ -614,11 +698,47 @@ fg2r48K(const half* qkvg, const half* bias, int biasStride, OT* out,
 }
 
 static bool readyArch(int cc, const cudaFuncAttributes& a) {
+#if LF_FG2R48_L2_SM8X
+  if (a.ptxVersion > a.binaryVersion || a.binaryVersion > cc) return false;
+#endif
   if (a.numRegs <= 4) return false;
   if (cc == 89) return LF_FG2R48_L2_SM89 && a.binaryVersion == 89 && a.ptxVersion >= 89;
   return (cc == 120 || cc == 121) && a.ptxVersion >= 120;
 }
+#if FG2R48L2_SM8X_HOST
+// Both the device and the virtual target must select the eight-warp body.
+static bool readySm8x(int cc, bool qkvOnly) {
+  if (!FG2R48L2_SM8X_ARCH(cc * 10)) return false;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lk(mu);
+  auto one = [cc](auto* f) {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, f) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (a.numRegs <= 4 || a.ptxVersion < 80 || a.ptxVersion > a.binaryVersion || a.binaryVersion > cc ||
+        !FG2R48L2_SM8X_ARCH(a.ptxVersion * 10)) return false;
+    if (cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return true;
+  };
+#if LF_CHAI_DIFF_SM12
+  if (qkvOnly) {
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+    return one(fg2r48K<half, false, false, false, true>) && one(fg2r48K<half, true, false, false, true>);
+#else
+    return one(fg2r48K<half, false, false, true>) && one(fg2r48K<half, true, false, true>);
+#endif
+  }
+#endif
+  return one(fg2r48K<half, false>) && one(fg2r48K<half, true>);
+}
+#endif
+#line 621
 bool ready(int cc) {
+#if FG2R48L2_SM8X_HOST
+  if (cc < 89) return readySm8x(cc, false);
+#endif
   auto okArch = [cc](const cudaFuncAttributes& a) { return readyArch(cc, a); };
   cudaFuncAttributes a{}, b{}, c{}, d{};
   if (cudaFuncGetAttributes(&a, fg2r48K<uint8_t, false>) != cudaSuccess || !okArch(a) ||
@@ -662,7 +782,12 @@ template void launchPack<uint8_t>(bool, const half*, const half*, int, uint8_t*,
 template void launchPack<half>(bool, const half*, const half*, int, half*, int, int, float, const float*, size_t, unsigned*, cudaStream_t);
 #endif
 
+#if FG2R48L2_SM8X_HOST
+template <class OT, bool QKV_ONLY = false, int WARPS = fg2r48l2::WARPS>
+#else
 template <class OT, bool QKV_ONLY = false>
+#endif
+#line 666
 static void launchImpl(bool useA16, const half* qkvg, const half* bias, int biasStride, OT* out,
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        unsigned* pvOvf, cudaStream_t stream) {
@@ -698,6 +823,18 @@ static void launchImpl(bool useA16, const half* qkvg, const half* bias, int bias
   }
 }
 
+#if FG2R48L2_SM8X_HOST
+void launchHalfSm8x(bool qkvOnly, const half* qkvg, const half* bias, int biasStride, half* out,
+                    int n, int heads, float scale, const float* qBias, size_t rows,
+                    cudaStream_t stream) {
+#if LF_CHAI_DIFF_SM12
+  if (qkvOnly)
+    return launchImpl<half, true, SM8X_WARPS>(false, qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, nullptr, stream);
+#endif
+  launchImpl<half, false, SM8X_WARPS>(false, qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, nullptr, stream);
+}
+#endif
+#line 701
 void launchOut8(bool useA16, const half* qkvg, const half* bias, int biasStride, uint8_t* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 unsigned* pvOvf, cudaStream_t stream) {
@@ -712,6 +849,9 @@ void launchHalf(bool useA16, const half* qkvg, const half* bias, int biasStride,
 
 #if LF_CHAI_DIFF_SM12
 bool readyQkvOnly(int cc) {
+#if FG2R48L2_SM8X_HOST
+  if (cc < 89) return readySm8x(cc, true);
+#endif
   if (cc != 120 && cc != 121) return false;
   static std::mutex mu;
   std::lock_guard<std::mutex> lk(mu);
@@ -721,7 +861,12 @@ bool readyQkvOnly(int cc) {
     if (!ok) return;
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, f) != cudaSuccess) { ok = false; apiErr = true; return; }
+#if LF_FG2R48_L2_SM8X
+    if (!readyArch(cc, a)) { ok = false; return; }
+#else
     if (a.ptxVersion < 120) { ok = false; return; }
+#endif
+#line 725
     if (cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
       ok = false; apiErr = true;
     }

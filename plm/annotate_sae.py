@@ -49,7 +49,9 @@ def read_export(prefix):
     if not metadata.is_file():
         raise ValueError(f"missing {metadata}, rerun cf-plm with --sae to record the encoder fingerprint")
     meta = json.loads(metadata.read_text())
-    if not isinstance(meta, dict) or any(meta.get(key) != value for key, value in CODEBOOK.items()):
+    if not isinstance(meta, dict) or any(
+            type(meta.get(key)) is not type(value) or meta.get(key) != value
+            for key, value in CODEBOOK.items()):
         raise ValueError(f"the annotation table applies only to {MODEL}, check the checkpoint and layer")
     n = meta.get("residues")
     if type(n) is not int or n < 1 or type(meta.get("fasta")) is not bool or type(meta.get("normalized")) is not bool:
@@ -72,7 +74,7 @@ def read_export(prefix):
 
 def tsv_field(text):
     # These are fields of a multi-column record, with a single LF as the line terminator.
-    if '"' in text or '\t' in text or '\n' in text:
+    if '"' in text or '\t' in text or '\n' in text or '\r' in text:
         text = '"' + text.replace('"', '""') + '"'
     return text.encode("utf-8")
 
@@ -86,9 +88,11 @@ class AnnotationFields(dict):
         self.rows = {feature: i for i, feature in enumerate(ids.to_pylist())}
 
     def __missing__(self, feature):
-        i = self.rows[feature]  # feature IDs need not be in Parquet row order
+        i = self.rows.get(feature)  # feature IDs need not be in Parquet row order
+        if i is None:
+            raise ValueError(f"feature ID {feature} missing from the annotation table")
         category = self.categories[i].as_py() or ""
-        summary = " ".join(self.summaries[i].as_py().splitlines())
+        summary = " ".join((self.summaries[i].as_py() or "").splitlines())
         fields = b"\t" + tsv_field(category) + b"\t" + tsv_field(summary) + b"\n"
         self[feature] = fields
         return fields

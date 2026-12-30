@@ -46,7 +46,8 @@
 //   LF_SPARSE_GRID80_WIDE_REUSE_BIAS: reuse private bias summaries across row chunks in one grid (default 0)
 //   LF_SPARSE_GRID80_WIDE_HYB_EXP: HFMA2 minimax exp2 offload in wide kernel: 0=off, 1=25%, 2=50% (default 2)
 //   LF_SPARSE_GRID80_WIDE_SM86   : 1 (default) opens the wide form on sm_86 too, the same kernel and choice as on sm_80
-//   LF_SPARSE_GRID80_WIDE_SM89   : 1 tries fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx (default 0)
+//   LF_SPARSE_GRID80_WIDE_SM89   : 1 (default) opens fixed K on Ada for Boltz-2 and RF3 with --no-fp8 --approx
+//   LF_SPARSE_GRID80_WIDE_MIN_SM89: minimum N there (default 961: nothing gained at 600 and 800, scored from 961)
 //   LF_SPARSE_GRID80_SBLK_REG    : 1 replaces __shared__ int sBlk[<=32] with 1 register/lane + __shfl_sync
 //                                  in sparseFlash80K/sparseFlash80AdaptK (0 B static SMEM -> 4 CTAs/SM
 //                                  on 164 KB sm_80 with 1 KB/CTA reserved). Default 1 for sm_80 code, 0 elsewhere.
@@ -132,7 +133,10 @@
 #define LF_SPARSE_GRID80_WIDE_SM86 1
 #endif
 #ifndef LF_SPARSE_GRID80_WIDE_SM89
-#define LF_SPARSE_GRID80_WIDE_SM89 0
+#define LF_SPARSE_GRID80_WIDE_SM89 1
+#endif
+#ifndef LF_SPARSE_GRID80_WIDE_MIN_SM89
+#define LF_SPARSE_GRID80_WIDE_MIN_SM89 961
 #endif
 // Every device helper and both translation units must agree on which images carry real kernels.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && \
@@ -156,6 +160,9 @@
 #endif
 #ifndef LF_SPARSE_GRID80_ADAPTIVE
 #define LF_SPARSE_GRID80_ADAPTIVE 0
+#endif
+#ifndef LF_SPARSE_GRID80_ADAPT_SKIP_CONF
+#define LF_SPARSE_GRID80_ADAPT_SKIP_CONF 0
 #endif
 #ifndef LF_SPARSE_GRID80_ADAPT_TAU128
 #define LF_SPARSE_GRID80_ADAPT_TAU128 700
@@ -298,9 +305,16 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
   if (!WIDE_ON || !wideFixedDevice(cc) || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
+#if LF_SPARSE_GRID80_ADAPT_SKIP_CONF
+  // The later confidence blocks also get past the early-block check. Keep their normal
+  // attention in this experiment, at both the planner and the launch sites.
+  if (wideAdaptActive() && pre &&
+      (std::strncmp(pre, "confidence.", sizeof("confidence.") - 1) == 0 ||
+       std::strncmp(pre, "ddeConfidence.", sizeof("ddeConfidence.") - 1) == 0)) return false;
+#endif
   const int kKeep = wideAdaptActive() ? WIDE_ADAPT_K_MIN : wideKKeep(n);
   const int nkKeep = kKeep / BK;
-  if (n < LF_SPARSE_GRID80_WIDE_MIN_N || n <= kKeep + 64) return false;
+  if (n < (cc == 89 ? LF_SPARSE_GRID80_WIDE_MIN_SM89 : LF_SPARSE_GRID80_WIDE_MIN_N) || n <= kKeep + 64) return false;
   const int nkBlk = (n + BK - 1) / BK;
   if (nkBlk > MAX_NK_BLK || nkKeep >= nkBlk) return false;
   if (isEarlyBlock(pre)) return false;

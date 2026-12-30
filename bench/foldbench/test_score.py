@@ -199,6 +199,41 @@ class ScorePyTest(unittest.TestCase):
             self.assertFalse(stale_dq.exists(), "stale DockQ v2 detail cache was not cleared on refold")
             self.assertTrue(other_detail.exists(), "unrelated target detail cache was unexpectedly deleted")
 
+            def rescore():
+                result = subprocess.run(r2.args, cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            # A restored prediction can have an older timestamp and the same size.
+            stale_ost.write_text("{}")
+            pred_cif.write_text("V3")
+            os.utime(pred_cif, (1, 1))
+            rescore()
+            self.assertEqual(post_cif.read_text(), "POST:V3")
+            self.assertFalse(stale_ost.exists())
+            self.assertTrue(other_detail.exists())
+
+            # No content change, even if the source timestamp moves forward.
+            stale_ost.write_text("{}")
+            os.utime(pred_cif, (time.time() + 5,) * 2)
+            rescore()
+            self.assertTrue(stale_ost.exists())
+
+            # Existing runs have no digest file. Keep matching details on upgrade.
+            (run / "eval/post-sha256.json").unlink()
+            rescore()
+            self.assertTrue(stale_ost.exists())
+
+            # A changed cached copy must not be trusted on an unchanged source.
+            post_cif.write_text("POST:V2")
+            rescore()
+            self.assertEqual(post_cif.read_text(), "POST:V3")
+            self.assertFalse(stale_ost.exists())
+
+            pred_cif.unlink()
+            failed = subprocess.run(r2.args, cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual((run / "eval/lookup.txt").read_text().strip(), "scoring in progress")
+
     def test_coverage_does_not_borrow_an_interface_from_another_sample(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -317,6 +352,23 @@ with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
                "--truth", str(truth), "--ost", str(ost_dir)]
         return run, cmd, env
 
+    def test_incomplete_ranking_table_cannot_change_the_top_sample(self):
+        header = "seed,sample,ranking_score\n"
+        first = header + "42,0,0.1\n"
+        for text in ("", header, "seed,sample\n42,0\n", first + "42,1", first + "42,1,",
+                     first + "42,1,   ", first + "42,,0.9", first + "   ,1,0.9"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                run, cmd, env = self._build_single_sample_layout(Path(td), seeds="42")
+                pred = run / "pred" / "T1"
+                for i in (0, 1):
+                    (pred / f"T1_sample{i}.cif").write_text("V1")
+                (pred / "T1_ranking_scores.csv").write_text(text)
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("T1_ranking_scores.csv", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual((run / "eval" / "lookup.txt").read_text().strip(), "scoring in progress")
+
     def test_single_sample_seed_normalization(self):
         cases = [
             ("42", "42"),
@@ -338,6 +390,31 @@ with (raw / "interface_protein_protein_ost.csv").open("w", newline="") as f:
                     rows = list(csv.DictReader(f))
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["seed"], expected)
+
+    def test_single_sample_forwarded_seeds(self):
+        cases = [
+            ({"extra": ["--samples=1", "--seed=66"]}, "66"),
+            ({"extra": ["--seeds=9007199254740993"]}, "9007199254740993"),
+            ({"seeds": "66", "extra": ["--seed=66"]}, "66"),
+            ({"extra": ["--samples=1"]}, "0"),
+            ({"extra": "--seed=66"}, None),
+            ({"extra": ["--seed="]}, None),
+            ({"seeds": "42", "extra": ["--seed=66"]}, None),
+            ({"extra": ["--seeds=42,66"]}, None),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as td:
+                run, cmd, env = self._build_single_sample_layout(Path(td), seeds="the input's")
+                meta = run / "run.json"
+                meta.write_text(json.dumps({**json.loads(meta.read_text()), **flags}))
+                r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("seed", r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    with (run / "eval/run/prediction_reference.csv").open() as f:
+                        self.assertEqual(next(csv.DictReader(f))["seed"], expected)
 
     def test_single_sample_rejects_multiple_or_invalid_seeds(self):
         for bad in ("42,66", [42, 66], [], "abc", "42.5", True, 10**309, [10**309]):

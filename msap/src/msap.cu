@@ -1044,7 +1044,7 @@ int main(int argc, char** argv) {
   STAGE.begin("final msa + lm head");
   if (!contactsOnly) {
     if (FAST) msaPairWeightedAveragingFast(m, z, S, L, Cm, C, "msap/finalPwa/", PAIR_BF16); else msaPairWeightedAveraging(m, z, S, L, Cm, C, "msap/finalPwa/");
-    rowsTransition(m, R, Cm, "msap/finalMsaTransition/");
+    if (FAST) msaTransitionFast(m, R, Cm, "msap/finalMsaTransition/"); else rowsTransition(m, R, Cm, "msap/finalMsaTransition/");
     CHECK("final msa query", m, (size_t)L * Cm, "o/final/msaQuery");
     lmHead(m, L, logits);
     CHECK("logits", logits, (size_t)L * 26, "o/logits");

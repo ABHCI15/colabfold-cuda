@@ -58,8 +58,14 @@ if [ -n "$archs" ]; then
   done
 fi
 [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
+outputs=("$here"/cpp/featurise/{featurise,standalone.o} "$here"/cpp/rfd4p/featurise/{rfd4p-featurise,featurise.o,assign-probe,superpose-probe})
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
+  [ "$port" = featurise ] || outputs+=("$here/cf-$port")
+done
+# A directory passes -x on a warm build and takes the .building file inside it on a cold one.
+for dest in "${outputs[@]}"; do
+  [ ! -d "$dest" ] || { echo "build output is a directory: $dest" >&2; exit 1; }
 done
 nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 nvcc_real="${nvcc_bin:+$(readlink -f "$nvcc_bin")}"
@@ -71,8 +77,14 @@ device_zero_cc() (
   d="$(mktemp -d "$here/.cuda-device.XXXXXXXX")" || exit 1
   trap 'rm -f -- "$d/probe"; rmdir -- "$d"' EXIT
   inc=()
+  machine="$(uname -m)"
+  subs=(include "targets/$machine-linux/include")
+  [ "$machine" != aarch64 ] || subs+=("targets/sbsa-linux/include")
   for root in "${roots[@]}"; do
-    [ -n "$root" ] && [ -f "$root/include/cuda.h" ] && { inc=(-I"$root/include"); break; }
+    [ -n "$root" ] || continue
+    for sub in "${subs[@]}"; do
+      if [ -f "$root/$sub/cuda.h" ]; then inc=(-I"$root/$sub"); break 2; fi
+    done
   done
   g++ -std=c++17 ${inc[@]+"${inc[@]}"} "$here/dev/cuda_device0.cpp" -ldl -o "$d/probe" && "$d/probe"
 )
@@ -237,7 +249,8 @@ if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   spid=$!; pids+=("$spid")
 fi
 for name in af3-featurise af2-featurise ef2-featurise bioemu2-featurise resolve-templates chem-probe fetch-weights msa-search; do
-  ln -sfn featurise "$here/cpp/featurise/$name"
+  dest="$here/cpp/featurise/$name"
+  [ "$(readlink "$dest")" = featurise ] || ln -sfT featurise "$dest" || { wait; exit 1; }
 done
 # RFD4-Proteina's featuriser is its OWN binary, not a link to the one above: its pipeline shares
 # nothing with AF3's - a contig and a selection language rather than a job of chains - and the only
@@ -285,12 +298,18 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
 
 
+# A toolkit can change in place without changing the runtime path or target flags.
+if [ -n "$nvcc_bin" ]; then
+  nvcc_id="$("$nvcc_bin" --version)" || { wait; exit 1; }
+  nvcc_key="$(printf '%s' "$nvcc_id" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
+fi
+
 # Opt-in developer builds keep objects. The list of dependencies is an output of
 # the current compiler, not a cache. In particular, adding a header earlier on
 # CPATH can change the result while every file in the old list still matches.
 if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
   # Hash the script contents without including the spelling of its invocation path.
-  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum < "$0")" || { wait; exit 1; }
+  self_id="$(sha256sum < "$0")" || { wait; exit 1; }
 fi
 
 objstamp() {
@@ -413,6 +432,12 @@ for port in "${ports[@]}"; do
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
+  if [ -n "$nvcc_bin" ]; then
+    stamp+=" nvcc=$nvcc_key"
+  elif [[ "$saved" =~ ^(.*)" nvcc="[0-9a-f]{64}$ ]]; then
+    # A runtime-only host can still compare every other field, including legacy stamps.
+    saved="${BASH_REMATCH[1]}"
+  fi
   if [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")

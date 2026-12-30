@@ -279,6 +279,32 @@ source "{self.setup_sh}" "-" 80
         )
         self.assertEqual(r.returncode, 0, f"spaces test failed: stdout={r.stdout!r} stderr={r.stderr!r}")
 
+    def test_relative_tmpdir_keeps_wrappers_after_cd(self):
+        r = self._run_bash(
+            f"""
+set -eu
+export TMPDIR="relative tmp"
+mkdir "$TMPDIR"
+source "{self.setup_sh}" cache sm_90a
+cd cache
+[ "$(command -v nvcc)" = "$FASTCC_BIN/nvcc" ]
+[ "$(command -v nvidia-smi)" = "$FASTCC_BIN/nvidia-smi" ]
+[ "$(nvidia-smi --query-gpu=compute_cap)" = "9.0" ]
+"""
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_wrapper_exposes_cuda_header_for_mixed_gpu_probe(self):
+        inc = self.cuda1 / "include"
+        inc.mkdir()
+        (inc / "cuda.h").write_text("fixture")
+        r = self._run_bash(f"""
+set -eu
+source "{self.setup_sh}" "{self.tmp_sh}/cache"
+[ "$(cat "$FASTCC_BIN/../include/cuda.h")" = fixture ]
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_resourcing_picks_up_new_nvcc_and_leaves_no_temp_vars(self):
         cuda2 = self._make_fake_cuda("cuda2")
         cuda2_bin_sh = _to_shell_path(self.bash, cuda2 / "bin")

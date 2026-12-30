@@ -124,21 +124,37 @@ def _parse_ca_coords(line, path, chain, res_tag):
 def _ca_chains(path):
     """CA records by chain in order of first appearance, from the first model only."""
     chains = {}
+    seen_alts = {}
     with open(path) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             if line.startswith("ENDMDL"):
                 break
             if not line.startswith("ATOM") or line[12:16].strip() != "CA":
                 continue
             if len(line) < 27 or line[26] in "\r\n":
-                raise ValueError(f"truncated CA ATOM record in {path}: missing chain or residue columns")
-            out = chains.setdefault(line[21], {})
-            number = int(line[22:26])
+                raise ValueError(f"truncated CA ATOM record in {path}:{lineno}: missing chain or residue columns")
+            chain = line[21]
+            out = chains.setdefault(chain, {})
+            alts = seen_alts.setdefault(chain, {})
+            try:
+                number = int(line[22:26])
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid CA residue number {line[22:26]!r} in {path}:{lineno}: chain {chain!r}"
+                ) from exc
             key = (number, line[26]) if line[26] != " " else number
-            if key in out:
-                continue          # an alternate location: the first one counts
             res_tag = f"{number}{line[26].strip()}"
-            out[key] = (line[17:20], _parse_ca_coords(line, path, line[21], res_tag))
+            coords = _parse_ca_coords(line, f"{path}:{lineno}", chain, res_tag)
+            alt = line[16]
+            if key in out:
+                if alt == " " or " " in alts[key] or alt in alts[key]:
+                    raise ValueError(
+                        f"duplicate CA residue in {path}:{lineno}: chain {chain!r} residue {res_tag}"
+                    )
+                alts[key].add(alt)
+                continue          # an alternate location: the first one counts
+            alts[key] = {alt}
+            out[key] = (line[17:20], coords)
     return chains
 
 
@@ -152,12 +168,19 @@ def paired(pred, ref):
     """CA pairs by aligning the two chains' residue-name sequences (a gap or a numbering jump in
     the reference shifts no residue), and the predicted chain's CAs in order."""
     import difflib
+    if not pred or not ref:
+        raise ValueError(f"cannot align empty chain ({len(pred)} predicted vs {len(ref)} reference CA)")
     # Stable sort keeps insertions at the same number in file order.
     def number(k):
         return k[0] if isinstance(k, tuple) else k
     pk, rk = sorted(pred, key=number), sorted(ref, key=number)
     match = difflib.SequenceMatcher(None, [pred[k][0] for k in pk], [ref[k][0] for k in rk], autojunk=False)
     pairs = [(pk[a + i], rk[b + i]) for a, b, size in match.get_matching_blocks() for i in range(size)]
+    min_pairs = len(ref) if len(ref) < 3 else max(3, (len(ref) + 1) // 2)
+    if len(pairs) < min_pairs:
+        raise ValueError(
+            f"under-matched CA alignment: paired {len(pairs)} of {len(ref)} reference residues (need at least {min_pairs})"
+        )
     p = [pred[i][1] for i, _ in pairs]
     r = [ref[j][1] for _, j in pairs]
     return (np.array(p) if np is not None else p, np.array(r) if np is not None else r,

@@ -72,6 +72,46 @@ against the float models; `--no-fp8` or `--f32` keeps the int8 path. On a card w
 modes are identical on int8 weights, and `--f32` chooses float32 arithmetic only with a float `--weights`. ESM2
 has no FP8 form and runs the same in every mode.
 
+## Masked log probabilities
+
+For zero-shot scoring, `--masked-log-probs=FILE` masks each residue in turn and reads the prediction at that
+position. The int8 towers above omit the language-model head. Give its six float32 tensors in one local
+safetensors file. A whole checkpoint or the shard containing the head works too. Only the head is read.
+
+```sh
+hf download biohub/ESMC-300M model.safetensors --local-dir esmc300
+./cf-plm --model=esmc-300m --sequence="$SEQ" --masked-log-probs=esmc300/model.safetensors --out=example
+
+hf download biohub/ESMC-6B model-00006-of-00006.safetensors --local-dir esmc6b
+./cf-plm --model=esmc-6b --fasta=chains.fa --graph \
+  --masked-log-probs=esmc6b/model-00006-of-00006.safetensors --out=batch
+```
+
+For `esmc-600m` use `biohub/ESMC-600M`'s `model.safetensors`. For `esm2-3b`, extract the head once from
+the last [ESM2 3B](https://huggingface.co/biohub/esm2_t36_3B_UR50D) shard. The same conversion works on
+the older ESM-C 300M and 600M `.pth` files. Only this conversion needs PyTorch and safetensors.
+
+```sh
+hf download biohub/esm2_t36_3B_UR50D pytorch_model-00002-of-00002.bin --local-dir esm2
+python - esm2/pytorch_model-00002-of-00002.bin esm2/head.safetensors <<'PY'
+import sys, torch
+from safetensors.torch import save_file
+state = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
+save_file({k: v for k, v in state.items() if k.startswith(("lm_head.", "sequence_head."))}, sys.argv[2])
+PY
+./cf-plm --model=esm2-3b --sequence="$SEQ" --masked-log-probs=esm2/head.safetensors --out=example2
+```
+
+`PREFIX_masked_log_probs.npy` replaces the embeddings. Each float32 row holds natural log probabilities over
+the full vocabulary (64 columns for ESM-C, 33 for ESM2). Columns 4 through 28 are `LAGVSERTIDPKQNFYMHWCXBUZO`
+in that order. For a substitution, subtract the original residue's column from the alternative's in the same
+row. Use all columns for entropy. FASTA offsets and IDs are as above.
+
+The head runs in float32 on the final state. Tower quantization and the checkpoint differences above can change
+scores and the order of close predictions. Each position needs a separate masked copy of the sequence.
+Short copies run together. ESM-C accepts `--graph` even for one sequence. Omit `--layer` and `--sae`.
+In builds with `LF_PLM_ESMC_SLAB_DIRECT=1`, omit `--batch-tokens` and `--stats` for masked predictions.
+
 ## ESM-C sparse autoencoders
 
 `--sae=DIR` runs a [Biohub sparse autoencoder](https://huggingface.co/biohub/ESMC-SAE-Overview) at one ESM-C layer.

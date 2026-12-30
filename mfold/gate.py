@@ -176,7 +176,9 @@ def refusals_arm(seq, weights, tmp):
 
 def batch_arm(weights, tmp):
     bad = []
-    for label, extra in [("all-skipped", ""), ("mixed", ">valid\nACDEFGH\n")]:
+    valid_seq = "ACDEFGH"
+    skipped_names = ("short", "six")
+    for label, extra in [("all-skipped", ""), ("mixed", ">valid\n%s\n" % valid_seq)]:
         out = os.path.join(tmp, label)
         fasta = out + ".fa"
         with open(fasta, "w") as f:
@@ -188,9 +190,28 @@ def batch_arm(weights, tmp):
         if label == "all-skipped":
             if r.returncode != 1 or "--batch skipped all 2 records" not in r.stderr:
                 bad.append("batch: expected an all-skipped error (exit %d)" % r.returncode)
-        elif r.returncode or not all(os.path.isfile(os.path.join(out, "valid", name))
-                                     for name in ("contacts.json", "score.npy")):
+            for name in skipped_names:
+                if os.path.lexists(os.path.join(out, name)):
+                    bad.append("batch: all-skipped record %s unexpectedly wrote output" % name)
+        elif r.returncode:
             bad.append("batch: valid record failed (exit %d): %s" % (r.returncode, r.stderr[-200:]))
+        else:
+            for name in skipped_names:
+                if os.path.lexists(os.path.join(out, name)):
+                    bad.append("batch: skipped record %s unexpectedly wrote output" % name)
+            valid_dir = os.path.join(out, "valid")
+            try:
+                pairs = read_pairs(os.path.join(valid_dir, "contacts.json"), len(valid_seq))
+                if not pairs:
+                    raise ValueError("empty contacts list")
+            except (OSError, ValueError, OverflowError) as e:
+                bad.append("batch: valid/contacts.json: %s" % e)
+            try:
+                scores = read_scores(os.path.join(valid_dir, "score.npy"), len(valid_seq))
+                if not scores:
+                    raise ValueError("empty score matrix")
+            except (OSError, ValueError, SyntaxError, TypeError) as e:
+                bad.append("batch: valid/score.npy: %s" % e)
     return bad
 
 

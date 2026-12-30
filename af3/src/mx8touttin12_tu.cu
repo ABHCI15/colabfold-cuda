@@ -824,8 +824,13 @@ mx8ToutTinK(const __grid_constant__ CUtensorMap tmWout,
           const float m0 = msk[mt][0], m1 = msk[mt][1];
 #pragma unroll
           for (int sub = 0; sub < 2; ++sub) {
+#if LF_MX8TI12_448_4W
+            const float *p0 = af[mt][sub * 4 + 0], *g0 = af[mt][sub * 4 + 2];
+            const float *p1 = af[mt][sub * 4 + 1], *g1 = af[mt][sub * 4 + 3];
+#else
             const float *p0 = af[mt][sub * 2 + 0], *g0 = af[mt][4 + sub * 2 + 0];
             const float *p1 = af[mt][sub * 2 + 1], *g1 = af[mt][4 + sub * 2 + 1];
+#endif
             const float va00 = p0[0] * sigmT(g0[0]) * m0, vb00 = p0[1] * sigmT(g0[1]) * m0;
             const float va01 = p0[2] * sigmT(g0[2]) * m1, vb01 = p0[3] * sigmT(g0[3]) * m1;
             const float va10 = p1[0] * sigmT(g1[0]) * m0, vb10 = p1[1] * sigmT(g1[1]) * m0;

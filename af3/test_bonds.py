@@ -322,6 +322,91 @@ class BondsNonFiniteAndReportTests(unittest.TestCase):
             self.assertNotIn("error", got)
             self.assertAlmostEqual(got[cls], 0.020, places=3)
 
+    def test_parse_pdb_residues_rejects_truncated_blank_and_stars(self):
+        bad_lines = [
+            ("truncated_z", "ATOM      1  CA  ALA A   1       1.000   2.000\n"),
+            ("truncated_short", "ATOM      1  CA  ALA A   1\n"),
+            ("blank_x", _pdb_atom(1, "CA", "ALA", "A", 1, "        ", 2.0, 3.0)),
+            ("blank_y", _pdb_atom(1, "CA", "ALA", "A", 1, 1.0, "        ", 3.0)),
+            ("blank_z", _pdb_atom(1, "CA", "ALA", "A", 1, 1.0, 2.0, "        ")),
+            ("stars", _pdb_atom(1, "CA", "ALA", "A", 1, "********", 2.0, 3.0)),
+            ("altloc_b_blank",
+             "ATOM      1  CA AALA A   1       1.000   2.000   3.000  1.00 20.00           C\n"
+             "ATOM      2  CA BALA A   1               2.000   3.000  1.00 20.00           C\n"),
+            ("shift_x_10000", _pdb_atom(1, "CA", "ALA", "A", 1, 10000.001, 1234.567, 2345.678)),
+            ("shift_x_neg1000", _pdb_atom(1, "CA", "ALA", "A", 1, -1000.001, 1234.567, 2345.678)),
+            ("shift_x_1e20", _pdb_atom(1, "CA", "ALA", "A", 1, 1e20, 0.0, 0.0)),
+            ("shift_z_10000", _pdb_atom(1, "CA", "ALA", "A", 1, 0.0, 0.0, 10000.001)),
+            ("shift_x_notail", "ATOM      1  CA  ALA A   1    10000.0011234.5672345.678\n"),
+            ("bfactor_nan", "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00    nan           C\n"),
+        ]
+        for label, text in bad_lines:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    bonds.parse_pdb_residues(text)
+
+        # Valid 54-column record without tail and valid %8.3f boundary coordinates parse cleanly.
+        exact54 = (
+            "ATOM      1  CA  ALA A   1       1.000   2.000   3.000\n"
+            + _pdb_atom(2, "CA", "ALA", "A", 2, 9999.999, -999.999, 1234.567)
+        )
+        parsed = bonds.parse_pdb_residues(exact54)
+        self.assertEqual(parsed[0]["atoms"]["CA"], (1.0, 2.0, 3.0))
+        self.assertEqual(parsed[1]["atoms"]["CA"], (9999.999, -999.999, 1234.567))
+
+    def test_cli_main_exits_nonzero_on_empty_nonfinite_rms_and_unbonded_nonfinite(self):
+        import contextlib
+        import io
+
+        def run_cli(pdb_text):
+            with tempfile.TemporaryDirectory() as tmp:
+                pdb_path = Path(tmp) / "in.pdb"
+                pdb_path.write_text(pdb_text, encoding="utf-8")
+                out = io.StringIO()
+                with mock.patch.object(sys, "argv", ["bonds.py", str(pdb_path)]), \
+                     contextlib.redirect_stdout(out):
+                    try:
+                        bonds.main()
+                        return 0, out.getvalue(), ""
+                    except SystemExit as exc:
+                        code = exc.code if isinstance(exc.code, int) else 1
+                        msg = "" if isinstance(exc.code, int) else str(exc.code)
+                        return code, out.getvalue(), msg
+
+        # Empty / zero-atom PDB must fail.
+        code, _, msg = run_cli("END\n")
+        self.assertNotEqual(code, 0)
+        self.assertIn("no ATOM/HETATM", msg)
+
+        # Non-finite bonded atom prints NaN report and exits non-zero.
+        code, out, msg = run_cli(_pdb_atom(1, "N", "ALA", "A", 1, "nan") + _pdb_atom(2, "CA", "ALA", "A", 1, 1.458))
+        self.assertNotEqual(code, 0)
+        self.assertIn("mainchain NaN (1)", out)
+        self.assertIn("non-finite", msg)
+
+        # Non-finite unbonded HETATM (no bond partners) must still exit non-zero.
+        code, _, msg = run_cli(
+            _pdb_atom(1, "N", "ALA", "A", 1, 0.0)
+            + _pdb_atom(2, "CA", "ALA", "A", 1, 1.458)
+            + _pdb_atom(3, "MG", "MG", "B", 1, "inf", record="HETATM")
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("non-finite coordinates", msg)
+
+        # Non-finite altLoc B must still exit non-zero.
+        code, _, msg = run_cli(
+            "ATOM      1  N  AALA A   1       0.000   0.000   0.000  1.00 20.00           N\n"
+            "ATOM      2  N  BALA A   1         nan   0.000   0.000  1.00 20.00           N\n"
+            "ATOM      3  CA AALA A   1       1.458   0.000   0.000  1.00 20.00           C\n"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("non-finite coordinates", msg)
+
+        # Healthy PDB exits 0.
+        code, out, _ = run_cli(_pdb_atom(1, "N", "ALA", "A", 1, 0.0) + _pdb_atom(2, "CA", "ALA", "A", 1, 1.458))
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"mainchain 0\.\d{3} \(1\)")
+
 
 if __name__ == "__main__":
     unittest.main()

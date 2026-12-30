@@ -3674,6 +3674,9 @@ inline void gemmTN16(const half* A, const half* B, float* C, int m, int n, int k
 #if OL80_HAS_I8
 
 inline bool i8Eligible(size_t rows, int in, int out) {
+#if LF_OFOLD_MOE_LP
+  if (OFOLD_TRUNK_ONLY_I8 && OFOLD_IN_DIFFUSION > 0) return false;
+#endif
 #if LF_OFOLD_LIN80_I8_V3
   if (rows < 128 || rows > (size_t)INT_MAX || (in % 16 != 0) || (out % 16 != 0)) return false;
   return (in >= 256 && out >= 256) || (in == 128 && out >= 512);
@@ -3945,7 +3948,7 @@ inline bool tryLinI8(const TX* X, const half* wH, TOUT* Y, size_t rows, int in, 
   // while half-warp quantRowI8Half128K + 8-warp I8 V3 (fi64Fast) wins 1.55x A100 / 1.92x A30!
   if constexpr (std::is_same_v<TX, half>) {
 #if LF_OFOLD_LIN80_I8_V3
-    if (has80 && (cc == 80 || cc >= 90) && rows > 8192 && out < 768 && !(in == 128 && out >= 512)) return false;
+    if (has80 && (cc == 80 || (cc >= 90 && cc != 120)) && rows > 8192 && out < 768 && !(in == 128 && out >= 512)) return false;
 #else
     if (has80 && (cc == 80 || cc >= 90) && rows > 8192 && out < 768) return false;
 #endif
@@ -4080,6 +4083,9 @@ inline void gemmHalfOutRaw(const half* X, const half* wH, half* Y, size_t rows, 
   ldx = ldx ? ldx : in;
   ldy = ldy ? ldy : out;
   ldw = ldw ? ldw : in;
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  if (!EXACT && dmx8::gemmHalfOut(X, wH, Y, rows, in, out, ldx, ldy, ldw)) return;
+#endif
 #if OL80_HAS_I8
   if (!EXACT && tryLinI8<half, half>(X, wH, Y, rows, in, out, nullptr, 0.f, ldx, ldy, ldw)) return;
 #endif
@@ -4108,6 +4114,12 @@ inline void gemmFloatOutRaw(const TX* X, const half* wH, float* Y, size_t rows, 
   if (!EXACT && tryLinI8<TX, float>(X, wH, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
 #endif
   if constexpr (std::is_same_v<TX, half>) {
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    if (!EXACT && dmx8::gemmHalfToFloat(X, wH, Y, rows, in, out, beta, ldx, ldy, ldw)) {
+      if (bias) addBiasStrided(Y, bias, rows, out, ldy);
+      return;
+    }
+#endif
 #if LF_OFOLD_LIN80
     if (!EXACT && tryGemm16LtS16816(X, wH, Y, false, rows, in, out, beta, ldx, ldy, ldw)) {
       if (bias) addBiasStrided(Y, bias, rows, out, ldy);

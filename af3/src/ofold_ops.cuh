@@ -71,8 +71,11 @@ struct TempArena {
     ++epoch;
   }
   void ensureForgetHook();
-  void* alloc(size_t bytes) {
-    if (bytes > SIZE_MAX - 255u) lfFailJob("ofold: temporary allocation size overflow");
+  void* alloc(size_t bytes, bool allowFail = false) {
+    if (bytes > SIZE_MAX - 255u) {
+      if (allowFail) return nullptr;
+      lfFailJob("ofold: temporary allocation size overflow");
+    }
     const size_t need = (std::max<size_t>(bytes, 1) + 255u) & ~size_t(255u);
     size_t best = freeList.size();
     for (size_t i = 0; i < freeList.size(); ++i) {
@@ -107,6 +110,7 @@ struct TempArena {
     }
     if (err != cudaSuccess) {
       cudaGetLastError();
+      if (allowFail) return nullptr;
       scratchReportOOM("ofold temporary arena", need);
       lfFailJob("ofold: out of device memory");
     }
@@ -250,7 +254,11 @@ struct Wp {
   Wp(std::nullptr_t) {}
   Wp(const float* f_, const half* h_, const std::string* n_) : f(f_), h(h_), name(n_) {}
   operator const float*() const {
+#if LF_OFOLD_MOE_LP
+    if (!f && (h || name)) { fprintf(stderr, "ofold: %s has no float32 copy (held in f16/packed alone) and was read as float32\n", name ? name->c_str() : "a weight"); lfExit(1); }
+#else
     if (!f && h) { fprintf(stderr, "ofold: %s is held in f16 alone and was read as float32\n", name ? name->c_str() : "a weight"); lfExit(1); }
+#endif
     return f;
   }
   template <class I> Wp operator+(I o) const { return {f ? f + o : nullptr, h ? h + o : nullptr, name}; }
@@ -262,7 +270,13 @@ inline LF_TLS std::set<std::string> F32_DROPPED;
 inline Wp P_(const std::string& n) {
   const std::string k = SCOPE + n;
   auto h = HALF.find(k);
-  if (h == HALF.end()) return {W(k), nullptr, nullptr};
+  if (h == HALF.end()) {
+#if LF_OFOLD_MOE_LP
+    auto d = F32_DROPPED.find(k);
+    if (d != F32_DROPPED.end()) return {nullptr, nullptr, &(*d)};
+#endif
+    return {W(k), nullptr, nullptr};
+  }
   return {F32_DROPPED.count(k) ? nullptr : W(k), h->second, &h->first};
 }
 inline int dimP(const std::string& n, int k) { return (int)M.meta(SCOPE + n + "#" + std::to_string(k)); }
@@ -280,13 +294,19 @@ struct L {
 };
 
 // ---------------------------------------------------------------- temporaries (stream-ordered or persistent arena)
-template <class T> inline T* tmp(size_t n) {
+template <class T> inline T* tmp(size_t n, bool allowFail = false) {
+  const size_t cnt = std::max<size_t>(n, 1);
+  if (cnt > SIZE_MAX / sizeof(T)) {
+    if (allowFail) return nullptr;
+    lfFailJob("ofold: temporary allocation size overflow");
+  }
 #if LF_OFOLD_GRAPH
-  return static_cast<T*>(tempArena().alloc(std::max<size_t>(n, 1) * sizeof(T)));
+  return static_cast<T*>(tempArena().alloc(cnt * sizeof(T), allowFail));
 #else
   T* p = nullptr;
-  if (cudaMallocAsync(&p, std::max<size_t>(n, 1) * sizeof(T), STREAM) != cudaSuccess) {
+  if (cudaMallocAsync(&p, cnt * sizeof(T), STREAM) != cudaSuccess) {
     (void)cudaGetLastError();
+    if (allowFail) return nullptr;
     char buf[128];
     snprintf(buf, sizeof buf, "ofold: out of device memory (%.2f GB more wanted)", n * sizeof(T) / 1e9);
     lfFailStreamJob(buf);
@@ -325,7 +345,24 @@ template <> struct XOf<float> { using T = float; };
 // ---------------------------------------------------------------- GEMM, row-major, torch weights
 // Y[rows, out] = X[rows, in] W[out, in]^T (+ bias) + beta Y; TF32 unless EXACT (the activations' own products - attention,
 // the triangle's contraction, the outer product - on the default path; a weight's GEMM takes the f16 one below)
+#ifndef LF_OFOLD_MOE_LP
+#define LF_OFOLD_MOE_LP 0
+#endif
+#if LF_OFOLD_MOE_LP
+inline LF_TLS bool EXACT = false;
+inline LF_TLS int OFOLD_LP_MODE = 0;  // 0: V3 baseline, 1: I8W6, 2: F16W6
+inline LF_TLS bool OFOLD_COMPACT = false;
+inline LF_TLS bool OFOLD_CARVEOUT = false;
+inline LF_TLS bool OFOLD_W6_ATTN = false;
+inline LF_TLS bool OFOLD_TRUNK_ONLY_I8 = false;
+inline LF_TLS int OFOLD_IN_DIFFUSION = 0;
+struct ScopedDiffusion {
+  ScopedDiffusion() { ++OFOLD_IN_DIFFUSION; }
+  ~ScopedDiffusion() { --OFOLD_IN_DIFFUSION; }
+};
+#else
 inline bool EXACT = false;
+#endif
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
                  float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0);
 __global__ void addBiasK(float* y, const float* b, size_t rows, int C, int ld) {
@@ -394,6 +431,7 @@ __global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size
   y[t] = __float2half_rn(ldf(x[(t / in) * ldx + t % in]));
 }
 }  // namespace ofo
+#include "ofold_dense_mx8.cuh"
 #include "ofold_lin80.cuh"
 namespace ofo {
 template <class TX>
@@ -411,6 +449,16 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
   if (lin80::tryLinI8<TX, float>(X, w.h, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
 #endif
   if constexpr (std::is_same_v<TX, half>) {
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    if (dmx8::gemmHalfToFloat(X, w.h, Y, rows, in, out, beta, ldx, ldy, ldw)) {
+#if LF_OFOLD_FUSE_ELEM
+      if (bias) addBiasDispatch(Y, bias, rows, out, ldy);
+#else
+      if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+#endif
+      return;
+    }
+#endif
 #if LF_OFOLD_LIN80
     if (lin80::tryGemm16LtS16816(X, w.h, Y, false, rows, in, out, beta, ldx, ldy, ldw)) {
 #if LF_OFOLD_FUSE_ELEM
@@ -444,6 +492,9 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
       }
 #else
       toHalfRowsK<<<blocks(n * in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+#endif
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      if (dmx8::gemmHalfToFloat(xh, w.h, Y + r0 * ldy, n, in, out, beta, in, ldy, ldw)) continue;
 #endif
 #if LF_OFOLD_LIN80
       if (!lin80::tryGemm16LtS16816(xh, w.h, Y + r0 * ldy, false, n, in, out, beta, in, ldy, ldw))

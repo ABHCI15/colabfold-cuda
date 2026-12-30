@@ -59,23 +59,60 @@ def ideal_bonds(conformer, cache, code):
     return bonds
 
 
-def parse_pdb_residues(text):
-    """ATOM/HETATM records from the first model, in file order, grouped into residues (first altLoc wins)."""
-    residues, previous = [], None
+def _coord(text, axis, lineno):
+    s = text.strip()
+    if not s:
+        raise ValueError(f"missing {axis} coordinate on line {lineno}")
+    try:
+        return float(s)
+    except ValueError as exc:
+        raise ValueError(f"invalid {axis} coordinate {text!r} on line {lineno}") from exc
+
+
+def _iter_model_atoms(text):
+    """Yield (lineno, raw_line, pos) for every ATOM/HETATM record in the first model."""
     seen_model = False
-    for line in text.split("\n"):
-        if line.startswith("ENDMDL"):
+    for lineno, line in enumerate(text.split("\n"), 1):
+        raw = line.rstrip("\r")
+        if raw.startswith("ENDMDL"):
             break
-        if line.startswith("MODEL") and (len(line) == 5 or line[5].isspace()):
+        if raw.startswith("MODEL") and (len(raw) == 5 or raw[5].isspace()):
             if seen_model:
                 break
             seen_model = True
             continue
-        if not (line.startswith("ATOM") or line.startswith("HETATM")):
+        if not raw.startswith(("ATOM", "HETATM")):
             continue
+        if len(raw) < 54:
+            raise ValueError(f"truncated {raw[:6].strip()} record on line {lineno}: got {len(raw)} columns, need 54")
+        coords = []
+        for idx, (axis, field) in enumerate((("x", raw[30:38]), ("y", raw[38:46]), ("z", raw[46:54]))):
+            coords.append(_coord(field, axis, lineno))
+            nxt = raw[38 + 8 * idx : 39 + 8 * idx]
+            if nxt and (nxt.isdigit() or nxt == ".") and (field[-1].isdigit() or field[-1] == "."):
+                dot = field.find(".")
+                if dot < 0 or dot > 4:
+                    raise ValueError(f"shifted {axis} coordinate columns on line {lineno}")
+        if raw[54:].strip():
+            for label, tok in (("occupancy", raw[54:60].strip()), ("B-factor", raw[60:66].strip())):
+                if tok:
+                    try:
+                        v = float(tok)
+                    except ValueError as exc:
+                        raise ValueError(f"shifted/invalid {label} {tok!r} on line {lineno}") from exc
+                    if not math.isfinite(v):
+                        raise ValueError(f"non-finite {label} {tok!r} on line {lineno}")
+            if raw[66:72].strip():
+                raise ValueError(f"shifted tail columns on line {lineno}")
+        yield lineno, raw, tuple(coords)
+
+
+def parse_pdb_residues(text):
+    """ATOM/HETATM records from the first model, in file order, grouped into residues (first altLoc wins)."""
+    residues, previous = [], None
+    for _, line, pos in _iter_model_atoms(text):
         name, code, chain = line[12:16].strip(), line[17:20].strip(), line[21:22]
         num = number(line[22:26])
-        pos = (number(line[30:38]), number(line[38:46]), number(line[46:54]))
         key = (chain, num, line[26:27], code)  # the insertion code distinguishes residues at the same number
         if key != previous:
             previous = key
@@ -308,7 +345,22 @@ def main():
         with urllib.request.urlopen(ccd_url(code), timeout=60) as r:
             components[code] = component_bonds(*component_atoms_and_bonds(r.read().decode()))
     with open(pdb_path) as f:
-        print(bond_report(bond_geometry(f.read(), conformers, components)))
+        text = f.read()
+    atom_count = 0
+    nonfinite_line = None
+    for lineno, _, pos in _iter_model_atoms(text):
+        atom_count += 1
+        if nonfinite_line is None and not all(math.isfinite(v) for v in pos):
+            nonfinite_line = lineno
+    if atom_count == 0:
+        sys.exit(f"{pdb_path}: no ATOM/HETATM records")
+    result = bond_geometry(text, conformers, components)
+    print(bond_report(result))
+    bad_classes = [k for k in CLASSES if result[k][0] is not None and not math.isfinite(result[k][0])]
+    if bad_classes:
+        sys.exit(f"{pdb_path}: non-finite bond RMS ({', '.join(bad_classes)})")
+    if nonfinite_line is not None:
+        sys.exit(f"{pdb_path}: non-finite coordinates on line {nonfinite_line}")
 
 
 if __name__ == "__main__":

@@ -123,6 +123,7 @@ inline void svd3(const double input[3][3], double U[3][3], double S[3], double V
 // _rms_align(fixed, moving): the moving's mean, R (row vectors times R: x' = (x - mean_moving) R + mean_fixed), the fixed's mean
 inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std::vector<std::array<double, 3>>& moving,
                      double mm[3], double R[3][3], double mf[3]) {
+  if (moving.size() != fixed.size()) throw std::invalid_argument("rf3sym::rmsAlign: moving and fixed sizes differ");
   const size_t n = fixed.size();
   for (int q = 0; q < 3; ++q) { mm[q] = 0; mf[q] = 0; }
   if (n == 0) {
@@ -130,8 +131,41 @@ inline void rmsAlign(const std::vector<std::array<double, 3>>& fixed, const std:
     return;
   }
   for (size_t i = 0; i < n; ++i) for (int q = 0; q < 3; ++q) { mm[q] += moving[i][q] / n; mf[q] += fixed[i][q] / n; }
+  double maxM = 0.0, maxF = 0.0;
+  bool allFin = std::isfinite(mm[0]) && std::isfinite(mm[1]) && std::isfinite(mm[2]) &&
+                std::isfinite(mf[0]) && std::isfinite(mf[1]) && std::isfinite(mf[2]);
+  for (size_t a = 0; a < n && allFin; ++a) {
+    for (int q = 0; q < 3; ++q) {
+      const double dm = std::fabs(moving[a][q] - mm[q]);
+      const double df = std::fabs(fixed[a][q] - mf[q]);
+      if (!std::isfinite(dm) || !std::isfinite(df)) { allFin = false; break; }
+      if (dm > maxM) maxM = dm;
+      if (df > maxF) maxF = df;
+    }
+  }
+  const bool needScale = allFin && ((maxM > 1e140 || (maxM > 0.0 && maxM < 1e-140)) ||
+                                    (maxF > 1e140 || (maxF > 0.0 && maxF < 1e-140)));
   double C[3][3] = {{0}};
-  for (size_t a = 0; a < n; ++a) for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) C[i][k] += (moving[a][i] - mm[i]) * (fixed[a][k] - mf[k]);
+  if (!needScale) {
+    for (size_t a = 0; a < n; ++a)
+      for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k)
+          C[i][k] += (moving[a][i] - mm[i]) * (fixed[a][k] - mf[k]);
+  } else {
+    int expM = 0, expF = 0;
+    if (maxM > 0.0) std::frexp(maxM, &expM);
+    if (maxF > 0.0) std::frexp(maxF, &expF);
+    for (size_t a = 0; a < n; ++a) {
+      double dm[3], df[3];
+      for (int q = 0; q < 3; ++q) {
+        dm[q] = std::ldexp(moving[a][q] - mm[q], -expM);
+        df[q] = std::ldexp(fixed[a][q] - mf[q], -expF);
+      }
+      for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k)
+          C[i][k] += dm[i] * df[k];
+    }
+  }
   double U[3][3], S[3], V[3][3];
   svd3(C, U, S, V);
   // (torch's svd returns Vh: R = U Vh = U V^T, its sign fixed by det)
@@ -958,12 +992,25 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
   if (assigned) assigned->clear();
   const int D = P.dense;
   if (P.n <= 0 || D <= 0) return;
+  if ((size_t)P.n > SIZE_MAX / (size_t)D || keep.size() > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("rf3sym::subunits: slot count overflows size_t");
+  }
+  const size_t totalSlots = (size_t)P.n * (size_t)D;
+  const size_t cropSlots = keep.size() * (size_t)D;
+  if (P.asym.size() < (size_t)P.n || P.ent.size() < (size_t)P.n ||
+      P.name.size() < totalSlots || P.gm.size() < totalSlots || P.xt.size() / 3 < totalSlots ||
+      x.size() / 3 < cropSlots) {
+    throw std::invalid_argument("rf3sym::subunits: input buffer shorter than required");
+  }
 
   // each instance's atoms in order (token, slot), and where each sits in the crop (-1 out)
-  std::vector<int> cropAt((size_t)P.n * D, -1);
+  std::vector<int> cropAt(totalSlots, -1);
   for (size_t a = 0; a < keep.size(); ++a) {
-    const size_t base = (size_t)keep[a] * D;
-    for (int k = 0; k < D; ++k) cropAt[base + k] = (int)(a * D + k);
+    if (keep[a] < 0 || keep[a] >= P.n) {
+      throw std::out_of_range("rf3sym::subunits: keep token index out of range");
+    }
+    const size_t base = (size_t)keep[a] * (size_t)D;
+    for (int k = 0; k < D; ++k) cropAt[base + (size_t)k] = (int)(a * (size_t)D + (size_t)k);
   }
 
   // Group slots by asym in a single flat pass without per-atom std::map lookups.
@@ -1397,6 +1444,9 @@ inline void subunits(const of3::PermInput& P, const std::vector<int>& keep, cons
     }
   }
   // the relabelled truth over the crop
+  if (xt.size() / 3 < cropSlots || gm.size() < cropSlots) {
+    throw std::invalid_argument("rf3sym::subunits: output xt/gm buffer shorter than crop slots");
+  }
   std::fill(xt.begin(), xt.end(), 0.0);
   std::fill(gm.begin(), gm.end(), 0.0);
   for (int u = 0; u < N; ++u) {
@@ -1423,6 +1473,16 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
                                                          const std::map<int, int>* assigned = nullptr) {
   const int D = P.dense;
   if (D <= 0 || P.n <= 0 || keep.empty() || P.perms.empty()) return {};
+  if ((size_t)P.n > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("rf3sym::groups: slot count overflows size_t");
+  }
+  const size_t totalSlots = (size_t)P.n * (size_t)D;
+  if (P.asym.size() < (size_t)P.n || P.ri.size() < (size_t)P.n || P.name.size() < totalSlots) {
+    throw std::invalid_argument("rf3sym::groups: PermInput buffer shorter than required");
+  }
+  for (int t : keep) {
+    if (t < 0 || t >= P.n) throw std::out_of_range("rf3sym::groups: keep token index out of range");
+  }
 
   bool anyNonIdentity = false;
   if (assigned) {
@@ -1591,18 +1651,32 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
 inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const std::vector<char>& exists, const std::vector<double>& x,
                      std::vector<double>& xt, std::vector<double>& gm) {
   if (gs.empty() || exists.empty()) return;
+  const size_t maxSlot = std::min({gm.size(), x.size() / 3, xt.size() / 3});
   const size_t nSlots = exists.size();
   std::vector<size_t> all;
   all.reserve(nSlots);
   std::vector<int> slotToAll(nSlots, -1);
   for (size_t i = 0; i < nSlots; ++i) {
     if (exists[i]) {
+      if (i >= maxSlot) throw std::out_of_range("rf3sym::residues: active exists slot exceeds x/xt/gm buffer");
       slotToAll[i] = (int)all.size();
       all.push_back(i);
     }
   }
   const size_t A = all.size();
   if (A == 0) return;
+  for (const auto& g : gs) {
+    if (g.size() < 2 || g[0].empty()) continue;
+    const size_t K = g[0].size();
+    for (const auto& row : g) {
+      if (row.size() != K) continue;
+      for (int sl : row) {
+        if (sl < 0 || (size_t)sl >= maxSlot) {
+          throw std::out_of_range("rf3sym::residues: group slot index out of range");
+        }
+      }
+    }
+  }
 
   // Pack real crop atoms into SoA arrays (live truth for exact fallback) plus compact resolved-only SoA arrays for
   // branch-free SIMD evaluation over resolved rest segments.
@@ -1690,7 +1764,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     std::vector<std::pair<size_t, size_t>> validSegs;
     std::vector<SwapCycle2> cycles2;
     std::vector<std::array<double, 3>> movPx, movTx;
-    std::vector<std::pair<uint16_t, uint16_t>> uniqPairs;
+    std::vector<std::pair<uint32_t, uint32_t>> uniqPairs;
     std::vector<int> pairIdxByJM;
     std::vector<double> sMov;
   };
@@ -1701,7 +1775,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
   std::vector<ThreadScratch> threadScratch((size_t)std::max(1, team.T));
 
   const size_t gmCap = std::max(nSlots, gm.size());
-  std::vector<uint32_t> inStamp(nSlots, 0), batchSlotStamp(nSlots, 0);
+  std::vector<uint32_t> inStamp(nSlots, 0), batchSlotStamp(gmCap, 0);
   std::vector<uint32_t> localSrcSeen(gmCap, 0), dirtyAllStamp(A, 0);
   std::vector<int> localSrcIdx(gmCap, -1), dirtyListIdx(A, -1);
   uint32_t stamp = 0, bStamp = 0, localSrcStamp = 0, dStamp = 0;
@@ -1835,7 +1909,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
           bool overlaps = false;
           for (const auto& row : g) {
             for (int sl : row) {
-              if (sl >= 0 && (size_t)sl < nSlots && batchSlotStamp[(size_t)sl] == bStamp) {
+              if (sl >= 0 && (size_t)sl < gmCap && batchSlotStamp[(size_t)sl] == bStamp) {
                 overlaps = true;
                 break;
               }
@@ -1846,7 +1920,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
         }
         for (const auto& row : g) {
           for (int sl : row) {
-            if (sl >= 0 && (size_t)sl < nSlots) batchSlotStamp[(size_t)sl] = bStamp;
+            if (sl >= 0 && (size_t)sl < gmCap) batchSlotStamp[(size_t)sl] = bStamp;
           }
         }
       }
@@ -2024,7 +2098,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
                     int& pid = pairLookup[um * bg.S_mov + (size_t)vm];
                     if (pid < 0) {
                       pid = (int)bg.uniqPairs.size();
-                      bg.uniqPairs.push_back({(uint16_t)um, (uint16_t)vm});
+                      bg.uniqPairs.push_back({(uint32_t)um, (uint32_t)vm});
                     }
                     bg.pairIdxByJM[j * K_mov + um] = pid;
                   }

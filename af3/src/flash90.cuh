@@ -18,6 +18,13 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
+inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
+#ifndef LF_ROWCOL8
+#define LF_ROWCOL8 1
+#endif
+#if LF_ROWCOL8
+inline LF_TLS bool E8_BUF_ONLY = false;      // (LF_ROWCOL8: out buffer is E8-sized (1 B/elem); fail loud before any half writer)
+#endif
 inline LF_TLS bool PV8_E5_MODEL = false;     // Set for each model, including changes in a long-lived process.
 inline LF_TLS int PV8_E5_FROM = 0;           // ...and the token count it starts at (Mol-1: slower below)
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
@@ -85,7 +92,9 @@ inline bool prepareSeerWide(int n, int pairHeads, int msaHeads) {
   const auto err = lfMalloc(&b, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores), n, pairHeads, msaHeads};
+  // MetaWide::ready already consumed prepare. Preserve the job metadata.
+  m.bMax = b;
+  m.sp = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + scores);
   return true;
 }
 inline void releaseSeerWide() {
@@ -105,7 +114,7 @@ inline void releaseSeer16() {
   if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; }
   mw = {};
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
   auto& md = seer::metaDevD64();
   if (md.bMax) { CK(lfFree(md.bMax)); ++MEM_GEN; }
   md = {};
@@ -130,7 +139,7 @@ inline bool prepareSeer16Wide(int n) {
   return true;
 }
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 inline bool prepareSeerD64(int n) {
   auto& m = seer::metaDevD64();
   if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
@@ -144,7 +153,10 @@ inline bool prepareSeerD64(int n) {
   const auto err = lfMalloc(&b, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4};
+  // Keep the job's packedOnly policy across the lazy allocation.
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
   return true;
 }
 #endif
@@ -514,9 +526,12 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #endif
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4094, 2^-5 V/ones + g256 perRow budget)
+#endif
 static inline bool d64v8Takes(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= 2047 && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
+  return LF_FLASH64_V8T && heads == 4 && sms >= 114 && n >= LF_FLASH64_V8T_MIN && n <= (LF_FLASH64_V8T_LONG ? 4094 : 2047) && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD;
 }
 static inline float d64f16VScale(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -579,6 +594,26 @@ static inline int rowItems(int n, int rows, int heads, bool k8, bool q8) {
 // where it runs: a compute capability 9.0 card in a build that holds the kernels, and a grid big enough to fill the persistent
 // blocks (at 70 tokens flashGrid2R's many small blocks are ahead: 13 against 15 us)
 inline bool use(int n, size_t rows) { static const bool on = hopperKernels(); return on && n >= h90Min() && rows >= 64; }
+#if LF_ROWCOL8
+// True only when flash90::run is guaranteed to launch streamRows8_4x4 with doGatherE8 (mode 10, 1 B/elem output).
+static inline bool rowCol8WillWriteE8(int n, int heads, int D, size_t rows) {
+#if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
+  if (rows != (size_t)n || D != 32 || heads != 4 || n < 385) return false;
+  if (!use(n, rows) || !GATE_OUT.wantGatherE8 || !GATE_OUT.in || !GATE_OUT.k8 || !GATE_OUT.q8) return false;
+  if (!(GATE_OUT.vScale > 0.f && (1.f / GATE_OUT.vScale) >= 16.f)) return false;
+  if (!approxExpAllowed() || !pv8tWillConsume(n, heads, D)) return false;
+  if (!V8T_BUF || V8T_L != n || !V8T_PACK) return false;
+  if (!stream8(n) && !(fl8_4x4_400On() && n <= 448)) return false;
+  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  if (sms < 114 || (n + BQ - 1) / BQ < 4) return false;
+  const PvHaccPlan pl = pvHaccPlan(n, heads, D, true, true);
+  return !pl.useKeepKV && pl.use4x3 && pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
+#else
+  (void)n; (void)heads; (void)D; (void)rows;
+  return false;
+#endif
+}
+#endif
 #endif
 
 // (the H100A agent's shortened last key tile - 1 to 16 live keys on m64n16k32 - where it was measured: its H100 PCIe's 114 SMs,
@@ -1746,6 +1781,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
   const size_t per = (rawPer < rows && (rawPer & 3) && ((v8tBuf && v8tPack) || kv16Buf)) ? ((size_t)1 << 20) : rawPer;
   const size_t posS = ips ? ips : 4 * W;
   const size_t rowS = irs ? irs : (size_t)n * 4 * W;
+#if LF_ROWCOL8
+  if (E8_BUF_ONLY &&
+      !(D == 32 && R == 4 && NST == 3 && MB == 1 && std::is_same_v<OT, half> &&
+        GATE_OUT.in && GATE_OUT.k8 && GATE_OUT.q8 && rows == (size_t)n &&
+        (per >= rows || (per & 3) == 0))) {
+    fprintf(stderr, "flash90: e8BufOnly reached unsupported run config (n=%d, D=%d, heads=%d, rows=%zu, per=%zu)\n",
+            n, D, heads, rows, per);
+    lfExit(1);
+  }
+#endif
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
 #if (LF_FLASH90_NOGATE_SHORT || LF_FLASH90_NOGATE_MED) && (defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU))
@@ -1770,6 +1815,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #elif !defined(LF_FLASH90_TU)
         if (ngApprox && !PV_HACC_OFF && !PV_HACC_HOLD) { ngOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
+#if LF_ROWCOL8
+        if (E8_BUF_ONLY) {
+          fprintf(stderr, "flash90: e8BufOnly reached nogate short/med fallback (n=%d)\n", n);
+          lfExit(1);
+        }
+#endif
         const bool launched = ngShort
             ? launchShortNogate32TU(GATE_OUT.k8, ngApprox && ngOvf != nullptr, qkvg + at * rowS, bias, stride,
                                     out + at * ors, n, heads, r, scale, ors, ops, ngOvf, sms, STREAM, ngPdl3)
@@ -1792,7 +1843,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                    { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B,
                    l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : (n > 1024 ? 0 : 3)));
-    p.out = out + at * ors; p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
+#if LF_ROWCOL8
+    p.out = E8_BUF_ONLY ? static_cast<void*>(reinterpret_cast<uint8_t*>(out) + at * ors) : static_cast<void*>(out + at * ors);
+#else
+    p.out = out + at * ors;
+#endif
+    p.qBias = qBias; p.outRowStride = ors; p.outPosStride = ops;
     p.n = n; p.heads = heads; p.rows = (int)r; p.scale = scale; p.outSc = 1.f;
     p.noGate = false;
     p.approx = approxExpAllowed();
@@ -1811,6 +1867,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
       bool on; bool ok = false; int n;
       ~QBytesGuard() { if (on && !ok) { fprintf(stderr, "flash90: e4m3 16b Q reached unhandled consumer (n=%d)\n", n); lfExit(1); } }
     } qbg{qBytes, false, n};
+#if LF_ROWCOL8
+    auto failE8Buf = [&](const char* where) {
+      if (E8_BUF_ONLY) {
+        fprintf(stderr, "flash90: e8BufOnly reached non-E8 writer %s (n=%d)\n", where, n);
+        lfExit(1);
+      }
+    };
+#endif
     auto armQPre = [&]() {
       if (qPreIn) {
         if (qBias || fabsf(scale * LOG2E - GATE_OUT.qs) > 1e-6f * GATE_OUT.qs) {
@@ -2084,12 +2148,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
                     !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
 #if LF_FL_SEER_JOINT
-                    seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM)) {
+                    (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM) :
 #else
-                    seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM)) {
+                    (
 #endif
+                     seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM))) {
                   p.spBuf = seer::metaDev16().spBuf64;
                   p.spPrebuilt = true;
+                  p.spJoint = SEER_JOINT_MODEL;
                   if ((LF_FL_SEER_L2 & 1) && n <= 1024)
                     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
@@ -2144,6 +2210,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             if (sms >= 114 && heads == 4) {
               const PvHaccPlan plKv8 = pvHaccPlan(n, heads, D, true, true);
               if (plKv8.useKeepKV) {
+#if LF_ROWCOL8
+                failE8Buf("keepKV8");
+#endif
                 const int last = (n - 1) % BK + 1;
                 const auto bL2 = l2pEnum(flBL2pEnv >= 0 ? flBL2pEnv : 3);
                 p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
@@ -2171,6 +2240,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
             p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
             if (mixed && !(fl8_4x4_400On() && p.approx && n >= 385 && n <= 448) && !(n <= 576 && stream8(n))) {
+#if LF_ROWCOL8
+              failE8Buf("oddQueries8");
+#endif
               if (qt1 == 5 && (n - 1) % BK < 16) {
                 // OPUS 765f0560 FIXED5 (K8 && Q8): MIXED Q uses p.mk8, so reuse unused p.mq8 (tail K {32,16,1} SW32) and p.mg (tail V {32,16,1} SW64).
                 p.mq8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8,   qkvg + at * n * 4 * W, dims8, strides8, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
@@ -2181,6 +2253,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             }
             static const int s200_8Env = 1;
             if (s200_8Env > 0 && rb && sms >= 114 && heads == 4 && n >= 193 && n <= 256 && nc <= sms && rg2 >= 1) {
+#if LF_ROWCOL8
+              failE8Buf("shortBias200_8");
+#endif
               const int last = (n - 1) % BK + 1;
               const unsigned blocks = (unsigned)std::min((long long)nc * rg2, (long long)sms);
 #if LF_SHORT200_FIX4
@@ -2218,10 +2293,16 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               // odd query-tile counts (e.g. 261 -> qt=5): 1Q RB eliminates the 20% padded tile (SPLIT_TAIL balances SMs)
               const int g1 = std::min(heads * rg4, sms / qt1);
               if ((qt1 & 1) && qt1 >= 3 && g1 >= heads && heads * rg4 >= g1) {
+#if LF_ROWCOL8
+                failE8Buf("resident1Q_8");
+#endif
                 resident(std::false_type{}, (unsigned)(g1 * qt1));
                 continue;
               }
               if (nc <= sms && rg2 >= 1) {
+#if LF_ROWCOL8
+                failE8Buf("resident2Q_8");
+#endif
                 resident(std::true_type{}, (unsigned)std::min((long long)nc * rg2, (long long)sms));
                 continue;
               }
@@ -2229,6 +2310,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             // OPUS f2c31a65 / ca76ec26: 8-bit 2Q medBias (577..640, BT=10, NST=4, EF14).
             static const bool med8On = true;
             if (!s600_4x2 && med8On && rb && sms >= 114 && heads == 4 && n >= 577 && n <= 640 && r >= 16 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
+#if LF_ROWCOL8
+              failE8Buf("medBias2Q_8");
+#endif
               const int last = (n - 1) % BK + 1;
               if (last <= 16) medBias2Q<true, 16>(p, sms);
               else if (last <= 32) medBias2Q<true, 32>(p, sms);
@@ -2332,6 +2416,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.out = reinterpret_cast<uint8_t*>(out) + at * ors;
                     GATE_OUT.gatherE8 = true;
                   }
+#if LF_ROWCOL8
+                  else failE8Buf("streamRows8_4x4_half");
+#endif
                   const bool useRh8Run = (p.qHp > 0 && qOrderMode() != 0 && s8RhEnv < 0) ? false : useRh8;
 #if LF_FL_SP_PASSES != 0
 #if LF_FL_SP_QK
@@ -2352,15 +2439,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.spBuf = nullptr;
                     p.spPrebuilt = false;
                     if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
-                        p.rows == p.n && p.n >= LF_FL8_SEER_4K_MIN_N && p.n <= seer::MAX_N16 && p.heads == 4 &&
+                        p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT
-                        seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, LF_FL8_SEER_4K_MIN_N)) {
+                        (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, true, STREAM, seer::mean8MinN(p.n)) :
 #else
-                        seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
+                        (
 #endif
+                         seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K))) {
                       p.spBuf = meanMask;
                       p.spPrebuilt = true;
+#if LF_FL8_SEER_SHORT
+                      p.spJoint = SEER_JOINT_MODEL && seer::short8Band(p.n);
+#endif
                     }
                   } else
 #endif
@@ -2396,6 +2487,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
                   launchStreamRows8_4x4TU(p, sms, last, useRh8Run, doGatherE8 ? 10 : pl8.mode, pShift, STREAM, usePdl3, PV8_E5_MODEL && p.n >= PV8_E5_FROM);
                 } else {
+#if LF_ROWCOL8
+                  failE8Buf("streamRows8_4x3");
+#endif
                   const int nPair = (qt1 % 3 == 0) ? 0 : (qt1 % 3 == 2) ? 1 : 2;
                   const int qtp3 = (qt1 - 2 * nPair) / 3 + nPair;
                   p.items = qtp3 * rg4 * heads;
@@ -2403,6 +2497,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     failLong4xDomain("streamRows8_4x3", p.n, p.rows, p.heads);
                 }
               } else {
+#if LF_ROWCOL8
+                failE8Buf("streamRows8_4x2");
+#endif
                 p.items = qtp * rg4 * heads;
                 if (pl8.mode == 1 || pl8.mode == 2) {
                   p.outSc = 1.f / vScale; vsg.ok = true;
@@ -2416,6 +2513,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
               continue;
             }
+#endif
+#if LF_ROWCOL8
+            failE8Buf("post_stream8");
 #endif
             // Resident bias past 512 tokens to 832 (GH200 a46c225 / H100A 72d8ae5; AF3_FL_RBL=0 off)
             static const bool rbLong = true;
@@ -3073,7 +3173,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 // Mode 31 keeps mode 11's order at all other sizes. In particular SplitTail
 // assigns its triples by group number, so reordering can change mask unions.
 #ifndef LF_FL16_SEER_MAP22
-#define LF_FL16_SEER_MAP22 0
+#define LF_FL16_SEER_MAP22 11 // R9, only for a gated call with a prebuilt sparse mask
 #endif
 inline void runGated16(const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops) {
   const bool qBytes = Q_BYTES; Q_BYTES = false;
@@ -3212,7 +3312,12 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           p.spBuf = nullptr;
           if (sparse && qt1 <= seer::MAX_TILES16 && wide.ready(n, heads)) {
             seer::launchWideSelectorTU(p.gate8, GATE_OUT.kvPack, bias, n, stride, heads, LF_FL8_SEER_WIDE_K,
-                                       seer::FL16_CHAIN_FLOOR_MASK, wide.bMax, wide.sp, STREAM);
+#if LF_FL8_SEER_WIDE_CHAINS
+                                       wide.floor,
+#else
+                                       seer::FL16_CHAIN_FLOOR_MASK,
+#endif
+                                       wide.bMax, wide.sp, STREAM);
             p.spBuf = wide.sp;
             p.spPrebuilt = true;
           }
@@ -3359,6 +3464,14 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = d16PvOvf();
 #else
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
+#endif
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+        if (p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
+            seer::launchD64Pack8JointSelector(reinterpret_cast<const uint8_t*>(qkvg), GATE_OUT.kvPack,
+                                              bias, n, stride, heads, seer::QK_LOGIT_CORR, STREAM)) {
+          p.spBuf = seer::metaDevD64().spBuf64;
+          p.spPrebuilt = true;
+        }
 #endif
         launchStream64x4x2TU(p, true, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
         continue;

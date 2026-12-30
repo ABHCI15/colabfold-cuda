@@ -18,6 +18,7 @@ fails on the mismatch (8ork), so no AF3-family prediction can be scored on such 
 """
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,14 @@ TASKS = ["interface_protein_protein", "interface_antibody_antigen", "interface_p
          "interface_protein_dna", "interface_protein_rna", "monomer_protein", "monomer_dna", "monomer_rna"]
 DOCKQ_TASKS = ("interface_protein_dna", "interface_protein_rna")
 NAME = "run"
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def postprocess(src, dst):
@@ -55,9 +64,38 @@ def postprocess(src, dst):
     os.replace(part, dst)
 
 
-def single_sample_seed(seeds, pdb_id):
-    if seeds in (None, "", "the input's"):
-        return "0"
+def stage_prediction(src, dst, previous, current):
+    name = os.path.basename(dst)
+    source = digest(src)
+    saved = digest(dst) if os.path.isfile(dst) and os.path.getsize(dst) else None
+    if saved and previous.get(name) == [source, saved]:
+        current[name] = [source, saved]
+        return None
+    staged = dst[:-4] + ".new.cif"
+    postprocess(src, staged)
+    refreshed = digest(staged)
+    current[name] = [source, refreshed]
+    # Keep a legacy run's details when the regenerated file matches byte for byte.
+    if name not in previous and refreshed == saved:
+        os.remove(staged)
+        return None
+    return staged
+
+
+def single_sample_seed(meta, pdb_id):
+    # run.py stores flags after -- separately from its own --seeds.
+    flags = meta.get("extra", [])
+    if not isinstance(flags, list) or not all(isinstance(arg, str) for arg in flags):
+        sys.exit(f"{pdb_id}: invalid run.json extra flags for seed selection")
+    ids = {seed_id(arg.partition("=")[2], pdb_id) for arg in flags if arg.startswith(("--seed=", "--seeds="))}
+    if meta.get("seeds") not in (None, "", "the input's"):
+        ids.add(seed_id(meta["seeds"], pdb_id))
+    if len(ids) > 1:
+        sys.exit(f"{pdb_id}: conflicting run.json seeds {sorted(ids)} without a ranking table")
+    return next(iter(ids), "0")
+
+
+def seed_id(seeds, pdb_id):
     if isinstance(seeds, list):
         items = seeds
     elif isinstance(seeds, str):
@@ -109,16 +147,36 @@ else:  # older runs stored only a filename
     with open(meta["subset"]) as f:
         subset = set(f.read().split())
 targets = sorted((set(os.listdir(os.path.join(run, "pred"))) & subset) - failed)
+
+# Missing markers identify old runs. A failed rescore must remain distinguishable
+# from an old run even if it stops between rewriting the ranking and the scores.
+lookup = os.path.join(ev, "lookup.txt")
+with open(lookup, "w") as f:
+    f.write(PENDING + "\n")
+
+# Restored predictions can predate their cached copies. Check both files so an
+# interrupted rescore cannot pair a replaced structure with the old digest.
+cache = os.path.join(ev, "post-sha256.json")
+try:
+    with open(cache) as f:
+        previous = json.load(f)
+except FileNotFoundError:
+    previous = {}
+current = {}
 refs = []
 for pdb_id in targets:
     d = os.path.join(run, "pred", pdb_id)
     ranks = os.path.join(d, f"{pdb_id}_ranking_scores.csv")
     top = os.path.join(d, f"{pdb_id}.cif")
     if os.path.exists(ranks):
-        rows = list(csv.DictReader(open(ranks)))
+        with open(ranks, newline="") as f:
+            rows = list(csv.DictReader(f))
+        # A truncated row can end before or after the comma. A blank score can promote another sample.
+        if not rows or any(not (r.get(k) or "").strip() for r in rows for k in ("seed", "sample", "ranking_score")):
+            sys.exit(f"{ranks}: expected one or more rows with nonblank seed, sample and ranking_score")
     elif os.path.exists(top):
         # (one seed and one sample - Boltz-2's own default: cf-af3 writes the fold alone, with no ranking table)
-        seed = single_sample_seed(meta.get("seeds"), pdb_id)
+        seed = single_sample_seed(meta, pdb_id)
         summ = os.path.join(d, f"{pdb_id}_summary_confidences.json")
         score = json.load(open(summ)).get("ranking_score", 1.0) if os.path.exists(summ) else 1.0
         rows = [{"seed": seed, "sample": "0", "ranking_score": score, "file": top}]
@@ -130,10 +188,8 @@ for pdb_id in targets:
         src = os.path.join(d, name)
         dst = os.path.join(post, f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif")
         # (a target folded again since: its new structure; drop any cached FoldBench detail JSONs for this sample)
-        if not os.path.isfile(dst) or os.path.getsize(dst) == 0 or os.path.getmtime(src) > os.path.getmtime(dst):
-            # (moved in last: a run stopped halfway starts this sample again and cannot keep the old details)
-            staged = dst[:-4] + ".new.cif"
-            postprocess(src, staged)
+        staged = stage_prediction(src, dst, previous, current)
+        if staged:
             detail_dir = os.path.join(ev, NAME, "detail")
             if os.path.isdir(detail_dir):
                 prefixes = {f"{pdb_id}_{r['seed']}_{r['sample']}_"}
@@ -147,14 +203,12 @@ for pdb_id in targets:
                         path = os.path.join(detail_dir, fn)
                         if os.path.isfile(path):
                             os.remove(path)
-            os.replace(staged, dst)
+            os.replace(staged, dst)  # Publish only after removing the old details.
         refs.append({"pdb_id": pdb_id, "seed": r["seed"], "sample": r["sample"], "ranking_score": r["ranking_score"],
                      "prediction_path": dst})
-# Missing markers identify old runs. A failed rescore must remain distinguishable
-# from an old run even if it stops between rewriting the ranking and the scores.
-lookup = os.path.join(ev, "lookup.txt")
-with open(lookup, "w") as f:
-    f.write(PENDING + "\n")
+with open(cache + ".part", "w") as f:
+    json.dump(current, f)
+os.replace(cache + ".part", cache)
 with open(os.path.join(ev, NAME, "prediction_reference.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=["pdb_id", "seed", "sample", "ranking_score", "prediction_path"])
     w.writeheader()

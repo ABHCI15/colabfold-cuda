@@ -32,6 +32,8 @@
 #ifndef LF_TRICONTRACT_H16_SM12
 #define LF_TRICONTRACT_H16_SM12 1
 #endif
+// --approx: the same per-channel scale for th16_sm86's f16-accumulate contraction (#1343). 0 off (the default); 1 on sm_86, sm_87
+// and sm_89 (#1343's opt-in); 2 on sm_86 alone. Which cards: th16_sm86::admits(), in th16_sm86.h.
 #ifndef LF_TRICONTRACT_H16_SM86
 #define LF_TRICONTRACT_H16_SM86 0
 #endif
@@ -397,6 +399,11 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #ifndef LF_TRIOUT_VST12
 #define LF_TRIOUT_VST12 1
 #endif
+// Wider CTA occupancy (WARPS=6 or 7 at MB=1) for 100 KB SMEM sm_120/sm_121/sm_89 triangleOutK<VST> at C in {384, 448}
+// (0: stock 4 warps/SM; 6: 6 warps for C=384/448; 7: 7 warps for C=384, 6 for C=448). 0-ULP bit-exact.
+#ifndef LF_TRIOUT_VST12_W
+#define LF_TRIOUT_VST12_W 0
+#endif
 
 #ifndef OPUS_C64_MINB_IN
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
@@ -749,10 +756,14 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     half* w = Ws(st) + sw0;
     const half* s = Woutt + ((size_t)n * C + k0) * NC + c0_;
     if constexpr (LIVE) {
-      constexpr int kStep = NTH / (NC / 8);    // 64 for NC=16, 32 for NC=32 (exact divisors of K % 64 == 0)
-      const int iters = kLim / kStep;
-      for (int it = 0; it < iters; ++it)
+      constexpr int kStep = NTH / (NC / 8);    // 64 for NC=16, 32 for NC=32 at WARPS=4; 48/56 at WARPS=6/7
+      int iters;
+      if constexpr (64 % kStep == 0) { iters = kLim / kStep; }
+      else { iters = (kLim + kStep - 1) / kStep; }
+      for (int it = 0; it < iters; ++it) {
+        if constexpr (64 % kStep != 0) { if (it * kStep + k0 >= kLim) break; }
         op(it, w + it * kStep * NC, s + (size_t)it * kStep * NC);
+      }
     } else {
 #pragma unroll
       for (int it = 0; it < ITER; ++it) {
@@ -1870,12 +1881,17 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 WARPS == 4 && (NCO == 16 || NCO == 32) && std::is_same_v<TP, __nv_bfloat16> &&
                 (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>)) {
     if (PAIR16 && !ob && !wtIn && Wout && (ccOf() == 89 || (C != 512 && (ccOf() == 120 || ccOf() == 121)))) {
+      static_assert(LF_TRIOUT_VST12_W == 0 || LF_TRIOUT_VST12_W == 6 || LF_TRIOUT_VST12_W == 7,
+                    "LF_TRIOUT_VST12_W must be 0, 6, or 7");
+      constexpr int W12 = (LF_TRIOUT_VST12_W == 7 && C == 384) ? 7
+                        : (LF_TRIOUT_VST12_W >= 6 && (C == 384 || C == 448)) ? 6 : 4;
+      constexpr int R12 = 16 * W12;
       constexpr int MB12 = C == 128 ? 4 : C <= 320 ? 2 : 1;
-      constexpr size_t bytes = triangleOutSmem<C, 4, __nv_bfloat16, 16, __nv_bfloat16>();
+      constexpr size_t bytes = triangleOutSmem<C, W12, __nv_bfloat16, 16, __nv_bfloat16>();
       const size_t rows = rm.J ? rm.size : (size_t)Lp * Lp;
       if constexpr (C >= 256) {
         if (useLive) {
-          constexpr auto kernL = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, true>;
+          constexpr auto kernL = triangleOutK<C, W12, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, true>;
           static LF_TLS int ptxL = 0;
           if (!ptxL && !capturingNow()) {
             cudaFuncAttributes a{};
@@ -1884,13 +1900,13 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
             if (ptxL >= 80 && fitsSmem(bytes)) smemAttrNamed(kernL, bytes, "triangleOutK<VST,LIVE>");
           }
           if (ptxL >= 80 && fitsSmem(bytes)) {
-            kernL<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+            kernL<<<(unsigned)((rows + R12 - 1) / R12), 32 * W12, bytes, STREAM>>>(
               prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, K, false);
             return;
           }
         }
       }
-      constexpr auto kern = triangleOutK<C, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, false>;
+      constexpr auto kern = triangleOutK<C, W12, __nv_bfloat16, 32, __nv_bfloat16, false, P16, MB12, T2, true, false>;
       static LF_TLS int ptx = 0;
       if (!ptx && !capturingNow()) {
         cudaFuncAttributes a{};
@@ -1902,7 +1918,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       // form that zeroes or reads all C would run off its end)
       if (!useLive && ptx >= 80 && fitsSmem(bytes)) {
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
-        kern<<<(unsigned)((rows + R - 1) / R), 128, bytes, STREAM>>>(
+        kern<<<(unsigned)((rows + R12 - 1) / R12), 32 * W12, bytes, STREAM>>>(
           prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
         return;
       }

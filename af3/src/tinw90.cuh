@@ -18,6 +18,9 @@
 #ifndef LF_TINW90_W40K_STM
 #define LF_TINW90_W40K_STM 1
 #endif
+#ifndef LF_W40K_384
+#define LF_W40K_384 0
+#endif
 #ifndef LF_TINW90_F16_C512
 #define LF_TINW90_F16_C512 1
 #endif
@@ -432,19 +435,22 @@ __device__ __forceinline__ void fenceH32(uint32_t (&d)[32]) {
     "+r"(d[16]),"+r"(d[17]),"+r"(d[18]),"+r"(d[19]),"+r"(d[20]),"+r"(d[21]),"+r"(d[22]),"+r"(d[23]),
     "+r"(d[24]),"+r"(d[25]),"+r"(d[26]),"+r"(d[27]),"+r"(d[28]),"+r"(d[29]),"+r"(d[30]),"+r"(d[31]) :: "memory");
 }
+// Ends a tile of rows: an overflow in any of its panels asks for the retry, padded rows never do.
+__device__ __forceinline__ void reportRows16H(const PlaneParams& p, const uint32_t (&pk)[2], int row0) {
+  const int wt = threadIdx.x & 127, q = row0 + 16 * (wt >> 5) + ((wt & 31) >> 2);
+  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
+  tr90::reportWidePeak(pk, liveRow(q), liveRow(q + 8), p.pvOvf);
+}
 template <int C>
 __device__ __forceinline__ void store16H(const PlaneParams& p, const uint32_t (&acc)[32], float m0, float m1,
-                                         int row0, int t, int wg, uint32_t out) {
+                                         int row0, int t, int wg, uint32_t out, uint32_t (&pk)[2]) {
   using namespace tr90;
   constexpr int NAB = C / 32;
   const int wt = threadIdx.x & 127, warp = wt >> 5, lane = wt & 31;
-  const int q = row0 + 16 * warp + (lane >> 2);
-  auto liveRow = [&](int r) { return r < (long long)p.n * p.np && r % p.np < p.n; };
   // A/B use the whole fragment. At 320 and 448 the last T2 panel has just 64 live columns.
-  if (C % 128 == 64 && t == NAB + C / 128)
-    reportWideHacc<16>(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
-  else
-    reportWideHacc(acc, liveRow(q), liveRow(q + 8), p.pvOvf);
+  // (the rows' last panel written, the caller reports: reportRows16H)
+  if (C % 128 == 64 && t == NAB + C / 128) wideHaccPeak<16>(acc, pk);
+  else wideHaccPeak(acc, pk);
   if (t < NAB) {
     const uint32_t base = out + (2 * wg + (t & 1)) * 8192;
     if (wt == 0) asm volatile("cp.async.bulk.wait_group.read 1;\n" ::: "memory");
@@ -659,6 +665,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
       return i < p.n && j < p.n ? (p.mask ? __ldg(p.mask + (p.T ? ((size_t)j * p.n + i) : ((size_t)i * p.n + j))) : 1.f) : 0.f;
     };
     float m0 = maskAt(row0 + warp * 16 + (lane >> 2)), m1 = maskAt(row0 + warp * 16 + (lane >> 2) + 8);
+    uint32_t peak[2] = {0u, 0u};   // (the largest half sums of these rows, over all panels)
     uint32_t a[K16][4];
     const int row = wg * 64 + 16 * warp + (lane & 15);
     if constexpr (!SPLIT_K) {
@@ -696,7 +703,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           barSync(1 + wg);
           if (lane == 0) barArrive(empty + s);
-          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT, peak);
         } else {
           float acc[64];
 #pragma unroll
@@ -800,7 +807,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
           for (int k = 0; k < K1; ++k) { fenceR4(a[K0 + k]); }
           barSync(1 + wg);
           if (lane == 0) barArrive(empty + s1);
-          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT);
+          store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + 2 * SLOT, peak);
         } else {
           float acc[64];
           barWait(full + s0, (idx0 >> 1) & 1);
@@ -832,6 +839,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16K(const __grid_constant__ Pla
         }
       }
     }
+    if constexpr (HACC) { if (row0 < (int)p.pp) reportRows16H(p, peak, row0); }
   }
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
 #endif
@@ -865,6 +873,9 @@ __device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) 
 
 #ifndef LF_TINW16_PRELD
 #define LF_TINW16_PRELD 1
+#endif
+#ifndef LF_TINW16_PP448
+#define LF_TINW16_PP448 1
 #endif
 template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
@@ -1088,6 +1099,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
     };
     const float m0 = maskAt(row0 + warp * 16 + (lane >> 2));
     const float m1 = maskAt(row0 + warp * 16 + (lane >> 2) + 8);
+    uint32_t peak[2] = {0u, 0u};   // (the largest half sums of these rows, over all panels)
     uint32_t a[K16][4];
     const int row = wg * 64 + 16 * warp + (lane & 15);
     if constexpr (!SPLIT_K) {
@@ -1124,7 +1136,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           arriveEmpty(s);
           if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
-          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT), peak);
         } else {
           float acc[64];
 #pragma unroll
@@ -1170,8 +1182,8 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         const int t = tt < LIVE ? tt : tt + p.idle;
         const int idx0 = seq + 2 + 2 * tt, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
-#if LF_TINW90_F16_C512
-        if constexpr (C == 512 && HACC) {
+#if LF_TINW90_F16_C512 || LF_TINW16_PP448
+        if constexpr (((LF_TINW90_F16_C512 && C == 512) || (LF_TINW16_PP448 && C == 448)) && HACC) {
           uint32_t accH[32];
           if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
           barWait(full + k0s, (idx0 / NSLOT) & 1);
@@ -1194,7 +1206,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
           for (int k = 0; k < K16; ++k) { fenceR4(a[k]); }
           arriveEmpty(k1s);
           if constexpr (ORD) { if (wt == 0) barArrive(order + (1 - wg)); ++ordStep; }
-          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
+          if (row0 < (int)p.pp) store16H<C>(p, accH, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT), peak);
           continue;
         }
 #endif
@@ -1223,6 +1235,7 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         if (row0 < (int)p.pp) store16<C>(p, acc, m0, m1, row0, t, wg, su(smem) + (uint32_t)(NSLOT * SLOT));
       }
     }
+    if constexpr (HACC) { if (row0 < (int)p.pp) reportRows16H(p, peak, row0); }
   }
   if (wt == 0) asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory");
   if constexpr (CL2) {
@@ -1270,12 +1283,13 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
     static const int ppEnv = -1;
     const bool hacc = pvOvf != nullptr;
     static const int cl2Mode = 2;
+    constexpr bool pp448 = (LF_TINW16_PP448 != 0) && (C == 448);
 #if LF_TINW90_F16_C512
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512);
-    const bool useCl2 = (C == 384 || C == 512);
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512 || pp448);
+    const bool useCl2 = (C == 384 || C == 512 || pp448);
 #else
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384));
-    const bool useCl2 = (C == 384);
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || pp448);
+    const bool useCl2 = (C == 384 || pp448);
 #endif
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
@@ -1303,8 +1317,8 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
           if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
           CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
         }
-#if LF_TINW90_F16_C512
-      } else if constexpr (C == 512) {
+#if LF_TINW90_F16_C512 || LF_TINW16_PP448
+      } else if constexpr ((LF_TINW90_F16_C512 && C == 512) || pp448) {
         if (!hacc && cl2Mode >= 1 && cl2OkFn()) {
           const int clTiles = (d.rowTiles + 1) / 2;
           const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
@@ -2451,15 +2465,16 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 // - WGMMA(tt+1) overlapped with both a/b stmatrix.x4.trans + STG.128 AND gate stmatrix.x4 + TMA store (!T) / coalesced STG.128 (T)
 // - Handles arbitrary even or odd p.idle (PACK32) natively on 128-col tiles.
 template <int C, int NW = 3> struct LayW40K {
-  static constexpr int K_FULL = C / 128, KC = K_FULL + 1, NAB = C / 32, NT = NAB + KC;
+  static constexpr bool HAS_TAIL = (C % 128) == 64;
+  static constexpr int K_FULL = C / 128, KC = (C + 127) / 128, NAB = C / 32, NT = NAB + KC;
   static constexpr int NTH = 128 * (NW + 1), SLOT = 128 * C;
   static constexpr int SLAB128 = NW * 8192, SLAB64 = NW * 4096;
-  static constexpr int X = K_FULL * SLAB128 + SLAB64;
+  static constexpr int X = K_FULL * SLAB128 + (HAS_TAIL ? SLAB64 : 0);
   static constexpr int OUT_WG = 8192, OUT = NW * OUT_WG;
   static constexpr int NSL = (C == 320) ? 3 : 2;
   static constexpr int A_O = 0, W_O = X, OUT_O = W_O + NSL * SLOT, BAR_O = OUT_O + OUT, LN_O = BAR_O + 256;
   static constexpr int SMEM = LN_O + 2 * C * 4 + 1024;
-  static_assert((C % 128) == 64 && (X % 1024) == 0 && (SLOT % 1024) == 0 && SMEM <= 232448, "tinw90 LayW40K");
+  static_assert((HAS_TAIL || (LF_W40K_384 && C == 384)) && (X % 1024) == 0 && (SLOT % 1024) == 0 && SMEM <= 232448, "tinw90 LayW40K");
 };
 
 template <int C, int NW = 3>
@@ -2512,14 +2527,14 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31, g = lane >> 2;
   const uint32_t sA_u = su(sA) + (uint32_t)(wg * 8192);
-  const uint32_t sA64_u = su(sA) + (uint32_t)(K_FULL * SLAB128 + wg * 4096);
+  [[maybe_unused]] const uint32_t sA64_u = su(sA) + (uint32_t)(K_FULL * SLAB128 + wg * 4096);
   const uint32_t sW_u = su(sW);
   uint16_t* sOa = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(sO0) + wg * L::OUT_WG);
   const float inv = 1.f / (16.f * scaleOf(p.mxBits));
   const int rowInW = lane >> 3, sub = lane & 7;
   auto bflo = [](uint32_t u) { return __uint_as_float((u & 0xffffu) << 16); };
   auto bfhi = [](uint32_t u) { return __uint_as_float(u & 0xffff0000u); };
-  auto desc64 = [](uint32_t a) -> uint64_t {
+  [[maybe_unused]] auto desc64 = [](uint32_t a) -> uint64_t {
     return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   };
   auto slotAB = [](int w, int v) { return 64 * w + (v ^ (w & 1) ^ ((w & 2) << 1)); };
@@ -2604,8 +2619,10 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
         const uint32_t addr = sA_u + (uint32_t)(sl >> 1) * SLAB128 + (base128 ^ ((uint32_t)(sl & 1) * 64u));
         asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(addr), "r"(packed[sl].x), "r"(packed[sl].y) : "memory");
       }
-      const uint32_t off64 = trow * 64u + (((uint32_t)sub * 8u) ^ (((trow >> 1) & 3u) << 4));
-      asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA64_u + off64), "r"(packed[NSL64 - 1].x), "r"(packed[NSL64 - 1].y) : "memory");
+      if constexpr (L::HAS_TAIL) {
+        const uint32_t off64 = trow * 64u + (((uint32_t)sub * 8u) ^ (((trow >> 1) & 3u) << 4));
+        asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA64_u + off64), "r"(packed[NSL64 - 1].x), "r"(packed[NSL64 - 1].y) : "memory");
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -2622,7 +2639,7 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
         if (ks == 0) slab<true,  0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
         else         slab<false, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
       }
-      {
+      if constexpr (L::HAS_TAIL) {
         const uint64_t da = desc64(sA64_u);
         const uint64_t db = desc64(sW_u + s * (uint32_t)SLOT + (uint32_t)(K_FULL * 16384));
         slab<false, 0, 1>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
@@ -2856,7 +2873,7 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
       using L2 = Lay8_256<C>;
       const int rt128 = (p.rowTiles + 1) / 2;
 #if LF_TINW90_W40K_STM
-      if constexpr (C == 320 || C == 448) {
+      if constexpr (C == 320 || C == 448 || (LF_W40K_384 && C == 384)) {
         if (usePP && t2E8 && p.w40k) {
           using LW = LayW40K<C, 3>;
           static LF_TLS bool aw = false;
@@ -3036,7 +3053,7 @@ inline uint8_t* plane(size_t pp) {
 // scale. Allocate them together so neither path needs the older W8 layout.
 template <int C>
 inline std::pair<uint8_t*, unsigned*> getPackedW40K(const half* wTiles, const std::string& key, bool allowAlloc = true) {
-  static_assert(C == 320 || C == 448);
+  static_assert(C == 320 || C == 448 || (LF_W40K_384 && C == 384));
   constexpr size_t bytes = (size_t)Lay<C>::NT * 128 * C;
   static LF_TLS std::map<std::string, uint8_t*> packed;
   static LF_TLS bool hooked = false;
@@ -3140,7 +3157,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
       const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
 #endif
 #if LF_TINW90_W40K_STM
-      if constexpr (C == 320 || C == 448) {
+      if constexpr (C == 320 || C == 448 || (LF_W40K_384 && C == 384)) {
         if (usePP && t2E8) {
           const auto w = getPackedW40K<C>(wTiles, key);
           p.w40k = w.first;

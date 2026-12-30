@@ -836,8 +836,11 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
     tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (doTri || !fuse);
   bool trI8 = false;
   if constexpr (std::is_same_v<TZ, half>)
-    trI8 = !tr8 && transitionI8_80() && n >= trans_i8_80::PT_MIN_N &&
+    trI8 = (!tr8 || (LF_RFD4P_TRANS8_SM89 && ccOf() == 89)) && transitionI8_80() && n >= trans_i8_80::PT_MIN_N &&
            P == trans_i8_80::PT_P && hidden == trans_i8_80::PT_H;
+#if LF_RFD4P_TRANS8_SM89
+  if (trI8) tr8 = false;
+#endif
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
   const uint8_t triBm = (layerIdx >= 0 && (size_t)layerIdx < d.triInBiasMask.size())
@@ -921,7 +924,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
     }
     return;
   }
-#if LF_RFD4P_I8_TRANS80
+#if LF_RFD4P_I8_TRANS_ANY
   if (trI8) {
     if constexpr (std::is_same_v<TZ, half>) {
       if (transitionI8_80Run(z, st3, trLnW, trLnB, pairMask, rows, P, hidden,
@@ -930,7 +933,9 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
         return;
       }
       if (!norm) {
-        norm = allocNorm();
+        // A declined INT8 launch leaves z intact. Reuse bank A for the exact rows
+        // read by the up projection. Its output uses bank B on the same stream.
+        norm = wsOk ? reinterpret_cast<TP*>(ws->bankA) : allocNorm();
         layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
       }
     }

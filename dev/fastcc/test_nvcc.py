@@ -145,6 +145,13 @@ class FastccNvccTests(unittest.TestCase):
         self.assertEqual(len(calls3), 1)
         self.assertIn("fastcc compiled", log3)
 
+    def test_unused_first_define_does_not_hide_the_rest_of_a_list(self):
+        args = ["-c", str(self.src), "-o", str(self.tmp / "unit.o")]
+        for value, expected in [(7, 1), (9, 1), (9, 0), (None, 1)]:
+            flags = [] if value is None else [f"-DLF_UNUSED=1,LF_USED={value}"]
+            kind, code, _, calls = self._run_wrapper([*flags, *args])
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), flags)
+
     def test_incremental_dependency_flags_pass_through(self):
         # build.sh --incremental passes -MD -MT qb-unit -MF <dep> alongside -c ... -o ...;
         # a cache hit would exit 0 without creating <dep>.
@@ -182,6 +189,9 @@ class FastccNvccTests(unittest.TestCase):
         out = self.tmp / "o.o"
         cases = [
             ["-c", str(self.src), "-o"],  # trailing -o must not raise IndexError
+            ["-I=inc", "-c", str(self.src), "-o", str(out)],
+            ["-Ifirst,second", "-c", str(self.src), "-o", str(out)],
+            ["-I=first,second", "-c", str(self.src), "-o", str(out)],
             ["--include-path=" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--include-path", str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--pre-include=" + str(self.src), "-c", str(self.src), "-o", str(out)],
@@ -192,9 +202,17 @@ class FastccNvccTests(unittest.TestCase):
             ["-Xcompiler", "-I" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["-Xpreprocessor", "-DFOO=1", "-c", str(self.src), "-o", str(out)],
             ["@" + str(self.tmp / "rsp.txt"), "-c", str(self.src), "-o", str(out)],
+            ["-arch=native", "-c", str(self.src), "-o", str(out)],
+            ["-arch", "native", "-c", str(self.src), "-o", str(out)],
+            ["--gpu-architecture=native", "-c", str(self.src), "-o", str(out)],
+            ["--gpu-architecture", "native", "-c", str(self.src), "-o", str(out)],
             ["-E", "-c", str(self.src), "-o", str(out)],
             ["--ptx", "-c", str(self.src), "-o", str(out)],
             ["--save-temps", "-c", str(self.src), "-o", str(out)],
+            ["-time", "timing.csv", "-c", str(self.src), "-o", str(out)],
+            ["--time=-", "-c", str(self.src), "-o", str(out)],
+            ["-fdevice-time-trace=trace", "-c", str(self.src), "-o", str(out)],
+            ["--fdevice-time-trace", "-", "-c", str(self.src), "-o", str(out)],
         ]
         for argv in cases:
             with self.subTest(argv=argv):
@@ -233,6 +251,46 @@ class FastccNvccTests(unittest.TestCase):
             with self.subTest(var=var):
                 k, _, _, _ = self._run_wrapper(["-c", str(self.src), "-o", str(out1)], extra_env={var: "val"})
                 self.assertEqual(k, "passthrough")
+
+    def test_retargeted_include_with_both_candidates_still_present(self):
+        self.src.write_text('#include <config.h>\nint x = VALUE;\n')
+        for name, value in [("first", 3), ("second", 7)]:
+            (self.tree / name).mkdir()
+            (self.tree / name / "config.h").write_text(f"#define VALUE {value}\n")
+        args = ["-Iselected", "-Ifirst", "-Isecond", "-c", str(self.src), "-o", "unit.o"]
+        link = self.tree / "selected"
+        for target, expected in [("first", 1), ("second", 1), ("second", 0), ("first", 0)]:
+            link.unlink(missing_ok=True)
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), target)
+
+    def test_parent_after_directory_symlink(self):
+        src = self.src.parent
+        (src / "actual" / "child").mkdir(parents=True)
+        try:
+            (src / "linked").symlink_to("actual/child", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        self.src.write_text('#include "linked/../defs.h"\nint x = VALUE;\n')
+        real = src / "actual" / "defs.h"
+        decoy = src / "defs.h"
+        decoy.write_text("#define VALUE 0\n")
+        args = ["-c", str(self.src), "-o", "unit.o"]
+        for path, value, expected in [(real, 3, 1), (real, 7, 1), (decoy, 9, 0)]:
+            path.write_text(f"#define VALUE {value}\n")
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected))
+
+        # The translation unit itself can be reached through the same path.
+        args[1] = str(src / "linked" / ".." / "unit.cu")
+        for value, expected in [(3, 1), (7, 1), (7, 0)]:
+            (src / "actual" / "unit.cu").write_text(f"int x = {value};\n")
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected))
 
     def test_symlinked_header_tracks_sibling_beside_symlink(self):
         # GCC/nvcc resolves `#include "leaf.h"` inside `left/link.h -> ../right/start.h`
@@ -345,6 +403,16 @@ class FastccNvccTests(unittest.TestCase):
             argv = ["-c", str(self.src), flag] + ([str(sysinc)] if flag == "--system-include" else []) + ["-o", str(out)]
             kind, _, _, _ = self._run_wrapper(argv)
             self.assertEqual(kind, "passthrough", f"{flag} must bypass cache")
+
+    def test_first_include_after_utf8_bom(self):
+        self.src.write_text('#include "front.h"\nint x = VALUE;\n', encoding="utf-8")
+        self.src.with_name("front.h").write_text('#include "defs.h"\n', encoding="utf-8-sig")
+        defs = self.src.with_name("defs.h")
+        args = ["-c", str(self.src), "-o", str(self.tmp / "unit.o")]
+        for value, expected in [(3, "compiled"), (7, "compiled"), (7, "reused")]:
+            defs.write_text(f"#define VALUE {value}\n", encoding="utf-8")
+            _, _, log, _ = self._run_wrapper(args)
+            self.assertIn("fastcc " + expected, log)
 
     def test_block_comment_and_digraph_include_bypass_cache(self):
         hdr = self.src.parent / "hidden.h"

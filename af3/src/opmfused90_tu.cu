@@ -1441,6 +1441,46 @@ static void mkMap2d(CUtensorMap* m, const void* ptr, uint64_t d0, uint64_t d1, u
   if (r != CUDA_SUCCESS) { fprintf(stderr, "opmFused90 mkMap2d failed (%d)\n", (int)r); exit(1); }
 }
 
+static inline int currentDevId() {
+  int dev = 0;
+  cudaError_t e = cudaGetDevice(&dev);
+  if (e != cudaSuccess) {
+    fprintf(stderr, "opmFused90: cudaGetDevice failed: %s\n", cudaGetErrorString(e));
+    exit(1);
+  }
+  return dev;
+}
+
+static inline int currentDevSms(int dev) {
+  static thread_local int cachedDev = -1;
+  static thread_local int cachedSms = 0;
+  if (dev != cachedDev) {
+    int s = 0;
+    cudaError_t e = cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev);
+    if (e != cudaSuccess || s <= 0) {
+      fprintf(stderr, "opmFused90: cudaDeviceGetAttribute(MultiProcessorCount) failed: %s\n", cudaGetErrorString(e));
+      exit(1);
+    }
+    cachedDev = dev;
+    cachedSms = s;
+  }
+  return cachedSms;
+}
+
+template <class K>
+static inline void setCarveoutAdvisory(K kernel) {
+  const auto e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                      cudaSharedmemCarveoutMaxShared);
+  if (e == cudaSuccess) return;
+  // Unsupported hints are optional. Do not consume an unrelated launch error.
+  if (e == cudaErrorNotSupported || e == cudaErrorInvalidValue) {
+    (void)cudaGetLastError();
+    return;
+  }
+  fprintf(stderr, "opmFused90: setting the shared memory carveout failed: %s\n", cudaGetErrorString(e));
+  exit(1);
+}
+
 void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
               const half* wl, const half* wr, const float* mask,
               half* Lt16, half* Rt16, int S, int Sp, int n, int Cm,
@@ -1448,14 +1488,17 @@ void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float*
               cudaStream_t stream, bool usePdl,
               int nPad, float scaleL, float scaleR,
               const float* bL, const float* bR) {
-  static const bool init = [] {
-    cudaFuncSetAttribute(inK16Tiled<64, false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK16Tiled<64, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK16Tiled<128, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<128, true, false>);
-    cudaFuncSetAttribute(inK16Tiled<192, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<192, true, false>);
-    return true;
-  }();
-  (void)init;
+  static thread_local int initDev = -1;
+  const int dev = currentDevId();
+  if (initDev != dev) {
+    setCarveoutAdvisory(inK16Tiled<64, false, true>);
+    setCarveoutAdvisory(inK16Tiled<64, false, false>);
+    bool ok = false;
+    lf_tu::setSmemOnce(inK16Tiled<128, true, false>, ok, SMEM_IN16<128, true, false>, "inK16Tiled<128,true,false>");
+    ok = false;
+    lf_tu::setSmemOnce(inK16Tiled<192, true, false>, ok, SMEM_IN16<192, true, false>, "inK16Tiled<192,true,false>");
+    initDev = dev;
+  }
   const int np = nPad > 0 ? nPad : ((n + 15) & ~15);
   const dim3 grid((unsigned)(np / 8), (unsigned)(Sp / 64));
   if (lnAtt && !lnIn && Cm == 64) {
@@ -1481,13 +1524,16 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
                  int n, int Sp, float down, float up, bool after,
                  cudaStream_t stream, bool usePdl,
                  bool use3Wg, unsigned* pvOvf, float* keep) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
+  const int dev = currentDevId();
+  const int sms = currentDevSms(dev);
   if (use3Wg) {
-    static thread_local bool ready3 = false;
-    if (!ready3) {
-      cudaFuncSetAttribute(opm16Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
-      cudaFuncSetAttribute(opm16Fused3WgKeepK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
-      ready3 = true;
+    static thread_local int ready3Dev = -1;
+    if (ready3Dev != dev) {
+      bool ok = false;
+      lf_tu::setSmemOnce(opm16Fused3WgK, ok, SMEM_FUSED3, "opm16Fused3WgK");
+      ok = false;
+      lf_tu::setSmemOnce(opm16Fused3WgKeepK, ok, SMEM_FUSED3, "opm16Fused3WgKeepK");
+      ready3Dev = dev;
     }
     const int np24 = ((n + 23) / 24) * 24;
     OpmFusedP p{};
@@ -1508,11 +1554,13 @@ void tu_runFused(const half* Lt16, const half* Rt16, const half* wKMajor,
     }
     return;
   }
-  static thread_local bool ready = false;
-  if (!ready) {
-    cudaFuncSetAttribute(opm16FusedK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    cudaFuncSetAttribute(opm16FusedKeepK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    ready = true;
+  static thread_local int readyDev = -1;
+  if (readyDev != dev) {
+    bool ok = false;
+    lf_tu::setSmemOnce(opm16FusedK<false>, ok, SMEM_FUSED, "opm16FusedK<false>");
+    ok = false;
+    lf_tu::setSmemOnce(opm16FusedKeepK<false>, ok, SMEM_FUSED, "opm16FusedKeepK<false>");
+    readyDev = dev;
   }
   const int np16 = (n + 15) & ~15;
   OpmFusedP p{};
@@ -1539,14 +1587,17 @@ void tu_runIn8(const float* msa, const half* lnIn, const float* lnS, const float
                half* lnAtt, const float* lnS1, const float* lnO1,
                cudaStream_t stream, bool usePdl, int nPad,
                const float* bL, const float* bR) {
-  static const bool init = [] {
-    cudaFuncSetAttribute(inK16Tiled<64, false, true, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK16Tiled<64, false, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    cudaFuncSetAttribute(inK16Tiled<128, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<128, true, false>);
-    cudaFuncSetAttribute(inK16Tiled<192, true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_IN16<192, true, false>);
-    return true;
-  }();
-  (void)init;
+  static thread_local int initDev = -1;
+  const int dev = currentDevId();
+  if (initDev != dev) {
+    setCarveoutAdvisory(inK16Tiled<64, false, true, true>);
+    setCarveoutAdvisory(inK16Tiled<64, false, false, true>);
+    bool ok = false;
+    lf_tu::setSmemOnce(inK16Tiled<128, true, false, true>, ok, SMEM_IN16<128, true, false>, "inK16Tiled<128,true,false,true>");
+    ok = false;
+    lf_tu::setSmemOnce(inK16Tiled<192, true, false, true>, ok, SMEM_IN16<192, true, false>, "inK16Tiled<192,true,false,true>");
+    initDev = dev;
+  }
   const int np = nPad > 0 ? nPad : ((n + 15) & ~15);
   const dim3 grid((unsigned)(np / 8), (unsigned)(Sp / 64));
   if (lnAtt && !lnIn && Cm == 64) {
@@ -1571,12 +1622,15 @@ void tu_runFused8(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
                   const float* bias, const float* norm, float* pair,
                   int n, int Sp, float down, float up, bool after,
                   cudaStream_t stream, bool usePdl, float* keep) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
-  static thread_local bool ready8 = false;
-  if (!ready8) {
-    cudaFuncSetAttribute(opm16FusedK<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    cudaFuncSetAttribute(opm16FusedKeepK<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    ready8 = true;
+  const int dev = currentDevId();
+  const int sms = currentDevSms(dev);
+  static thread_local int ready8Dev = -1;
+  if (ready8Dev != dev) {
+    bool ok = false;
+    lf_tu::setSmemOnce(opm16FusedK<true, false>, ok, SMEM_FUSED, "opm16FusedK<true,false>");
+    ok = false;
+    lf_tu::setSmemOnce(opm16FusedKeepK<true, false>, ok, SMEM_FUSED, "opm16FusedKeepK<true,false>");
+    ready8Dev = dev;
   }
   const int np16 = (n + 15) & ~15;
   OpmFusedP p{};
@@ -1602,14 +1656,17 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
                     int n, int Sp, float down, float up, bool after,
                     cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep,
                     bool use3Wg) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
+  const int dev = currentDevId();
+  const int sms = currentDevSms(dev);
 #if LF_OPM8_3WG
   if (use3Wg && n >= 192 && Sp > 1024) {
-    static thread_local bool ready8_3 = false;
-    if (!ready8_3) {
-      cudaFuncSetAttribute(opm8Fused3WgK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
-      cudaFuncSetAttribute(opm8Fused3WgKeepK, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED3);
-      ready8_3 = true;
+    static thread_local int ready8_3Dev = -1;
+    if (ready8_3Dev != dev) {
+      bool ok = false;
+      lf_tu::setSmemOnce(opm8Fused3WgK, ok, SMEM_FUSED3, "opm8Fused3WgK");
+      ok = false;
+      lf_tu::setSmemOnce(opm8Fused3WgKeepK, ok, SMEM_FUSED3, "opm8Fused3WgKeepK");
+      ready8_3Dev = dev;
     }
     const int np24 = ((n + 23) / 24) * 24;
     OpmFusedP p{};
@@ -1631,11 +1688,13 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
     return;
   }
 #endif
-  static thread_local bool ready8p8 = false;
-  if (!ready8p8) {
-    cudaFuncSetAttribute(opm16FusedK<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    cudaFuncSetAttribute(opm16FusedKeepK<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_FUSED);
-    ready8p8 = true;
+  static thread_local int ready8p8Dev = -1;
+  if (ready8p8Dev != dev) {
+    bool ok = false;
+    lf_tu::setSmemOnce(opm16FusedK<true, true>, ok, SMEM_FUSED, "opm16FusedK<true,true>");
+    ok = false;
+    lf_tu::setSmemOnce(opm16FusedKeepK<true, true>, ok, SMEM_FUSED, "opm16FusedKeepK<true,true>");
+    ready8p8Dev = dev;
   }
   const int np16 = (n + 15) & ~15;
   OpmFusedP p{};

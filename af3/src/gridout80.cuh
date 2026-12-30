@@ -95,7 +95,7 @@ __device__ __forceinline__ void go80_cpWait() {
 __device__ __forceinline__ void go80_ldsm4(uint32_t (&r)[4], uint32_t a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   (void)r; (void)a; __trap();
 #endif
@@ -1033,7 +1033,7 @@ inline bool tryRun(const std::string& pre, const void* O, const float* outBias, 
     return wideRun<O_IS_HALF>(LAYOUT, pre, O, outBias, pairRaw, Wd, C, n, r0, chunkRows, prs);
 #endif
 #if LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
-  const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && !lfmath::allowApprox())
+  const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && lfmath::allowApprox())
                                      : (LF_GRIDOUT80_I8 && int8Asked());
   if (!eligibleAmpereCard() || !modeOk || !PAIR16) return false;
   if (!supportedWd(Wd) || C < LF_GRIDOUT80_MIN_C || C <= 0 || (C & 63) != 0) return false;

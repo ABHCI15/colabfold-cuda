@@ -357,6 +357,9 @@ __global__ void msaWeights8K(const float* __restrict__ flat, const float* __rest
 #ifndef LF_MPWA_V_STM
 #define LF_MPWA_V_STM 1
 #endif
+#ifndef LF_MPWA90_PHASE_REG
+#define LF_MPWA90_PHASE_REG 1
+#endif
 
 #if LF_MPWA90 && LF_MPWA_V_STM
 // Four transposed 8x8 fragments. Lanes 8*i..8*i+7 supply the addresses
@@ -699,7 +702,11 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
   __syncthreads();
   mbar_wait(barV, 0);
 
+#if LF_MPWA90_PHASE_REG
+  uint32_t aPhaseMask = 0u;
+#else
   uint32_t aPhase[2] = {0, 0};
+#endif
   int aSlot = 0;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK);
   const uint32_t sB_u = smem_u32(sB);
@@ -712,8 +719,13 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
     float acc[64];
     {
       int cur = aSlot & 1;
+#if LF_MPWA90_PHASE_REG
+      mbar_wait(bars + cur, (aPhaseMask >> cur) & 1u);
+      aPhaseMask ^= (1u << cur);
+#else
       mbar_wait(bars + cur, aPhase[cur]);
       aPhase[cur] ^= 1;
+#endif
       if (tid == 0) {
         int nxt = cur ^ 1;
         if (chunks > 1) {
@@ -738,8 +750,13 @@ pwa90ResV_K(const __grid_constant__ PwaParams p, int chunks) {
       wgmma_wait0();
       __syncthreads();
       int cur = aSlot & 1;
+#if LF_MPWA90_PHASE_REG
+      mbar_wait(bars + cur, (aPhaseMask >> cur) & 1u);
+      aPhaseMask ^= (1u << cur);
+#else
       mbar_wait(bars + cur, aPhase[cur]);
       aPhase[cur] ^= 1;
+#endif
       if (tid == 0) {
         int nxt = cur ^ 1;
         if (ch + 1 < chunks) {
@@ -833,13 +850,21 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
   }
   __syncthreads();
 
+#if LF_MPWA90_PHASE_REG
+  uint32_t phaseMask = 0u;
+#else
   uint32_t phase[2] = {0, 0};
+#endif
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK);
   const uint32_t sB_u = smem_u32(sB);
   float acc[64];
 
   {
+#if LF_MPWA90_PHASE_REG
+    mbar_wait(bars + 0, phaseMask & 1u); phaseMask ^= 1u;
+#else
     mbar_wait(bars + 0, phase[0]); phase[0] ^= 1;
+#endif
     if (tid == 0 && chunks > 1) {
       mbar_expect(bars + 1, SBYTES);
       tma_load_2d(sA + ABYTES, &p.tmW, bars + 1, BK, wRowBase);
@@ -856,7 +881,11 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks) {
     wgmma_wait0();
     __syncthreads();
     int cur = ch & 1, nxt = cur ^ 1;
+#if LF_MPWA90_PHASE_REG
+    mbar_wait(bars + cur, (phaseMask >> cur) & 1u); phaseMask ^= (1u << cur);
+#else
     mbar_wait(bars + cur, phase[cur]); phase[cur] ^= 1;
+#endif
     if (tid == 0 && ch + 1 < chunks) {
       mbar_expect(bars + nxt, SBYTES);
       tma_load_2d(sA + nxt * ABYTES, &p.tmW, bars + nxt, (ch + 1) * BK, wRowBase);
@@ -1787,7 +1816,11 @@ pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks) {
   __syncthreads();
   mbar_wait(barV, 0);
 
+#if LF_MPWA90_PHASE_REG
+  uint32_t aPhaseMask = 0u;
+#else
   uint32_t aPhase[2] = {0, 0};
+#endif
   int aSlot = 0;
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
@@ -1800,8 +1833,13 @@ pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks) {
     float acc[64];
     {
       const int cur = aSlot & 1;
+#if LF_MPWA90_PHASE_REG
+      mbar_wait(bars + cur, (aPhaseMask >> cur) & 1u);
+      aPhaseMask ^= (1u << cur);
+#else
       mbar_wait(bars + cur, aPhase[cur]);
       aPhase[cur] ^= 1;
+#endif
       if (tid == 0) {
         const int nxt = cur ^ 1;
         if (chunks > 1) {
@@ -1826,8 +1864,13 @@ pwa90ResV16_K(const __grid_constant__ PwaParams16 p, int chunks) {
       wgmma_wait0();
       __syncthreads();
       const int cur = aSlot & 1;
+#if LF_MPWA90_PHASE_REG
+      mbar_wait(bars + cur, (aPhaseMask >> cur) & 1u);
+      aPhaseMask ^= (1u << cur);
+#else
       mbar_wait(bars + cur, aPhase[cur]);
       aPhase[cur] ^= 1;
+#endif
       if (tid == 0) {
         const int nxt = cur ^ 1;
         if (ch + 1 < chunks) {
@@ -1926,13 +1969,21 @@ pwa90Stream16K(const __grid_constant__ PwaParams16 p, int chunks) {
   }
   __syncthreads();
 
+#if LF_MPWA90_PHASE_REG
+  uint32_t phaseMask = 0u;
+#else
   uint32_t phase[2] = {0, 0};
+#endif
   const uint32_t sA_u = smem_u32(sA) + (uint32_t)(wg * 64 * BK * 2);
   const uint32_t sB_u = smem_u32(sB);
   float acc[64];
 
   {
+#if LF_MPWA90_PHASE_REG
+    mbar_wait(bars + 0, phaseMask & 1u); phaseMask ^= 1u;
+#else
     mbar_wait(bars + 0, phase[0]); phase[0] ^= 1;
+#endif
     if (tid == 0 && chunks > 1) {
       mbar_expect(bars + 1, SBYTES);
       tma_load_2d(sA + ABYTES, &p.tmW, bars + 1, BK, wRowBase);
@@ -1949,7 +2000,11 @@ pwa90Stream16K(const __grid_constant__ PwaParams16 p, int chunks) {
     wgmma_wait0();
     __syncthreads();
     const int cur = ch & 1, nxt = cur ^ 1;
+#if LF_MPWA90_PHASE_REG
+    mbar_wait(bars + cur, (phaseMask >> cur) & 1u); phaseMask ^= (1u << cur);
+#else
     mbar_wait(bars + cur, phase[cur]); phase[cur] ^= 1;
+#endif
     if (tid == 0 && ch + 1 < chunks) {
       mbar_expect(bars + nxt, SBYTES);
       tma_load_2d(sA + nxt * ABYTES, &p.tmW, bars + nxt, (ch + 1) * BK, wRowBase);

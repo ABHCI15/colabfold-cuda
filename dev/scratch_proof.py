@@ -205,7 +205,7 @@ def _read_text(path):
         return f.read()
 
 
-def served_run(mode, run, model, order, tag, startup_timeout=300):
+def served_run(mode, run, model, order, tag, startup_timeout=300, job_timeout=1800):
     """One resident server (the gate's served arm's flags) folding `order` [(name, inputs)] back to back: their PDBs."""
     if split is None or stop_server is None:
         _load_port(PORT)
@@ -241,9 +241,12 @@ def served_run(mode, run, model, order, tag, startup_timeout=300):
                 f.write("\n".join([os.path.join(root, name), f"--out={out}",
                                    *[x for x in fold if not x.startswith(dropped)]]) + "\n")
             os.rename(job + ".tmp", job + ".job")
+            deadline = time.monotonic() + job_timeout
             while not os.path.exists(job + ".done"):
                 if proc.poll() is not None:
                     return None, f"server died at {name} (#{k + 1}): " + _read_text(log.name)[-400:]
+                if time.monotonic() >= deadline:
+                    return None, f"{name} (#{k + 1}): job timeout after {job_timeout}s"
                 time.sleep(0.01)
             raw_code = _read_text(job + ".done").strip()
             try:

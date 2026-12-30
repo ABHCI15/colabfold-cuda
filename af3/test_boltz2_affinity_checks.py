@@ -318,6 +318,177 @@ class Boltz2AffinityCropCheckTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("off", out)
 
+    def test_atoms_missing_center_atom_cannot_self_validate(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [1.0, 2.0, 3.0],
+             "atom_idx": 0, "atom_num": 1, "res_name": "ALA"},
+        ]
+        # Boltz's token only has N, while native's live slot asks for CA.
+        atoms = [{"name": "N", "coords": [0.0, 0.0, 0.0]}]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                self._write_full(target, T=1)
+            else:
+                self._write_crop(target, [1], [1], [0])
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc, atoms=atoms, extra_args=("--atoms",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 of our live slots", out)
+        self.assertIn("off", out)
+
+    def test_atoms_missing_non_center_atom_rejected(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [1.0, 2.0, 3.0],
+             "atom_idx": 0, "atom_num": 1, "res_name": "ALA"},
+        ]
+        atoms = [{"name": "CA", "coords": [1.0, 2.0, 3.0]}]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                ref_mask = np.array([[1.0, 1.0]], dtype=np.float32)
+                chars = np.zeros((1, 2, 4), dtype=np.int32)
+                chars[0, 0] = encode_atom_name("CA")
+                chars[0, 1] = encode_atom_name("CB")
+                write_native_bin(
+                    target,
+                    {"batch.tokens": 1, "batch.dense": 2},
+                    {
+                        "batch.refMask": ("t", ref_mask),
+                        "batch.refAtomNameChars": ("i", chars),
+                        "batch.isLigand": ("i", np.array([0], dtype=np.int32)),
+                        "batch.isDna": ("i", np.array([0], dtype=np.int32)),
+                        "batch.isRna": ("i", np.array([0], dtype=np.int32)),
+                    },
+                )
+            else:
+                self._write_crop(target, [1], [1], [0])
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc, atoms=atoms, extra_args=("--atoms",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 of our live slots", out)
+
+    def test_atoms_valid_match_passes(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [1.0, 2.0, 3.0],
+             "atom_idx": 0, "atom_num": 1, "res_name": "ALA"},
+        ]
+        atoms = [{"name": "CA", "coords": [1.0, 2.0, 3.0]}]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                self._write_full(target, T=1)
+            else:
+                self._write_crop(target, [1], [1], [0])
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc, atoms=atoms, extra_args=("--atoms",))
+        self.assertEqual(code, 0, out)
+        self.assertIn("identical", out)
+
+    def test_permuted_token_order_rejected(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [0.0, 0.0, 0.0]},
+            {"asym_id": 0, "res_idx": 1, "mol_type": 0, "center_coords": [1.0, 0.0, 0.0]},
+        ]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                self._write_full(target, T=2)
+            else:
+                self._write_crop(target, [1, 1], [2, 1], [0, 0])
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc)
+        self.assertEqual(code, 1, out)
+        self.assertIn("DIFFER:", out)
+        self.assertIn("order", out)
+
+    def test_mismatched_crop_array_lengths_rejected(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [0.0, 0.0, 0.0]},
+            {"asym_id": 1, "res_idx": 0, "mol_type": 3, "center_coords": [1.0, 0.0, 0.0]},
+        ]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                self._write_full(target, T=2)
+            else:
+                write_native_bin(
+                    target,
+                    {"batch.tokens": 2, "batch.dense": 2},
+                    {
+                        "batch.asymId": ("i", np.array([1, 2, 3], dtype=np.int32)),
+                        "batch.residueIndex": ("i", np.array([1, 1], dtype=np.int32)),
+                        "batch.isLigand": ("i", np.array([0, 1], dtype=np.int32)),
+                    },
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc)
+        self.assertEqual(code, 1, out)
+        self.assertIn("DIFFER:", out)
+
+    def test_non_binary_or_nan_is_ligand_rejected(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [0.0, 0.0, 0.0]},
+            {"asym_id": 1, "res_idx": 0, "mol_type": 3, "center_coords": [1.0, 0.0, 0.0]},
+            {"asym_id": 1, "res_idx": 0, "mol_type": 3, "center_coords": [2.0, 0.0, 0.0]},
+        ]
+        for label, kind, lig_vals in (
+            ("value-2-sum-spoof", "i", np.array([0, 2], dtype=np.int32)),
+            ("negative", "i", np.array([0, -1, 1], dtype=np.int32)),
+            ("nan-float", "t", np.array([0.0, np.nan, 1.0], dtype=np.float32)),
+        ):
+            with self.subTest(case=label):
+                n = len(lig_vals)
+
+                def fake_subproc(cmd, _kind=kind, _lig=lig_vals, _n=n, **kwargs):
+                    target = Path(cmd[1])
+                    if target.name == "full":
+                        self._write_full(target, T=3)
+                    else:
+                        write_native_bin(
+                            target,
+                            {"batch.tokens": _n, "batch.dense": 2},
+                            {
+                                "batch.asymId": ("i", np.array([1, 2, 2][:_n], dtype=np.int32)),
+                                "batch.residueIndex": ("i", np.array([1, 1, 1][:_n], dtype=np.int32)),
+                                "batch.isLigand": (_kind, _lig),
+                            },
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+                code, out = self._run_crop_script(toks, toks, fake_subproc)
+                self.assertEqual(code, 1, out)
+                self.assertIn("DIFFER:", out)
+
+    def test_wrong_ligand_token_identity_rejected(self):
+        toks = [
+            {"asym_id": 0, "res_idx": 0, "mol_type": 0, "center_coords": [0.0, 0.0, 0.0]},
+            {"asym_id": 1, "res_idx": 0, "mol_type": 3, "center_coords": [1.0, 0.0, 0.0]},
+        ]
+
+        def fake_subproc(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target.name == "full":
+                self._write_full(target, T=2)
+            else:
+                # Same ligand count (1), but wrong chain asymId=3 instead of 2.
+                self._write_crop(target, [1, 3], [1, 1], [0, 1])
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        code, out = self._run_crop_script(toks, toks, fake_subproc)
+        self.assertEqual(code, 1, out)
+        self.assertIn("DIFFER:", out)
+
 
 if __name__ == "__main__":
     unittest.main()

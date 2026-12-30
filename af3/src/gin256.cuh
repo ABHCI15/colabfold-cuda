@@ -1196,8 +1196,8 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
                       float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f) {
   if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f, q8s);
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
-  static std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
+  static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
   (void)hook;
   const bool k8q8 = qScaleLog2e > 0.f;
   auto& w8 = packed8[k8q8][Wq];
@@ -1232,15 +1232,18 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
     const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n, W = (size_t)heads * 64;
     if (!k8q8 || p.nblk != 8 || heads != 4 || q0 || rows != N * N || wRows != rows) { fprintf(stderr, "gin256: packed keys and values asked for a part of the pair\n"); lfExit(1); }
     p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * T_BM;
-    p.invV = p.inv * 0.0625f;
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0
+#endif
+    p.invV = p.inv * ((LF_FLASH64_V8T_LONG && n > 2047) ? 0.03125f : 0.0625f);
     p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * W), N, N}, {(uint64_t)(2 * W), N * 2 * W}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_vt = map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {256, 8, (uint64_t)((N + 1) / 2) * KT * heads}, {1024, 16384}, {128, 8, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
-    static bool attrP = false;
+    static LF_TLS bool attrP = false;
     if (!attrP) { smemAttrNamed((gin256K<8, true, true>), (size_t)Q_SMEM, "tri90::gin256K<8,1,PACK>"); attrP = true; }
     gin256K<8, true, true><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
     return true;
   }
-  static bool attr4 = false, attr8 = false, attr4q = false, attr8q = false;
+  static LF_TLS bool attr4 = false, attr8 = false, attr4q = false, attr8q = false;
   if (p.nblk == 4) {
     if (k8q8) {
       if (!attr4q) { smemAttrNamed((gin256K<4, true>), (size_t)Q_SMEM, "tri90::gin256K<4,1>"); attr4q = true; }

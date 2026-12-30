@@ -306,6 +306,13 @@ static inline bool cellScanHit(float ax, float ay, float az, int chA,
 inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::vector<int>& centre, const std::vector<char>& exists,
                                  const int* uid, const std::vector<double>& xt, const std::vector<double>& gm) {
   if (n <= 0) return {};
+  if (dense < 0) throw std::invalid_argument("pxcrop::tokens: negative dense slot count");
+  if (!asym || !uid) throw std::invalid_argument("pxcrop::tokens: null asym or uid pointer");
+  if (centre.size() < (size_t)n) throw std::invalid_argument("pxcrop::tokens: centre shorter than n");
+  if (dense > 0) {
+    if ((size_t)n > SIZE_MAX / (size_t)dense) throw std::invalid_argument("pxcrop::tokens: n * dense overflows size_t");
+    if (exists.size() < (size_t)n * (size_t)dense) throw std::invalid_argument("pxcrop::tokens: exists shorter than n * dense");
+  }
   std::vector<Token> out((size_t)n);
   detail::FlatIntMap chainOf;
   chainOf.init(64);
@@ -337,26 +344,31 @@ inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::v
     }
 
     Token k{ch, {0.f, 0.f, 0.f}, false, -1, 0};
-    const int c = centre[t];
+    const int c = centre[(size_t)t];
     if (c >= 0) {
+      if ((size_t)c >= gm.size() || (size_t)c >= xt.size() / 3) {
+        throw std::out_of_range("pxcrop::tokens: centre atom index out of range");
+      }
       const size_t c3 = (size_t)c * 3;
       k.c[0] = (float)xt[c3 + 0];
       k.c[1] = (float)xt[c3 + 1];
       k.c[2] = (float)xt[c3 + 2];
-      k.resolved = gm[c] > 0;
-      k.uid = uid[c];
+      k.resolved = gm[(size_t)c] > 0;
+      k.uid = uid[(size_t)c];
     }
-    const size_t base = (size_t)t * (size_t)dense;
-    const char* __restrict__ ex = exists.data() + base;
-    if (k.uid >= 0) {
-      int atoms = 0;
-      for (int s = 0; s < dense; ++s) atoms += (ex[s] != 0);
-      k.atoms = atoms;
-    } else {
-      for (int s = 0; s < dense; ++s) {
-        if (ex[s]) {
-          ++k.atoms;
-          if (k.uid < 0) k.uid = uid[base + (size_t)s];
+    if (dense > 0) {
+      const size_t base = (size_t)t * (size_t)dense;
+      const char* __restrict__ ex = exists.data() + base;
+      if (k.uid >= 0) {
+        int atoms = 0;
+        for (int s = 0; s < dense; ++s) atoms += (ex[s] != 0);
+        k.atoms = atoms;
+      } else {
+        for (int s = 0; s < dense; ++s) {
+          if (ex[s]) {
+            ++k.atoms;
+            if (k.uid < 0) k.uid = uid[base + (size_t)s];
+          }
         }
       }
     }

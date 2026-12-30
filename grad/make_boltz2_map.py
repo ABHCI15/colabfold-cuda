@@ -38,14 +38,121 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import pickle
 import re
+import shutil
 import sys
+import tempfile
 import types
 
 import numpy as np
 
 BUFFERS = {"confidence_module.boundaries"}
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+
+
+def check_int32_range(arr, label):
+    """Validate integer values fit signed int32 and return a C-order little-endian <i4 array."""
+    a = np.asarray(arr)
+    if a.dtype.kind not in "biu":
+        raise ValueError(f"{label}: expected integer array, got {a.dtype}")
+    if a.size:
+        if a.dtype.kind == "u":
+            bad = a > INT32_MAX
+        elif a.dtype.kind == "i":
+            bad = (a < INT32_MIN) | (a > INT32_MAX)
+        else:
+            bad = False
+        if np.any(bad):
+            raise ValueError(f"{label}: value does not fit int32")
+    return np.asarray(a, dtype="<i4", order="C")
+
+
+def as_finite_f32(arr, label):
+    """Convert to C-order little-endian <f4 and fail closed on any non-finite value."""
+    with np.errstate(over="ignore"):
+        a = np.asarray(arr, dtype="<f4", order="C")
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{label}: contains non-finite float32 values")
+    return a
+
+
+def write_boltz2_map(out_dir, names, keys, sizes, runs, kvals, bsteps, covered, sd, alias):
+    """Validate and atomically publish model.bin, model.idx, names.txt, and aliases.txt."""
+    runs_arr = np.asarray(runs)
+    if runs_arr.size == 0:
+        runs_arr = np.empty(0, dtype=np.int64)
+    runs_i32 = check_int32_range(runs_arr, "boltz2map.runs")
+
+    bsteps_arr = np.asarray(bsteps)
+    if bsteps_arr.size == 0:
+        bsteps_arr = np.empty(0, dtype=np.int64)
+    bsteps_i32 = check_int32_range(bsteps_arr, "boltz2map.bstep")
+
+    kvals_f32 = as_finite_f32(kvals, "boltz2map.k")
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path) as tmp:
+        stage = Path(tmp)
+        idx, off = [], 0
+        with (stage / "model.bin").open("wb") as fd:
+            def put(kind, name, arr):
+                nonlocal off
+                checked = check_int32_range(arr, name) if kind == "i" else as_finite_f32(arr, name)
+                flat = checked.reshape(-1)
+                fd.write(flat.tobytes())
+                idx.append(f"{kind} {name} {off} {flat.size}")
+                off += flat.size
+
+            put("i", "boltz2map.runs", runs_i32.reshape(-1))
+            put("i", "boltz2map.bstep", bsteps_i32.reshape(-1))
+            put("t", "boltz2map.k", kvals_f32.reshape(-1))
+            idx.append(f"m boltz2map.bundleTensors {len(names)}")
+            idx.append(f"m boltz2source.count {len(keys)}")
+            for i, k in enumerate(keys):
+                idx.append(f"m boltz2source.{i}.n {sizes[i]}")
+                if not covered[i]:
+                    put("t", f"boltz2source.{i}", sd[k].reshape(-1))
+
+        (stage / "model.idx").write_text("\n".join(idx) + "\n", encoding="utf-8", newline="\n")
+        (stage / "names.txt").write_text("\n".join(names + keys) + "\n", encoding="utf-8", newline="\n")
+        (stage / "aliases.txt").write_text(
+            "".join(f"{a} {c}\n" for a, c in sorted(alias.items())),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        undo = []
+
+        def move(src_path, dest_path):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src_path, dest_path))
+            os.replace(src_path, dest_path)
+
+        withdraw_order = ("model.idx", "names.txt", "aliases.txt", "model.bin")
+        publish_order = ("model.bin", "names.txt", "aliases.txt", "model.idx")
+        # Only new files belong in the automatically cleaned staging directory.
+        previous = Path(tempfile.mkdtemp(prefix=".boltz2map-backup-", dir=out_path))
+        try:
+            for fname in withdraw_order:
+                dest = out_path / fname
+                if dest.is_file():
+                    move(dest, previous / fname)
+            for fname in publish_order:
+                move(stage / fname, out_path / fname)
+        except BaseException:
+            try:
+                for src_path, dest_path in reversed(undo):
+                    if not src_path.exists():
+                        os.replace(dest_path, src_path)
+            except OSError as error:
+                raise OSError(f"boltz2 map rollback failed. Remaining backups are in {previous}") from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
 
 
 def load_state_dict(path):
@@ -133,7 +240,8 @@ def main():
 
     sd, alias, buffers = load_state_dict(os.path.expanduser(args.ckpt))
     keys = list(sd); shapes = {k: sd[k].shape for k in keys}; sizes = [sd[k].size for k in keys]
-    manifest = json.load(open(os.path.join(args.bundle, "manifest.json")))["tensors"]
+    with open(os.path.join(args.bundle, "manifest.json"), encoding="utf-8") as mf:
+        manifest = json.load(mf)["tensors"]
     names = list(manifest)
 
     def run(values):
@@ -148,12 +256,19 @@ def main():
     # the converter on the real checkpoint must be the bundle
     real = run(sd)
     files = {}
-    for n in names:
-        t = manifest[n]
-        if t["file"] not in files: files[t["file"]] = np.memmap(os.path.join(args.bundle, t["file"]), dtype=np.float32, mode="r")
-        a = np.asarray(files[t["file"]][t["byteOffset"] // 4: t["byteOffset"] // 4 + math.prod(t["shape"])], np.float64)
-        if a.size != real[n].size or not np.array_equal(a, real[n].astype(np.float32).astype(np.float64)):
-            sys.exit(f"{n}: the converter on {args.ckpt} is not {args.bundle} - another export, or another converter")
+    try:
+        for n in names:
+            t = manifest[n]
+            if t["file"] not in files:
+                files[t["file"]] = np.memmap(os.path.join(args.bundle, t["file"]), dtype="<f4", mode="r")
+            a = np.asarray(files[t["file"]][t["byteOffset"] // 4: t["byteOffset"] // 4 + math.prod(t["shape"])], np.float64)
+            if a.size != real[n].size or not np.array_equal(a, real[n].astype(np.float32).astype(np.float64)):
+                sys.exit(f"{n}: the converter on {args.ckpt} is not {args.bundle} - another export, or another converter")
+    finally:
+        for mm in files.values():
+            if mm._mmap is not None:
+                mm._mmap.close()
+        files.clear()
     del real
     print(f"the converter reproduces all {len(names)} bundle tensors from {len(keys)} Boltz-2 tensors ({len(alias)} tied keys)")
 
@@ -214,8 +329,12 @@ def main():
         tally["const"] += int(const.sum()); tally["copy"] += int((kind == 1).sum()); tally["product"] += int((kind == 2).sum())
         for r in toRuns(kind, kk, a, ai, b, bi):
             runs.append((ti,) + r[:8]); kvals.append(r[8]); bsteps.append(r[9])
-    R = np.array(runs, np.int64)
-    if (np.abs(R) > 2**31 - 1).any(): sys.exit("a run does not fit int32")
+    R = np.array(runs, np.int64) if runs else np.empty((0, 9), np.int64)
+    try:
+        check_int32_range(R, "boltz2map.runs")
+        check_int32_range(np.array(bsteps, np.int64), "boltz2map.bstep")
+    except ValueError as err:
+        sys.exit(str(err))
     print(f"{tally['copy']} copied, {tally['product']} products, {tally['const']} constants: {len(runs)} runs")
 
     # the sources no bundle tensor holds as a plain copy of k != 0: their values come with the map
@@ -238,23 +357,12 @@ def main():
     # too (the trainer refuses to start if a source is still set by nothing)
     for r in runs:
         if r[3] >= 1 and re.search(r"pair_input_layer_norm/scale$|pair_logits_projection/weights$", names[r[0]]): covered[r[4]] = False
-    os.makedirs(args.out, exist_ok=True)
-    blob = bytearray(); idx = []
-    def put(kind, name, arr):
-        arr = np.ascontiguousarray(arr); off = len(blob) // 4
-        blob.extend(arr.astype(np.int32 if kind == "i" else np.float32).tobytes()); idx.append(f"{kind} {name} {off} {arr.size}")
-    put("i", "boltz2map.runs", R.astype(np.int32).ravel()); put("i", "boltz2map.bstep", np.array(bsteps, np.int32))
-    put("t", "boltz2map.k", np.array(kvals, np.float32))
-    idx.append(f"m boltz2map.bundleTensors {len(names)}"); idx.append(f"m boltz2source.count {len(keys)}")
-    for i, k in enumerate(keys):
-        idx.append(f"m boltz2source.{i}.n {sizes[i]}")
-        if not covered[i]: put("t", f"boltz2source.{i}", sd[k].ravel())
-    with open(os.path.join(args.out, "model.bin"), "wb") as f: f.write(blob)
-    with open(os.path.join(args.out, "model.idx"), "w") as f: f.write("\n".join(idx) + "\n")
-    with open(os.path.join(args.out, "names.txt"), "w") as f: f.write("\n".join(names + keys) + "\n")
+    try:
+        write_boltz2_map(args.out, names, keys, sizes, R, kvals, bsteps, covered, sd, alias)
+    except ValueError as err:
+        sys.exit(str(err))
     print(f"{int((~covered).sum())} sources carried in the map ({sum(sizes[i] for i in range(len(keys)) if not covered[i])} values);"
           f" {len(alias)} tied keys: {sorted(alias.items())[:3]}...")
-    with open(os.path.join(args.out, "aliases.txt"), "w") as f: f.write("".join(f"{a} {c}\n" for a, c in sorted(alias.items())))
 
 
 if __name__ == "__main__":

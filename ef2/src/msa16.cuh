@@ -302,6 +302,16 @@ inline void averageHopper(B16* m, const float* w, int S, int T, const std::strin
   }
 }
 #endif
+#ifndef LF_EF2_PWA_VG_FUSE
+#define LF_EF2_PWA_VG_FUSE 0
+#endif
+#if LF_EF2_PWA_VG_FUSE != 0 && LF_EF2_PWA_VG_FUSE != 1
+#error "LF_EF2_PWA_VG_FUSE must be 0 or 1"
+#elif LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+#include "pwa_vg_fuse.cuh"
+#endif
+// Preserve the original diagnostic locations when the projection is disabled.
+#line 273
 // m += each head's softmax over the pair averaging the row's values, gated
 inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm, int C, const std::string& Bn) {
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
@@ -311,8 +321,14 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
 #else
   constexpr bool hopper = false;
 #endif
+#if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+  if (S <= 0 || T <= 0) return;
+#else
+#line 282
   half* lnh = hopper ? nullptr : scratch<half>("msa.lnh", rows * Cm);
   if (!hopper) layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, F(Bn + "normScale"), F(Bn + "normOffset"));
+#endif
+#line 284
 #if LF_EF2_PWA_PAIR_HERE
   half* wh = pwa_pair::weights(pair, T, C, heads, hopper, Bn);
 #if LF_EF2_PWA90_HERE
@@ -351,9 +367,26 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
   half* vg = scratch<half>("msa.hvg", (size_t)Sc * T * 2 * Wd);
   B16* v = scratch<B16>("msa.hv", (size_t)Sc * T * Wd);
   const half* Wvg = Wh(concatColumns("f/" + Bn + "valueGate~", Cm, {{"f/" + Bn + "value", Wd, false}, {"f/" + Bn + "gate", Wd, false}}));
+#if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+  // Decide once with the actual buffers and the largest chunk, before any residual updates to m.
+  const float *scale = F(Bn + "normScale"), *offset = F(Bn + "normOffset");
+  const unsigned vgCap = pwa_vg::gridCap(hopper, S, T, Cm, Wd, (size_t)Sc * T, m, scale, offset, Wvg, vg);
+  half* lnh = nullptr;
+  if (!vgCap) {
+    lnh = scratch<half>("msa.lnh", rows * Cm);
+    layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, scale, offset);
+  }
+#endif
+#line 280
   const float one = 1.f;
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0); const size_t cr = (size_t)sc * T, at = (size_t)s0 * T * Cm;
+#if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+    if (vgCap) {
+      pwa_vg::run(m + at, scale, offset, Wvg, vg, (unsigned)cr, vgCap);
+    } else
+#endif
+#line 283
     ltGemm(lnh + at, Wvg, vg, true, cr, Cm, 2 * Wd, nullptr, false, 0.f);
     auto run = [&](auto dw) {
       constexpr int D = decltype(dw)::value; constexpr auto kern = pwaHeadK<D, true>;

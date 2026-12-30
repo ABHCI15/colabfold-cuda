@@ -13,10 +13,10 @@ and are refused by name):
 Correctness: 5CAJ chain A and the 1TIM dimer, each self-templated, folded on one GPU and on N; both scored against
 their crystal, and the N-GPU fold against the one-GPU fold (the sharded trunk reorders sums - a few thousandths of
 an angstrom, 0.003-0.009 A measured with ranks sharing one A100 while --gpu-map existed). Scaling: each size on 1, 2, 4, ... GPUs
-(--steps=25 --recycles=0 unless --full), the fold's own stage times and every GPU's peak memory (nvidia-smi, polled).
+(--steps=25 --recycles=0 unless --full), the fold's own stage times and peak memory on participating GPUs (nvidia-smi, polled).
 Writes multigpu-report.md (and .json) under --out.
 """
-import argparse, json, math, os, re, subprocess, sys, threading, time
+import argparse, ctypes, json, math, os, re, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]   # the colabfold-cuda checkout
@@ -56,21 +56,55 @@ def gpu_count():
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
 
 
+def rank_uuids(gpus):
+    """The binary sets CUDA device = rank. Management indices need not follow CUDA order."""
+    try:
+        driver = ctypes.CDLL("libcuda.so.1")
+        if driver.cuInit(0):
+            return set()
+        ids = set()
+        for rank in range(gpus):
+            device = ctypes.c_int()
+            buf = ctypes.create_string_buffer(16)
+            if driver.cuDeviceGet(ctypes.byref(device), rank) or driver.cuDeviceGetUuid_v2(buf, device):
+                return set()
+            ids.add("GPU-" + str(uuid.UUID(bytes=buf.raw)))
+        return ids
+    except (OSError, AttributeError):
+        return set()
+
+
+def memory_used(ids):
+    r = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True)
+    sample = {}
+    for line in r.stdout.splitlines():
+        try:
+            i, key, used = map(str.strip, line.split(","))
+            if key in ids:
+                sample[int(i)] = int(used)
+        except ValueError:
+            continue
+    # A MIG instance has its own UUID. Never substitute its parent or report a partial maximum.
+    return sample if not r.returncode and len(sample) == len(ids) else {}
+
+
 class Peak:
-    """every GPU's peak memory in use while it runs (nvidia-smi, polled)"""
-    def __init__(self): self.peak = {}; self.stop = False
+    """Sample whole-device use on the participating cards, keyed by nvidia-smi index."""
+    def __init__(self, gpus):
+        self.ids = rank_uuids(gpus)
+        self.peak = {}
+        self.stop = threading.Event()
+
     def __enter__(self):
         def poll():
-            while not self.stop:
-                r = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
-                                   capture_output=True, text=True)
-                for line in r.stdout.splitlines():
-                    try: i, m = (int(x) for x in line.split(","))
-                    except ValueError: continue
+            while self.ids and not self.stop.is_set():
+                for i, m in memory_used(self.ids).items():
                     self.peak[i] = max(self.peak.get(i, 0), m)
-                time.sleep(0.5)
+                self.stop.wait(0.5)
         self.t = threading.Thread(target=poll, daemon=True); self.t.start(); return self
-    def __exit__(self, *a): self.stop = True; self.t.join()
+
+    def __exit__(self, *a): self.stop.set(); self.t.join()
 
 
 # (colabfold-cuda reads no environment variable: AlphaFold 3's terms are a flag)
@@ -81,10 +115,10 @@ def fold(args, gpus, flags, out):
     out_path.unlink(missing_ok=True)
     cmd = [str(BIN)] + flags + [f"--out={out}"] + ([f"--gpus={gpus}"] if gpus > 1 else []) + \
           ([f"--model={args.model}"] if args.model else []) + ["--accept-model-terms=alphafold3"]
-    t0 = time.time()
-    with Peak() as pk:
+    with Peak(gpus) as pk:
+        t0 = time.monotonic()
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
-    wall = time.time() - t0
+        wall = time.monotonic() - t0
     log = r.stdout + r.stderr
     m = re.search(r"fold 1: trunk ([\d.]+) ms.*?diffusion ([\d.]+) ms.*?confidence ([\d.]+) ms, total ([\d.]+) ms", log)
     p = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.]+)", log)

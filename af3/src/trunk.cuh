@@ -650,6 +650,12 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
 // width has no fused triangle (measured on an H100)
 // DEEP_MSA_TIMES and MOL1_DEEP_MSA_TIMES are defined in deep_msa_plan.h.
 inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, asked for first, leave for that: msaBlock)
+#ifndef LF_CHAI_GOPM_FIT
+#define LF_CHAI_GOPM_FIT 0
+#endif
+#if LF_CHAI_GOPM_FIT
+namespace gopm { inline bool has(int Cm, int o, int k); }  // gopmin.cuh below
+#endif
 inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false) {
   DEEP_MSA_FLOOR = 0;
   const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
@@ -691,6 +697,24 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
                   (LF_OPM_FUSED_SM12 == 1 || in.allowApprox) && fitsSmem(OPM12_MX_WIDE_SMEM);
   }
 #endif
+#endif
+#if LF_CHAI_GOPM_FIT && LF_FOLD_FITS_V2
+  // Mirror runTrunk and groupedOuterProduct. Check the half fallback even
+  // if FP8 was requested, since a retry may disable the byte path.
+  if (chai && fast && in.hasMsaBlocks && M.flag("trunk.dialect.groupedOuterProduct") &&
+      !M.flag("trunk.dialect.msaNativeSample") && !SHORT_PAIR_ROOM && SHORT_PAIR_TIMES > 0 &&
+      gopm::has(in.Cm, in.outerCh, 8)) {
+    in.chaiGroupedHalf = true;
+    for (int i = 0; ; ++i) {
+      const std::string block = "trunk.msaBlocks." + std::to_string(i);
+      if (!M.has(block + ".pairChannels")) break;
+      if (M.meta(block + ".outerProductMean.outerChannels", 0) != 64 ||
+          M.meta(block + ".outerProductMean.groups", 0) != 8) {
+        in.chaiGroupedHalf = false;
+        break;
+      }
+    }
+  }
 #endif
   in.chunkElems = CHUNK;
   in.lastPass = lastPass; in.seeds = seeds;
@@ -4450,7 +4474,8 @@ inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const floa
   static const int env = 1;
   static const bool lnhOn = true;
   return env > 0 && lnhOn && hopperKernels() && pair16 && C == 128 && heads == 16 && d == 24 &&
-         (!seqMask || MASK_ALL_ONES) && (n & 7) == 0 && n >= std::max(64, h90Min()) && n <= 4096;
+         (!seqMask || MASK_ALL_ONES) && ((n & 7) == 0 || (LF_ST90_RAGGED && approxAllowed(2))) &&
+         n >= std::max(64, h90Min()) && n <= 4096;
 }
 // phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
@@ -4942,7 +4967,7 @@ int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                        , const std::string& nextB = ""
 #endif
                        ) {
@@ -4979,7 +5004,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
       TRANS_HEADS.out = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, nullptr, -1, 3);
     };
   }
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
   std::string nextOutPre = nextB.empty() ? std::string() : (nextB + ".triangleMultiplicationOutgoing");
   float* preLnhPl = nullptr;
   std::function<void(gout90::FuseTin8&)> armLnh;
@@ -5043,7 +5068,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                      , const std::string& nextB = ""
 #endif
                      ) {
@@ -5058,7 +5083,7 @@ void pairformerBlock(Trunk& t, int k
 #endif
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
                        "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                        , nullptr, nextB
 #endif
                        );
@@ -5710,7 +5735,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     if (!nextB.empty()) ada384::NEXT_B = nextB;
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     pairformerBlock<T>(t, k, nextB);
 #else
     pairformerBlock<T>(t, k);
@@ -5723,7 +5748,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
     bytes16::LAST_BLOCK = (k + 1 == blocks_);
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     pairformerBlock<T>(t, k, nextB);
 #else
@@ -5731,8 +5756,14 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
   }
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
   gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+  gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+  gout90::ROWCOL16 = {};
 #endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
@@ -5741,12 +5772,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
   if (tight) {
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8 || LF_ROWCOL16
 #if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
+    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
     else
 #endif
-      releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384.", "gt." });
+      releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tr.", "st.", "ada384.", "gt." });
 #else
 #if LF_GRID_QG_PACK
     if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });

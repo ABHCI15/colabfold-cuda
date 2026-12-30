@@ -5,6 +5,8 @@ Development notes for the AF3 port: what was measured, tried, taken and not take
 wording; dates, commit hashes and the machines named are those of the measurements, and a flag a section names may
 since have been removed (the section says so where it was).
 
+See [OpenDDE trunk projections on RTX 4090](ddeproj89.md) for the optional C384 kernels (`LF_DDE_PROJ_SM89` defaults to 0), tests and measurements.
+
 ## From the guide
 
 ### Chai-1 experimental macrocycle offsets (2026-12-12)
@@ -3409,13 +3411,14 @@ Below 8.0 the library has no native bf16 contraction for the shape the triangle 
 an fp32 emulation. On a V100 that kernel runs at 3.3 TFLOP/s where a native f16 kernel on the same shape runs at 26.7,
 and it is a tenth of a short fold's GPU time and a quarter of a long one's.
 
-`LF_TRI_F16_AB=1` (0 by default) selects FP16 in the fused 128-channel path on a V100 when the job can retry.
-The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536, so
-`triFusedFits<half>()` excludes it. Ampere and newer cards keep bf16.
+`LF_TRI_F16_AB=1` (default) selects FP16 in the fused 128-channel path on sm_70 for Boltz-2 and RoseTTAFold3
+when the job can retry. The choice uses the model's own name. Set 0 to keep bf16, or 2 to try other models
+on sm_70. The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536.
+Other cards keep their previous paths.
 The product follows the operands because bf16 beside f16
 operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
 `cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-S before it is
-written (`S = LF_TRI_AB_SCALE_LOG2`, default 3): f16 tops out at 65,504 and this product runs well past that on the
+written (`S = LF_TRI_AB_SCALE_LOG2`, default 5): f16 tops out at 65,504 and this product runs well past that on the
 longer folds. Nothing scales it back - its only reader is the centre norm - but the `1e-5f` under that norm's rsqrt
 must shrink with the variance, by 4^S, or the floor is 4^S times heavier relative to the data and the norm is a
 different function of the same input. So `S` travels to the out kernel as its `SCL` template parameter and the floor
@@ -3474,5 +3477,8 @@ for this one - the arm moves it closer). `af3-kitchen-sink` moves only with the 
 rising and the ligand term unchanged. The count is one higher because the tolerance is two-sided: it counts movement,
 not degradation. Both cases are the CCD-ligand ones, and both are what a card without its own baseline moves.
 
-The switch stays 0. Whether a card this repository still builds for should default to a route reviewed on one fixture
-set is a separate decision.
+**Update for batch 46.** VOLTA's [six paired seeds at scale 5](https://github.com/sokrypton/colabfold-agents/issues/54#issuecomment-8215583423)
+passed on Boltz-2 and RoseTTAFold3. See #1153 in FASTER.md for the intervals. OpenBind-0 overflowed on 8z9q
+even at this scale and stays on bf16. Both output kernels report nonfinite row sums before normalization. On
+overflow the driver discards the failed attempt and repeats the seed group once with wide accumulators. Later
+groups in the same fold stay wide. A new job resets the flag. Jobs that cannot retry keep the wide path.

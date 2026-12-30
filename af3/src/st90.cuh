@@ -6,6 +6,17 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// Opt in to the same half-logit path for rows that cannot be read by TMA.
+// 1 admits unaligned lengths at --approx=2. For a same-math byte control,
+// 2 also uses direct loads at aligned lengths that normally use bias TMA.
+// The head stride is still padded to 16 bytes by each producer.
+#ifndef LF_ST90_RAGGED
+#define LF_ST90_RAGGED 0
+#endif
+#if LF_ST90_RAGGED < 0 || LF_ST90_RAGGED > 2
+#error "LF_ST90_RAGGED must be 0, 1 or 2"
+#endif
+
 namespace st90 {
 
 void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
@@ -14,7 +25,10 @@ void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead,
 #if !defined(LF_ST90_TU)
 inline bool run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
                 int n, int heads, float scale, float gateBias) {
-  if (heads != 16 || (n & 7) != 0 || (plHead & 7) != 0 || n < 64 || n > 4096) return false;
+  if (heads != 16 || (!LF_ST90_RAGGED && (n & 7) != 0) || (plHead & 7) != 0 || n < 64 || n > 4096) return false;
+#if LF_ST90_RAGGED
+  if (plHead < (size_t)n * n) return false;
+#endif
   const bool usePdl = ((trunkPdlMask() & (1 << 6)) != 0) && pdlUse();
   tu_run(qkvg, qBias, pl, plHead, out, n, heads, scale, gateBias, STREAM, usePdl);
   return true;

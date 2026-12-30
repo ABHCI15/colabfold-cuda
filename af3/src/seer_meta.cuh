@@ -15,11 +15,24 @@
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 1   // --approx=2, OpenBind-0 in 16 bits; FoldBench, six seeds: DockQ x100 +0.83 [-0.24, +2.06]
 #endif
+// The byte producer, the grid-out launcher and the sparse dispatcher must agree.
+#ifndef LF_FL16_SEER_BYTES
+#define LF_FL16_SEER_BYTES 0
+#endif
 #ifndef LF_FL8_SP_SEER_4K
 #define LF_FL8_SP_SEER_4K 1   // --approx=2 in 8 bits; FoldBench, twelve seeds, DockQ x100: OpenBind-0 +0.44 [-0.07, +1.17], Boltz-2 +0.04, RoseTTAFold3 -0.01
 #endif
 #ifndef LF_FL8_SEER_4K_MIN_N
 #define LF_FL8_SEER_4K_MIN_N 900
+#endif
+// Hopper only, experimental 577..768 band (WARP C367). Model bits as in
+// LF_FL_SEER8_MODELS, also requires joint selection on that model.
+// Test the unfiltered band first, without an early-pass density decision.
+#ifndef LF_FL8_SEER_SHORT
+#define LF_FL8_SEER_SHORT 0
+#endif
+#if LF_FL8_SEER_SHORT < 0 || LF_FL8_SEER_SHORT > 7
+#error "LF_FL8_SEER_SHORT must be a model mask in 0..7"
 #endif
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
@@ -28,7 +41,7 @@
 // pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
 // Bit 8 selects the Protenix-2 pairformer (eight heads).
 #ifndef LF_FL8_SEER_WIDE
-#define LF_FL8_SEER_WIDE 0
+#define LF_FL8_SEER_WIDE 8
 #endif
 // #1366 uses every token in the means. The existing wide selector uses
 // alternating tokens with opposite parity on adjacent rows.
@@ -50,11 +63,18 @@
 #if LF_FL8_SEER_WIDE && !LF_FL8_SP_SEER_4K
 #error "LF_FL8_SEER_WIDE needs LF_FL8_SP_SEER_4K (the 64-bit tile masks)"
 #endif
+// R9, H200, six paired seeds. Protenix-2 only. Whole-set mean DockQ x100
+// -0.08 [-0.47, +0.21], folded -0.27 [-1.70, +0.67]. Ligand success unchanged.
 #ifndef LF_FL16_SEER_WIDE
-#define LF_FL16_SEER_WIDE 0
+#define LF_FL16_SEER_WIDE 1 // Bits 1 Protenix-2, 2 Mol-1, 4 OpenDDE
 #endif
+// Preserve the explicit model override used by earlier builds. WIDE=0
+// still compiles the path out. The 8-bit selector uses different bits.
 #ifndef LF_FL16_SEER_WIDE_MODELS
-#define LF_FL16_SEER_WIDE_MODELS 7   // 1: protenix2, 2: mol1, 4: opendde
+#define LF_FL16_SEER_WIDE_MODELS LF_FL16_SEER_WIDE
+#endif
+#if LF_FL16_SEER_WIDE < 0 || LF_FL16_SEER_WIDE > 7 || LF_FL16_SEER_WIDE_MODELS < 0 || LF_FL16_SEER_WIDE_MODELS > 7
+#error "LF_FL16_SEER_WIDE and LF_FL16_SEER_WIDE_MODELS are three-bit masks"
 #endif
 #ifndef LF_FL16_SEER_WIDE_MIN_N
 #define LF_FL16_SEER_WIDE_MIN_N 961
@@ -65,9 +85,7 @@
 #ifndef LF_FL16_SEER_WIDE_STRIDE
 #define LF_FL16_SEER_WIDE_STRIDE 4
 #endif
-#ifndef LF_FL64_SEER
-#define LF_FL64_SEER 0
-#endif
+#include "seer_d64.h"
 #ifndef LF_FL64_SEER_MIN_N
 #define LF_FL64_SEER_MIN_N 961
 #endif
@@ -77,15 +95,55 @@
 #ifndef LF_FL64_SEER_STRIDE
 #define LF_FL64_SEER_STRIDE 4
 #endif
+#ifndef LF_FL64_SEER_JOINT
+#define LF_FL64_SEER_JOINT 0        // 1: fresh-every-call joint per-item softmax-mass selector for D=64 (Chai-1, --approx=2 only)
+#endif
+#ifndef LF_FL64_SEER_JOINT_F
+#define LF_FL64_SEER_JOINT_F 70     // D=64 cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL64_SEER_JOINT_T
+#define LF_FL64_SEER_JOINT_T 75     // D=64 marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL64_SEER_JOINT_MAX_K
+#define LF_FL64_SEER_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL64_SEER_JOINT_MIN_K
+#define LF_FL64_SEER_JOINT_MIN_K 3
+#endif
+#ifndef LF_FL64_SEER_SCAN
+#define LF_FL64_SEER_SCAN 0         // 0: scan sampled tokens (stride) in D=64 joint selector; 1: scan all tokens
+#endif
+#if LF_FL64_SEER_JOINT && !LF_FL64_SEER
+#error "LF_FL64_SEER_JOINT requires LF_FL64_SEER=1"
+#endif
+#ifndef LF_FL64_SEER8
+#define LF_FL64_SEER8 0              // 1: fresh-every-call joint sparse packed-key 8-bit D=64 (Chai-1 d64v8, --approx=2 only)
+#endif
+#ifndef LF_FL64_SEER8_MIN_N
+#define LF_FL64_SEER8_MIN_N 961      // length floor for packed-key 8-bit Chai-1
+#endif
+#ifndef LF_FL64_SEER8_JOINT_F
+#define LF_FL64_SEER8_JOINT_F 70     // 8-bit D=64 cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL64_SEER8_JOINT_T
+#define LF_FL64_SEER8_JOINT_T 75     // 8-bit D=64 marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL64_SEER8_JOINT_MAX_K
+#define LF_FL64_SEER8_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL64_SEER8_JOINT_MIN_K
+#define LF_FL64_SEER8_JOINT_MIN_K 3
+#endif
+#ifndef LF_FL64_SEER8_STRIDE
+#define LF_FL64_SEER8_STRIDE 4
+#endif
+#ifndef LF_FL64_SEER8_SCAN
+#define LF_FL64_SEER8_SCAN 0         // 0: scan sampled tokens (stride) in packed 8-bit D=64 selector; 1: scan all tokens
+#endif
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0  // #1355, B200
 #endif
-#ifndef LF_FL8_SP_SEER_SM12
-#define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
-#endif
-#ifndef LF_FL_SEER_JOINT
-#define LF_FL_SEER_JOINT 0      // 1: fresh-every-call joint per-item softmax-mass selector (F/T policy, --approx=2 only)
-#endif
+#include "seer_sm12.h"
 #ifndef LF_FL8_SEER_JOINT_F
 #define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)
 #endif
@@ -113,7 +171,28 @@
 #define LF_FL_SEER_JOINT_OWN 3
 #endif
 #ifndef LF_FL_SEER_WIDE_JOINT
-#define LF_FL_SEER_WIDE_JOINT 0      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
+#define LF_FL_SEER_WIDE_JOINT 1      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
+#endif
+// After the wide 8-bit joint F/T selection, cover any unrepresented chains
+// with a whole tile. This can add keys beyond JOINT_MAX_K. Experimental.
+#ifndef LF_FL8_SEER_WIDE_CHAINS
+#define LF_FL8_SEER_WIDE_CHAINS 0
+#endif
+#if LF_FL8_SEER_WIDE_CHAINS && (!LF_FL8_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT)
+#error "LF_FL8_SEER_WIDE_CHAINS requires the wide 8-bit joint selector"
+#endif
+// Wide 8-bit joint selector peak preservation (seerWideJointMaskK only):
+// 0: default mean over the work item's query tiles.
+// 1: after F/T selection, pin each query tile's best non-diagonal key tile if omitted.
+// 2: rank by max over the work item's query tiles instead of mean, same F/T policy.
+#ifndef LF_FL8_SEER_WIDE_PEAK
+#define LF_FL8_SEER_WIDE_PEAK 0
+#endif
+#if LF_FL8_SEER_WIDE_PEAK < 0 || LF_FL8_SEER_WIDE_PEAK > 2
+#error "LF_FL8_SEER_WIDE_PEAK must be 0, 1, or 2"
+#endif
+#if LF_FL8_SEER_WIDE_PEAK && (!LF_FL8_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT)
+#error "LF_FL8_SEER_WIDE_PEAK requires the wide 8-bit joint selector"
 #endif
 #ifndef LF_FL8_SEER_WIDE_JOINT_F
 #define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)
@@ -128,7 +207,7 @@
 #define LF_FL16_SEER_WIDE_JOINT_F 70 // wide 16-bit cumulative softmax mass floor (pct)
 #endif
 #ifndef LF_FL16_SEER_WIDE_JOINT_T
-#define LF_FL16_SEER_WIDE_JOINT_T 60 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#define LF_FL16_SEER_WIDE_JOINT_T 75 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
 #endif
 #ifndef LF_FL16_SEER_WIDE_JOINT_MAX_K
 #define LF_FL16_SEER_WIDE_JOINT_MAX_K 64
@@ -136,7 +215,7 @@
 #ifndef LF_FL_SEER_WIDE_JOINT_MIN_K
 #define LF_FL_SEER_WIDE_JOINT_MIN_K 3
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
 #if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
 #error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
 #endif
@@ -163,6 +242,24 @@
 #endif
 
 namespace seer {
+
+// The job gate checks the model before allocating the mean buffers. Both
+// producers and the selector must then admit the same interval.
+inline constexpr bool short8Band(int n) { return LF_FL8_SEER_SHORT && n >= 577 && n <= 768; }
+inline constexpr int mean8MinN(int n) { return short8Band(n) ? 577 : LF_FL8_SEER_4K_MIN_N; }
+
+#if LF_FL8_SEER_WIDE_CHAINS
+// Kernel arguments are copied into the graph. No per-launch allocations or
+// pointers back into the job whose graph is captured.
+struct WideFloor {
+  static constexpr int CAP = 8;
+  uint64_t pinned;
+  uint64_t mask[CAP];
+  int count;
+};
+#else
+using WideFloor = uint64_t;
+#endif
 
 static constexpr int MAX_N     = 2048;
 static constexpr int MAX_TILES = 32;
@@ -445,6 +542,11 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
                              int stride, int heads, int topK, uint64_t chainFloor,
                              bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
+#if LF_FL64_SEER8 != 0
+void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                   int n, int stride, int heads, uint64_t chainFloor,
+                                   float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 
 inline void ckCuda(cudaError_t e) {
@@ -509,6 +611,9 @@ struct MetaWide {
   uint32_t* sp = nullptr;
   int n = 0, heads = 0, msaHeads = 0;
   bool (*prepare)(int, int, int) = nullptr;
+#if LF_FL8_SEER_WIDE_CHAINS
+  WideFloor floor{};
+#endif
   bool ready(int length, int h) {
     if (length != n || (h != heads && h != msaHeads)) return false;
     if (sp) return true;
@@ -519,7 +624,7 @@ struct MetaWide {
 };
 inline MetaWide& metaWide() { static LF_TLS MetaWide m{}; return m; }
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
-                          uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+                          WideFloor chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
 inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, int heads, cudaStream_t stream,
                                int minN = LF_FL16_SEER_MIN_N, int topK = LF_FL16_SEER_K) {
@@ -550,7 +655,7 @@ inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int str
   return true;
 }
 #endif
-#if LF_FL16_SEER_WIDE || LF_FL64_SEER
+#if LF_FL16_SEER_WIDE || LF_FL64_SEER || LF_FL64_SEER8
 // The host launchers live in the D32 and D16/64 units. Only AF3 owns
 // the allocator. Other programs leave the callback empty and run dense.
 template<class Meta>
@@ -593,7 +698,7 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   return true;
 }
 #endif
-#if LF_FL64_SEER != 0
+#if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 struct MetaBufD64 {
   float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
   uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4][MAX_TILES16] u64 (<= 2.1 MiB)
@@ -602,15 +707,18 @@ struct MetaBufD64 {
   bool      (*prepare)(int) = nullptr;
   bool      biasReady = false; // chunk zero of this grid produced bMax
   bool      used = false;      // at least one selector was issued in this group
+  bool      packedOnly = false; // R11 must not enable the R2 path on a fallback
 };
 inline MetaBufD64& metaDevD64() {
   static LF_TLS MetaBufD64 m{};
   return m;
 }
+#if LF_FL64_SEER != 0
 inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                   int stride, int heads, bool f8, float qScale, cudaStream_t stream,
                                   int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
   auto& m = metaDevD64();
+  if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
   const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads != SELECTOR_HEADS ||
       rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
@@ -621,6 +729,22 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
   m.biasReady = m.used = true;
   return true;
 }
+#endif
+#if LF_FL64_SEER8 != 0
+inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                        int n, int stride, int heads, float qScale, cudaStream_t stream,
+                                        int minN = LF_FL64_SEER8_MIN_N) {
+  auto& m = metaDevD64();
+  const int rg4 = (n + 3) / 4;
+  if (!q8 || !kvPack || !bias || heads != SELECTOR_HEADS ||
+      n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
+  if (!chunkReady(m, n, 0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4) return false;
+  launchD64Pack8JointSelectorTU(q8, kvPack, bias, n, stride, heads, FL16_CHAIN_FLOOR_MASK,
+                                qScale, m.bMax, m.spBuf64, stream);
+  m.biasReady = m.used = true;
+  return true;
+}
+#endif
 #endif
 #endif
 #endif

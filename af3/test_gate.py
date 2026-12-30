@@ -47,6 +47,29 @@ class Af3GateRunTests(unittest.TestCase):
 
         return _fake_run
 
+    def test_ofold_6mrr_checks_backbone_even_with_normal_confidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            self.gate.SEQ_6MRR = "AAAA"
+            pdb = Path(tmp) / "ofold-6mrr.pdb"
+
+            def run_with(lengths):
+                def fake(cmd, **kwargs):
+                    lines = []
+                    for r in range(1, 5):
+                        for j, (atom, x) in enumerate((("N", 0.0), ("C", lengths[r - 1] if r < 4 else 0.0))):
+                            lines.append(f"ATOM  {2 * r + j:5d} {atom:^4} ALA A{r:4d}    {x:8.3f}{0.:8.3f}{0.:8.3f}\n")
+                    pdb.write_text("".join(lines), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="mean pLDDT 90.00  pTM 0.95\n", stderr="")
+
+                with mock.patch.object(self.gate.subprocess, "run", side_effect=fake):
+                    return self.gate.run("ofold-6mrr", "ofold", [], [], None)
+
+            self.assertNotIn("error", run_with([1.329, 1.329, 1.329]))
+            self.assertNotIn("error", run_with([2.050, 1.329, 1.329]))
+            self.assertIn("2/3 C-N", run_with([2.050, 1.329, 3.0])["error"])
+            self.assertIn("non-finite", run_with([1.329, float("nan"), 1.329])["error"])
+
     def test_score_failure_returns_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp
