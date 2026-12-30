@@ -32,6 +32,9 @@
 #ifndef LF_SPARSE_GRID80_WIDE_BALLOT_TAIL
 #define LF_SPARSE_GRID80_WIDE_BALLOT_TAIL 0
 #endif
+#ifndef LF_SPARSE_GRID80_WIDE_BYTE_PITCH
+#define LF_SPARSE_GRID80_WIDE_BYTE_PITCH 0
+#endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 #define SPARSEGRID80_DEV 1
@@ -3352,6 +3355,16 @@ sparseFlash80K(
 
   const int Wd = heads * D;
   const half* base = qkvg + (size_t)rl * rowStride + (size_t)h * D;
+#if LF_SPARSE_GRID80_WIDE_BYTE_PITCH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+  // The fixed launcher packs four vectors of at most 16 heads * 32 halfwords
+  // per position. Keep the row base wide and multiply the nonnegative
+  // position by the byte pitch directly in the global address calculation.
+  const auto* baseBytes = reinterpret_cast<const char*>(base);
+  const uint32_t posBytes = uint32_t(posStride) * sizeof(half);
+#define SG80_FIXED_QKV_AT(i) reinterpret_cast<const half*>(baseBytes + uint64_t(uint32_t(i)) * posBytes)
+#else
+#define SG80_FIXED_QKV_AT(i) (base + size_t(i) * posStride)
+#endif
   const half* bHead = bias + (size_t)h * n * biasStride;
   const uint32_t smBase = (uint32_t)__cvta_generic_to_shared(smem);
 
@@ -3371,7 +3384,7 @@ sparseFlash80K(
       const int row = kvRow0 + k * 16;
       const int phys = loadBlk(slab * 8 + (row >> 3)) * 8 + (row & 7);
       const bool ok = phys < n;
-      const half* p = base + (size_t)(ok ? phys : 0) * posStride + Wd + kvCol0;
+      const half* p = SG80_FIXED_QKV_AT(ok ? phys : 0) + Wd + kvCol0;
       const uint32_t dstK = kvBase + (uint32_t)(sgKvSwizzle(row, kvCol0) * 2);
       sgCp16z(dstK, p, ok);
       sgCp16z(dstK + (uint32_t)(BK_SLAB * D * 2), p + Wd, ok);
@@ -3393,7 +3406,7 @@ sparseFlash80K(
     for (int k = 0; k < 2; ++k) {
       const int qr = kvRow0 + k * 16;
       const int i = q0 + qr;
-      const uint4 v = (i < n) ? *reinterpret_cast<const uint4*>(base + (size_t)i * posStride + kvCol0)
+      const uint4 v = (i < n) ? *reinterpret_cast<const uint4*>(SG80_FIXED_QKV_AT(i) + kvCol0)
                               : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(Qs + sgKvSwizzle(qr, kvCol0)) = v;
     }
@@ -3554,7 +3567,7 @@ sparseFlash80K(
       const int qr = warpGate ? warp * 16 + (lane >> 2) + k * 8 : kvRow0 + k * 16;
       const bool ok = (q0 + qr) < n;
       sgCp16z(gBase + (uint32_t)((qr * D + kvCol0) * 2),
-              base + (size_t)(ok ? (q0 + qr) : 0) * posStride + 3 * Wd + kvCol0, ok);
+              SG80_FIXED_QKV_AT(ok ? q0 + qr : 0) + 3 * Wd + kvCol0, ok);
     }
     sgCpCommit();
     if (warpLive) computeSlab(last, st, last == 0);
@@ -3637,6 +3650,7 @@ sparseFlash80K(
   if (__any_sync(0xffffffffu, bad != 0u) && lane == 0 && pvOvf) {
     atomicExch(pvOvf, 1u);
   }
+#undef SG80_FIXED_QKV_AT
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)BlkIdx; (void)out;
   (void)n; (void)heads; (void)scale; (void)rowsTotal; (void)rowStride; (void)posStride;
