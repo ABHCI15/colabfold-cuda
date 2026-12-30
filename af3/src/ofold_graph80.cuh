@@ -1639,7 +1639,12 @@ inline OfoldOut ofoldOutputsFromContact(const Host& h, const std::string& dir, s
   const int T = h.T;
   std::ifstream in(dir + "/confidence.template.json");
   if (!in) lfFailJob("no " + dir + "/confidence.template.json (cpp/featurise writes it with the OFold input)");
-  o.ref = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+  // Json::parse ends the PROCESS on a short file (Json::value: lfExit), after the fold is paid for and with a server's
+  // other jobs waiting. The featuriser's reader throws instead, so it goes first and a bad template fails this job alone.
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  try { (void)lf::parseJson(text); }
+  catch (const std::runtime_error& e) { lfFailJob("ofold: bad JSON in confidence.template.json (" + std::string(e.what()) + ")"); }
+  o.ref = Json::parse(text);
   for (const char* name : {"tokens", "token_chain_ids", "token_res_ids"}) {
     const Json* col = o.ref.get(name);
     if (!col || (int)col->arr.size() != T) {
@@ -1651,7 +1656,17 @@ inline OfoldOut ofoldOutputsFromContact(const Host& h, const std::string& dir, s
     lfFailJob("confidence.template.json needs " + std::to_string(h.A) + " atom rows");
   }
   for (auto& row : atoms->arr) {
+    // [slot, chain, residue, component, atom, element, molecule, hetero] (cpp/featurise/ofold_features.h); a row of
+    // another shape was read past its end, and a number no int holds is undefined when it is cast to one
     const auto& v = row.arr;
+    const auto isInt = [](const Json& j) { return j.t == Json::NUM && std::fabs(j.num) <= 2e9; };
+    if (row.t != Json::ARR || v.size() < 8 || v[0].t != Json::NUM || v[1].t != Json::STR || !isInt(v[2]) || v[3].t != Json::STR ||
+        v[4].t != Json::STR || v[5].t != Json::STR || !isInt(v[6]) || (v[7].t != Json::NUM && v[7].t != Json::BOOL))
+      lfFailJob("ofold: bad atom row in confidence.template.json");
+    // Every output path indexes plddt and atomTok by slot (not only the CIF writer). The test is on the
+    // double, so NaN, negatives and fractions fail it too.
+    if (!(v[0].num >= 0 && v[0].num < (double)h.A) || v[0].num != std::floor(v[0].num))
+      lfFailJob("ofold: bad atom slot in confidence.template.json");
     ScoreAtom a;
     a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num; a.res = a.comp = v[3].str; a.name = v[4].str;
     a.element = v[5].str; a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
