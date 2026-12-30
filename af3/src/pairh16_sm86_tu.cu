@@ -23,11 +23,14 @@ namespace {
 #endif
 
 constexpr int C = 128;
-constexpr int KS = 8;
 constexpr int NQ = 512;
-constexpr float LOG2E = 1.44269504088896340736f;
 
 #if PAIRH16_DEV
+constexpr int KS = 8;
+constexpr float LOG2E = 1.44269504088896340736f;
+constexpr size_t SMEM_TOUT_TIN_H16 = 49152;
+constexpr size_t SMEM_TOUT_GIN_H16 = 49152;
+constexpr size_t SMEM_GOUT_GIN_H16 = 49152;
 __device__ __forceinline__ uint32_t su(const void* p) {
   return (uint32_t)__cvta_generic_to_shared(p);
 }
@@ -311,10 +314,12 @@ triInH16Sm86K(const float* __restrict__ pair, const float* __restrict__ mask,
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) var += __shfl_xor_sync(0xffffffffu, var, o);
       const float inv = rsqrtf(var * (1.f / 128.f) + 1e-5f);
-      const half2 o0 = __floats2half2_rn(d0 * inv * sc[0] + of[0], d1 * inv * sc[1] + of[1]);
-      const half2 o1 = __floats2half2_rn(d2 * inv * sc[2] + of[2], d3 * inv * sc[3] + of[3]);
-      uint2 out2;
-      std::memcpy(&out2.x, &o0, 4); std::memcpy(&out2.y, &o1, 4);
+      uint2 out2 = make_uint2(0u, 0u);
+      if (row != SIZE_MAX) {
+        const half2 o0 = __floats2half2_rn(d0 * inv * sc[0] + of[0], d1 * inv * sc[1] + of[1]);
+        const half2 o1 = __floats2half2_rn(d2 * inv * sc[2] + of[2], d3 * inv * sc[3] + of[3]);
+        std::memcpy(&out2.x, &o0, 4); std::memcpy(&out2.y, &o1, 4);
+      }
       *reinterpret_cast<uint2*>(Xs + r * LDX + 4 * lane) = out2;
     }
   }
@@ -397,7 +402,8 @@ triInH16Sm86K(const float* __restrict__ pair, const float* __restrict__ mask,
       for (int nt = 0; nt < 2; ++nt) {
         const float2 sp = __ldg(reinterpret_cast<const float2*>(scCol + pCol0 + nt * 8));
         const float2 sq = __ldg(reinterpret_cast<const float2*>(scCol + qCol0 + nt * 8));
-        bad |= h2NonFin(ph[nt][0]) | h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][0]) | h2NonFin(qh[nt][1]);
+        if (pr0 != SIZE_MAX) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+        if (pr1 != SIZE_MAX) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
         const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
         const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
         const int ch = nt * 4 + tig;
@@ -424,14 +430,16 @@ triInH16Sm86K(const float* __restrict__ pair, const float* __restrict__ mask,
       for (int nt = 0; nt < 2; ++nt) {
         const float2 sp = __ldg(reinterpret_cast<const float2*>(scCol + pCol0 + nt * 8));
         const float2 sq = __ldg(reinterpret_cast<const float2*>(scCol + qCol0 + nt * 8));
-        bad |= h2NonFin(ph[nt][0]) | h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][0]) | h2NonFin(qh[nt][1]);
+        if (pr0 != SIZE_MAX) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+        if (pr1 != SIZE_MAX) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
         const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
         const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
-        const uint32_t up0 = packH2(fp0.x * sp.x, fp0.y * sp.y);
-        const uint32_t up1 = packH2(fp1.x * sp.x, fp1.y * sp.y);
-        const uint32_t uq0 = packH2(fq0.x * sq.x, fq0.y * sq.y);
-        const uint32_t uq1 = packH2(fq1.x * sq.x, fq1.y * sq.y);
-        bad |= h2NonFin(up0) | h2NonFin(up1) | h2NonFin(uq0) | h2NonFin(uq1);
+        const uint32_t up0 = (pr0 != SIZE_MAX) ? packH2(fp0.x * sp.x, fp0.y * sp.y) : 0u;
+        const uint32_t up1 = (pr1 != SIZE_MAX) ? packH2(fp1.x * sp.x, fp1.y * sp.y) : 0u;
+        const uint32_t uq0 = (pr0 != SIZE_MAX) ? packH2(fq0.x * sq.x, fq0.y * sq.y) : 0u;
+        const uint32_t uq1 = (pr1 != SIZE_MAX) ? packH2(fq1.x * sq.x, fq1.y * sq.y) : 0u;
+        if (pr0 != SIZE_MAX) bad |= h2NonFin(up0) | h2NonFin(uq0);
+        if (pr1 != SIZE_MAX) bad |= h2NonFin(up1) | h2NonFin(uq1);
         *reinterpret_cast<uint32_t*>(Ys + lr0 * 32 + nt * 8 + tig * 2) = up0;
         *reinterpret_cast<uint32_t*>(Ys + lr1 * 32 + nt * 8 + tig * 2) = up1;
         *reinterpret_cast<uint32_t*>(Ys + lr0 * 32 + 16 + nt * 8 + tig * 2) = uq0;
@@ -462,10 +470,8 @@ triInH16Sm86K(const float* __restrict__ pair, const float* __restrict__ mask,
 
 // -----------------------------------------------------------------------------
 // Kernel 2: toutTinH16Sm86K — TriOut(out) + TriIn(in), C=128 PAIR16, Phase1+Phase2 HMMA.F16
-//   8 warps (256t), R=128, 41,472 B SMEM (2 CTAs/SM = 16 warps/SM on sm_86/sm_89)
+//   8 warps (256t), R=128, 49,152 B SMEM (2 CTAs/SM = 16 warps/SM on sm_86/sm_89)
 // -----------------------------------------------------------------------------
-constexpr size_t SMEM_TOUT_TIN_H16 = 49152;
-
 __global__ void __launch_bounds__(256, 2)
 toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
                 const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
@@ -549,6 +555,8 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
   __syncthreads();
 
   const int ra = warp * 16 + g, rb = ra + 8;
+  const bool liveRa = (pairAt(row0 + ra) != SIZE_MAX);
+  const bool liveRb = (pairAt(row0 + rb) != SIZE_MAX);
   const float ma = stat[ra], ia = stat[R + ra], mb = stat[rb], ib = stat[R + rb];
   auto nrm = [&](int r, float m, float inv, int k) {
     return ((float)Ps[k * LDP + r] - m) * inv * __ldg(cnScale + k) + __ldg(cnOffset + k);
@@ -557,10 +565,10 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k = ks * 16 + 2 * tig;
-    xa[ks][0] = packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1));
-    xa[ks][1] = packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1));
-    xa[ks][2] = packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9));
-    xa[ks][3] = packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9));
+    xa[ks][0] = liveRa ? packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1)) : 0u;
+    xa[ks][1] = liveRb ? packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1)) : 0u;
+    xa[ks][2] = liveRa ? packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9)) : 0u;
+    xa[ks][3] = liveRb ? packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9)) : 0u;
   }
   __syncthreads();
 
@@ -647,7 +655,7 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const float2 sc = __ldg(reinterpret_cast<const float2*>(scOut + nC * 32 + s * 8 + tig * 2));
-        bad |= h2NonFin(accH[s][h]);
+        if (prIdx[h] != 0xFFFFFFFFu) bad |= h2NonFin(accH[s][h]);
         const float2 fh = u32ToF2(accH[s][h]);
         ov[0][s] = __float_as_uint(fh.x * sc.x);
         ov[1][s] = __float_as_uint(fh.y * sc.y);
@@ -771,7 +779,8 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
         for (int nt = 0; nt < 2; ++nt) {
           const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + pCol0 + nt * 8));
           const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + qCol0 + nt * 8));
-          bad |= h2NonFin(ph[nt][0]) | h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][0]) | h2NonFin(qh[nt][1]);
+          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
           const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
           const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
           const int ch = sub * 8 + nt * 4 + tig;
@@ -813,14 +822,16 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
         for (int nt = 0; nt < 2; ++nt) {
           const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + nt * 8));
           const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + 16 + nt * 8));
-          bad |= h2NonFin(ph[nt][0]) | h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][0]) | h2NonFin(qh[nt][1]);
+          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
           const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
           const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
-          wA[nt]     = packH2(fp0.x * sp.x, fp0.y * sp.y);
-          wB[nt]     = packH2(fp1.x * sp.x, fp1.y * sp.y);
-          wA[nt + 2] = packH2(fq0.x * sq.x, fq0.y * sq.y);
-          wB[nt + 2] = packH2(fq1.x * sq.x, fq1.y * sq.y);
-          bad |= h2NonFin(wA[nt]) | h2NonFin(wB[nt]) | h2NonFin(wA[nt + 2]) | h2NonFin(wB[nt + 2]);
+          wA[nt]     = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fp0.x * sp.x, fp0.y * sp.y) : 0u;
+          wB[nt]     = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fp1.x * sp.x, fp1.y * sp.y) : 0u;
+          wA[nt + 2] = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fq0.x * sq.x, fq0.y * sq.y) : 0u;
+          wB[nt + 2] = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fq1.x * sq.x, fq1.y * sq.y) : 0u;
+          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(wA[nt]) | h2NonFin(wA[nt + 2]);
+          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(wB[nt]) | h2NonFin(wB[nt + 2]);
         }
         q4Transpose(wA, lane); q4Transpose(wB, lane);
         const size_t rA = row0 + lr0, rB = row0 + lr1;
@@ -843,8 +854,6 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 // Kernel 3: toutGinH16Sm86K — TriOut(in) + GridRow In (+bias), C=128 PAIR16
 //   8 warps (256t), R=128, 49,152 B SMEM (2 CTAs/SM), Phase1 Wout + Phase2 Wq HMMA.F16, Wb exact F32
 // -----------------------------------------------------------------------------
-constexpr size_t SMEM_TOUT_GIN_H16 = 49152;
-
 __global__ void __launch_bounds__(256, 2)
 toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
                 const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
@@ -928,6 +937,8 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
   __syncthreads();
 
   const int ra = warp * 16 + g, rb = ra + 8;
+  const bool liveRa = (pairAt(row0 + ra) != SIZE_MAX);
+  const bool liveRb = (pairAt(row0 + rb) != SIZE_MAX);
   const float ma = stat[ra], ia = stat[R + ra], mb = stat[rb], ib = stat[R + rb];
   auto nrm = [&](int r, float m, float inv, int k) {
     return ((float)Ps[k * LDP + r] - m) * inv * __ldg(cnScale + k) + __ldg(cnOffset + k);
@@ -936,10 +947,10 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k = ks * 16 + 2 * tig;
-    xa[ks][0] = packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1));
-    xa[ks][1] = packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1));
-    xa[ks][2] = packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9));
-    xa[ks][3] = packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9));
+    xa[ks][0] = liveRa ? packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1)) : 0u;
+    xa[ks][1] = liveRb ? packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1)) : 0u;
+    xa[ks][2] = liveRa ? packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9)) : 0u;
+    xa[ks][3] = liveRb ? packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9)) : 0u;
   }
   __syncthreads();
 
@@ -1007,7 +1018,7 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
         const float2 sc = __ldg(reinterpret_cast<const float2*>(scOut + nC * 32 + s * 8 + tig * 2));
-        bad |= h2NonFin(accH[s][h]);
+        if (prIdx[h] != 0xFFFFFFFFu) bad |= h2NonFin(accH[s][h]);
         const float2 fh = u32ToF2(accH[s][h]);
         ov[0][s] = __float_as_uint(fh.x * sc.x);
         ov[1][s] = __float_as_uint(fh.y * sc.y);
@@ -1136,7 +1147,8 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
         for (int q = 0; q < 4; ++q) {
           const int nt = h4 * 4 + q;
           const float2 sc = __ldg(reinterpret_cast<const float2*>(scQ + j * 64 + nt * 8 + tig * 2));
-          bad |= h2NonFin(accH[nt][0]) | h2NonFin(accH[nt][1]);
+          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(accH[nt][0]);
+          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(accH[nt][1]);
           float2 f0 = u32ToF2(accH[nt][0]), f1 = u32ToF2(accH[nt][1]);
           f0.x *= sc.x; f0.y *= sc.y; f1.x *= sc.x; f1.y *= sc.y;
           if (qb && j >= 6) {
@@ -1144,9 +1156,10 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
             f0.x += qbv.x; f0.y += qbv.y;
             f1.x += qbv.x; f1.y += qbv.y;
           }
-          wA[q] = packH2(f0.x, f0.y);
-          wB[q] = packH2(f1.x, f1.y);
-          bad |= h2NonFin(wA[q]) | h2NonFin(wB[q]);
+          wA[q] = (prIdx[0] != 0xFFFFFFFFu) ? packH2(f0.x, f0.y) : 0u;
+          wB[q] = (prIdx[1] != 0xFFFFFFFFu) ? packH2(f1.x, f1.y) : 0u;
+          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(wA[q]);
+          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(wB[q]);
         }
         q4Transpose(wA, lane); q4Transpose(wB, lane);
         const int col = j * NC_G + h4 * 32 + tig * 8;
@@ -1209,8 +1222,6 @@ toutGinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 // Kernel 4: goutGinH16Sm86K — GridRow Out (F32) + GridCol In (Wq HMMA.F16, Wb F32), C=128 PAIR16
 //   8 warps (256t), 16x8 2D tile (R=128), 49,152 B SMEM (2 CTAs/SM)
 // -----------------------------------------------------------------------------
-constexpr size_t SMEM_GOUT_GIN_H16 = 49152;
-
 __global__ void __launch_bounds__(256, 2)
 goutGinH16Sm86K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRow, const float* __restrict__ obRow,
                 float* __restrict__ pair,
@@ -1458,7 +1469,8 @@ goutGinH16Sm86K(const half* __restrict__ gatheredRow, const half* __restrict__ W
         for (int q = 0; q < 4; ++q) {
           const int nt = h4 * 4 + q;
           const float2 sc = __ldg(reinterpret_cast<const float2*>(scQCol + j * 64 + nt * 8 + tig * 2));
-          bad |= h2NonFin(accH[nt][0]) | h2NonFin(accH[nt][1]);
+          if (live[0]) bad |= h2NonFin(accH[nt][0]);
+          if (live[1]) bad |= h2NonFin(accH[nt][1]);
           float2 f0 = u32ToF2(accH[nt][0]), f1 = u32ToF2(accH[nt][1]);
           f0.x *= sc.x; f0.y *= sc.y; f1.x *= sc.x; f1.y *= sc.y;
           if (qbCol && j >= 6) {
@@ -1466,9 +1478,10 @@ goutGinH16Sm86K(const half* __restrict__ gatheredRow, const half* __restrict__ W
             f0.x += qbv.x; f0.y += qbv.y;
             f1.x += qbv.x; f1.y += qbv.y;
           }
-          wA[q] = packH2(f0.x, f0.y);
-          wB[q] = packH2(f1.x, f1.y);
-          bad |= h2NonFin(wA[q]) | h2NonFin(wB[q]);
+          wA[q] = live[0] ? packH2(f0.x, f0.y) : 0u;
+          wB[q] = live[1] ? packH2(f1.x, f1.y) : 0u;
+          if (live[0]) bad |= h2NonFin(wA[q]);
+          if (live[1]) bad |= h2NonFin(wB[q]);
         }
         q4Transpose(wA, lane); q4Transpose(wB, lane);
         const int col = j * NC_G + h4 * 32 + tig * 8;
@@ -1550,7 +1563,11 @@ static bool archAttrOk(const cudaFuncAttributes& a) {
 template <class K>
 static bool checkKern(K kern) {
   cudaFuncAttributes a{};
-  return cudaFuncGetAttributes(&a, kern) == cudaSuccess && archAttrOk(a);
+  if (cudaFuncGetAttributes(&a, kern) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return archAttrOk(a);
 }
 
 }  // namespace
@@ -1579,7 +1596,6 @@ bool ready(int cc, bool capturing) {
       checkKern(packTriInK) && checkKern(packWoutK) && checkKern(packWqK) &&
       checkKern(triInH16Sm86K<P16>) && checkKern(triInH16Sm86K<float>) &&
       checkKern(toutTinH16Sm86K) && checkKern(toutGinH16Sm86K) && checkKern(goutGinH16Sm86K);
-  if (!ok) (void)cudaGetLastError();
   gDevState[dev].store(ok ? 1 : 0, std::memory_order_release);
   gTls = { dev, ok ? 1 : 0 };
   return ok;

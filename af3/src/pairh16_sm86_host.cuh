@@ -6,7 +6,17 @@
 
 namespace pairh16_sm86_host {
 
+inline LF_TLS bool CONF_GUARD = false;
+struct Conf16Scope {
+  bool prev;
+  Conf16Scope() : prev(CONF_GUARD) { CONF_GUARD = true; }
+  ~Conf16Scope() { CONF_GUARD = prev; }
+};
+
+inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+
 struct TriInPack {
+  wide_ada_slab::HeldSlab slab;
   half* wtSc = nullptr;
   float* colUnsc = nullptr;
   const half *wp = nullptr, *wgate = nullptr, *wg = nullptr;
@@ -14,6 +24,7 @@ struct TriInPack {
 };
 
 struct WoutPack {
+  wide_ada_slab::HeldSlab slab;
   half* woutSc = nullptr;
   float* colUnsc = nullptr;
   const half* wout = nullptr;
@@ -21,6 +32,7 @@ struct WoutPack {
 };
 
 struct WqPack {
+  wide_ada_slab::HeldSlab slab;
   half* wqSc = nullptr;
   float* colUnsc = nullptr;
   const half* wq = nullptr;
@@ -36,20 +48,13 @@ struct Cache {
   void ensureHook() {
     if (hooked) return;
     FORGET_HOOKS.push_back([this] {
-      for (auto& [k, p] : triIn) {
-        if (p.wtSc) CK(cudaFreeAsync(p.wtSc, STREAM));
-        if (p.colUnsc) CK(cudaFreeAsync(p.colUnsc, STREAM));
-      }
+      wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+        for (auto& [k, p] : triIn) fn(p.slab);
+        for (auto& [k, p] : wout) fn(p.slab);
+        for (auto& [k, p] : wq) fn(p.slab);
+      }, false);
       triIn.clear();
-      for (auto& [k, p] : wout) {
-        if (p.woutSc) CK(cudaFreeAsync(p.woutSc, STREAM));
-        if (p.colUnsc) CK(cudaFreeAsync(p.colUnsc, STREAM));
-      }
       wout.clear();
-      for (auto& [k, p] : wq) {
-        if (p.wqSc) CK(cudaFreeAsync(p.wqSc, STREAM));
-        if (p.colUnsc) CK(cudaFreeAsync(p.colUnsc, STREAM));
-      }
       wq.clear();
     });
     hooked = true;
@@ -67,15 +72,17 @@ inline void warm() {
 }
 
 inline unsigned* acquire(bool needGoutGin = false) {
+  if (CONF_GUARD) return nullptr;
   if (!lfmath::allowApprox() || !haccAllowed()) return nullptr;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return nullptr;
+  const bool cap = capturingNow();
+  if (cap && !fl90::pvOvfSlot()) return nullptr;
   const int cc = ccOf();
   const bool ok = needGoutGin
-      ? pairh16_sm86::readyGoutGin(cc, capturingNow())
-      : pairh16_sm86::ready(cc, capturingNow());
+      ? pairh16_sm86::readyGoutGin(cc, cap)
+      : pairh16_sm86::ready(cc, cap);
   if (!ok) return nullptr;
-  unsigned* ovf = fl90::pvOvfDev();
-  return ovf;
+  return fl90::pvOvfDev();
 }
 
 inline const TriInPack* getTriIn(const half* Wp, const half* Wgate, const half* Wg,
@@ -89,15 +96,18 @@ inline const TriInPack* getTriIn(const half* Wp, const half* Wgate, const half* 
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.triIn.end()) {
-    if (it->second.wtSc) CK(cudaFreeAsync(it->second.wtSc, STREAM));
-    if (it->second.colUnsc) CK(cudaFreeAsync(it->second.colUnsc, STREAM));
+    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
     CACHE.triIn.erase(it);
   }
-  half* wtSc = poolAllocT<half>(pairh16_sm86::TRIIN_WT_ELEMS);
-  float* colUnsc = poolAllocT<float>(pairh16_sm86::TRIIN_SC_ELEMS);
+  const size_t wtB = align256(pairh16_sm86::TRIIN_WT_ELEMS * sizeof(half));
+  const size_t totB = wtB + align256(pairh16_sm86::TRIIN_SC_ELEMS * sizeof(float));
+  wide_ada_slab::HeldSlab slab;
+  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  half* wtSc = reinterpret_cast<half*>(slab.ptr);
+  float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packTriIn(Wp, Wgate, Wg, lnS, lnO, wtSc, colUnsc, STREAM);
   pdlMarkPack();
-  TriInPack p{ wtSc, colUnsc, Wp, Wgate, Wg, lnS, lnO };
+  TriInPack p{ slab, wtSc, colUnsc, Wp, Wgate, Wg, lnS, lnO };
   return &(CACHE.triIn[Wp] = p);
 }
 
@@ -111,15 +121,18 @@ inline const WoutPack* getWout(const half* Wout, const float* cnS, const float* 
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.wout.end()) {
-    if (it->second.woutSc) CK(cudaFreeAsync(it->second.woutSc, STREAM));
-    if (it->second.colUnsc) CK(cudaFreeAsync(it->second.colUnsc, STREAM));
+    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
     CACHE.wout.erase(it);
   }
-  half* woutSc = poolAllocT<half>(pairh16_sm86::WOUT_WT_ELEMS);
-  float* colUnsc = poolAllocT<float>(pairh16_sm86::WOUT_SC_ELEMS);
+  const size_t wtB = align256(pairh16_sm86::WOUT_WT_ELEMS * sizeof(half));
+  const size_t totB = wtB + align256(pairh16_sm86::WOUT_SC_ELEMS * sizeof(float));
+  wide_ada_slab::HeldSlab slab;
+  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  half* woutSc = reinterpret_cast<half*>(slab.ptr);
+  float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packWout(Wout, cnS, cnO, woutSc, colUnsc, STREAM);
   pdlMarkPack();
-  WoutPack p{ woutSc, colUnsc, Wout, cnS, cnO };
+  WoutPack p{ slab, woutSc, colUnsc, Wout, cnS, cnO };
   return &(CACHE.wout[Wout] = p);
 }
 
@@ -133,15 +146,18 @@ inline const WqPack* getWq(const half* Wq, const float* lnS, const float* lnO) {
   }
   if (capturingNow()) return nullptr;
   if (it != CACHE.wq.end()) {
-    if (it->second.wqSc) CK(cudaFreeAsync(it->second.wqSc, STREAM));
-    if (it->second.colUnsc) CK(cudaFreeAsync(it->second.colUnsc, STREAM));
+    wide_ada_slab::freeHeldSlabOne(it->second.slab, false);
     CACHE.wq.erase(it);
   }
-  half* wqSc = poolAllocT<half>(pairh16_sm86::WQ_WT_ELEMS);
-  float* colUnsc = poolAllocT<float>(pairh16_sm86::WQ_SC_ELEMS);
+  const size_t wtB = align256(pairh16_sm86::WQ_WT_ELEMS * sizeof(half));
+  const size_t totB = wtB + align256(pairh16_sm86::WQ_SC_ELEMS * sizeof(float));
+  wide_ada_slab::HeldSlab slab;
+  if (!wide_ada_slab::allocHeldSlab(slab, totB)) return nullptr;
+  half* wqSc = reinterpret_cast<half*>(slab.ptr);
+  float* colUnsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(slab.ptr) + wtB);
   pairh16_sm86::packWq(Wq, lnS, lnO, wqSc, colUnsc, STREAM);
   pdlMarkPack();
-  WqPack p{ wqSc, colUnsc, Wq, lnS, lnO };
+  WqPack p{ slab, wqSc, colUnsc, Wq, lnS, lnO };
   return &(CACHE.wq[Wq] = p);
 }
 

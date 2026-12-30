@@ -1291,6 +1291,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   gridwa::Conf16Scope gridwaConf16Scope;
 #endif
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  pairh16_sm86_host::Conf16Scope pairh16Conf16Scope;
+#endif
   int k = 0;
 #if LF_CHAI1_CONF_FAST
   if (CONF_HALF && mg::WORLD == 1) {
