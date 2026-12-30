@@ -123,6 +123,13 @@ class BatchIntegrityTests(unittest.TestCase):
         code, output = self.compare()
         self.assertEqual(code, 0, output)
 
+    def test_unknown_flag_rejected_and_space_separated_ref_pos_tol_works(self):
+        self.expect_difference("unknown option", "--ref_pos_tol=999")
+        self.jax["ref_pos"]["data"][0] = 0.25
+        code, output = self.compare("--ref-pos-tol", "0.25")
+        self.assertEqual(code, 0, output)
+        self.expect_difference("--ref-pos-tol", "--ref-pos-tol")
+
 
 if __name__ == "__main__":
     unittest.main()

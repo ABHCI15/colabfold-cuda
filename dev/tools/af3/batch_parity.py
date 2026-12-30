@@ -36,16 +36,56 @@ def read_bin(d):
     return out
 
 
-def main():
-    a = sys.argv[1:]
-    show = next((x[7:] for x in a if x.startswith("--show=")), "")
-    rtol = float(next((x[14:] for x in a if x.startswith("--ref-pos-tol=")), "0"))
+def parse_args(argv):
+    show = ""
+    rtol = 0.0
+    pos = []
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x.startswith("--show="):
+            show = x[7:]
+        elif x == "--show":
+            if i + 1 >= len(argv):
+                print("--show requires a value")
+                sys.exit(1)
+            show = argv[i + 1]
+            i += 1
+        elif x.startswith("--ref-pos-tol="):
+            try:
+                rtol = float(x[14:])
+            except ValueError:
+                print("--ref-pos-tol must be a finite non-negative number")
+                sys.exit(1)
+        elif x == "--ref-pos-tol":
+            if i + 1 >= len(argv):
+                print("--ref-pos-tol requires a value")
+                sys.exit(1)
+            try:
+                rtol = float(argv[i + 1])
+            except ValueError:
+                print("--ref-pos-tol must be a finite non-negative number")
+                sys.exit(1)
+            i += 1
+        elif x.startswith("--"):
+            print(f"unknown option: {x}")
+            sys.exit(1)
+        else:
+            pos.append(x)
+        i += 1
     if not np.isfinite(rtol) or rtol < 0:
         print("--ref-pos-tol must be finite and non-negative")
         sys.exit(1)
-    pos = [x for x in a if not x.startswith("--")]
-    N = read_bin(pos[0])
-    with open(pos[1]) as f:
+    if len(pos) != 2:
+        print("usage: batch_parity.py <native_dir> <jax_dump.json> [--show=NAME|all] [--ref-pos-tol=TOL]")
+        sys.exit(1)
+    return pos[0], pos[1], show, rtol
+
+
+def main():
+    native_dir, dump_path, show, rtol = parse_args(sys.argv[1:])
+    N = read_bin(native_dir)
+    with open(dump_path) as f:
         D = json.load(f)["inputs"]
     J = {k: np.asarray(v["data"], np.float64).reshape(v["shape"]) for k, v in D.items()}
     T = int(N["batch.tokens"])
