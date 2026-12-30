@@ -19,7 +19,10 @@ entity 12:15, relative sequence separation 15:82, relative token separation 82:1
 """
 import argparse
 import json
+import os
 import pathlib
+import shutil
+import tempfile
 
 import numpy as np
 import torch
@@ -48,17 +51,58 @@ def main():
     for name, values in tensors.items():
         if not np.isfinite(values).all():
             raise SystemExit('%s contains non-finite float32 values' % name)
-    manifest = json.loads((bundle / 'manifest.json').read_text())
+    manifest = json.loads((bundle / 'manifest.json').read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict):
+        raise SystemExit('manifest.json must contain a JSON object')
+    records = manifest.get('tensors')
+    if not isinstance(records, dict):
+        raise SystemExit('manifest.json "tensors" must be a JSON object')
+    raw_keep = manifest.get('float32Tensors', [])
+    if not isinstance(raw_keep, list) or not all(isinstance(entry, str) for entry in raw_keep):
+        raise SystemExit('manifest.json "float32Tensors" must be a list of strings')
     shard = 'weights-chai1-structure.f32.bin'
-    offset, records = 0, manifest['tensors']
-    with open(bundle / shard, 'wb') as f:
-        for name, values in tensors.items():
-            records[name] = {'file': shard, 'shape': list(values.shape), 'byteOffset': offset, 'dtype': 'float32'}
-            f.write(values.tobytes()); offset += values.nbytes
-    keep = set(manifest.get('float32Tensors', []))
-    keep.add('diffuser/chai1_structure_token_pair/bias')
-    manifest['float32Tensors'] = sorted(keep)
-    (bundle / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    offset = 0
+    with tempfile.TemporaryDirectory(dir=bundle) as tmp:
+        stage = pathlib.Path(tmp)
+        with (stage / shard).open('wb') as f:
+            for name, values in tensors.items():
+                records[name] = {'file': shard, 'shape': list(values.shape), 'byteOffset': offset, 'dtype': 'float32'}
+                f.write(values.tobytes())
+                offset += values.nbytes
+        keep = set(raw_keep)
+        keep.add('diffuser/chai1_structure_token_pair/bias')
+        manifest['float32Tensors'] = sorted(keep)
+        (stage / 'manifest.json').write_text(
+            json.dumps(manifest, indent=2, allow_nan=False) + '\n',
+            encoding='utf-8',
+            newline='\n',
+        )
+
+        undo = []
+
+        def move(src, dest):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src, dest))
+            os.replace(src, dest)
+
+        manifest_path, shard_path = bundle / 'manifest.json', bundle / shard
+        previous = pathlib.Path(tempfile.mkdtemp(prefix='.export-backup-', dir=bundle))
+        try:
+            for dest in (manifest_path, shard_path):
+                if dest.is_file():
+                    move(dest, previous / dest.name)
+            move(stage / shard, shard_path)
+            move(stage / 'manifest.json', manifest_path)
+        except BaseException:
+            try:
+                for src, dest in reversed(undo):
+                    if not src.exists():
+                        os.replace(dest, src)
+            except OSError as error:
+                raise OSError(f'export rollback failed. Remaining backups are in {previous}') from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
     print('%s: + %s' % (bundle.name, ', '.join('%s %s' % (k, tuple(v.shape)) for k, v in tensors.items())))
 
 

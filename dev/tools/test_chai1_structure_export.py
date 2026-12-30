@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,54 @@ class ChaiStructureExportTests(unittest.TestCase):
     def test_nonfinite_structure_weight_does_not_replace_shard(self):
         self.bond[-1, 0] = np.nan
         self.assert_export_refused('non-finite')
+
+    def test_null_or_invalid_float32_tensors_leaves_bundle_untouched(self):
+        for payload in (
+            '{"tensors": {}, "float32Tensors": null}',
+            '{"tensors": {}, "float32Tensors": [123]}',
+        ):
+            with self.subTest(payload=payload):
+                self.manifest.write_text(payload, encoding='utf-8')
+                self.shard.write_bytes(b'previous shard')
+                self.assert_export_refused('float32Tensors')
+
+    def test_non_dict_manifest_or_tensors_does_not_truncate_shard(self):
+        for payload, pattern in (
+            ('{"tensors": []}', 'tensors'),
+            ('[]', 'JSON object'),
+        ):
+            with self.subTest(payload=payload):
+                self.manifest.write_text(payload, encoding='utf-8')
+                self.shard.write_bytes(b'previous shard')
+                self.assert_export_refused(pattern)
+
+    def test_failed_manifest_replace_rolls_back_shard_with_zero_residue(self):
+        orig_manifest = self.manifest.read_bytes()
+        orig_shard = self.shard.read_bytes()
+        real_replace = os.replace
+        state = {'shard_committed': False, 'manifest_failed': False}
+
+        def flaky_replace(src, dst):
+            dst_path = Path(dst)
+            if dst_path == self.manifest and not state['manifest_failed']:
+                state['manifest_failed'] = True
+                self.assertTrue(state['shard_committed'], 'shard should be committed before manifest.json')
+                self.assertNotEqual(self.shard.read_bytes(), orig_shard)
+                raise OSError('injected manifest.json replace failure')
+            res = real_replace(src, dst)
+            if dst_path == self.shard and not state['manifest_failed']:
+                state['shard_committed'] = True
+            return res
+
+        with mock.patch('os.replace', side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, 'injected manifest.json replace failure'):
+                self.export()
+
+        self.assertTrue(state['shard_committed'])
+        self.assertTrue(state['manifest_failed'])
+        self.assertEqual(self.manifest.read_bytes(), orig_manifest)
+        self.assertEqual(self.shard.read_bytes(), orig_shard)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), sorted(['manifest.json', SHARD]))
 
     def test_shard_layout_and_structure_half_only(self):
         self.w[0, 0] = np.nan  # unused trunk half
