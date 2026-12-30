@@ -9,6 +9,9 @@ import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
+if not __debug__:
+    raise SystemExit("run this test without -O: its checks are asserts")
+
 EXE = Path(__file__).resolve().parents[1] / "cf-plm"
 MODELS = ("esmc-300m", "esmc-600m", "esmc-6b", "esm2-3b")
 ALPHABET = "LAGVSERTIDPKQNFYMHWCXBUZO"
