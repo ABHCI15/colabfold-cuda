@@ -28,6 +28,11 @@
 #define LF_FL16_SEER_ROT11 0
 #endif
 
+// #1410 (sacdallago and s2-m): rotate heads independently of the query schedule.
+#ifndef LF_FL16_SEER_ROT_H
+#define LF_FL16_SEER_ROT_H 0
+#endif
+
 // Dense PAIR8 only. Rotate 11-item groups on grids divisible by 11.
 #ifndef LF_FL16_DENSE_ROT11
 #define LF_FL16_DENSE_ROT11 0
@@ -149,6 +154,21 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, period) == 1) ? 1
                     : (gcdInt(G + 3, period) == 1) ? 3 : 5;
 #endif
+  // For each row group this is a permutation of all heads. PAIR8 uses
+  // the same group for its two four-row halves and its eight-row tail.
+  auto rotateHead = [&](int h, int group) {
+    if constexpr (LF_FL16_SEER_ROT_H && SPARSE && GATED && ROW_HEADS) {
+      if (heads > 4) {
+#if LF_FL_FASTDIV
+        h += st.fdH.rem(group, heads);
+#else
+        h += group % heads;
+#endif
+        if (h >= heads) h -= heads;
+      }
+    }
+    return h;
+  };
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
       const int item = (int)blockIdx.x + k * G;
@@ -179,6 +199,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
+      h = rotateHead(h, sg);
       if constexpr ((SPARSE && GATED && LF_FL16_SEER_ROT11 && PAIR8 == 1) ||
                     (!SPARSE && LF_FL16_DENSE_ROT11)) {
         // At 22 tiles each group has 10 quads and one eight-row pair. When
@@ -304,6 +325,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         qi = rem - rg * qtp; row0 = rg * 4;
       }
 #endif
+      h = rotateHead(h, row0 >> 2);
       if constexpr (SPARSE && LF_FL16_SEER_ROT4) {
         if (qt1 == 16 && (G & 3) == 0)
           qi = (int)(((unsigned)qi - (unsigned)(row0 >> 2)) & 3u);
