@@ -25,7 +25,7 @@ jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_platforms", "cpu")
 import haiku as hk  # noqa: E402
 from alphafold.common import residue_constants as rc  # noqa: E402
-from alphafold.model import all_atom, folding, modules, quat_affine, r3  # noqa: E402
+from alphafold.model import all_atom, folding, modules, r3  # noqa: E402
 
 D = sys.argv[1] + "/"
 rd = lambda n: np.fromfile(D + n + ".bin", dtype=np.float64)
@@ -87,11 +87,19 @@ batch["backbone_affine_mask"] = batch["rigidgroups_gt_exists"][:, 0]
 worst = {}
 def held(name, ours, ref, tol):
     ours, ref = np.asarray(ours, np.float64).reshape(-1), np.asarray(ref, np.float64).reshape(-1)
+    if ours.size != ref.size:
+        print(f"  {name:28s} BAD size {ours.size} (expected {ref.size})")
+        worst[name] = float("inf")
+        return False
+    if ref.size == 0:
+        print(f"  {name:28s} BAD empty array")
+        worst[name] = float("inf")
+        return False
     scale = max(np.abs(ref).max(), 1e-12)
     err = np.abs(ours - ref).max() / scale
     worst[name] = err
     print(f"  {name:28s} {'ok ' if err <= tol else 'BAD'} rel {err:.2e}  (|ref| {scale:.3g})")
-    return err <= tol
+    return bool(err <= tol)
 
 ok = True
 print("truth")
@@ -220,8 +228,13 @@ vals = rd("values")
 # find_structural_violations casts its atom mask to float32 itself, and the 1e-6 its means add to a mask's sum is lost
 # there (199 + 1e-6 is 199 in float32): the violation, and what it reaches, differ by that epsilon over the count
 loose = {"violation": 1e-8, "structure": 1e-8, "total": 1e-8}
-for n, a, b in zip(names, vals, np.asarray(parts)):
-    ok &= held(n, a, b, loose.get(n, 1e-10))
+parts_arr = np.asarray(parts, np.float64).reshape(-1)
+if len(vals) != len(names) or len(parts_arr) != len(names):
+    print(f"  {'values':28s} BAD count {len(vals)} (expected {len(names)}, ref {len(parts_arr)})")
+    ok = False
+else:
+    for i, n in enumerate(names):
+        ok &= held(n, vals[i], parts_arr[i], loose.get(n, 1e-10))
 print("gradients")
 for k, f in [("traj", "g_traj"), ("sc_frames", "g_sc_frames"), ("pos14", "g_pos14"), ("angles", "g_angles"),
              ("unnorm", "g_unnorm"), ("distogram", "g_distogram"), ("masked_msa", "g_masked_msa"), ("plddt", "g_plddt"),

@@ -141,6 +141,49 @@ build grad/test-rfd4trunk-f64 -O2 -DGRAD_F64 grad/test_rfd4trunk.cu
 build grad/test-rfd4ae -O1 grad/test_rfd4ae.cu
 build grad/test-rfd4ae-f64 -O2 -DGRAD_F64 grad/test_rfd4ae.cu
 built
+run_producer() {
+  if "$@" > /dev/null; then
+    return 0
+  else
+    local rc=$?
+    echo "FAILED $* (exit $rc)" >&2
+    fail=1
+    return 1
+  fi
+}
+ensure_dir_cmd() {
+  local dir=$1; shift
+  [ -d "$dir" ] && return 0
+  if "$@" > /dev/null; then
+    if [ -d "$dir" ]; then return 0; fi
+    echo "FAILED $1: exited 0 without creating $dir" >&2
+  else
+    local rc=$?
+    echo "FAILED $* (exit $rc)" >&2
+  fi
+  rm -rf "$dir"
+  fail=1
+  return 1
+}
+write_6mrr_example() {
+  local dir=$1 in_dir=$2
+  if mkdir -p "$dir" &&
+     awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
+            n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
+       fixtures/6mrr-crystal.pdb > "$dir/truth.txt" &&
+     printf '%s %s/truth.txt resolution=1.18\n' "$in_dir" "$dir" > "$dir/example.txt"; then
+    return 0
+  fi
+  echo "FAILED writing 6MRR example in $dir" >&2
+  fail=1
+  return 1
+}
+rf3_mirror_example_ready() {
+  [ -f "$1/example.txt" ] && grep -q 'chirals=' "$1/example.txt" &&
+  [ -f "$1/chirals.txt" ] &&
+  [ -f "$1/mirror/example.txt" ] && grep -q 'chirals=' "$1/mirror/example.txt" &&
+  [ -f "$1/mirror/chirals.txt" ]
+}
 # AF2 against af3-any-model's jax.vjp: the float64 build on every dump (both sides float64 - no ReLU input can sit
 # within rounding of its kink on one side only), with the reference-free check beside it; the float32 build on the
 # single blocks. (The three-block stack in float32 holds ~2.7M ReLU inputs, and a tie among them is a coin toss on
@@ -164,7 +207,7 @@ run grad/test-af2sm-f64
 # ~/.venv-lfjax and model_1_ptm's npz
 AFREF=$HOME/af2-loss-ref; AFNPZ=$HOME/lfjax/af2_params/params_model_1_ptm.npz; AFPY=$HOME/.venv-lfjax/bin/python
 if [ -d $AFREF/alphafold ] && [ -x $AFPY ] && [ -f $AFNPZ ]; then
-  al=$(mktemp -d)
+  al=$(mktemp -d) || exit 1
   run grad/test-af2loss --pdb=fixtures/1brs-crystal.pdb --out=$al/1brs --max-res=200 --clamped=0.7
   run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2_loss_oracle.py $al/1brs
   run grad/test-af2loss --pdb=fixtures/5caj-crystal.pdb --out=$al/5caj --clamped=0 --seed=3
@@ -220,16 +263,17 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   run grad/test-af3 --msa "--bundle=$bundle" --family=$2
   run grad/test-af3diff "--bundle=$bundle" --family=$2
   in=grad/data/af3-in-$2
-  [ -d $in ] || cpp/featurise/af3-featurise $in --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE > /dev/null
+  ensure_dir_cmd "$in" cpp/featurise/af3-featurise "$in" --no-weights "--family=$2" --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE || true
   run grad/test-af3denoise "--bundle=$bundle" --family=$2 --input=$in          # (OpenDDE's on its structural tokens)
   run grad/test-af3denoise "--bundle=$bundle" --family=$2 --input=$in --deterministic   # (DETERMINISTIC and frozen: to the bit)
   run grad/test-af3denoise-f64 "--bundle=$bundle" --family=$2 --input=$in
   # the template embedder: 6MRR with its own crystal in two slots (every family; chai-1 through templateEmbedding alone)
   tin=grad/data/af3-tmpl-$2
-  [ -d $tin ] || cpp/featurise/af3-featurise $tin --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
-    --template=fixtures/6mrr-crystal.pdb:A,fixtures/6mrr-crystal.pdb:A > /dev/null
-  run grad/test-af3tmpl "--bundle=$bundle" --family=$2 --input=$tin
-  case $2 in af3|boltz2|chai1|rosettafold3|protenix2) run grad/test-af3tmpl-f64 "--bundle=$bundle" --family=$2 --input=$tin;; esac
+  if ensure_dir_cmd "$tin" cpp/featurise/af3-featurise "$tin" --no-weights "--family=$2" --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
+       --template=fixtures/6mrr-crystal.pdb:A,fixtures/6mrr-crystal.pdb:A; then
+    run grad/test-af3tmpl "--bundle=$bundle" --family=$2 --input=$tin
+    case $2 in af3|boltz2|chai1|rosettafold3|protenix2) run grad/test-af3tmpl-f64 "--bundle=$bundle" --family=$2 --input=$tin;; esac
+  fi
   # the input embedder (every family's form; chai-1's reads ESM2 3B from af3am-esm2); the confidence head (every form
   # but OpenDDE's own head, which test-opendde holds)
   run grad/test-af3embed "--bundle=$bundle" --family=$2 --input=$in
@@ -245,21 +289,19 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # above its floor must halve)
   if [ $2 = openbind0 ]; then
     ks=grad/data/of3-kitchen-sink
-    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case
-    if [ -x "$HOME/venv_ef2/bin/python" ]; then run "$HOME/venv_ef2/bin/python" grad/of3_loss_oracle.py $ks/case
-    else echo "== of3_loss_oracle.py: no torch at ~/venv_ef2 here"; fi
-    # ...and against OpenFold3 itself: its loss functions imported from a checkout and called (~/beta/of3-src, run in
-    # ~/venv_protenix, which has torch, gemmi and biotite)
-    if [ -d "$HOME/beta/of3-src/openfold3" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
-      run env PYTHONPATH=$HOME/beta/of3-src "$HOME/venv_protenix/bin/python" -W ignore grad/of3_loss_reference.py $ks/case
-    else echo "== of3_loss_reference.py: no OpenFold3 checkout (~/beta/of3-src) or ~/venv_protenix here"; fi
+    if ensure_dir_cmd "$ks/input" cpp/featurise/af3-featurise "$ks/input" --no-weights "--family=$2" --job=fixtures/kitchen-sink-relabelled.json &&
+       run_producer mkdir -p "$ks/case"; then
+      run grad/test-of3loss --input=$ks/input --out=$ks/case
+      if [ -x "$HOME/venv_ef2/bin/python" ]; then run "$HOME/venv_ef2/bin/python" grad/of3_loss_oracle.py $ks/case
+      else echo "== of3_loss_oracle.py: no torch at ~/venv_ef2 here"; fi
+      # ...and against OpenFold3 itself: its loss functions imported from a checkout and called (~/beta/of3-src, run in
+      # ~/venv_protenix, which has torch, gemmi and biotite)
+      if [ -d "$HOME/beta/of3-src/openfold3" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
+        run env PYTHONPATH=$HOME/beta/of3-src "$HOME/venv_protenix/bin/python" -W ignore grad/of3_loss_reference.py $ks/case
+      else echo "== of3_loss_reference.py: no OpenFold3 checkout (~/beta/of3-src) or ~/venv_protenix here"; fi
+    fi
     ex=grad/data/of3-6mrr
-    mkdir -p $ex
-    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
-      fixtures/6mrr-crystal.pdb > $ex/truth.txt
-    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    write_6mrr_example "$ex" "$in" || true
     run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
     run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
@@ -274,9 +316,20 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     # builder wants gemmi and RDKit (~/venv)
     if [ -x "$HOME/venv/bin/python" ]; then
       b=grad/data/of3-1brs
-      [ -f $b/example.txt ] || { mkdir -p $b && zstd -dqf fixtures/rcsb/1brs.cif.zst -o $b/1brs.cif &&
-                                 "$HOME/venv/bin/python" grad/make_of3_example.py $b/1brs.cif $b --family=$2 > /dev/null; }
-      run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$b/example.txt --steps=0 --check-perm=0 --check-conformers=0
+      b_ready=1
+      if [ ! -f "$b/example.txt" ]; then
+        if mkdir -p "$b" && zstd -dqf fixtures/rcsb/1brs.cif.zst -o "$b/1brs.cif" &&
+           "$HOME/venv/bin/python" grad/make_of3_example.py "$b/1brs.cif" "$b" "--family=$2" > /dev/null &&
+           [ -f "$b/example.txt" ]; then
+          :
+        else
+          echo "FAILED building $b (1brs example)" >&2
+          rm -rf "$b"
+          fail=1
+          b_ready=0
+        fi
+      fi
+      [ "$b_ready" = 0 ] || run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$b/example.txt --steps=0 --check-perm=0 --check-conformers=0
     else echo "== the truth's permutation: no ~/venv (gemmi, RDKit) here"; fi
     # data parallel (of3dist.cuh), two ranks sharing this GPU through the file transport: their weights must stay one set
     rdv=$(mktemp -d /dev/shm/of3-rdv-XXXX) || exit 1
@@ -304,49 +357,70 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # imported and called (~/venv_boltz: pip install boltz)
   if [ $2 = boltz2 ]; then
     ks=grad/data/boltz2-kitchen-sink
-    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    mkdir -p $ks/case && run grad/test-boltz2loss --input=$ks/input --out=$ks/case
-    if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_loss_oracle.py $ks/case
-    else echo "== boltz2_loss_oracle.py: no boltz at ~/venv_boltz here"; fi
+    if ensure_dir_cmd "$ks/input" cpp/featurise/af3-featurise "$ks/input" --no-weights "--family=$2" --job=fixtures/kitchen-sink-relabelled.json; then
+      if run_producer mkdir -p "$ks/case"; then
+        run grad/test-boltz2loss --input=$ks/input --out=$ks/case
+        if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_loss_oracle.py $ks/case
+        else echo "== boltz2_loss_oracle.py: no boltz at ~/venv_boltz here"; fi
+      fi
+    fi
     # ...and its symmetry correction for the confidence losses, against boltz's minimum_lddt_symmetry_coords
     sy=grad/data/boltz2-symmetry
-    [ -d $sy/input ] || cpp/featurise/af3-featurise $sy/input --no-weights --family=$2 --job=fixtures/boltz2sym/job.json > /dev/null
-    mkdir -p $sy/case && run grad/test-boltz2sym --input=$sy/input --out=$sy/case
-    if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_sym_oracle.py $sy/case; fi
+    if ensure_dir_cmd "$sy/input" cpp/featurise/af3-featurise "$sy/input" --no-weights "--family=$2" --job=fixtures/boltz2sym/job.json &&
+       run_producer mkdir -p "$sy/case"; then
+      run grad/test-boltz2sym --input=$sy/input --out=$sy/case
+      if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_sym_oracle.py $sy/case; fi
+    fi
     # ...and its training crop (BoltzCropper, boltz2crop.h), against the cp branch's own under its recorded draws (a
     # jwohlwend/boltz checkout of branch cp at ~/beta/boltz-cp: pip's boltz has no training crop)
-    cr=grad/data/boltz2-crop
-    mkdir -p $cr && run grad/test-boltz2crop --input=$ks/input --out=$cr
-    if [ -d "$HOME/beta/boltz-cp/src/boltz/data/crop" ] && [ -x "$HOME/venv_boltz/bin/python" ]; then
-      run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_crop_oracle.py $cr $HOME/beta/boltz-cp
-      run grad/test-boltz2crop --replay=$cr
-      # ...and its pocket / contact conditioning: the sampler against featurizerv2_train.py's under replayed draws, the
-      # ContactConditioning module against Boltz's own on the checkpoint, its gradient in float64
-      cc=grad/data/boltz2-contact
-      mkdir -p $cc && run grad/test-boltz2contact --input=$ks/input --out=$cc
-      run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_contact_oracle.py $cc
-      run grad/test-boltz2contact --replay=$cc
-      run grad/test-boltz2contact-f64 --input=$ks/input --out=$cc-f64 --gradcheck
-    else echo "== boltz2_crop_oracle.py: no jwohlwend/boltz cp checkout (~/beta/boltz-cp) or ~/venv_boltz here"; fi
+    if [ -d "$ks/input" ]; then
+      cr=grad/data/boltz2-crop
+      if run_producer mkdir -p "$cr"; then
+        run grad/test-boltz2crop --input=$ks/input --out=$cr
+        if [ -d "$HOME/beta/boltz-cp/src/boltz/data/crop" ] && [ -x "$HOME/venv_boltz/bin/python" ]; then
+          run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_crop_oracle.py $cr $HOME/beta/boltz-cp
+          run grad/test-boltz2crop --replay=$cr
+          # ...and its pocket / contact conditioning: the sampler against featurizerv2_train.py's under replayed draws, the
+          # ContactConditioning module against Boltz's own on the checkpoint, its gradient in float64
+          cc=grad/data/boltz2-contact
+          if run_producer mkdir -p "$cc"; then
+            run grad/test-boltz2contact --input=$ks/input --out=$cc
+            run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_contact_oracle.py $cc
+            run grad/test-boltz2contact --replay=$cc
+            run grad/test-boltz2contact-f64 --input=$ks/input --out=$cc-f64 --gradcheck
+          fi
+        else echo "== boltz2_crop_oracle.py: no jwohlwend/boltz cp checkout (~/beta/boltz-cp) or ~/venv_boltz here"; fi
+      fi
+    fi
   fi
   if [ $2 = af3 ] || [ $2 = boltz2 ]; then
     ex=grad/data/train-6mrr-$2
-    mkdir -p $ex
-    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
-      fixtures/6mrr-crystal.pdb > $ex/truth.txt
-    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    write_6mrr_example "$ex" "$in" || true
     src=""
     if [ $2 = boltz2 ]; then
       map=grad/data/boltz2-map
       # This optional converter needs a manifest and its original float32 tensor files.
-      if [ ! -f "$map/model.idx" ] && [ -f "$bundle/manifest.json" ] && [ -f "$HOME/.boltz/boltz2_conf.ckpt" ] &&
-         [ -d "$HOME/beta/af3am-src/converters" ] && [ -x "$HOME/.venv-lfjax/bin/python" ]; then
-        "$HOME/.venv-lfjax/bin/python" grad/make_boltz2_map.py --ckpt "$HOME/.boltz/boltz2_conf.ckpt" --af3am "$HOME/beta/af3am-src" \
-          --bundle "$bundle" --out "$map" > /dev/null
+      if [ -f "$map/model.idx" ]; then
+        src=--source=$map
+      elif [ -f "$bundle/manifest.json" ] && [ -f "$HOME/.boltz/boltz2_conf.ckpt" ] &&
+           [ -d "$HOME/beta/af3am-src/converters" ] && [ -x "$HOME/.venv-lfjax/bin/python" ]; then
+        if "$HOME/.venv-lfjax/bin/python" grad/make_boltz2_map.py --ckpt "$HOME/.boltz/boltz2_conf.ckpt" --af3am "$HOME/beta/af3am-src" \
+          --bundle "$bundle" --out "$map" > /dev/null; then
+          if [ -f "$map/model.idx" ]; then
+            src=--source=$map
+          else
+            echo "FAILED make_boltz2_map.py: exited 0 without writing $map/model.idx" >&2
+            fail=1
+          fi
+        else
+          rc=$?
+          echo "FAILED make_boltz2_map.py (exit $rc)" >&2
+          rm -f "$map/model.idx"
+          fail=1
+        fi
+      else
+        echo "== boltz2 --source: no map (requires $bundle/manifest.json, the checkpoint, converters and ~/.venv-lfjax)"
       fi
-      if [ -f $map/model.idx ]; then src=--source=$map
-      else echo "== boltz2 --source: no map (requires $bundle/manifest.json, the checkpoint, converters and ~/.venv-lfjax)"; fi
     fi
     # (OpenFold3's recipe on the family's parameters - Boltz-2's own behind its bundle with --source)
     run grad/train-of3 "--bundle=$bundle" --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --smoke
@@ -377,41 +451,93 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # with its mirror image and RF3's chirality centres (make_of3_example.py --mirror, rf3_chirals.py)
   if [ $2 = rosettafold3 ]; then
     if [ -x "$HOME/venv_rf3/bin/python" ]; then
-      P3="$HOME/venv_rf3/bin/python -W ignore"
+      P3=("$HOME/venv_rf3/bin/python" -W ignore)
       ks=grad/data/rf3-kitchen-sink
-      [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-      $P3 grad/rf3_frames.py $ks > /dev/null
-      mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case --frames=$ks/frames.txt
-      run $P3 grad/rf3_loss_reference.py $ks/case
+      if ensure_dir_cmd "$ks/input" cpp/featurise/af3-featurise "$ks/input" --no-weights "--family=$2" --job=fixtures/kitchen-sink-relabelled.json &&
+         run_producer "${P3[@]}" grad/rf3_frames.py "$ks"; then
+        if [ -f "$ks/frames.txt" ]; then
+          if run_producer mkdir -p "$ks/case"; then
+            run grad/test-of3loss "--input=$ks/input" "--out=$ks/case" "--frames=$ks/frames.txt"
+            run "${P3[@]}" grad/rf3_loss_reference.py "$ks/case"
+          fi
+        else
+          echo "FAILED rf3_frames.py $ks: exited 0 without writing $ks/frames.txt" >&2
+          fail=1
+        fi
+      fi
       # (the two training examples: 6MRR from its crystal, 6OIM trimmed from its mmCIF)
       ex=grad/data/rf3-6mrr ko=grad/data/rf3-6oim
-      [ -f $ex/example.txt ] && grep -q chirals= $ex/example.txt ||
-        { rm -rf $ex && "$HOME/venv/bin/python" grad/make_of3_example.py fixtures/6mrr-crystal.pdb $ex --family=$2 --whole --mirror > /dev/null &&
-          $P3 grad/rf3_chirals.py $ex > /dev/null && $P3 grad/rf3_chirals.py $ex/mirror > /dev/null; }
-      [ -f $ko/example.txt ] && grep -q chirals= $ko/example.txt ||
-        { rm -rf $ko && mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
-          "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole --mirror > /dev/null &&
-          $P3 grad/rf3_chirals.py $ko > /dev/null && $P3 grad/rf3_chirals.py $ko/mirror > /dev/null; }
+      ex_ready=0
+      if rf3_mirror_example_ready "$ex"; then
+        ex_ready=1
+      elif [ -x "$HOME/venv/bin/python" ]; then
+        if rm -rf "$ex" &&
+           "$HOME/venv/bin/python" grad/make_of3_example.py fixtures/6mrr-crystal.pdb "$ex" "--family=$2" --whole --mirror > /dev/null &&
+           "${P3[@]}" grad/rf3_chirals.py "$ex" > /dev/null &&
+           "${P3[@]}" grad/rf3_chirals.py "$ex/mirror" > /dev/null &&
+           rf3_mirror_example_ready "$ex"; then
+          ex_ready=1
+        else
+          echo "FAILED building $ex (RF3 6MRR example and mirror chirals)" >&2
+          rm -rf "$ex"
+          fail=1
+        fi
+      else
+        echo "== train-rf3 ($ex): no ~/venv (gemmi, RDKit) here"
+      fi
+      ko_ready=0
+      if rf3_mirror_example_ready "$ko" && [ -f "$ko/job.json" ]; then
+        ko_ready=1
+      elif [ -x "$HOME/venv/bin/python" ]; then
+        if rm -rf "$ko" && mkdir -p "$ko" &&
+           zstd -dqf grad/fixtures/6oim-trim.cif.zst -o "$ko/6oim-trim.cif" &&
+           "$HOME/venv/bin/python" grad/make_of3_example.py "$ko/6oim-trim.cif" "$ko" "--family=$2" --whole --mirror > /dev/null &&
+           "${P3[@]}" grad/rf3_chirals.py "$ko" > /dev/null &&
+           "${P3[@]}" grad/rf3_chirals.py "$ko/mirror" > /dev/null &&
+           rf3_mirror_example_ready "$ko" && [ -f "$ko/job.json" ]; then
+          ko_ready=1
+        else
+          echo "FAILED building $ko (RF3 6OIM example and mirror chirals)" >&2
+          rm -rf "$ko"
+          fail=1
+        fi
+      else
+        echo "== train-rf3 ($ko): no ~/venv (gemmi, RDKit) here"
+      fi
       ka=grad/data/rf3-6oim-atomised
-      [ -d $ka/input ] || cpp/featurise/af3-featurise $ka/input --no-weights --family=$2 --job=$ko/job.json --ccd=ccd/components.cif \
-        --atomize=$(seq -s, 1 45 | sed 's/,/@0,/g')@0 > /dev/null
-      $P3 grad/rf3_frames.py $ka > /dev/null
-      mkdir -p $ka/case && run grad/test-of3loss --input=$ka/input --out=$ka/case --frames=$ka/frames.txt
-      run $P3 grad/rf3_loss_reference.py $ka/case
+      if [ -d "$ka/input" ] || [ "$ko_ready" = 1 ]; then
+        if ensure_dir_cmd "$ka/input" cpp/featurise/af3-featurise "$ka/input" --no-weights "--family=$2" "--job=$ko/job.json" --ccd=ccd/components.cif \
+             "--atomize=$(seq -s, 1 45 | sed 's/,/@0,/g')@0" &&
+           run_producer "${P3[@]}" grad/rf3_frames.py "$ka"; then
+          if [ -f "$ka/frames.txt" ]; then
+            if run_producer mkdir -p "$ka/case"; then
+              run grad/test-of3loss "--input=$ka/input" "--out=$ka/case" "--frames=$ka/frames.txt"
+              run "${P3[@]}" grad/rf3_loss_reference.py "$ka/case"
+            fi
+          else
+            echo "FAILED rf3_frames.py $ka: exited 0 without writing $ka/frames.txt" >&2
+            fail=1
+          fi
+        fi
+      fi
       # 6MRR's structure stage: the smoke (60 steps: 20 do not halve it on the int5 bundle), the whole step against
       # central differences in float64 (the denoiser's chirality term over its 213 centres among it), the bf16 trunk
       # against a TF32 control, and eight steps with the mirror image and random atomisation drawn far more often than
       # RF3's 2% (re-featurised each draw), so both paths run. (Not the mirror image's float64 step: every residue but
       # a glycine atomised, it is ~500 tokens, past a float64 whole step on 40 GB.)
-      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
-      run grad/train-rf3-f64 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-step=0
-      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
-      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=8 --samples=4 --lr=1e-4 --warmup=1 --mirror-prob=0.5 --atomize-prob=0.2
+      if [ "$ex_ready" = 1 ]; then
+        run grad/train-rf3 "--bundle=$bundle" "--examples=$ex/example.txt" --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+        run grad/train-rf3-f64 "--bundle=$bundle" "--examples=$ex/example.txt" --steps=0 --check-step=0
+        run grad/train-rf3 "--bundle=$bundle" "--examples=$ex/example.txt" --steps=0 --check-bf16=0
+        run grad/train-rf3 "--bundle=$bundle" "--examples=$ex/example.txt" --steps=8 --samples=4 --lr=1e-4 --warmup=1 --mirror-prob=0.5 --atomize-prob=0.2
+      fi
       # its confidence stage on 6OIM trimmed (a covalent ligand; its atomised tokens framed on each crop): the smoke (on
       # the training losses - its targets are its own 1-4-cycle rollouts, where the fixed measurement runs 4 - and the
       # held tensors byte for byte) and the whole step against central differences, two rollout samples
-      run grad/train-rf3 "--bundle=$bundle" --examples=$ko/example.txt --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-      run grad/train-rf3-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=confidence --samples=2 --steps=0 --check-step=0
+      if [ "$ko_ready" = 1 ]; then
+        run grad/train-rf3 "--bundle=$bundle" "--examples=$ko/example.txt" --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+        run grad/train-rf3-f64 "--bundle=$bundle" "--examples=$ko/example.txt" --stage=confidence --samples=2 --steps=0 --check-step=0
+      fi
     else echo "== train-rf3: no ~/venv_rf3 (foundry and atomworks) here - its oracles and its chirality centres"; fi
   fi
   # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
@@ -420,11 +546,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # every other entry holds to 1e-7 and a second Richardson level moves it further; open, in README.md)
   if [ $2 = mol1 ]; then
     ex=grad/data/train-6mrr-$2
-    mkdir -p $ex
-    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
-      fixtures/6mrr-crystal.pdb > $ex/truth.txt
-    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    write_6mrr_example "$ex" "$in" || true
     run grad/train-mol1 "--bundle=$bundle" --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
     run grad/train-mol1 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
@@ -433,29 +555,33 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # featurised for protenix2; its crop against Protenix's own CropData under replayed draws; and 6MRR's smoke
   if [ $2 = protenix2 ]; then
     ks=grad/data/protenix2-kitchen-sink
-    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    # (its one covalent ligand-polymer bond, the job's A1 CA - G1 CHA: the heme's chain G is asymId 7 - for Protenix's
-    # own bond loss)
-    echo "1 1 CA 7 1 CHA" > $ks/bonds.txt
-    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case --bonds=$ks/bonds.txt
-    cr=grad/data/protenix2-crop
-    mkdir -p $cr && run grad/test-protenixcrop --input=$ks/input --out=$cr
-    if [ -d "$HOME/beta/protenix-src/protenix" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
-      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_loss_reference.py $ks/case
-      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_crop_oracle.py $cr
-      run grad/test-protenixcrop --replay=$cr
-      # ...and its truth permutation (chain then atom, against the mini-rollout), against permutation.py's own
-      pp=grad/data/protenix2-perm
-      [ -d $pp/input ] || cpp/featurise/af3-featurise $pp/input --no-weights --family=$2 --job=fixtures/protenixperm/job.json > /dev/null
-      mkdir -p $pp/case && run grad/test-protenixperm --input=$pp/input --out=$pp/case
-      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_perm_oracle.py $pp/case
-    else echo "== protenix_loss_reference.py, protenix_crop_oracle.py: no Protenix checkout (~/beta/protenix-src) or ~/venv_protenix here"; fi
+    if ensure_dir_cmd "$ks/input" cpp/featurise/af3-featurise "$ks/input" --no-weights "--family=$2" --job=fixtures/kitchen-sink-relabelled.json; then
+      # (its one covalent ligand-polymer bond, the job's A1 CA - G1 CHA: the heme's chain G is asymId 7 - for Protenix's
+      # own bond loss)
+      if printf '1 1 CA 7 1 CHA\n' > "$ks/bonds.txt" && run_producer mkdir -p "$ks/case"; then
+        run grad/test-of3loss --input=$ks/input --out=$ks/case --bonds=$ks/bonds.txt
+      else
+        fail=1
+      fi
+      cr=grad/data/protenix2-crop
+      if run_producer mkdir -p "$cr"; then
+        run grad/test-protenixcrop --input=$ks/input --out=$cr
+      fi
+      if [ -d "$HOME/beta/protenix-src/protenix" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
+        run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_loss_reference.py $ks/case
+        run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_crop_oracle.py $cr
+        run grad/test-protenixcrop --replay=$cr
+        # ...and its truth permutation (chain then atom, against the mini-rollout), against permutation.py's own
+        pp=grad/data/protenix2-perm
+        if ensure_dir_cmd "$pp/input" cpp/featurise/af3-featurise "$pp/input" --no-weights "--family=$2" --job=fixtures/protenixperm/job.json &&
+           run_producer mkdir -p "$pp/case"; then
+          run grad/test-protenixperm --input=$pp/input --out=$pp/case
+          run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_perm_oracle.py $pp/case
+        fi
+      else echo "== protenix_loss_reference.py, protenix_crop_oracle.py: no Protenix checkout (~/beta/protenix-src) or ~/venv_protenix here"; fi
+    fi
     ex=grad/data/train-6mrr-$2
-    mkdir -p $ex
-    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
-      fixtures/6mrr-crystal.pdb > $ex/truth.txt
-    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    write_6mrr_example "$ex" "$in" || true
     run grad/train-protenix "--bundle=$bundle" --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
     run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-step=0
     # ...and its fine-tuning stages on 6OIM trimmed (grad/fixtures/6oim-trim.cif.zst: KRAS G12C's residues 1-45 and
@@ -465,14 +591,31 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     # and 20 steps do not halve it - and the bond stage's and the confidence-only stage's whole step against central
     # differences
     ko=grad/data/protenix2-6oim
-    [ -f $ko/example.txt ] || { mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
-                                "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole > /dev/null; }
-    for st in finetune1 finetune2; do
-      run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=$st --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
-    done
-    run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=20 --lr=1e-4 --warmup=1 --smoke
-    run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune1 --steps=0 --check-step=0
-    run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=0 --check-step=0
+    ko_ready=0
+    if [ -f "$ko/example.txt" ]; then
+      ko_ready=1
+    elif [ -x "$HOME/venv/bin/python" ]; then
+      if rm -rf "$ko" && mkdir -p "$ko" &&
+         zstd -dqf grad/fixtures/6oim-trim.cif.zst -o "$ko/6oim-trim.cif" &&
+         "$HOME/venv/bin/python" grad/make_of3_example.py "$ko/6oim-trim.cif" "$ko" "--family=$2" --whole > /dev/null &&
+         [ -f "$ko/example.txt" ]; then
+        ko_ready=1
+      else
+        echo "FAILED building $ko (Protenix 6OIM example)" >&2
+        rm -rf "$ko"
+        fail=1
+      fi
+    else
+      echo "== train-protenix ($ko): no ~/venv (gemmi, RDKit) here"
+    fi
+    if [ "$ko_ready" = 1 ]; then
+      for st in finetune1 finetune2; do
+        run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=$st --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      done
+      run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=20 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune1 --steps=0 --check-step=0
+      run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=0 --check-step=0
+    fi
     run grad/train-protenix "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
 done
@@ -505,9 +648,10 @@ done
 # the full ESMFold2's MSA encoder, on a real alignment (fixtures/test.a3m, 59 residues, 8,076 rows)
 if [ -d model-esmfold2-f32 ]; then
   in=grad/data/ef2-msa59
-  [ -d $in ] || cpp/featurise/ef2-featurise $in --sequence=$(sed -n 3p fixtures/test.a3m) --a3m=fixtures/test.a3m > /dev/null
-  run grad/test-ef2trunk --parcae=model-esmfold2-f32 --msa --input=$in
-  run grad/test-ef2trunk-f64 --parcae=model-esmfold2-f32 --msa --input=$in
+  if ensure_dir_cmd "$in" cpp/featurise/ef2-featurise "$in" "--sequence=$(sed -n 3p fixtures/test.a3m)" --a3m=fixtures/test.a3m; then
+    run grad/test-ef2trunk --parcae=model-esmfold2-f32 --msa --input=$in
+    run grad/test-ef2trunk-f64 --parcae=model-esmfold2-f32 --msa --input=$in
+  fi
 fi
 run grad/test-msap --layer=0
 run grad/test-msap-f64
@@ -516,13 +660,14 @@ run grad/test-msapmodel-f64
 run grad/test-bioemu2
 run grad/test-bioemu2 --layer=3
 run grad/test-bioemu2-f64
-[ -d grad/data/be2-6mrr ] || cpp/featurise/bioemu2-featurise grad/data/be2-6mrr --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE > /dev/null
-run grad/test-bioemu2den
-run grad/test-bioemu2den --sigma=40
-run grad/test-bioemu2den-f64
-run grad/test-bioemu2trunk
-run grad/test-bioemu2trunk --deterministic            # (DETERMINISTIC and frozen: to the bit; test-bioemu2den always checks it)
-run grad/test-bioemu2trunk-f64
+if ensure_dir_cmd grad/data/be2-6mrr cpp/featurise/bioemu2-featurise grad/data/be2-6mrr --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE; then
+  run grad/test-bioemu2den
+  run grad/test-bioemu2den --sigma=40
+  run grad/test-bioemu2den-f64
+  run grad/test-bioemu2trunk
+  run grad/test-bioemu2trunk --deterministic            # (DETERMINISTIC and frozen: to the bit; test-bioemu2den always checks it)
+  run grad/test-bioemu2trunk-f64
+fi
 run grad/test-rfd4p
 run grad/test-rfd4p --layer=12      # (pair updates on even layers only)
 run grad/test-rfd4p-f64

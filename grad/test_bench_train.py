@@ -372,6 +372,136 @@ echo "step    2  loss 0.1  1500 ms"
                 )
                 self.assertIn("PASS test_bench_train", r.stdout)
 
+    def test_missing_nccl_so_fails_cleanly_and_valid_so_creates_symlink(self):
+        if Path("/usr/include/nccl.h").exists():
+            self.skipTest("/usr/include/nccl.h exists on host; pip NCCL fallback skipped")
+        self._prepare_work("work")
+        (self.root / "lib" / "libnccl.so").unlink()
+
+        r = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r.returncode, 0, f"missing libnccl.so.* should fail: stdout={r.stdout!r} stderr={r.stderr!r}")
+        self.assertIn("libnccl.so", r.stderr)
+        self.assertFalse((self.root / "lib" / "libnccl.so").is_symlink(), "must not create broken libnccl.so symlink")
+
+        so2 = self.root / "lib" / "libnccl.so.2"
+        so2.write_text("mock-so\n", encoding="utf-8", newline="\n")
+        r_ok = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertEqual(r_ok.returncode, 0, f"valid libnccl.so.2 failed: stdout={r_ok.stdout!r} stderr={r_ok.stderr!r}")
+        self.assertTrue((self.root / "lib" / "libnccl.so").is_symlink())
+
+    def test_fetch_weights_failures_abort_even_with_cached_outputs(self):
+        self._prepare_work("work")
+        _write_exec(
+            self.root / "cpp" / "featurise" / "fetch-weights",
+            '#!/bin/bash\nfor a in "$@"; do\n  if [ "$a" = openbind0 ]; then echo "openbind0: mock"; exit 1; fi\ndone\nexit 0\n',
+        )
+        r1 = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r1.returncode, 0, f"failing fetch-weights openbind0 should abort: stdout={r1.stdout!r} stderr={r1.stderr!r}")
+
+        # ccd/components.cif already exists (pre-existing valid output), yet fetch-weights ccd fails.
+        _write_exec(
+            self.root / "cpp" / "featurise" / "fetch-weights",
+            '#!/bin/bash\nfor a in "$@"; do\n  if [ "$a" = openbind0 ]; then echo "openbind0: mock"; exit 0; fi\n  if [ "$a" = ccd ]; then exit 1; fi\ndone\nexit 0\n',
+        )
+        r2 = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r2.returncode, 0, f"failing fetch-weights ccd should abort even with cached components.cif: stdout={r2.stdout!r} stderr={r2.stderr!r}")
+
+    def test_missing_ccd_source_fails_without_leaving_partial_file(self):
+        self._prepare_work("work")
+        (self.root / "ccd" / "components.cif").unlink()
+        r = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r.returncode, 0, f"missing CCD source should fail: stdout={r.stdout!r} stderr={r.stderr!r}")
+        self.assertFalse((self.root / "ccd" / "components.cif").exists(), "failed copy must not leave ccd/components.cif")
+
+    def test_failed_1aon_download_leaves_no_partial_cif(self):
+        _write_exec(
+            self.root / "bin" / "curl",
+            '#!/bin/bash\nprintf "partial-garbage"\nexit 22\n',
+        )
+        _write_exec(
+            self.root / "bin" / "gunzip",
+            '#!/bin/bash\ncat\n',
+        )
+        r = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r.returncode, 0, f"failed curl should abort: stdout={r.stdout!r} stderr={r.stderr!r}")
+        self.assertFalse((self.root / "work" / "1aon.cif").exists(), "failed download must not leave partial 1aon.cif")
+        leftovers = list((self.root / "work").glob("1aon.cif.*"))
+        self.assertEqual(leftovers, [], f"failed download must clean temp files: {leftovers}")
+
+    def _install_1aon_producer_mocks(self, fail_step=None):
+        _write_exec(
+            self.root / "bin" / "curl",
+            '#!/bin/bash\nprintf "data_1AON\\n"\n',
+        )
+        _write_exec(
+            self.root / "bin" / "gunzip",
+            '#!/bin/bash\ncat\n',
+        )
+        _write_exec(
+            self.root / "bin" / "mock-python",
+            f"""#!/bin/bash
+printf "%s\\n" "$*" >> "$MOCK_PY_LOG"
+if [ "$1" = - ]; then
+  cat >/dev/null
+  echo 0000:65:00.0
+elif [ "$1" = -c ]; then
+  echo "$PWD"
+elif [ "$1" = grad/make_of3_example.py ]; then
+  ex="$3"
+  case " $* " in
+    *" --a3m-dir="*)
+      if [ "{fail_step or ''}" = make2 ]; then exit 1; fi
+      mkdir -p "$ex"
+      echo "in truth with_a3m" > "$ex/example.txt"
+      echo "made2"
+      ;;
+    *)
+      if [ "{fail_step or ''}" = make1 ]; then mkdir -p "$ex"; echo "partial" > "$ex/example.txt"; exit 1; fi
+      mkdir -p "$ex"
+      echo '{{}}' > "$ex/job.json"
+      echo "in truth no_a3m" > "$ex/example.txt"
+      echo "made1"
+      ;;
+  esac
+elif [ "$1" = grad/synth_a3m.py ]; then
+  if [ "{fail_step or ''}" = synth ]; then exit 1; fi
+  mkdir -p "$3"
+  echo ">seq" > "$3/A.a3m"
+else
+  echo "$PWD"
+fi
+""",
+        )
+
+    def test_failed_synth_a3m_with_preexisting_a3m_aborts_and_cleans_partial_ex(self):
+        a3m_dir = self.root / "work" / "a3m"
+        a3m_dir.mkdir(parents=True)
+        (a3m_dir / "A.a3m").write_text(">preexisting\nAAAA\n", encoding="utf-8", newline="\n")
+        self._install_1aon_producer_mocks(fail_step="synth")
+
+        r = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertNotEqual(r.returncode, 0, f"failed synth_a3m.py with pre-existing a3m must abort: stdout={r.stdout!r} stderr={r.stderr!r}")
+        py_calls = self.py_log.read_text(encoding="utf-8")
+        self.assertNotIn("--a3m-dir=", py_calls, "must not run second make_of3_example.py after synth_a3m.py fails")
+        self.assertFalse((self.root / "work" / "1aon" / "example.txt").exists(), "must remove no-MSA example.txt so next run cannot falsely reuse it")
+
+    def test_failed_make_of3_example_steps_abort_and_clean_partial_ex(self):
+        for step in ("make1", "make2"):
+            with self.subTest(step=step):
+                work_dir = self.root / f"work-{step}"
+                self._install_1aon_producer_mocks(fail_step=step)
+                r = self._run([f"--dir=work-{step}", "--python=mock-python", "256"], cuda_visible_devices="2", work_rel=f"work-{step}")
+                self.assertNotEqual(r.returncode, 0, f"{step} failure must abort: stdout={r.stdout!r} stderr={r.stderr!r}")
+                self.assertFalse((work_dir / "1aon" / "example.txt").exists(), f"{step} failure must clean partial example.txt")
+
+    def test_normal_uncached_1aon_setup_succeeds(self):
+        self._install_1aon_producer_mocks(fail_step=None)
+        r = self._run(["--dir=work", "--python=mock-python", "256"], cuda_visible_devices="2")
+        self.assertEqual(r.returncode, 0, f"normal uncached setup failed: stdout={r.stdout!r} stderr={r.stderr!r}")
+        self.assertTrue((self.root / "work" / "1aon.cif").is_file())
+        self.assertEqual((self.root / "work" / "big1.txt").read_text(encoding="utf-8").strip(), "in truth with_a3m")
+        self.assertIn("| 256 | 1.50 | 4.0 | on the card |", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -199,7 +199,10 @@ for key, label, idx, g, k in [("plddt_loss", "plddt", 4, "gPl", 50), ("pde_loss"
     grad_report(f"{label} d/dlogits", mine, gr)
     if k:   # (every other slot untouched)
         rest = ours[g].reshape(n, dense, k)[:, 1:, :]
-        assert not rest.any(), f"{label}: a gradient off slot 0"
+        if np.any(rest):
+            off_max = float(np.max(np.abs(rest)))
+            worst[0] = worst_of(worst[0], float("nan") if np.isnan(off_max) else float("inf"))
+            print(f"  {label:24s} FAIL gradient off slot 0 (max {off_max:.1e})")
 report("confidence (summed)", vals[4] + vals[5] + vals[6] + vals[7], cl["loss"])
 
 # ---- B-factor
