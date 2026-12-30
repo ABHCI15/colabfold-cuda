@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -47,7 +48,13 @@ static void launchTc32Force(const half* qkvg, const half* bias, int stride, OT* 
 template <class OT>
 static double sampleRelRms(const std::vector<half>& hq, const std::vector<half>& hb, const std::vector<float>& hqb,
                            const std::vector<OT>& out, int n, int heads, size_t rows, int stride, float scale,
-                           size_t ors, size_t ops, bool checkTail = false) {
+                           size_t ors, size_t ops, const char* label, bool checkTail = false) {
+  const auto bad = std::find_if(out.begin(), out.end(), [](OT value) { return !std::isfinite(toF32(value)); });
+  if (bad != out.end()) {
+    std::fprintf(stderr, "FAIL: %s n=%d rows=%zu nonfinite output at word %zu\n",
+                 label, n, rows, static_cast<size_t>(bad - out.begin()));
+    return std::numeric_limits<double>::infinity();
+  }
   constexpr double LOG2E_D = 1.4426950408889634;
   const int D = 32, W = heads * D;
   double num = 0, den = 0;
@@ -129,7 +136,7 @@ static bool checkGateRows(const half* qkvg, const half* bias, const float* qb, v
             std::fprintf(stderr, "FAIL: %s n=%d rows=%d transpose mismatch at (%d,%d)\n", type, n, rows, r, i);
             return false;
           }
-      const double rms = sampleRelRms(hq, hb, hqb, normal, n, heads, rows, stride, scale, n * W, W, true);
+      const double rms = sampleRelRms(hq, hb, hqb, normal, n, heads, rows, stride, scale, n * W, W, type, true);
       if (!(rms < (expect ? 3e-3 : 4e-3))) {
         std::fprintf(stderr, "FAIL: %s n=%d rows=%d gate=%d relRMS=%.3e\n", type, n, rows, expect, rms);
         return false;
@@ -200,9 +207,12 @@ int main() {
           std::fprintf(stderr, "FAIL: trOut=0 vs trOut=1 transpose parity mismatch at (%d, %d)\n", r, i);
           return 1;
         }
-    const double rms = sampleRelRms(hq, hb, hqb, hw, n, heads, rows, stride, scale, ors, ops);
+    const double rms = sampleRelRms(hq, hb, hqb, hw, n, heads, rows, stride, scale, ors, ops, "forced bf16");
+    if (!(rms < 3e-3)) {
+      std::fprintf(stderr, "FAIL: forced bf16 n=728 relRMS=%.3e\n", rms);
+      return 1;
+    }
     std::printf("PASS forced bf16 n=728 (720+8) trOut=1 split & trOut=0/1 bit-parity (relRMS=%.3e)\n", rms);
-    if (!(rms < 3e-3)) return 1;
     CK(cudaFree(qkvg)); CK(cudaFree(bias)); CK(cudaFree(qb));
     CK(cudaFree(oWhole)); CK(cudaFree(oSplit)); CK(cudaFree(oTr0));
   }
@@ -236,12 +246,15 @@ int main() {
         const size_t ors = trOut ? (size_t)W : (size_t)n * W, ops = trOut ? rows * (size_t)W : (size_t)W;
         auto runFg = [&] { flashGrid2RRun<32, 2, 48, 2, 2, false, false, __nv_bfloat16, true, true>(qkvg, bias, stride, oFg, n, heads, rows, scale, nullptr, rs, ps, ors, ops); };
         auto runTc = [&] { launchTc32Force(qkvg, bias, stride, oTc, n, heads, rows, scale, nullptr, ors, ops, sms); };
+        // Poison both preflight outputs for each layout so an omitted store stays nonfinite.
+        CK(cudaMemsetAsync(oFg, 0xff, rows * n * W * sizeof(*oFg), STREAM));
+        CK(cudaMemsetAsync(oTc, 0xff, rows * n * W * sizeof(*oTc), STREAM));
         runFg(); runTc(); CK(cudaStreamSynchronize(STREAM));
         std::vector<__nv_bfloat16> hFg(rows * n * W), hTc(rows * n * W);
         CK(cudaMemcpy(hFg.data(), oFg, hFg.size() * 2, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hTc.data(), oTc, hTc.size() * 2, cudaMemcpyDeviceToHost));
-        const double rmsFg = sampleRelRms(hq, hb, {}, hFg, n, heads, rows, stride, scale, ors, ops);
-        const double rmsTc = sampleRelRms(hq, hb, {}, hTc, n, heads, rows, stride, scale, ors, ops);
+        const double rmsFg = sampleRelRms(hq, hb, {}, hFg, n, heads, rows, stride, scale, ors, ops, "fg2r");
+        const double rmsTc = sampleRelRms(hq, hb, {}, hTc, n, heads, rows, stride, scale, ors, ops, "tc32");
         if (!(rmsFg < 4e-3) || !(rmsTc < 3e-3)) return 1;
         const int reps = 16;
         std::vector<float> tFg, tTc;
