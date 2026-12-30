@@ -13,6 +13,12 @@
 #define LF_RFD4P_I8_TRANS80 0
 #endif
 
+#ifndef LF_RFD4P_TRANS8_SM89
+#define LF_RFD4P_TRANS8_SM89 0
+#endif
+
+#define LF_RFD4P_I8_TRANS_ANY (LF_RFD4P_I8_TRANS80 || LF_RFD4P_TRANS8_SM89)
+
 namespace rfd4p {
 namespace trans_i8_80 {
 

@@ -7,19 +7,26 @@
 namespace rfd4p {
 
 inline bool transitionI8_80() {
-#if LF_RFD4P_I8_TRANS80
+#if LF_RFD4P_I8_TRANS_ANY
   static LF_TLS int hwOk = -1;
   if (hwOk < 0) {
-    hwOk = (ccOf() >= 80 && ccOf() < 89 && loadedArch() >= 80 && loadedArch() < 89 &&
-            trans_i8_80::kernelReady()) ? 1 : 0;
+    const int cc = ccOf(), la = loadedArch();
+    const bool archOk =
+        (LF_RFD4P_I8_TRANS80 && cc >= 80 && cc < 89 && la >= 80 && la < 89) ||
+        (LF_RFD4P_TRANS8_SM89 && cc == 89 && la == 89);
+    hwOk = (archOk && trans_i8_80::kernelReady()) ? 1 : 0;
   }
-  return hwOk == 1 && !INT8_HELD && proc().fp8Asked && !proc().noFp8 && !proc().f32 && F32_TF32;
+  const bool modeOk =
+      (LF_RFD4P_TRANS8_SM89 && ccOf() == 89)
+          ? (fp8Tensor() && !proc().noFp8 && !proc().f32)
+          : (proc().fp8Asked && !proc().noFp8 && !proc().f32);
+  return hwOk == 1 && !INT8_HELD && modeOk && F32_TF32;
 #else
   return false;
 #endif
 }
 
-#if LF_RFD4P_I8_TRANS80
+#if LF_RFD4P_I8_TRANS_ANY
 inline const uint8_t* transitionI8_80Pack(const std::string& w1n, const std::string& w2n) {
   static LF_TLS std::map<std::string, uint8_t*> cache;
   static LF_TLS cudaStream_t packSide = nullptr;
