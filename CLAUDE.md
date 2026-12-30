@@ -6,9 +6,9 @@ work here and the traps that cost time more than once.
 
 ## The rules of this repository
 
-- **One binary a model, at the top:** `bash build.sh` writes `./cf-af3`, `./cf-af2`, `./cf-ef2`, `./cf-bioemu2`,
-  `./cf-rfd4p`, `./cf-msap`. A folder holds a port's source, its `gate.py` and its README; its development notes
-  are `dev/<port>.md`.
+- **One binary a model, at the top:** `bash build.sh` writes `./cf-af3`, `./cf-af2` and `./cf-ef2`, and the others by
+  name (`bash build.sh bioemu2 rfd4p msap mfold plm`). A folder holds a port's source, its `gate.py` and its README; its
+  development notes are `dev/<port>.md`.
 - **No JavaScript; Python only for gates and tools.** The JavaScript a port is compared against is LocalFold's
   (`tools/native-ref/`, `npm run test:featurise` there, and RFD4-Proteina's byte-for-byte gate on its
   `opus-55-opt`); `rfd4p/gate.py` here folds RFD4-Proteina natively.
@@ -32,9 +32,9 @@ work here and the traps that cost time more than once.
 ## Gates
 
 `python3 <port>/gate.py` for af3, af2, ef2 and bioemu2: every case against its crystal and this A100's baseline,
-and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty RFD4-Proteina jobs from the
-published int8 bundle (`--weights=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
-holds its signature, and twenty-three refusals. `bash grad/run_gates.sh` for training (hours).
+and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty-one RFD4-Proteina jobs from the
+published int8 bundle (`--weights=`, else `~/.cache/localfold/af3am-rfd4p`), each a chain that keeps its motif and
+holds its signature, and twenty-four refusals. `bash grad/run_gates.sh` for training (hours).
 `--write` re-records a baseline after a deliberate change - only then.
 
 ## The traps that repeat
