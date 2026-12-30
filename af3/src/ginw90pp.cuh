@@ -796,7 +796,10 @@ void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t s
     return;
   }
 #endif
-  (void)C;
+  if (C != 384) {
+    fprintf(stderr, "ginw90::launchF16RS128TU: unsupported width C=%d (hacc=%d)\n", C, (int)hacc);
+    exit(1);
+  }
   if (hacc) {
     launchRS128One<384, true, false>(sms, p, stream);
     return;
