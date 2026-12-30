@@ -21,21 +21,38 @@
 #ifndef LF_AF2_SM8X
 #define LF_AF2_SM8X 1
 #endif
-#ifndef LF_AF2_MSA_SM8X
+// Bits 0/1/2 add 86+87 (both), 89 (Flash), 120+121 (BF16 transpose).
+#ifndef LF_AF2_SM8X_EXT
+#define LF_AF2_SM8X_EXT 0
+#endif
+#if LF_AF2_SM8X_EXT < 0 || LF_AF2_SM8X_EXT > 7
+#error "LF_AF2_SM8X_EXT must be in 0..7"
+#endif
+#if LF_AF2_SM8X_EXT && !LF_AF2_SM8X
+#undef LF_AF2_MSA_SM8X
+#define LF_AF2_MSA_SM8X 0
+#elif !defined(LF_AF2_MSA_SM8X)
 #define LF_AF2_MSA_SM8X LF_AF2_SM8X
 #endif
 #ifndef LF_AF2_ATTN89
 #define LF_AF2_ATTN89 0
 #endif
 
-#if (LF_AF2_MSA_SM8X || LF_AF2_ATTN89) && !defined(LF_MSA8X_TU)
+#if LF_AF2_SM8X_EXT
+#include "af2_flash80.h"  // af2sm8x device and loaded-image checks
+#elif (LF_AF2_MSA_SM8X || LF_AF2_ATTN89) && !defined(LF_MSA8X_TU)
 #include <atomic>
 #endif
 namespace msa8x {
 
 #if LF_AF2_MSA_SM8X
+#if LF_AF2_SM8X_EXT
+bool tu_ready(int dev, int cc);
+bool tu_readyF8(int dev, int cc);
+#else
 bool tu_ready();
 bool tu_readyF8();
+#endif
 
 void tu_outLnColT16(int transMode, bool toHalf,
                     const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bias,
@@ -49,7 +66,11 @@ void tu_outLnColT16F8(int transMode,
 #endif
 
 #if LF_AF2_ATTN89
+#if LF_AF2_SM8X_EXT
+bool tu_ready8(int dev, int cc);
+#else
 bool tu_ready8();
+#endif
 
 void tu_outLn8(int transMode,
                const uint8_t* O8, const __nv_fp8_e4m3* Wout8, float alpha,
@@ -69,6 +90,9 @@ void tu_msaQkvg8(bool fuseLn,
 #if !defined(LF_MSA8X_TU)
 inline bool on() {
 #if LF_AF2_MSA_SM8X
+#if LF_AF2_SM8X_EXT
+  return af2sm8x::cachedReady<tu_ready>(STREAM);
+#else
   const int cc = ccOf();
   if (cc != 80 && cc != 89) return false;
   int dev = 0;
@@ -84,6 +108,7 @@ inline bool on() {
     cache[dev].store(v, std::memory_order_release);
   }
   return v == 2;
+#endif
 #else
   return false;
 #endif
@@ -91,6 +116,9 @@ inline bool on() {
 
 inline bool onF8() {
 #if LF_AF2_MSA_SM8X && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+#if LF_AF2_SM8X_EXT
+  return af2sm8x::cachedReady<tu_readyF8>(STREAM);
+#else
   if (ccOf() != 89) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -105,6 +133,7 @@ inline bool onF8() {
     cache[dev].store(v, std::memory_order_release);
   }
   return v == 2;
+#endif
 #else
   return false;
 #endif
@@ -112,6 +141,9 @@ inline bool onF8() {
 
 inline bool on8() {
 #if LF_AF2_ATTN89 && (!defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE)
+#if LF_AF2_SM8X_EXT
+  return af2sm8x::cachedReady<tu_ready8>(STREAM) && lfmath::allowApprox();
+#else
   if (ccOf() != 89) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -126,6 +158,7 @@ inline bool on8() {
     cache[dev].store(v, std::memory_order_release);
   }
   return v == 2 && lfmath::allowApprox();
+#endif
 #else
   return false;
 #endif

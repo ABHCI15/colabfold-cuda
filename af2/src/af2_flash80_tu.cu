@@ -12,11 +12,15 @@
 #include <cstdint>
 #include <type_traits>
 
+#define AF2_FLASH80_ARCH(arch) ((arch) == 800 || \
+    ((LF_AF2_SM8X_EXT & 1) && ((arch) == 860 || (arch) == 870)) || \
+    ((LF_AF2_SM8X_EXT & 2) && (arch) == 890))
+
 namespace flash80 {
 
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#if defined(__CUDA_ARCH__) && AF2_FLASH80_ARCH(__CUDA_ARCH__)
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr uint32_t ONES_H2 = 0x3C003C00u;
 
@@ -99,7 +103,7 @@ __global__ void __launch_bounds__(128, 3)
 af2Flash80K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             OT* __restrict__ out, int n, int heads, size_t rowsTotal, float scale, int sw,
             unsigned* __restrict__ pvOvf) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+#if defined(__CUDA_ARCH__) && AF2_FLASH80_ARCH(__CUDA_ARCH__)
   constexpr int WARPS = 2, MT = 2, RR = 2, D = 32, BK = 64, BQ = 64, NTR = 64;
   constexpr size_t KV_BYTES = (size_t)RR * BK * D * 2;          // 8192 B
   constexpr size_t B_BYTES  = NB ? 0 : (size_t)BQ * BK * 2;     // 8192 B or 0
@@ -441,6 +445,15 @@ af2Flash80K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 #endif
 }
 
+#if LF_AF2_SM8X_EXT
+bool tu_ready(int dev, int cc) {
+  auto enabled = [](int arch) { return AF2_FLASH80_ARCH(arch * 10); };
+  int perSm;
+  if (!enabled(cc) || !af2sm8x::fits(dev, 49152) ||
+      !af2sm8x::probeOk(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)) ||
+      perSm < (cc == 80 ? 150528 : 2 * (49152 + 1024))) return false;
+  auto setAttr = [&](auto k, int bytes) { return af2sm8x::configure(k, bytes, cc, enabled); };
+#else
 bool tu_ready() {
   cudaFuncAttributes attr{};
   cudaError_t err = cudaFuncGetAttributes(&attr, af2Flash80K<false, half>);
@@ -457,6 +470,7 @@ bool tu_ready() {
     }
     return true;
   };
+#endif
   return setAttr(af2Flash80K<false, half>, 49152) &&
          setAttr(af2Flash80K<false, __nv_bfloat16>, 49152) &&
          setAttr(af2Flash80K<true, half>, 32768) &&
