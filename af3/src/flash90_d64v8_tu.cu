@@ -48,13 +48,25 @@ struct Acc {                               // (64 channels and the weights' sum,
     l[0] = asU32(__hmul2(asH2(l[0]), asH2(c0u)));
     l[1] = asU32(__hmul2(asH2(l[1]), asH2(c1u)));
   }
+#ifndef LF_FL64_PV8_E5
+#define LF_FL64_PV8_E5 0  // E5M2 attention weights (WARP #1103d) for Chai-1 D=64 8a2 (PV8_SLACK 2 -> 12)
+#endif
   FL90_DEVI void mma(const uint32_t* a, uint64_t b) {
+#if LF_FL64_PV8_E5
+    asm volatile("wgmma.mma_async.sync.aligned.m64n72k32.f16.e5m2.e4m3 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17}, {%18,%19,%20,%21}, %22, 1, 1, 1;\n"
+                 : "+r"(o[0]), "+r"(o[1]), "+r"(o[2]), "+r"(o[3]), "+r"(o[4]), "+r"(o[5]), "+r"(o[6]), "+r"(o[7]),
+                   "+r"(o[8]), "+r"(o[9]), "+r"(o[10]), "+r"(o[11]), "+r"(o[12]), "+r"(o[13]), "+r"(o[14]), "+r"(o[15]),
+                   "+r"(l[0]), "+r"(l[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+#else
     asm volatile("wgmma.mma_async.sync.aligned.m64n72k32.f16.e4m3.e4m3 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17}, {%18,%19,%20,%21}, %22, 1, 1, 1;\n"
                  : "+r"(o[0]), "+r"(o[1]), "+r"(o[2]), "+r"(o[3]), "+r"(o[4]), "+r"(o[5]), "+r"(o[6]), "+r"(o[7]),
                    "+r"(o[8]), "+r"(o[9]), "+r"(o[10]), "+r"(o[11]), "+r"(o[12]), "+r"(o[13]), "+r"(o[14]), "+r"(o[15]),
                    "+r"(l[0]), "+r"(l[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(b));
+#endif
   }
   FL90_DEVI void mma16(const uint32_t* a, uint64_t b) {
     asm volatile("wgmma.mma_async.sync.aligned.m64n72k16.f16.f16.f16 "
@@ -76,12 +88,16 @@ FL90_DEVI uint64_t desc64_1024(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fff
 // (2^(1+d) has codes 4, 2, 1). Add three exponent steps to put those
 // weights in the normal range. The common factor of eight cancels in O/l.
 // Reduce the lazy peak margin by three too, keeping 88 + 8*2.5 = 108 (weight 96).
-constexpr float PV8_SLACK = 2.f;   // plus 0.5 below 1024
+constexpr float PV8_SLACK = LF_FL64_PV8_E5 ? 12.f : 2.f;   // plus 0.5 below 1024
+constexpr float PV8_MAXC  = LF_FL64_PV8_E5 ? 2034.f : 2038.f;
 FL90_DEVI uint32_t foldB(uint32_t c) {
-  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(0x80088008u), "r"(0x00580058u)); return b;
+  constexpr uint32_t m = LF_FL64_PV8_E5 ? 0x80048004u : 0x80088008u;
+  constexpr uint32_t a = LF_FL64_PV8_E5 ? 0x00200020u : 0x00580058u;
+  uint32_t b; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(b) : "r"(c), "r"(m), "r"(a)); return b;
 }
 FL90_DEVI uint32_t code8(uint32_t s, uint32_t b) {
-  uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(0x00080008u), "r"(b)); return r;
+  constexpr uint32_t m = LF_FL64_PV8_E5 ? 0x00040004u : 0x00080008u;
+  uint32_t r; asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(s), "r"(m), "r"(b)); return r;
 }
 FL90_DEVI uint32_t prmtEven(uint32_t a, uint32_t b) {
   uint32_t r; asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(r) : "r"(a), "r"(b)); return r;
@@ -144,8 +160,8 @@ FL90_DEVI void softmaxPV(uint32_t (&S)[16], Acc& acc, __half2& threshold, uint32
     __half2 cOld = kLow;
     if constexpr (!IS_FIRST) { cOld = h2floor(__hsub2(threshold, __float2half2_rn(PV8_SLACK))); both = __hmax2_nan(both, cOld); }
     const float2 nf = __half22float2(both);
-    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 2038.f)) ovfMask |= ovfBitLo;
-    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 2038.f)) ovfMask |= (ovfBitLo << 1);
+    if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= PV8_MAXC)) ovfMask |= ovfBitLo;
+    if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= PV8_MAXC)) ovfMask |= (ovfBitLo << 1);
     const __half2 cNew = __floats2half2_rn((nf.x <= 1024.f) ? ceilf(nf.x) : (2.f * ceilf(0.5f * nf.x)),
                                            (nf.y <= 1024.f) ? ceilf(nf.y) : (2.f * ceilf(0.5f * nf.y)));
     if constexpr (!IS_FIRST) {
