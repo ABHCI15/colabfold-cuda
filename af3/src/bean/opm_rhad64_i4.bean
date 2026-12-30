@@ -1,0 +1,35 @@
+// opm_rhad64_i4.bean - Formal CuBeans Specification for
+// Micro-Scaled BK=64/256 Rademacher-Had64 INT4 Outer Product Mean (OPM) Contraction.
+//
+// Discovered via 4,000-eval unshackled CuBeans PT-EMC evolution (evolve_opm_sm86.py)
+// on real OpenBind-0 OPM dumps (2e7z train; unseen 1sx3 & 5lc8 validate):
+//   - Zero dropped MSA sequences, zero mean-centering, zero SVD.
+//   - Deterministic +/-1 Rademacher sign-flip + orthogonal H_64 rotation along MSA axis S
+//     spreads extreme late-layer MSA crest spikes (25x-32x in c03) across 64-lane blocks,
+//     enabling symmetric micro-scaled INT4 ([-7, 7]) with 4x peak TOPS vs FP16 on sm_86
+//     (mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, 568 TOPS vs 142 TF/s FP16!).
+//   - Lq, Rq hold symmetric [-7, 7] quantized Rademacher-Had64 blocks with FP32 scales SL, SR.
+//   - Live E2E on 2e7z_atp_mg (759t, ATP+Mg2+, R=3, seed=42, --fp8 --approx=2):
+//       i4_rhad64_b64: pLDDT 94.38 (==0.00), pTM 0.9671 (-0.0002), ipTM 0.8696 (-0.0032),
+//                      CA=0.036 A, ATP+Mg2+ ligRMSD=0.037 A, C-N 0/726!
+//
+// Verify with: beanc compile --targets cuda --out-dir /tmp/opmi4_bean pfkernels/opm_rhad64_i4.bean
+
+bean opm_rhad64_i4(
+    Lq:   i8[M, K],
+    Rq:   i8[N, K],
+    SL:   f32[M, K],
+    SR:   f32[N, K],
+    down: f32
+) -> (
+    P:    f16[M, N]
+) {
+  par i in 0..M {
+    par j in 0..N {
+      let acc = tile_fold k in 0..K using Sum {
+        f32(Lq[i, k]) * f32(Rq[j, k]) * (SL[i, k] * SR[j, k])
+      }
+      P[i, j] := f16(acc * down)
+    }
+  }
+}

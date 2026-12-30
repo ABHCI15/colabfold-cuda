@@ -13,6 +13,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "opmhad64_i8.cuh"
+#include "opm_rhad64_i4.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 #include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
@@ -2713,9 +2714,23 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       }
     } else {
       bool done = false;
-      if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
-      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
-                                 L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+#if LF_OPM_RHAD64_I4
+      if constexpr (std::is_same_v<T, half>) {
+        if (!done && opm_rhad64_i4::eligible(ccOf(), n * O, bi * O, S) && lfmath::allowApprox() && int8Asked() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && opm_rhad64_i4::ready()) {
+          const size_t i4Bytes = opm_rhad64_i4::scratchBytes(n * O, Bi * O, S);
+          if (unsigned char* i4Buf = scratch<unsigned char>("opm.rhad64i4", i4Bytes, false)) {
+            fl90::PV_HACC_USED = true;
+            opm_rhad64_i4::run(STREAM, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O,
+                               P, n * O, i4Buf, i0 == qlo, fl90::pvOvfSlot());
+            done = true;
+          }
+        }
+      }
+#endif
+      if constexpr (std::is_same_v<T, half>) { if (!done) { done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24); } }
+      if (!done) { CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
+                                    L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo)); }
     }
     if constexpr (std::is_same_v<T, half>) {
       if (opmP8) {
