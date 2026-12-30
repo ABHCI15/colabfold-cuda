@@ -12,6 +12,9 @@
 #ifndef LF_MXFP8_WIDE_SM12
 #define LF_MXFP8_WIDE_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif
+#ifndef LF_MXFP8_WIDE_2P16W_SM12
+#define LF_MXFP8_WIDE_2P16W_SM12 0  // 1: 0-ULP 16w/SM (8w x 2 CTA) DownRes + dead-warp skip + uint4 RMW & coalesced uint4 lnQuant on 2P_L2
+#endif
 #ifndef LF_MXFP8_WIDE256_SM12
 #define LF_MXFP8_WIDE256_SM12 1   // (1-pass zero-scratch C=256 wide tiles on sm_120a/121a. FoldBench, Protenix-2 --fp8, PRO 6000, six seeds, VBIO: DockQ +0.0039 [-0.0096, +0.0161], ligands +3.2 points [0.0, +7.0])
 #endif
