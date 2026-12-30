@@ -380,6 +380,16 @@ class FastccNvccTests(unittest.TestCase):
             kind, _, _, _ = self._run_wrapper(argv)
             self.assertEqual(kind, "passthrough", f"{flag} must bypass cache")
 
+    def test_first_include_after_utf8_bom(self):
+        self.src.write_text('#include "front.h"\nint x = VALUE;\n', encoding="utf-8")
+        self.src.with_name("front.h").write_text('#include "defs.h"\n', encoding="utf-8-sig")
+        defs = self.src.with_name("defs.h")
+        args = ["-c", str(self.src), "-o", str(self.tmp / "unit.o")]
+        for value, expected in [(3, "compiled"), (7, "compiled"), (7, "reused")]:
+            defs.write_text(f"#define VALUE {value}\n", encoding="utf-8")
+            _, _, log, _ = self._run_wrapper(args)
+            self.assertIn("fastcc " + expected, log)
+
     def test_block_comment_and_digraph_include_bypass_cache(self):
         hdr = self.src.parent / "hidden.h"
         hdr.write_text("#define V 1\n", encoding="utf-8")
