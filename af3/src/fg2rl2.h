@@ -21,6 +21,12 @@
 #ifndef LF_FG2RL2_RR4_SM12
 #define LF_FG2RL2_RR4_SM12 0
 #endif
+#ifndef LF_MOL1_F8L128_SM12
+#define LF_MOL1_F8L128_SM12 0
+#endif
+#if LF_MOL1_F8L128_SM12 != 0 && LF_MOL1_F8L128_SM12 != 1
+#error "LF_MOL1_F8L128_SM12 must be 0 or 1"
+#endif
 #ifndef LF_FG2RL2_RR4_MIN_N
 #define LF_FG2RL2_RR4_MIN_N 900
 #endif
@@ -91,6 +97,13 @@ void launchBf16RR4(const half* qkvg, const half* bias, int biasStride, __nv_bflo
                    int n, int heads, float scale, const float* qBias, size_t rows,
                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                    int sw, unsigned* pvOvf, cudaStream_t stream);
+#if LF_MOL1_F8L128_SM12 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+bool readyF8RR4(cudaStream_t stream);
+bool launchBf16F8RR4(const half* g16, const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8,
+                     const half* bias, int biasStride, __nv_bfloat16* out, int n, int NK, int heads,
+                     size_t rows, int sw, size_t outRowStride, size_t outPosStride,
+                     unsigned* pvOvf, cudaStream_t stream);
+#endif
 #endif
 #if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_FG2R_L2_SM89
 bool readySparse(int cc);

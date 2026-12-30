@@ -47,7 +47,22 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef LF_MOL1_F8L128_SM12
+#define LF_MOL1_F8L128_SM12 0
+#endif
+#if LF_MOL1_F8L128_SM12 != 0 && LF_MOL1_F8L128_SM12 != 1
+#error "LF_MOL1_F8L128_SM12 must be 0 or 1"
+#endif
 namespace mx8g12 {
+#if LF_MOL1_F8L128_SM12
+struct F8Out {
+  uint8_t* q8 = nullptr;
+  uint8_t* k8 = nullptr;
+  uint8_t* v8 = nullptr;
+  half* g16 = nullptr;
+  float qScale8 = 1.f;
+};
+#endif
 constexpr uint32_t A_BYTES = 128u * 64u;
 constexpr uint32_t B_BYTES = 128u * 64u;
 constexpr uint32_t STG_BYTES = A_BYTES + B_BYTES;
@@ -181,6 +196,19 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
                                const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+#endif
+#endif
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_448_SM12
+bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                             const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
+                             int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+#endif
+#if LF_MXFP8_GRID_BIAS_SM12
+bool launchGridInPairBias1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+                                 const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
+                                 const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
+                                 int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
 #endif
 #endif
 }  // namespace mx8g12
