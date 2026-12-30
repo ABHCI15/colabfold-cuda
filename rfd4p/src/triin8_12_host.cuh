@@ -1,0 +1,93 @@
+// triin8_12_host.cuh - Host cache & dispatcher for LF_RFD4P_TRIIN8 (included inside rfd4p/src/triin.cuh).
+#pragma once
+#include "triin8_12.h"
+#if LF_RFD4P_TRIIN8
+
+namespace rfd4p {
+
+inline bool triIn8_12Enabled() {
+  static const bool off = [] {
+    const char* e = getenv("LF_RFD4P_NO_TRIIN8");
+    return e && e[0] && strcmp(e, "0") != 0;
+  }();
+  return !off && !proc().noFp8 && !proc().f32 && fp8Tensor();
+}
+
+inline const triin8_12::PackedW* triIn8_12Weights(const std::string& pre, bool raw) {
+  static LF_TLS std::map<std::string, triin8_12::PackedW> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      if (!cache.empty()) {
+        for (auto& [k, v] : cache) {
+          if (v.w8) CK(lfFree(v.w8));
+          if (v.sfW) CK(lfFree(v.sfW));
+        }
+        cache.clear();
+        ++MEM_GEN;
+      }
+    });
+    hooked = true;
+  }
+  const std::string key = pre + (raw ? "|raw" : "|norm");
+  auto it = cache.find(key);
+  if (it != cache.end()) return &it->second;
+  if (capturingNow()) return nullptr;
+  auto chk = [&](const std::string& name, size_t want) -> const float* {
+    const std::string k = "w/" + pre + name;
+    if (!hasW(k) || lenW(k) != want) return nullptr;
+    return W(k);
+  };
+  constexpr size_t HC = (size_t)triin8_12::H_DIM * (size_t)triin8_12::C_DIM;
+  constexpr size_t CC = (size_t)triin8_12::C_DIM * (size_t)triin8_12::C_DIM;
+  const float* ap = chk(".linear_a_p.weight", HC);
+  const float* ag = chk(".linear_a_g.weight", HC);
+  const float* bp = chk(".linear_b_p.weight", HC);
+  const float* bg = chk(".linear_b_g.weight", HC);
+  const float* gl = chk(".linear_g.weight", CC);
+  if (!ap || !ag || !bp || !bg || !gl) return nullptr;
+  const float* lnW = raw ? chk(".layer_norm_in.weight", triin8_12::C_DIM) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const float* lnB = (raw && hasW(bKey)) ? W(bKey) : nullptr;
+  if (raw && !lnW) return nullptr;
+
+  triin8_12::PackedW pw{};
+  const size_t w8Bytes = (size_t)triin8_12::W_ROWS * (size_t)triin8_12::C_DIM;
+  const size_t sfBytes = (size_t)triin8_12::NTOT_T * triin8_12::NK64 * triin8_12::BN * sizeof(uint16_t);
+  if (keptMalloc(&pw.w8, w8Bytes) != cudaSuccess || !pw.w8) { (void)cudaGetLastError(); return nullptr; }
+  if (keptMalloc(&pw.sfW, sfBytes) != cudaSuccess || !pw.sfW) {
+    (void)cudaGetLastError();
+    CK(lfFree(pw.w8));
+    ++MEM_GEN;
+    return nullptr;
+  }
+  if (!triin8_12::packWeights(ap, ag, bp, bg, gl, lnW, lnB, raw, pw.w8, pw.sfW, pw, STREAM)) {
+    CK(lfFree(pw.w8));
+    CK(lfFree(pw.sfW));
+    ++MEM_GEN;
+    return nullptr;
+  }
+  return &cache.emplace(key, pw).first->second;
+}
+
+inline bool triIn8_12Run(const half* X, const float* mask, const std::string& pre,
+                         half* a, half* b, half* t2, size_t pp, size_t cs, int C, int H,
+                         const float2* stats, unsigned gn, unsigned gnp) {
+  if (!triIn8_12Enabled() || C != triin8_12::C_DIM || H != triin8_12::H_DIM) return false;
+  if (pp < triin8_12::MIN_PAIRS || cs < pp || (cs & 7u) != 0u) return false;
+  if ((((uintptr_t)X | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0u) return false;
+  if (stats && (((uintptr_t)stats) & 7u) != 0u) return false;
+  if (capturingNow()) return false;
+  if (!triin8_12::ready()) return false;
+  const bool raw = (stats != nullptr);
+  const triin8_12::PackedW* pw = triIn8_12Weights(pre, raw);
+  if (!pw) return false;
+  const std::string wKey = "w/" + pre + ".layer_norm_in.weight";
+  const float* lnW = (raw && hasW(wKey)) ? W(wKey) : nullptr;
+  const std::string bKey = "w/" + pre + ".layer_norm_in.bias";
+  const float* lnB = (raw && hasW(bKey)) ? W(bKey) : nullptr;
+  return triin8_12::launch(X, mask, *pw, a, b, t2, pp, cs, stats, lnW, lnB, gn, gnp, STREAM);
+}
+
+}  // namespace rfd4p
+#endif
