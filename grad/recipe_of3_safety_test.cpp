@@ -123,5 +123,24 @@ int main() {
     expectInvalidArg([&] { R.msaStep(eShortDel, gen); }, "msaStep short msaDel must throw");
   }
   std::printf("PASS Of3Recipe::msaStep bounds\n");
+
+  // 3. begin(), lddtMask(), and optimizer() vector bounds checks
+  {
+    Example full, eBad;
+    full.set = "disordered";
+    eBad.n = 2; eBad.dense = 1; eBad.isDna = {0}; eBad.isRna = {0, 0}; eBad.isLigand = {0, 0};
+    of3::Layout lay;
+    expectInvalidArg([&] { (void)R.begin(full, eBad, lay, gen, false); }, "begin short isDna must throw");
+
+    Of3Recipe::Ex xShort; xShort.lossAtom = {1.0};
+    Example eGm; eGm.gm = {1.0, 1.0, 1.0};
+    expectInvalidArg([&] { (void)R.lddtMask(xShort, eGm); }, "lddtMask short lossAtom must throw");
+
+    Of3Recipe R3; R3.stage = "finetune3";
+    ParamStub p0{"trunk.w"};
+    OptimizerSetup os; os.ps.all = {&p0};
+    expectInvalidArg([&] { (void)R3.optimizer(os); }, "optimizer short frozen must throw");
+  }
+  std::printf("PASS Of3Recipe begin/lddtMask/optimizer bounds\n");
   return 0;
 }

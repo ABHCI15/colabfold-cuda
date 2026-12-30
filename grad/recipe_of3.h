@@ -83,6 +83,9 @@ struct Of3Recipe {
   bool samplers(Sampler&, Sampler&) { return true; }
   bool optimizer(const OptimizerSetup& o) {
     if (stage != "finetune3") return true;
+    if (o.opt.frozen.size() < o.ps.all.size()) {
+      throw std::invalid_argument("Of3Recipe::optimizer: frozen vector shorter than parameter list");
+    }
     int held = 0;
     for (size_t i = 0; i < o.ps.all.size(); ++i) {
       const std::string& nm = o.ps.all[i]->name;
@@ -274,10 +277,17 @@ struct Of3Recipe {
     Ex x;
     x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";
     if (full.set == "disordered" && stage == "initial") {
-      x.lossAtom.assign(e.atoms(), 0);
+      if (e.n < 0 || e.dense < 0) throw std::invalid_argument("Of3Recipe::begin: negative e.n or e.dense");
+      if (e.dense > 0 && (size_t)e.n > SIZE_MAX / (size_t)e.dense) {
+        throw std::invalid_argument("Of3Recipe::begin: e.n * e.dense overflows size_t");
+      }
+      if (e.isDna.size() < (size_t)e.n || e.isRna.size() < (size_t)e.n || e.isLigand.size() < (size_t)e.n) {
+        throw std::invalid_argument("Of3Recipe::begin: isDna/isRna/isLigand shorter than e.n");
+      }
+      x.lossAtom.assign((size_t)e.n * (size_t)e.dense, 0);
       if (e.dense > 0) {
         for (int t = 0; t < e.n; ++t) if (!e.isDna[t] && !e.isRna[t] && !e.isLigand[t])
-          std::fill_n(&x.lossAtom[(size_t)t * e.dense], e.dense, 1.0);
+          std::fill_n(&x.lossAtom[(size_t)t * (size_t)e.dense], e.dense, 1.0);
       }
     }
     return x;
@@ -301,6 +311,9 @@ struct Of3Recipe {
     if (lg[3]) L.resolved = of3::resolvedLoss(Lay, e.gm, lg[3], w, gr[3]->data());
   }
   std::vector<double> lddtMask(const Ex& x, const Example& e) const {
+    if (!x.lossAtom.empty() && x.lossAtom.size() < e.gm.size()) {
+      throw std::invalid_argument("Of3Recipe::lddtMask: lossAtom shorter than e.gm");
+    }
     std::vector<double> m(e.gm); if (!x.lossAtom.empty()) for (size_t i = 0; i < m.size(); ++i) m[i] *= x.lossAtom[i];
     return m;
   }
