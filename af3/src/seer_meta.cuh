@@ -80,6 +80,27 @@
 #ifndef LF_FL64_SEER_STRIDE
 #define LF_FL64_SEER_STRIDE 4
 #endif
+#ifndef LF_FL64_SEER_JOINT
+#define LF_FL64_SEER_JOINT 0        // 1: fresh-every-call joint per-item softmax-mass selector for D=64 (Chai-1, --approx=2 only)
+#endif
+#ifndef LF_FL64_SEER_JOINT_F
+#define LF_FL64_SEER_JOINT_F 70     // D=64 cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL64_SEER_JOINT_T
+#define LF_FL64_SEER_JOINT_T 75     // D=64 marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL64_SEER_JOINT_MAX_K
+#define LF_FL64_SEER_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL64_SEER_JOINT_MIN_K
+#define LF_FL64_SEER_JOINT_MIN_K 3
+#endif
+#ifndef LF_FL64_SEER_SCAN
+#define LF_FL64_SEER_SCAN 0         // 0: scan sampled tokens (stride) in D=64 joint selector; 1: scan all tokens
+#endif
+#if LF_FL64_SEER_JOINT && !LF_FL64_SEER
+#error "LF_FL64_SEER_JOINT requires LF_FL64_SEER=1"
+#endif
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0  // #1355, B200
 #endif
