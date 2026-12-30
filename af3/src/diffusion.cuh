@@ -6691,10 +6691,16 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
   const bool useRht64 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 2500 && (C & 127) == 0 && (Wd & 127) == 0 && (I & 127) == 0 &&
                         diff_rht64::active(LF_DIFF_I8_RHT64);
-  int8_t* rhtX8  = useRht64 ? scratch<int8_t>("dt.rht.x8", prows * std::max(std::max(C, Wd), I)) : nullptr;
-  float*  rhtXSc = useRht64 ? scratch<float>("dt.rht.xsc", prows * ((std::max(std::max(C, Wd), I) >> 7) + 1) + 16) : nullptr;
-  int8_t* rhtT8  = (useRht64 && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * std::max(std::max(C, Wd), I)) : rhtX8;
-  float*  rhtTSc = (useRht64 && noResidual) ? scratch<float>("dt.rht.tsc", prows * ((std::max(std::max(C, Wd), I) >> 7) + 1) + 16) : rhtXSc;
+  // X feeds QKV (C) and output (Wd), T feeds up (C) and down (I). Only the shared slot needs all three widths.
+  const int rhtTWidth = std::max(C, I);
+  const int rhtXWidth = std::max(noResidual ? C : rhtTWidth, Wd);
+  const auto rhtScales = [prows](int width) {
+    return prows * (LF_DIFF_I8_RHT64_KFULL ? 1 : (width >> 7)) + 16;
+  };
+  int8_t* rhtX8  = useRht64 ? scratch<int8_t>("dt.rht.x8", prows * rhtXWidth) : nullptr;
+  float*  rhtXSc = useRht64 ? scratch<float>("dt.rht.xsc", rhtScales(rhtXWidth)) : nullptr;
+  int8_t* rhtT8  = (useRht64 && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * rhtTWidth) : rhtX8;
+  float*  rhtTSc = (useRht64 && noResidual) ? scratch<float>("dt.rht.tsc", rhtScales(rhtTWidth)) : rhtXSc;
   const bool useDiffI8 = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
 #else
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
