@@ -125,9 +125,7 @@
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0  // #1355, B200
 #endif
-#ifndef LF_FL8_SP_SEER_SM12
-#define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
-#endif
+#include "seer_sm12.h"
 #ifndef LF_FL8_SEER_JOINT_F
 #define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)
 #endif

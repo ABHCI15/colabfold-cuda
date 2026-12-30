@@ -854,6 +854,9 @@ static int foldMain(int argc, char** argv) {
 #define LF_FL_SEER16_MODELS 7
 #endif
   int seerWideHeads = 0, seerWideMsaHeads = 0;
+#if LF_SEER_SM12_AUTO
+  bool seerSm12Model = false;
+#endif
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
@@ -881,6 +884,9 @@ static int foldMain(int argc, char** argv) {
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
+#if LF_SEER_SM12_AUTO
+    seerSm12Model = seer8Model && (LF_FL8_SP_SEER_SM12_MODELS & seerBit);
+#endif
 #if LF_FL8_SEER_WIDE
     seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 :
                     ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 :
@@ -1780,12 +1786,19 @@ static int foldMain(int argc, char** argv) {
       if (ccOf() == 100 && seer8Model && tc5a::ready()) bwAlign = 12;
 #endif
 #if LF_FL8_SP_SEER_SM12 && LF_FLASH8H_SM12 && LF_FP8_ATTN
-      // The FP32 grid path never enters flash8hSm12Dispatch.
-      if ((ccOf() == 120 || ccOf() == 121) && (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) &&
-#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
-          !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+      // Only the R4 default brings its own grid policy. Explicit experiments
+      // keep their old length, card and LF_GRID_F32_APPROX_SM12 requirements.
+#if LF_SEER_SM12_AUTO
+      const bool wantSm12 = ccOf() == 120 && seerSm12Model && t.n >= 961;
+#else
+      const bool wantSm12 = (ccOf() == 120 || ccOf() == 121) &&
+          (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) && gridFp8Approx(128, t.n);
 #endif
-          gridFp8Approx(128, t.n)) bwAlign = 4;
+      if (wantSm12
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+          && !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16)
+#endif
+      ) bwAlign = 4;
 #endif
     }
     const bool seerBwJob = bwAlign && blackwellSelectorReady(ccOf());
@@ -1801,6 +1814,9 @@ static int foldMain(int argc, char** argv) {
       ~SeerGuard() {
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
         BW_SELECTOR = {};
+#if LF_SEER_SM12_AUTO
+        SEER_SM12_GRID_N = -1;
+#endif
 #endif
         if (!active) return;
         if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
@@ -1829,7 +1845,12 @@ static int foldMain(int argc, char** argv) {
     }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
-    if (seerBwJob) BW_SELECTOR = {t.n, bwAlign};
+    if (seerBwJob) {
+      BW_SELECTOR = {t.n, bwAlign};
+#if LF_SEER_SM12_AUTO
+      if (bwAlign == 4) SEER_SM12_GRID_N = t.n;
+#endif
+    }
 #endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.

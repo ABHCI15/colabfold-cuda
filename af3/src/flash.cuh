@@ -3992,9 +3992,7 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_FLASH8H_SM12
 #define LF_FLASH8H_SM12 1
 #endif
-#ifndef LF_FL8_SP_SEER_SM12
-#define LF_FL8_SP_SEER_SM12 0
-#endif
+#include "seer_sm12.h"
 // flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_89, sm_120), as flash8's
 // (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0 / -DLF_F8H_LAST_SM89=0: as before
 #ifndef LF_F8H_LAST
