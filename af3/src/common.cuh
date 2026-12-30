@@ -3259,19 +3259,19 @@ __device__ __forceinline__ uint32_t pTrim16FxC(uint8_t bits) {
 // (#1174v2, ChatGPT 1-FMA exact-zero/symmetric-endpoint s8 bit-trimming for 8a2 tci8 contraction):
 // T=2^t (t=2/3/4 -> 6/5/4-bit s8), A=256-2T, B=1536-A/2, OR disjoint (dS>>(4*m))&[0..T-1] into B,
 // single fma.rn.f16x2(r, A, dc) + & ~((1<<t)-1). Active only where tci8::site is live (L >= 609).
-// Default 2 / 2 since C342: with the 8-bit diffusion repaired (C339-C341), 88 complexes x 6 seeds, mean DockQ -.0021 [-.0153, +.0111]
-// against stock and -.0009 [-.0047, +.0020] against no trim (AF3_I8_TRIM=0 AF3_TRUNK_COARSE_I8=0). The older 2 / 4 schedule was OFF from C338: AZ-AGY Stage 5B + Claude natural screen
-// showed T=4/T=2 trimming drove ~74-78% pass-4 / ~36-43% pass-9 TriMult residual error and +0.0728 DockQ recovery on 4 affected interfaces.
+// Default 0 / 0 since C365: FoldBench audit (issue #1389, @SanggeunParrk) + Claude 16+16 seed 8v52 isolation showed
+// T=2/T=2 int8 contraction trim cost -0.082 DockQ on 8v52 (1/160 vs 17/160 >= 0.8) for ~0.25% sparse / ~0.17% dense.
+// Exact rollback to C364: AF3_I8_TRIM=2 AF3_TRUNK_COARSE_I8=2.
 inline int i8TrimMode() {
   if (!lfmath::allowApprox2()) return 0;
   static const int m = [] {
     const char* e = getenv("AF3_I8_TRIM");
-    int v = (e && *e) ? atoi(e) : 2;
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   static const int mc = [] {
     const char* e = getenv("AF3_TRUNK_COARSE_I8");
-    int v = (e && *e) ? atoi(e) : 2;
+    int v = (e && *e) ? atoi(e) : 0;
     return (v == 2 || v == 3 || v == 4) ? v : 0;
   }();
   return lfmath::TRUNK_COARSE ? mc : m;
