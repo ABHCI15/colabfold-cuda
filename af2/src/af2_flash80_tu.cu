@@ -443,10 +443,11 @@ af2Flash80K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 
 bool tu_ready() {
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Flash80K<false, half>) != cudaSuccess || attr.ptxVersion != 80) {
+  if (cudaFuncGetAttributes(&attr, af2Flash80K<false, half>) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 80) return false;
   auto setAttr = [](auto k, int bytes) -> bool {
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -465,6 +466,7 @@ bool tu_flash80(bool noBias, bool outBf16,
                 void* out, int n, int heads, size_t rows, float scale,
                 unsigned* pvOvf, cudaStream_t stream) {
   constexpr int BQ = 64, RR = 2;
+  if (heads < 1 || !rows || rows > size_t(65535 / heads) * RR) return false;
   const int sb = noBias ? 32768 : 49152;
   const int sw = (!noBias && n >= 3500) ? 4 : -1;
   dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((rows + RR - 1) / RR * heads));

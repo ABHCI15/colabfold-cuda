@@ -537,6 +537,23 @@ inline float msaRowVScale(int L, int H, int D) {
 #include "tc5af2attnhost.cuh"
 #endif
 #include "af2flash16_12host.cuh"
+#if LF_AF2_FLASH80
+// This fast path has half PV accumulators. Keep a retry (or a job that must
+// not retry) on the float-PV specialization even in AF2 builds with LF_ACC16.
+template <bool NB, class OT>
+inline void af2Flash80Run(const half* qkvg, const half* bias, int stride, OT* out,
+                          int n, int heads, size_t rows, float scale) {
+  if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (fl90::pvOvfSlot() || !capturingNow()) &&
+      flash80::tu_flash80(NB, std::is_same_v<OT, __nv_bfloat16>, qkvg, bias, stride, out,
+                          n, heads, rows, scale, fl90::pvOvfDev(), STREAM)) {
+    fl90::PV_HACC_USED = true;
+    return;
+  }
+  // Also handles deep alignments by splitting grid.y into separate launches.
+  flashGrid2RRun<32, 2, 48, 2, 2, NB, false, OT, false, false>(qkvg, bias, stride, out, n, heads, rows, scale, nullptr);
+}
+#endif
+
 // the MSA16 stack's row (NB false: the pair bias) and column (NB: none) attention, bf16 out, with the pair track's
 // speculative softmax (flashGrid2R's SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
 // (flash2RWideKeysFor: unless 48-key tiles pad n meaningfully less). A100, 1,000 residues, 508 rows: the row attention 914 -> 862 ms, the column 524 -> 511 (64 keys
@@ -595,10 +612,11 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
     return;
 #endif
 #if LF_AF2_FLASH80
-  if (flash80::on() && !rowStride && !outRowStride && n >= 64 && rows >= 8 && (NB || (stride % 8) == 0) &&
+  if (flash80::on() && !rowStride && !posStride && !outRowStride && !outPosStride &&
+      n >= 64 && rows >= 8 && (NB || (stride % 8) == 0) &&
       (NB || ((!LF_FLASH80_V2 || n >= 768) && flash2RWideKeysFor(n)))) {
-    if (flash80::tu_flash80(NB, std::is_same_v<B16, __nv_bfloat16>, qkvg, bias, stride, o, n, heads, rows, scale, fl90::pvOvfDev(), STREAM))
-      return;
+    af2Flash80Run<NB>(qkvg, bias, stride, o, n, heads, rows, scale);
+    return;
   }
 #endif
   if (!NB && flash2RWideKeysFor(n))
@@ -902,7 +920,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             didTrans = true;
           }
 #if LF_AF2_MSA_SM8X
-          if (!didTrans && !keep && msa8x::on() && t.msaOnes && rowsN >= 8 && C == oln::C && Wp == oln::C &&
+          if (!didTrans && !keep && msa8x::on(/*fp8Out=*/true) && t.msaOnes && rowsN >= 8 && C == oln::C && Wp == oln::C &&
               (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }))) {
             msa8x::tu_outLnColT16F8(1, o, (const __nv_bfloat16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                     P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk),
@@ -1193,7 +1211,7 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       }
 #endif
 #if LF_AF2_MSA_SM8X
-      if (em == xn8 && xnTrans && msa8x::on() && t.msaOnes && emit && C == oln::C && Wp == oln::C) {
+      if (em == xn8 && xnTrans && msa8x::on(/*fp8Out=*/true) && t.msaOnes && emit && C == oln::C && Wp == oln::C) {
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
         msaQkvg8(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, rows, C, 4 * Wp, w.qkvgBias);
         B16* o = scratch<B16>("fatt.o16", rows * Wp);
@@ -3669,8 +3687,10 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, (size_t)L, scale)) {}
 #endif
 #if LF_AF2_FLASH80
-    else if (!mask && !FLASH_QHI && w.Dp == 32 && flash80::on() && (!LF_FLASH80_V2 || L >= 768) && flash2RWideKeysFor(L) && L >= 64 && (stride % 8) == 0 &&
-             flash80::tu_flash80(false, false, qkvg, bias, stride, o, L, H, L, scale, fl90::pvOvfDev(), STREAM)) {}
+    else if (!mask && !FLASH_QHI && w.Dp == 32 && flash80::on() && (!LF_FLASH80_V2 || L >= 768) &&
+             flash2RWideKeysFor(L) && L >= 64 && (stride % 8) == 0) {
+      af2Flash80Run<false>(qkvg, bias, stride, o, L, H, L, scale);
+    }
 #endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
     if (gout90::FUSE_GIN.want) {

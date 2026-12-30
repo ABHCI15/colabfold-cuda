@@ -261,13 +261,18 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
 #endif
 }
 
-bool tu_ready() {
+bool tu_ready(bool fp8Out) {
+  // Match LF_MSA8_DEV. A compatible sm_80 image can also load on an Ada card,
+  // but its FP8 specialization returns without writing the output.
+#if __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204
+  if (fp8Out) return false;
+#endif
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, outLnColTK<half, 1>) != cudaSuccess ||
-      (attr.ptxVersion != 80 && attr.ptxVersion != 89)) {
+  if (cudaFuncGetAttributes(&attr, outLnColTK<half, 1>) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 89 && (fp8Out || attr.ptxVersion != 80)) return false;
   auto setAttr = [](auto k) -> bool {
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)OL_SMEM) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -275,11 +280,10 @@ bool tu_ready() {
     }
     return true;
   };
-  bool ok = setAttr(outLnColTK<half, 1>) && setAttr(outLnColTK<__nv_bfloat16, 1>) &&
-            setAttr(outLnColTK<half, 2>) && setAttr(outLnColTK<__nv_bfloat16, 2>);
-  if (attr.ptxVersion == 89)
-    ok = ok && setAttr(outLnColTK<__nv_fp8_e4m3, 1>) && setAttr(outLnColTK<__nv_fp8_e4m3, 2>);
-  return ok;
+  if (fp8Out)
+    return setAttr(outLnColTK<__nv_fp8_e4m3, 1>) && setAttr(outLnColTK<__nv_fp8_e4m3, 2>);
+  return setAttr(outLnColTK<half, 1>) && setAttr(outLnColTK<__nv_bfloat16, 1>) &&
+         setAttr(outLnColTK<half, 2>) && setAttr(outLnColTK<__nv_bfloat16, 2>);
 }
 
 void tu_outLnColT16(int transMode, bool toHalf,

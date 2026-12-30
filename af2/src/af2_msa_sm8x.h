@@ -31,7 +31,7 @@
 namespace msa8x {
 
 #if LF_AF2_MSA_SM8X
-bool tu_ready();
+bool tu_ready(bool fp8Out = false);
 
 void tu_outLnColT16(int transMode, bool toHalf,
                     const __nv_bfloat16* O, const __nv_bfloat16* W, const float* bias,
@@ -63,12 +63,14 @@ void tu_msaQkvg8(bool fuseLn,
 #endif
 
 #if !defined(LF_MSA8X_TU)
-inline bool on() {
+inline bool on(bool fp8Out = false) {
 #if LF_AF2_MSA_SM8X
-  static LF_TLS int st = -1;
+  // FP8 output is a distinct device specialization, even with LF_AF2_ATTN89 off.
+  static LF_TLS int ready[2] = {-1, -1};
+  int& st = ready[fp8Out];
   if (st < 0) {
     const int cc = ccOf();
-    st = ((cc == 80 || cc == 89) && tu_ready()) ? 1 : 0;
+    st = ((cc == 89 || (!fp8Out && cc == 80)) && tu_ready(fp8Out)) ? 1 : 0;
   }
   return st == 1;
 #else
