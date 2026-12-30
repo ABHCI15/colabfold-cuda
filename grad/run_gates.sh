@@ -1,6 +1,6 @@
 #!/bin/bash
 # Every grad gate, built and run. Float32: the training forward against each port; float64 (-DGRAD_F64): the
-# backward against central differences of the same forward. Needs the bundles under the repository root and the AF2
+# backward against central differences of the same forward. Reads family bundles from the repository or the local cache and needs the AF2
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
 #   bash grad/run_gates.sh [--sm=80] [--jobs=16] [--define=NAME[=VAL]]...  (from the repository root)
 #     --sm=<cc>            the card the tests are compiled for (sm_80 by default: an A100)
@@ -186,51 +186,59 @@ run grad/test-plm
 run grad/test-plm-f64
 run grad/test-af3-f64
 run grad/test-af3diff-f64
+# Match the blob reader. A directory with only a legacy manifest cannot serve these gates.
+has_family_blob() {
+  local blob
+  for blob in "$1"/*.bin.zst; do
+    if [ -f "$blob" ]; then return 0; fi
+  done
+  return 1
+}
+mol1_bundle=""
+openbind0_bundle=""
 families_run=0; families_skipped=0; skipped_families=""
 for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f32 protenix2" "model-intellifold2-int5 intellifold2" \
           "model-rosettafold3-int5 rosettafold3" "model-opendde-full-f32 opendde" "model-openbind0-f32 openbind0" \
           "model-mol1-f32 mol1" "model-chai1-f32 chai1"; do
   set -- $fb
-  # The bundle directory named here first, as before; otherwise af3-any-model's blobs, which is where a
-  # checkout that has never held a LocalFold export keeps them. Without the fallback every family is skipped
-  # in silence and the suite still ends ALL GATES PASS - the counts below are what makes that visible.
-  bundle=$1
-  if [ ! -d "$bundle" ]; then
-    for alt in "af3am-$2" "$HOME/.cache/localfold/af3am-$2"; do
-      if [ -d "$alt" ]; then bundle=$alt; break; fi
-    done
-  fi
-  if [ ! -d "$bundle" ]; then
-    echo "== $2: no $1 here (nor af3am-$2)"
-    families_skipped=$((families_skipped + 1)); skipped_families="$skipped_families $2"
+  bundle=""
+  for alt in "$1" "af3am-$2" "$HOME/.cache/localfold/af3am-$2"; do
+    if has_family_blob "$alt"; then bundle=$alt; break; fi
+  done
+  if [ -z "$bundle" ]; then
+    echo "== $2: no .bin.zst in $1, af3am-$2 or its cache directory"
+    families_skipped=$((families_skipped + 1)); skipped_families="${skipped_families:+$skipped_families }$2"
     continue
   fi
   families_run=$((families_run + 1))
-  [ "$bundle" = "$1" ] || echo "== $2: $1 is absent, using $bundle"
-  set -- "$bundle" "$2"
-  run grad/test-af3 --bundle=$1 --family=$2
-  run grad/test-af3 --msa --bundle=$1 --family=$2
-  run grad/test-af3diff --bundle=$1 --family=$2
+  [ "$bundle" = "$1" ] || echo "== $2: using $bundle"
+  case $2 in
+    mol1) mol1_bundle=$bundle ;;
+    openbind0) openbind0_bundle=$bundle ;;
+  esac
+  run grad/test-af3 "--bundle=$bundle" --family=$2
+  run grad/test-af3 --msa "--bundle=$bundle" --family=$2
+  run grad/test-af3diff "--bundle=$bundle" --family=$2
   in=grad/data/af3-in-$2
   [ -d $in ] || cpp/featurise/af3-featurise $in --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE > /dev/null
-  run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in          # (OpenDDE's on its structural tokens)
-  run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in --deterministic   # (DETERMINISTIC and frozen: to the bit)
-  run grad/test-af3denoise-f64 --bundle=$1 --family=$2 --input=$in
+  run grad/test-af3denoise "--bundle=$bundle" --family=$2 --input=$in          # (OpenDDE's on its structural tokens)
+  run grad/test-af3denoise "--bundle=$bundle" --family=$2 --input=$in --deterministic   # (DETERMINISTIC and frozen: to the bit)
+  run grad/test-af3denoise-f64 "--bundle=$bundle" --family=$2 --input=$in
   # the template embedder: 6MRR with its own crystal in two slots (every family; chai-1 through templateEmbedding alone)
   tin=grad/data/af3-tmpl-$2
   [ -d $tin ] || cpp/featurise/af3-featurise $tin --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
     --template=fixtures/6mrr-crystal.pdb:A,fixtures/6mrr-crystal.pdb:A > /dev/null
-  run grad/test-af3tmpl --bundle=$1 --family=$2 --input=$tin
-  case $2 in af3|boltz2|chai1|rosettafold3|protenix2) run grad/test-af3tmpl-f64 --bundle=$1 --family=$2 --input=$tin;; esac
+  run grad/test-af3tmpl "--bundle=$bundle" --family=$2 --input=$tin
+  case $2 in af3|boltz2|chai1|rosettafold3|protenix2) run grad/test-af3tmpl-f64 "--bundle=$bundle" --family=$2 --input=$tin;; esac
   # the input embedder (every family's form; chai-1's reads ESM2 3B from af3am-esm2); the confidence head (every form
   # but OpenDDE's own head, which test-opendde holds)
-  run grad/test-af3embed --bundle=$1 --family=$2 --input=$in
-  run grad/test-af3embed-f64 --bundle=$1 --family=$2 --input=$in
-  case $2 in opendde) run grad/test-opendde --bundle=$1 --input=$in        # (its structural tokens and own head)
-                      run grad/test-opendde-f64 --bundle=$1 --input=$in ;;
-             *) run grad/test-af3conf --bundle=$1 --family=$2 --input=$in
-                run grad/test-af3conf-f64 --bundle=$1 --family=$2 --input=$in ;; esac
-  for E in diffusion.encoder diffusion.decoder targetFeat.encoder; do run grad/test-atom --bundle=$1 --family=$2 --stack=$E; done
+  run grad/test-af3embed "--bundle=$bundle" --family=$2 --input=$in
+  run grad/test-af3embed-f64 "--bundle=$bundle" --family=$2 --input=$in
+  case $2 in opendde) run grad/test-opendde "--bundle=$bundle" --input=$in        # (its structural tokens and own head)
+                      run grad/test-opendde-f64 "--bundle=$bundle" --input=$in ;;
+             *) run grad/test-af3conf "--bundle=$bundle" --family=$2 --input=$in
+                run grad/test-af3conf-f64 "--bundle=$bundle" --family=$2 --input=$in ;; esac
+  for E in diffusion.encoder diffusion.decoder targetFeat.encoder; do run grad/test-atom "--bundle=$bundle" --family=$2 --stack=$E; done
   # OpenFold3's training (OpenBind-0 is OpenFold3 v0.5.0): its losses held to a transcription of openfold3/core/loss on
   # the kitchen sink (every branch: modified residues, DNA, RNA, ligands, a ligand-polymer bond), then train-of3 - the
   # trunk composed against runTrunk, activation checkpointing against kept saves, 6MRR against its crystal (the loss
@@ -252,28 +260,28 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
            n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
-    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
+    run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
-    run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
-    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
+    run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
+    run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     # the bf16 trunk's gradients against float32's, held to a TF32 control on the same example
-    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-bf16=0
+    run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-bf16=0
     # the whole training step against central differences, in float64: the recipe's draws (both conditioning drops:
     # the default draws drop them, probability 1 keeps them), the structure losses and the confidence losses
-    run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0
-    run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0 --conditioning-prob=1 --confidence-emb-prob=1
+    run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0
+    run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0 --conditioning-prob=1 --confidence-emb-prob=1
     # the truth's permutation (AF3 SI 4.2) on 1BRS - three barnase/barstar pairs - disguised and recovered; the example
     # builder wants gemmi and RDKit (~/venv)
     if [ -x "$HOME/venv/bin/python" ]; then
       b=grad/data/of3-1brs
       [ -f $b/example.txt ] || { mkdir -p $b && zstd -dqf fixtures/rcsb/1brs.cif.zst -o $b/1brs.cif &&
                                  "$HOME/venv/bin/python" grad/make_of3_example.py $b/1brs.cif $b --family=$2 > /dev/null; }
-      run grad/train-of3 --bundle=$1 --family=$2 --examples=$b/example.txt --steps=0 --check-perm=0 --check-conformers=0
+      run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$b/example.txt --steps=0 --check-perm=0 --check-conformers=0
     else echo "== the truth's permutation: no ~/venv (gemmi, RDKit) here"; fi
     # data parallel (of3dist.cuh), two ranks sharing this GPU through the file transport: their weights must stay one set
     rdv=$(mktemp -d /dev/shm/of3-rdv-XXXX) || exit 1
     for r in 0 1; do
-      grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 --batch=1 \
+      grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 --batch=1 \
         --world=2 --rank=$r --dp=files --rendezvous=$rdv > /dev/null 2> "$rdv.r$r" &
       pids[$r]=$!
     done
@@ -331,29 +339,31 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     src=""
     if [ $2 = boltz2 ]; then
       map=grad/data/boltz2-map
-      if [ ! -f $map/model.idx ] && [ -f $HOME/.boltz/boltz2_conf.ckpt ] && [ -d $HOME/beta/af3am-src/converters ] && [ -x $HOME/.venv-lfjax/bin/python ]; then
-        $HOME/.venv-lfjax/bin/python grad/make_boltz2_map.py --ckpt $HOME/.boltz/boltz2_conf.ckpt --af3am $HOME/beta/af3am-src \
-          --bundle $1 --out $map > /dev/null
+      # This optional converter needs a manifest and its original float32 tensor files.
+      if [ ! -f "$map/model.idx" ] && [ -f "$bundle/manifest.json" ] && [ -f "$HOME/.boltz/boltz2_conf.ckpt" ] &&
+         [ -d "$HOME/beta/af3am-src/converters" ] && [ -x "$HOME/.venv-lfjax/bin/python" ]; then
+        "$HOME/.venv-lfjax/bin/python" grad/make_boltz2_map.py --ckpt "$HOME/.boltz/boltz2_conf.ckpt" --af3am "$HOME/beta/af3am-src" \
+          --bundle "$bundle" --out "$map" > /dev/null
       fi
       if [ -f $map/model.idx ]; then src=--source=$map
-      else echo "== boltz2 --source: no map (the checkpoint ~/.boltz/boltz2_conf.ckpt, ~/beta/af3am-src or ~/.venv-lfjax missing)"; fi
+      else echo "== boltz2 --source: no map (requires $bundle/manifest.json, the checkpoint, converters and ~/.venv-lfjax)"; fi
     fi
     # (OpenFold3's recipe on the family's parameters - Boltz-2's own behind its bundle with --source)
-    run grad/train-of3 --bundle=$1 --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --smoke
+    run grad/train-of3 "--bundle=$bundle" --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --smoke
     # ...and Boltz-2's recipe (train-boltz2): its structure stage, then its confidence stage - the head alone trained,
     # every other tensor's bytes unchanged
     if [ -n "$src" ]; then
-      run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-      run grad/train-boltz2 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-boltz2 "--bundle=$bundle" $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-boltz2 "--bundle=$bundle" $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
       # ...each stage's whole step against central differences (float64; the structure stage with pocket and contact
       # conditioning drawn, its module's gradients through the map)
-      run grad/train-boltz2-f64 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
-      run grad/train-boltz2-f64 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0
+      run grad/train-boltz2-f64 "--bundle=$bundle" $src --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
+      run grad/train-boltz2-f64 "--bundle=$bundle" $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0
       # ...the confidence stage with the conditioning drawn (its proportions 0 by default): into the trunk and the
       # head's own contact_conditioning, the head's gradients through the map
-      run grad/train-boltz2-f64 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
+      run grad/train-boltz2-f64 "--bundle=$bundle" $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
       # ...and its bf16 trunk (the default) against float32, held to a TF32 control
-      run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-bf16=0
+      run grad/train-boltz2 "--bundle=$bundle" $src --examples=$ex/example.txt --steps=0 --check-bf16=0
     fi
   fi
   # RoseTTAFold3's recipe (train-rf3, recipe_rf3.h): its losses against RF3's own (foundry's af3_losses.py, imported and
@@ -393,15 +403,15 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       # against a TF32 control, and eight steps with the mirror image and random atomisation drawn far more often than
       # RF3's 2% (re-featurised each draw), so both paths run. (Not the mirror image's float64 step: every residue but
       # a glycine atomised, it is ~500 tokens, past a float64 whole step on 40 GB.)
-      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
-      run grad/train-rf3-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
-      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
-      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=8 --samples=4 --lr=1e-4 --warmup=1 --mirror-prob=0.5 --atomize-prob=0.2
+      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-rf3-f64 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-step=0
+      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
+      run grad/train-rf3 "--bundle=$bundle" --examples=$ex/example.txt --steps=8 --samples=4 --lr=1e-4 --warmup=1 --mirror-prob=0.5 --atomize-prob=0.2
       # its confidence stage on 6OIM trimmed (a covalent ligand; its atomised tokens framed on each crop): the smoke (on
       # the training losses - its targets are its own 1-4-cycle rollouts, where the fixed measurement runs 4 - and the
       # held tensors byte for byte) and the whole step against central differences, two rollout samples
-      run grad/train-rf3 --bundle=$1 --examples=$ko/example.txt --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-      run grad/train-rf3-f64 --bundle=$1 --examples=$ko/example.txt --stage=confidence --samples=2 --steps=0 --check-step=0
+      run grad/train-rf3 "--bundle=$bundle" --examples=$ko/example.txt --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-rf3-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=confidence --samples=2 --steps=0 --check-step=0
     else echo "== train-rf3: no ~/venv_rf3 (foundry and atomworks) here - its oracles and its chirality centres"; fi
   fi
   # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
@@ -415,8 +425,8 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
            n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
-    run grad/train-mol1 --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-    run grad/train-mol1 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
+    run grad/train-mol1 "--bundle=$bundle" --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-mol1 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
   # Protenix's recipe (train-protenix, recipe_protenix.h): OpenFold3's losses against Protenix's own (protenix/model/loss.py,
   # imported and called: a bytedance/Protenix checkout at ~/beta/protenix-src, run in ~/venv_protenix) on the kitchen sink
@@ -446,8 +456,8 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
            n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
-    run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-    run grad/train-protenix-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
+    run grad/train-protenix "--bundle=$bundle" --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-step=0
     # ...and its fine-tuning stages on 6OIM trimmed (grad/fixtures/6oim-trim.cif.zst: KRAS G12C's residues 1-45 and
     # sotorasib, covalent on Cys12 - 86 tokens, so the float64 step fits; make_of3_example.py's bonds, the one into the
     # job and the bond loss's file): each stage's smoke - the bond stages 60 steps, since one bond's gradient, weighted
@@ -458,23 +468,25 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     [ -f $ko/example.txt ] || { mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
                                 "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole > /dev/null; }
     for st in finetune1 finetune2; do
-      run grad/train-protenix --bundle=$1 --examples=$ko/example.txt --stage=$st --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=$st --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
     done
-    run grad/train-protenix --bundle=$1 --examples=$ko/example.txt --stage=finetune3 --steps=20 --lr=1e-4 --warmup=1 --smoke
-    run grad/train-protenix-f64 --bundle=$1 --examples=$ko/example.txt --stage=finetune1 --steps=0 --check-step=0
-    run grad/train-protenix-f64 --bundle=$1 --examples=$ko/example.txt --stage=finetune3 --steps=0 --check-step=0
-    run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
+    run grad/train-protenix "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=20 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune1 --steps=0 --check-step=0
+    run grad/train-protenix-f64 "--bundle=$bundle" --examples=$ko/example.txt --stage=finetune3 --steps=0 --check-step=0
+    run grad/train-protenix "--bundle=$bundle" --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
 done
 # the training data pipeline: make_of3_example.py's distillation lines (a predicted model - a PDB file and an mmCIF -
 # one whole line, no resolution, the model's B-factor column kept; a complex refused; RF3's featuriser= and mirror image) and its alignments (1BRS paired by species from each
 # chain's .uniprot.a3m, and not without them), and train-of3's in-order draw of the monomer distillation set with its
 # position kept beside the checkpoint
-if [ -x "$HOME/venv/bin/python" ] && [ -d model-openbind0-f32 ]; then
-  run "$HOME/venv/bin/python" grad/test_data_pipeline.py grad/data/pipeline --bundle=model-openbind0-f32
-else echo "== test_data_pipeline.py: no ~/venv (gemmi, RDKit) or model-openbind0-f32 here"; fi
+if [ -x "$HOME/venv/bin/python" ] && [ -n "$openbind0_bundle" ]; then
+  run "$HOME/venv/bin/python" grad/test_data_pipeline.py grad/data/pipeline "--bundle=$openbind0_bundle"
+else echo "== test_data_pipeline.py: no ~/venv (gemmi, RDKit) or OpenBind-0 bundle here"; fi
 run grad/test-atom-f64
-run grad/test-af3 --bundle=model-mol1-f32 --family=mol1 --prefix=trunk.pairMixerBlocks.
+if [ -n "$mol1_bundle" ]; then
+  run grad/test-af3 "--bundle=$mol1_bundle" --family=mol1 --prefix=trunk.pairMixerBlocks.
+else echo "== test-af3 pairMixerBlocks: no Mol-1 bundle here"; fi
 run grad/test-ef2
 run grad/test-ef2atom
 run grad/test-ef2atom-f64
@@ -541,7 +553,7 @@ for b in "${host_tests[@]}"; do
   fi
 done
 rm -rf "$HT"
-echo "families: $families_run run, $families_skipped skipped${skipped_families:+ ($skipped_families )}"
+echo "families: $families_run run, $families_skipped skipped${skipped_families:+ ($skipped_families)}"
 if [ "$families_run" = 0 ]; then
   echo "NO FAMILY BUNDLE FOUND: the whole AF3-lineage sweep was skipped, and the result below covers only the gates above it" >&2
   fail=1
