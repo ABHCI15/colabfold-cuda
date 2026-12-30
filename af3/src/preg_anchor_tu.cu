@@ -178,6 +178,7 @@ bool checkKernelAttr(const void* fn) {
   }
   if (a.numRegs <= 4) return false;
   if (a.ptxVersion < 70 || a.binaryVersion < 70) return false;
+  if (a.maxThreadsPerBlock < kSketchThreads || a.sharedSizeBytes > 1024u) return false;
   return true;
 }
 
