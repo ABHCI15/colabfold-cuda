@@ -20,16 +20,15 @@
 #endif
 #ifdef LF_KSHARD
 template <int N> void lfShardLoad();
+template <> void lfShardLoad<1>(); template <> void lfShardLoad<2>(); template <> void lfShardLoad<3>();
+template <> void lfShardLoad<4>(); template <> void lfShardLoad<5>();
+inline void lfShardLoadAll() { lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>(); }
 #if LF_KSHARD > 0
 static __global__ void kshardTouchK() {}
 template <> void lfShardLoad<LF_KSHARD>() {
   cudaFuncAttributes a;
   if (cudaFuncGetAttributes(&a, kshardTouchK) != cudaSuccess) (void)cudaGetLastError();   // (the launch itself will report it)
 }
-#else
-template <> void lfShardLoad<1>(); template <> void lfShardLoad<2>(); template <> void lfShardLoad<3>();
-template <> void lfShardLoad<4>(); template <> void lfShardLoad<5>();
-inline void lfShardLoadAll() { lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>(); }
 #endif
 #endif
 #ifdef LF_KSHARD   // defaults that stand inside a kernel's body and are read outside it too
