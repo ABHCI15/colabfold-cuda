@@ -3222,7 +3222,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
       fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && lfmath::allowApprox() &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       seer8Size && p.tt && p.kvPack != nullptr &&
-      k8 && q8 && p.v8t) {
+      k8 && q8 && (p.v8t || (LF_AF2_SEER != 0 && fl90::PV8T_REFUSED))) {
 #if LF_FL8_SP_SEER_4K != 0
     if (mean8) {
       auto& sm = seer::metaDev16();

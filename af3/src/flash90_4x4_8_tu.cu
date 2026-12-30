@@ -4267,13 +4267,40 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-      STEP3_8(0, true, 64, false, true, 64, false); ++u;
+#if LF_AF2_SEER != 0
+      if constexpr (SPARSE && LAST == 64) {
+        const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+        const int spMid = (int)(spM >> 1) - 2;
+        u += (spM >> 1);
+        STEP3_8(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
-        STEP3_8(t, false, 64, false, true, 64, false);
+        for (int it = 1; it < spMid; ++it) {
+          STEP3_8(it, false, 64, false, true, 64, false);
+        }
+        const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+        STEP3_8(tEnd - 1, false, 64, false, true, LAST, true);
+        STEP3_8(tEnd,     false, LAST, true, false, LAST, true);
+      } else if constexpr (SPARSE) {
+        const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+        u += (uint32_t)spSteps;
+        STEP3_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spSteps - 2; ++it) {
+          STEP3_8(it, false, 64, false, true, 64, false);
+        }
+        STEP3_8(tiles - 2, false, 64, false, true, LAST, true);
+        STEP3_8(tiles - 1, false, LAST, true, false, LAST, true);
+      } else
+#endif
+      {
+        STEP3_8(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP3_8(t, false, 64, false, true, 64, false);
+        }
+        STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
       }
-      STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
-      STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP3_8
       const GPre4x4 gpre3_0 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0, warp, g, tig);
       const GPre4x4 gpre3_1 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0 + BQ, warp, g, tig);
@@ -4576,13 +4603,40 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-      STEP4_8(0, true, 64, false, true, 64, false); ++u;
+#if LF_AF2_SEER != 0
+      if constexpr (SPARSE && LAST == 64) {
+        const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+        const int spMid = (int)(spM >> 1) - 2;
+        u += (spM >> 1);
+        STEP4_8(0, true, 64, false, true, 64, false);
 #pragma unroll 1
-      for (int t = 1; t < tiles - 2; ++t, ++u) {
-        STEP4_8(t, false, 64, false, true, 64, false);
+        for (int it = 1; it < spMid; ++it) {
+          STEP4_8(it, false, 64, false, true, 64, false);
+        }
+        const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+        STEP4_8(tEnd - 1, false, 64, false, true, LAST, true);
+        STEP4_8(tEnd,     false, LAST, true, false, LAST, true);
+      } else if constexpr (SPARSE) {
+        const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+        u += (uint32_t)spSteps;
+        STEP4_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spSteps - 2; ++it) {
+          STEP4_8(it, false, 64, false, true, 64, false);
+        }
+        STEP4_8(tiles - 2, false, 64, false, true, LAST, true);
+        STEP4_8(tiles - 1, false, LAST, true, false, LAST, true);
+      } else
+#endif
+      {
+        STEP4_8(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP4_8(t, false, 64, false, true, 64, false);
+        }
+        STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
       }
-      STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
-      STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
 #undef STEP4_8
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
@@ -4959,6 +5013,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
       else         goBt0(std::false_type{});
       return;
     }
+#if LF_FL_SP_PASSES != 0 && LF_AF2_SEER != 0
+    if constexpr (V8T_M == 0 && decltype(apTag)::value) {
+      if (p.spBuf != nullptr && p.spPrebuilt && p.pv8tPack && !p.biasT) {
+        static thread_local bool sReady = false;
+        launchSp(std::false_type{}, fl8HotK<F8x4<LAST, false, decltype(rhTag)::value, true, decltype(spTag)::value, 0, false, false, false, false, 0, false, true>>(), grid, SM, sReady);
+        return;
+      }
+    }
+#endif
     if (CAN_1F && fl8_1f) {
       auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F, false>>();
       static thread_local bool ready = false;

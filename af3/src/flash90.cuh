@@ -60,7 +60,7 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER != 0))
 // The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
 // Allocate once before this trunk's first pass, never inside a captured graph.
 inline bool prepareSeer16(int n) {
@@ -2438,7 +2438,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     // A rejected selector must leave this launch dense.
                     p.spBuf = nullptr;
                     p.spPrebuilt = false;
-                    if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                    if (GATE_OUT.sparseOk && p.approx && (p.pv8t || (LF_AF2_SEER != 0 && PV8T_REFUSED)) && p.pv8tPack && p.outSc >= 16.f &&
                         p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT

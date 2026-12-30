@@ -3654,6 +3654,12 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wp == 128 && H == 4 && !mask && dst == pair && L >= h90Min() &&
                           L >= 64;
     if (fl90::GATE_OUT.want) fl90::GATE_OUT.qs = scale * LOG2E;
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0
+    if (fl90::GATE_OUT.want && fl90::SPARSE_PASS) {
+      if (fusedRowGin) { fl90::GATE_OUT.sparseOk = tout90::FUSE_GIN.sparseOk; }
+      else if (fusedColGin) { fl90::GATE_OUT.sparseOk = gout90::FUSE_GIN.sparseOk; }
+    }
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     go12::GATE_OUT12 = go12::GateOut12{};
     af2grid12::STATE = af2grid12::GateState{};
@@ -4034,7 +4040,11 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
 // Template blocks in the monomer attend before multiplying. The main and
 // extra stacks (and multimer templates) do the reverse. Transitions have rate 0.
 inline void triangleUpdates(float* pair, const float* mask, int L, int C, const std::string& S, int blk,
-                            bool ones, bool attentionFirst, const unsigned char* keep) {
+                            bool ones, bool attentionFirst, const unsigned char* keep
+#if LF_AF2_SEER != 0
+                            , bool sparseOk = false
+#endif
+                            ) {
   auto update = [&](af2drop::Site site) {
     af2drop::residual(pair, L, L, C, keep ? keep + (size_t)site * L * C : nullptr, site, PAIR16, false, [&](float* dst) {
       if (site == af2drop::Outgoing || site == af2drop::Incoming)
@@ -4119,6 +4129,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
         const float qs0 = (q8 || (!k8 && fl90::q16PreWant(L, w0.H, 32, false))) ? (scale0 * LOG2E) : 0.f;
         tout90::FUSE_GIN = { true, false, k8, q8, false, P(A0 + "/query_norm/scale", blk), P(A0 + "/query_norm/offset", blk),
                              w0.qkvg, Wb0, tgQkvg, tgBias, w0.H, stride, qs0 };
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0
+        tout90::FUSE_GIN.sparseOk = sparseOk;
+#endif
       }
     }
   }
@@ -4168,6 +4181,10 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
         gout90::FUSE_GIN.WqCol = w1.qkvg;
         gout90::FUSE_GIN.WbCol = paddedFeat2dWeight(P(A1 + "/feat_2d_weights", blk), 128, w1.H);
         gout90::FUSE_GIN.qs = (1.f / sqrtf((float)w1.D)) * LOG2E;
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0
+        gout90::FUSE_GIN.sparseOk = sparseOk;
+        gout90::FUSE_GIN.heads = w1.H;
+#endif
       }
     }
 #endif
@@ -4258,7 +4275,11 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
                                  PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
                                  PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trIAda };
 #endif
+  #if LF_AF2_SEER != 0
+  triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep, !extraStack && !keep && fl90::SPARSE_PASS);
+#else
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);
+#endif
   const size_t pairs = (size_t)t.L * t.L;
   const bool transDone = gout90::FUSE_TRANS.doneRows == pairs;
   if (gout90::FUSE_TRANS.doneRows && !transDone) { fprintf(stderr, "evoformerBlock: partial goutTrans90 fusion\n"); lfExit(1); }

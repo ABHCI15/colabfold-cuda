@@ -1173,9 +1173,61 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     bool active;
     ~PassGuard() noexcept { if (active) try { TAP().shrink(); } catch (...) {} }
   } passGuard{tapPasses};
+#if LF_AF2_SEER != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+  fl90::SPARSE_PASS = false;
+  fl90::SEER_READY = false;
+  seer::FL16_CHAIN_FLOOR_MASK = 0;
+  const bool seerAf28 = fp8TriHopper() && approxAllowed(2) && lfmath::allowApprox() &&
+      L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16 &&
+      (multimer ? fl90::pv8tWillConsume(L, 4, 32) : fl90::kv816PackWillConsume(L, 4, 32));
+  const bool seerAf2Want = FAST && AF2_P16 && !AF2_TIGHT && hopperKernels() && !warm &&
+      oracle.empty() && !writeFrames && !saveEmbeddings && !dropout.enabled &&
+      TOLERANCE <= 0 && passes >= 2 && LF_AF2_PAIR_FUSE &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      M.has("asym_id") && M.len("asym_id") == (size_t)L &&
+      seerAf28;
+  const bool seerAf2Job = seerAf2Want && fl90::prepareSeer16(L);
+  struct Af2SeerGuard {
+    bool active;
+    cudaGraphExec_t& graph;
+    ~Af2SeerGuard() {
+      if (!active) return;
+      if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
+      CK(cudaDeviceSynchronize());
+      fl90::releaseSeer16();
+      fl90::SEER_READY = fl90::SPARSE_PASS = false;
+      seer::FL16_CHAIN_FLOOR_MASK = 0;
+    }
+  } af2SeerGuard{seerAf2Job, graph};
+  if (seerAf2Job) {
+    const int* asym = M.i("asym_id");
+    struct ChainTiles { uint64_t mask = 0; bool full = false; };
+    std::map<int, ChainTiles> chains;
+    for (int j0 = 0; j0 < L; j0 += 64) {
+      const int j1 = std::min(L, j0 + 64);
+      bool same = j1 == j0 + 64;
+      for (int j = j0; j < j1; ++j) {
+        chains[asym[j]].mask |= 1ull << (j0 / 64);
+        if (asym[j] != asym[j0]) same = false;
+      }
+      if (same) chains[asym[j0]].full = true;
+    }
+    for (const auto& c : chains) {
+      if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
+    }
+  }
+#endif
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
+#if LF_AF2_SEER != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+    const bool wantSp = seerAf2Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (pass < passes - 1);
+    if (graph && fl90::SPARSE_PASS != wantSp) {
+      CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
+    }
+    fl90::SPARSE_PASS = wantSp;
+    fl90::SEER_READY = false;
+#endif
     bool check = pass == 0 && !oracle.empty();
     // The graph captures mask addresses, never RNG state. Refill on the
     // fold's stream before every pass, including each graph replay.
@@ -1189,10 +1241,19 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
+    #if LF_AF2_SEER != 0
+    if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds || !graph) {
+#else
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
+#endif
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
+#if LF_AF2_SEER != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+      const int graphEnd = seerAf2Job ? (passes - 1) : std::max(passes, 2);
+      if (graphs && !tight && pass == capturePass && pass + 1 < graphEnd && !graph) capture();   // (while the GPU runs it)
+#else
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
+#endif
       tapPass(pass);
       if (settled(pass)) break;
       continue;
@@ -1214,6 +1275,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (tapPasses) TAP().drain();
     fprintf(stderr, "warning: the attention's half-precision accumulators overflowed; folding again with f32 accumulators\n");
     fl90::PV_HACC_OFF = again = true;
+#if LF_AF2_SEER != 0
+    fl90::SPARSE_PASS = false;
+#if LF_FL_SP_SEER != 0
+    fl90::SEER_READY = false;
+#endif
+#endif
     if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
     CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
     CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
