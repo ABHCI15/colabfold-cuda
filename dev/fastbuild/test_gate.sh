@@ -65,6 +65,8 @@ echo "== cw_gate_args: by hand"
 B=(-O1 -std=c++17 -Xptxas --split-compile=0 --default-stream per-thread --use_fast_math -I/t/inc -DLF_TLS=thread_local)
 A=(-arch=sm_89); F=(-c src/unit.cu -o /t/cf-unit.o)
 pass "build.sh's line" "${B[@]}" "${A[@]}" "${F[@]}"
+pass "compress every device image" "${B[@]}" "${A[@]}" -Xfatbin=-compress-all "${F[@]}"
+hand "other fatbinary options" "-Xfatbin=-other" "${B[@]}" "${A[@]}" -Xfatbin=-other "${F[@]}"
 pass "-arch sm_89 in two words" "${B[@]}" -arch sm_89 "${F[@]}"
 pass "one -gencode, sm_90a" "${B[@]}" -gencode arch=compute_90a,code=sm_90a "${F[@]}"
 pass "one -gencode, sm_89" "${B[@]}" -gencode arch=compute_89,code=sm_89 "${F[@]}"

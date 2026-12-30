@@ -432,6 +432,31 @@ for o in "$SB4"/cf-af3*.o; do
   [ -f "$o.stamp" ] || { echo "FAIL: --incremental built $o with no $o.stamp, so nothing can be reused" >&2; exit 1; }
 done
 
+# A packaging change must invalidate both the driver and all the other CUDA objects.
+check_packing() {
+  awk -v want="$1" -v skip="$2" '
+    / -c / {
+      found = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == want) found++
+        if ($i == skip) bad = 1
+      }
+      if (found != 1) bad = 1
+      count++
+    }
+    END { exit (bad || !count) }
+  ' "$SB4/bin/nvcc.log" || { echo "FAIL: expected only $1 on every compile" >&2; exit 1; }
+}
+check_packing -Xfatbin=-compress-all --compress-mode=none
+run4 --incremental --uncompressed || { echo "FAIL: uncompressed build failed" >&2; exit 1; }
+want4 "disable compression" 1 1 1
+check_packing --compress-mode=none -Xfatbin=-compress-all
+run4 --incremental --uncompressed || { echo "FAIL: uncompressed reuse failed" >&2; exit 1; }
+want4 "repeat uncompressed" 0 0 0
+run4 --incremental || { echo "FAIL: compressed rebuild failed" >&2; exit 1; }
+want4 "restore compression" 1 1 1
+check_packing -Xfatbin=-compress-all --compress-mode=none
+
 # Absolute and relative invocations of the same script must share object stamps.
 for script in ./build.sh build.sh "$SB4/build.sh"; do
   : > "$SB4/bin/nvcc.log"

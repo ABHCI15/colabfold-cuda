@@ -130,7 +130,13 @@ fi
 if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
-[ -z "$uncompressed" ] || archflags="$archflags --compress-mode=none"     # (--uncompressed: no fatbin to unpack at first launch)
+# Splitting a large driver produces small device images that fatbinary can leave uncompressed.
+# Keep the toolkit's native format. archflags also enters the executable and object stamps.
+if [ -n "$uncompressed" ]; then
+  archflags+=" --compress-mode=none"
+else
+  archflags+=" -Xfatbin=-compress-all"
+fi
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
 # toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.

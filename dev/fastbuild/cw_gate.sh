@@ -18,7 +18,7 @@
 # for this machine's card and with --archs=, --define= and --incremental. Checked with nvcc of CUDA 12.8.1.
 #
 #   argument                              from
-#   -O1                                   build.sh:417,425
+#   -O0, -O1                              build.sh (driver shards and ordinary units)
 #   -std=c++17                            build.sh:417,425
 #   -arch=sm_NN                           build.sh:86      this machine's card; NN digits only (-arch=sm_90a is two
 #                                                          device compiles, and build.sh:90 does not pass it)
@@ -27,6 +27,8 @@
 #                                         build.sh:101     --archs=: X is NN or NNa, the same X twice
 #   -gencode arch=compute_X,code=compute_X  build.sh:105   --archs=: the PTX of the last card
 #   --threads N                           build.sh:98      --archs= (build.sh passes 0); N a number
+#   -Xfatbin=-compress-all                build.sh, all CUDA units except --uncompressed
+#                                         cw.sh keys on argv and cw_stages.sh on the full fatbinary command.
 #   -Xptxas --split-compile=0             build.sh:122     no other -Xptxas value
 #   --default-stream per-thread           build.sh:418,426
 #   --use_fast_math                       build.sh:346     af3, af2
@@ -108,6 +110,7 @@ cw_gate_args() {
     a=${all[i]}; v=${from[i]}; next=${all[i+1]-}; i=$((i+1))
     case $a in
       -O0|-O1|-std=c++17|--use_fast_math) ;;
+      -Xfatbin=-compress-all) ;;
       -I?*|-D?*|-U?*) ;;
       -c) nc=$((nc+1)); [ "$nc" = 1 ] || { echo "argument given twice: -c$v"; return 0; } ;;
       -o)
