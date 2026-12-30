@@ -1016,24 +1016,30 @@ struct alignas(64) ZivExpTable {
   double hl[N][2];
   ZivExpTable() {
     auto twoSum = [](double a, double b, double& s, double& e) {
-      s = a + b;
-      const double v = s - a;
-      e = (a - (s - v)) + (b - v);
+      volatile const double sv = a + b;
+      s = sv;
+      volatile const double v = s - a;
+      volatile const double sv2 = s - v;
+      e = (a - sv2) + (b - v);
     };
     auto twoProd = [](double a, double b, double& p, double& e) {
-      p = a * b;
+      volatile const double pv = a * b;
+      p = pv;
       e = std::fma(a, b, -p);
     };
     auto ddAdd = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
       double s, e;
       twoSum(a0, b0, s, e);
-      e += a1 + b1;
+      volatile const double sum1 = a1 + b1;
+      e += sum1;
       twoSum(s, e, r0, r1);
     };
     auto ddMul = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
       double p, e;
       twoProd(a0, b0, p, e);
-      e += a0 * b1 + a1 * b0;
+      volatile const double p1 = a0 * b1;
+      volatile const double p2 = a1 * b0;
+      e += p1 + p2;
       twoSum(p, e, r0, r1);
     };
     const double x0 = 0x1.62e42fefa39efp-1 / (double)N;
@@ -1155,13 +1161,13 @@ static inline void expShiftRowAvx512(const double* __restrict__ src, int K, doub
     for (int t = 0; t < rem; ++t) tailIn[t] = src[k + t];
     __m512d vx, sc;
     __mmask8 badRaw = 0;
-    AF2_ZIV_EVAL8(_mm512_load_pd(tailIn), vx, sc, badRaw);
+    AF2_ZIV_EVAL8(_mm512_loadu_pd(tailIn), vx, sc, badRaw);
     uint32_t bad = (uint32_t)badRaw & ((1u << rem) - 1u);
     if constexpr (SaveShifted) {
-      _mm512_store_pd(tailSh, vx);
+      _mm512_storeu_pd(tailSh, vx);
       for (int t = 0; t < rem; ++t) outShifted[k + t] = tailSh[t];
     }
-    _mm512_store_pd(tailEx, sc);
+    _mm512_storeu_pd(tailEx, sc);
     for (int t = 0; t < rem; ++t) outExp[k + t] = tailEx[t];
     while (bad) {
       const int t = __builtin_ctz(bad);
@@ -1287,8 +1293,17 @@ inline bool cpuHasZivAvx512() noexcept {
 #endif
 #endif
 
+static inline bool isRoundNearest() noexcept {
+#if defined(__SSE2__) && !defined(__CUDACC__)
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
 static inline bool useZivExpFastPath(int K) noexcept {
   if (K < 16 || K > 128) return false;
+  if (!isRoundNearest()) return false;
 #if (defined(__GLIBC__) || defined(__APPLE__)) && !defined(__CUDACC__)
 #if defined(__AVX512F__)
   return true;
@@ -1337,7 +1352,7 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
   for (int k = 1; k < K; ++k) {
     if (logits[k] > mx) { mx = logits[k]; peak = k; }
   }
-  if (useZivExpFastPath(K)) {
+  if (std::isfinite(mx) && useZivExpFastPath(K)) {
     alignas(64) double shifted[128];
     alignas(64) double ex[128];
     if (g) expShiftRowFast<true>(logits, K, mx, shifted, ex);
@@ -1348,16 +1363,30 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
     const double logZ = std::log1p(tail);
     if (g) {
       if constexpr (Overwrite) {
-        if (scale == 0.0 && !std::signbit(scale) && std::isfinite(mx) && std::isfinite(logZ)) {
+        if (scale == 0.0 && !std::signbit(scale) && std::isfinite(logZ)) {
           std::fill_n(g, K, 0.0);
           return (mx - logits[label]) + logZ;
         }
       }
-      expShiftRowFast<false>(shifted, K, logZ, nullptr, ex);
-      ex[label] = std::expm1(shifted[label] - logZ);
-      for (int k = 0; k < K; ++k) {
-        const double v = scale * ex[k];
-        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+      const double labelShifted = shifted[label];
+      if (std::isfinite(logZ)) {
+        shifted[label] = logZ;
+        expShiftRowFast<false>(shifted, K, logZ, nullptr, ex);
+        ex[label] = std::expm1(labelShifted - logZ);
+      } else {
+        for (int k = 0; k < K; ++k) {
+          ex[k] = (k == label) ? std::expm1(labelShifted - logZ) : std::exp(shifted[k] - logZ);
+        }
+      }
+      if constexpr (Overwrite) {
+        for (int k = 0; k < K; ++k) g[k] = 0.0 + scale * ex[k];
+      } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC novector
+#elif defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+        for (int k = 0; k < K; ++k) g[k] += scale * ex[k];
       }
     }
     return (mx - logits[label]) + logZ;

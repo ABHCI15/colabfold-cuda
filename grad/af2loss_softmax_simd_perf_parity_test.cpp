@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Adversarial NaN / Inf / extreme / invalid label / nullptr
+  // Adversarial NaN / Inf / extreme / invalid label / nullptr (both K<16 and K>=16 Ziv fast-path sizes)
   checkCase("nan_mid", {1.0, nan, 2.0, 3.0, -1.0, 0.5, 0.0, 4.0, 1.0, 2.0}, 3, 0.25);
   checkCase("nan_first", {nan, 1.0, 2.0, 3.0, -1.0, 0.5, 0.0, 4.0}, 2, 0.25);
   checkCase("pos_inf", {1.0, inf, 2.0, -inf, 0.0, 5.0, -709.0, 709.0}, 1, 0.5);
@@ -158,6 +158,86 @@ int main(int argc, char** argv) {
   checkCase("oob_label", {1.0, 2.0, 3.0, 4.0}, -1, 1.0);
   checkCase("oob_label_hi", {1.0, 2.0, 3.0, 4.0}, 4, 1.0);
   if (grad::af2loss::detail::softmaxXentCore<true>(nullptr, 8, 2, 1.0, nullptr) != 0.0) ++diffs;
+
+  // Reviewer-reported edge cases & K>=16 adversarial coverage:
+  // (a) K=16 exp(-1) contraction check and K=18 unaligned-tail ASan check
+  {
+    std::vector<double> lg16(16, -100.0);
+    lg16[0] = 0.0; lg16[1] = -1.0;
+    checkCase("k16_exp_m1", lg16, 0, 0.25);
+    std::vector<double> lg18(18, -10.0);
+    lg18[0] = 0.0; lg18[17] = -1.5;
+    checkCase("k18_tail_asan", lg18, 17, 0.3);
+  }
+  // (b) K=23 accumulation-mode tail contraction parity (all-zero logits, label=16, scale=0.17, g0=0.125)
+  {
+    const std::vector<double> lg23(23, 0.0);
+    std::vector<double> gRef(23, 0.125), gOpt(23, 0.125);
+    const double lRef = refSoftmaxXentCore<false>(lg23.data(), 23, 16, 0.17, gRef.data());
+    const double lOpt = grad::af2loss::detail::softmaxXentCore<false>(lg23.data(), 23, 16, 0.17, gOpt.data());
+    if (!bitEq(lRef, lOpt)) { ++diffs; std::fprintf(stderr, "DIFF k23_acc loss\n"); }
+    for (int k = 0; k < 23; ++k) {
+      if (!bitEq(gRef[k], gOpt[k])) {
+        ++diffs;
+        std::fprintf(stderr, "DIFF k23_acc g[%d]: ref=%a opt=%a\n", k, gRef[k], gOpt[k]);
+        break;
+      }
+    }
+  }
+  // (c) Non-default rounding modes (FE_UPWARD / FE_DOWNWARD / FE_TOWARDZERO) with -33/64
+  {
+    std::vector<double> lg16(16, -100.0);
+    lg16[0] = 0.0; lg16[1] = -33.0 / 64.0;
+    const int saved = std::fegetround();
+    for (int mode : {FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+      if (std::fesetround(mode) == 0) {
+        checkCase("rounding_mode", lg16, 0, 0.25);
+      }
+    }
+    std::fesetround(saved);
+  }
+  // (d) K>=16 NaN / +Inf / -Inf / huge_spread and FP exception parity (no spurious FE_INVALID or FE_UNDERFLOW)
+  for (int K : {16, 23, 50, 64}) {
+    std::vector<double> lgNan(K, 1.0); lgNan[K / 2] = nan;
+    checkCase("k_nan_mid", lgNan, 0, 0.25);
+    std::vector<double> lgInf(K, 0.0); lgInf[1] = inf;
+    checkCase("k_pos_inf", lgInf, 0, 0.5);
+    std::vector<double> lgNegInf(K, -inf);
+    checkCase("k_all_neg_inf", lgNegInf, 0, 1.0);
+    std::vector<double> lgHuge(K, 0.0); lgHuge[0] = -1e300; lgHuge[1] = 1e300;
+    checkCase("k_huge_spread", lgHuge, 1, 0.1);
+  }
+  {
+    // Non-label +Inf peak (loss-only) must not raise extra FE_INVALID
+    std::vector<double> lgInf(16, 0.0);
+    lgInf[1] = inf;
+    std::feclearexcept(FE_ALL_EXCEPT);
+    volatile double lRef = refSoftmaxXentCore<true>(lgInf.data(), 16, 0, 1.0, nullptr);
+    const int exRef = std::fetestexcept(FE_INVALID);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    volatile double lOpt = grad::af2loss::detail::softmaxXentCore<true>(lgInf.data(), 16, 0, 1.0, nullptr);
+    const int exOpt = std::fetestexcept(FE_INVALID);
+    if (!bitEq(lRef, lOpt) || exRef != exOpt) {
+      ++diffs;
+      std::fprintf(stderr, "DIFF fe_invalid: ref=%d opt=%d\n", exRef, exOpt);
+    }
+  }
+  {
+    // 15 zeros + label logit -707 must not raise extra FE_UNDERFLOW on discarded label lane
+    std::vector<double> lgU(16, 0.0);
+    lgU[15] = -707.0;
+    std::vector<double> gRef(16, 0.0), gOpt(16, 0.0);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    volatile double lRef = refSoftmaxXentCore<true>(lgU.data(), 16, 15, 0.5, gRef.data());
+    const int exRef = std::fetestexcept(FE_UNDERFLOW);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    volatile double lOpt = grad::af2loss::detail::softmaxXentCore<true>(lgU.data(), 16, 15, 0.5, gOpt.data());
+    const int exOpt = std::fetestexcept(FE_UNDERFLOW);
+    if (!bitEq(lRef, lOpt) || exRef != exOpt) {
+      ++diffs;
+      std::fprintf(stderr, "DIFF fe_underflow: ref=%d opt=%d\n", exRef, exOpt);
+    }
+  }
 
   if (diffs != 0) {
     std::fprintf(stderr, "FAIL af2loss_softmax_simd_perf_parity_test: DIFFS=%zu\n", diffs);
