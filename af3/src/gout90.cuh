@@ -3603,8 +3603,9 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
     prod128(accBH, lo1, hi1);
     // Overlap LNH global stores behind tp=0 W_tin WGMMAs!
     if ((TF ? true : p.lnhW != nullptr) && valid && rowI < p.n) {
-      const size_t posA = (size_t)rowI * p.n + jA;
-      const size_t posB = (size_t)rowI * p.n + jB;
+      const size_t lnhP = (size_t)stPlPitch(p.lnhStride, p.n);     // (fable: the plane's row pitch, see stPlPitch)
+      const size_t posA = (size_t)rowI * lnhP + jA;
+      const size_t posB = (size_t)rowI * lnhP + jB;
 #pragma unroll
       for (int nb = 0; nb < 2; ++nb) {
         if ((TF ? true : p.lnhHalf != 0)) {

@@ -246,6 +246,30 @@ inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 3 ? 3 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
 }
+// (fable, after GENIE's PR #1664 (@gelnesr): st90 at every token count) The f16 single-attention logit plane keeps its rows at a pitch of
+// n rounded up to 8 halves when n is not a multiple of 8. singleAttn90K's TMA map needs 16-byte strides, so it ran at multiples of 8 only
+// and seven lengths in eight took singleAttnFusedK (a call at 1,387 tokens: 114-123 us against 39-41). No copy, no extra launch.
+// ONE predicate for every writer and reader: a pitched plane's head stride is n * pitch, a flat plane's is roundup8(n * n); the two are
+// never equal when n % 8 != 0 and n >= 64 (n * (pitch - n) >= n > 7), so the stride each kernel already gets names the layout.
+// The layout alone is exact: a pitched plane read by the old kernel (AF3_ST90=0) gives the flat plane's bytes, both precisions (also on
+// the H100 SXM, Gemini). With st90 on it the bytes change as between a multiple of 8 and its neighbours before. Level 2 only; multiples
+// of 8 (every benchmark length) are untouched. Fold, R10 S5 T200: GH200 18 of 18 off-grid cells (329..1,259 tokens) trunk -0.5..-1.4%
+// 8-bit, -0.1..-1.0% 16-bit; H100 SXM (Gemini, real proteins of 797 / 1,180 / 1,247 residues) fold -0.66..-0.71% 8-bit, -0.40..-0.53%
+// 16-bit, 24 of 24 pairs. Where st90 declines (under 320 tokens, 16-bit 961..1,024) singleAttnFusedK reads the pitched plane with its
+// 16-byte fill (ChatGPT) - same bytes as the flat plane. AF3_ST_PITCH8=0: the flat plane at every length.
+__host__ __device__ __forceinline__ int stPlPitch(long long headStride, int n) {
+  const int P = (n + 7) & ~7;
+  return ((n & 7) != 0 && n >= 64 && headStride == (long long)n * P) ? P : n;
+}
+inline bool stPitch8On() {
+  static const bool off = getenv("AF3_ST_PITCH8") && atoi(getenv("AF3_ST_PITCH8")) == 0;
+  return !off && lfmath::allowApprox2();        // (asked per call: levels 0 / 1 keep the flat plane and their bytes)
+}
+// the plane's head stride in elements (halves with plh, else floats)
+inline size_t stPlHeadStride(int n, size_t pairs, bool plh) {
+  if (plh && (n & 7) != 0 && n >= 64 && pairs == (size_t)n * n && stPitch8On()) return (size_t)n * (size_t)((n + 7) & ~7);
+  return plh ? (pairs + 7) & ~size_t(7) : (pairs + 3) & ~size_t(3);
+}
 namespace fl90 {
 inline LF_TLS bool PV_HACC_OFF = false;
 // (claude, 2026-12-20) THE CONFIDENCE HEAD'S LAST PAIRFORMER BLOCK TAKES MORE HEADROOM (confidence.cuh sets this around it;
