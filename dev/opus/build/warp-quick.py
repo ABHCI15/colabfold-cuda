@@ -437,6 +437,11 @@ def moved_to_tu(files, route):
             f"Dispatcher '{route}' kernels now live in native non-RDC TUs (af3/src/flash90_stream*_tu.cu). "
             "Edit af3/src/flash90_stream.cuh (or af3/src/flash90.cuh) and rebuild with: bash build.sh af3 --incremental"
         )
+    if route == "flashd16" and "af3/src/flash90_core.cuh" in files:
+        return (
+            "Dispatcher 'flashd16' kernels now live in native non-RDC TUs (af3/src/flash90_core*_tu.cu). "
+            "Edit af3/src/flash90_core.cuh (or af3/src/flash90.cuh) and rebuild with: bash build.sh af3 --incremental"
+        )
     if route == "tt16" and "af3/src/tout90_kernels.cuh" in files:
         return (
             "Dispatcher 'tt16' kernels now live in native non-RDC TU (af3/src/tout90_tu.cu). "

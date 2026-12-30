@@ -1328,4 +1328,13 @@ __device__ __forceinline__ int tkV8tOff(int r, int d, int k) {
   const int col = ((kChunk ^ ((d >> 1) & 3)) << 4) | kInChunk;
   return 8192 + (d >> 3) * 2048 + r * 512 + (d & 7) * 64 + col;
 }
+// the kernels of flash90_core.cuh (units: flash90_core*_tu.cu)
+template <int R, int NST, class OT, int MB = 1, int D = 32, bool K8 = false, bool QQ = false, bool Q8 = false, bool RB = false, bool SPLIT_TAIL = false, bool GATED = false, bool SHORT_K = false, int BT = 8, bool ROW_HEADS = false, int TQ_OV = 0, int TAIL_K = 16, bool NO_GATE = false, bool KEEP_KV = false, bool LONG_BIAS = false, bool MIXED = false, bool CL2 = false, bool PIPE = false, bool PEAKS = false, int EXP_FMA = 0, bool EARLY_REL = false, bool HACC_PV_T = false>
+__global__ void __launch_bounds__(R * 128 + ((R == 5 || (PIPE && MIXED) || (NO_GATE && !RB && !KEEP_KV) || (PIPE && LONG_BIAS) || (PIPE && RB && QQ && ((NO_GATE && !K8) || (K8 && Q8 && !GATED)) && BT <= 4) || (PIPE && D == 16)) ? 128 : 32), MB) flash90K(const __grid_constant__ Params p);
+template <int Q6_MODE, int NST = 5>
+__global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant__ Params p);
+template <int LAST, int EXP_FMA = 0>
+__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_constant__ Params p);
+template <int LAST, int EXP_FMA = 27>
+__global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_constant__ Params p);
 }  // namespace fl90

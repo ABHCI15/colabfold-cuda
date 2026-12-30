@@ -9,6 +9,7 @@
 #define AF3_Z_F16 1
 #endif
 #ifndef AF3_ONE_UNIT            // (-DAF3_ONE_UNIT: one translation unit, as before the split)
+#define LF_FL90_CORE_TU 1        // flash90K, q6Fold and the D16 forms: the flash90_core*_tu.cu units'
 #define LF_FL90_STREAM_TU 1      // flash90's streamRows kernels are the flash90_stream*_tu.cu units'
 #define LF_TOK90_TU 1            // tok90's kernels are the tok90_*_tu.cu units'
 #define LF_GOUTGGIN90_TU 1

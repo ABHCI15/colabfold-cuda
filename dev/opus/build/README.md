@@ -9,7 +9,7 @@ in Bash.
 
 AF3's largest Hopper kernel families are compiled as separate non-RDC translation units under
 `af3/src/*_tu.cu` (`atom90_tu.cu`, `tout90_tu.cu`, `goutggin90_tu.cu`, `tok90_{0..3}_tu.cu`,
-`flash90_stream{8,16}_{16,32,48,64}_tu.cu`, plus `fp8pair.cu`), linked with `af3.cu` directly via
+`flash90_stream{8,16}_{16,32,48,64}_tu.cu`, `flash90_core{0..2}_tu.cu`, plus `fp8pair.cu`), linked with `af3.cu` directly via
 `g++` + `libcudart_static.a` (falling back to `nvcc` when `--nvcc-link` is passed, `NVCC_*`
 overrides are set, or `libcudart_static.a` is absent):
 
@@ -21,7 +21,7 @@ bash build.sh af3 --incremental
 # recompiles only the affected TU(s) and relinks cleanly (0 compiles / 0 links on no-op).
 bash build.sh af3 --incremental
 
-# One-unit reference build (folds the 15 split Hopper units back into af3.cu; fp8pair.cu stays separate):
+# One-unit reference build (folds the 18 split Hopper units back into af3.cu; fp8pair.cu stays separate):
 bash build.sh af3 --define=AF3_ONE_UNIT
 ```
 
@@ -36,7 +36,7 @@ Important build and editing notes:
   `trans90_dev.cuh`, `flash_tc5_dev.cuh`) are read from `<family>_dev.cuh` / `<family>_decl.cuh`
   first. Edit the default there, or pass `--define=NAME=VALUE` to `build.sh`.
 - **Moved families and `warp-quick.py`:** dispatchers whose kernels now live in native non-RDC
-  TUs (`atomffn`, `atomqkv`, `flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `gg`,
+  TUs (`atomffn`, `atomqkv`, `flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `flashd16`, `gg`,
   `tok3`, `tok3f`, `tok3vt`, `tok4`, `tok400`, `tok90`, `tt16`) are rebuilt directly with
   `bash build.sh af3 --incremental`; `warp-quick.py` remains available for unsplit families.
 - **Verification helpers:**
