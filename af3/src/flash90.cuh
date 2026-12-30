@@ -94,8 +94,8 @@ inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(ge
 inline int spOwnEnv() { static const int v = getenv("AF3_FL_SP_OWN") ? atoi(getenv("AF3_FL_SP_OWN")) : 1; return v; }
 // (fable: the narrow last key tile is optional in the 16-bit sparse consumers, default 1; 0 = rollback to forced tail; 2 = with ChatGPT's guard)
 inline int spTailEnv() { static const int v = getenv("AF3_FL_SP_TAIL") ? atoi(getenv("AF3_FL_SP_TAIL")) : 1; return v; }
-inline int spFloorEnv(bool is8) { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : -1; return v >= 0 ? v : (is8 ? 65 : 70); }
-inline int spThrEnv(bool is8) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? 95 : 60); }
+inline int spFloorEnv(bool is8, int n) { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : -1; return v >= 0 ? v : (is8 && !sp8_600On(n) ? 65 : 70); }
+inline int spThrEnv(bool is8, int n) { static const int v = getenv("AF3_FL_SP_THR") ? atoi(getenv("AF3_FL_SP_THR")) : -1; return v >= 0 ? v : (is8 ? (sp8_600On(n) ? 75 : 95) : 60); }
 inline int spPoolEnv() { static const int v = getenv("AF3_FL_SP_POOL") ? atoi(getenv("AF3_FL_SP_POOL")) : 50; return v; }
 constexpr size_t SP_SMP_HALVES = (size_t)4 * 32 * 4 * 2048;     // [head][query tile][sample][key]
 inline float* spSmpDev() {
@@ -176,6 +176,38 @@ inline void spFoldReset() {
   SP_SLOT = -1;
   for (bool& c : SP_CHOSEN) c = false;
   SPARSE_SELECT_PASS = true;
+}
+inline int spGatePct(int n, bool is8) { static const int v = getenv("AF3_FL_SP_GATE") ? atoi(getenv("AF3_FL_SP_GATE")) : -1; return v >= 0 ? v : (is8 && sp8_600On(n) ? 75 : 0); }
+constexpr int SP_GATE_SLOTS = 8;
+constexpr size_t SP_GATE_WORDS = 16 + (size_t)512 * 4 * 32;
+inline LF_TLS uint32_t* SP_GATE_HOST = nullptr;
+inline LF_TLS cudaEvent_t SP_GATE_EV = nullptr;
+inline LF_TLS bool SP_GATE_HAS[SP_GATE_SLOTS] = {};
+inline bool spGateCopy(int n) {     // behind pass 0, in the stream; false = no slot written
+  if (!spReuse() || n > 2048) return false;
+  if (!SP_GATE_HOST) { CK(cudaMallocHost(&SP_GATE_HOST, SP_GATE_SLOTS * SP_GATE_WORDS * sizeof(uint32_t))); CK(cudaEventCreateWithFlags(&SP_GATE_EV, cudaEventDisableTiming)); }
+  bool any = false;
+  for (int k = 0; k < SP_GATE_SLOTS; ++k) {
+    const int slot = 10 + 11 * k;     // blocks 5 .. 43, starting and ending nodes in turn
+    SP_GATE_HAS[k] = SP_CHOSEN[slot];
+    if (!SP_CHOSEN[slot]) continue;
+    CK(cudaMemcpyAsync(SP_GATE_HOST + k * SP_GATE_WORDS, spSlotBase() + (size_t)slot * SP_SLOT_WORDS, (16 + (size_t)((n + 3) / 4) * 4 * 32) * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
+    any = true;
+  }
+  if (any) CK(cudaEventRecord(SP_GATE_EV, STREAM));
+  return any;
+}
+inline float spGateKept(int n) {     // pct of the key tiles, over the copied slots (0 when none is valid: the job stays sparse)
+  CK(cudaEventSynchronize(SP_GATE_EV));
+  const uint32_t tiles = (uint32_t)((n + 63) / 64), full = tiles >= 32 ? ~0u : (1u << tiles) - 1u, rg = (uint32_t)((n + 3) / 4);
+  unsigned long long kept = 0, all = 0;
+  for (int k = 0; k < SP_GATE_SLOTS; ++k) {
+    const uint32_t* b = SP_GATE_HOST + k * SP_GATE_WORDS;
+    if (!SP_GATE_HAS[k] || b[0] != 2u || b[2] != tiles) continue;
+    for (uint32_t i = 0; i < rg * 4; ++i) for (uint32_t q = 0; q < tiles; ++q) kept += (unsigned)__builtin_popcount(b[16 + i * 32 + q] & full);
+    all += (unsigned long long)rg * 4 * tiles * tiles;
+  }
+  return all ? (float)(100.0 * (double)kept / (double)all) : 0.f;
 }
 inline void spPassReset() {
   if (!spReuse() || !SPARSE_PASS) return;
@@ -6955,7 +6987,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
     const int c = (int)blockIdx.x;
     if constexpr (P8) {
-      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = p.rows / 8;
+      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
       int item;
       if (k < p.fullWaves) {
         const int rm = (int)p.rotMode;
@@ -8774,12 +8806,14 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
     // (claude #825: any row count in the row-major form - its item map never reads the group count, rows past the end are zero-filled by the
     // TMA and never written (writeOutRow's live test) - where rows % 8 == 0 kept seven lengths in eight of 4q + 2 on the 4x4 + 4x3 mix.
     // The head-major form divides by rows / 8 in the kernel and keeps whole groups. AF3_FL_P8_ANY=0: as before)
+    // (C367: p8Rg8 = (p.rows + 7) / 8 unlocks P8 for Blk32K/qHp/biasT on n%8 != 0 too; AF3_P8_BLK32K=0 rolls back to RH-only)
     static const bool p8AnyRows = !(getenv("AF3_FL_P8_ANY") && !atoi(getenv("AF3_FL_P8_ANY")));
-    if (flP8 && (qt1 % 4) == 2 && ((ps.rows % 8) == 0 || (p8AnyRows && useRh && !ps.qHp && !ps.biasT)) && mode == 3 && lfmath::allowApprox() && approxExpAllowed()) {
+    static const bool p8Blk32kEnv = !(getenv("AF3_P8_BLK32K") && !atoi(getenv("AF3_P8_BLK32K")));
+    if (flP8 && (qt1 % 4) == 2 && ((ps.rows % 8) == 0 || (p8AnyRows && (p8Blk32kEnv || (useRh && !ps.qHp && !ps.biasT)))) && mode == 3 && lfmath::allowApprox() && approxExpAllowed()) {
       constexpr size_t SMEM_P8 = 231424 + 6 * 8;
       const int p8Per = 2 * (qt1 / 4) + 1;
       ps.items = ps.heads * ((ps.rows + 7) / 8) * p8Per;
-      fillItemDiv(ps, sms, p8Per, 0, 0, ps.rows / 8, p8Per);
+      fillItemDiv(ps, sms, p8Per, 0, 0, (ps.rows + 7) / 8, p8Per);
       auto launchP8 = [&](auto rhTag, auto btTag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value;   // (GCC 11 rejects decltype(rhTag)::value inside the nested if constexpr below)
         auto goP8 = [&](auto efTag, auto qpkTag) {
@@ -11894,7 +11928,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   const bool spLast2 = spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                        spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLastStag = spLast2 && spStagEnv() > 0;
-  const int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8);
+  const int spThrUse = (spLast2 && spThrLastEnv(is8) > 0) ? spThrLastEnv(is8) : spThrEnv(is8, pIn.n);
   if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
@@ -11919,14 +11953,14 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
-              spPoolEnv(), spThrUse, (float)spFloorEnv(is8) * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+              spPoolEnv(), spThrUse, (float)spFloorEnv(is8, pIn.n) * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
         return;
       }
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }
       trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spSoftK, dim3((unsigned)(g8Cnt < 33 ? g8Cnt : 33), (unsigned)pIn.heads), dim3(512), (size_t)sl.total,
-                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorEnv(is8) * 0.01f, qkSc,
+                            psSel, qPtr, kPtr, qLayout, kStrideInfo, kvRg4, spPoolEnv(), spThrUse, (float)spFloorEnv(is8, pIn.n) * 0.01f, qkSc,
                             spLast2 ? 2 : 1, spLastStag ? 1 : 0);
     } else trunkPdlLaunchMask<3>(trunkPdlMask(is8, pIn.n), streamRows_spMode2QkK,
                           dim3((unsigned)g8Cnt, (unsigned)pIn.heads), dim3(256), 0u,
@@ -13976,9 +14010,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 } else {
                   static const bool flP8_16 = !(getenv("AF3_FL_P8") && !atoi(getenv("AF3_FL_P8")));
                   static const bool p8Any16 = !(getenv("AF3_FL_P8_ANY") && !atoi(getenv("AF3_FL_P8_ANY")));
+                  static const bool p8Blk32k16 = !(getenv("AF3_P8_BLK32K") && !atoi(getenv("AF3_P8_BLK32K")));
                   const int lastW16 = (last <= 16) ? 16 : (last <= 32) ? 32 : (last <= 48) ? 48 : BK;
                   const bool isP8_16 = flP8_16 && (lastW16 == 64 || lastW16 == 32) && (qt1 % 4) == 2 &&
-                                       ((n % 8) == 0 || (p8Any16 && useRh4x4 && !p.qHp && !p.biasT));
+                                       ((n % 8) == 0 || (p8Any16 && (p8Blk32k16 || (useRh4x4 && !p.qHp && !p.biasT))));
                   const int itemKind16 = isP8_16 ? 2 : 1;
                   const int qLay16 = (p.biasT ? 1 : 0) | (p.qHp ? 2 : 0) | (p.qPre ? 4 : 0) | (useBlk32k ? 8 : 0) | (p.q8_16 ? 16 : 0) | ((qCompact && useBlk32k) ? 64 : 0);
                   launchSpSel(p, static_cast<const void*>(qkvg),

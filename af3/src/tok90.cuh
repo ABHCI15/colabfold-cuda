@@ -12674,10 +12674,10 @@ inline int tokSpEnvVal() {
   return spMode != 0 ? 1 : 0;
 }
 inline bool tokSpStepOn() {
+  // Unconditional whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT).
+  if (lfmath::allowToma()) return false;
   static const int late = getenv("AF3_TOK_SP_LATE") ? atoi(getenv("AF3_TOK_SP_LATE")) : 0;
   if (late > 0) return true;
-  // Whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT); escape dial AF3_TOK_SP_WIN_VETO=1 restores all-24 window veto.
-  if (lfmath::allowToma()) return false;
   static const int winVeto = getenv("AF3_TOK_SP_WIN_VETO") ? atoi(getenv("AF3_TOK_SP_WIN_VETO")) : 0;
   if (winVeto > 0 && lfmath::DIFF_QKVG8_WIN) return false;
   return !(lfmath::DTRIM_LATE || lfmath::DIFF_FINE_8A || lfmath::DIFF_LATE_1A);

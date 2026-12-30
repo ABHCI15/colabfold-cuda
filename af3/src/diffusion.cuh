@@ -4708,7 +4708,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     // widened C-N 2x (8a2) / 3.5x (16a2). Late = below 8.2 A (16a2) or from the Q / K window on (8a2). AF3_DIFF_Y8_LBLK: in late steps only
     // blocks from this one on store y in one byte (default 24 = none: C-N +0..1 pct; 10: +14 / +23 pct, 8a2 / 16a2; 0 = all as before)
     static const int y8LateBlk = getenv("AF3_DIFF_Y8_LBLK") ? atoi(getenv("AF3_DIFF_Y8_LBLK")) : 24;
-    const bool y8Fine = (lfmath::DTRIM_LATE || lfmath::DIFF_QKVG8_WIN || lfmath::DIFF_LATE_1A) && b < y8LateBlk;
+    // (C367: y8Fine follows aligned 8.2 A cut DIFF_FINE_8A just like TOK_SP, keeping early-step Y8 ON in steps 2..92; AF3_Y8_WIN_VETO=1 restores DIFF_QKVG8_WIN)
+    static const bool y8WinVeto = getenv("AF3_Y8_WIN_VETO") && atoi(getenv("AF3_Y8_WIN_VETO")) != 0;
+    const bool y8Fine = (lfmath::DTRIM_LATE || (y8WinVeto ? lfmath::DIFF_QKVG8_WIN : lfmath::DIFF_FINE_8A) || lfmath::DIFF_LATE_1A) && b < y8LateBlk;
     const int diffY8Fmt8 = y8Fine ? 0 : diffY8Base8, diffY8Fmt16 = y8Fine ? 0 : diffY8Base16;
     lfmath::DT_BLK = b;   // (#1234)
     if (!tok && tc.nblocks == 24 && qkWinWarmSkip(b)) continue;

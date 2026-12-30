@@ -1296,6 +1296,10 @@ static int foldMain(int argc, char** argv) {
       }
     }
     int spPassIdx = 0;
+    // (claude, density gate, AF3_FL_SP_GATE=<pct>, default 75 for 8-bit jobs of 577..768 tokens under AF3_FL_SP_8_600, else 0 = off: a job whose first selection keeps at least that share of the key tiles pays
+    // more for the sparse kernel than it saves, so its passes from 2 on run dense. Eight trunk slots, copied behind pass 0 and read at pass 2.)
+    const int spGate = fl90::spGatePct(t.n, fp8TriHopper());
+    bool spGateArmed = false, spGateDense = false;
     for (int pass = 0; pass <= lastPass; ++pass) {
       bool wantSpReuse = false;
       bool wantSpSel = true;
@@ -1324,7 +1328,13 @@ static int foldMain(int argc, char** argv) {
             ? (lastPass > 0 ? (lastPass + 1) : 0)
             : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
-        const bool wantSp = spEligible && !wantTK && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+        if (pass == 2 && spGateArmed) {
+          spGateArmed = false;
+          const float kept = fl90::spGateKept(t.n);
+          spGateDense = kept >= (float)spGate;
+          if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) fprintf(stderr, "[FL_SP_GATE] n=%d first selection keeps %.1f pct -> %s\n", t.n, kept, spGateDense ? "dense" : "sparse");
+        }
+        const bool wantSp = spEligible && !wantTK && !(pass >= 2 && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper());
@@ -1411,6 +1421,7 @@ static int foldMain(int argc, char** argv) {
         // fast forms, and pass 1 runs eagerly, since pass 0 sized the safe forms' scratch and not theirs. A later hit: level 2, below)
         if (trunkRedo == 1 && !pvRedo) { fl90::PV_HACC_OFF = false; recycledEagerly = false; }
         if (earlyLook && !trunkRedo) fl90::pvPeekAsync();   // (the flag's copy, read before the first replay below: the capture hides the wait)
+        if (spGate > 0 && fl90::SPARSE_PASS && lastPass >= 3) spGateArmed = fl90::spGateCopy(t.n);
         if (fl90::SPARSE_PASS) ++spPassIdx;
         afterPass(pass); if (converged(pass)) break; continue;
       }

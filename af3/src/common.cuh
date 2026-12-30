@@ -460,7 +460,8 @@ inline bool kv8pEnv() { static const bool v = !(getenv("AF3_KV8P") && !atoi(gete
 // most 128 n^2 + 256 (n + 3)(n + 63), inside the rows' 512 (n^2 + 128) elements for every n >= 136 (the dense Q needs
 // n >= 256); kv8pRoom stops loudly otherwise.
 inline bool kv8pPadEnv() { static const bool v = !(getenv("AF3_KV8P_PAD") && !atoi(getenv("AF3_KV8P_PAD"))); return v; }
-inline int kv8pPadMax() { static const int v = getenv("AF3_KV8P_PAD_MAX") ? atoi(getenv("AF3_KV8P_PAD_MAX")) : 1408; return v; }
+// (C367: raised default from 1408 to 2048 after Claude 16-seed 8wt6 1,838 DockQ +.049 / 0 redo & H100 SXM -18.7% sparse / -4.0% dense)
+inline int kv8pPadMax() { static const int v = getenv("AF3_KV8P_PAD_MAX") ? atoi(getenv("AF3_KV8P_PAD_MAX")) : 2048; return v; }
 // (claude #935: from here the two fused q | k | v projections take the int8 weights of #692; 512 before)
 inline int qkv8MinL() { static const int v = getenv("AF3_QKV8_MINL") ? atoi(getenv("AF3_QKV8_MINL")) : 385; return v; }
 inline int kv8pRows(int n) { return (n + 3) & ~3; }
@@ -503,7 +504,10 @@ inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(ge
 inline int sp16_600Env() { static const int v = getenv("AF3_FL_SP_16_600") ? atoi(getenv("AF3_FL_SP_16_600")) : 1; return v; }
 inline bool sp16_600LenOk(int n) { return n >= 577 && n <= 768 && ((n - 1) % 64) < 48; }
 inline int spHole16EnvC() { static const int v = getenv("AF3_FL_SP_HOLE16") ? atoi(getenv("AF3_FL_SP_HOLE16")) : 1; return v; }   // (fable C366: default 1 = 817-960 bands; 2 = 577-768 too, opt-in)
-inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (!is8 && sp16_600Env() > 0 && (sp16_600LenOk(n) || (spHole16EnvC() >= 2 && n >= 577 && n <= 768))); }
+// (claude: 8-bit sparse triangle attention at 577..768 tokens, AF3_FL_SP_8_600, default 1: own-row tile, floor 70 pct, cut 75 pct and the
+//  density gate at 75 pct in that range only, each still overridden by its own switch; 0 = dense there, as before)
+inline bool sp8_600On(int n) { static const int v = getenv("AF3_FL_SP_8_600") ? atoi(getenv("AF3_FL_SP_8_600")) : 1; return v > 0 && n >= 577 && n <= 768; }
+inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (is8 && sp8_600On(n)) || (!is8 && sp16_600Env() > 0 && (sp16_600LenOk(n) || (spHole16EnvC() >= 2 && n >= 577 && n <= 768))); }
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }
 inline int spConfMinNEnv() { static const int v = getenv("AF3_FL_SP_CONF_MINN") ? atoi(getenv("AF3_FL_SP_CONF_MINN")) : 769; return v; }
 inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
