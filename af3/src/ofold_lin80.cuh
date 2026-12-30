@@ -4083,6 +4083,9 @@ inline void gemmHalfOutRaw(const half* X, const half* wH, half* Y, size_t rows, 
   ldx = ldx ? ldx : in;
   ldy = ldy ? ldy : out;
   ldw = ldw ? ldw : in;
+#if LF_OFOLD_DENSE_MX8
+  if (!EXACT && dmx8::gemmHalfOut(X, wH, Y, rows, in, out, ldx, ldy, ldw)) return;
+#endif
 #if OL80_HAS_I8
   if (!EXACT && tryLinI8<half, half>(X, wH, Y, rows, in, out, nullptr, 0.f, ldx, ldy, ldw)) return;
 #endif
@@ -4111,6 +4114,12 @@ inline void gemmFloatOutRaw(const TX* X, const half* wH, float* Y, size_t rows, 
   if (!EXACT && tryLinI8<TX, float>(X, wH, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
 #endif
   if constexpr (std::is_same_v<TX, half>) {
+#if LF_OFOLD_DENSE_MX8
+    if (!EXACT && dmx8::gemmHalfToFloat(X, wH, Y, rows, in, out, beta, ldx, ldy, ldw)) {
+      if (bias) addBiasStrided(Y, bias, rows, out, ldy);
+      return;
+    }
+#endif
 #if LF_OFOLD_LIN80
     if (!EXACT && tryGemm16LtS16816(X, wH, Y, false, rows, in, out, beta, ldx, ldy, ldw)) {
       if (bias) addBiasStrided(Y, bias, rows, out, ldy);

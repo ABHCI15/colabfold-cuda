@@ -421,6 +421,7 @@ __global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size
   y[t] = __float2half_rn(ldf(x[(t / in) * ldx + t % in]));
 }
 }  // namespace ofo
+#include "ofold_dense_mx8.cuh"
 #include "ofold_lin80.cuh"
 namespace ofo {
 template <class TX>
@@ -438,6 +439,16 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
   if (lin80::tryLinI8<TX, float>(X, w.h, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
 #endif
   if constexpr (std::is_same_v<TX, half>) {
+#if LF_OFOLD_DENSE_MX8
+    if (dmx8::gemmHalfToFloat(X, w.h, Y, rows, in, out, beta, ldx, ldy, ldw)) {
+#if LF_OFOLD_FUSE_ELEM
+      if (bias) addBiasDispatch(Y, bias, rows, out, ldy);
+#else
+      if (bias) addBiasK<<<blocks(rows * out), 256, 0, STREAM>>>(Y, bias, rows, out, ldy);
+#endif
+      return;
+    }
+#endif
 #if LF_OFOLD_LIN80
     if (lin80::tryGemm16LtS16816(X, w.h, Y, false, rows, in, out, beta, ldx, ldy, ldw)) {
 #if LF_OFOLD_FUSE_ELEM
@@ -471,6 +482,9 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
       }
 #else
       toHalfRowsK<<<blocks(n * in), 256, 0, STREAM>>>(X + r0 * ldx, xh, n, in, ldx);
+#endif
+#if LF_OFOLD_DENSE_MX8
+      if (dmx8::gemmHalfToFloat(xh, w.h, Y + r0 * ldy, n, in, out, beta, in, ldy, ldw)) continue;
 #endif
 #if LF_OFOLD_LIN80
       if (!lin80::tryGemm16LtS16816(xh, w.h, Y + r0 * ldy, false, n, in, out, beta, in, ldy, ldw))

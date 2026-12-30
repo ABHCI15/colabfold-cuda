@@ -1288,6 +1288,12 @@ inline int ofoldMain(int argc, char** argv) {
           return 1;
         }
 #endif
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        if (f == "--no-fp8" && !f32 && !ofo::dmx8::userNoFp8() && ofo::dmx8::st().ready()) {
+          fprintf(stderr, "--no-fp8: this OFold server runs with dense MXFP8 enabled (LF_OFOLD_DENSE_MX8=1) - start one with --no-fp8 for this fold\n");
+          return 1;
+        }
+#endif
         if (int r = foldFlag(f, job, jobSeed, jd, ja)) { if (r < 0) return 1; }
         else if (int p = jobPrecisionFlag(f, f32)) { if (p < 0) return 1; }
         else { fprintf(stderr, "%s: not a flag a served OFold fold takes (--out, --samples, --steps, --recycles, --seed, "
