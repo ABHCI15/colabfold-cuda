@@ -293,6 +293,27 @@ static bool testOf3WeightedAlignMixedScale() {
     }
   }
 
+  // 2g. Six centred offsets, rotated by (cos, sin) = (3/5, 4/5). The first
+  // subtraction for t[0] reaches 284.8*u before cancellation, but t[0] is 208*u.
+  {
+    const double u = std::ldexp(1.0, 1016);
+    std::vector<double> a, b;
+    for (int axis = 0; axis < 3; ++axis) for (int sign = -1; sign <= 1; sign += 2) {
+      const int x = axis == 0 ? sign : 0, y = axis == 1 ? sign : 0, z = axis == 2 ? sign : 0;
+      a.insert(a.end(), {(-128 + 5*x)*u, (-96 + 5*y)*u, 5*z*u});
+      b.insert(b.end(), {(208 + 3*x - 4*y)*u, (4*x + 3*y)*u, 5*z*u});
+    }
+    double R[3][3] = {}, t[3] = {};
+    of3::weightedAlign(a, b, std::vector<double>(6, std::ldexp(1.0, 30)), R, t);
+    const double want[3] = {208, 160, 0};
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(t[p]) || std::fabs(t[p] / u - want[p]) > 1e-10) {
+        std::fprintf(stderr, "FAIL translation after cancellation (2g) t[%d]/u=%g\n", p, t[p] / u);
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 

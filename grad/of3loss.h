@@ -511,7 +511,15 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
                            {2 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2 * (q2 * q3 - q0 * q1)},
                            {2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3}};
   for (int p = 0; p < 3; ++p) { for (int q = 0; q < 3; ++q) R[p][q] = Rm[p][q]; }
-  for (int p = 0; p < 3; ++p) { t[p] = cb[p]; for (int q = 0; q < 3; ++q) t[p] -= R[p][q] * ca[q]; }
+  // A partial subtraction in cb - R * ca can overflow before a later term cancels it.
+  // Four quarter-sized terms fit. Use the same finite fallback as setIdentity for a
+  // component whose final value cannot be represented.
+  const double scaleT = (halfA < 1.0 || halfB < 1.0) ? 0.25 : 1.0;
+  for (int p = 0; p < 3; ++p) {
+    double v = cb[p] * scaleT;
+    for (int q = 0; q < 3; ++q) v -= R[p][q] * (ca[q] * scaleT);
+    t[p] = std::fabs(v) <= std::numeric_limits<double>::max() * scaleT ? v / scaleT : 0.0;
+  }
 }
 
 struct Diffusion { double mse = 0, bond = 0, lddt = 0, total = 0; };
