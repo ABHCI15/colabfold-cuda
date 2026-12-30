@@ -80,7 +80,9 @@ template<class T> void test(int n, bool transpose) {
       // zero-score keys' weights to zero, including a suppressed tail.
       *overflow = 0;
       std::fill_n(buffer, words + 2 * guard, T(-3.f));
-      if (!sg::launchWide<T>(input, bias, stride, out, n, heads, rows, 1.f, transpose,
+      // ln(2) makes the kernel's half(scale * log2(e)) exactly one for the signed tags.
+      const float scale = fragmentTag ? 0.6931471805599453f : 1.f;
+      if (!sg::launchWide<T>(input, bias, stride, out, n, heads, rows, scale, transpose,
                              meta, overflow, nullptr)) {
         std::fprintf(stderr, "fixed WIDE declined N=%d\n", n);
         std::exit(1);
