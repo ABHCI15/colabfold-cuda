@@ -5,6 +5,7 @@
 //   ./test-flash-tc5 [n=1024] [rows=256] [reps=20] [skew=1: the bias's spread, which sets how peaked the softmax is] [rows a block=3]
 #include "src/common.cuh"
 #include "src/flash.cuh"
+#include "bench_timing.h"
 
 __global__ void kv8K(const half* qkvg, uint8_t* kv8, size_t prs, int W) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -18,6 +19,7 @@ static int mainH(int argc, char** argv) {
   const int n = argc > 2 ? atoi(argv[2]) : 512, heads = 16, D = 48, W = heads * D, stride = (n + 7) / 8 * 8;
   const size_t rows = argc > 3 ? atoi(argv[3]) : 5;
   const int reps = argc > 4 ? atoi(argv[4]) : 20;
+  if (reps < 1) { fprintf(stderr, "reps must be positive\n"); return 1; }
   const float scale = 1.f / sqrtf(48.f);
   if (!tc5a::ready()) { fprintf(stderr, "no sm_100a tcgen05 here\n"); return 1; }
   CK(cudaStreamCreate(&STREAM));
@@ -74,9 +76,9 @@ static int mainH(int argc, char** argv) {
   { unsigned long long hp[16][8]; CK(cudaMemcpyFromSymbol(hp, tc5a::tcProf, sizeof hp));
     for (int w = 0; w < 16; ++w) { if (!hp[w][7]) continue; printf("  warp %2d:", w); for (int k = 0; k < 8; ++k) printf(" %5.1f%%", 100.0 * hp[w][k] / hp[w][7]); printf("\n"); } }
 #endif
-  std::sort(t1.begin(), t1.end()); std::sort(t2.begin(), t2.end());
-  printf("  median: flashGridHalf %.3f ms (%.0f TFLOP/s), tcgen05 %.3f ms (%.0f TFLOP/s)\n", t1[reps / 2], flop / t1[reps / 2] * 1e-9,
-         t2[reps / 2], flop / t2[reps / 2] * 1e-9);
+  const double gridMs = bench::medianTime(t1), tcMs = bench::medianTime(t2);
+  printf("  median: flashGridHalf %.3f ms (%.0f TFLOP/s), tcgen05 %.3f ms (%.0f TFLOP/s)\n", gridMs, flop / gridMs * 1e-9,
+         tcMs, flop / tcMs * 1e-9);
   return 0;
 }
 int main(int argc, char** argv) {
@@ -84,6 +86,7 @@ int main(int argc, char** argv) {
   const int n = argc > 1 ? atoi(argv[1]) : 1024, heads = 4, D = 32, W = heads * D, stride = (n + 7) / 8 * 8;
   const size_t rows = argc > 2 ? atoi(argv[2]) : 256;
   const int reps = argc > 3 ? atoi(argv[3]) : 20;
+  if (reps < 1) { fprintf(stderr, "reps must be positive\n"); return 1; }
   const float skew = argc > 4 ? atof(argv[4]) : 1.f, scale = 0.17f;
   const int rpb = argc > 5 ? atoi(argv[5]) : 3;      // rows a block (flashTcRun's arm)
   if (!tc5a::ready()) { fprintf(stderr, "no sm_100a tcgen05 here\n"); return 1; }
@@ -155,8 +158,8 @@ int main(int argc, char** argv) {
   { unsigned long long hp[16][8]; CK(cudaMemcpyFromSymbol(hp, tc5a::tcProf, sizeof hp));
     for (int w = 0; w < 16; ++w) { if (!hp[w][7]) continue; printf("  warp %2d:", w); for (int k = 0; k < 8; ++k) printf(" %5.1f%%", 100.0 * hp[w][k] / hp[w][7]); printf("\n"); } }
 #endif
-  std::sort(t1.begin(), t1.end()); std::sort(t2.begin(), t2.end());
-  printf("  median: flash8 %.3f ms (%.0f TFLOP/s), tcgen05 %.3f ms (%.0f TFLOP/s)\n", t1[reps / 2], flop / t1[reps / 2] * 1e-9,
-         t2[reps / 2], flop / t2[reps / 2] * 1e-9);
+  const double flashMs = bench::medianTime(t1), tcMs = bench::medianTime(t2);
+  printf("  median: flash8 %.3f ms (%.0f TFLOP/s), tcgen05 %.3f ms (%.0f TFLOP/s)\n", flashMs, flop / flashMs * 1e-9,
+         tcMs, flop / tcMs * 1e-9);
   return 0;
 }
