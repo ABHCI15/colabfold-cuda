@@ -130,7 +130,7 @@ bool prepStaticBias(const half* bias, int stride, float* bEff,
 bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEff,
                 half* out, int n, int heads, int ns, float scale,
                 const float* qBias, const uint64_t* chainFloor4,
-                void* stepWork, cudaStream_t stream);
+                void* stepWork, cudaStream_t stream, cudaError_t* outErr = nullptr);
 
 }  // namespace difflse16
 #endif  // LF_DIFFLSE16

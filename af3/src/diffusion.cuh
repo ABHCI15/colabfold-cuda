@@ -7735,10 +7735,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             difflse16::eligible(ccOf(), n, heads, D, (int)NS)) {
           const float* bEffB = reinterpret_cast<const float*>(
               reinterpret_cast<const char*>(tc.diffLse16BEff) + (size_t)b * difflse16::bEffBytes(n, heads));
+          cudaError_t dlErr = cudaSuccess;
           if (difflse16::launchStep(qkvg, biasPtr, tc.stride, bEffB, o, n, heads, (int)NS,
                                     1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"),
-                                    difflse16::CHAIN_FLOOR, tc.diffLse16Step, STREAM)) {
+                                    difflse16::CHAIN_FLOOR, tc.diffLse16Step, STREAM, &dlErr)) {
             dcDone = true;
+          } else {
+            CK(dlErr);
           }
         }
 #endif

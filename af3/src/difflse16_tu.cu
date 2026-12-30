@@ -667,8 +667,9 @@ bool ready() {
     if (dev < MAX_DEVS) cached[dev] = -1;
     return false;
   }
-  cudaFuncAttributes aBias{}, aSel{}, aAttn{};
+  cudaFuncAttributes aBias{}, aQK{}, aSel{}, aAttn{};
   if (cudaFuncGetAttributes(&aBias, prepBEff48K) != cudaSuccess ||
+      cudaFuncGetAttributes(&aQK, prepQKBox48K) != cudaSuccess ||
       cudaFuncGetAttributes(&aSel, selectDiffLse48K) != cudaSuccess ||
       cudaFuncGetAttributes(&aAttn, diffLse16AttnK) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -676,6 +677,7 @@ bool ready() {
     return false;
   }
   const bool ok = ((aBias.ptxVersion == 70 || aBias.binaryVersion == 70) &&
+                   (aQK.ptxVersion == 70 || aQK.binaryVersion == 70) &&
                    (aSel.ptxVersion == 70 || aSel.binaryVersion == 70) && aSel.sharedSizeBytes >= 6144u &&
                    (aAttn.ptxVersion == 70 || aAttn.binaryVersion == 70) && aAttn.sharedSizeBytes >= 11268u);
   if (dev < MAX_DEVS) cached[dev] = ok ? 1 : -1;
@@ -701,7 +703,8 @@ bool prepStaticBias(const half* bias, int stride, float* bEff,
 bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEff,
                 half* out, int n, int heads, int ns, float scale,
                 const float* qBias, const uint64_t* chainFloor4,
-                void* stepWork, cudaStream_t stream) {
+                void* stepWork, cudaStream_t stream, cudaError_t* outErr) {
+  if (outErr) *outErr = cudaSuccess;
   if (!ready() || !qkvg || !bias || !bEff || !out || !stepWork) return false;
   if (n <= 0 || n > MAX_N || stride < n || (stride & 7) != 0 || heads <= 0 || heads > HEADS_MAX || ns <= 0) return false;
   if ((size_t)ns * (size_t)heads > 65535u) return false;
@@ -720,9 +723,10 @@ bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEf
   uint64_t* tileMask = reinterpret_cast<uint64_t*>(base + wl.offMask);
 
   const size_t maskBytes = (size_t)ns * (size_t)heads * (size_t)nq64 * (size_t)MASK_WORDS * sizeof(uint64_t);
-  if (cudaMemsetAsync(rowBad, 0, (size_t)ns * sizeof(unsigned), stream) != cudaSuccess ||
-      cudaMemsetAsync(tileMask, 0, maskBytes, stream) != cudaSuccess) {
-    (void)cudaGetLastError();
+  cudaError_t err = cudaMemsetAsync(rowBad, 0, (size_t)ns * sizeof(unsigned), stream);
+  if (err == cudaSuccess) err = cudaMemsetAsync(tileMask, 0, maskBytes, stream);
+  if (err != cudaSuccess) {
+    if (outErr) *outErr = err;
     return false;
   }
 
