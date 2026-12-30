@@ -365,6 +365,18 @@ objstamp() {
   } | sha256sum | cut -d' ' -f1
 }
 
+# An options file can change after the port key was computed. Don't publish
+# a new object stamp or executable under the old key.
+check_nvcc_options() {
+  [ "$nvcc_env_key" = "$nvcc_env_base" ] || [ "$nvcc_env_key" = uncached ] || {
+    local current
+    current="$(nvcc_option_hashes | sha256sum | cut -d' ' -f1)" &&
+      [ "$nvcc_env_key" = "$nvcc_env_base$current" ] && return 0
+    echo "nvcc options changed while building $port, please rebuild" >&2
+    return 1
+  }
+}
+
 compile_obj() {
   local obj="$1" src="$2" dep="$1.d.building" sig
   shift 2
@@ -382,7 +394,7 @@ compile_obj() {
     return 0
   fi
   rm -f "$obj.stamp" "$dep" || return 1
-  if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building"; then
+  if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building" || ! check_nvcc_options; then
     rm -f "$obj.building" "$dep"
     return 1
   fi
@@ -534,6 +546,7 @@ for port in "${ports[@]}"; do
        else
          nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
        fi \
+    && { check_nvcc_options 2>> "$log" || { rm -f "$out.building"; exit 1; }; } \
     && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
     && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
