@@ -135,14 +135,22 @@ inline bool can1P256(size_t prs) {
 inline bool can1PBig(size_t prs, int C) {
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   if (ccOf() != 120 && ccOf() != 121) return false;
+#if LF_MXFP8_GRID_1PBIG_448_SM12
   if (C != 320 && C != 384 && C != 448 && C != 512) return false;
+#else
+  if (C != 320 && C != 384 && C != 512) return false;
+#endif
 #else
   if (ccOf() != 120) return false;
   if (C != 320 && C != 384 && C != 512) return false;
 #endif
   const int sms = gemm16Sms();
   if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const size_t bm = (C == 448 || C == 512) ? 128u : 192u;
+#else
+  const size_t bm = (C == 512) ? 128u : 192u;
+#endif
   return ((prs + bm - 1u) / bm) >= (size_t)sms * 3u;
 }
 #endif
@@ -199,7 +207,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   if ((C == 320 || C == 384 || C == 448 || C == 512) && can1PBig(prs, C)) {
 #else
   if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
@@ -385,8 +393,13 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 #if LF_MXFP8_GRID_1PBIG_SM12
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   const bool extHeadOk = (C == 384) ? (heads <= 12) : (heads <= 16);
+#if LF_MXFP8_GRID_1PBIG_448_SM12
   const bool extLenOk = (heads <= 8) || (C == 448 || C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
   if ((C == 320 || C == 384 || C == 448 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+#else
+  const bool extLenOk = (heads <= 8) || (C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
+  if ((C == 320 || C == 384 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+#endif
 #else
   if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
 #endif

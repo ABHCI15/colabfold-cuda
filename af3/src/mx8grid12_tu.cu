@@ -31,7 +31,7 @@ static_assert(SMEM_1P256 <= 50176u, "2-CTA/SM sm_120 single-pass C=256 SMEM budg
 #if LF_MXFP8_GRID_1PBIG_SM12
 static_assert(SMEM_1PBIG_320 <= 101376u && SMEM_1PBIG_384 <= 101376u && SMEM_1PBIG_512 <= 101376u,
               "1-CTA/SM sm_120 single-pass BN=128 SMEM budget");
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
 static_assert(SMEM_1PBIG_448_128 <= 101376u && SMEM_1PBIG_448_160 <= 101376u,
               "1-CTA/SM sm_120 single-pass C=448 BN=128 SMEM budget");
 #endif
@@ -2218,6 +2218,7 @@ static bool prep1PBigExtBase(int targetBin, size_t maxSmem) {
 #endif
   return true;
 }
+#if LF_MXFP8_GRID_1PBIG_448_SM12
 template <int BM_OVR, size_t SM>
 static bool prep1PBig448(int targetBin, size_t maxSmem) {
   if (!prep1PBigExtPair<448, 0, BM_OVR, SM>(targetBin, maxSmem)) return false;
@@ -2232,6 +2233,7 @@ static bool prep1PBig448(int targetBin, size_t maxSmem) {
 #endif
   return true;
 }
+#endif
 #endif
 #endif
 
@@ -2291,8 +2293,10 @@ bool ready() {
           prep1PBigExtPair<512, 16, 0, SMEM_1PBIG_512>(targetBin, maxSm))
         ready1PBigMask |= (1 << 5);
 #endif
+#if LF_MXFP8_GRID_1PBIG_448_SM12
       if (prep1PBig448<128, SMEM_1PBIG_448_128>(targetBin, maxSm)) ready1PBigMask |= (1 << 6);
       if (prep1PBig448<160, SMEM_1PBIG_448_160>(targetBin, maxSm)) ready1PBigMask |= (1 << 7);
+#endif
     } else {
       (void)cudaGetLastError();
     }
@@ -2514,7 +2518,7 @@ bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* ln
 bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                            const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const int cMask = (C == 320) ? 1 : (C == 384 ? 2 : (C == 512 ? 4 : (C == 448 ? ((1 << 6) | (1 << 7)) : 0)));
 #else
   const int cMask = (C == 320) ? 1 : (C == 384 ? 2 : (C == 512 ? 4 : 0));
@@ -2528,7 +2532,7 @@ bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnS
   if (rows == 0) return true;
   if (rows > (size_t)UINT32_MAX / (size_t)n) return false;
   const size_t prs = rows * (size_t)n;
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const bool use448Big = (C == 448) &&
                          (prs >= (size_t)LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N * (size_t)LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N) &&
                          ((ready1PBigMask & (1 << 7)) != 0);
@@ -2559,7 +2563,7 @@ bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnS
   };
   if (C == 320)      go(std::integral_constant<int, 320>{});
   else if (C == 384) go(std::integral_constant<int, 384>{});
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   else if (C == 448) {
     if (use448Big) {
       if (tr) mx8GridIn1PBigK<448, true,  0, 160><<<grid, 20 * 32, SMEM_1PBIG_448_160, stream>>>(
@@ -2783,12 +2787,18 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_448_SM12
   const bool use448Big = (C == 448) && (n >= LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N) && ((ready1PBigMask & (1 << 7)) != 0);
-  const int maxH = (C == 384) ? 12 : 16;
   const int bit = (C == 320) ? (heads <= 8 ? 1 : (1 << 3))
                 : (C == 384 ? (heads <= 8 ? 2 : (1 << 4))
                 : (C == 512 ? (heads <= 8 ? 4 : (1 << 5))
                 : (C == 448 ? (use448Big ? (1 << 7) : (1 << 6)) : 0)));
+#else
+  const int bit = (C == 320) ? (heads <= 8 ? 1 : (1 << 3))
+                : (C == 384 ? (heads <= 8 ? 2 : (1 << 4))
+                : (C == 512 ? (heads <= 8 ? 4 : (1 << 5)) : 0));
+#endif
+  const int maxH = (C == 384) ? 12 : 16;
 #else
   const int maxH = 8;
   const int bit = (C == 320) ? 1 : (C == 384 ? 2 : (C == 512 ? 4 : 0));
@@ -2804,7 +2814,7 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
   if ((size_t)n > (size_t)UINT32_MAX / (size_t)n) return false;
   const size_t prs = (size_t)n * (size_t)n;
   if (prs == 0) return true;
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const size_t bm = (C == 448) ? (use448Big ? 160u : 128u) : ((C == 512) ? 128u : 192u);
 #else
   const size_t bm = (C == 512) ? 128u : 192u;
@@ -2857,7 +2867,7 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
   };
   if (C == 320)      goH(std::integral_constant<int, 320>{}, std::integral_constant<int, 0>{}, SMEM_1PBIG_320);
   else if (C == 384) goH(std::integral_constant<int, 384>{}, std::integral_constant<int, 0>{}, SMEM_1PBIG_384);
-#if LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   else if (C == 448) {
     if (use448Big) goH(std::integral_constant<int, 448>{}, std::integral_constant<int, 160>{}, SMEM_1PBIG_448_160);
     else           goH(std::integral_constant<int, 448>{}, std::integral_constant<int, 128>{}, SMEM_1PBIG_448_128);
