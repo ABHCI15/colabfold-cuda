@@ -32,6 +32,10 @@
 #ifndef LF_FL16_SEER_ROT11
 #define LF_FL16_SEER_ROT11 1
 #endif
+// Opt-in rotation for the static ungated 21- and 22-tile PAIR8 forms.
+#ifndef LF_FL16_SEER_ROT11_UNGATED
+#define LF_FL16_SEER_ROT11_UNGATED 0
+#endif
 
 // #1410 (sacdallago and s2-m): rotate heads independently of the query schedule.
 #ifndef LF_FL16_SEER_ROT_H
@@ -258,19 +262,20 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
 #endif
       h = rotateHead(h, sg);
+      constexpr bool rotateUngated = SPARSE && APPROX && !GATED && LF_FL16_SEER_ROT11_UNGATED;
       if constexpr ((SPARSE && GATED && LF_FL16_SEER_ROT11 && PAIR8 == 1) ||
-                    (!SPARSE && LF_FL16_DENSE_ROT11)) {
-        // At 22 tiles each group has 10 quads and one eight-row pair. When
-        // the grid is divisible by 11 even a short last wave contains whole
-        // groups. All 11 items agree on k, so this permutes only their order.
+                    (!SPARSE && LF_FL16_DENSE_ROT11) || rotateUngated) {
+        // These forms have ten ordinary items and one eight-row pair.
+        // A grid divisible by 11 keeps each group in a single static wave,
+        // including the short last wave, so its items share the same k.
+        const bool rotateShape = rotateUngated ? (heads == 4 && qt1 == (PAIR8 == 2 ? 21 : 22)) : (qt1 == 22);
 #if LF_FL16_SP_DYN
-        if (!dynOn && qt1 == 22 && G % 11 == 0) {
-          qi = int((unsigned(qi) + unsigned(k)) % 11u);
-        }
+        const bool staticItems = rotateUngated ? (dynTicket == nullptr) : !dynOn;
 #else
-        if (qt1 == 22 && G % 11 == 0)
-          qi = int((unsigned(qi) + unsigned(k)) % 11u);
+        const bool staticItems = true;
 #endif
+        if (staticItems && rotateShape && G % 11 == 0)
+          qi = int((unsigned(qi) + unsigned(k)) % 11u);
       }
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
