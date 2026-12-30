@@ -408,6 +408,9 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #ifndef LF_SEER_SEL_VEC
 #define LF_SEER_SEL_VEC 1
 #endif
+#ifndef LF_SEER_BMAX_VEC
+#define LF_SEER_BMAX_VEC 1
+#endif
 #if LF_FL_SEER_MEAN64
 template <bool BIAS_T>
 __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
@@ -421,6 +424,27 @@ __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
   const int qCnt = min(64, n - q0), kCnt = min(64, n - k0);
   const size_t hOff = (size_t)h * (size_t)n * (size_t)stride;
   float mx = -1e30f;
+#if LF_SEER_BMAX_VEC
+  // Full 64x64 tile, 16-byte aligned rows: 8 lanes per row, 4 rows per warp pass,
+  // 4 passes, all 16-byte loads issued before any reduction. max is order-free: same bits.
+  if (qCnt == 64 && kCnt == 64 && (stride & 7) == 0 && ((reinterpret_cast<uintptr_t>(bias) & 15) == 0)) {
+    const int sub = lane >> 3, c8 = (lane & 7) * 8;
+    uint4 v4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = warp * 16 + i * 4 + sub;
+      const size_t off = BIAS_T ? (size_t)(k0 + r) * (size_t)stride + (size_t)(q0 + c8)
+                                : (size_t)(q0 + r) * (size_t)stride + (size_t)(k0 + c8);
+      v4[i] = __ldg(reinterpret_cast<const uint4*>(bias + hOff + off));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const half* hv = reinterpret_cast<const half*>(&v4[i]);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) { const float v = __half2float(hv[e]); mx = isfinite(v) ? fmaxf(mx, v) : 1e30f; }
+    }
+  } else
+#endif
   if constexpr (BIAS_T) {
     for (int kl = warp; kl < kCnt; kl += 4) {
       const half* row = bias + hOff + (size_t)(k0 + kl) * (size_t)stride + (size_t)q0;
