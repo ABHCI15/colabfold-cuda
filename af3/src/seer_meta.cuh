@@ -36,8 +36,11 @@
 #if LF_FL8_SEER_SHORT < 0 || LF_FL8_SEER_SHORT > 7
 #error "LF_FL8_SEER_SHORT must be a model mask in 0..7"
 #endif
+#ifndef LF_FL_SEER_VARISO
+#define LF_FL_SEER_VARISO 0
+#endif
 #ifndef LF_FL8_SEER_4K_K
-#define LF_FL8_SEER_4K_K 6
+#define LF_FL8_SEER_4K_K (LF_FL_SEER_VARISO ? 4 : 6)
 #endif
 // Wide gated pair attention. Bits 1 and 2 select the Mol-1 and OpenDDE
 // pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
@@ -147,16 +150,16 @@
 #endif
 #include "seer_sm12.h"
 #ifndef LF_FL8_SEER_JOINT_F
-#define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)
+#define LF_FL8_SEER_JOINT_F (LF_FL_SEER_VARISO ? 55 : 70)  // 8-bit cumulative softmax mass floor (pct)
 #endif
 #ifndef LF_FL8_SEER_JOINT_T
-#define LF_FL8_SEER_JOINT_T 75  // 8-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#define LF_FL8_SEER_JOINT_T (LF_FL_SEER_VARISO ? 120 : 75) // 8-bit marginal tile threshold past floor (mass * tiles >= T/100)
 #endif
 #ifndef LF_FL16_SEER_JOINT_F
-#define LF_FL16_SEER_JOINT_F 70 // 16-bit cumulative softmax mass floor (pct)
+#define LF_FL16_SEER_JOINT_F (LF_FL_SEER_VARISO ? 55 : 70) // 16-bit cumulative softmax mass floor (pct)
 #endif
 #ifndef LF_FL16_SEER_JOINT_T
-#define LF_FL16_SEER_JOINT_T 60 // 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#define LF_FL16_SEER_JOINT_T (LF_FL_SEER_VARISO ? 110 : 60) // 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
 #endif
 #ifndef LF_FL_SEER_JOINT_MIN_K
 #define LF_FL_SEER_JOINT_MIN_K 3
@@ -243,6 +246,22 @@
 #if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
 #error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
 #endif
+// First-principles tile-scoring upgrade (default 0 => compiled out, 0 SASS diff vs stock):
+//   - 1-scalar isotropic second-cumulant variance (VarIso): (ln 2 / (2*D)) * max(0, qSqMean*kSqMean - ||qMean||^2*||kMean||^2)
+//   - Symmetric 50/50 bias tile reduction (bBlend50 = 0.5*(bLse + bMax + log2(kCnt)), 0 extra HBM loads)
+//   - Calibrated Joint softmax temperature (BETA_PCT), optional per-row averaging (PERROW), and residual-weighted QuadGreedy (QG)
+#ifndef LF_FL_SEER_JOINT_BETA_PCT
+#define LF_FL_SEER_JOINT_BETA_PCT 60
+#endif
+#ifndef LF_FL_SEER_JOINT_QG
+#define LF_FL_SEER_JOINT_QG 1
+#endif
+#ifndef LF_FL_SEER_JOINT_PERROW
+#define LF_FL_SEER_JOINT_PERROW 2
+#endif
+#ifndef LF_FL_SEER_JOINT_MIN_QT
+#define LF_FL_SEER_JOINT_MIN_QT 40
+#endif
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -291,6 +310,16 @@ static constexpr int MAX_RG4   = 512;
 static constexpr int MAX_H     = 16;
 // The metadata selector only launches with four heads. Other paths share SP_BUF_BYTES.
 static constexpr int SELECTOR_HEADS = 4;
+// Per-buffer half element count for qMean / kMean:
+// [n][tiles][128] half means, plus [n][tiles][4] float sqMean (= 8 halfs/tile) under LF_FL_SEER_VARISO.
+inline constexpr size_t meanMetaElems(int n, int tiles) {
+  const size_t base = static_cast<size_t>(n) * static_cast<size_t>(tiles) * (SELECTOR_HEADS * 32u);
+#if LF_FL_SEER_VARISO
+  return base + static_cast<size_t>(n) * static_cast<size_t>(tiles) * (SELECTOR_HEADS * 2u);
+#else
+  return base;
+#endif
+}
 static constexpr size_t SP_BUF_BYTES = (16u + (size_t)MAX_RG4 * MAX_H * MAX_TILES) * sizeof(uint32_t); // 1,048,640 B
 #if LF_FL_SEER_MEAN64
 static constexpr int MAX_N16     = 4096;
@@ -336,6 +365,9 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
   const int d4 = (lane & 7) << 2, rGrp = lane >> 3;
   const int tLen = min(64, n - j0);
   float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#if LF_FL_SEER_VARISO
+  float sq = 0.f;
+#endif
   if (pkQ) {
     const uint8_t* base = Ys + (h << 11);
 #pragma unroll 4
@@ -344,6 +376,9 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
       float f0, f1, f2, f3;
       unpackE4m3x4ToF(w, f0, f1, f2, f3);
       s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+#if LF_FL_SEER_VARISO
+      sq = fmaf(f0, f0, sq); sq = fmaf(f1, f1, sq); sq = fmaf(f2, f2, sq); sq = fmaf(f3, f3, sq);
+#endif
     }
   } else {
     const int c4 = (h << 5) + d4;
@@ -353,6 +388,9 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
       float f0, f1, f2, f3;
       unpackE4m3x4ToF(w, f0, f1, f2, f3);
       s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+#if LF_FL_SEER_VARISO
+      sq = fmaf(f0, f0, sq); sq = fmaf(f1, f1, sq); sq = fmaf(f2, f2, sq); sq = fmaf(f3, f3, sq);
+#endif
     }
   }
 #pragma unroll
@@ -362,9 +400,22 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
     s2 += __shfl_xor_sync(0xffffffffu, s2, o);
     s3 += __shfl_xor_sync(0xffffffffu, s3, o);
   }
+#if LF_FL_SEER_VARISO
+  const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+  const float sv = (rGrp < 2) ? ((rGrp == 0) ? s0 : s1) : ((rGrp == 2) ? s2 : s3);
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+      __float2half_rn(sv * invLen);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); }
+  if (lane == 0) {
+    float* sqOut = reinterpret_cast<float*>(seerQ + (size_t)n * (size_t)T * 128u);
+    sqOut[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 4u + (size_t)h] = sq * invLen;
+  }
+#else
   const float sv = (rGrp < 2) ? ((rGrp == 0) ? s0 : s1) : ((rGrp == 2) ? s2 : s3);
   seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
       __float2half_rn(sv / fmaxf((float)tLen, 1.f));
+#endif
 }
 
 #ifndef LF_FL16_SEER_MIN_N
@@ -374,7 +425,7 @@ __device__ __forceinline__ void emitQ8(const uint8_t* Ys, half* seerQ, int row, 
 #define LF_AF2_SEER16 0
 #endif
 #ifndef LF_FL16_SEER_K
-#define LF_FL16_SEER_K 6
+#define LF_FL16_SEER_K (LF_FL_SEER_VARISO ? 4 : 6)
 #endif
 
 #if LF_FL16_SP_SEER != 0
@@ -384,6 +435,9 @@ __device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row,
   const int d2 = (lane & 15) << 1, rGrp = lane >> 4;
   const int tLen = min(64, n - j0);
   float s0 = 0.f, s1 = 0.f;
+#if LF_FL_SEER_VARISO
+  float sq = 0.f;
+#endif
   const int chunk = d2 >> 3, sub = (d2 & 7) << 1;
   if (pack16) {
     const uint8_t* base = Ys + (h << 12) + sub;
@@ -392,6 +446,9 @@ __device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row,
       const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 6) + ((chunk ^ ((r >> 1) & 3)) << 4));
       const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w));
       s0 += f.x; s1 += f.y;
+#if LF_FL_SEER_VARISO
+      sq = fmaf(f.x, f.x, sq); sq = fmaf(f.y, f.y, sq);
+#endif
     }
   } else {
     const uint8_t* base = Ys + ((h >> 1) << 13) + sub;
@@ -401,13 +458,29 @@ __device__ __forceinline__ void emitQ16(const uint8_t* Ys, half* seerQ, int row,
       const uint32_t w = *reinterpret_cast<const uint32_t*>(base + (r << 7) + ((ch ^ (r & 7)) << 4));
       const float2 f = __half22float2(*reinterpret_cast<const half2*>(&w));
       s0 += f.x; s1 += f.y;
+#if LF_FL_SEER_VARISO
+      sq = fmaf(f.x, f.x, sq); sq = fmaf(f.y, f.y, sq);
+#endif
     }
   }
   s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
   s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+#if LF_FL_SEER_VARISO
+  const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+  const float sv = (rGrp == 0) ? s0 : s1;
+  seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d2 + rGrp)] =
+      __float2half_rn(sv * (qMul * invLen));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); }
+  if (lane == 0) {
+    float* sqOut = reinterpret_cast<float*>(seerQ + (size_t)n * (size_t)T * 128u);
+    sqOut[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 4u + (size_t)h] = sq * ((qMul * qMul) * invLen);
+  }
+#else
   const float sv = (rGrp == 0) ? s0 : s1;
   seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d2 + rGrp)] =
       __float2half_rn(sv * (qMul / fmaxf((float)tLen, 1.f)));
+#endif
 }
 // 16-bit Fused producer helper 2: FP16 Ys -> 256B coalesced FP16 tile-mean k_mean (stored in seerK buffer).
 __device__ __forceinline__ void emitK16(const uint8_t* Ys, uint16_t* seerK, int row, int j0, int n, int T, int c, bool pack16) {
@@ -505,6 +578,9 @@ __device__ __forceinline__ void emitQ8Hot(const uint8_t* Ys, half* seerQ, int ro
     const int d4 = (lane & 7) << 2, rGrp = lane >> 3;
     const int tLen = min(64, n - j0);
     float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#if LF_FL_SEER_VARISO
+    float sq = 0.f;
+#endif
     if (pkQ) {
       const uint8_t* base = Ys + (h << 11);
   #pragma unroll 4
@@ -513,6 +589,9 @@ __device__ __forceinline__ void emitQ8Hot(const uint8_t* Ys, half* seerQ, int ro
         float f0, f1, f2, f3;
         unpackE4m3x4ToF(w, f0, f1, f2, f3);
         s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+#if LF_FL_SEER_VARISO
+        sq = fmaf(f0, f0, sq); sq = fmaf(f1, f1, sq); sq = fmaf(f2, f2, sq); sq = fmaf(f3, f3, sq);
+#endif
       }
     } else {
       const int c4 = (h << 5) + d4;
@@ -522,6 +601,9 @@ __device__ __forceinline__ void emitQ8Hot(const uint8_t* Ys, half* seerQ, int ro
         float f0, f1, f2, f3;
         unpackE4m3x4ToF(w, f0, f1, f2, f3);
         s0 += f0; s1 += f1; s2 += f2; s3 += f3;
+#if LF_FL_SEER_VARISO
+        sq = fmaf(f0, f0, sq); sq = fmaf(f1, f1, sq); sq = fmaf(f2, f2, sq); sq = fmaf(f3, f3, sq);
+#endif
       }
     }
     // A lane needs one of the four channel sums. Send the other lane its two partials first.
@@ -529,8 +611,20 @@ __device__ __forceinline__ void emitQ8Hot(const uint8_t* Ys, half* seerQ, int ro
     const float a = (odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, odd ? s0 : s1, 8);
     const float b = (odd ? s3 : s2) + __shfl_xor_sync(0xffffffffu, odd ? s2 : s3, 8);
     const float sv = (rGrp < 2 ? a : b) + __shfl_xor_sync(0xffffffffu, rGrp < 2 ? b : a, 16);
+#if LF_FL_SEER_VARISO
+    const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+    seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
+        __float2half_rn(sv * invLen);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); }
+    if (lane == 0) {
+      float* sqOut = reinterpret_cast<float*>(seerQ + (size_t)n * (size_t)T * 128u);
+      sqOut[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 4u + (size_t)h] = sq * invLen;
+    }
+#else
     seerQ[((size_t)row * (size_t)T + (size_t)(j0 >> 6)) * 128u + (size_t)((h << 5) + d4 + rGrp)] =
         __float2half_rn(sv / fmaxf((float)tLen, 1.f));
+#endif
     return;
   }
 #endif
@@ -600,7 +694,11 @@ inline MetaBuf& metaDev() {
   static LF_TLS MetaBuf m{};
   if (!m.qMean) {
     const size_t elems = (size_t)MAX_N * MAX_TILES * 128u;
+#if LF_FL_SEER_VARISO
+    ckCuda(cudaMalloc(&m.qMean,   (elems + (size_t)MAX_N * MAX_TILES * 8u) * sizeof(half)));
+#else
     ckCuda(cudaMalloc(&m.qMean,   elems * sizeof(half)));
+#endif
     ckCuda(cudaMalloc(&m.kBox,    elems * sizeof(uint16_t)));
     ckCuda(cudaMalloc(&m.rowLse,  (size_t)SELECTOR_HEADS * MAX_N * MAX_TILES * sizeof(float)));
     ckCuda(cudaMalloc(&m.bMax,    (size_t)SELECTOR_HEADS * MAX_TILES * MAX_TILES * sizeof(float)));

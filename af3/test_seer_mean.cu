@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -58,7 +59,7 @@ __global__ void initBias(half* bias, int n, int stride, int tiles, bool transpos
   }
 }
 
-__global__ void initMeans(half* q, half* keys, int n, int tiles) {
+__global__ void initMeans(half* q, half* keys, int n, int tiles, float extraVar = 0.f, int extraKt = -1) {
   const int row = blockIdx.x;
   for (int i = threadIdx.x; i < tiles * channels; i += blockDim.x) {
     const int tile = i / channels, d = i % 32;
@@ -69,13 +70,33 @@ __global__ void initMeans(half* q, half* keys, int n, int tiles) {
         __float2half_rn(row / 4 == (n - 1) / 4 && d == 0 ? 1.f : 0.f);
     keys[off] = __float2half_rn(tile == tiles - 1 && d == 0 ? 1.f : 0.f);
   }
+#if LF_FL_SEER_VARISO
+  float* qSq = reinterpret_cast<float*>(q + static_cast<size_t>(n) * tiles * channels);
+  float* kSq = reinterpret_cast<float*>(keys + static_cast<size_t>(n) * tiles * channels);
+  const bool finalGroup = row / 4 == (n - 1) / 4;
+  for (int i = threadIdx.x; i < tiles * heads; i += blockDim.x) {
+    const int tile = i / heads;
+    const size_t off = static_cast<size_t>(row) * tiles * heads + i;
+    qSq[off] = (finalGroup ? 1.f : 0.f) + extraVar;
+    kSq[off] = (tile == tiles - 1 ? 1.f : 0.f) + (tile == extraKt ? extraVar : 0.f);
+  }
+#else
+  (void)extraVar; (void)extraKt;
+#endif
 }
 
-uint64_t expectedMask(int qt, int tiles, int topK, bool finalGroup) {
+uint64_t expectedMask(int n, int qt, int tiles, int topK, bool finalGroup) {
   std::array<int, seer::MAX_TILES16> index;
   for (int t = 0; t < tiles; ++t) index[t] = t;
   const auto score = [&](int kt) {
-    return biasScore(qt, kt, tiles) + (finalGroup && kt == tiles - 1 ? 1.f : 0.f);
+    float b = biasScore(qt, kt, tiles);
+#if LF_FL_SEER_VARISO
+    // On constant-bias tiles, biasMaxTile16K<*, true> yields 0.5*(bLse + bMaxVol) = b + log2(kCnt).
+    b += std::log2(static_cast<float>(std::min(64, n - kt * 64)));
+#else
+    (void)n;
+#endif
+    return b + (finalGroup && kt == tiles - 1 ? 1.f : 0.f);
   };
   std::stable_sort(index.begin(), index.begin() + tiles, [&](int a, int b) {
     return score(a) > score(b);
@@ -89,7 +110,7 @@ void run(int n, int stride, bool transposed, int repeats) {
   constexpr int width = seer::MAX_TILES16;
   const int topK = repeats > 0 ? LF_FL16_SEER_K : 3;
   const int tiles = (n + 63) / 64, groups = (n + 3) / 4;
-  const size_t metaCount = static_cast<size_t>(n) * tiles * channels;
+  const size_t metaCount = seer::meanMetaElems(n, tiles);
   const size_t maskCount = static_cast<size_t>(groups) * heads * width;
   const size_t words = 16 + 2 * (maskCount + 16);
   const uint64_t full = ~uint64_t{0} >> (64 - tiles);
@@ -100,6 +121,8 @@ void run(int n, int stride, bool transposed, int repeats) {
   half* keys = alloc<half>(metaCount);
   float* maxima = alloc<float>(heads * width * width);
   uint32_t* sp = alloc<uint32_t>(words);
+  ckCuda(cudaMemsetAsync(q, 0xff, metaCount * sizeof(half), stream));
+  ckCuda(cudaMemsetAsync(keys, 0xff, metaCount * sizeof(half), stream));
   ckCuda(cudaMemsetAsync(sp, 0xa5, words * sizeof(uint32_t), stream));
   initBias<<<heads * n, 128, 0, stream>>>(bias, n, stride, tiles, transposed);
   ckCuda(cudaGetLastError());
@@ -114,8 +137,8 @@ void run(int n, int stride, bool transposed, int repeats) {
 
   uint64_t ranked[2][width];
   for (int qt = 0; qt < tiles; ++qt) {
-    ranked[0][qt] = expectedMask(qt, tiles, topK, false);
-    ranked[1][qt] = expectedMask(qt, tiles, topK, true);
+    ranked[0][qt] = expectedMask(n, qt, tiles, topK, false);
+    ranked[1][qt] = expectedMask(n, qt, tiles, topK, true);
   }
   std::vector<uint32_t> host(words);
   const auto verify = [&] {
@@ -169,6 +192,24 @@ void run(int n, int stride, bool transposed, int repeats) {
     ckCuda(cudaEventDestroy(stop));
   }
 
+#if LF_FL_SEER_VARISO
+  if (repeats == 0) {
+    // Non-zero tile variance on a non-tied key tile (kt=5) must boost its VarIso score above bias=-2.
+    constexpr int varKt = 5;
+    initMeans<<<n, 128, 0, stream>>>(q, keys, n, tiles, 32.f, varKt);
+    ckCuda(cudaGetLastError());
+    launch();
+    ckCuda(cudaStreamSynchronize(stream));
+    ckCuda(cudaMemcpy(host.data(), sp, words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for (int g = 1; g < groups; ++g) {
+      for (int h = 0; h < heads; ++h) {
+        const size_t off = 16 + 2 * ((static_cast<size_t>(g) * heads + h) * width + 2);
+        const uint64_t actual = host[off] | (uint64_t{host[off + 1]} << 32);
+        check((actual & (uint64_t{1} << varKt)) != 0ull, "VARISO variance bonus did not select boosted key tile");
+      }
+    }
+  }
+#endif
   ckCuda(cudaFree(sp));
   ckCuda(cudaFree(maxima));
   ckCuda(cudaFree(keys));
