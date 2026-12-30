@@ -4044,6 +4044,7 @@ inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
 // on a Hopper. L40S, 5,000 rows, us a call: 108 -> 54, 108 -> 54, 60 -> 29. --define=LF_DIFF_E8=0: f16)
 #include "mx8diff2_12.h"
+#include "nv4diff12.h"
 #ifndef LF_DIFF_E8
 #define LF_DIFF_E8 1
 #endif
@@ -4056,7 +4057,10 @@ inline bool diffE8LtEligible() {
   return LF_DIFF_E8 && fp8Tensor() && !hopperKernels() && lfmath::allowApprox() && !(DIFF_E8LT_ADA_OFF && ccOf() == 89);
 }
 inline bool diffE8Lt() {
-  const bool lt = !diffStep16() && diffE8LtEligible();
+  bool lt = !diffStep16() && diffE8LtEligible();
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  lt = lt && !nv4df12::mode();
+#endif
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   return lt && !mx8df2::approxMode();
 #else
@@ -6322,6 +6326,9 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff12host.cuh"
 #endif
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#include "nv4diff12host.cuh"
+#endif
 #if LF_MXFP8_DIFF2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8diff2_12host.cuh"
 #endif
@@ -7427,6 +7434,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             qDone = qkvEarly = true;
           }
         }
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if constexpr (std::is_same_v<T, half>) {
+          if (!qDone && !blk16 && !tok && !shardedQ && !rope &&
+              nv4df12::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq)) {
+            qDone = true;
+          }
+        }
+#endif
 #if (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>) {
           if (!qDone && !blk16 && !tok && !shardedQ && !rope && (!anyUp || mx8df2::BZ2_ON) &&
@@ -7837,6 +7852,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             dgemm90::runF16Out(at(o, Wd), ptc::kMajor(Wh(B + ".Transition2"), Wd, C), at(att, C), (int)grows, ADA_RAW ? 2.f : 1.f);
           oDone = true;
         }
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+        if (!oDone && !blk16 && !tok && !shardedQ &&
+            nv4df12::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) {
+          oDone = true;
+        }
+#endif
 #if (LF_MXFP8_DIFF2_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if (!oDone && !blk16 && !tok && !shardedQ && (!anyUp || mx8df2::BZ2_ON) &&
             mx8df2::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
@@ -8058,6 +8079,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
       }
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+      if constexpr (std::is_same_v<T, half>) {
+        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&
+            nv4df12::runFusedFfw(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+          upSwF16Done = sp24Done = true;
+        }
+        if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && up && !noResidual &&
+            nv4df12::runFusedFfw3(at(tn, C), at(proj, C), krows, C, I, w1, B + ".ffwTransition2")) {
+          upSwF16Done = sp24Done = true;
+        }
+      }
+#endif
 #if (LF_MXFP8_DIFF2_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if constexpr (std::is_same_v<T, half>) {
         if (!tnMx && !up8 && !upSwF16Done && !upI8WideDone && !blk16 && !tok && !shardedQ && !up &&

@@ -1079,6 +1079,9 @@ inline bool diffLow16Candidate() {
   if (diffOriginalAf3()) return true;  // immediate conditioning, even without --approx
 #if defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+#if LF_DIFF_NVFP4_SM12
+  if (nv4df12::READY_CACHED) return true;
+#endif
 #if LF_MXFP8_DIFF2_SM12
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7)
   if (mx8df2::APPROX_READY) return true;
