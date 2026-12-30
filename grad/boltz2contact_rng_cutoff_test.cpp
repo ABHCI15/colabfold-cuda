@@ -50,5 +50,51 @@ int main() {
     require(!C.conditioned(), "wide cutoff range at u=0.5 must evaluate to ~1.0 A, not +Inf");
   }
   std::printf("PASS b2contact::sample sampleD() log-space overflow guard\n");
+
+  // 2. Out-of-range custom Rng::pick and Rng::sample indices must throw std::out_of_range
+  {
+    const b2contact::Token t0{0, 0, b2contact::PROTEIN, true, {{{0.f, 0.f, 0.f}}}};
+    const b2contact::Token t1{0, 20, b2contact::PROTEIN, true, {{{1.f, 0.f, 0.f}}}};
+    b2contact::Options o;
+    o.pocketProp = 0.0;
+    o.contactProp = 0.5;
+    for (int badKind : {0, 1}) {
+      int calls = 0;
+      b2contact::Rng r;
+      r.random = [&]() { return calls++ == 0 ? 0.1 : 0.9; };
+      r.pick = [badKind](int bound) { return badKind == 0 ? -1 : bound; };
+      r.geometric = [](double) { return 1L; };
+      r.sample = [](int, int) { return std::vector<int>{}; };
+      bool caught = false;
+      try {
+        (void)b2contact::sample({t0, t1}, o, r);
+      } catch (const std::out_of_range&) {
+        caught = true;
+      }
+      require(caught, "out-of-range Rng::pick must throw std::out_of_range");
+    }
+
+    // Out-of-range Rng::sample in pocket selection
+    const b2contact::Token lig{0, 0, b2contact::NONPOLYMER, true, {{{0.f, 0.f, 0.f}}}};
+    const b2contact::Token prot{1, 0, b2contact::PROTEIN, true, {{{1.f, 0.f, 0.f}}}};
+    b2contact::Options po;
+    po.pocketProp = 1.0;
+    po.contactProp = 0.0;
+    po.geometricP = 0.5;
+    int pcalls = 0;
+    b2contact::Rng pr;
+    pr.random = [&]() { return pcalls++ == 0 ? 0.1 : (pcalls == 2 ? 0.5 : 1.0); };
+    pr.pick = [](int) { return 0; };
+    pr.geometric = [](double) { return 1L; };
+    pr.sample = [](int count, int) { return std::vector<int>{count}; };
+    bool caughtSample = false;
+    try {
+      (void)b2contact::sample({lig, prot}, po, pr);
+    } catch (const std::out_of_range&) {
+      caughtSample = true;
+    }
+    require(caughtSample, "out-of-range Rng::sample must throw std::out_of_range");
+  }
+  std::printf("PASS b2contact::sample Rng::pick & Rng::sample bounds\n");
   return 0;
 }

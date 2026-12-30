@@ -1108,6 +1108,18 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
     if (std::isfinite(ratio)) return o.cutoffMin * std::pow(ratio, u);
     return std::exp(std::log(o.cutoffMin) + u * (std::log(o.cutoffMax) - std::log(o.cutoffMin)));
   };
+  auto checkedPick = [&](int bound) {
+    const int idx = r.pick(bound);
+    if (idx < 0 || idx >= bound) throw std::out_of_range("b2contact::sample: Rng::pick returned out-of-range index");
+    return idx;
+  };
+  auto checkedSample = [&](int count, int k) {
+    std::vector<int> idxs = r.sample(count, k);
+    for (int idx : idxs) {
+      if (idx < 0 || idx >= count) throw std::out_of_range("b2contact::sample: Rng::sample returned out-of-range index");
+    }
+    return idxs;
+  };
 
   if (o.pocketProp > 0) {
     std::vector<int> binders;
@@ -1120,7 +1132,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         bindersReady = true;
       }
       if (binders.empty()) break;
-      const int pocketAsym = binders[r.pick((int)binders.size())];
+      const int pocketAsym = binders[checkedPick((int)binders.size())];
       binders.erase(std::find(binders.begin(), binders.end(), pocketAsym));
       const double cutoff = sampleD();
       const auto E = detail::CutEnv::make(cutoff);
@@ -1196,7 +1208,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         const long g = r.geometric(o.geometricP);
         if (g < 1) throw std::invalid_argument("b2contact::sample: geometric draw must be >= 1");
         const int k = (g >= (long)count - 1) ? count : (int)(g + 1);
-        const std::vector<int> pickd = r.sample(count, k);
+        const std::vector<int> pickd = checkedSample(count, k);
         std::vector<int> subIdx;
         subIdx.reserve(pickd.size());
         for (int s : pickd) subIdx.push_back(pocketIdx[(size_t)s]);
@@ -1256,7 +1268,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
       const auto& A = getAcc();
 
       if (chains.size() > 1) {
-        const int chain = chains[r.pick((int)chains.size())];
+        const int chain = chains[checkedPick((int)chains.size())];
         const int ci = A.findChainIdx(chain);
         const bool cxEmpty = (ci < 0 || A.chainAtomCount[(size_t)ci] == 0);
         const bool cxFinite = (!cxEmpty && A.chainAllFinite[(size_t)ci]);
@@ -1336,7 +1348,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         }
         if (others.empty()) continue;
 
-        const int other = others[r.pick((int)others.size())];
+        const int other = others[checkedPick((int)others.size())];
         const int oi = A.findChainIdx(other);
         if (cxFinite && oi >= 0 && A.chainAllFinite[(size_t)oi]) {
           const auto& cSoa = A.chainSoa[(size_t)ci];
@@ -1382,7 +1394,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
             }
           }
           if (totalPairs <= 0) throw std::runtime_error("assert len(pairs) > 0");
-          int rem = r.pick(totalPairs);
+          int rem = checkedPick(totalPairs);
           size_t pickIa = 0;
           while (pickIa < cLen && rem >= rowCnt[pickIa]) { rem -= rowCnt[pickIa]; ++pickIa; }
           const int aStar = cSoa.tok[pickIa];
@@ -1417,7 +1429,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
             }
           }
           if (pairs.empty()) throw std::runtime_error("assert len(pairs) > 0");
-          const auto p = pairs[r.pick((int)pairs.size())];
+          const auto p = pairs[checkedPick((int)pairs.size())];
           setContact(p.first, p.second);
         } else {
           throw std::runtime_error("assert len(pairs) > 0");
@@ -1485,7 +1497,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
             }
           }
           if (totalPairs > 0) {
-            int rem = r.pick(totalPairs);
+            int rem = checkedPick(totalPairs);
             int aStar = 0;
             while (aStar < n && rem >= rowCnt[(size_t)aStar]) { rem -= rowCnt[(size_t)aStar]; ++aStar; }
             const int resA = T[(size_t)aStar].res;
@@ -1524,7 +1536,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
             }
           }
           if (!pairs.empty()) {
-            const auto p = pairs[r.pick((int)pairs.size())];
+            const auto p = pairs[checkedPick((int)pairs.size())];
             setContact(p.first, p.second);
           }
         }
