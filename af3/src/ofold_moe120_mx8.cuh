@@ -1370,9 +1370,14 @@ template <class T> struct PageBuffer {
   ~PageBuffer() { fr(p); }
 };
 
+#include "ofold_moe120_nv4.cuh"
+
 inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                          const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   if (EXACT || skip() || !groups || !st().ready()) return false;
+#if defined(LF_OFOLD_MOE120_NV4_MODE) && LF_OFOLD_MOE120_NV4_MODE > 0 && LF_OFOLD_MOE120_MX8_USE_MX8 && OFOLD_MOE120_PTX_OK
+  if (moeSwiglu120Nv4(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+#endif
   if ((C % 128) != 0 || (Hd % 64) != 0 || C < 128 || Hd < 64) return false;
   if ((((uintptr_t)x | (uintptr_t)out) & 15u) != 0) return false;
   const L se = ff.sub("shared_expert");
