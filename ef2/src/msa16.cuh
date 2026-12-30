@@ -4,6 +4,9 @@
 // 114-SM input kernel. Off: --define=LF_EF2_MSA_BF16=0
 #pragma once
 #include "opm90.cuh"
+#if defined(LF_EF2_MAIN_TU)
+#include "tc5ef2opm.cuh"
+#endif
 #ifndef LF_EF2_OPM_DIRECT80
 #define LF_EF2_OPM_DIRECT80 0
 #endif
@@ -206,14 +209,32 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
   const bool direct = T >= 128 && hopperKernels();
   const size_t per = (size_t)T * (direct ? (size_t)Hh * Hh : (size_t)(2 * Hh * Hh + C)) * 2;        // a query row's products (and update)
   const int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
-#if LF_EF2_OPM_DIRECT80 && defined(LF_EF2_MAIN_TU)
+#if (LF_EF2_OPM_DIRECT80 || LF_TC5_EF2_OPM) && defined(LF_EF2_MAIN_TU)
   // Keep the non-Hopper contraction shapes. Check the actual P address before dropping either temporary or the copy.
   half* P = scratch<half>("msa.opmPh", (size_t)Bi * T * Hh * Hh);
-  const bool candidate = !direct && opm_direct80::eligible(S, T, C, Hh, Bi);
+  bool separate = !direct;
+#if LF_TC5_EF2_OPM
+  const float* b5 = direct ? nullptr : F(Bn + "outputBias");
+  const CUtensorMap* w5 = nullptr;
+  if (!direct) {
+    const half* w = Fh(Bn + "output");
+    CK(cudaGetLastError());
+    static LF_TLS tc5ef2opm::Cache cache;
+    w5 = tc5ef2opm::prepare(cache, P, w, b5, count, base, pair, S, T, C, Hh, Bi, STREAM);
+    if (w5) {
+      static LF_TLS const bool hooked = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+      (void)hooked;
+      separate = false;
+    }
+  }
+#endif
+#if LF_EF2_OPM_DIRECT80
+  const bool candidate = separate && opm_direct80::eligible(S, T, C, Hh, Bi);
   const half* w80 = candidate ? Fh(Bn + "output") : nullptr;
   const float* b80 = candidate ? F(Bn + "outputBias") : nullptr;
   const bool use80 = candidate && opm_direct80::aligned(P, w80, b80, count, base, pair);
-  const bool separate = !direct && !use80;
+  if (use80) separate = false;
+#endif
   if (separate && base != pair) CK(cudaMemcpyAsync(pair, base, (size_t)T * T * C * 2, cudaMemcpyDeviceToDevice, STREAM));
 #else
   const bool separate = !direct;
@@ -230,6 +251,12 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
                          &zero, P, CUDA_R_16F, T * Hh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     if (direct) { opm90::run(P, Fh(Bn + "output"), pair + at * C, F(Bn + "outputBias"), count + at, bi, T, scale,
                              base == pair ? nullptr : const_cast<B16*>(base) + at * C); continue; }
+#if LF_TC5_EF2_OPM && defined(LF_EF2_MAIN_TU)
+    if (w5) {
+      CK(tc5ef2opm::launch(*w5, P, b5, count + at, base + at * C, pair + at * C, bi, T, scale, STREAM));
+      continue;
+    }
+#endif
 #if LF_EF2_OPM_DIRECT80 && defined(LF_EF2_MAIN_TU)
     if (use80) {
       opm_direct80::run(P, w80, b80, count + at, base + at * C, pair + at * C, bi, T, scale);
