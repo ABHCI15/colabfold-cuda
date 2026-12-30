@@ -29,6 +29,10 @@ def main():
         fast_div = excerpt(kernel, "  auto bDiv =", "\n  };")
         decoder = excerpt(kernel, "  auto itemAt =", "    } else if constexpr (SPLIT) {")
         decoder = decoder.removesuffix(" else if constexpr (SPLIT) {") + "\n    return false;\n  };"
+        # The production scalar fallback uses ordinary division for both the balanced
+        # launch permutation and the mapping of each item to its head and row group.
+        scalar = decoder.replace("auto itemAt =", "auto scalarAt =")
+        scalar = scalar.replace("#if LF_FL_FASTDIV", "#if 0").replace("#elif LF_FL_DIVFREE", "#elif 0")
         cc = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -40,7 +44,7 @@ def main():
         tmp = Path(directory)
         (tmp / "schedule_common.inc").write_text(declarations + "\n" + divisors + "\n")
         (tmp / "schedule_host.inc").write_text(host + "\n")
-        (tmp / "schedule_device.inc").write_text("\n".join((geometry, fast_div, decoder)) + "\n")
+        (tmp / "schedule_device.inc").write_text("\n".join((geometry, fast_div, decoder, scalar)) + "\n")
         binary = tmp / "pair_schedule"
         subprocess.run([*cc, *flags, "-std=c++17", "-O2", f"-I{tmp}",
                         str(HERE / "hopper8_pair_schedule_cases.cpp"), "-o", str(binary)], check=True, timeout=45)

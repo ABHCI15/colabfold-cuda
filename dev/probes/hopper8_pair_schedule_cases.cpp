@@ -37,6 +37,7 @@ void check(Params p, int sms) {
   const int G = launch.grid, heads = p.heads, rg4 = (p.rows + 3) / 4, qt1 = (p.n + 63) / 64;
   constexpr bool IS_P8 = true, SPARSE = true, GATED = false, dynOn = false;
   constexpr int PAIR8 = 2, V8T = 2, LAST = 32, dynItem = 0;
+  const int rowGroups = (p.rows + 7) / 8, itemsPerGroup = launch.items / (rowGroups * heads);
   std::vector<uint8_t> seen(p.rows * heads * qt1);
   std::vector<int> loads(G);
   const auto fail = [&](const char* why, int block, int k) {
@@ -51,9 +52,20 @@ void check(Params p, int sms) {
     for (int k = 0;; ++k) {
       int q0, row0, head;
       bool trip, pair;
-      if (!itemAt(k, q0, row0, head, trip, pair)) break;
+      int scalarQ, scalarRow, scalarHead;
+      bool scalarTrip, scalarPair;
+      const bool live = itemAt(k, q0, row0, head, trip, pair);
+      const bool scalarLive = scalarAt(k, scalarQ, scalarRow, scalarHead, scalarTrip, scalarPair);
+      if (live != scalarLive) fail("terminal iteration differs from scalar decoder", b, k);
+      if (!live) break;
+      if (std::tie(q0, row0, head, trip, pair) != std::tie(scalarQ, scalarRow, scalarHead, scalarTrip, scalarPair))
+        fail("per-block item order differs from scalar decoder", b, k);
       if (k > launch.items / G || head < 0 || head >= heads || row0 < 0 || row0 >= p.rows ||
           row0 % (pair ? 8 : 4) || q0 < 0 || q0 % BQ) fail("invalid item", b, k);
+      if (!bal.on) {
+        const int group = ROW_HEADS ? (row0 / 8) * heads + head : head * rowGroups + row0 / 8;
+        if (group != (b + k * G) / itemsPerGroup) fail("wrong row/head traversal order", b, k);
+      }
       const int qt = q0 / BQ, count = pair ? 2 : trip ? 3 : 4;
       const bool validPair = pair && !trip && qt == qt1 - 2;
       const bool validTriple = trip && !pair && qt == qt1 - 5;
