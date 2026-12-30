@@ -1118,8 +1118,10 @@ void runH16(bool pair16, const half* L, const half* R, half* lrBuf, const half* 
 // =================================================================================================
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
 #define OPM12_WIDE_DEV 1
+static __global__ void __launch_bounds__(32) opm12WideMx8ProbeK() {}
 #else
 #define OPM12_WIDE_DEV 0
+static __global__ void opm12WideMx8ProbeK() {}
 #endif
 
 #if OPM12_WIDE_DEV
@@ -1800,6 +1802,10 @@ bool readyWideMx8() {
   if (maj != 12 || (minr != 0 && minr != 1)) return false;
   if (!resolveWideTmaEncoder()) return false;
   const int targetBin = maj * 10 + minr;
+
+  cudaFuncAttributes ap{};
+  if (cudaFuncGetAttributes(&ap, opm12WideMx8ProbeK) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (ap.binaryVersion != targetBin || ap.ptxVersion < 120 || ap.maxThreadsPerBlock != 32) return false;
 
   static std::mutex attrMu;
   auto prepAux = [&](const void* fn) -> bool {

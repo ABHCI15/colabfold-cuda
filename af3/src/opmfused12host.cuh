@@ -73,16 +73,43 @@ inline bool isWideC(int C) {
   return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
 }
 
-inline const WOutMx8* packedWOutWideMx8(const half* wOut, int C) {
+struct WOutWideMx8 {
+  wide_ada_slab::HeldSlab slab{};
+  uint8_t* w8 = nullptr;
+  uint32_t* sfW = nullptr;
+};
+
+inline const WOutWideMx8* packedWOutWideMx8(const half* wOut, int C) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
-  static LF_TLS std::map<std::tuple<int, const half*, int>, WOutMx8> cache;
+  static LF_TLS std::map<std::tuple<int, const half*, int>, WOutWideMx8> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
+      int savedDev = -1;
+      const bool haveSaved = (cudaGetDevice(&savedDev) == cudaSuccess);
+      if (!haveSaved) (void)cudaGetLastError();
       for (auto& [k, v] : cache) {
-        if (v.w8) CK(cudaFreeAsync(v.w8, STREAM));
-        if (v.sfW) CK(cudaFreeAsync(v.sfW, STREAM));
+        if (!v.slab.ptr) continue;
+        const int d = std::get<0>(k);
+        if (haveSaved && d == savedDev) {
+          wide_ada_slab::freeHeldSlabOne(v.slab, false);
+        } else if (cudaSetDevice(d) == cudaSuccess) {
+          (void)cudaFree(v.slab.ptr);
+          if (v.slab.fromPool) {
+            MODEL_SLAB_HELD_BYTES = MODEL_SLAB_HELD_BYTES > v.slab.poolBytes ? MODEL_SLAB_HELD_BYTES - v.slab.poolBytes : 0;
+          }
+          v.slab = {};
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
+      if (haveSaved) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess || cur != savedDev) {
+          (void)cudaGetLastError();
+          (void)cudaSetDevice(savedDev);
+        }
       }
       cache.clear();
     });
@@ -93,9 +120,12 @@ inline const WOutMx8* packedWOutWideMx8(const half* wOut, int C) {
   if (it != cache.end()) return &it->second;
   if (capturingNow()) return nullptr;
   const int Cpad = (C + 127) & ~127;
-  WOutMx8 e;
-  e.w8 = poolAllocT<uint8_t>((size_t)Cpad * 1024u);
-  e.sfW = poolAllocT<uint32_t>((size_t)8u * (size_t)Cpad);
+  const size_t wBytes = (size_t)Cpad * 1024u;
+  const size_t sfBytes = (size_t)8u * (size_t)Cpad * sizeof(uint32_t);
+  WOutWideMx8 e;
+  if (!wide_ada_slab::allocHeldSlab(e.slab, wBytes + sfBytes) || !e.slab.ptr) return nullptr;
+  e.w8 = e.slab.ptr;
+  e.sfW = reinterpret_cast<uint32_t*>(e.slab.ptr + wBytes);
   packWOutWideMx8(wOut, e.w8, e.sfW, C, STREAM, fl90::pvOvfSlot());
   pdlMarkPack();
   return &(cache[key] = e);
@@ -126,6 +156,7 @@ inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half*
   if ((cc != 120 && cc != 121) || sharded(t) || O != 32 || !isWideC(C) || S <= OPM_SHALLOW || n < 1) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (!fp8Tensor() || !(MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2)) return false;
+  if (!(LF_OPM_FUSED_SM12 == 1 || lfmath::allowApprox())) return false;
   if (!L || !R || !norm || !pairBase(t)) return false;
   if ((((uintptr_t)L | (uintptr_t)R) & 15u) != 0) return false;
   if (((uintptr_t)pairBase(t) & (t.p16 ? 7u : 15u)) != 0) return false;
@@ -142,8 +173,6 @@ inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half*
   const size_t nRows = (size_t)nI * 512u + (size_t)nJ * 128u;
   const size_t lrBytes = nRows * (size_t)Sp;
   const size_t sfElems = (size_t)(Sp >> 7) * nRows;
-  const size_t needBytes = lrBytes + sfElems * sizeof(uint32_t);
-  if (!roomFor(needBytes, {"opm.lr12", "opm.sf12", "opm.Pt", "opm.Pp", "opm.X"})) return false;
 
   unsigned* ovf = nullptr;
   if (!ensureReadyWide(ovf)) return false;
@@ -151,7 +180,7 @@ inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half*
   float* keep = keep0 ? opm0::plane(t) : nullptr;
   if (keep && ((((uintptr_t)keep) & 15u) != 0 || (void*)keep == (void*)pairBase(t))) return false;
 
-  const WOutMx8* we = packedWOutWideMx8(wOut, C);
+  const WOutWideMx8* we = packedWOutWideMx8(wOut, C);
   if (!we || !we->w8 || !we->sfW) return false;
 
   releaseScratch({"opm.Pt", "opm.Pp", "opm.X"});
