@@ -29,25 +29,28 @@ using TmaEncodeFn = CUresult (*)(
     CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 
 static TmaEncodeFn resolveTmaEncoder() {
-  static TmaEncodeFn fn = nullptr;
-  static bool init = false;
-  if (!init) {
-    init = true;
+  static const TmaEncodeFn fn = []() -> TmaEncodeFn {
     void* sym = nullptr;
 #if CUDART_VERSION >= 12050
     cudaDriverEntryPointQueryResult st{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &st) == cudaSuccess &&
-        st == cudaDriverEntryPointSuccess && sym) {
-      fn = reinterpret_cast<TmaEncodeFn>(sym);
+    const cudaError_t e = cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &st);
+    if (e != cudaSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
     }
+    return (st == cudaDriverEntryPointSuccess && sym) ? reinterpret_cast<TmaEncodeFn>(sym) : nullptr;
 #elif CUDART_VERSION >= 12000
     cudaDriverEntryPointQueryResult st{};
-    if (cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &sym, cudaEnableDefault, &st) == cudaSuccess &&
-        st == cudaDriverEntryPointSuccess && sym) {
-      fn = reinterpret_cast<TmaEncodeFn>(sym);
+    const cudaError_t e = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &sym, cudaEnableDefault, &st);
+    if (e != cudaSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
     }
+    return (st == cudaDriverEntryPointSuccess && sym) ? reinterpret_cast<TmaEncodeFn>(sym) : nullptr;
+#else
+    return nullptr;
 #endif
-  }
+  }();
   return fn;
 }
 
