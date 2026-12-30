@@ -1542,6 +1542,37 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #618, on | Azuromalachite | RFD4P input | Build selection masks over runs of residues and reuse token lookups for the derived masks. |
 | colabfold-cpp #620, on | Azuromalachite | Input with templates | Scan the template CIF and its release date together when possible. Check repeated mapping indices using a flat table for small inputs. With #618 and #620, 15 checks passed and ten models on 25 inputs plus 25 command lines produced the same files. |
 | `LF_OB0_CONF16` 0, off | CODEX | Hopper, OpenBind-0 with `--fp8` | Run the confidence head in 16 bits. Keep the 8-bit trunk and denoiser and the same ranking formula. Check the phase again for each seed and each job. |
+| #1441 `LF_TC5_RFD4P_TRIOUT` 0, off | zhencao2006 | RFD4P on B200 | Fuse triangle output with a tcgen05 matrix multiply. |
+| #1535, #1539, #1541, #1545, on | NAEV95, Azuromalachite, integration by CODEX | Training crops | Check chain quotas, ligand coordinates and grid indices. Bound the Boltz-2 neighborhood and Protenix token scans, including truncated coordinate arrays. |
+| #1542, #1544, #1546, on | NAEV95, Azuromalachite, integration by CODEX | Training losses | Check AF2 loss dimensions and logits. Keep invalid frames, masked infinities and overflowing distances out of Protenix loss bins and gradients. |
+| #1550, #1551 (591a9c13 only), #1588, on | g-rexceltech, NAEV95 | Validation tools | Reject incomplete gate, score, bond and batch parity inputs. Check the constexpr and affinity crop comparisons and the FoldBench top count. Keep the existing pooling policy. |
+| #1557, on | CubeJerry | OFold | Enable `--profile` and `--profile-trace` in the regular build. |
+| #1558, #1559, #1560, on | Azuromalachite | BioEmu2 and OFold export, Boltz-2 training maps | Stage related files together and restore backups if replacement fails. Check converted array ranges and preserve OFold scalar shapes. |
+| #1561, #1581, #1589, on | daylight-00, NAEV95 | Incremental builds | Track includes after a byte order mark and resolve symlinks before parent directories. Include the `llvm.used` tail in the kernel cache key. |
+| #1562 `LF_SPARSE_GRID80_D64` 0, off | CubeJerry, permission check by CODEX | Chai-1 on Ampere | Choose how many key blocks to keep for 64-channel heads. Requires `--approx=2 --spatt`. |
+| #1563, off with RF3 INT8 | CubeJerry | RF3 on Ampere | When built for RF3 INT8, use 16-bit steps at low noise by default with a 0.1 Å threshold. An explicit level still takes precedence. |
+| #1564, #1565, #1566, #1568, #1580, on | NAEV95 | Training | Check Boltz-2 contact draws, RF3 symmetry alignment and masks, OF3 permutations and recipe dimensions. Guard extreme coordinate scales and invalid sample counts. |
+| #1569 `LF_RFD4P_TRIIN8_SM89` 0, off | rdk | RFD4P on Ada | Try INT8 matrix multiplication for the triangle input projection. |
+| #1572, on | rdk | AF2 and ESMFold2 | Keep the Ada padding change local to AF3. Charge the same padded length in AF2 room checks as in its 16-bit triangle kernels. |
+| #1573, on | rdk | ESMFold2 transition weights | Distinguish nonfinite weights from a transient packing failure so a later attempt can retry. |
+| #1574 `LF_WIDEGEMM80_PERM` 0, off | rdk | Wide pair tracks on Ampere | Permute output lanes to avoid staging through shared memory. |
+| #1575 `LF_TC5_EF2_MSA_TRANS` 0, off | zhencao2006 | ESMFold2 on B200 | Fuse the BF16 MSA transition using two cooperating thread blocks. |
+| #1576 `LF_PREG_ANCHOR` 0, off | rdk | AF3 denoiser | Correct stride-four buckets and invalidate stale plans. Check the precision, window count and kernel attributes before dispatch. |
+| #1577, #1590 `LF_OFOLD_DENSE_MX8`, `LF_OFOLD_MOE120_MX8` both 0, off | rdk, fallback by CODEX | OFold on SM120 | Extend #1533 to dense projections, triangle multiplication and routed experts. Reuse the existing expert fallback when scratch is short. |
+| #1578 `LF_GOUT_TRANS8H_HEADS_ADA` 0, off | rdk | AF3 on Ada | Fold head normalization into the transition kernel for 16 heads. |
+| #1579, #1586, on | kierandidi | AF3 constraints and force guidance | Discard a partial constraint upload on failure. Check chain indices and steric grid dimensions before use. |
+| #1582, #1583, off with the Ada options | rdk | AF3 on Ada | Require approximation permission for `LF_GRIDOUT80_I8_SM89`. Skip the extra 256-channel transition workspace when the other INT8 kernel has taken that layer. |
+| #1587 `LF_EF2_MMA8H_SM89` 0, off | rdk | ESMFold2 on Ada | Try FP16 accumulation and check the attributes of the actual 256-channel triangle input kernel. |
+| #1591 `LF_TRILSE16` 0, off | ChocoParrot, integration by CODEX | Triangle attention on Volta | Use four warps to select key boxes without sorting. Require `--approx=2 --spatt` and combine invalid-row reports across warps. |
+| colabfold-cpp #442, on | CubeJerry | Structure input and BioEmu2 | Validate PDB and CIF fields, check steering table bounds and handle empty centering masks. |
+| colabfold-cpp #595, on | Azuromalachite, parity check by CODEX | Distance bounds | Use flat lookup tables, a three-hop breadth-first search and compact ring lists. Compare the full bounds against the previous implementation. |
+| colabfold-cpp #607, #610, #615, #622, on | NAEV95, Azuromalachite | RFD4P input | Check flanking indices and sequence lengths. Handle nested YAML lists, quoted values, out-of-range integers, empty random keys and zero-bit draws. |
+| colabfold-cpp #608, #611, #612, on | NAEV95, Azuromalachite, integration by CODEX | Relaxation, Boltz-2 affinity and Helico | Clamp extreme hydrogen bond grid indices, remap cropped affinity indices and check contact coordinates and residue lookups. |
+| colabfold-cpp #613, #614, on | Azuromalachite, integration by CODEX | RF3 and RFD4P links | Check residue and bond references and bound arithmetic on extreme charges and degrees. Retain the existing valence limits. |
+| colabfold-cpp #617, #623, #624, #626, #627, #630, on | kierandidi, Azuromalachite, NAEV95 | Chemical input | Validate atom, neighbor and bond tables. Count swaps using the current bond in canonical ranking and pin the existing Boltz-2 uncharging rule. |
+| colabfold-cpp #619, on | g-rexceltech | Input checks | Require complete dialect, numbering and bond comparisons before reporting a pass. |
+| colabfold-cpp #621, #625, #629, on | kierandidi, Azuromalachite | Alignments and AF3 export | Handle chain copies and nucleic alignment boundaries. Check column counts, profile ranges and alignment caps. |
+| colabfold-cpp #628, #632, #633, on | NAEV95 | JSON, AF2 weights and OFold inputs | Guard truncated JSON, correct higher-rank slice offsets and validate fused shapes. Normalize OFold component keys and order frames consistently with missing distances. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
