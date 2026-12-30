@@ -378,11 +378,14 @@ inline bool ready32(int bytes) {
   if (capturingNow() || !fitsSmem(bytes)) return false;
   cudaFuncAttributes pa{}, ka{};
   if (cudaFuncGetAttributes(&pa, (const void*)fl80v2Sm80PlusProbeK) != cudaSuccess ||
-      cudaFuncGetAttributes(&ka, (const void*)flashGrid80_64x2K<OT>) != cudaSuccess ||
-      pa.maxThreadsPerBlock != 32 ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid80_64x2K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
       pa.ptxVersion < 80 || pa.binaryVersion < 80 ||
       ka.ptxVersion < 80 || ka.binaryVersion < 80) {
-    (void)cudaGetLastError();
     state = -1;
     return false;
   }

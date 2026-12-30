@@ -2658,11 +2658,14 @@ inline bool fg2r64Ready(int bytes) {
   if (capturingNow() || !fitsSmem(bytes)) return false;
   cudaFuncAttributes pa{}, ka{};
   if (cudaFuncGetAttributes(&pa, (const void*)fg2r64Sm80PlusProbeK) != cudaSuccess ||
-      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K<OT>) != cudaSuccess ||
-      pa.maxThreadsPerBlock != 32 ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
       pa.ptxVersion < 80 || pa.binaryVersion < 80 ||
       ka.ptxVersion < 80 || ka.binaryVersion < 80) {
-    (void)cudaGetLastError();
     state = -1;
     return false;
   }
@@ -3070,11 +3073,14 @@ inline bool fg2r64_40kReady(int bytes) {
   if (capturingNow() || !fitsSmem(bytes)) return false;
   cudaFuncAttributes pa{}, ka{};
   if (cudaFuncGetAttributes(&pa, (const void*)fg2r64_40kSm80ProbeK) != cudaSuccess ||
-      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess ||
-      pa.maxThreadsPerBlock != 32 ||
+      cudaFuncGetAttributes(&ka, (const void*)flashGrid2R64K_40k<OT>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state = -1;
+    return false;
+  }
+  if (pa.maxThreadsPerBlock != 32 ||
       pa.ptxVersion != 80 || pa.binaryVersion != 80 ||
       ka.ptxVersion != 80 || ka.binaryVersion != 80) {
-    (void)cudaGetLastError();
     state = -1;
     return false;
   }
