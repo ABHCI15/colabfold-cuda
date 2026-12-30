@@ -4436,8 +4436,9 @@ inline bool projectColumn90(const std::string& block, const goutw90::Params& gp,
 #endif
 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-// Keep bias summaries only across consecutive WIDE chunks in this grid. Shared
-// slots may be overwritten by an unrelated scratch request between chunks.
+// Each row loop owns its bias summaries. Its first WIDE launch initializes them,
+// which also records the initialization in a captured graph. Shared slots may
+// be overwritten by an unrelated scratch request between chunks.
 struct GridWideBias {
   sparsegrid80::WideBiasReuse reuse;
   size_t nextRow = 0;
@@ -4477,9 +4478,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_FL64_SEER
   seer::metaDevD64().biasReady = false;
 #endif
-#endif
-#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
-  GridWideBias gridWideBias;
 #endif
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
@@ -4790,6 +4788,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           ? std::max(chunkPairs * (size_t)Wd,
                      std::min(chunkPairs, (size_t)(MIN_BLOCKS - 1) * 128) * (size_t)(2 * Wd))
           : chunkPairs * (size_t)(2 * Wd);
+#endif
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+      GridWideBias gridWideBias;
 #endif
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
@@ -5867,6 +5868,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const size_t body = left - lastRows;                      // (a multiple of 16; the first chunk is the largest)
     return std::min(evenR, body - 64 * ((body + evenR - 1) / evenR - 1));
   };
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+  GridWideBias gridWideBias;
+#endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
     rows = chunkRows((size_t)ghi - r0);
     const size_t prs = rows * n;
