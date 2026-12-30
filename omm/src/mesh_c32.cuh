@@ -13,7 +13,11 @@ namespace omm {
 // Each band b owns global z in [z0, z0 + hb), z0 = b * Hn, hb = min(Hn, n - z0), RS = Hn | 1.
 // Zero halo carry copy, zero seam double-flush (every cell gets 1 global atomicAdd),
 // both-sides periodic wrap covers drifted atoms (mz < 0 and mz >= n).
+#if LF_OMM_SPREAD_CG1
+template <int P, bool CG1 = false>
+#else
 template <int P>
+#endif
 __global__ void __launch_bounds__(256)
 spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
            const int* colPadStart, const int* colPadEnd,
@@ -27,6 +31,34 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
 
     const int n = MC.n[2], ngy = (ncy + cg - 1) / cg;
     const int gx = blockIdx.x / ngy, gy = blockIdx.x % ngy;
+#if LF_OMM_SPREAD_CG1
+    int cs[CG1 ? 1 : 16], ce[CG1 ? 1 : 16], nc = 0, total = 0;
+    if constexpr (CG1) {
+        const int c = gx * ncy + gy;
+        cs[0] = colPadStart[c]; ce[0] = colPadEnd[c];
+        total = ce[0] - cs[0]; nc = 1;
+    } else {
+        const int cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
+        for (int cx = gx * cg; cx < cx1; cx++)
+            for (int cy = gy * cg; cy < cy1; cy++) {
+                const int c = cx * ncy + cy;
+                cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c];
+                total += ce[nc] - cs[nc]; nc++;
+            }
+    }
+    auto slotAt = [&](int f) {
+        if constexpr (CG1) {
+            return cs[0] + f;
+        } else {
+            for (int k = 0; k < nc; k++) {
+                const int m = ce[k] - cs[k];
+                if (f < m) return cs[k] + f;
+                f -= m;
+            }
+            return -1;
+        }
+    };
+#else
     const int cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
     int cs[16], ce[16], nc = 0, total = 0;
     for (int cx = gx * cg; cx < cx1; cx++)
@@ -43,6 +75,7 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
         }
         return -1;
     };
+#endif
     const int nCh = (total + SPCH - 1) / SPCH;
     const bool useMask = (nCh <= 64 && Hn >= 1 && nbz <= 32);
     if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }

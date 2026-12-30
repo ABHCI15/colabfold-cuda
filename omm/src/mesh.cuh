@@ -9,6 +9,12 @@
 #ifndef LF_OMM_MESH_C32
 #define LF_OMM_MESH_C32 0
 #endif
+#ifndef LF_OMM_SPREAD_CG1
+#define LF_OMM_SPREAD_CG1 0
+#endif
+#if LF_OMM_SPREAD_CG1 < 0 || LF_OMM_SPREAD_CG1 > 1
+#error "LF_OMM_SPREAD_CG1 must be 0 or 1"
+#endif
 #pragma once
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -133,7 +139,11 @@ __device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m
 constexpr int SPCH = 96;    // (128: 9.2 KB of staging, and three blocks an SM on STMV - four at 96, the spread 324 -> 288 us;
                             // 64-80 slower, 104-112 the same)
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
+#if LF_OMM_SPREAD_CG1
+template <int P, bool CG1 = false>
+#else
 template <int P>
+#endif
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
                                                   const float4* spos, const int* slotAtom, float* grid, int* overflow, const float* wt, int* spill) {
     // (wt: each slot's weight in place of its charge - LJPME's dispersion mesh spreads c = 2 sqrt(eps) sigma^3)
@@ -142,12 +152,33 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     __shared__ float sw[SPCH][3 * P]; __shared__ int sm[SPCH][3];
     __shared__ int lo[2], hi[2], cnt;
     const int n = MC.n[2], ngy = (ncy + cg - 1) / cg, gx = blockIdx.x / ngy, gy = blockIdx.x % ngy;
+#if LF_OMM_SPREAD_CG1
+    // When CG1 is true (SPREAD_CG == 1), skip the 128 B local cs[16]/ce[16] arrays.
+    int cs[CG1 ? 1 : 16], ce[CG1 ? 1 : 16], nc = 0, total = 0;
+    if constexpr (CG1) {
+        const int c = gx * ncy + gy;
+        cs[0] = colPadStart[c]; ce[0] = colPadEnd[c]; total = ce[0] - cs[0]; nc = 1;
+    } else {
+        const int cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
+        for (int cx = gx * cg; cx < cx1; cx++)
+            for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncy + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
+    }
+    auto slotAt = [&](int f) {
+        if constexpr (CG1) {
+            return cs[0] + f;
+        } else {
+            for (int k = 0; k < nc; k++) { const int m = ce[k] - cs[k]; if (f < m) return cs[k] + f; f -= m; }
+            return -1;
+        }
+    };
+#else
     const int cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
     // the group's slots, column by column (at most 4 x 4 columns)
     int cs[16], ce[16], nc = 0, total = 0;
     for (int cx = gx * cg; cx < cx1; cx++)
         for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncy + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
     auto slotAt = [&](int f) { for (int k = 0; k < nc; k++) { const int m = ce[k] - cs[k]; if (f < m) return cs[k] + f; f -= m; } return -1; };
+#endif
     if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }
     __syncthreads();
     // the tile's corner and extent from the atoms' window starts (they drift from their columns between re-sorts)
