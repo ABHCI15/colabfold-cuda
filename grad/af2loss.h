@@ -1003,7 +1003,7 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
 template <bool Overwrite>
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
   if (K <= 0) return 0.0;
-  if (label < 0 || label >= K) {
+  if (!logits || label < 0 || label >= K) {
     if constexpr (Overwrite) {
       if (g) std::fill_n(g, K, 0.0);
     }
@@ -1293,7 +1293,7 @@ inline double fape(int nF, const double* F, const double* Ft, const double* fm, 
     }
     part[(size_t)w] = s;
   });
-  if (dX && W > 0) {
+  if (dX && W > 0 && nP > 0) {
     for (size_t q = 0; q < (size_t)nP * 3; ++q) dX[q] += 0.0;
     for (int w = 0; w < W; ++w) {
       const double* wx = dXp.data() + (size_t)w * M * 3;
@@ -1771,8 +1771,8 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
 // lddt.lddt, per residue, on CA
 inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
   const int L = T.L;
-  std::vector<double> out(L);
-  if (L <= 0) return out;
+  if (L <= 0) return {};
+  std::vector<double> out((size_t)L);
   std::vector<double> pCa((size_t)L * 3), tCa((size_t)L * 3), mCa((size_t)L);
   bool gridOk = (L >= 48);
   bool binaryMask = true;
