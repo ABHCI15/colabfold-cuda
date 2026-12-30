@@ -4308,6 +4308,13 @@ struct GridJoinState {
 };
 inline LF_TLS GridJoinState GRID_JOIN;
 
+#ifndef LF_GRID90_STREAM_WHOLE_MODELS
+#define LF_GRID90_STREAM_WHOLE_MODELS 0   // Hopper --fp8 --approx=2 only. 1 Mol-1, 2 OpenDDE.
+#endif
+#if LF_GRID90_STREAM_WHOLE_MODELS
+inline LF_TLS bool GRID90_STREAM_WHOLE_MODEL = false;
+#endif
+
 inline int gridBiasStride(int n) {
   static const int env = 0;
   static const bool hop = hopperKernels();
@@ -6053,9 +6060,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #ifndef LF_GRID_WHOLE
 #define LF_GRID_WHOLE 1
 #endif
-#ifndef LF_GRID90_STREAM_WHOLE
-#define LF_GRID90_STREAM_WHOLE 0
-#endif
   constexpr bool gridWhole = LF_GRID_WHOLE;
   if (gridWhole && gFused && PAIR16 && !outBias && MASK_ALL_ONES && !shortPair(pairs, C) && perRow * n <= cardBytes() / 5) maxR = n;
   // (the INT8 form holds no normed copy: the whole pair a chunk where it fits, so the column direction keeps its direct output)
@@ -6071,6 +6075,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const bool g16StreamWhole = LF_GRIDIN16_STREAM_WHOLE && g16Fused && streamNorm && !GRID_JOIN.want && !capturingNow() &&
                               perRow * (size_t)n <= cardBytes() / 4;
   const bool anyStreamWhole = g80StreamWhole || g16StreamWhole;
+#if LF_GRID90_STREAM_WHOLE_MODELS
+  // One gate for both the row budget and the release. The whole pass can change output bytes.
+  const bool g90Whole = GRID90_STREAM_WHOLE_MODEL && fp8TriHopper() && approxAllowed(2) &&
+                        gFused && PAIR16 && !outBias && MASK_ALL_ONES;
+#endif
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;
 #if LF_GRIDIN16_TC5
@@ -6102,11 +6111,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         R = n;
     }
 #endif
-#if LF_GRID90_STREAM_WHOLE
+#if LF_GRID90_STREAM_WHOLE_MODELS
     // Hopper gFused (gw90/g256) never allocates grid.norm, grid.rawbias, or grid.act;
     // its whole-pass scratch is grid.qkvg (4*Wd) + grid.gathered/g8 (<=Wd).
     // Keep the original row budget for chunks; only lift to the whole pass when all n rows fit.
-    if (R < (size_t)n && gFused && PAIR16 && !outBias && MASK_ALL_ONES) {
+    if (R < (size_t)n && g90Whole) {
       const size_t g90PerRow = (size_t)n * (5 * Wd * sizeof(T));
       const bool g90StreamOk = streamNorm && !GRID_JOIN.want && !capturingNow() &&
                                g90PerRow * (size_t)n <= cardBytes() / 4;
@@ -6819,8 +6828,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if (outBias) launchAddBiasK(o, outBias, prs, C);
     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
   }
-#if LF_GRID90_STREAM_WHOLE
-  const bool g90StreamRelease = gFused && PAIR16 && !outBias && MASK_ALL_ONES && streamNorm && !GRID_JOIN.want;
+#if LF_GRID90_STREAM_WHOLE_MODELS
+  const bool g90StreamRelease = g90Whole && streamNorm && !GRID_JOIN.want;
   if ((anyStreamWhole || g90StreamRelease) && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
 #if LF_PAIR_ROW90
