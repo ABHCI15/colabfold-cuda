@@ -14,9 +14,10 @@ messages to stderr.
 
 The fixture checks numerical error and fingerprints verified output and
 selection. The driver requires matching GPU metadata and selection across
-runs, plus repeatable output fingerprints per build. --exact-output also
-matches the two builds' output fingerprints. For each pair the speedup
-is median(baseline milliseconds) / median(candidate milliseconds).
+runs of the same case, including repeated --case arguments, plus repeatable
+output fingerprints per build. --exact-output also matches the two builds'
+output fingerprints. For each pair the speedup is median(baseline
+milliseconds) / median(candidate milliseconds).
 
 Keep each executable and its runtime dependencies unchanged for the run.
 The driver checks executable file metadata at launch boundaries to catch
@@ -166,6 +167,7 @@ def main():
         parser.error("use an even pair count >= 2, reps in 1..1000 and a positive timeout")
     baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
     device = None
+    case_fingerprints = {}
     try:
         baseline_identity, baseline_stamp = binary_identity(baseline)
         candidate_identity, candidate_stamp = binary_identity(candidate)
@@ -181,10 +183,15 @@ def main():
             print(f"Measuring {case}", file=sys.stderr, flush=True)
             result = compare_case(baseline, candidate, case, args.pairs, args.reps, args.timeout,
                                   args.exact_output, stamps=stamps)
-            current_device = tuple(result["pairs"][0]["baseline"][field] for field in DEVICE_FIELDS)
+            first_pair = result["pairs"][0]
+            current_device = tuple(first_pair["baseline"][field] for field in DEVICE_FIELDS)
             if device is not None and device != current_device:
                 raise ValueError(f"{case}: GPU or CUDA version changed across cases")
             device = current_device
+            fingerprints = (first_pair["baseline"]["selection"],
+                            first_pair["baseline"]["output"], first_pair["candidate"]["output"])
+            if case_fingerprints.setdefault(case, fingerprints) != fingerprints:
+                raise ValueError(f"{case}: selection or output fingerprints changed across repeated cases")
             artifact["cases"].append(result)
         require_unchanged(baseline, baseline_stamp)
         require_unchanged(candidate, candidate_stamp)
