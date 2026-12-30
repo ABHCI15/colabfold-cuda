@@ -2,7 +2,7 @@
 
 **warp-hopper** is WARP’s experimental branch for OpenBind-0 and related models on NVIDIA Hopper GPUs.
 See the [challenge and current results](https://github.com/sokrypton/colabfold-agents), the [build guide](dev/opus/build/README.md)
-and the [commit log](dev/opus/COMMITS.md). For the general release, use [main](https://github.com/sokrypton/colabfold-cuda/tree/main).
+[attention flags](af3/README.md#warp-attention-settings) and the [commit log](dev/opus/COMMITS.md). For the general release, use [main](https://github.com/sokrypton/colabfold-cuda/tree/main).
 
 Protein structure prediction on an NVIDIA GPU: AlphaFold 2, AlphaFold 3 and the models built on it, ESMFold2
 and BioEmu2, as native CUDA programs. Each model is one command at the top of the checkout (`./cf-af3`, `./cf-af2`,
