@@ -713,6 +713,136 @@ ef2TransitionUp2K(const float* __restrict__ x, const float* __restrict__ lnScale
 #define LF_EF2_TF8_H16 0
 #endif
 #endif
+// GPU-side absmax and FP8 weight quantization/packing for transition256 (mid && fp8Tensor()):
+// eliminates per-block synchronous D2H/CPU/H2D weight quantization stalls while remaining bit-exact.
+// Requires blockDim.x to be a positive multiple of 32 (up to 1024).
+__global__ void ef2AbsMaxF32K(const float* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+  float mx = 0.f;
+  const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0)) {
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const size_t n4 = n >> 2;
+    for (size_t i = tid0; i < n4; i += stride) {
+      float4 v = __ldg(x4 + i);
+      if (!isnan(v.x)) mx = fmaxf(mx, fabsf(v.x));
+      if (!isnan(v.y)) mx = fmaxf(mx, fabsf(v.y));
+      if (!isnan(v.z)) mx = fmaxf(mx, fabsf(v.z));
+      if (!isnan(v.w)) mx = fmaxf(mx, fabsf(v.w));
+    }
+  } else {
+    for (size_t i = tid0; i < n; i += stride) {
+      float v = __ldg(x + i);
+      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+    }
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[32];
+  if (lane == 0) sm[warp] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? sm[lane] : 0.f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+  }
+}
+
+// Requires blockDim.x to be a positive multiple of 32 (up to 1024).
+__global__ void ef2AbsMaxHalfK(const half* __restrict__ x, size_t n, unsigned* __restrict__ out) {
+  float mx = 0.f;
+  const size_t tid0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  if ((n & 7) == 0 && (((uintptr_t)x & 15) == 0)) {
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    const size_t n8 = n >> 3;
+    for (size_t i = tid0; i < n8; i += stride) {
+      uint4 u = __ldg(x8 + i);
+      unsigned w[4] = {u.x, u.y, u.z, u.w};
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[k]));
+        if (!isnan(f.x)) mx = fmaxf(mx, fabsf(f.x));
+        if (!isnan(f.y)) mx = fmaxf(mx, fabsf(f.y));
+      }
+    }
+  } else {
+    for (size_t i = tid0; i < n; i += stride) {
+      float v = __half2float(__ldg(x + i));
+      if (!isnan(v)) mx = fmaxf(mx, fabsf(v));
+    }
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nWarps = blockDim.x >> 5;
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[32];
+  if (lane == 0) sm[warp] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    float v = lane < nWarps ? sm[lane] : 0.f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0 && v > 0.f) atomicMax(out, __float_as_uint(v));
+  }
+}
+
+// Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize: w2[I][C] (f32) -> t[C][I] (e4m3).
+// Requires blockDim == dim3(32, 8).
+__global__ void __launch_bounds__(256)
+ef2QuantTransposeF32ToF8K(const float* __restrict__ w2, __nv_fp8_e4m3* __restrict__ t,
+                          int I, int C, float sc) {
+  __shared__ unsigned char tile[32][33];
+  const int c0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int cIn = c0 + tx;
+  #pragma unroll
+  for (int dy = ty; dy < 32; dy += 8) {
+    const int i = i0 + dy;
+    unsigned char b = 0;
+    if (i < I && cIn < C) b = __nv_fp8_e4m3(__ldg(w2 + (size_t)i * C + cIn) * sc).__x;
+    tile[dy][tx] = b;
+  }
+  __syncthreads();
+  const int iOut = i0 + tx;
+  #pragma unroll
+  for (int dy = ty; dy < 32; dy += 8) {
+    const int c = c0 + dy;
+    if (c < C && iOut < I) t[(size_t)c * I + iOut].__x = tile[tx][dy];
+  }
+}
+
+// Coalesced 32x32 SMEM transpose + FP8 e4m3 quantize for tf8::transitionUpF8K:
+// w1h[C][2*I] (f16) -> q[I/NC][2][NC][C] (e4m3), matching the exact chunk layout (NC == 32).
+// Requires blockDim == dim3(32, 8) and I % tf8::NC == 0.
+__global__ void __launch_bounds__(256)
+ef2QuantPackW1ToF8K(const half* __restrict__ w1h, __nv_fp8_e4m3* __restrict__ q,
+                    int C, int I, float sc) {
+  static_assert(tf8::NC == 32, "ef2QuantPackW1ToF8K tiles by NC == 32");
+  __shared__ unsigned char tile[32][33];
+  const int jh = blockIdx.x, j = jh >> 1, h = jh & 1;
+  const int k0 = blockIdx.y * 32;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const size_t colBase = (size_t)h * I + (size_t)j * tf8::NC + tx;
+  #pragma unroll
+  for (int dk = ty; dk < 32; dk += 8) {
+    const int k = k0 + dk;
+    unsigned char b = 0;
+    if (k < C) b = __nv_fp8_e4m3(__half2float(__ldg(w1h + (size_t)k * 2 * I + colBase)) * sc).__x;
+    tile[dk][tx] = b;
+  }
+  __syncthreads();
+  const int kOut = k0 + tx;
+  if (kOut < C) {
+    const size_t dstBase = (size_t)jh * tf8::NC * C + kOut;
+    #pragma unroll
+    for (int dn = ty; dn < 32; dn += 8) {
+      q[dstBase + (size_t)dn * C].__x = tile[tx][dn];
+    }
+  }
+}
+
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 64 x 64 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
@@ -799,52 +929,62 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       const bool useTF8 = tf8::BUILT && C == tf8::C && I % tf8::NC == 0;
       const half* w1t = useTF8 ? nullptr : tiledW1();
       struct W8 { const F8* w; float alpha; };
-      static std::map<std::string, W8> w8Cache;
-      static const bool w8Hook = (FORGET_HOOKS.push_back([] { w8Cache.clear(); }), true);
-      (void)w8Hook;
+      static LF_TLS std::map<std::string, W8> w8Cache;
+      static LF_TLS bool w8Hooked = false;
+      if (!w8Hooked) { FORGET_HOOKS.push_back([] { w8Cache.clear(); }); w8Hooked = true; }
+      struct W1q { const F8* w; float invS; };
+      static LF_TLS std::map<std::string, W1q> w1qCache;
+      static LF_TLS bool w1qHooked = false;
+      if (!w1qHooked) { FORGET_HOOKS.push_back([] { w1qCache.clear(); }); w1qHooked = true; }
       auto wit = w8Cache.find(Tn);
-      if (wit == w8Cache.end()) {
-        std::vector<float> w2((size_t)I * C);
-        CK(cudaMemcpy(w2.data(), F(Tn + "transition2"), w2.size() * 4, cudaMemcpyDeviceToHost));   // [I][C]
-        float amax = 0.f; for (float v : w2) amax = std::max(amax, std::fabs(v));
-        const float sc = amax > 0.f ? 448.f / amax : 1.f;
-        std::vector<F8> t((size_t)C * I);
-        for (int i = 0; i < I; ++i) for (int c = 0; c < C; ++c) t[(size_t)c * I + i] = F8(w2[(size_t)i * C + c] * sc);
-        F8* d = wpool<F8>(t.size());
-        CK(cudaMemcpy(d, t.data(), t.size(), cudaMemcpyHostToDevice));
-        wit = w8Cache.emplace(Tn, W8{d, 1.f / sc}).first;
+      auto qit = useTF8 ? w1qCache.find(Tn) : w1qCache.end();
+      const bool needW8 = (wit == w8Cache.end());
+      const bool needW1q = useTF8 && (qit == w1qCache.end());
+      if (needW8 || needW1q) {
+        const float* w2Dev = needW8 ? F(Tn + "transition2") : nullptr;
+        const half* w1hDev = needW1q ? Fh(Tn + "transition1") : nullptr;
+        unsigned* dAmax = scratch<unsigned>("ftr.wamax", 2);
+        CK(cudaMemsetAsync(dAmax, 0, 2 * sizeof(unsigned), STREAM));
+        if (needW8 && I > 0 && C > 0) {
+          const size_t n2 = (size_t)I * C;
+          const size_t nt = ((n2 & 3) == 0 && (((uintptr_t)w2Dev & 15) == 0)) ? (n2 >> 2) : n2;
+          ef2AbsMaxF32K<<<std::max(1u, std::min<unsigned>(blocks(nt), 1024u)), 256, 0, STREAM>>>(w2Dev, n2, dAmax);
+        }
+        if (needW1q && I > 0 && C > 0) {
+          const size_t n1 = (size_t)C * 2 * I;
+          const size_t nt = ((n1 & 7) == 0 && (((uintptr_t)w1hDev & 15) == 0)) ? (n1 >> 3) : n1;
+          ef2AbsMaxHalfK<<<std::max(1u, std::min<unsigned>(blocks(nt), 1024u)), 256, 0, STREAM>>>(w1hDev, n1, dAmax + 1);
+        }
+        unsigned hBits[2] = {0, 0};
+        CK(cudaMemcpyAsync(hBits, dAmax, 2 * sizeof(unsigned), cudaMemcpyDeviceToHost, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        if (needW8) {
+          float amax = 0.f; memcpy(&amax, &hBits[0], 4);
+          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          F8* d = wpool<F8>((size_t)C * I);
+          if (I > 0 && C > 0) {
+            ef2QuantTransposeF32ToF8K<<<dim3((unsigned)((C + 31) / 32), (unsigned)((I + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
+                w2Dev, d, I, C, sc);
+          }
+          wit = w8Cache.emplace(Tn, W8{d, 1.f / sc}).first;
+        }
+        if (needW1q) {
+          float amax = 0.f; memcpy(&amax, &hBits[1], 4);
+          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          F8* d = wpool<F8>((size_t)C * 2 * I);
+          if (I > 0 && C > 0) {
+            ef2QuantPackW1ToF8K<<<dim3((unsigned)((I / tf8::NC) * 2), (unsigned)((C + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
+                w1hDev, d, C, I, sc);
+          }
+          qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
+        }
       }
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
       F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
       static bool attrF = false;
       if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
-      // ...and the widening itself on the FP8 tensor cores (transf8.cuh: e4m3 LN'd rows and W1, m16n8k32), W1 held e4m3 at a
-      // per-tensor scale in the kernel's chunk layout; transitionUpK's f16 widening where that kernel's shape does not apply
-      struct W1q { const F8* w; float invS; };
-      static std::map<std::string, W1q> w1qCache;
-      static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
-      (void)w1qHook;
-      W1q w1q{nullptr, 1.f};
-      if (useTF8) {
-        auto qit = w1qCache.find(Tn);
-        if (qit == w1qCache.end()) {
-          std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
-          CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
-          float amax = 0.f; for (half v : w1h) amax = std::max(amax, std::fabs(__half2float(v)));
-          const float sc = amax > 0.f ? 448.f / amax : 1.f;
-          std::vector<F8> q((size_t)C * 2 * I);
-          for (int j = 0; j < I / tf8::NC; ++j)
-            for (int h = 0; h < 2; ++h)
-              for (int n = 0; n < tf8::NC; ++n)
-                for (int k = 0; k < C; ++k)
-                  q[(((size_t)j * 2 + h) * tf8::NC + n) * C + k] = F8(__half2float(w1h[(size_t)k * 2 * I + h * I + j * tf8::NC + n]) * sc);
-          F8* d = wpool<F8>(q.size());
-          CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
-          qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
-        }
-        w1q = qit->second;
-      }
+      W1q w1q = useTF8 ? qit->second : W1q{nullptr, 1.f};
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
