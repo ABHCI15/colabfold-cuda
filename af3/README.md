@@ -241,7 +241,7 @@ than fetched. Folds are byte-identical either way.
 | `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without frames; `--save-distogram` still writes its file; a served job may carry it) |
 | `--load-pair-embedding=<npy>`, `--load-single-embedding=<npy>` | | fold from given trunk embeddings, as `--save-embeddings` writes them, in place of running the trunk: float32, tokens x tokens x pair width and tokens x single width, both together. One input and one GPU, not with `--embeddings-only` or `--affinity`; a served job may carry them. The pair is kept in FP32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, H100, Blackwell), skip the FP8 matrix products, an approximation, and fold in 16-bit. Elsewhere it changes nothing |
-| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `opendde`, `opendde_v2`, `protenix1` or `helixfold3` |
+| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `ofold`, `opendde`, `opendde_v2`, `protenix1` or `helixfold3` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--accept-model-terms=alphafold3` | | accept DeepMind's terms without the prompt |
@@ -271,8 +271,8 @@ the total launch count was correct.
 - `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C);
   `./cf-af3 --server=<dir> --job=... --out=...` folds 6MRR on it in about 0.2 s a command.
 - A batch line or a served job may set `--confidence`, `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--sigma-max`,
-  `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`, `--save-*`, `--chai-second-order`, `--motif`
-  and `--frames`. The outputs are byte-identical to folding each input alone.
+  `--defaults`, `--af3-defaults`, `--native-sampler`, `--msa-draw`, `--recycle-tolerance`, `--save-*`, `--pair-precision=fp32`,
+  `--chai-second-order`, `--motif` and `--frames`. The outputs are byte-identical to folding each input alone.
 - One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
   size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near
   the card's limit may be refused though it folds alone.

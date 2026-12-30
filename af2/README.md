@@ -157,7 +157,7 @@ Advanced options:
 
 `--batch=<file>`, `--serve=<dir>` and `--server=<dir>` fold many inputs on one warm process
 ([Many folds](../README.md#many-folds)). A line or a served job may set its own `--seed`, `--recycles`,
-`--tolerance`, `--use-dropout` (monomers), `--raw-confidences`, `--relax` and `--frames`; the model is the command's.
+`--tolerance`, `--use-dropout` (monomers), `--raw-confidences`, `--relax`, `--save-distogram` and `--frames`; the model is the command's.
 Each output is byte-identical to folding that input alone.
 
 ## Output
