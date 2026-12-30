@@ -2877,6 +2877,8 @@ inline std::string sharedSlot(const std::string& name, const char* family, size_
     if (k < 0) { k = (int)SLOT_MOST.size(); SLOT_MOST.push_back(0); SLOT_FAMILIES.push_back({}); }
     SLOT_FAMILIES[k].push_back(family);
     SHARED_SLOT[name] = k;
+    // Future scratch() requests for this name use the slot, including smaller ones during capture.
+    SCRATCH_ASKED.erase(name);
 #ifdef LF_SCRIBBLE_LOG
     fprintf(stderr, "slot.%d <- %s (%.1f MB)\n", k, name.c_str(), bytes / 1e6);   // (the proof build's: what took a slot)
 #endif
