@@ -46,6 +46,23 @@
 #ifndef LF_PAIRFUSE80_F16_V2_SM89
 #define LF_PAIRFUSE80_F16_V2_SM89 1
 #endif
+// LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K (grid column output + pair transition; both the plain form and the
+// trans-heads form NH=16, whose own heads product stays f32) on sm_86 only, under
+// --approx=2, where the f16-sum mma runs at twice the f32-sum rate. A bit per product, so each can be timed alone:
+//   1 the grid output (gathered x Wout, K = 128)    2 transition 1 (LN(z) x W1, K = 128, both SwiGLU halves)
+//   4 transition 2 (SwiGLU x W2, K = I: one f16 sum over all of K, widened to f32 for the residual add)
+// A non-finite 16-bit sum raises fl90's pvOvf flag and the fold runs again on the original kernel (PV_HACC_OFF).
+// 0 (default): compiled out, the kernel and its launch unchanged.
+#ifndef LF_GOUTTRANS_H16_SM86
+#define LF_GOUTTRANS_H16_SM86 0
+#endif
+// (test only: =1 makes every 16-bit-sum launch report an overflow, to show the rerun takes the original kernel)
+#ifndef LF_GOUTTRANS_H16_SM86_FORCE_OVF
+#define LF_GOUTTRANS_H16_SM86_FORCE_OVF 0
+#endif
+#if LF_GOUTTRANS_H16_SM86 < 0 || LF_GOUTTRANS_H16_SM86 > 7
+#error "LF_GOUTTRANS_H16_SM86 is a mask of 1 (grid output), 2 (transition 1) and 4 (transition 2)"
+#endif
 #include "pair_mla.h"
 
 namespace pairfuse80 {
@@ -2348,7 +2365,24 @@ goutGin80V2K(const half* __restrict__ gatheredRow, const half* __restrict__ Wout
 #endif
 
 #if LF_PAIRFUSE80_F16_V2_GOUTTRANS
+#if LF_GOUTTRANS_H16_SM86
+// the m16n8k16 product with 16-bit sums: d[0] holds row g's two columns, d[1] row g + 8's, as half2
+__device__ __forceinline__ void gtMmaH(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+               : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// a 16-bit tile into the f32 layout (c[0], c[1] row g; c[2], c[3] row g + 8), and whether any value is not finite
+__device__ __forceinline__ int gtToF32(const uint32_t* h, float* c) {
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+  c[0] = lo.x; c[1] = lo.y; c[2] = hi.x; c[3] = hi.y;
+  return ((h[0] & 0x7C00u) == 0x7C00u) | ((h[0] & 0x7C000000u) == 0x7C000000u) |
+         ((h[1] & 0x7C00u) == 0x7C00u) | ((h[1] & 0x7C000000u) == 0x7C000000u);
+}
+template <int NH = 0, int H16 = 0>
+#else
 template <int NH = 0>
+#endif
 __global__ void __launch_bounds__(256, 2)
 goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout, const float* __restrict__ ob,
                float* __restrict__ pair,
@@ -2356,9 +2390,16 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
                const half* __restrict__ W1t, const half* __restrict__ W2,
                int n, size_t r0Chunk, size_t rowsChunk, int I,
                const float* __restrict__ hScale = nullptr, const float* __restrict__ hOffset = nullptr,
+#if LF_GOUTTRANS_H16_SM86
+               const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr,
+               unsigned* __restrict__ h16Ovf = nullptr) {
+#else
                const half* __restrict__ Wh = nullptr, float* __restrict__ hOut = nullptr) {
+  constexpr int H16 = 0;
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_PAIRFUSE80_F16_V2_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80V2K supports NH=0 or NH=16");
+  [[maybe_unused]] int h16Bad = 0;      // (a non-finite 16-bit sum in this thread)
   constexpr int C = 128, NC16 = 16, KS = 8, NT = 16;
   constexpr size_t STAGE = (size_t)6 * C * NC16 * 2; // 24 KB (2 stages = 48 KB)
   extern __shared__ __align__(16) unsigned char smem[];
@@ -2459,6 +2500,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
     }
     const half* w = (hh == 0) ? Wout0 : Wout1;
     float acc1[8][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+    [[maybe_unused]] uint32_t acc1h[8][2] = {};      // (H16 & 1: the grid output's sums in f16, K = 128)
+#endif
     uint32_t f[2][4];
     ldsm4t(f[0], w + sw64(kl, cl));
 #pragma unroll
@@ -2468,10 +2512,23 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
         const int cur = (ks * 4 + n2) & 1;
         if (n2 + 1 < 4) ldsm4t(f[cur ^ 1], w + sw64(ks * 16 + kl, (n2 + 1) * 16 + cl));
         else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], w + sw64((ks + 1) * 16 + kl, cl));
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 1) != 0) {
+          gtMmaH(acc1h[2 * n2],     xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(acc1h[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(acc1[2 * n2],     xa[ks], f[cur][0], f[cur][1]);
         mma16816(acc1[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
     }
+#if LF_GOUTTRANS_H16_SM86
+    if constexpr ((H16 & 1) != 0) {
+#pragma unroll
+      for (int t = 0; t < 8; ++t) h16Bad |= gtToF32(acc1h[t], acc1[t]);
+    }
+#endif
 #pragma unroll
     for (int h4 = 0; h4 < 2; ++h4) {
       const int cBase = hh * 64 + h4 * 32 + tig * 8;
@@ -2555,6 +2612,11 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
   const int mChunks = I >> 5;
   const uint32_t sw1a_ld = (uint32_t)(stageSw<16>(kl, cl) * 2);
   float acc[NT][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+  // (H16 & 4: transition 2's whole sum, K = I, in f16; widened into acc after the last chunk. A per-chunk flush into
+  //  acc kept both live and spilled 184 bytes a thread at 128 registers)
+  [[maybe_unused]] uint32_t acch[NT][2] = {};
+#endif
   for (int mc = 0; mc < mChunks; ++mc) {
     const int st = (mc & 1) ^ 1;
     cpWait<0>();
@@ -2567,6 +2629,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
       const uint32_t aBase = stBase + (uint32_t)(sub * 8192);
       const uint32_t bBase = aBase + 4096u;
       float ha[2][4] = {}, hb[2][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+      [[maybe_unused]] uint32_t hah[2][2] = {}, hbh[2][2] = {};      // (H16 & 2: transition 1's sums in f16, K = 128)
+#endif
       uint32_t f[2][4];
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                    : "=r"(f[0][0]), "=r"(f[0][1]), "=r"(f[0][2]), "=r"(f[0][3]) : "r"(aBase + sw1a_ld) : "memory");
@@ -2576,6 +2641,13 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
         const uint32_t nxt = (ks + 1 < KS) ? (aBase + (uint32_t)((ks + 1) * 512) + sw1a_ld) : (bBase + sw1a_ld);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3]) : "r"(nxt) : "memory");
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 2) != 0) {
+          gtMmaH(hah[0], xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(hah[1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(ha[0], xa[ks], f[cur][0], f[cur][1]);
         mma16816(ha[1], xa[ks], f[cur][2], f[cur][3]);
       }
@@ -2587,9 +2659,21 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3]) : "r"(nxt) : "memory");
         }
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 2) != 0) {
+          gtMmaH(hbh[0], xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(hbh[1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(hb[0], xa[ks], f[cur][0], f[cur][1]);
         mma16816(hb[1], xa[ks], f[cur][2], f[cur][3]);
       }
+#if LF_GOUTTRANS_H16_SM86
+      if constexpr ((H16 & 2) != 0) {
+        h16Bad |= gtToF32(hah[0], ha[0]) | gtToF32(hah[1], ha[1]) | gtToF32(hbh[0], hb[0]) | gtToF32(hbh[1], hb[1]);
+      }
+#endif
       uint32_t hh[4] = {
         pack2(swg(ha[0][0], hb[0][0]), swg(ha[0][1], hb[0][1])),
         pack2(swg(ha[0][2], hb[0][2]), swg(ha[0][3], hb[0][3])),
@@ -2614,11 +2698,24 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
                        : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3])
                        : "r"(w2Base + offN) : "memory");
         }
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 4) != 0) {
+          gtMmaH(acch[et],     hh, f[cur][0], f[cur][1]);
+          gtMmaH(acch[et + 1], hh, f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(acc[et],     hh, f[cur][0], f[cur][1]);
         mma16816(acc[et + 1], hh, f[cur][2], f[cur][3]);
       }
     }
   }
+#if LF_GOUTTRANS_H16_SM86
+  if constexpr ((H16 & 4) != 0) {
+#pragma unroll
+    for (int et = 0; et < NT; ++et) h16Bad |= gtToF32(acch[et], acc[et]);
+  }
+#endif
 
   int eTid;
   asm volatile("mov.u32 %0, %%tid.x;" : "=r"(eTid));
@@ -2796,6 +2893,14 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
       }
     }
   }
+#if LF_GOUTTRANS_H16_SM86
+  if constexpr (H16 != 0) {
+#if LF_GOUTTRANS_H16_SM86_FORCE_OVF
+    h16Bad = 1;
+#endif
+    if (__any_sync(~0u, h16Bad) && (threadIdx.x & 31) == 0 && h16Ovf) atomicExch(h16Ovf, 1u);
+  }
+#endif
 #endif
 }
 #endif
@@ -2868,6 +2973,9 @@ struct FuseTransState {
   const half* Wh = nullptr;
   float* hOut = nullptr;
   bool keep16 = false;       // (skip the INT8 variant only, preserving the 16-bit fusion and its logits)
+#if LF_GOUTTRANS_H16_SM86
+  unsigned* h16Ovf = nullptr;   // (set by the caller for each launch: fl90's pvOvf flag when 16-bit sums may run, else null)
+#endif
 };
 
 inline LF_TLS FuseTinState FUSE_TIN;
@@ -2984,6 +3092,14 @@ inline bool v2TransPtxOk() {
     ptx = (kernPtxIn(goutTrans80V2K<0>, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89)) && kernPtxIn(goutTrans80V2K<16>, 80, (LF_PAIRFUSE80_F16_V2_SM89 ? 90 : 89))) ? 80 : -1;
   return ptx >= 80;
 }
+#if LF_GOUTTRANS_H16_SM86
+inline bool h16TransPtxOk() {      // (the 16-bit-sum form, built for sm_86 itself)
+  static LF_TLS int ptx = 0;
+  if (!ptx && !capturingNow())
+    ptx = (kernPtxIn(goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86>, 86, 89) && kernPtxIn(goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86>, 86, 89)) ? 86 : -1;
+  return ptx >= 86;
+}
+#endif
 #endif
 
 // Capture-safe one-time probe (called from af3.cu outside capture, no PAIR16 dependency).
@@ -3283,11 +3399,26 @@ inline bool runGoutTrans(const half* gathered, const half* Wout, const float* ob
     if (m128WavesOk((size_t)gx * gy)) {
       const dim3 grid(gx, gy, 1u);
       if (FUSE_TRANS.hOut) {
+#if LF_GOUTTRANS_H16_SM86
+        if (FUSE_TRANS.h16Ovf && h16TransPtxOk()) {
+          goutTrans80V2K<16, LF_GOUTTRANS_H16_SM86><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
+              gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+              W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
+              FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut, FUSE_TRANS.h16Ovf);
+        } else
+#endif
         goutTrans80V2K<16><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
             gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
             W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I,
             FUSE_TRANS.hScale, FUSE_TRANS.hOffset, FUSE_TRANS.Wh, FUSE_TRANS.hOut);
       } else {
+#if LF_GOUTTRANS_H16_SM86
+        if (FUSE_TRANS.h16Ovf && h16TransPtxOk()) {
+          goutTrans80V2K<0, LF_GOUTTRANS_H16_SM86><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
+              gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
+              W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I, nullptr, nullptr, nullptr, nullptr, FUSE_TRANS.h16Ovf);
+        } else
+#endif
         goutTrans80V2K<0><<<grid, 256, SMEM_GOUT_TRANS_V2, STREAM>>>(
             gathered, Wout, ob, pair, FUSE_TRANS.lnScale, FUSE_TRANS.lnOffset,
             W1t, FUSE_TRANS.W2, n, r0Chunk, rowsChunk, FUSE_TRANS.I);
