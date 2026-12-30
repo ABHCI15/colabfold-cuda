@@ -329,8 +329,10 @@ static __global__ void __launch_bounds__(256, 2) kvBias128Mx8K(
       float var = (f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3);
 #pragma unroll
       for (int off = 16; off; off >>= 1) var += __shfl_xor_sync(~0u, var, off);
-      const float rstd = rsqrtf(fmaxf(var * (1.f / 128.f), 0.f) + 1e-5f);
-      badLn |= !isfinite(mean) | !isfinite(rstd);
+      // Check rawVar before rsqrtf so NaN/Inf variance sets badLn (GENIE, PR #1611#issuecomment-8225416818).
+      const float rawVar = var * (1.f / 128.f);
+      const float rstd = rsqrtf(rawVar + 1e-5f);
+      badLn |= !isfinite(mean) | !isfinite(rawVar) | !isfinite(rstd);
       const float y0 = f0 * rstd * s4.x + o4.x;
       const float y1 = f1 * rstd * s4.y + o4.y;
       const float y2 = f2 * rstd * s4.z + o4.z;
@@ -638,8 +640,9 @@ static __global__ void __launch_bounds__(416, 1) fusedTriAttn128TmaK(
       float var = (f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3);
 #pragma unroll
       for (int off = 16; off; off >>= 1) var += __shfl_xor_sync(~0u, var, off);
-      const float rstd = rsqrtf(fmaxf(var * (1.f / 128.f), 0.f) + 1e-5f);
-      badLn |= !isfinite(mean) | !isfinite(rstd);
+      const float rawVar = var * (1.f / 128.f);
+      const float rstd = rsqrtf(rawVar + 1e-5f);
+      badLn |= !isfinite(mean) | !isfinite(rawVar) | !isfinite(rstd);
       const float y0 = f0 * rstd * s4.x + o4.x;
       const float y1 = f1 * rstd * s4.y + o4.y;
       const float y2 = f2 * rstd * s4.z + o4.z;
@@ -1133,8 +1136,9 @@ static __global__ void __launch_bounds__(512, 1) fusedTriAttn128Tma128K(
       float var = (f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3);
 #pragma unroll
       for (int off = 16; off; off >>= 1) var += __shfl_xor_sync(~0u, var, off);
-      const float rstd = rsqrtf(fmaxf(var * (1.f / 128.f), 0.f) + 1e-5f);
-      badLn |= !isfinite(mean) | !isfinite(rstd);
+      const float rawVar = var * (1.f / 128.f);
+      const float rstd = rsqrtf(rawVar + 1e-5f);
+      badLn |= !isfinite(mean) | !isfinite(rawVar) | !isfinite(rstd);
       const float y0 = f0 * rstd * s4.x + o4.x;
       const float y1 = f1 * rstd * s4.y + o4.y;
       const float y2 = f2 * rstd * s4.z + o4.z;
