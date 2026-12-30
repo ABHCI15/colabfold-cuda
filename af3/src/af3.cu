@@ -2278,6 +2278,24 @@ static int foldMain(int argc, char** argv) {
     };
     std::vector<float> xs = runSampler();
     if (NS && xs.empty()) return 1;
+    // A coordinate that is not a number must stop here: the heads drop a NaN distance and score such a sample like any
+    // other, so it was written, and ranked, as a structure. Returns the first such sample of `xs`, or -1.
+    auto badSample = [&]() -> int {
+      const size_t per = mask.size();
+      if (!per) return -1;
+      for (size_t s = 0; s + per * 3 <= xs.size(); s += per * 3)
+        for (size_t a = 0; a < per; ++a)
+          if (mask[a] > 0.5f)
+            for (int d = 0; d < 3; ++d) {
+              uint32_t bits; std::memcpy(&bits, &xs[s + a * 3 + d], 4);     // (-use_fast_math must not fold the test away)
+              if ((bits & 0x7f800000u) == 0x7f800000u) return (int)(s / (per * 3));
+            }
+      return -1;
+    };
+    auto badCoordinates = [&](size_t run) {
+      lfFailJob("Error: seed " + std::to_string((unsigned long long)runs[run].first) + ", sample " + std::to_string(runs[run].second) +
+                ": the diffusion gave coordinates that are not finite");
+    };
 #if LF_PV_PHASE_TRACE
     // Sample the sticky flag before any confidence work, including the
     // single-GPU path. Reading it here leaves the retry decision unchanged.
@@ -2298,9 +2316,11 @@ static int foldMain(int argc, char** argv) {
     // streaming and multi-GPU jobs keep their existing group-level handling.
     const bool retryStages = NS && !pvRedo && !structural && !tapFrames && !repl && !dealt &&
         mg::WORLD == 1 && keptLo < 0 && !sharded(t) && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
-    if (retryStages && fl90::pvOverflowed()) {
-      fprintf(stderr, "warning: seed %llu: sampler overflow, retrying batch beginning at sample %d with wide accumulators\n",
-              (unsigned long long)runs[c0].first, runs[c0].second);
+    const bool stageOver = retryStages && fl90::pvOverflowed(), stageBad = retryStages && badSample() >= 0;
+    if (stageOver || stageBad) {
+      fprintf(stderr, "warning: seed %llu: %s, retrying batch beginning at sample %d with wide accumulators\n",
+              (unsigned long long)runs[c0].first, stageOver ? "sampler overflow" : "coordinates that are not finite",
+              runs[c0].second);
       ++pvStageRedone;
       WideRetry wide;
       // Overflow may come from preparation itself. Drop the narrow graph
@@ -2320,6 +2340,7 @@ static int foldMain(int argc, char** argv) {
       NS = (int)mySeeds.size();
       xs = runSampler();
       if (xs.empty()) return 1;
+      if (const int b = badSample(); b >= 0) badCoordinates(c0 + b);     // (no other arithmetic left to try)
     }
 #endif
     if (dealt) {
@@ -2335,6 +2356,7 @@ static int foldMain(int argc, char** argv) {
       mg::hostFence();           // (no rank writes its slots again before every rank has read them)
       NS = (int)cn;
     }
+    const int badX = badSample();                 // (every rank's samples are in `xs` by now)
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
@@ -2498,6 +2520,12 @@ static int foldMain(int argc, char** argv) {
       }
       xk = std::move(xr);
     };
+    if (badX >= 0) {                 // (before any file is written)
+      if (atomsRead.valid()) atomsRead.wait();
+      renderContacts();
+      if (retryGroup("sampler")) break;       // (an overflow is behind it: the whole group again, in wide arithmetic)
+      badCoordinates(c0 + badX);
+    }
     if (noConfidence) {
       if (retryGroup("sampler")) break;
       // Without a ranking the first requested sample owns --out and the trunk exports.
