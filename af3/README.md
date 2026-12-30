@@ -195,7 +195,7 @@ By default, a normal run uses mixed precision (FP16/BF16, and FP8 when supported
 
 ### WARP attention settings
 
-Starting at [2ba5e5f4](https://github.com/sokrypton/colabfold-cuda/commit/2ba5e5f4819eec2b5eb2eb8fe2e8f3a9b7176343), the main OpenBind-0 target uses `--approx=2` with dense attention and no merging. We track sparse attention alone (`--approx=2 --spatt`) and merging alone (`--approx=2 --toma`) as separate experiments. For merging, use dense attention and the [diffusion settings](https://github.com/sokrypton/colabfold-agents/blob/main/BENCHMARK.md#diffusion-token-merging). Add `--no-fp8` to any of the three for 16-bit. Both flags can be combined for research outside the three tracked comparisons. Older WARP binaries such as C370 enabled eligible sparse attention automatically at level 2 and do not recognize `--spatt`.
+Starting at [2ba5e5f4](https://github.com/sokrypton/colabfold-cuda/commit/2ba5e5f4819eec2b5eb2eb8fe2e8f3a9b7176343), any of the three OpenBind-0 configurations can meet the speed goal in its precision. Use `--approx=2` for dense attention, `--approx=2 --spatt` for sparse attention alone or `--approx=2 --toma` for merging alone. Keep the same configuration across all seven lengths. For merging, use dense attention and the [diffusion settings](https://github.com/sokrypton/colabfold-agents/blob/main/BENCHMARK.md#diffusion-token-merging). Add `--no-fp8` to any of the three for 16-bit. Both flags can be combined for research outside the three tracked comparisons. Older WARP binaries such as C370 enabled eligible sparse attention automatically at level 2 and do not recognize `--spatt`.
 
 ### Hopper tuning notes
 
