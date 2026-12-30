@@ -351,15 +351,36 @@ goutGin8h12K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
   for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xw + xAt2(lane & 15, ks * 16 + (lane >> 4) * 8));
   __syncwarp();
 
-  // Pair bias (exact gin8h12 / gridInK, f32 sums of xa x WbCol from L1)
+  // Pair bias accumulation (exact gin8h12 / gridInK, f32 sums of xa x WbCol from L1)
+  // Compute bacc first, then convert xa[8][4] (32 regs) -> xa8[4][4] (16 regs) BEFORE the
+  // SWAP=true bias store so live register pressure stays well below 128 regs on CUDA 12.9+.
+  float bacc[4] = {};
   if (bias) {
-    float bacc[4] = {};
     const unsigned short* const wb = reinterpret_cast<const unsigned short*>(WbCol);
     auto bf = [&](int k, int col) -> uint32_t {
       return (uint32_t)__ldg(wb + k * 16 + col) | (uint32_t)__ldg(wb + (k + 1) * 16 + col) << 16;
     };
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) mma16816(bacc, xa[ks], bf(ks * 16 + 2 * tig, g), bf(ks * 16 + 8 + 2 * tig, g));
+  }
+
+  // Convert f16 xa[8][4] -> e4m3 xa8[4][4] (last use of xa)
+  uint32_t xa8[4][4];
+  {
+    const int src = (lane & ~3) | ((lane & 1) << 1);
+    const uint32_t sel = tig < 2 ? 0x5410u : 0x7632u;
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+      for (int rg = 0; rg < 2; ++rg) {
+        const uint32_t w = e2(xa[ks][rg]) | e2(xa[ks][rg + 2]) << 16;
+        const uint32_t lo = __shfl_sync(0xFFFFFFFFu, w, src), hi = __shfl_sync(0xFFFFFFFFu, w, src | 1);
+        xa8[ks >> 1][2 * (ks & 1) + rg] = __byte_perm(lo, hi, sel);
+      }
+    }
+  }
+
+  if (bias) {
     if constexpr (SWAP) {
       half* Bs = reinterpret_cast<half*>(Xw);
       const int h0 = tig * 2;
@@ -385,22 +406,6 @@ goutGin8h12K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
           const int h = tig * 2 + e;
           if (h < heads) bias[((size_t)h * (size_t)n + iDst) * (size_t)stride + jDst] = __float2half(LOG2E * bacc[half8 * 2 + e]);
         }
-      }
-    }
-  }
-
-  // Convert f16 xa[8][4] -> e4m3 xa8[4][4]
-  uint32_t xa8[4][4];
-  {
-    const int src = (lane & ~3) | ((lane & 1) << 1);
-    const uint32_t sel = tig < 2 ? 0x5410u : 0x7632u;
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-#pragma unroll
-      for (int rg = 0; rg < 2; ++rg) {
-        const uint32_t w = e2(xa[ks][rg]) | e2(xa[ks][rg + 2]) << 16;
-        const uint32_t lo = __shfl_sync(0xFFFFFFFFu, w, src), hi = __shfl_sync(0xFFFFFFFFu, w, src | 1);
-        xa8[ks >> 1][2 * (ks & 1) + rg] = __byte_perm(lo, hi, sel);
       }
     }
   }
@@ -562,9 +567,11 @@ bool ready() {
   static std::mutex mu;
   const auto checkOne = [maxSmem](auto k) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.ptxVersion < 120 || a.numRegs <= 4 ||
-        (size_t)a.sharedSizeBytes + SMEM > (size_t)maxSmem) {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
+      return false;
+    }
+    if (a.ptxVersion < 120 || a.numRegs <= 4 || (size_t)a.sharedSizeBytes + SMEM > (size_t)maxSmem) {
       return false;
     }
     std::lock_guard<std::mutex> lk(mu);
