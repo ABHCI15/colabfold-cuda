@@ -17,6 +17,7 @@
 #include "f8l128.h"
 #if defined(LF_AF3_MAIN_TU)
 #include "diffnative48.h"
+#include "trinative32.h"
 #endif
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
@@ -5972,6 +5973,13 @@ template <class T>
 void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* out, int n, int heads,
                int D, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
+#if LF_TRI_NATIVE32 && defined(LF_AF3_MAIN_TU)
+    if (D == 32 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS &&
+        (rows >= 2 || n > 192) && ccOf() == 70 &&
+        trinative32::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {
+      CK(cudaGetLastError());
+    } else
+#endif
     if (D == 32) flashGridHalfLaunch<32>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     // (the diffusion's token attention on a B200: flash_tc5.cuh's flashTcH - no mask, every query, rows from 0 - from 512
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
