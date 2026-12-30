@@ -528,11 +528,14 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #endif
       }
       TP* prod = scratch<TP>("ftri.prod", plane * C);
-#if LF_EF2_PROD8_SM12
-      // sm_120 only (tuned/verified on RTX 5090; recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost).
+#if LF_EF2_PROD8_SM12 || LF_EF2_PROD8_SM89
+      // sm_120 (and opt-in sm_89): recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost.
       // Reuses the mutually exclusive ftri.prod slot (2*plane*C >= plane*C bytes) to preserve roomFor OOM budgeting.
       const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
-      if (PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() && recycles && to8sm12::ready(Lp)) {
+      if (PAIR16 && C == 256 &&
+          ((LF_EF2_PROD8_SM12 && ccOf() == 120 && lfmath::allowApprox()) ||
+           (LF_EF2_PROD8_SM89 && ccOf() == 89 && approxAllowed(2))) &&
+          recycles && to8sm12::ready(Lp)) {
         auto [useBf16Cal, sc, amaxP] = prodCalState().pick(Tn, 1.f, true);
         if (!useBf16Cal) {
           uint8_t* prod8 = reinterpret_cast<uint8_t*>(prod);
