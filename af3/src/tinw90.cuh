@@ -874,6 +874,9 @@ __device__ __forceinline__ void barArriveRemote16(uint64_t* bar, uint32_t peer) 
 #ifndef LF_TINW16_PRELD
 #define LF_TINW16_PRELD 1
 #endif
+#ifndef LF_TINW16_PP448
+#define LF_TINW16_PP448 0
+#endif
 template <int C, bool HACC = false, bool CL2 = false, bool ORD = true>
 __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ PlaneParams p) {
 #if LF_GIN90
@@ -1179,8 +1182,8 @@ __global__ void __launch_bounds__(384, 1) tinw90F16PPK(const __grid_constant__ P
         const int t = tt < LIVE ? tt : tt + p.idle;
         const int idx0 = seq + 2 + 2 * tt, k0s = idx0 % NSLOT;
         const int idx1 = idx0 + 1,        k1s = idx1 % NSLOT;
-#if LF_TINW90_F16_C512
-        if constexpr (C == 512 && HACC) {
+#if LF_TINW90_F16_C512 || LF_TINW16_PP448
+        if constexpr (((LF_TINW90_F16_C512 && C == 512) || (LF_TINW16_PP448 && C == 448)) && HACC) {
           uint32_t accH[32];
           if constexpr (ORD) { barWait(order + wg, ordStep & 1); }
           barWait(full + k0s, (idx0 / NSLOT) & 1);
@@ -1280,12 +1283,13 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
     static const int ppEnv = -1;
     const bool hacc = pvOvf != nullptr;
     static const int cl2Mode = 2;
+    constexpr bool pp448 = (LF_TINW16_PP448 != 0) && (C == 448);
 #if LF_TINW90_F16_C512
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512);
-    const bool useCl2 = (C == 384 || C == 512);
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512 || pp448);
+    const bool useCl2 = (C == 384 || C == 512 || pp448);
 #else
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : (LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384));
-    const bool useCl2 = (C == 384);
+    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || pp448);
+    const bool useCl2 = (C == 384 || pp448);
 #endif
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
@@ -1313,8 +1317,8 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
           if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
           CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
         }
-#if LF_TINW90_F16_C512
-      } else if constexpr (C == 512) {
+#if LF_TINW90_F16_C512 || LF_TINW16_PP448
+      } else if constexpr ((LF_TINW90_F16_C512 && C == 512) || pp448) {
         if (!hacc && cl2Mode >= 1 && cl2OkFn()) {
           const int clTiles = (d.rowTiles + 1) / 2;
           const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
