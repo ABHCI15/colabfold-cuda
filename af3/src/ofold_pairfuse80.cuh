@@ -2820,52 +2820,78 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   const bool useTriMx8 = !EXACT && !dmx8::skip() && wLR4Dmx != nullptr && T >= 416 && Hm == 128 &&
                          dmx8::st().ready() && (outgoing || maxRowsDmx >= 32) &&
                          dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF);
-  const bool useReuseX = useTriMx8 && maxRowsDmx >= 128 && P <= 1600000u &&
-                         ((C & 31) == 0) && (((uintptr_t)x & 15u) == 0);
+  bool useReuseX = useTriMx8 && maxRowsDmx >= 128 && P <= 1600000u &&
+                   ((C & 31) == 0) && (((uintptr_t)x & 15u) == 0);
   dmx8::TmpGuard<uint8_t> xQ(useReuseX ? P * (size_t)C : 0);
   dmx8::TmpGuard<uint8_t> xSc(useReuseX ? dmx8::sfSize((int)P, C) : 0);
-  if (useReuseX) dmx8::launchQuantRowHalf(x, xQ.get(), xSc.get(), P, C);
-  const int Tp = useTriMx8 ? TpMx : ((T + 7) & ~7);
-#else
-  const int Tp = (T + 7) & ~7;
+  if (useReuseX) {
+    if (!xQ || !xSc) {
+      useReuseX = false;
+      xQ.reset();
+      xSc.reset();
+    } else {
+      dmx8::launchQuantRowHalf(x, xQ.get(), xSc.get(), P, C);
+    }
+  }
 #endif
-  const size_t P_pad = (size_t)Tp * (size_t)Tp;
+  int Tp = (T + 7) & ~7;
+  size_t P_pad = (size_t)Tp * (size_t)Tp;
   half* ah = nullptr;
 #if LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
   if (useTriMx8) {
     const int rowsPerPage = useReuseX ? std::min(T, (maxRowsDmx / 128) * 128)
                                       : (outgoing ? std::min(T, maxRowsDmx) : std::min(T, (maxRowsDmx / 32) * 32));
-    const size_t qMat = (size_t)Tp * (size_t)Tp;
-    const size_t sOne = dmx8::sfSize(Tp, Tp);
+    const size_t qMat = (size_t)TpMx * (size_t)TpMx;
+    const size_t P_padMx = qMat;
+    const size_t sOne = dmx8::sfSize(TpMx, TpMx);
     dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat);
     dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat);
     dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne);
     dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne);
-    CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
-    CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
     dmx8::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
-    for (int r0 = 0; r0 < T;) {
-      int nr = std::min(rowsPerPage, T - r0);
-      if (!useReuseX && !outgoing && r0 + nr < T) nr = (nr / 32) * 32;
-      const size_t rowOff = (size_t)r0 * (size_t)T;
-      const size_t nRows = (size_t)nr * (size_t)T;
-      if (!(useReuseX && ((rowOff & 127u) == 0u) &&
-            dmx8::gemmPreQuantX(xQ.get() + rowOff * (size_t)C, xSc.get() + dmx8::sfRowOff(rowOff, C),
-                                wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F))) {
-        lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Dmx, lr4.get(), nRows, C, 4 * Hm);
+    bool mxOk = (bool)aQ && (bool)bQ && (bool)aSc && (bool)bSc && (bool)lr4;
+    if (mxOk) {
+      CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      for (int r0 = 0; r0 < T;) {
+        int nr = std::min(rowsPerPage, T - r0);
+        if (!useReuseX && !outgoing && r0 + nr < T) nr = (nr / 32) * 32;
+        const size_t rowOff = (size_t)r0 * (size_t)T;
+        const size_t nRows = (size_t)nr * (size_t)T;
+        if (!(useReuseX && ((rowOff & 127u) == 0u) &&
+              dmx8::gemmPreQuantX(xQ.get() + rowOff * (size_t)C, xSc.get() + dmx8::sfRowOff(rowOff, C),
+                                  wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F))) {
+          lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Dmx, lr4.get(), nRows, C, 4 * Hm);
+        }
+        dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+        r0 += nr;
       }
-      dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
-      r0 += nr;
+      lr4.reset();
+      dmx8::TmpGuard<__nv_bfloat16> ubMx(P_padMx * (size_t)Hm);
+      if (!ubMx) {
+        mxOk = false;
+      } else {
+        const cublasStatus_t stMx =
+            dmx8::runGemmStatus(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF);
+        if (stMx == CUBLAS_STATUS_NOT_SUPPORTED) {
+          mxOk = false;
+        } else if (stMx != CUBLAS_STATUS_SUCCESS) {
+          lfFailJob("ofold: dmx8 triBgemmBf16 failed");
+        } else {
+          aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+          ah = tmp<half>(P * (size_t)Hm);
+          dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
+              ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
+          Tp = TpMx;
+          P_pad = P_padMx;
+        }
+      }
     }
-    lr4.reset();
-    dmx8::TmpGuard<__nv_bfloat16> ubMx(P_pad * (size_t)Hm);
-    if (!dmx8::runGemm(Tp, Tp, Tp, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
-      lfFailJob("ofold: dmx8 triBgemmBf16 failed");
+    if (!mxOk) {
+      useReuseX = false;
+      xQ.reset();
+      xSc.reset();
     }
-    aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
-    ah = tmp<half>(P * (size_t)Hm);
-    dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
-        ubMx.get(), ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
   }
   if (!ah)
 #endif

@@ -71,8 +71,11 @@ struct TempArena {
     ++epoch;
   }
   void ensureForgetHook();
-  void* alloc(size_t bytes) {
-    if (bytes > SIZE_MAX - 255u) lfFailJob("ofold: temporary allocation size overflow");
+  void* alloc(size_t bytes, bool allowFail = false) {
+    if (bytes > SIZE_MAX - 255u) {
+      if (allowFail) return nullptr;
+      lfFailJob("ofold: temporary allocation size overflow");
+    }
     const size_t need = (std::max<size_t>(bytes, 1) + 255u) & ~size_t(255u);
     size_t best = freeList.size();
     for (size_t i = 0; i < freeList.size(); ++i) {
@@ -107,6 +110,7 @@ struct TempArena {
     }
     if (err != cudaSuccess) {
       cudaGetLastError();
+      if (allowFail) return nullptr;
       scratchReportOOM("ofold temporary arena", need);
       lfFailJob("ofold: out of device memory");
     }
@@ -290,13 +294,19 @@ struct L {
 };
 
 // ---------------------------------------------------------------- temporaries (stream-ordered or persistent arena)
-template <class T> inline T* tmp(size_t n) {
+template <class T> inline T* tmp(size_t n, bool allowFail = false) {
+  const size_t cnt = std::max<size_t>(n, 1);
+  if (cnt > SIZE_MAX / sizeof(T)) {
+    if (allowFail) return nullptr;
+    lfFailJob("ofold: temporary allocation size overflow");
+  }
 #if LF_OFOLD_GRAPH
-  return static_cast<T*>(tempArena().alloc(std::max<size_t>(n, 1) * sizeof(T)));
+  return static_cast<T*>(tempArena().alloc(cnt * sizeof(T), allowFail));
 #else
   T* p = nullptr;
-  if (cudaMallocAsync(&p, std::max<size_t>(n, 1) * sizeof(T), STREAM) != cudaSuccess) {
+  if (cudaMallocAsync(&p, cnt * sizeof(T), STREAM) != cudaSuccess) {
     (void)cudaGetLastError();
+    if (allowFail) return nullptr;
     char buf[128];
     snprintf(buf, sizeof buf, "ofold: out of device memory (%.2f GB more wanted)", n * sizeof(T) / 1e9);
     lfFailStreamJob(buf);

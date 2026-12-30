@@ -56,7 +56,7 @@ inline int selectHeuristicAlgo(const cublasLtMatmulHeuristicResult_t* res, int g
 template <class T>
 struct TmpGuard {
   T* p = nullptr;
-  explicit TmpGuard(size_t n = 0) : p(n ? tmp<T>(n) : nullptr) {}
+  explicit TmpGuard(size_t n = 0, bool allowFail = true) : p(n ? tmp<T>(n, allowFail) : nullptr) {}
   TmpGuard(const TmpGuard&) = delete;
   TmpGuard& operator=(const TmpGuard&) = delete;
   TmpGuard(TmpGuard&& o) noexcept : p(o.p) { o.p = nullptr; }
@@ -64,9 +64,9 @@ struct TmpGuard {
     if (this != &o) { reset(); p = o.p; o.p = nullptr; }
     return *this;
   }
-  void reset(size_t n = 0) {
+  void reset(size_t n = 0, bool allowFail = true) {
     if (p) { fr(p); p = nullptr; }
-    if (n) p = tmp<T>(n);
+    if (n) p = tmp<T>(n, allowFail);
   }
   ~TmpGuard() { reset(); }
   T* get() const { return p; }
@@ -431,6 +431,7 @@ struct State {
     if (it != plans.end()) return it->second.ok;
     if (capturingNow() || !lt) return false;
     TmpGuard<uint8_t> pA(256), pB(256);
+    if (!pA || !pB) return false;
     return getPlan(m, n, kp, batch, dt, pA.get(), pB.get()) != nullptr;
   }
   Plan* getPlan(int m, int n, int kp, int batch, cudaDataType dt, const uint8_t* sA, const uint8_t* sB) {
@@ -505,19 +506,24 @@ struct State {
 };
 inline State& st() { static LF_TLS State s; return s; }
 
+inline cublasStatus_t runGemmStatus(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
+                                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
+  auto& s = st();
+  if (!s.ready() || !sA || !sB) return CUBLAS_STATUS_NOT_SUPPORTED;
+  State::Plan* pl = s.getPlan(m, n, kp, batch, dt, sA, sB);
+  if (!pl) return CUBLAS_STATUS_NOT_SUPPORTED;
+  const float one = 1.f, zero = 0.f;
+  cublasStatus_t stA = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sA, sizeof(sA));
+  if (stA != CUBLAS_STATUS_SUCCESS) return stA;
+  cublasStatus_t stB = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sB, sizeof(sB));
+  if (stB != CUBLAS_STATUS_SUCCESS) return stB;
+  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &zero, C, pl->lc, C, pl->lc,
+                        &pl->algo, nullptr, 0, STREAM);
+}
+
 inline bool runGemm(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
                     const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
-  auto& s = st();
-  if (!s.ready() || !sA || !sB) return false;
-  State::Plan* pl = s.getPlan(m, n, kp, batch, dt, sA, sB);
-  if (!pl) return false;
-  const float one = 1.f, zero = 0.f;
-  if (cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sA, sizeof(sA)) != CUBLAS_STATUS_SUCCESS ||
-      cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sB, sizeof(sB)) != CUBLAS_STATUS_SUCCESS) {
-    return false;
-  }
-  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &zero, C, pl->lc, C, pl->lc,
-                        &pl->algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+  return runGemmStatus(m, n, kp, batch, A, sA, B, sB, C, dt) == CUBLAS_STATUS_SUCCESS;
 }
 
 inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH, void* Y,
@@ -547,6 +553,7 @@ inline bool gemmHalf(const half* X, const half* wH, void* Y, size_t rows, int in
   if (!wp) return false;
   TmpGuard<uint8_t> xQ((size_t)n * (size_t)in);
   TmpGuard<uint8_t> xSc(sfSize(n, in));
+  if (!xQ || !xSc) return false;
   launchQuantRowHalf(X, xQ.get(), xSc.get(), rows, in);
   return runGemm(out, n, in, 1, wp->q, wp->sc, xQ.get(), xSc.get(), Y, dtOut);
 }

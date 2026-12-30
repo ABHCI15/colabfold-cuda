@@ -1629,6 +1629,10 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 #if LF_OFOLD_MOE_LP
   ScopedDiffusion diffGuard;
 #endif
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  const bool highNoise = (sigma >= 16.f);
+  dmx8::SkipGuard dmxSkip(LF_OFOLD_DENSE_MX8_DIFF_MODE == 0 || (LF_OFOLD_DENSE_MX8_DIFF_MODE == 1 && !highNoise));
+#endif
   const L p{"coordinate_denoiser/"};
   const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
   float* x = tmpf(R * 3);
