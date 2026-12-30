@@ -38,11 +38,12 @@ template<class T> void test(int n, bool transpose) {
   auto* overflow = allocate<unsigned>(1);
 
   // Q, K and gate are zero. Only live keys in the final physical block carry V.
+  // V=3 exposes one extra zero-valued key after BF16 rounding at K192/live=3 or 6.
   std::fill_n(qkvg, 4 * elements, half(0.f));
   for (int r = 0; r < rows; ++r)
     for (int k = tailStart; k < n; ++k)
       for (int c = 0; c < width; ++c)
-        qkvg[((size_t(r) * n + k) * 4 + 2) * width + c] = half(float(1 << ((r + c) % 3)));
+        qkvg[((size_t(r) * n + k) * 4 + 2) * width + c] = half(float(1 + (r + c) % 3));
 
   // Exactly one budget of blocks wins each list. Alternate between the
   // first full blocks and replacing the last selected block with the tail.
@@ -78,7 +79,7 @@ template<class T> void test(int n, bool transpose) {
       const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
       for (int c = 0; c < width; ++c) {
         const bool selected = ((c / sg::D_HEAD + q / sg::WIDE_QB) % 2 == 0);
-        const int value = 1 << ((r + c) % 3);
+        const int value = 1 + (r + c) % 3;
         const float expected = selected ? 0.5f * value * live / (keep - sg::BK + live) : 0.f;
         const float got = float(out[pos * width + c]);
         if (got != float(T(expected))) {
