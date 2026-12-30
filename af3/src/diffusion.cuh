@@ -3297,8 +3297,10 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
 }
 
 
+#if defined(LF_AF3_MAIN_TU)
 #include "diff_rht64.cuh"
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#endif
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
 inline LF_TLS int8_t *ADALN_RHT_OUT = nullptr, *ADALN_RHT_OUT2 = nullptr;
 inline LF_TLS float  *ADALN_RHT_SC  = nullptr, *ADALN_RHT_SC2  = nullptr;
 inline LF_TLS bool    ADALN_RHT_DONE = false;
@@ -4021,7 +4023,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 #if LF_ACTBF_SM8X
           if constexpr (A16) {
             if (!noRes && !out2 && ccMajor() == 8 && !(ADALN_E8 > 0.f)) {
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
               if (ADALN_RHT_OUT && ADALN_RHT_SC && !ADALN_ACT_F16 && ccOf() == 89 && ((ldg | lds) & 7) == 0) {
                 const uintptr_t ab = reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift) |
                                      reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate);
@@ -4097,7 +4099,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
           }
 #endif
 #endif
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
           if constexpr (!A16) {
             if (!noRes && ADALN_RHT_OUT && ADALN_RHT_SC && !ADALN_ACT_F16 && ccOf() == 89 && !(ADALN_E8 > 0.f) &&
                 (!y || gate != nullptr) && (!y2 || (y != nullptr && gate2 != nullptr)) && ((ldg | lds) & 7) == 0 &&
@@ -6357,6 +6359,7 @@ inline bool runUpSwiglu2(const half* x16, int8_t* x8, float* xSc, bool x8Ready,
   launchGemm<true>(x8, xSc, pw->w8, pw->sc, gated, rows, C, 2 * I, I, 1.f, STREAM);
   return true;
 }
+#if LF_DIFF_I8_RHT64_KFULL
 inline bool runUpSwiglu3(const half* x16, int8_t* x8, float* xSc, bool x8Ready,
                          const half* wPtr, half* gated, int rows, int C, int I) {
   if (rows < 64 || C != 768 || I <= 0 || (I & 31) != 0 || ((3 * I) % 96) != 0 || !x16 || !x8 || !xSc || !gated) return false;
@@ -6371,6 +6374,7 @@ inline bool runUpSwiglu3(const half* x16, int8_t* x8, float* xSc, bool x8Ready,
   launchSwiglu3(x8, xSc, pw->w8, pw->sc, gated, rows, C, 3 * I, I, STREAM);
   return true;
 }
+#endif
 }  // namespace diff_rht64
 #endif
 
@@ -6654,6 +6658,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool mcWant4Wd = (mcMode == 2 && (mcDiffI8Hyb || !useDiffI8Qkv)) || (mcMode == 1 && !useDiffI8Qkv);
     const int mcNOut = mcWant2Wd ? 2 * Wd : (mcWant4Wd ? 4 * Wd : 0);
     if (mcNOut > 0 && lfmath::allowApprox() && mcModelOk && !DENOISER16 && !mcBlk16 &&
+#if LF_DIFF_I8_RHT64
+        !useRht64 &&  // Fused AdaLN can write only the RHT bytes, leaving no half rows for MC.
+#endif
         !fp8Denoiser() && !mcQkv8 && !tok && !shardedQ &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
         grows && (size_t)krows == (size_t)NS * n &&
@@ -6906,7 +6913,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          b > 0 ? at(proj, C) : nullptr, zPrev ? at(zPrev, ldr) : nullptr);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = nrTnI8Ready = ADALN_I8_DONE;
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
         qkvRhtReady = tnRhtReady = ADALN_RHT_DONE;
         ADALN_RHT_OUT = ADALN_RHT_OUT2 = nullptr; ADALN_RHT_SC = ADALN_RHT_SC2 = nullptr; ADALN_RHT_DONE = false;
 #endif
@@ -6963,7 +6970,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                          qkv8 || x16 ? reinterpret_cast<T*>(x8) : (qkvAllE8 ? nullptr : at(x, C)), krows, C, n, false, qkvHad);
         dualDone = ADALN_DUAL_DONE;
         qkvI8Ready = ADALN_I8_DONE;
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
         qkvRhtReady = ADALN_RHT_DONE;
         ADALN_RHT_OUT = ADALN_RHT_OUT2 = nullptr; ADALN_RHT_SC = ADALN_RHT_SC2 = nullptr; ADALN_RHT_DONE = false;
 #endif
@@ -7808,7 +7815,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       gatedAddAdaLn<T>(at(act, C), at(att, C), at(z, ldr), ldr, at(g + 2 * C, ldn), at(g + 3 * C, ldn), ldn, at(tn, C), krows, C, n, false);
       tnI8Ready = ADALN_I8_DONE;
-#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL
+#if LF_DIFF_I8_RHT64 && LF_DIFF_I8_RHT64_KFULL && defined(LF_AF3_MAIN_TU)
       tnRhtReady = ADALN_RHT_DONE;
       ADALN_RHT_OUT = ADALN_RHT_OUT2 = nullptr; ADALN_RHT_SC = ADALN_RHT_SC2 = nullptr; ADALN_RHT_DONE = false;
 #endif
@@ -7831,8 +7838,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
         if (!up8 && !up && useRht64 && !blk16 &&
             diff_rht64::runUpSwiglu2(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(gated, I), krows, C, I)) upSwF16Done = true;
+#if LF_DIFF_I8_RHT64_KFULL
+        // Only the full-K packer interleaves the three projections for this epilogue.
         else if (!up8 && up && useRht64 && !blk16 &&
             diff_rht64::runUpSwiglu3(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(gated, I), krows, C, I)) upSwF16Done = true;
+#endif
         else if (!up8 && up && useRht64 && !blk16 && (3 * I) % 128 == 0 &&
             diff_rht64::runLinear(at(tn, C), rhtT8, rhtTSc, tnRhtReady, Wh(w1), at(wide, (size_t)3 * I), krows, C, 3 * I, 1.f)) upI8WideDone = true;
         if (tnRhtReady && !upSwF16Done && !upI8WideDone) lfFailJob("rht64: fused AdaLN UpSw did not consume rhtT8");
