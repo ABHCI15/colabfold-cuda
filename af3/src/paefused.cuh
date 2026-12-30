@@ -61,7 +61,7 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   r[0] = r[1] = r[2] = r[3] = 0u;
 #endif
@@ -496,14 +496,16 @@ inline bool paeTf32Ready() {
     if (c != 0) return c > 0;
   }
   int maj = 0;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 8) {
-    (void)cudaGetLastError();
+  cudaError_t err = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+  if (err != cudaSuccess || maj < 8) {
+    if (err != cudaSuccess) (void)cudaGetLastError();
     if (dev >= 0 && dev < 64) cache[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, paeFusedTf32K<P16, true, false, 8>) != cudaSuccess || a.ptxVersion < 80) {
-    (void)cudaGetLastError();
+  err = cudaFuncGetAttributes(&a, paeFusedTf32K<P16, true, false, 8>);
+  if (err != cudaSuccess || a.ptxVersion < 80) {
+    if (err != cudaSuccess) (void)cudaGetLastError();
     if (dev >= 0 && dev < 64) cache[dev].store(-1, std::memory_order_relaxed);
     return false;
   }

@@ -1420,10 +1420,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   const bool headsTight = !shortPair(pairs, C) && [&] {
     if (fusedOnly) {
       size_t missing = 0;
-      for (auto name : {"conf.pae", "conf.tmTerm", "conf.tmChain"}) {
+      auto checkPair = [&](const char* name) {
         auto it = SCRATCH.find(name);
         if (it == SCRATCH.end() || !it->second.first || it->second.second < pairs * sizeof(float)) ++missing;
-      }
+      };
+      for (auto name : {"conf.pae", "conf.tmTerm", "conf.tmChain"}) checkPair(name);
+      if (M.flag("trunk.dialect.chaiConfidence")) checkPair("conf.tmOthers");
+      if (M.flag("trunk.dialect.rnaPtm")) checkPair("conf.tmRna");
       if (!missing) return false;
       size_t f, tt; deviceMemInfo(&f, &tt);
       return f < pairs * (missing + 2) * sizeof(float) + spareKept(tt, 20);
