@@ -55,6 +55,10 @@
 #ifndef LF_GOUTTRANS_H16_SM86
 #define LF_GOUTTRANS_H16_SM86 0
 #endif
+// (test only: =1 makes every 16-bit-sum launch report an overflow, to show the rerun takes the original kernel)
+#ifndef LF_GOUTTRANS_H16_SM86_FORCE_OVF
+#define LF_GOUTTRANS_H16_SM86_FORCE_OVF 0
+#endif
 #if LF_GOUTTRANS_H16_SM86 < 0 || LF_GOUTTRANS_H16_SM86 > 7
 #error "LF_GOUTTRANS_H16_SM86 is a mask of 1 (grid output), 2 (transition 1) and 4 (transition 2)"
 #endif
@@ -2893,6 +2897,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
   }
 #if LF_GOUTTRANS_H16_SM86
   if constexpr (H16 != 0) {
+#if LF_GOUTTRANS_H16_SM86_FORCE_OVF
+    h16Bad = 1;
+#endif
     if (__any_sync(~0u, h16Bad) && (threadIdx.x & 31) == 0 && h16Ovf) atomicExch(h16Ovf, 1u);
   }
 #endif
