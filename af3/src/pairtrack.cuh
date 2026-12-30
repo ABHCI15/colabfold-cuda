@@ -2027,18 +2027,25 @@ inline bool triangleWhole(float* pair, int n, int C, int np
     return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
                                           {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
   }
+#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+  // (triwa::readyIn and runIn exist only in the main TU, so outside it these buffers are never taken.)
+  // triwide_ada chunks every width isWideC() admits - 256, 320, 384, 448, 512 - not only 256, and takes
+  // tri.adax and tri.adari for that chunk. Count them at every width, in one place, and ask triwa itself
+  // whether the launch would run rather than restating its test here. Its form is the two e4m3 input
+  // planes, the BF16 product and the f16 gate: never tri.abf16 / tri.bbf16, which is why this is a sized
+  // branch and not two more names on the 8-bytes-an-element fallback.
+  if (planesFused && fp8Tensor() && ccOf() == 89 && !pre.empty() &&
+      triwa::readyIn(pre, C, live::planes(pre, C))) {
+    const size_t ld = trianglePlaneSize(n, C), cs = ld * ld, plane = cs * C;
+    const size_t allocPad = triwa::chunkPadRows(C, cs);
+    return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                          {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT},
+                                          {"tri.adax", allocPad * (size_t)C},
+                                          {"tri.adari", allocPad * sizeof(float)} });
+  }
+#endif
   if (planesFused && C == 256 && fp8Tensor()) {
     const size_t ld = trianglePlaneSize(n, C), cs = ld * ld, plane = cs * C;
-#if LF_TRI_WIDE_ADA
-    if (ccOf() == 89) {
-      const int rChunk = std::max(128, (int)((triwa::CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
-      const size_t allocPad = ((size_t)std::min<size_t>((size_t)rChunk, cs) + 127) & ~(size_t)127;
-      return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
-                                            {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT},
-                                            {"tri.adax", allocPad * (size_t)C},
-                                            {"tri.adari", allocPad * sizeof(float)} });
-    }
-#endif
 #if LF_MXFP8_TRIIN_SM12 && !LF_MXFP8_TRIIN_1P256_SM12
     if (ccOf() == 120 || ccOf() == 121) {
       const int rChunk = std::max(128, (int)((mx8ti12::CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
@@ -2057,6 +2064,17 @@ inline bool triangleWhole(float* pair, int n, int C, int np
     }
     return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
                                           {"tri.t2whole", 2 * plane}, {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
+  }
+  // Ada at 320 to 512 channels when no fused input kernel takes the call (LF_TRI_WIDE_ADA off, or its weights not
+  // ready): the FP8 GEMM fallback lays its planes at trianglePlaneSize's pitch, not np's (632 tokens: 640, not 632),
+  // and takes a 16-bit LayerNorm plane beside the e4m3 inputs, the BF16 product and the f16 gate - 8 bytes an element,
+  // plus the contraction's workspace. The fallback below counted np's pitch and no workspace: 31,260,672 bytes short
+  // at 632 tokens and 384 channels before the workspace (CZ, #1294). Never less than that fallback asks.
+  if (planesFused && C > 256 && fp8Tensor() && ccOf() == 89) {
+    const size_t ld = trianglePlaneSize(n, C), plane = ld * ld * C;
+    return leverForScratch("tri.whole", { {"tri.a8", plane}, {"tri.b8", plane}, {"tri.pbf", 2 * plane},
+                                          {"tri.t2whole", 2 * plane}, {"tri.lnplane", 2 * plane},
+                                          {"tri.fp8ws", TRI_FP8_WS_LIMIT} });
   }
 #else
   const bool planesFused = wide && !hopper;
