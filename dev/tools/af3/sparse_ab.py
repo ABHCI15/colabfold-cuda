@@ -17,11 +17,16 @@ selection. The driver requires matching GPU metadata and selection across
 runs, plus repeatable output fingerprints per build. --exact-output also
 matches the two builds' output fingerprints. For each pair the speedup
 is median(baseline milliseconds) / median(candidate milliseconds).
+
+Keep each executable and its runtime dependencies unchanged for the run.
+The driver checks executable file metadata at launch boundaries to catch
+rebuilds and replacements.
 """
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import statistics
@@ -70,10 +75,12 @@ def execute(binary, case, reps, timeout):
     return parse_result(completed.stdout, case, reps)
 
 
-def compare_case(baseline, candidate, case, pairs, reps, timeout, exact_output=False):
+def compare_case(baseline, candidate, case, pairs, reps, timeout, exact_output=False, *, stamps=None):
     if pairs < 2 or pairs % 2:
         raise ValueError("pairs must be even and at least two")
     binaries = {"baseline": baseline, "candidate": candidate}
+    if stamps is None:
+        stamps = {label: binary_stamp(binary.stat()) for label, binary in binaries.items()}
     reference = {}
     device = None
     selection = None
@@ -82,7 +89,10 @@ def compare_case(baseline, candidate, case, pairs, reps, timeout, exact_output=F
         order = ("baseline", "candidate") if pair % 2 == 0 else ("candidate", "baseline")
         runs = {}
         for label in order:
-            current = execute(binaries[label], case, reps, timeout)
+            binary = binaries[label]
+            require_unchanged(binary, stamps[label])
+            current = execute(binary, case, reps, timeout)
+            require_unchanged(binary, stamps[label])
             runs[label] = current
             identity = tuple(current[field] for field in DEVICE_FIELDS)
             if device is None:
@@ -122,12 +132,23 @@ def parse_case(spec):
         raise argparse.ArgumentTypeError("expected MODE,N,PARAM,FIXTURE") from None
 
 
+def binary_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def require_unchanged(path, stamp):
+    if binary_stamp(path.stat()) != stamp:
+        raise ValueError(f"{path}: benchmark executable changed during comparison")
+
+
 def binary_identity(path):
     with path.open("rb") as handle:
+        stamp = binary_stamp(os.fstat(handle.fileno()))
         digest = hashlib.sha256()
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    return {"path": str(path), "sha256": digest.hexdigest()}
+        require_unchanged(path, stamp)
+    return {"path": str(path), "sha256": digest.hexdigest()}, stamp
 
 
 def main():
@@ -146,21 +167,27 @@ def main():
     baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
     device = None
     try:
+        baseline_identity, baseline_stamp = binary_identity(baseline)
+        candidate_identity, candidate_stamp = binary_identity(candidate)
+        stamps = {"baseline": baseline_stamp, "candidate": candidate_stamp}
         artifact = {
             "schema": 1,
-            "baseline": binary_identity(baseline),
-            "candidate": binary_identity(candidate),
+            "baseline": baseline_identity,
+            "candidate": candidate_identity,
             "exact_output": args.exact_output,
             "cases": [],
         }
         for case in args.case:
             print(f"Measuring {case}", file=sys.stderr, flush=True)
-            result = compare_case(baseline, candidate, case, args.pairs, args.reps, args.timeout, args.exact_output)
+            result = compare_case(baseline, candidate, case, args.pairs, args.reps, args.timeout,
+                                  args.exact_output, stamps=stamps)
             current_device = tuple(result["pairs"][0]["baseline"][field] for field in DEVICE_FIELDS)
             if device is not None and device != current_device:
                 raise ValueError(f"{case}: GPU or CUDA version changed across cases")
             device = current_device
             artifact["cases"].append(result)
+        require_unchanged(baseline, baseline_stamp)
+        require_unchanged(candidate, candidate_stamp)
         output = json.dumps(artifact, indent=2, allow_nan=False)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"{exc}\n")

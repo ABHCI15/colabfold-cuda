@@ -98,10 +98,14 @@ class PairedRunnerTest(unittest.TestCase):
         cases = (CASE, CASE, second_case, second_case)
         baseline = self.binary("A", responses, cases)
         candidate = self.binary("B", responses, cases)
+        return self.invoke_cli(baseline, candidate, CASE, second_case), baseline
+
+    def invoke_cli(self, baseline, candidate, *cases):
         command = [sys.executable, sparse_ab.__file__, "--baseline", str(baseline), "--candidate", str(candidate),
-                   "--case", ",".join(map(str, CASE)), "--case", ",".join(map(str, second_case)),
                    "--pairs", "2", "--reps", "3", "--exact-output"]
-        return subprocess.run(command, capture_output=True, text=True, timeout=20), baseline
+        for case in cases:
+            command.extend(("--case", ",".join(map(str, case))))
+        return subprocess.run(command, capture_output=True, text=True, timeout=20)
 
     def test_cli_multiple_cases_and_binary_digest(self):
         completed, baseline = self.run_cli()
@@ -117,6 +121,19 @@ class PairedRunnerTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(completed.stdout, "")
         self.assertIn("GPU or CUDA version changed across cases", completed.stderr)
+
+    def test_cli_refuses_atomic_executable_rebuild_between_pairs(self):
+        baseline = self.binary("A", [json.dumps(RESULT)] * 2)
+        alternate = self.binary("next-build", [json.dumps({**RESULT, "ms": [9., 9., 9.]})])
+        candidate = self.binary("B", [json.dumps(RESULT)] * 2)
+        with candidate.open("a") as source:
+            source.write(f"next_build = Path({str(alternate)!r})\n"
+                         f"if next_build.exists(): next_build.replace({str(baseline)!r})\n")
+        completed = self.invoke_cli(baseline, candidate, CASE)
+        self.assertEqual(completed.returncode, 1)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn("benchmark executable changed during comparison", completed.stderr)
+        self.assertEqual(self.log.read_text(), "A\nB\nB\n")
 
 
 class ResultValidationTest(unittest.TestCase):
