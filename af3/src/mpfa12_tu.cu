@@ -408,15 +408,20 @@ mpfa64Mq2K(const uint8_t* __restrict__ qPack, const uint8_t* __restrict__ qSf,
 
 bool geforce12(cudaStream_t stream) {
   static std::array<std::atomic<int>, 64> cache{};
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (dev < 0 || dev >= 64) return false;
   const int v = cache[dev].load(std::memory_order_acquire) - 1;
   if (v >= 0) return v != 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
   cudaDeviceProp p{};
   if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -429,18 +434,43 @@ bool geforce12(cudaStream_t stream) {
 }
 
 bool ready(cudaStream_t stream) {
-  if (!geforce12(stream)) return false;
-  cudaFuncAttributes p{};
-  if (cudaFuncGetAttributes(&p, mpfa12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+  static std::array<std::atomic<int>, 64> cache{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return false;
+  const int v = cache[dev].load(std::memory_order_acquire) - 1;
+  if (v >= 0) return v != 0;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  if (!geforce12(stream)) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  cudaFuncAttributes p{};
+  if (cudaFuncGetAttributes(&p, mpfa12ProbeK) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+    cache[dev].store(1, std::memory_order_release);
     return false;
   }
   auto checkK = [](auto k) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) != cudaSuccess ||
-        a.ptxVersion < 120 || a.binaryVersion < 120 || a.numRegs <= 0 ||
-        a.maxThreadsPerBlock < WARPS * RR * 32 || a.sharedSizeBytes > PQ4_M2_SMEM) {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
+      return false;
+    }
+    if (a.ptxVersion < 120 || a.binaryVersion < 120 || a.numRegs <= 0 ||
+        a.maxThreadsPerBlock < WARPS * RR * 32 || a.sharedSizeBytes > PQ4_M2_SMEM) {
       return false;
     }
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PQ4_M2_SMEM) != cudaSuccess) {
@@ -449,10 +479,12 @@ bool ready(cudaStream_t stream) {
     }
     return true;
   };
-  return checkK(mpfa64Mq2K<__nv_bfloat16, false>) &&
-         checkK(mpfa64Mq2K<__nv_bfloat16, true>) &&
-         checkK(mpfa64Mq2K<half, false>) &&
-         checkK(mpfa64Mq2K<half, true>);
+  const bool ok = checkK(mpfa64Mq2K<__nv_bfloat16, false>) &&
+                  checkK(mpfa64Mq2K<__nv_bfloat16, true>) &&
+                  checkK(mpfa64Mq2K<half, false>) &&
+                  checkK(mpfa64Mq2K<half, true>);
+  cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+  return ok;
 }
 
 template <class OT>
