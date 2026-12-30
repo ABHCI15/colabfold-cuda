@@ -15,5 +15,5 @@
 #define LF_SEER_SM12_AUTO 0
 #endif
 #ifndef LF_FL8_SP_SEER_SM12_MODELS
-#define LF_FL8_SP_SEER_SM12_MODELS 3  // 1 OpenBind-0, 2 Boltz-2, 4 RoseTTAFold3
+#define LF_FL8_SP_SEER_SM12_MODELS 7  // 1 OpenBind-0, 2 Boltz-2, 4 RoseTTAFold3
 #endif
