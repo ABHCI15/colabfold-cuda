@@ -2379,6 +2379,11 @@ static int foldMain(int argc, char** argv) {
 #else
           (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
 #endif
+          // (and from 192 tokens to 255 the first three passes, with 7 recycles or more: a pass's kernels there outlast
+          // the launches that queue them, so three eager passes leave the GPU enough queued work to hide the capture and
+          // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
+          // tokens: trunk 119.4 -> 116.7 ms, same bytes; from ~300 tokens one pass already hides it)
+          (!trunkGraph && pass < 3 && lastPass >= 7 && t.n >= 192 && t.n < 256) ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
