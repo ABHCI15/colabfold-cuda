@@ -110,6 +110,7 @@ struct HostCellGrid {
 // chains and every ligand chain within 5 A of a kept one (any atoms); all tokens when there are no more than 20
 template <class ExampleT, class LayoutT>
 inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19937_64& rng, int nChains = 20) {
+  if (e.n <= 0) return {};
   std::vector<int> all(e.n); for (int t = 0; t < e.n; ++t) all[t] = t;
   std::vector<int> poly, lig;
   poly.reserve(64); lig.reserve(64);
@@ -127,11 +128,16 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   std::vector<double> cx(e.n, 0.0), cy(e.n, 0.0), cz(e.n, 0.0);
   for (int t = 0; t < e.n; ++t) {
     const int a = centre(t);
-    if (a >= 0 && e.gm[a] > 0) {
-      centres.push_back(t);
-      cx[t] = e.xt[(size_t)a * 3 + 0];
-      cy[t] = e.xt[(size_t)a * 3 + 1];
-      cz[t] = e.xt[(size_t)a * 3 + 2];
+    if (a >= 0 && (size_t)a < e.gm.size() && e.gm[a] > 0 && (size_t)a * 3 + 2 < e.xt.size()) {
+      const double x = e.xt[(size_t)a * 3 + 0];
+      const double y = e.xt[(size_t)a * 3 + 1];
+      const double z = e.xt[(size_t)a * 3 + 2];
+      if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        centres.push_back(t);
+        cx[t] = x;
+        cy[t] = y;
+        cz[t] = z;
+      }
     }
   }
   if (centres.empty()) {
@@ -183,7 +189,12 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   std::vector<std::pair<double, int>> by;
   by.reserve(centres.size());
   for (int t : centres) if (!e.isLigand[t]) by.push_back({d2(ref, t), t});
-  std::stable_sort(by.begin(), by.end());
+  std::stable_sort(by.begin(), by.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+    const bool aNan = std::isnan(a.first), bNan = std::isnan(b.first);
+    if (aNan != bNan) return !aNan;
+    if (!aNan && a.first != b.first) return a.first < b.first;
+    return a.second < b.second;
+  });
   std::vector<int> chosen;
   std::unordered_set<int> seen;
   for (const auto& entry : by) {
