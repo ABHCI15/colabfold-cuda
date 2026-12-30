@@ -82,13 +82,24 @@ def parse_args(argv):
     return pos[0], pos[1], show, rtol
 
 
+def require_int(N, key):
+    if key not in N:
+        print(f"DIFF {key}: missing native metadata")
+        sys.exit(1)
+    value = N[key]
+    if not np.isscalar(value) or isinstance(value, (bool, np.bool_)) or not np.isfinite(value) or value < 0 or value % 1 != 0:
+        print(f"DIFF {key}: must be a finite non-negative integer, got {value}")
+        sys.exit(1)
+    return int(value)
+
+
 def main():
     native_dir, dump_path, show, rtol = parse_args(sys.argv[1:])
     N = read_bin(native_dir)
     with open(dump_path) as f:
         D = json.load(f)["inputs"]
     J = {k: np.asarray(v["data"], np.float64).reshape(v["shape"]) for k, v in D.items()}
-    T = int(N["batch.tokens"])
+    T = require_int(N, "batch.tokens")
     fails = []
     report = []
 
@@ -136,7 +147,7 @@ def main():
         else:
             cmp(theirs, N[key], J[theirs])
     # per-atom, dense grid
-    dense = int(N["batch.dense"])
+    dense = require_int(N, "batch.dense")
     if J["ref_mask"].shape != (T, dense):
         print(f"dense grid shape: native {(T, dense)}, jax {J['ref_mask'].shape}")
         sys.exit(1)
@@ -212,7 +223,7 @@ def main():
                                   ("tokensToQueries", "tokens_to_queries", 32),
                                   ("queriesToKeys", "queries_to_keys", 128), ("tokensToKeys", "tokens_to_keys", 128)]:
         oi, om, ji, jm = live_list(prefix_n, name_j)
-        n_sub = int(N["batch.subsets"])
+        n_sub = require_int(N, "batch.subsets")
         # Padding may differ across implementations, but each mask needs its own indices.
         if oi.size != n_sub * per or om.size != oi.size or ji.size != jm.size or ji.size % per:
             print(f"DIFF {name_j}: shape native {oi.shape}/{om.shape}, jax {ji.shape}/{jm.shape}")

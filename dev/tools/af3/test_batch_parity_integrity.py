@@ -134,6 +134,16 @@ class BatchIntegrityTests(unittest.TestCase):
         self.meta.update({"template.templates": 1, "template.passes": 1, "template.0.repeat": 4})
         self.expect_difference("template.templates")
 
+    def test_fractional_batch_dimensions_cannot_be_truncated(self):
+        for key, bad in (("batch.tokens", 2.5), ("batch.dense", 24.9), ("batch.subsets", 1.7)):
+            with self.subTest(key=key):
+                saved = self.meta[key]
+                self.meta[key] = bad
+                try:
+                    self.expect_difference(key)
+                finally:
+                    self.meta[key] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
