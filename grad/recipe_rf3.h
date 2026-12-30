@@ -210,7 +210,7 @@ struct Rf3Recipe : Of3Recipe {
       double* gm = e.gm.data();
       const double* bf = e.bf.data();
       const size_t nA = e.atoms();
-      for (size_t i = 0; i < nA; ++i) if (gm[i] > 0 && bf[i] < 70.0) gm[i] = 0;
+      for (size_t i = 0; i < nA; ++i) if (gm[i] > 0 && !(bf[i] >= 70.0)) gm[i] = 0;
     }
     struct ChainState {
       int chain = 0;

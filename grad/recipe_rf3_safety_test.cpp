@@ -98,5 +98,27 @@ int main() {
     require(Rf3Recipe::isFrameAtom(qC1p, true), "valid C1' matches");
   }
   std::printf("PASS Rf3Recipe::isFrameAtom overflow & aliasing guard\n");
+
+  // 2. Rf3Recipe::prepare() NaN pLDDT on monomer distillation must mask atom (not stay resolved)
+  {
+    Rf3Recipe R;
+    Example e;
+    e.chiralsPath = "c";
+    e.set = "monomer";
+    e.n = 5;
+    e.dense = 1;
+    e.keyAsym = {1, 1, 1, 1, 1};
+    e.ri = {1, 2, 3, 4, 5};
+    e.isLigand = e.isDna = e.isRna = {0, 0, 0, 0, 0};
+    e.predMask = {1.f, 1.f, 1.f, 1.f, 1.f};
+    e.idNames = {'N' - 32, 0, 0, 0,  'N' - 32, 0, 0, 0,  'N' - 32, 0, 0, 0,
+                 'N' - 32, 0, 0, 0,  'N' - 32, 0, 0, 0};
+    e.gm = {1.0, 1.0, 1.0, 1.0, 1.0};
+    e.bf = {std::numeric_limits<double>::quiet_NaN(), 90.0, 90.0, 90.0, 90.0};
+    const bool kept = R.prepare(e);
+    require(kept && e.gm[0] == 0.0 && e.gm[1] == 1.0,
+            "monomer NaN pLDDT must be masked to gm[0] == 0.0 while >= 70 stays resolved");
+  }
+  std::printf("PASS Rf3Recipe::prepare NaN pLDDT masking\n");
   return 0;
 }
