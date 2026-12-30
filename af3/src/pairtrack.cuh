@@ -6950,6 +6950,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         bool directDone = false;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
         uint8_t* goutSfG8 = nullptr;
+#if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
+        mx8go12::PreparedContig goutPrep{};
+#endif
 #endif
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
@@ -6986,14 +6989,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             uint8_t* sfG8Ptr = nullptr;
 #if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
             if (Wd == 512 && C == 512 && mpfaBuf.useFp4 &&
-                !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                prs >= 16384 && prs <= (size_t)UINT32_MAX && !outBias &&
+                !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !outBias &&
                 (!trOutChunk || (trOutWhole && r0 == 0 && rows == (size_t)n)) &&
-                ((ors % 512u) == 0u) && ((ops % 512u) == 0u) &&
-                !mx8go12::isExcludedPrefix(pre) && lenW(pre + ".outputProjection") == (size_t)Wd * (size_t)C &&
-                fitsSmem(mx8go12::smemBytes(Wd)) && mx8go12::ready()) {
-              void* pdstCheck = trOutChunk ? (void*)into(pair) : (void*)pairRow(into(pair), r0 * n, C);
-              if ((((uintptr_t)g16 | (uintptr_t)pdstCheck) & 15u) == 0u) {
+                ((ors % 512u) == 0u) && ((ops % 512u) == 0u)) {
+              P16* pdstCheck = trOutChunk ? reinterpret_cast<P16*>(into(pair))
+                                          : reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C));
+              goutPrep = mx8go12::prepareContig(pre, g16, pdstCheck, prs, Wd, C);
+              if (goutPrep.p) {
                 const size_t g8Bytes = (prs * 512u + 255u) & ~(size_t)255u;
                 sfG8Ptr = reinterpret_cast<uint8_t*>(g16) + g8Bytes;
               }
@@ -7028,9 +7030,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (trOutWhole && r0 == 0 && rows == (size_t)n)
               didOut = mx8go12::runContig(pre, g16, reinterpret_cast<P16*>(into(pair)), prs, Wd, C,
 #if LF_MPFA12_SM12
-                                          goutSfG8
+                                          goutSfG8, goutPrep.p ? &goutPrep : nullptr
 #else
-                                          nullptr
+                                          nullptr, nullptr
 #endif
                                           );
 #endif
@@ -7048,15 +7050,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           } else {
             bool didOutC = false;
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
-            didOutC = mx8w12::tryRunGout(pre, g16,
-                                            reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
+#if LF_MPFA12_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
+            if (!goutSfG8)
+#endif
+              didOutC = mx8w12::tryRunGout(pre, g16,
+                                           reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
 #endif
 #if LF_MXFP8_GOUT_SM12 && defined(LF_AF3_MAIN_TU)
             if (!didOutC)
               didOutC = mx8go12::runContig(pre, g16,
                                            reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C
 #if LF_MPFA12_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
-                                           , goutSfG8
+                                           , goutSfG8, goutPrep.p ? &goutPrep : nullptr
 #endif
                                            );
 #endif

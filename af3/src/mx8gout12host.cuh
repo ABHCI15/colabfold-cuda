@@ -151,36 +151,71 @@ inline bool allocRowColInBufs(int n, int nPad, int rChunk, int allocPad, int bia
 }
 #endif
 
+struct PreparedContig {
+  const Packed* p = nullptr;
+  unsigned* ovf = nullptr;
+  bool useRowColIn = false;
+};
+
+#if LF_GOUT_IF2_SM12
+inline bool rowColInCanLaunch(const std::string& pre, const void* pairDst, size_t prs, int Wd, int C) {
+  return ROW_COL_IN.want && !ROW_COL_IN.done && Wd == 512 && C == 512 &&
+         prs == (size_t)ROW_COL_IN.n * (size_t)ROW_COL_IN.n &&
+         (const void*)pairDst == ROW_COL_IN.pair && !isExcludedPrefix(pre) &&
+         ROW_COL_IN.n > 0 && ROW_COL_IN.nPad >= ROW_COL_IN.n &&
+         ROW_COL_IN.rChunk > 0 && ROW_COL_IN.allocPad > 0 &&
+         ROW_COL_IN.biasStride >= ROW_COL_IN.n &&
+         ((ROW_COL_IN.preSfX4 != nullptr) == (ROW_COL_IN.preInvAX != nullptr)) &&
+         ROW_COL_IN.lnScale && ROW_COL_IN.lnOffset && ROW_COL_IN.wbT &&
+         ROW_COL_IN.preBias && ROW_COL_IN.preX8 && ROW_COL_IN.preSfX8;
+}
+#endif
+
+// Verify all consumer gates (incl. LF_MXFP8_GOUT_MIN_C, capture-safe weight packing, tensor-map encoding)
+// before committing an upstream MPFA producer to emit packed MXFP8 bytes+scales into g16.
+inline PreparedContig prepareContig(const std::string& pre, const P16* g16,
+                                    const P16* pairDst, size_t prs, int Wd, int C) {
+  if (!PAIR16 || !MXFP8_GOUT_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return {};
+#if LF_MXFP8_GOUT_SM12 == 2
+  if (!lfmath::allowApprox()) return {};
+#endif
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isExcludedPrefix(pre)) return {};
+  if (C < LF_MXFP8_GOUT_MIN_C || C <= 0 || (C % 64) != 0 || !supportedK(Wd)) return {};
+  if (!g16 || !pairDst || prs < 16384 || prs > (size_t)UINT32_MAX) return {};
+  const std::string wkey = pre + ".outputProjection";
+  if (lenW(wkey) != (size_t)Wd * (size_t)C) return {};
+  if ((((uintptr_t)g16 | (uintptr_t)pairDst) & 15u) != 0) return {};
+  if (!fitsSmem(smemBytes(Wd))) return {};
+
+  unsigned* ovf = nullptr;
+  if (!ensureReady(ovf)) return {};
+  const float* WoutF32 = W(wkey);
+  if (!WoutF32) return {};
+  const Packed* p = packedWeights(pre + ".mx8go12", WoutF32, Wd, C, ovf);
+  if (!p) return {};
+#if LF_GOUT_IF2_SM12
+  return { p, ovf, rowColInCanLaunch(pre, pairDst, prs, Wd, C) };
+#else
+  return { p, ovf, false };
+#endif
+}
+
 inline bool runContig(const std::string& pre, const P16* g16,
                       P16* pairDst, size_t prs, int Wd, int C
 #if LF_GOUT_IF2_SM12
-                      , const uint8_t* sfG8 = nullptr
+                      , const uint8_t* sfG8 = nullptr, const PreparedContig* prepped = nullptr
 #endif
                       ) {
-  if (!PAIR16 || !MXFP8_GOUT_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
-#if LF_MXFP8_GOUT_SM12 == 2
-  if (!lfmath::allowApprox()) return false;
-#endif
-  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isExcludedPrefix(pre)) return false;
-  if (C < LF_MXFP8_GOUT_MIN_C || C <= 0 || (C % 64) != 0 || !supportedK(Wd)) return false;
-  if (!g16 || !pairDst || prs < 16384 || prs > (size_t)UINT32_MAX) return false;
-  const std::string wkey = pre + ".outputProjection";
-  if (lenW(wkey) != (size_t)Wd * (size_t)C) return false;
-  if ((((uintptr_t)g16 | (uintptr_t)pairDst) & 15u) != 0) return false;
-  if (!fitsSmem(smemBytes(Wd))) return false;
-
-  unsigned* ovf = nullptr;
-  if (!ensureReady(ovf)) return false;
-  const float* WoutF32 = W(wkey);
-  if (!WoutF32) return false;
-  const Packed* p = packedWeights(pre + ".mx8go12", WoutF32, Wd, C, ovf);
-  if (!p) return false;
-
 #if LF_GOUT_IF2_SM12
+  const PreparedContig prep = (prepped && prepped->p) ? *prepped : prepareContig(pre, g16, pairDst, prs, Wd, C);
+  const Packed* p = prep.p;
+  unsigned* ovf = prep.ovf;
+  if (!p) {
+    if (sfG8) { fprintf(stderr, "mx8go12: consumer declined packed MPFA output\n"); lfExit(1); }
+    return false;
+  }
   bool ok = false;
-  if (ROW_COL_IN.want && !ROW_COL_IN.done && Wd == 512 && C == 512 &&
-      prs == (size_t)ROW_COL_IN.n * (size_t)ROW_COL_IN.n &&
-      (const void*)pairDst == ROW_COL_IN.pair && !isExcludedPrefix(pre)) {
+  if (prep.useRowColIn && rowColInCanLaunch(pre, pairDst, prs, Wd, C)) {
     cudaError_t lerr = cudaSuccess;
     ok = launchContigRowColIn(&p->tmW, reinterpret_cast<const uint4*>(p->sfW),
                               g16, pairDst, ROW_COL_IN.n, ROW_COL_IN.nPad, ROW_COL_IN.rChunk, ROW_COL_IN.allocPad,
@@ -191,13 +226,18 @@ inline bool runContig(const std::string& pre, const P16* g16,
                               ROW_COL_IN.preSfX4, ROW_COL_IN.preInvAX, sfG8, &lerr);
     if (!ok && lerr != cudaSuccess) CK(lerr);
     if (ok) ROW_COL_IN.done = true;
-  } else {
+  }
+  if (!ok) {
     ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
                       g16, pairDst, prs, C, ovf, STREAM, sfG8);
+    if (ok && sfG8) CK(cudaGetLastError());
   }
+  if (sfG8 && !ok) { fprintf(stderr, "mx8go12: failed to consume packed MPFA output\n"); lfExit(1); }
 #else
-  const bool ok = launchContig(Wd, &p->tmW, reinterpret_cast<const uint4*>(p->sfW),
-                               g16, pairDst, prs, C, ovf, STREAM);
+  const PreparedContig prep = prepareContig(pre, g16, pairDst, prs, Wd, C);
+  if (!prep.p) return false;
+  const bool ok = launchContig(Wd, &prep.p->tmW, reinterpret_cast<const uint4*>(prep.p->sfW),
+                               g16, pairDst, prs, C, prep.ovf, STREAM);
 #endif
   if (ok) fl90::PV_HACC_USED = true;
   return ok;
