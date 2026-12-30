@@ -199,10 +199,10 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
       bool useOpmMx8 = !EXACT && S >= 32 && mx8lt::st().ready() && (((T * K) & 15) == 0);
       const int Sp = useOpmMx8 ? ((S + 31) & ~31) : 0;
-      if (useOpmMx8 && capturingNow()) {
+      if (useOpmMx8) {
         for (int i0 = 0; i0 < T; i0 += ci) {
           const int nn = std::min(ci, T - i0);
-          if (!mx8lt::st().hasPlan(T * K, nn * K, Sp, 1, CUDA_R_32F)) { useOpmMx8 = false; break; }
+          if (!mx8lt::st().ensurePlan(T * K, nn * K, Sp, 1, CUDA_R_32F)) { useOpmMx8 = false; break; }
         }
       }
       const size_t srBytes = useOpmMx8 ? mx8lt::sfSize(T * K, Sp) : 0;

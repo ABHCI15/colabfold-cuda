@@ -14,6 +14,9 @@
 #ifndef LF_OFOLD_MX8_LT
 #define LF_OFOLD_MX8_LT 0
 #endif
+#if LF_OFOLD_MX8_LT < 0 || LF_OFOLD_MX8_LT > 1
+#error "LF_OFOLD_MX8_LT must be 0 or 1"
+#endif
 
 namespace ofo {
 namespace mx8lt {
@@ -316,7 +319,7 @@ struct State {
   }
   bool ready() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    CK(cudaGetDevice(&dev));
     if (dev != boundDev) {
       if (capturingNow()) return false;
       clear();
@@ -325,9 +328,7 @@ struct State {
     if (devOk != 0) return devOk > 0;
     if (capturingNow()) return false;
     cudaDeviceProp pr{};
-    if (cudaGetDeviceProperties(&pr, dev) != cudaSuccess) {
-      (void)cudaGetLastError(); devOk = -1; return false;
-    }
+    CK(cudaGetDeviceProperties(&pr, dev));
     if (!(pr.major == 12 && pr.minor == 0)) { devOk = -1; return false; }
     if (!hooked) {
       FORGET_HOOKS.push_back([this] { this->clear(); });
@@ -340,6 +341,14 @@ struct State {
   bool hasPlan(int m, int n, int kp, int batch, cudaDataType dt) const {
     auto it = plans.find(std::make_tuple(m, n, kp, batch, (int)dt));
     return it != plans.end() && it->second.ok;
+  }
+  bool ensurePlan(int m, int n, int kp, int batch, cudaDataType dt) {
+    auto key = std::make_tuple(m, n, kp, batch, (int)dt);
+    auto it = plans.find(key);
+    if (it != plans.end()) return it->second.ok;
+    if (capturingNow() || !lt) return false;
+    TmpGuard<uint8_t> pA(256), pB(256);
+    return getPlan(m, n, kp, batch, dt, pA.get(), pB.get()) != nullptr;
   }
   Plan* getPlan(int m, int n, int kp, int batch, cudaDataType dt, const uint8_t* sA, const uint8_t* sB) {
     auto key = std::make_tuple(m, n, kp, batch, (int)dt);
@@ -416,12 +425,11 @@ inline bool runGemm(int m, int n, int kp, int batch, const uint8_t* A, const uin
 inline bool opmGemmTN(const half* lH, float* O, int mRows, int nCols, int S, int ldn, int i0K,
                       const uint8_t* rQ, const uint8_t* rSc, int Sp) {
   if (!st().ready() || (mRows & 15) != 0 || (nCols & 15) != 0 || !rQ || !rSc) return false;
-  if (capturingNow() && !st().hasPlan(nCols, mRows, Sp, 1, CUDA_R_32F)) return false;
+  if (!st().ensurePlan(nCols, mRows, Sp, 1, CUDA_R_32F)) return false;
   const size_t slBytes = sfSize(mRows, Sp);
   TmpGuard<uint8_t> lQ((size_t)mRows * (size_t)Sp);
   TmpGuard<uint8_t> lSc(slBytes);
   CK(cudaMemsetAsync(lSc.get(), 0x7f, slBytes, STREAM));
-  if (!st().getPlan(nCols, mRows, Sp, 1, CUDA_R_32F, rSc, lSc.get())) return false;
   quantSbyNToMx8128x4K<<<dim3((mRows + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(lH, lQ.get(), lSc.get(), S, mRows, Sp, ldn, i0K);
   return runGemm(nCols, mRows, Sp, 1, rQ, rSc, lQ.get(), lSc.get(), O, CUDA_R_32F);
 }
