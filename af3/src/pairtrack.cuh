@@ -6765,20 +6765,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
         const float q8s = LF_Q16_BYTES && bytes16::active() && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
         fl90::QK32_ATTN = false;
 #endif
         if (g256) {
           const std::string wbn = heads == 16 ? bp : concatColumns(bp + "~pad16", C, {{bp, heads, false}, {"", 16 - heads, false}});
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
           const bool qk32Layer = lfmath::allowApprox() && approxAllowed(2) && D == 64 && heads == 4 && live::isQk32Layer(pre);
-          const bool qk32Pack16 = qk32Layer && !g256K8 && LF_FL64_2X2 && gated16 && !wide8 && tri90::smCount() >= 114 &&
+          const bool qk32Pack16 = (LF_BILINEAR_QK_D32 != 0) && qk32Layer && !g256K8 && LF_FL64_2X2 && gated16 && !wide8 && tri90::smCount() >= 114 &&
                                   ((n + 63) / 64) >= 3 && rows >= 4 && vs == 1.f && q8s == 0.f &&
                                   std::is_same_v<T, half> && std::is_same_v<P16, __nv_bfloat16>;
+          const bool seer8Want =
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+              fl90::SPARSE_PASS && fl90::GATE_OUT.sparseOk && n >= 961 && n <= seer::MAX_N16;
+#else
+              false;
+#endif
+          const bool qk32Pack8 = (LF_BILINEAR_QK_D32_8 != 0) && qk32Layer && g256K8 && kvPack != nullptr && std::is_same_v<T, half> && !seer8Want;
           made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
-                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, qk32Pack16);
-          fl90::QK32_ATTN = g256K8 ? (qk32Layer && kvPack != nullptr) : tri90::QK32_WRITTEN;
+                                  tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack, q8s,
+                                  g256K8 ? qk32Pack8 : qk32Pack16);
+          fl90::QK32_ATTN = tri90::QK32_WRITTEN;
 #else
           made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,

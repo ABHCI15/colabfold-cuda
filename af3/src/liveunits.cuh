@@ -324,7 +324,7 @@ inline void orderPlanes(int seg, bool f32) {
 // rank 32, replaces (W_{Q,h}, W_{K,h}) with balanced, Walsh-Hadamard (H_32) rotated rank-32
 // factors zero-padded in dims 32..63 so Q*K^T is unchanged up to the dropped tail.
 
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
 inline LF_TLS std::set<std::string> BILINEAR_QK_D32;
 inline bool isQk32Layer(const std::string& pre) { return BILINEAR_QK_D32.count(pre) != 0; }
 

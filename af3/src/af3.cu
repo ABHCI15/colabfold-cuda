@@ -526,14 +526,16 @@ static int foldMain(int argc, char** argv) {
   std::function<bool(const std::string&)> skipWarmHalf;
   if (haveWeights) {
     M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast);
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
     // --batch and --serve check each job against the process precision and
     // approximation level (jobPrecisionFlag). Factor the resident weights once,
     // before the zero scan and half mirrors. Even a short 64-wide fallback
     // reads the same zero-padded projections as a standalone fold.
     live::BILINEAR_QK_D32.clear();
+    const bool qk32Want16 = (LF_BILINEAR_QK_D32 != 0) && !fp8Asked90() && !(tri90::smCount() & 1);
+    const bool qk32Want8  = (LF_BILINEAR_QK_D32_8 != 0) && fp8Asked90();
     if (launchWorld == 1 && fast && !proc().f32 && approxAllowed(2) &&
-        hopperKernels() && !fp8Asked90() && tri90::smCount() >= 114 && !(tri90::smCount() & 1) &&
+        hopperKernels() && (qk32Want16 || qk32Want8) && tri90::smCount() >= 114 &&
         M.flag("trunk.dialect.chaiAtomStack") &&
         (family.empty() || lf::weights::dialectNamed(family).t->name == std::string("chai1")))
       live::factorBilinearQkD32(0, !fast);
