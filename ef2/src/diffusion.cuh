@@ -1174,7 +1174,8 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
               const float* __restrict__ ogb = nullptr, int T0 = 0) {
-  __shared__ float2 warpStat[NS][6];
+  __shared__ float warpSum[NS][6];
+  __shared__ float warpVar[NS][6];
   const size_t first = blockIdx.x;
   const size_t grow = (NS == 1 && T0) ? first % (size_t)T0 : first;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1203,13 +1204,9 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     }
     x[k] = x4;
     float s = (x4.x + x4.y) + (x4.z + x4.w);
-    float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      s += __shfl_xor_sync(~0u, s, off);
-      s2 += __shfl_xor_sync(~0u, s2, off);
-    }
-    if (lane == 0) warpStat[k][warp] = make_float2(s, s2);
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
+    if (lane == 0) warpSum[k][warp] = s;
   }
   const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
   const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
@@ -1222,17 +1219,32 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   __syncthreads();
   #pragma unroll
   for (int k = 0; k < NS; ++k) {
-    const float2* w = warpStat[k];
-    const float mean = ((w[0].x + w[1].x) + (w[2].x + w[3].x) + (w[4].x + w[5].x)) * (1.f / 768.f);
-    const float var = fmaxf(((w[0].y + w[1].y) + (w[2].y + w[3].y) + (w[4].y + w[5].y)) * (1.f / 768.f) - mean * mean, 0.f);
-    const float inv = rsqrtf(var + 1e-5f);
-    auto norm = [&](float v, float f, float shift) {
-      const float n = (v - mean) * inv;
+    const float* ws = warpSum[k];
+    const float mean = __fmul_rn((ws[0] + ws[1]) + (ws[2] + ws[3]) + (ws[4] + ws[5]), 1.f / 768.f);
+    float4 d = x[k];
+    d.x -= mean;
+    d.y -= mean;
+    d.z -= mean;
+    d.w -= mean;
+    x[k] = d;
+    float qd = (d.x * d.x + d.y * d.y) + (d.z * d.z + d.w * d.w);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) qd += __shfl_xor_sync(~0u, qd, off);
+    if (lane == 0) warpVar[k][warp] = qd;
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int k = 0; k < NS; ++k) {
+    const float* wv = warpVar[k];
+    const float var = ((wv[0] + wv[1]) + (wv[2] + wv[3]) + (wv[4] + wv[5])) * (1.f / 768.f);
+    const float inv = isfinite(var) ? rsqrtf(var + 1e-5f) : __int_as_float(0x7fc00000);
+    auto norm = [&](float d, float f, float shift) {
+      const float n = d * inv;
       return __fadd_rn(TANH ? n * f : n / f, shift);
     };
-    const float4 x4 = x[k];
-    const __half2 h0 = __floats2half2_rn(norm(x4.x, scale.x, sh4.x), norm(x4.y, scale.y, sh4.y));
-    const __half2 h1 = __floats2half2_rn(norm(x4.z, scale.z, sh4.z), norm(x4.w, scale.w, sh4.w));
+    const float4 d4 = x[k];
+    const __half2 h0 = __floats2half2_rn(norm(d4.x, scale.x, sh4.x), norm(d4.y, scale.y, sh4.y));
+    const __half2 h1 = __floats2half2_rn(norm(d4.z, scale.z, sh4.z), norm(d4.w, scale.w, sh4.w));
     const size_t row = first + (size_t)k * T0;
     reinterpret_cast<uint2*>(out + row * 768)[tid] =
         make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
