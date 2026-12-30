@@ -66,6 +66,9 @@
 #endif
 #if defined(LF_AF3_MAIN_TU) && !defined(LF_GRIDIN16_80_STANDALONE)
 #include "tc5gridwide.h"
+#if LF_SEER_SM89
+#include "seer_sm89.h"
+#endif
 #endif
 #if LF_TC5_GRID_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDIN16_80_STANDALONE)
 #define LF_GRIDIN16_TC5 1
@@ -1283,6 +1286,36 @@ inline void runGrid16Width(const float* pair, const std::string& pre, const floa
   const float* sc = W(pre + ".actNormScale");
   const float* of = W(pre + ".actNormOffset");
   if constexpr (C == 256) {
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_SEER_SM89_FUSE_GIN && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU) && !defined(LF_GRIDIN16_80_STANDALONE)
+    if (seer_sm89::FUSE_WANT && ccOf() == 89 && Wd == 256 && heads == 8 && (!bias || q0 == w0) &&
+        (w0 % (size_t)n == 0) && (w1 % (size_t)n == 0) && (w1 > w0) &&
+        (((uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of | (uintptr_t)pw |
+          (uintptr_t)qkvgOut | (uintptr_t)bias | (uintptr_t)gateBias) & 15u) == 0) {
+      if (seer_sm89::meta().ginReady && seer_sm89::meta().maxW == 256) {
+        const bool splitTail = (bias != nullptr) && (q0 == w0) && (w1 > w0) && (q0 + count > w1);
+        const int r0i = (int)(w0 / (size_t)n);
+        const int rowsi = (int)((w1 - w0) / (size_t)n);
+        seer_sm89::launchGridIn16(tr, reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, pw, gateBias,
+                                  qkvgOut, bias, n, stride, heads, Wd, biasSwap, r0i, rowsi,
+                                  seer_sm89::FUSE_SCALE, STREAM);
+        CK(cudaGetLastError());
+        if (splitTail) {
+          const size_t tailCount = q0 + count - w1;
+          const unsigned tGrid = (unsigned)((tailCount + 63) / 64);
+          if (tr)
+            gridBias16Tail80K<256, __nv_bfloat16, true><<<tGrid, 128, gridBiasTailSmem<256>(), STREAM>>>(
+                reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, pw, bias,
+                n, stride, heads, Wd, biasSwap, (uint32_t)w1, (uint32_t)tailCount);
+          else
+            gridBias16Tail80K<256, __nv_bfloat16, false><<<tGrid, 128, gridBiasTailSmem<256>(), STREAM>>>(
+                reinterpret_cast<const __nv_bfloat16*>(pair), sc, of, pw, bias,
+                n, stride, heads, Wd, biasSwap, (uint32_t)w1, (uint32_t)tailCount);
+          CK(cudaGetLastError());
+        }
+        return;
+      }
+    }
+#endif
 #if LF_GRIDIN16_80
     if (useWholeK256()) {
       if (tr) launchGrid16Kernel<256, true,  true, true,  4>(pair, sc, of, pw, gateBias, qkvgOut, bias, n, stride, heads, Wd, biasSwap, q0, count, w0, w1);
