@@ -18,6 +18,14 @@
 #ifndef LF_OMM_LEAN_STEP
 #define LF_OMM_LEAN_STEP 0
 #endif
+// Opt-in Blackwell-tuned launch_bounds(32, 12) for stepUnitsLean (sm_100a/120a: 200-201r -> 168r,
+// 10 -> 12 warps/SM, 56-72/48 B spill; avoid on sm_80/89/90a where 224r -> 168r spills 216-232/320-344 B).
+#ifndef LF_OMM_STEP_LB12
+#define LF_OMM_STEP_LB12 0
+#endif
+#if LF_OMM_STEP_LB12 < 0 || LF_OMM_STEP_LB12 > 1
+#error "LF_OMM_STEP_LB12 must be 0 or 1"
+#endif
 
 namespace omm {
 
@@ -1086,7 +1094,11 @@ __global__ void stepUnitsD(StepArgs A) { stepUnitsBody<0, true>(A); }
 __global__ void stepUnitsKickD(StepArgs A) { stepUnitsBody<1, true>(A); }
 __global__ void stepUnitsRestD(StepArgs A) { stepUnitsBody<2, true>(A); }
 #if LF_OMM_LEAN_STEP
+#if LF_OMM_STEP_LB12
+__global__ void __launch_bounds__(32, 12) stepUnitsLean(StepArgs A) { stepUnitsBody<0, false, true>(A); }
+#else
 __global__ void stepUnitsLean(StepArgs A) { stepUnitsBody<0, false, true>(A); }
+#endif
 __global__ void stepUnitsKickLean(StepArgs A) { stepUnitsBody<1, false, true>(A); }
 __global__ void stepUnitsRestLean(StepArgs A) { stepUnitsBody<2, false, true>(A); }
 #endif
