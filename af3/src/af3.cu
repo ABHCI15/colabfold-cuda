@@ -1034,7 +1034,11 @@ static int foldMain(int argc, char** argv) {
 #if LF_ROWCOL16
     gout90::ROWCOL16_MODEL = (m == "openbind0");
 #endif
+#if LF_VSMOOTH_WIDE_PLUS
+    fl90::VSMOOTH_WIDE_MODEL_ON = (m == "mol1" || m == "opendde");
+#else
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
 #endif

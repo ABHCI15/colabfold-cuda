@@ -4402,6 +4402,105 @@ static inline std::pair<const float*, const float*> wideVCorr(const half* Wq, co
   }
   return {entry.v, entry.v + Wd};
 }
+#if LF_VSMOOTH_WIDE_PLUS
+__global__ void wideVsmoothPlusK(const half* __restrict__ Wq, const half* __restrict__ Wo,
+                                 const float* __restrict__ gamma, half* __restrict__ outWq,
+                                 half* __restrict__ outWo, int C, int Wd) {
+  __shared__ float sVrms[512], sRo[512], sLamV[512], sLamQK[512];
+  __shared__ float sMo, sTauV;
+  const int c = threadIdx.x;
+  if (c < Wd) {
+    float qs = 0.f, ks = 0.f, vs = 0.f, ro = 0.f;
+    for (int k = 0; k < C; ++k) {
+      const float gk = gamma ? gamma[k] : 1.f;
+      const size_t base = (size_t)k * 4 * Wd + c;
+      const float qv = gk * __half2float(Wq[base]);
+      const float kv = gk * __half2float(Wq[base + Wd]);
+      const float vv = gk * __half2float(Wq[base + 2 * Wd]);
+      qs = fmaf(qv, qv, qs);
+      ks = fmaf(kv, kv, ks);
+      vs = fmaf(vv, vv, vs);
+    }
+    for (int j = 0; j < C; ++j) {
+      ro = fmaxf(ro, fabsf(__half2float(Wo[(size_t)c * C + j])));
+    }
+    sVrms[c] = sqrtf(vs);
+    sRo[c] = ro;
+    float lqk = 1.f;
+    const float qr = sqrtf(qs), kr = sqrtf(ks);
+    if (qr > 1e-8f && kr > 1e-8f) lqk = fminf(4.f, fmaxf(0.25f, sqrtf(qr / kr)));
+    sLamQK[c] = lqk;
+  }
+  __syncthreads();
+  if (c == 0) {
+    float mo = 0.f, lsum = 0.f;
+    int cnt = 0;
+    for (int i = 0; i < Wd; ++i) {
+      mo = fmaxf(mo, sRo[i]);
+      if (sVrms[i] > 1e-8f) { lsum += logf(sVrms[i]); ++cnt; }
+    }
+    sMo = mo;
+    sTauV = cnt > 0 ? expf(lsum / (float)cnt) : 1.f;
+  }
+  __syncthreads();
+  if (c < Wd) {
+    float lv = 1.f;
+    if (sTauV > 1e-8f && sVrms[c] > 1e-8f) {
+      const float hi = sRo[c] > 1e-8f ? (sMo / sRo[c]) : 4.f;
+      lv = fminf(hi, fmaxf(fminf(0.25f, hi), sVrms[c] / sTauV));
+    }
+    sLamV[c] = lv;
+    for (int j = 0; j < C; ++j) {
+      outWo[(size_t)c * C + j] = __float2half(lv * __half2float(Wo[(size_t)c * C + j]));
+    }
+    const float invLv = 1.f / lv;
+    const float lqk = sLamQK[c];
+    const float invLqk = 1.f / lqk;
+    const int d = c & 31;
+    const float sgn = ((0x69969669u >> d) & 1u) ? 1.f : -1.f;
+    constexpr float invSqrt32 = 0.17677669529663688f;
+    for (int k = 0; k < C; ++k) {
+      const size_t base = (size_t)k * 4 * Wd + c;
+      float q = sgn * (__half2float(Wq[base]) * invLqk);
+      float kv = sgn * (__half2float(Wq[base + Wd]) * lqk);
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const float qp = __shfl_xor_sync(0xffffffffu, q, off);
+        const float kp = __shfl_xor_sync(0xffffffffu, kv, off);
+        q = (d & off) ? (qp - q) : (q + qp);
+        kv = (d & off) ? (kp - kv) : (kv + kp);
+      }
+      outWq[base] = __float2half(q * invSqrt32);
+      outWq[base + Wd] = __float2half(kv * invSqrt32);
+      outWq[base + 2 * Wd] = __float2half(__half2float(Wq[base + 2 * Wd]) * invLv);
+      outWq[base + 3 * Wd] = Wq[base + 3 * Wd];
+    }
+  }
+}
+static inline std::pair<const half*, const half*> wideVsmoothPlusWeights(
+    const half* Wq, const half* Wo, const float* gamma, int C, int Wd) {
+  if (Wd > 512 || (Wd & 31) != 0) return {Wq, Wo};
+  struct Entry { half* buf = nullptr; bool eager = false; };
+  static LF_TLS std::map<std::tuple<const half*, const half*, const float*, int, int>, Entry> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
+    for (auto& kv : cache) if (kv.second.buf) CK(lfFree(kv.second.buf));
+    cache.clear();
+  }), true);
+  (void)hook;
+  auto& entry = cache[std::make_tuple(Wq, Wo, gamma, C, Wd)];
+  const size_t wqN = (size_t)C * 4 * Wd;
+  const size_t woN = (size_t)Wd * C;
+  if (!entry.buf) CK(keptMalloc(&entry.buf, (wqN + woN) * sizeof(half)));
+  if (!entry.eager) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(STREAM, &cap));
+    wideVsmoothPlusK<<<1, 512, 0, STREAM>>>(Wq, Wo, gamma, entry.buf, entry.buf + wqN, C, Wd);
+    CK(cudaGetLastError());
+    entry.eager = cap == cudaStreamCaptureStatusNone;
+  }
+  return {entry.buf, entry.buf + wqN};
+}
+#endif
 #if LF_VSMOOTH_SM100
 __global__ void wideVCorrSm100K(const half* __restrict__ Wq, const float* __restrict__ beta,
                                 float* __restrict__ outV, int C, int Wd) {
@@ -6129,6 +6228,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false, ginPacked = false;
+#if LF_VSMOOTH_WIDE_PLUS
+    const half* woVsp = nullptr;
+#endif
 #if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
     if constexpr (std::is_same_v<T, half>) {
       if (ddeWork) {
@@ -6197,9 +6299,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
         } else {
+          const half* wqUse = Wh(qkvg);
+#if LF_VSMOOTH_WIDE_PLUS
+          if (fl90::vsmoothWideOn() && !fl90::pv8ApproxOn() && C == 384 && g256K8 && gated8 && !wide8 &&
+              fp8Asked90() && prs <= (size_t)INT_MAX && (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok) &&
+              !GRID_JOIN.want && MASK_ALL_ONES && D == 32 && Wd == C) {
+            auto vp = wideVsmoothPlusWeights(wqUse, Wh(pre + ".outputProjection"),
+                                             W(pre + ".actNormScale"), C, Wd);
+            wqUse = vp.first;
+            woVsp = vp.second;
+          }
+#endif
           const float* vBias16 = nullptr;
           if (kvPack && fl90::vsmoothWideOn() && Wd == C) {
-            auto vc = wideVCorr(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd);
+            auto vc = wideVCorr(wqUse, W(pre + ".actNormOffset"), C, Wd);
             vBias16 = vc.second;
             fl90::V_CORR = vc.first;
           }
@@ -6227,7 +6340,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
           }
 #endif
-          made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), C, 4 * Wd, gateBias, qkvgOut, n,
+          made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
 #if LF_PAIR_ROW90
@@ -6390,7 +6503,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             });
             outW8Hook = true;
           }
+#if LF_VSMOOTH_WIDE_PLUS
+          const half* wo = woVsp ? woVsp : Wh(pre + ".outputProjection");
+#else
           const half* wo = Wh(pre + ".outputProjection");
+#endif
           auto& w8 = outW8[wo];
           if (!w8.first) {
             const size_t e = (size_t)Wd * C;
