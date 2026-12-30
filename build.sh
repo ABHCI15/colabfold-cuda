@@ -327,11 +327,14 @@ feat_dir="$here/cpp/featurise"
 standalone_src="$feat_dir/standalone.cpp"
 feat_src=("$feat_dir/featurise.cpp" "$standalone_src")
 tool_main="$feat_dir/tool_main.cpp"
-shared_tools=""
+shared_tools="" feat_parts=()
 if [ -f "$feat_dir/standalone_tools.cpp" ] && [ -f "$tool_main" ]; then
   standalone_src="$feat_dir/standalone_tools.cpp"
   feat_src+=("$standalone_src" "$tool_main")
   shared_tools=1
+  # (its large functions stand in further files, compiled beside it and joined into the one object: feat_parts.h)
+  for x in "$feat_dir"/standalone_part[0-9].cpp; do [ ! -f "$x" ] || feat_parts+=("$x"); done
+  feat_src+=(${feat_parts[@]+"${feat_parts[@]}"})
 fi
 mapfile -t host_files < <(includes "${feat_src[@]}")
 # (--define reaches the featurisers too - a host switch such as LF_BOLTZ2_FORCE is read in cpp/featurise - so the
@@ -347,6 +350,20 @@ build_featurise_tool() {
     && : > "$fbin.stamp" && mv "$fbin.building" "$fbin" && echo "$fstamp" > "$fbin.stamp" && echo "built the featurisers" >> "$log" \
     || { echo "FAILED the featurisers" >> "$log"; return 1; }
 }
+build_standalone() {
+  local cc=(g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"}) x part_pids=() ok=0
+  if [ ${#feat_parts[@]} = 0 ]; then run_build_job 4608 "${cc[@]}" -c "$standalone_src" -o "$sobj.building"; return; fi
+  for x in "$standalone_src" "${feat_parts[@]}"; do
+    [ "$x" != "$standalone_src" ] || cc+=(-DLF_FEAT_PART=0)
+    start_build_job 3072 "${cc[@]}" -c "$x" -o "$sobj.$(basename "$x" .cpp).o" || { ok=1; break; }
+    [ "$x" != "$standalone_src" ] || unset 'cc[-1]'
+    part_pids+=("$build_pid")
+  done
+  for x in ${part_pids[@]+"${part_pids[@]}"}; do wait "$x" || ok=1; done
+  [ $ok = 0 ] && run_build_job 1024 g++ -r -nostdlib "$sobj".*.o -o "$sobj.building" || ok=1
+  rm -f "$sobj".*.o
+  return $ok
+}
 link_tool=""
 if [ ! -x "$fbin" ] || [ "$(cat "$fbin.stamp" 2>/dev/null)" != "$fstamp" ]; then
   if [ -n "$shared_tools" ]; then
@@ -360,7 +377,7 @@ spid=""
 if [ ! -f "$sobj" ] || [ "$(cat "$sobj.stamp" 2>/dev/null)" != "$fstamp" ]; then
   rm -f "$sobj.stamp" || { wait; exit 1; }
   # Publish the object stamp as soon as the ports can link. The tool links in this same job, after the rename.
-  ( run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"} -c "$standalone_src" -o "$sobj.building" >> "$log" 2>&1 \
+  ( build_standalone >> "$log" 2>&1 \
       && mv "$sobj.building" "$sobj" && echo "$fstamp" > "$sobj.stamp" \
       || { echo "FAILED the standalone object" >> "$log"; echo failed > "$sobj.stamp"; exit 1; }
     if [ -n "$link_tool" ]; then build_featurise_tool "$tool_main" "$sobj"; fi ) &

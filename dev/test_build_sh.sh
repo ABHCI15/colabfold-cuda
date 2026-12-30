@@ -38,6 +38,10 @@ for arg in "$@"; do
     */standalone_tools.cpp)
       echo compile >> "$bindir/host.calls"
       [ ! -f "$bindir/host.fail" ] || exit 1 ;;
+    */standalone_part1.cpp)
+      [[ " $* " == *" -c "* && " $* " != *" -DLF_FEAT_PART"* ]] || exit 1
+      [ ! -f "$bindir/part.fail" ] || exit 1
+      echo part >> "$bindir/host.calls" ;;
     */tool_main.cpp)
       dir="$(dirname "$arg")"
       [ -f "$dir/standalone.o" ] && [ -s "$dir/standalone.o.stamp" ] || exit 1
@@ -104,6 +108,16 @@ rm "$SB1/bin/host.fail"
 : > "$trace"
 host_build
 [ "$(cat "$trace")" = $'compile\nlink' ] || { echo "FAIL: failed shared build did not recover" >&2; exit 1; }
+# With further parts (cpp/featurise/feat_parts.h) every one is compiled, then all are joined; a failed one fails the build.
+: > "$trace"
+echo '// one part' > "$host/standalone_part1.cpp"
+touch "$SB1/bin/part.fail"
+if host_build; then echo "FAIL: ignored a failed part" >&2; exit 1; fi
+rm "$SB1/bin/part.fail"
+: > "$trace"
+host_build
+[ "$(sort "$trace")" = $'compile\nlink\npart' ] || { echo "FAIL: parts of the shared object" >&2; exit 1; }
+if compgen -G "$host/standalone.o.*.o" > /dev/null; then echo "FAIL: left the parts' objects" >&2; exit 1; fi
 
 # 2. Failure compiling assign-probe.cpp must fail `build.sh featurise` rather than being swallowed.
 SB2="$TMP/sb2"
