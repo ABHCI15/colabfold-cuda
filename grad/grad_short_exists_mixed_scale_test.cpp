@@ -248,6 +248,51 @@ static bool testOf3WeightedAlignMixedScale() {
       if (t[p] != 0.0 || R[p][p] != 1.0) return false;
   }
 
+  // 2f. Centroid ldexp rounding overflow at DBL_MAX (N = 1000, w = 1e20):
+  //     running sum caScaled[0] can round up to denomScaled so ldexp(1.0, 1024) == +Inf.
+  {
+    constexpr size_t N = 1000;
+    const double dmax = std::numeric_limits<double>::max();
+    std::vector<double> aMax(N * 3, 0.0), bZero(N * 3, 0.0);
+    for (size_t i = 0; i < N; ++i) aMax[i * 3] = dmax;
+    const std::vector<double> wBig(N, 1e20);
+
+    // Identical DBL_MAX clouds: exact finite t = (0, 0, 0) and R = I.
+    double R[3][3] = {{0}}, t[3] = {0};
+    of3::weightedAlign(aMax, aMax, wBig, R, t);
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(t[p]) || t[p] != 0.0) {
+        std::fprintf(stderr, "FAIL of3_weighted_align_mixed (2f identical DBL_MAX): t[%d]=%g\n", p, t[p]);
+        return false;
+      }
+      for (int q = 0; q < 3; ++q) {
+        if (!std::isfinite(R[p][q]) || R[p][q] != (p == q ? 1.0 : 0.0)) {
+          std::fprintf(stderr, "FAIL of3_weighted_align_mixed (2f identical DBL_MAX): R[%d][%d]=%g\n", p, q, R[p][q]);
+          return false;
+        }
+      }
+    }
+
+    // DBL_MAX cloud onto zero cloud: finite t = (-DBL_MAX, 0, 0) and R = I (0 NaN/Inf).
+    of3::weightedAlign(aMax, bZero, wBig, R, t);
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(t[p])) {
+        std::fprintf(stderr, "FAIL of3_weighted_align_mixed (2f DBL_MAX->0): non-finite t[%d]=%g\n", p, t[p]);
+        return false;
+      }
+      for (int q = 0; q < 3; ++q) {
+        if (!std::isfinite(R[p][q]) || R[p][q] != (p == q ? 1.0 : 0.0)) {
+          std::fprintf(stderr, "FAIL of3_weighted_align_mixed (2f DBL_MAX->0): R[%d][%d]=%g\n", p, q, R[p][q]);
+          return false;
+        }
+      }
+    }
+    if (t[0] != -dmax || t[1] != 0.0 || t[2] != 0.0) {
+      std::fprintf(stderr, "FAIL of3_weighted_align_mixed (2f DBL_MAX->0): t=(%g,%g,%g)\n", t[0], t[1], t[2]);
+      return false;
+    }
+  }
+
   return true;
 }
 

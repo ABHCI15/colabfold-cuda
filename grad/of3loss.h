@@ -378,7 +378,10 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
   }
   auto setIdentity = [&]() {
     for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) R[p][q] = p == q ? 1.0 : 0.0;
-    for (int p = 0; p < 3; ++p) t[p] = cb[p] - ca[p];
+    for (int p = 0; p < 3; ++p) {
+      const double diff = (std::isfinite(ca[p]) && std::isfinite(cb[p])) ? (cb[p] - ca[p]) : 0.0;
+      t[p] = std::isfinite(diff) ? diff : 0.0;
+    }
   };
   if (!(maxW > 0)) {
     setIdentity();
@@ -409,17 +412,25 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
       }
     }
   }
+  auto scaledCentroid = [](double numScaled, double denom, int expShift) -> double {
+    const double ratio = numScaled / denom;
+    const double val = std::ldexp(ratio, expShift);
+    if (!std::isfinite(val) && std::isfinite(numScaled) && std::isfinite(denom) && denom > 0.0 && std::isfinite(ratio)) {
+      return std::copysign(std::numeric_limits<double>::max(), ratio);
+    }
+    return val;
+  };
   if (maxW >= EPS) {
     const double denomScaled = swScaled + std::ldexp(EPS, -expW);
     for (int c = 0; c < 3; ++c) {
-      ca[c] = hasWA[c] ? std::ldexp(caScaled[c] / denomScaled, maxExpWA[c] - expW) : 0.0;
-      cb[c] = hasWB[c] ? std::ldexp(cbScaled[c] / denomScaled, maxExpWB[c] - expW) : 0.0;
+      ca[c] = hasWA[c] ? scaledCentroid(caScaled[c], denomScaled, maxExpWA[c] - expW) : 0.0;
+      cb[c] = hasWB[c] ? scaledCentroid(cbScaled[c], denomScaled, maxExpWB[c] - expW) : 0.0;
     }
   } else {
     const double denom = std::ldexp(swScaled, expW) + EPS;
     for (int c = 0; c < 3; ++c) {
-      ca[c] = hasWA[c] ? std::ldexp(caScaled[c] / denom, maxExpWA[c]) : 0.0;
-      cb[c] = hasWB[c] ? std::ldexp(cbScaled[c] / denom, maxExpWB[c]) : 0.0;
+      ca[c] = hasWA[c] ? scaledCentroid(caScaled[c], denom, maxExpWA[c]) : 0.0;
+      cb[c] = hasWB[c] ? scaledCentroid(cbScaled[c], denom, maxExpWB[c]) : 0.0;
     }
   }
   if (!std::isfinite(ca[0]) || !std::isfinite(ca[1]) || !std::isfinite(ca[2]) ||
