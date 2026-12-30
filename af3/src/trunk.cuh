@@ -682,6 +682,14 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
     in.opm12Mx8 = MXFP8_MODEL && in.fp8Tensor && (LF_OPM_FUSED_SM12 == 1 || in.allowApprox) && fitsSmem(OPM12_MX_SMEM);
     in.opm12H16 = LF_OPM_H16_SM12 && !in.fp8Tensor && in.allowApprox && fitsSmem(OPM12_H16_SMEM);
   }
+#if LF_OPM_FUSED_WIDE_SM12
+  if (in.hasMsaBlocks && (in.cc == 120 || in.cc == 121) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
+      lenW("trunk.msaBlocks.0.outerProductMean.outputW") == (size_t)32 * 32 * (size_t)C &&
+      lenW("trunk.msaBlocks.0.outerProductMean.outputB") == (size_t)C) {
+    in.opm12Mx8 = (MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2) && in.fp8Tensor && fitsSmem(OPM12_MX_WIDE_SMEM);
+  }
+#endif
 #endif
   in.chunkElems = CHUNK;
   in.lastPass = lastPass; in.seeds = seeds;
