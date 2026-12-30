@@ -10,6 +10,7 @@
 //                            C >= LF_MXFP8_GRID_MIN_C (default 256); excludes confidence.* / ddeConfidence.*,
 //                            C=128, --no-fp8*, --f32, and non-sm_120a/121a cards 100% untouched.
 #pragma once
+#include "mpfa12.h"  // LF_MPFA12_SM12 controls the NVFP4 producer declarations below.
 #ifndef LF_MXFP8_GRID_SM12
 #define LF_MXFP8_GRID_SM12 1      // (FoldBench, RTX PRO 6000, default mode, two seeds: on for the four models that passed, MXFP8_WIDE_MODEL)
 #endif

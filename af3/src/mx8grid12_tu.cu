@@ -2,7 +2,6 @@
 // (C, Wd in {256, 320, 384, 448, 512}). Guarded strictly by #if defined(__CUDA_ARCH_FEAT_SM120_ALL) ||
 // defined(__CUDA_ARCH_FEAT_SM121_ALL) so multi-arch builds (sm_75..121a) compile clean with zero warnings and zero spills.
 #include "mx8grid12.h"
-#include "mpfa12.h"
 #if LF_MXFP8_GRID_SM12
 #include <algorithm>
 #include <array>
