@@ -33,6 +33,11 @@ static inline FastDivU32 makeFastDiv(uint32_t d) {
 
 static constexpr size_t MPFA_GI4_STG = 2u * 128u * 64u;
 static constexpr size_t MPFA_GI4_SMEM3 = 512u + 3u * MPFA_GI4_STG + 64u;
+#if LF_GI4_NW8_ST2_SM12
+static constexpr size_t MPFA_GI4_SMEM2_NW8 = 2u * MPFA_GI4_STG + 64u;  // 32,832 B (1024B-aligned, 2 CTAs/SM)
+static_assert(MPFA_GI4_SMEM2_NW8 >= 8u * 16u * 72u * 2u, "OsV/Os must fit ST=2 SMEM for NW=8");
+static_assert(2u * MPFA_GI4_SMEM2_NW8 <= 101376u, "2 CTAs/SM must fit sm_120a opt-in SMEM");
+#endif
 
 #if MX8G12_DEV
 constexpr uint64_t MPFA_BENT_MASK = 0x963C5AF066CCAA00ULL;
@@ -811,7 +816,11 @@ repackX8ToX4K(const uint8_t* __restrict__ x8, const uint16_t* __restrict__ sfX8,
 #endif
 }
 
+#if LF_GI4_NW8_ST2_SM12
+static __global__ void __launch_bounds__(256, 2)
+#else
 static __global__ void __launch_bounds__(128, 2)
+#endif
 mx8GridInMpfa512Nv4St3K(const __grid_constant__ CUtensorMap tmX4, const __grid_constant__ CUtensorMap tmW4,
                         const uint32_t* __restrict__ sfX4, const uint32_t* __restrict__ sfW4,
                         const float* __restrict__ invAX, const float* __restrict__ dScaleW,
@@ -827,13 +836,24 @@ mx8GridInMpfa512Nv4St3K(const __grid_constant__ CUtensorMap tmX4, const __grid_c
   const int partTile = t >> 2;
   if (((partMask >> partTile) & 1) == 0) return;
 
+#if LF_GI4_NW8_ST2_SM12
+  constexpr int ST = 2, NK128 = 4, NW = 8, WM = 32, MT = 2, NT = 8;
+#else
   constexpr int ST = 3, NK128 = 4, NW = 4, WM = 64, MT = 4, NT = 8;
+#endif
   constexpr uint32_t A_B4 = 128u * 64u;
   constexpr uint32_t STG_B4 = 2u * A_B4;
   const int N = 4 * Wd;
+#if LF_GI4_NW8_ST2_SM12
+  extern __shared__ __align__(1024) uint8_t smraw1024[];
+  uint8_t* smraw = smraw1024;
+  const uint32_t s0 = su(smraw);
+  const uint32_t pad = 0u;
+#else
   extern __shared__ __align__(512) uint8_t smraw[];
   const uint32_t s0 = su(smraw);
   const uint32_t pad = (512u - (s0 & 511u)) & 511u;
+#endif
   const uint32_t sbase = s0 + pad;
   uint8_t* sg = smraw + pad;
   const uint32_t bars = sbase + (uint32_t)(ST * STG_B4);
@@ -983,7 +1003,7 @@ mx8GridInMpfa512Nv4St3K(const __grid_constant__ CUtensorMap tmX4, const __grid_c
     const int tiles = nPad >> 5;
     uint8_t* OsV = sg + (size_t)warp * (16 * 72 * 2);
 #pragma unroll
-    for (int mp = 0; mp < 2; ++mp) {
+    for (int mp = 0; mp < (MT / 2); ++mp) {
       const int mt0 = mp * 2, mt1 = mt0 + 1;
       const int locTile = loc0 + wm * WM + mt0 * 16;
       if (locTile >= cnt) continue;
@@ -1045,7 +1065,7 @@ mx8GridInMpfa512Nv4St3K(const __grid_constant__ CUtensorMap tmX4, const __grid_c
         stCsU4(reinterpret_cast<uint4*>(vOut + u * 16),
                *reinterpret_cast<const uint4*>(OsV + u * 16));
       }
-      if (mp == 0) __syncwarp();
+      if (mp + 1 < (MT / 2)) __syncwarp();
     }
   } else {
     constexpr int LDO = 72;
@@ -1149,12 +1169,21 @@ bool nv4GiReady(cudaStream_t stream) {
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
+#if LF_GI4_NW8_ST2_SM12
+  if (a.binaryVersion < 120 || a.maxThreadsPerBlock < 256) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = cudaFuncSetAttribute(mx8GridInMpfa512Nv4St3K,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MPFA_GI4_SMEM2_NW8) == cudaSuccess;
+#else
   if (a.binaryVersion < 120 || a.maxThreadsPerBlock < 128) {
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
   const bool ok = cudaFuncSetAttribute(mx8GridInMpfa512Nv4St3K,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)MPFA_GI4_SMEM3) == cudaSuccess;
+#endif
   if (!ok) (void)cudaGetLastError();
   cache[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
@@ -1247,7 +1276,11 @@ static bool launchMpfaPairW(const P16* pair, const float* lnScale, const float* 
       }
       CUtensorMap tmX4{};
       if (!encode2D(&tmX4, x4Use, 256, cntPad, 128u)) return false;
+#if LF_GI4_NW8_ST2_SM12
+      mx8GridInMpfa512Nv4St3K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 256, MPFA_GI4_SMEM2_NW8, st>>>(
+#else
       mx8GridInMpfa512Nv4St3K<<<dim3((unsigned)nT, (unsigned)(cntPad / 128)), 128, MPFA_GI4_SMEM3, st>>>(
+#endif
           tmX4, *tmW4, sfX4Use, sfW4, invAX4Use, dScaleW4, gateBias,
           b.qPack, b.qSf, b.kPack, b.kSf, b.vt8, b.sfV, b.gOut,
           b.n, b.nPad, fdN, b.heads, Wd, b.qScale, q0, cnt, cntPad, ovf, nv4Mask);
