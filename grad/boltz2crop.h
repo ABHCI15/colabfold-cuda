@@ -777,6 +777,16 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
                    const std::vector<double>& xt, const std::vector<double>& gm) {
   Entry E;
   if (n <= 0) return E;
+  if (dense < 0) throw std::invalid_argument("b2crop::entry: negative dense slot count");
+  if (!asym || !res) throw std::invalid_argument("b2crop::entry: null asym or res pointer");
+  if (center.size() < (size_t)n) throw std::invalid_argument("b2crop::entry: center shorter than n");
+  if (dense > 0) {
+    if ((size_t)n > SIZE_MAX / (size_t)dense) throw std::invalid_argument("b2crop::entry: n * dense overflows size_t");
+    const size_t totalSlots = (size_t)n * (size_t)dense;
+    if (exists.size() < totalSlots || gm.size() < totalSlots || xt.size() / 3 < totalSlots) {
+      throw std::invalid_argument("b2crop::entry: exists/gm/xt buffer shorter than n * dense");
+    }
+  }
   E.tok.resize((size_t)n);
 
   constexpr double CUTOFF = 5.0;
@@ -819,6 +829,9 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
     Token k{a, res[t], {0, 0, 0}, false, 0};
     const int c = center[(size_t)t];
     if (c >= 0) {
+      if ((size_t)c >= gm.size() || (size_t)c >= xt.size() / 3) {
+        throw std::out_of_range("b2crop::entry: center atom index out of range");
+      }
       const size_t c3 = (size_t)c * 3;
       k.c = {xtData[c3], xtData[c3 + 1], xtData[c3 + 2]};
       k.resolved = gmData[(size_t)c] > 0;
