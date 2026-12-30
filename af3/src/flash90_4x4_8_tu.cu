@@ -1,6 +1,12 @@
 #ifndef LF_FL8_GSMEM
 #define LF_FL8_GSMEM 2
 #endif
+#ifndef LF_FL8_P8_GSMEM
+#define LF_FL8_P8_GSMEM 0  // extend the one-slot experiment to dense paired items
+#endif
+#if LF_FL8_P8_GSMEM != 0 && LF_FL8_P8_GSMEM != 1
+#error "LF_FL8_P8_GSMEM must be 0 or 1"
+#endif
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
 // Only the device helpers and layout constants are needed in this unit.
@@ -3112,6 +3118,8 @@ void launchSpSel4x4TU(const Params& p, bool biasT, cudaStream_t stream, bool pdl
 #define LF_FL8_P8_TEN 0   // 1 pair-only specialization, 2 also fix the small packed producer settings
 #endif
 
+static constexpr size_t SMEM8T_P8 = 227408;
+
 template <int LAST, bool E5, bool ROW_HEADS, bool APPROX, bool SPLIT, int V8T = 0, bool ONE_FENCE = false, bool QWG = false, bool BIAS_T = false, bool GATHER_E8 = false, int PAIR8 = 0, bool GATED = false, bool SPARSE = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p, const __grid_constant__ BalSched bal, const __grid_constant__ SplitTail st) {
 #if LF_FL90
@@ -3130,7 +3138,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   static_assert(!IS_P8 || (!SPLIT && ((V8T == 2 && QWG) || (V8T == 0 && !APPROX))), "PAIR8 requires V8T==2+QWG or 8d !APPROX");
   constexpr int D = 32, NST = 3;
   // GSMEM: gated packed-8bit QWG items stage their gate words in the retired second Q slot
-  constexpr bool GSMEM = (LF_FL8_GSMEM >= 2) && (GATED == 1) && (V8T == 2) && QWG && (PAIR8 == 0) && !SPLIT;
+  // The paired path already uses the output coordinates for gate copies, including
+  // WGs 2/3 at row0+4. Triple items keep their ordinary direct gate loads.
+  constexpr bool GSMEM = (LF_FL8_GSMEM >= 2) && GATED && (V8T == 2) && QWG && !SPLIT &&
+                         (!IS_P8 || (LF_FL8_P8_GSMEM && !SPARSE));
   constexpr int QSLOTS = GSMEM ? 1 : ((V8T > 0) ? 2 : 1);
   constexpr int K_BLK = 4 * BK * D;
   constexpr int V_ROW = (V8T == 1) ? 2560 : ((V8T == 2) ? 2048 : 4096);
@@ -3226,6 +3237,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr int O_GSM = O_GLUT + (HAS_GATE_LUT ? 1024 : 0);
   constexpr bool GSTAGE = GSMEM && (LF_FL8_GSMEM == 2);
   static_assert(!GSTAGE || O_GSM + 8 * 4096 <= 232448, "gsmem region");
+  static_assert(!GSTAGE || !IS_P8 || O_GLUT + 8 * 4096 <= SMEM8T_P8, "paired gate tile exceeds launch allocation");
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
   PDL_WAIT();
@@ -4908,7 +4920,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
     if (LF_FL8_BAL_APPROX > 1 && !balOn) bal = computeBalSched(p.n, p.items, grid);
     bal.kvFirst = kvfSaved;
   }
-  constexpr size_t SMEM8T_P8 = 227408, SMEM8D_P8 = 231552;
+  constexpr size_t SMEM8D_P8 = 231552;
 #if LF_FL_SP_PASSES != 0
   const bool spRun = (p.spBuf != nullptr) && useV8tPack && useQwg8 && (fl8_1f != 0) && (LF_FL8_4X4_OPT != 0);
   auto launchSpSel = [&](auto btTag) {
