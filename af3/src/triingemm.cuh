@@ -18,6 +18,20 @@
 #endif
 #include "fused256.cuh"
 #include "liveplanes.cuh"
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16
+#include "ddeproj89.h"
+#if LF_DDE_PROJ_SM89
+namespace ddeproj89 {
+inline LF_TLS bool MODEL_ON = false;   // set at model load, never derived from job addresses
+inline bool eligible(const std::string& pre, int n) {
+  // At least two waves of two resident 128-row blocks per SM for a triangle.
+  // Keep the parent path for explicit memory caps, staging and the refiner.
+  return MODEL_ON && PAIR16 && n >= 256 && !MEM_BALLAST && !STAGES &&
+         proc().fp8Asked && !proc().f32 && !lfmath::allowApprox() && fp8Tensor() && pre.compare(0, 6, "trunk.") == 0;
+}
+}  // namespace ddeproj89
+#endif
+#endif
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 MMAs in tgMain for wide-pair GEMMs
@@ -658,6 +672,18 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   const int K = products ? ((products + 31) & ~31) : live::planes(pre, C);
   const int liveAb = (K > 0 && K < C && K % 32 == 0) ? (K / 32) : (C / 32);
   const int ntLive = liveAb + (C + 127) / 128;
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+  if constexpr (C == ddeproj89::C && std::is_same_v<TA, __nv_fp8_e4m3>) {
+    if (!products && t2 && a && b && np >= n && np % 16 == 0 && cs == pp && pp <= INT_MAX &&
+        K > 0 && K <= C && K == 32 * liveAb && ddeproj89::eligible(pre, n)) {
+      // Retain the original slot request, even during graph sizing. Removing it
+      // changes the refiner's memory budget, chunking and GEMM reduction order.
+      half* work = scratch<half>("tri.lnplane", pp * C);
+      CK(ddeproj89::triangle(pair, sc, of, Wg, work, n, np, K, tr, mask, a, b, t2, STREAM));
+      return true;
+    }
+  }
+#endif
   dim3 grid = rowTiles <= 65535 ? dim3((unsigned)ntLive, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * ntLive), 1);
   if (tr) {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {

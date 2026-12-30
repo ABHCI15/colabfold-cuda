@@ -1,0 +1,38 @@
+# OpenDDE trunk projections on RTX 4090
+
+The 384-channel pair is large enough that the cost of writing, then rereading, the entire normalized tensor matters. With the switch on, each CTA holds 128 normalized pairs while streaming panels of 64 output channels. The triangle writes gated E4M3 operands and the FP16 T2 input of the next step. The grid path writes 12 × 32 Q/K/V/gate heads in the original order. Both directions preserve the parent's normalization order, FP16 rounding and FP32 product accumulation. The grid keeps the original bias pass. Attention, contraction, transition, refiner and sampling are unchanged.
+
+## Scope
+
+Use an sm_89 build on a single 128-SM Ada device with the actual sm_89 kernel available, OpenDDE, explicit `--fp8`, BF16 pair, no approximation, no float32 override and no imposed memory ballast or stage profiling. The kernels are off by default. Enable them with `--define=LF_DDE_PROJ_SM89=1`. All other model and hardware paths use the existing implementation.
+
+- Starting at 256 tokens the triangle has at least two waves of two resident blocks per SM. It requires whole padded squares with pitch divisible by 16, widths of 32 through 384 in steps of 32 and the existing E4M3 plus T2 path.
+- Grid projections replace standalone streamed normalization and its FP16 GEMM, only when the parent already streams, with 32,768 or more pairs in the chunk. Short final chunks keep the original GEMM in both orientations. The cutoff is one full wave. In direct adversarial replays at 1,998 and 2,048 pairs the original small GEMM rounded differently even with identical normalized halves. No equivalence claim applies to other cuBLAS versions.
+- Weight packing uses the start of each existing normalization slot, 1,474,560 bytes in `tri.lnplane` and 1,179,648 bytes in `grid.act`. Keep the original requests, ordering and lifetimes, including capture sizing. Shrinking these requests can change later memory-based GEMM selections and final structures. No persistent packing or added device allocation.
+- Repacking and projection enqueue on the same stream. The model probe falls back when the kernel is unavailable. CUDA errors from a failed launch propagate through the ordinary error handling before another kernel can consume the result.
+
+## Recheck
+
+Run on an idle 4090 with CUDA 12.8, matching sm_89 builds with the switch enabled only in the candidate, the same existing weights and featurized inputs. The regression script compares complete files and verifies dispatch with short traces outside timing.
+
+```sh
+python3 dev/check_ddeproj89.py --parent ../parent/cf-af3 --candidate ./cf-af3 \
+  --bundle "$weights" --case off="$inputs/255" --case graph="$inputs/256" \
+  --case both="$inputs/999" --case tail="$inputs/1030"
+```
+
+The tail case expects 256, 256, 256, 240 and 22 token rows at 1,030 tokens. It checks both orientations in 52 layers and two passes, including the parent GEMM after each final normalization. Use `--full` to add a batch with `--defaults` and a repeat of the first input. Use an off case and `--memory=20` to exercise the capped path at 1,000 tokens.
+
+## Measurements
+
+Standard CUDA 12.8.93, cuBLAS 12.8.4, driver 595.112.07, one 24 GB RTX 4090. Parent `fa6494dce8893a05f0ddda069809304fa2bdf0bb`, cpp `78fa046b122d83b6a6250aa7171d807912e28ec2`. Parent → patch, two ABBA rounds per length. Each fresh process ran one cold and one warm fold (two warm at 1,000), with `--fp8 --defaults --seed=1`, ten passes, 200 steps and all five samples. Inputs tiled the first 1,024 sequences of the 5CAJ-A alignment. No profiler in these runs.
+
+| Tokens | Cold fold, s | Warm fold, s | Warm saving | Warm host, s | Peak MiB |
+|---:|---:|---:|---:|---:|---:|
+| 400 | 9.514 → 9.330 | 9.457 → 9.274 | 1.94% | 9.480 → 9.296 | 7436 → 7436 |
+| 800 | 35.531 → 34.652 | 35.485 → 34.589 | 2.53% | 35.543 → 34.647 | 12860 → 12860 |
+| 1000 | 58.390 → 55.460 | 58.359 → 55.385 | 5.10% | 58.463 → 55.489 | 23754 → 23754 |
+
+Medians in seconds. Cold is the first reported fold per process. Warm host uses monotonic intervals between fold reports. Device usage is the largest sample across both cold and warm calls at about 100 ms resolution. The 1,000-token warm fold ranges were 58.277–58.424 s and 55.275–55.411 s. The separate round means fell 5.10% and 5.15%. Only the triangle path ran at 400 and 800. [Per-process measurements and control runs](ddeproj89.json) include the smaller or negative results. Single comparisons at 255 tokens and under the 20 GB cap were 0.14% and 0.06% slower on unchanged paths. The mixed batch had different sampled peaks at some calls. No memory reduction is claimed.
+
+The full sweep covered 200, 255, 256, 257, 400, 600, 777, 800, 913, 999, 1,000, 1,001, 1,030, 1,200 and 1,400 tokens plus both chains of 1TIM. Every paired full call matched all 19 files, including the ranking and all five samples. A separate 11-pass 1,000-token pair took 63.381 → 60.107 s. These additional length and schedule checks are single comparisons. Kernel replay used captured tensors at 494, 999, 1,000 and 1,001 with the 64 MiB cuBLAS workspace, then finite stress rows, masks, every live width and tail tests. All 662 admitted checks matched. The four kernels use 255 registers/thread, no spills and two resident CTAs/SM. A directly forced 1,998-pair column projection differed in 2,581 bytes, max absolute 0.00390625, with identical normalized values. The size guard excludes that case.

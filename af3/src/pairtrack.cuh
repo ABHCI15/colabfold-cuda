@@ -5867,11 +5867,30 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const size_t body = left - lastRows;                      // (a multiple of 16; the first chunk is the largest)
     return std::min(evenR, body - 64 * ((body + evenR - 1) / evenR - 1));
   };
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+  // Here the bias is already complete. Only replace a standalone streamed LN
+  // and its dense projection. Keep every grid.act allocation at its original
+  // position and size, and hold no pointer to the slot across chunks.
+  const bool ddeGrid = std::is_same_v<T, half> && C == ddeproj89::C && Wd == C && heads == 12 && D == 32 &&
+                       streamNorm && LF_GRID_DIRECT && !gateBias && !outBias && !gFused && !anyFused80 &&
+                       !mx8PairIn && !gridWaFull && !g80F16 && !GRID_JOIN.want && !glo && ghi == n &&
+                       pairs <= UINT_MAX && !qkvg.empty() && lenW(qkvg) == 4 * C * C && ddeproj89::eligible(pre, n);
+#endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
     rows = chunkRows((size_t)ghi - r0);
     const size_t prs = rows * n;
     const T* act = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : norm + r0 * n * C;
-    if (streamNorm && !gFused && !anyFused80 && !mx8PairIn && !gridWaFull) {
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+    half* ddeWork = nullptr;
+    // A full wave of two blocks per SM. Small chunks can take a different
+    // cuBLAS reduction order (e.g. 1,998 rows) and must keep the original GEMM.
+    if (ddeGrid && prs >= 2 * 128 * 128 && prs <= INT_MAX - 127) {
+      ddeWork = scratch<half>("grid.act", prs * C);
+    }
+#else
+    constexpr half* ddeWork = nullptr;
+#endif
+    if (!ddeWork && streamNorm && !gFused && !anyFused80 && !mx8PairIn && !gridWaFull) {
       T* g = scratch<T>("grid.act", prs * C);
       // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
       // normed by the kernel that reads that element)
@@ -5909,6 +5928,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false, ginPacked = false;
+#if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_DDE_PROJ_SM89
+    if constexpr (std::is_same_v<T, half>) {
+      if (ddeWork) {
+        CK(ddeproj89::grid(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), ddeWork,
+                           n, (int)r0, (int)prs, tr, qkvgOut, STREAM));
+        made = true;
+      }
+    }
+#endif
     if constexpr (std::is_same_v<T, half>) {
       if (gFused) {                // (the first chunk's launch makes every pair's bias; the window is the chunk's rows)
         static const bool g256Q8On = true;

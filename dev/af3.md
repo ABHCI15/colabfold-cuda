@@ -5,6 +5,8 @@ Development notes for the AF3 port: what was measured, tried, taken and not take
 wording; dates, commit hashes and the machines named are those of the measurements, and a flag a section names may
 since have been removed (the section says so where it was).
 
+See [OpenDDE trunk projections on RTX 4090](ddeproj89.md) for the optional C384 kernels (`LF_DDE_PROJ_SM89` defaults to 0), tests and measurements.
+
 ## From the guide
 
 ### Chai-1 experimental macrocycle offsets (2026-12-12)
