@@ -39,7 +39,8 @@ struct Device {
 // These values are exactly representable after production E4M3 scaling.
 float value(int row, int head, int quarter, int tile) {
   if (tile == tiles - 1) return 4.f;
-  const float magnitude = (1 + 4 * row + head + quarter) * 0.125f;
+  // Distinguish all 16 head/quarter pairs and rotate the codes for the second row.
+  const float magnitude = (1 + (4 * head + quarter + 5 * row) % 16) * 0.125f;
   return tile < 3 ? magnitude : -magnitude;
 }
 
