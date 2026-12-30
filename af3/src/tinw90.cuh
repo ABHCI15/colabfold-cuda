@@ -18,6 +18,11 @@
 #ifndef LF_TINW90_W40K_STM
 #define LF_TINW90_W40K_STM 1
 #endif
+// Skip whole aligned K32 groups whose 448-channel output-gate weights
+// are exactly zero in every panel. No approximation threshold or reordering.
+#ifndef LF_TINW90_ZERO448
+#define LF_TINW90_ZERO448 0
+#endif
 #ifndef LF_W40K_384
 #define LF_W40K_384 0
 #endif
@@ -123,8 +128,15 @@ __global__ void packK(const half* __restrict__ w, uint8_t* __restrict__ out, int
 #if LF_TINW90_W40K_STM
 // Pre-swizzle [NT][C (k)][128 (n)] directly into contiguous [NT][128 * C] blocks (40 KiB at C=320, 56 KiB at C=448):
 // K_FULL x 16 KiB SWIZZLE_128B + 8 KiB SWIZZLE_64B tail; gate tiles (t >= C/32) reordered for stmatrix.m8n8.x4 byte stores.
-__global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits) {
+__global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ out, int C, int NT, const unsigned* __restrict__ mxBits
+#if LF_TINW90_ZERO448
+                                  , unsigned* __restrict__ gateRows
+#endif
+                                  ) {
   const float scale = scaleOf(mxBits);
+#if LF_TINW90_ZERO448
+  unsigned active = 0;
+#endif
   const size_t tot = (size_t)NT * 128 * C;
   const int kFull = C >> 7, nab = C >> 5;
   const size_t tileBytes = (size_t)128 * C;
@@ -135,7 +147,15 @@ __global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ o
     const int col = (t >= nab)
         ? ((nn & ~15) + 2 * (nn & 6) + ((nn & 8) >> 2) + (nn & 1))
         : nn;
+#if LF_TINW90_ZERO448
+    const half raw = w[((size_t)t * C + k) * 128 + col];
+    // Inspect the original half, before FP8 rounding. Take the union over
+    // all four output panels, including the padded tail.
+    if (C == 448 && t >= nab && (__half_as_ushort(raw) & 0x7fffu)) active |= 1u << (k >> 5);
+    const __nv_fp8_e4m3 v(__half2float(raw) * scale);
+#else
     const __nv_fp8_e4m3 v(__half2float(w[((size_t)t * C + k) * 128 + col]) * scale);
+#endif
     const int kc = k >> 7;
     uint32_t off;
     if (kc < kFull) {
@@ -147,6 +167,13 @@ __global__ void packW40KStmK(const half* __restrict__ w, uint8_t* __restrict__ o
     }
     out[(size_t)t * tileBytes + off] = *reinterpret_cast<const uint8_t*>(&v);
   }
+#if LF_TINW90_ZERO448
+  if (C == 448) {
+#pragma unroll
+    for (int d = 16; d; d >>= 1) active |= __shfl_xor_sync(~0u, active, d);
+    if ((threadIdx.x & 31) == 0 && active) atomicOr(gateRows, active);
+  }
+#endif
 }
 #endif
 
@@ -157,6 +184,11 @@ template <bool FIRST, int... Ks> __device__ __forceinline__ void slab(float (&ac
     else tr90::mmaSS8<Ks * 32>(acc, alo, ahi, blo, bhi);
   }(), ...);
 }
+#if LF_TINW90_ZERO448
+template <bool FIRST, int... Ks> __device__ __forceinline__ void zero448Slab(float (&acc)[64], uint64_t da, uint64_t db) {
+  slab<FIRST, Ks...>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
+}
+#endif
 template <int C, int S> __device__ __forceinline__ void slabs(float (&acc)[64], uint32_t aU, uint32_t wU) {
   if constexpr (S < (C + 127) / 128) {
     const uint64_t da = tr90::desc(aU + S * 8192), db = tr90::desc(wU + S * 16384);
@@ -2546,6 +2578,11 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
   const int srow = 16 * warp + (lane & 7) + 8 * (mtx & 1);
   const uint32_t sw64 = (uint32_t)((srow >> 1) & 3);
   const int abCh = wt >> 2, abW16 = wt & 3;
+#if LF_TINW90_ZERO448
+  // The pack finishes before this launch on the same stream. All lanes of
+  // a warpgroup see the same mask. Invalid scales stay on the full path.
+  const unsigned gateK = C == 448 && __ldg(p.mxBits) < 0x7f800000u ? __ldg(p.mxBits + 1) : ~0u;
+#endif
   uint32_t w = 0;
   bool t2Pend = false;
 
@@ -2627,10 +2664,36 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
 
+#if LF_TINW90_ZERO448
+    // w is cumulative across row tiles. Every row first issues LIVE A/B
+    // panels and then four output-gate panels, irrespective of p.idle.
+    const uint32_t firstGate = w + LIVE;
+#endif
     float acc[64];
     auto issue = [&]() {
       const uint32_t s = w % NSL;
       barWait(wFull + s, (w / NSL) & 1);
+#if LF_TINW90_ZERO448
+      if constexpr (C == 448) {
+        // Common sparse shapes keep K groups 0..3, 9 and 13. Also keep
+        // 4..6 or 11 when used. Otherwise take the full schedule below.
+        // A/B and the TMA producer always keep their original schedules.
+        if (w >= firstGate && (gateK & 0x1580u) == 0) {
+          wgFence();
+          const uint32_t weight = sW_u + s * (uint32_t)SLOT;
+          zero448Slab<true, 0, 1, 2, 3>(acc, desc(sA_u), desc(weight));
+          if (gateK & 0x70u)
+            zero448Slab<false, 0, 1, 2>(acc, desc(sA_u + SLAB128), desc(weight + 16384u));
+          const uint64_t a2 = desc(sA_u + 2 * SLAB128), b2 = desc(weight + 32768u);
+          zero448Slab<false, 1>(acc, a2, b2);
+          if (gateK & 0x800u) zero448Slab<false, 3>(acc, a2, b2);
+          zero448Slab<false, 1>(acc, desc64(sA64_u), desc64(weight + 49152u));
+          wgCommit();
+          ++w;
+          return;
+        }
+      }
+#endif
       wgFence();
 #pragma unroll
       for (int ks = 0; ks < K_FULL; ++ks) {
@@ -2812,7 +2875,11 @@ TINW90_API void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, 
 TINW90_API void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, int C, int NT, cudaStream_t stream) {
   const size_t e = (size_t)NT * 128 * C;
   absMaxK<<<256, 256, 0, stream>>>(wTiles, mx, e);
-  packW40KStmK<<<std::min<unsigned>(512u, (unsigned)((e + 255) / 256)), 256, 0, stream>>>(wTiles, w40k, C, NT, mx);
+  packW40KStmK<<<std::min<unsigned>(512u, (unsigned)((e + 255) / 256)), 256, 0, stream>>>(wTiles, w40k, C, NT, mx
+#if LF_TINW90_ZERO448
+      , mx + 1    // getPackedW40K clears all 64 bytes, mx[0] is the scale
+#endif
+  );
 }
 #endif
 
