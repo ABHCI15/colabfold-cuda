@@ -151,7 +151,7 @@ inline size_t bytesPerRow(int n, int heads) {
 bool launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, int heads, size_t r0, size_t rows, float scale,
             const float* qBias, const uint64_t* chainFloor4,
-            void* work, cudaStream_t stream);
+            void* work, cudaStream_t stream, cudaError_t* outErr = nullptr);
 
 }  // namespace trilse16
 

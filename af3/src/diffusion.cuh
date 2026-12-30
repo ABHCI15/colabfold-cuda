@@ -13,6 +13,7 @@
 #include "opta48_sm12.h"
 #include "diffbg80.cuh"
 #include "diffbg80_v4.cuh"
+#include "difflse16.h"
 #if defined(LF_AF3_MAIN_TU)
 #include "diffcluster80.h"
 #include "diff_qkv_mc_i8.h"
@@ -5088,6 +5089,12 @@ struct TransformerCache {
   int diffBg80V4MaxRows = 0;
   size_t diffBg80V4MinRows = 0;
 #endif
+#if LF_DIFFLSE16
+  bool diffLse16On = false;
+  float* diffLse16BEff = nullptr;
+  uint8_t* diffLse16Step = nullptr;
+  int diffLse16MaxRows = 0;
+#endif
 #if LF_DIFF_ATTN80_PVI8
   bool pvI8On = false;
   std::vector<int8_t*> pvI8Bias;
@@ -5527,6 +5534,9 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80_V4
   tc.diffBg80V4On = false; tc.diffBg80V4Persist = nullptr; tc.diffBg80V4Step = nullptr; tc.diffBg80V4Ovf = nullptr; tc.diffBg80V4MaxRows = 0;
 #endif
+#if LF_DIFFLSE16
+  tc.diffLse16On = false; tc.diffLse16BEff = nullptr; tc.diffLse16Step = nullptr; tc.diffLse16MaxRows = 0;
+#endif
 #if LF_DIFF_ATTN80_PVI8
   tc.pvI8On = false; tc.pvI8Bias.clear(); tc.pvI8Stride = 0; tc.pvI8Ws = nullptr; tc.pvI8MaxRows = 0;
 #endif
@@ -5957,8 +5967,48 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
 #if LF_DIFF_BG80
   maybeInitDiffBg80();
 #endif
+#if LF_DIFFLSE16
+  auto maybeInitDiffLse16 = [&] {
+    tc.diffLse16On = false;
+    tc.diffLse16BEff = nullptr;
+    tc.diffLse16Step = nullptr;
+    tc.diffLse16MaxRows = 0;
+    if (capturingNow()) return;
+    const int D = (int)M.meta(T + ".dimension");
+    const int maxRows = std::min(65535, std::max(NS, 5));
+    const bool ok = DIFF_HALF && difflse16::ON && sparseAllowed() &&
+                    !tc.biasIsE8 && !tc.pn16 && !tc.oneBlock &&
+                    !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                    tc.nblocks > 0 && tc.biasHalf.size() == (size_t)tc.nblocks &&
+                    sh::DLO < 0 && mg::WORLD == 1 && MASK_ALL_ONES && (tc.stride & 7) == 0 &&
+                    difflse16::eligible(ccOf(), n, heads, D, maxRows) && difflse16::ready();
+    if (!ok) { releaseScratch({ "dt.dl16." }); return; }
+    const size_t blkB = difflse16::bEffBytes(n, heads);
+    const size_t persistB = blkB * (size_t)tc.nblocks;
+    const size_t stepB = difflse16::stepBytes(n, heads, maxRows);
+    float* bEff = scratch<float>("dt.dl16.beff", persistB / sizeof(float), false);
+    if (!bEff) return;
+    uint8_t* stepBuf = scratch<uint8_t>("dt.dl16.step", stepB, false);
+    if (!stepBuf) { releaseScratch({ "dt.dl16." }); return; }
+    for (int b = 0; b < tc.nblocks; ++b) {
+      if (!difflse16::prepStaticBias(tc.biasHalf[b], tc.stride,
+                                     reinterpret_cast<float*>(reinterpret_cast<char*>(bEff) + (size_t)b * blkB),
+                                     n, heads, STREAM)) {
+        releaseScratch({ "dt.dl16." });
+        return;
+      }
+    }
+    tc.diffLse16BEff = bEff;
+    tc.diffLse16Step = stepBuf;
+    tc.diffLse16MaxRows = maxRows;
+    tc.diffLse16On = true;
+  };
+#endif
 #if LF_DIFF_BG80_V4
   maybeInitDiffBg80V4();
+#endif
+#if LF_DIFFLSE16
+  maybeInitDiffLse16();
 #endif
 #if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
   maybeInitPvI8();
@@ -7738,6 +7788,25 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                     stepTmp, o, n, 1.f / sqrtf((float)D), kqNorm || rope ? nullptr : W(B + ".qBias"),
                                     NS, optAOvf, STREAM);
             dcDone = true;
+          }
+        }
+#endif
+#if LF_DIFFLSE16
+        if (!dcDone && tc.diffLse16On && difflse16::ON && sparseAllowed() &&
+            !tc.biasIsE8 && !tc.pn16 && !tok && !shardedQ &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            MASK_ALL_ONES && !vtBlk && tc.diffLse16BEff && tc.diffLse16Step && biasPtr &&
+            (int)NS <= tc.diffLse16MaxRows &&
+            difflse16::eligible(ccOf(), n, heads, D, (int)NS)) {
+          const float* bEffB = reinterpret_cast<const float*>(
+              reinterpret_cast<const char*>(tc.diffLse16BEff) + (size_t)b * difflse16::bEffBytes(n, heads));
+          cudaError_t dlErr = cudaSuccess;
+          if (difflse16::launchStep(qkvg, biasPtr, tc.stride, bEffB, o, n, heads, (int)NS,
+                                    1.f / sqrtf((float)D), kqNorm || rope ? nullptr : Wopt(B + ".qBias"),
+                                    difflse16::CHAIN_FLOOR, tc.diffLse16Step, STREAM, &dlErr)) {
+            dcDone = true;
+          } else {
+            CK(dlErr);
           }
         }
 #endif

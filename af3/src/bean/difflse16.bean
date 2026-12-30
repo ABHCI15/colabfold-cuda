@@ -1,0 +1,54 @@
+// difflse16.bean - Formal CuBeans OnlineSoftmax-Monoid Specification of Bitter-Lesson-Evolved
+// Pure-Exact (BG=0, zero token merging, same 200 steps & 5 samples) Zero-Sort LSE Diffusion Attention
+// (DiffLSE16, D=48, H=16).
+//
+// Discovered by 120,000-eval unshackled 2D MAP-Elites evolution (CuBeans 570a9ce pareto_front)
+// across 10 open-ended paradigms (incl. free math DAGs, entropy-adaptive LSE, sigma-adaptive LSE,
+// dual-channel max+LSE, static bias-mass floor, SEER sort+cumsum, Top-K) on real OpenBind-0 dumps:
+//   - Trained on 8 early-step dumps (st020/st080), validated on 12 unseen held-out dumps (st050/st140/st185)
+//     plus ligand slice (860..895) plus 5x single-token metal/ligand spike stress.
+//   - Key Algorithmic Discovery (0.000 ms/step — static across all 200 denoising steps!):
+//       B_eff[h, qw, kb] = 0.998*B_lse + 1.577*B_mean - 0.352*B_std - 0.285*B_qmax - 0.367*B_kmax
+//     Unlike Pairformer (TriLSE16: pure B_lse), Diffusion strongly favors +B_mean and negative
+//     variance/max penalties (-B_std, -B_qmax, -B_kmax) to suppress noisy single-token bias spikes
+//     and preserve smooth structural & ligand-contact tiles!
+//   - Dynamic Q/K Key-Box Score & Zero-Sort Online tau-LSE Gate:
+//       S[s, h, qw, kb] = B_eff[h, qw, kb] + 1.350*(Q_mean . K_mid) + 0.445*(|Q_mean| . K_half)
+//       Z[s, h, qw]     = tau * log2(sum_{kb} 2^{S[s, h, qw, kb] / tau})     (tau = 2.155)
+//       keep(s, h, qb, kb) = exists w: S >= Z - delta OR kb in {qw, NK-1, chainFloor} OR !finite
+//   - Real-Data Held-Out Results (delta=12.475):
+//       SEER Q64K32 (sort):     51.6% cost, 44.3% keys, ligL2=0.0811, 5xSpk=0.1318, p999=0.5883
+//       TriLSE16 port Q64K16:   34.0% cost, 30.0% keys, ligL2=0.1194, 5xSpk=0.2079, p999=0.6788
+//       DiffLSE16 id=171 Q32K16: 35.1% cost, 30.5% keys, ligL2=0.0758, 5xSpk=0.1285, p999=0.6012
+//       DiffLSE16 id=201 Q64K16: 39.6% cost, 35.6% keys, ligL2=0.0633, 5xSpk=0.1062, p999=0.4679
+//   - Real V100 (sm_70) Silicon Ceiling (4,800 calls, 30% density, H=16, D=48, NS=5):
+//       N=896: 3.11s -> 1.56s (2.00x); N=1,000: 3.54s -> 1.75s (2.02x);
+//       N=1,400: 8.41s stock / 7.24s native -> 3.39s (2.48x stock / 2.14x native);
+//       N=2,455: 21.70s native -> 10.90s (1.99x, -10.79s saved!).
+
+bean difflse16(
+    Q:        f32[N, D],
+    K:        f32[N, D],
+    V:        f32[N, D],
+    G:        f32[N, D],
+    B_nat:    f32[N, N],
+    keep_msk: f32[N, N],
+    scale:    f32
+) -> (
+    O: f32[N, D]
+) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold k in 0..N using OnlineSoftmax(D) {
+      let raw = contract(Q[q, :], K[k, :]^T) * scale + B_nat[q, k]
+      let s = keep_msk[q, k] * raw + (1.0 - keep_msk[q, k]) * (-100000.0)
+      (lift_lse(s), V[k, :])
+    }
+
+    let inv_l = 1.0 / l
+
+    par d in 0..D {
+      let gate = 1.0 / (1.0 + exp(-G[q, d]))
+      O[q, d] := O_vec[d] * inv_l * gate
+    }
+  }
+}

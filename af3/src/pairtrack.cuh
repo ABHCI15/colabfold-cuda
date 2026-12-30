@@ -5722,10 +5722,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !mg::splitting(pair) &&
                  trilse16::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
           char* tlWork = scratch<char>("grid.trilse16", trilse16::workspaceBytes(n, heads, rows), false);
+          cudaError_t tlErr = cudaSuccess;
           if (tlWork && trilse16::launch(qkvgOut, bias, stride, gathered, n, heads, r0, rows, scale,
-                                         nullptr, trilse16::CHAIN_FLOOR, tlWork, STREAM)) {
+                                         nullptr, trilse16::CHAIN_FLOOR, tlWork, STREAM, &tlErr)) {
             CK(cudaGetLastError());
           } else {
+            CK(tlErr);
             flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
           }
         }
