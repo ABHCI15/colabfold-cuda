@@ -312,7 +312,15 @@ if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
   self_id="$(sha256sum < "$0")" || { wait; exit 1; }
 fi
 
+# NVCC's options files can change defines without changing the environment
+# or the dependencies printed by -M. Skip both stamp checks for these builds.
+nvcc_options_file=""
+case "${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
+  *-optf*|*--options-file*) nvcc_options_file=1 ;;
+esac
+
 objstamp() {
+  [ -z "$nvcc_options_file" ] || return 1
   local obj="$1" src="$2" dep="$3" text f found=""
   shift 3
   [ -s "$dep" ] && [ -s "$obj" ] || return 1
@@ -438,7 +446,7 @@ for port in "${ports[@]}"; do
     # A runtime-only host can still compare every other field, including legacy stamps.
     saved="${BASH_REMATCH[1]}"
   fi
-  if [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
+  if [ -z "$nvcc_options_file" ] && [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical

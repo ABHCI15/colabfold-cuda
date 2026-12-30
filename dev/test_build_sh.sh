@@ -560,6 +560,19 @@ for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
   want4 "removed $flags" 1 1 1
   if grep -qx has-b "$SB4/cf-af3"; then echo "FAIL: stale output after removing $flags" >&2; exit 1; fi
 done
+# Editing an options file need not change the command line or the header list.
+for mode in "" --incremental; do
+  for flags in NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS; do
+    if [ "$flags" = NVCC_PREPEND_FLAGS ]; then export "$flags=-optf $SB4/options"
+    else export "$flags=--options-file=$SB4/options"; fi
+    echo -DB=1 > "$SB4/options"
+    run4 ${mode:+"$mode"}
+    echo -DB=2 > "$SB4/options"
+    run4 ${mode:+"$mode"}
+    want4 "changed options file in $flags $mode" 1 1 1
+    unset "$flags"
+  done
+done
 export NVCC_CCBIN=cc-a
 run4 --incremental
 want4 "set NVCC_CCBIN=cc-a" 1 1 1
