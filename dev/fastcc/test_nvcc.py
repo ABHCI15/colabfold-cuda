@@ -145,6 +145,13 @@ class FastccNvccTests(unittest.TestCase):
         self.assertEqual(len(calls3), 1)
         self.assertIn("fastcc compiled", log3)
 
+    def test_unused_first_define_does_not_hide_the_rest_of_a_list(self):
+        args = ["-c", str(self.src), "-o", str(self.tmp / "unit.o")]
+        for value, expected in [(7, 1), (9, 1), (9, 0), (None, 1)]:
+            flags = [] if value is None else [f"-DLF_UNUSED=1,LF_USED={value}"]
+            kind, code, _, calls = self._run_wrapper([*flags, *args])
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), flags)
+
     def test_incremental_dependency_flags_pass_through(self):
         # build.sh --incremental passes -MD -MT qb-unit -MF <dep> alongside -c ... -o ...;
         # a cache hit would exit 0 without creating <dep>.
