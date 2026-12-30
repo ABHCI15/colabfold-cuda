@@ -111,6 +111,8 @@ int main() {
   checkBucket<32>(checks);
   checkBucket<48>(checks);
   checkBucket<64>(checks);
+  // This partial item begins at key 2 rather than key 0.
+  checkHandoff<64, 2, true>(22, 56, 0x154ull, checks);
   std::printf("Hopper16 sparse terminal: %d count handoffs and %d consumer stages checked\n",
               checks.publications, checks.stages);
 }
