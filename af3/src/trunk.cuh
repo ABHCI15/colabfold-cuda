@@ -2572,6 +2572,37 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmP8 = getOpmW8(Wh(pre + ".outputW"), opmW8Ptr, opmW8Sc);
   }
   const int rowsN = qhi - qlo;
+  // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
+  // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
+  // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
+  // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
+  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
+  const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
+  opmhad64_i8::Plan opmI8{};
+#if LF_OPM_HAD64_I8 && LF_OPM_HAD64_FUSED_OUT
+  const bool tryI32 = fusedOut80 && !opm8 && !opmP8 && (C == 128 || C == 256);
+  if constexpr (std::is_same_v<T, half>) {
+    if (tryI32) {
+      opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
+      if (opmI8.active) {
+        // Consume the whole range in 32-row tiles. No opm.Pt or outer chunk boundaries.
+        const half* Wt = msa80::packOpmWOut(Wh(pre + ".outputW"), C);
+        const float* bias = W(pre + ".outputB");
+        float* keep = keep0 ? opm0::plane(t) : nullptr;
+        opmhad64_i8::runTiles(opmI8, qlo, rowsN, [&](int j0, int sub, int skip) {
+          const int r = qlo + j0;
+          msa80::runOpmOutI32(t.p16, C, opmI8.Pi32 + (size_t)skip * O * opmI8.Mp,
+                              opmI8.SL + (size_t)r * O, opmI8.SR, Wt, bias, norm,
+                              pairBase(t), keep, r, sub, n, opmI8.Mp, down, up, after, opmI8.ovf);
+        });
+        if (keep) opm0::kept(t, true);
+        return;
+      }
+    }
+  }
+#else
+  constexpr bool tryI32 = false;
+#endif
   int Bi = 1;
   if (opmP8) {
     auto balBi = [&](int cap) -> int {
@@ -2602,12 +2633,6 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   T* Pp = (fusedOut90 || fusedOut80) ? nullptr : scratch<T>("opm.Pp", (size_t)Bi * per);
   float* X = (fusedOut90 || fusedOut80) ? nullptr : scratch<float>("opm.X", (size_t)Bi * n * C);
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-  // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
-  // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
-  // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
-  // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
-  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
-  const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
   float* opmAmaxD = nullptr;
   unsigned* opmOvf = nullptr;
   if (opmP8) {
@@ -2625,10 +2650,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
     }
   }
-  for (int i0 = qlo, bi = 0; i0 < qhi; i0 += bi) {
     bi = std::min(Bi, qhi - i0);
 #if LF_OPM_HAD64_I8
-    // Each started group of 32 costs a full INT8 GEMM. Move this chunk's
+    if (!opmP8 && !opm8 && !tryI32) {
     // remainder into the final chunk when it fits, keeping the output launch
     // count and the allocated capacity. At n=1334, cap 98, 54 GEMMs become 42.
     if (opmI8.active && fusedOut80 && qhi - i0 > Bi) {
