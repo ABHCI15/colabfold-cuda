@@ -878,7 +878,8 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
 #if LF_TRICONTRACT_H16_SM86 == 3
     // R8 used explicit --no-fp8. Automatic precision can also run 16-bit on Ampere.
-    th16_sm86::r8 = m == "openbind0" && proc().noFp8 && proc().approx == 2;
+    // 82 SMs: the RTX 3090 R8 ran on, faster from 512 tokens. An A10G (80 SMs, slower memory) lost 3% of the trunk at 400 and 800.
+    th16_sm86::r8 = m == "openbind0" && proc().noFp8 && proc().approx == 2 && ccOf() == 86 && gemm16Sms() == 82;
 #endif
 #if LF_OB0_CONF16
     OB0_CONF16_MODEL = m == "openbind0";
