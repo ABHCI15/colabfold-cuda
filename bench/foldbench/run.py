@@ -175,7 +175,7 @@ def main(argv=None):
     run_meta["binary_sha256"] = digest.hexdigest()
     env = {k: v for k, v in os.environ.items() if k.startswith(("LF_", "AF3_"))}
     run_meta["env_sha256"] = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
-    require_same(("binary_sha256", "env_sha256"))
+    require_same(("binary_sha256", "env_sha256", "gpu"))
 
     os.makedirs(os.path.join(args.run, "pred"), exist_ok=True)
 
