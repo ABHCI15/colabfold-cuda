@@ -8,6 +8,15 @@
 #define LF_FL16_SEER_EARLY 0
 #endif
 
+// Independent experiments for the wide gated sparse kernel only. The 16-bit
+// bias is reused across row groups, unlike the row-specific Q/K/V streams.
+#ifndef LF_FL16_SEER_BHINT
+#define LF_FL16_SEER_BHINT 0
+#endif
+#ifndef LF_FL16_SEER_HEAD
+#define LF_FL16_SEER_HEAD 0
+#endif
+
 // WARP #1256. Rotate complete groups of four quads when G fixes a CTA
 // to the same quarter each wave. All producers and consumers use itemAt.
 #ifndef LF_FL16_SEER_ROT4
@@ -366,7 +375,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const int pTid = tid & 127;
-    const bool hintB = p.bHint != 0;
+    const bool hintB = p.bHint != 0 || (SPARSE && GATED && LF_FL16_SEER_BHINT);
     uint64_t polB = 0;
     if (hintB) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(polB));
     auto tma3B = [&](uint32_t dst, const CUtensorMap* m, uint64_t* bar, int c0, int c1, int c2) {
@@ -1280,25 +1289,27 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         // stay in the matching LAST unit. F16x4 keeps the dense default.
         if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
           if (p.spBuf) {
+            // Change only the sparse item order. Keep all tensor maps and the dense control fixed.
+            constexpr bool rowFirst = decltype(rhTag)::value && !(GATED && LF_FL16_SEER_HEAD);
             if constexpr (!decltype(spTag)::value) {
               if (usePair8) {
                 if constexpr (LAST == 32) {
                   if (p8Rem1) {
-                    auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3, true>;
+                    auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 2, GATED, RF3, true>;
                     static thread_local bool ready = false;
                     setSmemOnce4(k, ready, SMEM_P8);
                     launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                     return;
                   }
                 }
-                auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, false, true, true, BT, 1, GATED, RF3, true>;
+                auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 1, GATED, RF3, true>;
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM_P8);
                 launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = streamRows16_4x4K<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
+            auto k = streamRows16_4x4K<LAST, rowFirst, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
             const bool pairedPeriod = !GATED && LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;
