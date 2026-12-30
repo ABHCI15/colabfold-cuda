@@ -3,6 +3,9 @@
 #pragma once
 #include "opmfused12.h"
 #if LF_OPM_FUSED_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_OPM_FUSED_WIDE_SM12
+#include <tuple>
+#endif
 namespace opm12 {
 struct WOutMx8 { uint8_t* w8 = nullptr; uint32_t* sfW = nullptr; };
 
@@ -64,12 +67,113 @@ inline bool ensureReady(bool mx8, unsigned*& ovfOut) {
   return true;
 }
 
+#if LF_OPM_FUSED_WIDE_SM12
+static_assert(OPM12_MX_WIDE_SMEM == MX_WIDE_SMEM, "OPM12_MX_WIDE_SMEM drift");
+inline bool isWideC(int C) {
+  return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
+}
+
+inline const WOutMx8* packedWOutWideMx8(const half* wOut, int C) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+  static LF_TLS std::map<std::tuple<int, const half*, int>, WOutMx8> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) {
+        if (v.w8) CK(cudaFreeAsync(v.w8, STREAM));
+        if (v.sfW) CK(cudaFreeAsync(v.sfW, STREAM));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
+  const auto key = std::make_tuple(dev, wOut, C);
+  auto it = cache.find(key);
+  if (it != cache.end()) return &it->second;
+  if (capturingNow()) return nullptr;
+  const int Cpad = (C + 127) & ~127;
+  WOutMx8 e;
+  e.w8 = poolAllocT<uint8_t>((size_t)Cpad * 1024u);
+  e.sfW = poolAllocT<uint32_t>((size_t)8u * (size_t)Cpad);
+  packWOutWideMx8(wOut, e.w8, e.sfW, C, STREAM, fl90::pvOvfSlot());
+  pdlMarkPack();
+  return &(cache[key] = e);
+}
+
+inline bool ensureReadyWide(unsigned*& ovfOut) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  static LF_TLS int devCached = -1;
+  static LF_TLS int st = -1;
+  static LF_TLS unsigned* ovf = nullptr;
+  if (dev != devCached || st < 0) {
+    if (capturingNow()) return false;
+    st = readyWideMx8() ? 1 : 0;
+    ovf = st ? fl90::pvOvfDev() : nullptr;
+    if (!ovf) st = 0;
+    devCached = dev;
+  }
+  if (!st || !ovf) return false;
+  ovfOut = ovf;
+  return true;
+}
+
+inline bool runWide(Trunk& t, const std::string& pre, const half* L, const half* R,
+                    const float* norm, bool after, bool keep0, int O) {
+  const int n = t.n, S = t.S, C = t.C;
+  const int cc = ccOf();
+  if ((cc != 120 && cc != 121) || sharded(t) || O != 32 || !isWideC(C) || S <= OPM_SHALLOW || n < 1) return false;
+  if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
+  if (!fp8Tensor() || !(MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2)) return false;
+  if (!L || !R || !norm || !pairBase(t)) return false;
+  if ((((uintptr_t)L | (uintptr_t)R) & 15u) != 0) return false;
+  if (((uintptr_t)pairBase(t) & (t.p16 ? 7u : 15u)) != 0) return false;
+  const std::string wName = pre + ".outputW", bName = pre + ".outputB";
+  if (lenW(wName) != (size_t)32 * 32 * (size_t)C || lenW(bName) != (size_t)C) return false;
+  const half* wOut = Wh(wName);
+  const float* bias = W(bName);
+  if (!wOut || !bias || (((uintptr_t)bias) & 15u) != 0) return false;
+  if (!fitsSmem(MX_WIDE_SMEM)) return false;
+
+  const int nI = (n + 15) / 16, nJ = (n + 3) / 4;
+  const int Sp = (S + 127) & ~127;
+  if (nI > 65535 || nJ > 65535 || (size_t)nI * (size_t)nJ > 0x7FFFFFFFull || (size_t)(Sp >> 7) > 65535u) return false;
+  const size_t nRows = (size_t)nI * 512u + (size_t)nJ * 128u;
+  const size_t lrBytes = nRows * (size_t)Sp;
+  const size_t sfElems = (size_t)(Sp >> 7) * nRows;
+  const size_t needBytes = lrBytes + sfElems * sizeof(uint32_t);
+  if (!roomFor(needBytes, {"opm.lr12", "opm.sf12", "opm.Pt", "opm.Pp", "opm.X"})) return false;
+
+  unsigned* ovf = nullptr;
+  if (!ensureReadyWide(ovf)) return false;
+
+  float* keep = keep0 ? opm0::plane(t) : nullptr;
+  if (keep && ((((uintptr_t)keep) & 15u) != 0 || (void*)keep == (void*)pairBase(t))) return false;
+
+  const WOutMx8* we = packedWOutWideMx8(wOut, C);
+  if (!we || !we->w8 || !we->sfW) return false;
+
+  releaseScratch({"opm.Pt", "opm.Pp", "opm.X"});
+  uint8_t* lrBuf = scratch<uint8_t>("opm.lr12", lrBytes);
+  uint32_t* sfBuf = scratch<uint32_t>("opm.sf12", sfElems);
+  if (!runWideMx8(C, t.p16, L, R, lrBuf, sfBuf, we->w8, we->sfW, bias, norm, pairBase(t), keep, n, S, after, ovf, STREAM))
+    return false;
+  fl90::PV_HACC_USED = true;
+  if (keep) opm0::kept(t, true);
+  return true;
+}
+#endif
+
 inline bool run(Trunk& t, const std::string& pre, const half* L, const half* R,
                 const float* norm, bool after, bool keep0, int O) {
   // Active on sm_120 (RTX 5090 / RTX PRO 6000) for O=32, C=128, S > OPM_SHALLOW, unsharded.
   //   LF_OPM_FUSED_SM12==1: MXFP8 in `default` & `--fp8 --approx`; HMMA.F16 in `--no-fp8 --approx`.
   //   LF_OPM_FUSED_SM12==2: `--approx` only (MXFP8 in `--fp8 --approx`, HMMA.F16 in `--no-fp8 --approx`).
   // Leaves `--no-fp8`, `--f32`, and Chai-1 grouped OPM 100% untouched!
+#if LF_OPM_FUSED_WIDE_SM12
+  if (t.C != 128) return runWide(t, pre, L, R, norm, after, keep0, O);
+#endif
   const int n = t.n, S = t.S, C = t.C;
   if (ccOf() != 120 || sharded(t) || O != 32 || C != 128 || S <= OPM_SHALLOW || n < 1) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
