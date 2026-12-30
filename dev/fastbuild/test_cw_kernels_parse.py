@@ -121,6 +121,19 @@ class ModuleParseBoundsAndEofTests(unittest.TestCase):
         with self.assertRaises(ck.Refuse):
             ck.Module(b"define void @k() {\n  ret void\n")
 
+    def test_used_tail_section_included_in_key(self):
+        base_fn = b"define void @k() {\n  ret void\n}\n"
+        ir_a = base_fn + b'@llvm.used = appending global [1 x i8*] [i8* bitcast (void ()* @k to i8*)], section "llvm.metadata"\n'
+        ir_b = base_fn + b'@llvm.used = appending global [1 x i8*] [i8* bitcast (void ()* @k to i8*)], section "other.sec"\n'
+        ma, mb = ck.Module(ir_a), ck.Module(ir_b)
+        self.assertNotEqual(ma.cut_text(b"k"), mb.cut_text(b"k"))
+        self.assertNotEqual(ma.key(b"k", b"base"), mb.key(b"k", b"base"))
+
+    def test_spaced_addrspace_raises_refuse_not_value_error(self):
+        ir = b"@g = internal addrspace( 3 ) global i32 0\ndefine void @k() {\n  ret void\n}\n"
+        with self.assertRaises(ck.Refuse):
+            ck.Module(ir)
+
 
 if __name__ == "__main__":
     unittest.main()

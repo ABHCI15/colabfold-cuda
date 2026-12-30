@@ -171,7 +171,9 @@ class Module:
             t = self.text(i); w = t[t.index(b' = ') + 3:].split(None, 12); link = None; kind = None; aspace = b'0'
             for tok in w:
                 if tok in LINKAGES: link = tok
-                elif tok.startswith(b'addrspace('): aspace = tok[10:tok.index(b')')]
+                elif tok.startswith(b'addrspace('):
+                    if b')' not in tok: raise Refuse('an addrspace the reader does not know: ' + g.decode('latin-1')[:80])
+                    aspace = tok[10:tok.index(b')')]
                 elif tok.startswith(b'thread_local'): raise Refuse('a thread-local variable: ' + g.decode('latin-1')[:80])
                 elif tok in (b'global', b'constant'): kind = tok; break
                 elif tok in (b'alias', b'ifunc'): raise Refuse('an alias or ifunc: ' + g.decode('latin-1')[:80])
@@ -324,7 +326,7 @@ class Module:
             k = self.items[i][0]
             if k in 'AM': continue                                      # written out where they are named
             j += 1                                                      # (the place among the items that are hashed)
-            if i == self.used_i: h.update(b'U\0' + b', '.join(ue) + b'\0')
+            if i == self.used_i: h.update(b'U\0' + b', '.join(ue) + b'\0' + (self.utail if ue else b'') + b'\0')
             elif i == annot:
                 c = b', '.join(b'!{' + self.mdx(n) + b'}' for n in ka)
                 if b'\x01' in c: dn.extend((j, q, n) for q, n in enumerate(P_DN.findall(c))); c = P_DN.sub(b'', c)
