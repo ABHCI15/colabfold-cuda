@@ -2697,8 +2697,12 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
 // - Register budget: <= 128 regs (4 CTAs/SM = 16 warps/SM) by recomputing hm0/hm1 from mxh[mt] inside the t loop;
 //   0 in-loop spills (1 prologue-to-epilogue 4 B scalar spill -> 8 B local stack frame reported by ptxas).
 // - cp.async hygiene: every !ok cp.async passes a valid 16 B-aligned in-bounds fallback (base or biasHead).
+// 0 off, 1 all eligible heads, 2 only the stock 64-key path at n >= 768.
 #ifndef LF_FG2R64_40K_SM80
 #define LF_FG2R64_40K_SM80 0
+#endif
+#if LF_FG2R64_40K_SM80 < 0 || LF_FG2R64_40K_SM80 > 2
+#error "LF_FG2R64_40K_SM80 must be 0, 1 or 2"
 #endif
 #ifndef LF_FG2R64_40K_SM80_MIN_N
 #define LF_FG2R64_40K_SM80_MIN_N 768
@@ -3074,7 +3078,7 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
       return;
   }
 #endif
-#if LF_FG2R64_40K_SM80 && !LF_FLASH80_64K
+#if LF_FG2R64_40K_SM80 == 1 && !LF_FLASH80_64K
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
     if (flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
@@ -3098,6 +3102,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 #if LF_FLASH64_SM80
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+#if LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+    // At these lengths flashGrid2R64Run declines four heads and smaller.
+    // Keep its 48 KiB requirement too. The 40 KiB runner checks the other
+    // conditions and accepts only SM80, with the same 64-key reduction.
+    if (heads > 4 && n >= 768 && ccOf() == 80 && fitsSmem(49152) &&
+        flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+#endif
     if (flashGrid2R64Run<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
       return;
   }
