@@ -23,6 +23,8 @@ struct FuseState {
   int I = 0; float s1 = 0.f; unsigned* pvOvf = nullptr;
 #if LF_GOUT_TRANS8H_SM12
   bool sm12 = false;
+#endif
+#if LF_GOUT_TRANS8H_SM12 || LF_GOUT_TRANS8H_HEADS_ADA
   const float* hScale = nullptr; const float* hOffset = nullptr;
   const half* Wh = nullptr; float* hOut = nullptr;
 #endif
@@ -5546,11 +5548,32 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             const half* Wout = Wh(pre + ".outputProjection");
             if ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)pair | (uintptr_t)gout_trans8h_ada::FUSE.W1t | (uintptr_t)gout_trans8h_ada::FUSE.W2h) & 15) == 0 &&
                 (!outBias || ((uintptr_t)outBias & 15) == 0)) {
+#if LF_GOUT_TRANS8H_HEADS_ADA
+              if (LF_TRANS_HEADS && gout_trans8h_ada::FUSE.doneRows == 0 && !gout_trans8h_ada::FUSE.hOut &&
+                  TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made) {
+                TRANS_HEADS.arm();
+                if (TRANS_HEADS.scale && TRANS_HEADS.offset && TRANS_HEADS.w && TRANS_HEADS.out &&
+                    ((((uintptr_t)TRANS_HEADS.scale | (uintptr_t)TRANS_HEADS.offset | (uintptr_t)TRANS_HEADS.w) & 15) == 0)) {
+                  gout_trans8h_ada::FUSE.hScale = TRANS_HEADS.scale;
+                  gout_trans8h_ada::FUSE.hOffset = TRANS_HEADS.offset;
+                  gout_trans8h_ada::FUSE.Wh = TRANS_HEADS.w;
+                  gout_trans8h_ada::FUSE.hOut = TRANS_HEADS.out;
+                }
+              }
+              gout_trans8h_ada::launch(gathered, Wout, outBias, pair,
+                                       gout_trans8h_ada::FUSE.lnScale, gout_trans8h_ada::FUSE.lnOffset,
+                                       gout_trans8h_ada::FUSE.W1t, gout_trans8h_ada::FUSE.W2h,
+                                       n, r0, rows, gout_trans8h_ada::FUSE.I, gout_trans8h_ada::FUSE.s1,
+                                       gout_trans8h_ada::FUSE.pvOvf,
+                                       gout_trans8h_ada::FUSE.hScale, gout_trans8h_ada::FUSE.hOffset,
+                                       gout_trans8h_ada::FUSE.Wh, gout_trans8h_ada::FUSE.hOut, STREAM);
+#else
               gout_trans8h_ada::launch(gathered, Wout, outBias, pair,
                                        gout_trans8h_ada::FUSE.lnScale, gout_trans8h_ada::FUSE.lnOffset,
                                        gout_trans8h_ada::FUSE.W1t, gout_trans8h_ada::FUSE.W2h,
                                        n, r0, rows, gout_trans8h_ada::FUSE.I, gout_trans8h_ada::FUSE.s1,
                                        gout_trans8h_ada::FUSE.pvOvf, STREAM);
+#endif
               gout_trans8h_ada::FUSE.doneRows += rows * (size_t)n;
               outFused80 = true;
             }
@@ -7674,7 +7697,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12) && defined(LF_AF3_MAIN_TU)
     const bool transDoneAda8h = gout_trans8h_ada::FUSE.doneRows == (size_t)n * n;
     if (gout_trans8h_ada::FUSE.doneRows && !transDoneAda8h) { fprintf(stderr, "pairUpdates: partial goutTrans8hAda fusion\n"); lfExit(1); }
-#if LF_GOUT_TRANS8H_SM12
+#if LF_GOUT_TRANS8H_SM12 || LF_GOUT_TRANS8H_HEADS_ADA
     if (transDoneAda8h && gout_trans8h_ada::FUSE.hOut) { TRANS_HEADS.made = true; }
 #endif
     transDone = transDone || transDoneAda8h;
