@@ -1740,13 +1740,14 @@ mx8WideDownRes12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant
 __device__ __forceinline__ uint4 ldCsU4_2P(const uint4* p) {
   uint4 v;
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
   return v;
 }
 #endif
 
 // 0-ULP bit-exact coalesced lnQuant for 2P_L2 (C in {320, 384, 448, 512}):
 // streams pair via ld.global.cs.v4.u32 (keeps L2 clean for X8/G8), caches sc/of via __ldg,
+// matches stock lnQuantWide12K pairwise sum & OOB TMA row handling (never writes past rows * C in X8),
 // and pairs adjacent lanes via __shfl_xor_sync for coalesced 16-byte uint4 stores to X8.
 template <int C>
 static __global__ void __launch_bounds__(256, 4)
@@ -1754,74 +1755,80 @@ lnQuantWide16w12K(const P16* __restrict__ x, uint8_t* __restrict__ X8, uint16_t*
                   const float* __restrict__ sc, const float* __restrict__ of,
                   int rows, int Mp, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
-  constexpr int N8 = C / 8;
+  constexpr int N8 = C / 8, KC = C / 64;
   static_assert((N8 & 1) == 0 && (C & 63) == 0, "C multiple of 64 => even N8 for uint4 lane pairing");
   const int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
   const int r = (int)blockIdx.x * 8 + warp;
   if (r >= Mp) return;
   if (r >= rows) {
-    uint8_t* dst = X8 + (size_t)r * C;
-    for (int i = lane; i < C / 16; i += 32) reinterpret_cast<uint4*>(dst)[i] = make_uint4(0u, 0u, 0u, 0u);
-    if (lane < C / 64) sfX[(size_t)lane * Mp + r] = 0x7F7Fu;
+    if (lane < KC) sfX[(size_t)lane * Mp + r] = 0x7F7Fu;
     return;
   }
-  const P16* xr = x + (size_t)r * C;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)r * C);
   float v0[8], v1[8];
-  float sum = 0.f;
-  bool badIn = false;
-  auto load8 = [&](int blk, float* v) {
-    const uint4 u = ldCsU4_2P(reinterpret_cast<const uint4*>(xr) + blk);
-    const float2 f0 = ldP16x2(&u.x), f1 = ldP16x2(&u.y), f2 = ldP16x2(&u.z), f3 = ldP16x2(&u.w);
-    v[0]=f0.x; v[1]=f0.y; v[2]=f1.x; v[3]=f1.y; v[4]=f2.x; v[5]=f2.y; v[6]=f3.x; v[7]=f3.y;
+  float s = 0.f;
+  auto unpack8 = [](uint4 u, float (&v)[8]) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { sum += v[j]; badIn |= !isfinite(v[j]); }
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = ldP16x2(&w[i]);
+      v[2 * i] = f.x; v[2 * i + 1] = f.y;
+      ss += f.x + f.y;
+    }
+    return ss;
   };
-  if (lane < N8) load8(lane, v0);
+  if (lane < N8) s += unpack8(ldCsU4_2P(xr + lane), v0);
   if constexpr (N8 > 32) {
-    if (lane + 32 < N8) load8(lane + 32, v1);
+    if (lane + 32 < N8) s += unpack8(ldCsU4_2P(xr + lane + 32), v1);
   }
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(~0u, sum, off);
-  const float mean = sum * (1.f / (float)C);
-  float var = 0.f;
-  auto accVar = [&](const float* v) {
+  for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
+  const float mean = s * (1.f / (float)C);
+  float qd = 0.f;
+  if (lane < N8) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { const float d = v[j] - mean; var = fmaf(d, d, var); }
-  };
-  if (lane < N8) accVar(v0);
+    for (int i = 0; i < 8; ++i) { const float d = v0[i] - mean; qd += d * d; }
+  }
   if constexpr (N8 > 32) {
-    if (lane + 32 < N8) accVar(v1);
+    if (lane + 32 < N8) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) { const float d = v1[i] - mean; qd += d * d; }
+    }
   }
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) var += __shfl_xor_sync(~0u, var, off);
-  const float inv = (var == 0.f && isfinite(mean)) ? 0.f : rsqrtf(var * (1.f / (float)C) + 1e-5f);
-  badIn |= !isfinite(var);
+  for (int off = 16; off > 0; off >>= 1) qd += __shfl_xor_sync(~0u, qd, off);
+  const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / (float)C) + 1e-5f);
   uint8_t* dst = X8 + (size_t)r * C;
-  auto quant8 = [&](int blk, float* v, bool active) {
-    float amax = 0.f;
-    bool bad = badIn;
+  auto quant8 = [&](int blk, const float (&v)[8], bool active) {
+    float y[8];
+    bool bad = !isfinite(qd);
     if (active) {
       const float4 s0 = __ldg(reinterpret_cast<const float4*>(sc + blk * 8));
       const float4 s1 = __ldg(reinterpret_cast<const float4*>(sc + blk * 8) + 1);
       const float4 o0 = __ldg(reinterpret_cast<const float4*>(of + blk * 8));
       const float4 o1 = __ldg(reinterpret_cast<const float4*>(of + blk * 8) + 1);
-      const float s[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-      const float o[8] = {o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w};
+      y[0] = fmaf((v[0] - mean) * inv, s0.x, o0.x); y[1] = fmaf((v[1] - mean) * inv, s0.y, o0.y);
+      y[2] = fmaf((v[2] - mean) * inv, s0.z, o0.z); y[3] = fmaf((v[3] - mean) * inv, s0.w, o0.w);
+      y[4] = fmaf((v[4] - mean) * inv, s1.x, o1.x); y[5] = fmaf((v[5] - mean) * inv, s1.y, o1.y);
+      y[6] = fmaf((v[6] - mean) * inv, s1.z, o1.z); y[7] = fmaf((v[7] - mean) * inv, s1.w, o1.w);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const float y = fmaf((v[j] - mean) * inv, s[j], o[j]);
-        v[j] = y; bad |= !isfinite(y); amax = fmaxf(amax, fabsf(y));
-      }
+      for (int i = 0; i < 8; ++i) bad |= !isfinite(y[i]);
     }
     if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
+    float amax = 0.f;
+    if (active) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(y[i]));
+    }
     amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, 2));
     const uint32_t code = active ? ue8m0Of(amax) : 127u;
     const float scInv = ue8m0Inv(code);
     uint32_t q0 = 0u, q1 = 0u;
     if (active) {
-      q0 = e4x4(v[0] * scInv, v[1] * scInv, v[2] * scInv, v[3] * scInv);
-      q1 = e4x4(v[4] * scInv, v[5] * scInv, v[6] * scInv, v[7] * scInv);
+      q0 = e4x4(y[0] * scInv, y[1] * scInv, y[2] * scInv, y[3] * scInv);
+      q1 = e4x4(y[4] * scInv, y[5] * scInv, y[6] * scInv, y[7] * scInv);
     }
     const uint32_t p0 = __shfl_xor_sync(~0u, q0, 1);
     const uint32_t p1 = __shfl_xor_sync(~0u, q1, 1);
