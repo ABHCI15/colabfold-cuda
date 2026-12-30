@@ -2902,10 +2902,22 @@ inline void zeroPlanePad(half* x, int L, int Lp, int C) {
 // a private one given back inside the capture could not be made again. False where the card cannot hold them all at
 // once: the passes run eagerly, giving back as they go
 inline bool sizeScratchForCapture() {
+  std::vector<std::pair<void*, size_t>*> restored;
   for (auto& [name, most] : SCRATCH_ASKED) {
     auto it = SCRATCH.find(name);
     if (it != SCRATCH.end() && it->second.second >= most) continue;
-    if (!scratchNamed<char>(name, most, false)) return false;
+    const bool wasEmpty = it == SCRATCH.end() || !it->second.first;
+    if (!scratchNamed<char>(name, most, false)) {
+      // Eager stages can give these buffers back between uses. Leave their previously empty
+      // slots available to the first eager stage when the whole capture cannot fit.
+      if (!restored.empty()) {
+        CK(lfDeviceSynchronize()); ++SCRATCH_RELEASES; ++MEM_GEN;
+        for (auto* entry : restored) { scratchFree(entry->first); *entry = {nullptr, 0}; }
+        pages::keepCardFree();
+      }
+      return false;
+    }
+    if (wasEmpty) restored.push_back(&SCRATCH.at(name));
   }
   return true;
 }
