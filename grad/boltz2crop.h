@@ -1205,8 +1205,18 @@ inline std::vector<int> crop(const Entry& E,
       for (size_t jb = 0; jb < nb; ++jb) if (hit20B[jb]) cand.push_back(b[jb]);
     }
     if (cand.empty()) {
-      double nearest = dist(tok[(size_t)a.front()].c, tok[(size_t)b.front()].c);
-      for (int s : a) for (int t : b) nearest = std::min(nearest, dist(tok[(size_t)s].c, tok[(size_t)t].c));
+      double nearest = INFINITY;
+      bool anyNonNan = false;
+      for (int s : a) {
+        for (int t : b) {
+          const double d = dist(tok[(size_t)s].c, tok[(size_t)t].c);
+          if (!std::isnan(d) && (!anyNonNan || d < nearest)) {
+            nearest = d;
+            anyNonNan = true;
+          }
+        }
+      }
+      if (!anyNonNan) nearest = dist(tok[(size_t)a.front()].c, tok[(size_t)b.front()].c);
       throw std::runtime_error("No centre pair < 20 A for interface " + std::to_string(f.first) + "-" + std::to_string(f.second)
                                + " (resolved centres " + std::to_string(a.size()) + "/" + std::to_string(b.size())
                                + ", nearest " + std::to_string(nearest) + " A)");

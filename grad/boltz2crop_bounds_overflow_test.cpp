@@ -88,5 +88,27 @@ int main() {
     require(kept.size() == 1 && kept[0] == 0, "large negative-to-positive neighbourhood range must not overflow");
   }
   std::printf("PASS b2crop::crop neighbourhood int64 guard\n");
+
+  // 3. pickInterface() NaN-safe nearest distance diagnostic
+  {
+    b2crop::Entry E;
+    E.tok = {
+        {0, 0, {(double)NAN, 0.0, 0.0}, true, 1},
+        {0, 1, {0.0, 0.0, 0.0}, true, 1},
+        {1, 0, {25.0, 0.0, 0.0}, true, 1},
+    };
+    E.chains = {0, 1};
+    bool caught = false;
+    try {
+      (void)b2crop::crop(E, 4, 4, [](int) { return 0; }, -1, {0, 1});
+    } catch (const std::runtime_error& e) {
+      caught = true;
+      const std::string what = e.what();
+      require(what.find("nearest 25") != std::string::npos && what.find("nearest nan") == std::string::npos,
+              ("expected nearest ~25 A instead of nan, got: " + what).c_str());
+    }
+    require(caught, "pickInterface must throw when nearest finite pair is 25 A");
+  }
+  std::printf("PASS pickInterface NaN-safe nearest distance\n");
   return 0;
 }
