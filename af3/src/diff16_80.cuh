@@ -27,9 +27,9 @@
 //   5. Loaded-code portability: cudaFuncGetAttributes ptxVersion in [80, 89) + __CUDA_ARCH__ in [800, 890).
 #pragma once
 
-// Default 1: scored on sm_80 (A100/A30) OpenBind-0 and Boltz-2 --fp8; 0 disables, 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
+// Default 0 until timed and scored alone. 1: sm_80 (A100/A30), OpenBind-0 and Boltz-2 --fp8. 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_DIFF16_SOL_SM80
-#define LF_DIFF16_SOL_SM80 1
+#define LF_DIFF16_SOL_SM80 0
 #endif
 #ifndef LF_DIFF16_SOL_SM80_ALL
 #define LF_DIFF16_SOL_SM80_ALL 0

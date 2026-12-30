@@ -49,9 +49,9 @@
 #define LF_ATOM80_FFN_ADALN2R_SM12 1
 #endif
 // Boltz-2 up-gated (UP=true) exact 16-bit W10 super-kernel on Ampere (sm_80..sm_88).
-// Default 1: scored on sm_80 (A100/A30) Boltz-2 --fp8; 0 disables, 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
+// Default 0 until timed and scored alone. 1: sm_80 (A100/A30), Boltz-2 --fp8. 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_ATOM80_BOLTZ_W10
-#define LF_ATOM80_BOLTZ_W10 1
+#define LF_ATOM80_BOLTZ_W10 0
 #endif
 #ifndef LF_ATOM80_BOLTZ_W10_ALL
 #define LF_ATOM80_BOLTZ_W10_ALL 0
