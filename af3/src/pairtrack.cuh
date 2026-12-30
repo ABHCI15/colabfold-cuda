@@ -6921,24 +6921,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   }
 #if LF_GRID90_STREAM_WHOLE_MODELS
   const bool g90StreamRelease = g90Whole && streamNorm && !GRID_JOIN.want;
+#else
+  constexpr bool g90StreamRelease = false;
+#endif
   if ((anyStreamWhole || g90StreamRelease) && R >= (size_t)n && !capturingNow()) {
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+#if LF_GRID90_STREAM_WHOLE_MODELS
 #if LF_PAIR_ROW90
     if (g90StreamRelease && !(bridge && bridge->source.x)) releaseScratchStream({ "grid.gathered8" });
 #else
     if (g90StreamRelease) releaseScratchStream({ "grid.gathered8" });
 #endif
-    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
-  }
-#else
-  if (anyStreamWhole && R >= (size_t)n && !capturingNow()) {
-    releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
-    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
+#endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
-    if (spD64) releaseScratchStream({ "grid.sp.meta" });
+    if (LF_SPARSE_GRID80_WIDE_SM80 || spD64) releaseScratchStream({ "grid.sp.meta" });
+#else
+    if (LF_SPARSE_GRID80_WIDE_SM80) releaseScratchStream({ "grid.sp.meta" });
 #endif
   }
-#endif
   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
 }
 
