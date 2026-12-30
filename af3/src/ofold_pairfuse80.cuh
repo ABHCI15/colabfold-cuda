@@ -2924,7 +2924,7 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   half* ah = nullptr;
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
   const int TpMx = (T + 31) & ~31;
-  const bool useTriMx8 = !EXACT && wLR4 != nullptr && T >= 1024 && Hm == 128 &&
+  const bool useTriMx8 = !EXACT && !mx8lt::userNoFp8() && wLR4 != nullptr && T >= 1024 && Hm == 128 &&
                          mx8lt::st().ready() && (outgoing || maxRows >= 32) &&
                          mx8lt::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF);
   if (useTriMx8) {
@@ -2936,8 +2936,8 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     mx8lt::TmpGuard<uint8_t> bQ((size_t)Hm * qMat);
     mx8lt::TmpGuard<uint8_t> aSc((size_t)Hm * sOne);
     mx8lt::TmpGuard<uint8_t> bSc((size_t)Hm * sOne);
-    CK(cudaMemsetAsync(aSc.get(), 0x7f, (size_t)Hm * sOne, STREAM));
-    CK(cudaMemsetAsync(bSc.get(), 0x7f, (size_t)Hm * sOne, STREAM));
+    CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+    CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
     mx8lt::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
     for (int r0 = 0; r0 < T;) {
       int nr = std::min(rowsPerPage, T - r0);

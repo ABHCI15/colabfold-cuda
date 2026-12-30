@@ -197,7 +197,7 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
       half* outerH = tmp<half>((size_t)ci * (size_t)T * (size_t)K * (size_t)K);
       float* y = tmpf((size_t)ci * (size_t)T * (size_t)Cz);
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-      bool useOpmMx8 = !EXACT && S >= 32 && mx8lt::st().ready() && (((T * K) & 15) == 0);
+      bool useOpmMx8 = !EXACT && !mx8lt::userNoFp8() && S >= 32 && mx8lt::st().ready() && (((T * K) & 15) == 0);
       const int Sp = useOpmMx8 ? ((S + 31) & ~31) : 0;
       if (useOpmMx8) {
         for (int i0 = 0; i0 < T; i0 += ci) {
@@ -209,7 +209,7 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
       mx8lt::TmpGuard<uint8_t> rQ(useOpmMx8 ? (size_t)(T * K) * (size_t)Sp : 0);
       mx8lt::TmpGuard<uint8_t> rSc(srBytes);
       if (useOpmMx8) {
-        CK(cudaMemsetAsync(rSc.get(), 0x7f, srBytes, STREAM));
+        CK(cudaMemsetAsync(rSc.get(), 0, srBytes, STREAM));
         mx8lt::quantSbyNToMx8128x4K<<<dim3((T * K + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(
             rH, rQ.get(), rSc.get(), S, T * K, Sp, T * K, 0);
       }

@@ -3573,6 +3573,9 @@ int main(int argc, char** argv) {
   if (ofold) {
     auto& s = processSettingsHeld();
     if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    ofo::mx8lt::userNoFp8() = s.noFp8;
+#endif
     s.noFp8 = true;
     s.fp8Asked = s.hopper8 = false;
     s.approx = 0;

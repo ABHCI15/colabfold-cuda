@@ -23,6 +23,16 @@ namespace mx8lt {
 
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
 
+inline bool& userNoFp8() { static bool v = false; return v; }
+
+inline int selectHeuristicAlgo(const cublasLtMatmulHeuristicResult_t* res, int got, size_t maxWs) {
+  if (!res || got <= 0) return -1;
+  for (int i = 0; i < got; ++i) {
+    if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= maxWs) return i;
+  }
+  return -1;
+}
+
 template <class T>
 struct TmpGuard {
   T* p = nullptr;
@@ -318,6 +328,7 @@ struct State {
     devOk = 0;
   }
   bool ready() {
+    if (userNoFp8()) return false;
     int dev = 0;
     CK(cudaGetDevice(&dev));
     if (dev != boundDev) {
@@ -337,10 +348,6 @@ struct State {
     if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) { lt = nullptr; devOk = -1; return false; }
     devOk = 1;
     return true;
-  }
-  bool hasPlan(int m, int n, int kp, int batch, cudaDataType dt) const {
-    auto it = plans.find(std::make_tuple(m, n, kp, batch, (int)dt));
-    return it != plans.end() && it->second.ok;
   }
   bool ensurePlan(int m, int n, int kp, int batch, cudaDataType dt) {
     auto key = std::make_tuple(m, n, kp, batch, (int)dt);
@@ -385,10 +392,12 @@ struct State {
           cublasLtMatmulHeuristicResult_t res[4];
           int got = 0;
           if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)) == CUBLAS_STATUS_SUCCESS &&
-              cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS &&
-              got > 0) {
-            pl.algo = res[0].algo;
-            pl.ok = true;
+              cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS) {
+            const int pick = selectHeuristicAlgo(res, got, ws);
+            if (pick >= 0) {
+              pl.algo = res[pick].algo;
+              pl.ok = true;
+            }
           }
           cublasLtMatmulPreferenceDestroy(pref);
         }
@@ -429,7 +438,7 @@ inline bool opmGemmTN(const half* lH, float* O, int mRows, int nCols, int S, int
   const size_t slBytes = sfSize(mRows, Sp);
   TmpGuard<uint8_t> lQ((size_t)mRows * (size_t)Sp);
   TmpGuard<uint8_t> lSc(slBytes);
-  CK(cudaMemsetAsync(lSc.get(), 0x7f, slBytes, STREAM));
+  CK(cudaMemsetAsync(lSc.get(), 0, slBytes, STREAM));
   quantSbyNToMx8128x4K<<<dim3((mRows + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(lH, lQ.get(), lSc.get(), S, mRows, Sp, ldn, i0K);
   return runGemm(nCols, mRows, Sp, 1, rQ, rSc, lQ.get(), lSc.get(), O, CUDA_R_32F);
 }
