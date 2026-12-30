@@ -650,6 +650,12 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
 // width has no fused triangle (measured on an H100)
 // DEEP_MSA_TIMES and MOL1_DEEP_MSA_TIMES are defined in deep_msa_plan.h.
 inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, asked for first, leave for that: msaBlock)
+#ifndef LF_CHAI_GOPM_FIT
+#define LF_CHAI_GOPM_FIT 0
+#endif
+#if LF_CHAI_GOPM_FIT
+namespace gopm { inline bool has(int Cm, int o, int k); }  // gopmin.cuh below
+#endif
 inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false) {
   DEEP_MSA_FLOOR = 0;
   const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
@@ -691,6 +697,24 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
                   (LF_OPM_FUSED_SM12 == 1 || in.allowApprox) && fitsSmem(OPM12_MX_WIDE_SMEM);
   }
 #endif
+#endif
+#if LF_CHAI_GOPM_FIT && LF_FOLD_FITS_V2
+  // Mirror runTrunk and groupedOuterProduct. Check the half fallback even
+  // if FP8 was requested, since a retry may disable the byte path.
+  if (chai && fast && in.hasMsaBlocks && M.flag("trunk.dialect.groupedOuterProduct") &&
+      !M.flag("trunk.dialect.msaNativeSample") && !SHORT_PAIR_ROOM && SHORT_PAIR_TIMES > 0 &&
+      gopm::has(in.Cm, in.outerCh, 8)) {
+    in.chaiGroupedHalf = true;
+    for (int i = 0; ; ++i) {
+      const std::string block = "trunk.msaBlocks." + std::to_string(i);
+      if (!M.has(block + ".pairChannels")) break;
+      if (M.meta(block + ".outerProductMean.outerChannels", 0) != 64 ||
+          M.meta(block + ".outerProductMean.groups", 0) != 8) {
+        in.chaiGroupedHalf = false;
+        break;
+      }
+    }
+  }
 #endif
   in.chunkElems = CHUNK;
   in.lastPass = lastPass; in.seeds = seeds;

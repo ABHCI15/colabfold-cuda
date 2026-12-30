@@ -305,6 +305,33 @@ int main() {
     const auto rc550 = computeDeepMsaPlan(c550);
     assert(rc550.fits && rc550.clampShortPair);
 
+    // Near the 24 GB limit: 1,384 tokens x 16,384 rows, grouped 8 x 8.
+    DeepMsaInputs grouped = c600;
+    grouped.n = 1384; grouped.C = 256; grouped.outerCh = 64;
+    grouped.pendingBytes = 100e6; grouped.spareKeptBytes = 1.28e9; grouped.pendingCache = 550e6;
+    grouped.freeBytes = 20.9e9; grouped.shortPairRoom = 19e9;
+    const auto legacy = computeDeepMsaPlan(grouped);
+    assert(!legacy.fits);
+    grouped.chaiGroupedHalf = true;
+    const auto rescued = computeDeepMsaPlan(grouped);
+    assert(rescued.fits && rescued.clampShortPair && rescued.clampRem == 1 && rescued.deepMsaFloor == 0);
+    const double saved = 2.0 * 16384 * grouped.n * 64 - 4.0 * grouped.chunkElems - grouped.pendingCache;
+    assert(legacy.needBytes - rescued.needBytes == saved);
+    grouped.freeBytes = rescued.needBytes - 1;
+    assert(!computeDeepMsaPlan(grouped).fits);
+    grouped.freeBytes += 1;
+    assert(computeDeepMsaPlan(grouped).fits);
+    grouped.ccMajor = 7;
+    assert(!computeDeepMsaPlan(grouped).fits);
+    grouped.ccMajor = 8; grouped.fast = false;
+    assert(!computeDeepMsaPlan(grouped).fits);
+    grouped.fast = true; grouped.freeBytes = grouped.shortPairRoom = 40e9;
+    const auto plenty = computeDeepMsaPlan(grouped);
+    grouped.chaiGroupedHalf = false;
+    const auto oldPlenty = computeDeepMsaPlan(grouped);
+    assert(plenty.fits && plenty.needBytes == legacy.needBytes && plenty.leftBytes == oldPlenty.leftBytes);
+    assert(plenty.deepMsaFloor == oldPlenty.deepMsaFloor && plenty.clampRem == oldPlenty.clampRem);
+
     // Mol-1 1000t shallow (rows=1024) untouched
     auto shallow = m762;
     shallow.n = 1000; shallow.rawRows = 1024;
