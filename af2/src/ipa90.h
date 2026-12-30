@@ -17,6 +17,7 @@
 #endif
 #ifndef LF_AF2_IPA_NONHOPPER
 #define LF_AF2_IPA_NONHOPPER LF_AF2_SM8X
+#define LF_AF2_IPA_SM8X_DEFAULT
 #endif
 
 namespace ipa90 {
@@ -37,7 +38,12 @@ void tu_pairTermFast(const float* attn, const float* act2d, float* final_,
 
 #if !defined(LF_IPA90_TU)
 inline bool on() {
-#if LF_AF2_IPA_NONHOPPER
+#if LF_AF2_IPA_NONHOPPER && defined(LF_AF2_IPA_SM8X_DEFAULT)
+  // Match the two cards covered by the SM8x default. Preserve the existing
+  // wider probe for an explicit LF_AF2_IPA_NONHOPPER=1.
+  static const bool v = (LF_AF2_IPA90 != 0) &&
+      (hopperKernels() || ((ccOf() == 80 || ccOf() == 89) && tu_nonHopperOk()));
+#elif LF_AF2_IPA_NONHOPPER
   static const bool v = (LF_AF2_IPA90 != 0) && (hopperKernels() || (ccMajor() >= 8 && tu_nonHopperOk()));
 #else
   static const bool v = (LF_AF2_IPA90 != 0) && hopperKernels();
@@ -47,3 +53,4 @@ inline bool on() {
 #endif
 
 }  // namespace ipa90
+#undef LF_AF2_IPA_SM8X_DEFAULT
