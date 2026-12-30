@@ -647,9 +647,9 @@ struct BRec { int file; size_t byteOffset, scaleOffset, elements, dst, first = 0
 // residue table the bundle stores as float32), 'o' one. What no part covers is zero.
 struct GPart { int rec, op, rank, nsrc; size_t dims[6], dst; long long dstStride[6]; int src[2]; size_t srcOff[2]; long long srcStride[2][6]; };
 struct GPartD { unsigned long long o0, n, dst, off[2], dims[6]; long long ds[6], ss[2][6]; int rank, op; };
-// The common non-template kernels have one host stub each in af3.cu. The OFold driver
-// needs their declarations for the inline launchers but must not emit second definitions.
-#ifdef LF_OFOLD_DRIVER_TU
+// Each port's main driver owns the common non-template kernel stubs. Secondary units
+// that use these inline launchers need only the declarations and the shared host state.
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void __launch_bounds__(256, 8)
 bundleGatherK(const float* __restrict__ scratch, const GPartD* __restrict__ parts, float* __restrict__ out);
 #else
@@ -739,7 +739,7 @@ __device__ __forceinline__ float bundleHalf(const unsigned char* __restrict__ p)
                                                : (unsigned short)(__ldg(p) | (__ldg(p + 1) << 8));
   return __half2float(__ushort_as_half(h));
 }
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void __launch_bounds__(256, 8)
 bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__ table, float* __restrict__ out);
 #else
@@ -3132,7 +3132,7 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 #define smemAttr(kernel, bytes) smemAttrNamed(kernel, (size_t)(bytes), #kernel)
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n);
 #else
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n)
@@ -3169,7 +3169,7 @@ inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --mult
 #ifndef LF_E8_SAT
 #define LF_E8_SAT 0
 #endif
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows);
 #else
 __global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows)
@@ -3261,7 +3261,7 @@ inline LF_TLS std::set<std::string> WF_VIEW;
 inline void viewWeight(const std::string& k, const float* p, size_t n) { deviceWeight(k, const_cast<float*>(p), n); WF_VIEW.insert(k); }
 // The concatenation on the device from its copies of the parts. concatColumns returns `key`, under
 // which W()/Wh() serve the (C, sum of widths) result.
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld);
 #else
 __global__ void transposeIntoK(const float* src, float* dst, int C, int width, size_t ld)
@@ -3276,7 +3276,7 @@ __global__ void transposeIntoK(const float* src, float* dst, int C, int width, s
 ;
 #endif
 #endif
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void transposeIntoHK(const half* src, half* dst, int C, int width, size_t ld);
 #else
 __global__ void transposeIntoHK(const half* src, half* dst, int C, int width, size_t ld)
@@ -3297,7 +3297,7 @@ struct ConcatSpec {
   int off[4], width[4], tr[4];
   int np, C, total;
 };
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void __launch_bounds__(256, 8)
 concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift);
 #else
@@ -3333,7 +3333,7 @@ concatRowsH8K(ConcatSpec<half> s, half* __restrict__ dst, int shift)
 ;
 #endif
 #endif
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void __launch_bounds__(256, 8)
 concatPad16HK(const half* __restrict__ src, half* __restrict__ dst, int C, int k);
 #else
@@ -3607,7 +3607,7 @@ inline LF_TLS std::map<std::string, half*> WH_AT;
 inline bool weightOnDevice(const std::string& name, const Entry& e) {
   return e.kind == 't' && (e.devOffset != Model::DROPPED || WH_AT.count(name) > 0);
 }
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void __launch_bounds__(256, 8)
 convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_t* __restrict__ from,
               const size_t* __restrict__ to, const size_t* __restrict__ len);
@@ -3687,7 +3687,7 @@ inline void warmSegmentHalf(int seg, const std::function<bool(const std::string&
       return;
     }
 }
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n);
 #else
 __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n)
@@ -3869,7 +3869,7 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
 #ifndef LF_DEAD_WEIGHT
 #define LF_DEAD_WEIGHT 1e-25f
 #endif
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most);
 #else
 __global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most)
@@ -4396,7 +4396,7 @@ struct AsyncTap {
 };
 inline AsyncTap& TAP() { static LF_TLS AsyncTap* tap = new AsyncTap(); return *tap; }   // (never destroyed: its thread lives with the process)
 // a probability or a distance as one byte a pair, on the device, before it is tapped: x / scale, clamped
-#ifdef LF_OFOLD_DRIVER_TU
+#ifdef LF_COMMON_KERNEL_DECLS
 __global__ void quantiseK(const float* in, unsigned char* out, size_t n, float scale);
 #else
 __global__ void quantiseK(const float* in, unsigned char* out, size_t n, float scale)
@@ -4470,6 +4470,6 @@ inline void stage(const char* name) {
   if (name) STAGE_MS[name] += std::chrono::duration<double, std::milli>(now - last).count();
   last = now;
 }
-#ifndef LF_OFOLD_DRIVER_TU
+#ifndef LF_COMMON_KERNEL_DECLS
 #include "elementwise.cuh"    // the element-wise kernels every port shares
 #endif

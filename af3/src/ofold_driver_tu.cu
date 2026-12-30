@@ -1,7 +1,7 @@
 // OFold driver and private kernels. As in af3.cu, the flash80 implementation lives in its own unit.
 #define LF_AF3_MAIN_TU 1
 #define LF_FLASH90_LINKED 1
-#define LF_OFOLD_DRIVER_TU 1
+#define LF_COMMON_KERNEL_DECLS 1
 #include "../../cpp/featurise/standalone_api.h"
 #include "../../cpp/featurise/run_defaults.h"
 #include "../../cpp/featurise/run_flags.h"
