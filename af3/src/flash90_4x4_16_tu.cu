@@ -47,6 +47,11 @@
 #ifndef LF_FL16_PAIR8_ROWS
 #define LF_FL16_PAIR8_ROWS 0
 #endif
+// Extend the existing dense wide 4m+1 schedule beyond LAST=32. Each bit
+// enables one more final key width (1: 16, 2: 48, 4: 64).
+#ifndef LF_FL16_PAIR8_R1_WIDE
+#define LF_FL16_PAIR8_R1_WIDE 7
+#endif
 
 // Sparse 16-bit dynamic atomic-ticket work stealing (matches 8-bit LF_FL_SP_DYN).
 #ifndef LF_FL16_SP_DYN
@@ -1510,7 +1515,13 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
   const bool useBs3 = useQwg && (fl16Bs3 != 0);
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
-  const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && (LAST == 32) && ((qt1 & 3) == 1) && qt1 >= 9 &&
+  // For each eight rows, pair the last two query tiles and reuse their
+  // bias. The two four-row groups each keep one triple. Only PAIR8=2
+  // handles that triple. Leave mask unions and non-approximate paths alone.
+  constexpr int r1Bit = LAST == 16 ? 1 : LAST == 48 ? 2 : LAST == 64 ? 4 : 0;
+  constexpr bool extraR1 = GATED && LF_FL16_4X4_OPT && (LF_FL16_PAIR8_R1_WIDE & r1Bit);
+  const bool r1Width = LAST == 32 || (extraR1 && useBs3 && !p.spBuf && p.rows == p.n);
+  const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && r1Width && ((qt1 & 3) == 1) && qt1 >= 9 &&
                       (useBs3 || (!useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0)));
   // LF_FL16_SEER_NOPAIR 1: with a mask, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
   // (the pair takes the union of eight rows' key tiles, and its form is the slow one when tiles are left out)
@@ -1597,7 +1608,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         if constexpr (!decltype(spTag)::value) {
           if (usePair8) {
 #if LF_FL16_4X4_OPT
-            if constexpr (LAST == 32) {
+            if constexpr (LAST == 32 || extraR1) {
               if (p8Rem1) {
                 auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, false, true, true, BT, 2, GATED, RF3>>();
                 static thread_local bool ready = false;
