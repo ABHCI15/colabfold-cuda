@@ -7102,10 +7102,13 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           else        ADALN_ACT_BF = actBf;
           ADALN_ACT_F16 = actF16;
         }
+#ifndef LF_BZ2_MX8DF2_SM12
+#define LF_BZ2_MX8DF2_SM12 0
+#endif
 #if LF_ADA_MX2_SM12 && (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>) {
-          if (b > 0 && !qkv8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !tok && !shardedQ && !rope && !anyUp &&
-              !wQkvI8 && !wQkvVgI8 && C == 768 && grows && !hopperKernels()) {
+          if (b > 0 && !qkv8 && !qkvHyb && !qkvOnly && !useAct16 && !blk16 && !tok && !shardedQ && !rope &&
+              (LF_BZ2_MX8DF2_SM12 || !anyUp) && !wQkvI8 && !wQkvVgI8 && C == 768 && grows && !hopperKernels()) {
             mx8df2::QkvPlan qp;
             if (mx8df2::planQkvHybrid(qp, at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, qkvgWeight(B, C, Wd, false)))
               adamx2_12::ADALN_MX2 = {qp.x8, qp.sfX, qp.ovf, true, false};
@@ -7422,9 +7425,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           }
         }
 #if (LF_MXFP8_DIFF2_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-        if constexpr (std::is_same_v<T, half>)
-          if (!qDone && !blk16 && !tok && !shardedQ && !rope && !anyUp &&
+        if constexpr (std::is_same_v<T, half>) {
+          if (!qDone && !blk16 && !tok && !shardedQ && !rope && (LF_BZ2_MX8DF2_SM12 || !anyUp) &&
               mx8df2::runQkvHybrid(at(x, C), at(qkvg, 4 * Wd), krows, C, Wd, wq, qkvMx2)) qDone = true;
+        }
 #endif
 #if (LF_MXFP8_DIFF_SM12 & 4) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
         if constexpr (std::is_same_v<T, half>)
@@ -7831,7 +7835,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           oDone = true;
         }
 #if (LF_MXFP8_DIFF2_SM12 & 2) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-        if (!oDone && !blk16 && !tok && !shardedQ && !anyUp &&
+        if (!oDone && !blk16 && !tok && !shardedQ && (LF_BZ2_MX8DF2_SM12 || !anyUp) &&
             mx8df2::runLinear(at(o, Wd), at(att, C), krows, Wd, C, B + ".Transition2", ADA_RAW ? 2.f : 1.f)) oDone = true;
 #endif
 #if LF_MXFP8_DIFF_SM12 && LF_DT_QKV12 && LF_DT_OUT12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
