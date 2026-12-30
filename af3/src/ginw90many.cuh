@@ -1008,14 +1008,17 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
     dispatchPackV(p, [&](auto tag) {
       constexpr bool VB = decltype(tag)::value, stats = ginmoments::at(CC);
 #if LF_GINW90_W40K && LF_GINW90_W40K_ROW
+      // W40K joins only at 320 channels (LayMany's own static_assert). nvcc 12.2 instantiates this
+      // discarded branch at CC=448 and fails on that assertion, so name the width it is guarded on.
+      constexpr int CW = CC == 320 ? CC : 320;
       if constexpr (CC == 320) {
         if (p.w40k) {
-          using LW = LayMany<CC, 2, true, true, true>;
+          using LW = LayMany<CW, 2, true, true, true>;
           static_assert(LW::SMEM <= 232448);
           static LF_TLS bool attrW = false;
-          lf_tu::setSmemOnce((ginw90ManyK<CC, 2, true, true, stats, false, VB, true, false, true>), attrW,
+          lf_tu::setSmemOnce((ginw90ManyK<CW, 2, true, true, stats, false, VB, true, false, true>), attrW,
                              (size_t)LW::SMEM, "ginw90::ginw90ManyK<row,W40K>");
-          ginw90ManyK<CC, 2, true, true, stats, false, VB, true, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
+          ginw90ManyK<CW, 2, true, true, stats, false, VB, true, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
           return;
         }
       }
