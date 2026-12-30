@@ -3695,17 +3695,25 @@ inline bool adaTokGrid(bool a16) {
 // PREP_ONLY measures just the shared preparation without changing step precision.
 // Below 0: each model its own level (af3.cu, diffLow16ModelLevel). 0: off. Above: this level for every model.
 #ifndef LF_DIFF_LOW16_LEVEL
-#define LF_DIFF_LOW16_LEVEL 0.0f
+#define LF_DIFF_LOW16_LEVEL -1.0f
+#endif
+// The models whose own level is on: 1 Boltz-2, 2 Protenix-2, 4 OpenBind-0, 8 Mol-1, 16 RosettaFold3, 32 the others.
+#ifndef LF_DIFF_LOW16_MODELS
+#define LF_DIFF_LOW16_MODELS 0
 #endif
 inline LF_TLS float DIFF_LOW16_MODEL = 0.f;
 inline float diffLow16Level() { return LF_DIFF_LOW16_LEVEL < 0 ? DIFF_LOW16_MODEL : (float)LF_DIFF_LOW16_LEVEL; }
 // The lowest of 0.1, 1 and 4 A at which nine complexes (45 samples, H100, --fp8 --approx=2) had their backbone C-N bonds
 // within 0.005 A of --no-fp8 in the mean and within 1.1 times its spread. Models not measured take 4.
 inline float diffLow16ModelLevel(const std::string& m) {
+  const int on = LF_DIFF_LOW16_MODELS;
   if (m == "chai1") return 0.f;                                    // (its sampler has no 8-bit denoiser)
-  if (m == "openbind0" || m == "rosettafold3") return 0.1f;
-  if (m == "protenix2") return 1.f;
-  return 4.f;
+  if (m == "boltz2") return (on & 1) ? 4.f : 0.f;
+  if (m == "protenix2") return (on & 2) ? 1.f : 0.f;
+  if (m == "openbind0") return (on & 4) ? 0.1f : 0.f;
+  if (m == "mol1") return (on & 8) ? 4.f : 0.f;
+  if (m == "rosettafold3") return (on & 16) ? 0.1f : 0.f;
+  return (on & 32) ? 4.f : 0.f;
 }
 #ifndef LF_DIFF_LOW16_PREP_ONLY
 #define LF_DIFF_LOW16_PREP_ONLY 0
