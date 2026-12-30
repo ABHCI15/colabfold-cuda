@@ -4623,7 +4623,7 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
 constexpr int F16_SMEM = 2 * 64 * CZ * 2 + BMT * CZ * 2 + 3 * 32768 + 256;
 static_assert(F16_SMEM <= 232448, "triOutTrans90F16K shared memory over sm_90's 227 KB");
 #ifndef LF_TRI90_F16_L2H
-#define LF_TRI90_F16_L2H 0  // L2 evict_first on streaming X/Z/O + evict_last(0.5) on reused weights W/W1/W2 (0-BYTE exact)
+#define LF_TRI90_F16_L2H 1  // L2 evict_first on streaming X/Z/O + evict_last(0.5) on reused weights W/W1/W2 (0-BYTE exact)
 #endif
 #if LF_TRI90 && LF_TRI90_F16_L2H
 T90_DEVI uint64_t f16_evict_first() { uint64_t pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol)); return pol; }
