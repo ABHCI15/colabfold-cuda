@@ -109,8 +109,13 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, uint32_t a) {
 #define LF_SM12_MX8_UNIT_MMA 0
 #endif
 #if LF_EF2_TRANS12_H16W1
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define EF2TR12_H16_TOOLKIT 1
+#else
+#define EF2TR12_H16_TOOLKIT 0
+#endif
 __device__ __forceinline__ void qmma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if EF2TR12_DEV && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#if EF2TR12_DEV && EF2TR12_H16_TOOLKIT
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                : "+r"(c[0]), "+r"(c[1])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -567,7 +572,7 @@ ef2Trans1PE8_64_8WK(const __grid_constant__ CUtensorMap tmW1, const __grid_const
 #endif
 }
 
-#if LF_EF2_TRANS12_H16W1
+#if LF_EF2_TRANS12_H16W1 && EF2TR12_H16_TOOLKIT
 static std::atomic<int> sH16Ready[64]{};
 #endif
 
@@ -581,19 +586,28 @@ bool ready() {
     cudaGetLastError();
     return false;
   }
-  int dev = 0, blks = 0;
+#if EF2TR12_H16_TOOLKIT
+  int dev = -1, blks = 0;
+  const cudaError_t devErr = cudaGetDevice(&dev);
+  const bool gotDev = (devErr == cudaSuccess && dev >= 0 && dev < 64);
+  if (!gotDev && devErr != cudaSuccess) (void)cudaGetLastError();
   cudaFuncAttributes ah{};
-  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
-      cudaFuncGetAttributes(&ah, ef2Trans1PE8_64_8WK<true>) == cudaSuccess &&
-      ah.localSizeBytes == 0 && ah.numRegs > 4 &&
-      cudaFuncSetAttribute(ef2Trans1PE8_64_8WK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blks, ef2Trans1PE8_64_8WK<true>, 256, SMEM) == cudaSuccess &&
-      blks >= 2) {
-    sH16Ready[dev].store(1, std::memory_order_release);
-  } else {
-    (void)cudaGetLastError();
-    if (dev >= 0 && dev < 64) sH16Ready[dev].store(0, std::memory_order_release);
+  if (gotDev) {
+    cudaError_t err = cudaFuncGetAttributes(&ah, ef2Trans1PE8_64_8WK<true>);
+    if (err == cudaSuccess && ah.localSizeBytes == 0 && ah.numRegs > 4) {
+      err = cudaFuncSetAttribute(ef2Trans1PE8_64_8WK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
+      if (err == cudaSuccess) {
+        err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blks, ef2Trans1PE8_64_8WK<true>, 256, SMEM);
+      }
+    }
+    if (err == cudaSuccess && ah.localSizeBytes == 0 && ah.numRegs > 4 && blks >= 2) {
+      sH16Ready[dev].store(1, std::memory_order_release);
+    } else {
+      if (err != cudaSuccess) (void)cudaGetLastError();
+      sH16Ready[dev].store(0, std::memory_order_release);
+    }
   }
+#endif
 #else
   if (cudaFuncSetAttribute(ef2Trans1PE8_64_8WK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
     cudaGetLastError();
@@ -682,11 +696,13 @@ void launch(const PackedW& pw, __nv_bfloat16* pair,
 void launchH16W1(const PackedW& pw, __nv_bfloat16* pair,
                  const float* lnScale, const float* lnOffset,
                  size_t rows, unsigned* dOvf, cudaStream_t stream) {
+#if EF2TR12_H16_TOOLKIT
   if (!pair || !lnScale || !lnOffset || rows == 0 || pw.I < 64 || (pw.I & 63) != 0) return;
-  int dev = 0;
-  const bool devOk = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
-                      sH16Ready[dev].load(std::memory_order_acquire) != 0);
-  if (!devOk) (void)cudaGetLastError();
+  int dev = -1;
+  const cudaError_t devErr = cudaGetDevice(&dev);
+  const bool gotDev = (devErr == cudaSuccess && dev >= 0 && dev < 64);
+  if (!gotDev && devErr != cudaSuccess) (void)cudaGetLastError();
+  const bool devOk = gotDev && (sH16Ready[dev].load(std::memory_order_acquire) != 0);
   if (!dOvf || !devOk) {
     launch(pw, pair, lnScale, lnOffset, rows, dOvf, stream);
     return;
@@ -694,6 +710,9 @@ void launchH16W1(const PackedW& pw, __nv_bfloat16* pair,
   const unsigned grid = (unsigned)((rows + BM - 1) / BM);
   ef2Trans1PE8_64_8WK<true><<<grid, 256, SMEM, stream>>>(
       pw.tmW1, pw.tmW2, pw.invS1, pw.invS2, pair, lnScale, lnOffset, rows, pw.I, dOvf);
+#else
+  launch(pw, pair, lnScale, lnOffset, rows, dOvf, stream);
+#endif
 }
 #endif
 
