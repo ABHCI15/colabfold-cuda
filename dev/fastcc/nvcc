@@ -50,6 +50,8 @@ for i, arg in enumerate(args):
     if not eq:
         if i + 1 == len(args): through()
         value = args[i + 1]
+    # Leave quoting, escapes and whitespace splitting to nvcc.
+    if any(c.isspace() or c in "'\"\\" for c in value): through()
     if any(opt.partition('=')[0] in ('-optf', '--options-file', '-v', '--verbose', '-v2', '--verbose2')
            for opt in value.split(',')): through()
 # The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
