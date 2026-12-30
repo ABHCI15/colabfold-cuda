@@ -447,6 +447,16 @@ class AF2LossOracleGuardsTests(unittest.TestCase):
         self.assertIn("SOME DIFFER", r.stdout)
         self.assertNotIn("ALL HELD", r.stdout)
 
+    def test_valid_plus_one_trailing_byte_values_record_fails(self):
+        case = self._make_case(np.zeros((13,), dtype=np.float64))
+        with (case / "values.bin").open("ab") as fh:
+            fh.write(b"\x00")
+        r = self._run_oracle(case)
+        self.assertNotEqual(r.returncode, 0, f"13 doubles + 1 trailing byte must fail: stdout={r.stdout!r} stderr={r.stderr!r}")
+        self.assertIn("BAD size", r.stdout)
+        self.assertIn("SOME DIFFER", r.stdout)
+        self.assertNotIn("ALL HELD", r.stdout)
+
     def test_truncated_single_element_dump_does_not_broadcast_pass(self):
         case = self._make_case(np.zeros((13,), dtype=np.float64), overrides={"t_frame_exists": np.zeros((1,))})
         r = self._run_oracle(case)

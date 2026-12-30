@@ -14,6 +14,7 @@ iterations, with the same clamped/unclamped mix), and the input pipeline's make_
 lines are applied a coordinate at a time, its Vecs-times-array product being a tuple repetition under current JAX). The PAE head reads
 the final backbone as a quaternion affine, which it never differentiates, so it is converted here.
 """
+import os
 import sys
 
 import jax
@@ -224,13 +225,15 @@ ok &= held("alt_naming_is_better", rd("t_alt_better"), alt, 0)
 print("values")
 names = ["bb fape (mean)", "bb fape (last)", "sc fape", "chi", "angle norm", "violation", "distogram", "masked msa",
          "plddt", "resolved", "pae", "structure", "total"]
+values_bytes = os.path.getsize(D + "values.bin")
+expected_bytes = len(names) * np.dtype(np.float64).itemsize
 vals = rd("values")
 # find_structural_violations casts its atom mask to float32 itself, and the 1e-6 its means add to a mask's sum is lost
 # there (199 + 1e-6 is 199 in float32): the violation, and what it reaches, differ by that epsilon over the count
 loose = {"violation": 1e-8, "structure": 1e-8, "total": 1e-8}
 parts_arr = np.asarray(parts, np.float64).reshape(-1)
-if len(vals) != len(names) or len(parts_arr) != len(names):
-    print(f"  {'values':28s} BAD count {len(vals)} (expected {len(names)}, ref {len(parts_arr)})")
+if values_bytes != expected_bytes or len(vals) != len(names) or len(parts_arr) != len(names):
+    print(f"  {'values':28s} BAD size {values_bytes} B / count {len(vals)} (expected {expected_bytes} B / {len(names)}, ref {len(parts_arr)})")
     ok = False
 else:
     for i, n in enumerate(names):
