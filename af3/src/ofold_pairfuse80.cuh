@@ -22,7 +22,7 @@
 
 // Wave-8 Move-37: Direct half* MoE bridge (MODE=3 triAttnEnd + masked half* LN + Diffusion PreQuantI8/Half MoE; 0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_HALF_MOE_BRIDGE
-#define LF_OFOLD_HALF_MOE_BRIDGE 0
+#define LF_OFOLD_HALF_MOE_BRIDGE 2
 #endif
 
 #ifndef LF_OFOLD_PAIRFUSE80_V3
@@ -43,7 +43,7 @@
 #define LF_OFOLD_RHAD64_I8 0
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80_V3_ALLN
-#define LF_OFOLD_PAIRFUSE80_V3_ALLN 0
+#define LF_OFOLD_PAIRFUSE80_V3_ALLN 2
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80
 #define LF_OFOLD_PAIRFUSE80 (LF_OFOLD_PAIRFUSE80_V3 || LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
