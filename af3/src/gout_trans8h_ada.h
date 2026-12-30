@@ -26,6 +26,12 @@
 #ifndef LF_GOUT_TRANS8H_HEADS_SM12
 #define LF_GOUT_TRANS8H_HEADS_SM12 1     // 1: also fuse NH=16 TRANS_HEADS (lnHeadsK<128,16>) epilogue off Z_new in SMEM
 #endif
+#ifndef LF_GOUT_TRANS8H_HEADS_ADA
+#define LF_GOUT_TRANS8H_HEADS_ADA 0      // 1: also fuse NH=16 TRANS_HEADS (lnHeadsK<128,16>) on Ada sm_89 off Z_new in SMEM
+#endif
+#if LF_GOUT_TRANS8H_HEADS_ADA < 0 || LF_GOUT_TRANS8H_HEADS_ADA > 1
+#error "LF_GOUT_TRANS8H_HEADS_ADA must be 0 or 1"
+#endif
 #if LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12
 #include <cstddef>
 #include <cstdint>
@@ -45,7 +51,11 @@ void launch(const half* gathered, const half* Wout, const float* ob,
             float* pair, const float* lnScale, const float* lnOffset,
             const __nv_fp8_e4m3* W1t, const half* W2h,
             int n, size_t r0Chunk, size_t rowsChunk, int I, float s1,
-            unsigned* pvOvf, cudaStream_t stream);
+            unsigned* pvOvf,
+#if LF_GOUT_TRANS8H_HEADS_ADA
+            const float* hScale, const float* hOffset, const half* Wh, float* hOut,
+#endif
+            cudaStream_t stream);
 #endif
 
 #if LF_GOUT_TRANS8H_SM12
