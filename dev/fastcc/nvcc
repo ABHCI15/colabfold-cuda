@@ -69,6 +69,8 @@ while todo:
     visited.add((ldir, f))
     with open(f, 'rb') as fp: text = fp.read()
     if f not in seen: seen[f] = hashlib.sha256(text).hexdigest()
+    # The preprocessor skips a leading UTF-8 BOM before the first directive.
+    if text.startswith(b'\xef\xbb\xbf'): text = text[3:]
     joined = re.sub(rb'\\\r?\n', b'', text)
     if filter_lf:
         if b'##' in joined or b'%:%:' in joined:   # a macro can assemble a name absent from the text
