@@ -1773,6 +1773,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
       mx8go12::ROW_COL_IN = {};
 #endif
+#if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && defined(LF_AF3_MAIN_TU)
+      mx8to12::TRI_ROW_IN = {};
+#endif
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
       goutgin12::FUSE = {};
 #endif

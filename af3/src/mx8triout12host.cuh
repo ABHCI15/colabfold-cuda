@@ -18,6 +18,42 @@ struct Conf16Scope {
   Conf16Scope& operator=(const Conf16Scope&) = delete;
 };
 
+#if LF_TRIOUT_ROWIN_SM12
+struct TriRowInArm {
+  bool want = false, done = false;
+  const void* pair = nullptr;
+  int n = 0;
+  RowInDesc ri{};
+};
+inline LF_TLS TriRowInArm TRI_ROW_IN{};
+
+inline bool allocTriRowInBufs(int n, int nPad, int rChunk, int allocPad, int biasStride,
+                              bool wantPreX4,
+                              uint8_t*& x8, uint16_t*& sf8, half*& bias,
+                              uint32_t** sf4Out = nullptr, float** inv4Out = nullptr) {
+  const size_t prsPad = (size_t)n * (size_t)nPad;
+  const size_t nCh = (prsPad + (size_t)rChunk - 1u) / (size_t)rChunk;
+  const size_t needX = prsPad * 512u, needS = nCh * 8u * (size_t)allocPad, needB = 8u * (size_t)n * (size_t)biasStride;
+  const bool want4 = (sf4Out && inv4Out && wantPreX4);
+  const size_t totalNeed = needX + needS * sizeof(uint16_t) + needB * sizeof(half) +
+                           (want4 ? (needS * sizeof(uint32_t) + prsPad * sizeof(float)) : 0u);
+  if (!roomFor(totalNeed, { "triri.x8", "triri.sf8", "triri.bias", "triri.sf4", "triri.inv4" })) return false;
+  uint8_t* px = scratch<uint8_t>("triri.x8", needX, false);
+  uint16_t* ps = scratch<uint16_t>("triri.sf8", needS, false);
+  half* pb = scratch<half>("triri.bias", needB, false);
+  uint32_t* ps4 = want4 ? scratch<uint32_t>("triri.sf4", needS, false) : nullptr;
+  float* pi4 = want4 ? scratch<float>("triri.inv4", prsPad, false) : nullptr;
+  if (!px || !ps || !pb || (want4 && (!ps4 || !pi4))) {
+    releaseScratchStream({ "triri." });
+    return false;
+  }
+  x8 = px; sf8 = ps; bias = pb;
+  if (sf4Out) *sf4Out = want4 ? ps4 : nullptr;
+  if (inv4Out) *inv4Out = want4 ? pi4 : nullptr;
+  return true;
+}
+#endif
+
 struct Packed {
   uint8_t* w8 = nullptr;
   uint4* sfW = nullptr;
@@ -123,6 +159,19 @@ inline bool run(const __nv_bfloat16* prod, const float* cnScale, const float* cn
   const bool use8W = (ccOf() == 120 && C >= 448);
   const RectDesc rd{rm.i0, rm.J, rm.j0, rm.size, rm.stride};
   fl90::PV_HACC_USED = true;
+#if LF_TRIOUT_ROWIN_SM12
+  const bool wantTriRi = (TRI_ROW_IN.want && !TRI_ROW_IN.done && C == 512 && K == 512 && use8W && !rm.J &&
+                          pLim == K && L == TRI_ROW_IN.n && (const void*)pair == TRI_ROW_IN.pair);
+  if (wantTriRi) {
+    cudaError_t lerr = cudaSuccess;
+    if (launchRowIn(&p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K,
+                    TRI_ROW_IN.ri, ovf, STREAM, &lerr)) {
+      TRI_ROW_IN.done = true;
+      return true;
+    }
+    if (lerr != cudaSuccess) CK(lerr);
+  }
+#endif
   launch(C, use8W, &p->tmW, p->sfW, prod, cnScale, cnOffset, t2, pair, L, Lp, rd, K, pLim, ovf, STREAM);
   return true;
 }
