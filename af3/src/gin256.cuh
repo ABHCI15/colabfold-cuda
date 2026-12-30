@@ -104,7 +104,11 @@ T90_DEVI void chainSS8Z128(float (&acc)[64], uint64_t da, uint64_t db) {
 }
 #endif
 
+#if LF_BILINEAR_QK_D32_8 != 0
+template <int NB, bool K8Q8 = false, bool PACK = false, bool QK32 = false>
+#else
 template <int NB, bool K8Q8 = false, bool PACK = false>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QParams p) {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -242,7 +246,11 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         uint8_t* sbuf = sStage + cw * 32768 + (eb & 1) * 16384;
         ++eb;
         const uint32_t sb_u = smem_u32(sbuf);
+#if LF_BILINEAR_QK_D32_8 != 0
+        const bool isK = !IS_G && (QK32 ? (b == 1) : (b >= NB / 4));
+#else
         const bool isK = !IS_G && (b >= NB / 4);
+#endif
         const float sc = IS_G ? (p.inv * 16.f) : (isK ? p.invK : p.invQ);
         // The two register pairs are adjacent bytes in output order (H100A 081b0ca).
         const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
@@ -270,8 +278,15 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
 #pragma unroll
           for (int c2 = 0; c2 < 2; ++c2) {
             const uint32_t gran = (uint32_t)(4 * h + 2 * c2 + (mtx >> 1));
+#if LF_BILINEAR_QK_D32_8 != 0
+            const uint32_t at = (PACK && isK)
+                ? (QK32 ? ((uint32_t)(2 * h + c2) * 2048u + (uint32_t)srow * 32u + (((uint32_t)(mtx >> 1) ^ (((uint32_t)srow >> 2) & 1u)) << 4))
+                        : ((uint32_t)(h * 4096 + srow * 64) + (((gran & 3u) ^ ((uint32_t)(srow >> 1) & 3u)) << 4)))
+                : ((uint32_t)srow * 128u + ((gran ^ sw) << 4));
+#else
             const uint32_t at = PACK && isK ? (uint32_t)(h * 4096 + srow * 64) + (((gran & 3u) ^ ((uint32_t)(srow >> 1) & 3u)) << 4)
                                             : (uint32_t)srow * 128u + ((gran ^ sw) << 4);
+#endif
             stsm_x4(sb_u + at,
                     pA[2 * c2], pB[2 * c2], pA[2 * c2 + 1], pB[2 * c2 + 1]);
           }
@@ -279,6 +294,29 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         fence_proxy_async();
         if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         named_bar_sync(bar, 128);
+#if LF_BILINEAR_QK_D32_8 != 0
+        if constexpr (PACK) {
+          if (elect) {
+            if (!isK) {
+              const int colOut = QK32 ? (IS_G ? 128 + 128 * (b - 4) : 0) : (IS_G ? NB * 32 + 128 * (b - 3 * NB / 4) : 128 * b);
+              tma_store_3d(&p.tm_o8, sbuf, colOut, (int)(kt * 64u), (int)prow);
+            } else if (prow < n) {
+              if constexpr (QK32) {
+                const uint64_t d0 = (uint64_t)(p.kvPack + (((size_t)(prow >> 1) * KT + kt) * p.heads) * 12288u + (prow & 1u) * 2048u);
+                bulk_store_q(d0,          sb_u,         2048u);
+                bulk_store_q(d0 + 12288u, sb_u + 2048u, 2048u);
+                bulk_store_q(d0 + 24576u, sb_u + 4096u, 2048u);
+                bulk_store_q(d0 + 36864u, sb_u + 6144u, 2048u);
+              } else {
+                const uint64_t d = (uint64_t)(p.kvPack + (((size_t)(prow >> 1) * KT + kt) * p.heads + 2 * (b - NB / 4)) * 16384u + (prow & 1u) * 4096u);
+                bulk_store_q(d, sb_u, 4096u); bulk_store_q(d + 16384u, sb_u + 4096u, 4096u);
+              }
+            }
+            tma_commit();
+          }
+          return;
+        }
+#else
         if constexpr (PACK) {
           if (elect) {
             if (!isK) tma_store_3d(&p.tm_o8, sbuf, IS_G ? NB * 32 + 128 * (b - 3 * NB / 4) : 128 * b, (int)(kt * 64u), (int)prow);
@@ -290,6 +328,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
           }
           return;
         }
+#endif
         const int col8 = IS_G ? (3 * NB * 64 + 128 * (b - 3 * NB / 4)) : (isK ? (NB * 64 + 128 * (b - NB / 4)) : (128 * b));
         if (elect) { tma_store_3d(&p.tm_o8, sbuf, col8, (int)wg0, 0); tma_commit(); }
       };
@@ -312,7 +351,11 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
         if (elect) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
         named_bar_sync(bar, 128);
         if (elect) {
+#if LF_BILINEAR_QK_D32_8 != 0
+          tma_store_3d(&p.tm_vt, sbuf, (int)((prow & 1u) * 128u), 0, (int)(((prow >> 1) * KT + kt) * (unsigned)p.heads) + 2 * (b - (QK32 ? 2 : NB / 2)));
+#else
           tma_store_3d(&p.tm_vt, sbuf, (int)((prow & 1u) * 128u), 0, (int)(((prow >> 1) * KT + kt) * (unsigned)p.heads) + 2 * (b - NB / 2));
+#endif
           tma_commit();
         }
       };
@@ -387,6 +430,15 @@ __global__ void __launch_bounds__(NTHR, 1) gin256K(const __grid_constant__ QPara
             issue(acc0, w + 2); wgmma_wait1(); release(w + 1); epilogue8(acc1, 1, std::false_type{});
             issue(acc1, w + 3); wgmma_wait1(); release(w + 2); values(acc0, 2);
             w += 2;
+#if LF_BILINEAR_QK_D32_8 != 0
+          } else if constexpr (QK32) {
+            issue(acc1, w + 1); wgmma_wait1(); release(w); epilogue8(acc0, 0, std::false_type{});
+            issue(acc0, w + 2); wgmma_wait1(); release(w + 1); epilogue8(acc1, 1, std::false_type{});
+            issue(acc1, w + 3); wgmma_wait1(); release(w + 2); values(acc0, 2);
+            issue(acc0, w + 4); wgmma_wait1(); release(w + 3); values(acc1, 3);
+            issue(acc1, w + 5); wgmma_wait1(); release(w + 4); epilogue8(acc0, 4, std::true_type{});
+            w += 4;
+#endif
           } else {
             issue(acc1, w + 1); wgmma_wait1(); release(w); epilogue8(acc0, 0, std::false_type{});
             issue(acc0, w + 2); wgmma_wait1(); release(w + 1); epilogue8(acc1, 1, std::false_type{});
@@ -456,6 +508,18 @@ __global__ void packGridBytesK(const half* w, uint8_t* out, float scale, int nq)
   const __nv_fp8_e4m3 v(__half2float(w[src * CZ + k]) * scale);
   out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
 }
+#if LF_BILINEAR_QK_D32_8 != 0
+__global__ void packGridBytesQk32K(const half* w, uint8_t* out, float scale) {
+  const int c = blockIdx.x, k = threadIdx.x;
+  int src0;
+  if (c < 128)      { src0 = (c >> 5) * 64 + (c & 31); }
+  else if (c < 256) { src0 = 256 + ((c - 128) >> 5) * 64 + (c & 31); }
+  else              { src0 = 256 + c; }
+  const int src = gridByteColumn(src0, 1024);
+  const __nv_fp8_e4m3 v(__half2float(w[src * CZ + k]) * scale);
+  out[c * CZ + k] = *reinterpret_cast<const uint8_t*>(&v);
+}
+#endif
 
 // ---------------- 100% 16-bit (--no-fp8) 256-row fused grid-attention input projection ----------------
 // Keeps 256 normalized FP16 rows in sX (128 KB: 4 slabs of [256][64] 32 KB apart), 2 x 32 KB FP16 weight
@@ -786,7 +850,7 @@ __global__ void __launch_bounds__(NTHR, 1) gin256F16K(const __grid_constant__ Q1
 
 // 100% 16-bit wide m64n128k16 + CLUSTER=2 TMA multicast weights (BM=128 per CTA, 256 rows/cluster -> half the WGMMA issues and L2 weight reads).
 // (BY: LF_Q16_BYTES's form, a kernel of its own: as a branch in this one it cost the other form 1.5 to 2% of Protenix-2's trunk)
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
 inline LF_TLS bool QK32_WRITTEN = false;
 #endif
 #if LF_BILINEAR_QK_D32 != 0
@@ -1269,20 +1333,70 @@ inline bool gridIn256Use(int NQ, size_t rows, int heads) {
 inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int NQ, const float* gateBias, half* out,
                       int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, size_t whi,
                       float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
                       , bool qk32 = false
 #endif
                       ) {
+#if LF_BILINEAR_QK_D32_ANY
+  QK32_WRITTEN = false;
+#endif
   if (!fp8TriHopper()) return gridIn256F16(pair, lnScale, lnOffset, Wq, NQ, gateBias, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, whi, vs, qScaleLog2e > 0.f ? qScaleLog2e : 1.f, q8s
 #if LF_BILINEAR_QK_D32 != 0
                                            , qk32
 #endif
                                            );
   if ((NQ != 512 && NQ != 1024) || (q0 + rows) >> 32) return false;   // (gridIn256Use says whether the card and the build have it)
+#if LF_BILINEAR_QK_D32_8 != 0
+  static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8_qk32;
+#endif
   static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> packed8[2];       // (by the weight, as ptc::kMajor's: forgotten with it)
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed8[0].clear(); packed8[1].clear(); }), true);
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] {
+    packed8[0].clear(); packed8[1].clear();
+#if LF_BILINEAR_QK_D32_8 != 0
+    packed8_qk32.clear();
+#endif
+  }), true);
   (void)hook;
   const bool k8q8 = qScaleLog2e > 0.f;
+#if LF_BILINEAR_QK_D32_8 != 0
+  if (qk32 && kvPack && k8q8 && NQ == 1024 && heads == 4 && !q0 && rows == (size_t)n * n && whi >= rows) {
+    auto& w8q = packed8_qk32[Wq];
+    if (!w8q.first) {
+      const half* km = ptc::kMajor(Wq, CZ, NQ);
+      const half* kb = ptc::kMajor(Wb, CZ, 16);
+      const size_t eFull = (size_t)NQ * CZ, e32 = (size_t)768 * CZ, eb = (size_t)16 * CZ;
+      const float mx = std::max(absMaxH(km, eFull), absMaxH(kb, eb));
+      w8q.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+      w8q.first = wpool<uint8_t>(e32 + (size_t)128 * CZ);
+      CK(cudaMemsetAsync(w8q.first + e32, 0, (size_t)128 * CZ, STREAM));
+      packGridBytesQk32K<<<768, CZ, 0, STREAM>>>(km, w8q.first, w8q.second);
+      transW1e4K<<<(unsigned)((eb + 255) / 256), 256, 0, STREAM>>>(kb, w8q.first + e32, w8q.second, eb);
+    }
+    using tc5a::map3;
+    const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n;
+    QParams p;
+    p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8q.first, {(uint64_t)CZ, (uint64_t)768 + 128, 1}, {(uint64_t)CZ, (uint64_t)(768 + 128) * CZ}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.inv = 1.f / (16.f * w8q.second);
+    p.invQ = p.inv * (qScaleLog2e * (LF_QK_BALANCE ? 2.0f : 0.25f));
+    p.invK = p.inv * (LF_QK_BALANCE ? 0.5f : 4.f);
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0
+#endif
+    p.invV = p.inv * ((LF_FLASH64_V8T_LONG && n > 2047) ? 0.03125f : 0.0625f);
+    p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, rows, 1}, {(uint64_t)NQ * 2, rows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {384u, N, N}, {384u, N * 384u}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    p.tm_vt = map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 4096, {256, 8, (uint64_t)((N + 1) / 2) * KT * heads}, {1024, 12288}, {128, 8, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    p.pair = reinterpret_cast<const __nv_bfloat16*>(pair); p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
+    p.q0 = 0; p.rows = rows; p.n = n; p.heads = heads; p.stride = stride; p.tr = tr; p.swap = swap; p.nblk = 6; p.gate0 = 512;
+    p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * T_BM;
+    p.kvPack = kvPack;
+    static LF_TLS bool attrP32 = false;
+    if (!attrP32) { smemAttrNamed((gin256K<6, true, true, true>), (size_t)Q_SMEM, "tri90::gin256K<6,1,PACK,QK32>"); attrP32 = true; }
+    gin256K<6, true, true, true><<<(unsigned)std::min(p.tiles, smCount()), NTHR, Q_SMEM, STREAM>>>(p);
+    QK32_WRITTEN = true;
+    return true;
+  }
+#endif
   auto& w8 = packed8[k8q8][Wq];
   if (!w8.first) {                 // [NQ + 128][CZ]: Wq's rows, the bias heads' 16, zeros - one scale
     const half* km = ptc::kMajor(Wq, CZ, NQ);

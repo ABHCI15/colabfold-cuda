@@ -24,6 +24,20 @@ namespace d64v8 {
 
 // F8: two rows' keys, their values, then the values' ninth group of eight channels, 2^-4 (a stage's own: a descriptor's groups lie one
 // stride apart). FP16: the same without it, the ones once for all stages, where the descriptor's other stride points.
+#if LF_BILINEAR_QK_D32_8 != 0
+template <bool F8, bool PAIR, bool SPARSE = false, bool QK32 = false> struct Lay {
+  static constexpr int NST = (F8 && QK32) ? 4 : (F8 ? 3 : 2), QS = F8 ? 2 : 1, EB = F8 ? 1 : 2;
+  static constexpr int KROW = BK * ((F8 && QK32) ? 32 : 64) * EB, VROW = BK * 64 * EB;
+  static constexpr int KV_B = 2 * KROW + 2 * VROW, ONES_B = F8 ? 1024 : 0;
+  static constexpr int KV0 = F8 ? 4 * BIAS_B + (PAIR ? ONES_B : 0) : (PAIR ? 6 : 4) * BIAS_B, KV1 = 2 * BIAS_B, STG = KV0 + KV_B + ONES_B;
+  static constexpr int Q_TILE = 2 * BQ * ((F8 && QK32) ? 32 : 64) * EB, Q_SLOT = 4 * Q_TILE;
+  static constexpr int O_ONES = NST * STG, O_Q = O_ONES + (F8 ? 0 : 2048), O_BARS = O_Q + QS * Q_SLOT;
+  static constexpr int BYTES = O_BARS + 2 * (NST + QS) * 8 + (SPARSE ? QS * 4 : 0);
+};
+static_assert(Lay<true, true>::BYTES <= 232448 && Lay<false, true>::BYTES <= 232448 &&
+              Lay<true, true, true>::BYTES <= 232448 && Lay<true, true, false, true>::BYTES <= 232448 &&
+              Lay<true, true, true, true>::BYTES <= 232448, "flash90 D=64 four by two smem");
+#else
 template <bool F8, bool PAIR, bool SPARSE = false> struct Lay {
   static constexpr int NST = F8 ? 3 : 2, QS = F8 ? 2 : 1, EB = F8 ? 1 : 2;
   static constexpr int KROW = BK * 64 * EB, KV_B = 4 * KROW, ONES_B = F8 ? 1024 : 0;
@@ -34,6 +48,7 @@ template <bool F8, bool PAIR, bool SPARSE = false> struct Lay {
 };
 static_assert(Lay<true, true>::BYTES <= 232448 && Lay<false, true>::BYTES <= 232448 &&
               Lay<true, true, true>::BYTES <= 232448, "flash90 D=64 four by two smem");
+#endif
 
 #if LF_FL90
 struct Acc {                               // (64 channels and the weights' sum, FP16: columns 64 to 71 all read the ones)
@@ -140,7 +155,11 @@ FL90_DEVI void issueQK(uint32_t qA, uint32_t kA, uint32_t (&S)[16]) {      // S 
     wgCommit();
     return;
   }
+#if LF_BILINEAR_QK_D32_8 != 0
+  const uint64_t q0 = QK32 ? desc32(qA) : desc64(qA), k0 = QK32 ? desc32(kA) : desc64(kA);
+#else
   const uint64_t q0 = desc64(qA), k0 = desc64(kA);
+#endif
   if constexpr (QK32) {
     if constexpr (N == 16)      { mmaS8Tail_SS(S, q0, k0); }
     else if constexpr (N == 32) { mmaS8Half_SS(S, q0, k0); }
@@ -266,7 +285,11 @@ FL90_DEVI void lanes4w(int tig, uint32_t (&r)[4]) {                  // (lanes4x
   if (tig & 2) { r[0] = u0; r[1] = u1; r[2] = q0; r[3] = q1; } else { r[0] = p0; r[1] = p1; r[2] = u0; r[3] = u1; }
 }
 FL90_DEVI float gate1f(float v) { float th; asm("tanh.approx.f32 %0, %1;\n" : "=f"(th) : "f"(0.5f * v)); return fmaf(0.5f, th, 0.5f); }
+#if LF_BILINEAR_QK_D32_8 != 0
+template <bool F8, bool QK32 = false>
+#else
 template <bool F8>
+#endif
 FL90_DEVI void writeOut(const Params& p, int row, int h, int qOff, int warp, int g, int tig, const Acc& acc, uint32_t ovfMask, uint32_t ovfBitLo) {
   const bool live = row < p.rows;
   const size_t W8 = (size_t)p.heads * 64;
@@ -300,7 +323,17 @@ FL90_DEVI void writeOut(const Params& p, int row, int h, int qOff, int warp, int
         continue;
       }
       uint2 gw = make_uint2(0u, 0u);
+#if LF_BILINEAR_QK_D32_8 != 0
+      if (on) {
+        if constexpr (F8 && QK32) {
+          gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)row * p.n + i) * (3u * W8 / 2u) + (W8 / 2u) + col);
+        } else {
+          gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)row * p.n + i) * 2 * W8 + W8 + col);
+        }
+      }
+#else
       if (on) gw = *reinterpret_cast<const uint2*>(p.gate8 + ((size_t)row * p.n + i) * 2 * W8 + W8 + col);
+#endif
       gw = lanes4(tig, gw.x, gw.y);
       uint32_t e[4];
 #pragma unroll
@@ -343,17 +376,21 @@ __host__ __device__ inline Items itemsOf(int n, int rows, int heads, bool pair) 
   return it;
 }
 
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false, bool QK32 = false>
 #else
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
 #endif
 __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ Params p) {
 #if LF_FL90
-#if LF_BILINEAR_QK_D32 == 0
+#if !LF_BILINEAR_QK_D32_ANY
   constexpr bool QK32 = false;
 #endif
+#if LF_BILINEAR_QK_D32_8 != 0
+  using L = Lay<F8, PAIR, SPARSE, QK32>;
+#else
   using L = Lay<F8, PAIR, SPARSE>;
+#endif
   constexpr int NST = L::NST, QS = L::QS, KROW = L::KROW, KV_B = L::KV_B, Q_TILE = L::Q_TILE, Q_SLOT = L::Q_SLOT;
   constexpr int KV0 = L::KV0, KV1 = L::KV1, STG = L::STG, O_Q = L::O_Q, O_BARS = L::O_BARS;
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -438,7 +475,11 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
           const uint32_t st = su(smem) + (uint32_t)s * STG;
           barExpect(full + s, bytes);
           auto kv = [&](uint32_t d, int row) {
+#if LF_BILINEAR_QK_D32_8 != 0
+            if constexpr (F8) { tma3(d, &p.mg, full + s, 0, (t * heads + h) * (QK32 ? 96 : 128), row >> 1); }
+#else
             if constexpr (F8) tma3(d, &p.mg, full + s, 0, (t * heads + h) * 128, row >> 1);
+#endif
             else {
               tma3(d, &p.mq, full + s, (heads + h) * 64, t * BK, row);
               tma3(d + 2 * KROW, &p.mq, full + s, (2 * heads + h) * 64, t * BK, row);
@@ -462,11 +503,20 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
         }
         const uint32_t qd = su(smem) + O_Q + (uint32_t)qs * Q_SLOT;
         barExpect(qFull + qs, (uint32_t)((kind == 3 ? 3 : 4) * Q_TILE));
+#if LF_BILINEAR_QK_D32_8 != 0
+        constexpr int Q_HSTR = (F8 && QK32) ? 32 : 64;
+        tma3(qd, F8 ? &p.mq8 : &p.mq, qFull + qs, h * Q_HSTR, q0, row0);
+        tma3(qd + Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * Q_HSTR, q0 + BQ, row0);
+        const bool two = PAIR && kind == 2;
+        if (kind != 2 || two) tma3(qd + 2 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * Q_HSTR, two ? q0 : q0 + 2 * BQ, two ? row0 + 2 : row0);
+        if (kind != 3) tma3(qd + 3 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * Q_HSTR, two ? q0 + BQ : q0 + 3 * BQ, two ? row0 + 2 : row0);
+#else
         tma3(qd, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, q0, row0);
         tma3(qd + Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, q0 + BQ, row0);
         const bool two = PAIR && kind == 2;
         if (kind != 2 || two) tma3(qd + 2 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 : q0 + 2 * BQ, two ? row0 + 2 : row0);
         if (kind != 3) tma3(qd + 3 * Q_TILE, F8 ? &p.mq8 : &p.mq, qFull + qs, h * 64, two ? q0 + BQ : q0 + 3 * BQ, two ? row0 + 2 : row0);
+#endif
         if constexpr (SPARSE) {
 #pragma unroll 1
           while (spRem) {
@@ -556,24 +606,34 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     step(tiles - 1, F{}, IL{}, T{}, F{}, IL{}, T{});
     u += nAct;
     const int outRow = row0 + ((two && wgU >= 2) ? 2 : 0), qOut = q0 + tq * BQ;
+#if LF_BILINEAR_QK_D32_8 != 0
+    writeOut<F8, QK32>(p, outRow, h, qOut, warp, g, tig, a0, ovf, 1u);
+    writeOut<F8, QK32>(p, outRow + 1, h, qOut, warp, g, tig, a1, ovf, 4u);
+#else
     writeOut<F8>(p, outRow, h, qOut, warp, g, tig, a0, ovf, 1u);
     writeOut<F8>(p, outRow + 1, h, qOut, warp, g, tig, a1, ovf, 4u);
+#endif
   }
 #else
   if (threadIdx.x == 0) __trap();
 #endif
 }
 
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false, bool QK32 = false>
 static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE, QK32>;
+#if LF_BILINEAR_QK_D32_8 != 0
+  constexpr size_t SM = Lay<F8, PAIR, SPARSE, QK32>::BYTES;
+#else
+  constexpr size_t SM = Lay<F8, PAIR, SPARSE>::BYTES;
+#endif
 #else
 template <bool F8, int LAST, bool PAIR, bool SPARSE = false>
 static void launchOne(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   auto kernel = stream64x4x2K<F8, LAST, PAIR, SPARSE>;
-#endif
   constexpr size_t SM = Lay<F8, PAIR, SPARSE>::BYTES;
+#endif
   auto check = [](cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "flash90_d64v8: %s failed: %s\n", what, cudaGetErrorString(e)); exit(1); }
   };
@@ -596,7 +656,7 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
   if constexpr (F8) {
     if (p.spPrebuilt && p.spBuf) {
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
       if (p.qk32) { launchOne<true, LAST, PAIR, true, true>(p, sms, stream, usePdl); return; }
 #endif
       launchOne<true, LAST, PAIR, true>(p, sms, stream, usePdl);
@@ -604,7 +664,7 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
     }
   }
 #endif
-#if LF_BILINEAR_QK_D32 != 0
+#if LF_BILINEAR_QK_D32_ANY
   if (p.qk32) { launchOne<F8, LAST, PAIR, false, true>(p, sms, stream, usePdl); return; }
 #endif
   launchOne<F8, LAST, PAIR, false>(p, sms, stream, usePdl);
