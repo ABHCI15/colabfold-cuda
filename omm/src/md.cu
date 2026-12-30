@@ -36,7 +36,7 @@ static int run(int argc, char** argv) {
         std::string a = argv[i], v;
         if (a == "--help" || a == "-h") { printf("usage: omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]\n"
                "              [--report=1000] [--graph=50] [--tolerance=1e-5] [--check]\n"
-               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --sorted; see omm/README.md)\n"); return 0; }
+               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --rc-coul= --sorted; see omm/README.md)\n"); return 0; }
         if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: omm-md: --system requires a path (--help)\n"); return 1; } sys_path = v; }
         else if (matchFlag(a, "--steps=", v)) { if (!parseLL("omm-md", "--steps", v, 0, steps)) return 1; }
         else if (matchFlag(a, "--dt=", v)) { if (!parseDouble("omm-md", "--dt", v, 0.0, true, dt)) return 1; }

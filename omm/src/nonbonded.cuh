@@ -287,7 +287,7 @@ struct Nonbonded {
     double box[3] = {0, 0, 0}, off[3] = {0, 0, 0}, rc = 0, rcCoul = 0, eSelf = 0, eBg = 0, chi0 = 0;   // off: the triclinic box's b_x, c_x, c_y
     bool dualActive = false;
     std::vector<char> hasLJ;
-    bool dualOn() const { return dualActive && !ljTab && !ownPairs; }
+    bool dualOn() const { return dualActive; }
     double rcSplit() const { return dualOn() ? rcCoul : rc; }
     // the fractional transform's off-diagonal and the box's widths between its faces (along grad f: a rectangular box's L)
     double m10() const { return -off[0] / (box[0] * box[1]); }
@@ -408,11 +408,14 @@ struct Nonbonded {
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
         if (!std::isfinite(p.rcCoul) || p.rcCoul < 0.0) omm::fail("omm: rcCoul %.4f must be finite and nonnegative", p.rcCoul);
-        if (p.rcCoul >= rc) omm::fail("omm: rcCoul %.4f must be less than cutoff %.4f", p.rcCoul, rc);
+        if (p.rcCoul > 0.0) {
+            if (p.rcCoul >= rc) omm::fail("omm: rcCoul %.4f must be less than cutoff %.4f", p.rcCoul, rc);
+            if (p.reactionField || p.allPairs || p.internalBox || p.sorted || p.dbl || p.ljpme)
+                omm::fail("omm: rcCoul is not supported with reactionField, allPairs, internalBox, sorted, dbl, or ljpme");
+        }
         rcCoul = p.rcCoul;
-        dualActive = (rcCoul > 0.0 && rcCoul < rc && !p.reactionField && !p.allPairs && !p.internalBox && !p.sorted && !p.dbl && !p.ljpme);
-        if (dualActive && p.switchDist >= rc) omm::fail("omm: the switching distance %.4f nm is not under the cutoff %.4f", p.switchDist, rc);
-        hasLJ.resize(n); for (int i = 0; i < n; i++) hasLJ[i] = (hs.eps[i] != 0.0);
+        dualActive = (rcCoul > 0.0);
+        hasLJ.resize(n); for (int i = 0; i < n; i++) hasLJ[i] = ((float)std::sqrt(24.0 * hs.eps[i]) != 0.f);
         for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }   // (OpenMM's reduced form: a along x, b in x y)
         if (p.sorted && triclinic()) { omm::fail("omm: the sorted layout takes a rectangular box"); }
 
@@ -443,6 +446,11 @@ struct Nonbonded {
         }
         for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rcs * rcs * rcs)); } }
         pc.inv_rc2 = 1 / (rcs * rcs);
+        if (dualActive) {
+            bool ok = (pc.rc2 > 0.f) && std::isfinite(pc.inv_rc) && std::isfinite(pc.inv_rc2) && std::isfinite(pc.two_inv_rc3);
+            for (int j = 0; j < NPG - 1; j++) ok &= std::isfinite(pc.dpgs[j]);
+            if (!ok) omm::fail("omm: rcCoul %.4g is too small for float precision", rcs);
+        }
         CK(cudaMallocHost(&hPC, sizeof(PairConsts))); CK(cudaMallocHost(&hMC, sizeof(MeshConsts))); *hMC = MeshConsts{};
         *hPC = pc; uploadPC(0); CK(cudaStreamSynchronize(0));
         CK(cudaMallocHost(&hPCD, sizeof(PairConstsD))); CK(cudaMallocHost(&hMCD, sizeof(MeshConstsD))); *hPCD = PairConstsD{}; *hMCD = MeshConstsD{};
@@ -588,7 +596,12 @@ struct Nonbonded {
             // 9.2e-4 and 7.1e-4 Coulomb force error by length alone, 5.4e-4 / 4.8e-4 at 1.1, 3.4e-4 / 3.5e-4 at 1.2,
             // the rectangular box's 3.4e-4 (which 1.25 moves only to 3.1e-4: the rectangular box is not resolution-limited)
             const double len = k == 0 ? box[0] : k == 1 ? std::hypot(off[0], box[1]) : std::sqrt(off[1] * off[1] + off[2] * off[2] + box[2] * box[2]);
-            if (nm[k] == 0) { nm[k] = (int)std::ceil((triclinic() ? 1.2 : 1.0) * p.c * len / (M_PI * rcSplit())); while (!smooth(nm[k])) nm[k]++; }
+            if (nm[k] == 0) {
+                const double rawN = std::ceil((triclinic() ? 1.2 : 1.0) * p.c * len / (M_PI * rcSplit()));
+                if (!(rawN >= 1.0 && rawN <= 4096.0)) omm::fail("omm: mesh dimension out of range for rcCoul=%.4g", rcSplit());
+                nm[k] = (int)rawN;
+                while (!smooth(nm[k])) { if (nm[k] > 4096) omm::fail("omm: mesh dimension out of range for rcCoul=%.4g", rcSplit()); nm[k]++; }
+            }
         }
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
         // (in double, the window and the split to degree 20: their transforms - the influence function's - from those)
@@ -604,7 +617,10 @@ struct Nonbonded {
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIND; j++) { mc.win[j] = winP->a[j]; mc.dwin[j] = j + 1 < NWIND ? (j + 1) * winP->a[j + 1] : 0; }
         }
-        const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
+        const int nh = nm[2] / 2 + 1;
+        const size_t nspec64 = (size_t)nm[0] * (size_t)nm[1] * (size_t)nh;
+        if (nspec64 > (size_t)INT_MAX) omm::fail("omm: spectral mesh size %zu exceeds 32-bit index limit", nspec64);
+        nspec = (int)nspec64;
         {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
             std::vector<double> qa(splitP->gx.size()), qx(splitP->gx.size());
             for (size_t i = 0; i < qa.size(); i++) { qa[i] = splitP->gw[i] * splitP->psi(splitP->gx[i]) / splitP->mass; qx[i] = splitP->gx[i]; }
@@ -628,7 +644,9 @@ struct Nonbonded {
         } else { chi0 = 0; chargeTotals(hs.q); }
         {
             int dev = 0, sms = 0, o1 = 0, o2 = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, buildLists<1>, BW * 32, 0)); CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, buildLists<2>, BW * 32, 0));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, buildLists<1>, BW * 32, 0));
+            if (dualActive) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, buildLists<2, true>, BW * 32, 0));
+            else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, buildLists<2>, BW * 32, 0));
             const int full = (maxGroups + BW - 1) / BW;
             fetch = full > std::min(sms * o1, sms * o2);            // the counters only where the grid would not fit at once
             lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
@@ -781,7 +799,7 @@ struct Nonbonded {
                        const std::vector<double>& eqq, const std::vector<double>& esig, const std::vector<double>& eeps, cudaStream_t st) {
         hostLJ.resize(n); hostE.resize(nexc);
         bool ljFlip = false;
-        for (int i = 0; i < n; i++) { hostLJ[i] = make_float2(0.5 * sig[i], std::sqrt(24 * eps[i])); const char hl = (eps[i] != 0.0); if (hl != hasLJ[i]) { hasLJ[i] = hl; ljFlip = true; } }
+        for (int i = 0; i < n; i++) { hostLJ[i] = make_float2(0.5 * sig[i], std::sqrt(24 * eps[i])); const char hl = (hostLJ[i].y != 0.f); if (hl != hasLJ[i]) { hasLJ[i] = hl; ljFlip = true; } }
         if (ljFlip && dualActive) listsStale = true;
         for (int e = 0; e < nexc; e++) hostE[e] = make_float4(eqq[e], esig[e], eeps[e], 0);
         CK(cudaMemcpyAsync(lj, hostLJ.data(), n * sizeof(float2), cudaMemcpyHostToDevice, st));
@@ -1049,6 +1067,7 @@ struct Nonbonded {
             return;
         }
         const int gb = (maxGroups * 32 + 127) / 128;
+        if (dualActive && (ljTab || ownPairs)) omm::fail("omm: dual-reach rcCoul cannot be combined with ljTab or ownPairs");
         if (ljTab && !prm.ljpme) {
             if (withEnergy) groupForcesT<true, false, false, float, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect, ljTab, ljCls, ljNc);
             else groupForcesT<false, false, false, float, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect, ljTab, ljCls, ljNc);
