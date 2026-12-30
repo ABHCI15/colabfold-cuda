@@ -930,7 +930,9 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
         return;
       }
       if (!norm) {
-        norm = allocNorm();
+        // A declined INT8 launch leaves z intact. Reuse bank A for the exact rows
+        // read by the up projection. Its output uses bank B on the same stream.
+        norm = wsOk ? reinterpret_cast<TP*>(ws->bankA) : allocNorm();
         layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
       }
     }
