@@ -170,6 +170,19 @@
 #if LF_FL8_SEER_WIDE_CHAINS && (!LF_FL8_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT)
 #error "LF_FL8_SEER_WIDE_CHAINS requires the wide 8-bit joint selector"
 #endif
+// Wide 8-bit joint selector peak preservation (seerWideJointMaskK only):
+// 0: default mean over the work item's query tiles.
+// 1: after F/T selection, pin each query tile's best non-diagonal key tile if omitted.
+// 2: rank by max over the work item's query tiles instead of mean, same F/T policy.
+#ifndef LF_FL8_SEER_WIDE_PEAK
+#define LF_FL8_SEER_WIDE_PEAK 0
+#endif
+#if LF_FL8_SEER_WIDE_PEAK < 0 || LF_FL8_SEER_WIDE_PEAK > 2
+#error "LF_FL8_SEER_WIDE_PEAK must be 0, 1, or 2"
+#endif
+#if LF_FL8_SEER_WIDE_PEAK && (!LF_FL8_SEER_WIDE || !LF_FL_SEER_WIDE_JOINT)
+#error "LF_FL8_SEER_WIDE_PEAK requires the wide 8-bit joint selector"
+#endif
 #ifndef LF_FL8_SEER_WIDE_JOINT_F
 #define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)
 #endif

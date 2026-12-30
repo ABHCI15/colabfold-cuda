@@ -813,7 +813,7 @@ __device__ __forceinline__ void jointPhaseB(
   }
 }
 
-template <int MAX_T, bool PAIR_HF, class Floor>
+template <int MAX_T, bool PAIR_HF, int WIDE_PEAK = 0, class Floor>
 __device__ __forceinline__ void jointPhaseC(
     int blkIdx, int h, int rows, int chunkRow0, int rg4, int nLiveHf,
     int tiles, int heads, uint32_t spDiag, const Floor& floor,
@@ -905,6 +905,29 @@ __device__ __forceinline__ void jointPhaseC(
       if (last + 1 < tiles) { fMask |= (1ull << (last + 1)); }
     }
   };
+  auto pinQueryPeak = [&](uint64_t& m, int hfIdx, int qt) __attribute__((always_inline)) {
+    if (m == fullM) { return; }
+    if constexpr (MAX_T <= 32) {
+      const float v0 = (lane < tiles && lane != qt) ? sW[hfIdx][qt][lane] : 0.f;
+      const unsigned k0 = (v0 > 0.f) ? keyOf(v0) : 0u;
+      const unsigned bestK = __reduce_max_sync(~0u, k0);
+      if (bestK != 0u) {
+        const int bestI = __ffs(__ballot_sync(~0u, k0 == bestK)) - 1;
+        m |= (1ull << bestI);
+      }
+    } else {
+      const float v0 = (lane < tiles && lane != qt) ? sW[hfIdx][qt][lane] : 0.f;
+      const float v1 = (lane + 32 < tiles && (lane + 32) != qt) ? sW[hfIdx][qt][lane + 32] : 0.f;
+      const unsigned k0 = (v0 > 0.f) ? keyOf(v0) : 0u;
+      const unsigned k1 = (v1 > 0.f) ? keyOf(v1) : 0u;
+      const unsigned bestK = __reduce_max_sync(~0u, max(k0, k1));
+      if (bestK != 0u) {
+        const unsigned b0 = __ballot_sync(~0u, k0 == bestK);
+        const int bestI = b0 ? (__ffs(b0) - 1) : (32 + __ffs(__ballot_sync(~0u, k1 == bestK)) - 1);
+        m |= (1ull << bestI);
+      }
+    }
+  };
 
   const int rem4 = tiles & 3;
   const bool needPair = PAIR_HF && jointNeedPair(tiles, rg4, noPair);
@@ -934,13 +957,27 @@ __device__ __forceinline__ void jointPhaseC(
         float p0 = 0.f, p1 = 0.f;
         if (!dense) {
           for (int hf = 0; hf < nLiveHf; ++hf) {
-            p0 += sW[hf][q0][lane] + sW[hf][q0 + 1][lane];
-            if constexpr (MAX_T > 32) { p1 += sW[hf][q0][lane + 32] + sW[hf][q0 + 1][lane + 32]; }
+            if constexpr (WIDE_PEAK == 2) {
+              p0 = fmaxf(p0, fmaxf(sW[hf][q0][lane], sW[hf][q0 + 1][lane]));
+              if constexpr (MAX_T > 32) { p1 = fmaxf(p1, fmaxf(sW[hf][q0][lane + 32], sW[hf][q0 + 1][lane + 32])); }
+            } else {
+              p0 += sW[hf][q0][lane] + sW[hf][q0 + 1][lane];
+              if constexpr (MAX_T > 32) { p1 += sW[hf][q0][lane + 32] + sW[hf][q0 + 1][lane + 32]; }
+            }
           }
         }
         uint64_t fMask = chainFloor | pinTailBit;
         pinRowSpan(fMask, 8 * blkIdx, min(rows, 8 * blkIdx + (nLiveHf == 2 ? 8 : 4)));
-        const uint64_t m = pickMask(p0, p1, fMask, dense);
+        uint64_t m = pickMask(p0, p1, fMask, dense);
+        if constexpr (WIDE_PEAK == 1) {
+          if (!dense) {
+            for (int hf = 0; hf < nLiveHf; ++hf) {
+              pinQueryPeak(m, hf, q0);
+              pinQueryPeak(m, hf, q0 + 1);
+            }
+            m &= fullM;
+          }
+        }
         if (lane == 0) {
           itemMask[(((size_t)(2 * blkIdx) * (size_t)heads + (size_t)h) << 6) + (size_t)Groups::PAIR] = m;
           if (nLiveHf == 2) {
@@ -969,13 +1006,26 @@ __device__ __forceinline__ void jointPhaseC(
     float p0 = 0.f, p1 = 0.f;
     if (!dense) {
       for (int qi = 0; qi < width; ++qi) {
-        p0 += sW[hf][q0 + qi][lane];
-        if constexpr (MAX_T > 32) { p1 += sW[hf][q0 + qi][lane + 32]; }
+        if constexpr (WIDE_PEAK == 2) {
+          p0 = fmaxf(p0, sW[hf][q0 + qi][lane]);
+          if constexpr (MAX_T > 32) { p1 = fmaxf(p1, sW[hf][q0 + qi][lane + 32]); }
+        } else {
+          p0 += sW[hf][q0 + qi][lane];
+          if constexpr (MAX_T > 32) { p1 += sW[hf][q0 + qi][lane + 32]; }
+        }
       }
     }
     uint64_t fMask = chainFloor | pinTailBit;
     pinRowSpan(fMask, rg * 4, min(rows, rg * 4 + 4));
-    const uint64_t m = pickMask(p0, p1, fMask, dense);
+    uint64_t m = pickMask(p0, p1, fMask, dense);
+    if constexpr (WIDE_PEAK == 1) {
+      if (!dense) {
+        for (int qi = 0; qi < width; ++qi) {
+          pinQueryPeak(m, hf, q0 + qi);
+        }
+        m &= fullM;
+      }
+    }
     if (lane == 0) {
       itemMask[(((size_t)rg * (size_t)heads + (size_t)h) << 6) + (size_t)slotIdx] = m;
     }
@@ -1081,9 +1131,9 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
     __syncthreads();
   }
 
-  jointPhaseC<MAX_T, PAIR_HF>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
-                              massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
-                              sW, sBad, spBuf);
+  jointPhaseC<MAX_T, PAIR_HF, LF_FL8_SEER_WIDE_PEAK>(blkIdx, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+                                                     massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false, true, false,
+                                                     sW, sBad, spBuf);
 #else
   (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
   (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep; (void)pinLast; (void)spBuf;
