@@ -16,11 +16,20 @@
 #ifndef LF_MX8TRI12_TAIL
 #define LF_MX8TRI12_TAIL 1
 #endif
+#ifndef LF_MX8TRI12_BK128
+#define LF_MX8TRI12_BK128 0
+#endif
+#if LF_MX8TRI12_BK128 != 0 && LF_MX8TRI12_BK128 != 1
+#error "LF_MX8TRI12_BK128 must be 0 or 1"
+#endif
 
 namespace mx8tri12 {
 
 constexpr int READY_48K = 1 << 0;  // 128x128x64 (2 CTAs/SM) & 64x128x64 (2 CTAs/SM)
 constexpr int READY_72K = 1 << 1;  // 128x256x64 (1 CTA/SM)
+#if LF_MX8TRI12_BK128
+constexpr int READY_96K = 1 << 2;  // 128x256x128 (2 stages, 1 CTA/SM)
+#endif
 
 // Strict GeForce RTX 5090 SKU gate (cc == 120 && sms == 170 && "GeForce" in name).
 // Never called inside CUDA graph capture; cached per process outside capture.
