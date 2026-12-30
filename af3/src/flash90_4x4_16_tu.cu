@@ -318,6 +318,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     const uint32_t* buf = p.spBuf;
     const int qt0 = q0 >> 6;
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0 && LF_FL_SEER_JOINT
+    if constexpr (!GATED) {
+      if (buf && heads == 4 && tiles <= 64 && p.rows == n && (unsigned)row0 < (unsigned)p.rows &&
+          (unsigned)h < 4u && (unsigned)qt0 < (unsigned)tiles && buf[0] == JointGroups::TAG &&
+          buf[2] == (uint32_t)tiles && buf[3] == 4u) {
+        const int idx = JointGroups::index(tiles, qt0, isTrip, (PAIR8 != 0) && isPair);
+        const uint64_t* masks = reinterpret_cast<const uint64_t*>(buf + 16);
+        uint64_t jm = ((unsigned)idx < 64u)
+            ? masks[((((size_t)(row0 >> 2)) * 4u + (size_t)h) << 6) + (size_t)idx]
+            : fullM;
+        jm &= fullM;
+        if (__popcll(jm) < 3) { jm = (jm | 7ull) & fullM; }
+        return jm;
+      }
+    }
+#endif
 #if LF_FL16_SEER_WIDE && LF_FL16_SEER_GROUPS
     if constexpr (GATED) {
       using Groups = Wide16Groups;
