@@ -854,6 +854,9 @@ static int foldMain(int argc, char** argv) {
 #define LF_FL_SEER16_MODELS 7
 #endif
   int seerWideHeads = 0, seerWideMsaHeads = 0;
+#if LF_SEER_SM12_AUTO
+  bool seerSm12Model = false;
+#endif
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
@@ -866,6 +869,9 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRI_F16_AB
+    TRI_F16_AB_MODEL = LF_TRI_F16_AB == 2 || m == "boltz2" || m == "rosettafold3";
+#endif
 #if LF_TRI_PURE32_I8
     trimul_pure32_i8::modelOn = (LF_TRI_PURE32_I8 == 2 || m == "openbind0" || m == "boltz2") &&
         lfmath::allowApprox() && !proc().f32 && (ccOf() == 80 || ccOf() == 86);
@@ -878,6 +884,9 @@ static int foldMain(int argc, char** argv) {
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
+#if LF_SEER_SM12_AUTO
+    seerSm12Model = seer8Model && (LF_FL8_SP_SEER_SM12_MODELS & seerBit);
+#endif
 #if LF_FL8_SEER_WIDE
     seerWideHeads = ((LF_FL8_SEER_WIDE & 1) && m == "mol1") ? 10 :
                     ((LF_FL8_SEER_WIDE & 2) && m == "opendde") ? 12 :
@@ -933,6 +942,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1";
     atom80::sm12Ready();      // (asked here, outside any capture: a first answer inside one would be "no", and a later job's "yes")
+#if LF_ATOM80 && LF_ATOM80_S5 && LF_ATOM80_BOLTZ_W10
+    atom80::BOLTZ_W10_MODEL_ON = (LF_ATOM80_BOLTZ_W10_ALL != 0) || (LF_ATOM80_BOLTZ_W10 >= 2) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());
+#endif
     atom80::boltzW10Ready();
 #if LF_FG2R_SM86
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
@@ -984,6 +997,8 @@ static int foldMain(int argc, char** argv) {
     pairfuse80::BIAS_CHAIN_MODEL = m == "rosettafold3";
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
+    pairfuse80_i8::V2_MODEL_ON = (LF_PAIRFUSE80_I8_V2_ALL != 0) || (LF_PAIRFUSE80_I8_ALL != 0) ||
+                                 (ccOf() == 80 && m == "boltz2" && int8Asked());   // (6-seed FoldBench: sm_80 Boltz-2 alone; =2, per-bridge, RHAD128, or _V2_ALL=1 opt in locally)
 #ifndef LF_PAIRFUSE80_I8_SM89_RF3
 #define LF_PAIRFUSE80_I8_SM89_RF3 1
 #endif
@@ -1007,6 +1022,12 @@ static int foldMain(int argc, char** argv) {
     fl90::SEER_JOINT_MODEL = LF_FL_SEER_JOINT && (((LF_FL_SEER_JOINT_MODELS & 1) && m == "openbind0") || ((LF_FL_SEER_JOINT_MODELS & 2) && m == "boltz2") ||
                                                   ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = m == "openbind0" && !fl90::PV8T_REFUSED;        // (Boltz-2 and RoseTTAFold3 can take it, unscored: FASTER.md, #901)
+#if LF_ROWCOL8
+    gout90::ROWCOL8_MODEL = (m == "openbind0");
+#endif
+#if LF_ROWCOL16
+    gout90::ROWCOL16_MODEL = (m == "openbind0");
+#endif
     fl90::VSMOOTH_WIDE_MODEL_ON = m == "mol1";        // (Protenix-2 missed its score with it)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
@@ -1081,6 +1102,10 @@ static int foldMain(int argc, char** argv) {
     const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
+#if LF_DIFF16_ANY_SM80
+    diff16::SOL_MODEL_ON = (LF_DIFF16_SOL_SM80_ALL != 0) || (LF_DIFF16_SOL_SM80 >= 2) ||
+                           (ccOf() == 80 && (m == "openbind0" || m == "boltz2") && int8Asked());
+#endif
 #if LF_DIFF_I8_SM80
     if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89)))
       (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
@@ -1104,6 +1129,15 @@ static int foldMain(int argc, char** argv) {
 #if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
     mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
 #endif
+#endif
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    nv4df12::MODEL_ON = (m == "openbind0" || m == "rosettafold3" || m == "boltz2" ||
+                         m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
+                        m != "chai1" && m != "helixfold3";
+    nv4df12::FORKS = m == "rosettafold3";
+    nv4df12::READY_CACHED = nv4df12::warm();
+    if (LF_DIFF_LOW16_LEVEL < 0 && nv4df12::READY_CACHED && mg::WORLD == 1 && framesDir.empty() && !embeddingsOnly)
+      DIFF_LOW16_MODEL = (m == "mol1") ? 0.1f : diffLow16ModelLevel(m);
 #endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
@@ -1752,12 +1786,19 @@ static int foldMain(int argc, char** argv) {
       if (ccOf() == 100 && seer8Model && tc5a::ready()) bwAlign = 12;
 #endif
 #if LF_FL8_SP_SEER_SM12 && LF_FLASH8H_SM12 && LF_FP8_ATTN
-      // The FP32 grid path never enters flash8hSm12Dispatch.
-      if ((ccOf() == 120 || ccOf() == 121) && (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) &&
-#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
-          !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16) &&
+      // Only the R4 default brings its own grid policy. Explicit experiments
+      // keep their old length, card and LF_GRID_F32_APPROX_SM12 requirements.
+#if LF_SEER_SM12_AUTO
+      const bool wantSm12 = ccOf() == 120 && seerSm12Model && t.n >= 961;
+#else
+      const bool wantSm12 = (ccOf() == 120 || ccOf() == 121) &&
+          (seer8Model || LF_FL8_SP_SEER_SM12 >= 2) && gridFp8Approx(128, t.n);
 #endif
-          gridFp8Approx(128, t.n)) bwAlign = 4;
+      if (wantSm12
+#if LF_TRIATTN128_SM12 && LF_TA128_FUSED
+          && !triattn128sm12::canTryFused("trunk.pairformerBlocks.2.pairAttention1", t.n, t.p16)
+#endif
+      ) bwAlign = 4;
 #endif
     }
     const bool seerBwJob = bwAlign && blackwellSelectorReady(ccOf());
@@ -1773,6 +1814,9 @@ static int foldMain(int argc, char** argv) {
       ~SeerGuard() {
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
         BW_SELECTOR = {};
+#if LF_SEER_SM12_AUTO
+        SEER_SM12_GRID_N = -1;
+#endif
 #endif
         if (!active) return;
         if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
@@ -1801,7 +1845,12 @@ static int foldMain(int argc, char** argv) {
     }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
-    if (seerBwJob) BW_SELECTOR = {t.n, bwAlign};
+    if (seerBwJob) {
+      BW_SELECTOR = {t.n, bwAlign};
+#if LF_SEER_SM12_AUTO
+      if (bwAlign == 4) SEER_SM12_GRID_N = t.n;
+#endif
+    }
 #endif
     if (seerMeanJob) {
       // Modified residues can expand to several tokens with the polymer's asym ID.
@@ -3143,6 +3192,7 @@ static int foldMain(int argc, char** argv) {
            !pvRedone && pvStageRedone ? " (pv-redo: repeated only the affected stages)" :
 #endif
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
+    fflush(stdout);  // Keep the next input's --mem diagnostics from splitting this line in a combined log.
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
@@ -3451,8 +3501,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         goutgin12::FUSE = {};
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
         gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+        gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+        gout90::ROWCOL16 = {};
 #endif
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};

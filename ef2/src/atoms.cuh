@@ -669,7 +669,13 @@ inline void swaWindow16(const uint16_t* qkv16, const float* gate, const int* val
   // Keep at least 256 blocks across four heads and samples. The first group
   // needs 128 valid ranks so its clipped windows end on 16-row boundaries.
   // An L40S: the sampler -0.7 to -1.1% at 200 to 1,000 tokens. An A100 level, an H100 +1.5% at 600 and 1,000 with five samples.
-  if (ccOf() == 89 && hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
+  const int swaCc = ccOf();
+  const bool swaOkCc = (swaCc == 89)
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_SWA_SHARE4_SM12
+    || (swaCc == 120 || swaCc == 121)
+#endif
+    ;
+  if (swaOkCc && hw == 64 && nValid >= 128 && (size_t)nValid * S >= 4096)
     return launch(std::integral_constant<int, 4>{});
 #endif
   launch(std::integral_constant<int, 1>{});
@@ -806,6 +812,22 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       goto afterAttn;
     }
 #endif
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ATOMFUSE
+    if (mH && !prevMod && qH && dnatomHost::useQkv(C, A1, S, Wh(wqkvg))) {
+      uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
+      half* gateH = scratch<half>("atom.gateh", A * C);
+      dnatomHost::runQkv(x, reinterpret_cast<const half*>(mod), a.cosT, a.sinT, Wh(wqkvg), qkv16, gateH, (int)A1, S);
+      if (zeroCtx && a.nValid < (int)A1) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
+      if (a.nValid)
+        swaWindow16<true, true>(qkv16, reinterpret_cast<const float*>(gateH), a.valid, a.nValid, ctxh, C, hw, C, A0, S);
+      if (dH && !fuseOut && dnatomHost::useFfn(C, a.hidden, A1, S, Fh(B + "ffnUp"))) {
+        dnatomHost::runFfn(x, ctxh, reinterpret_cast<const half*>(mod),
+                           Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A1, a.hidden, S);
+        return;
+      }
+      goto afterAttn;
+    }
+#endif
     {
       half* xmh = scratch<half>("atom.xmh", A * C);
       if (dH)
@@ -851,11 +873,20 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
         gateLiveK<half><<<blocks(acVec), 256, 0, STREAM>>>(ctx, qkvg + 3 * C, a.mask, ctxh, A, C, 4 * C, (size_t)A0);
       }
     }
-#if defined(LF_EF2_ATOMFFN90)
+#if defined(LF_EF2_ATOMFFN90) || (defined(LF_EF2_MAIN_TU) && LF_EF2_ATOMFUSE)
     afterAttn:;
+#endif
+#if defined(LF_EF2_ATOMFFN90)
     if (dH && !fuseOut && affn90::use(C, a.hidden, A1)) {
       affn90::run(x, ctxh, reinterpret_cast<const half*>(mod),
                   Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A1, a.hidden, S);
+      return;
+    }
+#endif
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ATOMFUSE
+    if (dH && !fuseOut && dnatomHost::useFfn(C, a.hidden, A1, S, Fh(B + "ffnUp"))) {
+      dnatomHost::runFfn(x, ctxh, reinterpret_cast<const half*>(mod),
+                         Fh(B + "attnOut"), Fh(B + "ffnUp"), Fh(B + "ffnDown"), (int)A1, a.hidden, S);
       return;
     }
 #endif
@@ -942,6 +973,9 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
   bool useAffn90 = false;
 #if defined(LF_EF2_ATOMFFN90)
   useAffn90 = GEMM16 && modHalf && preModStack && affn90::use(a.C, a.hidden, a.A);
+#endif
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ATOMFUSE
+  useAffn90 = useAffn90 || (GEMM16 && modHalf && preModStack && dnatomHost::useFfn(a.C, a.hidden, a.A, S));
 #endif
   for (int b = 0; b < blocksN; ++b) {
     const float* curMod = modAt(b);

@@ -347,32 +347,159 @@ inline double distSq3(double e0, double e1, double e2) {
 // Algorithm 28: the rotation R and translation t that map `a` onto `b` (weights w), by Horn's quaternion method
 inline void weightedAlign(const std::vector<double>& a, const std::vector<double>& b, const std::vector<double>& w,
                           double R[3][3], double t[3]) {
-  double ca[3] = {0, 0, 0}, cb[3] = {0, 0, 0}, sw = 0;
+  double ca[3] = {0, 0, 0}, cb[3] = {0, 0, 0};
   const size_t n = w.size();
+  double maxW = 0, maxCoordA = 0, maxCoordB = 0;
+  bool hasWA[3] = {false, false, false}, hasWB[3] = {false, false, false};
+  int maxExpWA[3] = {0, 0, 0}, maxExpWB[3] = {0, 0, 0};
   for (size_t i = 0; i < n; ++i) {
-    if (!(w[i] > 0) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
-    sw += w[i]; for (int c = 0; c < 3; ++c) { ca[c] += w[i] * a[i * 3 + c]; cb[c] += w[i] * b[i * 3 + c]; }
+    if (!(w[i] > 0) || !std::isfinite(w[i]) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
+    if (w[i] > maxW) maxW = w[i];
+    int ew = 0;
+    std::frexp(w[i], &ew);
+    for (int c = 0; c < 3; ++c) {
+      const double ac = a[i * 3 + c], bc = b[i * 3 + c];
+      const double aa = std::fabs(ac), bb = std::fabs(bc);
+      if (aa > maxCoordA) maxCoordA = aa;
+      if (bb > maxCoordB) maxCoordB = bb;
+      if (aa > 0) {
+        int ea = 0;
+        std::frexp(ac, &ea);
+        const int e = ew + ea;
+        if (!hasWA[c] || e > maxExpWA[c]) { maxExpWA[c] = e; hasWA[c] = true; }
+      }
+      if (bb > 0) {
+        int eb = 0;
+        std::frexp(bc, &eb);
+        const int e = ew + eb;
+        if (!hasWB[c] || e > maxExpWB[c]) { maxExpWB[c] = e; hasWB[c] = true; }
+      }
+    }
   }
-  for (int c = 0; c < 3; ++c) { ca[c] /= sw + EPS; cb[c] /= sw + EPS; }
+  auto setIdentity = [&]() {
+    for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) R[p][q] = p == q ? 1.0 : 0.0;
+    for (int p = 0; p < 3; ++p) {
+      const double diff = (std::isfinite(ca[p]) && std::isfinite(cb[p])) ? (cb[p] - ca[p]) : 0.0;
+      t[p] = std::isfinite(diff) ? diff : 0.0;
+    }
+  };
+  if (!(maxW > 0)) {
+    setIdentity();
+    return;
+  }
+  int expW = 0;
+  std::frexp(maxW, &expW);
+  double swScaled = 0, caScaled[3] = {0, 0, 0}, cbScaled[3] = {0, 0, 0};
+  for (size_t i = 0; i < n; ++i) {
+    if (!(w[i] > 0) || !std::isfinite(w[i]) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
+    int ew = 0;
+    const double mw = std::frexp(w[i], &ew);
+    const int swShift = ew - expW;
+    if (swShift >= -1074) swScaled += std::ldexp(mw, swShift);
+    for (int c = 0; c < 3; ++c) {
+      const double ac = a[i * 3 + c], bc = b[i * 3 + c];
+      if (ac != 0 && hasWA[c]) {
+        int ea = 0;
+        const double ma = std::frexp(ac, &ea);
+        const int sh = (ew + ea) - maxExpWA[c];
+        if (sh >= -1074) caScaled[c] += std::ldexp(mw * ma, sh);
+      }
+      if (bc != 0 && hasWB[c]) {
+        int eb = 0;
+        const double mb = std::frexp(bc, &eb);
+        const int sh = (ew + eb) - maxExpWB[c];
+        if (sh >= -1074) cbScaled[c] += std::ldexp(mw * mb, sh);
+      }
+    }
+  }
+  auto scaledCentroid = [](double numScaled, double denom, int expShift) -> double {
+    const double ratio = numScaled / denom;
+    const double val = std::ldexp(ratio, expShift);
+    if (!std::isfinite(val) && std::isfinite(numScaled) && std::isfinite(denom) && denom > 0.0 && std::isfinite(ratio)) {
+      return std::copysign(std::numeric_limits<double>::max(), ratio);
+    }
+    return val;
+  };
+  if (maxW >= EPS) {
+    const double denomScaled = swScaled + std::ldexp(EPS, -expW);
+    for (int c = 0; c < 3; ++c) {
+      ca[c] = hasWA[c] ? scaledCentroid(caScaled[c], denomScaled, maxExpWA[c] - expW) : 0.0;
+      cb[c] = hasWB[c] ? scaledCentroid(cbScaled[c], denomScaled, maxExpWB[c] - expW) : 0.0;
+    }
+  } else {
+    const double denom = std::ldexp(swScaled, expW) + EPS;
+    for (int c = 0; c < 3; ++c) {
+      ca[c] = hasWA[c] ? scaledCentroid(caScaled[c], denom, maxExpWA[c]) : 0.0;
+      cb[c] = hasWB[c] ? scaledCentroid(cbScaled[c], denom, maxExpWB[c]) : 0.0;
+    }
+  }
+  if (!std::isfinite(ca[0]) || !std::isfinite(ca[1]) || !std::isfinite(ca[2]) ||
+      !std::isfinite(cb[0]) || !std::isfinite(cb[1]) || !std::isfinite(cb[2])) {
+    setIdentity();
+    return;
+  }
+  const double halfA = maxCoordA > 1e300 ? 0.5 : 1.0;
+  const double halfB = maxCoordB > 1e300 ? 0.5 : 1.0;
+  bool anyTerm = false;
+  int maxExpS = std::numeric_limits<int>::min();
+  for (size_t i = 0; i < n; ++i) {
+    if (!(w[i] > 0) || !std::isfinite(w[i]) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
+    double aMag = 0, bMag = 0;
+    for (int c = 0; c < 3; ++c) {
+      aMag = std::max(aMag, std::fabs(a[i * 3 + c] * halfA - ca[c] * halfA));
+      bMag = std::max(bMag, std::fabs(b[i * 3 + c] * halfB - cb[c] * halfB));
+    }
+    if (!(aMag > 0) || !(bMag > 0)) continue;
+    int ew = 0, ea = 0, eb = 0;
+    std::frexp(w[i], &ew);
+    std::frexp(aMag, &ea);
+    std::frexp(bMag, &eb);
+    const int termExp = ew + ea + eb;
+    if (!anyTerm || termExp > maxExpS) { maxExpS = termExp; anyTerm = true; }
+  }
+  if (!anyTerm) {
+    setIdentity();
+    return;
+  }
   double S[3][3] = {{0}};
   for (size_t i = 0; i < n; ++i) {
-    if (!(w[i] > 0) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
-    for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) S[p][q] += w[i] * (a[i * 3 + p] - ca[p]) * (b[i * 3 + q] - cb[q]);
+    if (!(w[i] > 0) || !std::isfinite(w[i]) || !finiteXYZ(a, (int)i) || !finiteXYZ(b, (int)i)) continue;
+    const double daRaw[3] = {a[i * 3 + 0] * halfA - ca[0] * halfA, a[i * 3 + 1] * halfA - ca[1] * halfA, a[i * 3 + 2] * halfA - ca[2] * halfA};
+    const double dbRaw[3] = {b[i * 3 + 0] * halfB - cb[0] * halfB, b[i * 3 + 1] * halfB - cb[1] * halfB, b[i * 3 + 2] * halfB - cb[2] * halfB};
+    const double aMag = std::max(std::fabs(daRaw[0]), std::max(std::fabs(daRaw[1]), std::fabs(daRaw[2])));
+    const double bMag = std::max(std::fabs(dbRaw[0]), std::max(std::fabs(dbRaw[1]), std::fabs(dbRaw[2])));
+    if (!(aMag > 0) || !(bMag > 0)) continue;
+    int ew = 0, ea = 0, eb = 0;
+    const double mw = std::frexp(w[i], &ew);
+    std::frexp(aMag, &ea);
+    std::frexp(bMag, &eb);
+    const int shift = (ew + ea + eb) - maxExpS;
+    if (shift < -1074) continue;
+    const double wScaled = std::ldexp(mw, shift);
+    const double da[3] = {std::ldexp(daRaw[0], -ea), std::ldexp(daRaw[1], -ea), std::ldexp(daRaw[2], -ea)};
+    const double db[3] = {std::ldexp(dbRaw[0], -eb), std::ldexp(dbRaw[1], -eb), std::ldexp(dbRaw[2], -eb)};
+    for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) S[p][q] += wScaled * da[p] * db[q];
   }
   const double N[4][4] = {{S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
                           {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
                           {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
                           {S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]}};
+  double maxAbsN = 0;
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) maxAbsN = std::max(maxAbsN, std::fabs(N[i][j]));
+  if (!(maxAbsN > 0) || !std::isfinite(maxAbsN)) {
+    setIdentity();
+    return;
+  }
   // the largest eigenvector of N (Jacobi)
   double A[4][4], V[4][4];
-  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { A[i][j] = N[i][j]; V[i][j] = i == j; }
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { A[i][j] = N[i][j] / maxAbsN; V[i][j] = i == j; }
   for (int sweep = 0; sweep < 60; ++sweep) {
     double off = 0; for (int i = 0; i < 4; ++i) for (int j = i + 1; j < 4; ++j) off += A[i][j] * A[i][j];
     if (off < 1e-30) break;
     for (int p = 0; p < 4; ++p) for (int q = p + 1; q < 4; ++q) {
       if (std::fabs(A[p][q]) < 1e-300) continue;
       const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
-      const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(tt * tt + 1), s = tt * c;
+      const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::hypot(th, 1.0)), c = 1 / std::hypot(tt, 1.0), s = tt * c;
       for (int k = 0; k < 4; ++k) { const double x = A[k][p], y = A[k][q]; A[k][p] = c * x - s * y; A[k][q] = s * x + c * y; }
       for (int k = 0; k < 4; ++k) { const double x = A[p][k], y = A[q][k]; A[p][k] = c * x - s * y; A[q][k] = s * x + c * y; }
       for (int k = 0; k < 4; ++k) { const double x = V[k][p], y = V[k][q]; V[k][p] = c * x - s * y; V[k][q] = s * x + c * y; }
@@ -384,7 +511,15 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
                            {2 * (q1 * q2 + q0 * q3), q0 * q0 - q1 * q1 + q2 * q2 - q3 * q3, 2 * (q2 * q3 - q0 * q1)},
                            {2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3}};
   for (int p = 0; p < 3; ++p) { for (int q = 0; q < 3; ++q) R[p][q] = Rm[p][q]; }
-  for (int p = 0; p < 3; ++p) { t[p] = cb[p]; for (int q = 0; q < 3; ++q) t[p] -= R[p][q] * ca[q]; }
+  // A partial subtraction in cb - R * ca can overflow before a later term cancels it.
+  // Four quarter-sized terms fit. Use the same finite fallback as setIdentity for a
+  // component whose final value cannot be represented.
+  const double scaleT = (halfA < 1.0 || halfB < 1.0) ? 0.25 : 1.0;
+  for (int p = 0; p < 3; ++p) {
+    double v = cb[p] * scaleT;
+    for (int q = 0; q < 3; ++q) v -= R[p][q] * (ca[q] * scaleT);
+    t[p] = std::fabs(v) <= std::numeric_limits<double>::max() * scaleT ? v / scaleT : 0.0;
+  }
 }
 
 struct Diffusion { double mse = 0, bond = 0, lddt = 0, total = 0; };

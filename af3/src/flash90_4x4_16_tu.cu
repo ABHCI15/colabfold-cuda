@@ -38,6 +38,11 @@
 #define LF_FL16_DENSE_ROT11 0
 #endif
 
+// Sparse 16-bit dynamic atomic-ticket work stealing (matches 8-bit LF_FL_SP_DYN).
+#ifndef LF_FL16_SP_DYN
+#define LF_FL16_SP_DYN 1
+#endif
+
 namespace fl90 {
 
 #ifndef LF_E8_UNPACK_MOV
@@ -86,8 +91,34 @@ struct Fl16SmemCfg {
 #ifndef LF_FL16_SEER_HP2
 #define LF_FL16_SEER_HP2 0
 #endif
+#if LF_FL16_SP_DYN
+template <class K>
+static void launchPdl4Split16(K kernel, dim3 grid, dim3 block, size_t smem, const Params& p, SplitTail st, cudaStream_t stream, bool usePdl,
+                              bool pairedPeriod = false, uint32_t* dynTicket = nullptr) {
+#if LF_FL_FASTDIV
+  fillFastDivs(st, p, (int)grid.x, pairedPeriod);
+#else
+  (void)pairedPeriod;
+#endif
+  if (usePdl) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    if (cudaLaunchKernelEx(&cfg, kernel, p, st, dynTicket) != cudaSuccess) { fprintf(stderr, "flash90_4x4_16: pdl launch failed\n"); exit(1); }
+  } else {
+    kernel<<<grid, block, smem, stream>>>(p, st, dynTicket);
+  }
+}
+#endif
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false, bool SPARSE = false>
+#if LF_FL16_SP_DYN
+__global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st, uint32_t* dynTicket) {
+#else
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st) {
+#endif
 #if LF_FL90
 #if LF_FL8_ONLY
   if constexpr (true) { __trap(); } else {
@@ -154,6 +185,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
                     : (gcdInt(G + 1, period) == 1) ? 1
                     : (gcdInt(G + 3, period) == 1) ? 3 : 5;
 #endif
+#if LF_FL16_SP_DYN
+  int dynItem = 0;
+  constexpr bool DYN_T = SPARSE && APPROX;
+  const bool dynOn = DYN_T && !use3w && (dynTicket != nullptr);
+#endif
   // For each row group this is a permutation of all heads. PAIR8 uses
   // the same group for its two four-row halves and its eight-row tail.
   auto rotateHead = [&](int h, int group) {
@@ -171,7 +207,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   };
   auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isTrip, bool& isPair) -> bool {
     if constexpr (IS_P8) {
+#if LF_FL16_SP_DYN
+      const int item = dynOn ? dynItem : ((int)blockIdx.x + k * G);
+#else
       const int item = (int)blockIdx.x + k * G;
+#endif
       if (item >= totalItemsP8) return false;
       int sg, qi;
 #if LF_FL_FASTDIV
@@ -205,8 +245,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         // At 22 tiles each group has 10 quads and one eight-row pair. When
         // the grid is divisible by 11 even a short last wave contains whole
         // groups. All 11 items agree on k, so this permutes only their order.
+#if LF_FL16_SP_DYN
+        if (!dynOn && qt1 == 22 && G % 11 == 0) {
+          qi = int((unsigned(qi) + unsigned(k)) % 11u);
+        }
+#else
         if (qt1 == 22 && G % 11 == 0)
           qi = int((unsigned(qi) + unsigned(k)) % 11u);
+#endif
       }
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
@@ -239,6 +285,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           qTile0 = (rem - sg * qRem) * 4;
         }
       };
+#if LF_FL16_SP_DYN
+      if (dynOn) {
+        const int nQuads = st.unsplitQ + st.S * (st.qtp - 3);
+        const int totalSplit = nQuads + 4 * st.S;
+        if (dynItem >= totalSplit) { return false; }
+        if (dynItem < nQuads) {
+          splitDiv(dynItem);
+          isTrip = false;
+        } else {
+          const int tIdx = dynItem - nQuads;
+          grp = (st.groups - st.S) + (tIdx >> 2);
+          qTile0 = 4 * (st.qtp - 3) + 3 * (tIdx & 3);
+          isTrip = true;
+        }
+      } else
+#endif
       if (k < st.qHeavy) {
         splitDiv(k * G + c);
         isTrip = false;
@@ -286,7 +348,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #else
       const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
 #endif
+#if LF_FL16_SP_DYN
+      const int item = dynOn ? dynItem : (b + k * G);
+#else
       const int item = b + k * G;
+#endif
       if (item >= p.items) return false;
       int qi;
 #if LF_FL_FASTDIV
@@ -567,7 +633,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const bool qb = (LF_Q16_BYTES != 0) && APPROX && p.qBytes;
       const uint32_t qB = qb ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
       const uint32_t qDst = su(smem) + O_Q + (qb ? (uint32_t)(Q_TILE / 2) : 0u);
+#if LF_FL16_SP_DYN
+      auto prodNext = [&](int k) -> bool {
+        if constexpr (DYN_T) {
+          if (dynOn) {
+            dynItem = (int)atomicAdd(dynTicket, 1u);
+            if (itemAt(k, q0, row0, h, isTrip, isPair)) { return true; }
+            if (k > 0) { barWait(qEmpty, (uint32_t)((k - 1) & 1)); }
+            *reinterpret_cast<volatile uint32_t*>(spMeta + 1) = 0x7fffffffu;
+            __threadfence_block();
+            barExpect(qFull, 0u);
+            return false;
+          }
+        }
+        return itemAt(k, q0, row0, h, isTrip, isPair);
+      };
+      for (int k = 0; prodNext(k); ++k) {
+#else
       for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
+#endif
         const uint32_t stgBytes = IS_P8 ? (isPair ? (uint32_t)(2 * BIAS_B + 8 * KV_ROW) : (uint32_t)((isTrip ? 3 : 4) * BIAS_B + 4 * KV_ROW))
                                         : (isTrip ? (uint32_t)(STG - BIAS_B) : (uint32_t)STG);
         auto issueKV = [&](int t) {
@@ -620,6 +704,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             spCount = (uint32_t)__popcll(spRem);
           }
           *reinterpret_cast<volatile uint32_t*>(spMeta) = spCount;
+#if LF_FL16_SP_DYN
+          if constexpr (DYN_T) {
+            if (dynOn) { *reinterpret_cast<volatile uint32_t*>(spMeta + 1) = (uint32_t)dynItem; }
+          }
+#endif
           __threadfence_block();
         }
         const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
@@ -680,8 +769,27 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   int q0, row0, h; bool isTrip, isPair;
   constexpr bool USE_4P = (LF_FL16_4X4_4P != 0) && QWG && BS3 && APPROX;
   constexpr int P_SH = !APPROX ? 4 : RF3_TRIM ? 6 : (LF_FL16_P6 == 9) ? 9 : (LF_FL16_P6 == 8) ? 8 : (LF_FL16_P6 == 6 || LF_FL16_P6 == 1) ? 6 : 4;
+#if LF_FL16_SP_DYN
+  auto consNext = [&](int k) -> bool {
+    if constexpr (DYN_T) {
+      if (dynOn) {
+        barWait(qFull, (uint32_t)(k & 1));
+        dynItem = (int)(*reinterpret_cast<volatile uint32_t*>(spMeta + 1));
+        if (dynItem == 0x7fffffff) { return false; }
+      }
+    }
+    return itemAt(k, q0, row0, h, isTrip, isPair);
+  };
+  for (int k = 0; consNext(k); ++k) {
+    if constexpr (DYN_T) {
+      if (!dynOn) { barWait(qFull, (uint32_t)(k & 1)); }
+    } else {
+      barWait(qFull, (uint32_t)(k & 1));
+    }
+#else
   for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
     barWait(qFull, (uint32_t)(k & 1));
+#endif
     const int nAct = SPARSE ? (int)(*reinterpret_cast<volatile uint32_t*>(spMeta)) : tiles;
     if constexpr (USE_4P && PAIR8 != 1) {
       if (__shfl_sync(~0u, isTrip && wg == 3, 0)) {
@@ -1290,7 +1398,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 // instantiated in flash90_4x4_16_hot_tu.cu alone (flash90_4x4_16_hot.h); every other form stays in the unit that reaches it.
 template <int LAST, bool ROW_HEADS, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false>
 struct F16x4 {
+#if LF_FL16_SP_DYN
+  using T = void (*)(Params, SplitTail, uint32_t*);
+#else
   using T = void (*)(Params, SplitTail);
+#endif
   static T k() { return streamRows16_4x4K<LAST, ROW_HEADS, APPROX, SPLIT, QWG, BS3, BIAS_T, PAIR8, GATED, RF3_TRIM>; }
 };
 template <class F> typename F::T fl16HotK() { return F::k(); }
@@ -1298,6 +1410,45 @@ template <class F> typename F::T fl16HotK() { return F::k(); }
 #if !defined(LF_FL16_4X4_HOT)
 #define FL16_HOT_EXTERN(...) extern template F16x4<__VA_ARGS__>::T fl16HotK<F16x4<__VA_ARGS__>>();
 FL16_4X4_HOT_LIST(FL16_HOT_EXTERN)
+#endif
+#if LF_FL16_SP_DYN
+#ifdef FL16_4X4_LAST
+uint32_t* fl16TicketDev4x4(cudaStream_t stream);
+#else
+// Bound to the first (device, stream) seen on this host thread outside graph capture.
+// Capture before first alloc, a different device/stream on this thread, or cudaMalloc failure
+// returns nullptr and falls back cleanly to the bit-identical static schedule.
+uint32_t* fl16TicketDev4x4(cudaStream_t stream) {
+  static LF_TLS uint32_t* d = nullptr;
+  static LF_TLS int dDev = -1;
+  static LF_TLS cudaStream_t dStream = nullptr;
+  // A failed earlier launch must reach the caller's CUDA check. Only a
+  // matching OOM from this optional allocation belongs to the fallback.
+  if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return nullptr;
+  if (!d) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return nullptr;
+    uint32_t* fresh = nullptr;
+    const cudaError_t err = cudaMalloc(&fresh, 256);
+    if (err != cudaSuccess) {
+      if (err == cudaErrorMemoryAllocation && cudaPeekAtLastError() == err) (void)cudaGetLastError();
+      return nullptr;
+    }
+    d = fresh;
+    dDev = dev;
+    dStream = stream;
+  } else if (dev != dDev || stream != dStream) {
+    return nullptr;
+  }
+  return d;
+}
+#endif
+#endif
+
+#if LF_FL16_SP_DYN
+#define launchPdl4Split launchPdl4Split16
 #endif
 template <int LAST, bool GATED>
 static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
@@ -1362,6 +1513,25 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
         // stay in the matching LAST unit. F16x4 keeps the dense default.
         if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
           if (p.spBuf) {
+            auto launchSp = [&](auto k, int g, size_t sm, bool& ready, bool pairedPeriod = false) {
+              setSmemOnce4(k, ready, sm);
+#if LF_FL16_SP_DYN
+              SplitTail stSp = st;
+              uint32_t* tk = nullptr;
+              if (!pdlUse) {
+                if ((tk = fl16TicketDev4x4(stream)) != nullptr) {
+                  if (cudaMemsetAsync(tk, 0, sizeof(uint32_t), stream) != cudaSuccess) {
+                    tk = nullptr;
+                  } else {
+                    stSp.kvFirst = 0;
+                  }
+                }
+              }
+              launchPdl4Split16(k, dim3((unsigned)g), dim3(640), sm, p, stSp, stream, pdlUse, pairedPeriod, tk);
+#else
+              launchPdl4Split(k, dim3((unsigned)g), dim3(640), sm, p, st, stream, pdlUse, pairedPeriod);
+#endif
+            };
             // Change only the sparse item order. Keep all tensor maps and the dense control fixed.
             constexpr bool rowFirst = decltype(rhTag)::value && !(GATED && LF_FL16_SEER_HEAD);
             if constexpr (!decltype(spTag)::value) {
@@ -1370,23 +1540,20 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
                   if (p8Rem1) {
                     auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 2, GATED, RF3, true>;
                     static thread_local bool ready = false;
-                    setSmemOnce4(k, ready, SMEM_P8);
-                    launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+                    launchSp(k, gridP8, SMEM_P8, ready);
                     return;
                   }
                 }
                 auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 1, GATED, RF3, true>;
                 static thread_local bool ready = false;
-                setSmemOnce4(k, ready, SMEM_P8);
-                launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+                launchSp(k, gridP8, SMEM_P8, ready);
                 return;
               }
             }
             auto k = streamRows16_4x4K<LAST, rowFirst, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
             static thread_local bool ready = false;
-            setSmemOnce4(k, ready, SMEM);
             const bool pairedPeriod = !GATED && LF_FL16_SEER_HP2 && decltype(rhTag)::value && p.heads == 4 && st.headPair;
-            launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse, pairedPeriod);
+            launchSp(k, grid, SMEM, ready, pairedPeriod);
             return;
           }
         }
@@ -1553,4 +1720,7 @@ void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads,
 #endif
 
 
+#if LF_FL16_SP_DYN
+#undef launchPdl4Split
+#endif
 }  // namespace fl90

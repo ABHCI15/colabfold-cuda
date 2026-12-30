@@ -2685,6 +2685,385 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
   return true;
 }
 #endif
+// Opt-in 40 KB (2 KV + 1 B) 4-CTA/SM Ampere (sm_80 only) 64-key grid attention for D=32, 0-ULP vs flashGrid2R64K:
+// - Strict compile guard: LF_FG2R64_40K_SM80=0 (default OFF), __CUDA_ARCH__ == 800 device body, 0 B static SMEM.
+// - Runtime gate: bf16Kernels() && ccOf() == 80 && bias != nullptr && n >= LF_FG2R64_40K_SM80_MIN_N (768) && fitsSmem(40960) (all heads > 0,
+//   disjoint from D=64 paths and non-sm_80 architectures; sm_86/sm_87 stay on existing paths because 100 KB SMEM
+//   cannot seat 4 CTAs/SM at 40,960 B).
+// - SMEM layout (exact 40,960 B, 4 * (40,960 + 1,024) = 167,936 B == 164 KB on sm_80):
+//     2 * KV_STAGE (32,768 B) + 1 * B_BYTES (8,192 B) = 40,960 B.
+//   The single B buffer is read into registers sh[MT][8][2] before a mid-tile __syncthreads() that releases B for
+//   next-tile cp.async prefetch while QK^T and PV run from sh and KV[st].
+// - Register budget: <= 128 regs (4 CTAs/SM = 16 warps/SM) by recomputing hm0/hm1 from mxh[mt] inside the t loop;
+//   0 in-loop spills (1 prologue-to-epilogue 4 B scalar spill -> 8 B local stack frame reported by ptxas).
+// - cp.async hygiene: every !ok cp.async passes a valid 16 B-aligned in-bounds fallback (base or biasHead).
+// 0 off, 1 all eligible heads, 2 only the stock 64-key path at n >= 768.
+#ifndef LF_FG2R64_40K_SM80
+#define LF_FG2R64_40K_SM80 0
+#endif
+#if LF_FG2R64_40K_SM80 < 0 || LF_FG2R64_40K_SM80 > 2
+#error "LF_FG2R64_40K_SM80 must be 0, 1 or 2"
+#endif
+#ifndef LF_FG2R64_40K_SM80_MIN_N
+#define LF_FG2R64_40K_SM80_MIN_N 768
+#endif
+#if LF_FG2R64_40K_SM80
+__device__ __forceinline__ void fg2r64_40kCp16u(uint32_t d, const void* s, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(s), "r"(ok ? 16 : 0) : "memory");
+#else
+  (void)d; (void)s; (void)ok;
+#endif
+}
+template <class OT = __nv_bfloat16>
+__global__ void __launch_bounds__(128, 4)
+flashGrid2R64K_40k(const half* __restrict__ qkvg, const half* __restrict__ bias,
+    int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
+    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+  constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 64, BQ = 64, LDK = 32, LDB = 64, NTR = 64;
+  constexpr size_t KV_STAGE = (size_t)RR * 2 * BK * LDK * 2;
+  constexpr size_t B_BYTES  = (size_t)BQ * LDB * 2;
+  constexpr size_t STAGE    = KV_STAGE;
+  static_assert(2 * KV_STAGE + B_BYTES == 40960, "2KV+1B SMEM is exact 40 KB");
+  static_assert((size_t)RR * BQ * D * 2 <= STAGE, "gate buffer fits in idle stage");
+  static_assert((size_t)WARPS * RR * (16 * MT) * (D + 8) * 2 <= STAGE, "output staging fits in idle stage");
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int rg = (int)threadIdx.x / NTR, tr = (int)threadIdx.x % NTR;
+  const int warp = tr >> 5, lane = (int)threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const size_t perHead = (rowsTotal + RR - 1) / RR;
+  unsigned b = blockIdx.y, qt = blockIdx.x;
+  if (sw > 0) {
+    const unsigned nq = gridDim.x, ph = (unsigned)perHead, L = blockIdx.y * nq + blockIdx.x, phb = ph * nq;
+    const unsigned r = L % phb, group = r / ((unsigned)sw * nq), within = r % ((unsigned)sw * nq);
+    const unsigned left = ph - group * (unsigned)sw, gsz = left < (unsigned)sw ? left : (unsigned)sw;
+    b = (L / phb) * ph + group * (unsigned)sw + within % gsz; qt = within / gsz;
+  } else if (sw < 0) {
+    const unsigned ph = (unsigned)perHead;
+    b = (blockIdx.y % (unsigned)heads) * ph + blockIdx.y / (unsigned)heads; qt = blockIdx.x;
+  }
+  const int h = (int)(b / (unsigned)perHead);
+  size_t rl = (size_t)(b % (unsigned)perHead) * RR + rg;
+  const bool live = rl < rowsTotal;
+  if (!live) rl = rowsTotal - 1;
+  const int Wd = heads * D;
+  const half* base = qkvg + rl * rowStride + h * D;
+  const int q0 = (int)qt * BQ;
+  const half* biasHead = bias + (size_t)h * n * biasStride;
+
+  const int kvRow0 = tr >> 2, kvCol0 = (tr & 3) * 8;
+  const uint32_t smBase = (uint32_t)__cvta_generic_to_shared(smem);
+  const uint32_t kvSm0 = smBase + (uint32_t)((rg * 2 * BK * LDK + fa2Kv<D>(kvRow0, kvCol0)) * 2);
+  const int bQi0 = (int)threadIdx.x >> 3, bCol0 = ((int)threadIdx.x & 7) * 8;
+  const uint32_t bSm0 = smBase + (uint32_t)(2 * KV_STAGE) + (uint32_t)((bQi0 * 64 + (((bCol0 >> 3) ^ (bQi0 & 7)) << 3)) * 2);
+  const half* kvPtr0 = base + (size_t)kvRow0 * posStride + Wd + kvCol0;
+  const half* bPtr0 = biasHead + (size_t)(q0 + bQi0 < n ? q0 + bQi0 : 0) * biasStride + bCol0;
+  const size_t kvStep = (size_t)BK * posStride, kvStepK = (size_t)16 * posStride, bStepK = (size_t)16 * biasStride;
+
+  auto issueKVFast = [&](int st) {
+    const uint32_t stOff = st ? (uint32_t)KV_STAGE : 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const half* src = kvPtr0 + (size_t)k * kvStepK;
+      const uint32_t dst = kvSm0 + stOff + (uint32_t)(k * 16 * 32 * 2);
+      fg2r64_40kCp16u(dst, src, true);
+      fg2r64_40kCp16u(dst + (uint32_t)(BK * LDK * 2), src + Wd, true);
+    }
+    kvPtr0 += kvStep;
+  };
+  auto issueKVLast = [&](int j0, int st) {
+    const uint32_t stOff = st ? (uint32_t)KV_STAGE : 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const bool ok = j0 + kvRow0 + k * 16 < n;
+      const half* src = ok ? (kvPtr0 + (size_t)k * kvStepK) : base;
+      const uint32_t dst = kvSm0 + stOff + (uint32_t)(k * 16 * 32 * 2);
+      fg2r64_40kCp16u(dst, src, ok);
+      fg2r64_40kCp16u(dst + (uint32_t)(BK * LDK * 2), src + Wd, ok);
+    }
+  };
+  auto issueBFast = [&]() {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const bool ok = (q0 + bQi0 + k * 16) < n;
+      fg2r64_40kCp16u(bSm0 + (uint32_t)(k * 16 * 64 * 2), ok ? (bPtr0 + (size_t)k * bStepK) : biasHead, ok);
+    }
+    bPtr0 += BK;
+  };
+  auto issueBLast = [&](int j0) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const bool ok = ((q0 + bQi0 + k * 16) < n) && (j0 + bCol0 < n);
+      fg2r64_40kCp16u(bSm0 + (uint32_t)(k * 16 * 64 * 2), ok ? (bPtr0 + (size_t)k * bStepK) : biasHead, ok);
+    }
+  };
+  auto issueGate = [&](int st) {
+    const uint32_t gBase = smBase + (st ? (uint32_t)STAGE : 0u) + (uint32_t)(rg * BQ * D * 2);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int qr = kvRow0 + k * 16, i = q0 + qr;
+      const bool ok = i < n;
+      fg2r64_40kCp16u(gBase + (uint32_t)((qr * D + kvCol0) * 2), ok ? (base + (size_t)i * posStride + 3 * Wd + kvCol0) : base, ok);
+    }
+    cpCommit();
+  };
+
+  const int tiles = (n + BK - 1) / BK;
+  if (n >= BK) { issueKVFast(0); issueBFast(); } else { issueKVLast(0, 0); issueBLast(0); }
+  cpCommit();
+
+  const bool warpLive = q0 + warp * 16 * MT < n;
+  uint32_t qa[MT][2][4];
+  if (!qBias) {
+    half* Qs = (half*)(smem + STAGE) + rg * BQ * D;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int qr = kvRow0 + k * 16, i = q0 + qr;
+      const uint4 v = (i < n) ? *reinterpret_cast<const uint4*>(base + (size_t)i * posStride + kvCol0) : make_uint4(0, 0, 0, 0);
+      *reinterpret_cast<uint4*>(Qs + fa2Kv<D>(qr, kvCol0)) = v;
+    }
+    __syncthreads();
+    const __half2 hsc = __float2half2_rn(scale * LOG2E);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int qr = warp * 16 * MT + mt * 16 + (lane & 15);
+      ldsm4(qa[mt][0], Qs + fa2Kv<D>(qr, (lane >> 4) * 8));
+      ldsm4(qa[mt][1], Qs + fa2Kv<D>(qr, 16 + (lane >> 4) * 8));
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) qa[mt][ks][e] = asU32(__hmul2(asH2(qa[mt][ks][e]), hsc));
+    }
+  } else {
+    auto q2 = [&](int i, int e) -> uint32_t {
+      if (i >= n) return 0u;
+      float2 f = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i * posStride + e));
+      f.x += qBias[h * D + e]; f.y += qBias[h * D + e + 1];
+      return pack2(f.x * scale * LOG2E, f.y * scale * LOG2E);
+    };
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int i0 = q0 + warp * 16 * MT + mt * 16 + g;
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        const int e = ks * 16 + tig * 2;
+        qa[mt][ks][0] = q2(i0, e);     qa[mt][ks][1] = q2(i0 + 8, e);
+        qa[mt][ks][2] = q2(i0, e + 8); qa[mt][ks][3] = q2(i0 + 8, e + 8);
+      }
+    }
+  }
+
+  uint32_t o[MT][4][2] = {};
+  float lsum0[MT] = {}, lsum2[MT] = {};
+  __half2 mxh[MT];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) mxh[mt] = asH2(0xFBFFFBFFu);
+  const __half2 h4 = __float2half2_rn(LF_SPEC_RISE16), h8 = __float2half2_rn(8.f);
+
+  auto computeTile = [&](int st, bool isFirst, bool isLast, int j0, bool prefetchNext, bool nextFast) {
+    const half *K = (const half*)(smem + st * STAGE) + rg * 2 * BK * LDK;
+    const half *V = K + BK * LDK;
+    const half *B = (const half*)(smem + 2 * KV_STAGE);
+    uint32_t sh[MT][8][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const int brow = warp * 16 * MT + mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+#pragma unroll
+      for (int nt = 0; nt < 8; nt += 2) {
+        uint32_t r4[4];
+        ldsm4(r4, B + brow * 64 + (((nt + (lane >> 4)) ^ (brow & 7)) << 3));
+        sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1]; sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
+      }
+    }
+    __syncthreads();
+    if (prefetchNext) {
+      if (nextFast) issueBFast();
+      else issueBLast(j0 + BK);
+      cpCommit();
+    }
+    if (!warpLive) return;
+    uint32_t kb[2][4];
+    ldsm4(kb[0], K + fa2Kv<D>(lane & 7, (lane >> 3) * 8));
+    if (isLast) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const int jg = j0 + nt * 8 + tig * 2;
+          if (jg >= n) { sh[mt][nt][0] = 0xFC00FC00u; sh[mt][nt][1] = 0xFC00FC00u; }
+          else if (jg + 1 >= n) { sh[mt][nt][0] = (sh[mt][nt][0] & 0xFFFFu) | 0xFC000000u; sh[mt][nt][1] = (sh[mt][nt][1] & 0xFFFFu) | 0xFC000000u; }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int cur = nt & 1;
+      if (nt + 1 < 8) ldsm4(kb[cur ^ 1], K + fa2Kv<D>((nt + 1) * 8 + (lane & 7), (lane >> 3) * 8));
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        mma16816h(sh[mt][nt], qa[mt][0], kb[cur][0], kb[cur][1]);
+        mma16816h(sh[mt][nt], qa[mt][1], kb[cur][2], kb[cur][3]);
+      }
+    }
+    uint32_t vb[2][4];
+    ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+
+    uint32_t bm[MT], overBits = 0u;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
+#pragma unroll
+      for (int nt = 1; nt < 8; ++nt) { x0 = __hmax2(x0, asH2(sh[mt][nt][0])); x1 = __hmax2(x1, asH2(sh[mt][nt][1])); }
+      bm[mt] = asU32(__hmax2(asH2(__byte_perm(asU32(x0), asU32(x1), 0x5410u)), asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
+      overBits |= asU32(__hgt2(__hsub2(asH2(bm[mt]), mxh[mt]), h4));
+    }
+    if (isFirst || __any_sync(~0u, overBits != 0u)) {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        uint32_t m = bm[mt];
+        m = asU32(__hmax2(asH2(m), asH2(__shfl_xor_sync(~0u, m, 1))));
+        m = asU32(__hmax2(asH2(m), asH2(__shfl_xor_sync(~0u, m, 2))));
+        const __half2 nm = isFirst ? asH2(m) : __hmax2(mxh[mt], asH2(m));
+        if (!isFirst) {
+          const uint32_t sc2 = ex2h2(asU32(__hsub2(mxh[mt], nm)));
+          const __half2 hc0 = asH2(__byte_perm(sc2, sc2, 0x1010u));
+          const __half2 hc1 = asH2(__byte_perm(sc2, sc2, 0x3232u));
+#pragma unroll
+          for (int et = 0; et < 4; ++et) {
+            o[mt][et][0] = asU32(__hmul2(asH2(o[mt][et][0]), hc0));
+            o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), hc1));
+          }
+          const float2 cf = __half22float2(asH2(sc2));
+          lsum0[mt] *= cf.x; lsum2[mt] *= cf.y;
+        }
+        mxh[mt] = nm;
+      }
+    }
+
+    uint32_t lshTile[MT][2] = {};
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      uint32_t pa[MT][4];
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        const uint32_t nmu = asU32(mxh[mt]);
+        const __half2 hm0 = asH2(__byte_perm(nmu, nmu, 0x1010u));
+        const __half2 hm1 = asH2(__byte_perm(nmu, nmu, 0x3232u));
+        pa[mt][0] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][0]),     hm0), h8)));
+        pa[mt][1] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t][1]),     hm1), h8)));
+        pa[mt][2] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][0]), hm0), h8)));
+        pa[mt][3] = ex2h2(asU32(__hsub2(__hsub2(asH2(sh[mt][2 * t + 1][1]), hm1), h8)));
+        mma16816h(lshTile[mt], pa[mt], ONES_H2, ONES_H2);
+        mma16816h(o[mt][0], pa[mt], vb[0][0], vb[0][1]);
+        mma16816h(o[mt][1], pa[mt], vb[0][2], vb[0][3]);
+      }
+      ldsm4t(vb[0], V + fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (2 + (lane >> 4)) * 8));
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {
+        mma16816h(o[mt][2], pa[mt], vb[0][0], vb[0][1]);
+        mma16816h(o[mt][3], pa[mt], vb[0][2], vb[0][3]);
+      }
+      if (t + 1 < 4) ldsm4t(vb[0], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      lsum0[mt] += __low2float(asH2(lshTile[mt][0]));
+      lsum2[mt] += __low2float(asH2(lshTile[mt][1]));
+    }
+  };
+
+  for (int tile = 0; tile < tiles - 1; ++tile) {
+    const int st = tile & 1;
+    const bool nextFast = (tile + 2 < tiles || (tiles * BK == n));
+    cpWait<0>(); __syncthreads();
+    if (nextFast) issueKVFast(st ^ 1);
+    else issueKVLast((tile + 1) * BK, st ^ 1);
+    cpCommit();
+    computeTile(st, tile == 0, false, tile * BK, true, nextFast);
+  }
+  {
+    const int last = tiles - 1, st = last & 1;
+    cpWait<0>(); __syncthreads();
+    issueGate(st ^ 1);
+    computeTile(st, last == 0, (tiles * BK > n), last * BK, false, false);
+  }
+
+  cpWait<0>();
+  __syncthreads();
+  if (!warpLive || !live) return;
+  const half* G = (const half*)(smem + (size_t)(tiles & 1) * STAGE) + (size_t)rg * BQ * D;
+  half* Ys = (half*)(smem + (size_t)((tiles - 1) & 1) * STAGE) + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    const float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    const int r0 = warp * 16 * MT + mt * 16 + g, r1 = r0 + 8;
+#pragma unroll
+    for (int et = 0; et < 4; ++et) {
+      const int e = et * 8 + tig * 2;
+      const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
+      const float2 a = __half22float2(*reinterpret_cast<const half2*>(G + r0 * D + e));
+      const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + r1 * D + e));
+      const float y00 = f0.x * inv0 * sigmH(a.x), y01 = f0.y * inv0 * sigmH(a.y);
+      const float y10 = f1.x * inv1 * sigmH(b2.x), y11 = f1.y * inv1 * sigmH(b2.y);
+      if constexpr (std::is_same_v<OT, half>) {
+        *reinterpret_cast<half2*>(Ys + (mt * 16 + g) * (D + 8) + e)     = __floats2half2_rn(y00, y01);
+        *reinterpret_cast<half2*>(Ys + (mt * 16 + g + 8) * (D + 8) + e) = __floats2half2_rn(y10, y11);
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(Ys + (mt * 16 + g) * (D + 8) + e)     = __floats2bfloat162_rn(y00, y01);
+        *reinterpret_cast<__nv_bfloat162*>(Ys + (mt * 16 + g + 8) * (D + 8) + e) = __floats2bfloat162_rn(y10, y11);
+      }
+    }
+  }
+  __syncwarp();
+#pragma unroll
+  for (int r0 = 0; r0 < 16 * MT; r0 += 8) {
+    const int r = r0 + (lane >> 2), c = (lane & 3) * 8;
+    const int i = q0 + warp * 16 * MT + r;
+    if (i < n)
+      *reinterpret_cast<uint4*>(out + rl * outRowStride + (size_t)i * outPosStride + h * D + c) = *reinterpret_cast<const uint4*>(Ys + r * (D + 8) + c);
+  }
+#else
+  (void)qkvg; (void)bias; (void)biasStride; (void)out; (void)n; (void)heads; (void)scale; (void)qBias;
+  (void)rowsTotal; (void)rowStride; (void)posStride; (void)outRowStride; (void)outPosStride; (void)sw;
+  __trap();
+#endif
+}
+template <class OT>
+inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows,
+                                 float scale, const float* qBias, size_t rowStride = 0, size_t posStride = 0,
+                                 size_t outRowStride = 0, size_t outPosStride = 0) {
+  static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
+  const int cc = ccOf();
+  if (!bf16Kernels() || cc != 80 || !bias || n < LF_FG2R64_40K_SM80_MIN_N || stride < n || heads <= 0 || heads > 65535 || rows == 0 || (stride % 8) != 0) return false;
+  const size_t W = (size_t)heads * 32;
+  if (!posStride) { rowStride = (size_t)n * 4 * W; posStride = 4 * W; outRowStride = (size_t)n * W; outPosStride = W; }
+  if ((rowStride % 8) != 0 || (posStride % 8) != 0 || (outRowStride % 8) != 0 || (outPosStride % 8) != 0) return false;
+  if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
+  constexpr int BYTES = 40960;
+  if (!fitsSmem(BYTES)) return false;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    if (capturingNow()) return false;
+    if constexpr (std::is_same_v<OT, half>) smemAttr((flashGrid2R64K_40k<half>), BYTES);
+    else smemAttr((flashGrid2R64K_40k<__nv_bfloat16>), BYTES);
+    attr = true;
+  }
+  const size_t per = (size_t)(65535 / heads) * 2;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * heads));
+    if constexpr (std::is_same_v<OT, half>) {
+      flashGrid2R64K_40k<half><<<grid, 128, BYTES, STREAM>>>(
+        qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
+        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+    } else {
+      flashGrid2R64K_40k<__nv_bfloat16><<<grid, 128, BYTES, STREAM>>>(
+        qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
+        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+    }
+  }
+  return true;
+}
+#endif
 #include "flash80_v2.cuh"
 #include "flash80_64k.cuh"
 #include "certflash80_grid.cuh"
@@ -2696,6 +3075,13 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
     if (certflash80_grid::run32<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+  }
+#endif
+#if LF_FG2R64_40K_SM80 == 1 && !LF_FLASH80_64K
+  if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
+                (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+    if (flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
       return;
   }
 #endif
@@ -2716,6 +3102,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 #if LF_FLASH64_SM80
   if constexpr (D == 32 && WARPS == 2 && BK >= 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 &&
                 (std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>)) {
+#if LF_FG2R64_40K_SM80 == 2 && !LF_FLASH80_64K
+    // At these lengths flashGrid2R64Run declines four heads and smaller.
+    // Keep its 48 KiB requirement too. The 40 KiB runner checks the other
+    // conditions and accepts only SM80, with the same 64-key reduction.
+    if (heads > 4 && n >= 768 && ccOf() == 80 && fitsSmem(49152) &&
+        flashGrid2R64_40kRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
+      return;
+#endif
     if (flashGrid2R64Run<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride))
       return;
   }
@@ -3598,9 +3992,7 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_FLASH8H_SM12
 #define LF_FLASH8H_SM12 1
 #endif
-#ifndef LF_FL8_SP_SEER_SM12
-#define LF_FL8_SP_SEER_SM12 0
-#endif
+#include "seer_sm12.h"
 // flash8hSm12K's last key tile apart from the loop, and its padding not computed (sm_89, sm_120), as flash8's
 // (LF_F8_LAST): the same bytes. -DLF_F8H_LAST=0 / -DLF_F8H_LAST_SM89=0: as before
 #ifndef LF_F8H_LAST
@@ -5096,6 +5488,9 @@ template <int D, int WARPS, int BK = FA_BK, bool REG = false,
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
   if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached row-sliced fallback (n=%d, rows=%zu)\n", n, rows); lfExit(1); }
+#endif
     for (size_t at = 0; at < rows; at += per)
       flashGridHalfRun<D, WARPS, BK, REG, MINB>(qkvg + at * n * 4 * heads * D, bias, stride, mask, out + at * n * heads * D, n, heads,
                                                 r0 + at, std::min(per, rows - at), tr, scale, qBias);
@@ -5108,6 +5503,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   }
   const int bytes = (REG ? 1 : 2) * faStage<D, WARPS, BK>();
   if (mask) {                    // a null mask: every key real (see MASKED)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached masked fallback (n=%d)\n", n); lfExit(1); }
+#endif
     setFlashSmem<D, WARPS, true, BK, REG, MINB>();
     flashGridHalf<D, WARPS, true, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
       qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias);
@@ -5120,6 +5518,12 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     }
 #if LF_TC5_FP16 && defined(LF_AF3_MAIN_TU)
     if (!fl90::GATE_OUT.in && !FLASH_QHI && tc5f16::flashTc16Run(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) return;
+#endif
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) {
+      fprintf(stderr, "flashGrid: e8BufOnly reached non-flash90 fallback (n=%d, rows=%zu)\n", n, rows);
+      lfExit(1);
+    }
 #endif
     if (fl90::GATE_OUT.in && fl90::GATE_OUT.vScale != 1.f) {
       fprintf(stderr, "flashGrid: scaled V (%g) reached non-flash90 fallback (n=%d, rows=%zu)\n", fl90::GATE_OUT.vScale, n, rows);
@@ -5154,6 +5558,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     else flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     return;
   }
+#if LF_ROWCOL8
+  if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached flashGridHalf fallback (n=%d, D=%d)\n", n, D); lfExit(1); }
+#endif
   setFlashSmem<D, WARPS, false, BK, REG, MINB>();
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
@@ -5560,8 +5967,17 @@ inline bool flashGrid2R64AdaTry(const half* qkvg, const half* bias, int stride, 
                                 size_t rs, size_t ps, size_t ors, size_t ops) {
   if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) return false;
   else {
+#if LF_FG2R64_ADA_SM8X
+    const int cc = ccOf();
+    const bool ccOk = cc == 89 || ((LF_FG2R64_ADA_SM8X & 1) && (cc == 86 || cc == 87)) ||
+                      ((LF_FG2R64_ADA_SM8X & 2) && cc == 80);
+    if (!ccOk || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
+      return false;
+#else
     if (ccOf() != 89 || rows < 16 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out)
       return false;
+#endif
+#line 5520
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) return false;
     if (qBias && (((uintptr_t)qBias & 3u) != 0)) return false;
@@ -5705,6 +6121,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 #endif
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
+#if LF_ROWCOL8
+    if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached split fallback (n=%d)\n", n); lfExit(1); }
+#endif
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;
   }
@@ -5827,6 +6246,9 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 
       if constexpr (D == 32) {
         if (!flashRegStaged()) { flashGridHalfAt<D, 4, 48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); break; }
+#if LF_ROWCOL8
+        if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached reg-staged fallback (n=%d)\n", n); lfExit(1); }
+#endif
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }
       if constexpr (D == 64) {

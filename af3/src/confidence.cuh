@@ -1359,7 +1359,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #if LF_PAIR_MLA && LF_PAIR_MLA_CONF && defined(LF_AF3_MAIN_TU)
     pair_mla::beginConfBlock(k);
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     const std::string nextB = (k + 1 < nb) ? (P + ".blocks." + std::to_string(k + 1)) : std::string();
     if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide, nullptr, nextB);
@@ -1371,8 +1371,14 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     pair_mla::endBlock();
 #endif
   }
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
   gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+  gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+  gout90::ROWCOL16 = {};
 #endif
   if (useConfFork) {
     if (tin90::LNH.want) tin90::lnhStandalone();

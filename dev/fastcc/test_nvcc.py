@@ -145,6 +145,13 @@ class FastccNvccTests(unittest.TestCase):
         self.assertEqual(len(calls3), 1)
         self.assertIn("fastcc compiled", log3)
 
+    def test_unused_first_define_does_not_hide_the_rest_of_a_list(self):
+        args = ["-c", str(self.src), "-o", str(self.tmp / "unit.o")]
+        for value, expected in [(7, 1), (9, 1), (9, 0), (None, 1)]:
+            flags = [] if value is None else [f"-DLF_UNUSED=1,LF_USED={value}"]
+            kind, code, _, calls = self._run_wrapper([*flags, *args])
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), flags)
+
     def test_incremental_dependency_flags_pass_through(self):
         # build.sh --incremental passes -MD -MT qb-unit -MF <dep> alongside -c ... -o ...;
         # a cache hit would exit 0 without creating <dep>.
@@ -182,6 +189,9 @@ class FastccNvccTests(unittest.TestCase):
         out = self.tmp / "o.o"
         cases = [
             ["-c", str(self.src), "-o"],  # trailing -o must not raise IndexError
+            ["-I=inc", "-c", str(self.src), "-o", str(out)],
+            ["-Ifirst,second", "-c", str(self.src), "-o", str(out)],
+            ["-I=first,second", "-c", str(self.src), "-o", str(out)],
             ["--include-path=" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--include-path", str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["--pre-include=" + str(self.src), "-c", str(self.src), "-o", str(out)],
@@ -192,6 +202,10 @@ class FastccNvccTests(unittest.TestCase):
             ["-Xcompiler", "-I" + str(self.tmp), "-c", str(self.src), "-o", str(out)],
             ["-Xpreprocessor", "-DFOO=1", "-c", str(self.src), "-o", str(out)],
             ["@" + str(self.tmp / "rsp.txt"), "-c", str(self.src), "-o", str(out)],
+            ["-arch=native", "-c", str(self.src), "-o", str(out)],
+            ["-arch", "native", "-c", str(self.src), "-o", str(out)],
+            ["--gpu-architecture=native", "-c", str(self.src), "-o", str(out)],
+            ["--gpu-architecture", "native", "-c", str(self.src), "-o", str(out)],
             ["-E", "-c", str(self.src), "-o", str(out)],
             ["--ptx", "-c", str(self.src), "-o", str(out)],
             ["--save-temps", "-c", str(self.src), "-o", str(out)],

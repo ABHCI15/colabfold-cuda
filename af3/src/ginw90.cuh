@@ -23,14 +23,23 @@
 #ifndef LF_GINW90_W40K
 #define LF_GINW90_W40K 1
 #endif
+#ifndef LF_W40K_384
+#define LF_W40K_384 0
+#endif
 #ifndef LF_GINW90_W40K_ROW
 #define LF_GINW90_W40K_ROW 1
+#endif
+#ifndef LF_GINW90_ROW3
+#define LF_GINW90_ROW3 0
 #endif
 #ifndef LF_GINW90_COL_WRES
 #define LF_GINW90_COL_WRES 1
 #endif
 #ifndef LF_TOUTW90_GIN8
 #define LF_TOUTW90_GIN8 1
+#endif
+#ifndef LF_PAIR_BRIDGE_256
+#define LF_PAIR_BRIDGE_256 1   // C=256 Row->Col PairRow90 bridge (3-WG, 100% bit-exact)
 #endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
@@ -1918,8 +1927,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
       for (int h = 0; h < 4; ++h) { epilogue256H_q(accH, b, h); }
     };
 
+#ifndef LF_HOPPER_NO_SERIAL_WAITS2
+#define LF_HOPPER_NO_SERIAL_WAITS2 0
+#endif
     // Overlap all 4 epilogue quarters of prev behind kc = 0..3 of cur's m64n256k16 WGMMAs (0 runtime array indexing -> 0 spill, 0 C7514).
+#if LF_HOPPER_NO_SERIAL_WAITS2
+    auto runOverlap256H = [&](uint32_t (&cur)[64], uint32_t (&prev)[64], int prevB) __attribute__((always_inline)) {
+#else
     auto runOverlap256H = [&](uint32_t (&cur)[64], uint32_t (&prev)[64], int prevB) {
+#endif
       fence_regs_u64(prev);
       const int s0 = w % NSL;
       mbar_wait(wFull + s0, (w / NSL) & 1);
@@ -2502,10 +2518,25 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.rowW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->w, {z, z, 1}, {z, z*z}, {128, 128, 1}, sw);
         p.rowAlpha = fromRow->alpha;
 #if LF_GINW90_W40K && LF_GINW90_W40K_ROW
-        if (C == 320 && kvPack) useW40K();
+        if (C == 320 && kvPack) {
+          useW40K();
+#if LF_GINW90_ROW3 && LF_GINW90_COL_WRES && LF_GOUTW_LN90
+          if (p.w40k && n >= 600) {
+            p.colWres = getColWres320(fromRow->w);
+            if (p.colWres) {
+              p.rowX64 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->x, {z, m, m}, {z, z*m}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+            }
+          }
+#endif
+        }
 #endif
         lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
+#if LF_PAIR_BRIDGE_256
+        const unsigned rowGrid = (C == 256) ? (unsigned)std::min(t3, sms) : grid;
+        launchE4_RowTU(C, rowGrid, p, STREAM);
+#else
         launchE4_RowTU(C, grid, p, STREAM);
+#endif
         return true;
       }
 #endif
@@ -2533,7 +2564,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         lfExit(1);
       }
 #if LF_GINW90_W40K
-      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST))) useW40K();
+      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST) || (LF_W40K_384 && C == 384))) useW40K();
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
       if (fromTout && C == 320 && kvPack && p.w40k && !tr && !p.statsIn) {

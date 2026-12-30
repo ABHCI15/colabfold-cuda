@@ -199,6 +199,41 @@ class ScorePyTest(unittest.TestCase):
             self.assertFalse(stale_dq.exists(), "stale DockQ v2 detail cache was not cleared on refold")
             self.assertTrue(other_detail.exists(), "unrelated target detail cache was unexpectedly deleted")
 
+            def rescore():
+                result = subprocess.run(r2.args, cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            # A restored prediction can have an older timestamp and the same size.
+            stale_ost.write_text("{}")
+            pred_cif.write_text("V3")
+            os.utime(pred_cif, (1, 1))
+            rescore()
+            self.assertEqual(post_cif.read_text(), "POST:V3")
+            self.assertFalse(stale_ost.exists())
+            self.assertTrue(other_detail.exists())
+
+            # No content change, even if the source timestamp moves forward.
+            stale_ost.write_text("{}")
+            os.utime(pred_cif, (time.time() + 5,) * 2)
+            rescore()
+            self.assertTrue(stale_ost.exists())
+
+            # Existing runs have no digest file. Keep matching details on upgrade.
+            (run / "eval/post-sha256.json").unlink()
+            rescore()
+            self.assertTrue(stale_ost.exists())
+
+            # A changed cached copy must not be trusted on an unchanged source.
+            post_cif.write_text("POST:V2")
+            rescore()
+            self.assertEqual(post_cif.read_text(), "POST:V3")
+            self.assertFalse(stale_ost.exists())
+
+            pred_cif.unlink()
+            failed = subprocess.run(r2.args, cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual((run / "eval/lookup.txt").read_text().strip(), "scoring in progress")
+
     def test_coverage_does_not_borrow_an_interface_from_another_sample(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

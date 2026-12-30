@@ -95,7 +95,7 @@ __device__ __forceinline__ void go80_cpWait() {
 __device__ __forceinline__ void go80_ldsm4(uint32_t (&r)[4], uint32_t a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #else
   (void)r; (void)a; __trap();
 #endif

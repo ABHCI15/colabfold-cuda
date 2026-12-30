@@ -4942,7 +4942,7 @@ int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask
 template <class T>
 void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                        , const std::string& nextB = ""
 #endif
                        ) {
@@ -4979,7 +4979,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
       TRANS_HEADS.out = singleTrack<T>(single, pair, seqMask, n, C, Cs, B, nullptr, -1, 3);
     };
   }
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
   std::string nextOutPre = nextB.empty() ? std::string() : (nextB + ".triangleMultiplicationOutgoing");
   float* preLnhPl = nullptr;
   std::function<void(gout90::FuseTin8&)> armLnh;
@@ -5043,7 +5043,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
 }
 template <class T>
 void pairformerBlock(Trunk& t, int k
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                      , const std::string& nextB = ""
 #endif
                      ) {
@@ -5058,7 +5058,7 @@ void pairformerBlock(Trunk& t, int k
 #endif
   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
                        "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
                        , nullptr, nextB
 #endif
                        );
@@ -5710,7 +5710,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     if (!nextB.empty()) ada384::NEXT_B = nextB;
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     pairformerBlock<T>(t, k, nextB);
 #else
     pairformerBlock<T>(t, k);
@@ -5723,7 +5723,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     struct LastBlkGuard { bool prev; ~LastBlkGuard() { bytes16::LAST_BLOCK = prev; } } lastBlk{bytes16::LAST_BLOCK};
     bytes16::LAST_BLOCK = (k + 1 == blocks_);
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
     const std::string nextB = (k + 1 < blocks_ && !sharded(t)) ? ("trunk.pairformerBlocks." + std::to_string(k + 1)) : std::string();
     pairformerBlock<T>(t, k, nextB);
 #else
@@ -5731,8 +5731,14 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
   }
 #endif
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8
   gout90::FUSE_TIN8 = {};
+#endif
+#if LF_ROWCOL8
+  gout90::ROWCOL8 = {};
+#endif
+#if LF_ROWCOL16
+  gout90::ROWCOL16 = {};
 #endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
@@ -5741,12 +5747,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)
   if (tight) {
-#if LF_GT3_TIN8
+#if LF_GT3_TIN8 || LF_ROWCOL8 || LF_ROWCOL16
 #if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
+    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tg.", "attn.vt8", "tr.", "st.", "ada384.", "gt." });
     else
 #endif
-      releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384.", "gt." });
+      releaseScratch({ "tri.", "trib.", "grid.", "gridrow.", "gridrow16.", "tr.", "st.", "ada384.", "gt." });
 #else
 #if LF_GRID_QG_PACK
     if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });

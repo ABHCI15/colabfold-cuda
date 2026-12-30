@@ -294,6 +294,17 @@ cd cache
         )
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_wrapper_exposes_cuda_header_for_mixed_gpu_probe(self):
+        inc = self.cuda1 / "include"
+        inc.mkdir()
+        (inc / "cuda.h").write_text("fixture")
+        r = self._run_bash(f"""
+set -eu
+source "{self.setup_sh}" "{self.tmp_sh}/cache"
+[ "$(cat "$FASTCC_BIN/../include/cuda.h")" = fixture ]
+""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_resourcing_picks_up_new_nvcc_and_leaves_no_temp_vars(self):
         cuda2 = self._make_fake_cuda("cuda2")
         cuda2_bin_sh = _to_shell_path(self.bash, cuda2 / "bin")

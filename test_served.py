@@ -95,6 +95,32 @@ class ServedTests(unittest.TestCase):
             self.assertEqual(proc_holder[0].waits, [60, None])
             self.assertEqual(proc_holder[0].poll(), -9)
 
+    def test_served_times_out_waiting_for_the_repeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cold = Path(tmp) / "cold.pdb"
+            cold.touch()
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.wait.side_effect = [subprocess.TimeoutExpired("server", 60), -9]
+
+            def start(cmd, stdout, **kwargs):
+                stdout.write("serving\n")
+                stdout.flush()
+                jobs = Path(cmd[-1].split("=", 1)[1])
+                (jobs / "000.done").write_text("0\n")
+                (jobs.parent / "case-0.pdb").touch()
+                return proc
+
+            with mock.patch.object(served.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(served.subprocess, "Popen", side_effect=start), \
+                    mock.patch.object(served, "check_outputs", return_value=("ok", [])), \
+                    mock.patch.object(served.time, "sleep", side_effect=AssertionError("waited past deadline")):
+                problems = served.served("af3", ["server"], [("case", ["feat"], [], cold)], tmp, job_timeout=0)
+            self.assertIn("case (served #2)", problems[0])
+            self.assertIn("timeout", problems[0])
+            proc.kill.assert_called_once_with()
+            self.assertEqual(proc.wait.call_args_list, [mock.call(60), mock.call()])
+
     def test_served_checks_shutdown_after_successful_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:
             cold = Path(tmp) / "cold.pdb"

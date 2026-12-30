@@ -28,7 +28,7 @@
 // pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
 // Bit 8 selects the Protenix-2 pairformer (eight heads).
 #ifndef LF_FL8_SEER_WIDE
-#define LF_FL8_SEER_WIDE 0
+#define LF_FL8_SEER_WIDE 8
 #endif
 // #1366 uses every token in the means. The existing wide selector uses
 // alternating tokens with opposite parity on adjacent rows.
@@ -125,9 +125,7 @@
 #ifndef LF_FL8_SP_SEER_SM100
 #define LF_FL8_SP_SEER_SM100 0  // #1355, B200
 #endif
-#ifndef LF_FL8_SP_SEER_SM12
-#define LF_FL8_SP_SEER_SM12 0   // #1359, RTX Blackwell. 2 also opts in to the other C=128 models.
-#endif
+#include "seer_sm12.h"
 #ifndef LF_FL8_SEER_JOINT_F
 #define LF_FL8_SEER_JOINT_F 70  // 8-bit cumulative softmax mass floor (pct)
 #endif
@@ -155,7 +153,7 @@
 #define LF_FL_SEER_JOINT_OWN 3
 #endif
 #ifndef LF_FL_SEER_WIDE_JOINT
-#define LF_FL_SEER_WIDE_JOINT 0      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
+#define LF_FL_SEER_WIDE_JOINT 1      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
 #endif
 #ifndef LF_FL8_SEER_WIDE_JOINT_F
 #define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)

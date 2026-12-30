@@ -198,8 +198,8 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
   const int mine = tiles > blockIdx.x ? (int)((tiles - blockIdx.x + gridDim.x - 1) / gridDim.x) : 0;
   const bool hasBias = bias != nullptr;
   if (warp == 8) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < 2; ++i) { barInit(ldFull + i, 1); barInit(aFull + i, 4); barInit(aFree + i, 1); barInit(dFull + i, 1); barInit(dFree + i, 4); }
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
   __syncthreads();
   if (warp == 8) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -451,8 +451,8 @@ __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtens
   const size_t tiles = (size_t)np * nbt;
   const int mine = tiles > blockIdx.x ? (int)((tiles - blockIdx.x + gridDim.x - 1) / gridDim.x) : 0;
   if (warp == 8) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < 2; ++i) { barInit(ldFull + i, 1); barInit(aFull + i, 4); barInit(aFree + i, 1); barInit(dFull + i, 1); barInit(dFree + i, 4); }
@@ -604,7 +604,7 @@ __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtens
   __syncthreads();
   if (warp == 8) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -749,8 +749,8 @@ __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtens
   const uint32_t crank = CL > 1 ? clusterRank() : 0;
   const uint16_t cmask = (uint16_t)((1u << CL) - 1);
   if (warp == 12) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     barInit(xFull, 1); barInit(aFull, 4); barInit(aFree, 1);
@@ -932,7 +932,7 @@ __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtens
   if constexpr (CL > 1) clusterSync();   // (no CTA leaves while a partner may still multicast into it or arrive on it)
   if (warp == 12) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -1000,8 +1000,8 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
   const size_t tiles = (size_t)A * nbt;
   const int mine = tiles > blockIdx.x ? (int)((tiles - blockIdx.x + gridDim.x - 1) / gridDim.x) : 0;
   if (warp == 1) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < 2; ++i) { barInit(ldFull + i, 1); barInit(bufFree + i, 1); barInit(dFull + i, 1); barInit(dFree + i, 4); }
@@ -1093,7 +1093,7 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
   __syncthreads();
   if (warp == 1) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -1171,8 +1171,8 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
   const size_t tiles = (size_t)L * nbt;
   const int mine = tiles > blockIdx.x ? (int)((tiles - blockIdx.x + gridDim.x - 1) / gridDim.x) : 0;
   if (warp == 1) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < 2; ++i) { barInit(ldFull + i, 1); barInit(aFull + i, 4); barInit(bufFree + i, 1); barInit(dFull + i, 1); barInit(dFree + i, 4); }
@@ -1311,7 +1311,7 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
   __syncthreads();
   if (warp == 1) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tm) : "memory");
   }
 #endif
 }

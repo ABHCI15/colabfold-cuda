@@ -39,26 +39,26 @@ constexpr uint32_t SW128 = 2, SW64 = 4, SW32 = 6;
 template <int E = 0> __device__ __forceinline__ void mmaF16(uint32_t d, uint64_t a, uint64_t b, uint32_t id, bool acc) {
 #if LF_TC5A
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;\n\t}\n"
-               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 __device__ __forceinline__ void mmaF8(uint32_t d, uint64_t a, uint64_t b, uint32_t id, bool acc) {
 #if LF_TC5A
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, p;\n\t}\n"
-               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 // A from tensor memory (a: its address - lane the row, 4 e4m3 a column)
 __device__ __forceinline__ void mmaF8ts(uint32_t d, uint32_t a, uint64_t b, uint32_t id, bool acc) {
 #if LF_TC5A
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f8f6f4 [%0], [%1], %2, %3, p;\n\t}\n"
-               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 __device__ __forceinline__ void mmaF16ts(uint32_t d, uint32_t a, uint64_t b, uint32_t id, bool acc) {
 #if LF_TC5A
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::1.kind::f16 [%0], [%1], %2, %3, p;\n\t}\n"
-               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "r"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 #endif
 }
 __device__ __forceinline__ void commit(uint64_t* m) {
@@ -111,19 +111,19 @@ __device__ __forceinline__ void tma3(void* dst, const CUtensorMap* map, int c0, 
 __device__ __forceinline__ void ld32(uint32_t addr, uint32_t* r) {
 #if LF_TC5A
   asm volatile("tcgen05.ld.sync.aligned.32x32b.x32.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
-               "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, [%32];" : LF_TC5A_R32(r) : "r"(addr));
+               "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, [%32];" : LF_TC5A_R32(r) : "r"(addr) : "memory");
 #endif
 }
 __device__ __forceinline__ void ld16(uint32_t addr, uint32_t* r) {
 #if LF_TC5A
   asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]),
-                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]) : "r"(addr));
+                 "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]) : "r"(addr) : "memory");
 #endif
 }
 __device__ __forceinline__ void ld1(uint32_t addr, uint32_t& r) {
 #if LF_TC5A
-  asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];" : "=r"(r) : "r"(addr));
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0}, [%1];" : "=r"(r) : "r"(addr) : "memory");
 #endif
 }
 __device__ __forceinline__ void ldWait() {
@@ -311,8 +311,8 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const uint32_t base = sa(sm);
   if (warp == MW) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int s = 0; s < TS; ++s) { barInit(kvFull + s, 1); barInit(kvFree + s, TC_PERROW ? R : 1); }
@@ -757,7 +757,7 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
   __syncthreads();
   if (warp == MW) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -820,8 +820,8 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const uint32_t base = sa(sm);
   if (warp == MW) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int s = 0; s < TS; ++s) { barInit(kvFull + s, 1); barInit(kvFree + s, 1); }
@@ -1074,7 +1074,7 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
   __syncthreads();
   if (warp == MW) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }

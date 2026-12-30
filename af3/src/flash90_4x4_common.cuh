@@ -26,7 +26,7 @@ namespace fl90 {
 #define LF_FL16_SEER_GROUPS 0
 #endif
 #ifndef LF_FL_SEER_WIDE_JOINT
-#define LF_FL_SEER_WIDE_JOINT 0
+#define LF_FL_SEER_WIDE_JOINT 1
 #endif
 #if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
 // Joint per-item 64-bit tile masks (TAG=5), sharing the 64-word stride of spBuf64.

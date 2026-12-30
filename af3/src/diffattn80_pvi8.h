@@ -32,10 +32,11 @@ inline constexpr size_t bias8BlockBytes(int heads, int n) {
 
 inline constexpr size_t wsBytes(int rows, int heads, int n) {
   const size_t rh = (size_t)rows * (size_t)heads;
-  const size_t vI8B = align256(rh * (size_t)(nPad64(n) / 32) * 48u * 32u);
-  const size_t scB  = align256(rh * 48u * sizeof(float));
-  const size_t muB  = align256(2u * rh * 48u * sizeof(float));
-  return vI8B + scB + muB;
+  const size_t vI8B  = align256(rh * (size_t)(nPad64(n) / 32) * 48u * 32u);
+  const size_t scB   = align256(rh * 48u * sizeof(float));
+  const size_t muB   = align256(rh * 48u * sizeof(float));
+  const size_t partB = align256(2u * (size_t)rows * 8u * (size_t)heads * 48u * sizeof(half));
+  return vI8B + scB + muB + partB;
 }
 
 inline bool eligible(int cc, int n, int heads, int D) {

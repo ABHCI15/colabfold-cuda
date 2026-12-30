@@ -239,6 +239,78 @@ void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, c
   }
 }
 #endif
+#if LF_ROWCOL8
+void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
+                            int sms, cudaStream_t stream, bool usePdl) {
+  if (useEdge) {
+    if (fuseTin) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3BothK<ParamsTTin8BothE, true>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3BothK<edge,TIN>");
+      lf_tu::launchPdl((goutTrans3BothK<ParamsTTin8BothE, true>), dim3((unsigned)std::min(pte->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pte);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3BothK<ParamsTTin8BothE, false>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3BothK<edge>");
+      lf_tu::launchPdl((goutTrans3BothK<ParamsTTin8BothE, false>), dim3((unsigned)std::min(pte->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pte);
+    }
+  } else {
+    if (fuseTin) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3BothK<ParamsTTin8Both, true>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3BothK<TIN>");
+      lf_tu::launchPdl((goutTrans3BothK<ParamsTTin8Both, true>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3BothK<ParamsTTin8Both, false>), a, (size_t)LayT3W2::SMEM, "gout90::goutTrans3BothK");
+      lf_tu::launchPdl((goutTrans3BothK<ParamsTTin8Both, false>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
+    }
+  }
+}
+void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl) {
+#if LF_FL_SP_SEER != 0
+  if (pg->seerQ != nullptr) {
+    static LF_TLS bool aS = false;
+    lf_tu::setSmemOnce((ginColOnly90K<true>), aS, (size_t)LayGC8::SMEM, "gout90::ginColOnly90K<SEER>");
+    lf_tu::launchPdl((ginColOnly90K<true>), dim3(grid), dim3(LayGC8::NTHR), (size_t)LayGC8::SMEM, stream, usePdl, *pg);
+    return;
+  }
+#endif
+  static LF_TLS bool a = false;
+  lf_tu::setSmemOnce((ginColOnly90K<false>), a, (size_t)LayGC8::SMEM, "gout90::ginColOnly90K");
+  lf_tu::launchPdl((ginColOnly90K<false>), dim3(grid), dim3(LayGC8::NTHR), (size_t)LayGC8::SMEM, stream, usePdl, *pg);
+}
+#endif
+#if LF_ROWCOL16
+void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,
+                               int sms, cudaStream_t stream, bool usePdl) {
+  trim16::dispatch([&](auto trimTag) {
+    constexpr bool RF3 = decltype(trimTag)::value;
+    if (useEdge) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3F16BothK<ParamsTF16BothE, RF3>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3F16BothK<edge>");
+      lf_tu::launchPdl((goutTrans3F16BothK<ParamsTF16BothE, RF3>), dim3((unsigned)std::min(pte->pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, *pte);
+    } else {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((goutTrans3F16BothK<ParamsTF16Both, RF3>), a, (size_t)LayT3::SMEM, "gout90::goutTrans3F16BothK");
+      lf_tu::launchPdl((goutTrans3F16BothK<ParamsTF16Both, RF3>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, *pt);
+    }
+  });
+}
+void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl) {
+  trim16::dispatch([&](auto trimTag) {
+    constexpr bool RF3 = decltype(trimTag)::value;
+#if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+    if (pg->seerQ != nullptr) {
+      static LF_TLS bool aS = false;
+      lf_tu::setSmemOnce((ginColOnly16K<true, RF3>), aS, (size_t)LayGC16::SMEM, "gout90::ginColOnly16K<SEER>");
+      lf_tu::launchPdl((ginColOnly16K<true, RF3>), dim3(grid), dim3(LayGC16::NTHR), (size_t)LayGC16::SMEM, stream, usePdl, *pg);
+      return;
+    }
+#endif
+    static LF_TLS bool a = false;
+    lf_tu::setSmemOnce((ginColOnly16K<false, RF3>), a, (size_t)LayGC16::SMEM, "gout90::ginColOnly16K");
+    lf_tu::launchPdl((ginColOnly16K<false, RF3>), dim3(grid), dim3(LayGC16::NTHR), (size_t)LayGC16::SMEM, stream, usePdl, *pg);
+  });
+}
+#endif
 
 #if LF_RF3_FUSE
 void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind,

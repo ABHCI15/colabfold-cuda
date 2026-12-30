@@ -402,6 +402,124 @@ static inline void xentGradAvx2(const double* __restrict__ ex, int K, double sca
   for (; k < K; ++k) g[k] += scale * (ex[k] / z);
 }
 
+#if defined(__FMA__)
+__attribute__((target("avx512f,fma")))
+#elif defined(__AVX512F__)
+__attribute__((target("avx512f")))
+#elif defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+static inline void filterPlddtBucketAvx512(
+    double tx, double ty, double tz, double px, double py, double pz, int l,
+    double cut, double cut2,
+    const double* __restrict__ btx, const double* __restrict__ bty, const double* __restrict__ btz,
+    const double* __restrict__ bpx, const double* __restrict__ bpy, const double* __restrict__ bpz,
+    const int* __restrict__ bm, int cntB, int& q4, int& cntI) noexcept {
+#if defined(__clang__) && !defined(__FMA__) && !defined(__AVX512F__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vtx = _mm512_set1_pd(tx);
+  const __m512d vty = _mm512_set1_pd(ty);
+  const __m512d vtz = _mm512_set1_pd(tz);
+  const __m512d vcut2Hi = _mm512_set1_pd(cut2 + 1e-6);
+  for (int p = 0; p < cntB; p += 8) {
+    const int rem = cntB - p;
+    const __mmask8 km = rem >= 8 ? (__mmask8)0xFFu : (__mmask8)((1u << rem) - 1u);
+    const __m512d g0v = _mm512_sub_pd(vtx, _mm512_maskz_loadu_pd(km, btx + p));
+    const __m512d g1v = _mm512_sub_pd(vty, _mm512_maskz_loadu_pd(km, bty + p));
+    const __m512d g2v = _mm512_sub_pd(vtz, _mm512_maskz_loadu_pd(km, btz + p));
+    const __m512d vsq = _mm512_add_pd(
+        _mm512_add_pd(_mm512_mul_pd(g0v, g0v), _mm512_mul_pd(g1v, g1v)),
+        _mm512_mul_pd(g2v, g2v));
+    uint32_t m = (uint32_t)(_mm512_cmp_pd_mask(vsq, vcut2Hi, _CMP_LE_OQ) & km);
+    while (m) {
+      const int idx = p + __builtin_ctz(m);
+      m &= m - 1u;
+      if (bm[idx] == l) continue;
+      const double g0 = tx - btx[idx], g1 = ty - bty[idx], g2 = tz - btz[idx];
+      double sq = 0;
+      sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
+      if (!(sq <= cut2)) continue;
+      const double dg = sqrtNonNeg(sq);
+      if (!(dg < cut)) continue;
+      const double p0 = px - bpx[idx], p1 = py - bpy[idx], p2 = pz - bpz[idx];
+      double psq = 0;
+      psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
+      const double d = std::fabs(dg - sqrtNonNeg(psq));
+      q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
+      ++cntI;
+    }
+  }
+}
+
+#if defined(__FMA__)
+__attribute__((target("avx2,fma")))
+#elif defined(__AVX512F__)
+__attribute__((target("avx2")))
+#elif defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+static inline void filterPlddtBucketAvx2(
+    double tx, double ty, double tz, double px, double py, double pz, int l,
+    double cut, double cut2,
+    const double* __restrict__ btx, const double* __restrict__ bty, const double* __restrict__ btz,
+    const double* __restrict__ bpx, const double* __restrict__ bpy, const double* __restrict__ bpz,
+    const int* __restrict__ bm, int cntB, int& q4, int& cntI) noexcept {
+#if defined(__clang__) && !defined(__FMA__) && !defined(__AVX512F__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vtx = _mm256_set1_pd(tx);
+  const __m256d vty = _mm256_set1_pd(ty);
+  const __m256d vtz = _mm256_set1_pd(tz);
+  const __m256d vcut2Hi = _mm256_set1_pd(cut2 + 1e-6);
+  int p = 0;
+  for (; p + 4 <= cntB; p += 4) {
+    const __m256d g0v = _mm256_sub_pd(vtx, _mm256_loadu_pd(btx + p));
+    const __m256d g1v = _mm256_sub_pd(vty, _mm256_loadu_pd(bty + p));
+    const __m256d g2v = _mm256_sub_pd(vtz, _mm256_loadu_pd(btz + p));
+    const __m256d vsq = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(g0v, g0v), _mm256_mul_pd(g1v, g1v)),
+        _mm256_mul_pd(g2v, g2v));
+    uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vsq, vcut2Hi, _CMP_LE_OQ));
+    while (m) {
+      const int idx = p + __builtin_ctz(m);
+      m &= m - 1u;
+      if (bm[idx] == l) continue;
+      const double g0 = tx - btx[idx], g1 = ty - bty[idx], g2 = tz - btz[idx];
+      double sq = 0;
+      sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
+      if (!(sq <= cut2)) continue;
+      const double dg = sqrtNonNeg(sq);
+      if (!(dg < cut)) continue;
+      const double p0 = px - bpx[idx], p1 = py - bpy[idx], p2 = pz - bpz[idx];
+      double psq = 0;
+      psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
+      const double d = std::fabs(dg - sqrtNonNeg(psq));
+      q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
+      ++cntI;
+    }
+  }
+  for (; p < cntB; ++p) {
+    if (bm[p] == l) continue;
+    const double g0 = tx - btx[p], g1 = ty - bty[p], g2 = tz - btz[p];
+    double sq = 0;
+    sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
+    if (!(sq <= cut2)) continue;
+    const double dg = sqrtNonNeg(sq);
+    if (!(dg < cut)) continue;
+    const double p0 = px - bpx[p], p1 = py - bpy[p], p2 = pz - bpz[p];
+    double psq = 0;
+    psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
+    const double d = std::fabs(dg - sqrtNonNeg(psq));
+    q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
+    ++cntI;
+  }
+}
+
 #if B2_HAVE_ZIV_EXP
 template <class R>
 __attribute__((target("avx512f,avx512dq,avx512vl,fma")))
@@ -1411,10 +1529,21 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
         }
       });
     } else {
-      // Separate 15.0625 A CSR grid for 15 A polymer R-set atoms + contiguous RAtom coords for 30 A nucleotide R-set atoms.
+      // Separate 15.0625 A CSR grid for 15 A polymer R-set atoms + 30.0625 A CSR grid for 30 A nucleotide R-set atoms,
+      // both stored in SoA layout with runtime-dispatched AVX-512/AVX2 conservative distance pre-filtering.
       constexpr double invCell = 16.0 / 241.0;
+      constexpr double invNucCell = 16.0 / 481.0;
       struct Vox { int64_t cx, cy, cz; int start, count; };
-      struct RAtom { double tx, ty, tz, px, py, pz; int m; };
+      struct SoaRSet {
+        std::vector<double> tx, ty, tz, px, py, pz;
+        std::vector<int> m;
+        void resize(size_t k) {
+          tx.resize(k); ty.resize(k); tz.resize(k);
+          px.resize(k); py.resize(k); pz.resize(k);
+          m.resize(k);
+        }
+        bool empty() const noexcept { return m.empty(); }
+      };
       const size_t NR = rset.size();
       size_t hcap = 64;
       while (hcap < NR * 2u + 16u) hcap <<= 1;
@@ -1423,8 +1552,8 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
       std::vector<Vox> buckets;
       buckets.reserve(NR / 2 + 16);
       std::vector<int> rBid(NR, -1);
-      std::vector<RAtom> nucR;
-      if (anyNuc) nucR.reserve(NR);
+      std::vector<int> nucIndices;
+      if (anyNuc) nucIndices.reserve(NR);
 
       for (size_t r = 0; r < NR; ++r) {
         const int m = rset[r].first;
@@ -1432,7 +1561,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
         const double tx = xt[m3], ty = xt[m3 + 1], tz = xt[m3 + 2];
         if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) continue;
         if (rset[r].second) {
-          nucR.push_back({tx, ty, tz, x[m3], x[m3 + 1], x[m3 + 2], m});
+          nucIndices.push_back((int)r);
           continue;
         }
         const int64_t cx = (int64_t)std::floor(tx * invCell);
@@ -1459,15 +1588,138 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
       }
       int totalFin = 0;
       for (auto& bk : buckets) { bk.start = totalFin; totalFin += bk.count; bk.count = 0; }
-      std::vector<RAtom> cellR((size_t)totalFin);
+      SoaRSet cellR;
+      cellR.resize((size_t)totalFin);
       for (size_t r = 0; r < NR; ++r) {
         if (rBid[r] >= 0) {
           const int m = rset[r].first;
           const size_t m3 = (size_t)m * 3;
           auto& bk = buckets[(size_t)rBid[r]];
-          cellR[(size_t)(bk.start + bk.count++)] = {xt[m3], xt[m3 + 1], xt[m3 + 2], x[m3], x[m3 + 1], x[m3 + 2], m};
+          const size_t dst = (size_t)(bk.start + bk.count++);
+          cellR.tx[dst] = xt[m3]; cellR.ty[dst] = xt[m3 + 1]; cellR.tz[dst] = xt[m3 + 2];
+          cellR.px[dst] = x[m3];  cellR.py[dst] = x[m3 + 1];  cellR.pz[dst] = x[m3 + 2];
+          cellR.m[dst] = m;
         }
       }
+
+      const size_t NN = nucIndices.size();
+      double nucMinX = 1e300, nucMinY = 1e300, nucMinZ = 1e300;
+      double nucMaxX = -1e300, nucMaxY = -1e300, nucMaxZ = -1e300;
+      for (size_t i = 0; i < NN; ++i) {
+        const size_t m3 = (size_t)rset[(size_t)nucIndices[i]].first * 3;
+        const double x0 = xt[m3], y0 = xt[m3 + 1], z0 = xt[m3 + 2];
+        nucMinX = std::min(nucMinX, x0);
+        nucMaxX = std::max(nucMaxX, x0);
+        nucMinY = std::min(nucMinY, y0);
+        nucMaxY = std::max(nucMaxY, y0);
+        nucMinZ = std::min(nucMinZ, z0);
+        nucMaxZ = std::max(nucMaxZ, z0);
+      }
+      // Build the 30.0625 A voxel grid only when the nucleotide R-set spans > 3 voxels along at least one axis
+      // (so +-1 voxel lookup actually prunes distant nucleotides rather than visiting the entire set).
+      const bool useNucGrid = NN >= 256 &&
+          ((nucMaxX - nucMinX) > 95.0 || (nucMaxY - nucMinY) > 95.0 || (nucMaxZ - nucMinZ) > 95.0);
+      size_t nucHmask = 0;
+      std::vector<uint32_t> nucHtab;
+      std::vector<Vox> nucBuckets;
+      SoaRSet nucR;
+      if (useNucGrid) {
+        size_t nucHcap = 64;
+        while (nucHcap < NN * 2u + 16u) nucHcap <<= 1;
+        nucHmask = nucHcap - 1;
+        nucHtab.assign(nucHcap, 0u);
+        nucBuckets.reserve(NN / 2 + 16);
+        std::vector<int> nucBid(NN, -1);
+        for (size_t i = 0; i < NN; ++i) {
+          const int m = rset[(size_t)nucIndices[i]].first;
+          const size_t m3 = (size_t)m * 3;
+          const int64_t cx = (int64_t)std::floor(xt[m3] * invNucCell);
+          const int64_t cy = (int64_t)std::floor(xt[m3 + 1] * invNucCell);
+          const int64_t cz = (int64_t)std::floor(xt[m3 + 2] * invNucCell);
+          size_t pos = (size_t)detail::hashVoxel(cx, cy, cz) & nucHmask;
+          while (true) {
+            const uint32_t slot = nucHtab[pos];
+            if (slot == 0u) {
+              const int bid = (int)nucBuckets.size();
+              nucHtab[pos] = (uint32_t)(bid + 1);
+              nucBuckets.push_back({cx, cy, cz, 0, 1});
+              nucBid[i] = bid;
+              break;
+            }
+            auto& bk = nucBuckets[(size_t)(slot - 1u)];
+            if (bk.cx == cx && bk.cy == cy && bk.cz == cz) {
+              ++bk.count;
+              nucBid[i] = (int)(slot - 1u);
+              break;
+            }
+            pos = (pos + 1) & nucHmask;
+          }
+        }
+        int totalNuc = 0;
+        for (auto& bk : nucBuckets) { bk.start = totalNuc; totalNuc += bk.count; bk.count = 0; }
+        nucR.resize((size_t)totalNuc);
+        for (size_t i = 0; i < NN; ++i) {
+          const int m = rset[(size_t)nucIndices[i]].first;
+          const size_t m3 = (size_t)m * 3;
+          auto& bk = nucBuckets[(size_t)nucBid[i]];
+          const size_t dst = (size_t)(bk.start + bk.count++);
+          nucR.tx[dst] = xt[m3]; nucR.ty[dst] = xt[m3 + 1]; nucR.tz[dst] = xt[m3 + 2];
+          nucR.px[dst] = x[m3];  nucR.py[dst] = x[m3 + 1];  nucR.pz[dst] = x[m3 + 2];
+          nucR.m[dst] = m;
+        }
+      } else if (NN > 0) {
+        nucR.resize(NN);
+        for (size_t i = 0; i < NN; ++i) {
+          const int m = rset[(size_t)nucIndices[i]].first;
+          const size_t m3 = (size_t)m * 3;
+          nucR.tx[i] = xt[m3]; nucR.ty[i] = xt[m3 + 1]; nucR.tz[i] = xt[m3 + 2];
+          nucR.px[i] = x[m3];  nucR.py[i] = x[m3 + 1];  nucR.pz[i] = x[m3 + 2];
+          nucR.m[i] = m;
+        }
+      }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+      const bool useAvx512 = detail::cpuHasAvx512();
+      const bool useAvx2 = !useAvx512 && detail::cpuHasAvx2Fma();
+#endif
+      auto scanSoaRange = [&](const SoaRSet& sr, int start, int cntB,
+                              double tx, double ty, double tz, double px, double py, double pz,
+                              int l, double cut, double cut2, int& q4, int& cntI) noexcept {
+        const double* btx = sr.tx.data() + start;
+        const double* bty = sr.ty.data() + start;
+        const double* btz = sr.tz.data() + start;
+        const double* bpx = sr.px.data() + start;
+        const double* bpy = sr.py.data() + start;
+        const double* bpz = sr.pz.data() + start;
+        const int* bm = sr.m.data() + start;
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+        if (useAvx512 && cntB >= 4) {
+          detail::filterPlddtBucketAvx512(tx, ty, tz, px, py, pz, l, cut, cut2,
+                                          btx, bty, btz, bpx, bpy, bpz, bm, cntB, q4, cntI);
+          return;
+        }
+        if (useAvx2 && cntB >= 4) {
+          detail::filterPlddtBucketAvx2(tx, ty, tz, px, py, pz, l, cut, cut2,
+                                        btx, bty, btz, bpx, bpy, bpz, bm, cntB, q4, cntI);
+          return;
+        }
+#endif
+        for (int p = 0; p < cntB; ++p) {
+          if (bm[p] == l) continue;
+          const double g0 = tx - btx[p], g1 = ty - bty[p], g2 = tz - btz[p];
+          double sq = 0;
+          sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
+          if (!(sq <= cut2)) continue;
+          const double dg = detail::sqrtNonNeg(sq);
+          if (!(dg < cut)) continue;
+          const double p0 = px - bpx[p], p1 = py - bpy[p], p2 = pz - bpz[p];
+          double psq = 0;
+          psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
+          const double d = std::fabs(dg - detail::sqrtNonNeg(psq));
+          q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
+          ++cntI;
+        }
+      };
 
       of3::parallelLossRows((size_t)n, [&](size_t t0, size_t t1) {
         for (int t = (int)t0; t < (int)t1; ++t) {
@@ -1477,11 +1729,11 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
           const double tx = xt[l3], ty = xt[l3 + 1], tz = xt[l3 + 2];
           if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) continue;
           const double px = x[l3], py = x[l3 + 1], pz = x[l3 + 2];
-          const int64_t cx = (int64_t)std::floor(tx * invCell);
-          const int64_t cy = (int64_t)std::floor(ty * invCell);
-          const int64_t cz = (int64_t)std::floor(tz * invCell);
           int q4 = 0, cntI = 0;
           if (!cellR.empty()) {
+            const int64_t cx = (int64_t)std::floor(tx * invCell);
+            const int64_t cy = (int64_t)std::floor(ty * invCell);
+            const int64_t cz = (int64_t)std::floor(tz * invCell);
             for (int64_t dxi = -1; dxi <= 1; ++dxi) {
               for (int64_t dyi = -1; dyi <= 1; ++dyi) {
                 for (int64_t dzi = -1; dzi <= 1; ++dzi) {
@@ -1492,23 +1744,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
                     if (slot == 0u) break;
                     const auto& bk = buckets[(size_t)(slot - 1u)];
                     if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
-                      const RAtom* ptr = cellR.data() + bk.start;
-                      const int cntB = bk.count;
-                      for (int p = 0; p < cntB; ++p) {
-                        if (ptr[p].m == l) continue;
-                        const double g0 = tx - ptr[p].tx, g1 = ty - ptr[p].ty, g2 = tz - ptr[p].tz;
-                        double sq = 0;
-                        sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
-                        if (!(sq <= 225.0)) continue;
-                        const double dg = detail::sqrtNonNeg(sq);
-                        if (!(dg < 15.0)) continue;
-                        const double p0 = px - ptr[p].px, p1 = py - ptr[p].py, p2 = pz - ptr[p].pz;
-                        double psq = 0;
-                        psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
-                        const double d = std::fabs(dg - detail::sqrtNonNeg(psq));
-                        q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
-                        ++cntI;
-                      }
+                      scanSoaRange(cellR, bk.start, bk.count, tx, ty, tz, px, py, pz, l, 15.0, 225.0, q4, cntI);
                       break;
                     }
                     pos = (pos + 1) & hmask;
@@ -1517,20 +1753,30 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
               }
             }
           }
-          for (const auto& ra : nucR) {
-            if (ra.m == l) continue;
-            const double g0 = tx - ra.tx, g1 = ty - ra.ty, g2 = tz - ra.tz;
-            double sq = 0;
-            sq += g0 * g0; sq += g1 * g1; sq += g2 * g2;
-            if (!(sq <= 900.0)) continue;
-            const double dg = detail::sqrtNonNeg(sq);
-            if (!(dg < 30.0)) continue;
-            const double p0 = px - ra.px, p1 = py - ra.py, p2 = pz - ra.pz;
-            double psq = 0;
-            psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
-            const double d = std::fabs(dg - detail::sqrtNonNeg(psq));
-            q4 += (d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0);
-            ++cntI;
+          if (useNucGrid) {
+            const int64_t ncx = (int64_t)std::floor(tx * invNucCell);
+            const int64_t ncy = (int64_t)std::floor(ty * invNucCell);
+            const int64_t ncz = (int64_t)std::floor(tz * invNucCell);
+            for (int64_t dxi = -1; dxi <= 1; ++dxi) {
+              for (int64_t dyi = -1; dyi <= 1; ++dyi) {
+                for (int64_t dzi = -1; dzi <= 1; ++dzi) {
+                  const int64_t qx = ncx + dxi, qy = ncy + dyi, qz = ncz + dzi;
+                  size_t pos = (size_t)detail::hashVoxel(qx, qy, qz) & nucHmask;
+                  while (true) {
+                    const uint32_t slot = nucHtab[pos];
+                    if (slot == 0u) break;
+                    const auto& bk = nucBuckets[(size_t)(slot - 1u)];
+                    if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+                      scanSoaRange(nucR, bk.start, bk.count, tx, ty, tz, px, py, pz, l, 30.0, 900.0, q4, cntI);
+                      break;
+                    }
+                    pos = (pos + 1) & nucHmask;
+                  }
+                }
+              }
+            }
+          } else if (!nucR.empty()) {
+            scanSoaRange(nucR, 0, (int)nucR.m.size(), tx, ty, tz, px, py, pz, l, 30.0, 900.0, q4, cntI);
           }
           if (cntI == 0) continue;
           const double s = 0.25 * (double)q4, c = (double)cntI;

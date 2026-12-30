@@ -35,5 +35,22 @@ __device__ __forceinline__ void reportWideHacc(const uint32_t (&acc)[N], bool li
   if (__any_sync(0xffffffffu, (live0 && bad0) || (live1 && bad1)) && (threadIdx.x & 31) == 0 && ovf)
     atomicExch(ovf, 1u);
 }
+// The same check for a kernel that writes many panels of the same rows: the two peaks run on over the panels, and one
+// report ends the rows. (Asked for each panel, liveness and vote made the 384-channel triangle input 7% slower.)
+template <int Words = 0, int N>
+__device__ __forceinline__ void wideHaccPeak(const uint32_t (&acc)[N], uint32_t (&pk)[2]) {
+  constexpr int used = Words ? Words : N;
+  static_assert(used >= 2 && used <= N && used % 2 == 0, "paired live rows");
+#pragma unroll
+  for (int i = 0; i < used; i += 2) {
+    asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(pk[0]) : "r"(acc[i]));
+    asm("max.NaN.xorsign.abs.f16x2 %0, %0, %1;" : "+r"(pk[1]) : "r"(acc[i + 1]));
+  }
+}
+__device__ __forceinline__ void reportWidePeak(const uint32_t (&pk)[2], bool live0, bool live1, unsigned* ovf) {
+  const bool bad0 = (pk[0] & 0x7c00u) == 0x7c00u || (pk[0] & 0x7c000000u) == 0x7c000000u;
+  const bool bad1 = (pk[1] & 0x7c00u) == 0x7c00u || (pk[1] & 0x7c000000u) == 0x7c000000u;
+  if (((live0 && bad0) || (live1 && bad1)) && ovf) atomicExch(ovf, 1u);
+}
 #endif
 }  // namespace tr90

@@ -239,17 +239,19 @@ class ScratchProofTests(Files):
         m.split = lambda inputs, port: ([], [])
         m.server_for = lambda model: ([], ["true", "{dir}"], ())
         ok = subprocess.CompletedProcess([], 0, "", "")
-        for done_text, expected in (("", "invalid exit status"), ("1\n", "exit 1"), ("0\n", "status 17")):
+        for done_text, expected in ((None, "timeout"), ("", "invalid exit status"), ("1\n", "exit 1"), ("0\n", "status 17")):
             with self.subTest(done_text=done_text):
                 def fake_popen(cmd, stdout=None, **kw):
                     jobs = next(a.split("=", 1)[1] for a in cmd if a.startswith("--serve="))
                     stdout.write("serving\n")
                     stdout.flush()
-                    (Path(jobs) / "000.done").write_text(done_text)
+                    if done_text is not None:
+                        (Path(jobs) / "000.done").write_text(done_text)
                     (Path(jobs).parent / "00-c1.pdb").touch()
                     return SimpleNamespace(poll=lambda: None, wait=lambda timeout: 17)
-                with patch.object(subprocess, "run", return_value=ok), patch.object(subprocess, "Popen", side_effect=fake_popen):
-                    outs, err = m.served_run("0", "0", "model_1_ptm", [("c1", [])], "t", startup_timeout=1.0)
+                with patch.object(subprocess, "run", return_value=ok), patch.object(subprocess, "Popen", side_effect=fake_popen), \
+                     patch("time.sleep", side_effect=AssertionError("waited past deadline")):
+                    outs, err = m.served_run("0", "0", "model_1_ptm", [("c1", [])], "t", job_timeout=0)
                 self.assertIsNone(outs)
                 self.assertIn(expected, err)
 

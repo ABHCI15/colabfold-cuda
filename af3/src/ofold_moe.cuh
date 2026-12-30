@@ -1899,6 +1899,59 @@ packMoeWeightI8K(const half* __restrict__ W, int8_t* __restrict__ Wi8, float* __
   }
 }
 
+#if LF_OFOLD_MOE_LP
+__global__ void __launch_bounds__(128)
+packMoeWeightI8FromF32K(const float* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ wScale,
+                        size_t totalRows, int K) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const size_t row = (size_t)blockIdx.x * 4u + (size_t)warp;
+  if (row >= totalRows) return;
+  const float* src = W + row * (size_t)K;
+  int8_t* dst = Wi8 + row * (size_t)K;
+  const bool vecOk = (((uintptr_t)src & 15u) == 0) && (((uintptr_t)dst & 7u) == 0) && ((K & 7) == 0);
+
+  uint32_t mu = 0u;
+  if (vecOk) {
+    for (int c = lane * 8; c < K; c += 256) {
+      const float4 a = *reinterpret_cast<const float4*>(src + c);
+      const float4 b = *reinterpret_cast<const float4*>(src + c + 4);
+      mu = max(mu, max(max(absBitsF32(a.x), absBitsF32(a.y)), max(absBitsF32(a.z), absBitsF32(a.w))));
+      mu = max(mu, max(max(absBitsF32(b.x), absBitsF32(b.y)), max(absBitsF32(b.z), absBitsF32(b.w))));
+    }
+  } else {
+    for (int c = lane; c < K; c += 32) mu = max(mu, absBitsF32(src[c]));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mu = max(mu, __shfl_xor_sync(0xffffffffu, mu, o));
+
+  const bool bad = (mu >= 0x7f800000u);
+  const float mx = __uint_as_float(mu);
+  const bool finitePos = (!bad) && (mu > 0x0d800000u);
+  const float invS = finitePos ? __fdiv_rn(127.f, mx) : 0.f;
+  const float sc = bad ? __int_as_float(0x7fc00000) : (finitePos ? (mx * (1.f / 127.f)) : 0.f);
+  if (lane == 0) wScale[row] = sc;
+
+  if (vecOk) {
+    for (int c = lane * 8; c < K; c += 256) {
+      uint2 out8 = make_uint2(0u, 0u);
+      if (finitePos) {
+        const float4 a = *reinterpret_cast<const float4*>(src + c);
+        const float4 b = *reinterpret_cast<const float4*>(src + c + 4);
+        out8.x = packS8x4(a.x * invS, a.y * invS, a.z * invS, a.w * invS);
+        out8.y = packS8x4(b.x * invS, b.y * invS, b.z * invS, b.w * invS);
+      }
+      *reinterpret_cast<uint2*>(dst + c) = out8;
+    }
+  } else {
+    for (int c = lane; c < K; c += 32) {
+      dst[c] = finitePos ? (int8_t)max(-127, min(127, __float2int_rn(src[c] * invS))) : (int8_t)0;
+    }
+  }
+}
+#endif
+
 // Native sm_80 INT8 IMMA (m16n8k32) Up+Gate+SiLU + fused per-BN-group INT8 quantization epilogue!
 //   Hb_i8[slot, n0..n0+BN-1] = quant_s8(silu((A_i8 @ W1_i8^T) * xS * w1S) * ((A_i8 @ W2_i8^T) * xS * w2S))
 //   hbScale[slot * numGroups + nTile] = per-group float scale (Rule-1 NaN-propagating).
@@ -4433,6 +4486,16 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
           ldsm4(bf, (b0 ^ 32u) + (uint32_t)(nj * 1024));
           mmaS8(ic0, af1, bf[0], bf[1]);
           mmaS8(ic1, af1, bf[2], bf[3]);
+#if LF_OFOLD_MOE_LP
+          facc[mi][2 * nj][0]     = fmaf(fi64Fast(ic0[0]), sa0, facc[mi][2 * nj][0]);
+          facc[mi][2 * nj][1]     = fmaf(fi64Fast(ic0[1]), sa0, facc[mi][2 * nj][1]);
+          facc[mi][2 * nj][2]     = fmaf(fi64Fast(ic0[2]), sa1, facc[mi][2 * nj][2]);
+          facc[mi][2 * nj][3]     = fmaf(fi64Fast(ic0[3]), sa1, facc[mi][2 * nj][3]);
+          facc[mi][2 * nj + 1][0] = fmaf(fi64Fast(ic1[0]), sa0, facc[mi][2 * nj + 1][0]);
+          facc[mi][2 * nj + 1][1] = fmaf(fi64Fast(ic1[1]), sa0, facc[mi][2 * nj + 1][1]);
+          facc[mi][2 * nj + 1][2] = fmaf(fi64Fast(ic1[2]), sa1, facc[mi][2 * nj + 1][2]);
+          facc[mi][2 * nj + 1][3] = fmaf(fi64Fast(ic1[3]), sa1, facc[mi][2 * nj + 1][3]);
+#else
           facc[mi][2 * nj][0]     = fmaf((float)ic0[0], sa0, facc[mi][2 * nj][0]);
           facc[mi][2 * nj][1]     = fmaf((float)ic0[1], sa0, facc[mi][2 * nj][1]);
           facc[mi][2 * nj][2]     = fmaf((float)ic0[2], sa1, facc[mi][2 * nj][2]);
@@ -4441,6 +4504,7 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
           facc[mi][2 * nj + 1][1] = fmaf((float)ic1[1], sa0, facc[mi][2 * nj + 1][1]);
           facc[mi][2 * nj + 1][2] = fmaf((float)ic1[2], sa1, facc[mi][2 * nj + 1][2]);
           facc[mi][2 * nj + 1][3] = fmaf((float)ic1[3], sa1, facc[mi][2 * nj + 1][3]);
+#endif
         }
       }
     } else {
@@ -5364,6 +5428,39 @@ routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRo
 // Rule-5 loaded-code portability probe: verify hardware cc >= 80 AND compiled PTX >= 80 for sm_80 kernels.
 template <class K>
 inline bool probeKernel80(K k, int dynSmemBytes = 0) {
+#if LF_OFOLD_MOE_LP
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  static std::mutex mu;
+  static std::map<std::pair<int, const void*>, int> probed;
+  const auto key = std::make_pair(dev, reinterpret_cast<const void*>(k));
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = probed.find(key);
+  if (it != probed.end()) {
+    if (it->second < 0) return false;
+    if (dynSmemBytes <= it->second) return true;
+  } else {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); probed[key] = -1; return false; }
+    if (a.ptxVersion < 80 || a.numRegs <= 4) { probed[key] = -1; return false; }
+  }
+  if (dynSmemBytes > 0) {
+    if (capturingNow()) return false;
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmemBytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      probed[key] = -1;
+      return false;
+    }
+    if (dynSmemBytes >= 49152) {
+      if (cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+  probed[key] = dynSmemBytes;
+  return true;
+#else
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, k) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (a.ptxVersion < 80) return false;
@@ -5374,6 +5471,7 @@ inline bool probeKernel80(K k, int dynSmemBytes = 0) {
     }
   }
   return true;
+#endif
 }
 
 inline bool ready80() {
@@ -5521,8 +5619,14 @@ inline bool ready80() {
       probeKernel80(groupedDown80I8V2K<16, 64, 3, 32, true, false>)
 #endif
 #if LF_OFOLD_MOE80_W6
+#if LF_OFOLD_MOE_LP
+      && (!(useW6OnDevice(LF_OFOLD_MOE80_W6) || currentDeviceCc() >= 80) || (
+      probeKernel80(packMoeWeightI8K) &&
+      probeKernel80(packMoeWeightI8FromF32K) &&
+#else
       && (!useW6OnDevice(LF_OFOLD_MOE80_W6) || (
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1
+#endif
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1 || LF_OFOLD_MOE_LP
       probeKernel80(routeAndPrep80W6K<32, true>) &&
       probeKernel80(routeAndPrep80W6K<16, true>) &&
       probeKernel80(combine80H16W6K<16>) &&
@@ -5585,8 +5689,8 @@ inline bool ready80() {
       && (!useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) || (
       probeKernel80(routeAndPrep80W6HalfK<32, false>) &&
       probeKernel80(routeAndPrep80W6HalfK<16, false>)
-#if LF_OFOLD_MOE80_W6 && (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2)
-      && (!useW6OnDevice(LF_OFOLD_MOE80_W6) || (
+#if LF_OFOLD_MOE80_W6 && (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE_LP)
+      && (!(useW6OnDevice(LF_OFOLD_MOE80_W6) || (LF_OFOLD_MOE_LP && currentDeviceCc() >= 80)) || (
       probeKernel80(routeAndPrep80W6HalfK<32, true>) &&
       probeKernel80(routeAndPrep80W6HalfK<16, true>)))
 #endif
@@ -6405,23 +6509,15 @@ inline bool moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
 
 #if LF_OFOLD_MOE80_W6
 template <bool IN_HALF>
-inline bool moeSwiglu80I8W6Impl(const L& ff, const float* xF, const half* xH, float* out, size_t P, int C, int Hd,
-                                const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, float* out, size_t P, int C, int Hd,
+                                const PackedWeightI8* pw1, const PackedWeightI8* pw2, const PackedWeightI8* pw3,
+                                const PackedWeightI8* psw1, const PackedWeightI8* psw2, const PackedWeightI8* psw3,
+                                const int* groups, const float* valid) {
   const Wp wRouter = ff("router/weight");
   const bool useTcRouter = (wRouter.h != nullptr) && (C % 32 == 0) && ((((uintptr_t)wRouter.h) & 15u) == 0);
   if constexpr (IN_HALF) {
     if (!useTcRouter || ((((uintptr_t)xH) & 15u) != 0)) return false;
   }
-  const L se = ff.sub("shared_expert");
-  const Wp sw1 = se("gate_projection/weight");
-  const Wp sw2 = se("value_projection/weight");
-  const Wp sw3 = se("output_projection/weight");
-  const PackedWeightI8* pw1 = getPackedWeightI8(w1.h, (size_t)NE * (size_t)Hd, C);
-  const PackedWeightI8* pw2 = getPackedWeightI8(w2.h, (size_t)NE * (size_t)Hd, C);
-  const PackedWeightI8* pw3 = getPackedWeightI8(w3.h, (size_t)NE * (size_t)C, Hd);
-  const PackedWeightI8* psw1 = getPackedWeightI8(sw1.h, (size_t)Hd, C);
-  const PackedWeightI8* psw2 = getPackedWeightI8(sw2.h, (size_t)Hd, C);
-  const PackedWeightI8* psw3 = getPackedWeightI8(sw3.h, (size_t)C, Hd);
   if (!pw1 || !pw2 || !pw3 || !psw1 || !psw2 || !psw3) return false;
 
   // Deterministic page sizing strictly within 192 MiB scratch cap (depends only on P, C, Hd — never free VRAM).
@@ -6661,6 +6757,22 @@ inline bool moeSwiglu80I8W6Impl(const L& ff, const float* xF, const half* xH, fl
   return true;
 }
 
+template <bool IN_HALF>
+inline bool moeSwiglu80I8W6Impl(const L& ff, const float* xF, const half* xH, float* out, size_t P, int C, int Hd,
+                                const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+  const L se = ff.sub("shared_expert");
+  const Wp sw1 = se("gate_projection/weight");
+  const Wp sw2 = se("value_projection/weight");
+  const Wp sw3 = se("output_projection/weight");
+  const PackedWeightI8* pw1 = getPackedWeightI8(w1.h, (size_t)NE * (size_t)Hd, C);
+  const PackedWeightI8* pw2 = getPackedWeightI8(w2.h, (size_t)NE * (size_t)Hd, C);
+  const PackedWeightI8* pw3 = getPackedWeightI8(w3.h, (size_t)NE * (size_t)C, Hd);
+  const PackedWeightI8* psw1 = getPackedWeightI8(sw1.h, (size_t)Hd, C);
+  const PackedWeightI8* psw2 = getPackedWeightI8(sw2.h, (size_t)Hd, C);
+  const PackedWeightI8* psw3 = getPackedWeightI8(sw3.h, (size_t)C, Hd);
+  return moeSwiglu80I8W6Core<IN_HALF>(ff, xF, xH, out, P, C, Hd, pw1, pw2, pw3, psw1, psw2, psw3, groups, valid);
+}
+
 inline bool moeSwiglu80I8W6(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                             const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
   return moeSwiglu80I8W6Impl<false>(ff, x, nullptr, out, P, C, Hd, w1, w2, w3, groups, valid);
@@ -6850,6 +6962,194 @@ inline bool moeSwiglu80F16W6(const L& ff, const float* x, float* out, size_t P, 
 }
 #endif  // LF_OFOLD_MOE80_W6
 
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+struct PackedMoERegistry {
+  void* slab = nullptr;
+  size_t slabBytes = 0;
+  uint64_t generation = 0;
+  std::map<std::pair<std::string, int>, PackedWeightI8> slices;
+  bool hooked = false;
+  void clear() {
+    if (!slab && slices.empty()) return;
+    if (!capturingNow()) CK(cudaDeviceSynchronize());
+    if (slab) { CK(lfFree(slab)); slab = nullptr; }
+    slabBytes = 0;
+    slices.clear();
+    ++generation;
+  }
+  void ensureHook();
+  const PackedWeightI8* find(const std::string& fullKey, int layerIdx) const {
+    auto it = slices.find(std::make_pair(fullKey, layerIdx));
+    return (it == slices.end()) ? nullptr : &it->second;
+  }
+};
+inline PackedMoERegistry& packedMoeRegistry() {
+  static LF_TLS PackedMoERegistry r;
+  return r;
+}
+inline void PackedMoERegistry::ensureHook() {
+  if (hooked) return;
+  hooked = true;
+  FORGET_HOOKS.push_back([] { if (!OFOLD_COMPACT) packedMoeRegistry().clear(); });
+}
+
+inline void collectAndPackMoeI8FromF32(std::set<std::string>& packedKeys) {
+  packedKeys.clear();
+  if (capturingNow() || !ready80() || currentDeviceCc() < 80) return;
+  const std::string pre = "w/";
+  const std::string suffix = "feed_forward/gate_weight";
+  struct SliceSpec {
+    std::string key;
+    int layerIdx;
+    size_t rows;
+    int K;
+    size_t srcOffset;
+    size_t wOff;
+    size_t sOff;
+  };
+  auto align256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
+  std::vector<SliceSpec> specs;
+  size_t groups = 0, totalBytes = 0;
+
+  auto validTensor = [&](const std::string& key, size_t nLayers, size_t rows, int K) -> bool {
+    auto it = M.index.find(key);
+    if (it == M.index.end() || it->second.kind != 't' || it->second.devOffset == Model::DROPPED) return false;
+    return M.len(key) == nLayers * rows * (size_t)K;
+  };
+
+  for (const auto& kv : M.index) {
+    const std::string& k = kv.first;
+    if (kv.second.kind != 't' || kv.second.devOffset == Model::DROPPED) continue;
+    if (k.compare(0, pre.size(), pre) != 0) continue;
+    if (k.size() < suffix.size() || k.compare(k.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+    size_t nLayers = 1;
+    int nExp = 0, Hd = 0, C = 0;
+    if (M.has(k + "#3")) {
+      nLayers = (size_t)M.meta(k + "#0");
+      nExp = (int)M.meta(k + "#1");
+      Hd = (int)M.meta(k + "#2");
+      C = (int)M.meta(k + "#3");
+    } else if (M.has(k + "#2")) {
+      nExp = (int)M.meta(k + "#0");
+      Hd = (int)M.meta(k + "#1");
+      C = (int)M.meta(k + "#2");
+    } else {
+      continue;
+    }
+    if (nLayers == 0 || nExp != NE || (C == 64 && (Hd == 16 || Hd == 32)) || !canDispatch80(C, Hd)) continue;
+    const std::string pfx = k.substr(0, k.size() - std::string("gate_weight").size());
+    const std::string k1 = pfx + "gate_weight";
+    const std::string k2 = pfx + "value_weight";
+    const std::string k3 = pfx + "output_weight";
+    const std::string ks1 = pfx + "shared_expert/gate_projection/weight";
+    const std::string ks2 = pfx + "shared_expert/value_projection/weight";
+    const std::string ks3 = pfx + "shared_expert/output_projection/weight";
+    if (!validTensor(k1, nLayers, (size_t)NE * (size_t)Hd, C) ||
+        !validTensor(k2, nLayers, (size_t)NE * (size_t)Hd, C) ||
+        !validTensor(k3, nLayers, (size_t)NE * (size_t)C, Hd) ||
+        !validTensor(ks1, nLayers, (size_t)Hd, C) ||
+        !validTensor(ks2, nLayers, (size_t)Hd, C) ||
+        !validTensor(ks3, nLayers, (size_t)C, Hd)) {
+      continue;
+    }
+    auto pushTensor = [&](const std::string& key, size_t rows, int K) {
+      const size_t stride = rows * (size_t)K;
+      const size_t wBytes = align256(stride);
+      const size_t sBytes = align256(rows * sizeof(float));
+      for (size_t l = 0; l < nLayers; ++l) {
+        SliceSpec sp{};
+        sp.key = key;
+        sp.layerIdx = (int)l;
+        sp.rows = rows;
+        sp.K = K;
+        sp.srcOffset = l * stride;
+        sp.wOff = totalBytes;
+        sp.sOff = totalBytes + wBytes;
+        specs.push_back(sp);
+        totalBytes += wBytes + sBytes;
+      }
+      packedKeys.insert(key);
+    };
+    pushTensor(k1, (size_t)NE * (size_t)Hd, C);
+    pushTensor(k2, (size_t)NE * (size_t)Hd, C);
+    pushTensor(k3, (size_t)NE * (size_t)C, Hd);
+    pushTensor(ks1, (size_t)Hd, C);
+    pushTensor(ks2, (size_t)Hd, C);
+    pushTensor(ks3, (size_t)C, Hd);
+    ++groups;
+  }
+  if (specs.empty()) return;
+
+  auto& reg = packedMoeRegistry();
+  reg.clear();
+  reg.ensureHook();
+  void* slab = nullptr;
+  cudaError_t err = devMalloc(&slab, totalBytes);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+#if LF_OFOLD_GRAPH
+    tempArena().releaseIdle();
+#endif
+    trimPool();
+    err = devMalloc(&slab, totalBytes);
+  }
+  if (err != cudaSuccess) {
+    packedKeys.clear();
+    scratchReportOOM("ofold moe80 packed single slab", totalBytes);
+    lfFailJob("ofold: out of device memory for packed INT8 MoE slab");
+  }
+  reg.slab = slab;
+  reg.slabBytes = totalBytes;
+  ++reg.generation;
+  uint8_t* base = static_cast<uint8_t*>(slab);
+  for (const auto& sp : specs) {
+    PackedWeightI8 pw{};
+    pw.slab = slab;
+    pw.w = reinterpret_cast<int8_t*>(base + sp.wOff);
+    pw.scale = reinterpret_cast<float*>(base + sp.sOff);
+    pw.totalRows = sp.rows;
+    pw.K = sp.K;
+    const float* src = W(sp.key) + sp.srcOffset;
+    packMoeWeightI8FromF32K<<<blocks(sp.rows, 4), 128, 0, STREAM>>>(src, pw.w, pw.scale, sp.rows, sp.K);
+    reg.slices.emplace(std::make_pair(sp.key, sp.layerIdx), pw);
+  }
+  CK(cudaGetLastError());
+  CK(cudaStreamSynchronize(STREAM));
+  printf("ofold-lp: packed %zu MoE slices (%zu groups) from F32 into single slab (%.2f MiB I8+scale)\n",
+         specs.size(), groups, (double)totalBytes / (1024.0 * 1024.0));
+}
+
+template <bool IN_HALF>
+inline bool moeSwiglu80I8W6PackedImpl(const L& ff, const float* xF, const half* xH, float* out, size_t P, int C, int Hd,
+                                      const int* groups, const float* valid) {
+  const auto& reg = packedMoeRegistry();
+  const int l = (ff.l < 0) ? 0 : ff.l;
+  const std::string pfx = SCOPE + ff.p;
+  const PackedWeightI8* pw1 = reg.find(pfx + "gate_weight", l);
+  const PackedWeightI8* pw2 = reg.find(pfx + "value_weight", l);
+  const PackedWeightI8* pw3 = reg.find(pfx + "output_weight", l);
+  const PackedWeightI8* psw1 = reg.find(pfx + "shared_expert/gate_projection/weight", l);
+  const PackedWeightI8* psw2 = reg.find(pfx + "shared_expert/value_projection/weight", l);
+  const PackedWeightI8* psw3 = reg.find(pfx + "shared_expert/output_projection/weight", l);
+  if (!pw1 || !pw2 || !pw3 || !psw1 || !psw2 || !psw3) {
+    if (OFOLD_COMPACT) {
+      char buf[256];
+      snprintf(buf, sizeof buf, "ofold-lp: missing packed MoE slice for %s layer %d in compact mode", pfx.c_str(), l);
+      lfFailJob(buf);
+    }
+    static bool warned = false;
+    if (!warned) { warned = true; fprintf(stderr, "ofold-lp: WARNING missing packed MoE slice for %s layer %d\n", pfx.c_str(), l); }
+    return false;
+  }
+  return moeSwiglu80I8W6Core<IN_HALF>(ff, xF, xH, out, P, C, Hd, pw1, pw2, pw3, psw1, psw2, psw3, groups, valid);
+}
+
+inline bool moeSwiglu80I8W6Packed(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
+                                  const int* groups, const float* valid) {
+  return moeSwiglu80I8W6PackedImpl<false>(ff, x, nullptr, out, P, C, Hd, groups, valid);
+}
+#endif
+
 #if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
 // Direct-Half Exact 16-bit MoE: consumes pre-masked half* xH with ZERO xph buffer and ZERO xph HBM write!
 inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P, int C, int Hd,
@@ -6991,6 +7291,16 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
 
 inline bool moeSwiglu80Half(const L& ff, const half* xH, float* out, size_t P, int C, int Hd,
                             const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (!EXACT && OFOLD_LP_MODE == 1 && currentDeviceCc() >= 80) {
+    const bool fusedSmallLP = (C == 64 && (Hd == 16 || Hd == 32));
+    if (!fusedSmallLP) {
+      if (moeSwiglu80I8W6PackedImpl<true>(ff, nullptr, xH, out, P, C, Hd, groups, valid)) return true;
+      if (w1.h && w2.h && w3.h) return moeSwiglu80I8W6Impl<true>(ff, nullptr, xH, out, P, C, Hd, w1, w2, w3, groups, valid);
+      return false;
+    }
+  }
+#endif
 #if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
 #if LF_OFOLD_MOE80_W6
   const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
@@ -7009,6 +7319,18 @@ inline bool moeSwiglu80Half(const L& ff, const half* xH, float* out, size_t P, i
 
 inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (!EXACT && OFOLD_LP_MODE != 0 && currentDeviceCc() >= 80) {
+    const bool fusedSmallLP = (C == 64 && (Hd == 16 || Hd == 32));
+    if (OFOLD_LP_MODE == 1 && !fusedSmallLP) {
+      if (moeSwiglu80I8W6Packed(ff, x, out, P, C, Hd, groups, valid)) return true;
+      static bool warned = false;
+      if (!warned) { warned = true; fprintf(stderr, "ofold-lp: WARNING moeSwiglu80I8W6 returned false (C=%d, Hd=%d)\n", C, Hd); }
+    } else if (OFOLD_LP_MODE == 2 && !fusedSmallLP && w1.h && w2.h && w3.h) {
+      if (moeSwiglu80F16W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+    }
+  }
+#endif
 #if LF_OFOLD_MOE80_W6
   if (useW6OnDevice(LF_OFOLD_MOE80_W6)) {
     const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
@@ -7168,6 +7490,13 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
 inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, const int* groups, const float* valid) {
   if (!P) return;
   const int Hd = ff.dim("gate_weight", 1);
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (!EXACT && OFOLD_LP_MODE == 1 && currentDeviceCc() >= 80 &&
+      !(C == 64 && (Hd == 16 || Hd == 32)) && moe80::canDispatch80(C, Hd)) {
+    if (moe80::moeSwiglu80I8W6Packed(ff, x, out, P, C, Hd, groups, valid)) return;
+    if (OFOLD_COMPACT) lfFailJob("ofold-lp: moeSwiglu80I8W6Packed failed in compact mode");
+  }
+#endif
   const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
   const bool half16 = !EXACT && w1.h;         // the default path: the experts' f16 weights
 #if LF_OFOLD_MOE80_ANY
@@ -7248,6 +7577,18 @@ inline bool canMoeSwigluHalfNative(const L& ff, int C) {
   if (!wRouter.h || ((((uintptr_t)wRouter.h) & 15u) != 0)) return false;
   const int Hd = ff.dim("gate_weight", 1);
   if (C == 64 && (Hd == 16 || Hd == 32)) return false;
+#if LF_OFOLD_MOE_LP && LF_OFOLD_MOE80_W6
+  if (OFOLD_LP_MODE == 1 && currentDeviceCc() >= 80 && moe80::canDispatch80(C, Hd)) {
+    const auto& reg = moe80::packedMoeRegistry();
+    const int l = (ff.l < 0) ? 0 : ff.l;
+    const std::string pfx = SCOPE + ff.p;
+    return reg.find(pfx + "gate_weight", l) && reg.find(pfx + "value_weight", l) &&
+           reg.find(pfx + "output_weight", l) &&
+           reg.find(pfx + "shared_expert/gate_projection/weight", l) &&
+           reg.find(pfx + "shared_expert/value_projection/weight", l) &&
+           reg.find(pfx + "shared_expert/output_projection/weight", l);
+  }
+#endif
   const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
   if (!w1.h || !w2.h || !w3.h) return false;
   const L se = ff.sub("shared_expert");
@@ -7346,9 +7687,12 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
     for (int e = 0; e < NE; ++e) if (!((taken >> e) & 1ull) && (best < 0 || key[e] > bv)) { best = e; bv = key[e]; }
     taken |= 1ull << best; chosen[k] = best;
   }
-  float s = 0.f;
-  for (int k = 0; k < TOPK; ++k) s += sc[chosen[k]];
+  // Precompute normalized chosen-expert weights so sc[NE] dies before expert().
+  // Works around CUDA 13.0.48 cicc compute_100/120 stack-slot overlap (h1[8] aliasing sc[0..7]).
+  float wc[TOPK], s = 0.f;
+  for (int k = 0; k < TOPK; ++k) { wc[k] = sc[chosen[k]]; s += wc[k]; }
   s = fmaxf(s, 1.17549435e-38f);
+  for (int k = 0; k < TOPK; ++k) wc[k] /= s;
   auto expert = [&](const float* w1, const float* w2, const float* w3, float* y) {
     float h1[HD], h2[HD];
     for (int i = 0; i < HD; ++i) { float a = 0.f; for (int c = 0; c < C; ++c) a += w1[i * C + c] * xv[c]; h1[i] = fmaxf(a, 0.f); }
@@ -7359,8 +7703,9 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
   for (int c = 0; c < C; ++c) acc[c] = 0.f;
   for (int e = 0; e < NE; ++e) {          // (in expert order: the einsum's)
     if (!((taken >> e) & 1ull)) continue;
+    float w = 0.f;
+    for (int k = 0; k < TOPK; ++k) if (chosen[k] == e) w = wc[k];
     expert(W1 + (size_t)e * HD * C, W2 + (size_t)e * HD * HD, W3 + (size_t)e * C * HD, y);
-    const float w = sc[e] / s;
     for (int c = 0; c < C; ++c) acc[c] += w * y[c];
   }
   expert(S1, S2, S3, y);

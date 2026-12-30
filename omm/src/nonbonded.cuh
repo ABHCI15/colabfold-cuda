@@ -139,6 +139,10 @@ struct NonbondedParams {
                               // caller sets fallback (device) for an evaluation whose atoms have spread past that, and the
                               // pairs are allPairForces' then, from sysPos (the system-order positions)
     double rcCoul = 0.0;      // dual-reach: decoupled Coulomb split cutoff (0: off, same as LJ cutoff)
+#if LF_OMM_MESH_C32
+    int meshBands = 0;        // Stage 1: 0 off, -1 auto (occLeg<=1 -> >=4 CTAs/SM), N>=2 manual disjoint bands
+    bool meshSandwich = false;   // Stage 3: 3-launch 2-stage p*q DFT for max(nm) <= 32
+#endif
 };
 
 // the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) / (V (W_x W_y W_z)^2) (k = 0: zero), W the window's
@@ -259,6 +263,9 @@ struct Nonbonded {
         for (void* p : allocs) cudaFree(p);
         if (list) cudaFree(list); if (lexcl) cudaFree(lexcl);
         if (hPC) cudaFreeHost(hPC); if (hMC) cudaFreeHost(hMC); if (hPCD) cudaFreeHost(hPCD); if (hMCD) cudaFreeHost(hMCD);
+#if LF_OMM_MESH_C32
+        if (hSWC) cudaFreeHost(hSWC);
+#endif
         { KeepContext keep; if (fwd) cufftDestroy(fwd); if (inv_) cufftDestroy(inv_); }
         for (cudaStream_t q : {sMesh, sExc, sOvf}) if (q) cudaStreamDestroy(q);
         for (cudaEvent_t e : {evFork, evMesh, evExc, evFlip, evOvf}) if (e) cudaEventDestroy(e);
@@ -274,8 +281,17 @@ struct Nonbonded {
     // context's constants with another (two omm forces in one OpenMM context), at the start of each of its evaluations
     PairConsts* hPC = nullptr; MeshConsts* hMC = nullptr;
     PairConstsD* hPCD = nullptr; MeshConstsD* hMCD = nullptr;   // (the double kernels': uploaded with PC, MC)
+#if LF_OMM_MESH_C32
+    SandwichConsts* hSWC = nullptr;
+#endif
     void uploadPC(cudaStream_t st) { CK(cudaMemcpyToSymbolAsync(PC, hPC, sizeof(PairConsts), 0, cudaMemcpyHostToDevice, st)); }
-    void uploadConsts(cudaStream_t st) { uploadPC(st); CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st)); if (prm.dbl) uploadD(st); }
+    void uploadConsts(cudaStream_t st) {
+        uploadPC(st); CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
+        if (prm.dbl) uploadD(st);
+#if LF_OMM_MESH_C32
+        if (sandwichOn && hSWC) CK(cudaMemcpyToSymbolAsync(SWC, hSWC, sizeof(SandwichConsts), 0, cudaMemcpyHostToDevice, st));
+#endif
+    }
     void uploadD(cudaStream_t st) { CK(cudaMemcpyToSymbolAsync(PCD, hPCD, sizeof(PairConstsD), 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(MCD, hMCD, sizeof(MeshConstsD), 0, cudaMemcpyHostToDevice, st)); }
     // double precision's buffers: the slots' positions and forces in double, the meshes, their spectra and influence
     double4 *sposD = nullptr, *fslotD = nullptr; const double4* sysPosD = nullptr;
@@ -679,6 +695,66 @@ struct Nonbonded {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tm));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         } }
+#if LF_OMM_MESH_C32
+        origTileless = tileless;
+        rollBands = 0; rollHn = 0; rollRS = 0; rollBytes = 0;
+        if (p.meshBands != 0 && nm[2] >= p.P) {
+            size_t rollRoom = (size_t)optin;
+            for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
+                cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k));
+                rollRoom = std::min(rollRoom, (size_t)optin > fa.sharedSizeBytes ? (size_t)optin - fa.sharedSizeBytes : (size_t)0);
+            }
+            static size_t rollMax[64] = {};
+            size_t& rm = rollMax[dev & 63];
+            int legOcc = 0;
+            const void* lk = (p.P == 5) ? (const void*)spreadTile<5> : (const void*)spreadTile<6>;
+            if (!origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&legOcc, lk, 256, tileBytes));
+            int pick = 0;
+            if (p.meshBands > 0) {
+                pick = std::max(2, std::min(p.meshBands, 32));
+            } else if (origTileless || legOcc <= 1) {
+                const void* rk = (p.P == 5) ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>;
+                for (int nb = 2; nb <= 16; nb++) {
+                    int Hn = (nm[2] + nb - 1) / nb, RS = Hn | 1;
+                    size_t rb = (size_t)tileW * tileW * RS * 4;
+                    if (rb > rollRoom) continue;
+                    ensureRollAttr(rb, rm);
+                    int occ = 0;
+                    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, rk, 256, rb));
+                    if (occ >= 4) {
+                        pick = nb; break;
+                    }
+                }
+            }
+            if (pick >= 2) {
+                int Hn = (nm[2] + pick - 1) / pick, RS = Hn | 1;
+                size_t rb = (size_t)tileW * tileW * RS * 4;
+                if (rb <= rollRoom) {
+                    ensureRollAttr(rb, rm);
+                    rollBands = pick; rollHn = Hn; rollRS = RS; rollBytes = rb;
+                    tileless = false;
+                }
+            }
+        }
+        sandwichOn = false; sandwichSmem = 0;
+        if (p.meshSandwich) {
+            SandwichConsts swc{};
+            if (fillSandwichConsts(nm, swc)) {
+                size_t sb = (size_t)nm[1] * (size_t)(nm[2] + nm[2] / 2 + 1) * sizeof(float2);
+                size_t swRoom = (size_t)optin;
+                for (const void* k : {(const void*)meshFwdYZ, (const void*)meshInvYZ}) {
+                    cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k));
+                    swRoom = std::min(swRoom, fa.maxDynamicSharedSizeBytes > 0 ? (size_t)fa.maxDynamicSharedSizeBytes : (size_t)0);
+                }
+                if (sb <= swRoom) {
+                    if (!hSWC) CK(cudaMallocHost(&hSWC, sizeof(SandwichConsts)));
+                    *hSWC = swc;
+                    CK(cudaMemcpyToSymbolAsync(SWC, hSWC, sizeof(SandwichConsts), 0, cudaMemcpyHostToDevice, 0));
+                    sandwichOn = true; sandwichSmem = sb;
+                }
+            }
+        }
+#endif
         }
         if (p.internalBox) allPairSetup(hs);
         { const DirectArgs da = directArgs(); CK(dmalloc(&dDirect, sizeof da)); CK(cudaMemcpy(dDirect, &da, sizeof da, cudaMemcpyHostToDevice)); }
@@ -755,7 +831,12 @@ struct Nonbonded {
         if (!deviceHas) CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         if (prm.dbl) { for (int k = 0; k < 6; k++) hMCD->tm[k] = 0; hMCD->tm[0] = nm[0] / box[0]; hMCD->tm[1] = nm[0] * m10(); hMCD->tm[2] = nm[1] / box[1]; hMCD->tm[3] = nm[0] * m20(); hMCD->tm[4] = nm[1] * m21(); hMCD->tm[5] = nm[2] / box[2]; }
         const int tw = tileAcross(prm.P);
-        if (!prm.dbl && tw > tileW) tileless = true;   // (the box reshaped past the tile set up for it: no tiles from here)
+        if (!prm.dbl && tw > tileW) { tileless = true;
+#if LF_OMM_MESH_C32
+            rollBands = 0;
+            origTileless = true;
+#endif
+        }   // (the box reshaped past the tile set up for it: no tiles from here)
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
         // so it is evaluated once and scaled by P / 2 in mesh units (h = 1) - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
@@ -906,19 +987,29 @@ struct Nonbonded {
         if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)ngrid * 4, sMesh));
         spread(grid, nullptr);
         cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
-        cufftExecR2C(fwd, grid, spec);
-        if (withEnergy) applyInfluence<true><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G, spec, energy);
-        else applyInfluence<false><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G, spec, energy);
-        cufftExecC2R(inv_, spec, grid);
+        auto meshXform = [&](float* mg, cufftComplex* ms, const float* mG) {
+#if LF_OMM_MESH_C32
+            if (sandwichOn) {
+                const int nPen = nm[1] * (nm[2] / 2 + 1);
+                meshFwdYZ<<<nm[0], 256, sandwichSmem, sMesh>>>(mg, ms);
+                if (withEnergy) meshMidX<true><<<(nPen + 7) / 8, 256, 0, sMesh>>>(mG, ms, energy);
+                else meshMidXWarp<<<(nPen + 3) / 4, 128, 0, sMesh>>>(mG, ms);
+                meshInvYZ<<<nm[0], 256, sandwichSmem, sMesh>>>(ms, mg);
+                return;
+            }
+#endif
+            cufftExecR2C(fwd, mg, ms);
+            if (withEnergy) applyInfluence<true><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, mG, ms, energy);
+            else applyInfluence<false><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, mG, ms, energy);
+            cufftExecC2R(inv_, ms, mg);
+        };
+        meshXform(grid, spec, G);
         if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         if (prm.ljpme) {   // (the dispersion's mesh, weights c: the same window and plans)
             CK(cudaMemsetAsync(grid6, 0, (size_t)ngrid * 4, sMesh));
             spread(grid6, sc6);
-            cufftExecR2C(fwd, grid6, spec6);
-            if (withEnergy) applyInfluence<true><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G6, spec6, energy);
-            else applyInfluence<false><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G6, spec6, energy);
-            cufftExecC2R(inv_, spec6, grid6);
+            meshXform(grid6, spec6, G6);
             if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid6, fslot, sc6);
             else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid6, fslot, sc6);
         }
@@ -949,16 +1040,44 @@ struct Nonbonded {
     }
     // a mesh's spread on sMesh (wt: each slot's weight, in place of its charge): the tiles, then any past their room
     int* spill = nullptr;
-    void spread(float* g, const float* wt) {
+#if LF_OMM_MESH_C32
+    static void ensureRollAttr(size_t need, size_t& rm) {
+        if (need <= rm) return;
+        for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)need));
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        }
+        rm = need;
+    }
+    int rollBands = 0, rollHn = 0, rollRS = 0;
+    size_t rollBytes = 0;
+    bool origTileless = false;
+    bool sandwichOn = false;
+    size_t sandwichSmem = 0;
+#endif
+    void spread(float* g, const float* wt, cudaStream_t st = nullptr) {
+        const cudaStream_t ms = st ? st : sMesh;
         if (tileless) {
-            if (prm.P == 5) spreadDirect<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, g, wt);
-            else spreadDirect<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, g, wt);
+            if (prm.P == 5) spreadDirect<5><<<(maxSlots + 127) / 128, 128, 0, ms>>>(maxSlots, spos, slotAtom, g, wt);
+            else spreadDirect<6><<<(maxSlots + 127) / 128, 128, 0, ms>>>(maxSlots, spos, slotAtom, g, wt);
             return;
         }
-        if (prm.P == 5) { spreadTile<5><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
-                          spreadSpill<5><<<1, 256, 0, sMesh>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
-        else { spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
-               spreadSpill<6><<<1, 256, 0, sMesh>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
+#if LF_OMM_MESH_C32
+        if (rollBands >= 2) {
+            if (prm.P == 5) {
+                spreadRoll<5><<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+                spreadSpill<5><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill);
+            } else {
+                spreadRoll<6><<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+                spreadSpill<6><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill);
+            }
+            return;
+        }
+#endif
+        if (prm.P == 5) { spreadTile<5><<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+                          spreadSpill<5><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
+        else { spreadTile<6><<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+               spreadSpill<6><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
     }
     // double precision's evaluation: forces() with the double kernels (the same streams, the same joins)
     template <int P> void meshD(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {

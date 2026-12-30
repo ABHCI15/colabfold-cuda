@@ -110,12 +110,12 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #define LF_FL16_SEER_WIDE 0 // --approx=2, wide gated D=32 models (Protenix-2/Mol-1/OpenDDE) 64-tile SeerAttention
 #endif
 // One set of key tiles for a group of query tiles, in place of six a query tile (four-head pair attention, --approx=2). FoldBench on H100,
-// OpenBind-0, 12 seeds: DockQ x100 -0.20 [-0.66, +0.29] in 8 bits, +0.57 [-0.45, +2.13] in 16.
+// 12 seeds, DockQ x100: OpenBind-0 -0.20 [-0.66, +0.29] in 8 bits, +0.57 [-0.45, +2.13] in 16; Boltz-2 -0.00 [-0.23, +0.20] and +0.04 [-0.04, +0.13].
 #ifndef LF_FL_SEER_JOINT
 #define LF_FL_SEER_JOINT 1
 #endif
 #ifndef LF_FL_SEER_JOINT_MODELS
-#define LF_FL_SEER_JOINT_MODELS 1   // 1: OpenBind-0, 2: Boltz-2, 4: RosettaFold3 (each needs its own score)
+#define LF_FL_SEER_JOINT_MODELS 3   // 1: OpenBind-0, 2: Boltz-2, 4: RosettaFold3 (each needs its own score)
 #endif
 // With such masks, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
 #ifndef LF_FL16_SEER_NOPAIR

@@ -141,6 +141,40 @@ class Af2GateTests(unittest.TestCase):
             self.assertEqual(baseline.read_text(encoding="utf-8"), original)
             self.assertFalse(Path(str(baseline) + ".part").exists())
 
+    def test_multi_arm_times_out_when_only_one_lane_replies(self):
+        import served
+        with tempfile.TemporaryDirectory() as tmp:
+            self.gate.TMP = tmp
+            for name in ("6mrr", "5caj-seq-model3"):
+                (Path(tmp) / f"{name}.pdb").touch()
+            root = Path(tmp) / "multi"
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+
+            def start(cmd, stdout, **kwargs):
+                stdout.write("lane0: serving \nlane1: serving \n")
+                stdout.flush()
+                (root / "jobs-0/000.done").write_text("0\n")
+                (root / "6mrr.pdb").touch()
+                return proc
+
+            def compare(*args):
+                clock.return_value = 10  # The first lane used the shared budget.
+                return 0.0, 0.0
+
+            with mock.patch.object(served, "weights", return_value=["weights"]), \
+                 mock.patch.object(served, "compare", side_effect=compare), \
+                 mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)), \
+                 mock.patch.object(subprocess, "Popen", side_effect=start), \
+                 mock.patch("time.monotonic", return_value=0) as clock, \
+                 mock.patch("time.sleep", side_effect=AssertionError("waited past deadline")):
+                problems = self.gate.multi_arm(job_timeout=10)
+            self.assertIn("5caj-seq-model3", problems[0])
+            self.assertIn("timeout", problems[0])
+            for lane in ("jobs-0", "jobs-1"):
+                self.assertTrue((root / lane / "~quit.job").exists())
+
     def test_multi_arm_startup_timeout_reaps_server(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.gate.TMP = tmp
@@ -184,6 +218,9 @@ class Af2GateTests(unittest.TestCase):
             ("corrupt_done", "invalid exit status"),
             ("missing_output", "missing output"),
             ("compare_oserror", "disk error"),
+            ("exited", "status 23"),
+            ("exit_on_quit", "status 17"),
+            ("hung_on_quit", "timeout"),
             ("valid", None),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +228,12 @@ class Af2GateTests(unittest.TestCase):
                 atom = "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C\n"
                 for name in ("6mrr", "5caj-seq-model3"):
                     (Path(tmp) / f"{name}.pdb").write_text(atom, encoding="utf-8")
+
+                proc = mock.Mock()
+                proc.poll.return_value = 23 if mode == "exited" else None
+                proc.wait.return_value = 17 if mode == "exit_on_quit" else 0
+                if mode == "hung_on_quit":
+                    proc.wait.side_effect = [subprocess.TimeoutExpired("server", 60), -9]
 
                 def fake_popen(cmd, cwd=None, stdout=None, stderr=None, cur_mode=mode, cur_atom=atom, cur_tmp=tmp):
                     assert stdout is not None
@@ -205,7 +248,7 @@ class Af2GateTests(unittest.TestCase):
                             done.write_text("0\n", encoding="utf-8")
                             if not (cur_mode == "missing_output" and k == 0):
                                 (root / f"{name}.pdb").write_text(cur_atom, encoding="utf-8")
-                    return mock.Mock(poll=lambda: None, wait=lambda *a: 0)
+                    return proc
 
                 def fake_run(cmd, **kwargs):
                     if "--multi" in cmd:
@@ -222,6 +265,12 @@ class Af2GateTests(unittest.TestCase):
                      mock.patch.object(self.gate.subprocess, "Popen", side_effect=fake_popen), \
                      cmp_patch, contextlib.redirect_stdout(io.StringIO()):
                     problems = self.gate.multi_arm(startup_timeout=5)
+                if mode == "hung_on_quit":
+                    proc.kill.assert_called_once_with()
+                    self.assertEqual(proc.wait.call_args_list, [mock.call(60), mock.call()])
+                if mode == "valid":
+                    for k in range(2):
+                        self.assertEqual((Path(tmp) / "multi" / f"jobs-{k}" / "~quit.job").read_text(), "quit\n")
                 if expect_substr is None:
                     self.assertEqual(problems, [])
                 else:

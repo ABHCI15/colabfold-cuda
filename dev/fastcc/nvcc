@@ -22,6 +22,9 @@ if o + 1 >= len(argv): through()
 out = argv[o + 1]; args = argv[:o] + argv[o + 2:]
 srcs = [a for a in args if a.endswith('.cu')]
 if len(srcs) != 1: through()
+# nvcc selects native targets from the GPUs visible at compile time, which can differ across cache users.
+for flag in ('-arch', '--gpu-architecture'):
+    if flag + '=native' in args or (flag, 'native') in zip(args, args[1:]): through()
 # Bypass dependency generation, alternate/side-effect outputs, untracked include/compiler options, and response files.
 EXACT_THROUGH = {
     '-I', '-E', '-M', '-MM', '-MD', '-MMD', '-MP', '-MG',
@@ -40,6 +43,8 @@ PREFIX_THROUGH = (
     '--dependency-output', '--dependency-target-name',
 )
 if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
+# The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
+if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): through()
 src_abs = os.path.abspath(srcs[0])
 src = os.path.realpath(src_abs)
 root = os.path.dirname(src)
@@ -91,10 +96,12 @@ rel = lambda p: os.path.relpath(p, root) if p.startswith(root + os.sep) else p
 # Only the tree's own LF_ switches can be elided. System headers can use
 # other names (e.g. NDEBUG). Keep -U, split arguments and unfamiliar forms.
 def counts(a):
+    # nvcc accepts -DLF_UNUSED=1,LF_USED=2. Keep the whole list even if the first name is unused.
+    if ',' in a: return True
     m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
     return not m or m[1].encode() in lf_names
 # Old entries for builds with and without a discarded -D may share one key.
-h = hashlib.sha256(b'fastcc-v3\0')
+h = hashlib.sha256(b'fastcc-v4\0')
 for c in ([real, '--version'], ['g++', '--version']):
     try: vr = subprocess.run(c, capture_output=True)
     except OSError: through()
