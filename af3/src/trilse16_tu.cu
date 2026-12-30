@@ -178,24 +178,25 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
   const int anyBad = __any_sync(0xffffffffu, bad);
 
-  __shared__ float sW[8];
+  __shared__ float sMax[8];
+  __shared__ float sSum[8];
   __shared__ int sBad;
   if (tid == 0) sBad = 0;
   __syncthreads();
   if ((tid & 31) == 0) {
-    sW[tid >> 5] = mx;
+    sMax[tid >> 5] = mx;
     if (anyBad) atomicOr(&sBad, 1);
   }
   __syncthreads();
 
-  float bMax = sW[0];
+  float bMax = sMax[0];
 #pragma unroll
-  for (int i = 1; i < 8; ++i) bMax = fmaxf(bMax, sW[i]);
+  for (int i = 1; i < 8; ++i) bMax = fmaxf(bMax, sMax[i]);
 
   float ex = (ok && bMax > -1e30f && isfinite(v)) ? exp2f(fmaxf(v - bMax, -80.f)) : 0.f;
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) ex += __shfl_xor_sync(0xffffffffu, ex, off);
-  if ((tid & 31) == 0) sW[tid >> 5] = ex;
+  if ((tid & 31) == 0) sSum[tid >> 5] = ex;
   __syncthreads();
 
   if (tid == 0) {
@@ -205,7 +206,7 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
     } else {
       float sum = 0.f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) sum += sW[i];
+      for (int i = 0; i < 8; ++i) sum += sSum[i];
       const int qCnt = min(BK, n - qw * BK);
       const int kCnt = min(BK, n - kb * BK);
       const float cnt = (float)max(1, qCnt * kCnt);
