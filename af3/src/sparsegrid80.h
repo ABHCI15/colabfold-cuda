@@ -155,6 +155,10 @@
 #ifndef LF_SPARSE_GRID80_WIDE_S32
 #define LF_SPARSE_GRID80_WIDE_S32 3
 #endif
+// On compute_80, let each warp copy its gate tile and synchronize locally.
+#ifndef LF_SPARSE_GRID80_WIDE_WARP_GATE
+#define LF_SPARSE_GRID80_WIDE_WARP_GATE 0
+#endif
 #ifndef LF_SPARSE_GRID80_SBLK_REG
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
 #define LF_SPARSE_GRID80_SBLK_REG 1

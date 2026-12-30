@@ -3289,12 +3289,20 @@ sparseFlash80K(
 #if SPARSEGRID80_WIDE_DEV
   static_assert((NK_KEEP_T % 8) == 0 && NK_KEEP_T >= 8 && NK_KEEP_T <= 32, "NK_KEEP_T must be 8, 16, 24, or 32");
   constexpr int D = 32, RR = 2, BQ = WIDE_QB, BK_SLAB = 64, SLABS = NK_KEEP_T / 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && LF_SPARSE_GRID80_WIDE_WARP_GATE
+  constexpr bool warpGate = true;
+#else
+  constexpr bool warpGate = false;
+#endif
   constexpr size_t KV_BYTES = (size_t)RR * 2 * BK_SLAB * D * 2;  // 16,384 B
   constexpr size_t B_BYTES  = (size_t)BQ * BK_SLAB * 2;          //  4,096 B
   constexpr size_t STAGE    = KV_BYTES + B_BYTES;                // 20,480 B
   static_assert(2 * STAGE == WIDE_SMEM_BYTES, "exact 40 KB (4 CTAs/SM on 164 KB sm_80)");
   static_assert((size_t)RR * BQ * D * 2 <= STAGE, "Q/Gate staging fits in idle stage");
   static_assert((size_t)4 * 16 * (D + 8) * 2 <= STAGE, "output staging fits in idle stage");
+  constexpr size_t gateBytes = (size_t)RR * BQ * D * sizeof(half);
+  static_assert(!warpGate || gateBytes + 4 * 16 * (D + 8) * sizeof(uint16_t) <= STAGE,
+                "gate and warp-private output tiles fit together");
 
   extern __shared__ __align__(16) unsigned char smem[];
 #if !LF_SPARSE_GRID80_SBLK_REG
@@ -3535,11 +3543,15 @@ sparseFlash80K(
     const int last = SLABS - 1;
     const int st = last & 1;
     sgCpWait<0>(); __syncthreads();
+    if constexpr (warpGate) {
+      if (!warpLive || (size_t)(bRow + (uint32_t)rg) >= rowsTotal) return;
+    }
     // Overlap Gate cp.async into idle stage (st ^ 1) with final slab compute.
     const uint32_t gBase = smBase + ((st ^ 1) ? (uint32_t)STAGE : 0u) + (uint32_t)(rg * BQ * D * 2);
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
-      const int qr = kvRow0 + k * 16;
+      // The final warp barrier covers only gate sectors issued by this same warp.
+      const int qr = warpGate ? warp * 16 + (lane >> 2) + k * 8 : kvRow0 + k * 16;
       const bool ok = (q0 + qr) < n;
       sgCp16z(gBase + (uint32_t)((qr * D + kvCol0) * 2),
               base + (size_t)(ok ? (q0 + qr) : 0) * posStride + 3 * Wd + kvCol0, ok);
@@ -3547,13 +3559,24 @@ sparseFlash80K(
     sgCpCommit();
     if (warpLive) computeSlab(last, st, last == 0);
   }
-  sgCpWait<0>(); __syncthreads();
+  sgCpWait<0>();
+  if constexpr (warpGate) {
+    __syncwarp();
+  } else {
+    __syncthreads();
+  }
 
   const uint32_t rl_ep = bRow + (uint32_t)rg;
-  if (!warpLive || (size_t)rl_ep >= rowsTotal) return;
+  if constexpr (!warpGate) {
+    if (!warpLive || (size_t)rl_ep >= rowsTotal) return;
+  }
 
   const half* G = reinterpret_cast<const half*>(smem + (size_t)(SLABS & 1) * STAGE) + (size_t)rg * BQ * D;
-  uint16_t* Ys = reinterpret_cast<uint16_t*>(smem + (size_t)((SLABS - 1) & 1) * STAGE) + (size_t)(tid >> 5) * 16 * (D + 8);
+  // With warp-local synchronization, other warps can still be reading the final slab.
+  // Keep Ys in the idle stage, after all four warps' gate tiles.
+  constexpr size_t ysOffset = warpGate ? (size_t)(SLABS & 1) * STAGE + gateBytes
+                                       : (size_t)((SLABS - 1) & 1) * STAGE;
+  uint16_t* Ys = reinterpret_cast<uint16_t*>(smem + ysOffset) + (size_t)(tid >> 5) * 16 * (D + 8);
 
   const float2 f0 = __half22float2(sgAsH2(lsH0));
   const float2 f1 = __half22float2(sgAsH2(lsH1));
