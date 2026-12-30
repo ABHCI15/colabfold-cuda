@@ -1630,28 +1630,12 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (residualTma) {
 #if LF_TRANS256_HACC && (defined(LF_AF3_MAIN_TU) || defined(LF_EF2_MAIN_TU))
       if (!fp8TriHopper() && lfmath::allowApprox() && haccAllowed()) {
-        static LF_TLS std::map<const half*, half*> w1Inter;
-        static LF_TLS bool w1InterHook = false;
-        if (!w1InterHook) {
-          FORGET_HOOKS.push_back([] {
-            for (auto& kv : w1Inter) { if (kv.second) CK(cudaFreeAsync(kv.second, STREAM)); }
-            w1Inter.clear();
-          });
-          w1InterHook = true;
-        }
-        auto it = w1Inter.find(tw.w1);
-        half* w1i = (it != w1Inter.end()) ? it->second : nullptr;
-        if (!w1i && !capturingNow()) {
-          w1i = poolAllocT<half>((size_t)2 * TI * CZ);
-          tu_packTrans256W1H16(tw.w1, w1i, TI, STREAM);
-          w1Inter[tw.w1] = w1i;
-        }
-        if (w1i) {
-          CUtensorMap tm_w1i = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w1i, {(uint64_t)CZ, (uint64_t)2 * TI, 1},
-                                    {(uint64_t)CZ * 2, (uint64_t)2 * TI * CZ * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-          tu_launchTrans256Hacc(TI, tm_w1i, p.tm_w2, p.tm_o, p.x, p.gamma, p.beta, p.P, smCount(), STREAM);
-          return;
-        }
+        // tw.w1 holds two [TI, CZ] planes. TMA lays the two 64-row slices
+        // consecutively in shared memory, exactly where WGMMA expects them.
+        const CUtensorMap halves = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.w1, {(uint64_t)CZ, (uint64_t)TI, 2},
+                                        {(uint64_t)CZ * 2, (uint64_t)TI * CZ * 2}, {64, 64, 2}, CU_TENSOR_MAP_SWIZZLE_128B);
+        tu_launchTrans256Hacc(TI, halves, p.tm_w2, p.tm_o, p.x, p.gamma, p.beta, p.P, smCount(), STREAM);
+        return;
       }
 #endif
       if (TI == 512) launch(transIn90K<true, false, 512, true>);

@@ -718,9 +718,9 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
 
 #if LF_TRANS256_HACC
 // Persistent 16-bit HACC (FP16-accum) C=256 SwiGLU pairTransition for Hopper (sm_90a):
-//   - Interleaved W1 (64a|64b) in 4x16 KB K=64 ring -> m64n128k16.f16.f16.f16 (32 regs)
+//   - TMA gathers W1 (64a|64b) into a 3x32 KiB K=128 ring -> m64n128k16.f16.f16.f16 (32 regs)
 //   - Fast SFU silu(a)*b*0.25 directly into RS-WGMMA A-fragments hf[4][4] (ZERO sH SMEM round-trip!)
-//   - W2 in 3x32 KB ring -> m64n256k16.f16.f16.f16 RS-WGMMA (64 regs vs 128 regs FP32!)
+//   - W2 in a 2x32 KiB ring -> m64n256k16.f16.f16.f16 RS-WGMMA (64 regs vs 128 regs FP32!)
 //   - W2(j-1) overlapped with W1(j)[0], CL2 TMA weight multicast, L2 next-tile prefetch, TMA residual epilogue.
 struct Trans256HaccP {
   CUtensorMap tm_w1, tm_w2, tm_o;
@@ -731,16 +731,6 @@ struct Trans256HaccP {
   int num_tiles;
   float eps, inv2;
 };
-
-__global__ void transW1InterleavedH16K(const half* __restrict__ w, half* __restrict__ out, int TI) {
-  const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t tot = (size_t)2 * TI * CZ;
-  if (e >= tot) return;
-  const int r = (int)(e / CZ), k = (int)(e % CZ);
-  const int sl = r >> 7, q = r & 127;
-  const int srcR = q < 64 ? (sl * 64 + q) : (TI + sl * 64 + (q - 64));
-  out[e] = w[(size_t)srcR * CZ + k];
-}
 
 constexpr int TH_BM = 128, TH_W1_STG = 32768, TH_W1_NST = 3, TH_W2_STG = 32768, TH_W2_NST = 2;
 constexpr int TH_SMEM = TH_BM * CZ * 2 + TH_W1_NST * TH_W1_STG + TH_W2_NST * TH_W2_STG + 2 * CZ * 4 + 128;
@@ -873,12 +863,12 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90HaccK(const __grid_constant_
           uint8_t* dst = sW1 + w1s * TH_W1_STG;
           if constexpr (CL2) {
             if (rank == 0u) {
-              thTma3Mcast(dst,         &p.tm_w1, w1F + w1s, 128 * kh,      128 * j, 3u);
-              thTma3Mcast(dst + 16384, &p.tm_w1, w1F + w1s, 128 * kh + 64, 128 * j, 3u);
+              thTma3Mcast(dst,         &p.tm_w1, w1F + w1s, 128 * kh,      64 * j, 3u);
+              thTma3Mcast(dst + 16384, &p.tm_w1, w1F + w1s, 128 * kh + 64, 64 * j, 3u);
             }
           } else {
-            tma_load_3d(dst,         &p.tm_w1, w1F + w1s, 128 * kh,      128 * j, 0);
-            tma_load_3d(dst + 16384, &p.tm_w1, w1F + w1s, 128 * kh + 64, 128 * j, 0);
+            tma_load_3d(dst,         &p.tm_w1, w1F + w1s, 128 * kh,      64 * j, 0);
+            tma_load_3d(dst + 16384, &p.tm_w1, w1F + w1s, 128 * kh + 64, 64 * j, 0);
           }
           if (++w1s == TH_W1_NST) { w1s = 0; ++w1p; }
         }
@@ -1159,11 +1149,6 @@ static void launchTrans256One(const Trans256HaccP& p, int sms, cudaStream_t s) {
   lf_tu::setSmemOnce((transIn90HaccK<TIK, false>), ready, (size_t)TH_SMEM, "tri90::transIn90HaccK");
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
   transIn90HaccK<TIK, false><<<grid, NTHR, TH_SMEM, s>>>(p);
-}
-
-void tu_packTrans256W1H16(const half* w1, half* out, int TI, cudaStream_t s) {
-  const size_t tot = (size_t)2 * TI * CZ;
-  transW1InterleavedH16K<<<(unsigned)((tot + 255) / 256), 256, 0, s>>>(w1, out, TI);
 }
 
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,

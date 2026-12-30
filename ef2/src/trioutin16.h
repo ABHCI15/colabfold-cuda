@@ -26,7 +26,6 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          int L, int Lp, int sms, cudaStream_t s);
 #endif
 #if LF_TRANS256_HACC
-void tu_packTrans256W1H16(const half* w1, half* out, int TI, cudaStream_t s);
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,
                            const CUtensorMap& tm_o, const void* x, const float* gamma,
                            const float* beta, long long P, int sms, cudaStream_t s);
