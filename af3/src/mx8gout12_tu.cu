@@ -887,20 +887,23 @@ static bool prepKernel() {
 
 bool ready() {
   cudaFuncAttributes p{};
-  if (cudaFuncGetAttributes(&p, mx8go12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+  if (cudaFuncGetAttributes(&p, mx8go12ProbeK) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) return false;
   if (!resolveTmaEncoder()) return false;
 #if LF_GOUT_IF2_SM12
   auto prepExt = [](auto k) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.binaryVersion < 120 || a.maxThreadsPerBlock < NW * 32) {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
+    if (a.binaryVersion < 120 || a.maxThreadsPerBlock < NW * 32) return false;
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemBytes(512)) != cudaSuccess) {
-      (void)cudaGetLastError(); return false;
+      (void)cudaGetLastError();
+      return false;
     }
     return true;
   };
@@ -962,7 +965,9 @@ bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
                           unsigned* ovf, const float* lnScale, const float* lnOffset,
                           const void* wbT, void* preBias, int biasStride, bool biasSwap, float biasScale,
                           uint8_t* preX8, uint16_t* preSfX8, cudaStream_t stream,
-                          uint32_t* preSfX4, float* preInvAX, const uint8_t* sfG8) {
+                          uint32_t* preSfX4, float* preInvAX, const uint8_t* sfG8,
+                          cudaError_t* launchErr) {
+  if (launchErr) *launchErr = cudaSuccess;
   if (!tmW || !sfW || !g16 || !pairDst || n <= 0 || nPad < n || rChunk <= 0 || allocPad <= 0 ||
       biasStride < n || ((preSfX4 != nullptr) != (preInvAX != nullptr)) ||
       !lnScale || !lnOffset || !wbT || !preBias || !preX8 || !preSfX8) return false;
@@ -973,7 +978,12 @@ bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
       n, nPad, rChunk, allocPad, makeGoFd((uint32_t)n), makeGoFd((uint32_t)rChunk), ovf,
       lnScale, lnOffset, reinterpret_cast<const half*>(wbT), reinterpret_cast<half*>(preBias),
       biasStride, biasSwap, biasScale, preX8, preSfX8, preSfX4, preInvAX, sfG8);
-  return cudaGetLastError() == cudaSuccess;
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    if (launchErr) *launchErr = err;
+    return false;
+  }
+  return true;
 }
 #endif
 

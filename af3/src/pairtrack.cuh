@@ -7854,6 +7854,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       if (PAIR16 && C == 512 && heads == 8 && D == 64 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
           mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
           ccOf() == 120 && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) &&
+          n > 0 && n <= 4096 && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM) &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !hasW(colPre + ".outputProjectionBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
         const int nPadC = (n + 31) & ~31;
@@ -7883,6 +7884,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     stage("grid.row");
 #else
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg); stage("grid.row");
+#endif
+#if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
+    if (!mx8go12::ROW_COL_IN.done) mx8go12::ROW_COL_IN = {};
 #endif
     if (tin90::LNH.deferMode >= 3) tin90::lnhFlushDeferred();
 #if LF_TOUTW90_GIN8

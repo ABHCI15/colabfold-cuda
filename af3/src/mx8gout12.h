@@ -65,7 +65,7 @@ bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
                           const void* wbT, void* preBias, int biasStride, bool biasSwap, float biasScale,
                           uint8_t* preX8, uint16_t* preSfX8, cudaStream_t stream,
                           uint32_t* preSfX4 = nullptr, float* preInvAX = nullptr,
-                          const uint8_t* sfG8 = nullptr);
+                          const uint8_t* sfG8 = nullptr, cudaError_t* launchErr = nullptr);
 #else
 bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
                   const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream);
