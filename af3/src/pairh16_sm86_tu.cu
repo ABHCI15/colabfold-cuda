@@ -1573,7 +1573,8 @@ static bool checkKern(K kern) {
 }  // namespace
 
 bool ready(int cc, bool capturing) {
-  if (cc != 86 && cc != 87 && cc != 89) return false;
+  // Strictly sm_86/sm_87 (2x HMMA.16816.F16 rate); professional sm_89 (RTX 6000 Ada / L40S) has 1:1 F16:F32 rate.
+  if (cc != 86 && cc != 87) return false;
   initDevStates();
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess) {
