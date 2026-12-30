@@ -15,6 +15,14 @@
 #include "sorted.cuh"
 #include "allpairs.cuh"
 constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
+#if LF_OMM_SPREAD_CG1
+constexpr bool SPREAD_TILE_CG1 = (SPREAD_CG == 1);
+#define LF_OMM_SPREAD_TILE(P) spreadTile<(P), SPREAD_TILE_CG1>
+#define LF_OMM_SPREAD_ROLL(P) spreadRoll<(P), SPREAD_TILE_CG1>
+#else
+#define LF_OMM_SPREAD_TILE(P) spreadTile<(P)>
+#define LF_OMM_SPREAD_ROLL(P) spreadRoll<(P)>
+#endif
 #include <cub/cub.cuh>
 #include <cufft.h>
 #include <vector>
@@ -683,7 +691,7 @@ struct Nonbonded {
         // points: the spread without tiles, spreadDirect)
         int dev = 0, optin = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         size_t room = (size_t)optin;
-        for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
+        for (const void* k : {(const void*)LF_OMM_SPREAD_TILE(5), (const void*)LF_OMM_SPREAD_TILE(6)}) {
             cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k));
             room = std::min(room, (size_t)optin > fa.sharedSizeBytes ? (size_t)optin - fa.sharedSizeBytes : (size_t)0);
         }
@@ -691,7 +699,7 @@ struct Nonbonded {
         // (the kernels' limit is the process's, shared by every instance on the device: raised to the largest tile set,
         // never lowered under another instance's - a smaller box after a bigger one would fail the bigger one's launch)
         static size_t tileMax[64] = {}; size_t& tm = tileMax[dev & 63];
-        if (!tileless) { tm = std::max(tm, tileBytes); for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
+        if (!tileless) { tm = std::max(tm, tileBytes); for (const void* k : {(const void*)LF_OMM_SPREAD_TILE(5), (const void*)LF_OMM_SPREAD_TILE(6)}) {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tm));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         } }
@@ -700,20 +708,20 @@ struct Nonbonded {
         rollBands = 0; rollHn = 0; rollRS = 0; rollBytes = 0;
         if (p.meshBands != 0 && nm[2] >= p.P) {
             size_t rollRoom = (size_t)optin;
-            for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
+            for (const void* k : {(const void*)LF_OMM_SPREAD_ROLL(5), (const void*)LF_OMM_SPREAD_ROLL(6)}) {
                 cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k));
                 rollRoom = std::min(rollRoom, (size_t)optin > fa.sharedSizeBytes ? (size_t)optin - fa.sharedSizeBytes : (size_t)0);
             }
             static size_t rollMax[64] = {};
             size_t& rm = rollMax[dev & 63];
             int legOcc = 0;
-            const void* lk = (p.P == 5) ? (const void*)spreadTile<5> : (const void*)spreadTile<6>;
+            const void* lk = (p.P == 5) ? (const void*)LF_OMM_SPREAD_TILE(5) : (const void*)LF_OMM_SPREAD_TILE(6);
             if (!origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&legOcc, lk, 256, tileBytes));
             int pick = 0;
             if (p.meshBands > 0) {
                 pick = std::max(2, std::min(p.meshBands, 32));
             } else if (origTileless || legOcc <= 1) {
-                const void* rk = (p.P == 5) ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>;
+                const void* rk = (p.P == 5) ? (const void*)LF_OMM_SPREAD_ROLL(5) : (const void*)LF_OMM_SPREAD_ROLL(6);
                 for (int nb = 2; nb <= 16; nb++) {
                     int Hn = (nm[2] + nb - 1) / nb, RS = Hn | 1;
                     size_t rb = (size_t)tileW * tileW * RS * 4;
@@ -1043,7 +1051,7 @@ struct Nonbonded {
 #if LF_OMM_MESH_C32
     static void ensureRollAttr(size_t need, size_t& rm) {
         if (need <= rm) return;
-        for (const void* k : {(const void*)spreadRoll<5>, (const void*)spreadRoll<6>}) {
+        for (const void* k : {(const void*)LF_OMM_SPREAD_ROLL(5), (const void*)LF_OMM_SPREAD_ROLL(6)}) {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)need));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         }
@@ -1065,18 +1073,18 @@ struct Nonbonded {
 #if LF_OMM_MESH_C32
         if (rollBands >= 2) {
             if (prm.P == 5) {
-                spreadRoll<5><<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+                LF_OMM_SPREAD_ROLL(5)<<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                 spreadSpill<5><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill);
             } else {
-                spreadRoll<6><<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+                LF_OMM_SPREAD_ROLL(6)<<<ngc, 256, rollBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, rollBands, rollHn, rollRS, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                 spreadSpill<6><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill);
             }
             return;
         }
 #endif
-        if (prm.P == 5) { spreadTile<5><<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+        if (prm.P == 5) { LF_OMM_SPREAD_TILE(5)<<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                           spreadSpill<5><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
-        else { spreadTile<6><<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
+        else { LF_OMM_SPREAD_TILE(6)<<<ngc, 256, tileBytes, ms>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                spreadSpill<6><<<1, 256, 0, ms>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
     }
     // double precision's evaluation: forces() with the double kernels (the same streams, the same joins)
