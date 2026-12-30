@@ -1187,6 +1187,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       M.has("asym_id") && M.len("asym_id") == (size_t)L &&
       seerAf216;
   const bool seerAf216Job = seerAf216Want && fl90::prepareSeer16(L);
+  // Match AF3's exclusive pass limit. A negative count keeps only the last
+  // pass dense. A positive count may switch to dense earlier (KITE, #1673).
+  const int sparseEnd = LF_FL_SP_PASSES < 0 ? passes - 1 : std::min(LF_FL_SP_PASSES, passes - 1);
   struct Af2Seer16Guard {
     bool active;
     cudaGraphExec_t& graph;
@@ -1221,7 +1224,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
 #if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
-    const bool wantSp16 = seerAf216Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (pass < passes - 1);
+    const bool wantSp16 = seerAf216Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && pass < sparseEnd;
     if (graph && fl90::SPARSE_PASS != wantSp16) {
       CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
     }
@@ -1249,7 +1252,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
 #if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
-      const int graphEnd = (seerAf216Job && wantSp16) ? (passes - 1) : std::max(passes, 2);
+      const int graphEnd = wantSp16 ? sparseEnd : std::max(passes, 2);
       if (graphs && !tight && pass == capturePass && pass + 1 < graphEnd && !graph) capture();   // (while the GPU runs it)
 #else
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
