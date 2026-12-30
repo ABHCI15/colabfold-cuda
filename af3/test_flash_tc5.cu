@@ -7,6 +7,15 @@
 #include "src/flash.cuh"
 #include "bench_timing.h"
 
+static bool finitePreflight(const char* baseline, const std::vector<half>& output, size_t tcNonfinite) {
+  size_t nonfinite = 0;
+  for (half value : output) nonfinite += !std::isfinite(__half2float(value));
+  if (nonfinite == 0 && tcNonfinite == 0) return true;
+  std::fprintf(stderr, "non-finite preflight outputs: %s %zu, tcgen05 %zu (of %zu each)\n",
+               baseline, nonfinite, tcNonfinite, output.size());
+  return false;
+}
+
 __global__ void kv8K(const half* qkvg, uint8_t* kv8, size_t prs, int W) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= prs * 2 * W) return;
@@ -64,6 +73,7 @@ static int mainH(int argc, char** argv) {
   size_t nonfin = 0; for (auto& v : b) nonfin += !std::isfinite(__half2float(v));
   printf("H n %d rows %zu: relRMS from the f32 reference: flashGridHalf %.3e, tcgen05 %.3e; between them %.3e; non-finite %zu\n",
          n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), nonfin);
+  if (!finitePreflight("flashGridHalf", a, nonfin)) return 1;
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
@@ -145,6 +155,7 @@ int main(int argc, char** argv) {
          n, rows, skew, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), bad);
   size_t nonfin = 0; for (auto& v : b) nonfin += !std::isfinite(__half2float(v));
   printf("  tcgen05 non-finite outputs over all: %zu of %zu\n", nonfin, b.size());
+  if (!finitePreflight("flash8", a, nonfin)) return 1;
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
