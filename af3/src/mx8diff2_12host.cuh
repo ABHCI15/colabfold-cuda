@@ -86,6 +86,9 @@ inline bool approxMode() {
   // Preserve the existing Lt route for held groups. On overflow, stay on the
   // unquantized retry. Otherwise check the MX budget before dropping Lt or BF16.
   return !diffStep16() && APPROX_READY && !fl90::PV_HACC_HOLD &&
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+         !nv4df12::mode() &&
+#endif
          (fl90::PV_HACC_OFF || lever("diff.mx8df2", 256ull << 20));
 }
 #endif

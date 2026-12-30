@@ -1105,6 +1105,15 @@ static int foldMain(int argc, char** argv) {
     mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
 #endif
 #endif
+#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+    nv4df12::MODEL_ON = (m == "openbind0" || m == "rosettafold3" || m == "boltz2" ||
+                         m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
+                        m != "chai1" && m != "helixfold3";
+    nv4df12::FORKS = m == "rosettafold3";
+    nv4df12::READY_CACHED = nv4df12::warm();
+    if (LF_DIFF_LOW16_LEVEL < 0 && nv4df12::READY_CACHED && mg::WORLD == 1 && framesDir.empty() && !embeddingsOnly)
+      DIFF_LOW16_MODEL = (m == "mol1") ? 0.1f : diffLow16ModelLevel(m);
+#endif
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
