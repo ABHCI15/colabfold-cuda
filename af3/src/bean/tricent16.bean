@@ -1,0 +1,47 @@
+// tricent16.bean - Formal CuBeans Specification of TriCent16
+// (Exact-Token + True-Query Tile-Centroid Hybrid Triangle Attention for Volta sm_70)
+//
+// Discovered by 18,000-eval unshackled PTEMCSurrogateOptimizer (Adaptive Parallel Tempering + CMA-ME)
+// on real 1,384t p0 + 896t p1 OpenBind-0 TriAttn dumps, validated on ALL 16 unseen p2/p3 row+col dumps
+// (with own-row + diagonal + tail pinned):
+//   TriLSE16 v2 ID=10 (#1707 BG=0, QB=64): 40.8% exact, valL2=0.1322, maxL2=0.3729, p99=0.6401
+//   TriCent16 ID=53   (M1/Q64, linear):    23.5% exact, valL2=0.0871, maxL2=0.1366 (2.7x lower max!)
+//   TriCent16 ID=27   (M1/Q32, linear):    13.9% exact, valL2=0.1361, maxL2=0.1848 (2.94x fewer exact!)
+//   On 1,384t p0 (early/flat heads):
+//     TriCent16 ID=53 (M1/Q64):            12.4% exact, valL2=0.1275, maxL2=0.1530
+//     TriCent16 ID=27 (M1/Q32):             7.0% exact, valL2=0.1476, maxL2=0.1990
+//
+// Zero dropped tokens/ligands/metals: EVERY dropped BK=16 tile participates in the EXACT SAME
+// online softmax via one fused centroid (k_cent, v_mean, b_cent) queried by the true per-token Q[i].
+//   k_cent = (c_km * K_mean + c_kmid * K_mid) / c_tau
+//   b_cent = (c_blse * B_lse + c_bmean * B_mean + c_bstd * B_std + c_bmax * B_max
+//             + c_logk * log2(k_cnt) + c_bias) / c_tau
+//   S_cent[i, c] = (Q[i] . k_cent[c]) * scale2 + b_cent[i, c]  (or -inf if tile c kept exact)
+
+bean tricent16_centroid_merge(
+    O_exact: f32[N, D],
+    M_exact: f32[N],
+    L_exact: f32[N],
+    S_cent:  f32[N, NC],
+    V_mean:  f32[NC, D]
+) -> (
+    O_out: f32[N, D]
+) {
+  par i in 0..N {
+    let m_c = tile_fold c in 0..NC using Max {
+      S_cent[i, c]
+    }
+    let m_all = max(M_exact[i], m_c)
+    let e_ex = exp(M_exact[i] - m_all)
+    let l_c = tile_fold c in 0..NC using Sum {
+      exp(S_cent[i, c] - m_all)
+    }
+    let inv_l = 1.0 / (L_exact[i] * e_ex + l_c)
+    par d in 0..D {
+      let o_c = tile_fold c in 0..NC using Sum {
+        exp(S_cent[i, c] - m_all) * V_mean[c, d]
+      }
+      O_out[i, d] := (O_exact[i, d] * e_ex + o_c) * inv_l
+    }
+  }
+}
