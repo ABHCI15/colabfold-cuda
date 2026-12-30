@@ -7,6 +7,7 @@
 // i0, J, j0 and size, triIn256K's meaning; no transposed or strided rectangle).
 #pragma once
 #include "i8mma.cuh"
+#include <type_traits>
 
 namespace tri8 {
 constexpr int MT = 2, NC = 16, CH = NC / 2;
@@ -32,7 +33,9 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
          half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C) {
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
-  static_assert(CH * R / 8 == NTH, "a 16-byte piece of a and b a thread");
+  static_assert(CH * R / 8 == NTH, "eight elements of each plane per thread");
+  using Piece = std::conditional_t<sizeof(TA) == 1, uint2, uint4>;
+  static_assert(sizeof(Piece) == 8 * sizeof(TA));
   static_assert(C % 32 == 0 && Sz<C>::TILE % 16 == 0 && Sz<C>::TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces a thread");
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem;
@@ -43,6 +46,9 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
   auto pairOf = [&](unsigned q) -> size_t {
     if (q >= pp) return SIZE_MAX;
     unsigned iq = q / Jr, i = rm.i0 + iq, j = rm.j0 + (q - iq * Jr);
+    if constexpr (sizeof(TA) == 1) {
+      if (rm.T) { unsigned x = i; i = j; j = x; }
+    }
     return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
   };
   constexpr int abSteps = ONE ? C / NC : C / CH;
@@ -164,7 +170,14 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         for (int i = 0; i < 2; ++i) {
           int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
           unsigned qa = row0 + (warp * MT + mt) * 16 + r;
-          if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+          if (qa < pp) {
+            size_t gateRow = qa;
+            // FP8 incoming A/B are transposed. The half gate stays in pair order.
+            if constexpr (sizeof(TA) == 1) {
+              if (rm.T) gateRow = (size_t)(qa % Jr) * (pp / Jr) + qa / Jr;
+            }
+            *reinterpret_cast<uint4*>(t2 + gateRow * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+          }
         }
         __syncwarp();
       }
@@ -189,11 +202,11 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
         if (row < cs) {
           size_t at = (size_t)(j * CH + ch) * cs + row;
           if constexpr (ONE) {
-            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-            *reinterpret_cast<uint4*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            *reinterpret_cast<Piece*>(one + (size_t)(j * NC + ch) * cs + row) = *reinterpret_cast<const Piece*>(Ta + ch * LDT + r8);
+            *reinterpret_cast<Piece*>(one + (size_t)(j * NC + CH + ch) * cs + row) = *reinterpret_cast<const Piece*>(Tb + ch * LDT + r8);
           } else {
-            if (a) *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch * LDT + r8);
-            if (b) *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch * LDT + r8);
+            if (a) *reinterpret_cast<Piece*>(a + at) = *reinterpret_cast<const Piece*>(Ta + ch * LDT + r8);
+            if (b) *reinterpret_cast<Piece*>(b + at) = *reinterpret_cast<const Piece*>(Tb + ch * LDT + r8);
           }
         }
       }

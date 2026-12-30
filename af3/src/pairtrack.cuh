@@ -2024,6 +2024,25 @@ inline size_t triPlaneElements(size_t plane, int C, int K) {
 #endif
   return plane * C;
 }
+// Ada INT8 experiments (#1360, #1365). Keep the same choice in the
+// eager sizing pass and the graph. Both use i8Packed on cache hits.
+#ifndef LF_TRI8_WIDE_SM89
+#define LF_TRI8_WIDE_SM89 0
+#endif
+#ifndef LF_TRIWA_OUT_ONLY_SM89
+#define LF_TRIWA_OUT_ONLY_SM89 0
+#endif
+#ifndef LF_TI8F_SM89
+#define LF_TI8F_SM89 0
+#endif
+#if (LF_TRI8_WIDE_SM89 || LF_TI8F_SM89) && defined(LF_AF3_MAIN_TU)
+inline bool adaInt8Eligible(const std::string& pre) {
+  return ccOf() == 89 && proc().fp8Asked && fp8Tensor() && lfmath::allowApprox() && !INT8_HELD &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !SCRATCH_NS &&
+         pre.compare(0, 11, "confidence.") != 0 && pre.compare(0, 14, "ddeConfidence.") != 0 &&
+         pre.compare(0, 9, "affinity.") != 0;
+}
+#endif
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
 namespace trimul_chroute_q4 {
 inline LF_TLS bool modelOn = false;
@@ -2457,7 +2476,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inMx12 = false;
 #endif
-#if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
+#if LF_TRI_WIDE_ADA && !LF_TRIWA_OUT_ONLY_SM89 && defined(LF_AF3_MAIN_TU)
           const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
             triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                          Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
@@ -2486,12 +2505,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  toutw90::FUSE_TIN8.a8 == (uint8_t*)a8 && toutw90::FUSE_TIN8.b8 == (uint8_t*)b8 &&
                                  toutw90::FUSE_TIN8.t2 == t2;
           if (!outgoing) toutw90::FUSE_TIN8 = {};
-          if (!skipTinW8 && !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                 pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
 #else
-          if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                 pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
+          constexpr bool skipTinW8 = false;
 #endif
+          bool needInput = !skipTinW8 && !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda;
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 256 || CC == 320 || CC == 448) {
+            if (needInput && C == CC && PAIR16 && t2 && !outG8 && !rm.J && adaInt8Eligible(pre) &&
+                (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
+              const auto* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) {
+                const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+                tri8::pack<CC>(wt, d);
+              }, true);
+              if (wq) {
+                tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                       wq, a8, b8, t2, n, np8, cs8, rm, nullptr, K);
+                needInput = false;
+              }
+            }
+          }
+#endif
+          if (needInput && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                             pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             RectMap rmIn = rm; if (K < C) rmIn.ab1 = K / 8;
             wideWarps<CC>(C, [&](auto warps) {
@@ -3101,14 +3136,24 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     }
     return;
   }
-  // (256 channels on an A100, a bf16 pair: the whole transition in one kernel on the INT8 tensor cores - transi8.cuh's ti8f, ESMFold2's)
+  // One INT8 kernel for the whole 256-channel transition (ti8f).
   if constexpr (std::is_same_v<T, half>)
-    if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 && int8Asked() && smHolds(3, ti8f::smem()) &&
+    if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
-      const unsigned char* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I),
-                                         [&](unsigned char* d) { ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I); });
-      ti8f::run<P16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));   // (Chai-1's parallel update: into another pair)
-      return;
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+      const bool ada = adaInt8Eligible(pre) && smHolds(2, ti8f::smem());
+#else
+      constexpr bool ada = false;
+#endif
+      if (ada || (int8Asked() && smHolds(3, ti8f::smem()))) {
+        const auto* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I), [&](unsigned char* d) {
+          ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I);
+        }, ada);
+        if (wq) {
+          ti8f::run<P16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));
+          return;
+        }
+      }
     }
   // (512 channels on an A100, a bf16 pair - IntelliFold-2: the widening on the INT8 tensor cores, ti8w, 1.4x transitionUpK<512>'s;
   // then the second GEMM into the pair as below)
