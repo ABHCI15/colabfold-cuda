@@ -6,24 +6,34 @@
 namespace chai_dt90 {
 
 inline bool sharedWeightsOk(const std::string& Tn1, const std::string& Tn2) {
-  static LF_TLS std::map<std::pair<std::string, std::string>, bool> cache;
+  static LF_TLS std::map<std::tuple<int, std::string, std::string>, bool> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { cache.clear(); });
     hooked = true;
   }
-  const auto key = std::make_pair(Tn1, Tn2);
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  const auto key = std::make_tuple(dev, Tn1, Tn2);
   const auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   if (capturingNow()) return false;
-  const bool ok = verifySharedDeviceWeights(
+  // The eager probe can borrow a scratch word until its D2H copy completes.
+  auto* diff = scratch<uint32_t>("chai.dt90.diff." + std::to_string(dev), 1, false);
+  if (!diff) return false;
+  verifySharedDeviceWeights(
       TRI90_F(Tn1 + "leftNormInputScale"),  TRI90_F(Tn2 + "leftNormInputScale"),
       TRI90_F(Tn1 + "leftNormInputOffset"), TRI90_F(Tn2 + "leftNormInputOffset"),
       TRI90_F(Tn1 + "centerNormScale"),     TRI90_F(Tn2 + "centerNormScale"),
       TRI90_F(Tn1 + "centerNormOffset"),    TRI90_F(Tn2 + "centerNormOffset"),
       TRI90_FH(Tn1 + "gatingLinear"),       TRI90_FH(Tn2 + "gatingLinear"),
       TRI90_FH(Tn1 + "outputProjection"),   TRI90_FH(Tn2 + "outputProjection"),
-      STREAM);
+      diff, STREAM);
+  CK(cudaGetLastError());
+  uint32_t hDiff = 1u;
+  CK(cudaMemcpyAsync(&hDiff, diff, sizeof(hDiff), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  const bool ok = hDiff == 0u;
   cache[key] = ok;
   return ok;
 }

@@ -371,31 +371,18 @@ __global__ void verifySharedWeightsK(const uint32_t* __restrict__ gi1, const uin
   for (int i = tid; i < CZ * CZ; i += 256) {
     diff |= (uint32_t)(wg1[i] ^ wg2[i]) | (uint32_t)(wo1[i] ^ wo2[i]);
   }
-  if (__any_sync(0xffffffffu, diff != 0u)) {
-    if ((tid & 31) == 0) atomicOr(dDiff, 1u);
-  }
+  // All 256 threads participate. One CTA owns the flag and always overwrites it.
+  const int anyDiff = __syncthreads_or(diff != 0u);
+  if (tid == 0) *dDiff = (uint32_t)anyDiff;
 }
 
-bool verifySharedDeviceWeights(const float* gi1, const float* gi2,
+void verifySharedDeviceWeights(const float* gi1, const float* gi2,
                                const float* bi1, const float* bi2,
                                const float* go1, const float* go2,
                                const float* bo1, const float* bo2,
                                const half* wg1, const half* wg2,
                                const half* wo1, const half* wo2,
-                               cudaStream_t s) {
-  static thread_local uint32_t* dDiff = nullptr;
-  if (!dDiff) {
-    cudaError_t e = cudaMalloc(&dDiff, sizeof(uint32_t));
-    if (e != cudaSuccess) {
-      fprintf(stderr, "chai_dt90: cudaMalloc dDiff failed: %s\n", cudaGetErrorString(e));
-      exit(1);
-    }
-  }
-  cudaError_t e = cudaMemsetAsync(dDiff, 0, sizeof(uint32_t), s);
-  if (e != cudaSuccess) {
-    fprintf(stderr, "chai_dt90: cudaMemsetAsync failed: %s\n", cudaGetErrorString(e));
-    exit(1);
-  }
+                               uint32_t* dDiff, cudaStream_t s) {
   verifySharedWeightsK<<<1, 256, 0, s>>>(
       reinterpret_cast<const uint32_t*>(gi1), reinterpret_cast<const uint32_t*>(gi2),
       reinterpret_cast<const uint32_t*>(bi1), reinterpret_cast<const uint32_t*>(bi2),
@@ -404,14 +391,6 @@ bool verifySharedDeviceWeights(const float* gi1, const float* gi2,
       reinterpret_cast<const uint16_t*>(wg1), reinterpret_cast<const uint16_t*>(wg2),
       reinterpret_cast<const uint16_t*>(wo1), reinterpret_cast<const uint16_t*>(wo2),
       dDiff);
-  uint32_t hDiff = 1u;
-  e = cudaMemcpyAsync(&hDiff, dDiff, sizeof(uint32_t), cudaMemcpyDeviceToHost, s);
-  if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-  if (e != cudaSuccess) {
-    fprintf(stderr, "chai_dt90: verifySharedDeviceWeights sync failed: %s\n", cudaGetErrorString(e));
-    exit(1);
-  }
-  return hDiff == 0u;
 }
 
 static inline CUtensorMap makeMap3p(CUtensorMapDataType t, const void* ptr,
