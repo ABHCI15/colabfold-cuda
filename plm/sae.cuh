@@ -461,12 +461,16 @@ inline bool uploadTower(int layer) {
 }
 
 #if LF_PLM_ESMC_SLAB_DIRECT
+#ifndef LF_PLM_DIRECT_STAGE_MB
+#define LF_PLM_DIRECT_STAGE_MB 128
+#endif
 // Single-copy direct streaming loader for int8-resident ESM-C towers on FP8 cards.
 // Streams each matrix via bounded double-buffered device staging straight into TOWER_W8_ARENA,
 // avoiding the full s.resident allocation (~50% lower peak weight VRAM on ESM-C 6B).
-inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn) {
+// Non-fatal on OOM/validation failures: rolls back all partial allocations and resets TOWER_FP8 = -1.
+inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn, size_t stageMb = LF_PLM_DIRECT_STAGE_MB) {
 #if !PLM_ESMC_OPT
-  (void)layer; (void)layers; (void)C; (void)ffn;
+  (void)layer; (void)layers; (void)C; (void)ffn; (void)stageMb;
   return false;
 #else
   if (layer <= 0 || M.segs.size() != 1) return false;
@@ -476,12 +480,9 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn) {
     return false;
   if (!towerFp8Possible() || !towerResident("blocks/0/qkv/weights") || (C & 15) != 0 || (ffn & 15) != 0)
     return false;
-  if (!towerFp8Decide(layers, C, ffn, layer, s.residentBytes))
-    return false;
 
   static const char* kMats[4] = {"qkv", "attn_out", "fc1", "fc2"};
   struct MatJob {
-    int layer, mIdx;
     std::string key;
     Segment::Res r;
     int in, out, g;
@@ -490,92 +491,133 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn) {
   std::vector<MatJob> mats;
   mats.reserve((size_t)layer * 4);
   size_t maxMatBytes = 0;
+  size_t arenaBytes = 0;
   for (int l = 0; l < layer; ++l) {
     std::string block = "blocks/" + std::to_string(l) + "/";
     for (int mIdx = 0; mIdx < 4; ++mIdx) {
       std::string wName = block + kMats[mIdx] + "/weights";
       std::string tk = towerKey(wName);
-      if (!M.has(tk)) { TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false; }
+      if (!M.has(tk)) return false;
       const auto& e = M.at(tk);
-      if (e.kind != 'q') { TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false; }
+      if (e.kind != 'q') return false;
       const auto& r = s.residentRecs[e.rec];
       if (r.b.kind != 6 || r.b.rowBlocks <= 0 || r.b.rows == 0 || r.b.block <= 0 ||
-          r.b.elements != r.b.rows * (size_t)r.b.block) {
-        TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false;
-      }
+          r.b.elements != r.b.rows * (size_t)r.b.block)
+        return false;
       const size_t sb = residentScaleBytes(r.b);
       const size_t scaleOff = (r.b.elements + 255u) & ~size_t(255u);
       const size_t tot = scaleOff + sb;
       if (tot > maxMatBytes) maxMatBytes = tot;
+      arenaBytes += towerAlign256((size_t)r.b.rows * (size_t)r.b.block) +
+                    towerAlign256((size_t)r.b.block * sizeof(float));
       const int g = (int)((r.b.rows + r.b.rowBlocks - 1) / r.b.rowBlocks);
-      mats.push_back({l, mIdx, wName, r, (int)r.b.rows, r.b.block, g, scaleOff, tot});
+      mats.push_back({wName, r, (int)r.b.rows, r.b.block, g, scaleOff, tot});
     }
   }
 
   std::vector<BDecode> table;
   size_t bytes = 0;
   for (const auto& b : s.recs) {
-    if (b.first || (b.kind != 0 && b.kind != 1 && b.kind != 6 && b.kind != 7)) {
-      TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false;
-    }
+    if (b.first || (b.kind != 0 && b.kind != 1 && b.kind != 6 && b.kind != 7)) return false;
     size_t n = b.elements * (b.kind == 0 ? 4 : b.kind == 6 ? 1 : 2);
     table.push_back({bytes, b.dst, b.elements, bytes + n, 0, b.rows, b.kind, b.block, b.rowBlocks});
     bytes += n + (b.kind == 6 ? residentScaleBytes(b) : 0);
   }
+
+  const size_t clampedMb = std::max<size_t>(32, std::min<size_t>(512, stageMb));
+  size_t actualStageCap = std::max(maxMatBytes, clampedMb << 20);
+  // Reserve for s.device + one staging buffer (NOT s.residentBytes, which direct load avoids).
+  if (!towerFp8Decide(layers, C, ffn, layer, s.deviceBytes + maxMatBytes)) {
+    TOWER_FP8 = -1;
+    TOWER_W8_ARENA_HINT = 0;
+    return false;
+  }
+
+  struct DirectGuard {
+    Segment& seg;
+    std::map<std::string, TowerW8>& cache;
+    unsigned char* stageHost = nullptr;
+    unsigned char* stageDev[2] = {nullptr, nullptr};
+    unsigned char* raw = nullptr;
+    BDecode* dt = nullptr;
+    cudaEvent_t ready[2] = {nullptr, nullptr};
+    bool ownsDevice = false;
+    bool ownsArena = false;
+    bool committed = false;
+    ~DirectGuard() {
+      if (raw || dt || stageDev[0] || stageDev[1]) cudaStreamSynchronize(STREAM);
+      if (raw) { lfFree(raw); raw = nullptr; }
+      if (dt) { lfFree(dt); dt = nullptr; }
+      for (int b = 0; b < 2; ++b) {
+        if (ready[b]) { cudaEventDestroy(ready[b]); ready[b] = nullptr; }
+        if (stageDev[b]) { lfFree(stageDev[b]); stageDev[b] = nullptr; }
+      }
+      if (stageHost) { lfFreeHost(stageHost); stageHost = nullptr; }
+      if (!committed) {
+        if (ownsDevice && seg.device) { lfFree(seg.device); seg.device = nullptr; }
+        if (ownsArena) {
+          dropTowerCopies(cache, true);
+        }
+        towerW8DirectOnly() = false;
+        TOWER_FP8 = -1;
+        TOWER_W8_ARENA_HINT = 0;
+        cudaGetLastError();
+      }
+    }
+  } g{s, towerW8Cache()};
+
+  // Allocate exact TOWER_W8_ARENA first so staging buffers never starve the persistent FP8 copy.
+  if (TOWER_W8_ARENA || !TOWER_W8_MEM.empty()) return false;
+  if (devMalloc(&TOWER_W8_ARENA, arenaBytes) != cudaSuccess) return false;
+  TOWER_W8_MEM.push_back(TOWER_W8_ARENA);
+  TOWER_W8_BYTES += arenaBytes;
+  TOWER_W8_ARENA_CAP = arenaBytes;
+  TOWER_W8_ARENA_USED = 0;
+  g.ownsArena = true;
+
+  if (devMalloc(&s.device, s.deviceBytes) != cudaSuccess) return false;
+  g.ownsDevice = true;
+
   const size_t piece = 4 << 20;
   const int readers = std::clamp((int)std::thread::hardware_concurrency(), 1, 8);
-  unsigned char* stageHost = nullptr;
-  if (lfMallocHost(&stageHost, readers * piece) != cudaSuccess) {
-    cudaGetLastError(); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false;
-  }
-  const size_t stageMbCfg = [] {
-    const char* v = getenv("LF_PLM_DIRECT_STAGE_MB");
-    int mb = v ? atoi(v) : 128;
-    return (size_t)std::max(32, std::min(512, mb)) << 20;
-  }();
-  size_t actualStageCap = std::max(maxMatBytes, stageMbCfg);
-  unsigned char* stageDev[2] = {nullptr, nullptr};
-  int nBuf = 0;
-  if (devMalloc(&stageDev[0], actualStageCap) != cudaSuccess) {
-    cudaGetLastError();
-    actualStageCap = maxMatBytes;
-    if (devMalloc(&stageDev[0], actualStageCap) != cudaSuccess) {
-      cudaGetLastError(); CK(lfFreeHost(stageHost)); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0; return false;
-    }
-  }
-  nBuf = 1;
-  if (devMalloc(&stageDev[1], actualStageCap) == cudaSuccess) nBuf = 2;
-  else cudaGetLastError();
+  if (lfMallocHost(&g.stageHost, readers * piece) != cudaSuccess) return false;
 
-  CK(devMalloc(&s.device, s.deviceBytes));
-  unsigned char* raw = nullptr;
-  CK(devMalloc(&raw, bytes));
+  if (devMalloc(&g.raw, bytes) != cudaSuccess) return false;
   std::vector<Read> smallJobs;
+  smallJobs.reserve(s.recs.size() * 2);
   for (size_t i = 0; i < s.recs.size(); ++i) {
     const auto& b = s.recs[i];
     const auto& d = table[i];
-    smallJobs.push_back({b.file, b.byteOffset, d.scale - d.src, raw + d.src});
-    if (b.kind == 6) smallJobs.push_back({b.file, b.scaleOffset, residentScaleBytes(b), raw + d.scale});
+    smallJobs.push_back({b.file, b.byteOffset, d.scale - d.src, g.raw + d.src});
+    if (b.kind == 6) smallJobs.push_back({b.file, b.scaleOffset, residentScaleBytes(b), g.raw + d.scale});
   }
-  copyRanges(s, smallJobs, stageHost, readers, piece);
-  BDecode* dt = nullptr;
-  CK(devMalloc(&dt, table.size() * sizeof(BDecode)));
-  CK(cudaMemcpy(dt, table.data(), table.size() * sizeof(BDecode), cudaMemcpyHostToDevice));
-  bundleDecodeK<<<dim3(16, (unsigned)table.size()), 256, 0, STREAM>>>(raw, dt, s.device);
-  CK(lfFree(dt));
-  CK(lfFree(raw));
+  copyRanges(s, smallJobs, g.stageHost, readers, piece);
+  if (devMalloc(&g.dt, table.size() * sizeof(BDecode)) != cudaSuccess) return false;
+  if (cudaMemcpy(g.dt, table.data(), table.size() * sizeof(BDecode), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+  bundleDecodeK<<<dim3(16, (unsigned)table.size()), 256, 0, STREAM>>>(g.raw, g.dt, s.device);
+  if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(STREAM) != cudaSuccess) return false;
+  lfFree(g.dt); g.dt = nullptr;
+  lfFree(g.raw); g.raw = nullptr;
 
-  cudaEvent_t ready[2] = {nullptr, nullptr};
-  for (int b = 0; b < nBuf; ++b) CK(cudaEventCreateWithFlags(&ready[b], cudaEventDisableTiming));
-  auto& cache = towerW8Cache();
-  auto& mask = towerW8LoadedMask();
-  mask.assign((size_t)layers, 0);
+  int nBuf = 0;
+  if (devMalloc(&g.stageDev[0], actualStageCap) != cudaSuccess) {
+    cudaGetLastError();
+    actualStageCap = maxMatBytes;
+    if (devMalloc(&g.stageDev[0], actualStageCap) != cudaSuccess) return false;
+  }
+  nBuf = 1;
+  if (devMalloc(&g.stageDev[1], actualStageCap) == cudaSuccess) nBuf = 2;
+  else cudaGetLastError();
+  for (int b = 0; b < nBuf; ++b) {
+    if (cudaEventCreateWithFlags(&g.ready[b], cudaEventDisableTiming) != cudaSuccess) return false;
+  }
+
   std::vector<Read> mJobs;
-  std::vector<std::pair<size_t, size_t>> batchMats;  // (matIdx, stageOff)
+  std::vector<std::pair<size_t, size_t>> batchMats;
   size_t batchIdx = 0;
   for (size_t i = 0; i < mats.size(); ) {
     const int b = (int)(batchIdx % (size_t)nBuf);
-    if (batchIdx >= (size_t)nBuf) CK(cudaEventSynchronize(ready[b]));
+    if (batchIdx >= (size_t)nBuf && cudaEventSynchronize(g.ready[b]) != cudaSuccess) return false;
     mJobs.clear();
     batchMats.clear();
     size_t off = 0;
@@ -583,34 +625,34 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn) {
       const auto& m = mats[i];
       const size_t alignedTot = (m.totalBytes + 255u) & ~size_t(255u);
       if (!batchMats.empty() && off + alignedTot > actualStageCap) break;
-      mJobs.push_back({m.r.b.file, m.r.b.byteOffset, m.r.b.elements, stageDev[b] + off});
-      mJobs.push_back({m.r.b.file, m.r.b.scaleOffset, residentScaleBytes(m.r.b), stageDev[b] + off + m.scaleOff});
+      mJobs.push_back({m.r.b.file, m.r.b.byteOffset, m.r.b.elements, g.stageDev[b] + off});
+      mJobs.push_back({m.r.b.file, m.r.b.scaleOffset, residentScaleBytes(m.r.b), g.stageDev[b] + off + m.scaleOff});
       batchMats.emplace_back(i, off);
       off += alignedTot;
       ++i;
     }
-    copyRanges(s, mJobs, stageHost, readers, piece);
+    copyRanges(s, mJobs, g.stageHost, readers, piece);
     for (const auto& bm : batchMats) {
       const auto& m = mats[bm.first];
       const size_t moff = bm.second;
-      auto* w8 = reinterpret_cast<__nv_fp8_e4m3*>(towerW8Alloc((size_t)m.in * m.out));
-      auto* sw = reinterpret_cast<float*>(towerW8Alloc((size_t)m.out * sizeof(float)));
-      quantizeInt8ToTowerW8(reinterpret_cast<const signed char*>(stageDev[b] + moff),
-                            reinterpret_cast<const float*>(stageDev[b] + moff + m.scaleOff),
+      const size_t wBytes = (size_t)m.in * m.out;
+      const size_t swBytes = (size_t)m.out * sizeof(float);
+      if (TOWER_W8_ARENA_USED + towerAlign256(wBytes) + towerAlign256(swBytes) > TOWER_W8_ARENA_CAP) return false;
+      auto* w8 = reinterpret_cast<__nv_fp8_e4m3*>(towerW8Alloc(wBytes));
+      auto* sw = reinterpret_cast<float*>(towerW8Alloc(swBytes));
+      quantizeInt8ToTowerW8(reinterpret_cast<const signed char*>(g.stageDev[b] + moff),
+                            reinterpret_cast<const float*>(g.stageDev[b] + moff + m.scaleOff),
                             m.in, m.out, m.g, w8, sw);
-      cache[m.key] = TowerW8{w8, sw};
-      mask[(size_t)m.layer] |= (uint8_t)(1u << m.mIdx);
+      if (cudaGetLastError() != cudaSuccess) return false;
+      g.cache[m.key] = TowerW8{w8, sw};
     }
-    CK(cudaEventRecord(ready[b], STREAM));
+    if (cudaEventRecord(g.ready[b], STREAM) != cudaSuccess) return false;
     ++batchIdx;
   }
-  CK(cudaStreamSynchronize(STREAM));
+  if (cudaStreamSynchronize(STREAM) != cudaSuccess) return false;
   plmSampleFreeBytes();
-  for (int b = 0; b < nBuf; ++b) {
-    CK(cudaEventDestroy(ready[b]));
-    CK(lfFree(stageDev[b]));
-  }
-  CK(lfFreeHost(stageHost));
+  towerW8DirectOnly() = true;
+  g.committed = true;
   return true;
 #endif
 }

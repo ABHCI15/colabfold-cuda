@@ -155,7 +155,10 @@ static const char* USAGE =
   "  --sae-normalize  apply feature max and IDF after top-k selection\n"
   "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
 #if LF_PLM_ESMC_SLAB_DIRECT
-  "  --batch-tokens=T  opt-in file-order RowSlab packing for ESM-C FASTA (0 = off)\n"
+  "  --batch-tokens=T     opt-in file-order RowSlab packing for ESM-C FASTA (0 = off)\n"
+  "  --direct-load        stream int8 ESM-C weights straight into FP8 arena\n"
+  "  --direct-stage-mb=N  device staging buffer size for --direct-load (32..512, default 128)\n"
+  "  --stats              print timing and free-VRAM stats to stderr\n"
 #endif
   "  --fasta     chains in file order, weights loaded once. All layers share PREFIX_offsets.npy (int64, each\n"
   "              record's first row and then the total) and PREFIX_ids.txt (each header's first word)\n";
@@ -184,6 +187,9 @@ static int run(int argc, char** argv) {
   bool exact = false;   // --f32: the float32 reference path (processSettings turns --exact into it and drops --fast)
 #if LF_PLM_ESMC_SLAB_DIRECT
   int batchTokens = 0;
+  bool directLoadOn = false;
+  size_t directStageMb = LF_PLM_DIRECT_STAGE_MB;
+  bool statsOn = false;
 #endif
   std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir;
   for (int i = 1; i < argc; ++i) {
@@ -211,6 +217,15 @@ static int run(int argc, char** argv) {
       if (!used || used != a.size() - 15 || batchTokens < 0)
         throw std::runtime_error("--batch-tokens expects a non-negative integer");
     }
+    else if (a == "--direct-load") directLoadOn = true;
+    else if (!a.find("--direct-stage-mb=")) {
+      size_t used = 0;
+      int mb = std::stoi(a.substr(18), &used);
+      if (!used || used != a.size() - 18 || mb < 32 || mb > 512)
+        throw std::runtime_error("--direct-stage-mb expects an integer in [32, 512]");
+      directStageMb = (size_t)mb;
+    }
+    else if (a == "--stats") statsOn = true;
 #endif
     else if (a == "--f32") exact = true;
     else throw std::runtime_error("unknown option: " + a + "\n" + USAGE);
@@ -268,8 +283,6 @@ static int run(int argc, char** argv) {
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
 #if LF_PLM_ESMC_SLAB_DIRECT
-  const bool statsOn = getenv("LF_PLM_STATS") && atoi(getenv("LF_PLM_STATS")) != 0;
-  const bool directLoadOn = getenv("LF_PLM_DIRECT_LOAD") && atoi(getenv("LF_PLM_DIRECT_LOAD")) != 0;
   size_t free0 = 0, total0 = 0;
   if (statsOn) CK(cudaMemGetInfo(&free0, &total0));
   size_t minFree = free0;
@@ -285,7 +298,7 @@ static int run(int argc, char** argv) {
   if (!esm2Model && !exact && directLoadOn && layer > 0 && M.has(towerKey("blocks/0/fc2/weights"))) {
     const auto& eFc2 = M.at(towerKey("blocks/0/fc2/weights"));
     int ffnPre = (eFc2.kind == 'q' && M.segs.size() == 1) ? (int)M.segs[0].residentRecs[eFc2.rec].b.rows : (int)M.meta(towerKey("blocks/0/fc2/weights") + "#0");
-    usedDirectLoad = sae::directLoadEsmcTower(layer, layers, width, ffnPre);
+    usedDirectLoad = sae::directLoadEsmcTower(layer, layers, width, ffnPre, directStageMb);
     sampleMem();
   }
   if (!usedDirectLoad && (!encoder || !sae::uploadTower(layer)))
@@ -333,15 +346,25 @@ static int run(int argc, char** argv) {
   EsmcReplay replay;
   esm2::PersistW16Scope weightCache(esm2Model);
 #if LF_PLM_ESMC_SLAB_DIRECT
-  const bool useSlab = !esm2Model && batchTokens > 0 && !exact && !encoder && !graph &&
-                       !proc().noFp8 && (width == 960 || width == 1152 || width == 2560);
+  const int slabHeads = width / 64;
+  const bool fp8SlabOk = !esm2Model && !exact && !encoder && !graph && !proc().noFp8 &&
+                         (width == 960 || width == 1152 || width == 2560) &&
+                         towerFp8Possible() &&
+                         towerFp8Decide(layers, width, ffn, layer < layers ? layer : -1) &&
+                         TOWER_FP8 == 1;
+  const bool useSlab = batchTokens > 0 && fp8SlabOk &&
+                       esmcChainFlashReady((size_t)batchTokens, slabHeads, width);
   double computeMs = 0.0, ioMs = 0.0;
   int slabCount = 0, soloCount = 0;
-  cudaEvent_t evS = nullptr, evE = nullptr;
+  struct EventGuard {
+    cudaEvent_t e = nullptr;
+    ~EventGuard() { if (e) cudaEventDestroy(e); }
+  } evSGuard, evEGuard;
   if (statsOn) {
-    CK(cudaEventCreate(&evS));
-    CK(cudaEventCreate(&evE));
+    CK(cudaEventCreate(&evSGuard.e));
+    CK(cudaEventCreate(&evEGuard.e));
   }
+  cudaEvent_t evS = evSGuard.e, evE = evEGuard.e;
   auto runEsmcSolo = [&](size_t idx) {
     auto& r = records[idx];
     const int n = (int)r.sequence.size();
@@ -400,12 +423,13 @@ static int run(int argc, char** argv) {
     if (encoder) encoder->write(replay.output, n, normalize, featureIds, featureValues);
     ++soloCount;
   };
-  float* hostSlab = nullptr;
+  PinnedGuard hostSlabGuard;
   if (useSlab) {
-    if (cudaHostAlloc(&hostSlab, (size_t)batchTokens * width * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-      cudaGetLastError(); hostSlab = nullptr;
+    if (cudaHostAlloc(&hostSlabGuard.p, (size_t)batchTokens * width * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+      cudaGetLastError(); hostSlabGuard.p = nullptr;
     }
   }
+  float* hostSlab = hostSlabGuard.p;
   if (useSlab) {
     Esmc eSlab{batchTokens, width, width/64, ffn, layers, 0, (float)sqrt(layers/36.)};
     std::vector<int> tokens(batchTokens), seqIds(batchTokens), posIds(batchTokens);
@@ -470,21 +494,24 @@ static int run(int argc, char** argv) {
         if (statsOn) ioMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       };
       if (statsOn) CK(cudaEventRecord(evS, STREAM));
-      esmcTower(eSlab, dIds, dSeq, [&](int k, const float* x) {
-        if (statsOn && k == layer) {
-          CK(cudaEventRecord(evE, STREAM));
-          CK(cudaEventSynchronize(evE));
-          float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
-          computeMs += ms;
-          sampleMem();
-        }
-        if (files[k]) saveSlab(k, x);
-        if (statsOn && files[k] && k < layer) CK(cudaEventRecord(evS, STREAM));
-      }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/false, /*matchFold=*/true,
-                dPos, &extRuns);
+      {
+        EsmcNoSplitScope nsGuard(true);
+        esmcTower(eSlab, dIds, dSeq, [&](int k, const float* x) {
+          if (!files[k]) return;
+          if (statsOn) {
+            CK(cudaEventRecord(evE, STREAM));
+            CK(cudaEventSynchronize(evE));
+            float ms = 0.f; CK(cudaEventElapsedTime(&ms, evS, evE));
+            computeMs += ms;
+            sampleMem();
+          }
+          saveSlab(k, x);
+          if (statsOn && k < layer) CK(cudaEventRecord(evS, STREAM));
+        }, nullptr, nullptr, nullptr, layer < layers ? layer : -1, /*singleChain=*/false, /*matchFold=*/true,
+                  dPos, &extRuns);
+      }
       ++slabCount;
     }
-    if (hostSlab) CK(lfFreeHost(hostSlab));
   } else for (size_t first = 0; first < records.size(); ) {
 #else
   for (size_t first = 0; first < records.size(); ) {
@@ -575,12 +602,10 @@ static int run(int argc, char** argv) {
     sampleMem();
     auto& pc = esmcFp8PlanCache();
     fprintf(stderr, "[PLM_STATS] direct=%d fuse=%d nosplit=%d slabs=%d solos=%d load_ms=%.2f compute_ms=%.2f io_ms=%.2f peak_alloc_mib=%.1f w8_mib=%.1f plans_live=%zu plans_peak=%zu\n",
-            (int)usedDirectLoad, (int)esmcFc2LnFuseOn(), (int)esmcFp8NoSplitOn(), slabCount, soloCount,
+            (int)usedDirectLoad, (int)(LF_ESMC_FC2_LN_FUSE != 0), (int)(useSlab || (LF_ESMC_FP8_NOSPLIT != 0)), slabCount, soloCount,
             loadMs, computeMs, ioMs,
             (double)(total0 - minFree) / (1024.0 * 1024.0), (double)TOWER_W8_BYTES / (1024.0 * 1024.0),
             pc.entries.size(), pc.peak);
-    CK(cudaEventDestroy(evS));
-    CK(cudaEventDestroy(evE));
   }
 #endif
   for (int k : wanted) closeNpy(files[k], embeddings(k));
