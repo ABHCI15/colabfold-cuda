@@ -1,6 +1,6 @@
-// ef2mx8_tu.cu - Standalone GeForce RTX 5090 (sm_120a, 170 SMs) 0-BYTE MXFP8 unit-scale TU for cf-ef2.
-// Auto-compiled by build.sh into cf-ef2 only (msap/bioemu2/af3 untouched). Leaves fp8tri.cu and
-// transf8.cuh completely untouched so 188-SM RTX PRO 6000 SASS is bit-identical to upstream/faster.
+// ef2mx8_tu.cu - Standalone Blackwell unit-scale MXFP8 for cf-ef2.
+// The default opt-in targets only the 170-SM GeForce RTX 5090.
+// All four kernels and the image probe share the same device guard.
 #include "ef2mx8.h"
 #if LF_EF2_MX8_SM12
 #include <atomic>
@@ -18,29 +18,25 @@ constexpr int SMEM_48K = 3 * (128 + 128) * 64;  // 49,152 B (128x128x64, 3 stage
 constexpr int SMEM_72K = 3 * (128 + 256) * 64;  // 73,728 B (128x256x64, 3 stages, 1 CTA/SM)
 
 constexpr int C256 = 256;
-constexpr int TI_NC = 16, TI_CH = 8, TI_KS = 8, TI_WARPS = 4, TI_MT = 2, TI_R = 128, TI_NTH = 128;
-constexpr int TI_LDT = TI_R + 8;
-constexpr size_t TI_STAGE = (size_t)2 * TI_NC * C256;     // 8,192 B
+constexpr int TI_R = 128, TI_NTH = 128;
 constexpr size_t TI_SMEM = (size_t)TI_R * C256;           // 32,768 B (max of rows=32768, 2*STAGE+tail=20480)
 
-constexpr int TR_WARPS = 8, TR_R = 128, TR_XR = 32, TR_ROUNDS = 4, TR_LDX = C256 + 8;
+constexpr int TR_WARPS = 8, TR_R = 128, TR_XR = 32, TR_LDX = C256 + 8;
 constexpr int TR_NC = 32, TR_LDW = C256 + 16, TR_LDO = TR_NC + 16;
 constexpr size_t TR_XS = (size_t)TR_XR * TR_LDX * 2;
 constexpr size_t TR_STAGE = (size_t)2 * TR_NC * TR_LDW;
 constexpr size_t TR_SMEM = 2 * TR_STAGE + (size_t)TR_WARPS * 16 * TR_LDO;
 static_assert(TR_XS <= TR_STAGE, "the normed rows fit in a stage");
 
-constexpr int TR12_BM = 64, TR12_KC = 4, TR12_NST = 3, TR12_NW = 8;
-constexpr int TR12_RM = 16, TR12_W2_TILE_N = 128, TR12_W2_NTILES = 2, TR12_W2_WN = 64, TR12_NT_W2 = 16;
+constexpr int TR12_BM = 64, TR12_KC = 4, TR12_NST = 3;
 constexpr int TR12_W_STG = 128 * 64;
-constexpr size_t TR12_OFF_W   = 0;
 constexpr size_t TR12_OFF_SX  = (size_t)TR12_NST * TR12_W_STG;
 constexpr size_t TR12_OFF_SH  = TR12_OFF_SX + (size_t)TR12_KC * TR12_BM * 64;
 constexpr size_t TR12_OFF_BAR = (TR12_OFF_SH + (size_t)TR12_BM * 64 + 15u) & ~size_t(15);
 constexpr size_t TR12_SMEM    = TR12_OFF_BAR + (size_t)2 * TR12_NST * 8 + 512;
 static_assert(TR12_SMEM == 45616 && TR12_SMEM <= 49152, "ef2Trans1P 2 CTA/SM SMEM budget");
 
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || ((LF_EF2_MX8_SM12_EXT & 1) && defined(__CUDA_ARCH_FEAT_SM121_ALL))
 #define LF_EF2_MX8_DEV 1
 #else
 #define LF_EF2_MX8_DEV 0
@@ -58,6 +54,14 @@ __global__ void ef2Mx8ProbeK(int* out) {
 }
 
 #if LF_EF2_MX8_DEV
+constexpr int TI_NC = 16, TI_CH = 8, TI_KS = 8, TI_WARPS = 4, TI_MT = 2;
+constexpr int TI_LDT = TI_R + 8;
+constexpr size_t TI_STAGE = (size_t)2 * TI_NC * C256;
+constexpr int TR_ROUNDS = 4;
+constexpr int TR12_NW = 8, TR12_RM = 16, TR12_W2_TILE_N = 128, TR12_W2_NTILES = 2;
+constexpr int TR12_W2_WN = 64, TR12_NT_W2 = 16;
+constexpr size_t TR12_OFF_W = 0;
+
 __device__ __forceinline__ uint32_t su(const void* p) {
   return (uint32_t)__cvta_generic_to_shared(p);
 }
@@ -893,114 +897,115 @@ ef2Trans1PE8_64_8WMxuK(const __grid_constant__ CUtensorMap tmW1, const __grid_co
 #endif
 }
 
-static std::atomic<int8_t> sGeForceCache[64]{};
+struct DeviceInfo {
+  int cc;  // 0 unknown, -1 excluded, otherwise the required image version
+  int sms;
+};
+static DeviceInfo sDevices[64]{};
 static std::atomic<int> sMaskCache[64]{};
 static std::mutex sInitMu;
 
-int getMask(cudaStream_t stream) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return 0; }
-  int mask = sMaskCache[dev].load(std::memory_order_acquire);
-  if (mask == 0) {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-      (void)cudaGetLastError();
-      return 0;
+int currentDevice() {
+  int dev = -1;
+  // Leave any earlier failure for the caller's launch check.
+  if (cudaPeekAtLastError() != cudaSuccess || cudaGetDevice(&dev) != cudaSuccess) return -1;
+  return dev >= 0 && dev < 64 ? dev : -1;
+}
+
+bool outsideCapture(cudaStream_t stream) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  return cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone;
+}
+
+// Under sInitMu. Once published with the mask, the device record is immutable.
+DeviceInfo deviceInfo(int dev) {
+  DeviceInfo& info = sDevices[dev];
+  if (info.cc) return info;
+  cudaDeviceProp p{};
+  if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return {};
+  const int sms = p.multiProcessorCount;
+  constexpr int ext = LF_EF2_MX8_SM12_EXT;
+  bool eligible = false;
+  if (p.major == 12 && sms > 0) {
+    if (p.minor == 1) eligible = (ext & 1) != 0;
+    if (p.minor == 0) {
+      const bool geforce = std::strstr(p.name, "GeForce") != nullptr;
+      eligible = geforce ? (sms == 170 || (ext & 2) != 0) : (ext & 4) != 0;
     }
-    const int init = initMask(stream);
-    mask = init ? init : -1;
   }
-  return mask > 0 ? mask : 0;
+  info = eligible ? DeviceInfo{120 + p.minor, sms} : DeviceInfo{-1, 0};
+  return info;
+}
+
+// Only consume a matching, expected failure of an optional image or SMEM probe.
+bool probeOK(cudaError_t status) {
+  if (status == cudaSuccess) return true;
+  if ((status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice ||
+       status == cudaErrorInvalidValue || status == cudaErrorNotSupported) && cudaPeekAtLastError() == status)
+    (void)cudaGetLastError();
+  return false;
+}
+
+int setupMask(int dev, int cc) {
+  cudaFuncAttributes pa{};
+  if (!probeOK(cudaFuncGetAttributes(&pa, ef2Mx8ProbeK)) ||
+      pa.ptxVersion != cc || pa.binaryVersion != cc || pa.sharedSizeBytes < 2048 || pa.numRegs <= 4)
+    return 0;
+  int optin = 0;
+  if (!probeOK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev))) return 0;
+  auto enable = [&](auto kernel, int bytes) {
+    return optin >= bytes && cudaPeekAtLastError() == cudaSuccess &&
+           probeOK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  };
+  auto ensure = [&](auto kernel, size_t bytes) {
+    size_t ready = 0;
+    return optin >= (int)bytes && cudaPeekAtLastError() == cudaSuccess &&
+           probeOK(lf_fp8::smemOnce(kernel, ready, bytes));
+  };
+  int mask = 0;
+  if (optin >= SMEM_48K && enable(mx8Tri12K<64, 128, 2, 2, 3, 2>, SMEM_36K) &&
+      enable(mx8Tri12K<128, 128, 4, 2, 3, 2>, SMEM_48K)) mask |= READY_48K;
+  if (enable(mx8Tri12K<128, 256, 2, 4, 3, 1>, SMEM_72K)) mask |= READY_72K;
+  if (ensure(triIn8K256MxuK<__nv_bfloat16>, TI_SMEM) && ensure(triIn8K256MxuK<float>, TI_SMEM)) mask |= READY_TRIIN;
+  if (ensure(transitionUpF8MxuK, TR_SMEM)) mask |= READY_TRANS;
+  if (enable(ef2Trans1PE8_64_8WMxuK, TR12_SMEM)) mask |= READY_EF2TR12;
+  return mask;
+}
+
+int getMask(cudaStream_t stream, int* sms = nullptr) {
+  const int dev = currentDevice();
+  if (dev < 0) return 0;
+  int mask = sMaskCache[dev].load(std::memory_order_acquire);
+  if (!mask) {
+    if (!outsideCapture(stream)) return 0;
+    std::lock_guard<std::mutex> lock(sInitMu);
+    mask = sMaskCache[dev].load(std::memory_order_acquire);
+    if (!mask) {
+      const DeviceInfo info = deviceInfo(dev);
+      if (!info.cc) return 0;
+      mask = info.cc > 0 ? setupMask(dev, info.cc) : 0;
+      if (cudaPeekAtLastError() != cudaSuccess) return 0;
+      sMaskCache[dev].store(mask ? mask : -1, std::memory_order_release);
+    }
+  }
+  if (mask <= 0) return 0;
+  if (sms) *sms = sDevices[dev].sms;
+  return mask;
 }
 
 }  // namespace
 
 bool geforce12() {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
-  int8_t cached = sGeForceCache[dev].load(std::memory_order_acquire);
-  if (cached == 0) {
-    cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    const bool ok = (p.major == 12 && p.minor == 0 && p.multiProcessorCount == 170 &&
-                     p.name[0] != '\0' && std::strstr(p.name, "GeForce") != nullptr);
-    cached = ok ? 1 : -1;
-    sGeForceCache[dev].store(cached, std::memory_order_release);
-  }
-  return cached > 0;
+  const int dev = currentDevice();
+  if (dev < 0) return false;
+  if (sMaskCache[dev].load(std::memory_order_acquire)) return sDevices[dev].cc > 0;
+  if (!outsideCapture(nullptr)) return false;
+  std::lock_guard<std::mutex> lock(sInitMu);
+  return deviceInfo(dev).cc > 0;
 }
 
 int initMask(cudaStream_t stream) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return 0; }
-  int cached = sMaskCache[dev].load(std::memory_order_acquire);
-  if (cached != 0) return cached > 0 ? cached : 0;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-    (void)cudaGetLastError();
-    return 0;
-  }
-  std::lock_guard<std::mutex> lock(sInitMu);
-  cached = sMaskCache[dev].load(std::memory_order_acquire);
-  if (cached != 0) return cached > 0 ? cached : 0;
-  if (!geforce12()) { sMaskCache[dev].store(-1, std::memory_order_release); return 0; }
-  cudaFuncAttributes pa{};
-  if (cudaFuncGetAttributes(&pa, ef2Mx8ProbeK) != cudaSuccess) {
-    (void)cudaGetLastError();
-    sMaskCache[dev].store(-1, std::memory_order_release);
-    return 0;
-  }
-  if (pa.sharedSizeBytes < 2048 || pa.numRegs <= 4 || pa.ptxVersion != 120) {
-    sMaskCache[dev].store(-1, std::memory_order_release);
-    return 0;
-  }
-  int optin = 0;
-  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    sMaskCache[dev].store(-1, std::memory_order_release);
-    return 0;
-  }
-  int mask = 0;
-  if (optin >= SMEM_48K) {
-    if (cudaFuncSetAttribute(mx8Tri12K<64, 128, 2, 2, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_36K) == cudaSuccess &&
-        cudaFuncSetAttribute(mx8Tri12K<128, 128, 4, 2, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_48K) == cudaSuccess) {
-      mask |= READY_48K;
-    } else {
-      (void)cudaGetLastError();
-    }
-  }
-  if (optin >= SMEM_72K) {
-    if (cudaFuncSetAttribute(mx8Tri12K<128, 256, 2, 4, 3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_72K) == cudaSuccess) {
-      mask |= READY_72K;
-    } else {
-      (void)cudaGetLastError();
-    }
-  }
-  size_t rTiB = 0, rTiF = 0, rTr = 0;
-  if (optin >= (int)TI_SMEM) {
-    if (lf_fp8::smemOnce(triIn8K256MxuK<__nv_bfloat16>, rTiB, TI_SMEM) == cudaSuccess &&
-        lf_fp8::smemOnce(triIn8K256MxuK<float>, rTiF, TI_SMEM) == cudaSuccess) {
-      mask |= READY_TRIIN;
-    } else {
-      (void)cudaGetLastError();
-    }
-  }
-  if (optin >= (int)TR_SMEM) {
-    if (lf_fp8::smemOnce(transitionUpF8MxuK, rTr, TR_SMEM) == cudaSuccess) {
-      mask |= READY_TRANS;
-    } else {
-      (void)cudaGetLastError();
-    }
-  }
-  if (optin >= (int)TR12_SMEM) {
-    if (cudaFuncSetAttribute(ef2Trans1PE8_64_8WMxuK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TR12_SMEM) == cudaSuccess) {
-      mask |= READY_EF2TR12;
-    } else {
-      (void)cudaGetLastError();
-    }
-  }
-  sMaskCache[dev].store(mask ? mask : -1, std::memory_order_release);
-  return mask;
+  return getMask(stream);
 }
 
 void warm(cudaStream_t stream) {
@@ -1015,8 +1020,9 @@ int triPadLp(int L, cudaStream_t stream) {
 
 bool launchTriContract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                        const void* a, const void* b, __nv_bfloat16* p, cudaStream_t stream) {
-  const int mask = getMask(stream);
-  if (!mask || np <= 512 || C <= 0 || C > 65535 || ldA < np || ldC < np) return false;
+  int sms = 0;
+  const int mask = getMask(stream, &sms);
+  if (!mask || sms <= 0 || np <= 512 || C <= 0 || C > 65535 || ldA < np || ldC < np) return false;
   if ((np & 15) || (ldA & 15) || (ldC & 7) || (csA & 15) || (csC & 7)) return false;
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return false;
   const uint32_t unit = 0x7F7F7F7Fu;
@@ -1033,8 +1039,9 @@ bool launchTriContract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, 
 #if LF_EF2_MX8TRI12_TAIL
   if (np <= 640) {
     const int tilesA = ((np + 127) / 128) * ((np + 127) / 128) * C;
-    const int rem = tilesA % 340;
-    if (tilesA < 170 || (rem > 0 && rem < 170)) {
+    // Split a partial two-CTA wave when fewer than one CTA per SM remain.
+    const unsigned rem = tilesA % (2u * sms);
+    if (rem > 0 && rem < (unsigned)sms) {
       const int gridX = ((np + 63) / 64) * ((np + 127) / 128);
       mx8Tri12K<64, 128, 2, 2, 3, 2><<<dim3((unsigned)gridX, 1, (unsigned)C), 128, SMEM_36K, stream>>>(
           A, B, p, np, ldA, ldC, csA, csC, alpha, unit);
