@@ -3681,6 +3681,10 @@ inline bool launchWideForK(const half* qkvg, const half* bias, int stride, OT* o
 }
 
 #if LF_SPARSE_GRID80_ADAPTIVE
+// Unroll each full eight-key span of the adaptive pool. Only this TU changes.
+#ifndef LF_SPARSE_GRID80_ADAPT_UNROLL
+#define LF_SPARSE_GRID80_ADAPT_UNROLL 0
+#endif
 // ---------------------------------------------------------------------------
 // Pool all rows using shifted moments and merge the four warps' variances.
 // K_env is [G*H, 8, NK_BLK, 8] in groups of four means and four standard deviations.
@@ -3728,6 +3732,38 @@ wide_adapt_pool_qk_k(
   bool first = true;
 
   if (nSamples > 0) {
+#if LF_SPARSE_GRID80_ADAPT_UNROLL
+    if (nTok == BK) {
+      // Independent Q, K and V loads for a whole span, but keep the same first
+      // sample, then exactly the same row-major additions and fused squares.
+      const half* base = qkvg + (size_t)b0 * rowStride + (size_t)k0 * posStride + (size_t)h * D_HEAD + d;
+      q0 = __half2float(base[0]);
+      k0v = __half2float(base[Wd]);
+      qBad = !isfinite(q0);
+      kBad = !isfinite(k0v) || (__half_as_ushort(base[2 * Wd]) & 0x7C00u) == 0x7C00u;
+      auto add = [&](const half* pos) {
+        const float qv = __half2float(pos[0]);
+        const float kv = __half2float(pos[Wd]);
+        const uint16_t vu = __half_as_ushort(pos[2 * Wd]);
+        qBad |= !isfinite(qv);
+        kBad |= !isfinite(kv) || (vu & 0x7C00u) == 0x7C00u;
+        const float dq = qv - q0;
+        qS1 += dq;
+        qS2 = fmaf(dq, dq, qS2);
+        const float dk = kv - k0v;
+        kS1 += dk;
+        kS2 = fmaf(dk, dk, kS2);
+      };
+#pragma unroll
+      for (int t = 1; t < BK; ++t) add(base + (size_t)t * posStride);
+#pragma unroll 1
+      for (int b = 1; b < nRows; ++b) {
+        const half* rowQ = base + (size_t)b * rowStride;
+#pragma unroll
+        for (int t = 0; t < BK; ++t) add(rowQ + (size_t)t * posStride);
+      }
+    } else
+#endif
     for (int b = b0; b < b1; ++b) {
       const half* rowQ = qkvg + (size_t)b * rowStride + (size_t)k0 * posStride + (size_t)h * D_HEAD + d;
       for (int t = 0; t < nTok; ++t) {
