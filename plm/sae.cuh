@@ -491,6 +491,7 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn, size_t st
   std::vector<MatJob> mats;
   mats.reserve((size_t)layer * 4);
   size_t maxMatBytes = 0;
+  size_t maxPartialElems = 0;
   size_t arenaBytes = 0;
   for (int l = 0; l < layer; ++l) {
     std::string block = "blocks/" + std::to_string(l) + "/";
@@ -510,6 +511,8 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn, size_t st
       if (tot > maxMatBytes) maxMatBytes = tot;
       arenaBytes += towerAlign256((size_t)r.b.rows * (size_t)r.b.block) +
                     towerAlign256((size_t)r.b.block * sizeof(float));
+      const size_t pElems = (size_t)std::min<int64_t>(64, std::max<int64_t>(1, ((int64_t)r.b.rows + 31) / 32)) * (size_t)r.b.block;
+      if (pElems > maxPartialElems) maxPartialElems = pElems;
       const int g = (int)((r.b.rows + r.b.rowBlocks - 1) / r.b.rowBlocks);
       mats.push_back({wName, r, (int)r.b.rows, r.b.block, g, scaleOff, tot});
     }
@@ -527,7 +530,7 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn, size_t st
   const size_t clampedMb = std::max<size_t>(32, std::min<size_t>(512, stageMb));
   size_t actualStageCap = std::max(maxMatBytes, clampedMb << 20);
   // Reserve for s.device + one staging buffer (NOT s.residentBytes, which direct load avoids).
-  if (!towerFp8Decide(layers, C, ffn, layer, s.deviceBytes + maxMatBytes)) {
+  if (!towerFp8Decide(layers, C, ffn, layer, s.deviceBytes + maxMatBytes + maxPartialElems * sizeof(float))) {
     TOWER_FP8 = -1;
     TOWER_W8_ARENA_HINT = 0;
     return false;
@@ -599,6 +602,7 @@ inline bool directLoadEsmcTower(int layer, int layers, int C, int ffn, size_t st
   lfFree(g.dt); g.dt = nullptr;
   lfFree(g.raw); g.raw = nullptr;
 
+  if (maxPartialElems > 0 && !scratch<float>("tower.amax", maxPartialElems, /*fatal=*/false)) return false;
   int nBuf = 0;
   if (devMalloc(&g.stageDev[0], actualStageCap) != cudaSuccess) {
     cudaGetLastError();
