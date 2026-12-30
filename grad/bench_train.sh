@@ -82,7 +82,7 @@ if [[ ! "$gpu" =~ ^[[:xdigit:]]{4,8}:[[:xdigit:]]{2}:[[:xdigit:]]{2}[.][0-7]$ ]]
   echo "bench_train.sh: expected CUDA device 0 PCI bus ID, got '$gpu'" >&2
   exit 1
 fi
-mkdir -p -- "$work"
+mkdir -p -- "$work" || exit 1
 "$py" -c "import gemmi, rdkit" 2>/dev/null || {
   echo "missing python modules: pip install gemmi rdkit" >&2; exit 1; }
 cc_raw="$(nvidia-smi -i "$gpu" --query-gpu=compute_cap --format=csv,noheader)" || {
@@ -100,24 +100,65 @@ if [ ! -e /usr/include/nccl.h ]; then
   [ -n "$NCCL" ] || { echo "no NCCL: install libnccl-dev, or pip install nvidia-nccl-cu12" >&2; exit 1; }
   nccl_inc=("-I$NCCL/include")
   nccl_lib=("-L$NCCL/lib" "-Xlinker" "-rpath=$NCCL/lib")
-  [ -e "$NCCL/lib/libnccl.so" ] || ln -sf "$(ls "$NCCL"/lib/libnccl.so.* | head -1)" "$NCCL/lib/libnccl.so"
+  if [ ! -e "$NCCL/lib/libnccl.so" ]; then
+    nccl_so=""
+    for cand in "$NCCL"/lib/libnccl.so.*; do
+      if [ -e "$cand" ]; then nccl_so="$cand"; break; fi
+    done
+    [ -n "$nccl_so" ] || { echo "bench_train.sh: no libnccl.so.* found in $NCCL/lib" >&2; exit 1; }
+    ln -sf "$nccl_so" "$NCCL/lib/libnccl.so" || { echo "bench_train.sh: failed to symlink $NCCL/lib/libnccl.so" >&2; exit 1; }
+  fi
 fi
 echo "building train-of3 for sm_$cc"
 nvcc -std=c++17 "-arch=sm_$cc" -O2 --default-stream per-thread ${nccl_inc[@]+"${nccl_inc[@]}"} grad/train_of3.cu -o "$work/train-of3" -lcublas -lcublasLt -ldl -lcurand ${nccl_lib[@]+"${nccl_lib[@]}"} -lnccl > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
 bash build.sh featurise > "$work/build-featurise.log" 2>&1 || { tail -20 "$work/build-featurise.log"; exit 1; }
-bundle=$(cpp/featurise/fetch-weights --weights-dir="$work/weights" openbind0 | sed -n 's/^openbind0: //p' | head -1)
-cpp/featurise/fetch-weights --weights-dir="$work/weights" ccd > /dev/null
+if ! bundle=$(cpp/featurise/fetch-weights --weights-dir="$work/weights" openbind0 | awk '/^openbind0: / { if (!seen) { sub(/^openbind0: /, ""); print; seen=1 } }'); then
+  echo "fetching the OpenBind-0 weights failed" >&2
+  exit 1
+fi
 [ -n "$bundle" ] || { echo "fetching the OpenBind-0 weights failed" >&2; exit 1; }
-mkdir -p ccd && [ -s ccd/components.cif ] || cp "$work/weights/ccd/components.cif" ccd/components.cif
+cpp/featurise/fetch-weights --weights-dir="$work/weights" ccd > /dev/null || {
+  echo "bench_train.sh: fetching the CCD dictionary failed" >&2
+  exit 1
+}
+mkdir -p ccd || { echo "bench_train.sh: failed to create ccd directory" >&2; exit 1; }
+if [ ! -s ccd/components.cif ]; then
+  tmp_ccd=$(mktemp ccd/.components.cif.XXXXXX) || exit 1
+  if ! cp "$work/weights/ccd/components.cif" "$tmp_ccd" || [ ! -s "$tmp_ccd" ] || ! mv -f "$tmp_ccd" ccd/components.cif; then
+    rm -f "$tmp_ccd"
+    echo "bench_train.sh: failed to stage ccd/components.cif" >&2
+    exit 1
+  fi
+fi
 ex="$work/1aon"
 if [ ! -s "$ex/example.txt" ]; then
-  curl -sfL https://files.rcsb.org/download/1AON.cif.gz | gunzip > "$work/1aon.cif"
-  "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole | tail -1
-  "$py" grad/synth_a3m.py "$work/1aon.cif" "$work/a3m" "$ex/job.json"
-  rm -rf "$ex"
-  "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole --a3m-dir="$work/a3m" | tail -1
+  tmp_cif=$(mktemp "$work/1aon.cif.XXXXXX") || exit 1
+  if ! curl -sfL https://files.rcsb.org/download/1AON.cif.gz | gunzip > "$tmp_cif" || [ ! -s "$tmp_cif" ] || ! mv -f "$tmp_cif" "$work/1aon.cif"; then
+    rm -f "$tmp_cif"
+    echo "bench_train.sh: failed to download 1AON.cif.gz" >&2
+    exit 1
+  fi
+  if ! "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole | tail -1; then
+    rm -rf "$ex"
+    echo "bench_train.sh: make_of3_example.py failed" >&2
+    exit 1
+  fi
+  if ! "$py" grad/synth_a3m.py "$work/1aon.cif" "$work/a3m" "$ex/job.json"; then
+    rm -rf "$ex"
+    echo "bench_train.sh: synth_a3m.py failed" >&2
+    exit 1
+  fi
+  rm -rf "$ex" || exit 1
+  if ! "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole --a3m-dir="$work/a3m" | tail -1 || [ ! -s "$ex/example.txt" ]; then
+    rm -rf "$ex"
+    echo "bench_train.sh: make_of3_example.py (--a3m-dir) failed" >&2
+    exit 1
+  fi
 fi
-head -1 "$ex/example.txt" > "$work/big1.txt"
+if ! head -1 "$ex/example.txt" > "$work/big1.txt" || [ ! -s "$work/big1.txt" ]; then
+  echo "bench_train.sh: failed to write $work/big1.txt" >&2
+  exit 1
+fi
 W=""
 cleanup() {
   if [ -n "$W" ]; then
