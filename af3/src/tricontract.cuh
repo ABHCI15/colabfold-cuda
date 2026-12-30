@@ -223,6 +223,10 @@ inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb
 #endif
 inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k) {
   if (!LF_BF16_TRI_SM86 || m != n || n != k || ccOf() != 86 || (gemm16Sms() > 72 && gemm16Sms() != 82)) return {0, 0, false};
+  // 82 SMs from 640: a plane whose last 128-row tile is at most half full (m % 128 in 1..64) goes faster in 64 x 64 tiles, any
+  // other in 128 x 128, batched offers first. Every zero-workspace offer timed alone on an RTX 3090, planes 640-1,408 in steps of
+  // 16, both directions: within 0.1% of the fastest pick this table can name, 6% under the 48-SM table below (11% at 800).
+  if (gemm16Sms() == 82 && m >= 640 && m <= 1408) return {(m % 128) && m % 128 <= 64 ? 15 : 20, 0, false};
   if (m >= 992 && m <= 1408) return {24, 20, true};
   if (m >= 640 && m < 992) return {20, 0, false};
   if (m >= 512 && m < 640) return {20, 0, true};
