@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace tribg16 {
 namespace {
@@ -313,11 +314,15 @@ __device__ __forceinline__ void attnStep16Native(
     o8[1][2] *= f2; o8[1][3] *= f2; o8[1][6] *= f2; o8[1][7] *= f2;
   }
 
-  // 5. FP32 exp2f + FP32 row sums.
-  float p0 = exp2f(d8[0] - mx0), p1 = exp2f(d8[1] - mx0);
-  float p2 = exp2f(d8[2] - mx1), p3 = exp2f(d8[3] - mx1);
-  float p4 = exp2f(d8[4] - mx0), p5 = exp2f(d8[5] - mx0);
-  float p6 = exp2f(d8[6] - mx1), p7 = exp2f(d8[7] - mx1);
+  // 5. FP32 exp2f + FP32 row sums (NAEV95, colabfold-agents#54#issuecomment-8222362722:
+  // match diffnative48_tu.cu/trinative32_tu.cu so all-(-Inf) tiles do not yield NaN).
+  auto expSafe = [](float v, float mx) -> float {
+    return (mx == -INFINITY && v == -INFINITY) ? 0.f : exp2f(v - mx);
+  };
+  float p0 = expSafe(d8[0], mx0), p1 = expSafe(d8[1], mx0);
+  float p2 = expSafe(d8[2], mx1), p3 = expSafe(d8[3], mx1);
+  float p4 = expSafe(d8[4], mx0), p5 = expSafe(d8[5], mx0);
+  float p6 = expSafe(d8[6], mx1), p7 = expSafe(d8[7], mx1);
   sOwn0 += (p0 + p1) + (p4 + p5);
   sOwn1 += (p2 + p3) + (p6 + p7);
 
@@ -552,11 +557,13 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
     if (bRowOk && bCol + 8 <= nextVk) {
       regB = *reinterpret_cast<const uint4*>(biasHead + (size_t)(q0 + bRow) * biasStride + k0 + bCol);
     } else {
-      half tmp[8];
-      const half* src = biasHead + (size_t)(q0 + (bRowOk ? bRow : 0)) * biasStride + k0 + bCol;
+      alignas(16) half tmp[8];
+      const half* src = (bRowOk && bCol < nextVk)
+          ? (biasHead + (size_t)(q0 + bRow) * biasStride + k0 + bCol)
+          : nullptr;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) tmp[i] = (bRowOk && bCol + i < nextVk) ? src[i] : __float2half(-6e4f);
-      regB = *reinterpret_cast<const uint4*>(tmp);
+      for (int i = 0; i < 8; ++i) tmp[i] = (src && bCol + i < nextVk) ? src[i] : __float2half(-6e4f);
+      memcpy(&regB, tmp, sizeof(regB));
     }
   };
   auto storeBuf = [&](int buf) {
@@ -593,7 +600,7 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
   const int nBgStages = (nBg + 15) >> 4;
   if (nBgStages > 0) {
     __syncthreads();
-    const half* beRow = bEffHead + (size_t)(q0 + (bRowOk ? bRow : 0)) * nkPad;
+    const half* beRow = bRowOk ? (bEffHead + (size_t)(q0 + bRow) * nkPad) : nullptr;
     for (int st = 0; st < nBgStages; ++st) {
       const int bi = st * 16;
       const int vbg = min(16, nBg - bi);
@@ -610,13 +617,15 @@ __global__ void __launch_bounds__(128, 4) tribg16AttnQ64NativeK(
 #pragma unroll
         for (int i = 0; i < 8; ++i) sV[0][vtOff(kvCol + i, kvKey)] = vh[i];
       }
-      half tmp[8];
+      alignas(16) half tmp[8];
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         int j = bCol + i;
-        tmp[i] = (bRowOk && j < vbg) ? beRow[(int)sBg[bi + j]] : __float2half(-6e4f);
+        tmp[i] = (beRow && j < vbg) ? beRow[(int)sBg[bi + j]] : __float2half(-6e4f);
       }
-      *reinterpret_cast<uint4*>(sB[0] + bRow * LDB + bCol) = *reinterpret_cast<const uint4*>(tmp);
+      uint4 bgB;
+      memcpy(&bgB, tmp, sizeof(bgB));
+      *reinterpret_cast<uint4*>(sB[0] + bRow * LDB + bCol) = bgB;
       __syncthreads();
       if (warpLive) {
         attnStep16Native<LDB>(qma, sK[0], sV[0], sB[0], warp * 16, 0, vbg, o8, mx0, mx1, sOwn0, sOwn1);
