@@ -4800,6 +4800,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
                    , bool haveTgG8 = false
 #endif
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+                   , bool allowMpfa = true
+#endif
                    ) {
 #if LF_FL_SP_PASSES && LF_FL_SP_SEER && defined(LF_AF3_MAIN_TU)
   // A later chunk must never borrow a bias summary from another grid.
@@ -6296,7 +6299,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
       mx8FuseBias = !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
 #if LF_MPFA12_SM12
-      if (!mx8FuseBias && LF_GRID_DIRECT && approxAllowed(2) && lfmath::allowApprox() &&
+      if (allowMpfa && !mx8FuseBias && LF_GRID_DIRECT && approxAllowed(2) && lfmath::allowApprox() &&
           mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
           ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 &&
           PAIR16 && !hasW(pre + ".outputProjectionBias") && MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) &&
@@ -6429,7 +6432,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // cap below that ended at 724 tokens, 2^19 pairs)
   bool mpfaWhole = false;
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-  if (!GRID_JOIN.want && std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
+  if (allowMpfa && !GRID_JOIN.want && std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
       mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 && PAIR16 && !outBias &&
       MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) && mx8PairIn && !mx8FuseBias &&
@@ -6479,6 +6482,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // (anyStreamWhole: every row in one chunk or the chunks there were without it - a size between the two left a last chunk
     // of a few rows, which another kernel computes)
     if (anyStreamWhole && leverRows("grid.rows", perRow, n, baseSpare + tailOutReserve) >= (size_t)n) maxR = n;
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+    if (mpfaWhole && mx8g12::mpfaWholeRowsFit(n, C, Wd, heads, othersReserved("grid.rows") + baseSpare + tailOutReserve)) {
+      R = (size_t)n;
+    } else {
+      mpfaWhole = false;
+      const size_t levR = leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve);
+      R = std::max<size_t>(R, std::min<size_t>(n, levR));
+    }
+#else
     const size_t levR = leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve);
     if (mpfaWhole && levR >= (size_t)n) {
       R = (size_t)n;
@@ -6486,6 +6498,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       mpfaWhole = false;
       R = std::max<size_t>(R, std::min<size_t>(n, levR));
     }
+#endif
     // (small-R fallback: if every chunk is below minDirectRows, every chunk allocates grid.out16; re-budget with out16)
     if (LF_GRID_DIRECT && directOut && R < minDirectRows) {
       const size_t perRowFb = perRowDirect + (size_t)n * C * sizeof(T) + spWidePerRow;
@@ -6642,7 +6655,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       act = g;
     }
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-    bool mpfaWant = std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
+    bool mpfaWant = allowMpfa && std::is_same_v<T, half> && LF_GRID_DIRECT && directOut && approxAllowed(2) && lfmath::allowApprox() &&
                     mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                     ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 &&
                     PAIR16 && !outBias && MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) &&
@@ -6651,6 +6664,30 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM);
     mpfa12::Buffers mpfaBuf{};
     bool mpfaMade = false;
+    auto retryChunkedFromMpfa = [&]() -> bool {
+      if (!allowMpfa || !mpfaWhole || glo != 0 || ghi != n || r0 != 0 || capturingNow()) return false;
+      releaseScratchStream({ "mpfa." });
+      mpfaBuf = {};
+      if (leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve) >= (size_t)n) return false;
+#if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
+      if (tr) mx8go12::ROW_COL_IN = {};
+#endif
+#if LF_MXFP8_TRIOUT_SM12 && defined(LF_TRIOUT_ROWIN_SM12) && LF_TRIOUT_ROWIN_SM12
+      if (!tr) mx8to12::TRI_ROW_IN = {};
+#endif
+      gridAttention<T>(pair, mask, n, C, heads, D, pre, tr, swapBias, haveTgQkvg
+#if LF_PAIR_ROW90
+                       , bridge
+#endif
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+                       , column
+#endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                       , haveTgG8
+#endif
+                       , false);
+      return true;
+    };
     if constexpr (std::is_same_v<T, half>) {
       if (mpfaWant) {
         const float* lnSc = W(pre + ".actNormScale");
@@ -6685,6 +6722,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
       }
+      if (!mpfaWant && retryChunkedFromMpfa()) return;
 #if LF_MXFP8_GRID_BIAS_SM12
       if (mpfaFuseBias && !mpfaWant) { emitFallbackBias(); mpfaFuseBias = false; }
 #endif
@@ -6975,9 +7013,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (mpfaMade) {
               made = true;
             } else {
-              // Release all 7 mpfa.* buffers on stream before requesting full fallback grid.qkvg.
+              // Release all 7 mpfa.* buffers on stream before budgeting or requesting fallback grid.qkvg.
               releaseScratchStream({ "mpfa." });
               mpfaBuf = {};
+              if (!qkvgOut && retryChunkedFromMpfa()) return;
               if (mpfaFuseBias) { emitFallbackBias(); mpfaFuseBias = false; }
               if (!qkvgOut) qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);
             }

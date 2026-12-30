@@ -500,11 +500,19 @@ inline int mpfaRChunkFor(int n, int nPad, int C, int Wd) {
   }
   return (rChunk & ~127) > 0 ? (rChunk & ~127) : 128;
 }
-// Shared whole-pass VRAM budget for both mpfaFuseBias and mpfaWhole sites.
+// Shared whole-pass VRAM budget for mpfaFuseBias, mpfaWhole, and grid.rows checks.
 // Accounts for actual Q/K/V packed+scale bytes (32+4 + 32+4 + 64+2 = 138 B/row/head/pad),
 // gate +128 pad, grid.gathered, grid.mx8* workspace, and NV4 workspace (when heads==8, Wd==512),
-// capping held credit per allocation in roomFor().
-inline bool mpfaWholeFits(int n, int C, int Wd, int heads) {
+// capping held credit per allocation so extraKeep/LEVER_FLOOR never receive held credit.
+struct MpfaHeldSlot {
+  const char* name;
+  size_t limit;
+};
+struct MpfaWholePlan {
+  size_t totalBytes = 0;
+  std::array<MpfaHeldSlot, 13> held{};
+};
+inline bool buildMpfaWholePlan(int n, int C, int Wd, int heads, MpfaWholePlan& out) {
   if (n <= 0 || n > 4096 || C <= 0 || Wd <= 0 || heads <= 0) return false;
   const int nPad = (n + 31) & ~31;
   const size_t prs = (size_t)n * (size_t)n;
@@ -523,10 +531,9 @@ inline bool mpfaWholeFits(int n, int C, int Wd, int heads) {
   const size_t x4Bytes   = needNv4 ? (size_t)mpfaAp * 256u : 0u;
   const size_t sfx4Bytes = needNv4 ? 8u * (size_t)mpfaAp * sizeof(uint32_t) : 0u;
   const size_t inv4Bytes = needNv4 ? (size_t)mpfaAp * sizeof(float) : 0u;
-  const size_t totalBytes = 2u * (qkBytes + qksBytes) + vtBytes + vsBytes + gBytes + gathBytes +
-                            x8Bytes + sfxBytes + x4Bytes + sfx4Bytes + inv4Bytes;
-  if (totalBytes > cardBytes() / 4) return false;
-  return roomFor(totalBytes, {
+  out.totalBytes = 2u * (qkBytes + qksBytes) + vtBytes + vsBytes + gBytes + gathBytes +
+                   x8Bytes + sfxBytes + x4Bytes + sfx4Bytes + inv4Bytes;
+  out.held = {{
     { "mpfa.q", qkBytes }, { "mpfa.qs", qksBytes },
     { "mpfa.k", qkBytes }, { "mpfa.ks", qksBytes },
     { "mpfa.vt", vtBytes }, { "mpfa.vs", vsBytes },
@@ -534,7 +541,59 @@ inline bool mpfaWholeFits(int n, int C, int Wd, int heads) {
     { "grid.mx8x", x8Bytes }, { "grid.mx8sfx", sfxBytes },
     { "grid.nv4x", x4Bytes }, { "grid.nv4sfx", sfx4Bytes },
     { "grid.nv4invax", inv4Bytes }
+  }};
+  return true;
+}
+inline bool mpfaWholeFits(int n, int C, int Wd, int heads) {
+  MpfaWholePlan p{};
+  if (!buildMpfaWholePlan(n, C, Wd, heads, p)) return false;
+  if (p.totalBytes > cardBytes() / 4) return false;
+  return roomFor(p.totalBytes, {
+    { p.held[0].name, p.held[0].limit }, { p.held[1].name, p.held[1].limit },
+    { p.held[2].name, p.held[2].limit }, { p.held[3].name, p.held[3].limit },
+    { p.held[4].name, p.held[4].limit }, { p.held[5].name, p.held[5].limit },
+    { p.held[6].name, p.held[6].limit }, { p.held[7].name, p.held[7].limit },
+    { p.held[8].name, p.held[8].limit }, { p.held[9].name, p.held[9].limit },
+    { p.held[10].name, p.held[10].limit }, { p.held[11].name, p.held[11].limit },
+    { p.held[12].name, p.held[12].limit }
   });
+}
+inline bool mpfaWholeRowsFit(int n, int C, int Wd, int heads, size_t extraKeep) {
+  MpfaWholePlan p{};
+  if (!buildMpfaWholePlan(n, C, Wd, heads, p)) return false;
+  if (p.totalBytes > cardBytes() / 4) return false;
+  if (extraKeep > SIZE_MAX - p.totalBytes) return false;
+  size_t rem = p.totalBytes;
+  const void* seen[16]; int nSeen = 0;
+  for (const auto& h : p.held) {
+    auto it = SCRATCH.find(heldAs(h.name));
+    if (it == SCRATCH.end()) continue;
+    const void* ptr = &it->second;
+    bool dup = false;
+    for (int i = 0; i < nSeen; ++i) if (seen[i] == ptr) { dup = true; break; }
+    if (dup) continue;
+    if (nSeen < 16) seen[nSeen++] = ptr;
+    rem -= std::min(rem, std::min(h.limit, it->second.second));
+  }
+  const std::pair<size_t, std::string> asked{ p.totalBytes + extraKeep, "mpfa.rows" };
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) {
+    auto it = ROOM_ANSWERED.find(asked);
+    return it != ROOM_ANSWERED.end() ? it->second : (rem == 0);
+  }
+  if (extraKeep > SIZE_MAX - rem || LEVER_FLOOR > SIZE_MAX - (rem + extraKeep)) return false;
+  const size_t taken = rem + extraKeep + LEVER_FLOOR;
+  size_t f = 0, t = 0;
+  deviceMemInfo(&f, &t);
+  const bool yes = f > taken;
+  if (proc().mem)
+    fprintf(stderr, "  memory rows mpfa.rows: %s (rem=%.3f GB, keep=%.3f GB, floor=%.3f GB, free=%.2f GB)\n",
+            yes ? "whole" : "chunk", rem / 1e9, extraKeep / 1e9, LEVER_FLOOR / 1e9, f / 1e9);
+  return ROOM_ANSWERED[asked] = yes;
 }
 inline bool runGridInPairMpfa(const std::string& pre, const float* pair,
                               const float* lnScale, const float* lnOffset,
