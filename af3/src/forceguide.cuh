@@ -69,6 +69,28 @@ struct Pairs {
 // reader must honor its own opt-in even when the other one enabled this file.
 inline bool active() { return LF_BOLTZ2_FORCE && M.has("batch.forcePairs") && M.len("batch.forcePairs") >= 2; }
 
+inline size_t batchAtomSlots(const char* what) {
+  const double dt = M.meta("batch.tokens"), dd = M.meta("batch.dense");
+  if (!std::isfinite(dt) || !std::isfinite(dd) || dt <= 0.0 || dd <= 0.0 ||
+      dt != std::floor(dt) || dd != std::floor(dd) ||
+      dt > (double)std::numeric_limits<int>::max() || dd > (double)std::numeric_limits<int>::max())
+    lfFailJob(std::string(what) + ": invalid batch atom dimensions");
+  const size_t tokens = (size_t)dt, dense = (size_t)dd;
+  if (tokens > std::numeric_limits<size_t>::max() / dense)
+    lfFailJob(std::string(what) + ": batch atom dimensions overflow");
+  return tokens * dense;
+}
+
+inline bool parseIndexFloat(float v, size_t limit, int& out) {
+  if (!std::isfinite(v) || v < 0.f || v != std::floor(v)) return false;
+  const double dv = (double)v;
+  if (dv > (double)std::numeric_limits<int>::max()) return false;
+  const size_t idx = (size_t)dv;
+  if (idx >= limit) return false;
+  out = (int)idx;
+  return true;
+}
+
 // The forced pairs, built once a job (known by its segment's own id, as in constraints.cuh: a served job reuses the slot).
 inline const Pairs& pairs() {
   static const Pairs NONE;
@@ -89,19 +111,19 @@ inline const Pairs& pairs() {
       M.len("batch.forcePairNegation") != n) {
     lfFailJob("boltz2 force: the forced-constraint tables disagree on their length");
   }
-  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  const size_t slots = batchAtomSlots("boltz2 force");
   for (size_t k = 0; k < n; ++k) {
-    const long long ia = (long long)pr[2 * k], ib = (long long)pr[2 * k + 1], g = (long long)gr[k];
-    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots || g < 0 || (size_t)g >= n) {
-      lfFailJob("boltz2 force: pair " + std::to_string(k) + " names atom slots " + std::to_string(ia) + " and " + std::to_string(ib) +
-                " of " + std::to_string(slots) + ", group " + std::to_string(g));
+    int ia = -1, ib = -1, g = -1;
+    if (!parseIndexFloat(pr[2 * k], slots, ia) || !parseIndexFloat(pr[2 * k + 1], slots, ib) ||
+        !parseIndexFloat(gr[k], n, g) || !std::isfinite(th[k])) {
+      lfFailJob("boltz2 force: pair " + std::to_string(k) + " has invalid atom slots, group, or threshold");
     }
-    held.a.push_back((int)ia);
-    held.b.push_back((int)ib);
+    held.a.push_back(ia);
+    held.b.push_back(ib);
     held.bound.push_back(th[k]);
-    held.group.push_back((int)g);
+    held.group.push_back(g);
     held.negated.push_back(ng[k] != 0.f ? 1 : 0);
-    held.groups = std::max(held.groups, (int)g + 1);
+    held.groups = std::max(held.groups, g + 1);
   }
   held.any = !held.a.empty();
   seen = id;
@@ -296,8 +318,10 @@ inline const Vdw& vdw() {
 
   const float* r = M.f("batch.vdwRadius");
   const size_t slots = M.len("batch.vdwRadius");
+  const size_t expectedSlots = batchAtomSlots("steric overlap");
   const int dense = (int)M.meta("batch.dense"), tokens = (int)M.meta("batch.tokens");
-  if (dense <= 0 || tokens <= 0 || slots != (size_t)tokens * (size_t)dense) lfFailJob("steric overlap: the radii do not match the batch's atom slots");
+  if (slots != expectedSlots || slots > (size_t)std::numeric_limits<int>::max())
+    lfFailJob("steric overlap: the radii do not match the batch's atom slots");
   if (!M.has("batch.asymId") || M.len("batch.asymId") != (size_t)tokens)
     lfFailJob("physical guidance requires a chain assignment for every token");
   const int* asym = M.i("batch.asymId");
@@ -306,7 +330,9 @@ inline const Vdw& vdw() {
   held.chain.assign(slots, -1);
   double biggest = 0;
   for (size_t sl = 0; sl < slots; ++sl) {
-    if (!(held.radius[sl] > 0)) continue;
+    if (!std::isfinite(held.radius[sl]) || held.radius[sl] < 0.f)
+      lfFailJob("steric overlap: invalid atom radius");
+    if (!(held.radius[sl] > 0.f)) continue;
     held.chain[sl] = asym[sl / (size_t)dense];
     if (held.chain[sl] < 0 || held.chain[sl] == std::numeric_limits<int>::max())
       lfFailJob("physical guidance: a live atom has an invalid chain assignment");
@@ -328,6 +354,8 @@ inline const Vdw& vdw() {
   if (occupied < 2) { seen = id; return held; }
 
   // chains a covalent bond joins are left alone, as Boltz leaves them
+  if ((size_t)held.chains > std::numeric_limits<size_t>::max() / (size_t)held.chains)
+    lfFailJob("steric overlap: chain pair table size overflows");
   held.joined.assign((size_t)held.chains * (size_t)held.chains, 0);
   size_t eligible = (size_t)occupied * (occupied - 1) / 2;
   const Conns& c = conns();
@@ -398,28 +426,54 @@ inline void buildStericList(StericList& L, const Vdw& vd, const ModelGuidance& G
   L.a.clear();
   L.b.clear();
   L.ref.resize(nl * 3);
-  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+  if (nl == 0) {
+    L.valid = true;
+    ++L.builds;
+    return;
+  }
+  const double inf = std::numeric_limits<double>::infinity();
+  double lo[3] = {inf, inf, inf}, hi[3] = {-inf, -inf, -inf};
   for (size_t u = 0; u < nl; ++u) {
     const size_t sl = (size_t)vd.live[u] * 3;
     for (int cc = 0; cc < 3; ++cc) {
       const double v = (double)x[sl + cc] + upd[sl + cc];
+      if (!std::isfinite(v)) {
+        L.valid = false;
+        return;
+      }
       L.ref[u * 3 + cc] = v;
       lo[cc] = std::min(lo[cc], v);
       hi[cc] = std::max(hi[cc], v);
     }
   }
   double cs = vd.cell + skin, want[3] = {1, 1, 1};
-  for (;;) {
-    for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
-    if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
-    cs *= 1.25;
+  bool singleCell = !(cs > 0.0) || !std::isfinite(cs);
+  for (int cc = 0; cc < 3; ++cc)
+    if (!std::isfinite(hi[cc] - lo[cc])) singleCell = true;
+  if (!singleCell) {
+    const double maxCells = std::min((double)std::numeric_limits<int>::max(), std::max(4096.0, 8.0 * (double)nl));
+    for (;;) {
+      bool ok = true;
+      for (int cc = 0; cc < 3; ++cc) {
+        want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
+        if (!std::isfinite(want[cc]) || want[cc] < 1.0) { ok = false; break; }
+      }
+      if (ok && want[0] * want[1] * want[2] <= maxCells) break;
+      const double nextCs = cs * 1.25;
+      if (!std::isfinite(nextCs) || !(nextCs > cs)) { singleCell = true; break; }
+      cs = nextCs;
+    }
   }
-  const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
+  if (singleCell) want[0] = want[1] = want[2] = 1.0;
+  const int dim[3] = {std::max(1, (int)want[0]), std::max(1, (int)want[1]), std::max(1, (int)want[2])};
   const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
   std::vector<int> head(cells, -1), next(nl, -1);
   auto cellOf = [&](size_t u, int* ix) {
-    for (int cc = 0; cc < 3; ++cc)
-      ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((L.ref[u * 3 + cc] - lo[cc]) / cs)));
+    for (int cc = 0; cc < 3; ++cc) {
+      if (dim[cc] <= 1) { ix[cc] = 0; continue; }
+      const double t = (L.ref[u * 3 + cc] - lo[cc]) / cs;
+      ix[cc] = !(t > 0.0) ? 0 : (t >= (double)(dim[cc] - 1) ? dim[cc] - 1 : (int)t);
+    }
     return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
   };
   for (size_t u = 0; u < nl; ++u) {
@@ -488,14 +542,13 @@ inline const Stereos& stereos() {
   const float* tr = M.f("batch.stereoOrient");
   const size_t n = M.len("batch.stereoOrient");
   if (M.len("batch.stereoIndex") != 4 * n) lfFailJob("stereo bonds: the index and the orientations disagree on their length");
-  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  const size_t slots = batchAtomSlots("stereo bonds");
   for (size_t k = 0; k < n; ++k) {
     for (int c = 0; c < 4; ++c) {
-      const long long a = (long long)ix[4 * k + c];
-      if (a < 0 || (size_t)a >= slots)
-        lfFailJob("stereo bonds: bond " + std::to_string(k) + " names atom slot " + std::to_string(a) +
-                  " of " + std::to_string(slots));
-      held.q.push_back((int)a);
+      int a = -1;
+      if (!parseIndexFloat(ix[4 * k + c], slots, a))
+        lfFailJob("stereo bonds: bond " + std::to_string(k) + " names an invalid atom slot");
+      held.q.push_back(a);
     }
     held.trans.push_back(tr[k] >= 0.5f ? 1.f : 0.f);
   }
@@ -527,14 +580,13 @@ inline const Chirals& chirals() {
   const float* sg = M.f("batch.chiralOrient");
   const size_t n = M.len("batch.chiralOrient");
   if (M.len("batch.chiralIndex") != 4 * n) lfFailJob("chirality: the index and the signs disagree on their length");
-  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  const size_t slots = batchAtomSlots("chirality");
   for (size_t k = 0; k < n; ++k) {
     for (int c = 0; c < 4; ++c) {
-      const long long a = (long long)ix[4 * k + c];
-      if (a < 0 || (size_t)a >= slots)
-        lfFailJob("chirality: centre " + std::to_string(k) + " names atom slot " + std::to_string(a) +
-                  " of " + std::to_string(slots));
-      held.q.push_back((int)a);
+      int a = -1;
+      if (!parseIndexFloat(ix[4 * k + c], slots, a))
+        lfFailJob("chirality: centre " + std::to_string(k) + " names an invalid atom slot");
+      held.q.push_back(a);
     }
     held.sign.push_back(sg[k] >= 0 ? 1.f : -1.f);
   }
@@ -585,15 +637,16 @@ inline const Conns& conns() {
   held = Conns{};
 
   const float* pr = M.f("batch.connectedPairs");
-  const size_t n = M.len("batch.connectedPairs") / 2;
-  const size_t slots = (size_t)M.meta("batch.tokens") * (size_t)M.meta("batch.dense");
+  const size_t count = M.len("batch.connectedPairs");
+  if (count % 2) lfFailJob("physical guidance: connectedPairs requires a [2, N] index");
+  const size_t n = count / 2;
+  const size_t slots = batchAtomSlots("physical guidance");
   for (size_t k = 0; k < n; ++k) {
-    const long long ia = (long long)pr[2 * k], ib = (long long)pr[2 * k + 1];
-    if (ia < 0 || ib < 0 || (size_t)ia >= slots || (size_t)ib >= slots)
-      lfFailJob("physical guidance: bond " + std::to_string(k) + " names atom slots " + std::to_string(ia) +
-                " and " + std::to_string(ib) + " of " + std::to_string(slots));
-    held.a.push_back((int)ia);
-    held.b.push_back((int)ib);
+    int ia = -1, ib = -1;
+    if (!parseIndexFloat(pr[2 * k], slots, ia) || !parseIndexFloat(pr[2 * k + 1], slots, ib))
+      lfFailJob("physical guidance: bond " + std::to_string(k) + " names invalid atom slots");
+    held.a.push_back(ia);
+    held.b.push_back(ib);
   }
   held.any = !held.a.empty();
   seen = id;
@@ -634,11 +687,10 @@ inline const SymChains& symChains() {
   const float* idx = M.f("batch.symmetricChains");
   const Vdw& vd = vdw();
   for (size_t k = 0; k < n; ++k) {
-    const float fa = idx[k], fb = idx[n + k];
-    if (fa != std::floor(fa) || fb != std::floor(fb) || fa < 0 || fb < 0 ||
-        (double)fa >= vd.chains || (double)fb >= vd.chains || fa == fb)
+    int a = -1, b = -1;
+    if (!parseIndexFloat(idx[k], (size_t)std::max(0, vd.chains), a) ||
+        !parseIndexFloat(idx[n + k], (size_t)std::max(0, vd.chains), b) || a == b)
       lfFailJob("symmetric chains name a chain the batch does not hold");
-    const int a = (int)fa, b = (int)fb;
     // Boltz drops a chain of a single atom; chainBig already carries that test for the steric term
     if (a >= (int)vd.chainBig.size() || b >= (int)vd.chainBig.size() ||
         !vd.chainBig[(size_t)a] || !vd.chainBig[(size_t)b]) continue;
@@ -676,13 +728,14 @@ inline const Planars& planars() {
   held = Planars{};
   const size_t count = M.len("batch.planarIndex");
   if (count % 6) lfFailJob("planar bonds require a [6, N] index");
+  const size_t slots = batchAtomSlots("planar bonds");
   const float* idx = M.f("batch.planarIndex");
   // The six go through as they are: pxproject::planarGradient takes the two impropers from them by
   // position, which is where Boltz's [1,2,3,0] and [4,5,0,3] live, and where a test can reach them.
   for (size_t k = 0; k < count; ++k) {
-    const float v = idx[k];
-    if (v < 0 || v != std::floor(v)) lfFailJob("planar bonds name a slot that is not an atom");
-    held.six.push_back((int)v);
+    int slot = -1;
+    if (!parseIndexFloat(idx[k], slots, slot)) lfFailJob("planar bonds name a slot that is not an atom");
+    held.six.push_back(slot);
   }
   held.any = !held.six.empty();
   if (held.any)
@@ -707,6 +760,7 @@ struct Pairwise {
 // release on return or exception, including when the server keeps weights resident.
 inline std::unique_ptr<Pairwise> readPairwise(size_t atoms) {
   if (!pairwiseActive()) return {};
+  (void)batchAtomSlots("pairwise distances");
   if (!vdwActive() || !M.has("batch.asymId") ||
       M.len("batch.asymId") != (size_t)M.meta("batch.tokens"))
     lfFailJob("pairwise distances require atom radii and chain assignments");
@@ -1005,7 +1059,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
           {
             std::vector<double> gradList(grad);
             std::copy(gradBefore.begin(), gradBefore.end(), grad.begin());
-            double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+            const double inf = std::numeric_limits<double>::infinity();
+            double lo[3] = {inf, inf, inf}, hi[3] = {-inf, -inf, -inf};
             for (size_t u = 0; u < nl; ++u) {
               const size_t sl = (size_t)vd.live[u] * 3;
               for (int cc = 0; cc < 3; ++cc) {
@@ -1015,20 +1070,38 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
             }
             double cs = vd.cell;
             double want[3] = {1, 1, 1};
-            for (;;) {
-              for (int cc = 0; cc < 3; ++cc) want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
-              if (want[0] * want[1] * want[2] <= std::max(4096.0, 8.0 * (double)nl)) break;
-              cs *= 1.25;
+            bool singleCell = !(cs > 0.0) || !std::isfinite(cs);
+            for (int cc = 0; cc < 3; ++cc)
+              if (!std::isfinite(hi[cc] - lo[cc])) singleCell = true;
+            if (!singleCell) {
+              const double maxCells = std::min((double)std::numeric_limits<int>::max(), std::max(4096.0, 8.0 * (double)nl));
+              for (;;) {
+                bool ok = true;
+                for (int cc = 0; cc < 3; ++cc) {
+                  want[cc] = std::floor((hi[cc] - lo[cc]) / cs) + 1.0;
+                  if (!std::isfinite(want[cc]) || want[cc] < 1.0) { ok = false; break; }
+                }
+                if (ok && want[0] * want[1] * want[2] <= maxCells) break;
+                const double nextCs = cs * 1.25;
+                if (!std::isfinite(nextCs) || !(nextCs > cs)) { singleCell = true; break; }
+                cs = nextCs;
+              }
             }
-            const int dim[3] = {(int)want[0], (int)want[1], (int)want[2]};
+            if (singleCell) want[0] = want[1] = want[2] = 1.0;
+            const int dim[3] = {std::max(1, (int)want[0]), std::max(1, (int)want[1]), std::max(1, (int)want[2])};
             const size_t cells = (size_t)dim[0] * dim[1] * dim[2];
             std::vector<int> head(cells, -1), next(nl, -1);
+            auto coordCell = [&](double v, int cc) {
+              if (dim[cc] <= 1) return 0;
+              const double t = (v - lo[cc]) / cs;
+              return !(t > 0.0) ? 0 : (t >= (double)(dim[cc] - 1) ? dim[cc] - 1 : (int)t);
+            };
             auto cellOf = [&](size_t u) {
               const size_t sl = (size_t)vd.live[u] * 3;
               int ix[3];
               for (int cc = 0; cc < 3; ++cc) {
                 const double v = (double)x[sl + cc] + upd[sl + cc];
-                ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+                ix[cc] = coordCell(v, cc);
               }
               return ((size_t)ix[0] * dim[1] + ix[1]) * dim[2] + ix[2];
             };
@@ -1042,7 +1115,7 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
                 const size_t sl = (size_t)sa * 3;
                 for (int cc = 0; cc < 3; ++cc) {
                   const double v = (double)x[sl + cc] + upd[sl + cc];
-                  ix[cc] = std::min(dim[cc] - 1, std::max(0, (int)((v - lo[cc]) / cs)));
+                  ix[cc] = coordCell(v, cc);
                 }
               }
               for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
