@@ -211,7 +211,8 @@ inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, con
     for (int p = 0; p < 4; ++p) for (int q = p + 1; q < 4; ++q) {
       if (std::fabs(A[p][q]) < 1e-300) continue;
       const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
-      const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(tt * tt + 1), s = tt * c;
+      const double hyp = std::fabs(th) > 1e150 ? std::hypot(th, 1.0) : std::sqrt(th * th + 1);
+      const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + hyp), c = 1 / std::sqrt(tt * tt + 1), s = tt * c;
       for (int k = 0; k < 4; ++k) { const double x = A[k][p], y = A[k][q]; A[k][p] = c * x - s * y; A[k][q] = s * x + c * y; }
       for (int k = 0; k < 4; ++k) { const double x = A[p][k], y = A[q][k]; A[p][k] = c * x - s * y; A[q][k] = s * x + c * y; }
       for (int k = 0; k < 4; ++k) { const double x = V[k][p], y = V[k][q]; V[k][p] = c * x - s * y; V[k][q] = s * x + c * y; }
@@ -228,6 +229,9 @@ inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, con
   return r;
 }
 inline Rigid kabsch(const std::vector<V3>& a, const std::vector<V3>& b, const std::vector<double>& w) {
+  if (a.size() != b.size() || a.size() != w.size()) {
+    throw std::invalid_argument("pxperm::kabsch: mismatched input vector sizes");
+  }
   return kabschPtr(a.data(), b.data(), w.data(), a.size());
 }
 inline V3 applyRigid(const Rigid& r, const V3& p) {
@@ -289,7 +293,8 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
       for (int p = 0; p < 4; ++p) for (int q = p + 1; q < 4; ++q) {
         if (std::fabs(A[p][q]) < 1e-300) continue;
         const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]);
-        const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + std::sqrt(th * th + 1)), c = 1 / std::sqrt(tt * tt + 1), s = tt * c;
+        const double hyp = std::fabs(th) > 1e150 ? std::hypot(th, 1.0) : std::sqrt(th * th + 1);
+        const double tt = (th >= 0 ? 1 : -1) / (std::fabs(th) + hyp), c = 1 / std::sqrt(tt * tt + 1), s = tt * c;
         for (int k = 0; k < 4; ++k) { const double x = A[k][p], y = A[k][q]; A[k][p] = c * x - s * y; A[k][q] = s * x + c * y; }
         for (int k = 0; k < 4; ++k) { const double x = A[p][k], y = A[q][k]; A[p][k] = c * x - s * y; A[q][k] = s * x + c * y; }
         for (int k = 0; k < 4; ++k) { const double x = V[k][p], y = V[k][q]; V[k][p] = c * x - s * y; V[k][q] = s * x + c * y; }
@@ -323,6 +328,9 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
   return std::sqrt(s / sw + eps);
 }
 inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask, double eps) {
+  if (pd.size() != gt.size() || pd.size() != mask.size()) {
+    throw std::invalid_argument("pxperm::alignedRmsd: mismatched input vector sizes");
+  }
   Rigid r;
   return alignedRmsdPtr(pd.data(), gt.data(), mask.data(), pd.size(), eps, r);
 }
@@ -348,11 +356,19 @@ struct BondGraph {
     std::map<int, std::map<int, Links>> adj;
     pinnedVec.reserve(P.bonds.size() * 2);
     for (auto [i, j] : P.bonds) {
-      if (P.dense <= 0 || i < 0 || j < 0 || (size_t)i >= P.name.size() || (size_t)j >= P.name.size() ||
+      if (P.n <= 0 || P.dense <= 0 || i < 0 || j < 0 || (size_t)i >= P.name.size() || (size_t)j >= P.name.size() ||
           P.name[i].empty() || P.name[j].empty()) throw std::invalid_argument("invalid covalent bond endpoint");
+      const int ti = i / P.dense, tj = j / P.dense;
+      if (ti >= P.n || tj >= P.n ||
+          (size_t)ti >= P.asym.size() || (size_t)tj >= P.asym.size() ||
+          (size_t)ti >= P.ent.size() || (size_t)tj >= P.ent.size() ||
+          (size_t)ti >= P.molTok.size() || (size_t)tj >= P.molTok.size() ||
+          (size_t)ti >= P.ri.size() || (size_t)tj >= P.ri.size()) {
+        throw std::invalid_argument("invalid covalent bond token index");
+      }
       pinnedVec.push_back(i);
       pinnedVec.push_back(j);
-      const int a = P.asym[i / P.dense], b = P.asym[j / P.dense];
+      const int a = P.asym[ti], b = P.asym[tj];
       adj[a][b].insert({site(i), site(j)});
       adj[b][a].insert({site(j), site(i)});
     }
@@ -524,7 +540,24 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   Report R;
   const BondGraph bonds(P);
   const int m = (int)keep.size(), D = P.dense;
-  const int N = P.n > 0 ? P.n : 0;
+  if (P.n < 0 ||
+      P.asym.size() < (size_t)P.n || P.ent.size() < (size_t)P.n ||
+      P.molTok.size() < (size_t)P.n || P.ri.size() < (size_t)P.n ||
+      P.ligand.size() < (size_t)P.n) {
+    xtOut.clear();
+    gmOut.clear();
+    R.failed = true;
+    return R;
+  }
+  const int N = P.n;
+  for (int k = 0; k < m; ++k) {
+    if (keep[k] < 0 || keep[k] >= N) {
+      xtOut.clear();
+      gmOut.clear();
+      R.failed = true;
+      return R;
+    }
+  }
 
   // ---- the crop's atoms (crop slot), each with its truth token's slot offset; tokens by centre
   auto pdAt = [&](int k, int s) { const size_t i = (size_t)k * D + s; return V3{xp[i * 3], xp[i * 3 + 1], xp[i * 3 + 2]}; };
@@ -933,7 +966,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           R.anchorCandidates.push_back(predMols[pi].asym);
         }
       }
+      if (longestPi.empty()) throw std::runtime_error("no anchor");
       const int chosenIdx = choice((int)longestPi.size());
+      if (chosenIdx < 0 || chosenIdx >= (int)longestPi.size()) throw std::out_of_range("anchor choice");
       const int paPi = longestPi[chosenIdx];
       const int pa = predMols[paPi].asym;
       R.anchorPred = pa;
@@ -1506,16 +1541,10 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                                  1e-9 * (predAllMaxAbs[pi2] + tAbsMax + (singleCand ? bestD : secondD) + 1.0);
             if (singleCand || (std::isfinite(bestD) && std::isfinite(secondD) && std::isfinite(ebMax) &&
                                (secondD - bestD > 2.0 * ebMax))) {
-              int bgCopy = bestCopy;
+              const int bgCopy = bestCopy;
               double bgLb = 0.0;
-              if (!singleCand && entAsyms[bgCopy] < 0) {
-                for (int fc = 0; fc < nEntC; ++fc) {
-                  if (usedP[fc] == 0.0) { bgCopy = fc; break; }
-                }
-              } else {
-                const double lb = bestD - ebMax - 1e-12 * (bestD + 1.0);
-                if (std::isfinite(lb) && lb > 0.0) bgLb = lb;
-              }
+              const double lb = bestD - ebMax - 1e-12 * (bestD + 1.0);
+              if (std::isfinite(lb) && lb > 0.0) bgLb = lb;
               const int bg = entAsyms[bgCopy];
               const int bgi = entGis[bgCopy];
               matchedTruth[pi2] = bg;
@@ -1653,8 +1682,6 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                                      1e-9 * (predAllMaxAbs[pi2] + tAbsMax + bestD + 1.0);
                 if (!std::isfinite(bestD) || !std::isfinite(ebMax)) {
                   needExact = true;
-                } else if (entAsyms[bgCopy] < 0) {
-                  bgCopy = candCopies[0];
                 } else {
                   const double lb = bestD - ebMax - 1e-12 * (bestD + 1.0);
                   if (std::isfinite(lb) && lb > 0.0) bgLb = lb;
@@ -1667,12 +1694,8 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                 if (std::isfinite(bestD) && std::isfinite(secondD) && std::isfinite(ebMax) &&
                     (secondD - bestD > 2.0 * ebMax)) {
                   bgCopy = candCopies[bestJ];
-                  if (entAsyms[bgCopy] < 0) {
-                    bgCopy = candCopies[0];
-                  } else {
-                    const double lb = bestD - ebMax - 1e-12 * (bestD + 1.0);
-                    if (std::isfinite(lb) && lb > 0.0) bgLb = lb;
-                  }
+                  const double lb = bestD - ebMax - 1e-12 * (bestD + 1.0);
+                  if (std::isfinite(lb) && lb > 0.0) bgLb = lb;
                 } else {
                   needExact = true;
                 }
@@ -1682,7 +1705,6 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
             if (needExact) {
               // Exact 0-ULP evaluation on ties, near-ties, or non-finite/huge coordinates.
               double bestErr = kInf;
-              int bgAsym = -1;
               int bgIdx = -1;
               const auto& mts = predMols[pi2].molToks;
               const auto& pdC = predMols[pi2].centres;
@@ -1715,9 +1737,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                 const double v1 = gc1 / c - pc1 / c;
                 const double v2 = gc2 / c - pc2 / c;
                 const double delta = std::sqrt((v0 * v0 + v1 * v1) + v2 * v2);
-                if (delta < bestErr) { bestErr = delta; bgAsym = g; bgIdx = cIdx; }
+                if (delta < bestErr) { bestErr = delta; bgIdx = cIdx; }
               }
-              bgCopy = (bgAsym < 0) ? candCopies[0] : bgIdx;
+              bgCopy = (bgIdx < 0) ? candCopies[0] : bgIdx;
             }
           }
 
