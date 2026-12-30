@@ -316,6 +316,7 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 #include "../../af3/src/tricontract.cuh"
 #include "ef2mx8.h"
 #include "ef2trans12host.cuh"
+#include "ef2triout89host.cuh"
 #include "fp8tri.cuh"
 #include "ef2triprod8h.h"
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
@@ -702,6 +703,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
       // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
+#if LF_EF2_TRIOUT89 && defined(LF_EF2_MAIN_TU)
+      if (ef2triout89::run(Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, C))
+        return false;
+#endif
 #if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
       if (tc5ef2tri::runTriOut(true, Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, C))
         return false;
