@@ -6010,7 +6010,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                       (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
           } else {
             bool didOutC = false;
-#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
             didOutC = mx8w12::tryRunGout(pre, g16,
                                             reinterpret_cast<P16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C);
 #endif
@@ -6873,12 +6873,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
 #endif
     }
-#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
     mx8w12::FUSE_GOUT = {};
     if constexpr (std::is_same_v<T, half>) {
       const std::string attP = pre + ".pairAttention2";
       const std::string trP = pre + ".pairTransition";
-      if ((C == 256 || C == 320) && heads * D == C && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+      if ((C == 256 || C == 320 || (LF_MXFP8_WIDE_BM96_384_SM12 && C == 384)) && heads * D == C && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
           !releaseBetween && !isDeadGridAttention(attP) && !isDeadTransition(trP) && !lastTrunkTransition(trP) &&
           !hasW(attP + ".outputProjectionBias") && hasW(trP + ".transition1") &&
           !hasW(trP + ".transition1Bias") && !hasW(trP + ".transition2Bias") && !hasW(trP + ".transition1a")) {
@@ -7006,7 +7006,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     transDone = transDone || transDoneMx8;
     mx8tr12::GOUT_FUSE = {};
 #endif
-#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
     if (mx8w12::FUSE_GOUT.done) transDone = true;
     mx8w12::FUSE_GOUT = {};
 #endif
