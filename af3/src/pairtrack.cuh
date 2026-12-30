@@ -2241,6 +2241,20 @@ inline bool triangleWhole(float* pair, int n, int C, int np
     return lever("tri.whole", 6 * ld * ld * C, { "tri.a8", "tri.b8", "tri.pbf", "tri.t2whole" });
   }
 #endif
+  // The non-Hopper BF16 GEMM fallback normalizes into a fifth plane while
+  // both operands, the product and the gate are live. Use its actual np pitch
+  // and cap any credit from a larger buffer previously held in the same slot.
+  if (planesFused && C >= 384 && !fp8Tensor() && !fp8TriHopper() && fitsSmem(triInGemmSmem())) {
+    bool needsLn = C == 384 || C == 512;
+#if LF_WIDEGEMM80
+    if (C == 448 && PAIR16 && widegemm80::eligibleCard()) needsLn = true;
+#endif
+    if (needsLn) {
+      const size_t bytes = (size_t)np * np * C * sizeof(half);
+      return leverForScratch("tri.whole", { {"tri.abf", bytes}, {"tri.bbf", bytes}, {"tri.pbf", bytes},
+                                            {"tri.t2whole", bytes}, {"tri.lnplane", bytes} });
+    }
+  }
   return lever("tri.whole", (planesFused ? 8 : 10) * (size_t)np * np * C,
                { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.abf16", "tri.bbf16", "tri.pbf", "tri.t2whole" });
 }
