@@ -7,6 +7,7 @@
 #define LF_OFOLD_MSA_ROWCHUNK_MIB 256
 #endif
 #include "ofold_net.cuh"
+#include "ofold_mx8_lt.cuh"
 #include "ofold_pairfuse80.cuh"
 
 namespace ofo {
@@ -195,15 +196,39 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
       float* O = tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
       half* outerH = tmp<half>((size_t)ci * (size_t)T * (size_t)K * (size_t)K);
       float* y = tmpf((size_t)ci * (size_t)T * (size_t)Cz);
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      bool useOpmMx8 = !EXACT && S >= 32 && mx8lt::st().ready() && (((T * K) & 15) == 0);
+      const int Sp = useOpmMx8 ? ((S + 31) & ~31) : 0;
+      if (useOpmMx8 && capturingNow()) {
+        for (int i0 = 0; i0 < T; i0 += ci) {
+          const int nn = std::min(ci, T - i0);
+          if (!mx8lt::st().hasPlan(T * K, nn * K, Sp, 1, CUDA_R_32F)) { useOpmMx8 = false; break; }
+        }
+      }
+      const size_t srBytes = useOpmMx8 ? mx8lt::sfSize(T * K, Sp) : 0;
+      mx8lt::TmpGuard<uint8_t> rQ(useOpmMx8 ? (size_t)(T * K) * (size_t)Sp : 0);
+      mx8lt::TmpGuard<uint8_t> rSc(srBytes);
+      if (useOpmMx8) {
+        CK(cudaMemsetAsync(rSc.get(), 0x7f, srBytes, STREAM));
+        mx8lt::quantSbyNToMx8128x4K<<<dim3((T * K + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(
+            rH, rQ.get(), rSc.get(), S, T * K, Sp, T * K, 0);
+      }
+#endif
       for (int i0 = 0; i0 < T; i0 += ci) {
         const int n = std::min(ci, T - i0);
-        lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        if (!(useOpmMx8 && mx8lt::opmGemmTN(lH, O, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp)))
+#endif
+          lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
         lin80::opmRearrangeToHalf(outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
         lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
         opmFinishMeanK<<<blocks((size_t)n * (size_t)T * (size_t)Cz), 256, 0, STREAM>>>(
             z + (size_t)i0 * (size_t)T * (size_t)Cz, y, p("output_projection/bias"),
             count + (size_t)i0 * (size_t)T, (size_t)n * (size_t)T, Cz, 1e-3f);
       }
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      rSc.reset(); rQ.reset();
+#endif
       fr(lH); fr(rH); fr(O); fr(outerH); fr(y);
       return;
     }
