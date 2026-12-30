@@ -612,7 +612,7 @@ if want('external'):
     ext = next(f_ for f_ in sr.getForces() if isinstance(f_, mm.CustomExternalForce)); cons = set()
     for k in range(sr.getNumConstraints()): cons.update(sr.getConstraintParameters(k)[:2])
     free = np.array([i for i in range(sr.getNumParticles()) if i not in cons]); mass = np.array([sr.getParticleMass(i).value_in_unit(u.dalton) for i in range(sr.getNumParticles())])
-    rf = np.array([j for j in (ext.getParticleParameters(k)[0] for k in range(ext.getNumParticles())) if j not in cons]); best = None
+    rf = np.array([j for j in (ext.getParticleParameters(k)[0] for k in range(ext.getNumParticles())) if j not in cons]); best = None; bad = None
     for seed in range(1, 40):
         sb = restrained(barostat='iso', cm=False, k=2e4, absolute=False, spread=True)
         for f_ in sb.getForces():
@@ -623,11 +623,15 @@ if want('external'):
             Fo, Fn = forces(scaled_(x, mols, 1 / np.array(st['last_scale'])), st['last_box_old']), forces(x, st['last_box_trial'])
             a_ = min(range(20, 28), key=lambda q: np.abs(got[free] - (q * Fo[free] + (27 - q) * Fn[free])).max()); wantF = a_ * Fo + (27 - a_) * Fn
             err, floor, dF = np.abs(got[rf] - wantF[rf]).max(), np.abs(got[free] - wantF[free]).max(), np.abs(Fn[rf] - Fo[rf]).max() * (27 - a_)
-            if best is None or dF / err > best[2] / best[0]: best = (err, floor, dF)
+            if not (np.isfinite(err) and np.isfinite(floor) and np.isfinite(dF)):
+                bad = (err, floor, dF)
+            elif best is None or dF / err > best[2] / best[0]:
+                best = (err, floor, dF)
         del c, integ
-        if best and best[2] > 20 * best[0]: break
-    report('external move', best is not None and all(np.isfinite(v) for v in best) and best[2] > 20 * best[0] and best[0] <= 1.5 * best[1],
-           'an accepted move: the restrained atoms outside constraints integrate from the trial\'s forces - ' + (f'summed forces off by {best[0]:.1f} (every such atom: {best[1]:.1f}) where the move changed the restraints\' by {best[2]:.0f}' if best else 'no accepted first move in 39 seeds'))
+        if bad is not None or (best and best[2] > 20 * best[0]): break
+    shown = bad if bad is not None else best
+    report('external move', bad is None and best is not None and all(np.isfinite(v) for v in best) and best[2] > 20 * best[0] and best[0] <= 1.5 * best[1],
+           'an accepted move: the restrained atoms outside constraints integrate from the trial\'s forces - ' + (f'summed forces off by {shown[0]:.1f} (every such atom: {shown[1]:.1f}) where the move changed the restraints\' by {shown[2]:.0f}' if shown else 'no accepted first move in 39 seeds'))
     del c2
 
 if want('custom'):

@@ -308,7 +308,12 @@ def _make_base_env(
         pass
 
     class MonteCarloBarostat(_BaseForce):
-        pass
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._seed = None
+
+        def setRandomNumberSeed(self, s):
+            self._seed = s
 
     class MonteCarloAnisotropicBarostat(_BaseForce):
         pass
@@ -1358,6 +1363,73 @@ class TestIntegratorGates(unittest.TestCase):
             src = fh.read()
         self.assertIn("sys.exit(1 if fails else 0)", src)
         self.assertNotIn("sys.exit(len(fails))", src)
+
+    def test_external_move_rejects_losing_trial_nan_and_passes_finite_control(self):
+        # PLUMB review case (test_integrator.py:617-633):
+        # Three accepted trials yielding (err, floor, dF):
+        #   - finite_control:    (1, 1, 5), (1, 1, 5), (1, 1, 25)     -> PASS (ok)
+        #   - middle_nan_err:    (1, 1, 5), (NaN, 1, 5), (1, 1, 25)   -> FAIL
+        #   - middle_nan_floor:  (1, 1, 5), (1, NaN, 5), (1, 1, 25)   -> FAIL
+        scenarios = {
+            "finite_control": {1: (1.0, 1.0, 5.0), 2: (1.0, 1.0, 5.0), 3: (1.0, 1.0, 25.0)},
+            "middle_nan_err": {1: (1.0, 1.0, 5.0), 2: (float("nan"), 1.0, 5.0), 3: (1.0, 1.0, 25.0)},
+            "middle_nan_floor": {1: (1.0, 1.0, 5.0), 2: (1.0, float("nan"), 5.0), 3: (1.0, 1.0, 25.0)},
+        }
+        for name, by_seed in scenarios.items():
+            with self.subTest(scenario=name):
+                active_seed = [None]
+                force_call = [0]
+
+                def baro_hook(c, active_seed=active_seed, force_call=force_call, by_seed=by_seed):
+                    # In the 'external move' loop, each seed creates a MonteCarloBarostat with
+                    # setRandomNumberSeed(seed) and runs integ.step(27).
+                    seed = None
+                    for f_ in c.system.getForces():
+                        if getattr(f_, "_seed", None) is not None:
+                            seed = f_._seed
+                            break
+                    if seed is not None:
+                        active_seed[0] = seed
+                        force_call[0] = 0
+                        return _make_baro_state(rnd=1, last_tight=False, last_accepted=(seed in by_seed), tried_per_round=1, dV=0.5)
+                    # First part of --only=external ('external barostat'): valid rejected moves.
+                    dV = 0.5
+                    return _make_baro_state(rnd=c.baro_calls, last_tight=False, last_accepted=False, e_new=400.0 * dV, dV=dV)
+
+                def state_hook(c, kw, pos, vel, forces, pe, ke, box, active_seed=active_seed, force_call=force_call, by_seed=by_seed):
+                    seed = active_seed[0]
+                    if seed not in by_seed:
+                        return pos, vel, forces, pe, ke, box
+                    err_t, floor_t, dF_t = by_seed[seed]
+                    # On c (dt=1e-7, steps==27), test_integrator reads positions & velocities:
+                    # got = vel * mass(12.0) / 1e-7. Restrained atom is rf[0]=0; free non-rf atom is 11.
+                    if kw.get("getVelocities") and c.steps == 27:
+                        vel = np.zeros_like(vel)
+                        scale = 1e-7 / 12.0
+                        vel[0, 0] = (dF_t + err_t) * scale
+                        vel[11, 0] = floor_t * scale
+                    elif kw.get("getForces") and c.steps == 0:
+                        # Two calls per accepted trial: 1st = Fo (zeros), 2nd = Fn (dF_t/7 on atom 0)
+                        force_call[0] += 1
+                        forces = np.zeros_like(forces)
+                        if force_call[0] % 2 == 0:
+                            forces[0, 0] = dF_t / 7.0
+                    return pos, vel, forces, pe, ke, box
+
+                env = _make_base_env(
+                    num_atoms=12,
+                    barostat_hook=baro_hook,
+                    state_hook=state_hook,
+                    extra_baro_energy_scale=400.0,
+                )
+                code, out = run_script(INTEGRATOR_SCRIPT, ["--only=external"], env)
+                self.assertEqual(_report_status(out, "external barostat"), "ok", out)
+                if name == "finite_control":
+                    self.assertEqual(_report_status(out, "external move"), "ok", out)
+                    self.assertIn("off by 1.0 (every such atom: 1.0) where the move changed the restraints' by 25", out)
+                else:
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(_report_status(out, "external move"), "FAIL", out)
 
 
 if __name__ == "__main__":
