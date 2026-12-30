@@ -151,6 +151,11 @@ class GateTests(Files):
 
 
 class ScratchProofTests(Files):
+    def baseline_stub(self):
+        def choose(*args, **kwargs):
+            return str(self.tmp / "baseline.json")
+        return SimpleNamespace(cuda_baseline=choose, baseline=choose)
+
     def subject(self, *args):
         gate = SimpleNamespace(fold_cases=lambda: [("known", [], None)])
         served = load("served.py")
@@ -297,7 +302,7 @@ class ScratchProofTests(Files):
         self.assertEqual(code, 0)
         self.assertIn("usage:", out)
 
-        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        baseline_stub = self.baseline_stub()
         with patch.object(sys, "path", sys.path[:]), patch.dict(sys.modules, {"gate_baseline": baseline_stub}):
             m.configure(["--port", "af2", "--no-build", f"--tmp={self.tmp}"])
             self.assertEqual(m.PORT, "af2")
@@ -309,7 +314,7 @@ class ScratchProofTests(Files):
             self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / "af2/gate.py").resolve())
 
     def test_space_separated_tmp_flag_imports_real_port_gates(self):
-        baseline_stub = SimpleNamespace(cuda_baseline=lambda *a, **kw: str(self.tmp / "baseline.json"))
+        baseline_stub = self.baseline_stub()
         spec = importlib.util.spec_from_file_location("scratch_proof_tmp_space", ROOT / "dev/scratch_proof.py")
         m = importlib.util.module_from_spec(spec)
         with patch.object(sys, "argv", ["pytest"]):
@@ -322,7 +327,7 @@ class ScratchProofTests(Files):
                 m.configure(["--port", port, "--tmp", str(self.tmp), "--no-build"])
                 self.assertEqual(m.PORT, port)
                 self.assertEqual(Path(m.gate.__file__).resolve(), (ROOT / f"{port}/gate.py").resolve())
-                self.assertEqual(m.gate.TMP, str(self.tmp.resolve()))
+                self.assertEqual(m.gate.TMP, os.path.abspath(self.tmp))
 
     def test_explicit_empty_argv_resets_prior_configuration(self):
         m = self.subject("--modes=0,1")
