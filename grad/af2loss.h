@@ -36,6 +36,9 @@
 #if defined(__SSE2__) && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+#include <arm_neon.h>
+#endif
 
 namespace grad {
 namespace af2loss {
@@ -1000,10 +1003,330 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
   s2Out = s2;
 }
 
+// Ziv-certified 0-ULP double-precision SIMD exp(src[k] - shift) (mirroring grad/pxloss.h).
+// Any lane outside [-708, 709] or within the Ziv rounding boundary falls back to std::exp,
+// guaranteeing 0-ULP identity with platform libm.
+#if (defined(__GLIBC__) || defined(__APPLE__)) && !defined(__CUDACC__) && \
+    (defined(__AVX512F__) || (defined(__GNUC__) && defined(__x86_64__)) || \
+     (defined(__ARM_NEON) && defined(__aarch64__)))
+template <int N>
+struct alignas(64) ZivExpTable {
+  double hi[N];
+  double lo[N];
+  double hl[N][2];
+  ZivExpTable() {
+    auto twoSum = [](double a, double b, double& s, double& e) {
+      s = a + b;
+      const double v = s - a;
+      e = (a - (s - v)) + (b - v);
+    };
+    auto twoProd = [](double a, double b, double& p, double& e) {
+      p = a * b;
+      e = std::fma(a, b, -p);
+    };
+    auto ddAdd = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double s, e;
+      twoSum(a0, b0, s, e);
+      e += a1 + b1;
+      twoSum(s, e, r0, r1);
+    };
+    auto ddMul = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double p, e;
+      twoProd(a0, b0, p, e);
+      e += a0 * b1 + a1 * b0;
+      twoSum(p, e, r0, r1);
+    };
+    const double x0 = 0x1.62e42fefa39efp-1 / (double)N;
+    const double x1 = 0x1.abc9e3b39803fp-56 / (double)N;
+    double s0 = 1.0, s1 = 0.0, t0 = 1.0, t1 = 0.0;
+    for (int k = 1; k <= 18; ++k) {
+      ddMul(t0, t1, x0, x1, t0, t1);
+      const double q0 = t0 / (double)k;
+      double p0, p1, rem0, rem1;
+      twoProd(q0, (double)k, p0, p1);
+      ddAdd(t0, t1, -p0, -p1, rem0, rem1);
+      twoSum(q0, (rem0 + rem1) / (double)k, t0, t1);
+      ddAdd(s0, s1, t0, t1, s0, s1);
+    }
+    hi[0] = 1.0; lo[0] = 0.0; hl[0][0] = 1.0; hl[0][1] = 0.0;
+    for (int j = 1; j < N; ++j) {
+      ddMul(hi[j - 1], lo[j - 1], s0, s1, hi[j], lo[j]);
+      hl[j][0] = hi[j]; hl[j][1] = lo[j];
+    }
+  }
+};
+
+#if defined(__AVX512F__) || (!defined(__AVX2__) && defined(__GNUC__) && defined(__x86_64__))
+inline const ZivExpTable<16>& zivExpTable16() {
+  static const ZivExpTable<16> tbl;
+  return tbl;
+}
+
+template <bool SaveShifted>
+#if !defined(__AVX512F__)
+__attribute__((target("avx512f")))
+#endif
+static inline void expShiftRowAvx512(const double* __restrict__ src, int K, double shift,
+                                     double* __restrict__ outShifted, double* __restrict__ outExp) noexcept {
+  const auto& tbl = zivExpTable16();
+  const __m512d vsh = _mm512_set1_pd(shift);
+  const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
+  const __m512d kZero = _mm512_setzero_pd();
+  const __m512d kInv = _mm512_set1_pd(0x1.71547652b82fep+4);
+  const __m512d kHi = _mm512_set1_pd(0x1.62e42fef00000p-5), kLo = _mm512_set1_pd(0x1.473de6af278edp-38);
+  const __m512d c2 = _mm512_set1_pd(0.5);
+  const __m512d c3 = _mm512_set1_pd(0.16666666666666666);
+  const __m512d c4 = _mm512_set1_pd(0.041666666666666664);
+  const __m512d c5 = _mm512_set1_pd(0.0083333333333333332);
+  const __m512d c6 = _mm512_set1_pd(0.0013888888888888889);
+  const __m512d c7 = _mm512_set1_pd(0.00019841269841269841);
+  const __m512d c8 = _mm512_set1_pd(2.4801587301587302e-05);
+  const __m512d kOne = _mm512_set1_pd(1.0);
+#ifdef __GLIBC__
+  const __m512d kTgt = _mm512_set1_pd(0.97 * 0x1p-53), kTle = _mm512_set1_pd(0.97 * 0x1p-54);
+#else
+  const __m512d kTgt = _mm512_set1_pd(0.92 * 0x1p-53), kTle = _mm512_set1_pd(0.92 * 0x1p-54);
+#endif
+  const __m512i kMask15 = _mm512_set1_epi64(15);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512d th0 = _mm512_load_pd(tbl.hi), th1 = _mm512_load_pd(tbl.hi + 8);
+  const __m512d tl0 = _mm512_load_pd(tbl.lo), tl1 = _mm512_load_pd(tbl.lo + 8);
+#define AF2_ZIV_EVAL8(VRAW, OUT_VX, OUT_SC, OUT_BAD)                                                               \
+  do {                                                                                                             \
+    const __m512d vx_ = _mm512_sub_pd((VRAW), vsh);                                                                \
+    (OUT_VX) = vx_;                                                                                                \
+    const __mmask8 okR_ = _mm512_cmp_pd_mask(vx_, kLoRange, _CMP_GE_OQ) &                                          \
+                          _mm512_cmp_pd_mask(vx_, kHiRange, _CMP_LE_OQ);                                           \
+    const __m512d vxs_ = _mm512_mask_mov_pd(kZero, okR_, vx_);                                                     \
+    const __m512d kd_ = _mm512_roundscale_pd(_mm512_mul_pd(vxs_, kInv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); \
+    const __m512i ki_ = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kd_));                                            \
+    const __m512i j_ = _mm512_and_si512(ki_, kMask15);                                                             \
+    const __m512i m_ = _mm512_srai_epi64(ki_, 4);                                                                  \
+    const __m512d rhi_ = _mm512_fnmadd_pd(kd_, kHi, vxs_);                                                         \
+    const __m512d r_ = _mm512_fnmadd_pd(kd_, kLo, rhi_);                                                           \
+    const __m512d rlo_ = _mm512_fnmadd_pd(kd_, kLo, _mm512_sub_pd(rhi_, r_));                                      \
+    const __m512d r2_ = _mm512_mul_pd(r_, r_);                                                                     \
+    const __m512d r4_ = _mm512_mul_pd(r2_, r2_);                                                                   \
+    const __m512d p01_ = _mm512_fmadd_pd(r_, c3, c2);                                                              \
+    const __m512d p23_ = _mm512_fmadd_pd(r_, c5, c4);                                                              \
+    const __m512d p45_ = _mm512_fmadd_pd(r_, _mm512_fmadd_pd(r_, c8, c7), c6);                                     \
+    const __m512d q_ = _mm512_fmadd_pd(r2_, _mm512_fmadd_pd(r4_, p45_, _mm512_fmadd_pd(r2_, p23_, p01_)), rlo_);   \
+    const __m512d th_ = _mm512_permutex2var_pd(th0, j_, th1);                                                      \
+    const __m512d tl_ = _mm512_permutex2var_pd(tl0, j_, tl1);                                                      \
+    const __m512d hr_ = _mm512_mul_pd(th_, r_);                                                                    \
+    const __m512d hre_ = _mm512_fmsub_pd(th_, r_, hr_);                                                            \
+    const __m512d dlo_ = _mm512_fmadd_pd(th_, q_, _mm512_add_pd(_mm512_fmadd_pd(tl_, r_, tl_), hre_));             \
+    const __m512d s1_ = _mm512_add_pd(th_, hr_);                                                                   \
+    const __m512d e1_ = _mm512_add_pd(_mm512_sub_pd(th_, s1_), hr_);                                               \
+    const __m512d tot_ = _mm512_add_pd(e1_, dlo_);                                                                 \
+    const __m512d res_ = _mm512_add_pd(s1_, tot_);                                                                 \
+    const __m512d err_ = _mm512_add_pd(_mm512_sub_pd(s1_, res_), tot_);                                            \
+    const __m512d absErr_ = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(err_), kAbsMask));            \
+    const __mmask8 gt1_ = _mm512_cmp_pd_mask(res_, kOne, _CMP_GT_OQ);                                              \
+    const __m512d thr_ = _mm512_mask_blend_pd(gt1_, kTle, kTgt);                                                   \
+    const __mmask8 okE_ = _mm512_cmp_pd_mask(absErr_, thr_, _CMP_LT_OQ);                                           \
+    (OUT_SC) = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(res_), _mm512_slli_epi64(m_, 52)));        \
+    (OUT_BAD) = (uint8_t)(~(okR_ & okE_));                                                                         \
+  } while (0)
+  int k = 0;
+  for (int blk = 0; blk < K; blk += 64) {
+    const int lim = std::min(K, blk + 64);
+    uint64_t badMask = 0;
+    for (k = blk; k + 8 <= lim; k += 8) {
+      __m512d vx, sc;
+      __mmask8 bad = 0;
+      AF2_ZIV_EVAL8(_mm512_loadu_pd(src + k), vx, sc, bad);
+      if constexpr (SaveShifted) _mm512_storeu_pd(outShifted + k, vx);
+      _mm512_storeu_pd(outExp + k, sc);
+      badMask |= (uint64_t)bad << (k - blk);
+    }
+    while (badMask) {
+      const int idx = blk + __builtin_ctzll(badMask);
+      badMask &= badMask - 1;
+      const double d = src[idx] - shift;
+      if constexpr (SaveShifted) outShifted[idx] = d;
+      outExp[idx] = std::exp(d);
+    }
+  }
+  const int rem = K - k;
+  if (rem >= 2) {
+    alignas(64) double tailIn[8] = {shift, shift, shift, shift, shift, shift, shift, shift};
+    alignas(64) double tailSh[8], tailEx[8];
+    for (int t = 0; t < rem; ++t) tailIn[t] = src[k + t];
+    __m512d vx, sc;
+    __mmask8 badRaw = 0;
+    AF2_ZIV_EVAL8(_mm512_load_pd(tailIn), vx, sc, badRaw);
+    uint32_t bad = (uint32_t)badRaw & ((1u << rem) - 1u);
+    if constexpr (SaveShifted) {
+      _mm512_store_pd(tailSh, vx);
+      for (int t = 0; t < rem; ++t) outShifted[k + t] = tailSh[t];
+    }
+    _mm512_store_pd(tailEx, sc);
+    for (int t = 0; t < rem; ++t) outExp[k + t] = tailEx[t];
+    while (bad) {
+      const int t = __builtin_ctz(bad);
+      bad &= bad - 1;
+      const double d = src[k + t] - shift;
+      if constexpr (SaveShifted) outShifted[k + t] = d;
+      outExp[k + t] = std::exp(d);
+    }
+  } else if (rem == 1) {
+    const double d = src[k] - shift;
+    if constexpr (SaveShifted) outShifted[k] = d;
+    outExp[k] = std::exp(d);
+  }
+#undef AF2_ZIV_EVAL8
+}
+#endif
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+inline const ZivExpTable<128>& zivExpTable128() {
+  static const ZivExpTable<128> tbl;
+  return tbl;
+}
+
+template <bool SaveShifted>
+static inline void expShiftRowNeon(const double* __restrict__ src, int K, double shift,
+                                   double* __restrict__ outShifted, double* __restrict__ outExp) noexcept {
+  const auto& tbl = zivExpTable128();
+  const float64x2_t vsh = vdupq_n_f64(shift);
+  const float64x2_t kLoRange = vdupq_n_f64(-708.0), kHiRange = vdupq_n_f64(709.0);
+  const float64x2_t kZero = vdupq_n_f64(0.0);
+  const float64x2_t kInv = vdupq_n_f64(0x1.71547652b82fep+7);
+  const float64x2_t kHi = vdupq_n_f64(0x1.62e42fef00000p-8), kLo = vdupq_n_f64(0x1.473de6af278edp-41);
+  const float64x2_t c2 = vdupq_n_f64(0.5);
+  const float64x2_t c3 = vdupq_n_f64(0.16666666666666666);
+  const float64x2_t c4 = vdupq_n_f64(0.041666666666666664);
+  const float64x2_t c5 = vdupq_n_f64(0.0083333333333333332);
+  const float64x2_t c6 = vdupq_n_f64(0.0013888888888888889);
+  const float64x2_t kOne = vdupq_n_f64(1.0);
+#ifdef __GLIBC__
+  const float64x2_t kTgt = vdupq_n_f64(0.97 * 0x1p-53), kTle = vdupq_n_f64(0.97 * 0x1p-54);
+#else
+  const float64x2_t kTgt = vdupq_n_f64(0.92 * 0x1p-53), kTle = vdupq_n_f64(0.92 * 0x1p-54);
+#endif
+  int k = 0;
+  for (int blk = 0; blk < K; blk += 64) {
+    const int lim = std::min(K, blk + 64);
+    uint64_t badMask = 0;
+    for (k = blk; k + 4 <= lim; k += 4) {
+      const float64x2_t vx0 = vsubq_f64(vld1q_f64(src + k), vsh);
+      const float64x2_t vx1 = vsubq_f64(vld1q_f64(src + k + 2), vsh);
+      if constexpr (SaveShifted) {
+        vst1q_f64(outShifted + k, vx0);
+        vst1q_f64(outShifted + k + 2, vx1);
+      }
+      const uint64x2_t fin0 = vceqq_f64(vx0, vx0), fin1 = vceqq_f64(vx1, vx1);
+      const float64x2_t vxn0 = vbslq_f64(fin0, vx0, kZero), vxn1 = vbslq_f64(fin1, vx1, kZero);
+      const uint64x2_t okR0 = vandq_u64(fin0, vandq_u64(vcgeq_f64(vxn0, kLoRange), vcleq_f64(vxn0, kHiRange)));
+      const uint64x2_t okR1 = vandq_u64(fin1, vandq_u64(vcgeq_f64(vxn1, kLoRange), vcleq_f64(vxn1, kHiRange)));
+      const float64x2_t vxs0 = vbslq_f64(okR0, vx0, kZero), vxs1 = vbslq_f64(okR1, vx1, kZero);
+      const float64x2_t kd0 = vrndnq_f64(vmulq_f64(vxs0, kInv)), kd1 = vrndnq_f64(vmulq_f64(vxs1, kInv));
+      const int64x2_t ki0 = vcvtq_s64_f64(kd0), ki1 = vcvtq_s64_f64(kd1);
+      const float64x2_t rhi0 = vfmsq_f64(vxs0, kd0, kHi), rhi1 = vfmsq_f64(vxs1, kd1, kHi);
+      const float64x2_t r0 = vfmsq_f64(rhi0, kd0, kLo), r1 = vfmsq_f64(rhi1, kd1, kLo);
+      const float64x2_t rlo0 = vfmsq_f64(vsubq_f64(rhi0, r0), kd0, kLo);
+      const float64x2_t rlo1 = vfmsq_f64(vsubq_f64(rhi1, r1), kd1, kLo);
+      const float64x2_t r20 = vmulq_f64(r0, r0), r21 = vmulq_f64(r1, r1);
+      const float64x2_t p456_0 = vfmaq_f64(c4, r0, vfmaq_f64(c5, r0, c6));
+      const float64x2_t p456_1 = vfmaq_f64(c4, r1, vfmaq_f64(c5, r1, c6));
+      const float64x2_t q0 = vfmaq_f64(rlo0, r20, vfmaq_f64(vfmaq_f64(c2, r0, c3), r20, p456_0));
+      const float64x2_t q1 = vfmaq_f64(rlo1, r21, vfmaq_f64(vfmaq_f64(c2, r1, c3), r21, p456_1));
+      const float64x2_t e0 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 0) & 127)]);
+      const float64x2_t e1 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 1) & 127)]);
+      const float64x2_t e2 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 0) & 127)]);
+      const float64x2_t e3 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 1) & 127)]);
+      const float64x2_t th0 = vuzp1q_f64(e0, e1), tl0 = vuzp2q_f64(e0, e1);
+      const float64x2_t th1 = vuzp1q_f64(e2, e3), tl1 = vuzp2q_f64(e2, e3);
+      const float64x2_t hr0 = vmulq_f64(th0, r0), hr1 = vmulq_f64(th1, r1);
+      const float64x2_t hre0 = vnegq_f64(vfmsq_f64(hr0, th0, r0)), hre1 = vnegq_f64(vfmsq_f64(hr1, th1, r1));
+      const float64x2_t dlo0 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl0, tl0, r0), hre0), th0, q0);
+      const float64x2_t dlo1 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl1, tl1, r1), hre1), th1, q1);
+      const float64x2_t s10 = vaddq_f64(th0, hr0), s11 = vaddq_f64(th1, hr1);
+      const float64x2_t e10 = vaddq_f64(vsubq_f64(th0, s10), hr0), e11 = vaddq_f64(vsubq_f64(th1, s11), hr1);
+      const float64x2_t tot0 = vaddq_f64(e10, dlo0), tot1 = vaddq_f64(e11, dlo1);
+      const float64x2_t res0 = vaddq_f64(s10, tot0), res1 = vaddq_f64(s11, tot1);
+      const float64x2_t err0 = vaddq_f64(vsubq_f64(s10, res0), tot0), err1 = vaddq_f64(vsubq_f64(s11, res1), tot1);
+      const float64x2_t thr0 = vbslq_f64(vcgtq_f64(res0, kOne), kTgt, kTle);
+      const float64x2_t thr1 = vbslq_f64(vcgtq_f64(res1, kOne), kTgt, kTle);
+      const uint64x2_t ok0 = vandq_u64(okR0, vcltq_f64(vabsq_f64(err0), thr0));
+      const uint64x2_t ok1 = vandq_u64(okR1, vcltq_f64(vabsq_f64(err1), thr1));
+      const float64x2_t sc0 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res0),
+          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki0, 7), 52))));
+      const float64x2_t sc1 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res1),
+          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki1, 7), 52))));
+      vst1q_f64(outExp + k, sc0);
+      vst1q_f64(outExp + k + 2, sc1);
+      const uint64_t b0 = (~vgetq_lane_u64(ok0, 0)) & 1ull;
+      const uint64_t b1 = (~vgetq_lane_u64(ok0, 1)) & 2ull;
+      const uint64_t b2 = (~vgetq_lane_u64(ok1, 0)) & 4ull;
+      const uint64_t b3 = (~vgetq_lane_u64(ok1, 1)) & 8ull;
+      badMask |= (b0 | b1 | b2 | b3) << (k - blk);
+    }
+    while (badMask) {
+      const int idx = blk + __builtin_ctzll(badMask);
+      badMask &= badMask - 1;
+      const double d = src[idx] - shift;
+      if constexpr (SaveShifted) outShifted[idx] = d;
+      outExp[idx] = std::exp(d);
+    }
+  }
+  for (; k < K; ++k) {
+    const double d = src[k] - shift;
+    if constexpr (SaveShifted) outShifted[k] = d;
+    outExp[k] = std::exp(d);
+  }
+}
+#endif
+
+#if !defined(__AVX512F__) && !defined(__AVX2__) && defined(__GNUC__) && defined(__x86_64__)
+inline bool cpuHasZivAvx512() noexcept {
+  static const bool ok = __builtin_cpu_supports("avx512f");
+  return ok;
+}
+#endif
+#endif
+
+static inline bool useZivExpFastPath(int K) noexcept {
+  if (K < 16 || K > 128) return false;
+#if (defined(__GLIBC__) || defined(__APPLE__)) && !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return true;
+#elif defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__)
+  return cpuHasZivAvx512();
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  return true;
+#endif
+#endif
+  return false;
+}
+
+template <bool SaveShifted>
+static inline void expShiftRowFast(const double* __restrict__ src, int K, double shift,
+                                   double* __restrict__ outShifted, double* __restrict__ outExp) noexcept {
+#if (defined(__GLIBC__) || defined(__APPLE__)) && !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  expShiftRowAvx512<SaveShifted>(src, K, shift, outShifted, outExp);
+  return;
+#elif defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__)
+  expShiftRowAvx512<SaveShifted>(src, K, shift, outShifted, outExp);
+  return;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  expShiftRowNeon<SaveShifted>(src, K, shift, outShifted, outExp);
+  return;
+#endif
+#endif
+  for (int k = 0; k < K; ++k) {
+    const double d = src[k] - shift;
+    if constexpr (SaveShifted) outShifted[k] = d;
+    outExp[k] = std::exp(d);
+  }
+}
+
 template <bool Overwrite>
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
   if (K <= 0) return 0.0;
-  if (label < 0 || label >= K) {
+  if (!logits || label < 0 || label >= K) {
     if constexpr (Overwrite) {
       if (g) std::fill_n(g, K, 0.0);
     }
@@ -1013,6 +1336,31 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
   double mx = logits[0];
   for (int k = 1; k < K; ++k) {
     if (logits[k] > mx) { mx = logits[k]; peak = k; }
+  }
+  if (useZivExpFastPath(K)) {
+    alignas(64) double shifted[128];
+    alignas(64) double ex[128];
+    if (g) expShiftRowFast<true>(logits, K, mx, shifted, ex);
+    else expShiftRowFast<false>(logits, K, mx, nullptr, ex);
+    double tail = 0;
+    for (int k = 0; k < peak; ++k) tail += ex[k];
+    for (int k = peak + 1; k < K; ++k) tail += ex[k];
+    const double logZ = std::log1p(tail);
+    if (g) {
+      if constexpr (Overwrite) {
+        if (scale == 0.0 && !std::signbit(scale) && std::isfinite(mx) && std::isfinite(logZ)) {
+          std::fill_n(g, K, 0.0);
+          return (mx - logits[label]) + logZ;
+        }
+      }
+      expShiftRowFast<false>(shifted, K, logZ, nullptr, ex);
+      ex[label] = std::expm1(shifted[label] - logZ);
+      for (int k = 0; k < K; ++k) {
+        const double v = scale * ex[k];
+        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+      }
+    }
+    return (mx - logits[label]) + logZ;
   }
   if (K <= 64 && g) {
     double shifted[64];
