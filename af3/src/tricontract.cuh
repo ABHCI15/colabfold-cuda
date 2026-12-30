@@ -258,23 +258,22 @@ inline int bf16Tile(int m, int n, int k, int ld = 0, int batch = 0, bool nt = fa
   if (!LF_TC_SM12_TILES || m != n || n != k || m < 152 || m > 1408 || ccOf() != 120 || gemm16Sms() >= 150) return 0;
   return m > 1152 ? 23 : m > 608 ? 20 : m > 448 || (m > 336 && m % 16) ? 18 : 15;
 }
-// LF_TRI_F16_AB selects f16 operands and product in the fused 128-channel
-// triangle on a V100. The T4 fails triFusedFits even at four warps. The
-// contraction still accumulates in f32. The pair uses its own storage flag
-// (P16/LF_PAIR_FP16 in pair16.h). Off: with the product divided by 8 it leaves f16's range from about
-// 800 tokens in OpenBind-0 and at 1,000 in Boltz-2, and the fold is run again in bf16 (CuBeans2, V100, #1153).
+// V100, fused 128-channel triangle. The operands and product use f16, the sum f32.
+// Pair storage is independent (P16 in pair16.h). 1 selects the models scored at scale 5,
+// 0 keeps bf16, 2 is the old all-model experiment on sm_70 (OpenBind-0 can still overflow).
 #ifndef LF_TRI_F16_AB
-#define LF_TRI_F16_AB 0
+#define LF_TRI_F16_AB 1
 #endif
 // LF_TRI_AB_SCALE_LOG2: the power of two the f16 arm divides the product by before writing it, so that a
 // product of sums stays inside f16's range.  The centre norm's epsilon shrinks with the variance, i.e. by
 // the square of that divisor, which is why both come from this one number.  0 disables the divisor - only
 // for a forced-overflow test, not for running.
 #ifndef LF_TRI_AB_SCALE_LOG2
-#define LF_TRI_AB_SCALE_LOG2 3
+#define LF_TRI_AB_SCALE_LOG2 5
 #endif
 static_assert(LF_TRI_AB_SCALE_LOG2 >= 0 && LF_TRI_AB_SCALE_LOG2 < 32, "triangle scale needs a valid unsigned shift");
-inline bool triF16Ab() { return LF_TRI_F16_AB && ccMajor() < 8; }
+inline LF_TLS bool TRI_F16_AB_MODEL = false;
+inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 70; }
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
 inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
