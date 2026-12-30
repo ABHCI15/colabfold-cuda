@@ -12857,6 +12857,7 @@ __global__ void __launch_bounds__(Lay6Wg2qVT::THREADS, 1) tok90_6wg2q_pv8tK(cons
 // Default AF3_TOK_SP=0 (off; set AF3_TOK_SP=1 to opt in): Claude/Fable 12-30 audit found AF3_TOK_SP=1 doubled inter-chain < 3 A CA/P overlaps.
 // AF3_TOK_SP_DIAG: default 1 = the query tile's own key tile and its two neighbours are always kept; -1 = by mass only, as C364..C368.
 inline int tokSpEnvVal() {
+  if (!lfmath::allowSpatt()) return 0;     // (--spatt: no key-tile selection without the flag, whatever AF3_TOK_SP says)
   static const int explicitVal = getenv("AF3_TOK_SP") ? atoi(getenv("AF3_TOK_SP")) : -1;
   if (explicitVal >= 0) return explicitVal;
   return 0;
