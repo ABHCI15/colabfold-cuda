@@ -1,9 +1,12 @@
 """CPU check of Ada wide-pair chunk coverage, bounds and stable small-budget plans."""
 from pathlib import Path
-import os
-import shlex
 import subprocess
 import tempfile
+
+if __package__:
+    from .probes.host_cxx import compiler_command, compiler_flags
+else:
+    from probes.host_cxx import compiler_command, compiler_flags
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = r'''
@@ -59,8 +62,8 @@ def main():
         source = Path(directory) / "check.cpp"
         binary = Path(directory) / "check"
         source.write_text(SOURCE)
-        command = shlex.split(os.environ.get("CXX", "c++"))
-        subprocess.run([*command, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        command = compiler_command()
+        subprocess.run([*command, *compiler_flags(command), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-I", str(ROOT), str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
