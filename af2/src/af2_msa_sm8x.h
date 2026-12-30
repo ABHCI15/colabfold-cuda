@@ -1,14 +1,14 @@
 // af2_msa_sm8x.h - Main MSA (N=508, C=256, H=8, D=32) Attention Projections & Zero-Cost Transpose:
-//   1. outLnColTK (sm_80 & sm_89, LF_AF2_MSA_SM8X, default ON via LF_AF2_SM8X):
+//   1. outLnColTK (sm_80 & sm_89, LF_AF2_MSA_SM8X, default OFF=0 via LF_AF2_SM8X):
 //      BF16 outLn with zero-cost warp-coalesced [N,L]<->[L,N] transpose so MSA Column Attention runs
 //      100% CONTIGUOUS (eliminates 2 MB-strided HBM reads & 512 KB writes on A100 and L40S fallback).
 //   2. msaQkvg8K & outLn8K (sm_89 --approx only, strictly gated behind LF_AF2_ATTN89, default OFF=0):
 //      exact FP32-accum mma8f fused LN + QKVG emitting Q8, K8, coalesced uint4 Vt8, compact uint8_t G8,
 //      and outLn8K reading O8 + residual + LN + [N,L]<->[L,N] transpose.
 // Compile-time switches:
-//   - LF_AF2_SM8X=0     : disables all default-mode sm_80/sm_89 AF2 paths
+//   - LF_AF2_SM8X=0     : disables all default-mode sm_80/sm_89 AF2 paths (default OFF=0)
 //   - LF_AF2_MSA_SM8X=0 : disables outLnColTK alone
-//   - LF_AF2_ATTN89=0   : disables msaQkvg8K & outLn8K (default OFF)
+//   - LF_AF2_ATTN89=0   : disables msaQkvg8K & outLn8K (default OFF=0)
 // Adapted from af2/src/outln.cuh and af2/src/fp8msa.cuh (THE BEER-WARE LICENSE, Revision 42).
 #pragma once
 #include <cuda_runtime.h>
@@ -19,7 +19,7 @@
 #include <cstddef>
 
 #ifndef LF_AF2_SM8X
-#define LF_AF2_SM8X 1
+#define LF_AF2_SM8X 0
 #endif
 #ifndef LF_AF2_MSA_SM8X
 #define LF_AF2_MSA_SM8X LF_AF2_SM8X

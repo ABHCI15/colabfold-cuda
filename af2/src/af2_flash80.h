@@ -7,7 +7,7 @@
 //   - Defers biased (!NB) n < 768 to upstream flash80v2 (16w/SM BK=32) when LF_FLASH80_V2=1; handles all
 //     unbiased (NB=true) MSA Column Attention and all biased n >= 768.
 // Compile-time switches:
-//   - LF_AF2_SM8X=0    : disables all default-mode sm_80/sm_89 AF2 paths (empty TU)
+//   - LF_AF2_SM8X=0    : disables all default-mode sm_80/sm_89 AF2 paths (default OFF=0, empty TU)
 //   - LF_AF2_FLASH80=0 : disables af2Flash80K alone (empty TU)
 // Adapted from af3/src/flash.cuh (THE BEER-WARE LICENSE, Revision 42).
 #pragma once
@@ -18,7 +18,7 @@
 #include <cstddef>
 
 #ifndef LF_AF2_SM8X
-#define LF_AF2_SM8X 1
+#define LF_AF2_SM8X 0
 #endif
 #ifndef LF_AF2_FLASH80
 #define LF_AF2_FLASH80 LF_AF2_SM8X

@@ -1,7 +1,7 @@
 // af2_msa_sm8x_tu.cu - Dedicated TU for Main MSA (C=256, H=8, D=32) Attention Projections & Transpose:
 //   - outLnColTK (sm_80 & sm_89, LF_AF2_MSA_SM8X): BF16 outLn with zero-cost [N,L]<->[L,N] warp-coalesced transpose
 //   - outLn8K & msaQkvg8K (sm_89, LF_AF2_ATTN89=1 --approx only): exact FP32-accum mma8f FP8 MSA projections & transpose
-// Opt-out: -DLF_AF2_SM8X=0 / -DLF_AF2_MSA_SM8X=0 (with default LF_AF2_ATTN89=0, emits empty TU).
+// Opt-in: -DLF_AF2_SM8X=1 / -DLF_AF2_MSA_SM8X=1 or -DLF_AF2_ATTN89=1 (both default OFF=0 -> empty TU).
 // Adapted from af2/src/outln.cuh and af2/src/fp8msa.cuh (THE BEER-WARE LICENSE, Revision 42).
 #define LF_TLS thread_local
 #define LF_MSA8X_TU 1
@@ -28,7 +28,7 @@ namespace {
 #define LF_MSA8_DEV 0
 #endif
 
-#if LF_MSA16_DEV
+#if (LF_MSA16_DEV && LF_AF2_MSA_SM8X) || (LF_MSA8_DEV && LF_AF2_ATTN89)
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid) {
   uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(valid ? 16 : 0) : "memory");
@@ -69,9 +69,15 @@ __device__ __forceinline__ uint8_t sigmU8(float x) {
 }
 #endif
 
-constexpr int OL_C = 256, OL_R = 64, OL_KC = 32, OL_LDV = 256 + 8, OL_NTH = 256;
+constexpr int OL_C = 256, OL_R = 64, OL_NTH = 256;
+#if LF_AF2_MSA_SM8X || (LF_MSA8_DEV && LF_AF2_ATTN89)
+constexpr int OL_LDV = 256 + 8;
+#endif
+#if LF_AF2_MSA_SM8X
+constexpr int OL_KC = 32;
 constexpr size_t OL_STG = (size_t)OL_R * OL_KC * 2 + (size_t)OL_KC * OL_C * 2;
 constexpr size_t OL_SMEM = 2 * OL_STG > (size_t)OL_R * OL_LDV * 2 ? 2 * OL_STG : (size_t)OL_R * OL_LDV * 2;
+#endif
 #if LF_MSA16_DEV && LF_AF2_MSA_SM8X
 __device__ __forceinline__ int swA16(int r, int c) { return r * OL_KC + (c ^ (((r >> 1) & 3) << 3)); }
 __device__ __forceinline__ int swW16(int k, int c) { return k * OL_C + (c ^ ((k & 7) << 3)); }
