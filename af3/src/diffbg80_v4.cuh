@@ -19,6 +19,8 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #ifndef LF_DIFF_BG80_V4
 #define LF_DIFF_BG80_V4 0
@@ -966,8 +968,13 @@ inline void prepareBlock(const half* biasHalf, int biasStride, int n, uint8_t* p
   float* bMaxNat = reinterpret_cast<float*>(persistBlk + l.offTileMax);
   float* bColW   = reinterpret_cast<float*>(persistBlk + l.offColW);
   if (nkPad > nk) {
-    cudaMemsetAsync(bRowMax, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
-    cudaMemsetAsync(bRowW16, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
+    cudaError_t e1 = cudaMemsetAsync(bRowMax, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
+    cudaError_t e2 = cudaMemsetAsync(bRowW16, 0, (size_t)HEADS * (size_t)n * (size_t)nkPad * sizeof(half), stream);
+    if (e1 != cudaSuccess || e2 != cudaSuccess) {
+      std::fprintf(stderr, "diffbg80_v4::prepareBlock cudaMemsetAsync failed: %s\n",
+                   cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
+      std::exit(1);
+    }
   }
   const unsigned nkPairs = (unsigned)((nk + 1) / 2);
   prepBiasRowMaxW16K<<<dim3(nkPairs, (unsigned)n, (unsigned)HEADS), 32, 0, stream>>>(
