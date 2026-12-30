@@ -2,7 +2,7 @@
 # Build the ports for this machine's GPU, and the featurisers beside them:
 #
 #   bash build.sh                              cf-af3, cf-af2 and cf-ef2
-#   bash build.sh [af3] [plm] [af2] [ef2] [bioemu2] [rfd4p] [msap]   the ports named
+#   bash build.sh [af3] [plm] [af2] [ef2] [bioemu2] [rfd4p] [msap] [mfold]   the ports named
 #   bash build.sh featurise                    the featurisers alone (no GPU, no nvcc)
 #
 # The featurisers (cpp/featurise: host C++, a job JSON in and each port's input out, and the weight fetcher) are
