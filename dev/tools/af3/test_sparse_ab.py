@@ -3,9 +3,11 @@
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from dev.tools.af3 import sparse_ab
@@ -90,6 +92,28 @@ class PairedRunnerTest(unittest.TestCase):
         hanging.chmod(0o755)
         with self.assertRaises(subprocess.TimeoutExpired):
             sparse_ab.execute(hanging, CASE, 3, 0.1)
+
+    def test_timeout_stops_a_wrapped_benchmark(self):
+        child = self.directory / "child.py"
+        child.write_text("from pathlib import Path\nimport sys\nimport time\n"
+                         "for _ in range(100):\n"
+                         "    with Path(sys.argv[1]).open('a') as log:\n"
+                         "        log.write('tick\\n')\n"
+                         "    time.sleep(0.02)\n")
+        for last_command in ("wait", "exit 0"):
+            with self.subTest(wrapper=last_command):
+                heartbeat = self.directory / last_command
+                command = shlex.join((sys.executable, str(child), str(heartbeat)))
+                wrapper = self.directory / "wrapper"
+                wrapper.write_text(f"#!/bin/sh\n{command} &\n{last_command}\n")
+                wrapper.chmod(0o755)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    sparse_ab.execute(wrapper, CASE, 3, 0.4)
+                time.sleep(0.05)
+                stopped = heartbeat.read_bytes()
+                self.assertTrue(stopped)
+                time.sleep(0.15)
+                self.assertEqual(heartbeat.read_bytes(), stopped)
 
     def run_cli(self, second_device=RESULT["device"]):
         second_case = ("other-fixture", 602, 11, "shifted")

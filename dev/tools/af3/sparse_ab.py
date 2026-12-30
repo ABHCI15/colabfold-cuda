@@ -25,11 +25,13 @@ rebuilds and replacements.
 """
 
 import argparse
+from contextlib import suppress
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -69,11 +71,17 @@ def parse_result(stdout, case, reps):
 
 def execute(binary, case, reps, timeout):
     command = [str(binary), *map(str, case), str(reps)]
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    if completed.returncode:
-        raise ValueError(f"{binary} {case} exited {completed.returncode}\n"
-                         f"{completed.stdout}{completed.stderr}".rstrip())
-    return parse_result(completed.stdout, case, reps)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+    if process.returncode:
+        raise ValueError(f"{binary} {case} exited {process.returncode}\n{stdout}{stderr}".rstrip())
+    return parse_result(stdout, case, reps)
 
 
 def compare_case(baseline, candidate, case, pairs, reps, timeout, exact_output=False, *, stamps=None):
@@ -160,7 +168,7 @@ def main():
                         metavar="MODE,N,PARAM,FIXTURE", help="fixture case (can be repeated)")
     parser.add_argument("--pairs", type=int, default=4, help="even number of A/B process pairs")
     parser.add_argument("--reps", type=int, default=15, help="CUDA event samples per process")
-    parser.add_argument("--timeout", type=int, default=180, help="per-process timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=180, help="timeout in seconds for each benchmark process group")
     parser.add_argument("--exact-output", action="store_true")
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2 or not 1 <= args.reps <= 1000 or args.timeout < 1:
