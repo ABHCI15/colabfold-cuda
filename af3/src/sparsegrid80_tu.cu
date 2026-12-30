@@ -3560,7 +3560,6 @@ sparseFlash80K(
     sgCpCommit();
     if (warpLive) computeSlab(last, st, last == 0);
   }
-#undef SG80_FIXED_QKV_AT
   sgCpWait<0>(); __syncthreads();
 
   const uint32_t rl_ep = bRow + (uint32_t)rg;
@@ -3621,6 +3620,7 @@ sparseFlash80K(
   if (__any_sync(0xffffffffu, bad != 0u) && lane == 0 && pvOvf) {
     atomicExch(pvOvf, 1u);
   }
+#undef SG80_FIXED_QKV_AT
 #else
   (void)qkvg; (void)bias; (void)biasStride; (void)BlkIdx; (void)out;
   (void)n; (void)heads; (void)scale; (void)rowsTotal; (void)rowStride; (void)posStride;
