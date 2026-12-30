@@ -79,6 +79,8 @@ __device__ __forceinline__ void q4Transpose(uint32_t (&w)[4], int lane) {
   if (o2) { w[0] = s0; w[1] = s1; } else { w[2] = s0; w[3] = s1; }
 }
 __device__ __forceinline__ int sw128(int r, int c) { return r * 128 + (c ^ ((r & 7) << 3)); }
+// XOR swizzle eliminating shared memory bank conflicts on 16B Zmid reads/writes on Ada sm_89.
+__device__ __forceinline__ int zswAda(int r, int c) { return r * 128 + (c ^ (((r & 1) << 5) | ((r & 2) << 3))); }
 __device__ __forceinline__ int swx8(int r, int c)  { return r * 128 + ((((c >> 4) ^ (r & 7)) << 4) | (c & 15)); }
 __device__ __forceinline__ int w2h(int k, int c)   { return k * 128 + (c ^ ((k & 7) << 3)); }
 __device__ __forceinline__ bool badH2(uint32_t u)  { return ((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u); }
@@ -87,7 +89,7 @@ __device__ __forceinline__ uint32_t packH2(float a, float b) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 #ifndef LF_SWZ64_BANK_FIX
-#define LF_SWZ64_BANK_FIX 0
+#define LF_SWZ64_BANK_FIX 1
 #endif
 #if LF_SWZ64_BANK_FIX
 #define GOUT_T8H_WOUT_SW32(k, c) ((k) * 32 + ((c) ^ ((((k) >> 1) & 3) << 3)))
@@ -279,7 +281,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
         const P162 b = f2p(v.x + ox, v.y + oy);
         o[s] = *reinterpret_cast<const uint32_t*>(&b);
       }
-      *reinterpret_cast<uint4*>(Zmid + sw128(warp * 16 + g + 8 * h, cBase)) = make_uint4(o[0], o[1], o[2], o[3]);
+      *reinterpret_cast<uint4*>(Zmid + zswAda(warp * 16 + g + 8 * h, cBase)) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
   __syncwarp();
@@ -289,9 +291,10 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
   bool ovf = false;
   uint32_t xa8[4][4] = {};
   {
-    float sc[4], of[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) { sc[i] = lnScale[4 * lane + i]; of[i] = lnOffset[4 * lane + i]; }
+    const float4 sv = reinterpret_cast<const float4*>(lnScale)[lane];
+    const float4 ov = reinterpret_cast<const float4*>(lnOffset)[lane];
+    const float sc[4] = {sv.x, sv.y, sv.z, sv.w};
+    const float of[4] = {ov.x, ov.y, ov.z, ov.w};
     const int c4 = 4 * lane;
     const bool rl0Ok = (size_t)blockIdx.y * RL_TILE + (unsigned)(warp * 2) < rowsChunk;
     const bool rl1Ok = (size_t)blockIdx.y * RL_TILE + (unsigned)(warp * 2 + 1) < rowsChunk;
@@ -301,7 +304,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
       const bool rok = (r < 8 ? rl0Ok : rl1Ok) && (jBase + (unsigned)(r & 7) < nu);
       uint32_t q = 0u;
       if (rok) {
-        const uint2 raw = *reinterpret_cast<const uint2*>(Zmid + sw128(warp * 16 + r, c4));
+        const uint2 raw = *reinterpret_cast<const uint2*>(Zmid + zswAda(warp * 16 + r, c4));
         const float2 a = p2f(*reinterpret_cast<const P162*>(&raw.x)), b = p2f(*reinterpret_cast<const P162*>(&raw.y));
         float s = (a.x + a.y) + (b.x + b.y);
 #pragma unroll
@@ -377,7 +380,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
       uint32_t ov[4] = { acch[nC * 4 + 0][h], acch[nC * 4 + 1][h], acch[nC * 4 + 2][h], acch[nC * 4 + 3][h] };
       q4Transpose(ov, lane);
       if (!live[h]) continue;
-      const int zOff = sw128(warp * 16 + g + 8 * h, cBase);
+      const int zOff = zswAda(warp * 16 + g + 8 * h, cBase);
       if constexpr (NH == 0) {
         if (badH2(ov[0]) || badH2(ov[1]) || badH2(ov[2]) || badH2(ov[3])) { ovf = true; continue; }
         const uint4 zm = *reinterpret_cast<const uint4*>(Zmid + zOff);
@@ -438,7 +441,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
       float su[8] = {};
 #pragma unroll
       for (int nC = 0; nC < 4; ++nC) {
-        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + sw128(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + zswAda(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
         const uint32_t zs[4] = { zw.x, zw.y, zw.z, zw.w };
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -450,7 +453,7 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
       float qu[8] = {};
 #pragma unroll
       for (int nC = 0; nC < 4; ++nC) {
-        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + sw128(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 zw = ok ? *reinterpret_cast<const uint4*>(Zmid + zswAda(r, nC * 32 + tig * 8)) : make_uint4(0u, 0u, 0u, 0u);
         const uint32_t zs[4] = { zw.x, zw.y, zw.z, zw.w };
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -468,8 +471,8 @@ goutTrans8hAdaK(const half* __restrict__ gathered, const half* __restrict__ Wout
 #pragma unroll
     for (int nC = 0; nC < 4; ++nC) {
       const int cBase = nC * 32 + tig * 8;
-      const uint4 z0 = live[0] ? *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g, cBase))     : make_uint4(0u, 0u, 0u, 0u);
-      const uint4 z1 = live[1] ? *reinterpret_cast<const uint4*>(Zmid + sw128(warp * 16 + g + 8, cBase)) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 z0 = live[0] ? *reinterpret_cast<const uint4*>(Zmid + zswAda(warp * 16 + g, cBase))     : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 z1 = live[1] ? *reinterpret_cast<const uint4*>(Zmid + zswAda(warp * 16 + g + 8, cBase)) : make_uint4(0u, 0u, 0u, 0u);
       const uint32_t zs0[4] = { z0.x, z0.y, z0.z, z0.w };
       const uint32_t zs1[4] = { z1.x, z1.y, z1.z, z1.w };
       uint32_t hA[4], hB[4];

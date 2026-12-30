@@ -380,6 +380,17 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const float l0 = lsum[mt][0], l1 = lsum[mt][1];
+    uint4 gtPre[2] = {};
+    if constexpr (!NOGATE) {
+      const size_t qStrideE = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
+      const size_t gOffE = qgPack ? (size_t)(W / 2) : (size_t)(3 * W);
+#pragma unroll
+      for (int ui = 0; ui < 2; ++ui) {
+        const int u = lane + ui * 32;
+        const int r = u / 4, e = (u % 4) * 8, i = q0 + warp * 32 + mt * 16 + r;
+        if (i < n) gtPre[ui] = *reinterpret_cast<const uint4*>(qkvg + (rl * (size_t)n + i) * qStrideE + h * D + gOffE + e);
+      }
+    }
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       const int e = et * 8 + tig * 2;
@@ -398,9 +409,7 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
         *reinterpret_cast<uint4*>(out + (rl * (size_t)n + i) * (size_t)W + h * D + e) =
           make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
       } else {
-        const size_t qStrideE = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
-        const size_t gOffE = qgPack ? (size_t)(W / 2) : (size_t)(3 * W);
-        const uint4 gt = *reinterpret_cast<const uint4*>(qkvg + (rl * (size_t)n + i) * qStrideE + h * D + gOffE + e);
+        const uint4 gt = (u == lane) ? gtPre[0] : gtPre[1];
         auto gated = [](float x, float y, uint32_t f) -> uint32_t {
           float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
           half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
@@ -823,6 +832,17 @@ flash8L128RR4Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const float l0 = lsum[mt][0], l1 = lsum[mt][1];
+    uint4 gtPre[2] = {};
+    if constexpr (!NOGATE) {
+      const size_t qStrideE = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
+      const size_t gOffE = qgPack ? (size_t)(W / 2) : (size_t)(3 * W);
+#pragma unroll
+      for (int ui = 0; ui < 2; ++ui) {
+        const int u = lane + ui * 32;
+        const int r = u / 4, e = (u % 4) * 8, i = q0 + warp * 32 + mt * 16 + r;
+        if (i < n) gtPre[ui] = *reinterpret_cast<const uint4*>(qkvg + (rl * (size_t)n + i) * qStrideE + h * D + gOffE + e);
+      }
+    }
 #pragma unroll
     for (int et = 0; et < 4; ++et) {
       const int e = et * 8 + tig * 2;
@@ -841,9 +861,7 @@ flash8L128RR4Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8
         *reinterpret_cast<uint4*>(out + (rl * (size_t)n + i) * (size_t)W + h * D + e) =
           make_uint4(pk(v0.x, v0.y), pk(v0.z, v0.w), pk(v1.x, v1.y), pk(v1.z, v1.w));
       } else {
-        const size_t qStrideE = qgPack ? (size_t)(3 * W / 2) : (size_t)(4 * W);
-        const size_t gOffE = qgPack ? (size_t)(W / 2) : (size_t)(3 * W);
-        const uint4 gt = *reinterpret_cast<const uint4*>(qkvg + (rl * (size_t)n + i) * qStrideE + h * D + gOffE + e);
+        const uint4 gt = (u == lane) ? gtPre[0] : gtPre[1];
         auto gated = [](float x, float y, uint32_t f) -> uint32_t {
           float2 a = __half22float2(*reinterpret_cast<const half2*>(&f));
           half2 z = __floats2half2_rn(x / (1.f + __expf(-a.x)), y / (1.f + __expf(-a.y)));
