@@ -36,19 +36,70 @@ def read_bin(d):
     return out
 
 
-def main():
-    a = sys.argv[1:]
-    show = next((x[7:] for x in a if x.startswith("--show=")), "")
-    rtol = float(next((x[14:] for x in a if x.startswith("--ref-pos-tol=")), "0"))
+def parse_args(argv):
+    show = ""
+    rtol = 0.0
+    pos = []
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x.startswith("--show="):
+            show = x[7:]
+        elif x == "--show":
+            if i + 1 >= len(argv):
+                print("--show requires a value")
+                sys.exit(1)
+            show = argv[i + 1]
+            i += 1
+        elif x.startswith("--ref-pos-tol="):
+            try:
+                rtol = float(x[14:])
+            except ValueError:
+                print("--ref-pos-tol must be a finite non-negative number")
+                sys.exit(1)
+        elif x == "--ref-pos-tol":
+            if i + 1 >= len(argv):
+                print("--ref-pos-tol requires a value")
+                sys.exit(1)
+            try:
+                rtol = float(argv[i + 1])
+            except ValueError:
+                print("--ref-pos-tol must be a finite non-negative number")
+                sys.exit(1)
+            i += 1
+        elif x.startswith("--"):
+            print(f"unknown option: {x}")
+            sys.exit(1)
+        else:
+            pos.append(x)
+        i += 1
     if not np.isfinite(rtol) or rtol < 0:
         print("--ref-pos-tol must be finite and non-negative")
         sys.exit(1)
-    pos = [x for x in a if not x.startswith("--")]
-    N = read_bin(pos[0])
-    with open(pos[1]) as f:
+    if len(pos) != 2:
+        print("usage: batch_parity.py <native_dir> <jax_dump.json> [--show=NAME|all] [--ref-pos-tol=TOL]")
+        sys.exit(1)
+    return pos[0], pos[1], show, rtol
+
+
+def require_int(N, key):
+    if key not in N:
+        print(f"DIFF {key}: missing native metadata")
+        sys.exit(1)
+    value = N[key]
+    if not np.isscalar(value) or isinstance(value, (bool, np.bool_)) or not np.isfinite(value) or value < 0 or value % 1 != 0:
+        print(f"DIFF {key}: must be a finite non-negative integer, got {value}")
+        sys.exit(1)
+    return int(value)
+
+
+def main():
+    native_dir, dump_path, show, rtol = parse_args(sys.argv[1:])
+    N = read_bin(native_dir)
+    with open(dump_path) as f:
         D = json.load(f)["inputs"]
     J = {k: np.asarray(v["data"], np.float64).reshape(v["shape"]) for k, v in D.items()}
-    T = int(N["batch.tokens"])
+    T = require_int(N, "batch.tokens")
     fails = []
     report = []
 
@@ -96,7 +147,7 @@ def main():
         else:
             cmp(theirs, N[key], J[theirs])
     # per-atom, dense grid
-    dense = int(N["batch.dense"])
+    dense = require_int(N, "batch.dense")
     if J["ref_mask"].shape != (T, dense):
         print(f"dense grid shape: native {(T, dense)}, jax {J['ref_mask'].shape}")
         sys.exit(1)
@@ -172,7 +223,7 @@ def main():
                                   ("tokensToQueries", "tokens_to_queries", 32),
                                   ("queriesToKeys", "queries_to_keys", 128), ("tokensToKeys", "tokens_to_keys", 128)]:
         oi, om, ji, jm = live_list(prefix_n, name_j)
-        n_sub = int(N["batch.subsets"])
+        n_sub = require_int(N, "batch.subsets")
         # Padding may differ across implementations, but each mask needs its own indices.
         if oi.size != n_sub * per or om.size != oi.size or ji.size != jm.size or ji.size % per:
             print(f"DIFF {name_j}: shape native {oi.shape}/{om.shape}, jax {ji.shape}/{jm.shape}")
@@ -272,10 +323,15 @@ def main():
                     report.append("MISS template_aatype: missing native template.*.aatype")
                     fails.append("template_aatype: missing native template.*.aatype")
             else:
-                if len(rows) < slots:
-                    rows += [np.zeros(T)] * (slots - len(rows))
-                ours = np.stack(rows) if rows else np.zeros((0, T))
-                cmp("template_aatype", ours, j_tmpl)
+                if "template.templates" in N and len(rows) > slots:
+                    msg = f"template_aatype: expanded {len(rows)} rows exceed template.templates={slots}"
+                    report.append(f"DIFF {msg}")
+                    fails.append(msg)
+                else:
+                    if len(rows) < slots:
+                        rows += [np.zeros(T)] * (slots - len(rows))
+                    ours = np.stack(rows) if rows else np.zeros((0, T))
+                    cmp("template_aatype", ours, j_tmpl)
     for r in report:
         print(r)
     print(f"{len(fails)} fields differ" if fails else "every compared field identical")

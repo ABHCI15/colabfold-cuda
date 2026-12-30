@@ -123,6 +123,27 @@ class BatchIntegrityTests(unittest.TestCase):
         code, output = self.compare()
         self.assertEqual(code, 0, output)
 
+    def test_unknown_flag_rejected_and_space_separated_ref_pos_tol_works(self):
+        self.expect_difference("unknown option", "--ref_pos_tol=999")
+        self.jax["ref_pos"]["data"][0] = 0.25
+        code, output = self.compare("--ref-pos-tol", "0.25")
+        self.assertEqual(code, 0, output)
+        self.expect_difference("--ref-pos-tol", "--ref-pos-tol")
+
+    def test_template_slot_undercount_cannot_pass(self):
+        self.meta.update({"template.templates": 1, "template.passes": 1, "template.0.repeat": 4})
+        self.expect_difference("template.templates")
+
+    def test_fractional_batch_dimensions_cannot_be_truncated(self):
+        for key, bad in (("batch.tokens", 2.5), ("batch.dense", 24.9), ("batch.subsets", 1.7)):
+            with self.subTest(key=key):
+                saved = self.meta[key]
+                self.meta[key] = bad
+                try:
+                    self.expect_difference(key)
+                finally:
+                    self.meta[key] = saved
+
 
 if __name__ == "__main__":
     unittest.main()
