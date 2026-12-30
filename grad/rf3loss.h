@@ -814,41 +814,48 @@ template <class R> inline double distogramLoss(const of3::Layout& L, const std::
 // sequence, a tie to the left; a chain with none resolved at 0, as the NaN it had. The resolved atoms are the truth.
 inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<int>& asym, const std::vector<double>& xt,
                                       const std::vector<double>& gm) {
+  if (L.n <= 0 || L.dense <= 0) return {};
   const size_t A = L.atoms();
   const double NaN = std::nan("");
   std::vector<double> rf3Start(A * 3, NaN);
-  for (size_t i = 0; i < A; ++i) {
+  const size_t copyLim = std::min({A, gm.size(), xt.size() / 3});
+  for (size_t i = 0; i < copyLim; ++i) {
     if (gm[i] > 0) {
       rf3Start[i * 3 + 0] = xt[i * 3 + 0];
       rf3Start[i * 3 + 1] = xt[i * 3 + 1];
       rf3Start[i * 3 + 2] = xt[i * 3 + 2];
     }
   }
+  auto existsAt = [&](size_t i) { return i < L.exists.size() && L.exists[i] != 0; };
+  auto gmPos = [&](size_t i) { return i < gm.size() && gm[i] > 0; };
   for (int t = 0; t < L.n; ++t) {
-    if (L.atomized[t]) continue;
+    if ((size_t)t < L.atomized.size() && L.atomized[(size_t)t]) continue;
     bool any = false;
     for (int k = 0; k < L.dense; ++k) {
-      const size_t i = (size_t)t * L.dense + k;
-      any = any || (L.exists[i] && !(gm[i] > 0));
+      const size_t i = (size_t)t * (size_t)L.dense + (size_t)k;
+      any = any || (existsAt(i) && !gmPos(i));
     }
     if (!any) continue;
-    const int rep = L.rep[t], cen = L.lddtRep[t];
-    const int at = rep >= 0 && gm[rep] > 0 ? rep : cen;
+    const int rep = (size_t)t < L.rep.size() ? L.rep[(size_t)t] : -1;
+    const int cen = (size_t)t < L.lddtRep.size() ? L.lddtRep[(size_t)t] : -1;
+    const int at = (rep >= 0 && (size_t)rep < A && gmPos((size_t)rep)) ? rep : cen;
+    const bool validAt = at >= 0 && (size_t)at < A;
     for (int k = 0; k < L.dense; ++k) {
-      const size_t i = (size_t)t * L.dense + k;
-      if (L.exists[i] && !(gm[i] > 0)) {
-        for (int q = 0; q < 3; ++q) rf3Start[i * 3 + q] = at >= 0 ? rf3Start[(size_t)at * 3 + q] : NaN;
+      const size_t i = (size_t)t * (size_t)L.dense + (size_t)k;
+      if (existsAt(i) && !gmPos(i)) {
+        for (int q = 0; q < 3; ++q) rf3Start[i * 3 + q] = validAt ? rf3Start[(size_t)at * 3 + q] : NaN;
       }
     }
   }
 
-  if (L.n > 0) {
+  const int nChainTok = (int)std::min<size_t>((size_t)L.n, asym.size());
+  if (nChainTok > 0) {
     detail::FlatIntMap asymToCid;
     asymToCid.init(64);
     std::vector<int> chainCount;
-    std::vector<int> tokCid((size_t)L.n);
+    std::vector<int> tokCid((size_t)nChainTok);
     int lastAsym = 0, lastCid = -1;
-    for (int t = 0; t < L.n; ++t) {
+    for (int t = 0; t < nChainTok; ++t) {
       const int a = asym[(size_t)t];
       int cid;
       if (lastCid >= 0 && a == lastAsym) {
@@ -879,8 +886,8 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
     std::vector<int> cStart(nC, 0), cWrite(nC, 0);
     int off = 0;
     for (size_t c = 0; c < nC; ++c) { cStart[c] = cWrite[c] = off; off += chainCount[c]; }
-    std::vector<int> chainToks((size_t)L.n);
-    for (int t = 0; t < L.n; ++t) chainToks[(size_t)cWrite[(size_t)tokCid[(size_t)t]]++] = t;
+    std::vector<int> chainToks((size_t)nChainTok);
+    for (int t = 0; t < nChainTok; ++t) chainToks[(size_t)cWrite[(size_t)tokCid[(size_t)t]]++] = t;
 
     std::vector<uint8_t> res;
     std::vector<size_t> yes;
@@ -893,7 +900,7 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
         const size_t base = (size_t)toks[u] * (size_t)L.dense;
         uint8_t ok = 0;
         for (int k = 0; k < L.dense; ++k) {
-          if (L.exists[base + (size_t)k] && gm[base + (size_t)k] > 0) { ok = 1; break; }
+          if (existsAt(base + (size_t)k) && gmPos(base + (size_t)k)) { ok = 1; break; }
         }
         res[u] = ok;
         if (ok) yes.push_back(u);
@@ -911,12 +918,13 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
           const size_t dNext = yes[cur + 1] > u ? yes[cur + 1] - u : u - yes[cur + 1];
           if (dNext < dBest) best = yes[cur + 1];
         }
-        const int src = L.rep[toks[best]];
+        const int src = (size_t)toks[best] < L.rep.size() ? L.rep[(size_t)toks[best]] : -1;
+        const bool validSrc = src >= 0 && (size_t)src < A;
         const size_t base = (size_t)toks[u] * (size_t)L.dense;
         for (int k = 0; k < L.dense; ++k) {
           const size_t i = base + (size_t)k;
-          if (L.exists[i]) {
-            for (int q = 0; q < 3; ++q) rf3Start[i * 3 + q] = src >= 0 ? rf3Start[(size_t)src * 3 + q] : NaN;
+          if (existsAt(i)) {
+            for (int q = 0; q < 3; ++q) rf3Start[i * 3 + q] = validSrc ? rf3Start[(size_t)src * 3 + q] : NaN;
           }
         }
       }
@@ -966,19 +974,26 @@ inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& k
                                  const std::vector<double>& gm, int maxAtoms, int* atomsIn = nullptr) {
   const int D = L.dense;
   const size_t K = keep.size();
-  std::vector<int> tokAtoms(K);
+  std::vector<int> tokAtoms(K, 0);
   int atoms = 0;
   for (size_t k = 0; k < K; ++k) {
     int cnt = 0;
-    const size_t base = (size_t)keep[k] * (size_t)D;
-    for (int q = 0; q < D; ++q) cnt += L.exists[base + (size_t)q];
+    if (D > 0 && keep[k] >= 0 && keep[k] < L.n) {
+      const size_t base = (size_t)keep[k] * (size_t)D;
+      for (int q = 0; q < D && base + (size_t)q < L.exists.size(); ++q) cnt += L.exists[base + (size_t)q] ? 1 : 0;
+    }
     tokAtoms[k] = cnt;
     atoms += cnt;
   }
   if (atomsIn) *atomsIn = atoms;
   if (atoms <= maxAtoms) return keep;
 
-  auto cAtom = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
+  auto cAtom = [&](int t) -> int {
+    if (t < 0 || t >= L.n) return -1;
+    const bool isAtom = (size_t)t < L.atomized.size() && L.atomized[(size_t)t] != 0;
+    if (isAtom) return (size_t)t < L.start.size() ? L.start[(size_t)t] : -1;
+    return (size_t)t < L.lddtRep.size() ? L.lddtRep[(size_t)t] : -1;
+  };
   // Keep missing and non-finite centres on the unresolved path. NaN is not a valid sort key.
   auto resolved = [&](int t) { return detail::resolvedXYZ(cAtom(t), gm, xt); };
   double c[3] = {0, 0, 0}; bool cOk = true;
@@ -1710,7 +1725,7 @@ inline void rigidFrom3(const double* N, const double* Ca, const double* C, doubl
 // are resolved
 template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
-  if (n <= 0) return 0.0;
+  if (n <= 0 || K <= 0) return 0.0;
   // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   auto usable = [&](int a) { return detail::resolvedXYZ(a, gm, xt) && detail::finiteXYZ(x, (size_t)a); };
   std::vector<int> fiIdx, tjIdx;
