@@ -16,6 +16,45 @@ ESM2 uses explicit CUDA intrinsics for division and softmax exponentials to matc
 Compare both paths on the same GPU with the same input, weights and precision.
 Use `--no-fp8` if only one path has enough memory for the FP8 weights.
 
+## Masked predictions
+
+`cf-plm` masks one residue per copy, including the first and last but never BOS or EOS. Short copies share up
+to 1024 wrapped tokens per group. Position numbers and attention restart at each BOS. ESM-C uses the learned
+mask embedding. [ESM2](https://github.com/facebookresearch/esm/blob/main/esm/model/esm2.py#L78-L85)
+zeros it and scales the other embeddings by `0.88 / (1 - 1 / (length + 2))`. Each tower hands the final
+normalized row at the mask to the same FP32 projection, GELU, LayerNorm and decoder. The head runs once
+per record. The log softmax includes every output column, even tokens with no residue name.
+
+With NumPy and safetensors, run the [masked checks](../plm/test_masked.py) using the int8 tower directory
+and a matching [head](../plm/README.md#masked-log-probabilities). The optional `--reference` takes the
+complete local model directory, including config and tokenizer files. It uses PyTorch on CUDA with TF32
+off and `esm` for ESM-C or Transformers for ESM2.
+
+```sh
+python plm/test_masked.py --refusals-only
+python plm/test_masked.py --model=esmc-300m --weights="$HOME/.cache/localfold/af3am-esmc_300m" \
+  --head=esmc300/model.safetensors --reference=esmc300
+python plm/test_masked.py --model=esm2-3b --weights="$HOME/.cache/localfold/af3am-esm2" \
+  --head=esm2/head.safetensors --reference=esm2
+```
+
+Check single-chain and FASTA output, replay on ESM-C, and that changing only the masked residue leaves its
+prediction identical. Against the public FP32 checkpoints, compare the 20 standard residue columns in log
+space and the full distributions in probability space. The checks allow a mean absolute log probability
+error below 0.02 and a mean total variation below 0.01 on the 63-residue test sequence. The ESM-C
+comparison passes `--no-fp8` so the same int8 path runs across cards.
+
+The following results are from an A100 80 GB with CUDA 13.2, PyTorch 2.16, `esm` 3.5.1 and Transformers 5.27.1.
+
+| Tower | Mean absolute log probability error | Mean total variation |
+|---|---:|---:|
+| ESM-C 300M | 0.00266 | 0.00131 |
+| ESM-C 600M | 0.00214 | 0.00101 |
+| ESM-C 6B | 0.00172 | 0.00081 |
+| ESM2 3B | 0.00264 | 0.00126 |
+
+These are means over one sequence. Individual scores can differ more, particularly when subtracting two log probabilities.
+
 ## ESM-C SAE checks
 
 With NumPy and safetensors, `--refusals-only` checks the CLI and file formats without tower weights.

@@ -1,4 +1,4 @@
-// Standalone protein language models (ESM-C, ESM2, ESM3 Small Open) and ESM-C SAEs, without a folding model.
+// Standalone protein language models (ESM-C, ESM2, ESM3 Small Open), masked predictions and ESM-C SAEs.
 #include "../esmc.cuh"
 #if LF_PLM_ESMC_SLAB_DIRECT
 #include <chrono>
@@ -6,6 +6,7 @@
 #include "../esm2.cuh"
 #include "../esm3_input.cuh"
 #include "../sae.cuh"
+#include "../masked.cuh"
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -142,7 +143,7 @@ struct EsmcReplay {
 static const char* USAGE =
   "cf-plm --model=esm2-3b|esmc-300m|esmc-600m|esmc-6b (--sequence=SEQ | --fasta=FILE) [--out=PREFIX]\n"
   "       [--layer=K[,K...]] [--weights=DIR | --weights-dir=DIR] [--no-fp8]\n"
-  "       [--sae=DIR [--sae-normalize]]\n"
+  "       [--sae=DIR [--sae-normalize] | --masked-log-probs=FILE] [--graph]\n"
   "cf-plm --model=esm3-small (--sequence=SEQ | --input=FILE.json) [--out=PREFIX]\n"
   "       [--weights=DIR | --weights-dir=DIR]\n"
   "  --layer     state after K blocks (0 for the embedding, -1 for the final normalized state by default)\n"
@@ -153,7 +154,9 @@ static const char* USAGE =
   "  --sae=DIR   Biohub ESM-C snapshot, one layer, no --graph. Give --layer if several are available.\n"
   "              Also writes PREFIX_sae_ids.npy, PREFIX_sae_values.npy and PREFIX_sae.json.\n"
   "  --sae-normalize  apply feature max and IDF after top-k selection\n"
-  "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records\n"
+  "  --masked-log-probs=FILE  use a local F32 safetensors LM head. Mask each residue in turn and write\n"
+  "              PREFIX_masked_log_probs.npy instead of embeddings (ESM-C or ESM2, no --layer or --sae).\n"
+  "  --graph     replay the ESM-C tower for consecutive equal-length FASTA records or masked positions\n"
 #if LF_PLM_ESMC_SLAB_DIRECT
   "  --batch-tokens=T     opt-in file-order RowSlab packing for ESM-C FASTA (0 = off)\n"
   "  --direct-load        stream int8 ESM-C weights straight into FP8 arena\n"
@@ -181,6 +184,55 @@ static int esm2Group(const std::vector<Record>& records, size_t first, int width
   return chains;
 }
 
+// Bound extra scratch to 1024 wrapped tokens. Balance the groups to avoid
+// padding all the way to a full batch for the last few positions.
+static int maskedGroup(int n) {
+  const int limit = FAST ? std::max(1, 1024 / (n + 2)) : 1;
+  const int batches = (n + limit - 1) / limit;
+  return (n + batches - 1) / batches;
+}
+
+// Keep each masked copy independent. Gather just the diagonal rows on device
+// and apply the head once per record, outside any tower graph.
+static void writeMasked(const masked::Head& head, const int* tokens, int n, const esm2::Tower& t, int ffn, int layers,
+                        bool graph, EsmcReplay& replay, FILE* file) {
+  const int C = head.width, N = n + 2;
+  const bool esm2Model = t.layers != 0;
+  int copies = maskedGroup(n);
+  // External runs require segmented attention. Fall back to one copy when it cannot launch.
+  if (!esm2Model && copies > 1 && !esmcChainFlashReady(copies * N, C / 64, C)) copies = 1;
+  std::vector<EsmcChainBatch> runs;
+  if (!esm2Model && copies > 1) runs.push_back({0, N, (size_t)copies});
+  int* positions = runs.empty() ? nullptr : scratch<int>("plm.masked.pos", copies * N);
+  int* ids = esm2::cacheScratch<int>("plm.masked.ids", copies * N);
+  float* states = esm2::cacheScratch<float>("plm.masked.states", (size_t)n * C);
+  float* last = esm2Model ? esm2::cacheScratch<float>("plm.last", (size_t)copies * n * C) : nullptr;
+  int* chain = esm2Model ? nullptr : scratch<int>("plm.chain", copies * N);
+  if (chain) CK(cudaMemsetAsync(chain, 0, copies * N * sizeof(int), STREAM));
+  Esmc e{copies * N, C, C/64, ffn, layers, 0, (float)sqrt(layers/36.)};
+  for (int first = 0; first < n; first += copies) {
+    masked::maskK<<<blocks(copies * N), 256, 0, STREAM>>>(tokens, ids, N, first, copies, positions);
+    if (esm2Model) {
+      esm2::embedChain(t, ids, n, last, -1, {}, copies, /*oneMask=*/true);
+    } else {
+      auto forward = [&] {
+        esmcTower(e, ids, chain, [&](int k, const float* x) {
+          if (k == layers) replay.output = x + C;
+        }, nullptr, nullptr, nullptr, -1, /*singleChain=*/true, /*matchFold=*/true, positions, &runs);
+      };
+      if (graph && ++replay.consecutive == 2) replay.capture(forward, 0);
+      if (replay.exec) CK(cudaGraphLaunch(replay.exec, STREAM));
+      else forward();
+    }
+    // ESM2 strips BOS and EOS. ESM-C returns a wrapped row for every token.
+    const float* x = esm2Model ? last : replay.output;
+    size_t pitch = (esm2Model ? n + 1 : N + 1) * (size_t)C * sizeof(float);
+    CK(cudaMemcpy2DAsync(states + (size_t)first * C, C * sizeof(float), x + (size_t)first * C, pitch,
+                         C * sizeof(float), std::min(copies, n - first), cudaMemcpyDeviceToDevice, STREAM));
+  }
+  head.write(states, n, file);
+}
+
 static int run(int argc, char** argv) {
   processSettings(argc, argv);
   bool graph = false, normalize = false;
@@ -191,7 +243,7 @@ static int run(int argc, char** argv) {
   size_t directStageMb = LF_PLM_DIRECT_STAGE_MB;
   bool statsOn = false;
 #endif
-  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir;
+  std::string model, input, sequence, fasta, bundle, home, out = "plm", layerArg, saeDir, headFile;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--help" || a == "-h") { fputs(USAGE, stdout); return 0; }
@@ -208,6 +260,9 @@ static int run(int argc, char** argv) {
     else if (!a.find("--sae=")) {
       if (!saeDir.empty() || a.size() == 6) throw std::runtime_error("give --sae=DIR once with a snapshot directory");
       saeDir = a.substr(6);
+    } else if (!a.find("--masked-log-probs=")) {
+      if (!headFile.empty() || a.size() == 19) throw std::runtime_error("give --masked-log-probs=FILE once with an LM head");
+      headFile = a.substr(19);
     } else if (a == "--sae-normalize") normalize = true;
     else if (a == "--graph") graph = true;
 #if LF_PLM_ESMC_SLAB_DIRECT
@@ -232,10 +287,18 @@ static int run(int argc, char** argv) {
   }
   const bool esm2Model = model == "esm2-3b";
   const bool small = model == "esmc-300m", medium = model == "esmc-600m";
+  const bool esmcModel = small || medium || model == "esmc-6b";
   if (normalize && saeDir.empty()) throw std::runtime_error("--sae-normalize requires --sae=DIR");
-  if (!saeDir.empty() && ((!small && !medium && model != "esmc-6b") || graph))
+  if (!saeDir.empty() && (!esmcModel || graph))
     throw std::runtime_error("--sae requires ESM-C without --graph");
-  if (graph && (esm2Model || fasta.empty())) throw std::runtime_error("--graph requires ESM-C and --fasta");
+  if (!headFile.empty() && ((!esmcModel && !esm2Model) || !saeDir.empty() || !layerArg.empty()))
+    throw std::runtime_error("--masked-log-probs requires ESM-C or ESM2 without --sae or --layer");
+#if LF_PLM_ESMC_SLAB_DIRECT
+  if (!headFile.empty() && (batchTokens > 0 || statsOn))
+    throw std::runtime_error("--masked-log-probs does not support --batch-tokens or --stats");
+#endif
+  if (graph && (!esmcModel || (fasta.empty() && headFile.empty())))
+    throw std::runtime_error("--graph requires ESM-C with --fasta or --masked-log-probs");
   if (!home.empty() && !bundle.empty()) throw std::runtime_error("--weights= names the weights, --weights-dir= where they are fetched: give one");
   if (model == "esm3-small") {
     if (!fasta.empty() || !layerArg.empty() || sequence.empty() == input.empty() || out.empty())
@@ -245,7 +308,7 @@ static int run(int argc, char** argv) {
     return esm3forward::embeddings(sequence, input, bundle, out, !exact);
   }
   if (!input.empty()) throw std::runtime_error("--input requires esm3-small");
-  if ((!esm2Model && !small && !medium && model != "esmc-6b") || sequence.empty() == fasta.empty() || out.empty())
+  if ((!esm2Model && !esmcModel) || sequence.empty() == fasta.empty() || out.empty())
     throw std::runtime_error(std::string("--model and one of --sequence or --fasta are required\n") + USAGE);
   if (!bundle.empty() && lf::isFloat32Export(bundle))
     throw std::runtime_error("--weights=" + bundle + " is a float32 export: cf-plm reads af3-any-model's checkpoint");
@@ -255,6 +318,8 @@ static int run(int argc, char** argv) {
   const int width = small ? 960 : medium ? 1152 : 2560;
   const int layers = esm2Model ? 36 : small ? 30 : medium ? 36 : 80;
   auto wanted = parseLayers(layerArg, model, layers);
+  std::unique_ptr<masked::Head> head;
+  if (!headFile.empty()) head = std::make_unique<masked::Head>(headFile, width, esm2Model);
   std::unique_ptr<sae::Encoder> encoder;
   if (!saeDir.empty()) {
     if (wanted.size() != 1) throw std::runtime_error("--sae accepts only one --layer index");
@@ -279,9 +344,12 @@ static int run(int argc, char** argv) {
   } else if (!M.has(towerKey("final_norm/scale")) || lenW(towerKey("final_norm/scale")) != (size_t)width ||
              !M.has(towerKey("blocks/" + std::to_string(layers - 1) + "/attn_norm/scale")))
     throw std::runtime_error("ESM-C weights and model disagree");
+  if (head && lenW(esm2Model ? "e/esm2/embed/weights" : towerKey("embed/weights")) < (size_t)33 * width)
+    throw std::runtime_error("missing mask token in tower embeddings");
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   void* workspace; CK(cudaMalloc(&workspace, 64 << 20)); CB(cublasSetWorkspace(H, workspace, 64 << 20));
+  const bool streamTower = esmcModel && (encoder || head);
 #if LF_PLM_ESMC_SLAB_DIRECT
   size_t free0 = 0, total0 = 0;
   if (statsOn) CK(cudaMemGetInfo(&free0, &total0));
@@ -301,7 +369,7 @@ static int run(int argc, char** argv) {
     usedDirectLoad = sae::directLoadEsmcTower(layer, layers, width, ffnPre, directStageMb);
     sampleMem();
   }
-  if (!usedDirectLoad && (!encoder || !sae::uploadTower(layer)))
+  if (!usedDirectLoad && (!streamTower || !sae::uploadTower(layer)))
     for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
   if (statsOn) {
     CK(cudaStreamSynchronize(STREAM));
@@ -309,9 +377,10 @@ static int run(int argc, char** argv) {
   }
   sampleMem();
 #else
-  if (!encoder || !sae::uploadTower(layer))
+  if (!streamTower || !sae::uploadTower(layer))
     for (int i = 0; i < (int)M.segs.size(); ++i) M.upload(i);
 #endif
+  if (head) head->upload();
   int ffn = 0;
   if (!esm2Model) {
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -319,13 +388,14 @@ static int run(int argc, char** argv) {
   }
   std::vector<int64_t> offsets{0};
   for (auto& r : records) offsets.push_back(offsets.back() + (int64_t)r.sequence.size());
-  auto embeddings = [&](int k) {
+  auto outputPath = [&](int k) {
+    if (head) return out + "_masked_log_probs.npy";
     return out + (wanted.size() == 1 ? "" : "_layer_" + std::to_string(k)) + "_embeddings.npy";
   };
   std::vector<FILE*> files(layers + 1);
   // Invalidate any previous codebook identity before overwriting this prefix's SAE outputs.
   FILE* metadata = encoder ? openOut(metadataPath, "wb") : nullptr;
-  for (int k : wanted) files[k] = openNpy(embeddings(k), {(size_t)offsets.back(), (size_t)width});
+  for (int k : wanted) files[k] = openNpy(outputPath(k), {(size_t)offsets.back(), (size_t)(head ? head->vocab : width)});
   const std::string idsPath = out + "_sae_ids.npy", valuesPath = out + "_sae_values.npy";
   FILE* featureIds = encoder ? openIntegerNpy(idsPath, "<i4", offsets.back(), encoder->k) : nullptr;
   FILE* featureValues = encoder ? openNpy(valuesPath, {(size_t)offsets.back(), (size_t)encoder->k}) : nullptr;
@@ -336,7 +406,7 @@ static int run(int argc, char** argv) {
     float* p = nullptr;
     ~PinnedGuard() { if (p) lfFreeHost(p); }
   } hostOutGuard;
-  if ((PLM_ESM2_OPT != 0 || PLM_ESMC_OPT != 0) && records.size() > 1 && maxLen > 0) {
+  if (!head && (PLM_ESM2_OPT != 0 || PLM_ESMC_OPT != 0) && records.size() > 1 && maxLen > 0) {
     if (cudaHostAlloc(&hostOutGuard.p, maxLen * (size_t)width * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
       cudaGetLastError();
       hostOutGuard.p = nullptr;
@@ -347,7 +417,7 @@ static int run(int argc, char** argv) {
   esm2::PersistW16Scope weightCache(esm2Model);
 #if LF_PLM_ESMC_SLAB_DIRECT
   const int slabHeads = width / 64;
-  const bool fp8SlabOk = batchTokens > 0 && !esm2Model && !exact && !encoder && !graph && !proc().noFp8 &&
+  const bool fp8SlabOk = batchTokens > 0 && !esm2Model && !exact && !encoder && !head && !graph && !proc().noFp8 &&
                          (width == 960 || width == 1152 || width == 2560) &&
                          towerFp8Possible() &&
                          towerFp8Decide(layers, width, ffn, layer < layers ? layer : -1) &&
@@ -527,7 +597,7 @@ static int run(int argc, char** argv) {
 #endif
     auto& r = records[first];
     if (esm2Model) esm2::admitW16(true);          // (a group that gave the expanded weights up for its buffers does not make them again)
-    const int chains = esm2Model && layer > 0 ? esm2Group(records, first, width) : 1;
+    const int chains = esm2Model && !head && layer > 0 ? esm2Group(records, first, width) : 1;
     if (graph && replay.length != r.sequence.size()) replay.reset(r.sequence.size());
     const int n = (int)r.sequence.size();
     std::vector<int> tokens;
@@ -538,9 +608,15 @@ static int run(int argc, char** argv) {
       tokens.push_back(2);
     }
     first += chains;
-    if (esm2Model && first >= records.size()) esm2::admitW16(false);      // (the last group: nothing after it would read them)
+    // The last group has no reuse for newly expanded weights.
+    if (esm2Model && first == records.size() && (!head || maskedGroup(n) == n))
+      esm2::admitW16(false);
     int* ids = esm2::cacheScratch<int>("plm.ids", tokens.size());
     CK(cudaMemcpyAsync(ids, tokens.data(), tokens.size()*sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    if (head) {
+      writeMasked(*head, ids, n, esm2T, ffn, layers, graph, replay, files[layer]);
+      continue;
+    }
     const size_t count = (size_t)n * width;
 #if LF_PLM_ESMC_SLAB_DIRECT
     bool statsActive = false;
@@ -628,7 +704,7 @@ static int run(int argc, char** argv) {
             pc.entries.size(), pc.peak);
   }
 #endif
-  for (int k : wanted) closeNpy(files[k], embeddings(k));
+  for (int k : wanted) closeNpy(files[k], outputPath(k));
   if (encoder) {
     closeNpy(featureIds, idsPath);
     closeNpy(featureValues, valuesPath);
