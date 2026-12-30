@@ -700,11 +700,11 @@ inline int foldOne(const Opts& o) {
     moeSeam("pf0_pair", L{"pairformer_stack/blocks/pair_update/transition/feed_forward/", 0});
     moeSeam("pf0_single", L{"pairformer_stack/blocks/single_transition/feed_forward/", 0});
   }
-#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8
+#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_RUNTIME_FP8
   lin80::ready80();
   lin80::state().ensureLt();
 #endif
-#if LF_OFOLD_PAIRFUSE80_V3
+#if LF_OFOLD_PAIRFUSE80 && LF_OFOLD_PAIRFUSE80_V3
   pairfuse80::ready80();
 #if LF_OFOLD_MOE_LP
   if (OFOLD_CARVEOUT) pairfuse80::applyCarveout89();
@@ -1130,6 +1130,43 @@ inline void weightsF16() {
   printf("weights in f16: %.2f GB (and %.2f GB of float32 kept, %.2f GB dropped)\n", halves * 2 / 1e9,
          M.segs[seg].deviceBytes / 1e9, freed / 1e9);
 }
+#if LF_OFOLD_RUNTIME_FP8
+inline bool ofoldRuntimeFp8Supported() {
+  if (!useW6OnDevice(2)) return false;
+#if !LF_OFOLD_MOE80_ANY || !LF_OFOLD_MOE80_W6 || !LF_OFOLD_FLASH80_V2 || \
+    !LF_OFOLD_PAIRFUSE80 || !LF_OFOLD_PAIRFUSE80_V3 || !LF_OFOLD_LIN80
+  return false;
+#else
+  return moe80::ready80() && lin80::ready80() && pairfuse80::ready80() && ofoldFlash80::readyV2();
+#endif
+}
+
+inline void resolveOfoldRuntimeFp8(bool f32) {
+  auto& s = processSettingsHeld();
+  const bool requested = s.fp8Asked && !s.noFp8 && !f32 && !s.f32;
+  if (!requested) {
+    OFOLD_RT_FP8_ACTIVE = false;
+    s.fp8Asked = false;
+    s.noFp8 = true;
+    s.hopper8 = false;
+    return;
+  }
+  if (!ofoldRuntimeFp8Supported()) {
+    fprintf(stderr, "OFold --fp8 requires an Ampere GPU (sm_80/86/87) with sm_80 kernels loaded; keeping the 16-bit path\n");
+    OFOLD_RT_FP8_ACTIVE = false;
+    s.fp8Asked = false;
+    s.noFp8 = true;
+    s.hopper8 = false;
+    return;
+  }
+  OFOLD_RT_FP8_ACTIVE = true;
+  s.fp8Asked = true;
+  s.noFp8 = false;
+  s.hopper8 = false;
+  printf("OFold: Ampere --fp8 active (pruned INT8+RHad64)\n");
+}
+#endif
+
 inline int ofoldMain(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
@@ -1215,6 +1252,9 @@ inline int ofoldMain(int argc, char** argv) {
   ofoldFlash80::ready();
 #elif LF_OFOLD_FLASH80_V2
   ofoldFlash80::readyV2();
+#endif
+#if LF_OFOLD_RUNTIME_FP8
+  resolveOfoldRuntimeFp8(f32);
 #endif
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
   // one input: read (once its featuriser has written it, with --wait-input), folded, and forgotten

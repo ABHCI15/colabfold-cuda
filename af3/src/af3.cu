@@ -3826,14 +3826,14 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
   processSettings(argc, argv, true, true);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
-  // OFold has its own 16-bit and f32 paths. Keep the shared precision checks (including
-  // jobPrecisionFlag on a resident server) consistent before any device caches a choice.
+  // OFold has its own 16-bit and f32 paths (plus opt-in Ampere --fp8 when LF_OFOLD_RUNTIME_FP8=1).
+  // Keep the shared precision checks (including jobPrecisionFlag on a resident server) consistent
+  // before any device caches a choice.
   bool ofold = false;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--model=ofold") || !strcmp(argv[i], "--family=ofold")) ofold = true;
   if (ofold) {
     auto& s = processSettingsHeld();
-    if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
     ofo::mx8lt::userNoFp8() = s.noFp8;
 #endif
@@ -3843,9 +3843,19 @@ int main(int argc, char** argv) {
 #if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     ofo::moe120::userNoFp8() = s.noFp8;
 #endif
+#if LF_OFOLD_RUNTIME_FP8
+    if (s.approx) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+    const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
+    s.fp8Asked = explicitFp8;
+    s.noFp8 = !explicitFp8;
+    s.hopper8 = false;
+    s.approx = 0;
+#else
+    if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
     s.noFp8 = true;
     s.fp8Asked = s.hopper8 = false;
     s.approx = 0;
+#endif
   }
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)

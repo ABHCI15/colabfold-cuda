@@ -47,11 +47,14 @@
 #define LF_OFOLD_PAIRFUSE80_V3_ALLN 0
 #endif
 #ifndef LF_OFOLD_PAIRFUSE80
-#define LF_OFOLD_PAIRFUSE80 (LF_OFOLD_PAIRFUSE80_V3 || LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8)
+#define LF_OFOLD_PAIRFUSE80 (LF_OFOLD_PAIRFUSE80_V3 || LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8)
 #endif
 
 #if LF_OFOLD_PAIRFUSE80
-#define PF80_HAS_LIN_I8 (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3)
+#define PF80_HAS_I8 (LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8)
+#define PF80_HAS_HALF_BRIDGE (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
+#define PF80_HAS_RHAD64 (LF_OFOLD_RHAD64_I8 || LF_OFOLD_RUNTIME_FP8)
+#define PF80_HAS_LIN_I8 (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8)
 #include <algorithm>
 #include <map>
 #include <tuple>
@@ -59,11 +62,31 @@
 namespace ofo {
 namespace pairfuse80 {
 
+inline bool pairI8Enabled() {
+#if LF_OFOLD_RUNTIME_FP8
+  return useOfoldRuntimeI8();
+#elif LF_OFOLD_PAIRFUSE80_I8
+  return true;
+#else
+  return false;
+#endif
+}
+
+inline bool pairV3AllNEnabled() {
+#if LF_OFOLD_PAIRFUSE80_V3_ALLN
+  return ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN);
+#elif LF_OFOLD_RUNTIME_FP8
+  return useOfoldRuntimeI8();
+#else
+  return false;
+#endif
+}
+
 // ---------------------------------------------------------------- Pre-quantized INT8 GEMM bridge
-// Works standalone today via lin80::tryLinI8PreQuant (when LF_OFOLD_LIN80_I8* is enabled).
+// Works standalone today via lin80::tryLinI8PreQuant (when LF_OFOLD_LIN80_I8* or LF_OFOLD_RUNTIME_FP8 is enabled).
 inline bool canPreQuantI8(size_t rows, int in, int out) {
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
-  return !EXACT && lin80::i8Eligible(rows, in, out);
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8
+  return !EXACT && pairI8Enabled() && lin80::i8Eligible(rows, in, out);
 #else
   (void)rows; (void)in; (void)out;
   return false;
@@ -74,7 +97,7 @@ template <class TOUT>
 inline bool gemmPreQuantI8(const int8_t* x8, const float* xSc, const half* wH, TOUT* Y,
                            size_t rows, int in, int out, const float* bias = nullptr,
                            float beta = 0.f, int ldy = 0) {
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8
   return lin80::tryLinI8PreQuant<TOUT>(x8, xSc, wH, Y, rows, in, out, bias, beta, ldy);
 #else
   (void)x8; (void)xSc; (void)wH; (void)Y; (void)rows; (void)in; (void)out; (void)bias; (void)beta; (void)ldy;
@@ -154,7 +177,7 @@ __device__ __forceinline__ float warpSum32(float v) {
   return v;
 }
 
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8 || PF80_HAS_HALF_BRIDGE
 __device__ __forceinline__ void unpackBf16x8(uint4 u, float* f) {
   f[0] = __uint_as_float(u.x << 16);
   f[1] = __uint_as_float(u.x & 0xffff0000u);
@@ -216,7 +239,7 @@ __device__ __forceinline__ void applyLnAffine512(float (&y)[16], const float (&v
 }
 #endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_HALF_MOE_BRIDGE
 
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
 __device__ __forceinline__ uint32_t warpMaxU32(uint32_t v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
@@ -249,7 +272,7 @@ __device__ __forceinline__ uint32_t q4s8FastPF(float a, float b, float c, float 
 // Quantizes 16 elements/lane (512 elements/warp) directly from registers -> (int8_t[512], float scale)
 // with strict Rule-1 NaN/Inf propagation (uMax >= 0x7f800000u -> qNaN scale, zeros in int8).
 // Leaves input y[] unmodified so callers can reuse y[] for fused bias projection afterward.
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
 static constexpr uint64_t kRHad64MaskPF = 0x8777788878887888ULL;
 __device__ __forceinline__ void pf80_rhad64_8x8(float (&v)[8], int sl8, unsigned mask8) {
   const uint32_t m8 = (uint32_t)((kRHad64MaskPF >> (sl8 * 8)) & 0xffu);
@@ -276,7 +299,7 @@ __device__ __forceinline__ void pf80_rhad64_8x8(float (&v)[8], int sl8, unsigned
 __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __restrict__ dstRow,
                                                 float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   float r0[8], r1[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) { r0[i] = y[i]; r1[i] = y[8 + i]; }
@@ -301,7 +324,7 @@ __device__ __forceinline__ void quantReg512ToI8(const float (&y)[16], int8_t* __
   const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (lane == 0) dstSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
   uint2* __restrict__ dst8 = reinterpret_cast<uint2*>(dstRow);
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
   if (ok) {
     q0.x = q4s8FastPF(r0[0], r0[1], r0[2], r0[3], qSc);
@@ -932,7 +955,7 @@ siluMulToHalfVec4K(half* __restrict__ out, const float* __restrict__ g, const fl
 }
 
 // ================================================================ Wave-3 V2 & INT8 Fused Kernels
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
 
 // V2 Kernel 1: 128-bit uint4 C=512 BF16 -> Half LN (0 B SMEM, float4 affine)
 __global__ void __launch_bounds__(128)
@@ -1157,7 +1180,7 @@ addTransposedMaskLnBf16Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
   }
 }
 
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if PF80_HAS_HALF_BRIDGE
 // Wave-8 Half-MoE Bridge: single-pass paged z[rowIdx] += updT[a*T + b] + masked LN -> half* hPageH (C=512).
 // Cuts hPage write traffic in HALF (4 B -> 2 B) for direct moeSwigluHalf consumption!
 __global__ void __launch_bounds__(128)
@@ -1332,7 +1355,7 @@ addBf16FloatDualLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const float* __res
 
 #endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
 
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if PF80_HAS_HALF_BRIDGE
 // Wave-8 Half-MoE Bridge: standalone masked BF16 -> Half LN (C=512; requires 16-byte alignment of x and yH).
 __global__ void __launch_bounds__(128)
 maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH, const float* __restrict__ valid,
@@ -1380,7 +1403,7 @@ maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH,
 #endif  // LF_OFOLD_HALF_MOE_BRIDGE
 
 // ================================================================ Wave-3 Fused LN -> INT8 + Scale Kernels (-DLF_OFOLD_PAIRFUSE80_I8=1)
-#if LF_OFOLD_PAIRFUSE80_I8
+#if PF80_HAS_I8
 
 // I8 Kernel 1: Standalone C=512 BF16 -> (int8_t* xI8, float* xSc) with Rule-1 NaN/Inf & tail padding
 __global__ void __launch_bounds__(128)
@@ -1695,7 +1718,7 @@ __device__ __forceinline__ uint32_t pf80_q4s8Perm(float a, float b, float c, flo
 __device__ __forceinline__ void pf80_quantReg512ToI8(const float (&y)[16], int8_t* __restrict__ dstRow,
                                                      float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   float r0[8], r1[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) { r0[i] = y[i]; r1[i] = y[8 + i]; }
@@ -1720,7 +1743,7 @@ __device__ __forceinline__ void pf80_quantReg512ToI8(const float (&y)[16], int8_
   const float qSc = ok ? __fdiv_rn(127.f, mx) : 0.f;
   if (lane == 0) dstSc[row] = nonFin ? __uint_as_float(0x7fc00000u) : (ok ? mx * (1.f / 127.f) : 0.f);
   uint2* __restrict__ dst8 = reinterpret_cast<uint2*>(dstRow);
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   uint2 q0 = make_uint2(0u, 0u), q1 = make_uint2(0u, 0u);
   if (ok) {
     q0.x = pf80_q4s8Perm(r0[0], r0[1], r0[2], r0[3], qSc);
@@ -2700,14 +2723,14 @@ inline void applyCarveout89() {
   setMax((const void*)&triAttnEndOutProjTransposedBridge512K<1>);
   setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, false>);
   setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, true>);
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8
   setMax((const void*)&triOutProjGateAddLn512K<true, false>);
   setMax((const void*)&triOutProjGateAddLn512K<true, true>);
   setMax((const void*)&triAttnEndOutProjTransposedBridge512K<2>);
   setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, false>);
   setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<true, true>);
 #endif
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if PF80_HAS_HALF_BRIDGE
   setMax((const void*)&triAttnEndOutProjTransposedBridge512K<3>);
 #endif
   s_done[dev] = 1;
@@ -2756,7 +2779,7 @@ inline void launchLnBf16ToHalf512(const __nv_bfloat16* x, half* y, size_t rows,
   lnBf16ToHalf512K<<<blocks(rows * 32u, 128), 128, 0, STREAM>>>(x, y, rows, w, b, eps);
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8
+#if PF80_HAS_I8
 inline void launchLnBf16ToI8_512(const __nv_bfloat16* x, int8_t* xI8, float* xSc, size_t rows, size_t padRows,
                                  const float* w, const float* b, float eps = 1e-5f) {
   if (!padRows) return;
@@ -2939,7 +2962,7 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;
 #if LF_OFOLD_PAIRFUSE80_V3
-  const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const size_t kV3MinP = (pairV3AllNEnabled() ? 16384u : 98304u);
   const bool fuseOutProj = (Hm == 128 && P >= kV3MinP && ready80() && wOutH != nullptr &&
                             (((uintptr_t)wOutH | (uintptr_t)z | (uintptr_t)ah | (uintptr_t)x) & 15u) == 0);
 #else
@@ -2992,7 +3015,7 @@ inline void triMultFused80(const L& p, __nv_bfloat16* z, half* x, int T, const f
   fr(ah); fr(g); fr(o);
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8
 // Pre-quantized INT8 TriMult: consumes (xI8, xSc) directly with ZERO quantRowI8K for BOTH wLR4 and gate_projection,
 // and overwrites (xI8, xSc) in-place with next sub-block's LN -> INT8 + optional fused H=4 triAttn bias!
 inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* xSc, int T, size_t padP,
@@ -3003,12 +3026,13 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   constexpr int C = 512;
   const size_t P = (size_t)T * (size_t)T;
   const int Hm = p.dim("left_projection/weight", 0);
-  const half* wLR4 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
-                                           p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+  const half* wLR4 = lin80::requireConcat4HalfForI8(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                                    p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
   const int maxRows = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
   const int Tp = (T + 7) & ~7;
   const size_t P_pad = (size_t)Tp * (size_t)Tp;
   half* ah = nullptr;
+  TmpFree<half> ahG(ah);
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800 && LF_OFOLD_TRIMULT80_I8
   const int TpMx = (T + 31) & ~31;
   const bool useTriMx8 = !EXACT && !mx8lt::userNoFp8() && wLR4 != nullptr && T >= 1024 && Hm == 128 &&
@@ -3055,10 +3079,15 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     const int Kp = (T + 63) & ~63;
     const int nChunks = outgoing ? 1 : ((Kp + 255) >> 8);
     int8_t* aI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+    TmpFree<int8_t> aI8G(aI8);
     int8_t* bI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+    TmpFree<int8_t> bI8G(bI8);
     float* aSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+    TmpFree<float> aScG(aSc);
     float* bSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+    TmpFree<float> bScG(bSc);
     half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+    TmpFree<half> lr4G(lr4);
     for (int r0 = 0; r0 < T;) {
       int nr = std::min(rowsPerPage, T - r0);
       if (outgoing && T - r0 > rowsPerPage && (size_t)(T - r0 - rowsPerPage) * (size_t)T < 128u) nr = (T - r0) / 2;
@@ -3072,6 +3101,7 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     }
     fr(lr4);
     __nv_bfloat16* ub = tmp<__nv_bfloat16>(P_pad * (size_t)Hm);
+    TmpFree<__nv_bfloat16> ubG(ub);
     lin80::triContractI8<__nv_bfloat16>(aI8, aSc, bI8, bSc, ub, T, Kp, Hm, Tp, (long long)P_pad, outgoing ? 0 : 256);
     fr(aI8); fr(bI8); fr(aSc); fr(bSc);
     ah = tmp<half>(P * (size_t)Hm);
@@ -3081,9 +3111,12 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
 #endif
   {
     half* lh = tmp<half>(P_pad * (size_t)Hm);
+    TmpFree<half> lhG(lh);
     half* rh = tmp<half>(P_pad * (size_t)Hm);
+    TmpFree<half> rhG(rh);
     const int rowsPerPage = std::min(T, maxRows);
     half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+    TmpFree<half> lr4G(lr4);
     for (int r0 = 0; r0 < T;) {
       int nr = std::min(rowsPerPage, T - r0);
       if (T - r0 > rowsPerPage && (size_t)(T - r0 - rowsPerPage) * (size_t)T < 128u) nr = (T - r0) / 2;
@@ -3100,6 +3133,7 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
     fr(lr4);
 
     float* u = tmpf(P_pad * (size_t)Hm);
+    TmpFree<float> uG(u);
     bgemm16_80(lh, rh, u, Tp, Tp, Tp, Hm, (long long)P_pad, (long long)P_pad, (long long)P_pad,
                !outgoing, outgoing, Tp, Tp, Tp);
     fr(lh); fr(rh);
@@ -3115,14 +3149,16 @@ inline void triMultFused80I8(const L& p, __nv_bfloat16* z, int8_t* xI8, float* x
   const size_t page = std::max<size_t>(256, std::min<size_t>(P, ((size_t)128 << 20) / (size_t)C));
   const half* wOutH = p("output_projection/weight").h;
 #if LF_OFOLD_PAIRFUSE80_V3
-  const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const size_t kV3MinP = (pairV3AllNEnabled() ? 16384u : 98304u);
   const bool fuseOutProj = (Hm == 128 && P >= kV3MinP && ready80() && wOutH != nullptr &&
                             (((uintptr_t)wOutH | (uintptr_t)z | (uintptr_t)ah) & 15u) == 0);
 #else
   const bool fuseOutProj = false;
 #endif
   half* o = fuseOutProj ? nullptr : tmp<half>(std::min(P, page) * (size_t)C);
+  TmpFree<half> oG(o);
   half* g = tmp<half>(std::min(P, page) * (size_t)C);
+  TmpFree<half> gG(g);
   const half* wGateH = p("gate_projection/weight").h;
   const bool fuseBias = (nextBiasW != nullptr && (nextBiasTH != nullptr || nextBiasF != nullptr));
   for (size_t r0 = 0; r0 < P;) {
@@ -3175,7 +3211,7 @@ inline bool canTriAttnFused80(const L& p) {
          (a.dim("query_projection/weight", 0) & 3) == 0;
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
 inline bool mhaHalf80ToHalfPreQuantI8(const L& a, const int8_t* x8, const float* xSc,
                                       int B, int Lq, int Lk, int C, int H,
                                       ofoldFlash80::AttnP16 ap16, half* updH) {
@@ -3188,14 +3224,16 @@ inline bool mhaHalf80ToHalfPreQuantI8(const L& a, const int8_t* x8, const float*
   if (Lq != Lk || !ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, inner, inner, inner, inner, inner)) return false;
   const size_t nqRows = (size_t)B * (size_t)Lq;
   if (!canPreQuantI8(nqRows, C, 4 * inner)) return false;
-  const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+  const half* wQKVg = lin80::requireConcat4HalfForI8(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
   half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+  TmpFree<half> qkvgHG(qkvgH);
   if (!gemmPreQuantI8<half>(x8, xSc, wQKVg, qkvgH, nqRows, C, 4 * inner)) {
     fr(qkvgH);
     return false;
   }
   half* oH = tmp<half>(nqRows * (size_t)inner);
+  TmpFree<half> oHG(oH);
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
   ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
   ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner;
@@ -3218,9 +3256,10 @@ inline bool mhaHalf80AttnOnlyPreQuantI8(const L& a, const int8_t* x8, const floa
   if (Lq != Lk || !ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, inner, inner, inner, inner, inner)) return false;
   const size_t nqRows = (size_t)B * (size_t)Lq;
   if (!canPreQuantI8(nqRows, C, 4 * inner)) return false;
-  const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+  const half* wQKVg = lin80::requireConcat4HalfForI8(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
   half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+  TmpFree<half> qkvgHG(qkvgH);
   if (!gemmPreQuantI8<half>(x8, xSc, wQKVg, qkvgH, nqRows, C, 4 * inner)) {
     fr(qkvgH);
     return false;
@@ -3336,7 +3375,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   const float* paLnW = paBiasL ? (const float*)(*paBiasL)("pair_norm/weight") : nullptr;
   const float* paLnB = paBiasL ? (const float*)(*paBiasL)("pair_norm/bias") : nullptr;
   const Wp paBiasW = paBiasL ? (*paBiasL)("bias_projection/weight") : Wp();
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
   const bool fusePaBias = (paBiasL != nullptr && paBiasW.h != nullptr && paH > 0 && paH <= 16 &&
                            (((uintptr_t)paBiasW.h) & 15u) == 0);
 #else
@@ -3352,7 +3391,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   (void)oHTransposed; (void)oHOutW;
 #endif
 
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if PF80_HAS_HALF_BRIDGE
   const bool useHalfMoe = (!EXACT && !dense && !preH &&
                            (((uintptr_t)z) & 15u) == 0 &&
                            (!updTransposed || (((uintptr_t)updTransposed) & 15u) == 0) &&
@@ -3360,9 +3399,13 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
 #else
   constexpr bool useHalfMoe = false;
 #endif
-  float* h = preH ? preH : ((dense || useHalfMoe) ? nullptr : tmpf(std::min(P, page) * (size_t)C));
+  float* hOwn = (!preH && !dense && !useHalfMoe) ? tmpf(std::min(P, page) * (size_t)C) : nullptr;
+  TmpFree<float> hOwnG(hOwn);
+  float* h = preH ? preH : hOwn;
   half* hDenseH = (dense || useHalfMoe) ? tmp<half>(std::min(P, page) * (size_t)C) : nullptr;
+  TmpFree<half> hDenseHG(hDenseH);
   float* o = tmpf(std::min(P, page) * (size_t)C);
+  TmpFree<float> oG(o);
   // Reuse h (or hDenseH) as znPage when fusing pair_attention bias via fallback GEMM: 0 B extra allocation!
   half* znPage = (paBiasL && !fusePaBias) ? (h ? reinterpret_cast<half*>(h) : hDenseH) : nullptr;
 
@@ -3376,14 +3419,17 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
       const int Hd = ff.dim("gate_projection/weight", 0);
       const bool halfW = !EXACT && ff("gate_projection/weight").h && ff("value_projection/weight").h &&
                          ff("output_projection/weight").h && (Hd & 3) == 0;
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8
-      const half* wGV = halfW ? lin80::getConcat2Half(ff("gate_projection/weight").h, Hd,
-                                                      ff("value_projection/weight").h, Hd, C)
-                              : nullptr;
-      if (wGV && canPreQuantI8(n, C, 2 * Hd)) {
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8
+      const bool tryDenseI8 = halfW && canPreQuantI8(n, C, 2 * Hd);
+      const half* wGV = tryDenseI8 ? lin80::requireConcat2HalfForI8(ff("gate_projection/weight").h, Hd,
+                                                                    ff("value_projection/weight").h, Hd, C)
+                                   : nullptr;
+      if (wGV) {
         const size_t padN = (n + 15u) & ~size_t(15u);
         int8_t* hI8 = tmp<int8_t>(padN * (size_t)C);
+        TmpFree<int8_t> hI8G(hI8);
         float* hSc = tmpf(padN);
+        TmpFree<float> hScG(hSc);
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {
           triAttnEndOutProjTransposedBridge512K<2><<<blocks(padN, 128), 256, 0, STREAM>>>(
@@ -3399,7 +3445,9 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
         }
         const size_t spage = std::max<size_t>(1024, std::min<size_t>(n, ((size_t)128 << 20) / (size_t)Hd));
         half* gvH = tmp<half>(std::min(n, spage) * (size_t)(2 * Hd));
+        TmpFree<half> gvHG(gvH);
         half* sH = tmp<half>(std::min(n, spage) * (size_t)Hd);
+        TmpFree<half> sHG(sH);
         const Wp wO = ff("output_projection/weight");
         for (size_t s0 = 0; s0 < n;) {
           const size_t rem = n - s0;
@@ -3423,7 +3471,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
               r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
         } else
 #endif
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
         if (updTransposed) {
           addTransposedLnBf16ToHalfPaged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
               z, updTransposed, hDenseH, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
@@ -3457,7 +3505,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
         }
       }
     } else {
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if PF80_HAS_HALF_BRIDGE
       if (useHalfMoe) {
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {
@@ -3466,7 +3514,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
               r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
         } else
 #endif
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
         if (updTransposed) {
           addTransposedMaskLnBf16ToHalfPaged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
               z, updTransposed, hDenseH, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
@@ -3487,7 +3535,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
               r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
         } else
 #endif
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
         if (updTransposed) {
           addTransposedMaskLnBf16Paged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
               z, updTransposed, h, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
@@ -3501,7 +3549,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
       }
     }
 
-#if LF_OFOLD_PAIRFUSE80_I8
+#if PF80_HAS_I8
     if (nextXI8) {
       const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
       if (paBiasL && fusePaBias) {
@@ -3538,7 +3586,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
     (void)nextXI8; (void)nextXSc; (void)padP;
 #endif
 
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
     if (paBiasL && nextXOut) {
       if (fusePaBias) {
 #if LF_OFOLD_PAIRFUSE80_V3
@@ -3606,7 +3654,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   }
 
   (void)useTcPaBias; (void)useFusedOutEnd;
-  if (!preH) fr(h);
+  fr(hOwn);
   fr(hDenseH);
   fr(o);
 }
@@ -3624,7 +3672,8 @@ inline bool canPairUpdateFused80(const L& p, int C) {
 }
 
 inline bool canUsePairI8(const L& p, int T) {
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+  if (!pairI8Enabled()) return false;
   const size_t P = (size_t)T * (size_t)T;
   if (EXACT || P < 128u || !ofoldFlash80::readyV2()) return false;
   const L tmo = p.sub("triangle_multiplication_outgoing");
@@ -3646,14 +3695,14 @@ inline bool canUsePairI8(const L& p, int T) {
   const int rowsAt = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)64 << 20) / ((size_t)T * 512u)));
   const int lastNb = T - ((T - 1) / rowsAt) * rowsAt;
   if ((size_t)lastNb * (size_t)T < 128u) return false;
-  if (!lin80::getConcat4Half(tmo("left_projection/weight").h, HmO, tmo("left_gate_projection/weight").h, HmO,
-                             tmo("right_projection/weight").h, HmO, tmo("right_gate_projection/weight").h, HmO, 512)) return false;
-  if (!lin80::getConcat4Half(tmi("left_projection/weight").h, HmI, tmi("left_gate_projection/weight").h, HmI,
-                             tmi("right_projection/weight").h, HmI, tmi("right_gate_projection/weight").h, HmI, 512)) return false;
-  if (!lin80::getConcat4Half(saAp("query_projection/weight").h, innerSa, saAp("key_projection/weight").h, innerSa,
-                             saAp("value_projection/weight").h, innerSa, saAp("gate_projection/weight").h, innerSa, 512)) return false;
-  if (!lin80::getConcat4Half(eaAp("query_projection/weight").h, innerEa, eaAp("key_projection/weight").h, innerEa,
-                             eaAp("value_projection/weight").h, innerEa, eaAp("gate_projection/weight").h, innerEa, 512)) return false;
+  if (!lin80::requireConcat4HalfForI8(tmo("left_projection/weight").h, HmO, tmo("left_gate_projection/weight").h, HmO,
+                                      tmo("right_projection/weight").h, HmO, tmo("right_gate_projection/weight").h, HmO, 512)) return false;
+  if (!lin80::requireConcat4HalfForI8(tmi("left_projection/weight").h, HmI, tmi("left_gate_projection/weight").h, HmI,
+                                      tmi("right_projection/weight").h, HmI, tmi("right_gate_projection/weight").h, HmI, 512)) return false;
+  if (!lin80::requireConcat4HalfForI8(saAp("query_projection/weight").h, innerSa, saAp("key_projection/weight").h, innerSa,
+                                      saAp("value_projection/weight").h, innerSa, saAp("gate_projection/weight").h, innerSa, 512)) return false;
+  if (!lin80::requireConcat4HalfForI8(eaAp("query_projection/weight").h, innerEa, eaAp("key_projection/weight").h, innerEa,
+                                      eaAp("value_projection/weight").h, innerEa, eaAp("gate_projection/weight").h, innerEa, 512)) return false;
   return true;
 #else
   (void)p; (void)T;
@@ -3661,7 +3710,7 @@ inline bool canUsePairI8(const L& p, int T) {
 #endif
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
 // Full pre-quantized INT8 PairUpdate core: keeps (xI8, xSc) end-to-end across triMultOut -> triMultIn ->
 // triAttnStart -> triAttnEnd -> next block, eliminating 6 full [T*T, 512] quantRowI8K passes + both H=4
 // bias_projection GEMMs + single-pass paged N=1000 bridge + fused pair_attention bias!
@@ -3683,7 +3732,9 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
   constexpr int H = 4;
 
   int8_t* xI8 = xPreI8 ? xPreI8 : tmp<int8_t>(padP * (size_t)C);
+  TmpFree<int8_t> xI8G(xI8);
   float* xSc = xPreSc ? xPreSc : tmpf(padP);
+  TmpFree<float> xScG(xSc);
   if (!xPreI8) launchLnBf16ToI8_512(z, xI8, xSc, P, padP, tmo("input_norm/weight"), tmo("input_norm/bias"));
 
   // 1. triMultOut: consumes (xI8, xSc), overwrites in-place with triMultIn's LN -> INT8
@@ -3691,14 +3742,18 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 
   // 2. triMultIn: consumes (xI8, xSc), overwrites in-place with triAttnStart's LN -> INT8 AND fuses saBiasTH!
   half* saBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+  TmpFree<half> saBiasTHG(saBiasTH);
   triMultFused80I8(tmi, z, xI8, xSc, T, padP, mask2, false, sa("pair_norm/weight"), sa("pair_norm/bias"),
                    sa("bias_projection/weight").h, saBiasTH, nullptr, Tpad);
 
   // 3. triAttnStart: consumes (xI8, xSc) + fused saBiasTH; writes transposed (xEndI8, xEndSc) AND fuses eaBiasTH!
   const int rowsAt = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)64 << 20) / ((size_t)T * (size_t)C)));
   int8_t* xEndI8 = tmp<int8_t>(padP * (size_t)C);
+  TmpFree<int8_t> xEndI8G(xEndI8);
   float* xEndSc = tmpf(padP);
+  TmpFree<float> xEndScG(xEndSc);
   half* eaBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+  TmpFree<half> eaBiasTHG(eaBiasTH);
   {
     const L saAp = sa.sub("attention/projection");
     const float* eaLnW = ea("pair_norm/weight");
@@ -3707,13 +3762,14 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 #if LF_OFOLD_PAIRFUSE80_V3
     const int innerSa = saAp.dim("query_projection/weight", 0);
     const half* saOutW = saAp("output_projection/weight").h;
-    const size_t kV3MinP = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+    const size_t kV3MinP = (pairV3AllNEnabled() ? 16384u : 98304u);
     if (innerSa == 128 && P >= kV3MinP && ready80() && saOutW != nullptr &&
         (((uintptr_t)saOutW | (uintptr_t)z) & 15u) == 0) {
       const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
       const int nSlices = (T + rowsAtMax - 1) / rowsAtMax;
       const int rowsAtV3 = (T + nSlices - 1) / nSlices;
       half* oH = tmp<half>((size_t)rowsAtV3 * (size_t)T * 128u);
+      TmpFree<half> oHG(oH);
       for (int b0 = 0; b0 < T; b0 += rowsAtV3) {
         const int nb = std::min(rowsAtV3, T - b0);
         ofoldFlash80::AttnP16 ap16{};
@@ -3733,6 +3789,7 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 #endif
     {
       half* updH = tmp<half>((size_t)rowsAt * (size_t)T * (size_t)C);
+      TmpFree<half> updHG(updH);
       for (int b0 = 0; b0 < T; b0 += rowsAt) {
         const int nb = std::min(rowsAt, T - b0);
         ofoldFlash80::AttnP16 ap16{};
@@ -3761,7 +3818,7 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
 #if LF_OFOLD_PAIRFUSE80_V3
   const int innerEa = eaAp.dim("query_projection/weight", 0);
   const half* eaOutW = eaAp("output_projection/weight").h;
-  const size_t kV3MinPEa = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+  const size_t kV3MinPEa = (pairV3AllNEnabled() ? 16384u : 98304u);
   const bool fuseEaOut = (innerEa == 128 && P >= kV3MinPEa && ready80() && eaOutW != nullptr &&
                           (((uintptr_t)eaOutW | (uintptr_t)z) & 15u) == 0);
 #else
@@ -3769,7 +3826,9 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
   const bool fuseEaOut = false;
 #endif
   half* oHAll = fuseEaOut ? tmp<half>(P * 128u) : nullptr;
+  TmpFree<half> oHAllG(oHAll);
   half* updAll = fuseEaOut ? nullptr : tmp<half>(P * (size_t)C);
+  TmpFree<half> updAllG(updAll);
   {
     for (int b0 = 0; b0 < T; b0 += rowsAt) {
       const int nb = std::min(rowsAt, T - b0);
@@ -3798,17 +3857,23 @@ inline void pairUpdateCore80I8(const L& p, __nv_bfloat16* z, int T, const float*
   fr(xEndI8);
   fr(xEndSc);
 
-  if (paBiasL) paBiasOut = tmpf(P * (size_t)paH);
-  if (wantNextX) {
-    nextXI8 = tmp<int8_t>(padP * (size_t)C);
-    nextXSc = tmpf(padP);
-  }
+  float* paBiasLoc = paBiasL ? tmpf(P * (size_t)paH) : nullptr;
+  TmpFree<float> paBiasLocG(paBiasLoc);
+  int8_t* nextXI8Loc = wantNextX ? tmp<int8_t>(padP * (size_t)C) : nullptr;
+  TmpFree<int8_t> nextXI8LocG(nextXI8Loc);
+  float* nextXScLoc = wantNextX ? tmpf(padP) : nullptr;
+  TmpFree<float> nextXScLocG(nextXScLoc);
 
   // 5. Single-pass paged pair transition (fuses triAttnEnd out_proj + addTransposed + maskLn + TC paBias + next block LN->I8!)
-  pairTransitionFused80(tr, z, P, groups, valid, nullptr, paBiasL, paBiasOut, paH,
-                        nullptr, nextLnW, nextLnB, updAll, T, nextXI8, nextXSc, padP, oHAll, eaOutW);
+  pairTransitionFused80(tr, z, P, groups, valid, nullptr, paBiasL, paBiasLoc, paH,
+                        nullptr, nextLnW, nextLnB, updAll, T, nextXI8Loc, nextXScLoc, padP, oHAll, eaOutW);
   fr(updAll);
   fr(oHAll);
+  if (paBiasL) { paBiasOut = paBiasLoc; paBiasLoc = nullptr; }
+  if (wantNextX) {
+    nextXI8 = nextXI8Loc; nextXI8Loc = nullptr;
+    nextXSc = nextXScLoc; nextXScLoc = nullptr;
+  }
 }
 #endif
 
@@ -3883,7 +3948,7 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
 #if LF_OFOLD_PAIRFUSE80_V3
       const int innerSa = saAp.dim("query_projection/weight", 0);
       const half* saOutW = saAp("output_projection/weight").h;
-      const size_t kV3MinPSa = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+      const size_t kV3MinPSa = (pairV3AllNEnabled() ? 16384u : 98304u);
       if (innerSa == 128 && P >= kV3MinPSa && ready80() && saOutW != nullptr &&
           (((uintptr_t)saOutW | (uintptr_t)z | (uintptr_t)xEnd) & 15u) == 0) {
         const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
@@ -4005,7 +4070,7 @@ inline void pairUpdateCore80(const L& p, __nv_bfloat16* z, int T, const float* m
 #if LF_OFOLD_PAIRFUSE80_V3
       const int innerEa = eaAp.dim("query_projection/weight", 0);
       const half* eaOutWLoc = eaAp("output_projection/weight").h;
-      const size_t kV3MinPEa2 = (LF_OFOLD_PAIRFUSE80_V3_ALLN && ofo::useW6OnDevice(LF_OFOLD_PAIRFUSE80_V3_ALLN)) ? 16384u : 98304u;
+      const size_t kV3MinPEa2 = (pairV3AllNEnabled() ? 16384u : 98304u);
       if (innerEa == 128 && P >= kV3MinPEa2 && ready80() && eaOutWLoc != nullptr &&
           (((uintptr_t)eaOutWLoc | (uintptr_t)z) & 15u) == 0) {
         oHAll = tmp<half>(P * 128u);
@@ -4155,7 +4220,7 @@ inline bool tryPairUpdate(const L& p, PT* z, int T, int C, const float* mask2, c
   if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
     if (!T) return true;
     if (canPairUpdateFused80(p, C)) {
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
       if (canUsePairI8(p, T)) {
         float* noBiasOut = nullptr;
         int8_t* noNextI8 = nullptr;
@@ -4200,15 +4265,17 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
     if (!b0.sub("pair_attention")("bias_projection/weight").h) return false;
 
     const size_t P = (size_t)T * (size_t)T;
-#if LF_OFOLD_PAIRFUSE80_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
-    bool stackI8 = true;
+#if PF80_HAS_I8 && PF80_HAS_LIN_I8 && LF_OFOLD_FLASH80_V2
+    bool stackI8 = pairI8Enabled();
     for (int b = 0; b < nb && stackI8; ++b) {
       if (!canUsePairI8(L{prefix + "blocks/", b}.sub("pair_update"), T)) stackI8 = false;
     }
     if (stackI8) {
       const size_t padP = (P + 15u) & ~size_t(15u);
       int8_t* xCarryI8 = tmp<int8_t>(padP * (size_t)Cz);
+      TmpFree<int8_t> xCarryI8G(xCarryI8);
       float* xCarrySc = tmpf(padP);
+      TmpFree<float> xCarryScG(xCarrySc);
       const L tmo0 = b0.sub("pair_update/triangle_multiplication_outgoing");
       launchLnBf16ToI8_512(z, xCarryI8, xCarrySc, P, padP, tmo0("input_norm/weight"), tmo0("input_norm/bias"));
 
@@ -4217,6 +4284,7 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
         const L pa = lp.sub("pair_attention");
         const int H = pa.dim("bias_projection/weight", 0);
         float* bias = nullptr;
+        TmpFree<float> biasG(bias);
         int8_t* xNextI8 = nullptr;
         float* xNextSc = nullptr;
         const bool wantNext = (b + 1 < nb);
@@ -4227,13 +4295,17 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
           nextW = nextTmo("input_norm/weight");
           nextB = nextTmo("input_norm/bias");
         }
+        int8_t* xPassI8 = xCarryI8; xCarryI8 = nullptr;
+        float* xPassSc = xCarrySc; xCarrySc = nullptr;
         pairUpdateCore80I8(lp.sub("pair_update"), z, T, c.pairMask, mask2T, c.pairGroup, c.pairMask,
-                           xCarryI8, xCarrySc, &pa, bias, H, wantNext, xNextI8, xNextSc, nextW, nextB);
+                           xPassI8, xPassSc, &pa, bias, H, wantNext, xNextI8, xNextSc, nextW, nextB);
         xCarryI8 = xNextI8;
         xCarrySc = xNextSc;
 
         float* h = tmpf((size_t)T * (size_t)Cs);
+        TmpFree<float> hG(h);
         float* upd = tmpf((size_t)T * (size_t)Cs);
+        TmpFree<float> updG(upd);
         ln(s, h, T, Cs, pa("hidden_norm/weight"), pa("hidden_norm/bias"));
         AttnP ap = noBias();
         ap.bias = bias; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
@@ -4291,10 +4363,10 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
 
 }  // namespace pairfuse80
 
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
 namespace pairfuse80_diff {
 
-#if LF_OFOLD_PAIRFUSE80_I8 && LF_OFOLD_RHAD64_I8
+#if PF80_HAS_I8 && PF80_HAS_RHAD64
 static constexpr uint64_t kRHad64MaskD = 0x8777788878887888ULL;
 __device__ __forceinline__ void rhad64_8x8D(float (&v)[8], int sl8, unsigned mask8) {
   const uint32_t m8 = (uint32_t)((kRHad64MaskD >> (sl8 * 8)) & 0xffu);
@@ -4416,12 +4488,25 @@ struct FoldAdaCache {
     if (!hooked) {
       hooked = true;
       FORGET_HOOKS.push_back([] { foldAdaCache().clear(); });
+#if LF_OFOLD_RUNTIME_FP8
+      registerOfoldI8ClearHook([] { foldAdaCache().clear(); });
+#endif
     }
+    const size_t need = std::max<size_t>(bytes, 256u);
     void* p = nullptr;
-    if (cudaMallocFromPoolAsync(&p, std::max<size_t>(bytes, 256u), heldPool(), STREAM) != cudaSuccess) {
+    cudaError_t err = cudaMallocFromPoolAsync(&p, need, heldPool(), STREAM);
+    if (err != cudaSuccess) {
       cudaGetLastError();
-      return nullptr;
+      if (!capturingNow()) {
+#if LF_OFOLD_GRAPH
+        tempArena().releaseIdle();
+#endif
+        trimPool();
+        err = cudaMallocFromPoolAsync(&p, need, heldPool(), STREAM);
+        if (err != cudaSuccess) cudaGetLastError();
+      }
     }
+    if (err != cudaSuccess || !p) return nullptr;
     held.push_back(p);
     return p;
   }
@@ -4437,13 +4522,25 @@ inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int 
   const FoldAdaCache::FoldKey key{wBase, lnBase, nb, outPerBlk, in};
   auto it = st.cache.find(key);
   if (it != st.cache.end()) return it->second;
-  if (capturingNow()) return nullptr;
+  if (capturingNow()) {
+#if LF_OFOLD_RUNTIME_FP8 && LF_OFOLD_GRAPH
+    if (useOfoldRuntimeI8()) throw ArenaCaptureMiss{};
+#endif
+    return nullptr;
+  }
   const size_t total = (size_t)nb * (size_t)outPerBlk * (size_t)in;
   // Keep the overflow flag in the same allocation. A second pool
   // allocation could fail after we had reserved the entire weight.
   const size_t flagOffset = (total + 1u) & ~size_t(1);  // half elements, aligned for int
   half* dst = static_cast<half*>(st.allocHeld(flagOffset * sizeof(half) + sizeof(int)));
-  if (!dst) return nullptr;
+  if (!dst) {
+#if LF_OFOLD_RUNTIME_FP8
+    if (useOfoldRuntimeI8()) {
+      failOfoldI8PackUnavailable("pairfuse80 folded AdaLN weight cache", flagOffset * sizeof(half) + sizeof(int));
+    }
+#endif
+    return nullptr;
+  }
   int* dBad = reinterpret_cast<int*>(dst + flagOffset);
   CK(cudaMemsetAsync(dBad, 0, sizeof(int), STREAM));
   foldAdaWeightHalfK<<<blocks(total), 256, 0, STREAM>>>(wBase, lnBase, dst, nb, outPerBlk, in, dBad);
@@ -4744,12 +4841,12 @@ resMulSigLnAdaVec8K(float* __restrict__ h, const TUPD* __restrict__ upd,
   }
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8
+#if PF80_HAS_I8
 template <int K8>
 __device__ __forceinline__ void quantRegVec8ToI8D(const float (&y)[K8 * 8], int8_t* __restrict__ dstRow,
                                                   float* __restrict__ dstSc, uint32_t row, int lane) {
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   float ry[K8][8];
   const int sl8 = lane & 7;
   const unsigned mask8 = 0xffu << ((lane >> 3) * 8);
@@ -4777,7 +4874,7 @@ __device__ __forceinline__ void quantRegVec8ToI8D(const float (&y)[K8 * 8], int8
   for (int k = 0; k < K8; ++k) {
     uint2 q = make_uint2(0u, 0u);
     if (ok) {
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
       q.x = q4s8PermD(ry[k][0], ry[k][1], ry[k][2], ry[k][3], qSc);
       q.y = q4s8PermD(ry[k][4], ry[k][5], ry[k][6], ry[k][7], qSc);
 #else
@@ -5339,12 +5436,12 @@ inline void launchResMulSigLnAdaChainedDualHalf(float* h, const float* upd,
   if (C == 768) { resMulSigLnAdaChainedDualHalfVec4K<6><<<blocks(rows * 32u, bs), bs, 0, STREAM>>>(h, upd, gBase, gBias, gStride >> 2, nqH, kbH, ssC, sbC, ssK, sbK, ssStride >> 2, rows, cRows, eps); return; }
 }
 
-#if LF_OFOLD_PAIRFUSE80_I8
+#if PF80_HAS_I8
 template <int K4>
 __device__ __forceinline__ void quantRegVec4ToI8(const float (&y)[K4 * 4], int8_t* __restrict__ dstRow,
                                                  float* __restrict__ dstSc, size_t row, int lane) {
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
   float ry[K4 * 4];
   const int sl16 = lane & 15;
   const unsigned mask16 = (lane >= 16) ? 0xffff0000u : 0x0000ffffu;
@@ -5372,7 +5469,7 @@ __device__ __forceinline__ void quantRegVec4ToI8(const float (&y)[K4 * 4], int8_
   uint32_t* __restrict__ dst4 = reinterpret_cast<uint32_t*>(dstRow);
 #pragma unroll
   for (int k = 0; k < K4; ++k) {
-#if LF_OFOLD_RHAD64_I8
+#if PF80_HAS_RHAD64
     dst4[k * 32 + lane] = ok ? q4s8FastD(ry[k * 4 + 0], ry[k * 4 + 1], ry[k * 4 + 2], ry[k * 4 + 3], qSc) : 0u;
 #else
     dst4[k * 32 + lane] = ok ? q4s8FastD(y[k * 4 + 0], y[k * 4 + 1], y[k * 4 + 2], y[k * 4 + 3], qSc) : 0u;
@@ -5762,7 +5859,7 @@ inline bool canAtomI8Vec4(int C, int gStride, int ssStride, const void* h, const
 }
 
 inline bool preflightTokPreQuantI8(const L& a, int B, int Lq, int C, int H, const half* biasH, int bQ) {
-  if (EXACT || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
+  if (EXACT || !pairfuse80::pairI8Enabled() || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
   if (!ofoldFlash80::readyV2() || !lin80::ready80()) return false;
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
@@ -5775,14 +5872,14 @@ inline bool preflightTokPreQuantI8(const L& a, int B, int Lq, int C, int H, cons
   const size_t nqRows = (size_t)B * (size_t)Lq;
   if (!lin80::i8Eligible(nqRows, C, 4 * inner)) return false;
   if (!ofoldFlash80::canLaunch16(B, Lq, Lq, H, D, 4 * inner, 4 * inner, 4 * inner, 4 * inner, inner)) return false;
-  const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+  const half* wQKVg = lin80::requireConcat4HalfForI8(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
   if (!lin80::getWeightI8(wQKVg, 4 * inner, C)) return false;
   return true;
 }
 
 inline bool preflightAtomPreQuantI8(const L& a, int B, int Lq, int Lk, int C, int H, const half* biasH, int bQ) {
-  if (EXACT || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
+  if (EXACT || !pairfuse80::pairI8Enabled() || !biasH || (bQ & 7) != 0 || ((((uintptr_t)biasH) & 15u) != 0) || (C & 63) != 0) return false;
   if (!ofoldFlash80::readyV2() || !lin80::ready80()) return false;
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
@@ -5796,8 +5893,8 @@ inline bool preflightAtomPreQuantI8(const L& a, int B, int Lq, int Lk, int C, in
   const size_t nkRows = (size_t)B * (size_t)Lk;
   if (!lin80::i8Eligible(nqRows, C, 2 * inner) || !lin80::i8Eligible(nkRows, C, 2 * inner)) return false;
   if (!ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, 2 * inner, 2 * inner, 2 * inner, 2 * inner, inner)) return false;
-  const half* wQG = lin80::getConcat2Half(qw.h, inner, gw.h, inner, C);
-  const half* wKV = lin80::getConcat2Half(kw.h, inner, vw.h, inner, C);
+  const half* wQG = lin80::requireConcat2HalfForI8(qw.h, inner, gw.h, inner, C);
+  const half* wKV = lin80::requireConcat2HalfForI8(kw.h, inner, vw.h, inner, C);
   if (!wQG || !wKV) return false;
   if (!lin80::getWeightI8(wQG, 2 * inner, C) || !lin80::getWeightI8(wKV, 2 * inner, C)) return false;
   return true;
@@ -5815,11 +5912,13 @@ inline bool mhaHalf80TokPreQuantI8(const L& a, const int8_t* qI8, const float* q
   const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
   half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+  TmpFree<half> qkvgHG(qkvgH);
   if (!lin80::tryLinI8PreQuant<half>(qI8, qSc, wQKVg, qkvgH, nqRows, C, 4 * inner)) {
     fr(qkvgH);
     return false;
   }
   half* oH = tmp<half>(nqRows * (size_t)inner);
+  TmpFree<half> oHG(oH);
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
   ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
   ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner;
@@ -5846,13 +5945,16 @@ inline bool mhaHalf80AtomPreQuantI8(const L& a, const int8_t* qI8, const float* 
   const half* wKV = lin80::getConcat2Half(kw.h, inner, vw.h, inner, C);
   if (!wQG || !wKV) return false;
   half* qgH = tmp<half>(nqRows * (size_t)(2 * inner));
+  TmpFree<half> qgHG(qgH);
   half* kvH = tmp<half>(nkRows * (size_t)(2 * inner));
+  TmpFree<half> kvHG(kvH);
   if (!lin80::tryLinI8PreQuant<half>(qI8, qSc, wQG, qgH, nqRows, C, 2 * inner) ||
       !lin80::tryLinI8PreQuant<half>(kvI8, kvSc, wKV, kvH, nkRows, C, 2 * inner)) {
     fr(qgH); fr(kvH);
     return false;
   }
   half* oH = tmp<half>(nqRows * (size_t)inner);
+  TmpFree<half> oHG(oH);
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
   ap16.q = qgH; ap16.g = qgH + inner; ap16.k = kvH; ap16.v = kvH + inner;
   ap16.ldq = ap16.ldg = 2 * inner; ap16.ldk = ap16.ldv = 2 * inner;
@@ -5877,11 +5979,13 @@ inline bool mhaHalf80TokPreQuantI8ToHalf(const L& a, const int8_t* qI8, const fl
   const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
   half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+  TmpFree<half> qkvgHG(qkvgH);
   if (!lin80::tryLinI8PreQuant<half>(qI8, qSc, wQKVg, qkvgH, nqRows, C, 4 * inner)) {
     fr(qkvgH);
     return false;
   }
   half* oH = tmp<half>(nqRows * (size_t)inner);
+  TmpFree<half> oHG(oH);
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
   ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
   ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner;
@@ -5908,13 +6012,16 @@ inline bool mhaHalf80AtomPreQuantI8ToHalf(const L& a, const int8_t* qI8, const f
   const half* wKV = lin80::getConcat2Half(kw.h, inner, vw.h, inner, C);
   if (!wQG || !wKV) return false;
   half* qgH = tmp<half>(nqRows * (size_t)(2 * inner));
+  TmpFree<half> qgHG(qgH);
   half* kvH = tmp<half>(nkRows * (size_t)(2 * inner));
+  TmpFree<half> kvHG(kvH);
   if (!lin80::tryLinI8PreQuant<half>(qI8, qSc, wQG, qgH, nqRows, C, 2 * inner) ||
       !lin80::tryLinI8PreQuant<half>(kvI8, kvSc, wKV, kvH, nkRows, C, 2 * inner)) {
     fr(qgH); fr(kvH);
     return false;
   }
   half* oH = tmp<half>(nqRows * (size_t)inner);
+  TmpFree<half> oHG(oH);
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
   ap16.q = qgH; ap16.g = qgH + inner; ap16.k = kvH; ap16.v = kvH + inner;
   ap16.ldq = ap16.ldg = 2 * inner; ap16.ldk = ap16.ldv = 2 * inner;
@@ -5933,5 +6040,8 @@ inline bool mhaHalf80AtomPreQuantI8ToHalf(const L& a, const int8_t* qI8, const f
 #endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
 
 }  // namespace ofo
+#undef PF80_HAS_I8
+#undef PF80_HAS_HALF_BRIDGE
+#undef PF80_HAS_RHAD64
 #undef PF80_HAS_LIN_I8
 #endif
