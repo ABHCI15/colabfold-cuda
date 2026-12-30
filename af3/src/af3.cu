@@ -864,7 +864,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL8_SEER_SHORT && LF_FL8_SP_SEER_4K
   bool seer8ShortModel = false;
 #endif
-  bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
+  bool seer8Model = false, seer8Box = false, seer16Model = false;   // (the FP8 box selector was scored on OpenBind-0)
 #if LF_FL16_SEER_WIDE != 0
   bool seer16WideModel = false;
 #endif

@@ -1,5 +1,6 @@
 // Gen-2 Per-rg4 SeerAttention (Q11_srK8+886) Producer Metadata & Selector Contract
-// Compile-time opt-in ONLY (LF_FL_SP_SEER=0 default => 100% compiled out, SHA-256 bit-exact stock):
+// LF_FL_SP_SEER defaults to 1. AF3 gates eligible sparse passes on --approx=2 --spatt.
+// Set LF_FL_SP_SEER=0 to exclude the box selector.
 //   - spBufDev()   : 1,048,640 B (16 u32 header + 512 * 16 * 32 per-rg4 itemMask[(g * heads + h) * 32 + qt])
 //   - buf[0] == 2u : per-rg4 itemMask mode (consumer unions g | (g+1) on PAIR8 tail before popcount)
 //   - Producer     : vectorized zero-conflict SMEM reductions emit per-row FP16 qMean (256B) + exact E4M3 K box
