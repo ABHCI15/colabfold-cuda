@@ -13,6 +13,12 @@
 #define LF_RFD4P_I8_TRI80 0
 #endif
 
+#ifndef LF_RFD4P_TRIIN8_SM89
+#define LF_RFD4P_TRIIN8_SM89 0
+#endif
+
+#define LF_RFD4P_I8_TRI_ANY (LF_RFD4P_I8_TRI80 || LF_RFD4P_TRIIN8_SM89)
+
 namespace rfd4p {
 namespace tri_i8_80 {
 

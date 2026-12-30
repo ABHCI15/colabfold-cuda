@@ -18,7 +18,7 @@
 namespace rfd4p {
 namespace tri_i8_80 {
 
-#if LF_RFD4P_I8_TRI80
+#if LF_RFD4P_I8_TRI_ANY
 
 namespace {
 
@@ -42,7 +42,7 @@ __device__ __forceinline__ float qnanF() {
   return __int_as_float(0x7fc00000);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_I8_TRI80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_TRIIN8_SM89 && __CUDA_ARCH__ == 890))
 __device__ __forceinline__ uint32_t smU32(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -180,7 +180,7 @@ packTriInI8K(TriInPackParams p) {
 template <bool WHOLE_K, int MINB>
 __global__ void __launch_bounds__(128, MINB)
 triInI8K(TriInRunParams p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_I8_TRI80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_TRIIN8_SM89 && __CUDA_ARCH__ == 890))
   constexpr int KS = 12, KC = 6;
   constexpr size_t EPI_BASE  = WHOLE_K ? 49152u : 16384u;
   constexpr size_t META_BASE = (WHOLE_K ? TI_SMEM_WHOLE : TI_SMEM_RING) - TI_META_BYTES;
@@ -549,8 +549,13 @@ bool triInKernelReady() {
       cudaGetLastError();
       ready = 0;
     } else {
-      ready = (a0.ptxVersion >= 80 && a0.ptxVersion < 89 &&
-               a1.ptxVersion >= 80 && a1.ptxVersion < 89) ? 1 : 0;
+      auto attrOk = [](const cudaFuncAttributes& a) {
+        const bool verOk = (LF_RFD4P_I8_TRI80 && a.ptxVersion >= 80 && a.ptxVersion < 89 &&
+                            a.binaryVersion >= 80 && a.binaryVersion < 89) ||
+                           (LF_RFD4P_TRIIN8_SM89 && a.ptxVersion == 89 && a.binaryVersion == 89);
+        return verOk && a.maxThreadsPerBlock >= 128 && a.numRegs >= 32;
+      };
+      ready = (attrOk(a0) && attrOk(a1)) ? 1 : 0;
     }
   }
   return ready == 1;

@@ -217,7 +217,7 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
     return true;
   }
 #endif
-#if LF_RFD4P_I8_TRI80
+#if LF_RFD4P_I8_TRI_ANY
   if (triInI8_80Available(C, H) && pairs >= tri_i8_80::TRI_IN_MIN_PAIRS &&
       (gn == 0u || gn >= (unsigned)tri_i8_80::TRI_IN_MIN_N) && cs >= pairs && (cs & 7) == 0 &&
       triInI8_80Run(X, mask, pre, a, b, t2, pairs, cs, stats, gn, gnp)) {
