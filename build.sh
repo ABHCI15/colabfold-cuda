@@ -512,26 +512,28 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
-  # Start a driver's shards first, then OFold and the heavy AF3 Hopper units, so they overlap with the driver.
-  if [ ${#others[@]} -gt 1 ]; then
-    heavy=(); rest=(); shards=()
-    for x in "${others[@]}"; do
-      case "$(basename "$x")" in
-        kshard*_tu.cu) shards+=("$x") ;;
-        ofold_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
-        tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|gout90_gin_bias_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_l64_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu|ofold_flash80_tu.cu)
-          heavy+=("$x") ;;
-        *) rest+=("$x") ;;
-      esac
-    done
-    others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${rest[@]+"${rest[@]}"})
-  fi
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   [ "$port" != ef2 ] || others+=("$here/af3/src/glu256_80_tu.cu")
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
+  # Start a driver's shards first, then OFold and the heavy Hopper units, so they overlap with the driver.
+  if [ ${#others[@]} -gt 1 ]; then
+    heavy=(); med=(); rest=(); shards=()
+    for x in "${others[@]}"; do
+      case "$(basename "$x")" in
+        kshard*_tu.cu) shards+=("$x") ;;
+        ofold_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        flash90_4x4_8_hot_tu.cu|flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
+        flash90_4x4_8*_tu.cu|flash90_4x4_16*_tu.cu|flash90_long.cu|flash90_long_*_tu.cu) heavy+=("$x") ;;
+        denoisegemm90_tu.cu|tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|gout90_gin_bias_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu|ofold_flash80_tu.cu)
+          med+=("$x") ;;
+        *) rest+=("$x") ;;
+      esac
+    done
+    others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${med[@]+"${med[@]}"} ${rest[@]+"${rest[@]}"})
+  fi
   # (a port's units side by side, as many at once as the machine has cores: AF3's Hopper kernels are twenty of them, each
   # empty for another card)
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do

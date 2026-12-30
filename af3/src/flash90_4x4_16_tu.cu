@@ -1484,8 +1484,12 @@ uint32_t* fl16TicketDev4x4(cudaStream_t stream) {
 #if LF_FL16_SP_DYN
 #define launchPdl4Split launchPdl4Split16
 #endif
-template <int LAST, bool GATED>
-static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream, bool usePdl) {
+void run16_4x4L16(const Params&, int, cudaStream_t, bool);
+void run16_4x4L32(const Params&, int, cudaStream_t, bool);
+void run16_4x4L48(const Params&, int, cudaStream_t, bool);
+void run16_4x4L64(const Params&, int, cudaStream_t, bool);
+template <int LAST, bool GATED, bool ROW_HEADS>
+static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   static const bool fl192s = true;
   static const int flSplit16Env = -1;
   const bool flSplit16 = (flSplit16Env >= 0) ? (flSplit16Env != 0) : (sms >= 132);
@@ -1546,7 +1550,15 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
 #ifndef LF_FL16_HEADMAJOR_22
 #define LF_FL16_HEADMAJOR_22 1
 #endif
-  if (LF_FL16_HEADMAJOR_22 && usePair8 && qt1 == 22 && p.heads == 4 && p.approx) useRh = false;
+  if constexpr (ROW_HEADS) {
+    if (LF_FL16_HEADMAJOR_22 && usePair8 && qt1 == 22 && p.heads == 4 && p.approx) {
+      if constexpr (LAST == 16)      { run16_4x4L16(p, sms, stream, usePdl); }
+      else if constexpr (LAST == 32) { run16_4x4L32(p, sms, stream, usePdl); }
+      else if constexpr (LAST == 48) { run16_4x4L48(p, sms, stream, usePdl); }
+      else                           { run16_4x4L64(p, sms, stream, usePdl); }
+      return;
+    }
+  }
   auto go = [&](auto rhTag, auto apTag, auto trimTag, auto spTag, auto btTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
@@ -1721,48 +1733,69 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
       else    go(rhTag, apTag, trimTag, std::false_type{}, std::false_type{});
     }
   };
+  constexpr std::integral_constant<bool, ROW_HEADS> rhTag{};
   if (useApprox) {
     trim16::dispatch([&](auto trimTag) {
-      if (useRh) goSp(std::true_type{}, std::true_type{}, trimTag);
-      else       goSp(std::false_type{}, std::true_type{}, trimTag);
+      goSp(rhTag, std::true_type{}, trimTag);
     });
   } else {
-    if (useRh) goSp(std::true_type{}, std::false_type{}, std::false_type{});
-    else       goSp(std::false_type{}, std::false_type{}, std::false_type{});
+    goSp(rhTag, std::false_type{}, std::false_type{});
   }
 }
 
-// Each tail width is a unit of its own (flash90_4x4_16_l{32,48,64}_tu.cu include this file with FL16_4X4_LAST set), so
-// the four instantiations compile in parallel instead of forming a serial tail. Same kernels.
-#define FL16_4X4_UNIT(L, FN) \
-  void FN(const Params& p, int sms, bool rh, cudaStream_t s, bool pdl) { \
-    p.gate8 ? run16_4x4<L, true>(p, sms, rh, s, pdl) : run16_4x4<L, false>(p, sms, rh, s, pdl); \
+// Each (LAST, ROW_HEADS) slice is a unit of its own (flash90_4x4_16_*_tu.cu include this file with FL16_4X4_LAST
+// and FL16_4X4_RH set), so the eight slices compile in parallel instead of forming a serial tail. Same kernels.
+#define FL16_4X4_UNIT(L, R, FN) \
+  void FN(const Params& p, int sms, cudaStream_t s, bool pdl) { \
+    p.gate8 ? run16_4x4<L, true, R>(p, sms, s, pdl) : run16_4x4<L, false, R>(p, sms, s, pdl); \
   }
 #if defined(LF_FL16_4X4_HOT)
 // (the hot unit holds forms only: no entry point)
 #elif defined(FL16_4X4_LAST)
-#if FL16_4X4_LAST == 32
-FL16_4X4_UNIT(32, run16_4x4L32)
-#elif FL16_4X4_LAST == 48
-FL16_4X4_UNIT(48, run16_4x4L48)
-#elif FL16_4X4_LAST == 64
-FL16_4X4_UNIT(64, run16_4x4L64)
+#ifndef FL16_4X4_RH
+#define FL16_4X4_RH 0
+#endif
+#if FL16_4X4_LAST == 16 && FL16_4X4_RH == 1
+FL16_4X4_UNIT(16, true, run16_4x4L16Rh)
+#elif FL16_4X4_LAST == 32 && FL16_4X4_RH == 0
+FL16_4X4_UNIT(32, false, run16_4x4L32)
+#elif FL16_4X4_LAST == 32 && FL16_4X4_RH == 1
+FL16_4X4_UNIT(32, true, run16_4x4L32Rh)
+#elif FL16_4X4_LAST == 48 && FL16_4X4_RH == 0
+FL16_4X4_UNIT(48, false, run16_4x4L48)
+#elif FL16_4X4_LAST == 48 && FL16_4X4_RH == 1
+FL16_4X4_UNIT(48, true, run16_4x4L48Rh)
+#elif FL16_4X4_LAST == 64 && FL16_4X4_RH == 0
+FL16_4X4_UNIT(64, false, run16_4x4L64)
+#elif FL16_4X4_LAST == 64 && FL16_4X4_RH == 1
+FL16_4X4_UNIT(64, true, run16_4x4L64Rh)
 #else
-#error "FL16_4X4_LAST is 32, 48 or 64"
+#error "unsupported (FL16_4X4_LAST, FL16_4X4_RH)"
 #endif
 #else
 static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
-void run16_4x4L32(const Params&, int, bool, cudaStream_t, bool);
-void run16_4x4L48(const Params&, int, bool, cudaStream_t, bool);
-void run16_4x4L64(const Params&, int, bool, cudaStream_t, bool);
+void run16_4x4L16Rh(const Params&, int, cudaStream_t, bool);
+void run16_4x4L32Rh(const Params&, int, cudaStream_t, bool);
+void run16_4x4L48Rh(const Params&, int, cudaStream_t, bool);
+void run16_4x4L64Rh(const Params&, int, cudaStream_t, bool);
+FL16_4X4_UNIT(16, false, run16_4x4L16)
 
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl) {
   (void)mode; (void)peakShift;
-  if (last <= 16)      p.gate8 ? run16_4x4<16, true>(p, sms, rowHeads, stream, usePdl) : run16_4x4<16, false>(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 32) run16_4x4L32(p, sms, rowHeads, stream, usePdl);
-  else if (last <= 48) run16_4x4L48(p, sms, rowHeads, stream, usePdl);
-  else                 run16_4x4L64(p, sms, rowHeads, stream, usePdl);
+  if (last <= 16) {
+    if (rowHeads) run16_4x4L16Rh(p, sms, stream, usePdl);
+    else          run16_4x4L16(p, sms, stream, usePdl);
+  } else if (last <= 32) {
+    if (rowHeads) run16_4x4L32Rh(p, sms, stream, usePdl);
+    else          run16_4x4L32(p, sms, stream, usePdl);
+  } else if (last <= 48) {
+    if (rowHeads) run16_4x4L48Rh(p, sms, stream, usePdl);
+    else          run16_4x4L48(p, sms, stream, usePdl);
+  } else {
+    if (rowHeads) run16_4x4L64Rh(p, sms, stream, usePdl);
+    else          run16_4x4L64(p, sms, stream, usePdl);
+  }
 }
 #endif
 

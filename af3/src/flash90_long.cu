@@ -129,6 +129,11 @@ static void launchPdl(K kernel, dim3 grid, dim3 block, size_t smem, const Params
   }
 }
 
+#ifndef FL90_LONG_PART
+#define FL90_LONG_PART 0
+#endif
+
+#if FL90_LONG_PART == 0
 template <int NST, bool QQ, bool RH, int LAST, int EF = 0>
 static void runS16(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   using Layout = RBLay<4, NST, 32, false, QQ, false, false, false, 8, 0, true>;
@@ -166,7 +171,9 @@ void launchStreamRows16TU(const Params& p, int sms, int last, bool useQq, bool r
     else          goRh(std::integral_constant<int, 4>{}, std::false_type{});
   }
 }
+#endif  // FL90_LONG_PART == 0
 
+#if FL90_LONG_PART == 1
 // OPUS fa6d67a1 / 5b41766c / 85fa174e: 16-bit R=4 rows x TQ=2 query tiles (6 KiB/unit, SS-WGMMA, ODD_SOLO, HACC_PV).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
 #if LF_FLASH90_LONG_RCP
@@ -768,7 +775,9 @@ bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
   else                 goSolo(std::integral_constant<int, BK>{});
   return true;
 }
+#endif  // FL90_LONG_PART == 1
 
+#if FL90_LONG_PART == 2
 // OPUS 5b41766c / 85fa174e: 8-bit R=4 rows x TQ=2 query tiles (5.0 KiB/unit, NST=4, QSLOTS=2, ODD_SOLO, HACC_PV).
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool HACC_PV = false>
 #if LF_FLASH90_LONG_RCP
@@ -1338,7 +1347,9 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   else                 goSolo(std::integral_constant<int, BK>{});
   return true;
 }
+#endif  // FL90_LONG_PART == 2
 
+#if FL90_LONG_PART == 0
 template <int PREFIX, bool QQ, bool RH, int LAST>
 static void runS8(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   constexpr int stages = PREFIX ? 6 : 5;
@@ -1443,7 +1454,9 @@ void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, boo
     else                 runKeepKV<false, BK>(p, stream, usePdl);
   }
 }
+#endif  // FL90_LONG_PART == 0
 
+#if FL90_LONG_PART == 3
 FL90_DEVI uint32_t expCarry2(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 
 struct PVAcc4x3 {
@@ -2252,4 +2265,5 @@ bool launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, 
   else if (last <= 48) return run8_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
   else                 return run8_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
 }
+#endif  // FL90_LONG_PART == 3
 }  // namespace fl90
