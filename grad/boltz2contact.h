@@ -1102,7 +1102,12 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
     return acc;
   };
 
-  auto sampleD = [&] { return o.cutoffMin * std::pow(o.cutoffMax / o.cutoffMin, r.random()); };
+  auto sampleD = [&] {
+    const double u = r.random();
+    const double ratio = o.cutoffMax / o.cutoffMin;
+    if (std::isfinite(ratio)) return o.cutoffMin * std::pow(ratio, u);
+    return std::exp(std::log(o.cutoffMin) + u * (std::log(o.cutoffMax) - std::log(o.cutoffMin)));
+  };
 
   if (o.pocketProp > 0) {
     std::vector<int> binders;
