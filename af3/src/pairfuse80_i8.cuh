@@ -75,17 +75,26 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_RHAD128
 #define LF_PAIRFUSE80_I8_RHAD128 0
 #endif
-// Remember explicit bridge switches before RHAD128 supplies their defaults.
-// Only switches that selected V2 before RHAD128 may change transition admission.
+// Remember explicit per-bridge switches before BRIDGES / RHAD128 supply their defaults so
+// opting into one bridge (or RHAD128 under --approx) stays local and never enables other
+// bridges, TRANS_M128, or V2 transition admission.
 #if (defined(LF_PAIRFUSE80_I8_TOUTTIN) && LF_PAIRFUSE80_I8_TOUTTIN) || \
-    (defined(LF_PAIRFUSE80_I8_TOUTGIN) && LF_PAIRFUSE80_I8_TOUTGIN) || \
-    (defined(LF_PAIRFUSE80_I8_GOUTGIN) && LF_PAIRFUSE80_I8_GOUTGIN) || \
-    (defined(LF_PAIRFUSE80_I8_TIN) && LF_PAIRFUSE80_I8_TIN) || \
-    (defined(LF_PAIRFUSE80_I8_GIN) && LF_PAIRFUSE80_I8_GIN) || \
-    (defined(LF_PAIRFUSE80_I8_GOUT_GIN) && LF_PAIRFUSE80_I8_GOUT_GIN)
-#define LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE 1
+    (defined(LF_PAIRFUSE80_I8_TIN) && LF_PAIRFUSE80_I8_TIN)
+#define LF_PAIRFUSE80_I8_TOUTTIN_EXPLICIT 1
 #else
-#define LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE 0
+#define LF_PAIRFUSE80_I8_TOUTTIN_EXPLICIT 0
+#endif
+#if (defined(LF_PAIRFUSE80_I8_TOUTGIN) && LF_PAIRFUSE80_I8_TOUTGIN) || \
+    (defined(LF_PAIRFUSE80_I8_GIN) && LF_PAIRFUSE80_I8_GIN)
+#define LF_PAIRFUSE80_I8_TOUTGIN_EXPLICIT 1
+#else
+#define LF_PAIRFUSE80_I8_TOUTGIN_EXPLICIT 0
+#endif
+#if (defined(LF_PAIRFUSE80_I8_GOUTGIN) && LF_PAIRFUSE80_I8_GOUTGIN) || \
+    (defined(LF_PAIRFUSE80_I8_GOUT_GIN) && LF_PAIRFUSE80_I8_GOUT_GIN)
+#define LF_PAIRFUSE80_I8_GOUTGIN_EXPLICIT 1
+#else
+#define LF_PAIRFUSE80_I8_GOUTGIN_EXPLICIT 0
 #endif
 #ifndef LF_PAIRFUSE80_I8_TOUTTIN
 #define LF_PAIRFUSE80_I8_TOUTTIN (LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_RHAD128)
@@ -117,7 +126,7 @@ typedef unsigned long long size_t;
 #ifndef LF_PAIRFUSE80_I8_TRANS_M128
 #define LF_PAIRFUSE80_I8_TRANS_M128 LF_PAIRFUSE80_I8
 #endif
-#define LF_PAIRFUSE80_I8_TRANS_USES_V2 (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_EXPLICIT_BRIDGE || \
+#define LF_PAIRFUSE80_I8_TRANS_USES_V2 (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_V2_ALL || \
                                        LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
 #define LF_PAIRFUSE80_I8_V2_ANY (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_BRIDGES || LF_PAIRFUSE80_I8_TOUTTIN || LF_PAIRFUSE80_I8_TOUTGIN || LF_PAIRFUSE80_I8_GOUTGIN || LF_PAIRFUSE80_I8_TIN || LF_PAIRFUSE80_I8_GIN || LF_PAIRFUSE80_I8_GOUT_GIN || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128)
 #define LF_PAIRFUSE80_I8_TRANS_ON ((LF_PAIRFUSE80_I8 || LF_PAIRFUSE80_I8_SM89 || LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2 || LF_PAIRFUSE80_I8_TRANS_M128) && LF_PAIRFUSE80_I8_TRANS)
@@ -3392,10 +3401,25 @@ inline LF_TLS bool V2_MODEL_ON = false; // Ampere M=128 bridges + TRANS_M128 (de
 inline bool transUsesV2() {
 #if LF_PAIRFUSE80_I8_TRANS_USES_V2
   if (LF_PAIRFUSE80_I8_ALL || LF_PAIRFUSE80_I8_TRANS_HEADS || LF_PAIRFUSE80_I8_TRANS_V2) return true;
-  return V2_MODEL_ON && ccOf() >= 80 && ccOf() < 89;
+  return (V2_MODEL_ON || (LF_PAIRFUSE80_I8_TRANS_M128 >= 2)) && ccOf() >= 80 && ccOf() < 89;
 #else
   return false;
 #endif
+}
+inline bool rhadBridgesOn() {
+  return (LF_PAIRFUSE80_I8_RHAD128 != 0) && lfmath::allowApprox();
+}
+inline bool toutTinOn() {
+  return V2_MODEL_ON || (LF_PAIRFUSE80_I8_BRIDGES >= 2) || (LF_PAIRFUSE80_I8_TOUTTIN_EXPLICIT != 0) || rhadBridgesOn();
+}
+inline bool toutGinOn() {
+  return V2_MODEL_ON || (LF_PAIRFUSE80_I8_BRIDGES >= 2) || (LF_PAIRFUSE80_I8_TOUTGIN_EXPLICIT != 0) || rhadBridgesOn();
+}
+inline bool goutGinOn() {
+  return V2_MODEL_ON || (LF_PAIRFUSE80_I8_BRIDGES >= 2) || (LF_PAIRFUSE80_I8_GOUTGIN_EXPLICIT != 0) || rhadBridgesOn();
+}
+inline bool m128AmpereOn() {
+  return (LF_PAIRFUSE80_I8_TRANS_M128 != 0) && (V2_MODEL_ON || (LF_PAIRFUSE80_I8_TRANS_M128 >= 2));
 }
 // Hardware/compile/mode eligibility without PAIR16 so warm() can prime ptxReady + smemAttr
 // at model load time in a cold process (where PAIR16 is still false).
@@ -4185,13 +4209,13 @@ inline void warm() {
   if (!lfmath::allowApprox()) return;
 #endif
 #if LF_PAIRFUSE80_I8_TIN
-  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
+  if (toutTinOn() && ccOf() < 89 && fitsSmem(SMEM_TOUT_TIN_I8)) { (void)ensureTinPtx(); (void)prepareToutTin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GIN
-  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
+  if (toutGinOn() && ccOf() < 89 && fitsSmem(SMEM_TOUT_GIN_I8)) { (void)ensureTGinPtx(); (void)prepareToutGin(); }
 #endif
 #if LF_PAIRFUSE80_I8_GOUT_GIN
-  if (V2_MODEL_ON && ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
+  if (goutGinOn() && ccOf() < 89 && fitsSmem(SMEM_GOUT_GIN_I8)) { (void)ensureGGinPtx(); (void)prepareGoutGin(); }
 #endif
 #endif
 }
@@ -4206,7 +4230,7 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!lfmath::allowApprox()) return false;
 #endif
   const size_t ctas = (cs + 127) / 128;
-  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
+  if (!toutTinOn() || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_TIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutTin()) return false;
   auto it = CACHE.tin.find(Wout);
   if (it == CACHE.tin.end() && !capturingNow() && prepareToutTin(/*forceRescan=*/true))
@@ -4234,7 +4258,7 @@ inline bool tryRunToutGin(const __nv_bfloat16* prod, const float* cnScale, const
   if (!lfmath::allowApprox()) return false;
 #endif
   const size_t ctas = (cs + 127) / 128;
-  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
+  if (!toutGinOn() || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_TOUT_GIN_I8) || !m128PairWavesOk(np) || !m128WavesOk(ctas)) return false;
   if (!prepareToutGin()) return false;
   auto it = CACHE.tgin.find(Wout);
   if (it == CACHE.tgin.end() && !capturingNow() && prepareToutGin(/*forceRescan=*/true))
@@ -4263,7 +4287,7 @@ inline bool tryRunGoutGin(const half* gatheredRow, const half* WoutRow, const fl
 #endif
   const unsigned gx = (unsigned)((n + 7) / 8), gy = (unsigned)((n + 15) / 16);
   const int np2d = (n + 7) & ~7;
-  if (!V2_MODEL_ON || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;
+  if (!goutGinOn() || !enabled() || ccOf() >= 89 || !fitsSmem(SMEM_GOUT_GIN_I8) || !m128PairWavesOk(np2d)) return false;
   if (!prepareGoutGin()) return false;
   auto it = CACHE.ggin.find(WoutRow);
   if (it == CACHE.ggin.end() && !capturingNow() && prepareGoutGin(/*forceRescan=*/true))
@@ -4301,7 +4325,7 @@ inline bool tryRunGoutTrans(const half* gathered, const half* Wout, const float*
   const unsigned gx128 = (unsigned)((n + 7) / 8), gy128 = (unsigned)((rowsChunk + 15) / 16);
   const int npTrans = (n + 7) & ~7;
   const int ccM = ccOf();
-  const bool m128CardOk = (LF_PAIRFUSE80_I8_TRANS_M128 && V2_MODEL_ON && ccM >= 80 && ccM < 89) ||
+  const bool m128CardOk = (m128AmpereOn() && ccM >= 80 && ccM < 89) ||
                           (LF_PAIRFUSE80_I8_SM89 && ccM == 89 && m128TransSm89());
   // The transition can run on a short final row chunk even for a large square.
   if (m128CardOk && CACHE.transM128Ok && fitsSmem(SMEM_GOUT_TRANS_I8_M128) &&
