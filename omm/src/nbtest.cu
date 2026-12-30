@@ -111,8 +111,8 @@ static int run(int argc, char** argv) {
         printf("  C032 config: rollBands=%d (Hn=%d RS=%d rb=%zu B, tileBytes=%zu B, origTileless=%d) sandwich=%d (swSmem=%zu B)\n",
                nb.rollBands, nb.rollHn, nb.rollRS, nb.rollBytes, nb.tileBytes, (int)nb.origTileless, (int)nb.sandwichOn, nb.sandwichSmem);
         int occLeg = 0, occRoll = 0;
-        if (!nb.origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occLeg, prm.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, nb.tileBytes));
-        if (nb.rollBands >= 2) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occRoll, prm.P == 5 ? (const void*)spreadRoll<5> : (const void*)spreadRoll<6>, 256, nb.rollBytes));
+        if (!nb.origTileless) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occLeg, prm.P == 5 ? (const void*)LF_OMM_SPREAD_TILE(5) : (const void*)LF_OMM_SPREAD_TILE(6), 256, nb.tileBytes));
+        if (nb.rollBands >= 2) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occRoll, prm.P == 5 ? (const void*)LF_OMM_SPREAD_ROLL(5) : (const void*)LF_OMM_SPREAD_ROLL(6), 256, nb.rollBytes));
         printf("  occ(CTAs/SM): legacy=%d roll=%d\n", occLeg, occRoll);
         auto tOp = [&](auto fn) -> float {
             for (int r = 0; r < 10; r++) fn();
