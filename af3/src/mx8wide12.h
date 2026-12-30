@@ -161,7 +161,8 @@ bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float*
                   const uint8_t* w1_8, const uint16_t* sf1_8,
                   const uint8_t* w2_4, const uint32_t* sf2_4, const float* dScale,
                   uint8_t* X8, uint16_t* sfX8, uint8_t* G4, uint32_t* sfG4,
-                  size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream);
+                  size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream,
+                  cudaError_t* launchErr = nullptr);
 #endif
 
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)

@@ -466,10 +466,11 @@ bool up8dn4Ready() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   int maj = 0;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 12) {
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (maj < 12) return false;
   void* tmaSym = nullptr;
   cudaDriverEntryPointQueryResult qr{};
 #if CUDART_VERSION >= 12050
@@ -477,23 +478,27 @@ bool up8dn4Ready() {
 #else
   const cudaError_t te = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &tmaSym, cudaEnableDefault, &qr);
 #endif
-  if (te != cudaSuccess || qr != cudaDriverEntryPointSuccess || !tmaSym) {
+  if (te != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (qr != cudaDriverEntryPointSuccess || !tmaSym) return false;
   cudaFuncAttributes p{};
-  if (cudaFuncGetAttributes(&p, mx8w12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+  if (cudaFuncGetAttributes(&p, mx8w12ProbeK) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) return false;
   auto prep = [](auto k, size_t sm) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.maxThreadsPerBlock < 128 || a.binaryVersion < 120) {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
+    if (a.maxThreadsPerBlock < 128 || a.binaryVersion < 120) return false;
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
-      (void)cudaGetLastError(); return false;
+      (void)cudaGetLastError();
+      return false;
     }
     return true;
   };
@@ -524,7 +529,9 @@ bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float*
                   const uint8_t* w1_8, const uint16_t* sf1_8,
                   const uint8_t* w2_4, const uint32_t* sf2_4, const float* dScale,
                   uint8_t* X8, uint16_t* sfX8, uint8_t* G4, uint32_t* sfG4,
-                  size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream) {
+                  size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream,
+                  cudaError_t* launchErr) {
+  if (launchErr) *launchErr = cudaSuccess;
   if (rows == 0 || chunkRows == 0 || C != 512 || I < 128 || (I % 128) != 0) return false;
   const int Np1 = 2 * I, Np2 = (C + 127) & ~127;
   const int gridNUp = I / 64;
@@ -551,11 +558,17 @@ bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float*
     const P16* xr = xBase + r0 * (size_t)C;
     P16* dr = dBase + r0 * (size_t)C;
     lnQuantWide12K<512><<<(unsigned)((rp + 7) / 8), 256, 0, stream>>>(xr, X8, sfX8, lnScale, lnOffset, r, rp, ovf);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { if (launchErr) *launchErr = err; return false; }
     mx8WideUpSwigluOutNv4K<4><<<(unsigned)((rp / 128) * gridNUp), 128, SMEM_2P, stream>>>(
         tmX, tmW1, sfX8, sf1_8, G4, sfG4, r, I, C, rp, Np1, ovf);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) { if (launchErr) *launchErr = err; return false; }
     nvfp4WideDownResK<128, 4><<<(unsigned)((rp / 128) * gridNDn), 128, SMEM_2P, stream>>>(
         tmG, tmW2, sfG4, sf2_4, dScale, UP8DN4_INV_ALPHA_G, dr, r, C, I, rp, Np2, ovf);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) { if (launchErr) *launchErr = err; return false; }
   }
-  return cudaGetLastError() == cudaSuccess;
+  return true;
 }
 #endif

@@ -397,11 +397,13 @@ inline bool run(const float* x, float* dst, size_t rows, int C, int I, const std
       if (p4) {
         uint8_t*  G4  = scratch<uint8_t>("tr.nv4g",   chunk * (size_t)(I / 2));
         uint32_t* sfG4 = scratch<uint32_t>("tr.nv4sfg", (size_t)(I / 64) * chunkP);
+        cudaError_t lerr = cudaSuccess;
         if (launchUp8Dn4(x, dst, sc, of, p->w1_8, p->sf1, p4->w2_4, p4->sf2, p4->dScale,
-                         X8, sfX, G4, sfG4, rows, chunk, C, I, ovf4, STREAM)) {
+                         X8, sfX, G4, sfG4, rows, chunk, C, I, ovf4, STREAM, &lerr)) {
           fl90::PV_HACC_USED = true;
           return true;
         }
+        if (lerr != cudaSuccess) CK(lerr);
       }
     }
   }
