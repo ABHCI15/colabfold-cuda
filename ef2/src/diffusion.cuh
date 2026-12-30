@@ -14,9 +14,11 @@
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
 #include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
-#include "../../af3/src/denoisegemm90.cuh" // (Hopper TMA+wgmma denoiser GEMMs: q/k/v/g, outProj)
 #if defined(LF_EF2_MAIN_TU)
+#include "ef2gemm90.h"
 #include "ef2rhad8host.cuh"
+#else
+#include "ef2gemm90.cuh"  // standalone consumers do not link EF2's extra units
 #endif
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
@@ -1331,14 +1333,12 @@ inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKe
 inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
   if (!tokGemm90(M, y) || N != 768 || (K != 768 && K != 1536)) return false;
   const half* km = ptc::kMajor(w, K, N);
-  if (K == 1536 && M > 1216 && M <= 1368) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
-  else if (K == 1536 && M > 2160 && M <= 2736) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
-  else dgemm90::launchF16ZeroY192Out(x, km, y, M, N, K, 1.f, false);
+  ef2gemm90::project(x, km, y, M, N, K);
   return true;
 }
 inline bool tokQkvg90(const half* x, const half* w, half* y, int M, int K, int N) {     // (past useF16Qkv's 1,024 rows)
   if (!tokGemm90(M, y) || K != 768 || N != 3072 || M <= 1024) return false;
-  dgemm90::launchF16ZeroY192(x, ptc::kMajor<true>(w, K, N), y, M, N, K);
+  ef2gemm90::launchF16ZeroY192(x, ptc::kMajor<true>(w, K, N), y, M, N, K);
   return true;
 }
 
@@ -1395,7 +1395,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
 #endif
-    if (dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    if (ef2gemm90::useF16Qkv(T, C, 4 * C)) ef2gemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
     else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
     else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
     else {
@@ -1438,8 +1438,8 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     } else {
       ef2dn8Host::PASS_OK = false;
 #endif
-    if (oH && dgemm90::useF16Out(T, C, C))
-      dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
+    if (oH && ef2gemm90::useF16Out(T, C, C))
+      ef2gemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
     else if (oH && tokProj90(oh, Fh(B + "attention/outWeights"), reinterpret_cast<half*>(o), T, C, C)) {}
     else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
     else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
