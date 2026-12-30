@@ -9,20 +9,44 @@ listed, so every other pair is UNKNOWN - a predictor's list (the deployment path
 import math, sys
 
 
+def _parse_coords(raw, pdb, lineno, atom_name, key):
+    if len(raw) < 54:
+        raise ValueError(f"truncated {atom_name} record in {pdb}:{lineno} (residue {key.strip()!r})")
+    coords = []
+    for field in (raw[30:38], raw[38:46], raw[46:54]):
+        try:
+            val = float(field)
+        except ValueError as exc:
+            raise ValueError(f"invalid {atom_name} coordinate {field!r} in {pdb}:{lineno}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite {atom_name} coordinate {field!r} in {pdb}:{lineno}")
+        coords.append(val)
+    return tuple(coords)
+
+
 def contacts_from_pdb(pdb, chain):
     order, names, atoms = [], {}, {}
     with open(pdb) as f:
-        for line in f:
-            if not line.startswith(("ATOM", "HETATM")) or line[21] != chain:
+        for lineno, line in enumerate(f, 1):
+            if line.startswith("ENDMDL"):
+                break
+            if not line.startswith(("ATOM", "HETATM")):
                 continue
-            key, raw = line[22:27], line[12:16]
-            if raw == " CA ":
+            raw = line.rstrip("\r\n")
+            if len(raw) < 27:
+                raise ValueError(f"truncated ATOM/HETATM record in {pdb}:{lineno}")
+            if raw[21] != chain:
+                continue
+            key, atom_name = raw[22:27], raw[12:16]
+            if atom_name == " CA ":
+                xyz = _parse_coords(raw, pdb, lineno, "CA", key)
                 if key not in names:
-                    names[key] = line[17:20]
+                    names[key] = raw[17:20]
                     order.append(key)
-                atoms.setdefault(key, {}).setdefault("CA", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
-            elif raw == " CB ":
-                atoms.setdefault(key, {}).setdefault("CB", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
+                atoms.setdefault(key, {}).setdefault("CA", xyz)
+            elif atom_name == " CB ":
+                xyz = _parse_coords(raw, pdb, lineno, "CB", key)
+                atoms.setdefault(key, {}).setdefault("CB", xyz)
     # A missing CB leaves the contact unknown. Keep its residue in the numbering.
     rep = [atoms[k].get("CA" if names[k] == "GLY" else "CB") for k in order]
     n = len(rep)
