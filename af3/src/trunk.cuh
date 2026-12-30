@@ -687,7 +687,8 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
       (C == 256 || C == 320 || C == 384 || C == 448 || C == 512) &&
       lenW("trunk.msaBlocks.0.outerProductMean.outputW") == (size_t)32 * 32 * (size_t)C &&
       lenW("trunk.msaBlocks.0.outerProductMean.outputB") == (size_t)C) {
-    in.opm12Mx8 = (MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2) && in.fp8Tensor && fitsSmem(OPM12_MX_WIDE_SMEM);
+    in.opm12Mx8 = (MXFP8_WIDE_MODEL || LF_OPM_FUSED_WIDE_SM12 == 2) && in.fp8Tensor &&
+                  (LF_OPM_FUSED_SM12 == 1 || in.allowApprox) && fitsSmem(OPM12_MX_WIDE_SMEM);
   }
 #endif
 #endif
