@@ -4427,6 +4427,30 @@ inline bool projectColumn90(const std::string& block, const goutw90::Params& gp,
 #define LF_PAIR_COL_LN90 0
 #endif
 
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+// Keep bias summaries only across consecutive WIDE chunks in this grid. Shared
+// slots may be overwritten by an unrelated scratch request between chunks.
+struct GridWideBias {
+  sparsegrid80::WideBiasReuse reuse;
+  size_t nextRow = 0;
+
+  template<class OT>
+  bool launch(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads,
+              size_t step, size_t r0, size_t rows, float scale, bool trOut) {
+    if (r0 != nextRow) reuse = {};
+    const size_t capacity = reuse.layoutRows(rows);
+    char* meta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, capacity, heads));
+    if (LF_SPARSE_GRID80_WIDE_REUSE_BIAS && step < (size_t)n &&
+        (SCRATCH_NS || !SHARED_SLOT.count("grid.sp.meta"))) reuse.retain(meta, capacity);
+    else reuse = {};
+    reuse.ready = sparsegrid80::launchWide<OT>(qkvg, bias, stride, out, n, heads, rows, scale, trOut,
+                                               meta, fl90::pvOvfDev(), STREAM, &reuse);
+    nextRow = r0 + rows;
+    return reuse.ready;
+  }
+};
+#endif
+
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
                    const std::string& pre, bool tr, bool swapBias, bool haveTgQkvg = false
@@ -4445,6 +4469,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_FL64_SEER
   seer::metaDevD64().biasReady = false;
 #endif
+#endif
+#if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+  GridWideBias gridWideBias;
 #endif
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
@@ -5119,9 +5146,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
                  r0 % sparsegrid80::WIDE_RB == 0 && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
                  sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
-          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
-          if (sparsegrid80::launchWide<half>(qkvgOut, bias, stride, gathered, n, heads, rows, scale, false,
-                                             spMeta, fl90::pvOvfDev(), STREAM)) {
+          if (gridWideBias.launch(qkvgOut, bias, stride, gathered, n, heads, R, r0, rows, scale, false)) {
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
           } else {
@@ -6264,9 +6289,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
             (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
             sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
-          char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytesWide(n, rows, heads));
-          if (sparsegrid80::launchWide<P16>(qkvgOut, bias, stride, g16, n, heads, rows, scale, trOut,
-                                            spMeta, fl90::pvOvfDev(), STREAM)) {
+          if (gridWideBias.launch(qkvgOut, bias, stride, g16, n, heads, R, r0, rows, scale, trOut)) {
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
             directDone = true;
