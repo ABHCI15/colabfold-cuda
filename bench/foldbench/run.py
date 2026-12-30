@@ -27,6 +27,28 @@ def _to_text(x):
     return x.decode(errors="replace") if isinstance(x, bytes) else x
 
 
+def _gpu():
+    import ctypes
+
+    # CUDA assigns ordinal zero after applying visibility and device order.
+    # Query that device directly. A MIG instance shares its parent's PCI
+    # address even when CUDA_VISIBLE_DEVICES is unset.
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        device = ctypes.c_int()
+        if driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(device), 0):
+            return None
+        name = ctypes.create_string_buffer(256)
+        total = ctypes.c_size_t()
+        if driver.cuDeviceGetName(name, len(name), device):
+            return None
+        if driver.cuDeviceTotalMem_v2(ctypes.pointer(total), device):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return f"{name.value.decode(errors='replace')}, {total.value // (1024 * 1024)} MiB"
+
+
 def _sh(repo, *c):
     try:
         r = subprocess.run(c, capture_output=True, text=True, cwd=repo)
@@ -96,7 +118,7 @@ def main(argv=None):
         "binary": binary,
         "commit": _sh(repo, "git", "rev-parse", "HEAD"),
         "dirty": None if git_status is None else bool(git_status),
-        "gpu": _sh(repo, "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader", "-i", "0"),
+        "gpu": _gpu(),
         "seeds": args.seeds or "the input's",
         "extra": extra,
         "subset": os.path.abspath(args.subset),

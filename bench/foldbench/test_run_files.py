@@ -242,6 +242,37 @@ class RunFiles(unittest.TestCase):
     def test_new_summary_replaces_previous_report(self):
         self.check_summary("out.write_text('current\\n')", True)
 
+    def test_gpu_follows_cuda_device_zero(self):
+        def get_name(buf, size, device):
+            buf.value = b"Example MIG"
+            return 0
+
+        def get_memory(total, device):
+            total[0] = 10 * 1024**3
+            return 0
+
+        with mock.patch("ctypes.CDLL") as load, mock.patch.object(run, "_sh") as query:
+            driver = load.return_value
+            driver.cuInit.return_value = driver.cuDeviceGet.return_value = 0
+            driver.cuDeviceGetName.side_effect = get_name
+            driver.cuDeviceTotalMem_v2.side_effect = get_memory
+            for visibility in ("1,0", "MIG-example", None):
+                with mock.patch.dict(os.environ):
+                    if visibility is None:
+                        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                    else:
+                        os.environ["CUDA_VISIBLE_DEVICES"] = visibility
+                    self.assertEqual(run._gpu(), "Example MIG, 10240 MiB")
+            self.assertEqual(driver.cuDeviceGet.call_args.args[1], 0)
+            driver.cuDeviceTotalMem_v2.side_effect = None
+            driver.cuDeviceTotalMem_v2.return_value = 1
+            self.assertIsNone(run._gpu())
+            driver.cuDeviceGet.return_value = 100
+            self.assertIsNone(run._gpu())
+            load.side_effect = OSError
+            self.assertIsNone(run._gpu())
+            query.assert_not_called()
+
     def test_empty_subset_fails_closed_without_writing_run_dir(self):
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\n")
         subset = self.root / "subset.txt"
