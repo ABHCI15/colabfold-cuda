@@ -272,6 +272,7 @@ __device__ __forceinline__ float gr128_regLnQuantRow(const PT* __restrict__ pair
   qd += __shfl_xor_sync(~0u, qd, 1);
   qd += __shfl_xor_sync(~0u, qd, 2);
   const float inv = rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+  const bool badStat = !isfinite(mean) || !isfinite(qd);
   float v[32]; uint32_t mu = 0;      // (the magnitudes' bits: an integer maximum keeps a NaN, which fmaxf drops)
 #pragma unroll
   for (int ks = 0; ks < 4; ++ks) {
@@ -291,7 +292,7 @@ __device__ __forceinline__ float gr128_regLnQuantRow(const PT* __restrict__ pair
   mu = max(mu, __shfl_xor_sync(~0u, mu, 1));
   mu = max(mu, __shfl_xor_sync(~0u, mu, 2));
   const float mx = __uint_as_float(mu);
-  const bool bad = mu >= 0x7f800000u;      // a row that is not finite stays so: a NaN scale
+  const bool bad = badStat || (mu >= 0x7f800000u);      // a row that is not finite stays so: a NaN scale
   const float qs = (ok && !bad && mx > 1e-30f) ? 127.f / mx : 0.f;
   const float rs = ok && bad ? NAN : (ok && mx > 1e-30f) ? mx * (1.f / 127.f) : 0.f;
 #pragma unroll
@@ -813,13 +814,32 @@ __device__ __forceinline__ void gr128_fp32LnWarp(const PT* __restrict__ pair, si
   float qd = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) qd += __shfl_xor_sync(0xffffffffu, qd, o);
-  const float inv = rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+  float y0, y1, y2, y3;
+  if (__builtin_expect(isfinite(mean) && isfinite(qd), 1)) {
+    const float inv = rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+    y0 = d0 * inv; y1 = d1 * inv; y2 = d2 * inv; y3 = d3 * inv;
+  } else {
+    constexpr float INV_C = 1.f / 128.f;
+    constexpr float S = 0x1p-72f;
+    float s2 = (f0.x * INV_C + f0.y * INV_C) + (f1.x * INV_C + f1.y * INV_C);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+    const float ms = s2 * S;
+    const float ds0 = fmaf(f0.x, S, -ms), ds1 = fmaf(f0.y, S, -ms);
+    const float ds2 = fmaf(f1.x, S, -ms), ds3 = fmaf(f1.y, S, -ms);
+    float qs = (ds0 * ds0 + ds1 * ds1) + (ds2 * ds2 + ds3 * ds3);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+    const float vs = qs * INV_C;
+    const float inv = rsqrtf(vs == 0.f ? 1e-5f : vs);
+    y0 = ds0 * inv; y1 = ds1 * inv; y2 = ds2 * inv; y3 = ds3 * inv;
+  }
   const float4 sc = __ldg(reinterpret_cast<const float4*>(lnScale + c0));
   const float4 of = __ldg(reinterpret_cast<const float4*>(lnOffset + c0));
-  y[0] = fmaf(d0 * inv, sc.x, of.x);
-  y[1] = fmaf(d1 * inv, sc.y, of.y);
-  y[2] = fmaf(d2 * inv, sc.z, of.z);
-  y[3] = fmaf(d3 * inv, sc.w, of.w);
+  y[0] = fmaf(y0, sc.x, of.x);
+  y[1] = fmaf(y1, sc.y, of.y);
+  y[2] = fmaf(y2, sc.z, of.z);
+  y[3] = fmaf(y3, sc.w, of.w);
 }
 
 template <class PT, bool TR>
