@@ -18,7 +18,7 @@ using seer::ckCuda;
 constexpr int heads = seer::SELECTOR_HEADS;
 constexpr int width = seer::MAX_TILES;
 constexpr int channels = heads * 32;
-enum class Fixture { ranked, denseBias, nonfinite, mixedBias };
+enum class Fixture { ranked, denseBias, nonfinite, mixedBias, rankWitness };
 
 void check(bool ok, const char* message) {
   if (!ok) {
@@ -67,6 +67,14 @@ __global__ void initBias(half* bias, int n, int stride, int tiles, bool transpos
   }
 }
 
+__global__ void initRankWitness(half* q, uint16_t* keys, int tiles) {
+  // The first row group has Q=32 for head 0, query tile 0, channel 0.
+  // Giving key tile 4 two E4M3 endpoints of 1 raises its score by 32.
+  const size_t row = threadIdx.x;
+  q[row * tiles * channels] = __float2half_rn(32.f);
+  keys[(row * tiles + 4) * channels] = 0x3838u;
+}
+
 uint32_t rankedMask(int k, int h, int qt, int tiles) {
   const int strongest = winner(h, qt, tiles);
   uint32_t mask = strongest < k ? lowBits(k) : lowBits(k - 1) | (1u << strongest);
@@ -88,6 +96,9 @@ uint32_t expectedBias(int h, int qt, int tiles, Fixture fixture, int denseCount)
 }
 
 uint32_t expected(int group, int h, int qt, int tiles, Fixture fixture, int denseCount) {
+  if (fixture == Fixture::rankWitness && group == 0 && h == 0 && qt == 0) {
+    return 0x37u;  // Bias keeps 0x27 and Q/K ranking keeps 0x31.
+  }
   if (fullBias(fixture, denseCount, h, qt, tiles) || (fixture == Fixture::nonfinite && (group == 0 || h < 3))) {
     return lowBits(tiles);
   }
@@ -111,8 +122,8 @@ void printTiming(int n, int stride, bool transposed, const char* fixture, const 
   std::puts("]}");
 }
 
-void run(int n, int stride, bool transposed, Fixture fixture, const cudaDeviceProp& info,
-         int repeats = 0, int denseCount = 0, const char* timingName = nullptr) {
+uint64_t run(int n, int stride, bool transposed, Fixture fixture, const cudaDeviceProp& info,
+             int repeats = 0, int denseCount = 0, const char* timingName = nullptr) {
   static_assert(LF_FL_SP_SEER_K >= 3 && LF_FL_SP_SEER_K >= LF_FL_SP_MIN_K,
                 "fixture expects the bias floor to fit within Seer top-K");
   static_assert(LF_FL_SP_TAU_X10 > 0 && LF_FL_SP_TAU_X10 < 180 && LF_FL_SP_ROW_TILE_PCT > 0 &&
@@ -141,6 +152,10 @@ void run(int n, int stride, bool transposed, Fixture fixture, const cudaDevicePr
   ckCuda(cudaMemsetAsync(q, 0, meta * sizeof(half), stream));
   if (fixture == Fixture::nonfinite) ckCuda(cudaMemsetAsync(q, 0xff, sizeof(half), stream));
   ckCuda(cudaMemsetAsync(keys, 0, meta * sizeof(uint16_t), stream));
+  if (fixture == Fixture::rankWitness) {
+    initRankWitness<<<1, 4, 0, stream>>>(q, keys, tiles);
+    ckCuda(cudaGetLastError());
+  }
   std::vector<uint32_t> output(words);
   const auto launch = [&] {
     seer::launchSelectorTU(bias, transposed, n, stride, heads, q, keys, lse, maxima, bad,
@@ -231,6 +246,7 @@ void run(int n, int stride, bool transposed, Fixture fixture, const cudaDevicePr
   ckCuda(cudaFree(q));
   ckCuda(cudaFree(bias));
   ckCuda(cudaStreamDestroy(stream));
+  return first;
 }
 
 int number(const char* text, int low, int high) {
@@ -255,9 +271,14 @@ int main(int argc, char** argv) {
     run(1984, 1985, false, Fixture::ranked, info);
     run(2033, 2037, false, Fixture::nonfinite, info);
     std::puts("Seer box masks passed");
+  } else if (argc == 2 && std::strcmp(argv[1], "k3-union") == 0) {
+    check(LF_FL_SP_SEER_K == 3 && LF_FL_SP_MIN_K == 0 && LF_FL_SP_DIAG == 0,
+          "k3-union requires LF_FL_SP_SEER_K=3, LF_FL_SP_MIN_K=0 and LF_FL_SP_DIAG=0");
+    const auto hash = run(384, 384, false, Fixture::rankWitness, info);
+    std::printf("Seer box K3 union masks passed %016llx\n", static_cast<unsigned long long>(hash));
   } else {
     check((argc == 6 || argc == 7) && std::strcmp(argv[1], "seer32") == 0,
-          "usage: test-seer-box [seer32 N TRANSPOSED FIXTURE REPEATS [STRIDE]]");
+          "usage: test-seer-box [k3-union | seer32 N TRANSPOSED FIXTURE REPEATS [STRIDE]]");
     const int n = number(argv[2], 193, seer::MAX_N);
     const bool transposed = number(argv[3], 0, 1) != 0;
     const int repeats = number(argv[5], 1, 1000);
