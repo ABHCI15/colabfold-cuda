@@ -1223,6 +1223,10 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
 #include "goutgin12host.cuh"
 #endif
+#include "goutgin8h12.h"
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#include "goutgin8h12host.cuh"
+#endif
 #include "triattn128_sm12.h"
 #if LF_TRIATTN128_SM12 && defined(LF_AF3_MAIN_TU)
 #include "triattn128_sm12host.cuh"
@@ -4809,6 +4813,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         !goutgin12::FUSE.done &&
 #endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        !goutgin8h12::FUSE.done &&
+#endif
         hasW(pre + ".actNormScale") && lenW(pre + ".actNormScale") == (size_t)C &&
         hasW(pre + ".actNormOffset") && lenW(pre + ".actNormOffset") == (size_t)C &&
         (!hasW(pre + ".gatingQueryBias") || lenW(pre + ".gatingQueryBias") == (size_t)Wd) &&
@@ -4845,7 +4852,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
       const bool fusedColGin12 = false;
 #endif
-      const bool fusedGin = fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8 || fusedColGin12;
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      const bool fusedColGin8h12 = tr && goutgin8h12::FUSE.done && goutgin8h12::FUSE.n == n && goutgin8h12::FUSE.stride == stride &&
+                                   goutgin8h12::FUSE.heads == heads && goutgin8h12::FUSE.swap == swapBias;
+#else
+      const bool fusedColGin8h12 = false;
+#endif
+      const bool fusedGin = fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8 || fusedColGin12 || fusedColGin8h12;
       half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
                  : fusedColGin ? gout90::FUSE_GIN.bias
                  : fusedRowGin80 ? pairfuse80::FUSE_GIN.bias
@@ -4853,6 +4866,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  : fusedRowGinG8 ? f8a::FUSE_GIN_G8.bias
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                  : fusedColGin12 ? goutgin12::FUSE.bias
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                 : fusedColGin8h12 ? goutgin8h12::FUSE.bias
 #endif
                  : scratch<half>("grid.bias", (size_t)heads * n * stride);
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
@@ -5103,6 +5119,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                       : (fusedColGin12 && r0 == 0 && prs == pairs) ? goutgin12::FUSE.out
 #endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                      : (fusedColGin8h12 && r0 == 0 && prs == pairs) ? goutgin8h12::FUSE.out
+#endif
 #if LF_GRID_QG_PACK
                       : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
 #else
@@ -5111,6 +5130,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         uint8_t* kv8 = (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.kv8
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedColGin12 && r0 == 0 && prs == pairs) ? goutgin12::FUSE.kv8
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                     : (fusedColGin8h12 && r0 == 0 && prs == pairs) ? goutgin8h12::FUSE.kv8
 #endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
                      : f8 ? scratch<uint8_t>((reuseTg8 && kv8AllocBytes <= pairs * (size_t)Wd) ? kv8Scratch : "grid.kv8", kv8AllocBytes) : nullptr;
@@ -5151,7 +5173,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // flash8hSm12K or flashGrid2R leave O ungated, gridOutGK makes the gate. The pair its LayerNorm reads must be the one
         // gridOutGK adds into: no RESIDUAL_INTO)
         go12::GATE_OUT12 = go12::GateOut12{};
-        if (go12::on() && PAIR16 && D == 32 && (MASK_ALL_ONES || !mask) && !RESIDUAL_INTO && !mg::splitting(pair) && (!fusedGin || fusedColGin12) &&
+        if (go12::on() && PAIR16 && D == 32 && (MASK_ALL_ONES || !mask) && !RESIDUAL_INTO && !mg::splitting(pair) && (!fusedGin || fusedColGin12 || fusedColGin8h12) &&
             fitsSmem(go12::gridOutGSmem())) {
           go12::GATE_OUT12.want = true;
           go12::GATE_OUT12.Wq = Wh(qkvg);
@@ -5205,6 +5227,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         uint8_t* vt8 = (fusedRowGinG8 && r0 == 0 && prs == pairs) ? f8a::FUSE_GIN_G8.vt8
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedColGin12 && r0 == 0 && prs == pairs) ? goutgin12::FUSE.vt8
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                     : (fusedColGin8h12 && r0 == 0 && prs == pairs) ? goutgin8h12::FUSE.vt8
 #endif
                      : vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
@@ -5304,6 +5329,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           GRID_Q8.lines = true;
           vtDone = true;
           goutgin12::FUSE = {};
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        } else if (fusedColGin8h12 && whole && qkvgOut == goutgin8h12::FUSE.out && kv8 == goutgin8h12::FUSE.kv8 &&
+                   vt8 == goutgin8h12::FUSE.vt8 && bias == goutgin8h12::FUSE.bias && go12::GATE_OUT12.want && GRID_Q8.qs == 0.f) {
+          go12::GATE_OUT12.in = true;
+          vtDone = true;
+#if defined(LF_GIN8H_SEER_SM12) && LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+          if (goutgin8h12::FUSE.seerDone) {
+            BW_SELECTOR.fusedQkvg = qkvgOut;
+            BW_SELECTOR.fusedK8 = kv8;
+            BW_SELECTOR.fusedN = n;
+            BW_SELECTOR.fusedRows = n;
+            BW_SELECTOR.fusedQ8 = false;
+            BW_SELECTOR.fusedQs = goutgin8h12::FUSE.seerQs;
+          }
+#endif
+          goutgin8h12::FUSE = {};
 #endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         } else if (!f8 && !g128I8 && !fusedRowGin && !fusedColGin && pair_mla::active16(n) && !gateBias &&
@@ -5782,6 +5824,22 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (goutgin12::tryRun(gathered, Wh(pre + ".outputProjection"), go12::GATE_OUT12.Wq,
                                 go12::GATE_OUT12.gamma, go12::GATE_OUT12.beta, go12::GATE_OUT12.qb, outBias,
                                 pair, qkvgOut, kv8, vt8, bias, n, heads, stride)) {
+            CK(cudaGetLastError());
+            outFused80 = true;
+            go12::GATE_OUT12.out = true;
+          }
+        }
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair && !tr && whole && !fusedGin && !g128I8 &&
+            C == 128 && Wd == 128 && f8 && vtDone && !q8 && !lines &&
+#if LF_GRID_QG_PACK
+            !qgPack && qStrideAlloc == 4 * Wd &&
+#endif
+            go12::GATE_OUT12.att && goutgin8h12::FUSE.want) {
+          if (goutgin8h12::tryRun(gathered, Wh(pre + ".outputProjection"), go12::GATE_OUT12.Wq,
+                                  go12::GATE_OUT12.gamma, go12::GATE_OUT12.beta, go12::GATE_OUT12.qb, outBias,
+                                  pair, qkvgOut, kv8, vt8, bias, n, heads, stride)) {
             CK(cudaGetLastError());
             outFused80 = true;
             go12::GATE_OUT12.out = true;
@@ -7759,6 +7817,48 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                             n, heads, gridBiasStride(n), (1.f / sqrtf((float)D)) * LOG2E };
       }
 #endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      goutgin8h12::FUSE = {};
+      if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) && !tc5a::ready() &&
+#if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
+          !goutgin12::FUSE.want &&
+#endif
+#if LF_PAIR_MLA
+          !pair_mla::active8(n) &&
+#endif
+          hasW(colPre + ".actNormScale") && lenW(colPre + ".actNormScale") == (size_t)C &&
+          hasW(colPre + ".actNormOffset") && lenW(colPre + ".actNormOffset") == (size_t)C &&
+          goutgin8h12::canArm(n, C, heads, D, gridBiasStride(n),
+                              D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn(),
+                              PAIR16, gridFp8Approx(C, n), MASK_ALL_ONES || !mask, mg::splitting(pair),
+                              RESIDUAL_INTO, RESIDUAL_UNTRANSPOSED, TIGHT_STACK, shortPair((size_t)n * n, C),
+                              gridFusedFits(), M.flag("trunk.dialect.bf16TriAttBias"), go12::on())) {
+        const std::string colQkvg = qkvgWeight(colPre, C, heads * D, true);
+        const std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
+        const float* lnSc = W(colPre + ".actNormScale");
+        const float* lnOf = W(colPre + ".actNormOffset");
+        const half* wqCol = Wh(colQkvg);
+        const half* wbCol = Wh(colWb);
+        const gin8h12::Made* colW8 = (lnSc && lnOf && wqCol && wbCol && (((uintptr_t)wqCol & 15u) == 0))
+            ? gin8h12::weights(colPre + "|" + colQkvg, wqCol, lnSc, lnOf) : nullptr;
+        unsigned* pvOvf = goutgin8h12::pvOvfDevCached();
+        if (colW8 && pvOvf) {
+          const bool wantSeerCol =
+#if defined(LF_GIN8H_SEER_SM12) && LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+              fl90::SPARSE_PASS && BW_SELECTOR.n == n && BW_SELECTOR.quantum == 4 &&
+              fl90::pairformerSparseEligible(colPre.c_str()) && lfmath::allowApprox() &&
+              n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 && (n + 63) / 64 >= 4 &&
+              MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO;
+#else
+              false;
+#endif
+          goutgin8h12::FUSE = { true, false, swap, wantSeerCol, false, lnSc, lnOf, colW8->w8,
+                                {colW8->inv[0], colW8->inv[1], colW8->inv[2]}, wbCol, pvOvf,
+                                nullptr, nullptr, nullptr, nullptr,
+                                n, heads, gridBiasStride(n), (1.f / sqrtf((float)D)) * LOG2E };
+        }
+      }
+#endif
     }
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
     const bool haveTgG8 = f8a::FUSE_GIN_G8.done && f8a::FUSE_GIN_G8.n == n &&
@@ -7795,6 +7895,10 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     goutgin12::FUSE.want = false;
     if (!goutgin12::FUSE.done) goutgin12::FUSE = {};
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    goutgin8h12::FUSE.want = false;
+    if (!goutgin8h12::FUSE.done) goutgin8h12::FUSE = {};
 #endif
     if constexpr (std::is_same_v<T, half>) {
       const std::string trP = pre + ".pairTransition";
@@ -8046,6 +8150,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     pairfuse80::FUSE_GOUT_GIN = {};
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     goutgin12::FUSE = {};
+#endif
+#if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    goutgin8h12::FUSE = {};
 #endif
     transDone = gout90::FUSE_TRANS.doneRows == (size_t)n * n;
 #if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
