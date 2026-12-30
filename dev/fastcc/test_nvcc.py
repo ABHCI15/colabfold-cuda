@@ -268,6 +268,30 @@ class FastccNvccTests(unittest.TestCase):
             kind, code, _, calls = self._run_wrapper(args)
             self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), target)
 
+    def test_parent_after_directory_symlink(self):
+        src = self.src.parent
+        (src / "actual" / "child").mkdir(parents=True)
+        try:
+            (src / "linked").symlink_to("actual/child", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        self.src.write_text('#include "linked/../defs.h"\nint x = VALUE;\n')
+        real = src / "actual" / "defs.h"
+        decoy = src / "defs.h"
+        decoy.write_text("#define VALUE 0\n")
+        args = ["-c", str(self.src), "-o", "unit.o"]
+        for path, value, expected in [(real, 3, 1), (real, 7, 1), (decoy, 9, 0)]:
+            path.write_text(f"#define VALUE {value}\n")
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected))
+
+        # The translation unit itself can be reached through the same path.
+        args[1] = str(src / "linked" / ".." / "unit.cu")
+        for value, expected in [(3, 1), (7, 1), (7, 0)]:
+            (src / "actual" / "unit.cu").write_text(f"int x = {value};\n")
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected))
+
     def test_symlinked_header_tracks_sibling_beside_symlink(self):
         # GCC/nvcc resolves `#include "leaf.h"` inside `left/link.h -> ../right/start.h`
         # beside `left/link.h` (`left/leaf.h`), NOT beside `right/start.h`.

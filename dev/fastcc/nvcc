@@ -45,14 +45,15 @@ PREFIX_THROUGH = (
 if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
 # The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
 if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): through()
-src_abs = os.path.abspath(srcs[0])
+src_abs = os.path.join(os.getcwd(), srcs[0])
+if not os.path.isfile(src_abs): through()
 src = os.path.realpath(src_abs)
 root = os.path.dirname(src)
 while not os.path.exists(os.path.join(root, 'build.sh')):
     parent = os.path.dirname(root)
     if parent == root: through()
     root = parent
-dirs = [os.path.realpath(a[2:]) for a in args if a.startswith('-I') and len(a) > 2]
+dirs = [a[2:] for a in args if a.startswith('-I') and len(a) > 2]
 rel = lambda p: os.path.relpath(p, root) if p.startswith(root + os.sep) else p
 # A symlink can change the first match while leaving the set of reachable files unchanged.
 lookups = hashlib.sha256()
@@ -67,7 +68,9 @@ if filter_lf:
         lf_names.update(re.findall(rb'\bLF_\w+\b', a.partition('=')[2].encode()))
 while todo:
     logical, f = todo.pop()
-    ldir = os.path.dirname(logical)
+    # Resolve directory symlinks before "..". Keep a symlinked file's own
+    # directory for quoted includes beside the link.
+    ldir = os.path.realpath(os.path.dirname(logical))
     if (ldir, f) in visited: continue
     visited.add((ldir, f))
     with open(f, 'rb') as fp: text = fp.read()
@@ -93,9 +96,9 @@ while todo:
             where = dirs
         lookups.update(b'\0')
         for d in where:                       # (every place it could come from, not only the first)
-            cand = os.path.normpath(os.path.join(d, name))
-            p = os.path.realpath(cand)
-            if os.path.isfile(p):
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand):
+                p = os.path.realpath(cand)
                 lookups.update(rel(p).encode() + b'\0')
                 todo.append((cand, p))
 # Only the tree's own LF_ switches can be elided. System headers can use
@@ -105,8 +108,8 @@ def counts(a):
     if ',' in a: return True
     m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
     return not m or m[1].encode() in lf_names
-# Old entries for builds with and without a discarded -D may share one key.
-h = hashlib.sha256(b'fastcc-v4\0')
+# Older entries can omit a dependency reached through a directory symlink.
+h = hashlib.sha256(b'fastcc-v5\0')
 for c in ([real, '--version'], ['g++', '--version']):
     try: vr = subprocess.run(c, capture_output=True)
     except OSError: through()
