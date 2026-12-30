@@ -13,19 +13,25 @@
 #ifndef LF_ST90_RAGGED
 #define LF_ST90_RAGGED 0
 #endif
-#if LF_ST90_RAGGED < 0 || LF_ST90_RAGGED > 2
-#error "LF_ST90_RAGGED must be 0, 1 or 2"
+#if LF_ST90_RAGGED < 0 || LF_ST90_RAGGED > 3
+#error "LF_ST90_RAGGED must be 0, 1, 2 or 3"
 #endif
 
 namespace st90 {
 
 void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
             int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl);
+// LF_ST90_RAG (with LF_ST90_RAGGED=3): 0 = stock fallback at n%8, 1 = direct kernel at every ragged n,
+// 3 = even ragged n direct, odd n pad copy + TMA (the default when built with LF_ST90_RAGGED=3)
+inline int ragMode() { static const int r = getenv("LF_ST90_RAG") ? atoi(getenv("LF_ST90_RAG")) : (LF_ST90_RAGGED == 3 ? 3 : 0); return r; }
 
 #if !defined(LF_ST90_TU)
 inline bool run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
                 int n, int heads, float scale, float gateBias) {
   if (heads != 16 || (!LF_ST90_RAGGED && (n & 7) != 0) || (plHead & 7) != 0 || n < 64 || n > 4096) return false;
+#if LF_ST90_RAGGED == 3
+  if ((n & 7) && ragMode() == 0) return false;
+#endif
 #if LF_ST90_RAGGED
   if (plHead < (size_t)n * n) return false;
 #endif
