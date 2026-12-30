@@ -3992,6 +3992,14 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
                                 );
 #endif
 #include "flash_tc5.cuh"
+#if LF_FL8_SP_SEER_SM100 != 0
+inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                            half* out, int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_VSMOOTH_SM100
+                            , const float* vCorr100 = nullptr
+#endif
+                            , int spRowBase = -1);
+#endif
 #ifndef LF_TC5_FP16
 #define LF_TC5_FP16 1
 #endif
@@ -4154,7 +4162,11 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_VSMOOTH_SM100
                       , const float* vCorr100 = nullptr
 #endif
-                      , bool allowHalfGrid = true) {
+                      , bool allowHalfGrid = true
+#if (defined(LF_FL8_SP_SEER_SM12) && LF_FL8_SP_SEER_SM12 != 0) || (defined(LF_FL8_SP_SEER_SM100) && LF_FL8_SP_SEER_SM100 != 0)
+                      , int spRowBase = -1
+#endif
+                      ) {
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int BK = 64, RR = 3, BQ = 64;
@@ -4171,11 +4183,22 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (qgPack && (!q8 || qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: LF_GRID_QG_PACK requires q8 without query bias or tcgen05\n"); lfExit(1); }
 #endif
   if (q8 && (qBias || (tc && tc5a::ready()))) { fprintf(stderr, "flash8: e4m3 queries with a query bias or on tcgen05\n"); lfExit(1); }
+#if LF_FL8_SP_SEER_SM100 != 0
+  if (tc && tc5a::ready()) {
+    flashTcDispatch(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
+#if LF_VSMOOTH_SM100
+                    , vCorr100
+#endif
+                    , spRowBase);
+    return;
+  }
+#else
   if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias
 #if LF_VSMOOTH_SM100
                                               , 3, vCorr100
 #endif
                                               ); return; }
+#endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
   if (allowHalfGrid && flash8hSm12Dispatch(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, spec, tc, q8
 #if LF_GRID_QG_PACK
@@ -4405,6 +4428,99 @@ inline void flash8LinesRun(const half* q, const uint8_t* k, const uint8_t* v, co
 #endif
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
 #include "tc5attn2host.cuh"
+#endif
+#if LF_FL8_SP_SEER_SM100 != 0
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+// Compute per-(row, 64-token tile) FP16 Q (scaled by scale*LOG2E) and E4M3 K8 means on B200 (sm_100a)
+// for #1190's exact seerRg4MeanMaskK selector. 100% coalesced loads & 256B stores, 4 KB SMEM.
+__global__ void __launch_bounds__(128, 4) seerMeanQKSm100K(
+    const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
+    half* __restrict__ seerQ, half* __restrict__ seerK,
+    int n, int rows, int tiles, float qs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+  const int t = (int)blockIdx.x, row = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int j0 = t * 64;
+  const int tLen = min(64, n - j0);
+  const size_t baseTok = (size_t)row * (size_t)n + (size_t)j0;
+  const half* qBase = qkvg + baseTok * 512u + (size_t)(lane * 4);
+  const uint8_t* kBase = K8 + baseTok * 128u + (size_t)(lane * 4);
+  float sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
+  float sk0 = 0.f, sk1 = 0.f, sk2 = 0.f, sk3 = 0.f;
+#pragma unroll 4
+  for (int j = warp; j < tLen; j += 4) {
+    const uint2 qw = *reinterpret_cast<const uint2*>(qBase + (size_t)j * 512u);
+    const uint32_t kw = *reinterpret_cast<const uint32_t*>(kBase + (size_t)j * 128u);
+    const float2 qa = __half22float2(*reinterpret_cast<const half2*>(&qw.x));
+    const float2 qb = __half22float2(*reinterpret_cast<const half2*>(&qw.y));
+    float k0, k1, k2, k3;
+    seer::unpackE4m3x4ToF(kw, k0, k1, k2, k3);
+    sq0 += qa.x; sq1 += qa.y; sq2 += qb.x; sq3 += qb.y;
+    sk0 += k0;   sk1 += k1;   sk2 += k2;   sk3 += k3;
+  }
+  __shared__ float4 sQ[4][32];
+  __shared__ float4 sK[4][32];
+  sQ[warp][lane] = make_float4(sq0, sq1, sq2, sq3);
+  sK[warp][lane] = make_float4(sk0, sk1, sk2, sk3);
+  __syncthreads();
+  const float invLen = 1.f / fmaxf((float)tLen, 1.f);
+  const size_t outOff = ((size_t)row * (size_t)tiles + (size_t)t) * 128u + (size_t)(lane * 4);
+  if (warp == 0) {
+    const float4 a = sQ[0][lane], b = sQ[1][lane], c = sQ[2][lane], d = sQ[3][lane];
+    const float sc = qs * invLen;
+    const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * sc, (a.y + b.y + c.y + d.y) * sc);
+    const half2 h23 = __floats2half2_rn((a.z + b.z + c.z + d.z) * sc, (a.w + b.w + c.w + d.w) * sc);
+    *reinterpret_cast<uint2*>(seerQ + outOff) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+  } else if (warp == 1) {
+    const float4 a = sK[0][lane], b = sK[1][lane], c = sK[2][lane], d = sK[3][lane];
+    const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * invLen, (a.y + b.y + c.y + d.y) * invLen);
+    const half2 h23 = __floats2half2_rn((a.z + b.z + c.z + d.z) * invLen, (a.w + b.w + c.w + d.w) * invLen);
+    *reinterpret_cast<uint2*>(seerK + outOff) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+  }
+#else
+  (void)qkvg; (void)K8; (void)seerQ; (void)seerK; (void)n; (void)rows; (void)tiles; (void)qs;
+#endif
+}
+#endif
+inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+                            half* out, int n, int heads, size_t rows, float scale, const float* qBias
+#if LF_VSMOOTH_SM100
+                            , const float* vCorr100
+#endif
+                            , int spRowBase) {
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
+  if (ccOf() == 100 && spRowBase >= 0 && (spRowBase % 12) == 0 &&
+      !qBias && heads == seer::SELECTOR_HEADS &&
+      n >= LF_FL8_SEER_4K_MIN_N && n <= seer::MAX_N16 &&
+      rows > 0 && (size_t)spRowBase + rows <= (size_t)n && stride >= n && (stride & 7) == 0) {
+    static LF_TLS int spSelReady100 = -1;
+    if (spSelReady100 < 0 && !capturingNow()) spSelReady100 = seer::meanSelectorSm100Ready() ? 1 : 0;
+    auto& sm = seer::metaDev16();
+    if (spSelReady100 == 1 && bias && sm.qMean && sm.kMean && sm.bMax && sm.spBuf64) {
+      const int tiles100 = (n + 63) / 64;
+      const float qs100 = scale * LOG2E;
+      seerMeanQKSm100K<<<dim3(tiles100, (unsigned)rows), 128, 0, STREAM>>>(
+          qkvg, K8, sm.qMean, sm.kMean, n, (int)rows, tiles100, qs100);
+      if (seer::launchMeanSelectorSm100(bias, n, (int)rows, stride, heads, spRowBase == 0, STREAM,
+                                         LF_FL8_SEER_4K_MIN_N, LF_FL8_SEER_4K_K)) {
+        tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias, 3
+#if LF_VSMOOTH_SM100
+                         , vCorr100
+#endif
+                         , sm.spBuf64, spRowBase);
+        return;
+      }
+    }
+  }
+#else
+  (void)spRowBase;
+#endif
+  tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias, 3
+#if LF_VSMOOTH_SM100
+                   , vCorr100
+#endif
+                   );
+}
 #endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
 inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,

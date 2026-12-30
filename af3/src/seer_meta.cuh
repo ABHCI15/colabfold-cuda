@@ -77,7 +77,10 @@
 #ifndef LF_FL64_SEER_STRIDE
 #define LF_FL64_SEER_STRIDE 4
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0)
+#ifndef LF_FL8_SP_SEER_SM100
+#define LF_FL8_SP_SEER_SM100 0   // opt-in B200 (sm_100a, tcgen05) port of #1190 (0: off, 1: OpenBind-0/Boltz-2/RF3)
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 != 0)
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -367,6 +370,12 @@ inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL8_SP_SEER_SM100 != 0
+bool meanSelectorSm100Ready();
+void launchMeanSelectorSm100TU(const half* bias, int n, int rows, int stride, int heads, int topK, uint64_t chainFloor,
+                               bool computeBias, half* qMean, const half* kMean, float* bMax,
+                               uint32_t* spBuf, cudaStream_t stream);
+#endif
 #if LF_FL16_SEER_WIDE != 0
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
@@ -456,6 +465,17 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL8_SP_SEER_SM100 != 0
+inline bool launchMeanSelectorSm100(const half* bias, int n, int rows, int stride, int heads, bool computeBias,
+                                    cudaStream_t stream, int minN = LF_FL8_SEER_4K_MIN_N, int topK = LF_FL8_SEER_4K_K) {
+  auto& m = metaDev16();
+  if (!m.spBuf64 || !m.qMean || !m.kMean || !m.bMax || !bias || heads != SELECTOR_HEADS ||
+      n < minN || n > MAX_N16 || rows <= 0 || rows > n || stride < n || (n + 63) / 64 < 4) return false;
+  launchMeanSelectorSm100TU(bias, n, rows, stride, heads, topK, FL16_CHAIN_FLOOR_MASK, computeBias,
+                            m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
+  return true;
+}
+#endif
 #if LF_FL16_SEER_WIDE || LF_FL64_SEER
 // The host launchers live in the D32 and D16/64 units. Only AF3 owns
 // the allocator. Other programs leave the callback empty and run dense.
