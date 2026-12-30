@@ -1033,7 +1033,7 @@ inline bool tryRun(const std::string& pre, const void* O, const float* outBias, 
     return wideRun<O_IS_HALF>(LAYOUT, pre, O, outBias, pairRaw, Wd, C, n, r0, chunkRows, prs);
 #endif
 #if LF_GRIDOUT80_I8 || LF_GRIDOUT80_I8_SM89
-  const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && !lfmath::allowApprox())
+  const bool modeOk = (ccOf() == 89) ? (LF_GRIDOUT80_I8_SM89 && fp8Tensor() && lfmath::allowApprox())
                                      : (LF_GRIDOUT80_I8 && int8Asked());
   if (!eligibleAmpereCard() || !modeOk || !PAIR16) return false;
   if (!supportedWd(Wd) || C < LF_GRIDOUT80_MIN_C || C <= 0 || (C & 63) != 0) return false;
