@@ -803,6 +803,9 @@ static int foldMain(int argc, char** argv) {
 #define LF_FL_SEER16_MODELS 1
 #endif
   bool seer8Model = false, seer8Box = false, seer16Model = false;   // (seer8Box: the form of --approx=1, scored for OpenBind-0 alone)
+#if LF_FL8_SEER_WIDE != 0
+  bool seer8WideModel = false;
+#endif
 #endif
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
@@ -821,6 +824,10 @@ static int foldMain(int argc, char** argv) {
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
     seer8Box = seer8Model && seerBit == 1;
     seer16Model = (LF_FL_SEER16_MODELS & seerBit) != 0;
+#if LF_FL8_SEER_WIDE != 0
+    const int wide8Bit = m == "protenix2" ? 1 : m == "opendde" ? 2 : m == "mol1" ? 4 : 0;
+    seer8WideModel = (LF_FL8_SEER_WIDE_MODELS & wide8Bit) != 0;
+#endif
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
     MXFP8_TRANS_MODEL = m == "openbind0" || m == "boltz2";
@@ -1573,9 +1580,24 @@ static int foldMain(int argc, char** argv) {
 #else
     const bool seer16Job = false;
 #endif
+#if LF_FL8_SEER_WIDE != 0
+    const int wide8Heads = (t.C % 32 == 0) ? (t.C / 32) : 0;
+    const size_t wide8PerRow = (size_t)t.n * (5u * (size_t)t.C * sizeof(half));
+    const bool seer8WideJob = seer8WideModel && fast && fp8Asked90() && approxAllowed(2) && lfmath::allowApprox() &&
+        hopperKernels() && flSpLimit > 0 && t.p16 && !shortPair((size_t)t.n * (size_t)t.n, t.C) && MASK_ALL_ONES &&
+        t.C > 128 && wide8Heads > 4 && wide8Heads <= seer::MAX_H &&
+        t.n >= LF_FL8_SEER_WIDE_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        fl90::gated4x4VScale(t.n, wide8Heads, 32) != 1.f &&
+        wide8PerRow * (size_t)t.n <= cardBytes() / 5 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        fl90::prepareSeer8Wide(t.n);
+#else
+    constexpr bool seer8WideJob = false;
+#endif
     bytes16::MODEL = bytes16::OWN && !seer16Job;    // (the selector's averages are written beside f16 queries alone)
 #if LF_FL_SEER_MEAN64
-    const bool seerMeanJob = seer16Job || seer8MeanJob;
+    const bool seerMeanJob = seer16Job || seer8MeanJob || seer8WideJob;
     // A served job can unwind out of recyclePass. Capture has ended by
     // then, but the executable and the per-group metadata still belong here.
     struct SeerGuard {
@@ -1608,7 +1630,7 @@ static int foldMain(int argc, char** argv) {
       for (const auto& c : chains) if (!c.second.full) seer::FL16_CHAIN_FLOOR_MASK |= c.second.mask;
     }
 #endif
-    const bool seerJob = seer8Job || seer16Job;
+    const bool seerJob = seer8Job || seer16Job || seer8WideJob;
 #endif
 #endif
     for (int pass = 0; pass <= lastPass; ++pass) {

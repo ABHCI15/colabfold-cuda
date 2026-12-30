@@ -24,7 +24,19 @@
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
 #endif
-#define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0)
+#ifndef LF_FL8_SEER_WIDE
+#define LF_FL8_SEER_WIDE 0
+#endif
+#ifndef LF_FL8_SEER_WIDE_MODELS
+#define LF_FL8_SEER_WIDE_MODELS 3   // 1: protenix2, 2: opendde, 4: mol1
+#endif
+#ifndef LF_FL8_SEER_WIDE_MIN_N
+#define LF_FL8_SEER_WIDE_MIN_N 900
+#endif
+#ifndef LF_FL8_SEER_WIDE_K
+#define LF_FL8_SEER_WIDE_K 6
+#endif
+#define LF_FL_SEER_MEAN64 (LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL8_SEER_WIDE != 0))
 
 #if LF_FL_SP_SEER != 0
 #include <cuda.h>
@@ -225,6 +237,11 @@ inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
+#if LF_FL8_SEER_WIDE != 0
+void launchWide8MeanSelectorTU(const uint8_t* qg, const uint8_t* kvPack, const half* bias, int n,
+                               int stride, int heads, int topK, uint64_t chainFloor,
+                               float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 
 inline void ckCuda(cudaError_t e) {
@@ -283,6 +300,31 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL8_SEER_WIDE != 0
+struct MetaBuf8Wide {
+  float*    bMax    = nullptr; // [MAX_H][MAX_TILES16][MAX_TILES16] FP32 (256 KiB at H=16)
+  uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][maxH][MAX_TILES16] u64
+  int       maxRg4  = 0;
+  int       maxH    = 0;
+};
+inline MetaBuf8Wide& metaDev8Wide() {
+  static LF_TLS MetaBuf8Wide m{};
+  return m;
+}
+inline bool launchWide8MeanSelector(const uint8_t* qg, const uint8_t* kvPack, const half* bias,
+                                    int n, int stride, int heads, cudaStream_t stream,
+                                    int minN = LF_FL8_SEER_WIDE_MIN_N, int topK = LF_FL8_SEER_WIDE_K) {
+  auto& m = metaDev8Wide();
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (!m.spBuf64 || !m.bMax || !qg || !kvPack || !bias || heads <= 4 || heads > m.maxH ||
+      tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > m.maxRg4 || rg4 > MAX_RG4_16 ||
+      n < minN || n > MAX_N16 || stride < n) return false;
+  launchWide8MeanSelectorTU(qg, kvPack, bias, n, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
+                            m.bMax, m.spBuf64, stream);
+  return true;
+}
+#endif
 #endif
 #endif
 

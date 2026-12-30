@@ -74,7 +74,30 @@ inline bool prepareSeer16(int n) {
 inline void releaseSeer16() {
   auto& m = seer::metaDev16();
   if (m.qMean) { CK(lfFree(m.qMean)); ++MEM_GEN; m = {}; }
+#if LF_FL8_SEER_WIDE != 0
+  auto& mw = seer::metaDev8Wide();
+  if (mw.bMax) { CK(lfFree(mw.bMax)); ++MEM_GEN; mw = {}; }
+#endif
 }
+#if LF_FL8_SEER_WIDE != 0
+inline bool prepareSeer8Wide(int n) {
+  auto& m = seer::metaDev8Wide();
+  if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
+  const int maxRg4 = (n + 3) / 4;
+  constexpr int maxH = seer::MAX_H;
+  constexpr size_t scores = (size_t)maxH * seer::MAX_TILES16 * seer::MAX_TILES16;
+  const size_t spBytes = 16u * sizeof(uint32_t) + (size_t)maxRg4 * maxH * seer::MAX_TILES16 * sizeof(uint64_t);
+  const size_t bytes = scores * sizeof(float) + spBytes;
+  if (!roomFor(bytes)) return false;
+  float* b = nullptr;
+  ++MEM_GEN;
+  const auto err = lfMalloc(&b, bytes);
+  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  CK(err);
+  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4, maxH};
+  return true;
+}
+#endif
 #endif
 #endif
 #if !defined(LF_FLASH90_TU)
@@ -3028,6 +3051,19 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
         p.items = ((qt1 + 3) / 4) * rg4 * heads;
 #if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE != 0
+        if (seer::metaDev8Wide().bMax != nullptr) {
+          p.spBuf = nullptr;
+          p.spPrebuilt = false;
+          if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+              r == (size_t)n && heads > 4 && heads <= seer::MAX_H &&
+              seer::launchWide8MeanSelector(reinterpret_cast<const uint8_t*>(qkvg), GATE_OUT.kvPack,
+                                            bias, n, stride, heads, STREAM)) {
+            p.spBuf = seer::metaDev8Wide().spBuf64;
+            p.spPrebuilt = true;
+          }
+        } else
+#endif
         // (GENIE: the wide gated models take the same block-sparse selector and consumer as #886;
         //  keep this path active when LF_FL_SP_SEER=1 too since p.spPrebuilt stays false and #886 writes buf[0]=1)
         p.spBuf = (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&

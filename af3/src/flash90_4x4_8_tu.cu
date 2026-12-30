@@ -536,6 +536,121 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
   else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
 }
+#if LF_FL8_SEER_WIDE != 0
+// Wide gated 8-bit 64-tile SeerAttention selector (Mol-1 H=10/14, OpenDDE H=12; D=32, kvPack):
+// reads E4M3 Q from qg [n][n][2*W] and E4M3 SW32 K from contiguous 8 KiB kvPack [rg4][KT][H][16384],
+// computes per-(rg4, head) tile means in 8 KiB SMEM (0 qMean/kMean HBM), selects top-K + row-diagonal
+// + !hasFullTile(c) chain floor with dense NaN/Inf fallback. Reuses existing streamRows8_4x4K<..., GATED=true, SPARSE=true>.
+__global__ void __launch_bounds__(256, 4) seerGated8MeanMaskK(
+    const uint8_t* __restrict__ qg,
+    const uint8_t* __restrict__ kvPack,
+    int n, int tiles, int heads, int topK, uint32_t spDiag, uint64_t chainFloor,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g = blockIdx.x, h = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = g * 4, rEnd = min(n, r0 + 4);
+  const size_t W = (size_t)heads * 32u;
+  const size_t jStrideQ = 2u * W, rowStrideQ = (size_t)n * jStrideQ;
+  __shared__ half sQ[MAX_TILES16][32];
+  __shared__ half sK[MAX_TILES16][32];
+  bool badInput = false;
+  for (int t = warp; t < tiles; t += 8) {
+    const int jStart = t * 64, tLen = min(64, n - jStart);
+    const uint8_t* kBase = kvPack + (((size_t)g * (size_t)tiles + (size_t)t) * (size_t)heads + (size_t)h) * 16384u;
+    float sq = 0.f, sk = 0.f;
+    int cnt = 0;
+    for (int r = r0; r < rEnd; ++r) {
+      const size_t rOffQ = (size_t)r * rowStrideQ;
+      const uint8_t* kRow = kBase + (size_t)(r - r0) * 2048u;
+#pragma unroll 4
+      for (int jl = 0; jl < tLen; ++jl) {
+        const uint8_t qb = qg[rOffQ + (size_t)(jStart + jl) * jStrideQ + (size_t)h * 32u + (size_t)lane];
+        const uint8_t kb = kRow[(size_t)jl * 32u + (size_t)(lane ^ (((jl >> 2) & 1) << 4))];
+        if (((qb & 0x7fu) == 0x7fu) || ((kb & 0x7fu) == 0x7fu)) { badInput = true; }
+        sq += e4m3ToF(qb); sk += e4m3ToF(kb); ++cnt;
+      }
+    }
+    const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+    sQ[t][lane] = __float2half_rn(sq * (inv * QK_LOGIT_CORR));
+    sK[t][lane] = __float2half_rn(sk * inv);
+  }
+  const bool denseGroup = __syncthreads_or(badInput) != 0;
+  uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
+  const size_t maskBase = (size_t)(g * heads + h) * (size_t)MAX_TILES16;
+  const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+  const int kWant = min(max(topK, 3), tiles);
+  auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
+    if (kt >= tiles) return -1e30f;
+    const half* qP = &sQ[qt][0];
+    const half* kP = &sK[kt][0];
+    float dot = 0.f;
+#pragma unroll
+    for (int d = 0; d < 32; ++d) {
+      dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
+    }
+    const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
+    return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
+  };
+  for (int qt = warp; qt < tiles; qt += 8) {
+    uint64_t m = 0ull;
+    if (denseGroup || kWant >= tiles) {
+      m = fullM;
+    } else {
+      float rem0 = scoreTile(qt, lane);
+      float rem1 = scoreTile(qt, lane + 32);
+      for (int sel = 0; sel < kWant; ++sel) {
+        float bestV = (rem1 > rem0) ? rem1 : rem0;
+        int bestI = (rem1 > rem0) ? (lane + 32) : lane;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+          const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+          if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+        }
+        if (bestV >= 1e29f) { m = fullM; break; }
+        if (bestV <= -1e29f) break;
+        m |= (1ull << bestI);
+        if (lane == bestI) rem0 = -1e30f;
+        if (lane + 32 == bestI) rem1 = -1e30f;
+      }
+      if (spDiag & 1u) {
+        m |= (1ull << qt);
+        if (spDiag & 4u) {
+          if (qt > 0) m |= (1ull << (qt - 1));
+          if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+        }
+      }
+      m = (m | chainFloor) & fullM;
+      if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+    }
+    if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+  }
+  if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+    spBuf[0] = 3u;
+    spBuf[1] = spDiag;
+    spBuf[2] = (uint32_t)tiles;
+    spBuf[3] = (uint32_t)heads;
+#pragma unroll
+    for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
+  }
+#else
+  (void)qg; (void)kvPack; (void)n; (void)tiles; (void)heads; (void)topK;
+  (void)spDiag; (void)chainFloor; (void)bMax; (void)spBuf;
+#endif
+}
+void launchWide8MeanSelectorTU(const uint8_t* qg, const uint8_t* kvPack, const half* bias, int n,
+                               int stride, int heads, int topK, uint64_t chainFloor,
+                               float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (n + 3) / 4;
+  if (heads <= 4 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  seerGated8MeanMaskK<<<dim3(rg4, heads), 256, 0, stream>>>(
+      qg, kvPack, n, tiles, heads, topK, 2u, chainFloor, bMax, spBuf);
+}
+#endif
 #endif
 void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
                       half* qMean, uint16_t* kBox, float* rowLse, float* bMax, uint8_t* tileBad,
@@ -1314,7 +1429,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return true;
     }
   };
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if LF_FL_SP_SEER != 0 && (LF_FL8_SP_SEER_4K != 0 || LF_FL8_SEER_WIDE != 0)
   using SpMaskT = uint64_t;
 #else
   using SpMaskT = uint32_t;
@@ -1326,7 +1441,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const int qt0 = q0 >> 6;
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
     SpMaskT m = 0;
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if LF_FL_SP_SEER != 0 && (LF_FL8_SP_SEER_4K != 0 || LF_FL8_SEER_WIDE != 0)
     if (buf[0] == 3u) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
@@ -1378,7 +1493,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
       }
     }
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if LF_FL_SP_SEER != 0 && (LF_FL8_SP_SEER_4K != 0 || LF_FL8_SEER_WIDE != 0)
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
     m &= fullM;
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
@@ -2529,7 +2644,11 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
 #if !LF_FL8_3W
   if (bal.kvFirst == 3) { fprintf(stderr, "flash90_4x4: bal.kvFirst==3 requires LF_FL8_3W=1\n"); exit(1); }
 #endif
+#if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE != 0
+  const bool doSplit8 = !(p.gate8 && p.spPrebuilt) && ((flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132));
+#else
   const bool doSplit8 = (flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132);
+#endif
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   static const int fl8_1f = 1;
   static const int fl8Qwg = -1;
