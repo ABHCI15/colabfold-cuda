@@ -5,8 +5,9 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 
+// (Mol-1 and OpenDDE at --no-fp8 --approx=2: 150 FoldBench complexes, six seeds each, no loss)
 #ifndef LF_GOUT16_GLU_WIDE
-#define LF_GOUT16_GLU_WIDE 0
+#define LF_GOUT16_GLU_WIDE 1
 #endif
 
 namespace glu90 {
