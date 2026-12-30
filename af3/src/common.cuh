@@ -2185,7 +2185,7 @@ inline bool shortPair(size_t pairs, int C) {
   if (SHORT_PAIR_TIMES > 0) {
     size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
-      own = shortPairRoomHere();
+      own = std::max<size_t>(1, shortPairRoomHere());  // Zero marks a job that has not asked yet.
       if (SHORT_PAIR_KEEP) {           // (the narrower rule: the inputs not on the card yet, charged as the room is measured)
         const size_t pending = M.pendingInputBytes();
         own = own > pending ? own - pending : 1;
