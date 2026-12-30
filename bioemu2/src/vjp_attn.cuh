@@ -367,7 +367,9 @@ tokAttnFwdK(BatchedAttnArgs a) {
       float tm = l;
 #pragma unroll
       for (int o = 16; o; o >>= 1) tm = fmaxNan(tm, __shfl_xor_sync(0xffffffffu, tm, o));
-      const float mxi = sMx[qi];
+      // Only lane 0 reads and updates this shared cell. Exchange its value
+      // through registers so the later store needs no warp memory barrier.
+      const float mxi = __shfl_sync(0xffffffffu, lane == 0 ? sMx[qi] : 0.f, 0);
       const float newMx = fmaxNan(mxi, tm);
       if (isnan(newMx) || newMx > -INFINITY) {
         const float corr = isnan(newMx) ? NAN : ((mxi == -INFINITY) ? 0.f : expf(mxi - newMx));

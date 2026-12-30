@@ -160,6 +160,7 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       if (exact) freeDenoiser(de);
     });
     const Denoiser& dv = exact ? de : d;
+#if !LF_BE2_VJP_OPT
     float *xd = nullptr, *cd = nullptr;
     auto freeXd = onExit([&] {
       const bool unwinding = std::uncaught_exceptions() > 0;
@@ -176,14 +177,19 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     xd = dalloc(per);
     cd = companions ? dalloc(per) : nullptr;
     std::vector<float> hxf(per), hcf(companions ? per : 0);
-#if LF_BE2_VJP_OPT
+#else
     const int optMaxMb = std::max(1, std::min(n, 8));
-    size_t optFreeMem = 0, optTotalMem = 0;
-    const bool optMemOk = (cudaMemGetInfo(&optFreeMem, &optTotalMem) == cudaSuccess);
-    if (!optMemOk) (void)cudaGetLastError();
     const double optEstPer = 16.0 * (double)N * (LF_BE2_VJP_FACTOR ? 9000.0 : 14000.0) * 4.0;
     const double optBufPer = (companions ? 2.0 : 1.0) * (double)per * 4.0;
-    int optMb = optMemOk ? be2vjp::chooseMicrobatch(optMaxMb, optFreeMem, optTotalMem, be2vjp::ARENA.held(), optEstPer, optBufPer) : 1;
+    auto fitBatch = [&](int limit, double bufferPer) {
+      if (limit <= 1) return 1;
+      size_t avail = 0, total = 0;
+      // Memory queries may also report an earlier asynchronous failure.
+      CK(cudaPeekAtLastError());
+      CK(cudaMemGetInfo(&avail, &total));
+      return be2vjp::chooseMicrobatch(limit, avail, total, be2vjp::ARENA.held(), optEstPer, bufferPer);
+    };
+    int optMb = fitBatch(optMaxMb, optBufPer);
     float *xbBatch = nullptr, *cbBatch = nullptr;
     auto freeBatchH = onExit([&] {
       const bool unwinding = std::uncaught_exceptions() > 0;
@@ -197,18 +203,22 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       }
       if (!unwinding) CK(err);
     });
-    auto tryAllocBatch = [&](int m) -> bool {
-      xbBatch = nullptr; cbBatch = nullptr;
-      if (cudaMalloc(&xbBatch, (size_t)m * per * 4) != cudaSuccess) {
-        (void)cudaGetLastError(); xbBatch = nullptr; return false;
+    auto tryAllocBatch = [&](float*& buf) -> bool {
+      float* p = nullptr;
+      const cudaError_t err = cudaMalloc(&p, (size_t)optMb * per * sizeof(float));
+      if (err == cudaErrorMemoryAllocation) {
+        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+        return false;
       }
-      if (companions && cudaMalloc(&cbBatch, (size_t)m * per * 4) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFree(xbBatch); xbBatch = nullptr; cbBatch = nullptr; return false;
-      }
+      CK(err);
+      buf = p;
       return true;
     };
-    if (optMb > 1 && !tryAllocBatch(optMb)) optMb = 1;
+    if (optMb > 1 && (!tryAllocBatch(xbBatch) || (companions && !tryAllocBatch(cbBatch)))) {
+      if (xbBatch) CK(cudaFree(xbBatch));
+      xbBatch = nullptr;
+      optMb = 1;
+    }
     if (!xbBatch) {
       xbBatch = dalloc((size_t)optMb * per);
       cbBatch = companions ? dalloc((size_t)optMb * per) : nullptr;
@@ -222,12 +232,7 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       const std::vector<double> ones(specs.size(), 1.0);
 #if LF_BE2_VJP_OPT
       be2vjp::ARENA.onRelease = be2vjp::RESET_PLANS_HOOK;
-      size_t stepFreeMem = 0, stepTotalMem = 0;
-      const bool stepMemOk = (cudaMemGetInfo(&stepFreeMem, &stepTotalMem) == cudaSuccess);
-      if (!stepMemOk) (void)cudaGetLastError();
-      const int mb = stepMemOk
-          ? be2vjp::chooseMicrobatch(optMb, stepFreeMem, stepTotalMem, be2vjp::ARENA.held(), optEstPer, 0.0)
-          : 1;
+      const int mb = fitBatch(optMb, 0.0);
       float* xb = xbBatch;
       float* cb = c ? cbBatch : nullptr;
       for (size_t p0 = 0; p0 < xs.size(); p0 += (size_t)mb) {
