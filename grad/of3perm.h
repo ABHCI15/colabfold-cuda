@@ -525,6 +525,24 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     if (report) *report = "";
     return;
   }
+  if (D < 0) throw std::invalid_argument("of3::permuteTruth: negative dense slot count");
+  if (P.asym.size() < (size_t)P.n || P.ligand.size() < (size_t)P.n || P.centre.size() < (size_t)P.n) {
+    throw std::invalid_argument("of3::permuteTruth: PermInput per-token vector shorter than P.n");
+  }
+  for (int t : keep) {
+    if (t < 0 || t >= P.n) throw std::out_of_range("of3::permuteTruth: keep token index out of range");
+  }
+  if (D > 0) {
+    if ((size_t)P.n > SIZE_MAX / (size_t)D || (size_t)m > SIZE_MAX / (size_t)D) {
+      throw std::invalid_argument("of3::permuteTruth: slot count overflows size_t");
+    }
+    const size_t totalSlots = (size_t)P.n * (size_t)D;
+    const size_t cropSlots = (size_t)m * (size_t)D;
+    if (P.name.size() < totalSlots || P.gm.size() < totalSlots ||
+        P.xt.size() / 3 < totalSlots || xp.size() / 3 < cropSlots) {
+      throw std::invalid_argument("of3::permuteTruth: atom buffer shorter than required slot count");
+    }
+  }
 
   int numKinds = 0;
   std::vector<detail::CopySlice> slices;
