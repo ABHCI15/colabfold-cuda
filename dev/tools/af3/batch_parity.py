@@ -312,10 +312,15 @@ def main():
                     report.append("MISS template_aatype: missing native template.*.aatype")
                     fails.append("template_aatype: missing native template.*.aatype")
             else:
-                if len(rows) < slots:
-                    rows += [np.zeros(T)] * (slots - len(rows))
-                ours = np.stack(rows) if rows else np.zeros((0, T))
-                cmp("template_aatype", ours, j_tmpl)
+                if "template.templates" in N and len(rows) > slots:
+                    msg = f"template_aatype: expanded {len(rows)} rows exceed template.templates={slots}"
+                    report.append(f"DIFF {msg}")
+                    fails.append(msg)
+                else:
+                    if len(rows) < slots:
+                        rows += [np.zeros(T)] * (slots - len(rows))
+                    ours = np.stack(rows) if rows else np.zeros((0, T))
+                    cmp("template_aatype", ours, j_tmpl)
     for r in report:
         print(r)
     print(f"{len(fails)} fields differ" if fails else "every compared field identical")

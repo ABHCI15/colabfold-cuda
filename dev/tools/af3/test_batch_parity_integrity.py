@@ -130,6 +130,10 @@ class BatchIntegrityTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.expect_difference("--ref-pos-tol", "--ref-pos-tol")
 
+    def test_template_slot_undercount_cannot_pass(self):
+        self.meta.update({"template.templates": 1, "template.passes": 1, "template.0.repeat": 4})
+        self.expect_difference("template.templates")
+
 
 if __name__ == "__main__":
     unittest.main()
