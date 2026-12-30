@@ -39,9 +39,9 @@ done
 [ -n "$out" ] && { : > "$out"; chmod +x "$out"; }
 EOF
 chmod +x "$SB1/bin/g++"
-# The last quoted include can end at EOF. Its header is outside the featuriser glob.
-printf '#include "../tail.h"' > "$SB1/cpp/featurise/featurise.cpp"
-touch "$SB1/cpp/tail.h"
+# Neither header is in the featuriser glob. The compiler skips the UTF-8 BOM.
+printf '\357\273\277#include "../first.h"\r\n#include "../tail.h"' > "$SB1/cpp/featurise/featurise.cpp"
+touch "$SB1/cpp/first.h" "$SB1/cpp/tail.h"
 err1="$SB1/stderr.txt"
 PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise 2>"$err1"
 if grep -q "nvcc" "$err1"; then
@@ -54,6 +54,11 @@ before="$(cat "$stamp")"
 echo '// edited' > "$SB1/cpp/tail.h"
 PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
 [ "$(cat "$stamp")" != "$before" ] || { echo "FAIL: missed final include without a newline" >&2; exit 1; }
+
+before="$(cat "$stamp")"
+echo '// edited' > "$SB1/cpp/first.h"
+PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise
+[ "$(cat "$stamp")" != "$before" ] || { echo "FAIL: missed first include after a UTF-8 BOM" >&2; exit 1; }
 
 # A valid featuriser stamp can outlive either probe.
 for probe in assign-probe superpose-probe; do

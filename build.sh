@@ -215,7 +215,7 @@ includes() {
     [ ${#batch[@]} -gt 0 ] || continue
     while IFS= read -r inc || [ -n "$inc" ]; do
       p="$base/$inc"; [ -f "$p" ] && todo+=("$p")
-    done < <(sed -n 's/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "${batch[@]}")
+    done < <(sed -n 's/^\xef\xbb\xbf//; s/^[[:space:]]*#[[:space:]]*include[[:space:]]*"\([^"]*\)".*/\1/p' "${batch[@]}")
   done
   printf '%s\n' "${!seen[@]}" | sort
 }
