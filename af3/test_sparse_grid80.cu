@@ -8,6 +8,7 @@
 #include "src/sparsegrid80.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -83,6 +84,7 @@ float biasShift(int head, int query) {
   constexpr int period = 2 * sg::QB;
   return (head * period + query % period) / 128.f;
 }
+int biasBoost(int query, int key) { return (key % 11 >= 6) == (query % 2 == 0); }
 
 void run(int n, int rows, bool keepTail, int repeats) {
   const int blocks = (n + sg::BK - 1) / sg::BK, terminal = blocks - 1;
@@ -91,9 +93,9 @@ void run(int n, int rows, bool keepTail, int repeats) {
   require(blocks > sg::NK_KEEP && blocks <= sg::MAX_NK_BLK, "invalid narrow key-block count");
   std::fprintf(stderr, "grid80 n=%d rows=%d %s\n", n, rows, keepTail ? "keep-tail" : "omit-tail");
 
-  // Q, K and the gate are zero. Each query has a distinct log2 bias offset
-  // within two consecutive tiles. All chosen keys in that query still have equal weight.
-  // The expected attention is half of the mean V over the real chosen keys.
+  // Q, K and the gate are zero. Each query has a common log2 bias row tag,
+  // and parity doubles the weight for one class of chosen keys.
+  // The expected attention is half of the weighted mean V over real chosen keys.
   // Poisoned padding must be excluded even when the physical tail wins.
   const size_t outSize = static_cast<size_t>(rows) * n * width;
   std::vector<half> qkvg(outSize * 4, __float2half(0.f));
@@ -108,19 +110,23 @@ void run(int n, int rows, bool keepTail, int repeats) {
   const size_t listCount = heads * queries;
   std::vector<half> bias(static_cast<size_t>(heads) * n * stride, __float2half(11.f));
   std::vector<int> indices(listCount * sg::NK_KEEP);
-  std::vector<double> means(listCount);
+  std::vector<std::array<double, 2>> means(listCount);
   for (int h = 0; h < heads; ++h) {
     for (int q = 0; q < queries; ++q) {
       const int start = (q * 11 + h * 7) % terminal;
       const size_t list = h * queries + q;
-      int count = 0, sum = 0, live = 0;
+      int count = 0;
+      std::array<int, 2> sum{}, live{};
       for (int b = 0; b < blocks; ++b) {
         const bool keep = b == terminal ? keepTail : (b + terminal - start) % terminal < sg::NK_KEEP - keepTail;
         if (!keep) continue;
         indices[list * sg::NK_KEEP + count++] = b;
         for (int k = b * sg::BK; k < std::min(n, (b + 1) * sg::BK); ++k) {
-          sum += keyValue(k, terminal);
-          ++live;
+          for (int parity = 0; parity < 2; ++parity) {
+            const int weight = 1 + biasBoost(parity, k);
+            sum[parity] += weight * keyValue(k, terminal);
+            live[parity] += weight;
+          }
         }
       }
       require(count == sg::NK_KEEP, "fixture produced the wrong selection budget");
@@ -128,13 +134,14 @@ void run(int n, int rows, bool keepTail, int repeats) {
         half* biasRow = bias.data() + (static_cast<size_t>(h) * n + i) * stride;
         const float shift = biasShift(h, i);
         std::fill_n(biasRow, n, __float2half(shift - 12.f));
-        const half chosen = __float2half(shift);
         for (int index = 0; index < count; ++index) {
           const int first = indices[list * sg::NK_KEEP + index] * sg::BK;
-          std::fill(biasRow + first, biasRow + std::min(n, first + sg::BK), chosen);
+          for (int k = first; k < std::min(n, first + sg::BK); ++k)
+            biasRow[k] = __float2half(shift + biasBoost(i, k));
         }
       }
-      means[list] = static_cast<double>(sum) / live;
+      for (int parity = 0; parity < 2; ++parity)
+        means[list][parity] = static_cast<double>(sum[parity]) / live[parity];
     }
   }
 
@@ -172,7 +179,8 @@ void run(int n, int rows, bool keepTail, int repeats) {
           const half* destination = packed.data() + ((static_cast<size_t>(g) * heads + h) * n + q) * sg::K_KEEP;
           for (int k = 0; k < sg::K_KEEP; ++k) {
             const int key = ids[k / sg::BK] * sg::BK + k % sg::BK;
-            require(__half2float(destination[k]) == (key < n ? biasShift(h, q) : -65504.f), "wrong gathered bias");
+            const float expected = key < n ? biasShift(h, q) + biasBoost(q, key) : -65504.f;
+            require(__half2float(destination[k]) == expected, "wrong gathered bias");
           }
         }
       }
@@ -195,7 +203,7 @@ void run(int n, int rows, bool keepTail, int repeats) {
     for (int q = 0; q < n; ++q) {
       for (int h = 0; h < heads; ++h) {
         for (int d = 0; d < dims; ++d) {
-          const double ref = (dataOffset(r, h, d) + means[h * queries + q / sg::QB]) / 128.;
+          const double ref = (dataOffset(r, h, d) + means[h * queries + q / sg::QB][q % 2]) / 128.;
           const float value = __half2float(first[(static_cast<size_t>(r) * n + q) * width + h * dims + d]);
           require(std::isfinite(value), "nonfinite or unwritten output");
           const double delta = value - ref;
