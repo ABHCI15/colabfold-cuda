@@ -244,7 +244,7 @@ template <int C> struct LayRSH {
   static constexpr int NSLOT = 2, SLOT = 128 * C * 2;
   static constexpr int STAGE_O = NSLOT * SLOT, BAR_O = STAGE_O + NCWG * 2 * STG_BUF, SMEM = BAR_O + 128;
 };
-static_assert(LayRSH<384>::SMEM <= 232448, "ginw90F16RS128K smem");
+static_assert(LayRSH<384>::SMEM <= 232448 && LayRSH<320>::SMEM <= 232448, "ginw90F16RS128K smem");
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
 template <int OFF, int SD>
@@ -635,11 +635,17 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const uint32_t sw = (uint32_t)(srow & 7);
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
-      const bool gate = (p.qb != nullptr) && (colB >= 3 * C);
-      const float m = (colB >= 2 * C && colB < 3 * C) ? p.vs : 1.f;
+      const bool gateB = (p.qb != nullptr) && (colB >= 3 * C);
+      const float mB = (colB >= 2 * C && colB < 3 * C) ? p.vs : 1.f;
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int col0 = colB + 64 * h;
+        bool gate = gateB;
+        float m = mB;
+        if constexpr ((C & 127) != 0) {
+          gate = (p.qb != nullptr) && (col0 >= 3 * C);
+          m = (col0 >= 2 * C && col0 < 3 * C) ? p.vs : 1.f;
+        }
         const int gateOff = col0 - 3 * C;
         uint8_t* sbuf = sStage + (cw * 2 + h) * STG_BUF;
         const uint32_t sb_u = smem_u32(sbuf);
@@ -777,6 +783,19 @@ static void launchRS128One(int sms, const Params& p, cudaStream_t stream) {
 }
 
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
+#if LF_GINW16_RS320
+  if (C == 320 && !hacc) {
+    static const bool clOk320 = [] {
+      int dev = 0, cl = 0;
+      cudaGetDevice(&dev);
+      cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
+      return cl != 0;
+    }();
+    if (clOk320 && p.tiles >= 2) { launchRS128One<320, false, true>(sms, p, stream); }
+    else                         { launchRS128One<320, false, false>(sms, p, stream); }
+    return;
+  }
+#endif
   (void)C;
   if (hacc) {
     launchRS128One<384, true, false>(sms, p, stream);
