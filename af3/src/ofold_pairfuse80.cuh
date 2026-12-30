@@ -39,6 +39,20 @@
 #ifndef LF_OFOLD_PAIRFUSE80_I8
 #define LF_OFOLD_PAIRFUSE80_I8 0
 #endif
+#ifndef LF_OFOLD_PAIRFUSE80_MX8
+#define LF_OFOLD_PAIRFUSE80_MX8 0
+#endif
+#if LF_OFOLD_PAIRFUSE80_MX8 < 0 || LF_OFOLD_PAIRFUSE80_MX8 > 1
+#error "LF_OFOLD_PAIRFUSE80_MX8 must be 0 or 1"
+#endif
+#if LF_OFOLD_PAIRFUSE80_MX8 && LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#define PF80_HAS_MX8 1
+#else
+#define PF80_HAS_MX8 0
+#endif
+#if LF_OFOLD_PAIRFUSE80_MX8 && !PF80_HAS_MX8
+#warning "LF_OFOLD_PAIRFUSE80_MX8=1 requires LF_OFOLD_PAIRFUSE80_V3=1, LF_OFOLD_FLASH80_V2=1, LF_OFOLD_DENSE_MX8=1, LF_OFOLD_DENSE_MX8_TRI=1, LF_OFOLD_LIN80=1, and CUDA >= 12.8; MX8 pair path disabled"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -1823,7 +1837,83 @@ __device__ __forceinline__ void pf80_mmaF16(float (&c)[4], const uint32_t (&)[4]
 // Eliminates the 1 GB [T^2, 512] half output_projection write AND read completely.
 // SMEM = 48.0 KB exact (32 KB sA + 16 KB union(sB[2], sOutH2[64])) -> 2 CTAs/SM (16 warps/SM) on sm_80 & sm_86,
 // 128 KB CTA z working set stays 100% L2-resident on A100 (40 MB) & A30 (24 MB) with 4x better W reuse!
-template <bool OUT_I8, bool FUSE_BIAS_H4>
+#if PF80_HAS_MX8
+// Bit-exact match to packHalfx8 + dmx8::quantRowHalfVec8ToMx8K (C=512, nKb=16, 128x4 ue8m0).
+// Note: alt +/-2^64 reduction semantics match lnBf16ToHalf512K.
+__device__ __forceinline__ void pf80_zeroSc512Mx8(uint8_t* __restrict__ dstSc, int row, int lane) {
+  for (int kb = lane; kb < 16; kb += 32) dstSc[dmx8::sfOff128x4(row, kb, 16)] = 0u;
+}
+__device__ __forceinline__ void pf80_quantReg512ToMx8(const float (&v)[16], uint8_t* __restrict__ dstQ,
+                                                      uint8_t* __restrict__ dstSc, int row, int lane) {
+  const int g = lane >> 2;
+  const int sub = lane & 3;
+  uint2* __restrict__ qRow = reinterpret_cast<uint2*>(dstQ + (size_t)row * 512u);
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int kb = k * 8 + g;
+    const float* ys = v + k * 8;
+    const float2 h0 = __half22float2(__float22half2_rn(make_float2(ys[0], ys[1])));
+    const float2 h1 = __half22float2(__float22half2_rn(make_float2(ys[2], ys[3])));
+    const float2 h2 = __half22float2(__float22half2_rn(make_float2(ys[4], ys[5])));
+    const float2 h3 = __half22float2(__float22half2_rn(make_float2(ys[6], ys[7])));
+    float m = fmaxf(fmaxf(fmaxf(fabsf(h0.x), fabsf(h0.y)), fmaxf(fabsf(h1.x), fabsf(h1.y))),
+                    fmaxf(fmaxf(fabsf(h2.x), fabsf(h2.y)), fmaxf(fabsf(h3.x), fabsf(h3.y))));
+    if (!isfinite(h0.x + h0.y + h1.x + h1.y + h2.x + h2.y + h3.x + h3.y)) m = __int_as_float(0x7f800000);
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    const uint32_t code = dmx8::ue8m0Of(m);
+    const float inv = dmx8::ue8m0Inv(code);
+    uint2 qo;
+    if (code >= 1u && code <= 253u) {
+      __nv_fp8x2_e4m3 p0(make_float2(h0.x * inv, h0.y * inv));
+      __nv_fp8x2_e4m3 p1(make_float2(h1.x * inv, h1.y * inv));
+      __nv_fp8x2_e4m3 p2(make_float2(h2.x * inv, h2.y * inv));
+      __nv_fp8x2_e4m3 p3(make_float2(h3.x * inv, h3.y * inv));
+      qo.x = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
+      qo.y = (uint32_t)(*reinterpret_cast<uint16_t*>(&p2)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p3)) << 16);
+    } else {
+      qo.x = qo.y = (code == 0xFFu) ? 0x7f7f7f7fu : 0u;
+    }
+    qRow[k * 32 + lane] = qo;
+    if (sub == 0) dstSc[dmx8::sfOff128x4(row, kb, 16)] = (uint8_t)code;
+  }
+}
+// Same BF16->FP32 LN accumulation order (including alt +/-2^64 semantics) as lnBf16ToHalf512K.
+__global__ void __launch_bounds__(128)
+lnBf16ToMx8_512V2K(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ qOut, uint8_t* __restrict__ scOut,
+                   size_t rows, size_t padRows, const float* __restrict__ w, const float* __restrict__ b, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (r >= padRows) return;
+  const int lane = (int)(threadIdx.x & 31);
+  if (r >= rows) {
+    pf80_zeroSc512Mx8(scOut, (int)r, lane);
+    return;
+  }
+  const uint4* __restrict__ xr = reinterpret_cast<const uint4*>(x + r * 512u);
+  float v[16];
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    unpackBf16x8(xr[k * 32 + lane], v + k * 8);
+    const float* vs = v + k * 8;
+    s += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+  }
+  const float mu = warpSum32(s) * (1.f / 512.f);
+  float var = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float d = v[i] - mu;
+    v[i] = d;
+    var += d * d;
+  }
+  const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+  float yv[16];
+  applyLnAffine512(yv, v, inv, w, b, lane);
+  pf80_quantReg512ToMx8(yv, qOut, scOut, (int)r, lane);
+}
+#endif
+
+template <bool OUT_I8, bool FUSE_BIAS_H4, bool OUT_MX8 = false>
 __global__ void __launch_bounds__(256, 2)
 triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wOut,
                         __nv_bfloat16* __restrict__ z, const half* __restrict__ g,
@@ -2002,6 +2092,14 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
         dst8[32 + lane] = make_uint2(0u, 0u);
         continue;
       }
+    } else if constexpr (OUT_MX8) {
+#if PF80_HAS_MX8
+      if (r >= padRows) break;
+      if (r >= rows) {
+        pf80_zeroSc512Mx8(reinterpret_cast<uint8_t*>(xNextSc), (int)r, lane);
+        continue;
+      }
+#endif
     } else {
       if (r >= rows) break;
     }
@@ -2029,6 +2127,10 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
 
     if constexpr (OUT_I8) {
       pf80_quantReg512ToI8(v, xNextI8 + r * 512u, xNextSc, r, lane);
+    } else if constexpr (OUT_MX8) {
+#if PF80_HAS_MX8
+      pf80_quantReg512ToMx8(v, reinterpret_cast<uint8_t*>(xNextI8), reinterpret_cast<uint8_t*>(xNextSc), (int)r, lane);
+#endif
     } else {
       uint4* __restrict__ xr = reinterpret_cast<uint4*>(xNextH + r * 512u);
 #pragma unroll
@@ -2052,7 +2154,7 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
 // V3 Mega-Fusion #2: Fused K=128 -> N=512 triAttnStart output_projection (HMMA.16816, BM=128, BK=32, 8 warps)
 // + residual add into z + transpose + triAttnEnd LayerNorm -> (xEndI8/xEndSc OR xEndH) + optional H=4 eaBias!
 // Eliminates the 1 GB updH write + read and updH buffer completely. 48.0 KB SMEM -> 2 CTAs/SM (16 warps/SM).
-template <bool OUT_I8, bool FUSE_BIAS_H4>
+template <bool OUT_I8, bool FUSE_BIAS_H4, bool OUT_MX8 = false>
 __global__ void __launch_bounds__(256, 2)
 triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* __restrict__ wOut,
                                       __nv_bfloat16* __restrict__ z,
@@ -2246,6 +2348,10 @@ triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* _
 
     if constexpr (OUT_I8) {
       pf80_quantReg512ToI8(v, xEndI8 + xEndRow * 512u, xEndSc, xEndRow, lane);
+    } else if constexpr (OUT_MX8) {
+#if PF80_HAS_MX8
+      pf80_quantReg512ToMx8(v, reinterpret_cast<uint8_t*>(xEndI8), reinterpret_cast<uint8_t*>(xEndSc), (int)xEndRow, lane);
+#endif
     } else {
       uint4* __restrict__ xer = reinterpret_cast<uint4*>(xEndH + xEndRow * 512u);
 #pragma unroll
@@ -2264,6 +2370,13 @@ triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* _
           dst8[32 + lane] = make_uint2(0u, 0u);
         }
       }
+    } else if constexpr (OUT_MX8) {
+#if PF80_HAS_MX8
+      const size_t P = (size_t)T * (size_t)T;
+      if (i == T - 1 && j == T - 1 && padP > P) {
+        for (size_t pr = P; pr < padP; ++pr) pf80_zeroSc512Mx8(reinterpret_cast<uint8_t*>(xEndSc), (int)pr, lane);
+      }
+#endif
     }
   }
 #else
@@ -2532,7 +2645,7 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
 // Replaces 16-head scalar H2F2 + FFMA + SHFL (~500 inst/row) in projectPaBiasFromReg512 with 4-warp split-K
 // mma.sync.m16n8k16 (~1 HMMA/warp-row, exact FP32 acc), lifting addBf16FloatDualLn to HBM bandwidth SOL!
 // SMEM = 22.0 KB (16 KB sA + 2 KB sB + 4 KB sRed) -> 6+ CTAs/SM on sm_80 and 4+ CTAs/SM on sm_86.
-template <bool OUT2_I8, bool HAS_OUT2>
+template <bool OUT2_I8, bool HAS_OUT2, bool OUT2_MX8 = false>
 __global__ void __launch_bounds__(128, 4)
 addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ o, size_t rows, size_t padRows,
                          const float* __restrict__ w1, const float* __restrict__ b1,
@@ -2561,6 +2674,10 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
           dst8[lane] = make_uint2(0u, 0u);
           dst8[32 + lane] = make_uint2(0u, 0u);
         }
+      } else if constexpr (OUT2_MX8 && HAS_OUT2) {
+#if PF80_HAS_MX8
+        if (r < padRows) pf80_zeroSc512Mx8(reinterpret_cast<uint8_t*>(out2Sc), (int)r, lane);
+#endif
       }
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
@@ -2605,6 +2722,10 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
       applyLnAffine512(c, v, inv, w2, b2, lane);
       if constexpr (OUT2_I8) {
         pf80_quantReg512ToI8(c, out2I8 + r * 512u, out2Sc, r, lane);
+      } else if constexpr (OUT2_MX8) {
+#if PF80_HAS_MX8
+        pf80_quantReg512ToMx8(c, reinterpret_cast<uint8_t*>(out2I8), reinterpret_cast<uint8_t*>(out2Sc), (int)r, lane);
+#endif
       } else {
         uint4* __restrict__ y2r = reinterpret_cast<uint4*>(out2H + r * 512u);
 #pragma unroll
@@ -2709,6 +2830,11 @@ inline void applyCarveout89() {
 #endif
 #if LF_OFOLD_HALF_MOE_BRIDGE
   setMax((const void*)&triAttnEndOutProjTransposedBridge512K<3>);
+#endif
+#if PF80_HAS_MX8
+  setMax((const void*)&triOutProjGateAddLn512K<false, false, true>);
+  setMax((const void*)&triOutProjGateAddLn512K<false, true, true>);
+  setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, true, true>);
 #endif
   s_done[dev] = 1;
 }
@@ -3326,7 +3452,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
                                   half* nextXOut, const float* nextLnW, const float* nextLnB,
                                   const half* updTransposed = nullptr, int T = 0,
                                   int8_t* nextXI8 = nullptr, float* nextXSc = nullptr, size_t padP = 0,
-                                  const half* oHTransposed = nullptr, const half* oHOutW = nullptr) {
+                                  const half* oHTransposed = nullptr, const half* oHOutW = nullptr, bool nextIsMx8 = false) {
   constexpr int C = 512;
   const size_t maxPageRows = ((updTransposed != nullptr || oHTransposed != nullptr) && P > 262144u)
                                  ? (((size_t)64 << 20) / (size_t)C)
@@ -3501,6 +3627,23 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
       }
     }
 
+#if PF80_HAS_MX8
+    if (nextIsMx8 && nextXI8) {
+      const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
+      uint8_t* nextScPage = reinterpret_cast<uint8_t*>(nextXSc) + dmx8::sfRowOff(r0, C);
+      if (paBiasL && fusePaBias && useTcPaBias && ((((uintptr_t)zp | (uintptr_t)o) & 15u) == 0)) {
+        addBf16FloatDualLnTc512K<false, true, true><<<blocks(padN, 16), 128, 0, STREAM>>>(
+            zp, o, n, padN, paLnW, paLnB, nullptr,
+            nextXI8 + r0 * (size_t)C, reinterpret_cast<float*>(nextScPage), nextLnW, nextLnB, 1e-5f,
+            paBiasW.h, paBiasOut + r0 * (size_t)paH, paH);
+        r0 += n;
+        continue;
+      }
+      lfFailJob("ofold: pairTransitionFused80 nextIsMx8 unsupported paBias config");
+    }
+#else
+    (void)nextIsMx8;
+#endif
 #if LF_OFOLD_PAIRFUSE80_I8
     if (nextXI8) {
       const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
@@ -3610,6 +3753,279 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   fr(hDenseH);
   fr(o);
 }
+
+#if PF80_HAS_MX8
+// Bypass dmx8::gemmPreQuantX's 1.0e9 FLOP heuristic floor for small pair-tail slices (rows >= 256 always holds for T >= 416).
+inline bool gemmPreQuantXPair(const uint8_t* xQ, const uint8_t* xSc, const half* wH, void* Y,
+                              size_t rows, int in, int out, cudaDataType dtOut) {
+  if (EXACT || dmx8::skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return false;
+  if (!wH || !Y || !xQ || !xSc || (((uintptr_t)wH | (uintptr_t)Y) & 15u) != 0) return false;
+  const int n = (int)rows;
+  if (!dmx8::st().ready() || !dmx8::st().ensurePlan(out, n, in, 1, dtOut)) return false;
+  const dmx8::State::WPack* wp = dmx8::st().getWeight(wH, out, in);
+  if (!wp) return false;
+  return dmx8::runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut);
+}
+
+inline bool checkPairGatePlans(size_t P, int C, size_t page) {
+  for (size_t r0 = 0; r0 < P;) {
+    const size_t rem = P - r0;
+    size_t n = std::min(page, rem);
+    if (rem > page && rem - page < 16384u) n = ((rem / 2u) + 127u) & ~size_t(127u);
+    if (n < 256u || !dmx8::st().ensurePlan(C, (int)n, C, 1, CUDA_R_16F)) return false;
+    r0 += n;
+  }
+  return true;
+}
+
+inline bool checkPairRowPlans(int T, int step, int in, int out) {
+  for (int r0 = 0; r0 < T; r0 += step) {
+    const int nr = std::min(step, T - r0);
+    const size_t nRows = (size_t)nr * (size_t)T;
+    if (nRows < 256u || !dmx8::st().ensurePlan(out, (int)nRows, in, 1, CUDA_R_16F)) return false;
+  }
+  return true;
+}
+
+inline bool mhaHalf80AttnOnlyPreQuantMx8(const L& a, const uint8_t* xQ, const uint8_t* xSc,
+                                         int B, int Lq, int Lk, int C, int H,
+                                         ofoldFlash80::AttnP16 ap16, half* oH) {
+  if (EXACT || !ofoldFlash80::readyV2()) return false;
+  const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
+           vw = a("value_projection/weight"), gw = a("gate_projection/weight");
+  if (!qw.h || !kw.h || !vw.h || !gw.h) return false;
+  const int inner = a.dim("query_projection/weight", 0), D = inner / H;
+  if (Lq != Lk || inner != 128 || !ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, inner, inner, inner, inner, inner)) return false;
+  const size_t nqRows = (size_t)B * (size_t)Lq;
+  const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
+  if (!wQKVg) return false;
+  half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+  if (!gemmPreQuantXPair(xQ, xSc, wQKVg, qkvgH, nqRows, C, 4 * inner, CUDA_R_16F)) {
+    fr(qkvgH);
+    return false;
+  }
+  ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
+  ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
+  ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner;
+  ap16.oH = oH; ap16.oF = nullptr;
+  ap16.B = B; ap16.Lq = Lq; ap16.Lk = Lk; ap16.H = H; ap16.D = D; ap16.ldo = inner;
+  const bool ok = ofoldFlash80::tryLaunch16(ap16);
+  fr(qkvgH);
+  return ok;
+}
+
+inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t* xSc,
+                              int T, size_t padP, const float* mask2, bool outgoing,
+                              const float* nextLnW, const float* nextLnB,
+                              const half* nextBiasW = nullptr, half* nextBiasTH = nullptr, int nextBiasTpad = 0) {
+  constexpr int C = 512, Hm = 128;
+  const size_t P = (size_t)T * (size_t)T;
+  const half* wLR4Dmx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                              p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+  const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+  const int Tp = (T + 31) & ~31;
+  const int rowsPerPage = std::min(T, (maxRowsDmx / 128) * 128);
+  const size_t qMat = (size_t)Tp * (size_t)Tp;
+  const size_t sOne = dmx8::sfSize(Tp, Tp);
+  dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/false);
+  dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat, /*allowFail=*/false);
+  dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne, /*allowFail=*/false);
+  dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne, /*allowFail=*/false);
+  if (!aQ || !bQ || !aSc || !bSc) lfFailJob("ofold: triMultFused80Mx8 buffer alloc failed");
+  CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+  CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+  dmx8::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/false);
+  if (!lr4) lfFailJob("ofold: triMultFused80Mx8 lr4 alloc failed");
+  for (int r0 = 0; r0 < T;) {
+    const int nr = std::min(rowsPerPage, T - r0);
+    const size_t rowOff = (size_t)r0 * (size_t)T;
+    const size_t nRows = (size_t)nr * (size_t)T;
+    if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, xSc + dmx8::sfRowOff(rowOff, C),
+                           wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F)) {
+      lfFailJob("ofold: triMultFused80Mx8 LR4 gemmPreQuantXPair failed");
+    }
+    dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
+    r0 += nr;
+  }
+  lr4.reset();
+  dmx8::TmpGuard<__nv_bfloat16> ubMx((size_t)Tp * (size_t)Tp * (size_t)Hm, /*allowFail=*/false);
+  if (!ubMx) lfFailJob("ofold: triMultFused80Mx8 ubMx alloc failed");
+  if (!dmx8::runGemm(Tp, Tp, Tp, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
+    lfFailJob("ofold: triMultFused80Mx8 triBgemmBf16 failed");
+  }
+  aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+  half* ah = tmp<half>(P * (size_t)Hm);
+  dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
+      ubMx.get(), ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
+  ubMx.reset();
+
+  const size_t page = (((size_t)128 << 20) / (size_t)C) & ~size_t(127u);  // multiple of 128 for 128x4 sfOff!
+  half* g = tmp<half>(std::min(P, page) * (size_t)C);
+  const half* wOutH = p("output_projection/weight").h;
+  const bool fuseBias = (nextBiasW != nullptr && nextBiasTH != nullptr);
+  for (size_t r0 = 0; r0 < P;) {
+    const size_t rem = P - r0;
+    size_t n = std::min(page, rem);
+    // Keep both final chunks >= 8192 rows and aligned to 128 for 128x4 sfRowOff.
+    if (rem > page && rem - page < 16384u) n = ((rem / 2u) + 127u) & ~size_t(127u);
+    const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
+    uint8_t* xScPage = xSc + dmx8::sfRowOff(r0, C);
+    if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, p("gate_projection/weight").h, g, n, C, C, CUDA_R_16F)) {
+      lfFailJob("ofold: triMultFused80Mx8 gate gemmPreQuantXPair failed");
+    }
+    if (fuseBias) {
+      triOutProjGateAddLn512K<false, true, true><<<blocks(padN, 128), 256, 0, STREAM>>>(
+          ah + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g, nullptr,
+          reinterpret_cast<int8_t*>(xQ + r0 * (size_t)C), reinterpret_cast<float*>(xScPage),
+          n, padN, nextLnW, nextLnB, 1e-5f, nextBiasW, nextBiasTH, nullptr, r0, T, nextBiasTpad);
+    } else {
+      triOutProjGateAddLn512K<false, false, true><<<blocks(padN, 128), 256, 0, STREAM>>>(
+          ah + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g, nullptr,
+          reinterpret_cast<int8_t*>(xQ + r0 * (size_t)C), reinterpret_cast<float*>(xScPage),
+          n, padN, nextLnW, nextLnB, 1e-5f, nullptr, nullptr, nullptr, 0, T, 0);
+    }
+    r0 += n;
+  }
+  fr(g);
+  fr(ah);
+}
+
+inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
+#if LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2
+  const size_t P = (size_t)T * (size_t)T;
+  if (EXACT || dmx8::skip() || !z || (((uintptr_t)z) & 15u) != 0) return false;
+  if (T < 416 || P > 1600000u || !ready80() || !ofoldFlash80::readyV2() || !dmx8::st().ready()) return false;
+  const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * 512u));
+  if (maxRowsDmx < 128) return false;
+  const int rowsPerPage = std::min(T, (maxRowsDmx / 128) * 128);
+  const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * 512u)));
+  if (rowsAtMax < 128) return false;
+  const int rowsAtMx8 = (rowsAtMax / 128) * 128;
+  const int TpMx = (T + 31) & ~31;
+  const size_t gatePage = (((size_t)128 << 20) / 512u) & ~size_t(127u);
+  if (!dmx8::st().ensurePlan(TpMx, TpMx, TpMx, 128, CUDA_R_16BF)) return false;
+  if (!checkPairRowPlans(T, rowsPerPage, 512, 512)) return false;
+  if (!checkPairRowPlans(T, rowsAtMx8, 512, 512)) return false;
+  if (!checkPairGatePlans(P, 512, gatePage)) return false;
+  const L tmo = p.sub("triangle_multiplication_outgoing");
+  const L tmi = p.sub("triangle_multiplication_incoming");
+  const L sa = p.sub("triangle_attention_starting_node");
+  const L ea = p.sub("triangle_attention_ending_node");
+  const L saAp = sa.sub("attention/projection"), eaAp = ea.sub("attention/projection");
+  const int HmO = tmo.dim("left_projection/weight", 0), HmI = tmi.dim("left_projection/weight", 0);
+  const int H = sa.dim("bias_projection/weight", 0);
+  const int innerSa = saAp.dim("query_projection/weight", 0), innerEa = eaAp.dim("query_projection/weight", 0);
+  if (HmO != 128 || HmI != 128 || H != 4 || innerSa != 128 || innerEa != 128) return false;
+  const half* tmoOut = tmo("output_projection/weight").h, *tmiOut = tmi("output_projection/weight").h;
+  const half* tmoGate = tmo("gate_projection/weight").h, *tmiGate = tmi("gate_projection/weight").h;
+  const half* saBias = sa("bias_projection/weight").h, *eaBias = ea("bias_projection/weight").h;
+  const half* saOut = saAp("output_projection/weight").h, *eaOut = eaAp("output_projection/weight").h;
+  if (!tmoOut || !tmiOut || !tmoGate || !tmiGate || !saBias || !eaBias || !saOut || !eaOut) return false;
+  if ((((uintptr_t)tmoOut | (uintptr_t)tmiOut | (uintptr_t)tmoGate | (uintptr_t)tmiGate |
+        (uintptr_t)saBias | (uintptr_t)eaBias | (uintptr_t)saOut | (uintptr_t)eaOut) & 15u) != 0) return false;
+  const half* wLR4O = lin80::getConcat4Half(tmo("left_projection/weight").h, 128, tmo("left_gate_projection/weight").h, 128,
+                                            tmo("right_projection/weight").h, 128, tmo("right_gate_projection/weight").h, 128, 512);
+  const half* wLR4I = lin80::getConcat4Half(tmi("left_projection/weight").h, 128, tmi("left_gate_projection/weight").h, 128,
+                                            tmi("right_projection/weight").h, 128, tmi("right_gate_projection/weight").h, 128, 512);
+  const half* wQKVgS = lin80::getConcat4Half(saAp("query_projection/weight").h, 128, saAp("key_projection/weight").h, 128,
+                                             saAp("value_projection/weight").h, 128, saAp("gate_projection/weight").h, 128, 512);
+  const half* wQKVgE = lin80::getConcat4Half(eaAp("query_projection/weight").h, 128, eaAp("key_projection/weight").h, 128,
+                                             eaAp("value_projection/weight").h, 128, eaAp("gate_projection/weight").h, 128, 512);
+  if (!wLR4O || !wLR4I || !wQKVgS || !wQKVgE) return false;
+  if ((((uintptr_t)wLR4O | (uintptr_t)wLR4I | (uintptr_t)wQKVgS | (uintptr_t)wQKVgE) & 15u) != 0) return false;
+  if (!dmx8::st().getWeight(wLR4O, 512, 512) || !dmx8::st().getWeight(wLR4I, 512, 512) ||
+      !dmx8::st().getWeight(tmoGate, 512, 512) || !dmx8::st().getWeight(tmiGate, 512, 512) ||
+      !dmx8::st().getWeight(wQKVgS, 512, 512) || !dmx8::st().getWeight(wQKVgE, 512, 512)) return false;
+  if (!ofoldFlash80::canLaunch16(1, T, T, 4, 32, 128, 128, 128, 128, 128)) return false;
+  return true;
+#else
+  (void)p; (void)T; (void)z;
+  return false;
+#endif
+}
+
+inline void pairUpdateCore80Mx8(const L& p, __nv_bfloat16* z, int T, const float* mask2, const float* mask2T,
+                                const int* groups, const float* valid,
+                                uint8_t* xPreQ, uint8_t* xPreSc,
+                                const L* paBiasL, float*& paBiasOut, int paH,
+                                bool wantNextX, uint8_t*& nextXQ, uint8_t*& nextXSc,
+                                const float* nextLnW, const float* nextLnB) {
+  constexpr int C = 512, H = 4;
+  const size_t P = (size_t)T * (size_t)T;
+  const size_t padP = (P + 127u) & ~size_t(127u);
+  const int Tpad = (T + 7) & ~7;
+  const L tmo = p.sub("triangle_multiplication_outgoing");
+  const L tmi = p.sub("triangle_multiplication_incoming");
+  const L sa = p.sub("triangle_attention_starting_node");
+  const L ea = p.sub("triangle_attention_ending_node");
+  const L tr = p.sub("transition");
+
+  uint8_t* xQ = xPreQ ? xPreQ : tmp<uint8_t>(padP * (size_t)C);
+  uint8_t* xSc = xPreSc ? xPreSc : tmp<uint8_t>(dmx8::sfSize((int)P, C));
+  if (!xPreQ) lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xQ, xSc, P, padP, tmo("input_norm/weight"), tmo("input_norm/bias"), 1e-5f);
+
+  triMultFused80Mx8(tmo, z, xQ, xSc, T, padP, mask2, true, tmi("input_norm/weight"), tmi("input_norm/bias"));
+
+  half* saBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+  triMultFused80Mx8(tmi, z, xQ, xSc, T, padP, mask2, false, sa("pair_norm/weight"), sa("pair_norm/bias"),
+                    sa("bias_projection/weight").h, saBiasTH, Tpad);
+
+  const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
+  const int rowsAtMx8 = (rowsAtMax >= 128) ? ((rowsAtMax / 128) * 128) : rowsAtMax;
+  const L saAp = sa.sub("attention/projection"), eaAp = ea.sub("attention/projection");
+  uint8_t* xEndQ = tmp<uint8_t>(padP * (size_t)C);
+  uint8_t* xEndSc = tmp<uint8_t>(dmx8::sfSize((int)P, C));
+  half* eaBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+  {
+    half* oH = tmp<half>((size_t)rowsAtMx8 * (size_t)T * 128u);
+    const half* saOutW = saAp("output_projection/weight").h;
+    const float* eaLnW = ea("pair_norm/weight"), *eaLnB = ea("pair_norm/bias");
+    const half* eaBiasW = ea("bias_projection/weight").h;
+    for (int b0 = 0; b0 < T; b0 += rowsAtMx8) {
+      const int nb = std::min(rowsAtMx8, T - b0);
+      ofoldFlash80::AttnP16 ap16{};
+      ap16.biasH = saBiasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+      ap16.mask = mask2 ? mask2 + (size_t)b0 * (size_t)T : nullptr;
+      ap16.mP = nb; ap16.mB = T;
+      const size_t rowOff = (size_t)b0 * (size_t)T;
+      if (!mhaHalf80AttnOnlyPreQuantMx8(saAp, xQ + rowOff * (size_t)C, xSc + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oH)) {
+        lfFailJob("ofold: mhaHalf80AttnOnlyPreQuantMx8 failed in triAttnStart");
+      }
+      triAttnStartOutProjAddTransposeLn512K<false, true, true><<<blocks((size_t)nb * (size_t)T, 128), 256, 0, STREAM>>>(
+          oH, saOutW, z, nullptr, reinterpret_cast<int8_t*>(xEndQ), reinterpret_cast<float*>(xEndSc),
+          b0, nb, T, padP, eaLnW, eaLnB, 1e-5f, eaBiasW, eaBiasTH, nullptr, Tpad);
+    }
+    fr(oH);
+  }
+  fr(saBiasTH); fr(xQ); fr(xSc);
+
+  half* oHAll = tmp<half>(P * 128u);
+  const half* eaOutW = eaAp("output_projection/weight").h;
+  for (int b0 = 0; b0 < T; b0 += rowsAtMx8) {
+    const int nb = std::min(rowsAtMx8, T - b0);
+    ofoldFlash80::AttnP16 ap16{};
+    ap16.biasH = eaBiasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+    ap16.mask = mask2T ? mask2T + (size_t)b0 * (size_t)T : nullptr;
+    ap16.mP = nb; ap16.mB = T;
+    const size_t rowOff = (size_t)b0 * (size_t)T;
+    if (!mhaHalf80AttnOnlyPreQuantMx8(eaAp, xEndQ + rowOff * (size_t)C, xEndSc + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oHAll + rowOff * 128u)) {
+      lfFailJob("ofold: mhaHalf80AttnOnlyPreQuantMx8 failed in triAttnEnd");
+    }
+  }
+  fr(eaBiasTH); fr(xEndQ); fr(xEndSc);
+
+  if (paBiasL) paBiasOut = tmpf(P * (size_t)paH);
+  if (wantNextX) {
+    nextXQ = tmp<uint8_t>(padP * (size_t)C);
+    nextXSc = tmp<uint8_t>(dmx8::sfSize((int)P, C));
+  }
+  pairTransitionFused80(tr, z, P, groups, valid, nullptr, paBiasL, paBiasOut, paH,
+                        nullptr, nextLnW, nextLnB, nullptr, T,
+                        reinterpret_cast<int8_t*>(nextXQ), reinterpret_cast<float*>(nextXSc), padP,
+                        oHAll, eaOutW, /*nextIsMx8=*/wantNextX);
+  fr(oHAll);
+}
+#endif
 
 // ---------------------------------------------------------------- Fused PairUpdate Core
 // Runs triMultOut -> triMultIn -> triAttnStart -> triAttnEnd -> transition on BF16 z [T, T, 512].
@@ -4165,6 +4581,15 @@ inline bool tryPairUpdate(const L& p, PT* z, int T, int C, const float* mask2, c
         return true;
       }
 #endif
+#if PF80_HAS_MX8
+      if (canUsePairMx8(p, T, z)) {
+        float* noBiasOut = nullptr;
+        uint8_t* noNextQ = nullptr; uint8_t* noNextSc = nullptr;
+        pairUpdateCore80Mx8(p, z, T, mask2, mask2T, groups, valid, nullptr, nullptr,
+                            nullptr, noBiasOut, 0, false, noNextQ, noNextSc, nullptr, nullptr);
+        return true;
+      }
+#endif
       float* noBiasOut = nullptr;
       half* noNextX = nullptr;
       pairUpdateCore80(p, z, T, mask2, mask2T, groups, valid, nullptr, nullptr, noBiasOut, 0,
@@ -4242,6 +4667,51 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
         add(s, upd, (size_t)T * (size_t)Cs);
         fr(h); fr(bias); fr(upd);
 
+        moeTransition(lp.sub("single_transition"), s, T, Cs, c.tokGroup, c.tokMask);
+      }
+      return true;
+    }
+#endif
+#if PF80_HAS_MX8
+    bool stackMx8 = true;
+    for (int b = 0; b < nb && stackMx8; ++b) {
+      const L paChk = L{prefix + "blocks/", b}.sub("pair_attention");
+      const int paHChk = paChk.dim("bias_projection/weight", 0);
+      if (!canUsePairMx8(L{prefix + "blocks/", b}.sub("pair_update"), T, z) ||
+          !paChk("bias_projection/weight").h || paHChk <= 0 || paHChk > 16 ||
+          (((uintptr_t)paChk("bias_projection/weight").h | (uintptr_t)z) & 15u) != 0) stackMx8 = false;
+    }
+    if (stackMx8) {
+      const size_t padP = (P + 127u) & ~size_t(127u);
+      uint8_t* xCarryQ = tmp<uint8_t>(padP * (size_t)Cz);
+      uint8_t* xCarrySc = tmp<uint8_t>(dmx8::sfSize((int)P, Cz));
+      const L tmo0 = b0.sub("pair_update/triangle_multiplication_outgoing");
+      lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xCarryQ, xCarrySc, P, padP, tmo0("input_norm/weight"), tmo0("input_norm/bias"), 1e-5f);
+      for (int b = 0; b < nb; ++b) {
+        const L lp{prefix + "blocks/", b};
+        const L pa = lp.sub("pair_attention");
+        const int H = pa.dim("bias_projection/weight", 0);
+        float* bias = nullptr;
+        uint8_t* xNextQ = nullptr; uint8_t* xNextSc = nullptr;
+        const bool wantNext = (b + 1 < nb);
+        const float* nextW = nullptr; const float* nextB = nullptr;
+        if (wantNext) {
+          const L nextTmo = L{prefix + "blocks/", b + 1}.sub("pair_update/triangle_multiplication_outgoing");
+          nextW = nextTmo("input_norm/weight");
+          nextB = nextTmo("input_norm/bias");
+        }
+        pairUpdateCore80Mx8(lp.sub("pair_update"), z, T, c.pairMask, mask2T, c.pairGroup, c.pairMask,
+                            xCarryQ, xCarrySc, &pa, bias, H, wantNext, xNextQ, xNextSc, nextW, nextB);
+        xCarryQ = xNextQ; xCarrySc = xNextSc;
+        float* h = tmpf((size_t)T * (size_t)Cs);
+        float* upd = tmpf((size_t)T * (size_t)Cs);
+        ln(s, h, T, Cs, pa("hidden_norm/weight"), pa("hidden_norm/bias"));
+        AttnP ap = noBias();
+        ap.bias = bias; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
+        ap.mask = c.pairMask; ap.mQ = T; ap.mK = 1;
+        mha(pa.sub("attention/projection"), h, h, 1, T, T, Cs, Cs, H, ap, upd);
+        add(s, upd, (size_t)T * (size_t)Cs);
+        fr(h); fr(bias); fr(upd);
         moeTransition(lp.sub("single_transition"), s, T, Cs, c.tokGroup, c.tokMask);
       }
       return true;
