@@ -81,10 +81,11 @@ void checkMeans(int n, int rows, bool q8, float qScale, const std::vector<half>&
           const size_t offset = token * outChannels;
           const float v = q8 ? decodeE4M3(qBytes[2 * offset + c]) : __half2float(qkvg[offset + c]);
           check(std::isfinite(v), "unwritten or non-finite FP16 query");
+          check(std::isfinite(__half2float(qkvg[offset + 3 * channels + c])), "unwritten or non-finite gate");
           q[i % 4] += v;
           k[i % 4] += decodeE4M3(keys[token * channels + c]);
         }
-        // Both fixture tile lengths (1 and 64) have exact reciprocals.
+        // All fixture tile lengths (1, 4 and 64) have exact reciprocals.
         const half qRef = __float2half_rn((q[0] + q[1] + q[2] + q[3]) * ((q8 ? 1.f : qScale) / length));
         const half kRef = __float2half_rn((k[0] + k[1] + k[2] + k[3]) / length);
         const size_t slot = (size_t(row) * tiles + tile) * channels + c;
@@ -102,15 +103,21 @@ void checkMeans(int n, int rows, bool q8, float qScale, const std::vector<half>&
 
 void checkValues(int n, int rows, const std::vector<uint8_t>& values) {
   const int padded = (n + 63) / 64 * 64;
+  bool tailSignal = false;
   for (int channel = 0; channel < rows * channels; ++channel) {
     for (int key = 0; key < padded; ++key) {
       const int within = key % 16;
       const int packed = key - within + 4 * ((within % 8) / 2) + 2 * (within / 8) + within % 2;
       const uint8_t value = values[size_t(channel) * padded + packed];
-      if (key < n) (void)decodeE4M3(value);
-      else check(value == 0, "packed V padding is nonzero");
+      if (key < n) {
+        const float decoded = decodeE4M3(value);
+        if (key >= n - 2) tailSignal |= decoded != 0.f;
+      } else check(value == 0, "packed V padding is nonzero");
     }
   }
+  // A four-key tail interleaves live keys and padding. Keep a nonzero value
+  // in the last two live keys so linear stores cannot satisfy this check.
+  if (n % 16 == 4) check(tailSignal, "degenerate packed V tail");
 }
 
 void run(int n, bool q8) {
@@ -188,7 +195,7 @@ int main() {
   check(info.major == 12 && (info.minor == 0 || info.minor == 1), "SM120 or SM121 required");
   const int cc = 10 * info.major + info.minor;
   check(gin8h12::ready(cc) && gin8h12::readySeer(cc), "both compiled grid-input producers are required");
-  for (int n : {1025, 1408}) {
+  for (int n : {1025, 1028, 1408}) {
     run(n, false);
     run(n, true);
   }
