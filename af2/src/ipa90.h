@@ -9,11 +9,14 @@
 #include <cstdint>
 #include <cstdlib>
 
+#ifndef LF_AF2_SM8X
+#define LF_AF2_SM8X 1
+#endif
 #ifndef LF_AF2_IPA90
 #define LF_AF2_IPA90 1
 #endif
 #ifndef LF_AF2_IPA_NONHOPPER
-#define LF_AF2_IPA_NONHOPPER 0
+#define LF_AF2_IPA_NONHOPPER LF_AF2_SM8X
 #endif
 
 namespace ipa90 {
