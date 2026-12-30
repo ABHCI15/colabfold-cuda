@@ -39,7 +39,7 @@
 #define LF_OPM_HAD64_SR4 0
 #endif
 #ifndef LF_OPM_HAD64_MIN_S
-#define LF_OPM_HAD64_MIN_S 128
+#define LF_OPM_HAD64_MIN_S 2048
 #endif
 #ifndef LF_OPM_HAD64_MIN_N
 #define LF_OPM_HAD64_MIN_N 256
