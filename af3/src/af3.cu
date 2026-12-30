@@ -2395,13 +2395,23 @@ static int foldMain(int argc, char** argv) {
     MEM_PHASE = "diffusion";
     LEVER_FLOOR = 0;
     releaseScratch();
-    DIFF_BIAS_E8_ROWS5 = (seedGroups[gi].size() * (size_t)samples == 5);
+    // Diagnostic for five-sample Chai-1. Keep the existing trunk grouping,
+    // but give the denoiser the shape of a standalone seed. The initial
+    // preparation and every later batch must agree on this shape.
+#ifndef LF_CHAI_SEED_BATCH
+#define LF_CHAI_SEED_BATCH 0
+#endif
+    const bool oneSeedBatch = LF_CHAI_SEED_BATCH && samples == 5 && seedGroups[gi].size() > 1 &&
+        mg::WORLD == 1 && !sharded(t) && !structural && !loadEmbeddings && !tapFrames &&
+        !noConfidence && !t.drawn && !mcPossible && M.flag("trunk.dialect.chaiMsaFeatures");
+    const size_t groupRows = oneSeedBatch ? (size_t)samples : seedGroups[gi].size() * (size_t)samples;
+    DIFF_BIAS_E8_ROWS5 = (groupRows == 5);
 #if LF_DIFF_BG80
     // NS is set after preparation. diff.batchAll can only increase the first batch.
-    TCACHE.diffBg80MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+    TCACHE.diffBg80MinRows = std::min(batchRuns, groupRows);
 #endif
 #if LF_DIFF_BG80_V4
-    TCACHE.diffBg80V4MinRows = std::min(batchRuns, seedGroups[gi].size() * (size_t)samples);
+    TCACHE.diffBg80V4MinRows = std::min(batchRuns, groupRows);
 #endif
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
@@ -2487,8 +2497,9 @@ static int foldMain(int argc, char** argv) {
     // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
-    size_t perBatch = batchRuns;
-    if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
+    // runs is seed-major. Do not let diff.batchAll join these batches.
+    size_t perBatch = oneSeedBatch ? groupRows : batchRuns;
+    if (!oneSeedBatch && runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
       perBatch = runs.size();
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
