@@ -81,7 +81,7 @@ def _ca_chains(path):
     """CA records by chain in order of first appearance, from the first model only."""
     chains = {}
     with open(path) as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             if line.startswith("ENDMDL"):
                 break
             if not line.startswith("ATOM") or line[12:16].strip() != "CA":
@@ -91,9 +91,36 @@ def _ca_chains(path):
             key = (number, line[26]) if line[26] != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
-            xyz = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+            loc = f"{path}:{lineno}: chain {line[21]!r} residue {number}{line[26].strip()}"
+            coord_slices = ((30, 38), (38, 46), (46, 54))
+            raw_xyz = [line[s:e] for s, e in coord_slices]
+            try:
+                xyz = [float(raw) for raw in raw_xyz]
+            except ValueError as exc:
+                raise ValueError(f"invalid coordinates in {loc}") from exc
             if not all(math.isfinite(v) for v in xyz):
-                raise ValueError(f"non-finite coordinates in {path}: chain {line[21]!r} residue {number}{line[26].strip()}")
+                raise ValueError(f"non-finite coordinates in {loc}")
+            for (start, end), raw in zip(coord_slices, raw_xyz):
+                nxt = line[end:end + 1]
+                # %8.3f overflow splits one wide number across fixed columns (e.g. 1e20 -> "10000000" + "0...").
+                if nxt and nxt in "0123456789." and raw.endswith("."):
+                    raise ValueError(f"column-shifted coordinates in {loc}")
+                if nxt and nxt in "0123456789." and len(raw) == 8 and "." not in raw and not any(c.isspace() for c in raw):
+                    raise ValueError(f"column-shifted coordinates in {loc}")
+                if raw.startswith(".") and line[start - 1:start].isdigit():
+                    raise ValueError(f"column-shifted coordinates in {loc}")
+            if line[53:54] in "0123456789." and line[54:55] in "0123456789.":
+                occ = line[54:60]
+                if "." not in occ or len(occ.strip()) < 6:
+                    raise ValueError(f"column-shifted coordinates in {loc}")
+            for label, raw in (("occupancy", line[54:60]), ("B-factor", line[60:66])):
+                if raw.strip():
+                    try:
+                        val = float(raw)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid {label} (possible column shift) in {loc}") from exc
+                    if not math.isfinite(val):
+                        raise ValueError(f"non-finite {label} in {loc}")
             out[key] = (line[17:20], xyz)
     return chains
 

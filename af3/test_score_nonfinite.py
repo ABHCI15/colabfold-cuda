@@ -107,6 +107,44 @@ class ScoreNonFiniteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             score._steps([[-1e308, 0.0, 0.0], [1e308, 0.0, 0.0]])
 
+    def test_unparseable_asterisks_raise_contextual_value_error(self):
+        bad = self.tmp / "stars.pdb"
+        bad.write_text(
+            ca_line("A", 1, 0.0, 0.0, 0.0, "ALA")
+            + ca_line("A", 2, "********", 0.0, 0.0, "VAL"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, r"invalid coordinates.*:2: chain 'A' residue 2"):
+            score._ca_chains(bad)
+
+    def test_column_shifted_overflow_coordinates_rejected(self):
+        for label, line in (
+            ("x_1e20_full", ca_line("A", 2, 1e20, 0.0, 0.0, "VAL")),
+            ("z_1e20_full", ca_line("A", 2, 0.0, 0.0, 1e20, "VAL")),
+            ("x_1e8_full", ca_line("A", 2, 1e8, 0.0, 0.0, "VAL")),
+            ("z_1e4_full", ca_line("A", 2, 0.0, 0.0, 10000.0, "VAL")),
+            ("x_1e20_minimal", f"ATOM      2  CA  VAL A   2    {1e20:8.3f}{0.0:8.3f}{0.0:8.3f}\n"),
+            ("z_1e4_minimal", f"ATOM      2  CA  VAL A   2    {0.0:8.3f}{0.0:8.3f}{10000.0:8.3f}\n"),
+        ):
+            with self.subTest(case=label):
+                bad = self.tmp / f"shift_{label}.pdb"
+                bad.write_text(ca_line("A", 1, 0.0, 0.0, 0.0, "ALA") + line, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"(column-shifted|invalid|column shift).*:2: chain 'A' residue 2"):
+                    score._ca_chains(bad)
+
+    def test_minimal_54col_and_touching_valid_pdb_lines_accepted(self):
+        valid = self.tmp / "minimal_valid.pdb"
+        valid.write_text(
+            f"ATOM      1  CA  ALA A   1    {0.0:8.3f}{0.0:8.3f}{0.0:8.3f}\n"
+            f"ATOM      2  CA  VAL A   2    {10.0:8.3f}{-100.123:8.3f}{1000.0:8.3f}\n"
+            f"ATOM      3  CA  LEU A   3    {1000.0:8.3f}{1000.0:8.3f}{-999.999:8.3f}  1.00 20.00           C\n",
+            encoding="utf-8",
+        )
+        chains = score._ca_chains(valid)
+        self.assertEqual(len(chains["A"]), 3)
+        self.assertEqual(chains["A"][2][1], [10.0, -100.123, 1000.0])
+        self.assertEqual(chains["A"][3][1], [1000.0, 1000.0, -999.999])
+
     def test_valid_finite_monomer_and_complex_smoke(self):
         mono = self.tmp / "mono.pdb"
         mono.write_text(
