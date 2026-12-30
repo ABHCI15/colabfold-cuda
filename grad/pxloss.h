@@ -897,6 +897,17 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   F.has.assign((size_t)std::max(0, n), 0);
   F.centre.assign((size_t)std::max(0, n), -1);
   if (n <= 0) return F;
+  if (D < 0) throw std::invalid_argument("px::frames: negative dense slot count");
+  if (L.atomized.size() < (size_t)n || L.start.size() < (size_t)n || L.protein.size() < (size_t)n) {
+    throw std::invalid_argument("px::frames: Layout per-token vector shorter than n");
+  }
+  if (D > 0 && (size_t)n > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("px::frames: n * dense overflows size_t");
+  }
+  const size_t A = L.atoms();
+  if (L.exists.size() < A) {
+    throw std::invalid_argument("px::frames: Layout exists shorter than n * dense");
+  }
 
   // Build CSR reference-space -> finite existing atom slots only for reference spaces actually queried by atomized tokens.
   detail::FlatIntMap uidMap;
@@ -908,8 +919,16 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   };
   {
     int atomizedCnt = 0;
-    for (int t = 0; t < n; ++t) if (L.atomized[t] && L.start[t] >= 0) ++atomizedCnt;
+    for (int t = 0; t < n; ++t) {
+      if (!L.atomized[t]) continue;
+      const int b = L.start[t];
+      if (b >= 0) {
+        if ((size_t)b >= A) throw std::out_of_range("px::frames: Layout start index out of range");
+        ++atomizedCnt;
+      }
+    }
     if (atomizedCnt > 0) {
+      if (!uid || !refPos || !refMask) throw std::invalid_argument("px::frames: null ref pointer for atomized token");
       uidMap.init((size_t)std::max(16, atomizedCnt));
       for (int t = 0; t < n; ++t) {
         if (!L.atomized[t]) continue;
@@ -930,7 +949,6 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         uidMap.findOrInsert(uid[b], (int)uidTotalCount.size(), ins);
         if (ins) { uidTotalCount.push_back(0); uidFinCount.push_back(0); }
       }
-      const size_t A = L.atoms();
       std::vector<int> matchedSlots;
       std::vector<int> matchedIds;
       matchedSlots.reserve((size_t)atomizedCnt * 2);
