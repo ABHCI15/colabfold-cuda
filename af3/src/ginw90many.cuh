@@ -12,6 +12,9 @@
 #ifndef LF_GINW90_FAST
 #define LF_GINW90_FAST 1
 #endif
+#ifndef LF_GOUTW384_BRIDGE
+#define LF_GOUTW384_BRIDGE 0
+#endif
 
 namespace ginw90 {
 #if LF_GINW90_W40K
@@ -373,7 +376,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
     // The row-to-column join gathers strided columns. The column output
     // is already in physical pair order, so both of its maps are flat.
     if constexpr (JOIN) {
-      static_assert(PACK_E8 && NW == 2 && !VERIFY && (C == 320 || C == 448));
+      static_assert(PACK_E8 && NW == 2 && !VERIFY && (C == 320 || C == 448 || (LF_GOUTW384_BRIDGE && C == 384)));
       auto* ready = bars + 2 * NSL + cw;
       const int p1 = COLUMN ? (int)wg0 : (int)prow, p2 = COLUMN ? 0 : (int)(kt * 64);
       if (elect) {
@@ -392,16 +395,16 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
       for (int b = 0; b < KC; ++b) {
         float acc[64];
         products([&](int kc, uint64_t dx, uint64_t dw) {
-          if (!kc) chunk128s8z(acc, dx, dw);
-          else if (kc == KC - 1) chunk128s8Half(acc, dx, dw);
-          else chunk128s8<0>(acc, dx, dw);
+          if (!kc) { chunk128s8z(acc, dx, dw); }
+          else if ((C % 128) == 64 && kc == KC - 1) { chunk128s8Half(acc, dx, dw); }
+          else { chunk128s8<0>(acc, dx, dw); }
         });
         fence_regs(acc);
         // Match goutw90K's increasing block order, BF16 rounding and
         // four-lane reduction. Only the 64 live columns of the tail exist.
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-          if (b == KC - 1 && j >= 8) break;
+          if ((C % 128) == 64 && b == KC - 1 && j >= 8) break;
           auto* lo = reinterpret_cast<uint32_t*>(residual + (2 * b + j / 8) * 8192 +
                                                   swz128(y, (j & 7) * 16) + 4 * q);
           auto write = [&](uint32_t* dst, int elem, float& s, float& ss) {
@@ -1030,6 +1033,9 @@ void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream) 
     });
   };
   if (C == 320) launch(std::integral_constant<int, 320>{});
+#if LF_GOUTW384_BRIDGE
+  else if (C == 384) launch(std::integral_constant<int, 384>{});
+#endif
   else          launch(std::integral_constant<int, 448>{});
 }
 #endif
@@ -1273,6 +1279,9 @@ void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t strea
     ginw90ManyK<CC, 2, true, true, false, false, false, true, true><<<grid, L::NTH, L::SMEM, stream>>>(p);
   };
   if (C == 320) launch(std::integral_constant<int, 320>{});
+#if LF_GOUTW384_BRIDGE
+  else if (C == 384) launch(std::integral_constant<int, 384>{});
+#endif
   else          launch(std::integral_constant<int, 448>{});
 }
 #endif
