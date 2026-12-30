@@ -29,6 +29,9 @@
 #ifndef LF_GOUT_TRANS8H_HEADS_ADA
 #define LF_GOUT_TRANS8H_HEADS_ADA 0      // 1: also fuse NH=16 TRANS_HEADS (lnHeadsK<128,16>) on Ada sm_89 off Z_new in SMEM
 #endif
+#if LF_GOUT_TRANS8H_HEADS_ADA < 0 || LF_GOUT_TRANS8H_HEADS_ADA > 1
+#error "LF_GOUT_TRANS8H_HEADS_ADA must be 0 or 1"
+#endif
 #if LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12
 #include <cstddef>
 #include <cstdint>
