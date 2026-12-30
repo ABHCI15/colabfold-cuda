@@ -199,6 +199,29 @@ class RunFiles(unittest.TestCase):
     def test_new_summary_replaces_previous_report(self):
         self.check_summary("out.write_text('current\\n')", True)
 
+    def test_gpu_follows_cuda_device_zero(self):
+        def bus_id(bus, size, device):
+            bus.value = b"0000:65:00.0"
+            return 0
+
+        with mock.patch("ctypes.CDLL") as load, mock.patch.object(run, "_sh", return_value="card") as query:
+            driver = load.return_value
+            driver.cuInit.return_value = driver.cuDeviceGet.return_value = 0
+            driver.cuDeviceGetPCIBusId.side_effect = bus_id
+            with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="1,0"):
+                self.assertEqual(run._gpu("repo"), "card")
+            self.assertEqual(driver.cuDeviceGet.call_args.args[1], 0)
+            query.assert_called_once_with("repo", "nvidia-smi", "--query-gpu=name,memory.total",
+                                          "--format=csv,noheader", "-i", "0000:65:00.0")
+            query.reset_mock()
+            with mock.patch.dict(os.environ, CUDA_VISIBLE_DEVICES="MIG-example"):
+                self.assertIsNone(run._gpu("repo"))
+            driver.cuDeviceGet.return_value = 100
+            self.assertIsNone(run._gpu("repo"))
+            load.side_effect = OSError
+            self.assertIsNone(run._gpu("repo"))
+            query.assert_not_called()
+
     def test_empty_subset_fails_closed_without_writing_run_dir(self):
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\n")
         subset = self.root / "subset.txt"
