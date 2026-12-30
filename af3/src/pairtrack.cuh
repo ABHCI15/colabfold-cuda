@@ -6368,6 +6368,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     const bool trOutChunk = LF_GRID_DIRECT && tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !GRID_JOIN.want;
     const bool trOut8Ok = trOutWhole || (trOutChunk && (rows % 16) == 0);
     bool made = false, g256K8 = false, ginPacked = false;
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+    ginw90::Short320 short320{};
+#endif
 #if LF_VSMOOTH_WIDE_PLUS
     const half* woVsp = nullptr;
 #endif
@@ -6480,9 +6483,28 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             }
           }
 #endif
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && LF_FLASH90_GATED_SHORT && !LF_FLASH90_GATED_HACC
+          // Only replace the normal full-plane 16-bit ginw90F16K256 -> shortGated32K
+          // route. In particular keep the stock FP32 PV sums and residual projection.
+          constexpr char trunkPrefix[] = "trunk.pairformerBlocks.";
+          if (n >= 193 && n <= 256 && C == 320 && Wd == C && D == 32 && heads == 10 &&
+              first && rows == (size_t)n && prs == pairs && gated16 && !wide8 && !gateBias &&
+              !GRID_JOIN.want && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !FLASH_QLO &&
+              proc().noFp8 && !fp8Asked90() && !fp8Phase90() && !proc().f32 && approxAllowed(2) &&
+              !sparseAllowed() && fl90::trunkHacc16() && hopperKernels() && ccOf() == 90 &&
+              tri90::smCount() >= 114 && fitsSmem(231552) && M.flag("trunk.dialect.pairMixer") &&
+              pre.compare(0, sizeof(trunkPrefix) - 1, trunkPrefix) == 0) {
+            short320.out = scratch<P16>("grid.gathered", prs * Wd);
+            short320.scale = scale;
+            short320.trOut = trOutWhole;
+          }
+#endif
           made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, 4 * Wd, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+                             , &short320
+#endif
 #if LF_PAIR_ROW90
                              , tr && bridge && bridge->source.x ? &bridge->source : nullptr
 #elif LF_GOUTW_GIN90 && LF_TOUTW90_GIN8 && LF_GINW90_W40K
@@ -6816,8 +6838,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           GRID_JOIN.done16 = true;
           continue;
         }
+#if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)
+        P16* g16 = short320.out ? static_cast<P16*>(short320.out) : scratch<P16>("grid.gathered", prs * Wd);
+        bool directDone = short320.done;
+#else
         P16* g16 = scratch<P16>("grid.gathered", prs * Wd);
         bool directDone = false;
+#endif
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
             (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
