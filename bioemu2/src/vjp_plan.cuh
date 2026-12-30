@@ -9,6 +9,7 @@
 //                         (zero weight copies, mu_a-subtracted, zero cross-particle collapse).
 // Strictly header-only (grad/test_bioemu2den.cu includes vjp.cuh directly).
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -178,17 +179,24 @@ __device__ __forceinline__ void blockAddTT(double* ttAcc, int p, double val) {
 }
 
 __global__ void vjpMaskScaleFwdK(const float* __restrict__ x, float* __restrict__ y,
-                                 const int* __restrict__ mask, float cIn, int M, int N) {
+                                 const int* __restrict__ mask, float cIn, int M, int N)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)M * N * 3;
   if (t >= total) return;
   int a = (int)((t / 3) % N);
   y[t] = mask[a] ? x[t] * cIn : 0.f;
 }
+#else
+;
+#endif
 
 __global__ void vjpMaskScaleBwdK(float* __restrict__ gx, const float* __restrict__ gr,
                                  const float* __restrict__ x, const int* __restrict__ mask,
-                                 float cIn, double* __restrict__ cInDot, int N) {
+                                 float cIn, double* __restrict__ cInDot, int N)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   size_t base = (size_t)p * N * 3;
   double acc = 0.0;
@@ -201,18 +209,28 @@ __global__ void vjpMaskScaleBwdK(float* __restrict__ gx, const float* __restrict
   }
   blockAddTT<256>(cInDot, p, acc);
 }
+#else
+;
+#endif
 
 __global__ void vjpDenOutFwdK(const float* __restrict__ x, const float* __restrict__ out,
-                              float* __restrict__ den, float cSkip, float cOut, size_t n) {
+                              float* __restrict__ den, float cSkip, float cOut, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   den[t] = x[t] * cSkip + out[t] * cOut;
 }
+#else
+;
+#endif
 
 __global__ void vjpDenOutBwdK(const float* __restrict__ w, const float* __restrict__ x,
                               const float* __restrict__ out, float* __restrict__ gx,
                               float* __restrict__ gout, float cSkip, float cOut,
-                              double* __restrict__ cSkipDot, double* __restrict__ cOutDot, int N3) {
+                              double* __restrict__ cSkipDot, double* __restrict__ cOutDot, int N3)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   size_t base = (size_t)p * N3;
   double ds = 0.0, dO = 0.0;
@@ -235,9 +253,14 @@ __global__ void vjpDenOutBwdK(const float* __restrict__ w, const float* __restri
     cOutDot[(size_t)p * TT_SLOTS + blockIdx.x] += so[0];
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpAddF4K(const float* __restrict__ a, const float* __restrict__ b,
-                          float* __restrict__ y, size_t n) {
+                          float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t n4 = n >> 2;
   if (t < n4) {
@@ -246,10 +269,15 @@ __global__ void vjpAddF4K(const float* __restrict__ a, const float* __restrict__
     reinterpret_cast<float4*>(y)[t] = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpAddBroadcastRowK(const float* __restrict__ a, const float* __restrict__ b,
                                     float* __restrict__ y, const int* __restrict__ mask,
-                                    int M, int R, int C) {
+                                    int M, int R, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -265,9 +293,14 @@ __global__ void vjpAddBroadcastRowK(const float* __restrict__ a, const float* __
   }
   reinterpret_cast<float4*>(y)[t] = av;
 }
+#else
+;
+#endif
 
 __global__ void vjpMaskRowsFwdK(const float* __restrict__ x, float* __restrict__ y,
-                                const int* __restrict__ mask, int M, int R, int C) {
+                                const int* __restrict__ mask, int M, int R, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -276,9 +309,14 @@ __global__ void vjpMaskRowsFwdK(const float* __restrict__ x, float* __restrict__
   float4 v = mask[r] ? reinterpret_cast<const float4*>(x)[t] : make_float4(0.f, 0.f, 0.f, 0.f);
   reinterpret_cast<float4*>(y)[t] = v;
 }
+#else
+;
+#endif
 
 __global__ void vjpMaskRowsBwdWriteK(float* __restrict__ gx, const float* __restrict__ gy,
-                                     const int* __restrict__ mask, int M, int R, int C, bool acc) {
+                                     const int* __restrict__ mask, int M, int R, int C, bool acc)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -295,9 +333,14 @@ __global__ void vjpMaskRowsBwdWriteK(float* __restrict__ gx, const float* __rest
     reinterpret_cast<float4*>(gx)[t] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpColSumMaskedBwdK(float* __restrict__ gb, const float* __restrict__ gy,
-                                    const int* __restrict__ mask, int R, int C, bool acc) {
+                                    const int* __restrict__ mask, int R, int C, bool acc)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int p = (int)blockIdx.y;
   if (c >= C) return;
@@ -309,10 +352,15 @@ __global__ void vjpColSumMaskedBwdK(float* __restrict__ gb, const float* __restr
   size_t out = (size_t)p * C + c;
   gb[out] = acc ? (gb[out] + (float)s) : (float)s;
 }
+#else
+;
+#endif
 
 // Broadcast-add [M, R, C] += [R, C] (for static a0, q0) or [M, R, C] += [M, R, C]
 __global__ void vjpAddStaticRowsK(const float* __restrict__ statR, const float* __restrict__ x,
-                                  float* __restrict__ y, int M, int R, int C) {
+                                  float* __restrict__ y, int M, int R, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -322,11 +370,16 @@ __global__ void vjpAddStaticRowsK(const float* __restrict__ statR, const float* 
   float4 xv = reinterpret_cast<const float4*>(x)[t];
   reinterpret_cast<float4*>(y)[t] = make_float4(sv.x + xv.x, sv.y + xv.y, sv.z + xv.z, sv.w + xv.w);
 }
+#else
+;
+#endif
 
 // Batched LayerNorm (warp-per-row, float4 when C%4==0)
 __global__ void vjpLnFwdF4K(const float* __restrict__ x, float* __restrict__ y,
                             float* __restrict__ xhat, float* __restrict__ inv,
-                            size_t rows, int C, const float* __restrict__ w, const float* __restrict__ b) {
+                            size_t rows, int C, const float* __restrict__ w, const float* __restrict__ b)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -363,10 +416,15 @@ __global__ void vjpLnFwdF4K(const float* __restrict__ x, float* __restrict__ y,
     yr[i] = make_float4(h.x * wv.x + bv.x, h.y * wv.y + bv.y, h.z * wv.z + bv.z, h.w * wv.w + bv.w);
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpLnBwdF4K(float* __restrict__ gx, const float* __restrict__ gy,
                             const float* __restrict__ xhat, const float* __restrict__ inv,
-                            size_t rows, int C, const float* __restrict__ w, bool acc) {
+                            size_t rows, int C, const float* __restrict__ w, bool acc)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -407,10 +465,15 @@ __global__ void vjpLnBwdF4K(float* __restrict__ gx, const float* __restrict__ gy
     gxr[i] = dx;
   }
 }
+#else
+;
+#endif
 
 // Forward-mode JVP LayerNorm for [val; tan] stacked rows (R rows val, R rows tan)
 __global__ void vjpLnJvpF4K(const float* __restrict__ x, float* __restrict__ y,
-                            int R, int C, const float* __restrict__ w, const float* __restrict__ b) {
+                            int R, int C, const float* __restrict__ w, const float* __restrict__ b)
+#if LF_OWN(0)
+{
   int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (r >= R) return;
@@ -466,8 +529,13 @@ __global__ void vjpLnJvpF4K(const float* __restrict__ x, float* __restrict__ y,
     yd[i] = make_float4(hdot.x * wv.x, hdot.y * wv.y, hdot.z * wv.z, hdot.w * wv.w);
   }
 }
+#else
+;
+#endif
 
-__global__ void vjpSiluJvpF4K(const float* __restrict__ x, float* __restrict__ y, size_t halfN) {
+__global__ void vjpSiluJvpF4K(const float* __restrict__ x, float* __restrict__ y, size_t halfN)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t h4 = halfN >> 2;
   if (t >= h4) return;
@@ -476,9 +544,14 @@ __global__ void vjpSiluJvpF4K(const float* __restrict__ x, float* __restrict__ y
   reinterpret_cast<float4*>(y)[t] = make_float4(siluVal(v.x), siluVal(v.y), siluVal(v.z), siluVal(v.w));
   reinterpret_cast<float4*>(y)[h4 + t] = make_float4(d.x * siluGrad(v.x), d.y * siluGrad(v.y), d.z * siluGrad(v.z), d.w * siluGrad(v.w));
 }
+#else
+;
+#endif
 
 __global__ void vjpSwigluJvpF4K(const float* __restrict__ u, const float* __restrict__ v,
-                                float* __restrict__ out, size_t halfN) {
+                                float* __restrict__ out, size_t halfN)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t h4 = halfN >> 2;
   if (t >= h4) return;
@@ -493,10 +566,15 @@ __global__ void vjpSwigluJvpF4K(const float* __restrict__ u, const float* __rest
     ud.x * g0 * vv.x + s0 * vd.x, ud.y * g1 * vv.y + s1 * vd.y,
     ud.z * g2 * vv.z + s2 * vd.z, ud.w * g3 * vv.w + s3 * vd.w);
 }
+#else
+;
+#endif
 
 __global__ void vjpMaskAddJvpF4K(const float* __restrict__ x, const float* __restrict__ h,
                                  float* __restrict__ y, const int* __restrict__ mask,
-                                 int R, int C) {
+                                 int R, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t rc4 = (size_t)R * c4;
@@ -513,9 +591,14 @@ __global__ void vjpMaskAddJvpF4K(const float* __restrict__ x, const float* __res
   reinterpret_cast<float4*>(y)[t] = xv;
   reinterpret_cast<float4*>(y)[rc4 + t] = xd;
 }
+#else
+;
+#endif
 
 __global__ void vjpInitCondJvpK(const float* __restrict__ sc0, const float* __restrict__ fr,
-                                float* __restrict__ out, int T, int Dt) {
+                                float* __restrict__ out, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t n4 = (size_t)(T + 1) * d4;
@@ -532,8 +615,13 @@ __global__ void vjpInitCondJvpK(const float* __restrict__ sc0, const float* __re
     reinterpret_cast<float4*>(out)[n4 + t] = make_float4(0.f, 0.f, 0.f, 0.f);
   }
 }
+#else
+;
+#endif
 
-__global__ void vjpSliceTokJvpK(const float* __restrict__ cond, float* __restrict__ condTok, int T, int Dt) {
+__global__ void vjpSliceTokJvpK(const float* __restrict__ cond, float* __restrict__ condTok, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t tc4 = (size_t)T * d4;
@@ -542,6 +630,9 @@ __global__ void vjpSliceTokJvpK(const float* __restrict__ cond, float* __restric
   reinterpret_cast<float4*>(condTok)[t] = reinterpret_cast<const float4*>(cond)[t];
   reinterpret_cast<float4*>(condTok)[tc4 + t] = reinterpret_cast<const float4*>(cond)[sc4 + t];
 }
+#else
+;
+#endif
 
 // Fused LN + adaLN forward: reads cond directly via rowMap (or identity if rowMap==nullptr)
 // When jvpShared==true: cond is [condR, ldc] shared across all M particles.
@@ -550,7 +641,9 @@ __global__ void vjpAdaLnFwdF4K(const float* __restrict__ x, const float* __restr
                                int condR, int ldc, int oa, int ob,
                                const int* __restrict__ rowMap, bool jvpShared,
                                float* __restrict__ y, float* __restrict__ xhat, float* __restrict__ inv,
-                               int M, int R, int C) {
+                               int M, int R, int C)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= (size_t)M * R) return;
@@ -590,6 +683,9 @@ __global__ void vjpAdaLnFwdF4K(const float* __restrict__ x, const float* __restr
                         h.z * (1.f + av.z) + bv.z, h.w * (1.f + av.w) + bv.w);
   }
 }
+#else
+;
+#endif
 
 // Fused adaBack + lnBack (+ optional JVP ttAcc!). Zero gn DRAM!
 // When jvpShared==true: condDot is [condR, ldc] at cond + condR*ldc.
@@ -597,7 +693,9 @@ __global__ void vjpAdaLnBwdF4K(float* __restrict__ gx, const float* __restrict__
                                const float* __restrict__ xhat, const float* __restrict__ inv,
                                const float* __restrict__ cond, int condR, int ldc, int oa, int ob,
                                const int* __restrict__ rowMap, bool jvpShared,
-                               double* __restrict__ ttAcc, int M, int R, int C, bool accGx) {
+                               double* __restrict__ ttAcc, int M, int R, int C, bool accGx)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   int warpInBlk = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -654,12 +752,17 @@ __global__ void vjpAdaLnBwdF4K(float* __restrict__ gx, const float* __restrict__
   }
   if (ttAcc) blockAddTT<256>(ttAcc, p, tsum);
 }
+#else
+;
+#endif
 
 // Deterministic CSR cond gradient for JVP=0: 1 thread per (p, cr, col)
 __global__ void vjpAdaCondBwdCsrK(float* __restrict__ gc, const float* __restrict__ gy,
                                   const float* __restrict__ xhat, const int* __restrict__ off,
                                   const int* __restrict__ idx, int condR, int ldc, int oa, int ob,
-                                  int R, int C) {
+                                  int R, int C)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int p = (int)blockIdx.z;
   if (c >= C) return;
@@ -683,11 +786,16 @@ __global__ void vjpAdaCondBwdCsrK(float* __restrict__ gc, const float* __restric
     gc[base + ob + c] += (float)sb;
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpGatedAddFwdF4K(const float* __restrict__ x, const float* __restrict__ h,
                                   const float* __restrict__ cond, int condR, int ldc, int og,
                                   const int* __restrict__ rowMap, bool jvpShared,
-                                  float* __restrict__ y, int M, int R, int C) {
+                                  float* __restrict__ y, int M, int R, int C)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -703,12 +811,17 @@ __global__ void vjpGatedAddFwdF4K(const float* __restrict__ x, const float* __re
   reinterpret_cast<float4*>(y)[row] = make_float4(xv.x + gv.x * hv.x, xv.y + gv.y * hv.y,
                                                   xv.z + gv.z * hv.z, xv.w + gv.w * hv.w);
 }
+#else
+;
+#endif
 
 __global__ void vjpGatedAddBwdF4K(const float* __restrict__ gy, const float* __restrict__ h,
                                   const float* __restrict__ cond, int condR, int ldc, int og,
                                   const int* __restrict__ rowMap, bool jvpShared,
                                   float* __restrict__ gx, float* __restrict__ gh,
-                                  double* __restrict__ ttAcc, int M, int R, int C, bool accGx) {
+                                  double* __restrict__ ttAcc, int M, int R, int C, bool accGx)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   int c4 = C >> 2;
   size_t n4 = (size_t)R * c4;
@@ -740,11 +853,16 @@ __global__ void vjpGatedAddBwdF4K(const float* __restrict__ gy, const float* __r
   }
   if (ttAcc) blockAddTT<256>(ttAcc, p, (double)tsumF);
 }
+#else
+;
+#endif
 
 __global__ void vjpGateCondBwdCsrK(float* __restrict__ gc, const float* __restrict__ gy,
                                    const float* __restrict__ h, const int* __restrict__ off,
                                    const int* __restrict__ idx, int condR, int ldc, int og,
-                                   int R, int C) {
+                                   int R, int C)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int p = (int)blockIdx.z;
   if (c >= C) return;
@@ -762,9 +880,14 @@ __global__ void vjpGateCondBwdCsrK(float* __restrict__ gc, const float* __restri
     gc[((size_t)p * condR + cr) * ldc + og + c] += (float)s;
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpSwigluFwdF4K(const float* __restrict__ u, const float* __restrict__ v,
-                                float* __restrict__ m, size_t n) {
+                                float* __restrict__ m, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (n >> 2)) return;
   float4 uv = reinterpret_cast<const float4*>(u)[t];
@@ -772,10 +895,15 @@ __global__ void vjpSwigluFwdF4K(const float* __restrict__ u, const float* __rest
   reinterpret_cast<float4*>(m)[t] = make_float4(siluVal(uv.x) * vv.x, siluVal(uv.y) * vv.y,
                                                 siluVal(uv.z) * vv.z, siluVal(uv.w) * vv.w);
 }
+#else
+;
+#endif
 
 __global__ void vjpSwigluBwdF4K(const float* __restrict__ gm, const float* __restrict__ u,
                                 const float* __restrict__ v, float* __restrict__ gu,
-                                float* __restrict__ gv, size_t n) {
+                                float* __restrict__ gv, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (n >> 2)) return;
   float4 mv = reinterpret_cast<const float4*>(gm)[t];
@@ -791,9 +919,14 @@ __global__ void vjpSwigluBwdF4K(const float* __restrict__ gm, const float* __res
   reinterpret_cast<float4*>(gv)[t] = make_float4(
     mv.x * uv.x * s0, mv.y * uv.y * s1, mv.z * uv.z * s2, mv.w * uv.w * s3);
 }
+#else
+;
+#endif
 
 __global__ void vjpSigMulFwdF4K(const float* __restrict__ gpre, const float* __restrict__ o,
-                                float* __restrict__ y, size_t n) {
+                                float* __restrict__ y, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (n >> 2)) return;
   float4 g = reinterpret_cast<const float4*>(gpre)[t];
@@ -802,10 +935,15 @@ __global__ void vjpSigMulFwdF4K(const float* __restrict__ gpre, const float* __r
     ov.x / (1.f + expf(-g.x)), ov.y / (1.f + expf(-g.y)),
     ov.z / (1.f + expf(-g.z)), ov.w / (1.f + expf(-g.w)));
 }
+#else
+;
+#endif
 
 __global__ void vjpSigMulBwdF4K(const float* __restrict__ gy, const float* __restrict__ gpre,
                                 const float* __restrict__ o, float* __restrict__ ggpre,
-                                float* __restrict__ go, size_t n) {
+                                float* __restrict__ go, size_t n)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (n >> 2)) return;
   float4 yv = reinterpret_cast<const float4*>(gy)[t];
@@ -818,10 +956,15 @@ __global__ void vjpSigMulBwdF4K(const float* __restrict__ gy, const float* __res
     yv.x * ov.x * s0 * (1.f - s0), yv.y * ov.y * s1 * (1.f - s1),
     yv.z * ov.z * s2 * (1.f - s2), yv.w * ov.w * s3 * (1.f - s3));
 }
+#else
+;
+#endif
 
 // Deterministic gather forward/backward (arbitrary index, -1 -> zero row)
 __global__ void vjpGatherFwdK(const float* __restrict__ x, float* __restrict__ y,
-                              const int* __restrict__ idx, int M, int srcR, int dstR, int C) {
+                              const int* __restrict__ idx, int M, int srcR, int dstR, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)M * dstR * C;
   if (t >= total) return;
@@ -831,10 +974,15 @@ __global__ void vjpGatherFwdK(const float* __restrict__ x, float* __restrict__ y
   int s = idx[d];
   y[t] = (s >= 0) ? x[((size_t)p * srcR + s) * C + c] : 0.f;
 }
+#else
+;
+#endif
 
 __global__ void vjpGatherCsrBwdK(float* __restrict__ gx, const float* __restrict__ gy,
                                  const int* __restrict__ off, const int* __restrict__ idx,
-                                 int srcR, int dstR, int C, bool acc) {
+                                 int srcR, int dstR, int C, bool acc)
+#if LF_OWN(0)
+{
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int p = (int)blockIdx.z;
   if (c >= C) return;
@@ -847,11 +995,16 @@ __global__ void vjpGatherCsrBwdK(float* __restrict__ gx, const float* __restrict
     gx[o] = acc ? (gx[o] + (float)sum) : (float)sum;
   }
 }
+#else
+;
+#endif
 
 // Concat [M, R, ca] + [M, R, cb] -> [M, R, ca+cb] and split backward
 __global__ void vjpConcatGatherFwdK(const float* __restrict__ a, const int* __restrict__ aIdx, int aR,
                                     const float* __restrict__ b, float* __restrict__ y,
-                                    int M, int R, int ca, int cb) {
+                                    int M, int R, int ca, int cb)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c = ca + cb;
   size_t total = (size_t)M * R * c;
@@ -866,9 +1019,14 @@ __global__ void vjpConcatGatherFwdK(const float* __restrict__ a, const int* __re
     y[t] = b[((size_t)p * R + r) * cb + (col - ca)];
   }
 }
+#else
+;
+#endif
 
 __global__ void vjpSliceAccK(float* __restrict__ dst, const float* __restrict__ src,
-                             int srcOff, int srcLd, int dstLd, int M, int R, int W, bool acc) {
+                             int srcOff, int srcLd, int dstLd, int M, int R, int W, bool acc)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total = (size_t)M * R * W;
   if (t >= total) return;
@@ -878,10 +1036,15 @@ __global__ void vjpSliceAccK(float* __restrict__ dst, const float* __restrict__ 
   size_t di = row * dstLd + c;
   dst[di] = acc ? (dst[di] + v) : v;
 }
+#else
+;
+#endif
 
 __global__ void vjpGatherAddFwdF4K(const float* __restrict__ a, const float* __restrict__ b,
                                    const int* __restrict__ bIdx, float* __restrict__ y,
-                                   int M, int R, int bR, int C) {
+                                   int M, int R, int bR, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t total4 = (size_t)M * R * c4;
@@ -897,20 +1060,30 @@ __global__ void vjpGatherAddFwdF4K(const float* __restrict__ a, const float* __r
   }
   reinterpret_cast<float4*>(y)[t] = av;
 }
+#else
+;
+#endif
 
 __global__ void vjpTokenBiasTposeK(const float* __restrict__ proj, float* __restrict__ out,
-                                   size_t P2, int H, size_t r0, size_t r) {
+                                   size_t P2, int H, size_t r0, size_t r)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= r * H) return;
   int h = (int)(t % H);
   size_t ij = r0 + t / H;
   out[(size_t)h * P2 + ij] = proj[t];
 }
+#else
+;
+#endif
 
 // -------------------- 3. Exact Factored s_to_q_mixer Kernels (Pure FP32) --------------------
 // Precompute mu_a, V_a per (p, t) for a[M, T, 768]
 __global__ void vjpS2QTokStatsK(const float* __restrict__ a, float2* __restrict__ tokStats,
-                                int M, int T) {
+                                int M, int T)
+#if LF_OWN(0)
+{
   int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= M * T) return;
@@ -935,11 +1108,16 @@ __global__ void vjpS2QTokStatsK(const float* __restrict__ a, float2* __restrict_
   for (int o = 16; o; o >>= 1) vv += __shfl_xor_sync(0xffffffffu, vv, o);
   if (lane == 0) tokStats[row] = make_float2(mu, vv);
 }
+#else
+;
+#endif
 
 // Build aMod[p, t, e] = (1 + alpha[t, e]) * (a[p, t, e] - mu_a) for U = W_a * aMod
 __global__ void vjpS2QPrepAModK(const float* __restrict__ a, const float2* __restrict__ tokStats,
                                 const float* __restrict__ qc, int condR, int ldc, bool jvpShared,
-                                float* __restrict__ aMod, int M, int T) {
+                                float* __restrict__ aMod, int M, int T)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total4 = (size_t)M * T * 192;
   if (t >= total4) return;
@@ -954,13 +1132,18 @@ __global__ void vjpS2QPrepAModK(const float* __restrict__ a, const float2* __res
     (1.f + al.x) * (av.x - mu), (1.f + al.y) * (av.y - mu),
     (1.f + al.z) * (av.z - mu), (1.f + al.w) * (av.w - mu));
 }
+#else
+;
+#endif
 
 // Build qMod[p, i, 128] = (1 + alpha_q) * xhat_q + beta_q, plus save (inv_i, zeta_i) and xhat_q
 __global__ void vjpS2QPrepQModK(const float* __restrict__ q, const float2* __restrict__ tokStats,
                                 const int* __restrict__ atomTok, const int* __restrict__ atomPad,
                                 const float* __restrict__ qc, int condR, int ldc, bool jvpShared,
                                 float* __restrict__ qMod, float* __restrict__ xhatQ,
-                                float2* __restrict__ atomIZ, int M, int N, int T) {
+                                float2* __restrict__ atomIZ, int M, int N, int T)
+#if LF_OWN(0)
+{
   size_t row = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= (size_t)M * N) return;
@@ -992,10 +1175,15 @@ __global__ void vjpS2QPrepQModK(const float* __restrict__ q, const float2* __res
     (1.f + al.x) * xh.x + be.x, (1.f + al.y) * xh.y + be.y,
     (1.f + al.z) * xh.z + be.z, (1.f + al.w) * xh.w + be.w);
 }
+#else
+;
+#endif
 
 // Build [1+alpha_a ; beta_a] (and their tangents when jvpShared==true) for V, B projections
 __global__ void vjpS2QPrepVBInK(const float* __restrict__ qc, int condR, int ldc, int rows,
-                                bool jvpShared, float* __restrict__ vbIn) {
+                                bool jvpShared, float* __restrict__ vbIn)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   size_t total4 = (size_t)rows * 192;
   if (t >= total4) return;
@@ -1012,6 +1200,9 @@ __global__ void vjpS2QPrepVBInK(const float* __restrict__ qc, int condR, int ldc
     reinterpret_cast<float4*>(vbIn)[3 * total4 + t] = bed;
   }
 }
+#else
+;
+#endif
 
 // Combine Q1,U1,V1,B1 and Q2,U2,V2,B2 into h1, h2 (in-place over Q1, Q2!) and mid = silu(h1)*h2
 __global__ void vjpS2QCombineSwigluFwdK(float* __restrict__ q1h1, float* __restrict__ q2h2,
@@ -1019,7 +1210,9 @@ __global__ void vjpS2QCombineSwigluFwdK(float* __restrict__ q1h1, float* __restr
                                         const float* __restrict__ vb1, const float* __restrict__ vb2,
                                         const float2* __restrict__ atomIZ,
                                         const int* __restrict__ atomTok, const int* __restrict__ atomPad,
-                                        float* __restrict__ mid, int M, int N, int T, int I, bool jvpShared) {
+                                        float* __restrict__ mid, int M, int N, int T, int I, bool jvpShared)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int i4 = I >> 2;
   size_t total4 = (size_t)M * N * i4;
@@ -1056,6 +1249,9 @@ __global__ void vjpS2QCombineSwigluFwdK(float* __restrict__ q1h1, float* __restr
   reinterpret_cast<float4*>(mid)[t] = make_float4(siluVal(h1.x) * h2.x, siluVal(h1.y) * h2.y,
                                                   siluVal(h1.z) * h2.z, siluVal(h1.w) * h2.w);
 }
+#else
+;
+#endif
 
 // Fused SwiGLU backward + factored LN dot scalars + JVP Vdot/Bdot (float inner dots, zero gh1/gh2 reread!)
 __global__ void vjpS2QSwigluBwdDotsK(const float* __restrict__ gm, const float* __restrict__ h1,
@@ -1065,7 +1261,9 @@ __global__ void vjpS2QSwigluBwdDotsK(const float* __restrict__ gm, const float* 
                                       const float* __restrict__ vb2, const float2* __restrict__ atomIZ,
                                       const int* __restrict__ atomTok, const int* __restrict__ atomPad,
                                       float2* __restrict__ atomDots, double* __restrict__ ttAcc,
-                                      int M, int N, int T, int I, bool jvpShared) {
+                                      int M, int N, int T, int I, bool jvpShared)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   int warpInBlk = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -1134,11 +1332,16 @@ __global__ void vjpS2QSwigluBwdDotsK(const float* __restrict__ gm, const float* 
   }
   if (ttAcc) blockAddTT<256>(ttAcc, p, tsum);
 }
+#else
+;
+#endif
 
 // gU[p, t, c] = sum_{i in tokAtom[t]} inv_i * g[p, i, c] (deterministic ascending CSR)
 __global__ void vjpS2QReduceGUK(const float* __restrict__ gh, const float2* __restrict__ atomIZ,
                                 const int* __restrict__ off, const int* __restrict__ idx,
-                                float* __restrict__ gU, int M, int N, int T, int I) {
+                                float* __restrict__ gU, int M, int N, int T, int I)
+#if LF_OWN(0)
+{
   int c4 = blockIdx.x * blockDim.x + threadIdx.x;
   int p = (int)blockIdx.z;
   int i4 = I >> 2;
@@ -1156,6 +1359,9 @@ __global__ void vjpS2QReduceGUK(const float* __restrict__ gh, const float2* __re
     reinterpret_cast<float4*>(gU)[((size_t)p * T + t) * i4 + c4] = make_float4(s0, s1, s2, s3);
   }
 }
+#else
+;
+#endif
 
 // Exact factored LN backward for q + compute atom m1, m2 (+ q-side JVP ttAcc)
 __global__ void vjpS2QAtomLnBwdK(float* __restrict__ gq, const float* __restrict__ gQ,
@@ -1163,7 +1369,9 @@ __global__ void vjpS2QAtomLnBwdK(float* __restrict__ gq, const float* __restrict
                                  const float2* __restrict__ atomDots, float2* __restrict__ atomM12,
                                  const int* __restrict__ atomTok, const int* __restrict__ atomPad,
                                  const float* __restrict__ qc, int condR, int ldc, bool jvpShared,
-                                 double* __restrict__ ttAcc, int M, int N, int T) {
+                                 double* __restrict__ ttAcc, int M, int N, int T)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   int warpInBlk = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -1207,6 +1415,9 @@ __global__ void vjpS2QAtomLnBwdK(float* __restrict__ gq, const float* __restrict
   }
   if (ttAcc) blockAddTT<256>(ttAcc, p, tsum);
 }
+#else
+;
+#endif
 
 // Accumulate ga[p, t, e] += (1+alpha_t) * Y1[p,t,e] - C1[p,t] - C2[p,t]*(a - mu_a)
 // and JVP ttAcc += <Y1[p,t], adot_t * (a - mu_a)>
@@ -1215,7 +1426,9 @@ __global__ void vjpS2QTokGaBwdK(float* __restrict__ ga, const float* __restrict_
                                 const float2* __restrict__ atomIZ, const float2* __restrict__ atomM12,
                                 const int* __restrict__ off, const int* __restrict__ idx,
                                 const float* __restrict__ qc, int condR, int ldc, bool jvpShared,
-                                double* __restrict__ ttAcc, int M, int N, int T) {
+                                double* __restrict__ ttAcc, int M, int N, int T)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   int warpInBlk = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
@@ -1258,11 +1471,16 @@ __global__ void vjpS2QTokGaBwdK(float* __restrict__ ga, const float* __restrict_
   }
   if (ttAcc) blockAddTT<256>(ttAcc, p, tsum);
 }
+#else
+;
+#endif
 
 // Reconstruct LN output xh*w+b in registers to backprop through silu without saving cn
 __global__ void vjpSiluFromLnBwdF4K(const float* __restrict__ gSil, const float* __restrict__ xh,
                                     const float* __restrict__ w, const float* __restrict__ b,
-                                    float* __restrict__ gLn, size_t rows, int C) {
+                                    float* __restrict__ gLn, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2;
   size_t n4 = rows * c4;
@@ -1276,16 +1494,26 @@ __global__ void vjpSiluFromLnBwdF4K(const float* __restrict__ gSil, const float*
   reinterpret_cast<float4*>(gLn)[t] = make_float4(
     g.x * siluGrad(x0), g.y * siluGrad(x1), g.z * siluGrad(x2), g.w * siluGrad(x3));
 }
+#else
+;
+#endif
 __global__ void vjpFourierDotK(const float* __restrict__ gFour, const float* __restrict__ dhy,
-                               int F, double* __restrict__ ttDot) {
+                               int F, double* __restrict__ ttDot)
+#if LF_OWN(0)
+{
   int p = (int)blockIdx.y;
   double acc = 0.0;
   for (int k = threadIdx.x; k < F; k += blockDim.x)
     acc += (double)gFour[(size_t)p * F + k] * (double)dhy[k];
   blockAddTT<256>(ttDot, p, acc);
 }
+#else
+;
+#endif
 __global__ void vjpCopyTokToCondBwdK(float* __restrict__ gCond, const float* __restrict__ gCondTok,
-                                     int M, int T, int Dt) {
+                                     int M, int T, int Dt)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int d4 = Dt >> 2;
   size_t tc4 = (size_t)T * d4;
@@ -1298,6 +1526,9 @@ __global__ void vjpCopyTokToCondBwdK(float* __restrict__ gCond, const float* __r
   float4 b = reinterpret_cast<const float4*>(gCondTok)[t];
   reinterpret_cast<float4*>(gCond)[dstIdx] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
+#else
+;
+#endif
 
 // Helper for batched plain FP32 GEMM (CUBLAS_PEDANTIC_MATH already held by caller)
 // Deterministic pure-FP32 (CUBLAS_COMPUTE_32F_PEDANTIC) cublasLt planner:

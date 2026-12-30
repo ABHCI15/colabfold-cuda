@@ -1,4 +1,5 @@
 #pragma once
+#include "kshard.h"
 // Cross-arch (sm_80/89/90a/100a/120a), arbitrary-width (C % 32 == 0) one-pass fused PAE + pTM + chainTM
 // (+ optional extra TM term for Chai-1 multi-chain / Nucleo RNA) and Boltz-2 intra/inter split PAE,
 // using round-to-nearest-even TF32 mma.sync.m16n8k8 (matching cublasGemmEx CUBLAS_COMPUTE_32F_FAST_TF32).
@@ -17,7 +18,9 @@ __global__ void pairInitDirectK(float* __restrict__ dstPair, const float* __rest
                                 const float* __restrict__ left, const float* __restrict__ right,
                                 const int* __restrict__ binOf, const float* __restrict__ sqOf,
                                 const float* __restrict__ pairMask, const float* __restrict__ Wd,
-                                const float* __restrict__ Wdist, int n, int C, bool caBins, bool unmasked) {
+                                const float* __restrict__ Wdist, int n, int C, bool caBins, bool unmasked)
+#if LF_OWN(0)
+{
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const size_t ij = ((size_t)blockIdx.x << 3) + (size_t)warp;
   if (ij >= (size_t)n * (size_t)n) return;
@@ -46,6 +49,9 @@ __global__ void pairInitDirectK(float* __restrict__ dstPair, const float* __rest
     pairSt4<PT>(dstPair, rowOff + (size_t)c, make_float4(p.x + v.x, p.y + v.y, p.z + v.z, p.w + v.w));
   }
 }
+#else
+;
+#endif
 
 __device__ __forceinline__ float tf32Rn(float x) {
   const uint32_t u = __float_as_uint(x);
@@ -120,7 +126,9 @@ struct PaeTf32P {
 // 8 warps = 256 threads = 128 rows/CTA, BK = 32, SMEM = 8192 (sW) + 16384 (sX) + 512 (sC+sD) + 256 (sBias) = 25,344 B (<48 KB).
 template <class PT, bool HAS_LN, bool HAS_EXTRA, int NW = 8>
 __global__ void __launch_bounds__(NW * 32, 2)
-paeFusedTf32K(const __grid_constant__ PaeTf32P p) {
+paeFusedTf32K(const __grid_constant__ PaeTf32P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BK = 32;
   extern __shared__ __align__(16) uint8_t sm[];
@@ -321,6 +329,9 @@ paeFusedTf32K(const __grid_constant__ PaeTf32P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 struct PaeInterTf32P {
   const void* pair;
@@ -345,7 +356,9 @@ struct PaeInterTf32P {
 // SMEM = 8192 (sW) + NW*2048 (sX) + 512 (sC+sD) + 16 (sFlags) = 25,104 B (<48 KB).
 template <class PT, int NW = 8>
 __global__ void __launch_bounds__(NW * 32, 2)
-paeInterFusedTf32K(const __grid_constant__ PaeInterTf32P p) {
+paeInterFusedTf32K(const __grid_constant__ PaeInterTf32P p)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BK = 32;
   extern __shared__ __align__(16) uint8_t sm[];
@@ -487,6 +500,9 @@ paeInterFusedTf32K(const __grid_constant__ PaeInterTf32P p) {
   }
 #endif
 }
+#else
+;
+#endif
 
 template <class PT>
 inline void launchPaeInterFusedTf32(const PaeInterTf32P& p, int sms, cudaStream_t stream) {

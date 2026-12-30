@@ -1,6 +1,7 @@
 // --define=LF_EF2_OPM_DIRECT80=1. Full ESMFold2, after the scaled OPM contraction.
 // A block owns 64 consecutive (i,j) pairs and all output channels, in 2 x 4 warps of 32 x 64.
 #pragma once
+#include "../../af3/src/kshard.h"
 namespace opm_direct80 {
 using B16 = __nv_bfloat16;
 constexpr int BM = 64, BN = 256, BK = 32, STAGE = (BM + BN) * BK;
@@ -8,7 +9,9 @@ template <class T> struct alignas(16) Vec8 { T v[4]; };  // four pairs
 
 __global__ void __launch_bounds__(256, 2)
 project(const half* __restrict__ P, const half* __restrict__ W, const float* __restrict__ bias,
-        const float* __restrict__ count, const B16* base, B16* pair, unsigned rows, unsigned T, float scale) {
+        const float* __restrict__ count, const B16* base, B16* pair, unsigned rows, unsigned T, float scale)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 900
   __shared__ __align__(16) half sm[2 * STAGE];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -94,6 +97,9 @@ project(const half* __restrict__ P, const half* __restrict__ W, const float* __r
   }
 #endif
 }
+#else
+;
+#endif
 
 inline bool eligible(int S, int T, int C, int Hh, int Bi) {
   if (S <= 0 || T < 128 || C != BN || Hh != BK || Bi <= 0 || Bi > T) return false;

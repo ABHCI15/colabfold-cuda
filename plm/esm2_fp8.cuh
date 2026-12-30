@@ -1,6 +1,7 @@
 // Included inside namespace esm2. The four products are unscaled TN GEMMs.
 // The scale vectors stay separate until the first consumer of each product.
 #pragma once
+#include "../af3/src/kshard.h"
 
 inline Tower tower();
 inline std::string blockName(int layer, const std::string& module, const std::string& leaf);
@@ -52,10 +53,15 @@ inline Fp8Source fp8Source(const std::string& key, int in, int out) {
 
 // The stock expander takes only resident codes. A dense or mixed bundle also
 // needs a half path when a plan or allocation is declined.
-__global__ void esm2ExpandHalfK(Fp8Source src, half* w, int out, int ld) {
+__global__ void esm2ExpandHalfK(Fp8Source src, half* w, int out, int ld)
+#if LF_OWN(0)
+{
   int j = 256 * blockIdx.x + threadIdx.x, i = blockIdx.y;
   if (j < out) w[(size_t)i * ld + j] = __float2half(src.get(i, j, out));
 }
+#else
+;
+#endif
 inline bool expandDenseParts(const std::vector<std::string>& names, int in, int out, half* w) {
   bool dense = false;
   for (const auto& name : names) dense |= !M.isResident("e/" + name);
@@ -71,7 +77,9 @@ inline bool expandDenseParts(const std::vector<std::string>& names, int in, int 
   return true;
 }
 
-__global__ void esm2ColScaleK(Fp8Source src, float* sw, int in, int out) {
+__global__ void esm2ColScaleK(Fp8Source src, float* sw, int in, int out)
+#if LF_OWN(0)
+{
   __shared__ unsigned a[8][32];
   const int x = threadIdx.x, y = threadIdx.y, j = blockIdx.x * 32 + x;
   unsigned m = 0;
@@ -84,10 +92,15 @@ __global__ void esm2ColScaleK(Fp8Source src, float* sw, int in, int out) {
     sw[j] = fp8Scale(m);
   }
 }
+#else
+;
+#endif
 
 // Each warp traverses 32 consecutive words on write and 32 * 33-stride
 // words on read. Both map one lane to each bank, also in a partial tile.
-__global__ void esm2WeightFp8K(Fp8Source src, const float* sw, E4* w, int in, int out) {
+__global__ void esm2WeightFp8K(Fp8Source src, const float* sw, E4* w, int in, int out)
+#if LF_OWN(0)
+{
   __shared__ float tile[32][33];
   const int x = threadIdx.x, i0 = blockIdx.y * 32, j0 = blockIdx.x * 32;
   #pragma unroll
@@ -99,6 +112,9 @@ __global__ void esm2WeightFp8K(Fp8Source src, const float* sw, E4* w, int in, in
     if (i0 + x < in && j0 + y < out)
       w[(size_t)(j0 + y) * in + i0 + x] = E4(ratio(tile[x][y], sw[j0 + y]));
 }
+#else
+;
+#endif
 
 // One block per row. A distinct set of warp partials for each reduction
 // lets every warp finish its broadcasts before the storage is used again.
@@ -124,7 +140,9 @@ template<class T> __device__ __forceinline__ T fp8Reduce(T v, T* partial) {
 // half context. The ordinary attention path can feed its float rows directly.
 template<class T, bool LN>
 __global__ void __launch_bounds__(256)
-esm2LnFp8K(const T* x, E4* x8, float* sx, int C, const float* scale, const float* offset) {
+esm2LnFp8K(const T* x, E4* x8, float* sx, int C, const float* scale, const float* offset)
+#if LF_OWN(0)
+{
   __shared__ float sums[2][8];
   __shared__ unsigned peak[8];
   const size_t row = blockIdx.x, start = row * C;
@@ -164,6 +182,9 @@ esm2LnFp8K(const T* x, E4* x8, float* sx, int C, const float* scale, const float
     if (c < C) x8[start + c] = E4(ratio(v[k], s));
   }
 }
+#else
+;
+#endif
 
 struct Fp8Projection { E4* w; float* sw; const float* bias; };
 struct Fp8Layer {
@@ -173,7 +194,9 @@ struct Fp8Layer {
 
 __global__ void esm2QkvFp8BiasRopeK(float* qkv, const float* sx, const float* sw,
                                     const float* bq, const float* bk, const float* bv,
-                                    const float2* cs, half* packed, int C) {
+                                    const float2* cs, half* packed, int C)
+#if LF_OWN(0)
+{
   const int row = blockIdx.x, pair = blockIdx.y * 256 + threadIdx.x;
   if (pair >= C / 2) return;
   const int d = pair & 31, col = (pair >> 5) * 64 + d;
@@ -197,6 +220,9 @@ __global__ void esm2QkvFp8BiasRopeK(float* qkv, const float* sx, const float* sw
   put(2 * C + col + 32, get(2, bv, col + 32));
   if (packed) { put(3 * C + col, 65504.f); put(3 * C + col + 32, 65504.f); }
 }
+#else
+;
+#endif
 
 __device__ __forceinline__ void fp8Residual(const float* x, const float* raw, float* y,
                                              const float* sx, const float* sw, const float* b, int C) {
@@ -205,14 +231,26 @@ __device__ __forceinline__ void fp8Residual(const float* x, const float* raw, fl
   if (c < C) y[i] = (x[i] + raw[i] * (sx[row] * sw[c])) + b[c];
 }
 __global__ void esm2OutFp8ResidK(const float* x, const float* raw, float* y, const float* sx, const float* sw,
-                                 const float* b, int C) { fp8Residual(x, raw, y, sx, sw, b, C); }
+                                 const float* b, int C)
+#if LF_OWN(0)
+{ fp8Residual(x, raw, y, sx, sw, b, C); }
+#else
+;
+#endif
 __global__ void esm2Fc2Fp8ResidK(const float* x, const float* raw, float* y, const float* sx, const float* sw,
-                                 const float* b, int C) { fp8Residual(x, raw, y, sx, sw, b, C); }
+                                 const float* b, int C)
+#if LF_OWN(0)
+{ fp8Residual(x, raw, y, sx, sw, b, C); }
+#else
+;
+#endif
 
 // A single contiguous shared row avoids keeping 40 erff results per thread.
 // Each lane only rereads its own elements, in the same order.
 __global__ void esm2BiasGeluFp8K(const float* h, const float* sx, const float* sw, const float* b,
-                                 E4* x8, float* sy, int F) {
+                                 E4* x8, float* sy, int F)
+#if LF_OWN(0)
+{
   extern __shared__ float gelu[];
   __shared__ unsigned peak[8];
   const size_t row = blockIdx.x, start = row * F;
@@ -227,6 +265,9 @@ __global__ void esm2BiasGeluFp8K(const float* h, const float* sx, const float* s
   if (!threadIdx.x) sy[row] = s;
   for (int c = threadIdx.x; c < F; c += 256) x8[start + c] = E4(ratio(gelu[c], s));
 }
+#else
+;
+#endif
 
 constexpr size_t fp8MaxWorkspace = size_t(32) << 20;
 inline size_t fp8PackBytes(int layers, int C, int F) {

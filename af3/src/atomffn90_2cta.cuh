@@ -1,6 +1,7 @@
 // atomffn90_2cta.cuh - 2-CTA/SM Hopper (sm_90a) FP16 atom QKV kernel (NA=64, HACC=true, 100% bit-exact with atomQkv90LnTK).
 // Included inside namespace affn90 by atomffn90ln.cuh after atomffn90t.cuh.
 #pragma once
+#include "kshard.h"
 
 #if !defined(LF_AF3_MAIN_TU)
 #if LF_TRI90
@@ -52,7 +53,9 @@ struct Qkv2Lay64 {
 };
 
 template <bool PRE_NORMED, bool FULL, bool S5, bool C16, bool OUT8 = false>
-__global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p) {
+__global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ QkvLnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(!S5 || !PRE_NORMED, "atomQkv90Ln2K S5 requires !PRE_NORMED");
   static_assert(!C16 || S5, "atomQkv90Ln2K C16 requires S5");
@@ -324,4 +327,7 @@ __global__ void __launch_bounds__(512, 2) atomQkv90Ln2K(const __grid_constant__ 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 #endif // !LF_AF3_MAIN_TU

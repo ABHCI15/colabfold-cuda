@@ -1,5 +1,6 @@
 // Included inside msa16. W[128][256] and vg[rows][256] both store value then gate.
 #pragma once
+#include "../../af3/src/kshard.h"
 namespace pwa_vg {
 
 __device__ __forceinline__ int sw(int r, int c) { return c ^ ((r & 7) << 3); }
@@ -26,7 +27,9 @@ __device__ __forceinline__ uint2 norm(uint2 raw, float4 sc, float4 of) {
 
 __global__ void __launch_bounds__(256, 2)
 project(const B16* __restrict__ m, const float* __restrict__ scale, const float* __restrict__ offset,
-        const half* __restrict__ W, uint4* __restrict__ vg, unsigned rows, unsigned tiles) {
+        const half* __restrict__ W, uint4* __restrict__ vg, unsigned rows, unsigned tiles)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) half sX[64 * 128], sW[3 * 16 * 256];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -100,6 +103,9 @@ project(const B16* __restrict__ m, const float* __restrict__ scale, const float*
   }
 #endif
 }
+#else
+;
+#endif
 
 // A zero grid cap selects the original projection for every chunk. All row strides preserve alignment.
 inline unsigned gridCap(bool hopper, int S, int T, int Cm, int Wd, size_t maxRows, const B16* m,

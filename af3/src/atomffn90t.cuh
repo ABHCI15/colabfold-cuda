@@ -7,6 +7,7 @@
 // the down projection's B operand. Same arithmetic (f32 accumulation, f16 operands); only the order of the MMAs' sums
 // differs. AF3_AFFNT=0: the 64-row kernel.
 #pragma once
+#include "kshard.h"
 // (included inside namespace affn90 by atomffn90ln.cuh, after atomFfn90LnK)
 
 #define AFT_DEVI __device__ __forceinline__
@@ -143,7 +144,9 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 // so row = samp*q1 + pos. A consumer warp covers RW=10 (NA=80 -> NC=2) or RW=12 (NA=96 -> NC=4) rows sharing only NC
 // step-invariant conditioning rows (gate, scale, shift, tg, postMask), also unlocking REG_ACT + NST=3 on NA=96!
 template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false>
-__global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p) {
+__global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
   static_assert(!(SACT && NO_RES), "SACT requires !NO_RES");
@@ -996,11 +999,16 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 
 // atomQkv90LnK transposed the same way: q|g from the q-normed atoms, k|v from the k-normed, each warpgroup one 128-channel
 // slice as two m64nNA products (channels 0-63 / 64-127 of W^T), stmatrix .trans back to [atom][channel], 80-atom tiles.
 template <bool PRE_NORMED, int NA, bool QKV_PRE = false, bool FULL = false, bool S5 = false, bool C16 = false, bool HACC = false, bool OUT8 = false>
-__global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p) {
+__global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ QkvLnParams p)
+#if LF_OWN(0)
+{
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
   static_assert(!FULL || QKV_PRE, "atomQkv90LnTK FULL requires QKV_PRE");
@@ -1452,6 +1460,9 @@ __global__ void __launch_bounds__(512, 1) atomQkv90LnTK(const __grid_constant__ 
   if (threadIdx.x == 0) __trap();
 #endif
 }
+#else
+;
+#endif
 template <int NA> static constexpr int Q4LNT_SMEM_V = 4 * NA * 128 + 4 * WUP_B + 256;
 static_assert(4 * 80 * 272 <= 4 * WUP_B && Q4LNT_SMEM_V<80> <= 232448, "atomQkv90LnTK<80> staging");
 static_assert(4 * 96 * 272 <= 4 * WUP_B && Q4LNT_SMEM_V<96> <= 232448, "atomQkv90LnTK<96> staging");

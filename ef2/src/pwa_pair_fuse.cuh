@@ -1,5 +1,6 @@
 // Included inside msa16. One query row per CTA, one key per warp, then one head per warp.
 #pragma once
+#include "../../af3/src/kshard.h"
 namespace pwa_pair {
 constexpr int MAX_T = 4096, STATIC_BYTES = (2 + 8) * 256 * sizeof(float);
 inline int stride(int T) { return (T + 31) & ~31; }
@@ -14,7 +15,9 @@ __device__ __forceinline__ float normSum(float v) {
 
 __global__ void __launch_bounds__(256, 4)
 pwaPairFuseK(const B16* __restrict__ pair, const float* __restrict__ scale, const float* __restrict__ offset,
-             const half* __restrict__ W, half* __restrict__ wh, int T, int pad, int pitch) {
+             const half* __restrict__ W, half* __restrict__ wh, int T, int pad, int pitch)
+#if LF_OWN(0)
+{
   __shared__ float sScale[256], sOffset[256], sW[8][256];
   extern __shared__ float logits[];
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, i = blockIdx.x;
@@ -85,6 +88,9 @@ pwaPairFuseK(const B16* __restrict__ pair, const float* __restrict__ scale, cons
   half* out = wh + ((size_t)warp * T + i) * pad;
   for (int j = lane; j < pad; j += 32) out[j] = __float2half_rn(j < T ? row[j] * inv : 0.f);
 }
+#else
+;
+#endif
 
 inline bool aligned(const void* p) { return p && ((uintptr_t)p & 15) == 0; }
 

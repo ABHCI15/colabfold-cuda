@@ -3,6 +3,7 @@
 // 192 rows an item in place of 128 bring them a third less often, and a third warpgroup shares the scaling, gating and storing that the
 // products wait for. A 128-column weight tile at a time: 64 sums a thread, 128 x 128 slots. (tinw90_tu.cu's: after tinw90.cuh.)
 #pragma once
+#include "kshard.h"
 #ifndef LF_TINW_MANY_LN_STAGE
 #define LF_TINW_MANY_LN_STAGE 1
 #endif
@@ -16,7 +17,9 @@ template <int C, int NW = 3> struct LayMany {
 };
 
 template <int C, bool T2_E8, int NW = 3>
-__global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __grid_constant__ Params p) {
+__global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __grid_constant__ Params p)
+#if LF_OWN(0)
+{
 #if LF_GIN90
   using namespace tr90;
   using L = LayMany<C, NW>;
@@ -219,4 +222,7 @@ __global__ void __launch_bounds__(LayMany<C, NW>::NTH, 1) tinw90ManyK(const __gr
   }
 #endif
 }
+#else
+;
+#endif
 }  // namespace tinw90

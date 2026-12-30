@@ -1,6 +1,7 @@
 // vjp_attn.cuh - Header-only, atomic-free, recompute-P tiled FP32 attention fwd+bwd for BioEmu2 VJP.
 // Zero O(K) SMEM, exact -INFINITY all-masked zero-output semantics, dead-key zero-writes, zero P/dl DRAM.
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cmath>
@@ -27,7 +28,9 @@ struct BatchedAttnArgs {
 
 // -------------------- 1. Windowed Attention (H=4, HD=32, WQ=32, WK=128) --------------------
 __global__ void __launch_bounds__(128)
-winAttnFwdK(BatchedAttnArgs a) {
+winAttnFwdK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[128][33];
   __shared__ float sV[128][33];
   __shared__ float sQ[32][33];
@@ -105,9 +108,14 @@ winAttnFwdK(BatchedAttnArgs a) {
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(128)
-winAttnBwdQK(BatchedAttnArgs a) {
+winAttnBwdQK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[128][33];
   __shared__ float sV[128][33];
   __shared__ float sQ[32][33];
@@ -190,10 +198,15 @@ winAttnBwdQK(BatchedAttnArgs a) {
     __syncwarp();
   }
 }
+#else
+;
+#endif
 
 // Atomic-free KV backward: 1 CTA per (particle p, head h, kTile=32 keys).
 __global__ void __launch_bounds__(128)
-winAttnBwdKVK(BatchedAttnArgs a) {
+winAttnBwdKVK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[32][33];
   __shared__ float sV[32][33];
   __shared__ float sQ[32][33];
@@ -295,10 +308,15 @@ winAttnBwdKVK(BatchedAttnArgs a) {
     }
   }
 }
+#else
+;
+#endif
 
 // -------------------- 2. Full Token Attention (H=16, HD=48, O(1)-in-K SMEM) --------------------
 __global__ void __launch_bounds__(128)
-tokAttnFwdK(BatchedAttnArgs a) {
+tokAttnFwdK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[32][49];
   __shared__ float sV[32][49];
   __shared__ float sQ[32][49];
@@ -416,9 +434,14 @@ tokAttnFwdK(BatchedAttnArgs a) {
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(128)
-tokAttnBwdQK(BatchedAttnArgs a) {
+tokAttnBwdQK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[32][49];
   __shared__ float sV[32][49];
   __shared__ float sQ[32][49];
@@ -538,9 +561,14 @@ tokAttnBwdQK(BatchedAttnArgs a) {
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(128)
-tokAttnBwdKVK(BatchedAttnArgs a) {
+tokAttnBwdKVK(BatchedAttnArgs a)
+#if LF_OWN(0)
+{
   __shared__ float sK[32][49];
   __shared__ float sV[32][49];
   __shared__ float sQ[32][49];
@@ -658,6 +686,9 @@ tokAttnBwdKVK(BatchedAttnArgs a) {
     }
   }
 }
+#else
+;
+#endif
 
 inline void launchAttnFwd(const BatchedAttnArgs& a, cudaStream_t s) {
   dim3 g((a.R + 31) / 32, a.H, a.M);

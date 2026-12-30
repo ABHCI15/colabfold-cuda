@@ -1,5 +1,6 @@
 // Nonzero-cycle pair update. One CTA owns complete rows, including the output.
 #pragma once
+#include "../../af3/src/kshard.h"
 
 namespace rfd4p::zcycle {
 
@@ -56,7 +57,9 @@ __device__ __forceinline__ void mma(float (&d)[4], uint4 a, unsigned lo, unsigne
 
 __global__ void __maxnreg__(176)
 projectK(half* z, const half* __restrict__ init, const float* __restrict__ weight,
-         const float* __restrict__ scale, const float* __restrict__ bias, size_t rows) {
+         const float* __restrict__ scale, const float* __restrict__ bias, size_t rows)
+#if LF_OWN(0)
+{
   extern __shared__ __align__(16) unsigned panel[];
   unsigned* weights = panel + Rows * P;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -139,12 +142,15 @@ projectK(half* z, const half* __restrict__ init, const float* __restrict__ weigh
     }
   }
 }
+#else
+;
+#endif
 
 #else
 // Same registration for generic PTX and smaller cards. The launch bound
 // distinguishes an empty image even when its JIT binary version matches.
 __global__ void __launch_bounds__(32)
-projectK(half*, const half*, const float*, const float*, const float*, size_t) {}
+projectK(half*, const half*, const float*, const float*, const float*, size_t) LF_PROBE
 #endif
 
 inline bool ready() {

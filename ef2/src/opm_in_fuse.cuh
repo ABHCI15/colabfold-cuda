@@ -1,5 +1,6 @@
 // Included in msa16 at outerProductMean. The projection is row-major W[128][64].
 #pragma once
+#include "../../af3/src/kshard.h"
 namespace opm_in_fuse {
 
 // Keep the same four consecutive channels per lane, two reductions and affine order as layerNormVK<128, B16, half>.
@@ -26,7 +27,9 @@ template <bool E8>
 __global__ void __launch_bounds__(128, 5)
 project(const B16* __restrict__ m, const float* __restrict__ mask, const float* __restrict__ scale,
         const float* __restrict__ offset, const half* __restrict__ W, uint4* __restrict__ a, uint4* __restrict__ b,
-        unsigned S, unsigned T, unsigned tiles) {
+        unsigned S, unsigned T, unsigned tiles)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) half w[128 * 64], x[64 * 128];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -134,6 +137,9 @@ project(const B16* __restrict__ m, const float* __restrict__ mask, const float* 
   }
 #endif
 }
+#else
+;
+#endif
 
 struct DeviceCaps {
   bool ok[2] = {false, false};

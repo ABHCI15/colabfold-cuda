@@ -1,5 +1,6 @@
 // --define=LF_EF2_RECYCLE80=1. The 256-channel recycle after the first pass on Ampere and Ada.
 #pragma once
+#include "../../af3/src/kshard.h"
 // Additional devices with LF_EF2_RECYCLE80=1: 1 = sm_87, 2 = sm_100a, 4 = sm_120a, 8 = sm_121a.
 #ifndef LF_EF2_RECYCLE80_EXT
 #define LF_EF2_RECYCLE80_EXT 0
@@ -59,7 +60,9 @@ template <class TI>
 __global__ void __launch_bounds__(256, 2)
 recycle80K(const B16* __restrict__ lm, const TI* __restrict__ zi, const float* __restrict__ scale,
            const float* __restrict__ offset, const half* __restrict__ W, const float* __restrict__ decay,
-           B16* __restrict__ z, size_t rows) {
+           B16* __restrict__ z, size_t rows)
+#if LF_OWN(0)
+{
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900) || \
     (__CUDA_ARCH__ == 1000 && ((LF_EF2_RECYCLE80_EXT) & 2)) || \
     (__CUDA_ARCH__ == 1200 && ((LF_EF2_RECYCLE80_EXT) & 4)) || \
@@ -164,6 +167,9 @@ recycle80K(const B16* __restrict__ lm, const TI* __restrict__ zi, const float* _
   }
 #endif
 }
+#else
+;
+#endif
 
 #if LF_EF2_RECYCLE80_EXT
 template <class TI>
