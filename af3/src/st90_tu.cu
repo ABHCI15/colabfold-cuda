@@ -343,44 +343,36 @@ __global__ void __launch_bounds__(128) padRowsK(const half* __restrict__ src, si
     d[c] = make_uint4(w[0], w[1], w[2], w[3]);
   }
 }
-static half* g_pad = nullptr;
-static size_t g_padCap = 0;
 #endif
 
 void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl) {
+            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl, half* pad) {
   Params p{};
   const auto bL2 = n <= 1024 ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
 #if LF_ST90_RAGGED
 #if LF_ST90_RAGGED == 3
-  const int rag = ragMode();
-  bool useDirect = (n & 7) && (rag == 1 || (rag == 3 && !(n & 1)));
-  if ((n & 1) && rag == 3) {
+  // aligned n: the TMA map on the logits; even ragged n: the direct kernel; odd n: the caller's scratch `pad` holds the
+  // logits copied into rows of roundup8(n) halves and the same TMA kernel reads it (no scratch: the direct kernel)
+  const bool padded = (n & 1) && pad != nullptr;
+  const bool useDirect = (n & 7) && !padded;
+  if (n & 7) {
+    static int saidN = 0;
+    if (n != saidN) { fprintf(stderr, "st90: n=%d %s\n", n, padded ? "pad copy + TMA" : "direct"); saidN = n; }
+  }
+  if (padded) {
     const int np = (n + 7) & ~7;
-    const size_t need = (size_t)heads * n * np;
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);
-    if (need > g_padCap && cs == cudaStreamCaptureStatusNone) {
-      if (g_pad) cudaFree(g_pad);
-      if (cudaMalloc(&g_pad, need * sizeof(half)) != cudaSuccess) { g_pad = nullptr; g_padCap = 0; }
-      else { g_padCap = need; fprintf(stderr, "st90: pad scratch %.1f MB for n=%d\n", need * 2.0 / 1e6, n); }
-    }
-    if (need <= g_padCap) {
-      padRowsK<<<dim3((unsigned)n, (unsigned)heads), 128, 0, stream>>>(pl, plHead, g_pad, n, np);
-      const cuuint64_t dims[3] = { (cuuint64_t)n, (cuuint64_t)n, (cuuint64_t)heads };
-      const cuuint64_t strides[2] = { (cuuint64_t)np * 2, (cuuint64_t)n * np * 2 };
-      const cuuint32_t box[3] = { 64u, 64u, 1u }, es[3] = { 1u, 1u, 1u };
-      CUresult r = lf_tu::tmaEncoder()(&p.mb, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, g_pad,
-                                       dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                       CU_TENSOR_MAP_SWIZZLE_128B, bL2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-      if (r != CUDA_SUCCESS) { fprintf(stderr, "st90: pad cuTensorMapEncodeTiled err %d\n", (int)r); exit(1); }
-    } else {
-      useDirect = true;
-    }
+    padRowsK<<<dim3((unsigned)n, (unsigned)heads), 128, 0, stream>>>(pl, plHead, pad, n, np);
+    const cuuint64_t dims[3] = { (cuuint64_t)n, (cuuint64_t)n, (cuuint64_t)heads };
+    const cuuint64_t strides[2] = { (cuuint64_t)np * 2, (cuuint64_t)n * np * 2 };
+    const cuuint32_t box[3] = { 64u, 64u, 1u }, es[3] = { 1u, 1u, 1u };
+    CUresult r = lf_tu::tmaEncoder()(&p.mb, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, pad,
+                                     dims, strides, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                     CU_TENSOR_MAP_SWIZZLE_128B, bL2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "st90: pad cuTensorMapEncodeTiled err %d\n", (int)r); exit(1); }
   }
   if (useDirect) {
     p.pl = pl; p.plHead = plHead;
-  } else if (!(n & 7) || rag != 3)
+  } else if (!padded)
 #else
   const bool useDirect = (n & 7) || LF_ST90_RAGGED == 2;
   if (useDirect) {

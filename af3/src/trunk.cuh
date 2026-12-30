@@ -4474,7 +4474,7 @@ inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const floa
   static const int env = 1;
   static const bool lnhOn = true;
   return env > 0 && lnhOn && hopperKernels() && pair16 && C == 128 && heads == 16 && d == 24 &&
-         (!seqMask || MASK_ALL_ONES) && ((n & 7) == 0 || (LF_ST90_RAGGED && approxAllowed(2) && (LF_ST90_RAGGED != 3 || st90::ragMode() != 0))) &&
+         (!seqMask || MASK_ALL_ONES) && ((n & 7) == 0 || (LF_ST90_RAGGED && approxAllowed(2))) &&
          n >= std::max(64, h90Min()) && n <= 4096;
 }
 // phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
@@ -4699,8 +4699,13 @@ float* singleTrack(float* single, const float* pair, const float* seqMask, int n
       if (!useSt90) { fprintf(stderr, "st90: half pair logits reached ineligible consumer (n=%d)\n", n); lfExit(1); }
       stPl16 = false;
       T* o = scratch<T>("st.o", (size_t)n * Wd);
+      half* stPad = nullptr;
+#if LF_ST90_RAGGED == 3
+      // (odd n: TMA-aligned copy of the logits; declined scratch -> the direct kernel)
+      if (n & 1) stPad = scratch<half>("st.pad", (size_t)heads * n * (((size_t)n + 7) & ~size_t(7)), false);
+#endif
       if (!st90::run(qkvg, W(A + ".qBias"), reinterpret_cast<const half*>(pl), stPlStride ? stPlStride : pairs, o,
-                     n, heads, 1.f / sqrtf((float)d), gateBias)) {
+                     n, heads, 1.f / sqrtf((float)d), gateBias, stPad)) {
         fprintf(stderr, "st90: tu_run refused half pair logits (n=%d)\n", n); lfExit(1);
       }
       linear<T, float>(o, single, n, Wd, Cs, A + ".outputProjection", false, 1.f);

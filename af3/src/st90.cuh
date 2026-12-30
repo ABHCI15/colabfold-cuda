@@ -20,23 +20,19 @@
 namespace st90 {
 
 void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl);
-// LF_ST90_RAG (with LF_ST90_RAGGED=3): 0 = stock fallback at n%8, 1 = direct kernel at every ragged n,
-// 3 = even ragged n direct, odd n pad copy + TMA (the default when built with LF_ST90_RAGGED=3)
-inline int ragMode() { static const int r = getenv("LF_ST90_RAG") ? atoi(getenv("LF_ST90_RAG")) : (LF_ST90_RAGGED == 3 ? 3 : 0); return r; }
+            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl, half* pad = nullptr);
+// (LF_ST90_RAGGED=3: `pad`, heads x n x roundup8(n) halves from the caller's scratch, lets an odd n copy the logits into
+// TMA-aligned rows; nullptr, or any even n, takes the direct kernel)
 
 #if !defined(LF_ST90_TU)
 inline bool run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-                int n, int heads, float scale, float gateBias) {
+                int n, int heads, float scale, float gateBias, half* pad = nullptr) {
   if (heads != 16 || (!LF_ST90_RAGGED && (n & 7) != 0) || (plHead & 7) != 0 || n < 64 || n > 4096) return false;
-#if LF_ST90_RAGGED == 3
-  if ((n & 7) && ragMode() == 0) return false;
-#endif
 #if LF_ST90_RAGGED
   if (plHead < (size_t)n * n) return false;
 #endif
   const bool usePdl = ((trunkPdlMask() & (1 << 6)) != 0) && pdlUse();
-  tu_run(qkvg, qBias, pl, plHead, out, n, heads, scale, gateBias, STREAM, usePdl);
+  tu_run(qkvg, qBias, pl, plHead, out, n, heads, scale, gateBias, STREAM, usePdl, pad);
   return true;
 }
 #endif
