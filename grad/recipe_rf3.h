@@ -175,6 +175,7 @@ struct Rf3Recipe : Of3Recipe {
     int len = 0;
     for (int q = 0; q < 4; ++q) {
       const int ch = q4[q];
+      if (ch < 0 || ch > 95) return false;
       if (ch > 0) buf[len++] = static_cast<char>(ch + 32);
     }
     if (nucleic) return len == 3 && buf[0] == 'C' && buf[2] == '\'' && (buf[1] == '1' || buf[1] == '3' || buf[1] == '4');

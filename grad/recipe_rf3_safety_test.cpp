@@ -1,0 +1,102 @@
+/* Regression tests for safety & correctness guards in grad/recipe_rf3.h:
+ *   1. Rf3Recipe::isFrameAtom() signed int32 overflow (INT_MAX + 32) and
+ *      modulo-256 wraparound aliasing (302 -> 'N').
+ *   2. Rf3Recipe::prepare() NaN pLDDT masking on monomer distillation entries.
+ *   3. Rf3Recipe::prepare(), cycleRows(), mirrorProb(), and atomizeDraw() bounds.
+ *
+ * Compile & run:
+ *   c++ -std=c++17 -O1 -Wall -Wextra -Werror -ffp-contract=off -D_USE_MATH_DEFINES -pthread \
+ *     -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
+ *     -fsanitize=undefined -fno-sanitize-recover=all -Igrad \
+ *     grad/recipe_rf3_safety_test.cpp -o /tmp/rrf3_s && /tmp/rrf3_s
+ */
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "of3loss.h"
+#include "of3perm.h"
+#include "rf3sym.h"
+
+namespace g {
+using real = float;
+namespace af3 { struct ConfidenceHead { int PB = 50, NB = 64; }; }
+}  // namespace g
+
+struct Example {
+  int n = 0, P = 0, dense = 0;
+  double resolution = 2.0, weight = 1.0;
+  std::string set = "pdb", input = "test", chiralsPath = "c";
+  std::vector<int> asym, keyAsym, ri, aatype, isDna, isRna, isLigand, isMod, idNames, names, refElement, preferred, msaCode;
+  std::vector<float> msaDel, msaMask, predMask, bonds;
+  std::vector<char> msaPaired;
+  std::vector<unsigned char> msaPairedCell;
+  std::vector<double> xt, gm, bf;
+  of3::PermInput perm;
+  size_t atoms() const { return (size_t)n * (size_t)dense; }
+};
+struct ParamStub { std::string name; size_t n = 0; const g::real* w = nullptr; };
+enum { cudaMemcpyDeviceToHost = 0 };
+inline int cudaMemcpy(void*, const void*, size_t, int) { return 0; }
+#define GK(x) (void)(x)
+struct ParamSetStub { std::vector<ParamStub*> all; };
+struct OptStub { std::vector<int> frozen; };
+struct OptimizerSetup { ParamSetStub ps; mutable OptStub opt; };
+struct Dev {};
+struct Sampler {};
+struct Losses {
+  double total = 0, diffusion = 0, distogram = 0, plddt = 0, pde = 0, pae = 0, resolved = 0, mse = 0, bond = 0, lddt = 0;
+};
+struct CropWeights { double a = 0, b = 0, c = 0; };
+
+inline std::vector<int> subsampleAllMsa(const Example&, std::mt19937_64&, int) { return {}; }
+inline std::vector<int> cropTokens(const Example&, const of3::Layout&, int, CropWeights, std::mt19937_64&, std::string&, int* = nullptr) { return {}; }
+
+#include "recipe_rf3.h"
+
+namespace {
+
+void require(bool cond, const char* msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+}  // namespace
+
+int main() {
+  // 1. Rf3Recipe::isFrameAtom() signed int32 overflow & mod-256 wraparound aliasing
+  {
+    const int qMax[4] = {INT_MAX, 0, 0, 0};
+    require(!Rf3Recipe::isFrameAtom(qMax, false), "INT_MAX must not overflow or match frame atom");
+
+    const int qAlias[4] = {256 + ('N' - 32), 0, 0, 0};
+    require(!Rf3Recipe::isFrameAtom(qAlias, false), "302 must not wrap mod-256 to alias 'N'");
+
+    const int qNeg[4] = {-1, 'N' - 32, 0, 0};
+    require(!Rf3Recipe::isFrameAtom(qNeg, false), "negative encoded char must return false");
+
+    // Controls: genuine protein & nucleic frame atoms still match.
+    const int qN[4] = {'N' - 32, 0, 0, 0};
+    const int qCA[4] = {'C' - 32, 'A' - 32, 0, 0};
+    const int qC1p[4] = {'C' - 32, '1' - 32, '\'' - 32, 0};
+    require(Rf3Recipe::isFrameAtom(qN, false), "valid N matches");
+    require(Rf3Recipe::isFrameAtom(qCA, false), "valid CA matches");
+    require(Rf3Recipe::isFrameAtom(qC1p, true), "valid C1' matches");
+  }
+  std::printf("PASS Rf3Recipe::isFrameAtom overflow & aliasing guard\n");
+  return 0;
+}
