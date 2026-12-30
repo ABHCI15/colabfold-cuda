@@ -7471,7 +7471,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           qDone = qkvEarly = true;
         }
 #if LF_CHAI_QKV_NOGATE
-        if (!qDone && !tok && hopperKernels() && grows > 1536 && C == 768 && Wd == 768 &&
+        if (tokNoGateOk && !qDone && !tok && hopperKernels() && grows > 1536 && C == 768 && Wd == 768 &&
             (((uintptr_t)at(qkvg, 3 * Wd) & 15) == 0)) {
           dgemm90::launchF16ZeroY192(at(x, C), ptc::kMajor<true>(Wh(wq), C, 3 * Wd), at(qkvg, 3 * Wd), (int)grows, 3 * Wd, C);
           qDone = qkvEarly = true;
