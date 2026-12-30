@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,9 @@ FLAGS = ("LF_FL16_SEER_WIDE", "LF_FL16_SEER_GROUPS", "LF_FL_SEER_JOINT", "LF_FL_
 
 
 def excerpt(source, begin, end):
+    occurrences = source.count(begin)
+    if occurrences > 1:
+        raise ValueError(f"ambiguous production source marker {begin.strip()!r}: found {occurrences}")
     start = source.find(begin)
     stop = source.find(end, start + len(begin)) if start >= 0 else -1
     if start < 0 or stop < 0:
@@ -54,7 +58,14 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    compiler = shlex.split(os.environ.get("CXX", "clang++"))
+    compiler = shlex.split(os.environ.get("CXX", ""))
+    if not compiler:
+        detected = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+        if not detected:
+            parser.error("no C++ compiler found on PATH; set CXX to a compiler command")
+        compiler = [detected]
+    elif not shutil.which(compiler[0]):
+        parser.error(f"CXX compiler command {compiler[0]!r} was not found")
     sdk = compiler_flags(compiler)
     sanitizers = [f"-fsanitize={args.sanitize}", "-fno-sanitize-recover=all"] if args.sanitize else []
     with tempfile.TemporaryDirectory(prefix="hopper16-mask-check-") as tmp:
