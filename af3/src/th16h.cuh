@@ -359,7 +359,7 @@ inline bool ready() { return readyCfg<CfgDef>(); }
 // (the caller's bf16 planes and cuBLASLt). Sets *ovf.
 inline const float* plan(int np, size_t cs, int C, const float* lnS, const float* lnO, const half* Wp, const void* a, const void* b,
                         const void* p, unsigned** ovf) {
-  if (!lfmath::allowApprox() || !haccAllowed() || ccOf() != 120) return nullptr;
+  if (!lfmath::allowApprox() || !haccAllowed() || (ccOf() != 120 && ccOf() != 121)) return nullptr;
   if (np < 256 || (np & 7) || cs != (size_t)np * np || C < 1 || C > 65535) return nullptr;
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return nullptr;     // (TMA's 16-byte global alignment; the epilogue's uint4)
   if (!ready()) return nullptr;
