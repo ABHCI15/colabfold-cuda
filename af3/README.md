@@ -240,6 +240,8 @@ than fetched. Folds are byte-identical either way.
 | `--pair-precision=fp32` | | keep the trunk pair and recycled pair in FP32 with `--embeddings-only`. This doubles storage for these buffers relative to BF16. Fast mode and FP8 settings still apply. Pair-dependent kernels can change. |
 | `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without frames; `--save-distogram` still writes its file; a served job may carry it) |
 | `--load-pair-embedding=<npy>`, `--load-single-embedding=<npy>` | | fold from given trunk embeddings, as `--save-embeddings` writes them, in place of running the trunk: float32, tokens x tokens x pair width and tokens x single width, both together. One input and one GPU, not with `--embeddings-only` or `--affinity`; a served job may carry them. The pair is kept in FP32 |
+| `--approx=0\|1\|2` | 0 | choose the level of software approximations. `--approx` means level 1. Level 2 also permits experimental paths. Both levels keep attention dense unless you add `--spatt` at level 2 |
+| `--spatt` | off | with `--approx=2`, allow sparse pair attention where the model, card and length support it. Works with `--fp8` or `--no-fp8`. The command rejects `--spatt` alone or with level 0 or 1 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, H100, Blackwell), skip the FP8 matrix products, an approximation, and fold in 16-bit. Elsewhere it changes nothing |
 | `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `ofold`, `opendde`, `opendde_v2`, `protenix1` or `helixfold3` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
@@ -265,6 +267,10 @@ the total launch count was correct.
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
+
+Choose the approximation level and attention mode when starting the batch or server. For example, use
+`--approx=2` for dense attention or `--approx=2 --spatt` to allow sparse attention. Each job inherits these settings.
+Omitting `--spatt` on a client leaves the server's permission in effect. To compare the two modes, start separate processes.
 
 - `--batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags> [its own settings]`) in one process -
   three folds in 1.0 s where three commands take 2.4. A line that fails is reported and skipped, and the batch exits 1.
