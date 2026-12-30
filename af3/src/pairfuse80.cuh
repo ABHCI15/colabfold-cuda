@@ -49,7 +49,7 @@
 // LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K<0> (grid column output + pair transition) on sm_86 only, under
 // --approx=2, where the f16-sum mma runs at twice the f32-sum rate. A bit per product, so each can be timed alone:
 //   1 the grid output (gathered x Wout, K = 128)    2 transition 1 (LN(z) x W1, K = 128, both SwiGLU halves)
-//   4 transition 2 (SwiGLU x W2, K = I: f16 within each 32-row chunk, added into the f32 sum between chunks)
+//   4 transition 2 (SwiGLU x W2, K = I: one f16 sum over all of K, widened to f32 for the residual add)
 // A non-finite 16-bit sum raises fl90's pvOvf flag and the fold runs again on the original kernel (PV_HACC_OFF).
 // 0 (default): compiled out, the kernel and its launch unchanged.
 #ifndef LF_GOUTTRANS_H16_SM86
@@ -2612,6 +2612,11 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
   const int mChunks = I >> 5;
   const uint32_t sw1a_ld = (uint32_t)(stageSw<16>(kl, cl) * 2);
   float acc[NT][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+  // (H16 & 4: transition 2's whole sum, K = I, in f16; widened into acc after the last chunk. A per-chunk flush into
+  //  acc kept both live and spilled 184 bytes a thread at 128 registers)
+  [[maybe_unused]] uint32_t acch[NT][2] = {};
+#endif
   for (int mc = 0; mc < mChunks; ++mc) {
     const int st = (mc & 1) ^ 1;
     cpWait<0>();
@@ -2619,9 +2624,6 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
     if (mc + 1 < mChunks) issueTr32(st ^ 1);
     const uint32_t stBase = sb + (uint32_t)st * (uint32_t)STAGE;
     auto swg = [&](float u, float v) { return u * sigmH(u) * v; };
-#if LF_GOUTTRANS_H16_SM86
-    [[maybe_unused]] uint32_t acch[NT][2] = {};      // (H16 & 4: this 32-row chunk of transition 2 in f16, then into acc)
-#endif
 #pragma unroll 1
     for (int sub = 0; sub < 2; ++sub) {
       const uint32_t aBase = stBase + (uint32_t)(sub * 8192);
@@ -2707,17 +2709,13 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
         mma16816(acc[et + 1], hh, f[cur][2], f[cur][3]);
       }
     }
-#if LF_GOUTTRANS_H16_SM86
-    if constexpr ((H16 & 4) != 0) {
-#pragma unroll
-      for (int et = 0; et < NT; ++et) {
-        float c[4];
-        h16Bad |= gtToF32(acch[et], c);
-        acc[et][0] += c[0]; acc[et][1] += c[1]; acc[et][2] += c[2]; acc[et][3] += c[3];
-      }
-    }
-#endif
   }
+#if LF_GOUTTRANS_H16_SM86
+  if constexpr ((H16 & 4) != 0) {
+#pragma unroll
+    for (int et = 0; et < NT; ++et) h16Bad |= gtToF32(acch[et], acc[et]);
+  }
+#endif
 
   int eTid;
   asm volatile("mov.u32 %0, %%tid.x;" : "=r"(eTid));
