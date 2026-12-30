@@ -1354,13 +1354,15 @@ static int foldMain(int argc, char** argv) {
             ? (lastPass > 0 ? (lastPass + 1) : 0)
             : ((hiEff > cr.first) ? hiEff : std::min(8, std::max(0, lastPass + 1 - 3)));
         spHi = spPassesSet ? ((spPassesCfg < 0) ? lastPass : ((spPassesCfg >= 99) ? (lastPass + 1) : std::min(spPassesCfg, lastPass))) : spDefHi;
-        if (pass == 2 && spGateArmed) {
+        const int spGatePass = (spGate > 0 && lastPass >= 3 && fl90::spProbeEnv() && fl90::spReuse()) ? 1 : 2;     // (AF3_FL_SP_PROBE)
+        fl90::SP_PROBE_PASS = spGatePass == 1 && pass == 0;
+        if (pass == spGatePass && spGateArmed) {
           spGateArmed = false;
           const float kept = fl90::spGateKept(t.n);
           spGateDense = kept >= (float)spGate;
           if (getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"))) fprintf(stderr, "[FL_SP_GATE] n=%d first selection keeps %.1f pct -> %s\n", t.n, kept, spGateDense ? "dense" : "sparse");
         }
-        const bool wantSp = spEligible && !wantTK && !(pass >= 2 && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
+        const bool wantSp = spEligible && !wantTK && !(pass >= spGatePass && spGateDense) && ((spPassesSet || spMode == 2) ? (spHi > 0 && pass < spHi)
                                                                                    : ((hiEff > cr.first) ? wantC : (spHi > 0 && pass < spHi)));
         wantSpReuse = wantSp && fl90::spReuse();
         const uint32_t spSelMask = fl90::spSelEnv(fp8TriHopper());
@@ -1894,7 +1896,7 @@ static int foldMain(int argc, char** argv) {
         !sharded(t) && keptLo < 0 && !structural && framesDir.empty() && diffusion.motifFile.empty() &&
         !M.flag("trunk.dialect.chaiSampler") && M.has("diffusion.transformer.heads")) {
       const int heads5 = (int)M.meta("diffusion.transformer.heads"), sms5 = tk90::tokDeviceSms();
-      const bool has5 = (tk90::tokUse2x2(nD, heads5, 5, sms5) && nD <= 1408) || tk90::tokUseR3_400(nD, heads5, 5, sms5) ||
+      const bool has5 = (tk90::tokUse2x2(nD, heads5, 5, sms5) && nD <= tk90::tokMaxN()) || tk90::tokUseR3_400(nD, heads5, 5, sms5) ||
                         tk90::tokUseR4_200(nD, heads5, 5, sms5);
       const size_t all = seedGroups[gi].size() * (size_t)samples;
       fives = has5 && (all % 5 == 0 || all % 5 == 4);

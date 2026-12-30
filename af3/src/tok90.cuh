@@ -111,6 +111,9 @@ inline LF_TLS bool TOK90_G8_RAN = false;
 inline LF_TLS const uint8_t* TOK90_Q8 = nullptr;
 inline LF_TLS bool TOK90_Q8_RAN = false;
 inline int tokDeviceSms();
+// (fable: the five-sample one-wave token-attention forms extend from 1,408 (22 tiles) to 1,536 (24 tiles) by default via the
+//  general three-query-tile form; 16-bit packed Q/gate stays <= 22 tiles (diffusion.cuh). AF3_TOK_MAXN=1408 restores old cap.)
+inline int tokMaxN() { static const int v = getenv("AF3_TOK_MAXN") ? std::min(2048, std::max(1408, atoi(getenv("AF3_TOK_MAXN")))) : 1536; return v; }
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
 inline bool tok5s3qLw32Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_LW32") && !atoi(getenv("AF3_TOK_5S3Q_LW32"))); return v; }
@@ -125,11 +128,11 @@ inline bool tokB8Takes(int n, int heads) {
   return false;
 #else
   if (heads == 16 && n >= 193 && n <= 208 && tokR4E8On() && tokDeviceSms() >= 128) return true;
-  if (heads != 16 || n < 385 || n > 1408) return false;
+  if (heads != 16 || n < 385 || n > tokMaxN()) return false;
   const int qt = (n + BQ - 1) / BQ, last = n - (qt - 1) * BQ;
   if ((n <= 400) || qt == 10 || qt == 13 || qt == 16 || qt == 19 || qt == 22) return true;
   if (tok5s3qGenEnv() > 0 && tok5s3qB8G8Env() && tok5s3qEnv() > 0 && tokDeviceSms() >= 128 &&
-      (qt == 11 || qt == 12 || qt == 14 || qt == 15 || qt == 17 || qt == 18 || qt == 20 || qt == 21)) {
+      (qt == 11 || qt == 12 || qt == 14 || qt == 15 || qt == 17 || qt == 18 || qt == 20 || qt == 21 || qt >= 23)) {
     if (qt <= 15) return tok5s3qW4Env() > 0;
     return tok5s3qLw32Env() || !(last > 16 && last <= 32);
   }
@@ -142,13 +145,13 @@ inline bool tok16B8Takes(int n, int heads) {
   (void)n; (void)heads;
   return false;
 #else
-  if (!tok16B8Env() || heads != 16 || n < 385 || n > 1408 || tokDeviceSms() < 128) return false;
+  if (!tok16B8Env() || heads != 16 || n < 385 || n > tokMaxN() || tokDeviceSms() < 128) return false;
   if (n <= 400) return true;
   const int qt = (n + BQ - 1) / BQ;
   if (qt == 10) return !(getenv("AF3_TOK_7WG_600") && !atoi(getenv("AF3_TOK_7WG_600")));
   if (qt >= 11 && qt <= 16) return true;
   if (qt == 19) return tokDeviceSms() >= 132;
-  if (qt >= 20 && qt <= 22) return true;
+  if (qt >= 20) return true;   // (fable TEST: to tokMaxN above)
   return false;
 #endif
 }
@@ -778,7 +781,7 @@ inline bool tokV256Eligible(int n, int heads, size_t rows) {
 #else
   if (!hopperKernels() || !tokS192On()) return false;
   const int sms = tokDeviceSms();
-  if (tokUse2x2(n, heads, rows, sms) && n <= 1408)
+  if (tokUse2x2(n, heads, rows, sms) && n <= tokMaxN())
     return tokPvHaccEnv() && tok192aEnv() && tok2x2PipeEnv() >= 1;
   if (tokUseR4_200(n, heads, rows, sms) || tokUseR3_400(n, heads, rows, sms))
     return tokS192ShortOn() && (!tokR4LongTail(n) || (tokR4FullS192Env() && lfmath::allowApprox2()));   // (#824: see tokR4FullEnv)
@@ -832,7 +835,7 @@ inline bool vt8Takes(int n, int samples, int heads) {
   (void)n; (void)samples; (void)heads;
   return false;
 #else
-  if (samples != 5 || heads != 16 || n > 1408) return false;
+  if (samples != 5 || heads != 16 || n > tokMaxN()) return false;
   if (!hopperKernels() || !tokS192On()) return false;
   const int sms = tokDeviceSms();
   if (sms < 114) return false;
@@ -854,14 +857,14 @@ inline bool g8Takes(int n, int samples, int heads) {
   return false;
 #else
   if (!tokG8Env() || !tokH2EpiOn() || !vt8Takes(n, samples, heads)) return false;
-  if (samples != 5 || heads != 16 || n < 577 || n > 1408) return false;
+  if (samples != 5 || heads != 16 || n < 577 || n > tokMaxN()) return false;
   const int sms = tokDeviceSms();
   const int QT = (n + BQ - 1) / BQ, last = n - (QT - 1) * BQ;
   if (QT == 10 && sms >= 128 && tok7wg600Env() && vt8_7wgOn()) return true;
   if (tok469Env() > 0 && tok5s3qEnv() > 0 && QT == 19 && sms >= 132) return true;
   const bool genB8G8 = tok5s3qGenEnv() > 0 && tok5s3qB8G8Env();
   const bool qtGenW4 = genB8G8 && tok5s3qW4Env() > 0 && (QT == 11 || QT == 12 || QT == 14 || QT == 15);
-  const bool qtGen3q = genB8G8 && (QT == 17 || QT == 18 || QT == 20 || QT == 21);
+  const bool qtGen3q = genB8G8 && (QT == 17 || QT == 18 || QT == 20 || QT == 21 || QT >= 23);
   const bool qt5s3q = (QT == 22 || QT == 16) || (tok5s3q800Env() > 0 && QT == 13) || qtGenW4 || qtGen3q;
   const bool useW4 = (tok5s3qW4Env() > 0 && (QT == 16 || (tok5s3q800Env() > 0 && QT == 13))) || qtGenW4;
   if (tok5s3qEnv() > 0 && qt5s3q && sms >= 128 && !(!useW4 && last > 16 && last <= 32)) return true;
@@ -12896,7 +12899,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #ifdef LF_EF2_BUILD
   const bool usePvHacc = false;
 #else
-  const bool usePvHacc = tokPvHaccEnv() && n <= 1408 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const bool usePvHacc = tokPvHaccEnv() && n <= tokMaxN() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #endif
   if (usePvHacc) fl90::PV_HACC_USED = true;
 #ifdef LF_EF2_BUILD
@@ -13121,7 +13124,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     }
     const int t5s3qGen = tok5s3qGenEnv();
     const bool qtGenW4 = t5s3qGen > 0 && t5s3qW4 > 0 && (QT == 11 || QT == 12 || QT == 14 || QT == 15);
-    const bool qtGen3q = t5s3qGen > 0 && (QT == 17 || QT == 18 || QT == 20 || QT == 21);
+    const bool qtGen3q = t5s3qGen > 0 && (QT == 17 || QT == 18 || QT == 20 || QT == 21 || QT >= 23);
     const bool qt5s3q = (QT == 22 || QT == 16) || (t5s3q800 > 0 && QT == 13) || qtGenW4 || qtGen3q;
     const bool useW4 = (t5s3qW4 > 0 && (QT == 16 || (t5s3q800 > 0 && QT == 13))) || qtGenW4;
     const bool lw32Veto = (pv.e8 > 0.f && !useW4 && last > 16 && last <= 32) && !(tok5s3qLw32Env() && useQk8 && canB8);
@@ -13509,7 +13512,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
     return;
   }
   static const bool tok5s3q16Gen = !(getenv("AF3_TOK_5S3Q16_GEN") && !atoi(getenv("AF3_TOK_5S3Q16_GEN")));
-  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && QT <= 22 && (last > 48 || tok5s3q16Gen) && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
+  if (tok5s3q16Env > 0 && rows == 5 && heads == 16 && QT >= 20 && n <= tokMaxN() && (last > 48 || tok5s3q16Gen) && sms >= 128 && usePvHacc && tokApMode == 2 && p.e8 == 0.f) {
     const int nPair = (3 - (QT % 3)) % 3, perH = (QT - 2 * nPair) / 3 + nPair;
     p.items = heads * perH;
     p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));

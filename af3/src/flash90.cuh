@@ -179,6 +179,12 @@ inline void spFoldReset() {
 }
 inline int spGatePct(int n, bool is8) { static const int v = getenv("AF3_FL_SP_GATE") ? atoi(getenv("AF3_FL_SP_GATE")) : -1; return v >= 0 ? v : (is8 && sp8_600On(n) ? 75 : 0); }
 constexpr int SP_GATE_SLOTS = 8;
+// (claude 12-30, AF3_FL_SP_PROBE, default 1, 0 = off: under the density gate pass 0 runs the sparse kernel in the eight sampled slots only, every
+// other call dense, and the gate is read at pass 1 instead of 2: a job sent to dense pays for eight selections, not for two sparse passes. 16 natural
+// jobs of 577..768 tokens: trunk of the five gated ones +.9 -> +.1 pct over dense, the eleven sparse ones -3.45 -> -3.3; 8d9z's DockQ .30 -> .74)
+inline bool spProbeEnv() { static const bool v = !(getenv("AF3_FL_SP_PROBE") && !atoi(getenv("AF3_FL_SP_PROBE"))); return v; }
+inline LF_TLS bool SP_PROBE_PASS = false;
+inline bool spProbeSkips(int slot) { return SP_PROBE_PASS && !(slot >= 10 && (slot - 10) % 11 == 0 && (slot - 10) / 11 < SP_GATE_SLOTS); }
 constexpr size_t SP_GATE_WORDS = 16 + (size_t)512 * 4 * 32;
 inline LF_TLS uint32_t* SP_GATE_HOST = nullptr;
 inline LF_TLS cudaEvent_t SP_GATE_EV = nullptr;
@@ -11870,6 +11876,7 @@ inline bool sp8WillRun(const Params& p, int lastW, int mode) {
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
   if (!spBs8Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (spProbeSkips(GATE_OUT.spKey)) return false;
   if (spMode == 2 && spLm64Env() > 0) return false;
   if (!spLenOk(p.n, true) || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || !p.pv8t || !p.kv8p || !p.out8 || !(p.pv8Th > 6.5f) || p.qBias != nullptr) return false;
@@ -11890,6 +11897,7 @@ inline bool sp16WillRun(const Params& p, int mode, bool allowNo195 = false) {
   const int spMode = spModeEnv();
   const int spTiles = (p.n + BQ - 1) / BQ;
   if (!spBs16Ok || (spMode != 1 && spMode != 2 && spMode != 9) || !SPARSE_PASS || !GATE_OUT.sparseOk || p.nk != 0) return false;
+  if (spProbeSkips(GATE_OUT.spKey)) return false;
   if (spMode == 2 && spLm64Env() > 0) return false;
   if (!spLenOk(p.n, false) || spTiles < 4 || spTiles > 32) return false;
   if (p.heads != 4 || p.rows != p.n || p.qBias != nullptr) return false;
