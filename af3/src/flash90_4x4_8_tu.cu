@@ -1470,7 +1470,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4JointMaskK(
 }
 
 void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
-                               int massFloorPct, int thrPct, int minKeep, int maxKeep, bool pinLast,
+                               uint32_t spDiag, int massFloorPct, int thrPct, int minKeep, int maxKeep, bool pinLast,
                                uint64_t chainFloor, half* qMean, const half* kMean,
                                float* bMax, uint32_t* spBuf, cudaStream_t stream) {
   const int tiles = (n + 63) / 64;
@@ -1480,7 +1480,7 @@ void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, 
   else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   const int g8Cnt = (rg4 + 1) / 2;
   seerRg4JointMaskK<<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-      n, tiles, 2u, chainFloor, 0.01f * (float)massFloorPct, 0.01f * (float)thrPct,
+      n, tiles, spDiag, chainFloor, 0.01f * (float)massFloorPct, 0.01f * (float)thrPct,
       minKeep, maxKeep, pinLast, qMean, kMean, bMax, spBuf);
 }
 #endif

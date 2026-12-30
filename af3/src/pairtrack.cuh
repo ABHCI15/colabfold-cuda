@@ -4817,7 +4817,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 && MASK_ALL_ONES && glo == 0 && n >= h90Min() &&
                               rows >= 64 && prs >= (size_t)h90Min() * h90Min();
 #if LF_FL_SP_PASSES != 0
-        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+        fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32) && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
         fl90::GATE_OUT.row0 = (int)r0;
 #endif
@@ -6807,7 +6807,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           tout90::FUSE_GIN = { true, false, k8, q8, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
 #if LF_FL_SP_SEER != 0
-          tout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str());
+          tout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true);
 #endif
           // Only Q/K/V are produced here. The gate bias is handed to gout90 by
           // gridAttention; it must not be added to these projections.
@@ -7003,7 +7003,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.WbCol = Wh(colWb);
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
 #if LF_FL_SP_SEER != 0
-        gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str());
+        gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true);
         gout90::FUSE_GIN.heads = heads;
 #endif
       }

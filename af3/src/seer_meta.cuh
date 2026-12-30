@@ -107,6 +107,11 @@
 #ifndef LF_FL16_SEER_JOINT_MAX_K
 #define LF_FL16_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
 #endif
+// Own-row 64-key tile forcing for 4-head LF_FL_SEER_JOINT (default 3 = both 8-bit & 16-bit own-row pinned,
+// matching existing spDiag=2u / WARP C364 OWN=1; bit 0 = 8-bit, bit 1 = 16-bit; 0 disables own-row forcing).
+#ifndef LF_FL_SEER_JOINT_OWN
+#define LF_FL_SEER_JOINT_OWN 3
+#endif
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 0      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
 #endif
@@ -426,7 +431,7 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
                           uint32_t* spBuf, cudaStream_t stream);
 #if LF_FL_SEER_JOINT
 void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads,
-                               int massFloorPct, int thrPct, int minKeep, int maxKeep, bool pinLast,
+                               uint32_t spDiag, int massFloorPct, int thrPct, int minKeep, int maxKeep, bool pinLast,
                                uint64_t chainFloor, half* qMean, const half* kMean,
                                float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
@@ -536,9 +541,10 @@ inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int str
   const int thrPct       = is8 ? LF_FL8_SEER_JOINT_T : LF_FL16_SEER_JOINT_T;
   const int maxKeep      = is8 ? LF_FL8_SEER_JOINT_MAX_K : LF_FL16_SEER_JOINT_MAX_K;
   const int last         = ((n - 1) & 63) + 1;
+  const uint32_t spDiag  = ((LF_FL_SEER_JOINT_OWN & (is8 ? 1 : 2)) != 0) ? 2u : 0u;
   // Match consumer tail-tile pinning: 8-bit pins tiles-1 for LAST<64 (last<=48); 16-bit pins when n%64!=0.
   const bool pinLast     = is8 ? (last <= 48) : ((n & 63) != 0);
-  launchJointMeanSelectorTU(bias, biasT, n, stride, heads, massFloorPct, thrPct,
+  launchJointMeanSelectorTU(bias, biasT, n, stride, heads, spDiag, massFloorPct, thrPct,
                             LF_FL_SEER_JOINT_MIN_K, maxKeep, pinLast, FL16_CHAIN_FLOOR_MASK,
                             m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
