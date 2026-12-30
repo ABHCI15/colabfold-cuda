@@ -836,6 +836,11 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
 // Wide gated 16-bit 64-tile SeerAttention selector (heads in 5..16, D=32, whole or chunked):
 // computes per-(rg4, head) tile means directly from qkvg in 8.25 KiB SMEM (zero qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
+// LF_FL16_SEER_SCAN 1: every Q and K value is read and checked for a non-finite one. 0: only the tokens that make the means (one in
+// JSTRIDE), eight reads in flight. The same means and masks for finite input, at a quarter of the traffic.
+#ifndef LF_FL16_SEER_SCAN
+#define LF_FL16_SEER_SCAN 1
+#endif
 template <bool QBYTES, int JSTRIDE>
 __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     const half* __restrict__ qkvg,
@@ -859,6 +864,34 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     const int jStart = t * 64, jEnd = min(n, jStart + 64);
     float sq = 0.f, sk = 0.f;
     int cnt = 0;
+#if !LF_FL16_SEER_SCAN
+    constexpr int NS = JSTRIDE >= 8 ? 64 / JSTRIDE : 8;   // (reads in flight: 16 spill)
+    static_assert(64 % (NS * JSTRIDE) == 0, "the sampled tokens of a tile");
+#pragma unroll 1
+    for (int r = r0; r < rEnd; ++r)
+#pragma unroll 1
+    for (int j0 = jStart; j0 < jEnd; j0 += NS * JSTRIDE) {
+      const size_t rOffH = (size_t)r * rowStrideH, rOffB = (size_t)r * rowStrideB;
+      float qv[NS], kv[NS];
+#pragma unroll
+      for (int i = 0; i < NS; ++i) {
+        const int j = j0 + i * JSTRIDE;
+        qv[i] = kv[i] = 0.f;
+        if (j < jEnd) {
+          kv[i] = __half2float(qkvg[rOffH + (size_t)j * jStrideH + W + (size_t)h * 32u + (size_t)lane]);
+          if constexpr (QBYTES) qv[i] = e4m3ToF(qkvgB[rOffB + (size_t)j * jStrideB + (size_t)h * 32u + (size_t)lane]);
+          else                  qv[i] = __half2float(qkvg[rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)lane]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < NS; ++i) {
+        if (j0 + i * JSTRIDE < jEnd) {
+          if (!isfinite(qv[i]) || !isfinite(kv[i])) badInput = true;
+          sq += qv[i]; sk += kv[i]; ++cnt;
+        }
+      }
+    }
+#else
     for (int r = r0; r < rEnd; ++r) {
       const size_t rOffH = (size_t)r * rowStrideH;
       const size_t rOffB = (size_t)r * rowStrideB;
@@ -877,6 +910,7 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
         sq += qv; sk += kv; ++cnt;
       }
     }
+#endif
     const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
     sQ[t][lane] = __float2half_rn(sq * (inv * qScale));
     sK[t][lane] = __float2half_rn(sk * inv);
@@ -906,6 +940,19 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
     if (denseGroup || kWant >= tiles) {
       m = fullM;
     } else {
+#if LF_FL_SEER_MEAN_REDUX
+      const int inactive = meanScoreKey(-1e30f);
+      int rem0 = meanScoreKey(scoreTile(qt, lane)), rem1 = meanScoreKey(scoreTile(qt, lane + 32));
+      for (int sel = 0; sel < kWant; ++sel) {
+        const int best = __reduce_max_sync(~0u, max(rem0, rem1));
+        if (best >= meanScoreKey(1e29f)) { m = fullM; break; }
+        if (best <= meanScoreKey(-1e29f)) break;
+        const int bestI = __reduce_min_sync(~0u, rem0 == best ? lane : (rem1 == best ? lane + 32 : 64));
+        m |= (1ull << bestI);
+        if (lane == bestI) rem0 = inactive;
+        if (lane + 32 == bestI) rem1 = inactive;
+      }
+#else
       float rem0 = scoreTile(qt, lane);
       float rem1 = scoreTile(qt, lane + 32);
       for (int sel = 0; sel < kWant; ++sel) {
@@ -923,6 +970,7 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
         if (lane == bestI) rem0 = -1e30f;
         if (lane + 32 == bestI) rem1 = -1e30f;
       }
+#endif
       if (spDiag & 1u) {
         m |= (1ull << qt);
         if (spDiag & 4u) {
