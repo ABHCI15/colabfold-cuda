@@ -1909,6 +1909,11 @@ inline int trianglePlaneM(int n);
 #ifndef LF_TRI8_STRIDE
 #define LF_TRI8_STRIDE 1
 #endif
+// Extend Eridian's #808 beyond Mol-1's 64/128-plane cases. Keep full scratch
+// for all other producers. 1 shortens the contraction, 2 also the input.
+#ifndef LF_TRI8_LIVE_H90
+#define LF_TRI8_LIVE_H90 0
+#endif
 #ifndef LF_TRI_ROW32
 #define LF_TRI_ROW32 1
 #endif
@@ -2770,8 +2775,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           constexpr bool inAda = false;
 #endif
           int inputPlanes = 0;
-#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
+#if (LF_MOL1_TMA_LIVE || LF_TRI8_LIVE_H90) && defined(LF_AF3_MAIN_TU)
           int products = K;
+#if LF_MOL1_TMA_LIVE
           if constexpr (CC == 320 || CC == 448) {
             if (liveBatch8 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide && t2) {
               products = liveBatch8;
@@ -2780,6 +2786,22 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             }
           }
+#endif
+#if LF_TRI8_LIVE_H90
+          if constexpr (CC >= 320) {
+            if (products == K && K < C && PAIR16 && t2 && !outG8 && !in8 && !inAda && !inMx12 && !tcWide &&
+                approxAllowed(1) && hopperKernels() && fp8TriHopper() && n >= h90TriMin() && !(np8 & 15)) {
+              products = std::max(8, (live::products(pre, C) + 7) & ~7);
+#if LF_TRI8_LIVE_H90 >= 2
+              // Reuse a fused incoming projection even if it formed extra zero planes.
+#if LF_TOUTW90_TIN8
+              if (outgoing || !toutw90::FUSE_TIN8.done)
+#endif
+                inputPlanes = (products + 31) & ~31;
+#endif
+            }
+          }
+#endif
 #endif
 #if LF_TOUTW90_TIN8
           const int incomingLive = inputPlanes ? inputPlanes : K;
@@ -2834,8 +2856,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool fuseTinW8 = false;
 #endif
-#if LF_MOL1_TMA_LIVE && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 320 || CC == 448) {
+#if (LF_MOL1_TMA_LIVE || LF_TRI8_LIVE_H90) && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 448 || (LF_TRI8_LIVE_H90 && (CC == 384 || CC == 512))) {
             if (products < K) {
 #if LF_MOL1_TMA_LIVE >= 3
               triContractTN(np8, cs8, products, alpha, (outgoing && !fuseTinW8) ? a8 : b8, (outgoing && !fuseTinW8) ? b8 : a8, pb, true);
