@@ -105,6 +105,19 @@ struct Of3Recipe {
   int msaRows(const Example& e) const { return std::min(1024, e.P); }
   void msaStep(Example& e, std::mt19937_64& gen) const {
     const int n = e.n;
+    if (n < 0 || e.P < 0) throw std::invalid_argument("Of3Recipe::msaStep: negative e.n or e.P");
+    if (e.P == 0) return;
+    if ((size_t)e.P > e.msaPaired.size() || (size_t)n > e.asym.size()) {
+      throw std::invalid_argument("Of3Recipe::msaStep: msaPaired or asym shorter than required");
+    }
+    if (n > 0) {
+      if ((size_t)e.P > SIZE_MAX / (size_t)n) throw std::invalid_argument("Of3Recipe::msaStep: P * n overflows size_t");
+      const size_t pn = (size_t)e.P * (size_t)n;
+      if (e.msaCode.size() < pn || e.msaDel.size() < pn || e.msaMask.size() < pn ||
+          (!e.msaPairedCell.empty() && e.msaPairedCell.size() < pn)) {
+        throw std::invalid_argument("Of3Recipe::msaStep: MSA matrix buffer shorter than P * n");
+      }
+    }
     int paired = 0; while (paired < e.P && e.msaPaired[paired]) ++paired;
     const int lim = std::max(0, 16384 - paired);
     if (lim == 0 && paired == e.P) return;

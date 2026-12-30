@@ -106,5 +106,22 @@ int main() {
                      "diffusionLoss(nSamples=-4) must throw");
   }
   std::printf("PASS Of3Recipe templateDraw & diffusionLoss guards\n");
+
+  // 2. msaStep() negative dimensions & short MSA buffers (prevents null-offset UB and OOB)
+  {
+    Example eNeg; eNeg.n = -1; eNeg.P = 1;
+    expectInvalidArg([&] { R.msaStep(eNeg, gen); }, "msaStep negative e.n must throw");
+
+    Example eShortPaired; eShortPaired.n = 1; eShortPaired.P = 4; eShortPaired.asym = {0}; eShortPaired.msaPaired = {1};
+    expectInvalidArg([&] { R.msaStep(eShortPaired, gen); }, "msaStep short msaPaired must throw");
+
+    Example eEmptyMask; eEmptyMask.n = 2; eEmptyMask.P = 2; eEmptyMask.asym = {0, 0}; eEmptyMask.msaPaired = {1, 0};
+    expectInvalidArg([&] { R.msaStep(eEmptyMask, gen); }, "msaStep empty msaMask must throw without null-offset UB");
+
+    Example eShortDel; eShortDel.n = 1; eShortDel.P = 2; eShortDel.asym = {0}; eShortDel.msaPaired = {1, 0};
+    eShortDel.msaCode = {0, 0}; eShortDel.msaMask = {1.f, 1.f}; eShortDel.msaDel = {0.f};
+    expectInvalidArg([&] { R.msaStep(eShortDel, gen); }, "msaStep short msaDel must throw");
+  }
+  std::printf("PASS Of3Recipe::msaStep bounds\n");
   return 0;
 }
