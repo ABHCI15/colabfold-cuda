@@ -45,7 +45,8 @@ pwaPairFuseK(const B16* __restrict__ pair, const float* __restrict__ scale, cons
     const float mean = normSum(sum) / 256.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) { x[k] -= mean; q2 += x[k] * x[k]; }
-    const float inv = rsqrtf(normSum(q2) / 256.f + 1e-5f);
+    const float var = normSum(q2) / 256.f;
+    const float inv = isfinite(var) ? rsqrtf(var + 1e-5f) : __int_as_float(0x7fc00000);
     // The half rounding matches layerNormVK. FP32 lane sums precede the XOR tree,
     // so a large common logit can change rounding relative to a serial dot product.
     float acc[8] = {};
@@ -73,12 +74,12 @@ pwaPairFuseK(const B16* __restrict__ pair, const float* __restrict__ scale, cons
   for (int j = lane; j < T; j += 32) mx = fmaxf(mx, row[j]);
   for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, d));
   for (int j = lane; j < T; j += 32) {
-    const float e = expf(row[j] - mx);
+    const float e = (mx == -INFINITY && row[j] == -INFINITY) ? 0.f : expf(row[j] - mx);
     row[j] = e;
     s += e;
   }
   for (int d = 16; d; d >>= 1) s += __shfl_xor_sync(~0u, s, d);
-  const float inv = 1.f / s;
+  const float inv = (s != s) ? s : ((s > 0.f) ? (1.f / s) : 0.f);
   half* out = wh + ((size_t)warp * T + i) * pad;
   for (int j = lane; j < pad; j += 32) out[j] = __float2half_rn(j < T ? row[j] * inv : 0.f);
 }
