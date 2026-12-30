@@ -170,6 +170,14 @@ struct Of3FrameBasis {
     return B;
   }
 
+  inline bool finite() const noexcept {
+    for (int p = 0; p < 3; ++p) {
+      if (!std::isfinite(e1[p]) || !std::isfinite(e2[p]) || !std::isfinite(e3[p]) || !std::isfinite(o[p]))
+        return false;
+    }
+    return true;
+  }
+
   inline void apply(const double* pt, double out[3]) const noexcept {
     const double d0 = pt[0] - o[0], d1 = pt[1] - o[1], d2 = pt[2] - o[2];
     out[0] = e1[0] * d0 + e1[1] * d1 + e1[2] * d2;
@@ -870,12 +878,19 @@ inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vecto
   if (dx && maxLiveAtom >= dxAtoms) {
     throw std::invalid_argument("px::loss: gradient buffer dx is too small for live bond atoms");
   }
+  const double sw2 = scale * wt * 2;
+  const bool sw2Finite = std::isfinite(sw2);
   for (const auto& lp : livePairs) {
     v.mean += lp.e * lp.e / live;
     if (dx && lp.dp > 0)
       for (int q = 0; q < 3; ++q) {
-        const double g = scale * wt * 2 * lp.e / live * lp.d[q] / lp.dp;
-        (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        if (sw2Finite) {
+          const double g = sw2 * lp.e / live * lp.d[q] / lp.dp;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        } else if (lp.e != 0.0 && lp.d[q] != 0.0) {
+          const double g = (scale * (2.0 * lp.e / live) * (lp.d[q] / lp.dp)) * wt;
+          (*dx)[(size_t)lp.i * 3 + (size_t)q] += g; (*dx)[(size_t)lp.j * 3 + (size_t)q] -= g;
+        }
       }
   }
   v.weighted = wt * v.mean;
@@ -897,6 +912,17 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   F.has.assign((size_t)std::max(0, n), 0);
   F.centre.assign((size_t)std::max(0, n), -1);
   if (n <= 0) return F;
+  if (D < 0) throw std::invalid_argument("px::frames: negative dense slot count");
+  if (L.atomized.size() < (size_t)n) {
+    throw std::invalid_argument("px::frames: Layout atomized vector shorter than n");
+  }
+  if (D > 0 && (size_t)n > SIZE_MAX / (size_t)D) {
+    throw std::invalid_argument("px::frames: n * dense overflows size_t");
+  }
+  const size_t A = L.atoms();
+  if (L.exists.size() < A) {
+    throw std::invalid_argument("px::frames: Layout exists shorter than n * dense");
+  }
 
   // Build CSR reference-space -> finite existing atom slots only for reference spaces actually queried by atomized tokens.
   detail::FlatIntMap uidMap;
@@ -908,8 +934,20 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   };
   {
     int atomizedCnt = 0;
-    for (int t = 0; t < n; ++t) if (L.atomized[t] && L.start[t] >= 0) ++atomizedCnt;
+    for (int t = 0; t < n; ++t) {
+      if (!L.atomized[t]) {
+        if ((size_t)t >= L.protein.size()) throw std::invalid_argument("px::frames: Layout protein vector shorter than n");
+        continue;
+      }
+      if ((size_t)t >= L.start.size()) throw std::invalid_argument("px::frames: Layout start vector shorter than n");
+      const int b = L.start[t];
+      if (b >= 0) {
+        if ((size_t)b >= A) throw std::out_of_range("px::frames: Layout start index out of range");
+        ++atomizedCnt;
+      }
+    }
     if (atomizedCnt > 0) {
+      if (!uid || !refPos || !refMask) throw std::invalid_argument("px::frames: null ref pointer for atomized token");
       uidMap.init((size_t)std::max(16, atomizedCnt));
       for (int t = 0; t < n; ++t) {
         if (!L.atomized[t]) continue;
@@ -930,7 +968,6 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         uidMap.findOrInsert(uid[b], (int)uidTotalCount.size(), ins);
         if (ins) { uidTotalCount.push_back(0); uidFinCount.push_back(0); }
       }
-      const size_t A = L.atoms();
       std::vector<int> matchedSlots;
       std::vector<int> matchedIds;
       matchedSlots.reserve((size_t)atomizedCnt * 2);
@@ -1069,14 +1106,24 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
            finiteXYZ(xt, (size_t)atom) && finiteXYZ(x, (size_t)atom);
   };
 
-  // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
+  // Exclude unusable frames (including extreme finite coords whose basis overflows to NaN)
+  // and unusable targets before counting pairs. A NaN error would land in bin zero.
   std::vector<int> fiIdx, tjIdx;
+  std::vector<detail::Of3FrameBasis> bpList, btList;
   fiIdx.reserve((size_t)n);
+  bpList.reserve((size_t)n);
+  btList.reserve((size_t)n);
   tjIdx.reserve((size_t)n);
   for (int t = 0; t < n; ++t) {
     if ((size_t)t < F.has.size() && (size_t)t < F.f.size() && F.has[t] &&
         usable(F.f[t][0]) && usable(F.f[t][1]) && usable(F.f[t][2])) {
-      fiIdx.push_back(t);
+      const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)t]);
+      const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)t]);
+      if (bp.finite() && bt.finite()) {
+        fiIdx.push_back(t);
+        bpList.push_back(bp);
+        btList.push_back(bt);
+      }
     }
     if ((size_t)t < F.centre.size() && usable(F.centre[t])) {
       tjIdx.push_back(t);
@@ -1105,9 +1152,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   const double* const b2p = bound2.data();
   auto evalRow = [&](size_t u, double* ceRow, double* sumPtr) {
     const int i = fiIdx[u];
-    // Hoist frame i's orthonormal basis out of the inner j loop (exact IEEE-754 operations of of3::inFrame).
-    const auto bp = detail::Of3FrameBasis::make(x, F.f[(size_t)i]);
-    const auto bt = detail::Of3FrameBasis::make(xt, F.f[(size_t)i]);
+    const auto& bp = bpList[u];
+    const auto& bt = btList[u];
     const size_t rowBase = (size_t)i * (size_t)n;
     for (size_t v = 0; v < Mj; ++v) {
       const int j = tjIdx[v];
