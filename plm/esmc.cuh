@@ -70,6 +70,9 @@ __global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
 // PACK: flash's f16 row [q | k | v | gate] of 4C a position instead (packed, as esmcPackQkvgK would make it): a third
 // slice of the grid (blockIdx.y 2) copies v beside q and k and sets the gate.
 // FP8_EPI: qkv points to raw unscaled FP8 GEMM output D and scales by sx[row] * sw[col] on the fly.
+__device__ __forceinline__ half satFloat2Half(float v) {
+  return __float2half(isfinite(v) ? fminf(65504.f, fmaxf(-65504.f, v)) : v);
+}
 template <int MAX_K, bool PACK = false, bool FP8_EPI = false>
 __global__ void __launch_bounds__(256, 2)
 qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __restrict__ kOut,
@@ -90,8 +93,8 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
       #pragma unroll 4
       for (int c = lane; c < C; c += 32) {
         float val = __ldg(vr + c);
-        if constexpr (FP8_EPI) val = __fmul_rn(sxr * __ldg(swv + c), val);
-        pr[2 * C + c] = __float2half(val);
+        if constexpr (FP8_EPI) { val = __fmul_rn(sxr * __ldg(swv + c), val); }
+        pr[2 * C + c] = satFloat2Half(val);
         pr[3 * C + c] = __float2half(65504.f);
       }
       return;
@@ -107,7 +110,7 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
   for (int k = 0; k < MAX_K; ++k) {
     const int c = k * 32 + lane;
     float val = __ldg(xr + c);
-    if constexpr (FP8_EPI) val = __fmul_rn(sxr * __ldg(swr + c), val);
+    if constexpr (FP8_EPI) { val = __fmul_rn(sxr * __ldg(swr + c), val); }
     xv[k] = val;
     s += val;
   }
@@ -130,8 +133,8 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
     float b = (xv[2 * h + 1] - mean) * inv * __ldg(scale + c1);
     if constexpr (PACK) {
       half* pr = packed + row * (4 * (size_t)C) + isK * C;
-      pr[c0] = __float2half(a * cs.x - b * cs.y);
-      pr[c1] = __float2half(a * cs.y + b * cs.x);
+      pr[c0] = satFloat2Half(a * cs.x - b * cs.y);
+      pr[c1] = satFloat2Half(a * cs.y + b * cs.x);
     } else {
       yr[c0] = a * cs.x - b * cs.y;
       yr[c1] = a * cs.y + b * cs.x;
@@ -1133,9 +1136,9 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   if (i >= R * (size_t)C) return;
   size_t pos = i / C; int c = (int)(i - pos * C);
   half* row = qkvg + pos * 4 * (size_t)C;
-  row[c] = __float2half(q[i]);
-  row[C + c] = __float2half(k[i]);
-  row[2 * C + c] = __float2half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
+  row[c] = satFloat2Half(q[i]);
+  row[C + c] = satFloat2Half(k[i]);
+  row[2 * C + c] = satFloat2Half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
   row[3 * C + c] = __float2half(65504.f);
 }
 
@@ -1173,15 +1176,38 @@ inline std::vector<EsmcChainBatch> esmcChainBatches(const std::vector<int>& seq,
   return batches;
 }
 
+__global__ void esmcHalfToBf16K(const half* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((n & 3) == 0 && (((uintptr_t)src | (uintptr_t)dst) & 7) == 0) {
+    size_t n4 = n >> 2;
+    if (t < n4) {
+      uint2 in = __ldg(reinterpret_cast<const uint2*>(src) + t);
+      float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&in.x));
+      float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&in.y));
+      __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
+      __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x, f1.y);
+      reinterpret_cast<uint2*>(dst)[t] = make_uint2(*reinterpret_cast<const unsigned*>(&b0),
+                                                    *reinterpret_cast<const unsigned*>(&b1));
+    }
+    return;
+  }
+  const size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (size_t i = t; i < n; i += stride) dst[i] = __float2bfloat16(__half2float(src[i]));
+}
+
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false,
                       const std::vector<EsmcChainBatch>* chainRuns = nullptr) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
-  bool useHalf = FAST;
+  if (R == 0) return;
+  bool useHalf = FAST && !bf16;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
   const bool segmented = LF_ESMC_CHAIN_FLASH && chainRuns && !chainRuns->empty();
-  const bool flashHere = useHalf && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64;
+  const bool flashFits = esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
+  const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
+                         !FLASH_QLO && !FLASH_QHI && flashFits && e.heads > 0 && e.heads <= 65535 &&
+                         R <= (size_t)INT_MAX;
   const bool fuseQkvEpi = fp8 && flashHere && cosSin && (C == 960 || C == 1152 || C == 2560);
   float* qkv = nullptr;
   const float* qkvSw = nullptr;
@@ -1210,26 +1236,36 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     half* xnh = scratch<half>("esmc.xnh", R * C);
     if (!preAttnNorm) layerNorm<half>(x, xnh, R, C, Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
     towerGemmPre(xnh, B + "qkv/weights", qkv, R, C, 3 * C);
+  } else if (bf16) {
+    qkv = scratch<float>("esmc.qkv", R * 3 * C);
+    auto* xnb = scratch<__nv_bfloat16>("esmc.xnb", R * C);
+    if (!preAttnNorm) layerNorm<__nv_bfloat16>(x, xnb, R, C, Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
+    linear(xnb, qkv, R, C, 3 * C, towerKey(B + "qkv/weights"));
   } else {
     qkv = scratch<float>("esmc.qkv", R * 3 * C);
     float* xn = scratch<float>("esmc.xn", R * C);
     if (!preAttnNorm) layerNorm<float>(x, xn, R, C, Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
-    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C, 0.f, 1.f, bf16);
+    towerGemm(xn, B + "qkv/weights", qkv, R, C, 3 * C, 0.f, 1.f, false);
   }
   const float* qScale = Cw(B + "q_norm/scale");
   const float* kScale = Cw(B + "k_norm/scale");
   float* q = nullptr; float* k = nullptr;
   bool packedQkvg = false;
-  if (flashHere && cosSin && (C == 960 || C == 1152 || C == 2560)) {
+  if (flashHere && cosSin && (C == 960 || C == 1152 || C == 1536 || C == 2560)) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     dim3 g((unsigned)((R + 7) / 8), 3);
     auto runPack = [&](auto tag) {
       constexpr int K = decltype(tag)::value;
-      if (fuseQkvEpi) qkNormRopeK<K, true, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg, qkvSx, qkvSw);
-      else qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      if constexpr (K != 48) {
+        if (fuseQkvEpi) qkNormRopeK<K, true, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg, qkvSx, qkvSw);
+        else qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      } else {
+        qkNormRopeK<K, true, false><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+      }
     };
     if (C == 960) runPack(std::integral_constant<int, 30>{});
     else if (C == 1152) runPack(std::integral_constant<int, 36>{});
+    else if (C == 1536) runPack(std::integral_constant<int, 48>{});
     else runPack(std::integral_constant<int, 80>{});
     packedQkvg = true;
   } else if (cosSin && C == 960 && e.heads == 15) {
@@ -1238,6 +1274,9 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   } else if (cosSin && C == 1152 && e.heads == 18) {
     q = scratch<float>("esmc.q", R * C); k = scratch<float>("esmc.k", R * C);
     qkNormRopeK<36><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
+  } else if ((useHalf || bf16) && cosSin && C == 1536 && e.heads == 24) {
+    q = scratch<float>("esmc.q", R * C); k = scratch<float>("esmc.k", R * C);
+    qkNormRopeK<48><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
   } else {
     q = scratch<float>("esmc.q", R * C); k = scratch<float>("esmc.k", R * C);
     layerNorm(qkv, q, R, C, qScale, nullptr, 1e-5f, 3 * C, C);
@@ -1249,39 +1288,63 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
-    half* ctxh = scratch<half>("esmc.ctxh", R * C);
     const bool twoR = esmcFlash2R();
-    half* zeroBias = nullptr;
-    if (!twoR) {
-      zeroBias = scratch<half>("esmc.zerobias", R + 256);
-      CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
-    }
-    // RoPE and packing use global positions. Only attention sees local rows. Both launchers advance
-    // by len * 4C inputs and len * C outputs per batch member, aligned since C is a multiple of 64.
-    auto attend = [&](size_t start, int len, size_t count) {
-      const half* in = qkvg + start * 4 * C;
-      half* out = ctxh + start * C;
-      if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true>(in, nullptr, 0, out, len, e.heads, count, 0.125f, nullptr);
-      else flashGrid<half>(in, zeroBias, 0, nullptr, out, len, e.heads, 64, 0, count, false, 0.125f);
-    };
-    if (segmented) {
-      for (const auto& run : *chainRuns) attend(run.start, run.len, run.count);
-    } else attend(0, (int)R, 1);
-    if (fp8 && !afterAttention) {
-      auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
-      float* sx = scratch<float>("esmc.x8scale", R);
-      float* sx2 = scratch<float>("esmc.x8scale2", R);
-      float* D = scratch<float>("esmc.fp8out", R * std::max(3 * C, 2 * e.ffn));
-      towerQuantX(ctxh, x8, sx2, R, C);
-      const float* sw = towerGemmFp8Raw(x8, B + "attn_out/weights", D, R, C, C);
-      if (runLayerNormFp8(x, nullptr, x8, sx, R, C, nullptr, nullptr, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"),
-                          false, D, sx2, sw, 1.f / e.residualScale)) {
-        ffnNormFp8Ready = true;
-      } else {
-        runTowerFp8Epilogue(D, x, sx2, sw, R, C, 1.f / e.residualScale, 1.f);
+    if (bf16) {
+      auto* ctxb = scratch<__nv_bfloat16>("esmc.ctxbf", R * C);
+      half* ctxh = twoR ? nullptr : scratch<half>("esmc.ctxh", R * C);
+      half* zeroBias = nullptr;
+      if (!twoR) {
+        zeroBias = scratch<half>("esmc.zerobias", R + 256);
+        CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
       }
+      auto attendBf = [&](size_t start, int len, size_t count) {
+        const half* in = qkvg + start * 4 * C;
+        if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true, false, __nv_bfloat16>(in, nullptr, 0, ctxb + start * C, len, e.heads, count, 0.125f, nullptr);
+        else flashGrid<half>(in, zeroBias, 0, nullptr, ctxh + start * C, len, e.heads, 64, 0, count, false, 0.125f);
+      };
+      if (segmented) {
+        for (const auto& run : *chainRuns) attendBf(run.start, run.len, run.count);
+      } else attendBf(0, (int)R, 1);
+      if (!twoR) {
+        const size_t n = R * (size_t)C;
+        const size_t nt = ((n & 3) == 0 && (((uintptr_t)ctxh | (uintptr_t)ctxb) & 7) == 0) ? (n >> 2) : n;
+        esmcHalfToBf16K<<<blocks(nt), 256, 0, STREAM>>>(ctxh, ctxb, n);
+      }
+      linear(ctxb, x, R, C, C, towerKey(B + "attn_out/weights"), false, 1.f, 1.f / e.residualScale);
     } else {
-      towerGemmPre(ctxh, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);
+      half* ctxh = scratch<half>("esmc.ctxh", R * C);
+      half* zeroBias = nullptr;
+      if (!twoR) {
+        zeroBias = scratch<half>("esmc.zerobias", R + 256);
+        CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
+      }
+      // RoPE and packing use global positions. Only attention sees local rows. Both launchers advance
+      // by len * 4C inputs and len * C outputs per batch member, aligned since C is a multiple of 64.
+      auto attend = [&](size_t start, int len, size_t count) {
+        const half* in = qkvg + start * 4 * C;
+        half* out = ctxh + start * C;
+        if (twoR) flashGrid2RRun<64, 4, 48, 1, 1, true>(in, nullptr, 0, out, len, e.heads, count, 0.125f, nullptr);
+        else flashGrid<half>(in, zeroBias, 0, nullptr, out, len, e.heads, 64, 0, count, false, 0.125f);
+      };
+      if (segmented) {
+        for (const auto& run : *chainRuns) attend(run.start, run.len, run.count);
+      } else attend(0, (int)R, 1);
+      if (fp8 && !afterAttention) {
+        auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
+        float* sx = scratch<float>("esmc.x8scale", R);
+        float* sx2 = scratch<float>("esmc.x8scale2", R);
+        float* D = scratch<float>("esmc.fp8out", R * std::max(3 * C, 2 * e.ffn));
+        towerQuantX(ctxh, x8, sx2, R, C);
+        const float* sw = towerGemmFp8Raw(x8, B + "attn_out/weights", D, R, C, C);
+        if (runLayerNormFp8(x, nullptr, x8, sx, R, C, nullptr, nullptr, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"),
+                            false, D, sx2, sw, 1.f / e.residualScale)) {
+          ffnNormFp8Ready = true;
+        } else {
+          runTowerFp8Epilogue(D, x, sx2, sw, R, C, 1.f / e.residualScale, 1.f);
+        }
+      } else {
+        towerGemmPre(ctxh, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);
+      }
     }
   } else {
     float* ctx = scratch<float>("esmc.ctx", R * C);
@@ -1337,14 +1400,22 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     half* gh = scratch<half>("esmc.gh", R * e.ffn);
     if (!fusedGlu) swigluK<half><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gh, R, e.ffn);
     towerGemmPre(gh, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale);
+  } else if (bf16) {
+    float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
+    auto* xnb = scratch<__nv_bfloat16>("esmc.xnb", R * C);
+    layerNorm<__nv_bfloat16>(x, xnb, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
+    linear(xnb, h, R, C, 2 * e.ffn, towerKey(B + "fc1/weights"));
+    auto* gb = scratch<__nv_bfloat16>("esmc.gb", R * e.ffn);
+    swigluK<__nv_bfloat16><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, gb, R, e.ffn);
+    linear(gb, x, R, e.ffn, C, towerKey(B + "fc2/weights"), false, 1.f, 1.f / e.residualScale);
   } else {
     float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
     float* xn = scratch<float>("esmc.xn", R * C);
     float* g = scratch<float>("esmc.g", R * e.ffn);
     layerNorm<float>(x, xn, R, C, Cw(B + "ffn_norm/scale"), Cw(B + "ffn_norm/offset"));
-    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, bf16);
+    towerGemm(xn, B + "fc1/weights", h, R, C, 2 * e.ffn, 0.f, 1.f, false);
     swigluK<float><<<blocks((e.ffn & 3) == 0 ? R * (size_t)(e.ffn >> 2) : R * e.ffn), 256, 0, STREAM>>>(h, g, R, e.ffn);
-    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale, bf16);
+    towerGemm(g, B + "fc2/weights", x, R, e.ffn, C, 1.f, 1.f / e.residualScale, false);
   }
 }
 
