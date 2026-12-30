@@ -5710,6 +5710,18 @@ inline bool flashGridHalfOut8Ready() {
 #ifndef LF_TOK_WIDE12
 #define LF_TOK_WIDE12 1
 #endif
+#ifndef LF_TOK_WIDE12_HI_SM12
+#define LF_TOK_WIDE12_HI_SM12 0
+#endif
+#if LF_TOK_WIDE12_HI_SM12 != 0 && LF_TOK_WIDE12_HI_SM12 != 1
+#error "LF_TOK_WIDE12_HI_SM12 must be 0 or 1"
+#endif
+#ifndef LF_FG2R48_R1_SM12
+#define LF_FG2R48_R1_SM12 0
+#endif
+#if LF_FG2R48_R1_SM12 != 0 && LF_FG2R48_R1_SM12 != 1
+#error "LF_FG2R48_R1_SM12 must be 0 or 1"
+#endif
 #include "tokpack12.cuh"
 template <bool OUT8>
 bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
@@ -5724,9 +5736,10 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
   // With three 64-query tiles the last block can be half idle even if the grid takes fewer waves.
   const int cc = ccOf();
   const bool ada = cc == 89 && OUT8 && n < 256 && (n + 63) / 64 % 2 == 0;
-  if ((!ada && !(((cc == 120 || cc == 121) && sms < 114))) || n > 1100 || rows * heads > 65535) return false;
+  const bool hi12 = LF_TOK_WIDE12_HI_SM12 && cc == 120 && sms >= 114 && rows == 1 && n >= 768 && (size_t)((n + 127) / 128) * rows * heads * 4u >= (size_t)sms * 3u;
+  if ((!ada && !hi12 && !(((cc == 120 || cc == 121) && sms < 114))) || n > 1100 || rows * heads > 65535) return false;
   auto waves = [&](int q) { return ((size_t)((n + q - 1) / q) * rows * heads + 2 * sms - 1) / (2 * sms); };
-  if (waves(128) >= waves(64)) return false;
+  if (!hi12 && waves(128) >= waves(64)) return false;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGridHalf<48, 8, false, 48, false, 2, false, OUT8>), bytes); attr = true; }
   flashGridHalf<48, 8, false, 48, false, 2, false, OUT8><<<dim3((n + 127) / 128, (unsigned)(rows * heads)), 256, bytes, STREAM>>>(
@@ -5781,10 +5794,11 @@ inline bool flashGrid2R48L2Sm12Try(const half* qkvg, const half* bias, int strid
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
     if (biasE8 && (QKV_ONLY || cc != 89)) return false;
 #endif
-    if (!qkvg || !bias || !out || n < 256 || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
+    if (!qkvg || !bias || !out || n < 256 || n > INT32_MAX - (fg2r48l2::BQ - 1) || heads <= 0 || heads > 65535 || rows == 0 || stride < n) return false;
     const size_t sms = (size_t)gemm16Sms();
     const size_t blks = (size_t)((n + fg2r48l2::BQ - 1) / fg2r48l2::BQ) * rows * (size_t)heads;
-    if (blks < sms) return false;
+    const bool r1Ok = LF_FG2R48_R1_SM12 && cc == 120 && sms > 0 && rows == 1 && n >= 700 && blks * 4u >= sms * 3u;
+    if (!r1Ok && blks < sms) return false;
 #if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
     if ((stride & (biasE8 ? 15 : 7)) != 0) return false;
 #else
