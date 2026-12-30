@@ -39,7 +39,11 @@ struct Trace {
 
 int __ffsll(long long mask) { return __builtin_ffsll(mask); }
 int __popcll(uint64_t mask) { return __builtin_popcountll(mask); }
-uint32_t su(const void*) { return 0; }
+uint32_t su(const void* address) {
+  // Only the model's shared-storage base uses the null sentinel.
+  assert(address == nullptr);
+  return 0;
+}
 
 template <int PAIR8, int LF_FL16_SEER_EARLY, bool BIAS_T>
 Trace traceProducer(const Params& p, const std::vector<Item>& items, Issuer pTid) {
@@ -48,6 +52,9 @@ Trace traceProducer(const Params& p, const std::vector<Item>& items, Issuer pTid
   constexpr int D = Sm::D, NST = Sm::NST, STG = Sm::STG, Q_TILE = Sm::Q_TILE, O_Q = Sm::O_Q;
   constexpr int KV_ROW = Sm::KV_ROW, KV0_OFF = Sm::KV0_OFF, KV1_OFF = Sm::KV1_OFF;
   static_assert(NST == 2 && Sm::QSLOTS == 1, "update the modeled barrier layout");
+  static_assert(KV0_OFF >= 4 * BIAS_B && KV0_OFF + 4 * KV_ROW <= STG, "ordinary bias and K/V ranges overlap");
+  static_assert(PAIR8 == 0 || (KV1_OFF >= 2 * BIAS_B && KV1_OFF + 4 * KV_ROW <= KV0_OFF),
+                "paired bias and K/V ranges overlap");
   const bool use3w = true;
   const int tiles = (p.n + BK - 1) / BK;
   uint64_t bars[6]{};
