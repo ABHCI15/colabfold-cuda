@@ -16,6 +16,7 @@
 #endif
 #include <climits>
 #include "../../af3/src/triingemm.cuh"
+#include "tc5triin.h"
 
 namespace rfd4p {
 void triIn90Launch(const half* X, const float* mask, const half* W90, half* a, half* b, half* t2,
@@ -143,6 +144,14 @@ inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw, bool 
   }
   const std::string key = pre + (raw ? "|raw" : "") + (hopper ? "|h90" : "");
   auto it = cache.find(key);
+#if LF_TC5_RFD4P_TRIIN
+  // A capture may only use prepared weights, including on map fallback.
+  if (ccOf() == 100) {
+    cudaStreamCaptureStatus capture{};
+    if (cudaStreamIsCapturing(STREAM, &capture) != cudaSuccess || capture == cudaStreamCaptureStatusInvalidated ||
+        (capture != cudaStreamCaptureStatusNone && it == cache.end())) return {};
+  }
+#endif
   if (it != cache.end()) return it->second;
   auto host = [&](const std::string& name, size_t want) {
     const std::string k = "w/" + pre + name;      // (trunk.cuh's wn())
@@ -222,6 +231,36 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
     return true;
   }
 #endif
+#if LF_TC5_RFD4P_TRIIN
+  // Prime the fallback and its launch attribute on the eager pass, even
+  // when the native path succeeds and a later capture may decline a map.
+  const TriInW w = triInWeights(pre, C, H, stats != nullptr, false);
+  if (!w.w) return false;
+  if (stats) {
+    static bool attr = false;
+    if (!attr) { smemAttr((triInK<384, 256, true>), (int)smem); attr = true; }
+  } else {
+    static bool attr = false;
+    if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
+  }
+  const tc5triin::Input in{X, mask, a, b, t2, pairs, cs, stats, gn, gnp};
+  if (ccOf() == 100 && tc5triin::ready(in, STREAM)) {
+    const TriInW packed = triInWeights(pre, C, H, stats != nullptr, true);
+    cudaError_t status;
+    if (tc5triin::launch(in, packed.w, stats ? packed.uv : nullptr, STREAM, status)) {
+      CK(status);
+      return true;
+    }
+  }
+  const size_t rowTiles = (pairs + 127) / 128;
+  constexpr int NT = 256 / 32 + 384 / 128;
+  const dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
+  if (stats) {
+    triInK<384, 256, true><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, stats, w.uv, gn, gnp);
+  } else {
+    triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr, gn, gnp);
+  }
+#else
   const TriInW w = triInWeights(pre, C, H, stats != nullptr, false);
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;
@@ -235,6 +274,7 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
     if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
     triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr, gn, gnp);
   }
+#endif
   return true;
 }
 }  // namespace rfd4p
