@@ -1,7 +1,7 @@
 // th16_sm86.h - CuBeans-evolved sm_86/sm_89 4-CTA/SM HMMA.16816.F16 Triangle Contraction.
 //
 // Standalone translation unit (th16_sm86_tu.cu), gated strictly behind compile-time
-// LF_TRICONTRACT_H16_SM86 (default 0: compiled out, 0-byte diff when off).
+// LF_TRICONTRACT_H16_SM86 (default 1; 0 compiles it out). Runs on sm_86/sm_87 with --approx only.
 // Bean v0.5.3 spec: af3/src/bean/th16_sm86.bean
 #pragma once
 #include <cstddef>
@@ -11,7 +11,7 @@
 #include <cuda_runtime.h>
 
 #ifndef LF_TRICONTRACT_H16_SM86
-#define LF_TRICONTRACT_H16_SM86 0
+#define LF_TRICONTRACT_H16_SM86 1
 #endif
 
 namespace th16_sm86 {

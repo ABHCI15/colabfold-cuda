@@ -32,8 +32,10 @@
 #ifndef LF_TRICONTRACT_H16_SM12
 #define LF_TRICONTRACT_H16_SM12 1
 #endif
+// sm_86/sm_87 --approx: the same per-channel scale for th16_sm86's f16-accumulate contraction (#1343). On: an RTX 3090 at 1,000 and
+// 1,400 tokens, fold -2.7% and -5.8%; off on Ada (F16 accumulate 1:1 on an RTX 6000 Ada, +2.2%). --define=LF_TRICONTRACT_H16_SM86=0
 #ifndef LF_TRICONTRACT_H16_SM86
-#define LF_TRICONTRACT_H16_SM86 0
+#define LF_TRICONTRACT_H16_SM86 1
 #endif
 
 // (lane t of a quad holds w[n] = tile n's columns 2 t, 2 t + 1; afterwards w[s] = tile t's columns 2 s, 2 s + 1)

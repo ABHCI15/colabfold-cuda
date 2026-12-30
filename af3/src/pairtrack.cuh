@@ -6684,7 +6684,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_TRICONTRACT_H16_SM86 && defined(LF_AF3_MAIN_TU)
         const int cc86 = ccOf();
         const int npTri = triPlane16(n) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
-        if ((cc86 == 86 || cc86 == 87 || cc86 == 89) &&
+        if ((cc86 == 86 || cc86 == 87) &&
             npTri >= 256 && npTri <= th16_sm86::MAX_NP && (npTri & 7) == 0 &&
             wideTriInWarps(C) == TRIIN_TWO_TILES &&
             lfmath::allowApprox() && haccAllowed() &&

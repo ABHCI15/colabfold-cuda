@@ -1,6 +1,6 @@
 // th16_sm86_tu.cu - Standalone TU for CuBeans-evolved sm_86/sm_89 4-CTA/SM HMMA.16816.F16 TriMul.
 //
-// Gated strictly behind LF_TRICONTRACT_H16_SM86 (default 0: compiles to empty stubs, 0 kernels).
+// Gated strictly behind LF_TRICONTRACT_H16_SM86 (default 1; 0 compiles to empty stubs, 0 kernels).
 // Bean v0.5.3 spec: af3/src/bean/th16_sm86.bean
 //
 // CuBeans-evolved @cuda schedule (128x64x32, 4x1 warps = 128 threads, ST=2 cp.async.cg,
@@ -381,7 +381,7 @@ static bool archAttrOk(const cudaFuncAttributes& a) {
 }  // namespace
 
 bool ready(int cc, bool capturing) {
-  if (cc != 86 && cc != 87 && cc != 89) return false;
+  if (cc != 86 && cc != 87) return false;   // (Ada: no gain where F16 accumulate runs 1:1, as on an RTX 6000 Ada)
   initDevStates();
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess) {
