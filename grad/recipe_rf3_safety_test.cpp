@@ -120,5 +120,37 @@ int main() {
             "monomer NaN pLDDT must be masked to gm[0] == 0.0 while >= 70 stays resolved");
   }
   std::printf("PASS Rf3Recipe::prepare NaN pLDDT masking\n");
+
+  // 3. Bounds & negative-dimension guards in prepare(), cycleRows(), mirrorProb(), atomizeDraw()
+  {
+    Rf3Recipe R;
+    std::mt19937_64 gen(42);
+    auto expectBadArg = [](auto&& fn, const char* msg) {
+      bool caught = false;
+      try { fn(); } catch (const std::invalid_argument&) { caught = true; }
+      require(caught, msg);
+    };
+
+    Example eNeg; eNeg.P = 4;
+    require(R.cycleRows(eNeg, gen, -1).empty(), "cycleRows(S=-1) must return empty without length_error");
+    eNeg.P = -2;
+    require(R.cycleRows(eNeg, gen, 2).empty(), "cycleRows(P=-2) must return empty without length_error");
+
+    Example eShortDna; eShortDna.n = 2; eShortDna.isDna = {0}; eShortDna.isRna = {0, 0};
+    expectBadArg([&] { (void)R.mirrorProb(eShortDna); }, "mirrorProb short isDna must throw");
+
+    Example eShortAt; eShortAt.n = 2; eShortAt.aatype = {0};
+    expectBadArg([&] { (void)R.atomizeDraw(eShortAt, gen); }, "atomizeDraw short aatype must throw");
+
+    Example eShortBf;
+    eShortBf.chiralsPath = "c"; eShortBf.set = "monomer"; eShortBf.n = 4; eShortBf.dense = 1;
+    eShortBf.gm = {1, 1, 1, 1};
+    expectBadArg([&] { (void)R.prepare(eShortBf); }, "prepare empty bf on monomer must throw, not deref null");
+
+    Example eNegDense;
+    eNegDense.chiralsPath = "c"; eNegDense.n = 2; eNegDense.dense = -1;
+    expectBadArg([&] { (void)R.prepare(eNegDense); }, "prepare negative dense must throw");
+  }
+  std::printf("PASS Rf3Recipe prepare/cycleRows/mirrorProb/atomizeDraw bounds\n");
   return 0;
 }

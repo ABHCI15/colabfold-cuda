@@ -153,6 +153,9 @@ struct Rf3Recipe : Of3Recipe {
   double mirrorP = 0.02, atomizeP = 0.02;   // (datasets/base.yaml mirror_prob, atomization_prob)
   double mirrorProb(const Example& e) const {
     if (e.set == "nacomplex" || e.set == "rna") return 0;
+    if (e.n < 0 || e.isDna.size() < (size_t)e.n || e.isRna.size() < (size_t)e.n) {
+      throw std::invalid_argument("Rf3Recipe::mirrorProb: invalid e.n or short isDna/isRna");
+    }
     for (int t = 0; t < e.n; ++t) if (e.isDna[t] || e.isRna[t]) return 0;
     return mirrorP;
   }
@@ -182,6 +185,10 @@ struct Rf3Recipe : Of3Recipe {
     return (len == 1 && (buf[0] == 'N' || buf[0] == 'C')) || (len == 2 && buf[0] == 'C' && buf[1] == 'A');
   }
   std::string atomizeDraw(const Example& e, std::mt19937_64& gen) const {
+    if (e.n < 0 || e.aatype.size() < (size_t)e.n || e.isLigand.size() < (size_t)e.n ||
+        e.isMod.size() < (size_t)e.n || e.ri.size() < (size_t)e.n || e.keyAsym.size() < (size_t)e.n) {
+      throw std::invalid_argument("Rf3Recipe::atomizeDraw: invalid e.n or short per-token vector");
+    }
     std::uniform_real_distribution<double> U(0, 1);
     std::string spec;
     for (int t = 0; t < e.n; ++t) {
@@ -206,10 +213,22 @@ struct Rf3Recipe : Of3Recipe {
       exit(1);
     }
     const int D = e.dense;
+    if (e.n < 0 || D < 0) {
+      throw std::invalid_argument("Rf3Recipe::prepare: negative e.n or e.dense");
+    }
+    if (D > 0 && (size_t)e.n > SIZE_MAX / (size_t)D) {
+      throw std::invalid_argument("Rf3Recipe::prepare: e.n * e.dense overflows size_t");
+    }
+    const size_t nA = (size_t)e.n * (size_t)D;
+    if (e.keyAsym.size() < (size_t)e.n || e.isLigand.size() < (size_t)e.n ||
+        e.ri.size() < (size_t)e.n || e.isDna.size() < (size_t)e.n || e.isRna.size() < (size_t)e.n ||
+        e.gm.size() < nA || e.predMask.size() < nA || e.idNames.size() / 4 < nA ||
+        (e.set == "monomer" && e.bf.size() < nA)) {
+      throw std::invalid_argument("Rf3Recipe::prepare: Example buffer shorter than required");
+    }
     if (e.set == "monomer") {
       double* gm = e.gm.data();
       const double* bf = e.bf.data();
-      const size_t nA = e.atoms();
       for (size_t i = 0; i < nA; ++i) if (gm[i] > 0 && !(bf[i] >= 70.0)) gm[i] = 0;
     }
     struct ChainState {
@@ -348,9 +367,10 @@ struct Rf3Recipe : Of3Recipe {
   void msaStep(Example&, std::mt19937_64&) const {}
   int msaRows(const Example& e) const { return std::min(1024, e.P); }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const {
-    std::vector<int> p(e.P); for (int i = 0; i < e.P; ++i) p[i] = i;
+    if (e.P <= 0 || S <= 0) return {};
+    std::vector<int> p((size_t)e.P); for (int i = 0; i < e.P; ++i) p[(size_t)i] = i;
     if (e.P > 1) std::shuffle(p.begin() + 1, p.end(), gen);
-    p.resize(std::min(S, e.P)); return p;
+    p.resize((size_t)std::min(S, e.P)); return p;
   }
   std::vector<int> templateDraw(int, int, std::mt19937_64&) const { return {}; }
   static constexpr bool paddingOnly = true;
