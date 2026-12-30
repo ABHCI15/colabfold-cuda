@@ -472,10 +472,17 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
   badG |= __shfl_xor_sync(0xffffffffu, badG, 2);
   badG |= __shfl_xor_sync(0xffffffffu, badG, 8);
   const bool forceDense = (badG != 0u);
+#if LF_TRILSE16_CENT_MILLI == 0
+  // Keep the original multiply-add contraction when the entropy adjustment is off.
+  (void)cEnt;
+  const float thr0 = forceDense ? -INFINITY : (mx0 + tau * log2f(fmaxf(sum0, 1e-12f)) - delta);
+  const float thr2 = forceDense ? -INFINITY : (mx2 + tau * log2f(fmaxf(sum2, 1e-12f)) - delta);
+#else
   const float lseOff0 = tau * log2f(fmaxf(sum0, 1e-12f));
   const float lseOff2 = tau * log2f(fmaxf(sum2, 1e-12f));
   const float thr0 = forceDense ? -INFINITY : (mx0 + lseOff0 - (delta + cEnt * lseOff0));
   const float thr2 = forceDense ? -INFINITY : (mx2 + lseOff2 - (delta + cEnt * lseOff2));
+#endif
 
   const int ownKb  = min(nk - 1, max(0, (r0Global + row) >> 4));
   const int tailKb = nk - 1;
