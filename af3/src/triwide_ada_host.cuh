@@ -119,7 +119,7 @@ inline void prepareModel() {
     targets.push_back({pre, C});
   }
 
-  const bool smemInOk = fitsSmem(TRIIN_SMEM);
+  const bool smemInOk = !LF_TRIWA_OUT_ONLY_SM89 && fitsSmem(TRIIN_SMEM);
   // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
   // before calling Wh() or allocHeldSlab(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
   size_t needBytes = 0;
@@ -215,6 +215,7 @@ inline void prepareModel() {
 // lever asks this before it counts tri.adax / tri.adari, so a call the launch will decline is not
 // charged for buffers it will never take. Pure: allocates nothing, packs nothing, launches nothing.
 inline bool readyIn(const std::string& pre, int C, int K) {
+  if constexpr (LF_TRIWA_OUT_ONLY_SM89) return false;
   if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
   if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;

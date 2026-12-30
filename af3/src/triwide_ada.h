@@ -13,6 +13,9 @@
 #ifndef LF_TRI_WIDE_ADA
 #define LF_TRI_WIDE_ADA 0
 #endif
+#ifndef LF_TRIWA_OUT_ONLY_SM89
+#define LF_TRIWA_OUT_ONLY_SM89 0
+#endif
 // LF_TRI_WIDE_ADA_HALFGATE=1: triInGemmAdaK writes the gate t2 in FP16 instead of E4M3, and the output
 // side reads it with triOutAdaK<..., T2E8=false>, which already exists. Default 0: today's E4M3 gate.
 #ifndef LF_TRI_WIDE_ADA_HALFGATE
