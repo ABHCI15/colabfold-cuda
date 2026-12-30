@@ -20,7 +20,7 @@ inline LF_TLS bool PV8_APPROX = false;
 inline LF_TLS bool PV8T_REFUSED = false;
 inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
 #ifndef LF_ROWCOL8
-#define LF_ROWCOL8 0
+#define LF_ROWCOL8 1
 #endif
 #if LF_ROWCOL8
 inline LF_TLS bool E8_BUF_ONLY = false;      // (LF_ROWCOL8: out buffer is E8-sized (1 B/elem); fail loud before any half writer)

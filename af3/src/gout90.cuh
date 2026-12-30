@@ -407,7 +407,7 @@ inline LF_TLS FuseTrans FUSE_TRANS;
 // Hopper parallel Row+Col pair attention (--fp8 --approx=2, OpenBind-0 only, L >= 385; after bio-rat #1234 & WARP).
 // Default off until FoldBench-scored.
 #ifndef LF_ROWCOL8
-#define LF_ROWCOL8 0
+#define LF_ROWCOL8 1
 #endif
 // Hopper parallel Row+Col pair attention (--no-fp8 --approx=2, OpenBind-0 only, L >= 385; after bio-rat #1234 & WARP).
 // Default off until FoldBench-scored.
