@@ -2240,6 +2240,7 @@ inline void releaseScratchStream(std::initializer_list<const char*> names) {
   if (capturing != cudaStreamCaptureStatusNone) return;
   const auto slots = scratchSlotsToRelease(names, SHARED_SLOT, SLOT_CAPTURED);
   for (auto& [name, slot] : SCRATCH) {
+    if (pages::BUFS.empty()) break;     // No direct-page allocation can require a synchronous free.
     if (!slot.first) continue;
     if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
     if (pages::BUFS.count(slot.first)) { releaseScratch(names); return; }
