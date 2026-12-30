@@ -13,6 +13,7 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "opmhad64_i8.cuh"
+#include "opm_rhad64_i4.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 #include "deep_msa_plan.h"
 #include "../../cpp/featurise/chai_cyclic.h"
@@ -2688,6 +2689,28 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       opmI8 = opmhad64_i8::prepare(L, R, n, O, S, qlo, qhi, sharded(t));
     }
   }
+#if LF_OPM_RHAD64_I4
+  unsigned char* opmI4Buf = nullptr;
+  unsigned* opmI4Ovf = nullptr;
+  bool opmI4RPacked = false;
+  if constexpr (std::is_same_v<T, half>) {
+    if (!opmP8 && !opm8 && !opmI8.active && qlo < qhi) {
+      const int maxBi = std::min(Bi, qhi - qlo);
+      if (opm_rhad64_i4::eligible(ccOf(), n * O, maxBi * O, S) && lfmath::allowApprox() && int8Asked() &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && opm_rhad64_i4::ready()) {
+        if (!capturingNow()) (void)fl90::pvOvfDev();
+        unsigned* ovf = fl90::pvOvfSlot();
+        if (ovf) {
+          const size_t i4Bytes = opm_rhad64_i4::scratchBytes(n * O, maxBi * O, S);
+          if (unsigned char* buf = scratch<unsigned char>("opm.rhad64i4", i4Bytes, false)) {
+            opmI4Buf = buf;
+            opmI4Ovf = ovf;
+          }
+        }
+      }
+    }
+  }
+#endif
   for (int i0 = qlo, bi = 0; i0 < qhi; i0 += bi) {
     bi = std::min(Bi, qhi - i0);
 #if LF_OPM_HAD64_I8
@@ -2713,9 +2736,20 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       }
     } else {
       bool done = false;
-      if constexpr (std::is_same_v<T, half>) done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24);
-      if (!done) CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
-                                 L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
+#if LF_OPM_RHAD64_I4
+      if constexpr (std::is_same_v<T, half>) {
+        if (!done && opmI4Buf && opm_rhad64_i4::eligible(ccOf(), n * O, bi * O, S)) {
+          fl90::PV_HACC_USED = true;
+          opm_rhad64_i4::run(STREAM, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O,
+                             P, n * O, opmI4Buf, !opmI4RPacked, opmI4Ovf);
+          opmI4RPacked = true;
+          done = true;
+        }
+      }
+#endif
+      if constexpr (std::is_same_v<T, half>) { if (!done) { done = bi * O >= 1000 && gemm16Lt(true, n * O, bi * O, S, down, R, n * O, L + (size_t)i0 * O, n * O, P, n * O, 24); } }
+      if (!done) { CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
+                                    L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo)); }
     }
     if constexpr (std::is_same_v<T, half>) {
       if (opmP8) {
