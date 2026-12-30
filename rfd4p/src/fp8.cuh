@@ -16,6 +16,7 @@
 #include <cuda_bf16.h>
 #include <map>
 #include <tuple>
+#include "tc5pairtr.h"
 
 #ifndef RFD4P_LT_WS_FIRST
 #define RFD4P_LT_WS_FIRST 1
@@ -201,6 +202,23 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
                              F8* h8Ext = nullptr, half* o16Ext = nullptr) {
   (void)tr;
   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
+#if LF_TC5_RFD4P_PAIRTR
+  static LF_TLS tc5pairtr::Cache maps;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { maps.clear(); });
+    hooked = true;
+  }
+  CK(cudaGetLastError());
+  cudaError_t status;
+  const tc5pairtr::Input in{norm8, z, PAIRS_ALL_LIVE ? nullptr : pairMask, rows,
+                            biasAs<__nv_bfloat16>(b1n), biasAs<half>(b2n),
+                            w1.invS, w2.invS / H_SCALE, H_SCALE, PAIRS_ALL_LIVE};
+  if (tc5pairtr::launch(maps, in, P, hidden, w1.w, w2.w, STREAM, status)) {
+    CK(status);
+    return;
+  }
+#endif
   F8* h8 = h8Ext ? h8Ext : scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
   half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
   const __nv_bfloat16* b1 = biasAs<__nv_bfloat16>(b1n);
