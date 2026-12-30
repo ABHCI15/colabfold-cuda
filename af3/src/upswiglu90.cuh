@@ -5,6 +5,7 @@
 // eliminating the [T, 2*Hd] f16 intermediate and keeping silu(gate)*val in FP32 before quantizing to e4m3.
 // Single BN=64-interleaved weight layout ([tile][32 gate, 32 val][K] e4m3) serves both BN=64 (T<=448) and BN=128 (T>448).
 #pragma once
+#include "chai_hn8_rht.h"
 
 #ifndef LF_E8UP_X6_WIDE
 #define LF_E8UP_X6_WIDE 1  // allow exact divisors nPer in {3, 4, 6} in runE8_128x256 X-resident dispatch; 0 restores nPer==2 only
@@ -3372,7 +3373,48 @@ upSwigluE8_128x256X6K(const __grid_constant__ PParams p) {
 }
 #endif
 
+
 #if !defined(LF_UPSWIGLU90_TU)
+#if LF_CHAI_HN8_RHT
+// Load-time orthonormal Sylvester Bent D_256 + WHT_256 / 16 rotation along K (256-ch blocks) for [K][N] half weights.
+__global__ void rht256BentColsK(const half* __restrict__ w, half* __restrict__ dst, int K, int N) {
+  const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (n >= N) return;
+  for (int k0 = 0; k0 < K; k0 += 256) {
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = lane * 8 + j;
+      float x = __half2float(w[(size_t)(k0 + k) * N + n]);
+      if (__popc((k & 15) & (k >> 4)) & 1) x = -x;
+      v[j] = x;
+    }
+    auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
+    bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
+    bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
+    bf(v[0], v[4]); bf(v[1], v[5]); bf(v[2], v[6]); bf(v[3], v[7]);
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+      const bool hi = (lane & mask) != 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float o = __shfl_xor_sync(~0u, v[j], mask);
+        v[j] = hi ? (o - v[j]) : (v[j] + o);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      dst[(size_t)(k0 + lane * 8 + j) * N + n] = __float2half(v[j] * 0.0625f);
+    }
+  }
+}
+inline const half* rhtBentSrc(const half* w, int K, int N) {
+  half* tmp = scratch<half>("upsw.rhtW", (size_t)K * N);
+  rht256BentColsK<<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(w, tmp, K, N);
+  return tmp;
+}
+#endif
 // Transpose + quantize [K][2*Hd] half -> [2*Hd][K] e4m3 in PERM64 (128-row blocks -> 64 contiguous E4M3 cols = 1x STG.128)
 __global__ void packUpW8_256K(const half* __restrict__ w, uint8_t* __restrict__ dst, float sc, int K, int Hd) {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -3461,6 +3503,25 @@ inline bool use(int T, int K, int Hd) {
   return on && T >= 64 && K >= 128 && (K & 127) == 0 && Hd >= 64 && (Hd & 63) == 0;
 }
 
+#if LF_CHAI_HN8_RHT
+inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2, bool rhtBent = false) {
+  static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  const int keyTag = parts | (rhtBent ? 16 : 0);
+  auto& w8 = cache[std::make_pair(w, keyTag)];
+  if (!w8.first) {
+    const size_t tot = (size_t)parts * Hd * K;
+    const half* src = (rhtBent && (K & 255) == 0) ? rhtBentSrc(w, K, parts * Hd) : w;
+    const float mx = tri90::absMaxH(src, tot);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(tot);
+    packUpW8K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(src, w8.first, w8.second, K, Hd, parts);
+    pdlMarkPack();
+  }
+  return w8;
+}
+#else
 inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int parts = 2) {
   static LF_TLS std::map<std::pair<const half*, int>, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
@@ -3476,6 +3537,7 @@ inline std::pair<uint8_t*, float> packUpW8(const half* w, int K, int Hd, int par
   }
   return w8;
 }
+#endif
 #endif
 
 #if !defined(LF_AF3_MAIN_TU)
@@ -4644,6 +4706,40 @@ inline bool useE8_192x256(int T, int K, int Hd) {
   const int w256 = (mTiles * 12 + sms - 1) / sms;
   return tie ? (w256 * 4 <= w192 * 3) : (w256 * 4 < w192 * 3);
 }
+#if LF_CHAI_HN8_RHT
+inline std::pair<uint8_t*, float> packUpW8_256(const half* w, int K, int Hd, bool rhtBent = false) {
+  static LF_TLS std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto& w8 = cache[std::make_pair(w, rhtBent)];
+  if (!w8.first) {
+    const size_t tot = (size_t)2 * Hd * K;
+    const half* src = (rhtBent && (K & 255) == 0) ? rhtBentSrc(w, K, 2 * Hd) : w;
+    const float mx = tri90::absMaxH(src, tot);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(tot);
+    packUpW8_256K<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(src, w8.first, w8.second, K, Hd);
+    pdlMarkPack();
+  }
+  return w8;
+}
+inline std::pair<uint8_t*, float> packUpW8Ct(const half* w, int K, int Hd, bool rhtBent = false) {
+  static LF_TLS std::map<std::pair<const half*, bool>, std::pair<uint8_t*, float>> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto& w8 = cache[std::make_pair(w, rhtBent)];
+  if (!w8.first) {
+    const size_t tot = (size_t)2 * Hd * K;
+    const half* src = (rhtBent && (K & 255) == 0) ? rhtBentSrc(w, K, 2 * Hd) : w;
+    const float mx = tri90::absMaxH(src, tot);
+    w8.second = mx > 0 ? exp2f(floorf(log2f(448.f / mx))) : 1.f;
+    w8.first = wpool<uint8_t>(tot);
+    packUpW8CtK<<<(unsigned)((tot + 255) / 256), 256, 0, STREAM>>>(src, w8.first, w8.second, K, Hd, ctE8ZyOn());
+    pdlMarkPack();
+  }
+  return w8;
+}
+#else
 inline std::pair<uint8_t*, float> packUpW8_256(const half* w, int K, int Hd) {
   static LF_TLS std::map<const half*, std::pair<uint8_t*, float>> cache;
   static LF_TLS bool hooked = false;
@@ -4674,6 +4770,7 @@ inline std::pair<uint8_t*, float> packUpW8Ct(const half* w, int K, int Hd) {
   }
   return w8;
 }
+#endif
 #endif
 #if !defined(LF_AF3_MAIN_TU)
 template <int NW, int BM, int ST>

@@ -33,6 +33,7 @@
 #ifndef LF_DG_BOUNDS_CLIFF
 #define LF_DG_BOUNDS_CLIFF 1
 #endif
+#include "chai_hn8_rht.h"
 
 // two f32 to e4m3, saturating (an instruction from sm_89 on; an older card's build of this unit has the kernels, never launched)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -2073,7 +2074,15 @@ struct QkvHybridP {
 #if LF_QKV_HAD256
 // Orthonormal 256-point Walsh-Hadamard transform (H_256 / 16) across one warp,
 // lane in 0..31 holding 8 consecutive channels [lane*8 + 0..7].
+template <bool BENT = false>
 __device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
+  if constexpr (BENT) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int k = lane * 8 + j;
+      if (__popc((k & 15) & (k >> 4)) & 1) v[j] = -v[j];
+    }
+  }
   auto bf = [](float& a, float& b) { const float t = a + b; b = a - b; a = t; };
   bf(v[0], v[1]); bf(v[2], v[3]); bf(v[4], v[5]); bf(v[6], v[7]);
   bf(v[0], v[2]); bf(v[1], v[3]); bf(v[4], v[6]); bf(v[5], v[7]);
@@ -2091,7 +2100,17 @@ __device__ __forceinline__ void qkvWht256Lane8(float (&v)[8], int lane) {
   for (int j = 0; j < 8; ++j) v[j] *= 0.0625f;
 }
 #if LF_QKV_HAD256_H2
+template <bool BENT = false>
 __device__ __forceinline__ void qkvWht256Lane8H2(uint32_t (&u)[4], int lane) {
+  if constexpr (BENT) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int k = lane * 8 + 2 * j;
+      const uint32_t m0 = (__popc((k & 15) & (k >> 4)) & 1) ? 0x00008000u : 0u;
+      const uint32_t m1 = (__popc(((k + 1) & 15) & ((k + 1) >> 4)) & 1) ? 0x80000000u : 0u;
+      u[j] ^= (m0 | m1);
+    }
+  }
   auto h2 = [](uint32_t x) -> __half2 { return *reinterpret_cast<const __half2*>(&x); };
   auto u2 = [](__half2 x) -> uint32_t { return *reinterpret_cast<const uint32_t*>(&x); };
   auto bf2 = [&](uint32_t& a, uint32_t& b) {
@@ -2132,7 +2151,11 @@ __device__ __forceinline__ void qkvWht256Lane8H2(uint32_t (&u)[4], int lane) {
 #endif
 #endif
 
+#if LF_CHAI_HN8_RHT
+template <bool HAD, bool BENT = false>
+#else
 template <bool HAD>
+#endif
 __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K) {
   const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -2151,7 +2174,11 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
       for (int h = 0; h < 3; ++h) {
         const uint4 raw = vp[(h << 5) + lane];
         u[h][0] = raw.x; u[h][1] = raw.y; u[h][2] = raw.z; u[h][3] = raw.w;
+#if LF_CHAI_HN8_RHT
+        qkvWht256Lane8H2<BENT>(u[h], lane);
+#else
         qkvWht256Lane8H2(u[h], lane);
+#endif
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const uint32_t m = u[h][j] & 0x7fff7fffu;
@@ -2196,7 +2223,11 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
         const float2 f = __half22float2(hh[j]);
         fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
       }
+#if LF_CHAI_HN8_RHT
+      qkvWht256Lane8<BENT>(fv, lane);
+#else
       qkvWht256Lane8(fv, lane);
+#endif
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const uint32_t u = __float_as_uint(fv[j]) & 0x7fffffffu;
@@ -2221,7 +2252,11 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
         const float2 f = __half22float2(hh[j]);
         fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
       }
+#if LF_CHAI_HN8_RHT
+      qkvWht256Lane8<BENT>(fv, lane);
+#else
       qkvWht256Lane8(fv, lane);
+#endif
       uint16_t e0, e1, e2, e3;
       DG90_CVT_E4M3X2(e0, fv[1] * sc, fv[0] * sc);
       DG90_CVT_E4M3X2(e1, fv[3] * sc, fv[2] * sc);
@@ -2252,7 +2287,11 @@ __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8
   }
 }
 
+#if LF_CHAI_HN8_RHT
+template <bool HAD, bool BENT = false>
+#else
 template <bool HAD>
+#endif
 __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w8, float* __restrict__ wSc, int N, int K) {
   const int n = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
@@ -2270,7 +2309,11 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
         const float2 f = __half22float2(hh[j]);
         fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
       }
+#if LF_CHAI_HN8_RHT
+      qkvWht256Lane8<BENT>(fv, lane);
+#else
       qkvWht256Lane8(fv, lane);
+#endif
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const uint32_t u = __float_as_uint(fv[j]) & 0x7fffffffu;
@@ -2295,7 +2338,11 @@ __global__ void packColW8K(const half* __restrict__ wKM, uint8_t* __restrict__ w
         const float2 f = __half22float2(hh[j]);
         fv[2 * j] = f.x; fv[2 * j + 1] = f.y;
       }
+#if LF_CHAI_HN8_RHT
+      qkvWht256Lane8<BENT>(fv, lane);
+#else
       qkvWht256Lane8(fv, lane);
+#endif
       uint16_t e0, e1, e2, e3;
       DG90_CVT_E4M3X2(e0, fv[1] * sc, fv[0] * sc);
       DG90_CVT_E4M3X2(e1, fv[3] * sc, fv[2] * sc);
@@ -7117,6 +7164,26 @@ DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, f
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
 }
 
+#if LF_CHAI_HN8_RHT
+DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent = false) {
+#if LF_QKV_HAD256 == 2
+  if (had && bent) { packColW8K<true, true><<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K); return; }
+  if (had) { packColW8K<true, false><<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K); return; }
+#elif LF_QKV_HAD256 == 1
+  if (bent) { packColW8K<true, true><<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K); return; }
+#endif
+  packColW8K<LF_QKV_HAD256 == 1, false><<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K);
+}
+DG90_IMPL void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent = false) {
+#if LF_QKV_HAD256 == 2
+  if (had && bent) { quantRowE4K<true, true><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K); return; }
+  if (had) { quantRowE4K<true, false><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K); return; }
+#elif LF_QKV_HAD256 == 1
+  if (bent) { quantRowE4K<true, true><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K); return; }
+#endif
+  quantRowE4K<LF_QKV_HAD256 == 1, false><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K);
+}
+#else
 DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had) {
 #if LF_QKV_HAD256 == 2
   if (had) { packColW8K<true><<<(unsigned)((N + 3) / 4), 128, 0, STREAM>>>(wKM, w8, wSc, N, K); return; }
@@ -7129,6 +7196,7 @@ DG90_IMPL void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, i
 #endif
   quantRowE4K<LF_QKV_HAD256 == 1><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K);
 }
+#endif
 #if !defined(LF_DENOISEGEMM90_TU)
 // (the training programs, and ESMFold2, include this header without linking denoisegemm90_tu.cu, where zy8out90.cuh's one-wave
 // kernels are: there the forms above serve every size)
@@ -7231,8 +7299,13 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
 #endif
 }
 
+#if LF_CHAI_HN8_RHT
+void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent, cudaStream_t stream);
+void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent, cudaStream_t stream);
+#else
 void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream);
 void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, cudaStream_t stream);
+#endif
 void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                         const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
                         uint8_t* vt = nullptr, int ntok = 0);
@@ -7257,8 +7330,13 @@ void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,
                     float alpha, bool hacc, cudaStream_t stream, bool usePdl);
 
+#if LF_CHAI_HN8_RHT
+inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent = false) { tu_launchPackColW8(wKM, w8, wSc, N, K, had, bent, STREAM); pdlMarkPack(); }
+inline void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent = false) { tu_launchQuantRowE4(x, x8, xSc, M, K, had, bent, STREAM); }
+#else
 inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had) { tu_launchPackColW8(wKM, w8, wSc, N, K, had, STREAM); pdlMarkPack(); }
 inline void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had) { tu_launchQuantRowE4(x, x8, xSc, M, K, had, STREAM); }
+#endif
 inline void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ,
                             uint8_t* vt = nullptr, int ntok = 0) {

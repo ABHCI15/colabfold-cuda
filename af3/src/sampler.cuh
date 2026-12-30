@@ -770,6 +770,7 @@ inline LF_TLS bool CHAI_SECOND_ORDER = false;
 #ifndef LF_CHAI_HN8_TEST
 #define LF_CHAI_HN8_TEST 0       // graphs swapped, 16 bits kept: md5 must equal LF_CHAI_HN8=0's
 #endif
+#include "chai_hn8_rht.h"
 // 🔴 AND ITS DEFAULT STEP IS THE EXPONENTIAL ONE (2026-10-17): x' = r^S noisy + (1 - r^S) D, r = sigma / tHat, S = 2 - its
 // one-call step above is Euler at that scale (x = noisy + 2 dt g1) - on its own schedule. Measured with the AF3 lineage's
 // decision run (seven systems x two seeds of bonds, six crystal targets x three seeds) at the page's 25 steps: mainchain
@@ -847,7 +848,13 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
   // DockQ -0.014). Each precision keeps its own captured graph, swapped in the DiffusionFold as sample()'s QK window
   // does, so a replay never runs the other precision's kernels. LF_CHAI_HN8_TEST swaps the graphs and keeps 16 bits:
   // its bytes must equal LF_CHAI_HN8=0's.
+#if LF_CHAI_HN8_RHT
+  const bool hnOn = CHAI_HN8_RHT_ON && dfOpt && DENOISER16;
+  const double hnThr = (double)LF_CHAI_HN8_RHT_LEVEL;
+#else
   const bool hnOn = LF_CHAI_HN8 && dfOpt && DENOISER16 && fp8TriHopper() && !CHAI_SECOND_ORDER;
+  const double hnThr = (double)LF_CHAI_HN8_LEVEL;
+#endif
   struct HnGraphs {
     DiffusionFold* fold; bool test; bool swapped = false;
     cudaGraphExec_t graph = nullptr;
@@ -863,7 +870,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
     ~HnGraphs() { select(false); if (graph) (void)cudaGraphExecDestroy(graph); }
   } hnG{hnOn ? dfOpt : nullptr, LF_CHAI_HN8_TEST != 0};
   for (int s = 1; s <= T; ++s) {
-    if (hnOn) hnG.select(tHats[s - 1] >= LF_CHAI_HN8_LEVEL);
+    if (hnOn) hnG.select(tHats[s - 1] >= hnThr);
     double prev = levels[s - 1], level = levels[s], tHat = tHats[s - 1], dt = level - tHat;
     double injected = 1.003 * std::sqrt(std::max(1e-6, tHat * tHat - prev * prev));
     centroidAugmentNoise(dX, dIn, dMask, dC, dRot + (size_t)(s - 1) * ns * 12, dSeeds, ns, (uint32_t)s, (float)injected, atoms, dNoisy);
@@ -879,12 +886,18 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
       const float c = (float)(std::pow(level / tHat, S) - 1);
       expHeun1K<<<blocks(all3), 256, 0, STREAM>>>(dX, dG, dNoisy, d1, (float)(level / tHat - 1), all3);
       CK(cudaMemcpyAsync(dIn, dX, all3 * 4, cudaMemcpyDeviceToDevice, STREAM));
+#if LF_CHAI_HN8_RHT
+      if (hnOn) hnG.select(level >= hnThr);
+#endif
       const float* d2 = denoiseFn(dIn, (float)level, dLevels + 2 * (s - 1) + 1);
       expHeun2K<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, dG, d2, c, all3);
       continue;
     }
     chaiEulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dG, dNoisy, d1, (float)tHat, (float)dt, all3);
     CK(cudaMemcpyAsync(dIn, dX, all3 * 4, cudaMemcpyDeviceToDevice, STREAM));
+#if LF_CHAI_HN8_RHT
+    if (hnOn) hnG.select(level >= hnThr);
+#endif
     const float* d2 = denoiseFn(dIn, (float)level, dLevels + 2 * (s - 1) + 1);
     chaiCorrectK<<<blocks(all3), 256, 0, STREAM>>>(dX, d2, dG, (float)level, (float)dt, all3);
   }

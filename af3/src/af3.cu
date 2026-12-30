@@ -957,9 +957,16 @@ static int foldMain(int argc, char** argv) {
 #endif
     tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
     tokw8::MODEL_ON = m == "protenix2" || ((LF_MOL1_DIFF & 2) && m == "mol1") || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
+#if LF_CHAI_HN8_RHT
+    CHAI_HN8_RHT_ON = (m == "chai1") && !INPUT_BRINGS_WEIGHTS && fp8TriHopper() && approxAllowed(2);
+#endif
 #if LF_QKV_HAD256 == 2
     QKV_HAD256_MOL1 = (LF_MOL1_DIFF & 1) && m == "mol1" && lfmath::allowApprox();
+#if LF_CHAI_HN8_RHT
+    QKV_HAD256_MODEL = m == "openbind0" || QKV_HAD256_MOL1 || CHAI_HN8_RHT_ON;
+#else
     QKV_HAD256_MODEL = m == "openbind0" || QKV_HAD256_MOL1;
+#endif
 #endif
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     diffqk::ob0Tokw8 = LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 && CUDART_VERSION >= 12040 &&
@@ -972,7 +979,12 @@ static int foldMain(int argc, char** argv) {
     diffqk::blkLo = (m == "openbind0" || diffqk::ob0Tokw8) ? 7 : 6;
     diffqk::blkHi = (m == "openbind0" || diffqk::ob0Tokw8) ? 9 : 12;
 #endif
+#if LF_CHAI_HN8_RHT
+    if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) ||
+        (fp8Denoiser() && lfmath::allowApprox()) || CHAI_HN8_RHT_ON)
+#else
     if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
+#endif
       (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
