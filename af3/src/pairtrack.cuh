@@ -4690,7 +4690,19 @@ struct PairRow90 {
   ginw90::RowInput source{};
   goutw90::Params fallback{};
   int sms = 0;
+#if LF_GOUT16_GIN_WIDE
+  ginw90::RowInput16 row16{};
+  std::string row16OutW;
+  size_t row16Prs = 0;
+  int row16Wd = 0;
+#endif
   void finish(float* pair, int C) {
+#if LF_GOUT16_GIN_WIDE
+    if (row16.g16) {
+      linear<__nv_bfloat16, __nv_bfloat16>(row16.g16, row16.pairDst, row16Prs, row16Wd, C, row16OutW, false, 1.f);
+      row16 = {};
+    }
+#endif
     if (!source.x) return;
     const size_t rows = (size_t)fallback.n * fallback.n;
     if (ginmoments::at(C)) fallback.stats = scratch<float2>("gout.moments", rows);
@@ -6798,7 +6810,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             fl90::V_CORR = vc.first;
           }
 #if LF_PAIR_ROW90
-          if (tr && bridge && !ginPacked) bridge->finish(pair, C);
+          if (tr && bridge) {
+            if (bridge->source.x && !ginPacked) bridge->finish(pair, C);
+#if LF_GOUT16_GIN_WIDE && defined(LF_AF3_MAIN_TU)
+            if (bridge->row16.g16 && (!first || rows != (size_t)n || fp8Asked90() || fp8TriHopper() ||
+                ginw90::mode16() < 2 || !haccAllowed() || !approxAllowed(2) || !fl90::trunkHacc16() ||
+                mg::WORLD > 1 || !tr90::wideHaccFlag() || (C != 320 && C != 384) ||
+                Wd != C || heads > ginw90::MAX_HEADS || kvPack || vBias16))
+              bridge->finish(pair, C);
+#endif
+          }
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
           ginw90::ToutInput toutIn{};
@@ -6851,12 +6872,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
                              , toutInPtr
 #endif
+#if LF_GOUT16_GIN_WIDE
+                             , (tr && bridge && bridge->row16.g16) ? &bridge->row16 : nullptr
+#endif
                              );
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
           if (toutInPtr) toutw90::DEFER_GIN8 = {};
 #endif
 #if LF_PAIR_ROW90
-          if (tr && made && bridge) bridge->source = {};
+          if (tr && made && bridge) {
+            bridge->source = {};
+#if LF_GOUT16_GIN_WIDE
+            bridge->row16 = {};
+#endif
+          }
 #endif
           if (q8s != 0.f) fl90::Q_BYTES = true;      // (q16bytes.h, the wide form: no KV16_BUF)
           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
@@ -7355,6 +7384,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               didOutC = true;
             }
 #endif
+#if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90 && defined(LF_AF3_MAIN_TU)
+            if (!didOutC && !tr && bridge && r0 == 0 && rows == (size_t)n && !GRID_JOIN.want && !RESIDUAL_INTO &&
+                !RESIDUAL_UNTRANSPOSED && !mg::splitting(pair) && Wd == C && (C == 320 || C == 384) &&
+                hopperKernels() && !fp8Asked90() && !fp8TriHopper() && ginw90::mode16() >= 2 &&
+                haccAllowed() && approxAllowed(2) && fl90::trunkHacc16() && mg::WORLD == 1 &&
+                tr90::wideHaccFlag() != nullptr && !outBias) {
+              const std::string ow = pre + ".outputProjection";
+              if (lenW(ow) == (size_t)C * C && (((uintptr_t)g16 | (uintptr_t)pairRow(into(pair), 0, C)) & 15) == 0 &&
+                  ginw90::getPackedWoutRow16(Wh(ow), C, !capturingNow()) != nullptr) {
+                bridge->row16 = { g16, Wh(ow), reinterpret_cast<__nv_bfloat16*>(pairRow(into(pair), 0, C)) };
+                bridge->row16OutW = ow;
+                bridge->row16Prs = prs;
+                bridge->row16Wd = Wd;
+                didOutC = true;
+              }
+            }
+#endif
 #if LF_MXFP8_GOUT_SM12 && LF_MXFP8_WIDE_SM12 && (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12 && defined(LF_AF3_MAIN_TU)
 #if LF_MPFA12_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
             if (!didOutC && !goutSfG8)
@@ -7456,7 +7502,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   constexpr bool g90StreamRelease = false;
 #endif
   if ((anyStreamWhole || g90StreamRelease) && R >= (size_t)n && !capturingNow()) {
+#if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90
+    if (bridge && bridge->row16.g16)
+      releaseScratchStream({ "grid.qkvg", "grid.out16", "grid.out" });
+    else
+      releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+#else
     releaseScratchStream({ "grid.qkvg", "grid.gathered", "grid.out16", "grid.out" });
+#endif
 #if LF_GRID90_STREAM_WHOLE_MODELS
 #if LF_PAIR_ROW90
     if (g90StreamRelease && !(bridge && bridge->source.x)) releaseScratchStream({ "grid.gathered8" });
@@ -8336,7 +8389,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_PAIR_ROW90
     PairRow90 row90{};
     PairRow90* bridge = !releaseBetween && !mg::splitting(pair) &&
-                        (C == 320 || C == 448 || (LF_PAIR_BRIDGE_256 && C == 256) || (LF_GOUTW384_BRIDGE && C == 384)) &&
+                        (C == 320 || C == 448 || (LF_PAIR_BRIDGE_256 && C == 256) ||
+                         (LF_GOUTW384_BRIDGE && C == 384)
+#if LF_GOUT16_GIN_WIDE
+                         || (!fp8Asked90() && !fp8TriHopper() && C == 384)
+#endif
+                        ) &&
                         !isDeadGridAttention(pre + ".pairAttention2") ? &row90 : nullptr;
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge);
     stage("grid.row");
@@ -8605,6 +8663,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                      , haveTgG8
 #endif
                      );
+#if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90
+    if (bridge && bridge->row16.g16) bridge->finish(pair, C);
+#endif
     stage("grid.col");
 #if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
     mx8go12::ROW_COL_IN = {};

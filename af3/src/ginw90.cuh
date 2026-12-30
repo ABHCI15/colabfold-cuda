@@ -13,6 +13,9 @@
 #ifndef LF_GINW16_RS320_HACC
 #define LF_GINW16_RS320_HACC 1     // 320 channels (Mol-1) in 16 bits with --approx (HACC): RS-WGMMA + CL2 multicast; 0: ginw90F16K256
 #endif
+#ifndef LF_GOUT16_GIN_WIDE
+#define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
+#endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
 #endif
@@ -193,6 +196,20 @@ struct ParamsToutGin {
   const unsigned* tMxBits;
   float tScA;
   int tSlabs;
+};
+#endif
+#if LF_GOUT16_GIN_WIDE
+struct RowInput16 {
+  const __nv_bfloat16* g16 = nullptr;
+  const half* wout = nullptr;
+  __nv_bfloat16* pairDst = nullptr;
+};
+struct ParamsRow16 {
+  Params g;
+  CUtensorMap tm_wout;
+  const __nv_bfloat16* g16;
+  __nv_bfloat16* pairDst;
+  unsigned* pvOvf;
 };
 #endif
 
@@ -2357,6 +2374,10 @@ void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t strea
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
 void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
+#if LF_GOUT16_GIN_WIDE
+void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t stream);
+void launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream);
+#endif
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
 #if LF_GOUTW_LN90
 void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
@@ -2436,6 +2457,30 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
          rows >= (size_t)h90Min() * h90Min() && heads > 0 && heads <= MAX_HEADS && !(rows >> 32);
 }
 
+#if LF_GOUT16_GIN_WIDE && defined(LF_AF3_MAIN_TU)
+inline half* getPackedWoutRow16(const half* wout, int C, bool okAlloc) {
+  static LF_TLS std::map<const half*, half*> woutRow16Cache;
+  static LF_TLS bool woutRow16Hooked = false;
+  if (!woutRow16Hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& kv : woutRow16Cache) {
+        if (kv.second) CK(cudaFreeAsync(kv.second, STREAM));
+      }
+      woutRow16Cache.clear();
+    });
+    woutRow16Hooked = true;
+  }
+  auto it = woutRow16Cache.find(wout);
+  if (it != woutRow16Cache.end()) return it->second;
+  if (!okAlloc) return nullptr;
+  const int nPad = ((C + 127) / 128) * 128;
+  half* pwOut = poolAllocT<half>((size_t)nPad * C);
+  launchPackWoutRow16TU(wout, pwOut, C, STREAM);
+  pdlMarkPack();
+  woutRow16Cache[wout] = pwOut;
+  return pwOut;
+}
+#endif
 inline bool run(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, int C, int NQ,
                 const float* gateBias, half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias,
                 int heads, int stride, bool swap, size_t whi, float qScaleLog2e = 0.f, float vs = 1.f, uint8_t* kvPack = nullptr, float q8s = 0.f, const float* vBias16 = nullptr
@@ -2447,6 +2492,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
                 , const ToutInput* fromTout = nullptr
+#endif
+#if LF_GOUT16_GIN_WIDE
+                , const RowInput16* fromRow16 = nullptr
 #endif
                 ) {
   auto flushTout = [&] {
@@ -2496,6 +2544,30 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if defined(LF_AF3_MAIN_TU)
+#if LF_GOUT16_GIN_WIDE
+      if (fromRow16 && fromRow16->g16) {
+        unsigned* pvOvf = tr90::wideHaccFlag();
+        half* pwOut = fromRow16->wout ? getPackedWoutRow16(fromRow16->wout, C, !capturingNow()) : nullptr;
+        if (!hacc || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() ||
+            mg::WORLD != 1 || (C != 320 && C != 384) || !tr || q0 != 0 ||
+            kvPack || vBias16 || !pvOvf || !pwOut) {
+          fprintf(stderr, "ginw90: row16 bridge refused a deferred row projection\n");
+          lfExit(1);
+        }
+        const int nPad = ((C + 127) / 128) * 128;
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
+                            {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        ParamsRow16 pr{};
+        pr.g = p;
+        pr.tm_wout = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pwOut, {(uint64_t)C, (uint64_t)nPad, 1},
+                                {(uint64_t)C * 2, (uint64_t)nPad * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        pr.g16 = fromRow16->g16;
+        pr.pairDst = fromRow16->pairDst;
+        pr.pvOvf = pvOvf;
+        launchF16RS128RowTU(C, tri90::smCount(), pr, STREAM);
+        return true;
+      }
+#endif
 #if LF_MOL1_SHORT320
       if (sh && sh->out && hacc && C == 320 && heads == 10 && q0 == 0 && wRows == rows &&
           rows == (size_t)n * n && bias && !gateBias && !kvPack && !vBias16 && vs == 1.f && q8s == 0.f &&
