@@ -285,12 +285,18 @@ if [ -z "$cc" ]; then for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid"; done
   echo "no NVIDIA GPU (nvidia-smi says nothing) - to build for a card that is not here, name it: --archs=\"80\"" >&2; exit 1; fi
 
 
+# A toolkit can change in place without changing the runtime path or target flags.
+if [ -n "$nvcc_bin" ]; then
+  nvcc_id="$("$nvcc_bin" --version)" || { wait; exit 1; }
+  nvcc_key="$(printf '%s' "$nvcc_id" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
+fi
+
 # Opt-in developer builds keep objects. The list of dependencies is an output of
 # the current compiler, not a cache. In particular, adding a header earlier on
 # CPATH can change the result while every file in the old list still matches.
 if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
   # Hash the script contents without including the spelling of its invocation path.
-  nvcc_id="$("$nvcc_bin" --version)" && self_id="$(sha256sum < "$0")" || { wait; exit 1; }
+  self_id="$(sha256sum < "$0")" || { wait; exit 1; }
 fi
 
 objstamp() {
@@ -413,6 +419,12 @@ for port in "${ports[@]}"; do
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
+  if [ -n "$nvcc_bin" ]; then
+    stamp+=" nvcc=$nvcc_key"
+  elif [[ "$saved" =~ ^(.*)" nvcc="[0-9a-f]{64}$ ]]; then
+    # A runtime-only host can still compare every other field, including legacy stamps.
+    saved="${BASH_REMATCH[1]}"
+  fi
   if [ "$saved" = "$stamp" ]; then ready+=("./cf-$port"); continue; fi
   if [ -z "$nvcc_bin" ]; then wait; missing_nvcc; fi
   building+=("./cf-$port")
