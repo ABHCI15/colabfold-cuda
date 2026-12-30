@@ -8,7 +8,9 @@ namespace bench {
 inline std::pair<std::size_t, int> hopperSweepRowHead(int t, int n, int heads, std::size_t rows) {
   const int position = t % n, sweep = t / n;
   const int head = (position + position / heads + sweep) % heads;
-  const std::size_t row = (std::size_t(position * 2654435761u) + sweep / heads) % rows;
+  // Keep the original physical rows through the first cycle of heads.
+  const int rowPosition = position + (sweep % heads) * n;
+  const std::size_t row = (std::size_t(rowPosition * 2654435761u) + sweep / heads) % rows;
   return {row, head};
 }
 }  // namespace bench
