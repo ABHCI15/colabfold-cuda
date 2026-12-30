@@ -1724,7 +1724,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
     std::vector<std::pair<size_t, size_t>> validSegs;
     std::vector<SwapCycle2> cycles2;
     std::vector<std::array<double, 3>> movPx, movTx;
-    std::vector<std::pair<uint16_t, uint16_t>> uniqPairs;
+    std::vector<std::pair<uint32_t, uint32_t>> uniqPairs;
     std::vector<int> pairIdxByJM;
     std::vector<double> sMov;
   };
@@ -2058,7 +2058,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
                     int& pid = pairLookup[um * bg.S_mov + (size_t)vm];
                     if (pid < 0) {
                       pid = (int)bg.uniqPairs.size();
-                      bg.uniqPairs.push_back({(uint16_t)um, (uint16_t)vm});
+                      bg.uniqPairs.push_back({(uint32_t)um, (uint32_t)vm});
                     }
                     bg.pairIdxByJM[j * K_mov + um] = pid;
                   }

@@ -64,5 +64,21 @@ int main() {
                                         "mismatched moving/fixed sizes must throw");
   }
   std::printf("PASS rf3sym::rmsAlign extreme-scale prescaling & size guard\n");
+
+  // 2. rf3sym::residues() BatchGroup::uniqPairs uint32 widening (K_mov >= 65536)
+  {
+    const size_t K = 65537;
+    const std::vector<char> ex = {1, 0, 1, 1, 0};
+    const std::vector<double> x = {100, 0, 0,  0, 0, 0,  100, 0, 0,  0, 0, 0,  0, 0, 0};
+    std::vector<double> xt = {50, 0, 0,  99, 0, 0,  100, 0, 0,  0, 0, 0,  0, 0, 0};
+    std::vector<double> gm = {1, 1, 1, 0, 1};
+    std::vector<int> r0(K, 3), r1(K, 4), r2(K, 4);
+    r0[K - 1] = 0;
+    r1[K - 1] = 4;
+    r2[K - 1] = 1;
+    rf3sym::residues({{r0, r1, r2}}, ex, x, xt, gm);
+    require(xt[0] == 99.0, "K_mov >= 65536 must select exact optimal permutation r2 (xt[0] == 99), not wrap uint16_t");
+  }
+  std::printf("PASS rf3sym::residues uniqPairs uint32 widening\n");
   return 0;
 }
