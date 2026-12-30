@@ -28,6 +28,11 @@
 #define LF_FL16_SEER_ROT11 0
 #endif
 
+// Dense PAIR8 only. Rotate 11-item groups on grids divisible by 11.
+#ifndef LF_FL16_DENSE_ROT11
+#define LF_FL16_DENSE_ROT11 0
+#endif
+
 namespace fl90 {
 
 #ifndef LF_E8_UNPACK_MOV
@@ -174,7 +179,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
-      if constexpr (SPARSE && GATED && LF_FL16_SEER_ROT11 && PAIR8 == 1) {
+      if constexpr ((SPARSE && GATED && LF_FL16_SEER_ROT11 && PAIR8 == 1) ||
+                    (!SPARSE && LF_FL16_DENSE_ROT11)) {
         // At 22 tiles each group has 10 quads and one eight-row pair. When
         // the grid is divisible by 11 even a short last wave contains whole
         // groups. All 11 items agree on k, so this permutes only their order.

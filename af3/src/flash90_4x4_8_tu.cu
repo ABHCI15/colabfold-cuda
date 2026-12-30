@@ -14,6 +14,11 @@
 #define LF_FL8_PAIR8_CYCLE 0
 #endif
 
+// Dense PAIR8 only. Rotate 11-item groups on grids divisible by 11.
+#ifndef LF_FL8_DENSE_ROT11
+#define LF_FL8_DENSE_ROT11 0
+#endif
+
 // WARP #1256. Rotate complete groups of four quads when G fixes a CTA
 // to the same quarter each wave. All producers and consumers use itemAt.
 #ifndef LF_FL8_SEER_ROT4
@@ -1585,10 +1590,20 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
+#if LF_FL8_DENSE_ROT11
+      // At 22 tiles p8Rem1 is false even for PAIR8=2. Dense items use the
+      // flat schedule and all 11 slots of a group have the same wave k.
+      if constexpr (!SPARSE) {
+        if (qt1 == 22 && G % 11 == 0)
+          qi = int((unsigned(qi) + unsigned(k)) % 11u);
+      }
+#endif
       // Eleven items a group on 132 blocks: every full wave gave the paired tail to the same twelve blocks. A group lies in one
       // wave, so turning it by the wave's number passes the tail around and still takes each item once.
       if constexpr (LAST == 64 && V8T == 2 && PAIR8 == 1 && !SPARSE && !GATED && !ROW_HEADS) {
+#if !LF_FL8_DENSE_ROT11
         if (perSgP8 == 11 && G == 132) qi = (int)((unsigned)(qi + k) % 11u);
+#endif
 #if LF_FL8_PAIR8_CYCLE
         // A group may straddle waves. Its first wave is k-1 exactly when
         // the current block index is less than the offset within the group.
