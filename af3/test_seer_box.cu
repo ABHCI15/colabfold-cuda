@@ -91,7 +91,8 @@ uint32_t expected(int group, int h, int qt, int tiles, Fixture fixture, int dens
   if (fullBias(fixture, denseCount, h, qt, tiles) || (fixture == Fixture::nonfinite && (group == 0 || h < 3))) {
     return lowBits(tiles);
   }
-  return rankedMask(std::min(tiles, LF_FL_SP_SEER_K), h, qt, tiles);
+  const uint32_t topK = rankedMask(std::min(tiles, LF_FL_SP_SEER_K), h, qt, tiles);
+  return topK | expectedBias(h, qt, tiles, fixture, denseCount);
 }
 
 void printTiming(int n, int stride, bool transposed, const char* fixture, const cudaDeviceProp& info,
