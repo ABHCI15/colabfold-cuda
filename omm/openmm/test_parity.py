@@ -2,7 +2,7 @@
 asked the same - forces and energy against OpenMM's PME at 1e-6 in double precision with that setting, the bar each
 case's own (omm's accuracy, ~3e-4 relative at the default tolerance; the energy within a few kJ/mol of a 3e5 total).
   run omm/openmm/test_parity.py [--system=dhfr] [--only=name,...]
-Each case prints ok or FAIL with its numbers; the exit status is the number of failures."""
+Each case prints ok or FAIL with its numbers; the exit status is 1 if any case fails, 0 otherwise."""
 import argparse, os, sys
 import numpy as np
 import openmm as mm, openmm.unit as u
@@ -15,12 +15,26 @@ fails = []
 def report(name, ok, msg):
     print(f'{name:<22} {"ok  " if ok else "FAIL"} {msg}', flush=True)
     if not ok: fails.append(name)
-def want(name): return not a.only or name in a.only.split(',')
+def parse_only(spec):
+    return None if not spec else [s.strip() for s in spec.split(',')]
+only = parse_only(a.only)
+ran = set()
+def want(name):
+    if only is None or name in only:
+        ran.add(name)
+        return True
+    return False
+def worsen(worst, v):
+    """v into worst, a non-finite worst or v the worst there is (max(x, nan) keeps x, so a nan would go unseen)"""
+    return float('inf') if not (np.isfinite(worst) and np.isfinite(v)) else max(worst, v)
+def ctl_ok(d, ctl, scale, floor, add=0.0):
+    return bool(np.isfinite(d) and np.isfinite(ctl) and d < scale * max(ctl, floor) + add)
 # an NVE run's drift (the slope of the total energy, 20 samples dt ps apart) against stock's: past three times stock's
 # and past what the fit itself can tell from zero - 4 standard errors of a slope through samples scattered by fo (a
 # fixed 20 kJ/mol/ps was 2 of them on DHFR with LJPME, whose fluctuation is ~50, and failed one run in ~10 by chance:
 # stock's own drift there ranges -5.5 to +14.4 over runs) - or 20, whichever is largest; a broken force drifts by hundreds
 def driftOk(do, fo, ds, fs, dt):
+    if not (np.isfinite(do) and np.isfinite(fo) and np.isfinite(ds) and np.isfinite(fs) and np.isfinite(dt) and dt > 0): return False
     t = np.arange(20) * dt; se = max(fo, fs) / np.sqrt(((t - t.mean()) ** 2).sum())
     return abs(do) < max(3 * abs(ds), 20, 4 * se) and fo < 3 * max(fs, 1)
 
@@ -42,11 +56,12 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
     om = mm.XmlSerializer.clone(base); j, nb2 = nbOf(om); change(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
     Fr, Er = state(ref, 'double', pos); F, E = state(om, a.precision, pos)
-    rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
+    rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''; ctl_ok_ = True
     if control:
         Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
+        ctl_ok_ = bool(np.isfinite(ctl) and np.isfinite(Em - Er))
         frel = max(2 * ctl, 3e-5); ediff = max(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
-    report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
+    report(name, bool(ctl_ok_ and np.isfinite(frel) and np.isfinite(ediff) and rel < frel and abs(E - Er) < ediff), f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
 
 if want('default'):
@@ -66,10 +81,6 @@ if want('switching'):
     on = mm.XmlSerializer.clone(S0); _, n2 = nbOf(on); n2.setEwaldErrorTolerance(1e-6); n2.setUseSwitchingFunction(True); n2.setSwitchingDistance(0.75)
     F1, E1 = state(off, 'double'); F2, E2 = state(on, 'double')
     print(f'{"":<22}      (the switch at 0.75 itself: forces {np.linalg.norm(F2 - F1) / np.linalg.norm(F1):.2e} relative, energy {E2 - E1:+.1f} kJ/mol)')
-
-def worsen(worst, v):
-    """v into worst, a non-finite v the worst there is (max(x, nan) keeps x, so a nan would go unseen)"""
-    return float('inf') if not np.isfinite(v) else max(worst, v)
 
 def withOmm(s):
     """s with its NonbondedForce as omm's (and that omm force)"""
@@ -143,7 +154,7 @@ if want('update-graph'):
     sB = mm.XmlSerializer.clone(S0); _, nbB = nbOf(sB); change(nbB); withOmm(sB)
     _, xB = run(sB, st, 0); _, xC = run(sB, st, 0)
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
-    report('update-graph', d < 10 * max(ctl, 1e-6), f'updated after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made with the new parameters (control {ctl:.2e})')
+    report('update-graph', ctl_ok(d, ctl, 10, 1e-6), f'updated after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made with the new parameters (control {ctl:.2e})')
 
 if want('update-pairs'):
     # updateParametersInContext past OpenMM's own, which refuses it: exceptions added and moved to other particles in a
@@ -173,7 +184,7 @@ if want('update-pairs'):
     sB = mm.XmlSerializer.clone(S0); _, nbB = nbOf(sB); change(nbB); withOmm(sB)
     _, xB = run(sB, st, 0); _, xC = run(sB, st, 0)
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
-    report('update-pairs graph', d < 10 * max(ctl, 1e-6), f'the same after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made so (control {ctl:.2e})')
+    report('update-pairs graph', ctl_ok(d, ctl, 10, 1e-6), f'the same after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made so (control {ctl:.2e})')
 
 if want('offsets-graph'):
     # Context.setParameter partway through a run under omm's integrator (its graphs dropped, direct steps first, the new
@@ -190,7 +201,7 @@ if want('offsets-graph'):
     st, xA = run(0.5, None, 0.2)
     _, xB = run(0.2, st); _, xC = run(0.2, st)
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
-    report('offsets-graph', d < 10 * max(ctl, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
+    report('offsets-graph', ctl_ok(d, ctl, 10, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
 
 if want('reaction-field'):
     # CutoffPeriodic: OpenMM's reaction field (no mesh) - at its default dielectric, at 1 (a plain shifted Coulomb), and
@@ -319,7 +330,7 @@ if want('nonperiodic-run'):
         (ds, fs), (do, fo) = run(method, False), run(method, True)
         report(f'nonperiodic-run {name}', driftOk(do, fo, ds, fs, 0.2), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
-if want('triclinic') and a.system == 'dhfr':
+if a.system == 'dhfr' and want('triclinic'):
     # triclinic boxes - OpenMM's Modeller's rhombic dodecahedron and truncated octahedron around DHFR (tools/systems.py):
     # PME and the reaction field against stock. (The whole suite runs on either with --system=dhfr-dodec / dhfr-octa.)
     for name in ('dhfr-dodec', 'dhfr-octa'):
@@ -361,7 +372,7 @@ if want('ljpme'):
         cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worsen(worst, rel); msg.append(f'{lam}: {rel:.2e} {E - Er:+.2f}')
     del cr, co
-    report('ljpme offsets', worst < 5e-4 and all(abs(float(m.split()[-1])) < bar for m in msg), 'lambda -> forces rel RMS, energy diff: ' + '; '.join(msg))
+    report('ljpme offsets', worst < 5e-4 and np.isfinite(bar) and all(abs(float(m.split()[-1])) < bar for m in msg), 'lambda -> forces rel RMS, energy diff: ' + '; '.join(msg))
     if a.system == 'dhfr':
         for name in ('dhfr-dodec', 'dhfr-octa'):
             T, TPOS, _ = systems.make(name, 0.9, 5e-4, None, None)
@@ -475,10 +486,12 @@ if want('multi-device'):
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); Fr, Er = state(ref, 'double')
     om = withOmm(mm.XmlSerializer.clone(S0))
     c = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); c.setPositions(POS)
-    rels = []
-    for k in range(5): F, E = fe(c); rels.append(np.linalg.norm(F - Fr) / np.linalg.norm(Fr))
+    rels, worst_rel, worst_e = [], 0.0, 0.0
+    for k in range(5):
+        F, E = fe(c); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+        rels.append(rel); worst_rel = worsen(worst_rel, rel); worst_e = worsen(worst_e, abs(E - Er))
     del c
-    report('multi-device', max(rels) < 5e-4 and abs(E - Er) < 5, f'DeviceIndex 0,0, five evaluations: forces rel RMS {min(rels):.2e}..{max(rels):.2e}, energy diff {E - Er:+.2f}')
+    report('multi-device', worst_rel < 5e-4 and worst_e < 5, f'DeviceIndex 0,0, five evaluations: forces rel RMS {min(rels):.2e}..{worst_rel:.2e}, energy diff {E - Er:+.2f}')
     def run(dev):
         integ = mm.LangevinMiddleIntegrator(300, 0, 0.002); props = {'Precision': 'mixed'}
         if dev: props['DeviceIndex'] = dev
@@ -486,7 +499,7 @@ if want('multi-device'):
         integ.step(100); x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ; return x
     x1, x1b, x2 = run(None), run(None), run('0,0')
     d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
-    report('multi-device run', d < 10 * max(ctl, 1e-6), f"OpenMM's integrator, 100 steps on two devices against one: {d:.2e} nm rms (one against one: {ctl:.2e})")
+    report('multi-device run', ctl_ok(d, ctl, 10, 1e-6), f"OpenMM's integrator, 100 steps on two devices against one: {d:.2e} nm rms (one against one: {ctl:.2e})")
     # omm's integrator on two devices: OpenMM's LangevinMiddleIntegrator kernel steps it (omm's step takes one GPU) - the
     # same dynamics as OpenMM's integrator there, to the summation order (zero friction)
     def runO(dev):
@@ -494,7 +507,7 @@ if want('multi-device'):
         c = mm.Context(withOmm(mm.XmlSerializer.clone(S0)), integ, CUDA, props); c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
         integ.step(100); x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ; return x
     xo = runO('0,0'); d = np.sqrt(((xo - x2) ** 2).sum(1).mean())
-    report('multi-device omm integrator', d < 10 * max(ctl, 1e-6), f"two devices, OpenMM's kernel stepping it: 100 steps against OpenMM's integrator there {d:.2e} nm rms (one against one: {ctl:.2e})")
+    report('multi-device omm integrator', ctl_ok(d, ctl, 10, 1e-6), f"two devices, OpenMM's kernel stepping it: 100 steps against OpenMM's integrator there {d:.2e} nm rms (one against one: {ctl:.2e})")
 
 if want('pme-parameters'):
     # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own
@@ -638,7 +651,11 @@ if want('serialize'):
     # by ~1e-3 kJ/mol/nm between contexts, which a fixed 1e-3 bar failed now and then)
     F1, E1 = state(om, 'mixed'); F2, E2 = state(mm.XmlSerializer.clone(om), 'mixed'); F0, _ = state(om, 'mixed')
     d, ctl = np.abs(F1 - F2).max(), np.abs(F1 - F0).max()
-    report('serialize', d < 4 * max(ctl, 1e-4) and abs(E1 - E2) < 1e-3, f'through XML and back: forces {d:.1e} (two contexts of the original: {ctl:.1e}), energy {E1 - E2:+.1e}')
+    report('serialize', ctl_ok(d, ctl, 4, 1e-4) and abs(E1 - E2) < 1e-3, f'through XML and back: forces {d:.1e} (two contexts of the original: {ctl:.1e}), energy {E1 - E2:+.1e}')
 
+if only is not None:
+    unmatched = [name for name in dict.fromkeys(only) if name not in ran]
+    if unmatched:
+        report('only', False, f'no matching test case for --only: {", ".join(repr(x) for x in unmatched)}')
 print(f'{len(fails)} failed' + (': ' + ', '.join(fails) if fails else ''))
-sys.exit(len(fails))
+sys.exit(1 if fails else 0)
