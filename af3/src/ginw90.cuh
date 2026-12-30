@@ -10,6 +10,9 @@
 #ifndef LF_GINW16_RS320          // (here, above the LF_GINW90_TU guard: ginw90pp.cuh reads it in ginw90_tu.cu as well as in the main unit)
 #define LF_GINW16_RS320 1          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
 #endif
+#ifndef LF_GINW16_RS320_HACC
+#define LF_GINW16_RS320_HACC 1     // 320 channels (Mol-1) in 16 bits with --approx (HACC): RS-WGMMA + CL2 multicast; 0: ginw90F16K256
+#endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
 #endif
@@ -2502,7 +2505,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if LF_GINW16_RS
-      if (C == 384 || (LF_GINW16_RS320 && C == 320 && !hacc)) {
+      if (C == 384 || (LF_GINW16_RS320 && C == 320 && (!hacc || LF_GINW16_RS320_HACC))) {
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM);
