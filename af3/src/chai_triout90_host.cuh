@@ -41,17 +41,24 @@ inline bool sharedWeightsOk(const std::string& Tn1, const std::string& Tn2) {
 #if LF_CHAI_SHARED_TRIOUT
 inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                               int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
-  if (!(LF_TRIOUT_DUAL_TRANS16 && PAIR16 && hopperKernels() && tri90::use(L) && tri90::smCount() >= 114)) return false;
+  if (!(LF_TRIOUT_DUAL_TRANS16 && PAIR16 && hopperKernels() && tri90::use(L) && tri90::smCount() >= 114 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) return false;
   if (!sharedWeightsOk(Tn1, Tn2)) return false;
+  if (!capturingNow()) (void)fl90::pvOvfDev();
+  unsigned* pvOvf = fl90::pvOvfSlot();
+  if (!pvOvf) return false;
   constexpr int TIK = 512;
   const tri90::TriOutW& tw = tri90::getTriOutW(Tn1, false);
   const tri90::TransW& trw = tri90::getTransW(TrN, TIK, false);
   const tri90::Grid gd = tri90::grid(L, Lp);
-  launch16(prod1, prod2, pair, output, tw.wp, trw.w1, trw.w2,
-           TRI90_F(Tn1 + "leftNormInputScale"), TRI90_F(Tn1 + "leftNormInputOffset"),
-           TRI90_F(Tn1 + "centerNormScale"), TRI90_F(Tn1 + "centerNormOffset"),
-           TRI90_F(TrN + "inputLayerNormScale"), TRI90_F(TrN + "inputLayerNormOffset"),
-           gd.nr, gd.nc, gd.pr, gd.pc, tri90::smCount(), STREAM);
+  if (!launch16(prod1, prod2, pair, output, tw.wp, trw.w1, trw.w2,
+                TRI90_F(Tn1 + "leftNormInputScale"), TRI90_F(Tn1 + "leftNormInputOffset"),
+                TRI90_F(Tn1 + "centerNormScale"), TRI90_F(Tn1 + "centerNormOffset"),
+                TRI90_F(TrN + "inputLayerNormScale"), TRI90_F(TrN + "inputLayerNormOffset"),
+                pvOvf, gd.nr, gd.nc, gd.pr, gd.pc, tri90::smCount(), STREAM))
+    return false;
+  CK(cudaGetLastError());
+  fl90::PV_HACC_USED = true;
   return true;
 }
 #endif
@@ -59,17 +66,24 @@ inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* p
 #if LF_CHAI_SHARED_TRIOUT8
 inline bool triOutDualTrans8(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
                              int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
-  if (!(PAIR16 && fp8TriHopper() && tri90::outputMode(L) == 1 && tri90::smCount() >= 114)) return false;
+  if (!(PAIR16 && fp8TriHopper() && tri90::outputMode(L) == 1 && tri90::smCount() >= 114 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) return false;
   if (!sharedWeightsOk(Tn1, Tn2)) return false;
+  if (!capturingNow()) (void)fl90::pvOvfDev();
+  unsigned* pvOvf = fl90::pvOvfSlot();
+  if (!pvOvf) return false;
   constexpr int TIK = 512;
   const tri90::TriOutW& tw = tri90::getTriOutW(Tn1, true);
   const tri90::TransW& trw = tri90::getTransW(TrN, TIK, true);
   const tri90::Grid gd = tri90::grid(L, Lp);
-  launch8(prod1, prod2, pair, output, tw.wp, tw.w8, trw.w1e, trw.w2e, tw.sg, trw.s1, trw.s2,
-          TRI90_F(Tn1 + "leftNormInputScale"), TRI90_F(Tn1 + "leftNormInputOffset"),
-          TRI90_F(Tn1 + "centerNormScale"), TRI90_F(Tn1 + "centerNormOffset"),
-          TRI90_F(TrN + "inputLayerNormScale"), TRI90_F(TrN + "inputLayerNormOffset"),
-          gd.nr, gd.nc, gd.pr, gd.pc, tri90::smCount(), STREAM);
+  if (!launch8(prod1, prod2, pair, output, tw.wp, tw.w8, trw.w1e, trw.w2e, tw.sg, trw.s1, trw.s2,
+               TRI90_F(Tn1 + "leftNormInputScale"), TRI90_F(Tn1 + "leftNormInputOffset"),
+               TRI90_F(Tn1 + "centerNormScale"), TRI90_F(Tn1 + "centerNormOffset"),
+               TRI90_F(TrN + "inputLayerNormScale"), TRI90_F(TrN + "inputLayerNormOffset"),
+               pvOvf, gd.nr, gd.nc, gd.pr, gd.pc, tri90::smCount(), STREAM))
+    return false;
+  CK(cudaGetLastError());
+  fl90::PV_HACC_USED = true;
   return true;
 }
 #endif
