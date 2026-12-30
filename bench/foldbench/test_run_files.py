@@ -1,5 +1,6 @@
 """Regression cases for file selection and report publication."""
 import csv
+import hashlib
 import io
 import json
 import os
@@ -55,7 +56,9 @@ class RunFiles(unittest.TestCase):
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\n")
         subset = self.root / "subset.txt"
         subset.write_text("T1\n")
-        args = [f"--data={self.root}", f"--run={selected}", f"--subset={subset}", "--model=x"]
+        binary = self.root / "cf-af3"
+        binary.write_text("fixture")
+        args = [f"--data={self.root}", f"--run={selected}", f"--subset={subset}", "--model=x", f"--binary={binary}"]
         with mock.patch.object(run, "_sh", return_value=None), \
              mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
              mock.patch("sys.stdout", new=io.StringIO()), self.assertRaises(SystemExit) as exc:
@@ -77,17 +80,19 @@ class RunFiles(unittest.TestCase):
         binary.write_text("fixture")
         subset = self.root / "subset.txt"
         (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
-        for target in ("T1", "T2"):
-            pred = folder / "pred" / target
-            pred.mkdir(parents=True)
-            (pred / (target + ".cif")).write_text("fold")
         args = [f"--data={self.root}", f"--subset={subset}", f"--run={folder}", f"--binary={binary}", "--model=x"]
         marker = folder / "eval/lookup.txt"
 
-        def submit(targets, expected):
+        def submit(targets, expected, code=0):
             subset.write_text(targets)
+
+            def fold(cmd, **kwargs):
+                if not code:
+                    Path(next(a[6:] for a in cmd if a.startswith("--out="))).write_text("fold")
+                return subprocess.CompletedProcess(cmd, code, "", "")
+
             with mock.patch.object(run, "_sh", return_value=None), \
-                 mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                 mock.patch.object(run.subprocess, "run", side_effect=fold), \
                  mock.patch("sys.stdout", new=io.StringIO()), self.assertRaises(SystemExit) as stop:
                 run.main(args)
             self.assertEqual(stop.exception.code, expected)
@@ -97,9 +102,27 @@ class RunFiles(unittest.TestCase):
         marker.write_text("ready")
         submit("T1\n", 0)
         self.assertEqual(marker.read_text(), "ready")
+        meta = folder / "run.json"
+        before = meta.read_bytes()
+        self.assertEqual(json.loads(before)["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
+        binary.unlink()
+        submit("T1\n", 0)  # A completed request needs no binary.
+        binary.write_text("rebuilt")
+        submit("T2\n", f"{folder} already contains folds with different binary_sha256. Use another --run folder.")
+        binary.write_text("fixture")
+        with mock.patch.dict(os.environ, LF_TEST="private"):
+            submit("T2\n", f"{folder} already contains folds with different env_sha256. Use another --run folder.")
+        self.assertEqual(meta.read_bytes(), before)
+        self.assertEqual(marker.read_text(), "ready")
+        self.assertFalse((folder / "pred/T2").exists())
+        legacy = json.loads(before)
+        del legacy["binary_sha256"], legacy["env_sha256"]
+        meta.write_text(json.dumps(legacy))
+        submit("T2\n", f"{folder} has completed folds without build digests. Use another --run folder.")
+        self.assertEqual(marker.read_text(), "ready")
+        meta.write_bytes(before)
         submit("T2\nT2\n", 0)
         self.assertEqual(marker.read_text(), "")
-        meta = folder / "run.json"
         self.assertEqual(json.loads(meta.read_text())["targets"], ["T1", "T2"])
         marker.write_text("ready")
         before = meta.read_bytes()
@@ -107,8 +130,28 @@ class RunFiles(unittest.TestCase):
         self.assertEqual(meta.read_bytes(), before)
         self.assertEqual(marker.read_text(), "ready")
         (folder / "pred/T1/T1.cif").unlink()
-        submit("T1\n", 1)
+        submit("T1\n", 1, code=1)
         self.assertEqual(marker.read_text(), "")
+
+    def test_binary_replaced_during_run(self):
+        folder = self.root / "folds"
+        binary = self.root / "cf-af3"
+        binary.write_text("first")
+        subset = self.root / "subset.txt"
+        subset.write_text("T1 T2")
+        (self.root / "manifest.csv").write_text("pdb_id,tokens\nT1,10\nT2,20\n")
+
+        def replace(cmd, **kwargs):
+            (folder / "pred/T1/T1.cif").write_text("fold")
+            binary.write_text("replacement")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(run, "_sh", return_value=None), \
+             mock.patch.object(run.subprocess, "run", side_effect=replace), \
+             self.assertRaisesRegex(SystemExit, "binary changed"):
+            run.main([f"--data={self.root}", f"--run={folder}", f"--subset={subset}", f"--binary={binary}", "--model=x"])
+        self.assertFalse((folder / "pred/T2").exists())
+        self.assertIn("T1,binary-changed,", (folder / "status.csv").read_text())
 
     def test_resume_keeps_the_identity_of_completed_folds(self):
         folder = self.root / "folds"
