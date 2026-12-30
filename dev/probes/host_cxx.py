@@ -22,9 +22,25 @@ def compiler_command():
 def compiler_flags(compiler):
     if sys.platform != "darwin":
         return []
-    sdk = Path(subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip())
-    flags = ["-isysroot", str(sdk)]
-    libcxx = sdk / "usr/include/c++/v1"
+    # CXX may already select an SDK. Keep its headers and libraries together.
+    header_sdk = None
+    sysroot = None
+    args = iter(compiler[1:])
+    for arg in args:
+        if arg == "-isysroot":
+            header_sdk = next(args, "")
+        elif arg.startswith("-isysroot"):
+            header_sdk = arg[len("-isysroot"):]
+        elif arg == "--sysroot":
+            sysroot = next(args, "")
+        elif arg.startswith("--sysroot="):
+            sysroot = arg[len("--sysroot="):]
+    sdk = header_sdk if header_sdk is not None else sysroot
+    if sdk is None:
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    # Apple Clang uses -isysroot for SDK headers even with a GNU --sysroot.
+    flags = ["-isysroot", sdk] if header_sdk is None else []
+    libcxx = Path(sdk) / "usr/include/c++/v1"
     version = subprocess.check_output([*compiler, "--version"], text=True)
     if "clang" in version.lower() and (libcxx / "array").is_file():
         flags += ["-isystem", str(libcxx)]
