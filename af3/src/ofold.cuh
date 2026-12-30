@@ -8,6 +8,7 @@
 #include "../../cpp/featurise/run_defaults.h"
 #include "../../cpp/featurise/run_flags.h"
 #include "../../cpp/featurise/standalone_api.h"
+#include "sampler_pdb.cuh"
 #include "../../cpp/af3/src/scores.cuh"
 
 namespace ofo {
