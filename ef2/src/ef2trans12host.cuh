@@ -2,6 +2,7 @@
 // Included inside ef2/src/trunk.cuh when LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU).
 #pragma once
 #include "ef2trans12.h"
+#include "ef2mx8.h"
 #if LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
 
 namespace ef2tr12 {
@@ -165,7 +166,11 @@ inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
   const PackedW* pw = cachedWeights(Tn, I, ovf, sm89);
   if (!pw) return false;
   OVF_USED = true;
-  launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
+#if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
+  if (!ef2mx8::launchEf2Trans1P(pw->tmW1, pw->tmW2, pw->invS1, pw->invS2,
+                                reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, pw->I, ovf, STREAM))
+#endif
+    launch(*pw, reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO, P, ovf, STREAM);
   return true;
 }
 
