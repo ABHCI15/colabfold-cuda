@@ -111,9 +111,14 @@ inline LF_TLS bool TOK90_G8_RAN = false;
 inline LF_TLS const uint8_t* TOK90_Q8 = nullptr;
 inline LF_TLS bool TOK90_Q8_RAN = false;
 inline int tokDeviceSms();
-// (fable: the five-sample one-wave token-attention forms extend from 1,408 (22 tiles) to 1,536 (24 tiles) by default via the
-//  general three-query-tile form; 16-bit packed Q/gate stays <= 22 tiles (diffusion.cuh). AF3_TOK_MAXN=1408 restores old cap.)
-inline int tokMaxN() { static const int v = getenv("AF3_TOK_MAXN") ? std::min(2048, std::max(1408, atoi(getenv("AF3_TOK_MAXN")))) : 1536; return v; }
+// (fable: the five-sample one-wave token-attention forms extend from 1,408 (22 tiles) to 1,536 (24 tiles) via the general
+//  three-query-tile form; 16-bit packed Q/gate stays <= 22 tiles (diffusion.cuh). Under --approx=2 only: plain modes and
+//  --approx=1 keep 1,408 and their bytes (the level is asked on every call, never cached). AF3_TOK_MAXN=1408 restores the old
+//  cap; 25 tiles and more need a second wave and are not measured, so the dial stops at 1,536.)
+inline int tokMaxN() {
+  static const int v = getenv("AF3_TOK_MAXN") ? std::min(1536, std::max(1408, atoi(getenv("AF3_TOK_MAXN")))) : 1536;
+  return lfmath::allowApprox2() ? v : 1408;
+}
 inline int tok5s3qGenEnv() { static const int v = getenv("AF3_TOK_5S3Q_GEN") ? atoi(getenv("AF3_TOK_5S3Q_GEN")) : 1; return v; }
 inline bool tok5s3qB8G8Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_B8G8") && !atoi(getenv("AF3_TOK_5S3Q_B8G8"))); return v; }
 inline bool tok5s3qLw32Env() { static const bool v = !(getenv("AF3_TOK_5S3Q_LW32") && !atoi(getenv("AF3_TOK_5S3Q_LW32"))); return v; }
@@ -151,7 +156,7 @@ inline bool tok16B8Takes(int n, int heads) {
   if (qt == 10) return !(getenv("AF3_TOK_7WG_600") && !atoi(getenv("AF3_TOK_7WG_600")));
   if (qt >= 11 && qt <= 16) return true;
   if (qt == 19) return tokDeviceSms() >= 132;
-  if (qt >= 20) return true;   // (fable TEST: to tokMaxN above)
+  if (qt >= 20) return true;   // (to tokMaxN() above: 22 tiles, 24 under --approx=2)
   return false;
 #endif
 }
