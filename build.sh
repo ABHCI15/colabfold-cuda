@@ -661,6 +661,7 @@ for port in "${ports[@]}"; do
     others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${med[@]+"${med[@]}"} ${rest[@]+"${rest[@]}"})
   fi
   # Queue each port independently but account for all compilers, including the C++ jobs, together.
+  # (MiB: the peaks of sm_89 and sm_90 builds with CUDA 12.8, rounded up)
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do
     # The driver's shards (af3/src/kshard.h) link last: they repeat its host code unoptimised, only for their kernels.
     case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
@@ -680,8 +681,10 @@ for port in "${ports[@]}"; do
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
-          kshard*_tu.cu|diffusion_driver_tu.cu) unit_mib=4608 ;;
-          flash90_4x4*|flash90_long*) unit_mib=2048 ;;
+          kshard*_tu.cu|diffusion_driver_tu.cu)
+            unit_mib=4608; case "$port" in ef2) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
+          denoisegemm90_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu) unit_mib=3072 ;;
+          flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")

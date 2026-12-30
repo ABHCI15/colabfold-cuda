@@ -83,7 +83,8 @@ done
 
 # When cpp supplies the shared implementation, build it once and link the small tool entry against it.
 host="$SB1/cpp/featurise"
-touch "$host/standalone_tools.cpp" "$host/tool_main.cpp"
+echo '// the shared implementation' > "$host/standalone_tools.cpp"   # (not empty: the stamp is of the contents)
+echo '// the tools' > "$host/tool_main.cpp"
 host_build() { PATH="$SB1/bin:/usr/bin:/bin" bash "$SB1/build.sh" featurise; }
 trace="$SB1/bin/host.calls"
 host_build
@@ -307,7 +308,7 @@ build3 --archs=90a
 # report the missing compiler before g++ rebuilds the missing standalone object.
 (
   mkdir "$SB3/no-cuda"
-  for tool in bash dirname head tr readlink sed sort cat sha256sum cut ln rm mv chmod uname; do
+  for tool in bash dirname head tr readlink sed sort cat sha256sum cut ln rm mv chmod uname mktemp flock sleep; do
     ln -s "$(command -v "$tool")" "$SB3/no-cuda/$tool"
   done
   ln -s "$SB3/bin/g++" "$SB3/no-cuda/g++"
