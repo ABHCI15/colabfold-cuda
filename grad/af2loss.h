@@ -1002,6 +1002,13 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
 
 template <bool Overwrite>
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
+  if (K <= 0) return 0.0;
+  if (label < 0 || label >= K) {
+    if constexpr (Overwrite) {
+      if (g) std::fill_n(g, K, 0.0);
+    }
+    return 0.0;
+  }
   int peak = 0;
   double mx = logits[0];
   for (int k = 1; k < K; ++k) {
@@ -2194,7 +2201,8 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
     for (int i = 0; i < L; ++i) {
       const double m = T.mask37[(size_t)i * 37 + 1];
       if (m == 0) { std::fill_n(&G.plddt[(size_t)i * 50], 50, 0.0); continue; }
-      const int bin = std::min((int)std::floor(out.lddtCa[i] * 50), 49);
+      const double scaled = out.lddtCa[i] * 50.0;
+      const int bin = !(scaled >= 0.0) ? 0 : (scaled >= 49.0 ? 49 : (int)std::floor(scaled));
       s += m * detail::softmaxXentCore<true>(P.plddt + (size_t)i * 50, 50, bin, W.plddt * m / den,
                                              &G.plddt[(size_t)i * 50]);
     }
