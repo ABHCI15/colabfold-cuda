@@ -1145,9 +1145,9 @@ fp8GemmTN_128_2S_H16K(int m, int n, int k,
       } else {
         const bool okK = (lk + c_t < k);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) cpAsync16(dstA + i * 2048, srcB[i] + lk, okB[i] && okK);
+        for (int i = 0; i < 4; ++i) cpAsync16(dstA + i * 2048, (okB[i] && okK) ? (srcB[i] + lk) : bBatch, okB[i] && okK);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) cpAsync16(dstB + i * 2048, srcA[i] + lk, okA[i] && okK);
+        for (int i = 0; i < 4; ++i) cpAsync16(dstB + i * 2048, (okA[i] && okK) ? (srcA[i] + lk) : aBatch, okA[i] && okK);
       }
     }
     cpCommit();

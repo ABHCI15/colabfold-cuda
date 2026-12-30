@@ -179,7 +179,7 @@ gridOutK(const __grid_constant__ Params p) {
   const int mine = (tiles - cluster + step - 1) / step;
   if (warp == 9) {
     asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(tmem)) : "memory");
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
   }
   if (!tid) {
     init(wFull, 1);

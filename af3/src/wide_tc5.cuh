@@ -30,7 +30,7 @@ __host__ __device__ constexpr uint32_t idescB(int M, int N) { return (1u << 7) |
 #if LF_TC5A
 __device__ __forceinline__ void mma2(uint32_t d, uint64_t a, uint64_t b, uint32_t id, bool acc) {
   asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\ttcgen05.mma.cta_group::2.kind::f16 [%0], %1, %2, %3, p;\n\t}\n"
-               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc));
+               :: "r"(d), "l"(a), "l"(b), "r"(id), "r"((uint32_t)acc) : "memory");
 }
 // the products so far, arriving on m's offset in both blocks
 __device__ __forceinline__ void commit2(uint64_t* m) {
@@ -55,8 +55,8 @@ __global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int rank = blockIdx.x & 1, id = blockIdx.x >> 1;
   if (warp == 5) {
-    asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < NS; ++i) { barInit(xFull + i, 1); barInit(xFree + i, 1); barInit(xBoth + i, 2); }
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(NTHR, 1) gluTc(const __grid_constant__ Params 
   ptc::clusterSync();
   if (warp == 5) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }
@@ -235,8 +235,8 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int rank = blockIdx.x & 1, id = blockIdx.x >> 1;
   if (warp == 9) {
-    asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)));
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], 512;" :: "r"(sa(&tmBase)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::: "memory");
   }
   if (tid == 0) {
     for (int i = 0; i < NS; ++i) { barInit(xFull + i, 1); barInit(xFree + i, 1); barInit(xNorm + i, 4); barInit(xBoth + i, 2); }
@@ -453,7 +453,7 @@ __global__ void __launch_bounds__(TRI_NTHR, 1) triWideTc(const __grid_constant__
   ptc::clusterSync();
   if (warp == 9) {
     fenceAfter();
-    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm));
+    asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, 512;" :: "r"(tm) : "memory");
   }
 #endif
 }

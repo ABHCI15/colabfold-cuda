@@ -689,12 +689,12 @@ __global__ void gateAddGenericK(const TA* __restrict__ a, const TG* __restrict__
 __device__ __forceinline__ uint4 ldcsU4(const uint4* p) {
   uint4 r;
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p) : "memory");
   return r;
 }
 __device__ __forceinline__ void stcsU4(uint4* p, uint4 v) {
   asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
 // 2D SMEM-tiled hadamard/sum write + exact 2-pass LayerNorm stats (C=384, half z, out==nullptr).
