@@ -1874,6 +1874,8 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   size_t A = 0;
   std::pair<int, int> prevComp = {0, 0};
   const bool trackRes = !P.perms.empty();
+  const size_t pxtAtoms = P.xt.size() / 3;
+  const size_t pgmAtoms = P.gm.size();
   for (int k = 0; k < m; ++k) {
     const int t = keep[k];
     const int u = tokMatched[k];
@@ -1883,25 +1885,31 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     const size_t aStart = A;
     if (bestIsIdentity) {
       for (int s = 0; s < D; ++s) {
-        if (namePtr[tBase + s].empty()) continue;
+        const size_t tSlot = tBase + (size_t)s;
+        const size_t uSlot = uBase + (size_t)s;
+        const size_t kSlot = kBase + (size_t)s;
+        if (tSlot >= P.name.size() || namePtr[tSlot].empty()) continue;
+        if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms) continue;
         atomW[A] = {k, s};
-        const size_t pIdx = (kBase + s) * 3;
+        const size_t pIdx = kSlot * 3;
         pdW[A] = {xpPtr[pIdx], xpPtr[pIdx + 1], xpPtr[pIdx + 2]};
-        const size_t uSlot = uBase + s;
         xtW[A] = {pxtPtr[uSlot * 3], pxtPtr[uSlot * 3 + 1], pxtPtr[uSlot * 3 + 2]};
         gmW[A] = pgmPtr[uSlot];
         ++A;
       }
     } else {
       for (int s = 0; s < D; ++s) {
-        if (namePtr[tBase + s].empty()) continue;
+        const size_t tSlot = tBase + (size_t)s;
+        const size_t uSlot = uBase + (size_t)s;
+        const size_t kSlot = kBase + (size_t)s;
+        if (tSlot >= P.name.size() || namePtr[tSlot].empty()) continue;
+        if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms ||
+            tSlot >= pxtAtoms || tSlot >= pgmAtoms) continue;
         atomW[A] = {k, s};
-        const size_t pIdx = (kBase + s) * 3;
+        const size_t pIdx = kSlot * 3;
         pdW[A] = {xpPtr[pIdx], xpPtr[pIdx + 1], xpPtr[pIdx + 2]};
-        const size_t uSlot = uBase + s;
         xtW[A] = {pxtPtr[uSlot * 3], pxtPtr[uSlot * 3 + 1], pxtPtr[uSlot * 3 + 2]};
         gmW[A] = pgmPtr[uSlot];
-        const size_t tSlot = tBase + s;
         xuW[A] = {pxtPtr[tSlot * 3], pxtPtr[tSlot * 3 + 1], pxtPtr[tSlot * 3 + 2]};
         guW[A] = pgmPtr[tSlot];
         ++A;
@@ -2281,8 +2289,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     }
   }
 
-  xtOut.assign((size_t)m * D * 3, 0);
-  gmOut.assign((size_t)m * D, 0);
+  const size_t outSlots = (m > 0 && D > 0) ? (size_t)m * (size_t)D : 0;
+  xtOut.assign(outSlots * 3, 0);
+  gmOut.assign(outSlots, 0);
   double* xtOutPtr = xtOut.data();
   double* gmOutPtr = gmOut.data();
   for (size_t i = 0; i < A; ++i) {
