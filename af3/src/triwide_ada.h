@@ -13,6 +13,9 @@
 #ifndef LF_TRI_WIDE_ADA
 #define LF_TRI_WIDE_ADA 0
 #endif
+#ifndef LF_TRIWA_OUT_ONLY_SM89
+#define LF_TRIWA_OUT_ONLY_SM89 0
+#endif
 
 #if LF_TRI_WIDE_ADA
 #include <cuda_bf16.h>

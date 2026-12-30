@@ -715,6 +715,143 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 #include "../../ef2/src/trii8.cuh"
 #include "triin80.cuh"
 #include "triin128_i8.cuh"
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+#include <cuda_fp8.h>
+namespace tri8_sm89 {
+struct Packed {
+  wide_ada_slab::HeldSlab slab{};
+  const half *wp = nullptr, *wgate = nullptr, *wgl = nullptr;
+  int C = 0;
+};
+struct State {
+  bool prepared = false;
+  bool declined = false;
+  bool hooked = false;
+  std::map<std::string, Packed> cache;
+};
+inline State& state() {
+  static LF_TLS State s;
+  return s;
+}
+inline void clearCache(bool trimPoolAfter = false) {
+  State& s = state();
+  s.prepared = s.declined = false;
+  wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    for (auto& [k, v] : s.cache) fn(v.slab);
+  }, trimPoolAfter);
+  s.cache.clear();
+}
+inline void decline() { clearCache(/*trimPoolAfter=*/true); state().declined = true; }
+inline bool prepared() { return state().prepared; }
+inline void prepareModel() {
+  State& s = state();
+  if (!s.hooked) {
+    FORGET_HOOKS.push_back([] { clearCache(); });
+    s.hooked = true;
+  }
+  if (s.prepared || s.declined || capturingNow()) return;
+  if (ccOf() != 89 || !fp8Tensor() || proc().noFp8 || proc().f32 || INT8_HELD) return;
+  auto smOk = [](int C) {
+    if (C == 256) return smHolds(2, tri8::smem<256>());
+    if (C == 320) return smHolds(2, tri8::smem<320>());
+    if (C == 448) return smHolds(1, tri8::smem<448>());
+    return false;
+  };
+  auto bytesOf = [](int C) -> size_t {
+    if (C == 256) return wide_ada_slab::alignUp256(tri8::packedBytes<256>());
+    if (C == 320) return wide_ada_slab::alignUp256(tri8::packedBytes<320>());
+    if (C == 448) return wide_ada_slab::alignUp256(tri8::packedBytes<448>());
+    return 0;
+  };
+  struct Target { std::string pre; int C; };
+  std::vector<Target> targets;
+  const std::string projSuffix = ".projection";
+  for (const auto& [name, e] : M.index) {
+    if (!weightOnDevice(name, e)) continue;
+    if (name.size() <= projSuffix.size() ||
+        name.compare(name.size() - projSuffix.size(), projSuffix.size(), projSuffix) != 0)
+      continue;
+    const std::string pre = name.substr(0, name.size() - projSuffix.size());
+    if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) continue;
+    if (!hasW(pre + ".gate") || !hasW(pre + ".gatingLinear")) continue;
+    const size_t glLen = lenW(pre + ".gatingLinear");
+    int C = 0;
+    for (int cand : {256, 320, 448}) {
+      if (glLen == (size_t)cand * (size_t)cand) { C = cand; break; }
+    }
+    if (!C || !smOk(C)) continue;
+    if (lenW(pre + ".projection") != (size_t)2 * C * C ||
+        lenW(pre + ".gate") != (size_t)2 * C * C)
+      continue;
+    targets.push_back({pre, C});
+  }
+  if (targets.empty()) { s.prepared = true; return; }
+  size_t needBytes = 0;
+  std::vector<std::string> cold;
+  for (const Target& t : targets) {
+    if (s.cache.find(t.pre) == s.cache.end()) {
+      needBytes += bytesOf(t.C);
+      cold.push_back(t.pre + ".projection");
+      cold.push_back(t.pre + ".gate");
+      cold.push_back(t.pre + ".gatingLinear");
+    }
+  }
+  needBytes += coldHalfBytes(cold);
+  if (needBytes > 0 && !roomFor(needBytes)) { decline(); return; }
+  struct Rollback {
+    bool committed = false;
+    ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
+  } rb;
+  bool packedAny = false;
+  bool primed256 = false, primed320 = false, primed448 = false;
+  for (const Target& t : targets) {
+    const half* Wp = Wh(t.pre + ".projection");
+    const half* Wgate = Wh(t.pre + ".gate");
+    const half* Wgl = Wh(t.pre + ".gatingLinear");
+    if (!Wp || !Wgate || !Wgl) { rb.committed = true; decline(); return; }
+    auto it = s.cache.find(t.pre);
+    if (it != s.cache.end() && it->second.wp == Wp && it->second.wgate == Wgate &&
+        it->second.wgl == Wgl && it->second.C == t.C)
+      continue;
+    if (it != s.cache.end()) {
+      wide_ada_slab::HeldSlab old = it->second.slab;
+      s.cache.erase(it);
+      wide_ada_slab::freeHeldSlabOne(old, false);
+    }
+    wide_ada_slab::HeldSlabGuard guard;
+    if (!wide_ada_slab::allocHeldSlab(guard.slab, bytesOf(t.C))) { rb.committed = true; decline(); return; }
+    if (t.C == 256) {
+      if (!primed256) { tri8::primeSmem<P16, __nv_fp8_e4m3, 256>(); primed256 = true; }
+      tri8::packDirect<256>(Wp, Wgate, Wgl, guard.slab.ptr);
+    } else if (t.C == 320) {
+      if (!primed320) { tri8::primeSmem<P16, __nv_fp8_e4m3, 320>(); primed320 = true; }
+      tri8::packDirect<320>(Wp, Wgate, Wgl, guard.slab.ptr);
+    } else {
+      if (!primed448) { tri8::primeSmem<P16, __nv_fp8_e4m3, 448>(); primed448 = true; }
+      tri8::packDirect<448>(Wp, Wgate, Wgl, guard.slab.ptr);
+    }
+    CK(cudaGetLastError());
+    Packed p{};
+    p.wp = Wp; p.wgate = Wgate; p.wgl = Wgl; p.C = t.C;
+    auto inserted = s.cache.emplace(t.pre, p);
+    if (inserted.second) inserted.first->second.slab = guard.release();
+    packedAny = true;
+  }
+  if (packedAny) pdlMarkPack();
+  rb.committed = true;
+  s.prepared = true;
+}
+inline const unsigned char* lookup(const std::string& pre, const half* Wp, const half* Wgate, const half* Wgl, int C) {
+  const State& s = state();
+  if (!s.prepared) return nullptr;
+  auto it = s.cache.find(pre);
+  if (it == s.cache.end() || it->second.wp != Wp || it->second.wgate != Wgate ||
+      it->second.wgl != Wgl || it->second.C != C)
+    return nullptr;
+  return it->second.slab.ptr;
+}
+}  // namespace tri8_sm89
+#endif
 template <class T, class PT = float>
 __global__ void __launch_bounds__(256, 6)
 gatedAddK(float* pair, const T* proj, const T* gate, size_t n) {
@@ -1953,7 +2090,7 @@ inline bool triangleWhole(float* pair, int n, int C, int np
   }
   if (planesFused && C == 256 && fp8Tensor()) {
     const size_t ld = trianglePlaneSize(n, C), cs = ld * ld, plane = cs * C;
-#if LF_TRI_WIDE_ADA
+#if LF_TRI_WIDE_ADA && !LF_TRIWA_OUT_ONLY_SM89
     if (ccOf() == 89) {
       const int rChunk = std::max(128, (int)((triwa::CHUNK_X8_BYTES / (size_t)C) / 128 * 128));
       const size_t allocPad = ((size_t)std::min<size_t>((size_t)rChunk, cs) + 127) & ~(size_t)127;
@@ -2399,9 +2536,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #else
           constexpr bool inMx12 = false;
 #endif
-#ifndef LF_TRIWA_OUT_ONLY_SM89
-#define LF_TRIWA_OUT_ONLY_SM89 0
-#endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU) && !LF_TRIWA_OUT_ONLY_SM89
           const bool inAda = !tcIn && !tcWide && !in8 && !in90 && !inMx12 && CC >= 256 && C == CC &&
             triwa::runIn(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -2422,26 +2556,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
-#if LF_TRI8_WIDE_SM89
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
           bool inTri8Sm89 = false;
           if constexpr (CC == 256 || CC == 320 || CC == 448) {
             if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && C == CC && ccOf() == 89 && PAIR16 && t2 && !outG8 && !rm.J &&
-                !capturingNow() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                 pre.compare(0, 11, "confidence.") != 0 && pre.compare(0, 14, "ddeConfidence.") != 0 &&
-                proc().fp8Asked && !proc().noFp8 && !proc().f32 && !INT8_HELD &&
-                (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
-              const half* wt8 = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
-              RectMap rm8 = rm; if (K < C) rm8.ab1 = K / 8;
-              const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<CC>(), [&](unsigned char* d) { tri8::pack<CC>(wt8, d); });
-              tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm8, nullptr, K);
-              inTri8Sm89 = true;
+                fp8Tensor() && !proc().noFp8 && !proc().f32 && !INT8_HELD &&
+                (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>()) &&
+                tri8_sm89::prepared()) {
+              const unsigned char* wq = tri8_sm89::lookup(pre, Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C);
+              if (wq) {
+                RectMap rm8 = rm; if (K < C) rm8.ab1 = K / 8;
+                tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, a8, b8, t2, n, np8, cs8, rm8, nullptr, K);
+                inTri8Sm89 = true;
+              }
             }
           }
 #else
           constexpr bool inTri8Sm89 = false;
 #endif
           if (
-#if LF_TRI8_WIDE_SM89
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
               !inTri8Sm89 &&
 #endif
               !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),

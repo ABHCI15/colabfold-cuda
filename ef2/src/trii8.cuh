@@ -89,6 +89,28 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     __syncthreads();
     const half* ra = Xs + (warp * 16 + g) * LDX;
     const half* rb = ra + 8 * LDX;
+#if LF_TRI8_WIDE_SM89
+    auto absMax4U = [](const half* p) -> uint32_t {
+      uint2 v = *reinterpret_cast<const uint2*>(p);
+      uint32_t a = v.x & 0x7fff7fffu, b = v.y & 0x7fff7fffu;
+      return max(max(a & 0xffffu, a >> 16), max(b & 0xffffu, b >> 16));
+    };
+    uint32_t uma = 0u, umb = 0u;
+#pragma unroll
+    for (int ks = 0; ks < C / 32; ++ks) {
+      int k = ks * 32 + tig * 4;
+      uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
+      umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
+    }
+    uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+    umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+    const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+    const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+    const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
+    const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
+    invR[mt][0] = badA ? __int_as_float(0x7fc00000) : ma * (1.f / 127.f);
+    invR[mt][1] = badB ? __int_as_float(0x7fc00000) : mb * (1.f / 127.f);
+#else
     float ma = 0.f, mb = 0.f;
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
@@ -100,6 +122,7 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
     const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
     invR[mt][0] = ma * (1.f / 127.f); invR[mt][1] = mb * (1.f / 127.f);
+#endif
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
       int k = ks * 32 + tig * 4;
@@ -241,6 +264,20 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
 template <int C>
 __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q) {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
+#if LF_TRI8_WIDE_SM89
+  __shared__ uint32_t mx_[C];
+  const half wh = wt[((size_t)T * C + k) * NC + nn];
+  const float w = __half2float(wh);
+  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  __syncthreads();
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = max(mx_[k], mx_[k + h]); __syncthreads(); s = h; }      // (any C: a halving that keeps the odd one)
+  const bool bad = mx_[0] >= 0x7c00u;
+  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
+  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* t = q + (size_t)T * Sz<C>::TILE;
+  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
+#else
   __shared__ float mx_[C];
   const float w = __half2float(wt[((size_t)T * C + k) * NC + nn]);
   mx_[k] = fabsf(w);
@@ -250,7 +287,54 @@ __global__ void packK(const half* __restrict__ wt, unsigned char* __restrict__ q
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
   t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
+#endif
 }
+#if LF_TRI8_WIDE_SM89
+template <int C>
+__global__ void packDirectK(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wgl,
+                            unsigned char* __restrict__ q) {
+  constexpr int ab = C / CH;
+  const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
+  const half wh = T < ab ? Wp[(size_t)k * 2 * C + T * NC + nn]
+                : T < 2 * ab ? Wgate[(size_t)k * 2 * C + (T - ab) * NC + nn]
+                             : Wgl[(size_t)k * C + (T - 2 * ab) * NC + nn];
+  __shared__ uint32_t mx_[C];
+  const float w = __half2float(wh);
+  mx_[k] = (uint32_t)__half_as_ushort(wh) & 0x7fffu;
+  __syncthreads();
+  for (int s = C; s > 1;) { const int h = (s + 1) / 2; if (k < s - h) mx_[k] = max(mx_[k], mx_[k + h]); __syncthreads(); s = h; }
+  const bool bad = mx_[0] >= 0x7c00u;
+  const float mx = bad ? 0.f : __half2float(__ushort_as_half((unsigned short)mx_[0]));
+  const float sc = mx > 0.f ? 127.f / mx : 0.f;
+  unsigned char* t = q + (size_t)T * Sz<C>::TILE;
+  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = bad ? __int_as_float(0x7fc00000) : mx / 127.f;
+}
+template <int C = 256> inline void packDirect(const half* Wp, const half* Wgate, const half* Wgl, unsigned char* q) {
+  packDirectK<C><<<Sz<C>::TILES * NC, C, 0, STREAM>>>(Wp, Wgate, Wgl, q);
+}
+inline int smCount() {
+  static const int sms = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
+  return sms;
+}
+template <class PT, class TA, int C, int W, bool ONE, bool LIVE>
+inline bool& smemPrimed() { static LF_TLS bool primed = false; return primed; }
+template <class PT, class TA, int C>
+inline void primeSmem() {
+  (void)smCount();
+  auto prime = [](auto w, auto lv) {
+    constexpr int W = decltype(w)::value;
+    constexpr bool LIVE = decltype(lv)::value;
+    constexpr int bytes = (int)Sz<C, W>::smem;
+    bool& p = smemPrimed<PT, TA, C, W, false, LIVE>();
+    if (!p) { smemAttr((triInI8K<PT, TA, C, W, false, LIVE>), bytes); p = true; }
+  };
+  prime(std::integral_constant<int, 2>{}, std::false_type{});
+  prime(std::integral_constant<int, 2>{}, std::true_type{});
+  prime(std::integral_constant<int, 4>{}, std::false_type{});
+  prime(std::integral_constant<int, 4>{}, std::true_type{});
+}
+#endif
 // one plane's tiles from the f16 tiles: which = 0 a, 1 b
 template <int C>
 __global__ void packOneK(const half* __restrict__ wt, unsigned char* __restrict__ q, int which) {
@@ -286,7 +370,11 @@ template <class PT, class TA, int C = 256>
 inline void run(const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const unsigned char* Wq,
                 TA* a, TA* b, half* t2, int n, int np, size_t cs, RectMap rm = {}, const unsigned char* WqOne = nullptr, int K = C) {
   // WqOne: packOne's tiles of the one plane this launch writes (a or b null); without it such a launch runs both planes' columns
+#if LF_TRI8_WIDE_SM89
+  const int sms = smCount();
+#else
   static const int sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return v; }();
+#endif
   const size_t pp = rm.J ? rm.size : (size_t)np * np;
   if (rm.J) cs = rm.size;
   const int kLive = (K > 0 && K < C && K % 32 == 0) ? K : C;
@@ -294,12 +382,20 @@ inline void run(const float* pair, const float* mask, const float* lnScale, cons
     constexpr int W = decltype(w)::value;
     constexpr int bytes = (int)Sz<C, W>::smem;
     if (kLive < C) {
+#if LF_TRI8_WIDE_SM89
+      bool& attrL = smemPrimed<PT, TA, C, W, false, true>();
+#else
       static LF_TLS bool attrL = false;
+#endif
       if (!attrL) { smemAttr((triInI8K<PT, TA, C, W, false, true>), bytes); attrL = true; }
       triInI8K<PT, TA, C, W, false, true><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
         pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm, kLive);
     } else {
+#if LF_TRI8_WIDE_SM89
+      bool& attr = smemPrimed<PT, TA, C, W, false, false>();
+#else
       static LF_TLS bool attr = false;
+#endif
       if (!attr) { smemAttr((triInI8K<PT, TA, C, W, false, false>), bytes); attr = true; }
       triInI8K<PT, TA, C, W, false, false><<<(unsigned)((pp + Sz<C, W>::R - 1) / Sz<C, W>::R), Sz<C, W>::NTH, bytes, STREAM>>>(
         pair, mask, lnScale, lnOffset, Wq, a, b, t2, n, np, cs, rm, C);

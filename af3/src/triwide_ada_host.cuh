@@ -119,7 +119,7 @@ inline void prepareModel() {
     targets.push_back({pre, C});
   }
 
-  const bool smemInOk = fitsSmem(TRIIN_SMEM);
+  const bool smemInOk = !LF_TRIWA_OUT_ONLY_SM89 && fitsSmem(TRIIN_SMEM);
   // Upfront memory preflight: total packed E4M3 + scale bytes PLUS any cold FP16 weight bytes (!WH && !WH_AT)
   // before calling Wh() or allocHeldSlab(), so tight cards fall back cleanly to stock 16-bit kernels without OOM.
   size_t needBytes = 0;
@@ -215,6 +215,7 @@ inline bool runIn(const std::string& pre, const float* pair, const float* mask,
                   const half* Wp, const half* Wgate, const half* Wgl,
                   __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
                   int n, int np, size_t cs, int C, int K, bool tr) {
+  if constexpr (LF_TRIWA_OUT_ONLY_SM89) return false;
   // Pure deterministic load/job constants: NEVER consults capturingNow() or roomFor(), NEVER lazily packs weights.
   if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox()) return false;
   if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
