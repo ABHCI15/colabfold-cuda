@@ -2620,6 +2620,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
       const uint32_t aBase = stBase + (uint32_t)(sub * 8192);
       const uint32_t bBase = aBase + 4096u;
       float ha[2][4] = {}, hb[2][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+      [[maybe_unused]] uint32_t hah[2][2] = {}, hbh[2][2] = {};      // (H16 & 2: transition 1's sums in f16, K = 128)
+#endif
       uint32_t f[2][4];
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                    : "=r"(f[0][0]), "=r"(f[0][1]), "=r"(f[0][2]), "=r"(f[0][3]) : "r"(aBase + sw1a_ld) : "memory");
@@ -2629,6 +2632,13 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
         const uint32_t nxt = (ks + 1 < KS) ? (aBase + (uint32_t)((ks + 1) * 512) + sw1a_ld) : (bBase + sw1a_ld);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3]) : "r"(nxt) : "memory");
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 2) != 0) {
+          gtMmaH(hah[0], xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(hah[1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(ha[0], xa[ks], f[cur][0], f[cur][1]);
         mma16816(ha[1], xa[ks], f[cur][2], f[cur][3]);
       }
@@ -2640,9 +2650,21 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
           asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                        : "=r"(f[cur ^ 1][0]), "=r"(f[cur ^ 1][1]), "=r"(f[cur ^ 1][2]), "=r"(f[cur ^ 1][3]) : "r"(nxt) : "memory");
         }
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 2) != 0) {
+          gtMmaH(hbh[0], xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(hbh[1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(hb[0], xa[ks], f[cur][0], f[cur][1]);
         mma16816(hb[1], xa[ks], f[cur][2], f[cur][3]);
       }
+#if LF_GOUTTRANS_H16_SM86
+      if constexpr ((H16 & 2) != 0) {
+        h16Bad |= gtToF32(hah[0], ha[0]) | gtToF32(hah[1], ha[1]) | gtToF32(hbh[0], hb[0]) | gtToF32(hbh[1], hb[1]);
+      }
+#endif
       uint32_t hh[4] = {
         pack2(swg(ha[0][0], hb[0][0]), swg(ha[0][1], hb[0][1])),
         pack2(swg(ha[0][2], hb[0][2]), swg(ha[0][3], hb[0][3])),
