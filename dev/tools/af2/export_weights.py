@@ -27,7 +27,7 @@ import numpy as np
 
 def _as_finite_f32(name, value):
     with np.errstate(over="ignore"):
-        arr = np.ascontiguousarray(value, dtype="<f4")
+        arr = np.asarray(value, dtype="<f4", order="C")
     if not np.isfinite(arr).all():
         raise ValueError(f"{name}: contains non-finite float32 values")
     return arr
@@ -40,7 +40,7 @@ def _as_checked_i32(name, value):
         min_v, max_v = int(arr.min()), int(arr.max())
         if min_v < info.min or max_v > info.max:
             raise ValueError(f"{name}: integer values [{min_v}, {max_v}] exceed int32 range")
-    return np.ascontiguousarray(arr, dtype="<i4")
+    return np.asarray(arr, dtype="<i4", order="C")
 
 
 def _write_weights(out_dir, entries):

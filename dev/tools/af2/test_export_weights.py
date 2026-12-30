@@ -188,6 +188,34 @@ class Af2ExportWeightsTests(unittest.TestCase):
         self.assertEqual(metas["meta/position_scale"], "10.0")
         self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["model.bin", "model.idx"])
 
+    def test_rank0_scalar_vs_rank1_vector_metadata_preserved(self):
+        params = {
+            "alphafold/alphafold_iteration/evoformer": {
+                "scalar": np.array(3.5, dtype=">f8"),
+                "vec1": np.array([3.5], dtype=">f8"),
+            }
+        }
+        self.run_export(params)
+
+        raw = self.bin_path.read_bytes()
+        parsed = {}
+        metas = {}
+        for line in self.idx_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if parts[0] == "m":
+                metas[parts[1]] = parts[2]
+            else:
+                kind, name, offset, length = parts[0], parts[1], int(parts[2]), int(parts[3])
+                dtype = "<i4" if kind == "i" else "<f4"
+                parsed[name] = np.frombuffer(raw, dtype=dtype, count=length, offset=offset * 4)
+
+        self.assertEqual(metas["w/evoformer/scalar#r"], "0")
+        self.assertNotIn("w/evoformer/scalar#0", metas)
+        self.assertEqual(metas["w/evoformer/vec1#r"], "1")
+        self.assertEqual(metas["w/evoformer/vec1#0"], "1")
+        np.testing.assert_array_equal(parsed["w/evoformer/scalar"], np.array([3.5], dtype="<f4"))
+        np.testing.assert_array_equal(parsed["w/evoformer/vec1"], np.array([3.5], dtype="<f4"))
+
 
 if __name__ == "__main__":
     unittest.main()
