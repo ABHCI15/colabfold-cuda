@@ -18,6 +18,11 @@
 
 namespace preg_anchor {
 
+// Conservative supported noise-level count range: bounds host Gram matrices (2 * S^2 * 8 B <= 16 MiB)
+// and GPU/host sketch buffer (2 * S * 1024 * 8 B <= 16 MiB). Outside [kMinS, kMaxS], ordinary window runs.
+constexpr int kMinS = 16;
+constexpr int kMaxS = 1024;
+
 struct Plan {
   bool active = false;
   int S = 0, n = 0, Cc = 0, ldn = 0, ldr = 0;
@@ -54,44 +59,50 @@ struct Plan {
 // Sketch buffer size in bytes for buildPlan (2 * S * 1024 doubles + 256 B aligned flag).
 size_t sketchBytes(int S);
 
-// Verify all device kernels compiled cleanly for this device (thread-safe cached).
+// Verify all device kernels compiled cleanly for the active CUDA device (per-device cached).
 bool ready();
 
 // 1-pass Folded-Rademacher P=1024 sketch + data-driven discontinuity detection + greedy
 // error-bounded anchor selection + Gram-optimal affine weights tNorm/tRaw.
-// Runs outside CUDA graph capture; returns false (triggering stock fallback) on non-finite
-// inputs, non-smooth schedules (K > 60% S), or invalid shapes.
-bool buildPlan(cudaStream_t stream,
-               const half* dCn, const half* dCondT,
-               int S, int n, int Cc, int ldn, int ldr,
-               int nSlots, uint8_t* dSketchBuf, Plan& out);
+// Runs outside CUDA graph capture.
+// Returns cudaSuccess with out.active == false (ordinary stock fallback) on non-finite inputs,
+// non-smooth schedules (K > 60% S), poor approximation, or unsupported shapes; returns any real
+// CUDA failure from memset, launch, copy, or stream sync so callers propagate it via CK(...).
+cudaError_t buildPlan(cudaStream_t stream,
+                      const half* dCn, const half* dCondT,
+                      int S, int n, int Cc, int ldn, int ldr,
+                      int nSlots, uint8_t* dSketchBuf, Plan& out);
 
 // Coalesced uint4 gather of kCount in [1..3] arbitrary anchor steps (a0, a1, a2) from
 // dCn / dCondT into contiguous dCnWin / dCondTWin buffers.
-void gatherAnchors3(cudaStream_t stream,
-                    const half* dCn, const half* dCondT,
-                    half* dCnWin, half* dCondTWin,
-                    int a0, int a1, int a2, int kCount, size_t perLevel);
+cudaError_t gatherAnchors3(cudaStream_t stream,
+                           const half* dCn, const half* dCondT,
+                           half* dCnWin, half* dCondTWin,
+                           int a0, int a1, int a2, int kCount, size_t perLevel);
 
-// Fused streaming half2 2-anchor affine interpolation covering both gNorm and gRaw in one launch,
-// with live-masked bitwise NaN/Inf detection into pvOvf.
-void lerp2Fused(cudaStream_t stream,
-                const half* gNBase, const half* gRBase,
-                size_t elemsN, size_t elemsR,
-                int slotA, int slotB, int slotOut,
-                float tN, float tR,
-                unsigned* pvOvf);
+// Fused streaming FP32-accumulated 2-anchor affine interpolation covering both gNorm and gRaw
+// in one launch, with live-masked bitwise NaN/Inf detection into pvOvf.
+cudaError_t lerp2Fused(cudaStream_t stream,
+                       const half* gNBase, const half* gRBase,
+                       size_t elemsN, size_t elemsR,
+                       int slotA, int slotB, int slotOut,
+                       float tN, float tR,
+                       unsigned* pvOvf);
 
 #else
 
 inline size_t sketchBytes(int) { return 0; }
 inline bool ready() { return false; }
-inline bool buildPlan(cudaStream_t, const half*, const half*, int, int, int, int, int, int, uint8_t*, Plan& out) {
+inline cudaError_t buildPlan(cudaStream_t, const half*, const half*, int, int, int, int, int, int, uint8_t*, Plan& out) {
   out.reset();
-  return false;
+  return cudaSuccess;
 }
-inline void gatherAnchors3(cudaStream_t, const half*, const half*, half*, half*, int, int, int, int, size_t) {}
-inline void lerp2Fused(cudaStream_t, const half*, const half*, size_t, size_t, int, int, int, float, float, unsigned*) {}
+inline cudaError_t gatherAnchors3(cudaStream_t, const half*, const half*, half*, half*, int, int, int, int, size_t) {
+  return cudaSuccess;
+}
+inline cudaError_t lerp2Fused(cudaStream_t, const half*, const half*, size_t, size_t, int, int, int, float, float, unsigned*) {
+  return cudaSuccess;
+}
 
 #endif
 

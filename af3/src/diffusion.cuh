@@ -9426,10 +9426,16 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         if (!noCn) break;
       }
     }
+    // A window can straddle the cutoff. Decide useRaw8 before sizing any anchor ring so an
+    // FP8-raw path never reserves extra anchor slots that it cannot use.
+    static const int raw8Env = -1;
+    const bool useRaw8 = ltForm && !ADA_RAW && f.low16 == DiffLow16::Off && fp8Denoiser() &&
+                         (raw8Env >= 0 ? raw8Env != 0 : af3OrOb0Pre);
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
     f.preAnc.reset();
     int ancSlots = 0;
-    if (winForm && !f.preWinWant && !noCn && !ADA_RAW && !capturingNow() && S >= 16 &&
+    if (winForm && !f.preWinWant && !noCn && !useRaw8 && !ADA_RAW && !capturingNow() &&
+        S >= preg_anchor::kMinS && S <= preg_anchor::kMaxS &&
         (Cc & 7) == 0 && (ldn & 7) == 0 && (ldr & 7) == 0 &&
         lfmath::allowApprox() && haccAllowed() &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -9444,7 +9450,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         }
       }
     }
-    if (ancSlots > 0 && winLevels < ancSlots) winLevels = ancSlots;
+    // Cap or expand winLevels to the exact anchor ring size so roomFor matches the allocated window
+    // and no extra unused slots are reserved when LF_PREG_WIN12 would have picked winLevels > ancSlots.
+    if (ancSlots > 0) winLevels = ancSlots;
 #endif
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     bool take = false;
@@ -9458,11 +9466,6 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
       DT_PRE_GN = scratch<half>("pre.gN", gRows * ldn);
       DT_PRE_GR = scratch<half>("pre.gR", gRows * ldr);
       if (ltForm) {
-        // A window can straddle the cutoff. Keep its raw conditioning in half
-        // for every level so later steps never read an FP8-derived product.
-        static const int raw8Env = -1;
-        const bool useRaw8 = !ADA_RAW && f.low16 == DiffLow16::Off && fp8Denoiser() &&
-                             (raw8Env >= 0 ? raw8Env != 0 : af3OrOb0Pre);
         const half* wn = Wh(tc.wNorm);
         const half* bn = wn + (size_t)Cc * ldn;
         const half* wr = Wh(tc.wRaw);
@@ -9570,12 +9573,15 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           f.preCn = cn; f.preCnWin = noCn ? nullptr : scratch<half>("pre.cnWin", gRows * Cc);
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
           if (ancSlots > 0 && !useRaw8 && !noCn && win >= ancSlots && f.preCn && f.preCondT) {
-            uint8_t* skBuf = scratch<uint8_t>("pre.ancSketch", preg_anchor::sketchBytes(S));
-            if (preg_anchor::buildPlan(STREAM, f.preCn, f.preCondT, S, n, Cc, ldn, ldr, ancSlots, skBuf, f.preAnc)) {
-              fl90::PV_HACC_USED = true;
-              (void)fl90::pvOvfDev();
+            uint8_t* skBuf = scratch<uint8_t>("pre.ancSketch", preg_anchor::sketchBytes(S), false);
+            if (skBuf) {
+              CK(preg_anchor::buildPlan(STREAM, f.preCn, f.preCondT, S, n, Cc, ldn, ldr, ancSlots, skBuf, f.preAnc));
+              if (f.preAnc.active) {
+                fl90::PV_HACC_USED = true;
+                (void)fl90::pvOvfDev();
+              }
+              releaseScratchStream({ "pre.ancSketch" });
             }
-            releaseScratchStream({ "pre.ancSketch" });
           }
 #endif
           // (a loop body's GEMMs are captured: their plans and the workspace are made here, outside a capture, and a row
@@ -9807,8 +9813,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         const int a0 = f.preAnc.anchors[startAnc];
         const int a1 = (kBatch > 1) ? f.preAnc.anchors[startAnc + 1] : a0;
         const int a2 = (kBatch > 2) ? f.preAnc.anchors[startAnc + 2] : a1;
-        preg_anchor::gatherAnchors3(STREAM, f.preCn, f.preCondT, f.preCnWin, f.preCondTWin,
-                                    a0, a1, a2, kBatch, perLevel);
+        CK(preg_anchor::gatherAnchors3(STREAM, f.preCn, f.preCondT, f.preCnWin, f.preCondTWin,
+                                       a0, a1, a2, kBatch, perLevel));
         const int r = kBatch * (int)n;
         preGLtGemm(f.preWn, f.preCnWin, DT_PRE_GN + (size_t)startSlot * eN, f.preBn,
                    f.preLdn, r, f.preCc, false, nullptr, nullptr, false, !f.preNorm16Safe);
@@ -9855,9 +9861,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
           }
         }
         const int interpSlot = f.preAnc.nSlots - 1;
-        preg_anchor::lerp2Fused(STREAM, DT_PRE_GN, DT_PRE_GR, eN, eR,
-                                sA, sB, interpSlot, f.preAnc.tNorm[s], f.preAnc.tRaw[s],
-                                fl90::pvOvfSlot());
+        CK(preg_anchor::lerp2Fused(STREAM, DT_PRE_GN, DT_PRE_GR, eN, eR,
+                                   sA, sB, interpSlot, f.preAnc.tNorm[s], f.preAnc.tRaw[s],
+                                   fl90::pvOvfSlot()));
         gSlot = (size_t)interpSlot;
       }
     } else

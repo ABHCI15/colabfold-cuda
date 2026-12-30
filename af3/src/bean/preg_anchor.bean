@@ -17,8 +17,8 @@
 //   4. Non-anchor steps reconstructed via Gram-optimal 2-anchor affine combination:
 //        t*[s] = clamp(<X[s]-X[a], X[b]-X[a]> / ||X[b]-X[a]||^2, 0, 1)
 //        Y[s, i] = (1 - t*[s]) * Y[a, i] + t*[s] * Y[b, i]
-//      preserving bias b identically (weights sum to 1) in a single fused streaming half2 kernel
-//      (BS=256, ILP=1, ld.global.cs + st.global.cs, 20 regs, 0 B spills, live bitwise pvOvf).
+//      preserving bias b identically (weights sum to 1) in a single fused streaming FP32-lerp kernel
+//      (BS=256, ILP=1, ld.global.cs + st.global.cs, 0 B spills, live bitwise pvOvf).
 //
 // Production CUDA implementation: af3/src/preg_anchor.h + af3/src/preg_anchor_tu.cu
 // behind opt-in LF_PREG_ANCHOR=0 (default OFF, --approx gated).

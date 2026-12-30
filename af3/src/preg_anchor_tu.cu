@@ -7,8 +7,9 @@
 //   1. sketchFold1024K : 1-pass coalesced uint4 zero-atomic Folded-Rademacher P=1024 double sketch
 //                        + exact bitwise NaN/Inf scan over cn[S, n*Cc] and condT[S, n*Cc].
 //   2. gatherAnchors3K : coalesced uint4 gather of 1..3 anchor levels into contiguous preGLtGemm window.
-//   3. lerp2FusedK     : CuBeans @cuda-tuned BS=256 ILP=1 streaming (ld.global.cs / st.global.cs) half2
-//                        2-anchor affine lerp covering gNorm + gRaw in one launch + live bitwise pvOvf.
+//   3. lerp2FusedK     : CuBeans @cuda-tuned BS=256 ILP=1 streaming (ld.global.cs / st.global.cs)
+//                        FP32-accumulated 2-anchor affine lerp covering gNorm + gRaw in one launch
+//                        (matches preg_anchor.bean bit-for-bit, 0 bias drift) + live bitwise pvOvf.
 
 #include "preg_anchor.h"
 
@@ -33,7 +34,7 @@ constexpr float kReuseEps = 1.0e-4f;
 __device__ __forceinline__ uint4 ld_u4_cs(const uint4* p) {
   uint4 r;
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p) : "memory");
   return r;
 }
 
@@ -118,8 +119,9 @@ gatherAnchors3K(const uint4* __restrict__ dCn, const uint4* __restrict__ dCondT,
 #endif
 }
 
-// Fused streaming half2 2-anchor affine lerp covering gNorm + gRaw in one launch.
-// CuBeans @cuda-evolved schedule: BS=256, ILP=1, ld.global.cs + st.global.cs, 20 regs, 0 B spills.
+// Fused streaming FP32-accumulated 2-anchor affine lerp covering gNorm + gRaw in one launch.
+// Matches preg_anchor.bean exactly: Out[i] = f16(f32(A[i]) * w0 + f32(B[i]) * w1) (0 constant-bias drift).
+// CuBeans @cuda-evolved schedule: BS=256, ILP=1, ld.global.cs + st.global.cs, 0 B spills.
 __global__ void __launch_bounds__(256)
 lerp2FusedK(const uint4* __restrict__ aN, const uint4* __restrict__ bN, uint4* __restrict__ oN,
             size_t n8N, float w0N, float w1N,
@@ -135,15 +137,18 @@ lerp2FusedK(const uint4* __restrict__ aN, const uint4* __restrict__ bN, uint4* _
     const size_t idx = isN ? g : (g - n8N);
     const uint4 ua = ld_u4_cs((isN ? aN : aR) + idx);
     const uint4 ub = ld_u4_cs((isN ? bN : bR) + idx);
-    const __half2 h0 = __float2half2_rn(isN ? w0N : w0R);
-    const __half2 h1 = __float2half2_rn(isN ? w1N : w1R);
+    const float w0 = isN ? w0N : w0R;
+    const float w1 = isN ? w1N : w1R;
     uint4 uo;
     const __half2* ha = reinterpret_cast<const __half2*>(&ua);
     const __half2* hb = reinterpret_cast<const __half2*>(&ub);
     __half2* ho = reinterpret_cast<__half2*>(&uo);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      ho[k] = __hfma2(h1, hb[k], __hmul2(h0, ha[k]));
+      const float2 fa = __half22float2(ha[k]);
+      const float2 fb = __half22float2(hb[k]);
+      ho[k] = __float22half2_rn(make_float2(fmaf(w1, fb.x, w0 * fa.x),
+                                            fmaf(w1, fb.y, w0 * fa.y)));
     }
     bad = h2_nonfin(uo.x) | h2_nonfin(uo.y) | h2_nonfin(uo.z) | h2_nonfin(uo.w);
     st_u4_cs((isN ? oN : oR) + idx, uo);
@@ -157,12 +162,16 @@ lerp2FusedK(const uint4* __restrict__ aN, const uint4* __restrict__ bN, uint4* _
 #endif
 }
 
+constexpr int kMaxCachedDevs = 64;
 std::mutex gReadyMu;
-std::atomic<int> gReadyCache{-1};  // -1 unknown, 0 false, 1 true
+std::atomic<int> gReadyPerDev[kMaxCachedDevs];  // 0 unknown, 1 false, 2 true
 
 bool checkKernelAttr(const void* fn) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess) return false;
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
   if (a.numRegs <= 4) return false;
   if (a.ptxVersion < 70 && a.binaryVersion < 70) return false;
   return true;
@@ -171,52 +180,75 @@ bool checkKernelAttr(const void* fn) {
 }  // namespace
 
 size_t sketchBytes(int S) {
+  if (S <= 0) return 0;
   const size_t zBytes = (size_t)2 * (size_t)S * (size_t)kSketchP * sizeof(double);
   return ((zBytes + 255u) & ~size_t(255u)) + 256u;
 }
 
 bool ready() {
-  int v = gReadyCache.load(std::memory_order_acquire);
-  if (v >= 0) return v == 1;
+  // Never clear an unrelated pending CUDA error during a readiness probe.
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < kMaxCachedDevs) {
+    const int v = gReadyPerDev[dev].load(std::memory_order_acquire);
+    if (v != 0) return v == 2;
+  }
   std::lock_guard<std::mutex> lk(gReadyMu);
-  v = gReadyCache.load(std::memory_order_relaxed);
-  if (v >= 0) return v == 1;
+  if (dev < kMaxCachedDevs) {
+    const int v = gReadyPerDev[dev].load(std::memory_order_relaxed);
+    if (v != 0) return v == 2;
+  }
   const bool ok = checkKernelAttr(reinterpret_cast<const void*>(sketchFold1024K)) &&
                   checkKernelAttr(reinterpret_cast<const void*>(gatherAnchors3K)) &&
                   checkKernelAttr(reinterpret_cast<const void*>(lerp2FusedK));
-  gReadyCache.store(ok ? 1 : 0, std::memory_order_release);
+  if (dev < kMaxCachedDevs) {
+    gReadyPerDev[dev].store(ok ? 2 : 1, std::memory_order_release);
+  }
   return ok;
 }
 
-bool buildPlan(cudaStream_t stream,
-               const half* dCn, const half* dCondT,
-               int S, int n, int Cc, int ldn, int ldr,
-               int nSlots, uint8_t* dSketchBuf, Plan& out) {
+cudaError_t buildPlan(cudaStream_t stream,
+                      const half* dCn, const half* dCondT,
+                      int S, int n, int Cc, int ldn, int ldr,
+                      int nSlots, uint8_t* dSketchBuf, Plan& out) {
   out.reset();
-  if (!dCn || !dCondT || !dSketchBuf || S < 16 || n <= 0 || Cc <= 0) return false;
-  if ((Cc & 7) != 0 || (ldn & 7) != 0 || (ldr & 7) != 0) return false;
-  if (nSlots != 5 && nSlots != 3) return false;
-  if ((((uintptr_t)dCn | (uintptr_t)dCondT | (uintptr_t)dSketchBuf) & 15u) != 0u) return false;
+  if (!dCn || !dCondT || !dSketchBuf || S < kMinS || S > kMaxS || n <= 0 || Cc <= 0) return cudaSuccess;
+  if ((Cc & 7) != 0 || (ldn & 7) != 0 || (ldr & 7) != 0) return cudaSuccess;
+  if (nSlots != 5 && nSlots != 3) return cudaSuccess;
+  if ((((uintptr_t)dCn | (uintptr_t)dCondT | (uintptr_t)dSketchBuf) & 15u) != 0u) return cudaSuccess;
+
+  // Do not swallow an unrelated pending CUDA failure.
+  cudaError_t err = cudaPeekAtLastError();
+  if (err != cudaSuccess) return err;
 
   const size_t zBytes = (size_t)2 * (size_t)S * (size_t)kSketchP * sizeof(double);
   const size_t flagOff = (zBytes + 255u) & ~size_t(255u);
   double* dZ = reinterpret_cast<double*>(dSketchBuf);
   unsigned* dBad = reinterpret_cast<unsigned*>(dSketchBuf + flagOff);
 
-  if (cudaMemsetAsync(dBad, 0, sizeof(unsigned), stream) != cudaSuccess) return false;
+  err = cudaMemsetAsync(dBad, 0, sizeof(unsigned), stream);
+  if (err != cudaSuccess) return err;
   const size_t perLevel8 = ((size_t)n * (size_t)Cc) >> 3;
   sketchFold1024K<<<dim3((unsigned)S, 2u), kSketchThreads, 0, stream>>>(
       reinterpret_cast<const uint4*>(dCn),
       reinterpret_cast<const uint4*>(dCondT),
       dZ, dBad, S, perLevel8);
-  if (cudaGetLastError() != cudaSuccess) return false;
+  err = cudaPeekAtLastError();
+  if (err != cudaSuccess) return err;
 
   std::vector<double> hZ((size_t)2 * (size_t)S * (size_t)kSketchP);
   unsigned hBad = 0u;
-  if (cudaMemcpyAsync(hZ.data(), dZ, zBytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
-  if (cudaMemcpyAsync(&hBad, dBad, sizeof(unsigned), cudaMemcpyDeviceToHost, stream) != cudaSuccess) return false;
-  if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
-  if (hBad != 0u) return false;
+  err = cudaMemcpyAsync(hZ.data(), dZ, zBytes, cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) return err;
+  err = cudaMemcpyAsync(&hBad, dBad, sizeof(unsigned), cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) return err;
+  err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) return err;
+  if (hBad != 0u) return cudaSuccess;
 
   // Build exact cancellation-free double Gram matrices M_n, M_r [S, S] on host (~0.3 ms for S=200).
   std::vector<double> Mn((size_t)S * S, 0.0), Mr((size_t)S * S, 0.0);
@@ -233,7 +265,7 @@ bool buildPlan(cudaStream_t stream,
         dn += zni[p] * znj[p];
         dr += zri[p] * zrj[p];
       }
-      if (!std::isfinite(dn) || !std::isfinite(dr)) return false;
+      if (!std::isfinite(dn) || !std::isfinite(dr)) return cudaSuccess;
       Mn[(size_t)i * S + j] = Mn[(size_t)j * S + i] = dn;
       Mr[(size_t)i * S + j] = Mr[(size_t)j * S + i] = dr;
     }
@@ -251,7 +283,7 @@ bool buildPlan(cudaStream_t stream,
   }
   meanDiagN /= (double)S;
   meanDiagR /= (double)S;
-  if (meanDiagN <= 1e-12 || meanDiagR <= 1e-12) return false;
+  if (meanDiagN <= 1e-12 || meanDiagR <= 1e-12) return cudaSuccess;
   for (double& v : Mn) v /= meanDiagN;
   for (double& v : Mr) v /= meanDiagR;
 
@@ -288,7 +320,7 @@ bool buildPlan(cudaStream_t stream,
   std::vector<int> anc(ancSet.begin(), ancSet.end());
   const int kMax = std::min(48, std::max(8, S / 3));
   const int kAbort = (S * 60) / 100;
-  if ((int)anc.size() > kAbort) return false;
+  if ((int)anc.size() > kAbort) return cudaSuccess;
 
   // Greedy max-interpolation-residual anchor selection until every step <= kGreedyTau or K == kMax.
   auto optT = [&](const std::vector<double>& M, int s, int a, int b, double& relErr) -> double {
@@ -352,7 +384,7 @@ bool buildPlan(cudaStream_t stream,
       const float tr = (float)optT(Mr, s, a, b, er);
       if (en > 0.025 || er > 0.035) {
         out.reset();
-        return false;
+        return cudaSuccess;
       }
       // Exact zero-copy reuse when step s is essentially identical to anchor a or b (e.g., s=1 == s=0)!
       if (tn <= kReuseEps && tr <= kReuseEps) {
@@ -366,14 +398,14 @@ bool buildPlan(cudaStream_t stream,
       }
     }
   }
-  return true;
+  return cudaSuccess;
 }
 
-void gatherAnchors3(cudaStream_t stream,
-                    const half* dCn, const half* dCondT,
-                    half* dCnWin, half* dCondTWin,
-                    int a0, int a1, int a2, int kCount, size_t perLevel) {
-  if (kCount <= 0) return;
+cudaError_t gatherAnchors3(cudaStream_t stream,
+                           const half* dCn, const half* dCondT,
+                           half* dCnWin, half* dCondTWin,
+                           int a0, int a1, int a2, int kCount, size_t perLevel) {
+  if (kCount <= 0) return cudaSuccess;
   const size_t perLevel8 = perLevel >> 3;
   const size_t total = perLevel8 * (size_t)kCount;
   const unsigned grid = (unsigned)((total + 255u) / 256u);
@@ -383,14 +415,15 @@ void gatherAnchors3(cudaStream_t stream,
       reinterpret_cast<uint4*>(dCnWin),
       reinterpret_cast<uint4*>(dCondTWin),
       a0, a1, a2, kCount, perLevel8);
+  return cudaPeekAtLastError();
 }
 
-void lerp2Fused(cudaStream_t stream,
-                const half* gNBase, const half* gRBase,
-                size_t elemsN, size_t elemsR,
-                int slotA, int slotB, int slotOut,
-                float tN, float tR,
-                unsigned* pvOvf) {
+cudaError_t lerp2Fused(cudaStream_t stream,
+                       const half* gNBase, const half* gRBase,
+                       size_t elemsN, size_t elemsR,
+                       int slotA, int slotB, int slotOut,
+                       float tN, float tR,
+                       unsigned* pvOvf) {
   const size_t n8N = elemsN >> 3;
   const size_t n8R = elemsR >> 3;
   const size_t tot = n8N + n8R;
@@ -403,6 +436,7 @@ void lerp2Fused(cudaStream_t stream,
       gN + (size_t)slotA * n8N, gN + (size_t)slotB * n8N, oN, n8N, 1.0f - tN, tN,
       gR + (size_t)slotA * n8R, gR + (size_t)slotB * n8R, oR, n8R, 1.0f - tR, tR,
       pvOvf);
+  return cudaPeekAtLastError();
 }
 
 }  // namespace preg_anchor
