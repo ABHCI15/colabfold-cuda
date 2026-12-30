@@ -195,8 +195,7 @@ quantBiasPerm16K(const half* __restrict__ biasHalf, int stride16,
 
 // ============================================================================
 // 2. Split-K Coalesced uint4 half2 MinMax V stats + bitwise pvOvf check
-//    Grid: (rows * V_CHUNKS, ceil(Wd / 128)) -> 240 CTAs at S=5 H=16 (100% SM
-//    saturation on 142-SM Ada & 108-SM A100; 0 B spills, 40 regs).
+//    Grid: (rows * V_CHUNKS, ceil(Wd / 128)) -> 240 CTAs at S=5 H=16.
 // ============================================================================
 __global__ void __launch_bounds__(256)
 statsDiffVK(const PvI8Args p) {
@@ -254,14 +253,14 @@ statsDiffVK(const PvI8Args p) {
 
 // ============================================================================
 // 3. Coalesced uint4-in -> 4x4 __byte_perm transpose -> coalesced perm32 uint4-out
-//    V packer (NH=1, KT=2 -> 96 threads, 2 KB SMEM, 0 bank conflicts, 0 B spills).
+//    V packer (NH=1, KT=2 -> 96 threads, 2 KB SMEM).
 //    Reduces V_CHUNKS partial (min, max) directly in-CTA (exact midpoint affine
 //    quantization vMu = 0.5*(mn+mx), vAm = 0.5*(mx-mn), zero extra reduce kernel).
 // ============================================================================
 __global__ void __launch_bounds__(96)
 packDiffVK(const PvI8Args p) {
 #if PVI8_DEV
-  static constexpr int ROW_U32 = 13;  // 48/4 + 1 -> odd stride, 0 SMEM bank conflicts
+  static constexpr int ROW_U32 = 13;  // 12 packed words and one padding word
   const int nk32 = p.nPad / 32;
   const int nTileK = (nk32 + 1) / 2;
   const int rb = (int)blockIdx.x;
