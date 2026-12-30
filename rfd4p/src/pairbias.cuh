@@ -169,6 +169,9 @@ inline bool pairBiasMmaOk(int n, int heads, int C) {
 #if RFD4P_HOPPER_PAIRBIAS_MMA
   if (ccOf() == 90) return true;
 #endif
+#if LF_RFD4P_PAIRBIAS80_SM89
+  if (ccOf() == 89) return true;
+#endif
   return !(ccOf() >= 89 && (size_t)n * n >= 90000);
 }
 
@@ -179,6 +182,7 @@ inline bool pairBiasMma2(const half* z, const std::string& normW, const std::str
   if (!pairBiasMmaOk(n, heads, C) || C != 384) return false;
   const half* wb = pairBiasFoldedN({{normW, biasW}, {normW2, biasW2}}, heads, C);
   if (!pairBias80Launch<384, 24, 12>(z, wb, pairMask, bias, n, stride, scale, bias2)) {
+    if (ccOf() >= 89 && (size_t)n * n >= 90000) return false;
     const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);
     pairBiasMmaK<384, 24, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale, bias2);
   }
@@ -198,6 +202,7 @@ inline bool pairBiasMma(const half* z, const std::string& normW, const std::stri
   if (C == 384) launched = pairBias80Launch<384, 12, 12>(z, wb, pairMask, bias, n, stride, scale, nullptr);
   else launched = pairBias80Launch<256, 12, 12>(z, wb, pairMask, bias, n, stride, scale, nullptr);
   if (!launched) {
+    if (ccOf() >= 89 && (size_t)n * n >= 90000) return false;
     const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);      // 8 warps x 16 pairs a block
     if (C == 384) pairBiasMmaK<384, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);
     else pairBiasMmaK<256, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale);

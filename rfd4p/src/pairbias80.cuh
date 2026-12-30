@@ -21,6 +21,12 @@
 #define LF_RFD4P_PAIRBIAS80 0
 #endif
 
+#ifndef LF_RFD4P_PAIRBIAS80_SM89
+#define LF_RFD4P_PAIRBIAS80_SM89 0
+#endif
+
+#define LF_RFD4P_PB80_ANY (LF_RFD4P_PAIRBIAS80 || LF_RFD4P_PAIRBIAS80_SM89)
+
 namespace rfd4p {
 namespace pb80 {
 
@@ -94,7 +100,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 2 ? 5 : 4)
 pairBias80K(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2,
             int tilesPerCta) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((LF_RFD4P_PAIRBIAS80 && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_RFD4P_PAIRBIAS80_SM89 && __CUDA_ARCH__ == 890))
   constexpr int NT = (HEADS + 7) / 8;
   constexpr int NTH = WARPS * 32;
   constexpr int C8 = C / 8;            // uint4 (16B) chunks per row (48 for C=384, 32 for C=256)
@@ -290,11 +296,12 @@ namespace pb80 {
 
 template <int C, int HEADS, int SPLIT, int WARPS, int STAGES>
 inline bool ready80() {
-#if LF_RFD4P_PAIRBIAS80
+#if LF_RFD4P_PB80_ANY
   static LF_TLS int state = -1;
   if (state >= 0) return state != 0;
   const int cc = ccOf();
-  if (cc < 80 || cc >= 89) { state = 0; return false; }
+  const bool ccOk = (LF_RFD4P_PAIRBIAS80 && cc >= 80 && cc < 89) || (LF_RFD4P_PAIRBIAS80_SM89 && cc == 89);
+  if (!ccOk) { state = 0; return false; }
   cudaFuncAttributes a{};
   const cudaError_t err = cudaFuncGetAttributes(&a, pairBias80K<C, HEADS, SPLIT, WARPS, STAGES>);
   if (err != cudaSuccess) {
@@ -302,7 +309,9 @@ inline bool ready80() {
     state = 0;
     return false;
   }
-  state = (a.ptxVersion >= 80 && a.ptxVersion < 89) ? 1 : 0;
+  const bool ptxOk = (LF_RFD4P_PAIRBIAS80 && a.ptxVersion >= 80 && a.ptxVersion < 89) ||
+                     (LF_RFD4P_PAIRBIAS80_SM89 && a.ptxVersion == 89);
+  state = ptxOk ? 1 : 0;
   return state != 0;
 #else
   return false;
@@ -314,7 +323,7 @@ inline bool ready80() {
 template <int C, int HEADS, int SPLIT>
 inline bool pairBias80Launch(const __half* z, const __half* wb, const float* pairMask, __half* bias, int n, int stride,
                              float scale, __half* bias2) {
-#if LF_RFD4P_PAIRBIAS80
+#if LF_RFD4P_PB80_ANY
   if (n <= 0 || (((uintptr_t)z & 15) != 0) || (((uintptr_t)wb & 15) != 0)) return false;
   const size_t pairs = (size_t)n * (size_t)n;
   if (pairs <= 32768) {
