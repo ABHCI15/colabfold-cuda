@@ -472,6 +472,19 @@ __global__ void __launch_bounds__(128, 4) biasMaxTile16K(
 #endif
 }
 
+// A/B the mean selector's argmax using native signed integer warp reductions.
+#ifndef LF_FL_SEER_MEAN_REDUX
+#define LF_FL_SEER_MEAN_REDUX 0
+#endif
+
+#if LF_FL90 && LF_FL_SEER_MEAN_REDUX
+// Finite floats ordered as signed integers for native warp reductions. Both zeros map to 0.
+__device__ __forceinline__ int meanScoreKey(float score) {
+  const int bits = __float_as_int(score);
+  return bits < 0 ? -(bits & 0x7fffffff) : bits;
+}
+#endif
+
 __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     int n, int tiles, int topK, uint32_t spDiag, uint64_t chainFloor,
     const half* __restrict__ seerQ,
@@ -563,6 +576,23 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     if (denseGroup || kWant >= tiles) {
       m = fullM;
     } else {
+#if LF_FL_SEER_MEAN_REDUX
+      const int inactive = meanScoreKey(-1e30f);
+      int rem0 = meanScoreKey(scoreTile(qt, lane));
+      int rem1 = meanScoreKey(scoreTile(qt, lane + 32));
+      for (int sel = 0; sel < kWant; ++sel) {
+        const int best = __reduce_max_sync(~0u, max(rem0, rem1));
+        // The thresholds match the floating-point control below.
+        if (best >= meanScoreKey(1e29f)) { m = fullM; break; }
+        if (best <= meanScoreKey(-1e29f)) break;
+        // Reduce the index separately to keep the lower-index tie break at full score precision.
+        const int candidate = rem0 == best ? lane : (rem1 == best ? lane + 32 : 64);
+        const int bestI = __reduce_min_sync(~0u, candidate);
+        m |= (1ull << bestI);
+        if (lane == bestI) rem0 = inactive;
+        if (lane + 32 == bestI) rem1 = inactive;
+      }
+#else
       float rem0 = scoreTile(qt, lane);
       float rem1 = scoreTile(qt, lane + 32);
       for (int sel = 0; sel < kWant; ++sel) {
@@ -581,6 +611,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
         if (lane == bestI) rem0 = -1e30f;
         if (lane + 32 == bestI) rem1 = -1e30f;
       }
+#endif
       if (spDiag & 1u) {
         m |= (1ull << qt);
         if (spDiag & 4u) {
