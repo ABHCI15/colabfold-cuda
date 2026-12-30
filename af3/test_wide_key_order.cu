@@ -25,10 +25,16 @@ template<class T> T* allocate(size_t n) {
   return p;
 }
 
-// Every query bit contributes to the eight-key rotation. A single flipped
-// query bit changes the pattern even when the wrong row is 8 or 16 away.
-int biasPhase(int q, int h) {
-  return ((q ^ (q >> 3) ^ (q >> 6) ^ (q >> 9)) + h) & 7;
+// Keep the original unique peak at (q+h) modulo eight. The pair of
+// quarter-weight offsets also tags higher query bits. Every pattern still
+// has one full, five half, and two quarter weights.
+int biasShift(int key, int q, int h) {
+  constexpr int quarter[8][2] = {{6, 7}, {1, 2}, {2, 3}, {3, 4},
+                                  {4, 5}, {5, 6}, {7, 1}, {1, 3}};
+  const int offset = (key - q - h) & 7;
+  const int group = ((q >> 3) ^ (q >> 6) ^ (q >> 9)) & 7;
+  if (offset == 0) return 0;
+  return offset == quarter[group][0] || offset == quarter[group][1] ? 2 : 1;
 }
 
 template<class T> void test(int n, bool transpose) {
@@ -51,8 +57,7 @@ template<class T> void test(int n, bool transpose) {
   for (int h = 0; h < heads; ++h)
     for (int q = 0; q < n; ++q)
       for (int k = 0; k < n; ++k) {
-        const int offset = (k - biasPhase(q, h)) & 7;
-        bias[(size_t(h) * n + q) * n + k] = half(offset == 0 ? 0.f : offset >= 6 ? -2.f : -1.f);
+        bias[(size_t(h) * n + q) * n + k] = half(float(-biasShift(k, q, h)));
       }
 
   *overflow = 0;
@@ -78,8 +83,8 @@ template<class T> void test(int n, bool transpose) {
   for (int r = 0; r < rows; ++r)
     for (int q = 0; q < n; ++q)
       for (int c = 0; c < width; ++c) {
-        const int offset = (c - r - biasPhase(q, c / sg::D_HEAD)) & 7;
-        const float want = offset == 0 ? 0.125f : offset >= 6 ? 0.03125f : 0.0625f;
+        const int shift = biasShift(c - r, q, c / sg::D_HEAD);
+        const float want = 0.125f / float(1 << shift);
         const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
         const float got = float(out[pos * width + c]);
         if (!(std::abs(got - want) <= 1.f / 1024.f)) {
