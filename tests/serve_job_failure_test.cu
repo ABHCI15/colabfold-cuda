@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -18,7 +19,10 @@ static std::string waitDone(const fs::path& p, int timeoutMs = 10000) {
   while (!fs::exists(p)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    assert(ms < timeoutMs && "timed out waiting for .done (did the server die on the previous job?)");
+    if (ms >= timeoutMs) {
+      std::fprintf(stderr, "timed out waiting for %s\n", p.c_str());
+      std::exit(1);
+    }
   }
   std::ifstream in(p);
   std::string line;
@@ -62,10 +66,15 @@ int main() {
         return 0;
       }
       if (input == "bad-model-key") {
+        (void)roomFor(4096, {"serve.test"});
         (void)M.at("no_such_model_key");
         return 0;
       }
       if (input == "good-job") {
+        if (!ROOM_ANSWERED.empty()) {
+          std::fputs("new job inherited the previous job's room checks\n", stderr);
+          return 2;
+        }
         assert(TAP().slots.empty());  // the failed writer's slots were released
         TAP().reserve(2, 64);
         TAP().shrink(512);            // two slots rounded to 256 bytes each
@@ -98,12 +107,16 @@ int main() {
   assert(waitDone(dir / "03b.done") == "1");
 
   submitJob(dir, "04", "good-job\n");
-  assert(waitDone(dir / "04.done") == "0");
-  assert(fs::exists(dir / "ok.txt"));
+  const std::string goodStatus = waitDone(dir / "04.done");
 
   submitJob(dir, "05", "quit\n");
   srv.join();
 
+  if (goodStatus != "0" || !fs::exists(dir / "ok.txt")) {
+    std::fprintf(stderr, "job 04 failed recovery check (.done=%s)\n", goodStatus.c_str());
+    fs::remove_all(dir, ec);
+    return 1;
+  }
   assert(ran.size() == 5);
   assert(ran[0] == "bad-out" && ran[1] == "bad-tap" && ran[2] == "bad-shrink" &&
          ran[3] == "bad-model-key" && ran[4] == "good-job");
