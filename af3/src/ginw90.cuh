@@ -4,6 +4,9 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#ifndef LF_GINW16_RS320          // (here, above the LF_GINW90_TU guard: ginw90pp.cuh reads it in ginw90_tu.cu as well as in the main unit)
+#define LF_GINW16_RS320 0          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
+#endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
 #endif
@@ -2311,9 +2314,6 @@ inline const uint8_t* getColWres320(const uint8_t* w8) {
 #endif
 #if !defined(LF_GINW16_RS)
 #define LF_GINW16_RS 1                   // (384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256)
-#endif
-#if !defined(LF_GINW16_RS320)
-#define LF_GINW16_RS320 0                // (320-ch Mol-1 16-bit non-approx RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK)
 #endif
 struct PackedW {
   uint8_t* w8 = nullptr;
