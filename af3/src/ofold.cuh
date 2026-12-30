@@ -704,7 +704,7 @@ inline int foldOne(const Opts& o) {
   lin80::ready80();
   lin80::state().ensureLt();
 #endif
-#if LF_OFOLD_PAIRFUSE80_V3
+#if LF_OFOLD_PAIRFUSE80 && LF_OFOLD_PAIRFUSE80_V3
   pairfuse80::ready80();
 #if LF_OFOLD_MOE_LP
   if (OFOLD_CARVEOUT) pairfuse80::applyCarveout89();
@@ -1133,7 +1133,8 @@ inline void weightsF16() {
 #if LF_OFOLD_RUNTIME_FP8
 inline bool ofoldRuntimeFp8Supported() {
   if (!useW6OnDevice(2)) return false;
-#if !LF_OFOLD_MOE80_W6 || !LF_OFOLD_FLASH80_V2 || !LF_OFOLD_PAIRFUSE80_V3
+#if !LF_OFOLD_MOE80_ANY || !LF_OFOLD_MOE80_W6 || !LF_OFOLD_FLASH80_V2 || \
+    !LF_OFOLD_PAIRFUSE80 || !LF_OFOLD_PAIRFUSE80_V3 || !LF_OFOLD_LIN80
   return false;
 #else
   return moe80::ready80() && lin80::ready80() && pairfuse80::ready80() && ofoldFlash80::readyV2();

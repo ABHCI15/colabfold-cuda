@@ -62,24 +62,24 @@ inline void primeAllReady() {
 #if defined(LF_OFOLD_FLASH80_V2) && LF_OFOLD_FLASH80_V2
   (void)ofoldFlash80::readyV2();
 #endif
-#if defined(LF_OFOLD_FLASH80_SPARSE) && LF_OFOLD_FLASH80_SPARSE
+#if defined(LF_OFOLD_FLASH80_V2) && LF_OFOLD_FLASH80_V2 && \
+    defined(LF_OFOLD_FLASH80_SPARSE) && LF_OFOLD_FLASH80_SPARSE
   (void)ofoldFlash80::readySparse();
 #endif
-#if (defined(LF_OFOLD_MOE80) && LF_OFOLD_MOE80) || \
-    (defined(LF_OFOLD_MOE80_V2) && LF_OFOLD_MOE80_V2) || \
-    (defined(LF_OFOLD_MOE80_V3) && LF_OFOLD_MOE80_V3) || \
-    (defined(LF_OFOLD_MOE80_I8) && LF_OFOLD_MOE80_I8) || \
-    (defined(LF_OFOLD_MOE_LP) && LF_OFOLD_MOE_LP) || \
-    (defined(LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_RUNTIME_FP8)
+#if defined(LF_OFOLD_MOE80_ANY) && LF_OFOLD_MOE80_ANY
   (void)moe80::ready80();
 #endif
 #if (defined(LF_OFOLD_LIN80) && LF_OFOLD_LIN80) || \
     (defined(LF_OFOLD_LIN80_I8) && LF_OFOLD_LIN80_I8) || \
+    (defined(LF_OFOLD_LIN80_I8_V2) && LF_OFOLD_LIN80_I8_V2) || \
+    (defined(LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_LIN80_I8_V3) || \
+    (defined(LF_OFOLD_TRIMULT80_I8) && LF_OFOLD_TRIMULT80_I8) || \
     (defined(LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_RUNTIME_FP8)
   (void)lin80::ready80();
   (void)lin80::state().ensureLt();
 #endif
-#if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80
+#if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80 && \
+    defined(LF_OFOLD_PAIRFUSE80_V3) && LF_OFOLD_PAIRFUSE80_V3
   (void)pairfuse80::ready80();
 #endif
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800

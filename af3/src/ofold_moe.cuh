@@ -52,10 +52,10 @@
 namespace ofo {
 
 inline bool ofoldUseMoeI8W6() {
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
-  return !EXACT;
-#elif LF_OFOLD_RUNTIME_FP8
+#if LF_OFOLD_RUNTIME_FP8
   return useOfoldRuntimeI8();
+#elif LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+  return !EXACT;
 #else
   return false;
 #endif
@@ -6586,6 +6586,7 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const size_t nSlots = align64(maxSlots);
   const size_t nInt = nMeta + nSel + nSlots;
   int* iBuf = tmp<int>(nInt);
+  TmpFree<int> iBufG(iBuf);
   int* meta = iBuf;
   int* sel = meta + nMeta;
   int* slotPos = sel + nSel;
@@ -6597,15 +6598,18 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
   const size_t nHbScale = align64(hbRows * (size_t)numGroups);
   const size_t nFlt = nWsel + nXScale + nHbScale;
   float* fBuf = tmpf(nFlt);
+  TmpFree<float> fBufG(fBuf);
   float* wsel = fBuf;
   float* xScale = wsel + nWsel;
   float* hbScale = xScale + nXScale;
 
   half* YbH = tmp<half>(maxSlots * (size_t)C);
+  TmpFree<half> YbHG(YbH);
 
   const size_t xBytes = (page * (size_t)C + 255u) & ~size_t(255u);
   const size_t hbBytes = hbRows * (size_t)Hd;
   int8_t* i8Buf = tmp<int8_t>(xBytes + hbBytes);
+  TmpFree<int8_t> i8BufG(i8Buf);
   int8_t* xi8 = i8Buf;
   int8_t* Hb = i8Buf + xBytes;
 
@@ -7229,6 +7233,7 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
   const size_t nSel = align64(page * TOPK);
   const size_t nSlots = align64(maxSlots);
   int* iBuf = tmp<int>(nMeta + nSel + nSlots);
+  TmpFree<int> iBufG(iBuf);
   int* meta = iBuf;
   int* sel = meta + nMeta;
   int* slotPos = sel + nSel;
@@ -7237,11 +7242,14 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
   const size_t nWsel = align64(page * TOPK);
   const size_t nWork = useS16 ? align64(maxSlots * (size_t)maxNumN) : align64(maxSlots * (size_t)C);
   float* fBuf = tmpf(nWsel + nWork);
+  TmpFree<float> fBufG(fBuf);
   float* wsel = fBuf;
   float* yWork = wsel + nWsel;
 
   int16_t* YbS16 = useS16 ? tmp<int16_t>(maxSlots * (size_t)C) : nullptr;
+  TmpFree<int16_t> YbS16G(YbS16);
   half* Hb = tmp<half>(align64(std::max(page * (size_t)Hd, maxSlots * (size_t)Hd)));
+  TmpFree<half> HbG(Hb);
 
   const L se = ff.sub("shared_expert");
   const Wp sw1 = se("gate_projection/weight");
@@ -7355,7 +7363,7 @@ inline bool moeSwiglu80Half(const L& ff, const half* xH, float* out, size_t P, i
   }
 #endif
 #endif
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+#if (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2) && !LF_OFOLD_RUNTIME_FP8
   (void)ff; (void)xH; (void)out; (void)P; (void)C; (void)Hd;
   (void)w1; (void)w2; (void)w3; (void)groups; (void)valid;
   return false;
@@ -7390,10 +7398,10 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
 #endif
 #if LF_OFOLD_MOE80_I8_V2
   const bool fusedSmallI8V2 = (C == 64 && (Hd == 16 || Hd == 32));
-  if (!EXACT && !fusedSmallI8V2 && moeSwiglu80I8V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+  if (!EXACT && !fusedSmallI8V2 && ofoldUseMoeI8W6() && moeSwiglu80I8V2(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #elif LF_OFOLD_MOE80_I8
   const bool fusedSmallI8 = (C == 64 && (Hd == 16 || Hd == 32));
-  if (!EXACT && !fusedSmallI8 && moeSwiglu80I8(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+  if (!EXACT && !fusedSmallI8 && ofoldUseMoeI8W6() && moeSwiglu80I8(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
 #if LF_OFOLD_MOE80_V3 || LF_OFOLD_MOE80_I8_V2
   return moeSwiglu80V3(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
@@ -7675,7 +7683,7 @@ inline bool canMoeSwigluHalfNative(const L& ff, int C) {
 #endif
   }
 #endif
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+#if (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2) && !LF_OFOLD_RUNTIME_FP8
   return false;
 #else
 #if LF_OFOLD_MOE80_W6

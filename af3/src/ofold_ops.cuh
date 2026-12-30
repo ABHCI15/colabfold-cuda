@@ -331,6 +331,25 @@ template <class T> inline void fr(T*& p) {
 #endif
   p = nullptr;
 }
+// Zero-overhead RAII unwind guard for raw tmp<T>() pointers: explicit fr(p) clears p on normal
+// paths (preserving exact release order and CK checks), while exceptions free any still-live p
+// under both LF_OFOLD_GRAPH=1 and eager LF_OFOLD_GRAPH=0 without throwing from destructors.
+template <class T>
+struct TmpFree {
+  T*& ref;
+  explicit TmpFree(T*& r) noexcept : ref(r) {}
+  TmpFree(const TmpFree&) = delete;
+  TmpFree& operator=(const TmpFree&) = delete;
+  ~TmpFree() noexcept {
+    if (!ref) return;
+#if LF_OFOLD_GRAPH
+    tempArena().free((void*)ref);
+#else
+    (void)cudaFreeAsync(ref, STREAM);
+#endif
+    ref = nullptr;
+  }
+};
 inline void zero(void* p, size_t bytes) { CK(cudaMemsetAsync(p, 0, bytes, STREAM)); }
 inline void copyD(float* d, const float* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * 4, cudaMemcpyDeviceToDevice, STREAM)); }
 template <class T> inline void copyT(T* d, const T* s, size_t n) { CK(cudaMemcpyAsync(d, s, n * sizeof(T), cudaMemcpyDeviceToDevice, STREAM)); }
@@ -618,7 +637,11 @@ inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k,
                     long long sC, bool transA, bool transB, int lda, int ldb, int ldc) {
   if (!m || !n || !k || !batch) return;
 #if LF_OFOLD_TRIMULT80_I8
-  if (!EXACT && lin80::tryTriBgemm16I8(A, B, C, m, n, k, batch, sA, sB, sC, transA, transB, lda, ldb, ldc)) return;
+  if (!EXACT
+#if LF_OFOLD_RUNTIME_FP8
+      && useOfoldRuntimeI8()
+#endif
+      && lin80::tryTriBgemm16I8(A, B, C, m, n, k, batch, sA, sB, sC, transA, transB, lda, ldb, ldc)) return;
 #endif
   const float one = 1.f, zero_ = 0.f;
   CB(cublasGemmStridedBatchedEx(H, transB ? CUBLAS_OP_T : CUBLAS_OP_N, transA ? CUBLAS_OP_T : CUBLAS_OP_N,

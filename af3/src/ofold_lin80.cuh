@@ -3588,13 +3588,25 @@ inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int 
   const Lin80State::FoldKey key{wBase, lnBase, nb, outPerBlk, in};
   auto it = st.foldCache.find(key);
   if (it != st.foldCache.end()) return it->second;
-  if (capturingNow()) return nullptr;
+  if (capturingNow()) {
+#if LF_OFOLD_RUNTIME_FP8 && LF_OFOLD_GRAPH
+    if (useOfoldRuntimeI8()) throw ArenaCaptureMiss{};
+#endif
+    return nullptr;
+  }
   const size_t total = (size_t)nb * (size_t)outPerBlk * (size_t)in;
   // Keep the overflow flag in the same allocation. A second pool
   // allocation could fail after we had reserved the entire weight.
   const size_t flagOffset = (total + 1u) & ~size_t(1);  // half elements, aligned for int
   half* dst = static_cast<half*>(st.allocHeld(flagOffset * sizeof(half) + sizeof(int)));
-  if (!dst) return nullptr;
+  if (!dst) {
+#if LF_OFOLD_RUNTIME_FP8
+    if (useOfoldRuntimeI8()) {
+      failOfoldI8PackUnavailable("lin80 folded AdaLN weight cache", flagOffset * sizeof(half) + sizeof(int));
+    }
+#endif
+    return nullptr;
+  }
   int* dBad = reinterpret_cast<int*>(dst + flagOffset);
   CK(cudaMemsetAsync(dBad, 0, sizeof(int), STREAM));
   foldAdaWeightHalfK<<<blocks(total), 256, 0, STREAM>>>(wBase, lnBase, dst, nb, outPerBlk, in, dBad);
@@ -3717,10 +3729,10 @@ inline void gemmTN16(const half* A, const half* B, float* C, int m, int n, int k
 #if OL80_HAS_I8
 
 inline bool linI8Enabled() {
-#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
-  return true;
-#elif LF_OFOLD_RUNTIME_FP8
+#if LF_OFOLD_RUNTIME_FP8
   return useOfoldRuntimeI8();
+#elif LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+  return true;
 #else
   return false;
 #endif
@@ -3816,6 +3828,7 @@ inline bool runCublasLtI8(const int8_t* x8, const float* xSc, const Lin80State::
   const Lin80State::LtPlan& pl = it->second;
   if (!pl.ok) return false;
   int32_t* acc = tmp<int32_t>((size_t)Mp * (size_t)N);
+  TmpFree<int32_t> accG(acc);
   const int32_t iOne = 1, iZero = 0;
   cublasStatus_t cs = cublasLtMatmul(st.lt, pl.op, &iOne, wi->q, pl.a, x8, pl.b, &iZero,
                                      acc, pl.c, acc, pl.c, &pl.algo, nullptr, 0, STREAM);
@@ -3971,7 +3984,9 @@ inline bool gemmDualI8(const TX* X, const half* w0, TOUT* Y0, int out0,
   const size_t page = std::max<size_t>(128u, std::min<size_t>(rows, std::min(maxByX, maxByAcc)));
   const int maxPad = ((int)page + 15) & ~15;
   int8_t* x8 = tmp<int8_t>((size_t)maxPad * (size_t)in);
+  TmpFree<int8_t> x8G(x8);
   float* xSc = tmpf((size_t)maxPad);
+  TmpFree<float> xScG(xSc);
   bool ok = true;
   for (size_t r0 = 0; r0 < rows; r0 += page) {
     const int n = (int)std::min(page, rows - r0);
@@ -4028,7 +4043,9 @@ inline bool tryLinI8(const TX* X, const half* wH, TOUT* Y, size_t rows, int in, 
   const size_t page = std::max<size_t>(128u, std::min<size_t>(rows, std::min(maxByX, maxByAcc)));
   const int maxPad = ((int)page + 15) & ~15;
   int8_t* x8 = tmp<int8_t>((size_t)maxPad * (size_t)in);
+  TmpFree<int8_t> x8G(x8);
   float* xSc = tmpf((size_t)maxPad);
+  TmpFree<float> xScG(xSc);
 
   bool ok = true;
   for (size_t r0 = 0; r0 < rows; r0 += page) {
@@ -4120,9 +4137,13 @@ inline bool tryTriBgemm16I8(const half* A, const half* B, float* C, int m, int n
   const size_t qElems = (size_t)batch * (size_t)m * (size_t)Kp;
   const size_t scElems = (size_t)batch * (size_t)m;
   int8_t* aI8 = tmp<int8_t>(qElems);
+  TmpFree<int8_t> aI8G(aI8);
   int8_t* bI8 = tmp<int8_t>(qElems);
+  TmpFree<int8_t> bI8G(bI8);
   float* aSc = tmpf(scElems);
+  TmpFree<float> aScG(aSc);
   float* bSc = tmpf(scElems);
+  TmpFree<float> bScG(bSc);
   if (!transA && transB) {
     dim3 qGrid((m + 3) / 4, batch);
     quantBatchedHalfRowsI8K<<<qGrid, 128, 0, STREAM>>>(A, aI8, aSc, batch, m, Kp);
@@ -4202,6 +4223,7 @@ inline void gemmFloatOutRaw(const TX* X, const half* wH, float* Y, size_t rows, 
   } else {
     const size_t page = std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / (size_t)in));
     half* xh = tmp<half>(page * (size_t)in);
+    TmpFree<half> xhG(xh);
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
       toHalfRowsK<TX><<<blocks(n * (size_t)in), 256, 0, STREAM>>>(X + r0 * (size_t)ldx, xh, n, in, ldx);
