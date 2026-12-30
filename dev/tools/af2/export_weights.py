@@ -58,7 +58,7 @@ def _write_weights(out_dir, entries):
                 lines.append(f"{kind} {name} {offset} {flat.size}")
                 handle.write(flat.tobytes())
                 offset += flat.size
-        (stage / "model.idx").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        (stage / "model.idx").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         undo = []
 
