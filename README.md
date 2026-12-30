@@ -165,7 +165,7 @@ card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, H100,
 forms of the largest matrix products, an approximation `--no-fp8` turns off. On a Hopper card (H100, H200, GH200) that is
 `cf-af3`, `cf-af2` and `cf-ef2`. An A100 folds in 16-bit; there `--fp8` asks for INT8 forms in `cf-af3` and ESMFold2-Fast.
 
-The same flags name the same mode on every card with FP8, and on the `opus-55-opt-h100` branch:
+On `faster`, the same flags name the same mode on every card with FP8.
 
 | Mode | Flags |
 |---|---|
