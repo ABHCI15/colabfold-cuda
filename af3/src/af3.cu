@@ -1074,6 +1074,10 @@ static int foldMain(int argc, char** argv) {
     const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
     const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
     DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
+#if LF_DIFF16_ANY_SM80
+    diff16::SOL_MODEL_ON = (LF_DIFF16_SOL_SM80_ALL != 0) || (LF_DIFF16_SOL_SM80 >= 2) ||
+                           (ccOf() == 80 && (m == "openbind0" || m == "boltz2") && int8Asked());
+#endif
 #if LF_DIFF_I8_SM80
     if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89)))
       (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured

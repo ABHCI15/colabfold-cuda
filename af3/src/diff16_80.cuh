@@ -27,8 +27,12 @@
 //   5. Loaded-code portability: cudaFuncGetAttributes ptxVersion in [80, 89) + __CUDA_ARCH__ in [800, 890).
 #pragma once
 
+// Default 1: scored on sm_80 (A100/A30) OpenBind-0 and Boltz-2 --fp8; 0 disables, 2 (or _ALL=1) opts in sm_86/sm_87 & all models.
 #ifndef LF_DIFF16_SOL_SM80
-#define LF_DIFF16_SOL_SM80 0
+#define LF_DIFF16_SOL_SM80 1
+#endif
+#ifndef LF_DIFF16_SOL_SM80_ALL
+#define LF_DIFF16_SOL_SM80_ALL 0
 #endif
 #ifndef LF_DIFF16_GA_SM80
 #define LF_DIFF16_GA_SM80 LF_DIFF16_SOL_SM80
@@ -965,6 +969,8 @@ inline bool has164kSmem() {
   return big;
 }
 
+inline LF_TLS bool SOL_MODEL_ON = false;  // set at model load in af3.cu (default: sm_80 openbind0/boltz2 --fp8)
+
 #if LF_DIFF16_TC5
 // As with ccOf(), the loaded image is fixed per rank. Pass the address across the
 // TU boundary, never a host snapshot of the step selected during graph capture.
@@ -996,7 +1002,7 @@ inline bool gaActive() {
   if (ccOf() == 100) return tc5Ready();
 #endif
 #if LF_DIFF16_GA_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
@@ -1004,7 +1010,7 @@ inline bool gaActive() {
 
 inline bool qkvActive() {
 #if LF_DIFF16_QKV_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
@@ -1044,7 +1050,7 @@ inline bool gaW8Active() {
 
 inline bool hybQkActive() {
 #if LF_DIFF16_HYBQK_SM80
-  return sm80AmpereOk();
+  return SOL_MODEL_ON && sm80AmpereOk();
 #else
   return false;
 #endif
