@@ -51,6 +51,26 @@
 
 namespace ofo {
 
+inline bool ofoldUseMoeI8W6() {
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+  return !EXACT;
+#elif LF_OFOLD_RUNTIME_FP8
+  return useOfoldRuntimeI8();
+#else
+  return false;
+#endif
+}
+
+inline bool ofoldUseHalfMoeBridge() {
+#if LF_OFOLD_HALF_MOE_BRIDGE
+  return !EXACT && useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE);
+#elif LF_OFOLD_RUNTIME_FP8
+  return useOfoldRuntimeI8();
+#else
+  return false;
+#endif
+}
+
 constexpr int NE = 64, TOPK = 7, TM = 64;   // experts, chosen, tile height (a segment is padded to it)
 
 // one position a thread: sel ascending by expert (the combine's summation order), w the renormalised scores
@@ -2477,6 +2497,9 @@ struct PackI8Cache {
     if (hooked) return;
     hooked = true;
     FORGET_HOOKS.push_back([] { packI8Cache().clear(); });
+#if LF_OFOLD_RUNTIME_FP8
+    registerOfoldI8ClearHook([] { packI8Cache().clear(); });
+#endif
   }
   static PackI8Cache& packI8Cache();
 };
@@ -2488,7 +2511,12 @@ inline const PackedWeightI8* getPackedWeightI8(const half* src, size_t totalRows
   auto& cache = PackI8Cache::packI8Cache();
   auto it = cache.entries.find(src);
   if (it != cache.entries.end()) return &it->second;
-  if (capturingNow()) return nullptr;
+  if (capturingNow()) {
+#if LF_OFOLD_RUNTIME_FP8 && LF_OFOLD_GRAPH
+    if (useOfoldRuntimeI8()) throw ArenaCaptureMiss{};
+#endif
+    return nullptr;
+  }
   cache.ensureHook();
   const size_t wBytes = (totalRows * (size_t)K + 255u) & ~size_t(255u);
   const size_t sBytes = (totalRows * sizeof(float) + 255u) & ~size_t(255u);
@@ -2504,6 +2532,10 @@ inline const PackedWeightI8* getPackedWeightI8(const half* src, size_t totalRows
     err = devMalloc(&slab, totalBytes);
   }
   if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+#if LF_OFOLD_RUNTIME_FP8
+    if (useOfoldRuntimeI8()) failOfoldI8PackUnavailable("moe80 INT8 weight cache", totalBytes);
+#endif
     scratchReportOOM("ofold moe80 i8 weight cache", totalBytes);
     lfFailJob("ofold: out of device memory for INT8 MoE weights");
   }
@@ -5148,7 +5180,7 @@ inline void launchCombine80S16W6(float* op, const int16_t* Ys16, const float* yS
 }
 #endif  // LF_OFOLD_MOE80_W6
 
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
 // Exact IEEE-754 binary16 abs-max across packed half2 (0x0000 zero, >= 0x7c00 Inf/NaN).
 __device__ __forceinline__ uint32_t absMaxH2U16(uint32_t h2) {
   const uint32_t lo = h2 & 0x7fffu;
@@ -5636,7 +5668,8 @@ inline bool ready80() {
 #else
       && (!useW6OnDevice(LF_OFOLD_MOE80_W6) || (
 #endif
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1 || LF_OFOLD_MOE_LP
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE80_W6 == 1 || LF_OFOLD_MOE_LP || LF_OFOLD_RUNTIME_FP8
+      probeKernel80(packMoeWeightI8K) &&
       probeKernel80(routeAndPrep80W6K<32, true>) &&
       probeKernel80(routeAndPrep80W6K<16, true>) &&
       probeKernel80(combine80H16W6K<16>) &&
@@ -5695,11 +5728,11 @@ inline bool ready80() {
       probeKernel80(groupedDown80F16S16W6K<32, 64, 3, true>) &&
       probeKernel80(groupedDown80F16S16W6K<16, 64, 3, true>)))
 #endif
-#if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
-      && (!useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) || (
+#if LF_OFOLD_MOE80_V3_ANY && (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
+      && (!useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE ? LF_OFOLD_HALF_MOE_BRIDGE : 2) || (
       probeKernel80(routeAndPrep80W6HalfK<32, false>) &&
       probeKernel80(routeAndPrep80W6HalfK<16, false>)
-#if LF_OFOLD_MOE80_W6 && (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE_LP)
+#if LF_OFOLD_MOE80_W6 && (LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_MOE_LP || LF_OFOLD_RUNTIME_FP8)
       && (!(useW6OnDevice(LF_OFOLD_MOE80_W6) || (LF_OFOLD_MOE_LP && currentDeviceCc() >= 80)) || (
       probeKernel80(routeAndPrep80W6HalfK<32, true>) &&
       probeKernel80(routeAndPrep80W6HalfK<16, true>)))
@@ -6585,7 +6618,7 @@ inline bool moeSwiglu80I8W6Core(const L& ff, const float* xF, const half* xH, fl
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * bm) / bm);
 
     if constexpr (IN_HALF) {
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
       const half* xpH = xH + p0 * (size_t)C;
       if (np <= 8192u) {
         routeAndPrep80W6HalfK<16, true><<<blocks(np, 16), 128, 0, STREAM>>>(
@@ -7160,7 +7193,7 @@ inline bool moeSwiglu80I8W6Packed(const L& ff, const float* x, float* out, size_
 }
 #endif
 
-#if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_MOE80_V3_ANY && (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
 // Direct-Half Exact 16-bit MoE: consumes pre-masked half* xH with ZERO xph buffer and ZERO xph HBM write!
 inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P, int C, int Hd,
                                const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
@@ -7311,13 +7344,18 @@ inline bool moeSwiglu80Half(const L& ff, const half* xH, float* out, size_t P, i
     }
   }
 #endif
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_RUNTIME_FP8
 #if LF_OFOLD_MOE80_W6
-  const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
-  if (!EXACT && !fusedSmallW6 && useW6OnDevice(LF_OFOLD_MOE80_W6)) {
-    return moeSwiglu80I8W6Impl<true>(ff, nullptr, xH, out, P, C, Hd, w1, w2, w3, groups, valid);
+  if (ofoldUseMoeI8W6()) {
+    const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
+    if (!EXACT && !fusedSmallW6 && useW6OnDevice(LF_OFOLD_MOE80_W6)) {
+      return moeSwiglu80I8W6Impl<true>(ff, nullptr, xH, out, P, C, Hd, w1, w2, w3, groups, valid);
+    }
+    return false;
   }
 #endif
+#endif
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
   (void)ff; (void)xH; (void)out; (void)P; (void)C; (void)Hd;
   (void)w1; (void)w2; (void)w3; (void)groups; (void)valid;
   return false;
@@ -7325,7 +7363,7 @@ inline bool moeSwiglu80Half(const L& ff, const half* xH, float* out, size_t P, i
   return moeSwiglu80F16Half(ff, xH, out, P, C, Hd, w1, w2, w3, groups, valid);
 #endif
 }
-#endif  // LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
+#endif  // LF_OFOLD_MOE80_V3_ANY && (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
 
 inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
@@ -7343,9 +7381,9 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
 #endif
 #if LF_OFOLD_MOE80_W6
   if (useW6OnDevice(LF_OFOLD_MOE80_W6)) {
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_RUNTIME_FP8
     const bool fusedSmallW6 = (C == 64 && (Hd == 16 || Hd == 32));
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
-    if (!EXACT && !fusedSmallW6 && moeSwiglu80I8W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
+    if (!EXACT && !fusedSmallW6 && ofoldUseMoeI8W6() && moeSwiglu80I8W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
     return moeSwiglu80F16W6(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid);
   }
@@ -7586,8 +7624,8 @@ inline void moeHalfToFloat(float* d, const half* s, size_t n) {
 // without falling back to moeHalfToFloat + moeSwiglu (which would add FP16 rounding + peak scratch).
 // Outside capture this also primes any packed I8 MoE weights; inside capture it probes without allocating.
 inline bool canMoeSwigluHalfNative(const L& ff, int C) {
-#if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
-  if (EXACT || C <= 0 || (C % 32 != 0) || !useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE)) return false;
+#if LF_OFOLD_MOE80_V3_ANY && (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
+  if (EXACT || C <= 0 || (C % 32 != 0) || !ofoldUseHalfMoeBridge()) return false;
   const Wp wRouter = ff("router/weight");
   if (!wRouter.h || ((((uintptr_t)wRouter.h) & 15u) != 0)) return false;
   const int Hd = ff.dim("gate_weight", 1);
@@ -7610,30 +7648,35 @@ inline bool canMoeSwigluHalfNative(const L& ff, int C) {
   const Wp sw1 = se("gate_projection/weight"), sw2 = se("value_projection/weight"), sw3 = se("output_projection/weight");
   if (!sw1.h || !sw2.h || !sw3.h) return false;
   if (!moe80::canDispatch80(C, Hd)) return false;
-#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2 || LF_OFOLD_RUNTIME_FP8
+  if (ofoldUseMoeI8W6()) {
 #if LF_OFOLD_MOE80_W6
-  if (!useW6OnDevice(LF_OFOLD_MOE80_W6)) return false;
-  const int grp = (Hd % 64 == 0) ? 64 : 32;
-  const int numGroups = (Hd + grp - 1) / grp;
-  const size_t cap = (size_t)192 << 20;
-  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
-  const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
-                      + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
-                      + 2 * (size_t)TOPK * (size_t)C
-                      + ((size_t)C + (size_t)TOPK * (size_t)Hd);
-  if (fixed >= cap || perRow > cap - fixed) return false;
-  if (!moe80::getPackedWeightI8(w1.h, (size_t)NE * (size_t)Hd, C) ||
-      !moe80::getPackedWeightI8(w2.h, (size_t)NE * (size_t)Hd, C) ||
-      !moe80::getPackedWeightI8(w3.h, (size_t)NE * (size_t)C, Hd) ||
-      !moe80::getPackedWeightI8(sw1.h, (size_t)Hd, C) ||
-      !moe80::getPackedWeightI8(sw2.h, (size_t)Hd, C) ||
-      !moe80::getPackedWeightI8(sw3.h, (size_t)C, Hd)) {
-    return false;
-  }
-  return true;
+    if (!useW6OnDevice(LF_OFOLD_MOE80_W6)) return false;
+    const int grp = (Hd % 64 == 0) ? 64 : 32;
+    const int numGroups = (Hd + grp - 1) / grp;
+    const size_t cap = (size_t)192 << 20;
+    const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + 4 * (size_t)numGroups + (size_t)Hd);
+    const size_t perRow = 4 * (2 * (size_t)TOPK + 1)
+                        + 4 * ((size_t)TOPK + 1 + (size_t)TOPK * (size_t)numGroups)
+                        + 2 * (size_t)TOPK * (size_t)C
+                        + ((size_t)C + (size_t)TOPK * (size_t)Hd);
+    if (fixed >= cap || perRow > cap - fixed) return false;
+    if (!moe80::getPackedWeightI8(w1.h, (size_t)NE * (size_t)Hd, C) ||
+        !moe80::getPackedWeightI8(w2.h, (size_t)NE * (size_t)Hd, C) ||
+        !moe80::getPackedWeightI8(w3.h, (size_t)NE * (size_t)C, Hd) ||
+        !moe80::getPackedWeightI8(sw1.h, (size_t)Hd, C) ||
+        !moe80::getPackedWeightI8(sw2.h, (size_t)Hd, C) ||
+        !moe80::getPackedWeightI8(sw3.h, (size_t)C, Hd)) {
+      return false;
+    }
+    return true;
 #else
-  return false;
+    return false;
 #endif
+  }
+#endif
+#if LF_OFOLD_MOE80_I8 || LF_OFOLD_MOE80_I8_V2
+  return false;
 #else
 #if LF_OFOLD_MOE80_W6
   const bool useS16 = useW6OnDevice(LF_OFOLD_MOE80_W6);
@@ -7661,7 +7704,7 @@ inline bool canMoeSwigluHalfNative(const L& ff, int C) {
 // Direct half* MoE entrypoint (zero float* intermediate when LF_OFOLD_HALF_MOE_BRIDGE=1; clean float fallback otherwise).
 inline void moeSwigluHalf(const L& ff, const half* xH, float* out, size_t P, int C, const int* groups, const float* valid) {
   if (!P) return;
-#if LF_OFOLD_MOE80_V3_ANY && LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_MOE80_V3_ANY && (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8)
   if ((((uintptr_t)xH) & 15u) == 0 && canMoeSwigluHalfNative(ff, C)) {
     const int Hd = ff.dim("gate_weight", 1);
     const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");

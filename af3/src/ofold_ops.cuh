@@ -35,6 +35,14 @@ namespace ofo {
 #ifndef LF_OFOLD_TRIMULT80_I8
 #define LF_OFOLD_TRIMULT80_I8 0
 #endif
+// Runtime --fp8 pruned INT8+RHad64 path on Ampere (sm_80/86/87); default-off (0).
+// When 0: zero extra templates, zero binary-size or behavior change across all cards and modes.
+// When 1: explicit --fp8 on supported Ampere activates MOE80_I8 W6 + LIN80_I8_V3 + PAIRFUSE80_I8
+// + RHAD64_I8 + HALF_MOE_BRIDGE + PAIRFUSE80_V3_ALLN (excluding TRIMULT80_I8 and HACC/SPARSE),
+// while default (no --fp8), --no-fp8, --f32, and unsupported devices stay on the exact 16-bit/f32 path.
+#ifndef LF_OFOLD_RUNTIME_FP8
+#define LF_OFOLD_RUNTIME_FP8 0
+#endif
 // a fold's own device allocations (its trunk, its denoiser's context), freed together when the fold ends - a resident
 // server's next job starts from nothing of this one's
 inline LF_TLS std::vector<void*> FOLD_OWNED;
@@ -363,6 +371,33 @@ struct ScopedDiffusion {
 #else
 inline bool EXACT = false;
 #endif
+#if LF_OFOLD_RUNTIME_FP8
+// Fixed per process in ofoldMain() before any fold or --serve job runs: true only when explicit
+// --fp8 (not --no-fp8, not --f32) is requested on a supported Ampere GPU with sm_80 kernels loaded.
+inline LF_TLS bool OFOLD_RT_FP8_ACTIVE = false;
+inline LF_TLS std::vector<std::function<void()>> OFOLD_I8_CLEAR_HOOKS;
+inline LF_TLS uint64_t OFOLD_I8_PACK_GEN = 0;
+
+inline bool useOfoldRuntimeI8() { return !EXACT && OFOLD_RT_FP8_ACTIVE; }
+inline void registerOfoldI8ClearHook(std::function<void()> fn) {
+  OFOLD_I8_CLEAR_HOOKS.push_back(std::move(fn));
+}
+inline void clearOfoldI8PackCaches() {
+  if (capturingNow()) return;
+  for (auto& fn : OFOLD_I8_CLEAR_HOOKS) fn();
+  ++OFOLD_I8_PACK_GEN;
+  trimPool();
+}
+[[noreturn]] inline void failOfoldI8PackUnavailable(const char* what, size_t bytes = 0) {
+  (void)cudaGetLastError();
+  clearOfoldI8PackCaches();
+  if (bytes > 0) scratchReportOOM(what, bytes);
+  lfFailJob(std::string("ofold --fp8: INT8 weight pack unavailable (") + what +
+            "); retry with a smaller input or without --fp8");
+}
+#else
+inline constexpr bool useOfoldRuntimeI8() { return false; }
+#endif
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
                  float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0);
 __global__ void addBiasK(float* y, const float* b, size_t rows, int C, int ld) {
@@ -445,7 +480,7 @@ inline void gemm(const TX* X, const Wp& w, float* Y, size_t rows, int in, int ou
   if (!rows || !out) return;
   const float one = 1.f;
   ldx = ldx ? ldx : in; ldy = ldy ? ldy : out; ldw = ldw ? ldw : in;
-#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8
   if (lin80::tryLinI8<TX, float>(X, w.h, Y, rows, in, out, bias, beta, ldx, ldy, ldw)) return;
 #endif
   if constexpr (std::is_same_v<TX, half>) {
@@ -541,12 +576,12 @@ inline void gemmTN(const float* A, const float* B, float* C, int m, int n, int k
   else CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, &one, B, CUDA_R_32F, ldb, A, CUDA_R_32F, lda, &zero_, C,
                        CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
-#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_FLASH80_V2 || LF_OFOLD_FLASH80_HACC || LF_OFOLD_FLASH80_V3 || LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_SPARSE
+#if LF_OFOLD_TRIMULT80 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8 || LF_OFOLD_FLASH80_V2 || LF_OFOLD_FLASH80_HACC || LF_OFOLD_FLASH80_V3 || LF_OFOLD_FLASH80_V4 || LF_OFOLD_FLASH80_SPARSE
 // FP16-in / FP16-out GEMM with FP32 Tensor Core accumulation: Y[rows, out] = X[rows, in] * W[out, in]^T
 inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in, int out,
                         int ldx = 0, int ldy = 0, int ldw = 0) {
   if (!rows || !out) return;
-#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8
   lin80::gemmHalfOutRaw(X, w.h, Y, rows, in, out, ldx, ldy, ldw);
   return;
 #else
@@ -561,7 +596,7 @@ inline void gemmHalfOut(const half* X, const Wp& w, half* Y, size_t rows, int in
 #endif
 }
 #endif
-#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8
 // Pre-quantized INT8 GEMM convenience wrappers taking Wp.
 inline bool gemmPreQuantI8(const int8_t* xI8, const float* xScale, const Wp& w, half* Y,
                            size_t rows, int in, int out, const float* bias = nullptr,

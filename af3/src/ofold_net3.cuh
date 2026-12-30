@@ -656,7 +656,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
     ap.mask = c.keyValid; ap.mP = c.NW; ap.mB = WK; ap.mQ = 0; ap.mK = 1;
     mhaFusedH(a, nqH, kwH, NS * c.NW, WQ, WK, C, C, H, ap, upd);
   };
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8
   {
     const L lp0{tr.p + "blocks/", 0};
     const Wp wOutAll = lp0("output_gate_projection/weight");
@@ -693,9 +693,10 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
         pairfuse80::gemmHalfOutRaw80(cLnH, wAdaT, adaAllTH, c.AP, C, nb * 2 * C);
         fr(cLnH);
       };
-#if LF_OFOLD_HALF_MOE_BRIDGE && LF_OFOLD_PAIRFUSE80_I8 && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_FLASH80_V2
+#if (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8) && (LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8) && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_FLASH80_V2
       {
-        bool useAtomI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
+        bool useAtomI8 = (ofo::ofoldUseHalfMoeBridge() &&
+                          pairfuse80::pairI8Enabled() &&
                           biasH != nullptr &&
                           pairfuse80_diff::canAtomI8Vec4(C, nb * C, nb * 2 * C, h, upd,
                                                          outGateAllH, condGateAllH, adaAllCH, adaAllKH, adaAllTH, nqH));
@@ -790,7 +791,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
         kwH = tmp<half>(KW * (size_t)C);
         if (pairfuse80_diff::canChainedDualVec4(C, nb * 2 * C, h, nqH, kbH, adaAllCH, adaAllKH)) {
           prepGates();
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
           bool useHalfMoe = ((((uintptr_t)nqH) & 15u) == 0);
           for (int b = 0; b < nb && useHalfMoe; ++b) {
             if (!ofo::canMoeSwigluHalfNative(L{tr.p + "blocks/", b}.sub("transition/feed_forward"), C)) useHalfMoe = false;
@@ -807,7 +808,7 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
             gatherRowsHalf(kwH, kbH, kGatherNS, KW, C);
             project(lp.sub("attention/projection"), b);
             const L tp = lp.sub("transition");
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
             if (useHalfMoe) {
               pairfuse80_diff::launchResMulSigLnAda<half, true>(
                   h, upd, outGateAllH + (size_t)b * (size_t)C, lp("output_gate_projection/bias"), nb * C,
@@ -1052,7 +1053,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
     half* nrmH = tmp<half>(R * (size_t)d.Ct);
     float* nrmF = nullptr;
     float* upd = tmpf(R * (size_t)d.Ct);
-#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
+#if LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8
     {
       const L bp0{"coordinate_denoiser/token_refiner/token_encoder/blocks/", 0};
       const Wp wOutAll = bp0("output_gate_projection/weight");
@@ -1103,9 +1104,10 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
         pairfuse80::gemmHalfOutRaw80(cLnH, wAdaT, adaAllTH, c.T, d.Cs, d.nTok * 2 * d.Ct);
         fr(cLnH);
 #endif
-#if LF_OFOLD_HALF_MOE_BRIDGE && LF_OFOLD_PAIRFUSE80_I8 && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3) && LF_OFOLD_FLASH80_V2
+#if (LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8) && (LF_OFOLD_PAIRFUSE80_I8 || LF_OFOLD_RUNTIME_FP8) && (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_FLASH80_V2
         {
-          bool useTokI8 = (ofo::useW6OnDevice(LF_OFOLD_HALF_MOE_BRIDGE) &&
+          bool useTokI8 = (ofo::ofoldUseHalfMoeBridge() &&
+                           pairfuse80::pairI8Enabled() &&
                            d.tokBiasStride != 0 && d.tokBiasH != nullptr &&
                            pairfuse80_diff::canTokI8Vec4(d.Ct, d.nTok * d.Ct, d.nTok * 2 * d.Ct, h, upd,
                                                          outGateAllH, condGateAllH, adaAllAH, adaAllTH, nrmH));
@@ -1193,7 +1195,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
           }
         }
 #endif
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
         bool useHalfMoe = ((((uintptr_t)nrmH) & 15u) == 0);
         for (int b = 0; b < d.nTok && useHalfMoe; ++b) {
           if (!ofo::canMoeSwigluHalfNative(L{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b}.sub("transition/feed_forward"), d.Ct)) {
@@ -1210,7 +1212,7 @@ inline void tokenEncoder(const Ctx& c, const DenoiseCtx& d, float* h, const floa
           const L bp{"coordinate_denoiser/token_refiner/token_encoder/blocks/", b};
           tokenAttention(bp.sub("attention/projection"), c, d, b, NS, nrmH, upd);
           const L tp = bp.sub("transition");
-#if LF_OFOLD_HALF_MOE_BRIDGE
+#if LF_OFOLD_HALF_MOE_BRIDGE || LF_OFOLD_RUNTIME_FP8
           if (useHalfMoe) {
             pairfuse80_diff::launchResMulSigLnAda<half, true>(
                 h, upd, outGateAllH + (size_t)b * (size_t)d.Ct, bp("output_gate_projection/bias"), d.nTok * d.Ct,

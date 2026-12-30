@@ -69,11 +69,13 @@ inline void primeAllReady() {
     (defined(LF_OFOLD_MOE80_V2) && LF_OFOLD_MOE80_V2) || \
     (defined(LF_OFOLD_MOE80_V3) && LF_OFOLD_MOE80_V3) || \
     (defined(LF_OFOLD_MOE80_I8) && LF_OFOLD_MOE80_I8) || \
-    (defined(LF_OFOLD_MOE_LP) && LF_OFOLD_MOE_LP)
+    (defined(LF_OFOLD_MOE_LP) && LF_OFOLD_MOE_LP) || \
+    (defined(LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_RUNTIME_FP8)
   (void)moe80::ready80();
 #endif
 #if (defined(LF_OFOLD_LIN80) && LF_OFOLD_LIN80) || \
-    (defined(LF_OFOLD_LIN80_I8) && LF_OFOLD_LIN80_I8)
+    (defined(LF_OFOLD_LIN80_I8) && LF_OFOLD_LIN80_I8) || \
+    (defined(LF_OFOLD_RUNTIME_FP8) && LF_OFOLD_RUNTIME_FP8)
   (void)lin80::ready80();
   (void)lin80::state().ensureLt();
 #endif
@@ -101,8 +103,9 @@ inline const void* weightIdentityPtr() {
 inline uint64_t weightIdentityTag() {
   const uintptr_t p = reinterpret_cast<uintptr_t>(weightIdentityPtr());
   const uint64_t nh = (uint64_t)HALF.size();
+  uint64_t tag = ((uint64_t)p) ^ (nh * 0x9e3779b97f4a7c15ull);
 #if LF_OFOLD_MOE_LP
-  uint64_t tag = ((uint64_t)p) ^ (nh * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)OFOLD_LP_MODE * 0xbf58476d1ce4e5b9ull);
+  tag ^= ((uint64_t)OFOLD_LP_MODE * 0xbf58476d1ce4e5b9ull);
   tag ^= ((uint64_t)(OFOLD_COMPACT ? 1 : 0) * 0x94d049bb133111ebull);
   tag ^= ((uint64_t)(OFOLD_CARVEOUT ? 1 : 0) * 0x2545f4914f6cdd1dull);
   tag ^= ((uint64_t)(OFOLD_W6_ATTN ? 1 : 0) * 0x517cc1b727220a95ull);
@@ -111,10 +114,12 @@ inline uint64_t weightIdentityTag() {
   const auto& reg = moe80::packedMoeRegistry();
   tag ^= reinterpret_cast<uintptr_t>(reg.slab) ^ (reg.generation * 0xd6e8feb86659fd93ull);
 #endif
-  return tag;
-#else
-  return ((uint64_t)p) ^ (nh * 0x9e3779b97f4a7c15ull);
 #endif
+#if LF_OFOLD_RUNTIME_FP8
+  tag ^= ((uint64_t)(useOfoldRuntimeI8() ? 1 : 0) * 0x3c6ef372fe94f82bull);
+  tag ^= (OFOLD_I8_PACK_GEN * 0xa0761d6478bd642full);
+#endif
+  return tag;
 }
 
 // Job-safe device allocation helper (zero lfExit(1)).
@@ -740,6 +745,9 @@ inline GraphV2State& state() {
     ARENA_RELEASE_HOOKS.push_back([] { state().destroyAllGraphs(); });
 #endif
     FORGET_HOOKS.push_back([] { state().destroyAllResources(); });
+#if LF_OFOLD_RUNTIME_FP8
+    registerOfoldI8ClearHook([] { state().destroyAllGraphs(); });
+#endif
   }
   return st;
 }

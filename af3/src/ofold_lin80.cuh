@@ -42,9 +42,11 @@
 #define LF_OFOLD_RHAD64_I8 0
 #endif
 
-#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8
+#if LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_RUNTIME_FP8
 
-#define OL80_HAS_I8 (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3)
+#define OL80_HAS_I8_V3 (LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_RUNTIME_FP8)
+#define OL80_HAS_I8 (LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || OL80_HAS_I8_V3)
+#define OL80_HAS_RHAD64 (LF_OFOLD_RHAD64_I8 || LF_OFOLD_RUNTIME_FP8)
 
 #include <cstdint>
 #include <cstring>
@@ -118,7 +120,7 @@ OL80_DEV uint2 quantHalf8Perm(uint4 v, float qSc) {
   q.y = q4s8Perm(f2.x, f2.y, f3.x, f3.y, qSc);
   return q;
 }
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
 static constexpr uint64_t kRHad64MaskLin = 0x8777788878887888ULL;
 OL80_DEV void rhad64_16x4(float& v0, float& v1, float& v2, float& v3, int sl16, unsigned mask16) {
   const uint32_t m4 = (uint32_t)((kRHad64MaskLin >> (sl16 * 4)) & 0xfu);
@@ -971,7 +973,7 @@ packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __rest
   }
 }
 
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
 // One-time RHad64-rotated per-output-channel weight packer (K % 64 == 0; 16 thr/row, 8 rows/CTA, Rule-1 NaN/Inf).
 __global__ void __launch_bounds__(128)
 packWeightI8RHad64K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int N, int K) {
@@ -1037,7 +1039,7 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
   }
   const TX* srcRow = x + (size_t)row * (size_t)ldx;
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
   if ((K & 63) == 0) {
     const int sub16 = lane >> 4;
     const int sl16 = lane & 15;
@@ -1170,7 +1172,7 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
   }
 }
 
-#if LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80_I8_V2 || OL80_HAS_I8_V3
 // 1-pass register-cached zero-SMEM half->int8 row quantizer for K in {256, 512, 768, 1024}:
 // - Reads each row ONCE via coalesced 128-bit uint4 loads (kept in 4..16 registers/lane).
 // - Computes exact IEEE-754 half abs-max on uint16 bits (zero H2F in pass 1, uMax16 >= 0x7c00u catches NaN/Inf).
@@ -1194,7 +1196,7 @@ quantRowI8HalfRegK(const half* __restrict__ x, int8_t* __restrict__ out8, float*
     return;
   }
   const uint4* s4 = reinterpret_cast<const uint4*>(x + (size_t)row * (size_t)ldx);
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
   const int sl8 = lane & 7;
   const unsigned mask8 = 0xffu << ((lane >> 3) * 8);
   float fv[R][8];
@@ -1272,14 +1274,14 @@ quantRowI8FloatRegK(const float* __restrict__ x, int8_t* __restrict__ out8, floa
   const float4* s4 = reinterpret_cast<const float4*>(x + (size_t)row * (size_t)ldx);
   float4 vals[R];
   uint32_t uMax = 0u;
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
   const int sl16 = lane & 15;
   const unsigned mask16 = (lane >= 16) ? 0xffff0000u : 0x0000ffffu;
 #endif
 #pragma unroll
   for (int r = 0; r < R; ++r) {
     vals[r] = s4[r * 32 + lane];
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
     rhad64_16x4(vals[r].x, vals[r].y, vals[r].z, vals[r].w, sl16, mask16);
 #endif
     uMax = max(uMax, __float_as_uint(vals[r].x) & 0x7fffffffu);
@@ -1323,7 +1325,7 @@ inline void launchQuantFloatReg(const float* x, int8_t* out8, float* outSc, int 
   }
 }
 
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
 // 1-pass half-warp (16 lanes x uint4 = 128 halves) zero-SMEM half->int8 row quantizer for K == 128.
 // 91% HBM SOL, 26 regs, 0 B SMEM, Rule-1 NaN/Inf propagation (uMax16 >= 0x7c00u -> qNaN).
 template <int HW_PER_CTA>
@@ -1342,7 +1344,7 @@ quantRowI8Half128K(const half* __restrict__ x, int8_t* __restrict__ out8, float*
   }
   const uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)row * (size_t)ldx)[hl];
   const unsigned hwMask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
   const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
   const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
   const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
@@ -1394,10 +1396,10 @@ inline void launchQuantHalf128(const half* x, int8_t* out8, float* outSc, int ro
 
 template <class TX>
 inline void launchQuantRowI8(const TX* x, int8_t* out8, float* outSc, int rows, int padRows, int K, int ldx) {
-#if LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80_I8_V2 || OL80_HAS_I8_V3
   if constexpr (std::is_same_v<TX, half>) {
     if ((ldx & 7) == 0 && (((uintptr_t)x & 15u) == 0) && (((uintptr_t)out8 & 7u) == 0)) {
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
       if (K == 128) { launchQuantHalf128(x, out8, outSc, rows, padRows, ldx); return; }
 #endif
       if (K == 256) { launchQuantHalfReg<256>(x, out8, outSc, rows, padRows, ldx); return; }
@@ -1407,7 +1409,7 @@ inline void launchQuantRowI8(const TX* x, int8_t* out8, float* outSc, int rows, 
     }
   } else if constexpr (std::is_same_v<TX, float>) {
     if ((ldx & 3) == 0 && (((uintptr_t)x & 15u) == 0) && (((uintptr_t)out8 & 3u) == 0)) {
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
       if (K == 128) { launchQuantFloatReg<128>(x, out8, outSc, rows, padRows, ldx); return; }
 #endif
       if (K == 256) { launchQuantFloatReg<256>(x, out8, outSc, rows, padRows, ldx); return; }
@@ -1425,7 +1427,7 @@ inline void launchQuantRowI8(const TX* x, int8_t* out8, float* outSc, int rows, 
   }
 }
 
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
 // Double-occupancy 8-warp (256-thr) sm_80+ INT8 IMMA GEMM V3 (mma.sync.m16n8k32):
 // - 8-warp 128x128 (WM=2, WN=4 -> 64x32 warp tile, MI=4, NJ=4): <= 128 regs, 48 KB SMEM -> 2 CTAs/SM = 16 warps/SM
 //   (2x W3B V2 warp occupancy for full latency hiding, 4 IMMAs/LDSM on B, half the wSc loads, 0 B spills!).
@@ -3376,12 +3378,21 @@ struct Lin80State {
   }
   void* allocHeld(size_t bytes) {
     ensureHook();
+    const size_t need = std::max<size_t>(bytes, 256u);
     void* p = nullptr;
-    cudaError_t err = cudaMallocFromPoolAsync(&p, std::max<size_t>(bytes, 256u), heldPool(), STREAM);
+    cudaError_t err = cudaMallocFromPoolAsync(&p, need, heldPool(), STREAM);
     if (err != cudaSuccess) {
       cudaGetLastError();
-      return nullptr;
+      if (!capturingNow()) {
+#if LF_OFOLD_GRAPH
+        tempArena().releaseIdle();
+#endif
+        trimPool();
+        err = cudaMallocFromPoolAsync(&p, need, heldPool(), STREAM);
+        if (err != cudaSuccess) cudaGetLastError();
+      }
     }
+    if (err != cudaSuccess || !p) return nullptr;
     heldAllocs.push_back(p);
     return p;
   }
@@ -3429,6 +3440,9 @@ inline void Lin80State::ensureHook() {
   if (hooked) return;
   hooked = true;
   FORGET_HOOKS.push_back([] { state().clearAll(); });
+#if LF_OFOLD_RUNTIME_FP8
+  registerOfoldI8ClearHook([] { state().clearAll(); });
+#endif
 }
 
 // Rule 5 (loaded-code portability): probe cudaFuncGetAttributes ptxVersion >= 80 outside capture.
@@ -3455,7 +3469,7 @@ inline bool ready80(int* smsOut = nullptr, int* ccOut = nullptr) {
   }
 #if OL80_HAS_I8
   cudaFuncAttributes attrI8{};
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
   if (cudaFuncGetAttributes(&attrI8, ofoldI8Gemm80V3K<128, 128, 2, 4, 3, half, false, false, 2>) != cudaSuccess || attrI8.ptxVersion < 80) {
     cudaGetLastError();
     st.devReady[dev] = -1;
@@ -3537,6 +3551,35 @@ inline const half* getConcat4Half(const half* w0, int o0, const half* w1, int o1
   }
   st.concatCache.emplace(key, dst);
   return dst;
+}
+
+inline const half* requireConcat2HalfForI8(const half* w0, int o0, const half* w1, int o1, int in) {
+  const half* p = getConcat2Half(w0, o0, w1, o1, in);
+  if (p) return p;
+#if LF_OFOLD_RUNTIME_FP8
+  if (useOfoldRuntimeI8()) {
+#if LF_OFOLD_GRAPH
+    if (capturingNow()) throw ArenaCaptureMiss{};
+#endif
+    failOfoldI8PackUnavailable("lin80 concat2 weight cache", (size_t)(o0 + o1) * (size_t)in * sizeof(half));
+  }
+#endif
+  return nullptr;
+}
+
+inline const half* requireConcat4HalfForI8(const half* w0, int o0, const half* w1, int o1,
+                                           const half* w2, int o2, const half* w3, int o3, int in) {
+  const half* p = getConcat4Half(w0, o0, w1, o1, w2, o2, w3, o3, in);
+  if (p) return p;
+#if LF_OFOLD_RUNTIME_FP8
+  if (useOfoldRuntimeI8()) {
+#if LF_OFOLD_GRAPH
+    if (capturingNow()) throw ArenaCaptureMiss{};
+#endif
+    failOfoldI8PackUnavailable("lin80 concat4 weight cache", (size_t)(o0 + o1 + o2 + o3) * (size_t)in * sizeof(half));
+  }
+#endif
+  return nullptr;
 }
 
 inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int nb, int outPerBlk, int in) {
@@ -3673,11 +3716,22 @@ inline void gemmTN16(const half* A, const half* B, float* C, int m, int n, int k
 // ---------------------------------------------------------------- 7. Native INT8 IMMA Dispatch (-DLF_OFOLD_LIN80_I8=1 / -DLF_OFOLD_LIN80_I8_V2=1)
 #if OL80_HAS_I8
 
+inline bool linI8Enabled() {
+#if LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+  return true;
+#elif LF_OFOLD_RUNTIME_FP8
+  return useOfoldRuntimeI8();
+#else
+  return false;
+#endif
+}
+
 inline bool i8Eligible(size_t rows, int in, int out) {
+  if (!linI8Enabled()) return false;
 #if LF_OFOLD_MOE_LP
   if (OFOLD_TRUNK_ONLY_I8 && OFOLD_IN_DIFFUSION > 0) return false;
 #endif
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
   if (rows < 128 || rows > (size_t)INT_MAX || (in % 16 != 0) || (out % 16 != 0)) return false;
   return (in >= 256 && out >= 256) || (in == 128 && out >= 512);
 #else
@@ -3691,16 +3745,26 @@ inline const Lin80State::WeightI8* getWeightI8(const half* wH, int N, int K) {
   const Lin80State::WI8Key key{wH, N, K};
   auto it = st.wi8Cache.find(key);
   if (it != st.wi8Cache.end()) return it->second.ok ? &it->second : nullptr;
-  if (capturingNow()) return nullptr;
+  if (capturingNow()) {
+#if LF_OFOLD_RUNTIME_FP8 && LF_OFOLD_GRAPH
+    if (useOfoldRuntimeI8()) throw ArenaCaptureMiss{};
+#endif
+    return nullptr;
+  }
   const size_t qBytes = (((size_t)N * (size_t)K) + 255u) & ~size_t(255u);
   const size_t scBytes = (size_t)N * sizeof(float);
   void* slab = st.allocHeld(qBytes + scBytes);
-  if (!slab) return nullptr;
+  if (!slab) {
+#if LF_OFOLD_RUNTIME_FP8
+    if (useOfoldRuntimeI8()) failOfoldI8PackUnavailable("lin80 INT8 weight cache", qBytes + scBytes);
+#endif
+    return nullptr;
+  }
   Lin80State::WeightI8 wi{};
   wi.q = static_cast<int8_t*>(slab);
   wi.sc = reinterpret_cast<float*>(static_cast<uint8_t*>(slab) + qBytes);
   wi.ok = true;
-#if LF_OFOLD_RHAD64_I8
+#if OL80_HAS_RHAD64
   if ((K & 63) == 0) {
     packWeightI8RHad64K<<<(N + 7) / 8, 128, 0, STREAM>>>(wH, wi.q, wi.sc, N, K);
   } else
@@ -3791,7 +3855,7 @@ inline void launchFusedI8Gemm80V2Impl(const int8_t* x8, const float* xSc, const 
 }
 #endif
 
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
 template <class TOUT, bool HAS_BETA, bool FAST_I2F>
 inline void launchFusedI8Gemm80V3Impl(const int8_t* x8, const float* xSc, const Lin80State::WeightI8* wi,
                                       TOUT* Y, const float* bias, int M, int K, int N, int ldy, float beta, int sms) {
@@ -3822,7 +3886,7 @@ inline void launchFusedI8Gemm80V3Impl(const int8_t* x8, const float* xSc, const 
 template <class TOUT>
 inline void launchFusedI8Gemm80(const int8_t* x8, const float* xSc, const Lin80State::WeightI8* wi,
                                 TOUT* Y, const float* bias, int M, int K, int N, int ldy, float beta, int sms) {
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
   if (beta == 0.f) {
     if (K <= 256) launchFusedI8Gemm80V3Impl<TOUT, false, true>(x8, xSc, wi, Y, bias, M, K, N, ldy, 0.f, sms);
     else launchFusedI8Gemm80V3Impl<TOUT, false, false>(x8, xSc, wi, Y, bias, M, K, N, ldy, 0.f, sms);
@@ -3941,13 +4005,13 @@ inline bool tryLinI8(const TX* X, const half* wH, TOUT* Y, size_t rows, int in, 
 
   int sms = 56, cc = 0;
   const bool has80 = ready80(&sms, &cc);
-#if LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3
+#if LF_OFOLD_LIN80_I8_V2 || OL80_HAS_I8_V3
   // Roofline guard on full-rate datacenter Ampere/Hopper (cc==80 || cc>=90):
   // For half inputs with large M > 8192 and N < 768, standalone quantRowI8 HBM traffic alone costs ~280/N (>54%)
   // of full-rate FP16 s16816 time, EXCEPT for K == 128 && N >= 512 (under LIN80_I8_V3) where F16V2 is ~23% SOL
   // while half-warp quantRowI8Half128K + 8-warp I8 V3 (fi64Fast) wins 1.55x A100 / 1.92x A30!
   if constexpr (std::is_same_v<TX, half>) {
-#if LF_OFOLD_LIN80_I8_V3
+#if OL80_HAS_I8_V3
     if (has80 && (cc == 80 || (cc >= 90 && cc != 120)) && rows > 8192 && out < 768 && !(in == 128 && out >= 512)) return false;
 #else
     if (has80 && (cc == 80 || cc >= 90) && rows > 8192 && out < 768) return false;
@@ -4151,6 +4215,8 @@ inline void gemmFloatOutRaw(const TX* X, const half* wH, float* Y, size_t rows, 
 }  // namespace lin80
 }  // namespace ofo
 
+#undef OL80_HAS_I8_V3
 #undef OL80_HAS_I8
+#undef OL80_HAS_RHAD64
 
-#endif  // LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8
+#endif  // LF_OFOLD_LIN80 || LF_OFOLD_LIN80_I8 || LF_OFOLD_LIN80_I8_V2 || LF_OFOLD_LIN80_I8_V3 || LF_OFOLD_TRIMULT80_I8 || LF_OFOLD_RUNTIME_FP8
