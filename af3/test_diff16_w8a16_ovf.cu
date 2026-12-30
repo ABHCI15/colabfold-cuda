@@ -269,7 +269,7 @@ static void runTest1NormalParity(unsigned* dOvf) {
 
 static void runTest2And3Boundaries(unsigned* dOvf) {
   // Witness 2: Exact FP16 max finite boundary (64 * 1023.5 = 65504.0, 0x7bff) -> pvOvf=0
-  // Witness 3: CODEX rounded-INT8 +Inf (true FP16 656 * 99.625 = 65354.0 finite, INT8 q=127 gives
+  // Witness 3: CODEX rounded-INT8 +Inf (656 * 99.625 = 65354 rounds to 65344 in FP16, INT8 q=127 gives
   //            656 * 100.0 = 65600.0 -> +Inf 0x7c00) & -Inf (0xfc00) -> pvOvf=1 + non-finite propagated
   // Witness 4: Null ovf == nullptr on overflowing input -> 0 CUDA errors, -Inf propagated
   const int rows = 512, K = 64, N = 128;
@@ -301,8 +301,8 @@ static void runTest2And3Boundaries(unsigned* dOvf) {
 
   // Witness 3a (+Inf) & 3b (-Inf) & 4 (ovf == nullptr):
   // Choose column 0 of W with max = 100.0 at k=0 and 99.625 at k=1..63 (100/127 = 0.7874, 99.625 * 1.27 = 126.52 -> q=127).
-  // Wait: with X[0, 0] = 0 and X[0, 1..32] = 20.5 (sum = 656.0):
-  //   true FP16 sum = 656.0 * 99.625 = 65354.0 (FINITE in FP16!)
+  // With X[0, 0] = 0 and X[0, 1..32] = 20.5 (sum = 656.0):
+  //   FP32 sum = 656.0 * 99.625 = 65354.0, stored as 65344.0 (FP16 0x7bfa)
   //   W8A16 quantized sum = 656.0 * (127 * 100.0 / 127) = 65600.0 (> 65504 -> +Inf 0x7c00!)
   {
     std::vector<half> hX((size_t)rows * K, __float2half(0.f));
@@ -676,14 +676,14 @@ static void runTest9RetryGates() {
           "Test9c WideRetry: runLinearGatedAddAdaLn W8 must refuse");
     CHECK(!fl90::PV_HACC_USED, "Test9c WideRetry: PV_HACC_USED must remain false");
 
-    // Clean 16-bit retry on the exact same input produces finite 65354.0 (not +Inf!) and pvOvf=0
+    // All 32 products are exact in FP32. The neighbouring halves are 65344 and 65376, so 65354 rounds down.
     const bool ranF16 = diff16::runQkv(dX.ptr, dWqkv.ptr, dQkvOut.ptr, rows, C, Nqkv, false);
     CK(cudaStreamSynchronize(STREAM));
     std::vector<half> hOut;
     dQkvOut.download(hOut);
     const unsigned ovfRetry = readOvf(fl90::pvOvfDev());
     const float valRetry = __half2float(hOut[0]);
-    CHECK(ranF16 && std::isfinite(valRetry) && fabsf(valRetry - 65354.f) <= 64.f && ovfRetry == 0u && !fl90::PV_HACC_USED,
+    CHECK(ranF16 && hBits(hOut[0]) == 0x7bfau && ovfRetry == 0u && !fl90::PV_HACC_USED,
           "Test9c WideRetry 16-bit fallback: ranF16=%d val=%.1f ovf=%u used=%d",
           (int)ranF16, valRetry, ovfRetry, (int)fl90::PV_HACC_USED);
     fl90::PV_HACC_OFF = false;
@@ -701,7 +701,7 @@ static void runTest9RetryGates() {
   }
 
   diff16::CACHE.evict();
-  printf("[PASS] Test 9: WideRetry (PV_HACC_OFF / PV_HACC_HOLD / cold-capture / 16-bit retry -> 65354.0 finite, pvOvf=0)\n");
+  printf("[PASS] Test 9: WideRetry (PV_HACC_OFF / PV_HACC_HOLD / cold-capture / 16-bit retry -> 65344.0 (0x7bfa), pvOvf=0)\n");
 }
 
 }  // namespace
