@@ -14,7 +14,7 @@
 #define LF_O16_COL_BYTES LF_Q8O8_16_FULL
 #endif
 #ifndef LF_GT3F16_BIAS
-#define LF_GT3F16_BIAS 0   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
+#define LF_GT3F16_BIAS 1   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
 #endif
 #include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
