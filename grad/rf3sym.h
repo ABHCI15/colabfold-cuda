@@ -1701,7 +1701,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
   std::vector<ThreadScratch> threadScratch((size_t)std::max(1, team.T));
 
   const size_t gmCap = std::max(nSlots, gm.size());
-  std::vector<uint32_t> inStamp(nSlots, 0), batchSlotStamp(nSlots, 0);
+  std::vector<uint32_t> inStamp(nSlots, 0), batchSlotStamp(gmCap, 0);
   std::vector<uint32_t> localSrcSeen(gmCap, 0), dirtyAllStamp(A, 0);
   std::vector<int> localSrcIdx(gmCap, -1), dirtyListIdx(A, -1);
   uint32_t stamp = 0, bStamp = 0, localSrcStamp = 0, dStamp = 0;
@@ -1835,7 +1835,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
           bool overlaps = false;
           for (const auto& row : g) {
             for (int sl : row) {
-              if (sl >= 0 && (size_t)sl < nSlots && batchSlotStamp[(size_t)sl] == bStamp) {
+              if (sl >= 0 && (size_t)sl < gmCap && batchSlotStamp[(size_t)sl] == bStamp) {
                 overlaps = true;
                 break;
               }
@@ -1846,7 +1846,7 @@ inline void residues(const std::vector<std::vector<std::vector<int>>>& gs, const
         }
         for (const auto& row : g) {
           for (int sl : row) {
-            if (sl >= 0 && (size_t)sl < nSlots) batchSlotStamp[(size_t)sl] = bStamp;
+            if (sl >= 0 && (size_t)sl < gmCap) batchSlotStamp[(size_t)sl] = bStamp;
           }
         }
       }
