@@ -2295,6 +2295,10 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
   }
 }
 
+#ifndef LF_QKV_PACK_MOMENTS
+#define LF_QKV_PACK_MOMENTS 0
+#endif
+
 // Token-grid form of gatedAddAdaLnSamplesK (OPUS 691a3e5; AF3_GAA_TOK=0/1/2/3, AF3_GAA_CARVE=0/1):
 // One 96-thread CTA per token handles all 5 samples, halving register footprint so downstream GEMM fits beside it under PDL.
 template <bool RAW, bool E8, bool ACT16 = false, bool DUAL_Q8 = false, bool A2 = false, bool HAD = (LF_QKV_HAD256 == 1)>
@@ -2380,6 +2384,12 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
   }
   if constexpr (A2 && !RAW) {
     uint2 vuH2[NS][2];
+#if LF_QKV_PACK_MOMENTS && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    constexpr bool packMoments = ACT16 && (DUAL_Q8 && !E8 && HAD);
+#else
+    constexpr bool packMoments = false;
+#endif
+    const bool odd = lane & 1;
     float s[NS], ss[NS];
 #pragma unroll
     for (int sm = 0; sm < NS; ++sm) {
@@ -2394,14 +2404,42 @@ gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int 
         const __half2 p0 = __floats2half2_rn(cur.x, cur.y), p1 = __floats2half2_rn(cur.z, cur.w);
         vuH2[sm][h] = make_uint2(*reinterpret_cast<const uint32_t*>(&p0), *reinterpret_cast<const uint32_t*>(&p1));
         float hs = cur.x + cur.y + cur.z + cur.w, hq = cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
-        s[sm] += hs + __shfl_xor_sync(~0u, hs, 1); ss[sm] += hq + __shfl_xor_sync(~0u, hq, 1);
+        if constexpr (packMoments) {
+          // Even lanes own the sum, odd lanes the sum of squares.
+          const float peer = __shfl_xor_sync(~0u, odd ? hs : hq, 1);
+          s[sm] += (odd ? hq : hs) + peer;
+        } else {
+          s[sm] += hs + __shfl_xor_sync(~0u, hs, 1); ss[sm] += hq + __shfl_xor_sync(~0u, hq, 1);
+        }
       }
     }
     __shared__ float2 redA2[3][NS];
+    if constexpr (packMoments) {
+      // Preserve the XOR 16/8/4/2 reduction order. Lane bits 4, 3 and 2
+      // select the sample, leaving lanes 4*i and 4*i+1 to store sample i.
+      static_assert(NS == 5);
+      const bool side16 = lane & 16;
+      const float r16_0 = (side16 ? s[4] : s[0]) + __shfl_xor_sync(~0u, side16 ? s[0] : s[4], 16);
+      const float r16_1 = s[1] + __shfl_xor_sync(~0u, s[1], 16);
+      const float r16_2 = s[2] + __shfl_xor_sync(~0u, s[2], 16);
+      const float r16_3 = s[3] + __shfl_xor_sync(~0u, s[3], 16);
+      const bool side8 = lane & 8;
+      const float r8_0 = (side8 ? r16_2 : r16_0) + __shfl_xor_sync(~0u, side8 ? r16_0 : r16_2, 8);
+      const float r8_1 = (side8 ? r16_3 : r16_1) + __shfl_xor_sync(~0u, side8 ? r16_1 : r16_3, 8);
+      const bool side4 = lane & 4;
+      const float r4_0 = (side4 ? r8_1 : r8_0) + __shfl_xor_sync(~0u, side4 ? r8_0 : r8_1, 4);
+      const float r2_0 = r4_0 + __shfl_xor_sync(~0u, r4_0, 2);
+      const int slot = (lane >> 2);
+      if ((lane & 2) == 0 && slot < NS) {
+        float2& dst = redA2[warp][slot];
+        (odd ? dst.y : dst.x) = r2_0;
+      }
+    } else {
 #pragma unroll
-    for (int sm = 0; sm < NS; ++sm) {
-      for (int o = 16; o > 1; o >>= 1) { s[sm] += __shfl_xor_sync(~0u, s[sm], o); ss[sm] += __shfl_xor_sync(~0u, ss[sm], o); }
-      if (!lane) { redA2[warp][sm] = make_float2(s[sm], ss[sm]); }
+      for (int sm = 0; sm < NS; ++sm) {
+        for (int o = 16; o > 1; o >>= 1) { s[sm] += __shfl_xor_sync(~0u, s[sm], o); ss[sm] += __shfl_xor_sync(~0u, ss[sm], o); }
+        if (!lane) { redA2[warp][sm] = make_float2(s[sm], ss[sm]); }
+      }
     }
     __syncthreads();
     if constexpr (DUAL_Q8 && !E8) {
