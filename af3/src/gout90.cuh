@@ -17,7 +17,7 @@
 #define LF_GT3F16_BIAS 1   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
 #endif
 #ifndef LF_GT3_RELU_HACC
-#define LF_GT3_RELU_HACC 0 // opt-in HACC f16 WGMMA + W1/W2 overlap in goutTrans3ReluF16HaccK (--approx, cf-af2)
+#define LF_GT3_RELU_HACC 0 // opt-in HACC f16 WGMMA + W1/W2 overlap in goutTrans3ReluF16HaccK (--approx=2, cf-af2)
 #endif
 #include "flash90_vscale.cuh"
 #include "seer_meta.cuh"  // seer::emitQ8/emitK8 for goutggin90.cuh (included inside namespace gout90)
@@ -7160,6 +7160,10 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       : (rowCount * tilesRow);
 #if defined(LF_GOUT3_RELU_F16) && LF_GOUT3_RELU_F16 && !defined(LF_AF3_MAIN_TU)
   const bool relu3F16 = GT_ALU && !e8 && !e8Relu && ft.relu && biased && nTilesEst > 2 * sms;
+#if LF_GT3_RELU_HACC
+  // Kind 3 previously used FP32 sums unconditionally, independent of the other paths' p.hacc.
+  const bool relu3Hacc = approxAllowed(2) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
 #else
   constexpr bool relu3F16 = false;
 #endif
@@ -7465,7 +7469,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
 #if LF_GT3_RELU_HACC
-      p.hacc = p.hacc || (lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+      p.hacc = relu3Hacc;
 #endif
       tu_launchGoutTrans(true, true, false, false, false, 3, nullptr, &p, sms, STREAM, usePdl(), false);
 #endif
@@ -7542,7 +7546,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
 #if LF_GT3_RELU_HACC
-      if (p.hacc || (lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) {
+      if (relu3Hacc) {
         static LF_TLS bool attr3RFEH = false;
         if (!attr3RFEH) { smemAttrNamed(goutTrans3ReluF16HaccK<ParamsTE>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluF16HaccK<edge>"); attr3RFEH = true; }
         trunkPdlLaunch<5>(goutTrans3ReluF16HaccK<ParamsTE>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
@@ -7713,7 +7717,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
       p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p.narrow = gt3Narrow(p.tiles, sms);
 #if LF_GT3_RELU_HACC
-      p.hacc = p.hacc || (lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
+      p.hacc = relu3Hacc;
 #endif
       tu_launchGoutTrans(false, true, false, false, false, 3, &p, nullptr, sms, STREAM, usePdl(), false);
 #endif
@@ -7785,7 +7789,7 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
     p.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
     p.narrow = gt3Narrow(p.tiles, sms);
 #if LF_GT3_RELU_HACC
-    if (p.hacc || (lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD)) {
+    if (relu3Hacc) {
       static LF_TLS bool attr3RFH = false;
       if (!attr3RFH) { smemAttrNamed(goutTrans3ReluF16HaccK<ParamsT>, (size_t)LayT3::SMEM, "gout90::goutTrans3ReluF16HaccK"); attr3RFH = true; }
       trunkPdlLaunch<5>(goutTrans3ReluF16HaccK<ParamsT>, dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, p);
