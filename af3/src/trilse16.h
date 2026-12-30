@@ -1,0 +1,158 @@
+// trilse16.h - Bitter-Lesson-evolved Zero-Sort 4-Warp LSE Key-Box Exact-Key Triangle Attention
+// for Volta sm_70 (Decoupled Bitmask Volta m8n8k4 RR=2, BG=0 pure-exact keys).
+//
+// Formal spec: af3/src/bean/trilse16.bean
+//
+// Default OFF (LF_TRILSE16=0 -> 0-byte diff). Opt-in only with --approx=2 --spatt.
+// The selector stays off on overflow retries
+// (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD), with clean non-fatal fallback to stock
+// flashGrid<half> on OOM, unaligned pointers, unsupported arch/shape, or non-finite inputs
+// (row-isolated dense fallback).
+// Separate translation unit (trilse16_tu.cu); zero getenv(), zero raw exit(), zero dynamic libcuda.
+//
+// Compile-time switches (pass via build.sh --define=NAME=VALUE):
+//   LF_TRILSE16             : 1 enables under --approx on sm_70, 0 compiled out (default 0)
+//   LF_TRILSE16_MIN_N       : minimum sequence length N to activate (default 769)
+//   LF_TRILSE16_SKIP_BLOCKS : leading blocks per stack kept dense (default 2)
+//   LF_TRILSE16_DELTA_MILLI : LSE log2 margin delta x1000 (default 8600 -> 8.6; 7500=turbo, 9000=hq)
+//   LF_TRILSE16_TAU_MILLI   : LSE temperature tau x1000 (default 1400 -> 1.4)
+//   LF_TRILSE16_ALPHA_MILLI : key-box half-width weight alpha x1000 (default 350 -> 0.35)
+//   LF_TRILSE16_ALL_MODELS  : 1 also permits non-allowlisted D=32 models (default 0)
+#pragma once
+
+#ifndef LF_TRILSE16
+#define LF_TRILSE16 0
+#endif
+#ifndef LF_TRILSE16_MIN_N
+#define LF_TRILSE16_MIN_N 769
+#endif
+#ifndef LF_TRILSE16_SKIP_BLOCKS
+#define LF_TRILSE16_SKIP_BLOCKS 2
+#endif
+#ifndef LF_TRILSE16_DELTA_MILLI
+#define LF_TRILSE16_DELTA_MILLI 8600
+#endif
+#ifndef LF_TRILSE16_TAU_MILLI
+#define LF_TRILSE16_TAU_MILLI 1400
+#endif
+#ifndef LF_TRILSE16_ALPHA_MILLI
+#define LF_TRILSE16_ALPHA_MILLI 350
+#endif
+#ifndef LF_TRILSE16_ALL_MODELS
+#define LF_TRILSE16_ALL_MODELS 0
+#endif
+
+#if LF_TRILSE16
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace trilse16 {
+
+static constexpr int D_HEAD = 32;
+static constexpr int QB = 64;
+static constexpr int QW = 32;
+static constexpr int BK = 16;
+static constexpr int RR = 2;
+static constexpr int MASK_WORDS = 4;          // 256 bits x BK=16 -> supports up to N = 4096
+static constexpr int MAX_NK16 = MASK_WORDS * 64;
+static constexpr int MAX_N = MAX_NK16 * BK;   // 4096
+
+inline constexpr size_t align16(size_t bytes) { return (bytes + 15u) & ~size_t(15u); }
+
+// True iff pre names one of the first LF_TRILSE16_SKIP_BLOCKS blocks of its stack
+// ("trunk.pairformerBlocks.<k>.", "trunk.msaBlocks.<k>.", ".blocks.<k>.").
+inline bool isEarlyBlock(const char* pre) {
+  if constexpr (LF_TRILSE16_SKIP_BLOCKS <= 0) {
+    return false;
+  }
+  if (!pre) return false;
+  const char* p = std::strstr(pre, "locks.");
+  if (!p) return false;
+  p += 6;
+  if (*p < '0' || *p > '9') return false;
+  int idx = 0;
+  while (*p >= '0' && *p <= '9') {
+    idx = idx * 10 + (*p - '0');
+    ++p;
+  }
+  return *p == '.' && idx < LF_TRILSE16_SKIP_BLOCKS;
+}
+
+// Per-fold model/device gate and small-chain tile floor (256-bit mask of BK=16 tiles).
+// Thread-local for multi-thread/multi-GPU safety; set outside CUDA graph capture in af3.cu.
+inline thread_local bool ON = false;
+inline thread_local uint64_t CHAIN_FLOOR[MASK_WORDS] = {0ull, 0ull, 0ull, 0ull};
+
+inline void clearChainFloor() {
+  for (int i = 0; i < MASK_WORDS; ++i) CHAIN_FLOOR[i] = 0ull;
+}
+
+// Per-device TLS check: confirms cc == 70, native sm_70 cubin (including multi-arch fatbins)
+// with real static SMEM allocated (rejecting lower-PTX empty stubs). Capture-safe.
+bool ready();
+
+inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
+  if (!ON || cc != 70 || heads <= 0 || heads > 16 || d != D_HEAD || rows == 0) return false;
+  if (n < LF_TRILSE16_MIN_N || n > MAX_N) return false;
+  if (isEarlyBlock(pre)) return false;
+  return true;
+}
+
+struct WorkLayout {
+  size_t offBLse;
+  size_t offQMean;
+  size_t offKMid;
+  size_t offKHalf;
+  size_t offRowBad;
+  size_t offMask;
+  size_t totalBytes;
+};
+
+inline WorkLayout layout(int n, int heads, size_t rows) {
+  const size_t nk16 = (size_t)(n + BK - 1) / BK;
+  const size_t nq64 = (size_t)(n + QB - 1) / QB;
+  const size_t rp   = (rows + 1u) / 2u;
+  const size_t qkBytes = rows * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half);
+  WorkLayout w{};
+  size_t cur = 0;
+  w.offBLse   = cur; cur = align16(cur + (size_t)heads * nk16 * nk16 * sizeof(float));
+  w.offQMean  = cur; cur = align16(cur + qkBytes);
+  w.offKMid   = cur; cur = align16(cur + qkBytes);
+  w.offKHalf  = cur; cur = align16(cur + qkBytes);
+  w.offRowBad = cur; cur = align16(cur + rows * sizeof(unsigned));
+  w.offMask   = cur; cur = align16(cur + rp * (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t));
+  w.totalBytes = cur;
+  return w;
+}
+
+inline size_t workspaceBytes(int n, int heads, size_t rows) {
+  return layout(n, heads, rows).totalBytes;
+}
+
+inline size_t fixedBytes(int n, int heads) {
+  const size_t nk16 = (size_t)(n + BK - 1) / BK;
+  return align16((size_t)heads * nk16 * nk16 * sizeof(float));
+}
+
+inline size_t bytesPerRow(int n, int heads) {
+  const size_t nk16 = (size_t)(n + BK - 1) / BK;
+  const size_t nq64 = (size_t)(n + QB - 1) / QB;
+  return 3u * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) +
+         (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t) + 64u;
+}
+
+// Launch 4-stage TriLSE16 exact-key sparse attention on contiguous [rows, n, 4*heads*32] qkvg
+// and [heads, n, stride] log2-scaled bias -> [rows, n, heads*32] out.
+// Returns false without launching on null/unaligned buffers or unsupported args (caller falls back).
+bool launch(const half* qkvg, const half* bias, int stride, half* out,
+            int n, int heads, size_t r0, size_t rows, float scale,
+            const float* qBias, const uint64_t* chainFloor4,
+            void* work, cudaStream_t stream);
+
+}  // namespace trilse16
+
+#endif  // LF_TRILSE16
