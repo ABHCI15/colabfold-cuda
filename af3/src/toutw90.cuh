@@ -22,7 +22,7 @@
 #define LF_TOUTW90_B128_512 1
 #endif
 #ifndef LF_TOUTW90_TIN8
-#define LF_TOUTW90_TIN8 0   // (Hopper FP8 C=320/448 Mol-1: fuse outgoing toutW90Fp8K into incoming tinw90Fp8K256PP, eliminating the pair HBM read)
+#define LF_TOUTW90_TIN8 1   // (Hopper FP8 C=320/448 Mol-1: fuse outgoing toutW90Fp8K into incoming tinw90Fp8K256PP, eliminating the pair HBM read)
 #endif
 #ifndef LF_TOUTW90_TIN8_MIN
 #define LF_TOUTW90_TIN8_MIN 512
@@ -34,7 +34,7 @@
 #define LF_TOUTW90_3CTA_MAX_TILES 1600
 #endif
 #ifndef LF_TOUTW90_GIN8
-#define LF_TOUTW90_GIN8 0   // (Hopper FP8 C=320 Mol-1: fuse incoming toutW90Fp8K into row-attention ginw90ManyK<320,3>, eliminating the pair HBM re-read)
+#define LF_TOUTW90_GIN8 1   // (Hopper FP8 C=320 Mol-1: fuse incoming toutW90Fp8K into row-attention ginw90ManyK<320,3>, eliminating the pair HBM re-read)
 #endif
 #ifndef LF_TOUTW90_GIN8_MIN
 #define LF_TOUTW90_GIN8_MIN 321

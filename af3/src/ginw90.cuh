@@ -30,7 +30,7 @@
 #define LF_GINW90_COL_WRES 1
 #endif
 #ifndef LF_TOUTW90_GIN8
-#define LF_TOUTW90_GIN8 0
+#define LF_TOUTW90_GIN8 1
 #endif
 #include "vsmooth_wide.h"
 #include "tu_common.cuh"
