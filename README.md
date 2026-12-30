@@ -173,6 +173,11 @@ On `faster`, the same flags name the same mode on every card with FP8.
 | 16-bit | `--no-fp8` |
 | 8-bit with approximations | `--approx=2` |
 | 16-bit with approximations | `--no-fp8 --approx=2` |
+| either, sparse attention allowed as well | add `--spatt` |
+
+`--spatt` lets `cf-af3` leave out the attention keys that weigh least, in long inputs, for the models and cards where that passed
+its accuracy test. It is a permission: it changes neither the precision nor the level, and does nothing without `--approx` or
+`--approx=2`. Without it attention is dense. (Before batch 49 `--approx=2`, and on an A100 `--approx`, allowed it by themselves.)
 
 `--fp8` is still accepted, and on an A100 it is what asks for 8-bit. What differs between commands is the weights and that
 FP8 default:

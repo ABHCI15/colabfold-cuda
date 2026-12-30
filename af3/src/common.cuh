@@ -184,6 +184,7 @@ struct ProcessSettings {
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
   int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
+  bool spatt = false;            // --spatt: the approximations may include sparse pair attention (sparseAllowed())
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -213,6 +214,9 @@ inline int approxFlagLevel(const char* f) {
   return f[9] - '0';
 }
 inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
+// --spatt: a permission, not a level. Under --approx or --approx=2 a fold may then take sparse pair attention where its model, card and
+// length have it; without it every head reads every key. It raises neither the level nor the precision, and alone does nothing.
+// (WARP's flag, one meaning on every card. Up to batch 48 --approx itself was that permission.)
 inline bool fp8Tensor();
 inline bool fp8Asked90();
 inline int ccOf();
@@ -257,6 +261,10 @@ inline int jobPrecisionFlag(const std::string& f, bool f32) {
     }
     return 1;
   }
+  if (f == "--spatt") {
+    if (!processSettingsHeld().spatt) { fprintf(stderr, "--spatt: this server folds with dense attention - start one with --spatt for this fold\n"); return -1; }
+    return 1;
+  }
   if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
@@ -299,10 +307,11 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
   for (int i = 1; i < argc; ++i) client |= !strncmp(argv[i], "--server=", 9);
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
+    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || !strcmp(argv[i], "--spatt") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
     else if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
     else if (!strcmp(argv[i], "--fp8")) { s.noFp8 = false; s.fp8Asked = true; }
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
+    else if (!strcmp(argv[i], "--spatt")) s.spatt = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
@@ -318,6 +327,8 @@ inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true, bo
 }
 // May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
 inline bool approxAllowed(int level) { return proc().approx >= level; }
+// May it leave attention keys out (--spatt, beside a level that has a sparse form)?
+inline bool sparseAllowed() { return proc().spatt && proc().approx > 0; }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of

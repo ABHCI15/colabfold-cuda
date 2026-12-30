@@ -1068,8 +1068,14 @@ static int foldMain(int argc, char** argv) {
 #endif
     if (ccOf() == 89) (void)fl90::pvOvfDev();      // (for OpenDDE too: its first ask allocates, and may otherwise fall inside a capture)
 #endif
+    // (said once a process: up to batch 48 --approx=2 took the sparse forms by itself)
+    static const bool denseSaid = [] {
+      if (approxAllowed(2) && !sparseAllowed()) fprintf(stderr, "--approx=2: dense attention (add --spatt to allow the sparse form)\n");
+      return true;
+    }();
+    (void)denseSaid;
 #if LF_SPARSE_GRID80
-    sparsegrid80::ON = lfmath::allowApprox() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
+    sparsegrid80::ON = sparseAllowed() && (LF_SPARSE_GRID80_OTHER || m == "openbind0" || m == "boltz2") && sparsegrid80::ready();
     if (LF_SPARSE_GRID80_QB16 && sparsegrid80::ON) (void)fl90::pvOvfDev();  // before graph capture
 #if LF_SPARSE_GRID80_WIDE_SM80
 #ifndef LF_SPARSE_GRID80_WIDE_RF3
@@ -1097,11 +1103,11 @@ static int foldMain(int argc, char** argv) {
     // apply Adaptive-K (K in {128, 192, 256, dense}) to the remaining D=32 dense AF3 models under --approx.
     const bool wideAdaptModel = !wideFixedModel &&
         (m == "protenix2" || m == "mol1" || m == "opendde" || m == "opendde_v2");
-    sparsegrid80::WIDE_ADAPT_ON = lfmath::allowApprox() && wideAdaptModel && sparsegrid80::wideAdaptReady();
-    sparsegrid80::WIDE_ON = (lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady()) ||
+    sparsegrid80::WIDE_ADAPT_ON = sparseAllowed() && wideAdaptModel && sparsegrid80::wideAdaptReady();
+    sparsegrid80::WIDE_ON = (sparseAllowed() && wideFixed && sparsegrid80::wideReady()) ||
                             sparsegrid80::WIDE_ADAPT_ON;
 #else
-    sparsegrid80::WIDE_ON = lfmath::allowApprox() && wideFixed && sparsegrid80::wideReady();
+    sparsegrid80::WIDE_ON = sparseAllowed() && wideFixed && sparsegrid80::wideReady();
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
 #endif
@@ -1704,7 +1710,7 @@ static int foldMain(int argc, char** argv) {
     trunkRoom();
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
 #if LF_FL_SP_PASSES != 0
-    const int flSpLimit = (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
+    const int flSpLimit = !sparseAllowed() ? 0 : (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_QK
     // The full packed 8-bit path chooses its selector before graph capture. Keep the final pass dense.
@@ -1918,7 +1924,7 @@ static int foldMain(int argc, char** argv) {
     seer_sm89::CHAIN_FLOOR_MASK = 0ull;
     const int seerPairD = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
         ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
-    if (ccOf() == 89 && fast && approxAllowed(2) && lfmath::allowApprox() && lastPass > 0 &&
+    if (ccOf() == 89 && fast && approxAllowed(2) && sparseAllowed() && lastPass > 0 &&
         t.n >= LF_SEER_SM89_MIN_N && t.n <= LF_SEER_SM89_MAX_N &&
         ((t.C == 128 && fp8Attn()) || (LF_SEER_SM89_WIDE && (t.C == 256 || t.C == 320) && seerPairD == 32)) &&
         !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
