@@ -1,0 +1,169 @@
+// seer_sm89.h - Opt-in Ada (sm_89) Seer-Mean64 block-sparse pair attention (--fp8 --approx=2, 900..4096t).
+// Separate translation unit (seer_sm89_tu.cu); compiles to nothing when LF_SEER_SM89 == 0.
+#pragma once
+#ifndef LF_SEER_SM89
+#define LF_SEER_SM89 0
+#endif
+#ifndef LF_SEER_SM89_MIN_N
+#define LF_SEER_SM89_MIN_N 900
+#endif
+#ifndef LF_SEER_SM89_MAX_N
+#define LF_SEER_SM89_MAX_N 4096
+#endif
+#if LF_SEER_SM89
+static_assert(LF_SEER_SM89_MAX_N <= 4096, "seer_sm89 itemMask uses uint64_t (<= 64 tiles of 64 tokens)");
+#endif
+#ifndef LF_SEER_SM89_K
+#define LF_SEER_SM89_K 6
+#endif
+#ifndef LF_SEER_SM89_DIAG
+#define LF_SEER_SM89_DIAG 2
+#endif
+#ifndef LF_SEER_SM89_WIDE
+#define LF_SEER_SM89_WIDE 0
+#endif
+#ifndef LF_SEER_SM89_FUSE_GIN
+#define LF_SEER_SM89_FUSE_GIN 0
+#endif
+#ifndef LF_TLS
+#define LF_TLS
+#endif
+
+#if LF_SEER_SM89
+#include <cstddef>
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+namespace seer_sm89 {
+
+struct MetaBuf {
+  half*     qMean    = nullptr; // [maxN][maxT][maxW]
+  half*     kMean    = nullptr; // [maxN][maxT][maxW]
+  float*    bMax     = nullptr; // [maxH][maxT][maxT]
+  uint64_t* itemMask = nullptr; // [maxRG4][maxH][maxT]
+  int maxN = 0, maxT = 0, maxW = 0, maxH = 0, maxRG4 = 0;
+  const half* bMaxBias = nullptr;
+  int bMaxN = 0, bMaxH = 0;
+  const half* fusedQkvg = nullptr;
+  const uint8_t* fusedK8 = nullptr;
+  int fusedN = 0;
+  size_t fusedRows = 0;
+};
+
+inline MetaBuf& meta() {
+  static LF_TLS MetaBuf m{};
+  return m;
+}
+
+inline LF_TLS bool SPARSE_PASS = false;
+inline LF_TLS bool ARMED = false;
+inline LF_TLS bool FRESH_BIAS = true;
+inline LF_TLS uint64_t CHAIN_FLOOR_MASK = 0ull;
+inline LF_TLS bool FUSE_WANT = false;
+inline LF_TLS float FUSE_SCALE = 0.f;
+
+struct Scope {
+  bool prevArmed, prevFresh;
+  Scope(bool arm, bool fresh) : prevArmed(ARMED), prevFresh(FRESH_BIAS) {
+    ARMED = arm;
+    FRESH_BIAS = fresh;
+  }
+  ~Scope() {
+    ARMED = prevArmed;
+    FRESH_BIAS = prevFresh;
+  }
+};
+
+struct FuseScope {
+  bool prevWant;
+  float prevScale;
+  FuseScope(bool w, float s) : prevWant(FUSE_WANT), prevScale(FUSE_SCALE) {
+    FUSE_WANT = w;
+    FUSE_SCALE = s;
+  }
+  ~FuseScope() {
+    FUSE_WANT = prevWant;
+    FUSE_SCALE = prevScale;
+  }
+};
+
+inline void clearFused() {
+  auto& m = meta();
+  m.fusedQkvg = nullptr;
+  m.fusedK8 = nullptr;
+  m.fusedN = 0;
+  m.fusedRows = 0;
+}
+
+inline size_t metaBytesFor(int n, int C) {
+  const int T = (n + 63) / 64;
+  const int H = C / 32;
+  const int RG4 = (n + 3) / 4;
+  const size_t qk = (size_t)n * T * C * sizeof(half);
+  const size_t bm = (size_t)H * T * T * sizeof(float);
+  const size_t mk = (size_t)RG4 * H * T * sizeof(uint64_t);
+  // Align each section to 256 B.
+  auto a256 = [](size_t x) { return (x + 255u) & ~(size_t)255u; };
+  return a256(qk) + a256(qk) + a256(bm) + a256(mk);
+}
+
+inline void bindMeta(void* base, int n, int C) {
+  auto a256 = [](size_t x) { return (x + 255u) & ~(size_t)255u; };
+  const int T = (n + 63) / 64;
+  const int H = C / 32;
+  const int RG4 = (n + 3) / 4;
+  const size_t qk = a256((size_t)n * T * C * sizeof(half));
+  const size_t bm = a256((size_t)H * T * T * sizeof(float));
+  auto* p = static_cast<uint8_t*>(base);
+  auto& m = meta();
+  m.qMean    = reinterpret_cast<half*>(p);
+  m.kMean    = reinterpret_cast<half*>(p + qk);
+  m.bMax     = reinterpret_cast<float*>(p + 2 * qk);
+  m.itemMask = reinterpret_cast<uint64_t*>(p + 2 * qk + bm);
+  m.maxN = n; m.maxT = T; m.maxW = C; m.maxH = H; m.maxRG4 = RG4;
+  m.bMaxBias = nullptr; m.bMaxN = 0; m.bMaxH = 0;
+  m.fusedQkvg = nullptr; m.fusedK8 = nullptr; m.fusedN = 0; m.fusedRows = 0;
+}
+
+inline bool canLaunchShape(int n, int heads, size_t rows) {
+  const auto& m = meta();
+  return SPARSE_PASS && m.itemMask != nullptr &&
+         n >= LF_SEER_SM89_MIN_N && n <= m.maxN &&
+         heads > 0 && heads <= m.maxH && heads * 32 <= m.maxW &&
+         rows > 0 && (int)rows <= m.maxN && ((n + 63) / 64) >= 4;
+}
+
+inline bool canLaunch(int n, int heads, size_t rows) {
+  return ARMED && canLaunchShape(n, heads, rows);
+}
+
+bool ready();
+
+void launchFlash8h(bool nogate, bool qgPack, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+                   const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
+                   int sw, unsigned* pvOvf, const float* vCorr, cudaStream_t stream);
+
+const uint64_t* buildMaskF16(const half* qkvg, const half* bias, int biasStride, int n, int heads, size_t rows,
+                             float scale, const float* qBias, size_t rowStride, size_t posStride,
+                             cudaStream_t stream, int& outT64);
+
+#if LF_SEER_SM89_FUSE_GIN
+bool readyGridInP16();
+void launchGridInP16(bool h16, const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
+                     const half* Wq, half* out, uint8_t* k8, uint8_t* vt8,
+                     int n, int row0, int rows, int wRows, bool tr,
+                     const half* Wb, half* bias, int heads, int stride, bool swap, float q8s,
+                     unsigned* pvOvf, const float* qb, bool qgPack, const float* vCorr,
+                     cudaStream_t stream);
+
+bool readyGridIn16();
+void launchGridIn16(bool tr, const __nv_bfloat16* pair, const float* sc, const float* of,
+                    const half* packedW, const float* gateBias, half* qkvgOut, half* bias,
+                    int n, int stride, int heads, int Wd, bool swapBias,
+                    int r0, int rows, float scale, cudaStream_t stream);
+#endif
+
+}  // namespace seer_sm89
+#endif

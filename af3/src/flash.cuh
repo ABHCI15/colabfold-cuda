@@ -13,6 +13,7 @@
 #include "vsmooth_sm100.h"
 #include <cstdint>
 #include "fg2rl2.h"
+#include "seer_sm89.h"
 #include "fg2r86.h"
 #include "f8l128.h"
 #if defined(LF_AF3_MAIN_TU)
@@ -4680,7 +4681,11 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
     return false;
   // (an RTX 4500 Ada, 60 SMs, 800 tokens: flash8 with four warps of one tile is 5.5% ahead of this kernel, the trunk -1.5%, QWEN3)
-  if (ccOf() == 89 && gemm16Sms() <= 70 && n < 1024) return false;
+  if (ccOf() == 89 && gemm16Sms() <= 70 && n < 1024
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+      && !(q8 && !qBias && (heads & 3) == 0 && seer_sm89::canLaunch(n, heads, rows))
+#endif
+  ) return false;
   constexpr int W12 = 2, MT12 = 2, RR12 = 4, BQ12 = 16 * MT12 * W12;
   constexpr int B12 = 2 * (BQ12 * 64 * 2 + 2 * RR12 * 64 * 32);        // 48 KB -> 2 blk/SM (16 warps/SM)
   static LF_TLS int ready12 = -1;
@@ -4768,6 +4773,38 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   }
 #elif LF_FL8_SP_SEER_SM12
   (void)spRowBase;
+#endif
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+  if (ccOf() == 89 && q8 && !qBias && (heads & 3) == 0 && seer_sm89::canLaunch(n, heads, rows)) {
+    static LF_TLS int seerState = -1, seerDev = -1;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      if (seerDev != dev) { seerDev = dev; seerState = -1; }
+      if (seerState < 0 && !capturingNow()) seerState = seer_sm89::ready() ? 1 : 0;
+    }
+    if (seerState == 1) {
+#if LF_GATE_OUT_SM12
+      const bool ng = go12::GATE_OUT12.in;
+#else
+      const bool ng = false;
+#endif
+#if LF_GRID_QG_PACK
+      const bool pk = qgPack;
+#else
+      const bool pk = false;
+#endif
+#if LF_VSMOOTH_SM89
+      const float* vc = vCorr;
+#else
+      const float* vc = nullptr;
+#endif
+      seer_sm89::launchFlash8h(ng, pk, qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, sw12, ovf12, vc, STREAM);
+#if LF_GATE_OUT_SM12
+      if (ng) go12::GATE_OUT12.att = true;
+#endif
+      return true;
+    }
+  }
 #endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
   const int bfwSmsH = gemm16Sms();
@@ -5009,6 +5046,26 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
         fg2rl2::launchBf16RR4(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
       CK(cudaGetLastError());
       return true;
+    }
+#endif
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && defined(LF_AF3_MAIN_TU)
+    if (cc == 89 && !qBias && seer_sm89::canLaunch(n, heads, rows)) {
+      static LF_TLS int seerWideState = -1, seerWideDev = -1;
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) {
+        if (seerWideDev != dev) { seerWideDev = dev; seerWideState = -1; }
+        if (seerWideState < 0 && !capturingNow()) seerWideState = fg2rl2::readySparse(cc) ? 1 : 0;
+      }
+      if (seerWideState == 1) {
+        int T64 = 0;
+        const uint64_t* mask = seer_sm89::buildMaskF16(qkvg, bias, stride, n, heads, rows, scale, qBias, rs, ps, STREAM, T64);
+        if constexpr (std::is_same_v<OT, half>)
+          fg2rl2::launchHalfSparse(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
+        else
+          fg2rl2::launchBf16Sparse(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, mask, T64, STREAM);
+        CK(cudaGetLastError());
+        return true;
+      }
     }
 #endif
     if constexpr (std::is_same_v<OT, half>)

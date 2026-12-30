@@ -31,6 +31,9 @@
 #ifndef LF_FG2R_L2_SM89
 #define LF_FG2R_L2_SM89 1
 #endif
+#ifndef LF_SEER_SM89
+#define LF_SEER_SM89 0
+#endif
 #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
 #include <cstddef>
 #include <cstdint>
@@ -85,6 +88,17 @@ void launchBf16RR4(const half* qkvg, const half* bias, int biasStride, __nv_bflo
                    int n, int heads, float scale, const float* qBias, size_t rows,
                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                    int sw, unsigned* pvOvf, cudaStream_t stream);
+#endif
+#if LF_SEER_SM89
+bool readySparse(int cc);
+void launchHalfSparse(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                      int n, int heads, float scale, const float* qBias, size_t rows,
+                      size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                      int sw, unsigned* pvOvf, const uint64_t* itemMask, int T64, cudaStream_t stream);
+void launchBf16Sparse(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                      int n, int heads, float scale, const float* qBias, size_t rows,
+                      size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                      int sw, unsigned* pvOvf, const uint64_t* itemMask, int T64, cudaStream_t stream);
 #endif
 }  // namespace fg2rl2
 #endif

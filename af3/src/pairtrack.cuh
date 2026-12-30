@@ -4481,6 +4481,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
   GridWideBias gridWideBias;
 #endif
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+  seer_sm89::clearFused();
+  seer_sm89::meta().bMaxBias = nullptr;
+#endif
   // The moment handoff is exactly one row->column pair long. Both of the ways it could outlive
   // that pair are closed here (PLUMB, issue 5 #8114137399).
   //
@@ -4906,6 +4910,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_VSMOOTH_SM100
         const float* sm100VCorrUsed = nullptr;
 #endif
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+        seer_sm89::clearFused();
+        const bool seerFuse128 = f8 && fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 && !g128I8 && !fusedRowGin && !fusedColGin && !fusedRowGinG8 &&
+                                 ccOf() == 89 && seer_sm89::SPARSE_PASS &&
+                                 fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                 !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+                                 MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO &&
+                                 seer_sm89::canLaunchShape(n, heads, rows);
+#endif
         if (fusedRowGin && whole) {
           fl90::GATE_OUT.in = true;
           fl90::GATE_OUT.k8 = tout90::FUSE_GIN.k8;
@@ -5039,38 +5052,56 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                                  gateBias, qkvgOut, n, 0, pairs, tr, Wh(wb), bias,
                                                  heads, stride, tr && swapBias, kv8, vt8, r0 * n, r0 * n + prs))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
-            gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
-                      wideIn(pairs), vt8, r0 * n, r0 * n + prs
-#if LF_VSMOOTH_SM89
-                      , sm89VCorr
+            {
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+              seer_sm89::FuseScope seerFuseScope1(seerFuse128, scale);
 #endif
-                      );
+              gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
+                        wideIn(pairs), vt8, r0 * n, r0 * n + prs
+#if LF_VSMOOTH_SM89
+                        , sm89VCorr
+#endif
+                        );
+            }
           }
         } else {
           if (!(vtTc5 && tc5fp8::gridInTc1Vt8Run(PAIR16, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
                                                  gateBias, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr,
                                                  0, 0, false, kv8, vt8, 0, SIZE_MAX))) {
             if (vtTc5) { vtDone = false; vt8 = nullptr; }
-            gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
-#if LF_VSMOOTH_SM89
-                      , 0, SIZE_MAX, sm89VCorr
+            {
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+              seer_sm89::FuseScope seerFuseScope2(seerFuse128, scale);
 #endif
-                      );
+              gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
+#if LF_VSMOOTH_SM89
+                        , 0, SIZE_MAX, sm89VCorr
+#endif
+                        );
+            }
           }
         }
 #else
-        else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
+        else if (!lean && r0 == (size_t)glo) {   // (every pair's LN and bias, this chunk's q, k, v and gate)
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+          seer_sm89::FuseScope seerFuseScope3(seerFuse128, scale);
+#endif
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     wideIn(pairs), vt8, r0 * n, r0 * n + prs
 #if LF_VSMOOTH_SM89
                     , sm89VCorr
 #endif
                     );
-        else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
-#if LF_VSMOOTH_SM89
-                       , 0, SIZE_MAX, sm89VCorr
+        } else {
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+          seer_sm89::FuseScope seerFuseScope4(seerFuse128, scale);
 #endif
-                       );
+          gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias, wideIn(prs), vt8
+#if LF_VSMOOTH_SM89
+                         , 0, SIZE_MAX, sm89VCorr
+#endif
+                         );
+        }
 #endif
         half* gathered = scratch<half>("grid.gathered", std::min(R, (size_t)n) * n * Wd);
         fl90::GATE_OUT.wantGatherE8 = whole && !f8 && PAIR16 && (!outBias || gridbias90::enabled()) && fl90::GATE_OUT.want && fl90::GATE_OUT.in &&
@@ -5129,6 +5160,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             lfExit(1);
           }
 #endif
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+          seer_sm89::Scope seerSm89Arm8(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                         fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 &&
+                                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO, r0 == 0);
+#endif
           flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
 #if LF_GRID_QG_PACK
               , qgPack
@@ -5145,6 +5181,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  (rows % bwAlign == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1
 #endif
               );
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+          seer_sm89::clearFused();
+#endif
         }
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         else if (spWide128 && !q8 && !fl90::GATE_OUT.in
@@ -6082,6 +6121,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       } else if (g16Fused) {
         if constexpr (std::is_same_v<T, half>) {
           const bool first = r0 == 0;
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_SEER_SM89_FUSE_GIN && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+          seer_sm89::clearFused();
+          const bool seerFuse256 = C == 256 && Wd == 256 && heads == 8 && D == 32 && PAIR16 && ccOf() == 89 &&
+                                   seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) &&
+                                   lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+                                   (MASK_ALL_ONES || !mask) && !FLASH_QHI && !FLASH_QLO && !wide8 && !outBias &&
+                                   (!tr || RESIDUAL_UNTRANSPOSED || trOutWhole || trOutChunk) &&
+                                   seer_sm89::canLaunchShape(n, heads, rows);
+          seer_sm89::FuseScope seerFuseScope256(seerFuse256, scale);
+#endif
           grid16_80::runGrid16(pair, pre, gateBias, qkvgOut, first ? bias : nullptr, n, C, stride, heads, Wd,
                                tr, tr && swapBias, first ? 0 : r0 * n, first ? pairs : prs, r0 * n, r0 * n + prs);
         }
@@ -6304,8 +6353,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
-        if (!directDone)
+        if (!directDone) {
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && defined(LF_AF3_MAIN_TU)
+          seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
+                                          D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, r0 == 0);
+#endif
           directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+#if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+          seer_sm89::clearFused();
+#endif
+        }
         if (directDone) {
           endG256K8();
           if (trOutChunk) {

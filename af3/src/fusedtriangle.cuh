@@ -2842,6 +2842,43 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
       go1(pt, H, F{}, T{});
       return;
     }
+#if LF_SEER_SM89 && LF_SEER_SM89_FUSE_GIN && defined(LF_AF3_MAIN_TU)
+    if constexpr (V16 && C == 128 && NQ == 512 && std::is_same_v<decltype(pt), __nv_bfloat16>) {
+      if (seer_sm89::FUSE_WANT && ccOf() == 89 && vt16 && !noGate && (heads & 3) == 0 && kv8 && vt8 && GRID_Q8.qs != 0.f &&
+          wlo == 0 && (whi == SIZE_MAX || (whi <= rows && whi % n == 0)) &&
+          (!qb || ((uintptr_t)qb & 7u) == 0) && (!bias || (heads <= 8 && stride % 8 == 0 && Wb)) &&
+          (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wq | (uintptr_t)Wb |
+            (uintptr_t)out | (uintptr_t)kv8 | (uintptr_t)vt8 | (uintptr_t)bias) & 15u) == 0 &&
+          (!decltype(H)::value || ovf != nullptr)) {
+        static LF_TLS int seerGinP16 = -1, seerGinP16Dev = -1;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+          if (seerGinP16Dev != dev) { seerGinP16Dev = dev; seerGinP16 = -1; }
+          if (seerGinP16 < 0 && !capturingNow()) seerGinP16 = seer_sm89::readyGridInP16() ? 1 : 0;
+        }
+        if (seerGinP16 == 1) {
+          const int gRows = (int)(rows / (size_t)n);
+          const int wRows = (int)((whi < rows ? whi : rows) / (size_t)n);
+          const int r0i = (int)(q0 / (size_t)n);
+#if LF_GRID_QG_PACK
+          const bool qgp = GRID_Q8.qgPack;
+#else
+          const bool qgp = false;
+#endif
+#if LF_VSMOOTH_SM89
+          const float* vc = vCorr;
+#else
+          const float* vc = nullptr;
+#endif
+          seer_sm89::launchGridInP16(decltype(H)::value, reinterpret_cast<const __nv_bfloat16*>(pair),
+                                     lnScale, lnOffset, Wq, out, kv8, vt8, n, r0i, gRows, wRows, tr,
+                                     Wb, bias, heads, stride, swap, GRID_Q8.qs, ovf, qb, qgp, vc, STREAM);
+          GRID_Q8.done = true;
+          return;
+        }
+      }
+    }
+#endif
 #if LF_GRID_IN_P12 && LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
     if constexpr (V16 && !decltype(H)::value && std::is_same_v<decltype(pt), __nv_bfloat16>)
       if (vt16 && (!qb || LF_GRID_IN_P12_ADA_EXT) && GRID_Q8.qs != 0.f && gp12::runGatedQ8(pair, lnScale, lnOffset, Wq, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi, GRID_Q8.qs, qb
