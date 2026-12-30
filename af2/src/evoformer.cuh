@@ -2854,7 +2854,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   std::string T = S + (outgoing ? "triangle_multiplication_outgoing" : "triangle_multiplication_incoming");
   // on a card short of room, in blocks of the output, where the whole form would not fit with room to spare
   if (FAST && shortPair(pairs, C)) {
-    int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+    int Lp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
       releaseScratch({ "ftri.", "ftriab." });
       needF32Pair("af2 blocked triangle");
@@ -3588,7 +3588,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // 🔴 The room asked for includes the triangle multiplication's whole form (five planes): these buffers
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s
-  size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
+  int triLp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
+  size_t triPlane = (size_t)triLp * triLp;
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
@@ -4108,7 +4109,8 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     if (w0.H == 4 && w0.Dp == 32 && (!k8 || L >= 80)) {
       const size_t pairs = (size_t)L * L;
       const int stride = af2GridBiasStride(L);
-      const size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
+      const int triLp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
+      const size_t triPlane = (size_t)triLp * triLp;
       if (roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
                   {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf"})) {
         half* tgBias = scratch<half>("tg.bias", (size_t)w0.H * L * stride);
@@ -4131,7 +4133,8 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     if (w0.H * w0.Dp == 128 && w0.H <= 16) {
       const size_t pairs = (size_t)L * L;
       const int stride = (L + 7) / 8 * 8;
-      const size_t triPlane = (size_t)((L + 7) / 8 * 8) * ((L + 7) / 8 * 8);
+      const int triLp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
+      const size_t triPlane = (size_t)triLp * triLp;
       if (roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
                   {"fbias.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
         const half* Wb0 = paddedFeat2dWeight(P(A0 + "/feat_2d_weights", blk), 128, w0.H);

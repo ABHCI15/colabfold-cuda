@@ -241,9 +241,9 @@ inline Bf16Sm89Pick bf16TileSm86(cublasOperation_t ta, cublasOperation_t tb, int
 #ifndef LF_TRI_PAD16_SM89
 #define LF_TRI_PAD16_SM89 1
 #endif
-inline bool triPlane16(int n) {
+inline bool triPlane16(int n, bool allowSm89 = false) {
   if (n >= 640 || (LF_TC_BIG12_TILES && n >= 200 && ccOf() == 120 && gemm16Sms() >= 150)) return true;
-  if (!LF_TRI_PAD16_SM89 || n <= (LF_TRI_PAD16_SM89 == 2 ? 256 : 400) || ccOf() != 89) return false;
+  if (!allowSm89 || !LF_TRI_PAD16_SM89 || n <= (LF_TRI_PAD16_SM89 == 2 ? 256 : 400) || ccOf() != 89) return false;
   const int sms = gemm16Sms();
   return LF_TRI_PAD16_SM89 == 2 || sms == 128 || sms == 142;
 }
