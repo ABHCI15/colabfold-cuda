@@ -428,6 +428,179 @@ class PoolRequestedTableTests(unittest.TestCase):
             res = self._run_pool(tmp, "default:mode")
             self._assert_rejected(res, "absent from manifest")
 
+    def test_stale_manifest_vs_eval_targets_disagreement_refused_in_both_orders(self):
+        # PLUMB scenario: data/manifest.csv says A=PPI, B=monomer-only, while both runs'
+        # eval/targets also request RNA for B and both RNA CSVs are missing.
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = os.path.join(tmp, "runs")
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(runs_dir)
+            os.makedirs(data_dir)
+            manifest = os.path.join(data_dir, "manifest.csv")
+            _write_manifest(manifest, {
+                "A": ["interface_protein_protein"],
+                "B": ["monomer_protein"],
+            })
+            eval_targets = {
+                "interface_protein_protein": ["A"],
+                "monomer_protein": ["B"],
+                "interface_protein_rna": ["B"],
+            }
+            for arm in ("default", "mode"):
+                _write_run(
+                    os.path.join(runs_dir, arm),
+                    [["A", "44", "0", "0.90"], ["B", "44", "0", "0.90"]],
+                    [],
+                    targets=["A", "B"],
+                    raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                    eval_targets=eval_targets,
+                )
+            for pair in ("runs/default:runs/mode", "runs/mode:runs/default"):
+                with self.subTest(pair=pair):
+                    res = self._run_pool(tmp, pair)
+                    self._assert_rejected(res, "requested task mismatch", manifest, "eval/targets")
+
+            # Also refused if the stale manifest is passed explicitly via --manifest.
+            res_explicit = self._run_pool(tmp, "runs/default:runs/mode", f"--manifest={manifest}")
+            self._assert_rejected(res_explicit, "requested task mismatch", manifest, "eval/targets")
+
+            # Once the manifest agrees with eval/targets, missing RNA CSV is caught, and a valid
+            # header-only RNA CSV passes.
+            _write_manifest(manifest, {
+                "A": ["interface_protein_protein"],
+                "B": ["monomer_protein", "interface_protein_rna"],
+            })
+            res_missing = self._run_pool(tmp, "runs/default:runs/mode")
+            self._assert_rejected(res_missing, "interface_protein_rna_dockqv2.csv", "missing requested task table")
+            for arm in ("default", "mode"):
+                with open(os.path.join(runs_dir, arm, "eval/run/raw/interface_protein_rna_dockqv2.csv"), "w", newline="") as f:
+                    csv.writer(f).writerow(list(pool.RAW_HEADER))
+            res_ok = self._run_pool(tmp, "runs/default:runs/mode")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("PASS", res_ok.stdout)
+
+    def test_separate_parent_manifests_reversed_order_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arm_a_runs = os.path.join(tmp, "arm_a", "runs")
+            arm_a_data = os.path.join(tmp, "arm_a", "data")
+            arm_b_runs = os.path.join(tmp, "arm_b", "runs")
+            arm_b_data = os.path.join(tmp, "arm_b", "data")
+            for d in (arm_a_runs, arm_a_data, arm_b_runs, arm_b_data):
+                os.makedirs(d)
+            manifest_a = os.path.join(arm_a_data, "manifest.csv")
+            manifest_b = os.path.join(arm_b_data, "manifest.csv")
+            _write_manifest(manifest_a, {
+                "A": ["interface_protein_protein"],
+                "B": ["monomer_protein"],
+            })
+            _write_manifest(manifest_b, {
+                "A": ["interface_protein_protein"],
+                "B": ["monomer_protein", "interface_protein_rna"],
+            })
+            run_a = os.path.join(arm_a_runs, "default")
+            run_b = os.path.join(arm_b_runs, "mode")
+            for run in (run_a, run_b):
+                _write_run(
+                    run,
+                    [["A", "44", "0", "0.90"], ["B", "44", "0", "0.90"]],
+                    [],
+                    targets=["A", "B"],
+                    raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                )
+            for pair in (f"{run_a}:{run_b}", f"{run_b}:{run_a}"):
+                with self.subTest(disagree_pair=pair):
+                    res = self._run_pool(tmp, pair)
+                    self._assert_rejected(res, "requested task mismatch", manifest_a, manifest_b)
+
+            # When both separate parent manifests agree, both arm orders pass.
+            _write_manifest(manifest_b, {
+                "A": ["interface_protein_protein"],
+                "B": ["monomer_protein"],
+            })
+            for pair in (f"{run_a}:{run_b}", f"{run_b}:{run_a}"):
+                with self.subTest(agree_pair=pair):
+                    res = self._run_pool(tmp, pair)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn("PASS", res.stdout)
+
+    def test_unknown_task_spellings_rejected_and_legacy_raw_only_preserved(self):
+        # Typo like interface_protein_rnaa in a selected manifest row must fail closed.
+        for tasks_b in (["interface_protein_rnaa"], ["monomer_protein", "interface_protein_rnaa"]):
+            for use_flag in (False, True):
+                with self.subTest(tasks_b=tasks_b, use_flag=use_flag), tempfile.TemporaryDirectory() as tmp:
+                    manifest = os.path.join(tmp, "manifest.csv")
+                    _write_manifest(manifest, {
+                        "A": ["interface_protein_protein"],
+                        "B": tasks_b,
+                    })
+                    for arm in ("default", "mode"):
+                        _write_run(
+                            os.path.join(tmp, arm),
+                            [["A", "44", "0", "0.90"], ["B", "44", "0", "0.90"]],
+                            [],
+                            targets=["A", "B"],
+                            raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                        )
+                    args = ["default:mode"] + ([f"--manifest={manifest}"] if use_flag else [])
+                    res = self._run_pool(tmp, *args)
+                    self._assert_rejected(res, manifest, "unknown task", "interface_protein_rnaa", "'B'")
+
+        # Unknown task on an unselected row does not reject a --subset excluding that row.
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = os.path.join(tmp, "manifest.csv")
+            _write_manifest(manifest, {
+                "A": ["interface_protein_protein"],
+                "B": ["interface_protein_rnaa"],
+            })
+            subset_file = os.path.join(tmp, "only_a.txt")
+            with open(subset_file, "w", encoding="utf-8") as f:
+                f.write("A\n")
+            for arm in ("default", "mode"):
+                _write_run(
+                    os.path.join(tmp, arm),
+                    [["A", "44", "0", "0.90"], ["B", "44", "0", "0.90"]],
+                    [],
+                    targets=["A", "B"],
+                    raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                )
+            res = self._run_pool(tmp, "default:mode", f"--subset={subset_file}")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("PASS", res.stdout)
+
+        # Unknown task CSV inside eval/targets/ is also rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(
+                    os.path.join(tmp, arm),
+                    [["A", "44", "0", "0.90"]],
+                    [],
+                    targets=["A"],
+                    raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                    eval_targets={"interface_protein_protein": ["A"], "interface_protein_rnaa": ["A"]},
+                )
+            res = self._run_pool(tmp, "default:mode")
+            self._assert_rejected(res, "unknown task table", "interface_protein_rnaa")
+
+        # Legacy raw-only fallback (no manifest, no eval/targets): matching raw CSVs pass,
+        # and a table present on one arm but missing on the other is still caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(
+                    os.path.join(tmp, arm),
+                    [["A", "44", "0", "0.90"]],
+                    [],
+                    targets=["A"],
+                    raw_tables={"interface_protein_protein_ost.csv": [["A", "A", "B", "44", "0", "0.80"]]},
+                )
+            res_ok = self._run_pool(tmp, "default:mode")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("PASS", res_ok.stdout)
+
+            with open(os.path.join(tmp, "default/eval/run/raw/interface_protein_rna_dockqv2.csv"), "w", newline="") as f:
+                csv.writer(f).writerow(list(pool.RAW_HEADER))
+            res_miss = self._run_pool(tmp, "default:mode")
+            self._assert_rejected(res_miss, "mode", "interface_protein_rna_dockqv2.csv", "missing requested task table")
+
 
 if __name__ == "__main__":
     unittest.main()

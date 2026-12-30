@@ -28,6 +28,7 @@ DOCKQ_TASK_SET = {task for task, _ in TASK_FILES}
 ALL_TASKS = tuple(task for task, _ in TASK_FILES) + (
     "interface_protein_ligand", "monomer_protein", "monomer_dna", "monomer_rna",
 )
+ALL_TASK_SET = frozenset(ALL_TASKS)
 FILES = tuple(f for _, f in TASK_FILES)
 RAW_HEADER = ("pdb_id", "interface_chain_id_1", "interface_chain_id_2", "seed", "sample", "dockq_score")
 CUT, MARGIN, DRAWS = 0.23, -2.0, 20000
@@ -151,72 +152,110 @@ def load_manifest_tasks(path):
     return tasks_by_target
 
 
+def _manifest_requested_tasks(path, selected_targets, *, require_overlap=False):
+    task_map = load_manifest_tasks(path)
+    if require_overlap and not (selected_targets & task_map.keys()):
+        return None
+    if missing := selected_targets - task_map.keys():
+        sys.exit(f"{path}: selected targets absent from manifest: {sorted(missing)[:4]}")
+    per_target = {}
+    for pid in sorted(selected_targets):
+        tasks = task_map[pid]
+        if unknown := sorted(tasks - ALL_TASK_SET):
+            sys.exit(f"{path}: unknown task(s) {unknown} for selected target {pid!r}")
+        per_target[pid] = frozenset(tasks)
+    return per_target
+
+
+def _eval_targets_requested_tasks(tdir, selected_targets):
+    per_target = {}
+    for name in sorted(os.listdir(tdir)):
+        if not name.endswith(".csv"):
+            continue
+        tp = os.path.join(tdir, name)
+        if not os.path.isfile(tp):
+            continue
+        task = name[:-4]
+        if task not in ALL_TASK_SET:
+            sys.exit(f"{tp}: unknown task table {task!r} in eval/targets")
+        with open(tp, encoding="utf-8", newline="") as fp:
+            reader = csv.DictReader(fp)
+            fields = reader.fieldnames
+            if (not fields or any(c is None for c in fields)
+                    or len(fields) != len(set(fields))
+                    or "pdb_id" not in fields):
+                sys.exit(f"{tp}: invalid target table header {fields!r}")
+            for row_num, r in enumerate(reader, start=2):
+                if None in r or r["pdb_id"] is None:
+                    sys.exit(f"{tp}:{row_num}: malformed target table row")
+                pid = r["pdb_id"]
+                if pid in selected_targets:
+                    per_target.setdefault(pid, set()).add(task)
+    if missing := selected_targets - per_target.keys():
+        sys.exit(f"{tdir}: selected targets absent from eval/targets tables: {sorted(missing)[:4]}")
+    return {pid: frozenset(per_target[pid]) for pid in selected_targets}
+
+
 def requested_files(runs, targets, manifest=None):
     """Derive the requested DockQ raw CSV filenames from the selected targets.
 
-    Uses --manifest if given, else an auto-discovered manifest.csv covering all selected targets,
-    else <run>/eval/targets/<task>.csv tables written by score.py. When no task metadata is present
-    (for example synthetic unit fixtures), falls back to requiring any raw task table present in one
-    run to be present in every run of the pair."""
+    Compares the requested task sets for the selected targets across all available metadata sources:
+    --manifest (or every applicable auto-discovered manifest.csv) together with every run's
+    eval/targets/ directory written by score.py. Refuses any disagreement with both paths named.
+    When no task metadata is present (legacy raw-only runs or synthetic unit fixtures), falls back
+    to requiring any raw task table present in one run to be present in every run of the pair."""
     selected_targets = set(targets)
+    sources = []
+
     if manifest is not None:
-        task_map = load_manifest_tasks(manifest)
-        if missing := selected_targets - task_map.keys():
-            sys.exit(f"{manifest}: selected targets absent from manifest: {sorted(missing)[:4]}")
-        return [fname for task, fname in TASK_FILES if any(task in task_map[t] for t in selected_targets)]
+        sources.append((manifest, _manifest_requested_tasks(manifest, selected_targets, require_overlap=False)))
+    else:
+        candidates = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.csv")]
+        for run in dict.fromkeys(runs):
+            parent = os.path.dirname(os.path.abspath(run))
+            grandparent = os.path.dirname(parent)
+            candidates.extend((
+                os.path.join(parent, "manifest.csv"),
+                os.path.join(grandparent, "manifest.csv"),
+                os.path.join(parent, "data", "manifest.csv"),
+                os.path.join(grandparent, "data", "manifest.csv"),
+            ))
+        seen_manifests = set()
+        for cand in candidates:
+            if not os.path.isfile(cand):
+                continue
+            real = os.path.realpath(cand)
+            if real in seen_manifests:
+                continue
+            seen_manifests.add(real)
+            mtasks = _manifest_requested_tasks(cand, selected_targets, require_overlap=True)
+            if mtasks is not None:
+                sources.append((cand, mtasks))
 
-    candidates = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.csv")]
+    seen_tdirs = set()
     for run in dict.fromkeys(runs):
-        parent = os.path.dirname(os.path.abspath(run))
-        grandparent = os.path.dirname(parent)
-        candidates.extend((
-            os.path.join(parent, "manifest.csv"),
-            os.path.join(grandparent, "manifest.csv"),
-            os.path.join(parent, "data", "manifest.csv"),
-            os.path.join(grandparent, "data", "manifest.csv"),
-        ))
-    for cand in dict.fromkeys(candidates):
-        if not os.path.isfile(cand):
+        tdir = os.path.join(run, "eval/targets")
+        if not os.path.isdir(tdir):
             continue
-        task_map = load_manifest_tasks(cand)
-        if not (selected_targets & task_map.keys()):
+        real = os.path.realpath(tdir)
+        if real in seen_tdirs:
             continue
-        if missing := selected_targets - task_map.keys():
-            sys.exit(f"{cand}: selected targets absent from manifest: {sorted(missing)[:4]}")
-        return [fname for task, fname in TASK_FILES if any(task in task_map[t] for t in selected_targets)]
+        seen_tdirs.add(real)
+        sources.append((tdir, _eval_targets_requested_tasks(tdir, selected_targets)))
 
-    target_dirs = [os.path.join(r, "eval/targets") for r in dict.fromkeys(runs)
-                   if os.path.isdir(os.path.join(r, "eval/targets"))]
-    if target_dirs:
-        per_dir_tasks = []
-        for tdir in target_dirs:
-            covered, dockq_tasks = set(), set()
-            for task in ALL_TASKS:
-                tp = os.path.join(tdir, f"{task}.csv")
-                if not os.path.isfile(tp):
-                    continue
-                with open(tp, encoding="utf-8", newline="") as fp:
-                    reader = csv.DictReader(fp)
-                    fields = reader.fieldnames
-                    if (not fields or any(c is None for c in fields)
-                            or len(fields) != len(set(fields))
-                            or "pdb_id" not in fields):
-                        sys.exit(f"{tp}: invalid target table header {fields!r}")
-                    for r in reader:
-                        pid = r["pdb_id"]
-                        if pid in selected_targets:
-                            covered.add(pid)
-                            if task in DOCKQ_TASK_SET:
-                                dockq_tasks.add(task)
-            if missing := selected_targets - covered:
-                sys.exit(f"{tdir}: selected targets absent from eval/targets tables: {sorted(missing)[:4]}")
-            per_dir_tasks.append((tdir, frozenset(dockq_tasks)))
-        first_dir, first_tasks = per_dir_tasks[0]
-        for other_dir, other_tasks in per_dir_tasks[1:]:
-            if other_tasks != first_tasks:
-                sys.exit(f"eval/targets task mismatch between {first_dir} ({sorted(first_tasks)}) "
-                         f"and {other_dir} ({sorted(other_tasks)})")
-        return [fname for task, fname in TASK_FILES if task in first_tasks]
+    if sources:
+        first_path, first_map = sources[0]
+        for other_path, other_map in sources[1:]:
+            if other_map != first_map:
+                diffs = sorted(t for t in selected_targets if first_map[t] != other_map[t])
+                sample = diffs[0]
+                sys.exit(
+                    f"requested task mismatch between {first_path} and {other_path} "
+                    f"for {len(diffs)} target(s), e.g. {sample!r}: "
+                    f"{sorted(first_map[sample])} vs {sorted(other_map[sample])}"
+                )
+        dockq_tasks = {task for tasks in first_map.values() for task in tasks if task in DOCKQ_TASK_SET}
+        return [fname for task, fname in TASK_FILES if task in dockq_tasks]
 
     return [fname for fname in FILES if any(os.path.isfile(os.path.join(r, "eval/run/raw", fname)) for r in runs)]
 
