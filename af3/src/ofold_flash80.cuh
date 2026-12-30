@@ -4684,8 +4684,8 @@ ofoldFlash80V2RR2_48K(ofoldFlash80::AttnP16 p) {
         v2CpAsync16Full(vSt0 + off, vbBase + (size_t)(it * 32) * (size_t)p.ldv);
       } else {
         const bool ok = r < Lk;
-        v2CpAsync16Pred(kSt0 + off, ok ? (kbBase + (size_t)(it * 32) * (size_t)p.ldk) : kbBase, ok);
-        v2CpAsync16Pred(vSt0 + off, ok ? (vbBase + (size_t)(it * 32) * (size_t)p.ldv) : vbBase, ok);
+        v2CpAsync16Pred(kSt0 + off, ok ? (kbBase + (size_t)(it * 32) * (size_t)p.ldk) : p.k, ok);
+        v2CpAsync16Pred(vSt0 + off, ok ? (vbBase + (size_t)(it * 32) * (size_t)p.ldv) : p.v, ok);
       }
     }
 #pragma unroll
@@ -4693,7 +4693,7 @@ ofoldFlash80V2RR2_48K(ofoldFlash80::AttnP16 p) {
       const int qr = bRow0 + it * 32;
       const bool ok = (((bQMask >> it) & 1u) != 0u) && (full0 || (bC8 * 8 < Lk));
       v2CpAsync16Pred(bSt0 + (uint32_t)(w6OffB64(qr, bC8) * 2),
-                      ok ? (bBase + (long long)(it * 32) * p.bQ) : bBase, ok);
+                      ok ? (bBase + (long long)(it * 32) * p.bQ) : p.biasH, ok);
     }
     if constexpr (HAS_MASK) {
       const float* maskBatch = p.mask + mOff;
@@ -4770,7 +4770,7 @@ ofoldFlash80V2RR2_48K(ofoldFlash80::AttnP16 p) {
 #pragma unroll
       for (int it = 0; it < 2; ++it) {
         const bool ok = ((bQMask >> it) & 1u) != 0u;
-        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : bBaseI, ok);
+        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : p.biasH, ok);
         bPtr += bStep;
       }
     } else {
@@ -4786,7 +4786,7 @@ ofoldFlash80V2RR2_48K(ofoldFlash80::AttnP16 p) {
 #pragma unroll
       for (int it = 0; it < 2; ++it) {
         const bool ok = (((bQMask >> it) & 1u) != 0u) && ((j0 + bC8 * 8) < Lk);
-        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : bBaseI, ok);
+        v2CpAsync16Pred(bSt + (uint32_t)(w6OffB64(bRow0 + it * 32, bC8) * 2), ok ? bPtr : p.biasH, ok);
         bPtr += bStep;
       }
     }
@@ -7367,7 +7367,7 @@ inline bool readyV2() {
 #endif
   if (err != cudaSuccess) {
     cudaGetLastError();
-    state = -1;
+    state = 0;
     return false;
   }
   bool ok = (a.ptxVersion >= 80);
@@ -7397,7 +7397,7 @@ inline bool readyV2() {
     else ok = (a4.ptxVersion >= 80);
   }
 #endif
-  state = ok ? 1 : -1;
+  state = ok ? 1 : 0;
 #if LF_OFOLD_FLASH80_W6 && LF_OFOLD_FLASH80_W6_RR2
   if (state == 1 && ofo::useW6OnDevice(LF_OFOLD_FLASH80_W6)) (void)readyW6RR2();
 #endif
