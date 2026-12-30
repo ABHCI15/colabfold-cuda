@@ -149,7 +149,7 @@ __global__ void packTransW1K(const half* __restrict__ W1, int I, unsigned char* 
   const float mx = bad ? 0.f : __half2float(__ushort_as_half(umx));
   const float sc = mx > 0.f ? 127.f / mx : 0.f;
   unsigned char* ch = q + (size_t)j * CHUNK;
-  ch[((size_t)h * 16 + n) * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
+  ch[((size_t)h * 16 + n) * C + k] = bad ? (unsigned char)0 : (unsigned char)(signed char)__float2int_rn(w * sc);
   if (k == 0) reinterpret_cast<float*>(ch + (size_t)32 * C)[h * 16 + n] = bad ? __int_as_float(0x7fc00000) : mx * (1.f / 127.f);
 }
 
