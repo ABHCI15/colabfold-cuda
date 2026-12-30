@@ -335,6 +335,7 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
           for (int k = 0; k < V8 * 8; ++k) { float d = v[k] - mean; qd += d * d; }
           for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
           const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / (float)C) + 1e-5f);
+          const bool badStat = !isfinite(mean) || !isfinite(qd);
           uint32_t uMax = 0u;
 #pragma unroll
           for (int k = 0; k < V8 * 8; ++k) {
@@ -342,8 +343,8 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
             uMax = max(uMax, ti80_absBits(v[k]));
           }
           for (int o = 16; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(~0u, uMax, o));
-          const bool nonFinite = real[bi] && (uMax >= 0x7f800000u);
-          const bool valid = real[bi] && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+          const bool nonFinite = real[bi] && (badStat || uMax >= 0x7f800000u);
+          const bool valid = real[bi] && !nonFinite && (uMax > 0x0d800000u);
           const float mx = __uint_as_float(uMax);
           const float qs = valid ? __fdiv_rn(127.f, mx) : 0.f;
           const float rs = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
@@ -407,6 +408,7 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
           for (int k = 0; k < V4 * 4; ++k) { float d = v[k] - mean; qd += d * d; }
           for (int o = 8; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o, 16);
           const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / (float)C) + 1e-5f);
+          const bool badStat = !isfinite(mean) || !isfinite(qd);
           uint32_t uMax = 0u;
 #pragma unroll
           for (int it = 0; it < V4; ++it) {
@@ -421,8 +423,8 @@ triInI8RegFused80K(const PT* __restrict__ pair, const float* __restrict__ mask,
             for (int e = 0; e < 4; ++e) uMax = max(uMax, ti80_absBits(v[b0+e]));
           }
           for (int o = 8; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(~0u, uMax, o, 16));
-          const bool nonFinite = real[bi] && (uMax >= 0x7f800000u);
-          const bool valid = real[bi] && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+          const bool nonFinite = real[bi] && (badStat || uMax >= 0x7f800000u);
+          const bool valid = real[bi] && !nonFinite && (uMax > 0x0d800000u);
           const float mx = __uint_as_float(uMax);
           const float qs = valid ? __fdiv_rn(127.f, mx) : 0.f;
           const float rs = nonFinite ? ti80_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);

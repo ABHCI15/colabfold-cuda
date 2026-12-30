@@ -314,6 +314,7 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
         float qd = (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
         for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
         const float inv = (qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd * (1.f / 128.f) + 1e-5f);
+        const bool badStat = !isfinite(mean) || !isfinite(qd);
         v[0] = fmaf(d0 * inv, sv.x, ov.x);
         v[1] = fmaf(d1 * inv, sv.y, ov.y);
         v[2] = fmaf(d2 * inv, sv.z, ov.z);
@@ -324,8 +325,8 @@ triIn128Stream80K(const PT* __restrict__ pair, const float* __restrict__ mask,
         uint32_t uMax = max(max(ti128_absBits(v[0]), ti128_absBits(v[1])),
                             max(ti128_absBits(v[2]), ti128_absBits(v[3])));
         for (int o = 16; o; o >>= 1) uMax = max(uMax, __shfl_xor_sync(~0u, uMax, o));
-        const bool nonFinite = real[bi] && (uMax >= 0x7f800000u);
-        const bool valid = real[bi] && (uMax > 0x0d800000u && uMax < 0x7f800000u);
+        const bool nonFinite = real[bi] && (badStat || uMax >= 0x7f800000u);
+        const bool valid = real[bi] && !nonFinite && (uMax > 0x0d800000u);
         const float mx = __uint_as_float(uMax);
         const float qs = valid ? __fdiv_rn(127.f, mx) : 0.f;
         if (lane == 0) sRowScale[lr] = nonFinite ? ti128_qnan() : (valid ? (mx * (1.f / 127.f)) : 0.f);
