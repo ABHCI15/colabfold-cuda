@@ -316,6 +316,63 @@ inline void msaTransition(TM* m, size_t R, int Cm, const std::string& Tn) {
 #include "ef2mx8.h"
 #include "ef2trans12host.cuh"
 #include "fp8tri.cuh"
+#include "ef2triprod8h.h"
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+struct Ef2TriProd8hW {
+  const __nv_fp8_e4m3* wt = nullptr;
+  float inv = 1.f;
+  const float* epi = nullptr;
+};
+inline bool ef2TriProd8hOn(int C) {
+  if (ef2tr12::OVF_OFF || !PAIR16 || C != 256 || !fp8Tensor() || !approxAllowed(2) || ccOf() != 89 ||
+      !fitsSmem(ef2triprod8h::SMEM_PROD)) return false;
+  static LF_TLS int stDev = -1, stOk = -1;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void)cudaGetLastError(); return false; }
+  if (stDev != dev || stOk < 0) {
+    if (capturingNow()) return false;
+    stOk = ef2triprod8h::ready() ? 1 : 0;
+    stDev = dev;
+  }
+  return stOk == 1;
+}
+inline bool ef2TriProd8hUse(int L, int C) {
+  return ef2TriProd8hOn(C) && f8t::applies(C) && ((L + 15) / 16 * 16) >= ef2triprod8h::MIN_NP && L <= 32768;
+}
+inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
+  static LF_TLS std::map<std::string, Ef2TriProd8hW> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto it = cache.find(Tn);
+  if (it != cache.end()) return &it->second;
+  if (capturingNow()) return nullptr;
+  const std::string pg = concatColumns("f/" + Tn + "projectionGate~", C,
+                                       {{"f/" + Tn + "projection", 2 * C, false},
+                                        {"f/" + Tn + "gate", 2 * C, false}});
+  half* wt = scratch<half>("f8t.wt16", triInTileHalves(C));
+  tileTriIn(Wh(pg), Fh(Tn + "gatingLinear"), C, 16, wt);
+  const size_t n = (size_t)5 * C * C;
+  unsigned* dm = scratch<unsigned>("f8t.absmax", 1);
+  CK(cudaMemsetAsync(dm, 0, 4, STREAM));
+  f8t::launchAbsMaxHalf(wt, n, dm, STREAM);
+  unsigned hm = 0;
+  CK(cudaMemcpyAsync(&hm, dm, 4, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  float mx; memcpy(&mx, &hm, 4);
+  if (!std::isfinite(mx)) return nullptr;
+  int k = 0;
+  if (mx > 0.f) { while (mx * ldexpf(1.f, k + 1) <= 448.f) ++k; while (mx * ldexpf(1.f, k) > 448.f) --k; }
+  float* sc = wpool<float>((size_t)3 * C);
+  int* sh = scratch<int>("ef2tp8.sh", (size_t)2 * C);
+  ef2triprod8h::computeScales(F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                              Fh(Tn + "projection"), C, sc, sh, STREAM);
+  __nv_fp8_e4m3* o = wpool<__nv_fp8_e4m3>(n);
+  ef2triprod8h::packTiles8Sc(wt, sc, o, C, ldexpf(1.f, k), STREAM);
+  CK(cudaGetLastError());
+  Ef2TriProd8hW r{o, ldexpf(1.f, -k), sc + 2 * C};
+  return &cache.emplace(Tn, r).first->second;
+}
+#endif
 #include "triout8.cuh"
 #include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 #if defined(LF_EF2_MAIN_TU)
@@ -473,6 +530,10 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8;
       // on GeForce RTX 5090 from 640 tokens, pad to 64 for mx8Tri12K unless LF_EF2_PROD8_SM12 bypasses it)
       const int lp16 = (L + 15) / 16 * 16;
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      unsigned* tpOvf = ef2TriProd8hUse(L, C) ? ef2tr12::ovfDev() : nullptr;
+      const Ef2TriProd8hW* tpW = tpOvf ? ef2TriProd8hTiles(Tn, C) : nullptr;
+#endif
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
 #if LF_EF2_PROD8_SM12
       const bool prod8Bypass = PAIR16 && C == 256 && ccOf() == 120 && lfmath::allowApprox() &&
@@ -485,6 +546,9 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #else
       Lp = lp16;
 #endif
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      if (tpW) Lp = ef2triprod8h::triPadLp(L);
+#endif
       plane = (size_t)Lp * Lp;
       F8* a = scratch<F8>("ftri.a8", plane * C);
       F8* b = scratch<F8>("ftri.b8", plane * C);
@@ -492,6 +556,23 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // ...and the output gate t2 e4m3 as well (an approximation: the sigmoid's argument to 3 mantissa bits; half the
       // bytes of the [rows, C] gate the input kernel writes and the output kernel reads)
       F8* t2q = scratch<F8>("ftri.t28", plane * C);
+      TP* prod = scratch<TP>("ftri.prod", plane * C);
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      const bool useTp8h = tpW && Lp >= ef2triprod8h::MIN_NP && Lp <= 32768 &&
+                           !(Lp & 15) && !(plane & 15) &&
+                           !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)prod) & 15);
+      if (useTp8h) {
+        f8t::Rect r;
+        r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
+        unsigned* ovfTriIn = nullptr;
+#if LF_EF2_TRIIN8_H16 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+        if (f8t::form() == f8t::TILES4) ovfTriIn = ef2tr12::halfSumsOvf();
+#endif
+        CK(f8t::launchTriIn8_256(f8t::form(), PAIR16, ovfTriIn, pair, mask,
+                                 F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
+                                 tpW->wt, tpW->inv, a, b, t2q, L, Lp, plane, r, STREAM));
+      } else {
+#endif
       // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
 #if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI
@@ -527,12 +608,17 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
           triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
 #endif
       }
-      TP* prod = scratch<TP>("ftri.prod", plane * C);
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      }
+#endif
 #if LF_EF2_PROD8_SM12 || LF_EF2_PROD8_SM89
       // sm_120 (and opt-in sm_89): recycled trunk/lmEncoder blocks only so 1-pass stages pay no calibration cost.
       // Reuses the mutually exclusive ftri.prod slot (2*plane*C >= plane*C bytes) to preserve roomFor OOM budgeting.
       const bool recycles = (!Tn.compare(0, 7, "blocks/") || !Tn.compare(0, 17, "lmEncoder/blocks/"));
       if (PAIR16 && C == 256 &&
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+          !useTp8h &&
+#endif
           ((LF_EF2_PROD8_SM12 && ccOf() == 120 && lfmath::allowApprox()) ||
            (LF_EF2_PROD8_SM89 && ccOf() == 89 && approxAllowed(2))) &&
           recycles && to8sm12::ready(Lp)) {
@@ -552,6 +638,17 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       }
 #endif
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      bool triProd8hDone = false;
+      if (useTp8h) {
+        triProd8hDone = ef2triprod8h::launchProd(outgoing ? a : b, outgoing ? b : a, prod,
+                                                 Lp, Lp, plane, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM);
+        if (!triProd8hDone) { fprintf(stderr, "ef2: triProd8hSm89K refused a lockstep pair\n"); lfExit(1); }
+        ef2tr12::OVF_USED = true;
+        CK(cudaGetLastError());
+      }
+      if (!triProd8hDone) {
+#endif
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
       if (ef2mx8::launchTriContract(Lp, Lp, plane, Lp, plane, C, 1.f, outgoing ? a : b, outgoing ? b : a, prod, STREAM)) {
         CK(cudaGetLastError());
@@ -559,6 +656,9 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #endif
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);
       else triContractTN(Lp, plane, C, 1.f, b, a, prod, true);
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+      }
+#endif
       // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
       // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
@@ -1498,9 +1598,15 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     const bool prod8Bypass = false;
 #endif
     const int lpF8 = (f8 && !prod8Bypass) ? ef2mx8::triPadLp(L, STREAM) : (L + 15) / 16 * 16;
-    const size_t planeF8 = (size_t)lpF8 * lpF8;
+    size_t planeF8 = (size_t)lpF8 * lpF8;
 #else
-    const size_t planeF8 = plane16;
+    size_t planeF8 = plane16;
+#endif
+#if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+    if (f8 && ef2TriProd8hUse(L, C)) {
+      const int lp89 = ef2triprod8h::triPadLp(L);
+      planeF8 = (size_t)lp89 * lp89;
+    }
 #endif
     if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.ab90f8", "ftri.prod", "ftri.prod8" })
         : f8 ? !roomFor(5 * planeF8 * C, { "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod" })
