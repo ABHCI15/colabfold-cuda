@@ -6395,6 +6395,31 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             const bool gpWhole = gp.tiles == gp.n * gp.tilesRow;
             // ...and only where the column pass will be read by the packing form of ginw90ManyK, the one that takes them (CODEX's finding)
             gp.alpha = 1.f / (gridOut8Sc * w8.second);
+#if LF_PAIR_GOUT_TRANS_256 && (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_E8_SAT
+            if constexpr (std::is_same_v<T, half>) {
+              if (column && trOutWhole && gpWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+                  !mg::splitting(pair) && C == tri90::CZ && Wd == C && D == 32 && PAIR16 && fp8TriHopper() &&
+                  hopperKernels() && lfmath::allowApprox() && prs >= (size_t)h90Min() * h90Min()
+#if LF_GRIDIN16_TC5
+                  && !wide16.qkvg
+#endif
+              ) {
+                const std::string trP = column->block + ".pairTransition";
+                if (!isDeadTransition(trP) && !lastTrunkTransition(trP) &&
+                    hasW(trP + ".transition1") && hasW(trP + ".transition2") &&
+                    hasW(trP + ".inputLayerNormScale") && hasW(trP + ".inputLayerNormOffset") &&
+                    !hasW(trP + ".transition1Bias") && !hasW(trP + ".transition2Bias") && !hasW(trP + ".transition1a")) {
+                  const size_t w1Len = lenW(trP + ".transition1");
+                  const int trI = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+                  if ((trI == 512 || trI == 1024) &&
+                      tri90::goutTransition256(g8, w8.first, gp.alpha, pair, prs, trP + ".", trI)) {
+                    column->done = true;
+                    continue;
+                  }
+                }
+              }
+            }
+#endif
 #if LF_PAIR_COL_LN90
             if constexpr (std::is_same_v<T, half>) {
               if (column && trOutWhole && gpWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !mg::splitting(pair) &&
