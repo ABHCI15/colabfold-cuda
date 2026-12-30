@@ -35,6 +35,12 @@
 #if LF_OFOLD_MOE120_MX8_L2_PAGE < 0 || LF_OFOLD_MOE120_MX8_L2_PAGE > 1
 #error "LF_OFOLD_MOE120_MX8_L2_PAGE must be 0 or 1"
 #endif
+#ifndef LF_OFOLD_TRI_ROUTE_FUSE
+#define LF_OFOLD_TRI_ROUTE_FUSE 0
+#endif
+#if LF_OFOLD_TRI_ROUTE_FUSE < 0 || LF_OFOLD_TRI_ROUTE_FUSE > 1
+#error "LF_OFOLD_TRI_ROUTE_FUSE must be 0 or 1"
+#endif
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 #define OFOLD_MOE120_CUDA_OK 1
@@ -54,6 +60,11 @@
 #define OFOLD_MOE120_ACTIVE 1
 #else
 #define OFOLD_MOE120_ACTIVE 0
+#endif
+#if LF_OFOLD_TRI_ROUTE_FUSE && OFOLD_MOE120_ACTIVE && LF_OFOLD_MOE120_MX8_USE_MX8
+#define OFOLD_MOE120_TRI_ROUTE_OK 1
+#else
+#define OFOLD_MOE120_TRI_ROUTE_OK 0
 #endif
 
 namespace moe120 {
@@ -1372,16 +1383,52 @@ template <class T> struct PageBuffer {
   ~PageBuffer() { fr(p); }
 };
 
+#if LF_OFOLD_TRI_ROUTE_FUSE
+struct PreRoute120 {
+  int* sel = nullptr;
+  float* wsel = nullptr;
+  int* counts = nullptr;
+  uint8_t* xQ = nullptr;
+  uint8_t* xSc = nullptr;
+  size_t page = 0;
+  int qMode = 0;  // 0 = MXFP8 (C, C/32), 1 = NVFP4 (C/2, C/16)
+  const half* wRouterH = nullptr;
+  const float* rbias = nullptr;
+  const float* gbias = nullptr;
+};
+inline bool validPreRoute120(const PreRoute120* pre) {
+  return pre && pre->sel && pre->wsel && pre->counts && pre->xQ && pre->xSc &&
+         pre->page > 0u && pre->page <= 16384u && (pre->page & 127u) == 0u;
+}
+#endif
+
 #include "ofold_moe120_nv4.cuh"
 
 inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int C, int Hd,
-                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid) {
+                         const Wp& w1, const Wp& w2, const Wp& w3, const int* groups, const float* valid
+#if LF_OFOLD_TRI_ROUTE_FUSE
+                         , const PreRoute120* pre = nullptr
+#endif
+                         ) {
   if (EXACT || skip() || !groups || !st().ready()) return false;
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  if (pre && !validPreRoute120(pre)) return false;
+#endif
 #if defined(LF_OFOLD_MOE120_NV4_MODE) && LF_OFOLD_MOE120_NV4_MODE > 0 && LF_OFOLD_MOE120_MX8_USE_MX8 && OFOLD_MOE120_PTX_OK
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  if (moeSwiglu120Nv4(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid, pre)) return true;
+  if (pre && pre->qMode == 1) lfFailJob("ofold: pre-routed NVFP4 moeSwiglu120Nv4 declined unexpectedly");
+#else
   if (moeSwiglu120Nv4(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return true;
 #endif
+#endif
   if ((C % 128) != 0 || (Hd % 64) != 0 || C < 128 || Hd < 64) return false;
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  if (pre && pre->qMode != 0) return false;
+  if ((!pre && !x) || (((uintptr_t)(pre ? reinterpret_cast<const void*>(pre->xQ) : reinterpret_cast<const void*>(x)) | (uintptr_t)out) & 15u) != 0) return false;
+#else
   if ((((uintptr_t)x | (uintptr_t)out) & 15u) != 0) return false;
+#endif
   const L se = ff.sub("shared_expert");
   const Wp sw1 = se("gate_projection/weight");
   const Wp sw2 = se("value_projection/weight");
@@ -1411,25 +1458,40 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
   if (fixed >= cap || perRow > cap - fixed) return false;
 #if LF_OFOLD_MOE120_MX8_R2 && LF_OFOLD_MOE120_MX8_L2_PAGE && !LF_OFOLD_MOE120_MX8_YB_MODE
   const size_t maxPgYb = std::max<size_t>(4096u, ((size_t)76 << 20) / ((size_t)TOPK * (size_t)C * 2u));
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(maxPgYb, std::min<size_t>(16384u, (cap - fixed) / perRow))));
+  const size_t calcPage = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(maxPgYb, std::min<size_t>(16384u, (cap - fixed) / perRow))));
 #else
-  const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+  const size_t calcPage = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+#endif
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t page = pre ? pre->page : calcPage;
+#else
+  const size_t page = calcPage;
 #endif
   const int maxBm = (moe80::chooseBM80(page, C, Hd) == 128) ? 128 : 64;
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
   const size_t maxTileCap = (page * TOPK + (size_t)NE * 16 + 15u) / 16u;
   auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
   const size_t nMeta = align64((size_t)(3 * NE + 1) + maxTileCap);
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t nSel = pre ? 0u : align64(page * TOPK);
+#else
   const size_t nSel = align64(page * TOPK);
+#endif
   const size_t nSlots = align64(maxSlots);
   PageBuffer<int> iBufPage(nMeta + nSel + nSlots);
   int* iBuf = iBufPage.p;
   if (!iBuf) return false;
   int* meta = iBuf; int* sel = meta + nMeta; int* slotPos = sel + nSel;
   int *counts = meta, *offset = meta + NE, *cursor = meta + 2 * NE, *nTiles = meta + 3 * NE, *tileExpert = meta + 3 * NE + 1;
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  PageBuffer<float> wselPage(pre ? 0u : align64(page * TOPK));
+  float* wsel = pre ? nullptr : wselPage.p;
+  if (!pre && !wsel) return false;
+#else
   PageBuffer<float> wselPage(align64(page * TOPK));
   float* wsel = wselPage.p;
   if (!wsel) return false;
+#endif
 #if LF_OFOLD_MOE120_MX8_R2 && LF_OFOLD_MOE120_MX8_YB_MODE
   const size_t nYbq = align64(maxSlots * (size_t)C);
   const size_t nYbsc = align64(maxSlots * (size_t)(C >> 5));
@@ -1442,8 +1504,13 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
   __nv_bfloat16* Yb = YbPage.p;
   if (!Yb) return false;
 #endif
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const size_t nXq = pre ? 0u : align64(page * (size_t)C);
+  const size_t nXsc = pre ? 0u : align64(page * (size_t)(C >> 5));
+#else
   const size_t nXq = align64(page * (size_t)C);
   const size_t nXsc = align64(page * (size_t)(C >> 5));
+#endif
   const size_t hbRows = std::max(maxSlots, (page + 63u) & ~size_t(63u));
   const size_t nHbq = align64(hbRows * (size_t)Hd);
   const size_t nHbsc = align64(hbRows * (size_t)(Hd >> 5));
@@ -1454,34 +1521,45 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
 
   for (size_t p0 = 0; p0 < P; p0 += page) {
     const size_t np = std::min(page, P - p0);
-    const float* xp = x + p0 * (size_t)C;
     float* op = out + p0 * (size_t)C;
     const float* vp = valid ? valid + p0 : nullptr;
     const int bm = (moe80::chooseBM80(np, C, Hd) == 128) ? 128 : 64;
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * bm) / bm);
-    zero(counts, NE * 4);
-
-#if LF_OFOLD_MOE120_MX8_R2
-    if (np < 4096u) {
-      routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(
-          xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
-          sel, wsel, counts, xQ, xSc, np, C);
-    } else {
-      routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(
-          xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
-          sel, wsel, counts, xQ, xSc, np, C);
-    }
-#else
-    if (np <= 8192u) {
-      routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(
-          xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
-          sel, wsel, counts, xQ, xSc, np, C);
-    } else {
-      routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(
-          xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
-          sel, wsel, counts, xQ, xSc, np, C);
-    }
+#if LF_OFOLD_TRI_ROUTE_FUSE
+    if (pre) {
+      const size_t subIdx = p0 / page;
+      counts = pre->counts + subIdx * (size_t)NE;
+      sel = pre->sel + p0 * (size_t)TOPK;
+      wsel = pre->wsel + p0 * (size_t)TOPK;
+      xQ = pre->xQ + p0 * (size_t)C;
+      xSc = pre->xSc + p0 * (size_t)(C >> 5);
+    } else
 #endif
+    {
+      const float* xp = x + p0 * (size_t)C;
+      zero(counts, NE * 4);
+#if LF_OFOLD_MOE120_MX8_R2
+      if (np < 4096u) {
+        routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(
+            xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
+            sel, wsel, counts, xQ, xSc, np, C);
+      } else {
+        routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(
+            xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
+            sel, wsel, counts, xQ, xSc, np, C);
+      }
+#else
+      if (np <= 8192u) {
+        routeAndPrep120Mx8K<16><<<blocks(np, 16), 128, 0, STREAM>>>(
+            xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
+            sel, wsel, counts, xQ, xSc, np, C);
+      } else {
+        routeAndPrep120Mx8K<32><<<blocks(np, 32), 128, 0, STREAM>>>(
+            xp, wRouter.h, groups + p0, vp, rbW.f, gbW.f,
+            sel, wsel, counts, xQ, xSc, np, C);
+      }
+#endif
+    }
     moe80::scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, moe80::bmShiftOf(bm));
     moe80::assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
@@ -1637,7 +1715,98 @@ inline bool moeSwiglu120(const L& ff, const float* x, float* out, size_t P, int 
 #endif
 }
 
+#if LF_OFOLD_TRI_ROUTE_FUSE && LF_OFOLD_MOE120_MX8_USE_MX8
+inline bool canPreRoute120(const L& ff, size_t P, int C, PreRoute120& pr) {
+  pr = PreRoute120{};
+  if (EXACT || skip() || C != 512 || P < 128u || !st().ready()) return false;
+  const int Hd = ff.dim("gate_weight", 1);
+  if ((Hd % 64) != 0 || Hd < 64) return false;
+  const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
+  const L se = ff.sub("shared_expert");
+  const Wp sw1 = se("gate_projection/weight"), sw2 = se("value_projection/weight"), sw3 = se("output_projection/weight");
+  const Wp wRouter = ff("router/weight"), rbW = ff("routing_bias"), gbW = ff("global_routing_bias");
+  if (!w1.h || !w2.h || !w3.h || !sw1.h || !sw2.h || !sw3.h || !wRouter.h || !rbW.f || !gbW.f) return false;
+  if ((((uintptr_t)wRouter.h | (uintptr_t)rbW.f | (uintptr_t)gbW.f) & 15u) != 0) return false;
+#if defined(LF_OFOLD_MOE120_NV4_MODE) && LF_OFOLD_MOE120_NV4_MODE > 0 && OFOLD_MOE120_PTX_OK
+  if (nv4St().ready() && moe80::chooseBM80(std::min<size_t>(P, 16384u), C, Hd) == 128) {
+#if LF_OFOLD_MOE120_NV4_MODE == 1
+    const bool okW = st().getWeight(w1.h, (size_t)NE * (size_t)Hd, C) && st().getWeight(w2.h, (size_t)NE * (size_t)Hd, C) &&
+                     st().getWeight(sw1.h, (size_t)Hd, C) && st().getWeight(sw2.h, (size_t)Hd, C) &&
+                     nv4St().getWeightNv4(w3.h, (size_t)NE * (size_t)C, Hd) && nv4St().getWeightNv4(sw3.h, (size_t)C, Hd);
 #else
+    const bool okW = nv4St().getWeightNv4(w1.h, (size_t)NE * (size_t)Hd, C) && nv4St().getWeightNv4(w2.h, (size_t)NE * (size_t)Hd, C) &&
+                     nv4St().getWeightNv4(sw1.h, (size_t)Hd, C) && nv4St().getWeightNv4(sw2.h, (size_t)Hd, C) &&
+                     nv4St().getWeightNv4(w3.h, (size_t)NE * (size_t)C, Hd) && nv4St().getWeightNv4(sw3.h, (size_t)C, Hd);
+#endif
+    if (okW) {
+      const size_t cap = (size_t)192 << 20;
+      const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + (size_t)C + (size_t)Hd);
+      const size_t perRow = 4 * (2 * (size_t)TOPK + 1) + 4 * (size_t)TOPK
+                          + (size_t)C + (size_t)(C >> 4)
+                          + (size_t)TOPK * ((size_t)C + (size_t)(C >> 5) + (size_t)(Hd >> 1) + (size_t)(Hd >> 4));
+      if (fixed < cap && perRow <= cap - fixed) {
+        const size_t pg = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+        if (pg >= 128u && (pg & 127u) == 0) {
+          pr.page = pg;
+          pr.qMode = (LF_OFOLD_MOE120_NV4_MODE == 2) ? 1 : 0;
+          pr.wRouterH = wRouter.h; pr.rbias = rbW.f; pr.gbias = gbW.f;
+          return true;
+        }
+      }
+    }
+  }
+#endif
+  const int bm0 = moe80::chooseBM80(std::min<size_t>(P, 16384u), C, Hd);
+  if (bm0 != 64 && bm0 != 128) return false;
+  if (!st().getWeight(w1.h, (size_t)NE * (size_t)Hd, C) || !st().getWeight(w2.h, (size_t)NE * (size_t)Hd, C) ||
+      !st().getWeight(w3.h, (size_t)NE * (size_t)C, Hd) || !st().getWeight(sw1.h, (size_t)Hd, C) ||
+      !st().getWeight(sw2.h, (size_t)Hd, C) || !st().getWeight(sw3.h, (size_t)C, Hd)) return false;
+  const size_t cap = (size_t)192 << 20;
+  const size_t fixed = 8192 + (size_t)(NE + 1) * 128 * (4 + 2 * (size_t)C + (size_t)Hd + (size_t)(Hd >> 5));
+  const size_t perRow = 4 * (2 * (size_t)TOPK + 1) + 4 * (size_t)TOPK
+                      + (size_t)C + (size_t)(C >> 5)
+                      + (size_t)TOPK * (2 * (size_t)C + (size_t)Hd + (size_t)(Hd >> 5));
+  if (fixed >= cap || perRow > cap - fixed) return false;
+#if LF_OFOLD_MOE120_MX8_R2 && LF_OFOLD_MOE120_MX8_L2_PAGE && !LF_OFOLD_MOE120_MX8_YB_MODE
+  const size_t maxPgYb = std::max<size_t>(4096u, ((size_t)76 << 20) / ((size_t)TOPK * (size_t)C * 2u));
+  const size_t pg = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(maxPgYb, std::min<size_t>(16384u, (cap - fixed) / perRow))));
+#else
+  const size_t pg = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+#endif
+  if (pg < 128u || (pg & 127u) != 0) return false;
+  pr.page = pg; pr.qMode = 0;
+  pr.wRouterH = wRouter.h; pr.rbias = rbW.f; pr.gbias = gbW.f;
+  return true;
+}
+
+inline void moeSwigluPreRouted(const L& ff, const PreRoute120& pre, float* out, size_t P, int C,
+                               const int* groups, const float* valid) {
+  const int Hd = ff.dim("gate_weight", 1);
+  const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
+  if (!moeSwiglu120(ff, nullptr, out, P, C, Hd, w1, w2, w3, groups, valid, &pre)) {
+    lfFailJob("ofold: moeSwigluPreRouted failed unexpectedly");
+  }
+}
+#endif
+#else
+#if LF_OFOLD_TRI_ROUTE_FUSE
+struct PreRoute120 {
+  int* sel = nullptr;
+  float* wsel = nullptr;
+  int* counts = nullptr;
+  uint8_t* xQ = nullptr;
+  uint8_t* xSc = nullptr;
+  size_t page = 0;
+  int qMode = 0;
+  const half* wRouterH = nullptr;
+  const float* rbias = nullptr;
+  const float* gbias = nullptr;
+};
+inline bool canPreRoute120(const L&, size_t, int, PreRoute120& pr) { pr = PreRoute120{}; return false; }
+inline void moeSwigluPreRouted(const L&, const PreRoute120&, float*, size_t, int, const int*, const float*) {
+  lfFailJob("ofold: moeSwigluPreRouted called when moe120 inactive");
+}
+#endif
 inline bool& userNoFp8() { static bool v = false; return v; }
 inline bool ready() { return false; }
 struct SkipGuard { explicit SkipGuard(bool) {} };

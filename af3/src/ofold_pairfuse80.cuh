@@ -2673,6 +2673,450 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
 #endif
 }
 
+#if defined(LF_OFOLD_TRI_ROUTE_FUSE) && LF_OFOLD_TRI_ROUTE_FUSE && \
+    !(defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3)
+#warning "LF_OFOLD_TRI_ROUTE_FUSE=1 disabled: requires CUDA>=12.8, LF_OFOLD_MOE120_MX8=1, LF_OFOLD_MOE120_MX8_USE_MX8=1, LF_OFOLD_MOE80_V2_ANY=1, and LF_OFOLD_PAIRFUSE80_V3=1"
+#endif
+
+#if defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3
+// KESTREL rule: sm_120a-only PTX (cvt.e2m1x2 / e4m3x2) guarded strictly on __CUDA_ARCH_FEAT_SM120_ALL
+// with deterministic __launch_bounds__(32) probe kernel. QMODE=0 (MXFP8) uses sm_80+ PTX only.
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+__global__ void __launch_bounds__(32) probeTriRouteNv4K() {}
+#else
+__global__ void __launch_bounds__(1024) probeTriRouteNv4K() {}
+#endif
+inline bool triRouteNv4Supported() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev < 0 || dev >= 64) return false;
+  static LF_TLS int stBuf[64] = {};
+  if (stBuf[dev] != 0) return stBuf[dev] > 0;
+  if (capturingNow()) return false;
+  cudaFuncAttributes pa{};
+  if (cudaFuncGetAttributes(&pa, probeTriRouteNv4K) != cudaSuccess) {
+    (void)cudaGetLastError();
+    stBuf[dev] = -1;
+    return false;
+  }
+  const bool ok = (pa.maxThreadsPerBlock == 32 && pa.binaryVersion >= 120);
+  stBuf[dev] = ok ? 1 : -1;
+  return ok;
+}
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+__device__ __forceinline__ uint8_t trfCvtE2m1x2(float lo, float hi) {
+  uint32_t out;
+  asm volatile("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %1, %2; cvt.u32.u8 %0, t; }\n"
+               : "=r"(out) : "f"(hi), "f"(lo));
+  return (uint8_t)out;
+}
+__device__ __forceinline__ uint8_t trfUe4m3ScaleFast(uint32_t maxAbsU, float& invOut) {
+  if (maxAbsU >= 0x7f800000u) { invOut = 0.f; return 0x7fu; }
+  const float amax = __uint_as_float(maxAbsU);
+  if (amax <= 0.f) { invOut = 0.f; return 0u; }
+  const float t = fminf(amax * (1.f / 6.f), 448.f);
+  uint32_t b;
+  asm volatile("{ .reg .b16 r; cvt.rn.satfinite.e4m3x2.f32 r, 0.0, %1; cvt.u32.u16 %0, r; }\n" : "=r"(b) : "f"(t));
+  b &= 0xffu;
+  if (b == 0u) { invOut = 0.f; return 0u; }
+  uint32_t hv;
+  asm volatile("{ .reg .b16 q; cvt.u16.u32 q, %1; cvt.rn.f16x2.e4m3x2 %0, q; }\n" : "=r"(hv) : "r"(b));
+  const float qf = __half22float2(*reinterpret_cast<const half2*>(&hv)).x;
+  invOut = (qf > 0.f) ? __fdividef(1.f, qf) : 0.f;
+  return (uint8_t)b;
+}
+#endif
+
+// Fused triAttnEndOutProjTransposedBridge512K<0> + routeAndPrep120{Mx8,Nv4}K<32> (0-BYTE bit-exact!).
+// Eliminates the 268.4 MB FP32 hPage write + 268.4 MB cold HBM read per 131,072-row page.
+// Static SMEM = exactly 49,152 B (48.0 KB) -> 2 CTAs/SM, 128 regs/thread, 0 B spill.
+template <int QMODE>
+__global__ void __launch_bounds__(256, 2)
+triAttnEndOutProjRoute512K(const half* __restrict__ oHAll, const half* __restrict__ wOut,
+                           __nv_bfloat16* __restrict__ z, const float* __restrict__ valid,
+                           const int* __restrict__ groups,
+                           const half* __restrict__ wRouterH, const float* __restrict__ rbias, const float* __restrict__ gbias,
+                           int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
+                           uint8_t* __restrict__ xQ, uint8_t* __restrict__ xSc,
+                           size_t r0, size_t n, int T, size_t pageMoe,
+                           const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ __align__(16) union {
+    uint8_t raw[4][128 * 64];  // 32768 B (Phase 1)
+    half sAh[16 * 32 * 32];    // 32768 B (Phase 2: 16 k-tiles x [32,32] half, sw32)
+  } sA;
+  __shared__ __align__(16) union {
+    uint8_t sB[2][128 * 64];
+    uint32_t sOutH2[64][64];
+    struct {
+      union {
+        half sB[2][64 * 32];   // 8192 B
+        float sLogits[32][64]; // 8192 B
+      } u;
+      float sGb[64];           // 256 B
+      int sCounts[64];         // 256 B
+      uint8_t sValid[32];      // 32 B
+    } r;
+  } uStage;
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wm = warp & 3;
+  const int wn = warp >> 2;
+  const size_t m0 = (size_t)blockIdx.x * 128u;
+
+  if (m0 < n) {
+    const int ac16 = tid & 15, ar0 = tid >> 4, akTile = ac16 >> 2, aSub = ac16 & 3;
+    const uint32_t sABase = pf80_su32(sA.raw[akTile]);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const int lr = ar0 + p * 16;
+      const size_t localR = m0 + (size_t)lr;
+      const bool validR = (localR < n);
+      size_t srcRow = 0u;
+      if (validR) {
+        const size_t rowIdx = r0 + localR;
+        const int b = (int)(rowIdx / (size_t)T);
+        const int a = (int)(rowIdx - (size_t)b * (size_t)T);
+        srcRow = (size_t)a * (size_t)T + (size_t)b;
+      }
+      pf80_cp16_sz(sABase + (uint32_t)pf80_sw64(lr, aSub),
+                   oHAll + srcRow * 128u + (size_t)(ac16 << 3), validR ? 16 : 0);
+    }
+    const int bc16 = tid & 3, br0 = tid >> 2;
+    const uint32_t bSwOff = (uint32_t)pf80_sw64(br0, bc16);
+    const uint32_t sB0Base = pf80_su32(uStage.sB[0]), sB1Base = pf80_su32(uStage.sB[1]);
+    auto loadB = [&](uint32_t dstBase, int n0, int kTile) {
+      const size_t kOff = (size_t)(kTile * 32 + (bc16 << 3));
+      pf80_cp16_ca(dstBase + bSwOff, wOut + (size_t)(n0 + br0) * 128u + kOff);
+      pf80_cp16_ca(dstBase + bSwOff + 4096u, wOut + (size_t)(n0 + br0 + 64) * 128u + kOff);
+    };
+    loadB(sB0Base, 0, 0); pf80_cp_commit(); pf80_cp_wait<0>(); __syncthreads();
+    const int aRowBase = wm * 32 + (lane & 15), aC16 = lane >> 4;
+    const uint32_t aOff0 = (uint32_t)pf80_sw64(aRowBase, aC16), aOff1 = (uint32_t)pf80_sw64(aRowBase, 2 + aC16);
+    const int bRowBase = wn * 64 + (lane & 7) + ((lane >> 4) << 3), bC16 = (lane >> 3) & 1;
+    const uint32_t bOff0 = (uint32_t)pf80_sw64(bRowBase, bC16), bOff1 = (uint32_t)pf80_sw64(bRowBase, 2 + bC16);
+    const int gLane = lane >> 2, tig = lane & 3, epiLr0 = wm * 16 + gLane, epiLr1 = epiLr0 + 8, epiXor = (epiLr0 & 7) << 2;
+    for (int ch = 0; ch < 4; ++ch) {
+      const int n0 = ch * 128;
+      if (ch > 0) { loadB(sB0Base, n0, 0); pf80_cp_commit(); pf80_cp_wait<0>(); __syncthreads(); }
+      float acc[2][8][4] = {};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t curB = (k & 1) ? sB1Base : sB0Base;
+        if (k + 1 < 4) { loadB((k & 1) ? sB0Base : sB1Base, n0, k + 1); pf80_cp_commit(); }
+        const uint32_t curA = pf80_su32(sA.raw[k]);
+        uint32_t a0[2][4], a1[2][4], b[2][4];
+        pf80_ldsm4(a0[0], curA + aOff0); pf80_ldsm4(a0[1], curA + aOff0 + 1024u); pf80_ldsm4(b[0], curB + bOff0);
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+          if (jj + 1 < 4) {
+            pf80_ldsm4(b[(jj + 1) & 1], curB + bOff0 + (uint32_t)((jj + 1) * 1024));
+          } else {
+            pf80_ldsm4(a1[0], curA + aOff1);
+            pf80_ldsm4(a1[1], curA + aOff1 + 1024u);
+            pf80_ldsm4(b[(jj + 1) & 1], curB + bOff1);
+          }
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            pf80_mmaF16(acc[i][2 * jj], a0[i], b[jj & 1][0], b[jj & 1][1]);
+            pf80_mmaF16(acc[i][2 * jj + 1], a0[i], b[jj & 1][2], b[jj & 1][3]);
+          }
+        }
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+          if (jj + 1 < 4) pf80_ldsm4(b[(jj + 1) & 1], curB + bOff1 + (uint32_t)((jj + 1) * 1024));
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            pf80_mmaF16(acc[i][2 * jj], a1[i], b[jj & 1][0], b[jj & 1][1]);
+            pf80_mmaF16(acc[i][2 * jj + 1], a1[i], b[jj & 1][2], b[jj & 1][3]);
+          }
+        }
+        if (k + 1 < 4) { pf80_cp_wait<0>(); __syncthreads(); }
+      }
+      __syncthreads();
+      const size_t colIdx8 = (size_t)(ch * 16 + ac16);
+#pragma unroll
+      for (int bt = 0; bt < 2; ++bt) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int swCol2 = (wn * 32 + j * 4 + tig) ^ epiXor;
+          uStage.sOutH2[epiLr0][swCol2] = pf80_packH2(acc[bt][j][0], acc[bt][j][1]);
+          uStage.sOutH2[epiLr1][swCol2] = pf80_packH2(acc[bt][j][2], acc[bt][j][3]);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const int lr = ar0 + p * 16;
+          const int actualRow = (lr >> 4) * 32 + bt * 16 + (lr & 15);
+          const size_t localR = m0 + (size_t)actualRow;
+          if (localR < n) {
+            const size_t rowIdx = r0 + localR;
+            const int swCol2 = (ac16 * 4) ^ ((lr & 7) << 2);
+            const uint4 oU = *reinterpret_cast<const uint4*>(&uStage.sOutH2[lr][swCol2]);
+            uint4* __restrict__ zPtr = reinterpret_cast<uint4*>(z + rowIdx * 512u) + colIdx8;
+            float zv[8], ov[8];
+            unpackBf16x8(*zPtr, zv); unpackHalfx8(oU, ov);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) zv[m] += ov[m];
+            *zPtr = packBf16x8(zv);
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+  if (m0 >= n) return;
+
+  float wnReg[16], bnReg[16];
+  pf80_preloadAffine512(wnReg, bnReg, nw, nb_, lane);
+  if (tid < 64) { uStage.r.sGb[tid] = gbias[tid]; uStage.r.sCounts[tid] = 0; }
+
+  const size_t subIdx = m0 / pageMoe;
+  const size_t subOff = subIdx * pageMoe;
+  int* countsSub = counts + subIdx * 64u;
+  uint8_t* xQSub = xQ + subOff * (QMODE == 0 ? 512u : 256u);
+  uint8_t* xScSub = xSc + subOff * (QMODE == 0 ? 16u : 32u);
+  int* selSub = sel + subOff * 7u;
+  float* wselSub = wsel + subOff * 7u;
+
+  constexpr uint32_t SB_STAGE_B = (uint32_t)(64 * 32 * 2);
+  const int rB = tid >> 2, cB8 = (tid & 3) << 3;
+  const half* gBBase = wRouterH + (size_t)rB * 512u + cB8;
+  const uint32_t smB0 = pf80_su32(uStage.r.u.sB[0]) + (uint32_t)(moe80::sw32(rB, cB8) * 2);
+  const int rWm = warp & 1, rWn = warp >> 1;
+  const int aRow = rWm * 16 + (lane & 15), aCol = (lane >> 4) << 3;
+  const int bRow = rWn * 16 + (lane & 7) + ((lane >> 4) << 3), bCol = ((lane >> 3) & 1) << 3;
+  const uint32_t aBase0 = pf80_su32(sA.sAh) + (uint32_t)(moe80::sw32(aRow, aCol) * 2);
+  const uint32_t aBase1 = pf80_su32(sA.sAh) + (uint32_t)(moe80::sw32(aRow, aCol + 16) * 2);
+  const uint32_t bOff0 = pf80_su32(uStage.r.u.sB[0]) + (uint32_t)(moe80::sw32(bRow, bCol) * 2);
+  const uint32_t bOff1 = pf80_su32(uStage.r.u.sB[0]) + (uint32_t)(moe80::sw32(bRow, bCol + 16) * 2);
+  const int kLane = lane >> 2, cLane = (lane & 3) << 3;
+  const int g = lane >> 2, tig = lane & 3, rA_out = rWm * 16 + g, rB_out = rA_out + 8;
+  const int sub8 = lane >> 3, sl = lane & 7, eBase = sl * 8;
+  const unsigned subMask = 0xffu << (sub8 * 8);
+  const int swLoc = tid >> 3;
+  auto encKey = [](float v, int e) -> uint64_t {
+    uint64_t ord = 0x100000000ull;
+    if (v == v) {
+      if (v == 0.f) v = 0.f;
+      const int32_t bits = __float_as_int(v);
+      const uint32_t u = (bits >= 0) ? ((uint32_t)bits | 0x80000000u) : (~(uint32_t)bits);
+      ord = (uint64_t)u + 1ull;
+    }
+    return (ord << 6) | (uint64_t)(63 - e);
+  };
+  __syncthreads();
+  const float4 g0 = reinterpret_cast<const float4*>(uStage.r.sGb + eBase)[0];
+  const float4 g1 = reinterpret_cast<const float4*>(uStage.r.sGb + eBase)[1];
+  const float gArr[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+
+  for (int b = 0; b < 4; ++b) {
+    const size_t bM0 = m0 + (size_t)(b * 32);
+    if (bM0 >= n) break;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int rLoc = warp + s * 8;
+      const size_t localR = bM0 + (size_t)rLoc;
+      const bool inN = (localR < n);
+      const size_t rowIdx = r0 + localR;
+      const bool ok = inN && (!valid || valid[rowIdx] != 0.f);
+      if (lane == 0) uStage.r.sValid[rLoc] = ok ? 1u : 0u;
+      if (!inN) {
+        *reinterpret_cast<uint4*>(sA.sAh + (kLane * 1024 + moe80::sw32(rLoc, cLane))) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(sA.sAh + ((kLane + 8) * 1024 + moe80::sw32(rLoc, cLane))) = make_uint4(0u, 0u, 0u, 0u);
+        continue;
+      }
+      const size_t subR = localR - subOff;
+      if (!ok) {
+        *reinterpret_cast<uint4*>(sA.sAh + (kLane * 1024 + moe80::sw32(rLoc, cLane))) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(sA.sAh + ((kLane + 8) * 1024 + moe80::sw32(rLoc, cLane))) = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (QMODE == 0) {
+          *reinterpret_cast<uint2*>(xQSub + subR * 512u + (size_t)(lane * 8)) = make_uint2(0u, 0u);
+          *reinterpret_cast<uint2*>(xQSub + subR * 512u + 256u + (size_t)(lane * 8)) = make_uint2(0u, 0u);
+          if ((lane & 3) == 0) {
+            xScSub[subR * 16u + (size_t)kLane] = 0u;
+            xScSub[subR * 16u + (size_t)(kLane + 8)] = 0u;
+          }
+        } else {
+          *reinterpret_cast<uint32_t*>(xQSub + subR * 256u + (size_t)(lane * 4)) = 0u;
+          *reinterpret_cast<uint32_t*>(xQSub + subR * 256u + 128u + (size_t)(lane * 4)) = 0u;
+          if ((lane & 1) == 0) {
+            xScSub[subR * 32u + (size_t)(lane >> 1)] = 0u;
+            xScSub[subR * 32u + 16u + (size_t)(lane >> 1)] = 0u;
+          }
+        }
+        continue;
+      }
+      uint4* zr = reinterpret_cast<uint4*>(z + rowIdx * 512u);
+      float v[16];
+      float sum = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        unpackBf16x8(zr[kk * 32 + lane], v + kk * 8);
+        const float* vs = v + kk * 8;
+        sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+      }
+      const float muLn = warpSum32(sum) * (1.f / 512.f);
+      float var = 0.f;
+#pragma unroll
+      for (int m = 0; m < 16; ++m) { const float d = v[m] - muLn; v[m] = d; var += d * d; }
+      const float invLn = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+#pragma unroll
+      for (int m = 0; m < 16; ++m) v[m] = fmaf(v[m] * invLn, wnReg[m], bnReg[m]);
+
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        const float* vs = v + kk * 8;
+        const int k = kk * 8 + kLane;
+        const half2 h0 = __floats2half2_rn(vs[0], vs[1]), h1 = __floats2half2_rn(vs[2], vs[3]);
+        const half2 h2 = __floats2half2_rn(vs[4], vs[5]), h3 = __floats2half2_rn(vs[6], vs[7]);
+        *reinterpret_cast<uint4*>(sA.sAh + (k * 1024 + moe80::sw32(rLoc, cLane))) =
+            uint4{*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                  *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3)};
+        uint32_t mu = max(max(max(moe120::absBitsF32M(vs[0]), moe120::absBitsF32M(vs[1])),
+                              max(moe120::absBitsF32M(vs[2]), moe120::absBitsF32M(vs[3]))),
+                          max(max(moe120::absBitsF32M(vs[4]), moe120::absBitsF32M(vs[5])),
+                              max(moe120::absBitsF32M(vs[6]), moe120::absBitsF32M(vs[7]))));
+        if constexpr (QMODE == 0) {
+          mu = max(mu, __shfl_xor_sync(0xffffffffu, mu, 2, 4));
+          mu = max(mu, __shfl_xor_sync(0xffffffffu, mu, 1, 4));
+          const uint32_t code = moe120::ue8m0OfM(__uint_as_float(mu));
+          const float invQ = moe120::ue8m0InvM(code);
+          *reinterpret_cast<uint2*>(xQSub + subR * 512u + (size_t)(kk * 256 + lane * 8)) =
+              make_uint2(moe120::packE4m3x4(vs[0], vs[1], vs[2], vs[3], code, invQ),
+                         moe120::packE4m3x4(vs[4], vs[5], vs[6], vs[7], code, invQ));
+          if ((lane & 3) == 0) xScSub[subR * 16u + (size_t)k] = (uint8_t)code;
+        } else {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+          mu = max(mu, __shfl_xor_sync(0xffffffffu, mu, 1, 2));
+          float invQ = 0.f;
+          const uint8_t sc = trfUe4m3ScaleFast(mu, invQ);
+          uint32_t q4 = 0x77777777u;
+          if (sc != 0x7fu) {
+            q4 = (uint32_t)trfCvtE2m1x2(vs[0] * invQ, vs[1] * invQ)
+               | ((uint32_t)trfCvtE2m1x2(vs[2] * invQ, vs[3] * invQ) << 8)
+               | ((uint32_t)trfCvtE2m1x2(vs[4] * invQ, vs[5] * invQ) << 16)
+               | ((uint32_t)trfCvtE2m1x2(vs[6] * invQ, vs[7] * invQ) << 24);
+          }
+          *reinterpret_cast<uint32_t*>(xQSub + subR * 256u + (size_t)(kk * 128 + lane * 4)) = q4;
+          if ((lane & 1) == 0) xScSub[subR * 32u + (size_t)(kk * 16 + (lane >> 1))] = sc;
+#else
+          __trap();
+#endif
+        }
+      }
+    }
+
+    moe80::cp16(smB0, gBBase, true);
+    pf80_cp_commit();
+    float acc[2][4] = {};
+#pragma unroll 1
+    for (int k = 0; k < 16; ++k) {
+      const uint32_t rdStageB = (k & 1) ? SB_STAGE_B : 0u, wrStageB = (k & 1) ? 0u : SB_STAGE_B;
+      if (k + 1 < 16) moe80::cp16(smB0 + wrStageB, gBBase + (size_t)(k + 1) * 32u, true);
+      pf80_cp_commit();
+      pf80_cp_wait<1>();
+      __syncthreads();
+      uint32_t af0[4], af1[4], bf0[4], bf1[4];
+      const uint32_t aShift = (uint32_t)(k * 2048);
+      pf80_ldsm4(af0, aBase0 + aShift);
+      pf80_ldsm4(af1, aBase1 + aShift);
+      pf80_ldsm4(bf0, bOff0 + rdStageB);
+      pf80_ldsm4(bf1, bOff1 + rdStageB);
+      moe80::mmaH(acc[0], af0, bf0[0], bf0[1]);
+      moe80::mmaH(acc[1], af0, bf0[2], bf0[3]);
+      moe80::mmaH(acc[0], af1, bf1[0], bf1[1]);
+      moe80::mmaH(acc[1], af1, bf1[2], bf1[3]);
+      __syncthreads();
+    }
+    pf80_cp_wait<0>();
+    __syncthreads();
+
+#pragma unroll
+    for (int nj = 0; nj < 2; ++nj) {
+      const int col = rWn * 16 + nj * 8 + tig * 2;
+      uStage.r.u.sLogits[rA_out][col]     = acc[nj][0];
+      uStage.r.u.sLogits[rA_out][col + 1] = acc[nj][1];
+      uStage.r.u.sLogits[rB_out][col]     = acc[nj][2];
+      uStage.r.u.sLogits[rB_out][col + 1] = acc[nj][3];
+    }
+    __syncthreads();
+    {
+      const size_t localR = bM0 + (size_t)swLoc;
+      if (localR < n) {
+        const size_t rowIdx = r0 + localR;
+        const size_t subR = localR - subOff;
+        if (!uStage.r.sValid[swLoc]) {
+          if (sl < 7) { selSub[subR * 7u + sl] = -1; wselSub[subR * 7u + sl] = 0.f; }
+        } else {
+        const float* lg = &uStage.r.u.sLogits[swLoc][eBase];
+        const float* rb = rbias + (size_t)groups[rowIdx] * 64u + eBase;
+        const float4 l0 = reinterpret_cast<const float4*>(lg)[0], l1 = reinterpret_cast<const float4*>(lg)[1];
+        const float4 r0v = reinterpret_cast<const float4*>(rb)[0], r1v = reinterpret_cast<const float4*>(rb)[1];
+        const float lArr[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+        const float rArr[8] = {r0v.x, r0v.y, r0v.z, r0v.w, r1v.x, r1v.y, r1v.z, r1v.w};
+        float sc[8]; uint64_t pk[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float s = 1.f / (1.f + expf(-lArr[i]));
+          sc[i] = s;
+          pk[i] = encKey((s + rArr[i]) + gArr[i], eBase + i);
+        }
+        int chosen[7]; float csc[7];
+#pragma unroll
+        for (int k = 0; k < 7; ++k) {
+          uint64_t best = pk[0];
+#pragma unroll
+          for (int i = 1; i < 8; ++i) best = (pk[i] > best) ? pk[i] : best;
+#pragma unroll
+          for (int off = 4; off > 0; off >>= 1) {
+            const uint64_t ov = __shfl_xor_sync(subMask, best, off, 8);
+            if (ov > best) best = ov;
+          }
+          const int win = 63 - (int)(best & 63u), owner = win >> 3, loc = win & 7;
+          float wsc = 0.f;
+          if (sl == owner) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) if (loc == i) { wsc = sc[i]; pk[i] = 0ull; }
+          }
+          wsc = __shfl_sync(subMask, wsc, (sub8 << 3) | owner);
+          if (sl == 0) { chosen[k] = win; csc[k] = wsc; }
+        }
+        if (sl == 0) {
+          for (int a = 1; a < 7; ++a)
+            for (int bb = a; bb > 0 && chosen[bb - 1] > chosen[bb]; --bb) {
+              const int ti = chosen[bb]; chosen[bb] = chosen[bb - 1]; chosen[bb - 1] = ti;
+              const float tf = csc[bb]; csc[bb] = csc[bb - 1]; csc[bb - 1] = tf;
+            }
+          float s = 0.f;
+#pragma unroll
+          for (int k = 0; k < 7; ++k) s += csc[k];
+          s = fmaxf(s, 1.17549435e-38f);
+#pragma unroll
+          for (int k = 0; k < 7; ++k) {
+            selSub[subR * 7u + k] = chosen[k];
+            wselSub[subR * 7u + k] = csc[k] / s;
+            atomicAdd(&uStage.r.sCounts[chosen[k]], 1);
+          }
+        }
+        }
+      }
+    }
+    if (b + 1 < 4) __syncthreads();
+  }
+  __syncthreads();
+  if (tid < 64 && uStage.r.sCounts[tid]) atomicAdd(&countsSub[tid], uStage.r.sCounts[tid]);
+#else
+  (void)oHAll; (void)wOut; (void)z; (void)valid; (void)groups; (void)wRouterH; (void)rbias; (void)gbias;
+  (void)sel; (void)wsel; (void)counts; (void)xQ; (void)xSc; (void)r0; (void)n; (void)T; (void)pageMoe;
+  (void)nw; (void)nb_; (void)eps;
+  __trap();
+#endif
+}
+#endif
+
 // V3 Kernel #4: Tensor-Core HMMA.16816 fused Add + Dual LN + pair_attention bias (paH <= 16)!
 // Replaces 16-head scalar H2F2 + FFMA + SHFL (~500 inst/row) in projectPaBiasFromReg512 with 4-warp split-K
 // mma.sync.m16n8k16 (~1 HMMA/warp-row, exact FP32 acc), lifting addBf16FloatDualLn to HBM bandwidth SOL!
@@ -3534,9 +3978,42 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
 #else
   constexpr bool useHalfMoe = false;
 #endif
+#if defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3
+  moe120::PreRoute120 triPr{};
+  const size_t maxTriN = std::min(P, page);
+  const bool triRouteBase = (useFusedOutEnd && !dense && !useHalfMoe && !preH && !EXACT &&
+                             groups != nullptr && (!paBiasL || fusePaBias) &&
+                             moe120::canPreRoute120(p.sub("feed_forward"), maxTriN, C, triPr) &&
+                             (triPr.qMode == 0 || triRouteNv4Supported()));
+  const size_t maxTriSub = triRouteBase ? ((maxTriN + triPr.page - 1u) / triPr.page) : 0u;
+  dmx8::TmpGuard<int> triSelG, triCountsG;
+  dmx8::TmpGuard<float> triWselG, hFallbackG;
+  dmx8::TmpGuard<uint8_t> triXQG, triXScG;
+  if (triRouteBase) {
+    triSelG.reset(maxTriN * 7u, /*allowFail=*/false);
+    triWselG.reset(maxTriN * 7u, /*allowFail=*/false);
+    triCountsG.reset(maxTriSub * 64u, /*allowFail=*/false);
+    triXQG.reset(maxTriN * (size_t)(triPr.qMode == 0 ? 512u : 256u), /*allowFail=*/false);
+    triXScG.reset(maxTriN * (size_t)(triPr.qMode == 0 ? 16u : 32u), /*allowFail=*/false);
+    if (!triSelG || !triWselG || !triCountsG || !triXQG || !triXScG) {
+      lfFailJob("ofold: pairTransitionFused80 triRoute alloc failed");
+    }
+    triPr.sel = triSelG.get();
+    triPr.wsel = triWselG.get();
+    triPr.counts = triCountsG.get();
+    triPr.xQ = triXQG.get();
+    triPr.xSc = triXScG.get();
+  }
+  if (!preH && !dense && !useHalfMoe && !triRouteBase) {
+    hFallbackG.reset(maxTriN * (size_t)C, /*allowFail=*/false);
+    if (!hFallbackG) lfFailJob("ofold: pairTransitionFused80 h alloc failed");
+  }
+  float* h = preH ? preH : hFallbackG.get();
+#else
   float* hOwn = (!preH && !dense && !useHalfMoe) ? tmpf(std::min(P, page) * (size_t)C) : nullptr;
   TmpFree<float> hOwnG(hOwn);
   float* h = preH ? preH : hOwn;
+#endif
   half* hDenseH = (dense || useHalfMoe) ? tmp<half>(std::min(P, page) * (size_t)C) : nullptr;
   TmpFree<half> hDenseHG(hDenseH);
   float* o = tmpf(std::min(P, page) * (size_t)C);
@@ -3663,6 +4140,43 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
       } else
 #endif
       {
+#if defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3
+        const float* validR = valid ? (valid + r0) : nullptr;
+        if (triRouteBase && n >= triPr.page) {
+          const size_t nSub = (n + triPr.page - 1u) / triPr.page;
+          zero(triPr.counts, nSub * 64u * 4u);
+          if (triPr.qMode == 0) {
+            triAttnEndOutProjRoute512K<0><<<blocks(n, 128), 256, 0, STREAM>>>(
+                oHTransposed, oHOutW, z, valid, groups, triPr.wRouterH, triPr.rbias, triPr.gbias,
+                triPr.sel, triPr.wsel, triPr.counts, triPr.xQ, triPr.xSc,
+                r0, n, T, triPr.page, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+          } else {
+            triAttnEndOutProjRoute512K<1><<<blocks(n, 128), 256, 0, STREAM>>>(
+                oHTransposed, oHOutW, z, valid, groups, triPr.wRouterH, triPr.rbias, triPr.gbias,
+                triPr.sel, triPr.wsel, triPr.counts, triPr.xQ, triPr.xSc,
+                r0, n, T, triPr.page, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+          }
+          moe120::moeSwigluPreRouted(p.sub("feed_forward"), triPr, o, n, C, groups + r0, validR);
+        } else {
+          if (!h) {
+            hFallbackG.reset(maxTriN * (size_t)C, /*allowFail=*/false);
+            if (!hFallbackG) lfFailJob("ofold: pairTransitionFused80 fallback h alloc failed");
+            h = hFallbackG.get();
+          }
+          if (useFusedOutEnd) {
+            triAttnEndOutProjTransposedBridge512K<0><<<blocks(n, 128), 256, 0, STREAM>>>(
+                oHTransposed, oHOutW, z, h, nullptr, nullptr, nullptr, valid,
+                r0, n, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+          } else if (updTransposed) {
+            addTransposedMaskLnBf16Paged512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+                z, updTransposed, h, valid, r0, n, T, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+          } else if (!preH) {
+            maskLnBf16ToFloat512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
+                zp, h, validR, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+          }
+          moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, validR);
+        }
+#else
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {
           triAttnEndOutProjTransposedBridge512K<0><<<blocks(n, 128), 256, 0, STREAM>>>(
@@ -3681,6 +4195,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
               zp, h, valid + r0, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
         }
         moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);
+#endif
       }
     }
 
@@ -3806,7 +4321,13 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
   }
 
   (void)useTcPaBias; (void)useFusedOutEnd;
+#if defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3
+  h = nullptr;
+  hFallbackG.reset();
+  triSelG.reset(); triWselG.reset(); triCountsG.reset(); triXQG.reset(); triXScG.reset();
+#else
   fr(hOwn);
+#endif
   fr(hDenseH);
   fr(o);
 }
