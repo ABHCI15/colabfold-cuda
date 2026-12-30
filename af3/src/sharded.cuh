@@ -140,6 +140,25 @@ inline PeerPlanes peerPlanes(const mg::Shared& a, const mg::Shared* b, int n) {
 // ([C][rows][np] from channel 0, as sent), written into its planes
 // [g][np][np]; the ranks walked from this one (rot)
 struct PushSlots { uint4* a[mg::MAX_RANKS]; uint4* b[mg::MAX_RANKS]; int ch[mg::MAX_RANKS], cnt[mg::MAX_RANKS]; int world, rank; };
+// A row of the 2-D copy is one channel's [lo, lo + rows) strip. In the slab
+// the strips are consecutive, in the slot (or product) a whole plane apart.
+// rows <= np, so the plane is the larger pitch. As in copyBias, stay on the
+// issuing rank's stream and keep each peer's writes together.
+#ifndef LF_SH_TRI_COPY2D
+#define LF_SH_TRI_COPY2D 0
+#endif
+#if LF_SH_TRI_COPY2D
+inline bool copyAsPlaneGroup(int world, int channels, size_t plane) {
+  if (world <= 1 || channels < 2) return false;
+  static LF_TLS const int limit = [] {  // each rank stays on one device
+    int dev, pitch;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&pitch, cudaDevAttrMaxPitch, dev));
+    return pitch;
+  }();
+  return limit > 0 && plane <= (size_t)limit;
+}
+#endif
 // ...and the same moves by COPY ENGINES: each (rank, channel) piece is one run at both ends - a channel's plane's rows
 // [lo, lo + rows), np wide - so cudaMemcpyAsync between devices takes it with no SM held, where the push kernels held
 // theirs for as long as the link took (a simulated rank's local writes hide that; a box's NVLink is ~10x slower). The
@@ -148,6 +167,16 @@ inline void copyPlanes(const PushSlots& ps, const void* srcA, const void* srcB, 
   const size_t piece = (size_t)rows * vecs * 16;
   for (int k = 0; k < ps.world; ++k) {
     const int r = (ps.rank + k) % ps.world;
+#if LF_SH_TRI_COPY2D
+    const int count = std::min(ps.cnt[r], g);
+    const size_t plane = (size_t)np * vecs * 16;
+    if (copyAsPlaneGroup(ps.world, count, plane)) {
+      const size_t src = (size_t)ps.ch[r] * piece, dst = (size_t)lo * vecs * 16;
+      CK(cudaMemcpy2DAsync((char*)ps.a[r] + dst, plane, (const char*)srcA + src, piece, piece, count, cudaMemcpyDefault, st));
+      CK(cudaMemcpy2DAsync((char*)ps.b[r] + dst, plane, (const char*)srcB + src, piece, piece, count, cudaMemcpyDefault, st));
+      continue;
+    }
+#endif
     for (int c = 0; c < ps.cnt[r] && c < g; ++c) {
       const size_t src = (size_t)(ps.ch[r] + c) * piece, dst = ((size_t)c * np + lo) * vecs * 16;
       CK(cudaMemcpyAsync((char*)ps.a[r] + dst, (const char*)srcA + src, piece, cudaMemcpyDefault, st));
@@ -160,6 +189,14 @@ inline void copyRows(const PeerPlanes& pp, const void* prod, int q0, int gc, int
     const int r = (pp.rank + k) % pp.world;
     if (pp.rows[r] <= 0) continue;
     const size_t piece = (size_t)pp.rows[r] * vecs * 16;
+#if LF_SH_TRI_COPY2D
+    const size_t plane = (size_t)np * vecs * 16;
+    if (copyAsPlaneGroup(pp.world, gc, plane)) {
+      CK(cudaMemcpy2DAsync((char*)pp.p[r] + (size_t)q0 * piece, piece, (const char*)prod + (size_t)pp.lo[r] * vecs * 16,
+                           plane, piece, gc, cudaMemcpyDefault, st));
+      continue;
+    }
+#endif
     for (int c = 0; c < gc; ++c)
       CK(cudaMemcpyAsync((char*)pp.p[r] + (size_t)(q0 + c) * piece, (const char*)prod + ((size_t)c * np + pp.lo[r]) * vecs * 16,
                          piece, cudaMemcpyDefault, st));
