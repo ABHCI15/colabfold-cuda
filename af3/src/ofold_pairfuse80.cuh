@@ -1852,25 +1852,34 @@ __device__ __forceinline__ void pf80_quantReg512ToMx8(const float (&v)[16], uint
   for (int k = 0; k < 2; ++k) {
     const int kb = k * 8 + g;
     const float* ys = v + k * 8;
-    const float2 h0 = __half22float2(__float22half2_rn(make_float2(ys[0], ys[1])));
-    const float2 h1 = __half22float2(__float22half2_rn(make_float2(ys[2], ys[3])));
-    const float2 h2 = __half22float2(__float22half2_rn(make_float2(ys[4], ys[5])));
-    const float2 h3 = __half22float2(__float22half2_rn(make_float2(ys[6], ys[7])));
-    float m = fmaxf(fmaxf(fmaxf(fabsf(h0.x), fabsf(h0.y)), fmaxf(fabsf(h1.x), fabsf(h1.y))),
-                    fmaxf(fmaxf(fabsf(h2.x), fabsf(h2.y)), fmaxf(fabsf(h3.x), fabsf(h3.y))));
-    if (!isfinite(h0.x + h0.y + h1.x + h1.y + h2.x + h2.y + h3.x + h3.y)) m = __int_as_float(0x7f800000);
-    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-    const uint32_t code = dmx8::ue8m0Of(m);
+    // Pack to half2 first (4 regs instead of 8 FP32) and reduce exact monotonic FP16 abs bits
+    // to keep triOutProjGateAddLn512K<false, *, true> at 0 B register spill on sm_120a.
+    half2 hp[4];
+    uint32_t m16 = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      hp[j] = __float22half2_rn(make_float2(ys[2 * j], ys[2 * j + 1]));
+      const uint32_t u = *reinterpret_cast<const uint32_t*>(&hp[j]);
+      m16 = max(m16, max(u & 0x7fffu, (u >> 16) & 0x7fffu));
+    }
+    m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 1));
+    m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 2));
+    const uint32_t code = (m16 >= 0x7c00u)
+                              ? 0xFFu
+                              : dmx8::ue8m0Of(__half2float(*reinterpret_cast<const __half*>(&m16)));
     const float inv = dmx8::ue8m0Inv(code);
     uint2 qo;
     if (code >= 1u && code <= 253u) {
-      __nv_fp8x2_e4m3 p0(make_float2(h0.x * inv, h0.y * inv));
-      __nv_fp8x2_e4m3 p1(make_float2(h1.x * inv, h1.y * inv));
-      __nv_fp8x2_e4m3 p2(make_float2(h2.x * inv, h2.y * inv));
-      __nv_fp8x2_e4m3 p3(make_float2(h3.x * inv, h3.y * inv));
-      qo.x = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
-      qo.y = (uint32_t)(*reinterpret_cast<uint16_t*>(&p2)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p3)) << 16);
+      uint32_t w[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const float2 f0 = __half22float2(hp[2 * j]);
+        const float2 f1 = __half22float2(hp[2 * j + 1]);
+        __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv, f0.y * inv));
+        __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv, f1.y * inv));
+        w[j] = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
+      }
+      qo = make_uint2(w[0], w[1]);
     } else {
       qo.x = qo.y = (code == 0xFFu) ? 0x7f7f7f7fu : 0u;
     }
@@ -3799,19 +3808,15 @@ inline bool mhaHalf80AttnOnlyPreQuantMx8(const L& a, const uint8_t* xQ, const ui
   const size_t nqRows = (size_t)B * (size_t)Lq;
   const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, C);
   if (!wQKVg) return false;
-  half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
-  if (!gemmPreQuantXPair(xQ, xSc, wQKVg, qkvgH, nqRows, C, 4 * inner, CUDA_R_16F)) {
-    fr(qkvgH);
-    return false;
-  }
+  dmx8::TmpGuard<half> qkvgH(nqRows * (size_t)(4 * inner), /*allowFail=*/false);
+  if (!qkvgH) return false;
+  if (!gemmPreQuantXPair(xQ, xSc, wQKVg, qkvgH.get(), nqRows, C, 4 * inner, CUDA_R_16F)) return false;
   ap16.qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
-  ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
+  ap16.q = qkvgH.get(); ap16.k = qkvgH.get() + inner; ap16.v = qkvgH.get() + 2 * inner; ap16.g = qkvgH.get() + 3 * inner;
   ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner;
   ap16.oH = oH; ap16.oF = nullptr;
   ap16.B = B; ap16.Lq = Lq; ap16.Lk = Lk; ap16.H = H; ap16.D = D; ap16.ldo = inner;
-  const bool ok = ofoldFlash80::tryLaunch16(ap16);
-  fr(qkvgH);
-  return ok;
+  return ofoldFlash80::tryLaunch16(ap16);
 }
 
 inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t* xSc,
@@ -3854,13 +3859,15 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
     lfFailJob("ofold: triMultFused80Mx8 triBgemmBf16 failed");
   }
   aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
-  half* ah = tmp<half>(P * (size_t)Hm);
+  dmx8::TmpGuard<half> ah(P * (size_t)Hm, /*allowFail=*/false);
+  if (!ah) lfFailJob("ofold: triMultFused80Mx8 ah alloc failed");
   dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
-      ubMx.get(), ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
+      ubMx.get(), ah.get(), T, Tp, p("output_norm/weight"), p("output_norm/bias"));
   ubMx.reset();
 
   const size_t page = (((size_t)128 << 20) / (size_t)C) & ~size_t(127u);  // multiple of 128 for 128x4 sfOff!
-  half* g = tmp<half>(std::min(P, page) * (size_t)C);
+  dmx8::TmpGuard<half> g(std::min(P, page) * (size_t)C, /*allowFail=*/false);
+  if (!g) lfFailJob("ofold: triMultFused80Mx8 g alloc failed");
   const half* wOutH = p("output_projection/weight").h;
   const bool fuseBias = (nextBiasW != nullptr && nextBiasTH != nullptr);
   for (size_t r0 = 0; r0 < P;) {
@@ -3870,24 +3877,24 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
     if (rem > page && rem - page < 16384u) n = ((rem / 2u) + 127u) & ~size_t(127u);
     const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
     uint8_t* xScPage = xSc + dmx8::sfRowOff(r0, C);
-    if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, p("gate_projection/weight").h, g, n, C, C, CUDA_R_16F)) {
+    if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, p("gate_projection/weight").h, g.get(), n, C, C, CUDA_R_16F)) {
       lfFailJob("ofold: triMultFused80Mx8 gate gemmPreQuantXPair failed");
     }
     if (fuseBias) {
       triOutProjGateAddLn512K<false, true, true><<<blocks(padN, 128), 256, 0, STREAM>>>(
-          ah + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g, nullptr,
+          ah.get() + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g.get(), nullptr,
           reinterpret_cast<int8_t*>(xQ + r0 * (size_t)C), reinterpret_cast<float*>(xScPage),
           n, padN, nextLnW, nextLnB, 1e-5f, nextBiasW, nextBiasTH, nullptr, r0, T, nextBiasTpad);
     } else {
       triOutProjGateAddLn512K<false, false, true><<<blocks(padN, 128), 256, 0, STREAM>>>(
-          ah + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g, nullptr,
+          ah.get() + r0 * (size_t)Hm, wOutH, z + r0 * (size_t)C, g.get(), nullptr,
           reinterpret_cast<int8_t*>(xQ + r0 * (size_t)C), reinterpret_cast<float*>(xScPage),
           n, padN, nextLnW, nextLnB, 1e-5f, nullptr, nullptr, nullptr, 0, T, 0);
     }
     r0 += n;
   }
-  fr(g);
-  fr(ah);
+  g.reset();
+  ah.reset();
 }
 
 inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
@@ -3946,9 +3953,9 @@ inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
 
 inline void pairUpdateCore80Mx8(const L& p, __nv_bfloat16* z, int T, const float* mask2, const float* mask2T,
                                 const int* groups, const float* valid,
-                                uint8_t* xPreQ, uint8_t* xPreSc,
-                                const L* paBiasL, float*& paBiasOut, int paH,
-                                bool wantNextX, uint8_t*& nextXQ, uint8_t*& nextXSc,
+                                dmx8::TmpGuard<uint8_t>& xPreQ, dmx8::TmpGuard<uint8_t>& xPreSc,
+                                const L* paBiasL, dmx8::TmpGuard<float>& paBiasOut, int paH,
+                                bool wantNextX, dmx8::TmpGuard<uint8_t>& nextXQ, dmx8::TmpGuard<uint8_t>& nextXSc,
                                 const float* nextLnW, const float* nextLnB) {
   constexpr int C = 512, H = 4;
   const size_t P = (size_t)T * (size_t)T;
@@ -3960,70 +3967,91 @@ inline void pairUpdateCore80Mx8(const L& p, __nv_bfloat16* z, int T, const float
   const L ea = p.sub("triangle_attention_ending_node");
   const L tr = p.sub("transition");
 
-  uint8_t* xQ = xPreQ ? xPreQ : tmp<uint8_t>(padP * (size_t)C);
-  uint8_t* xSc = xPreSc ? xPreSc : tmp<uint8_t>(dmx8::sfSize((int)P, C));
-  if (!xPreQ) lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xQ, xSc, P, padP, tmo("input_norm/weight"), tmo("input_norm/bias"), 1e-5f);
+  // Take ownership of incoming carry immediately so exceptional exits unwind with 0 B leaked.
+  const bool hadPre = (xPreQ.get() != nullptr);
+  dmx8::TmpGuard<uint8_t> xQ = std::move(xPreQ);
+  dmx8::TmpGuard<uint8_t> xSc = std::move(xPreSc);
+  if (!hadPre) {
+    xQ.reset(padP * (size_t)C, /*allowFail=*/false);
+    xSc.reset(dmx8::sfSize((int)P, C), /*allowFail=*/false);
+    if (!xQ || !xSc) lfFailJob("ofold: pairUpdateCore80Mx8 xQ/xSc alloc failed");
+    lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xQ.get(), xSc.get(), P, padP, tmo("input_norm/weight"), tmo("input_norm/bias"), 1e-5f);
+  }
 
-  triMultFused80Mx8(tmo, z, xQ, xSc, T, padP, mask2, true, tmi("input_norm/weight"), tmi("input_norm/bias"));
+  triMultFused80Mx8(tmo, z, xQ.get(), xSc.get(), T, padP, mask2, true, tmi("input_norm/weight"), tmi("input_norm/bias"));
 
-  half* saBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
-  triMultFused80Mx8(tmi, z, xQ, xSc, T, padP, mask2, false, sa("pair_norm/weight"), sa("pair_norm/bias"),
-                    sa("bias_projection/weight").h, saBiasTH, Tpad);
+  dmx8::TmpGuard<half> saBiasTH((size_t)H * (size_t)T * (size_t)Tpad, /*allowFail=*/false);
+  if (!saBiasTH) lfFailJob("ofold: pairUpdateCore80Mx8 saBiasTH alloc failed");
+  triMultFused80Mx8(tmi, z, xQ.get(), xSc.get(), T, padP, mask2, false, sa("pair_norm/weight"), sa("pair_norm/bias"),
+                    sa("bias_projection/weight").h, saBiasTH.get(), Tpad);
 
   const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * (size_t)C)));
   const int rowsAtMx8 = (rowsAtMax >= 128) ? ((rowsAtMax / 128) * 128) : rowsAtMax;
   const L saAp = sa.sub("attention/projection"), eaAp = ea.sub("attention/projection");
-  uint8_t* xEndQ = tmp<uint8_t>(padP * (size_t)C);
-  uint8_t* xEndSc = tmp<uint8_t>(dmx8::sfSize((int)P, C));
-  half* eaBiasTH = tmp<half>((size_t)H * (size_t)T * (size_t)Tpad);
+  dmx8::TmpGuard<uint8_t> xEndQ(padP * (size_t)C, /*allowFail=*/false);
+  dmx8::TmpGuard<uint8_t> xEndSc(dmx8::sfSize((int)P, C), /*allowFail=*/false);
+  dmx8::TmpGuard<half> eaBiasTH((size_t)H * (size_t)T * (size_t)Tpad, /*allowFail=*/false);
+  if (!xEndQ || !xEndSc || !eaBiasTH) lfFailJob("ofold: pairUpdateCore80Mx8 triAttnStart alloc failed");
   {
-    half* oH = tmp<half>((size_t)rowsAtMx8 * (size_t)T * 128u);
+    dmx8::TmpGuard<half> oH((size_t)rowsAtMx8 * (size_t)T * 128u, /*allowFail=*/false);
+    if (!oH) lfFailJob("ofold: pairUpdateCore80Mx8 oH alloc failed");
     const half* saOutW = saAp("output_projection/weight").h;
     const float* eaLnW = ea("pair_norm/weight"), *eaLnB = ea("pair_norm/bias");
     const half* eaBiasW = ea("bias_projection/weight").h;
     for (int b0 = 0; b0 < T; b0 += rowsAtMx8) {
       const int nb = std::min(rowsAtMx8, T - b0);
       ofoldFlash80::AttnP16 ap16{};
-      ap16.biasH = saBiasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+      ap16.biasH = saBiasTH.get(); ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
       ap16.mask = mask2 ? mask2 + (size_t)b0 * (size_t)T : nullptr;
       ap16.mP = nb; ap16.mB = T;
       const size_t rowOff = (size_t)b0 * (size_t)T;
-      if (!mhaHalf80AttnOnlyPreQuantMx8(saAp, xQ + rowOff * (size_t)C, xSc + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oH)) {
+      if (!mhaHalf80AttnOnlyPreQuantMx8(saAp, xQ.get() + rowOff * (size_t)C, xSc.get() + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oH.get())) {
         lfFailJob("ofold: mhaHalf80AttnOnlyPreQuantMx8 failed in triAttnStart");
       }
       triAttnStartOutProjAddTransposeLn512K<false, true, true><<<blocks((size_t)nb * (size_t)T, 128), 256, 0, STREAM>>>(
-          oH, saOutW, z, nullptr, reinterpret_cast<int8_t*>(xEndQ), reinterpret_cast<float*>(xEndSc),
-          b0, nb, T, padP, eaLnW, eaLnB, 1e-5f, eaBiasW, eaBiasTH, nullptr, Tpad);
+          oH.get(), saOutW, z, nullptr, reinterpret_cast<int8_t*>(xEndQ.get()), reinterpret_cast<float*>(xEndSc.get()),
+          b0, nb, T, padP, eaLnW, eaLnB, 1e-5f, eaBiasW, eaBiasTH.get(), nullptr, Tpad);
     }
-    fr(oH);
+    oH.reset();
   }
-  fr(saBiasTH); fr(xQ); fr(xSc);
+  saBiasTH.reset(); xQ.reset(); xSc.reset();
 
-  half* oHAll = tmp<half>(P * 128u);
+  dmx8::TmpGuard<half> oHAll(P * 128u, /*allowFail=*/false);
+  if (!oHAll) lfFailJob("ofold: pairUpdateCore80Mx8 oHAll alloc failed");
   const half* eaOutW = eaAp("output_projection/weight").h;
   for (int b0 = 0; b0 < T; b0 += rowsAtMx8) {
     const int nb = std::min(rowsAtMx8, T - b0);
     ofoldFlash80::AttnP16 ap16{};
-    ap16.biasH = eaBiasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
+    ap16.biasH = eaBiasTH.get(); ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
     ap16.mask = mask2T ? mask2T + (size_t)b0 * (size_t)T : nullptr;
     ap16.mP = nb; ap16.mB = T;
     const size_t rowOff = (size_t)b0 * (size_t)T;
-    if (!mhaHalf80AttnOnlyPreQuantMx8(eaAp, xEndQ + rowOff * (size_t)C, xEndSc + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oHAll + rowOff * 128u)) {
+    if (!mhaHalf80AttnOnlyPreQuantMx8(eaAp, xEndQ.get() + rowOff * (size_t)C, xEndSc.get() + dmx8::sfRowOff(rowOff, C), nb, T, T, C, H, ap16, oHAll.get() + rowOff * 128u)) {
       lfFailJob("ofold: mhaHalf80AttnOnlyPreQuantMx8 failed in triAttnEnd");
     }
   }
-  fr(eaBiasTH); fr(xEndQ); fr(xEndSc);
+  eaBiasTH.reset(); xEndQ.reset(); xEndSc.reset();
 
-  if (paBiasL) paBiasOut = tmpf(P * (size_t)paH);
-  if (wantNextX) {
-    nextXQ = tmp<uint8_t>(padP * (size_t)C);
-    nextXSc = tmp<uint8_t>(dmx8::sfSize((int)P, C));
+  dmx8::TmpGuard<float> biasOutG;
+  dmx8::TmpGuard<uint8_t> nextXQG, nextXScG;
+  if (paBiasL) {
+    biasOutG.reset(P * (size_t)paH, /*allowFail=*/false);
+    if (!biasOutG) lfFailJob("ofold: pairUpdateCore80Mx8 paBiasOut alloc failed");
   }
-  pairTransitionFused80(tr, z, P, groups, valid, nullptr, paBiasL, paBiasOut, paH,
+  if (wantNextX) {
+    nextXQG.reset(padP * (size_t)C, /*allowFail=*/false);
+    nextXScG.reset(dmx8::sfSize((int)P, C), /*allowFail=*/false);
+    if (!nextXQG || !nextXScG) lfFailJob("ofold: pairUpdateCore80Mx8 nextX alloc failed");
+  }
+  pairTransitionFused80(tr, z, P, groups, valid, nullptr, paBiasL, biasOutG.get(), paH,
                         nullptr, nextLnW, nextLnB, nullptr, T,
-                        reinterpret_cast<int8_t*>(nextXQ), reinterpret_cast<float*>(nextXSc), padP,
-                        oHAll, eaOutW, /*nextIsMx8=*/wantNextX);
-  fr(oHAll);
+                        reinterpret_cast<int8_t*>(nextXQG.get()), reinterpret_cast<float*>(nextXScG.get()), padP,
+                        oHAll.get(), eaOutW, /*nextIsMx8=*/wantNextX);
+  oHAll.reset();
+  // Transfer ownership of outputs and next carry only after pairTransitionFused80 succeeds.
+  paBiasOut = std::move(biasOutG);
+  nextXQ = std::move(nextXQG);
+  nextXSc = std::move(nextXScG);
 }
 #endif
 
@@ -4583,9 +4611,9 @@ inline bool tryPairUpdate(const L& p, PT* z, int T, int C, const float* mask2, c
 #endif
 #if PF80_HAS_MX8
       if (canUsePairMx8(p, T, z)) {
-        float* noBiasOut = nullptr;
-        uint8_t* noNextQ = nullptr; uint8_t* noNextSc = nullptr;
-        pairUpdateCore80Mx8(p, z, T, mask2, mask2T, groups, valid, nullptr, nullptr,
+        dmx8::TmpGuard<uint8_t> noPreQ, noPreSc, noNextQ, noNextSc;
+        dmx8::TmpGuard<float> noBiasOut;
+        pairUpdateCore80Mx8(p, z, T, mask2, mask2T, groups, valid, noPreQ, noPreSc,
                             nullptr, noBiasOut, 0, false, noNextQ, noNextSc, nullptr, nullptr);
         return true;
       }
@@ -4683,16 +4711,17 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
     }
     if (stackMx8) {
       const size_t padP = (P + 127u) & ~size_t(127u);
-      uint8_t* xCarryQ = tmp<uint8_t>(padP * (size_t)Cz);
-      uint8_t* xCarrySc = tmp<uint8_t>(dmx8::sfSize((int)P, Cz));
+      dmx8::TmpGuard<uint8_t> xCarryQ(padP * (size_t)Cz, /*allowFail=*/false);
+      dmx8::TmpGuard<uint8_t> xCarrySc(dmx8::sfSize((int)P, Cz), /*allowFail=*/false);
+      if (!xCarryQ || !xCarrySc) lfFailJob("ofold: tryPairformerStack xCarry alloc failed");
       const L tmo0 = b0.sub("pair_update/triangle_multiplication_outgoing");
-      lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xCarryQ, xCarrySc, P, padP, tmo0("input_norm/weight"), tmo0("input_norm/bias"), 1e-5f);
+      lnBf16ToMx8_512V2K<<<blocks(padP * 32u, 128), 128, 0, STREAM>>>(z, xCarryQ.get(), xCarrySc.get(), P, padP, tmo0("input_norm/weight"), tmo0("input_norm/bias"), 1e-5f);
       for (int b = 0; b < nb; ++b) {
         const L lp{prefix + "blocks/", b};
         const L pa = lp.sub("pair_attention");
         const int H = pa.dim("bias_projection/weight", 0);
-        float* bias = nullptr;
-        uint8_t* xNextQ = nullptr; uint8_t* xNextSc = nullptr;
+        dmx8::TmpGuard<float> bias;
+        dmx8::TmpGuard<uint8_t> xNextQ, xNextSc;
         const bool wantNext = (b + 1 < nb);
         const float* nextW = nullptr; const float* nextB = nullptr;
         if (wantNext) {
@@ -4702,16 +4731,18 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
         }
         pairUpdateCore80Mx8(lp.sub("pair_update"), z, T, c.pairMask, mask2T, c.pairGroup, c.pairMask,
                             xCarryQ, xCarrySc, &pa, bias, H, wantNext, xNextQ, xNextSc, nextW, nextB);
-        xCarryQ = xNextQ; xCarrySc = xNextSc;
-        float* h = tmpf((size_t)T * (size_t)Cs);
-        float* upd = tmpf((size_t)T * (size_t)Cs);
-        ln(s, h, T, Cs, pa("hidden_norm/weight"), pa("hidden_norm/bias"));
+        xCarryQ = std::move(xNextQ);
+        xCarrySc = std::move(xNextSc);
+        dmx8::TmpGuard<float> h((size_t)T * (size_t)Cs, /*allowFail=*/false);
+        dmx8::TmpGuard<float> upd((size_t)T * (size_t)Cs, /*allowFail=*/false);
+        if (!h || !upd) lfFailJob("ofold: tryPairformerStack h/upd alloc failed");
+        ln(s, h.get(), T, Cs, pa("hidden_norm/weight"), pa("hidden_norm/bias"));
         AttnP ap = noBias();
-        ap.bias = bias; ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
+        ap.bias = bias.get(); ap.bH = 1; ap.bQ = (long long)T * H; ap.bK = H;
         ap.mask = c.pairMask; ap.mQ = T; ap.mK = 1;
-        mha(pa.sub("attention/projection"), h, h, 1, T, T, Cs, Cs, H, ap, upd);
-        add(s, upd, (size_t)T * (size_t)Cs);
-        fr(h); fr(bias); fr(upd);
+        mha(pa.sub("attention/projection"), h.get(), h.get(), 1, T, T, Cs, Cs, H, ap, upd.get());
+        add(s, upd.get(), (size_t)T * (size_t)Cs);
+        h.reset(); bias.reset(); upd.reset();
         moeTransition(lp.sub("single_transition"), s, T, Cs, c.tokGroup, c.tokMask);
       }
       return true;
