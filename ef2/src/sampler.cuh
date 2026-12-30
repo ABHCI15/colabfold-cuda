@@ -621,7 +621,7 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
         struct RestoreGemm16 { bool was = GEMM16; ~RestoreGemm16() { GEMM16 = was; } } restoreGemm16;
         GEMM16 = FAST;
         const size_t dn8Bytes = (size_t)d.T * S * 4096 + ef2dn8Host::coldPackBytes();
-        useDn8 = ef2dn8Host::eligible(d.Ct, d.T * S, gHalf(d), EF2_QROWS != 0, estBytes + dn8Bytes);
+        useDn8 = ef2dn8Host::eligible(d.Ct, d.T * S, gHalf(d), ef2Dn8Sharded(d.T), estBytes + dn8Bytes);
       }
       bool inHi = false;
       bool dn8SawHi = false;

@@ -684,6 +684,14 @@ inline bool EF2_SPLIT = false;
 #endif
 inline bool ef2MultiSplit() { return LF_EF2_SPLIT1_BATCH ? (EF2_SPLIT && mg::WORLD > 1) : EF2_SPLIT; }
 inline bool ef2MultiQ() { return LF_EF2_SPLIT1_BATCH ? (EF2_QROWS > 0 && mg::WORLD > 1) : (EF2_QROWS > 0); }
+// Level 1 batches single-card row splits only. Level 2 also admits the
+// requested DN8 bits if this rank holds all queries of one sample. Keep
+// all three projections, admission and the cold-pack guard in agreement.
+// makeDenoiser still uses EF2_QROWS for the allocated bias layout.
+inline bool ef2Dn8Sharded(int tokens) {
+  if (LF_EF2_SPLIT1_BATCH != 2 || !EF2_QROWS) return EF2_QROWS != 0;
+  return ef2MultiQ() || EF2_QLO != 0 || EF2_QROWS != tokens;
+}
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
 __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1131,7 +1139,7 @@ inline void singleProjections(const Denoiser& d) {
     if (gHalf(d)) {
       half* gh = reinterpret_cast<half*>(d.G);
 #if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 4)
-      if (ef2dn8Host::HI && C == 768 && !EF2_QROWS) {
+      if (ef2dn8Host::HI && C == 768 && !ef2Dn8Sharded(d.T)) {
         ef2dn8Host::runSingle(d.snScaledH, d.wAda, d.wOut, gh, T, C, n, d.entries * C);
       } else {
         ef2dn8Host::PASS_OK = false;
@@ -1299,7 +1307,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
                                                                      {"f/" + B + "attention/kvWeights", 2 * C, false},
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    const bool dn8Vg = ef2dn8Host::HI && gHalf(d) && C == 768 && !EF2_QROWS;
+    const bool dn8Vg = ef2dn8Host::HI && gHalf(d) && C == 768 && !ef2Dn8Sharded(d.T);
     if (dn8Vg) {
       int8_t* x8 = scratch<int8_t>("tb.dn8x8", (size_t)T * C);
       float* xs = scratch<float>("tb.dn8xs", (size_t)T);
@@ -1357,7 +1365,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
 #if defined(LF_EF2_MAIN_TU) && (LF_EF2_DN8 & 1)
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
-    const bool dn8Ffn = ef2dn8Host::HI && oH && gHalf(d) && C == 768 && Hd == 1536 && !EF2_QROWS;
+    const bool dn8Ffn = ef2dn8Host::HI && oH && gHalf(d) && C == 768 && Hd == 1536 && !ef2Dn8Sharded(d.T);
     if (dn8Ffn) {
       int8_t* x8 = scratch<int8_t>("tb.dn8x8", (size_t)T * C);
       float* xs = scratch<float>("tb.dn8xs", (size_t)T);
@@ -1497,7 +1505,7 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
   const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8
-  ef2dn8Host::PassGuard dn8Pass(DN_PART == 0 && !check && ef2dn8Host::HI && gHalf(d) && Ct == 768 && !EF2_QROWS && d.tokenBlocks > 0 && !capturingNow());
+  ef2dn8Host::PassGuard dn8Pass(DN_PART == 0 && !check && ef2dn8Host::HI && gHalf(d) && Ct == 768 && !ef2Dn8Sharded(d.T) && d.tokenBlocks > 0 && !capturingNow());
 #endif
   // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
 #ifndef LF_EF2_FORK
