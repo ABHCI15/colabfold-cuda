@@ -107,21 +107,6 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   const uint32_t sb = (uint32_t)__cvta_generic_to_shared(gin8hSm);
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
   constexpr bool DO_SEER = SEER && VT;
-  const int grp = warp >> 2, sub = warp & 3;
-  const unsigned t64Cnt = ((unsigned)n + 63u) >> 6;
-  const unsigned totGr = DO_SEER ? (rows / (unsigned)n) : 0u;
-  const unsigned wgr0 = DO_SEER ? (wlo / (unsigned)n) : 0u;
-  const unsigned wgr1 = DO_SEER ? ((wlo + wRows) / (unsigned)n) : 0u;
-  const unsigned grp0Gr = DO_SEER ? ((blockIdx.x * 2u) / t64Cnt) : 0u;
-  const unsigned grp1Gr = DO_SEER ? ((blockIdx.x * 2u + 1u) / t64Cnt) : 0u;
-  const unsigned grpTile = DO_SEER ? (blockIdx.x * 2u + (unsigned)grp) : 0u;
-  const unsigned grpGr = DO_SEER ? (grpTile / t64Cnt) : 0u;
-  const unsigned grpT64 = DO_SEER ? (grpTile - grpGr * t64Cnt) : 0u;
-  const unsigned grpP0 = DO_SEER ? (grpT64 * 64u) : 0u;
-  const unsigned tileP0 = DO_SEER ? (grpP0 + (unsigned)sub * 16u) : 0u;
-  const bool grp0InWin = DO_SEER && grp0Gr >= wgr0 && grp0Gr < wgr1 && grp0Gr < totGr;
-  const bool grp1InWin = DO_SEER && grp1Gr >= wgr0 && grp1Gr < wgr1 && grp1Gr < totGr;
-  const bool grpInWin = DO_SEER ? (grp == 0 ? grp0InWin : grp1InWin) : false;
 #else
   constexpr bool DO_SEER = false;
 #endif
@@ -135,14 +120,27 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   };
   unsigned tileLen = 0u, tl7 = 0u;
   unsigned tileRow0 = 0u, row0 = 0u, row1 = 0u;
-  if constexpr (DO_SEER) {
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
+  bool seerInWin = false, grpInWin = false;
+  if constexpr (DO_SEER) {
+    const unsigned t64Cnt = ((unsigned)n + 63u) >> 6;
+    const unsigned totGr = rows / (unsigned)n, wgr0 = wlo / (unsigned)n, wgr1 = (wlo + wRows) / (unsigned)n;
+    const unsigned g0 = (blockIdx.x * 2u) / t64Cnt, g1 = (blockIdx.x * 2u + 1u) / t64Cnt;
+    const bool in0 = g0 >= wgr0 && g0 < wgr1 && g0 < totGr;
+    const bool in1 = g1 >= wgr0 && g1 < wgr1 && g1 < totGr;
+    seerInWin = in0 || in1;
+    grpInWin = (warp < 4) ? in0 : in1;
+    const unsigned grpTile = blockIdx.x * 2u + (unsigned)(warp >> 2);
+    const unsigned grpGr = grpTile / t64Cnt, grpT64 = grpTile - grpGr * t64Cnt;
+    const unsigned tileP0 = grpT64 * 64u + (unsigned)(warp & 3) * 16u;
     tileLen = (grpGr < totGr && tileP0 < (unsigned)n) ? min(16u, (unsigned)n - tileP0) : 0u;
     tileRow0 = grpGr * (unsigned)n + (tileP0 < (unsigned)n ? tileP0 : 0u);
-#endif
   } else {
     tileRow0 = tileAt((unsigned)warp, tileLen); row0 = tileAt(0u, tl7); row1 = tileAt(7u, tl7) + 16u;
   }
+#else
+  tileRow0 = tileAt((unsigned)warp, tileLen); row0 = tileAt(0u, tl7); row1 = tileAt(7u, tl7) + 16u;
+#endif
   // the steps as they run: the gate's two 64-column halves first (weights 3 and 4; none with noGate), then q, k and v (0-2)
   const int NG = steps - 3;
   auto wid = [&](int k) { return k < NG ? 3 + k : k - NG; };
@@ -233,7 +231,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
   __syncthreads();      // (every warp's fragments read: stage 1 and Ys over Xs from here)
   // a block wholly outside the window: its rows' bias alone (block-uniform, so its barriers are)
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
-  const bool inWin = DO_SEER ? (grp0InWin || grp1InWin) : (row0 < wlo + wRows && row1 > wlo);
+  const bool inWin = DO_SEER ? seerInWin : (row0 < wlo + wRows && row1 > wlo);
 #else
   const bool inWin = row0 < wlo + wRows && row1 > wlo;
 #endif
@@ -259,8 +257,18 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
       if (doVt) {
         const unsigned nk = ((unsigned)n + 63u) & ~63u;
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
-        const unsigned gr = DO_SEER ? (grpGr - wgr0) : ((tileRow0 - wlo) / (unsigned)n);
-        const unsigned p0 = DO_SEER ? tileP0 : ((tileRow0 - wlo) - gr * (unsigned)n);
+        unsigned gr, p0;
+        if constexpr (DO_SEER) {
+          const unsigned t64c = ((unsigned)n + 63u) >> 6;
+          const unsigned gTile = blockIdx.x * 2u + (unsigned)(warp >> 2);
+          const unsigned gGr = gTile / t64c;
+          gr = gGr - (wlo / (unsigned)n);
+          p0 = (gTile - gGr * t64c) * 64u + (unsigned)(warp & 3) * 16u;
+        } else {
+          const unsigned tr0 = tileRow0 - wlo;
+          gr = tr0 / (unsigned)n;
+          p0 = tr0 - gr * (unsigned)n;
+        }
 #else
         const unsigned tr0 = tileRow0 - wlo, gr = tr0 / (unsigned)n, p0 = tr0 - gr * (unsigned)n;
 #endif
@@ -339,8 +347,12 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
       if (s == 0 || s == 1) {
         // Exact 0-ULP stride-4 reduction matching seerMeanQKBlackwellK (j = sub, sub+4, ...; then a+b+c+d).
         __syncthreads();
+        const int grp = warp >> 2, sub = warp & 3;
+        const unsigned t64c = ((unsigned)n + 63u) >> 6;
+        const unsigned gTile = blockIdx.x * 2u + (unsigned)grp;
+        const unsigned gGr = gTile / t64c, gT64 = gTile - gGr * t64c;
+        const int tLen = grpInWin ? min(64, n - (int)(gT64 * 64u)) : 0;
         float s0 = 0.f, s1 = 0.f;
-        const int tLen = grpInWin ? min(64, n - (int)grpP0) : 0;
         if (grpInWin) {
           const unsigned char* const baseY = gin8hSm + 2 * ST + (size_t)grp * 8192u;
           const int col2 = lane * 2, cBlk = col2 >> 3, cSub = col2 & 7;
@@ -374,7 +386,7 @@ gridIn8hSm12K(const float* __restrict__ pair, const float* __restrict__ lnScale,
           const float sc = (s == 0 && q8s == 0.f) ? (seerQs * invLen) : invLen;
           const half2 h01 = __floats2half2_rn((a.x + b.x + c.x + d.x) * sc, (a.y + b.y + c.y + d.y) * sc);
           half* const dst = (s == 0) ? seerQ : seerK;
-          const size_t outOff = ((size_t)(grpGr - wgr0) * (size_t)t64Cnt + (size_t)grpT64) * 128u + (size_t)col + (size_t)(lane * 2);
+          const size_t outOff = ((size_t)(gGr - (wlo / (unsigned)n)) * (size_t)t64c + (size_t)gT64) * 128u + (size_t)col + (size_t)(lane * 2);
           *reinterpret_cast<half2*>(dst + outOff) = h01;
         }
         __syncthreads();
