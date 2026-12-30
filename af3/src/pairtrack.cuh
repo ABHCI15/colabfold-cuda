@@ -1311,7 +1311,7 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
         pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0 ||
         (reinterpret_cast<uintptr_t>(dst) & 15) != 0 ||
         lenW(pre + ".transition2") != (size_t)I * (size_t)C ||
-        !h16KernReady<transDownGemm80K>() || !h16KernReady<transUpGemm80K<384, half>>()) {
+        !h16KernReady<transDownGemm80K>() || !h16KernReady<transUpGemm80K<384, half, TRANS_UP_H16>>()) {
       return false;
     }
   }
@@ -1344,12 +1344,12 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(gated)) & 15) == 0 &&
       lenW(t2w) == (size_t)I * (size_t)C && h16KernReady<transDownGemm80K>()) {
-    const bool upReady = (C == 320) ? h16KernReady<transUpGemm80K<320, half>>()
+    const bool upReady = (C == 320) ? h16KernReady<transUpGemm80K<320, half, TRANS_UP_H16>>()
 #if LF_TRANSDOWN_H16_C384_SM12
-                       : (C == 384) ? h16KernReady<transUpGemm80K<384, half>>()
+                       : (C == 384) ? h16KernReady<transUpGemm80K<384, half, TRANS_UP_H16>>()
 #endif
-                       : (C == 448) ? h16KernReady<transUpGemm80K<448, half>>()
-                                    : h16KernReady<transUpGemm80K<512, half>>();
+                       : (C == 448) ? h16KernReady<transUpGemm80K<448, half, TRANS_UP_H16>>()
+                                    : h16KernReady<transUpGemm80K<512, half, TRANS_UP_H16>>();
     const size_t maxRowTiles = (allocRows + 127) / 128;
     const size_t maxN = (size_t)std::max(I >> 6, (C + 127) >> 7);
     if (upReady && (maxRowTiles <= 65535 || maxRowTiles * maxN <= (size_t)INT_MAX)) {
