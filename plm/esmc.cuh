@@ -21,6 +21,12 @@
 #ifndef LF_PLM_ESMC_NOSPILL
 #define LF_PLM_ESMC_NOSPILL 1
 #endif
+#ifndef LF_PLM_ESMC_SLAB_DIRECT
+#define LF_PLM_ESMC_SLAB_DIRECT 0
+#endif
+#if LF_PLM_ESMC_SLAB_DIRECT
+#include <list>
+#endif
 
 __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x, int rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,6 +74,16 @@ __global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
   fastSincosD((double)row * ESMC_INV_FREQ[d], &s, &c);
   cosSin[t] = make_float2(c, s);
 }
+#if LF_PLM_ESMC_SLAB_DIRECT
+__global__ void esmcRopeTablePosK(float2* __restrict__ cosSin, const int* __restrict__ pos, int rows) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows * 32) return;
+  int d = t & 31, row = t >> 5;
+  float s, c;
+  fastSincosD((double)pos[row] * ESMC_INV_FREQ[d], &s, &c);
+  cosSin[t] = make_float2(c, s);
+}
+#endif
 // Fused LayerNorm(q; q_norm) + LayerNorm(k; k_norm) + RoPE(q, k) over C = heads * 64 (MAX_K = 2 * heads).
 // Lane d = 0..31 owns both h * 64 + d (step 2*h) and h * 64 + 32 + d (step 2*h + 1), so RoPE pairs stay in-lane.
 // PACK: flash's f16 row [q | k | v | gate] of 4C a position instead (packed, as esmcPackQkvgK would make it): a third
@@ -905,17 +921,102 @@ inline size_t TOWER_W8_ARENA_CAP = 0;
 inline size_t TOWER_W8_ARENA_USED = 0;
 inline size_t TOWER_W8_ARENA_HINT = 0;
 inline size_t towerAlign256(size_t n) { return (n + 255u) & ~size_t(255u); }
+#if LF_PLM_ESMC_SLAB_DIRECT
+#ifndef LF_ESMC_FC2_LN_FUSE
+#define LF_ESMC_FC2_LN_FUSE 0
+#endif
+#ifndef LF_ESMC_FP8_NOSPLIT
+#define LF_ESMC_FP8_NOSPLIT 0
+#endif
+inline LF_TLS bool ESMC_FORCE_NOSPLIT = false;
+struct EsmcNoSplitScope {
+  bool prev;
+  explicit EsmcNoSplitScope(bool on) : prev(ESMC_FORCE_NOSPLIT) { ESMC_FORCE_NOSPLIT = on; }
+  ~EsmcNoSplitScope() { ESMC_FORCE_NOSPLIT = prev; }
+};
+inline bool& towerW8DirectOnly() {
+  static bool v = false;
+  return v;
+}
+struct EsmcFp8Plan {
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  size_t ws = 0;
+};
+struct EsmcFp8PlanCache {
+  using Key = std::tuple<size_t, int, int, bool>;
+  static constexpr size_t MAX_PLANS = 64;
+  std::list<Key> lru;
+  std::map<Key, std::pair<EsmcFp8Plan, typename std::list<Key>::iterator>> entries;
+  size_t peak = 0;
+  static void destroy(EsmcFp8Plan& pl) {
+    if (pl.op) { cublasLtMatmulDescDestroy(pl.op); pl.op = nullptr; }
+    if (pl.a) { cublasLtMatrixLayoutDestroy(pl.a); pl.a = nullptr; }
+    if (pl.b) { cublasLtMatrixLayoutDestroy(pl.b); pl.b = nullptr; }
+    if (pl.c) { cublasLtMatrixLayoutDestroy(pl.c); pl.c = nullptr; }
+  }
+  void clear() {
+    for (auto& kv : entries) destroy(kv.second.first);
+    entries.clear();
+    lru.clear();
+  }
+  EsmcFp8Plan* find(const Key& k) {
+    auto it = entries.find(k);
+    if (it == entries.end()) return nullptr;
+    lru.splice(lru.begin(), lru, it->second.second);
+    return &it->second.first;
+  }
+  EsmcFp8Plan& put(const Key& k, EsmcFp8Plan pl) {
+    while (entries.size() >= MAX_PLANS && !lru.empty()) {
+      Key old = lru.back();
+      lru.pop_back();
+      auto oit = entries.find(old);
+      if (oit != entries.end()) { destroy(oit->second.first); entries.erase(oit); }
+    }
+    lru.push_front(k);
+    auto res = entries.emplace(k, std::make_pair(pl, lru.begin()));
+    if (entries.size() > peak) peak = entries.size();
+    return res.first->second.first;
+  }
+};
+inline EsmcFp8PlanCache& esmcFp8PlanCache() {
+  static EsmcFp8PlanCache c;
+  return c;
+}
+inline size_t& plmMinFreeBytes() {
+  static size_t v = SIZE_MAX;
+  return v;
+}
+inline void plmSampleFreeBytes() {
+  size_t f = 0, t = 0;
+  if (cudaMemGetInfo(&f, &t) == cudaSuccess && f < plmMinFreeBytes()) plmMinFreeBytes() = f;
+}
+#endif
+#if LF_PLM_ESMC_SLAB_DIRECT
+inline void dropTowerCopies(std::map<std::string, TowerW8>& cache, bool force = false) {
+  if (towerW8DirectOnly() && !force) return;
+#else
 inline void dropTowerCopies(std::map<std::string, TowerW8>& cache) {
+#endif
   for (void* p : TOWER_W8_MEM) CK(lfFree(p));
   if (!TOWER_W8_MEM.empty()) ++MEM_GEN;
   TOWER_W8_MEM.clear(); TOWER_W8_BYTES = 0;
   TOWER_W8_ARENA = nullptr; TOWER_W8_ARENA_CAP = 0; TOWER_W8_ARENA_USED = 0;
   cache.clear();
+#if LF_PLM_ESMC_SLAB_DIRECT
+  towerW8DirectOnly() = false;
+  esmcFp8PlanCache().clear();
+#endif
 }
 inline std::map<std::string, TowerW8>& towerW8Cache() {
   static std::map<std::string, TowerW8> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] {
+#if LF_PLM_ESMC_SLAB_DIRECT
+    dropTowerCopies(cache, true); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0;
+#else
     dropTowerCopies(cache); TOWER_FP8 = -1; TOWER_W8_ARENA_HINT = 0;
+#endif
   }), true);
   (void)hook;
   return cache;
@@ -954,23 +1055,56 @@ __global__ void towerColAmaxK(const half* __restrict__ w, float* __restrict__ sw
   sw[o] = m > 0.f ? m / 448.f : 1.f;
 }
 #endif
+#if PLM_ESMC_OPT && LF_PLM_ESMC_SLAB_DIRECT
+inline void quantizeInt8ToTowerW8(const signed char* codes, const float* scales32, int in, int out, int g,
+                                  __nv_fp8_e4m3* w8, float* sw) {
+  const int splits = std::min(64, std::max(1, (in + 31) / 32));
+  float* partial = scratch<float>("tower.amax", (size_t)splits * out);
+  const unsigned gx = (unsigned)((out + 255) / 256);
+  if ((out & 3) == 0 && (((uintptr_t)codes | (uintptr_t)scales32 | (uintptr_t)partial) & 15) == 0) {
+    const unsigned gx4 = (unsigned)(((out >> 2) + 63) / 64);
+    towerInt8ColAmaxV4K<<<dim3(gx4, (unsigned)splits), 64, 0, STREAM>>>(codes, scales32, partial, in, out, g, splits);
+  } else {
+    towerInt8ColAmaxPartialK<<<dim3(gx, (unsigned)splits), 256, 0, STREAM>>>(codes, scales32, partial, in, out, g, splits);
+  }
+  towerColAmaxReduceK<<<gx, 256, 0, STREAM>>>(partial, sw, out, splits);
+  if ((in & 3) == 0 && (out & 3) == 0 && (((uintptr_t)codes | (uintptr_t)scales32 | (uintptr_t)sw | (uintptr_t)w8) & 15) == 0) {
+    towerInt8QuantT64K<<<dim3((unsigned)((out + 63) / 64), (unsigned)((in + 63) / 64)), dim3(16, 16), 0, STREAM>>>(
+        codes, scales32, sw, w8, in, out, g);
+  } else {
+    towerInt8QuantTK<<<dim3((unsigned)((out + 31) / 32), (unsigned)((in + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
+        codes, scales32, sw, w8, in, out, g);
+  }
+}
+#endif
 // one matrix's e4m3 copy, from the form the tower holds it in (rebuilt after parking)
 inline TowerW8 towerW8(const std::string& w, int in, int out) {
   auto& cache = towerW8Cache();
   auto it = cache.find(w);
   if (it != cache.end()) return it->second;
+#if LF_PLM_ESMC_SLAB_DIRECT
+  if (towerW8DirectOnly()) {
+    fprintf(stderr, "esmc: weight %s missing from direct-loaded FP8 cache\n", w.c_str());
+    lfExit(1);
+  }
+#endif
 #if PLM_ESMC_OPT
   auto* w8 = reinterpret_cast<__nv_fp8_e4m3*>(towerW8Alloc((size_t)in * out));
   auto* sw = reinterpret_cast<float*>(towerW8Alloc((size_t)out * sizeof(float)));
+#if !LF_PLM_ESMC_SLAB_DIRECT
   const int splits = std::min(64, std::max(1, (in + 31) / 32));
   float* partial = scratch<float>("tower.amax", (size_t)splits * out);
   const unsigned gx = (unsigned)((out + 255) / 256);
+#endif
   if (const std::string k = towerKey(w); M.isResident(k)) {   // [in, out] codes, a float32 scale a column
     ResidentInt8 r = M.residentInt8(k);
     if (!r.scales32 || r.rowBlocks <= 0 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
       fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+#if LF_PLM_ESMC_SLAB_DIRECT
+    quantizeInt8ToTowerW8(r.codes, r.scales32, in, out, g, w8, sw);
+#else
     if ((out & 3) == 0 && (((uintptr_t)r.codes | (uintptr_t)r.scales32 | (uintptr_t)partial) & 15) == 0) {
       const unsigned gx4 = (unsigned)(((out >> 2) + 63) / 64);
       towerInt8ColAmaxV4K<<<dim3(gx4, (unsigned)splits), 64, 0, STREAM>>>(r.codes, r.scales32, partial, in, out, g, splits);
@@ -985,7 +1119,13 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
       towerInt8QuantTK<<<dim3((unsigned)((out + 31) / 32), (unsigned)((in + 31) / 32)), dim3(32, 8), 0, STREAM>>>(
           r.codes, r.scales32, sw, w8, in, out, g);
     }
+#endif
   } else {
+#if LF_PLM_ESMC_SLAB_DIRECT
+    const int splits = std::min(64, std::max(1, (in + 31) / 32));
+    float* partial = scratch<float>("tower.amax", (size_t)splits * out);
+    const unsigned gx = (unsigned)((out + 255) / 256);
+#endif
     const half* w16 = Wh(k);                                   // the f16 mirror, [in, out]
     towerHalfColAmaxPartialK<<<dim3(gx, (unsigned)splits), 256, 0, STREAM>>>(w16, partial, in, out, splits);
     towerColAmaxReduceK<<<gx, 256, 0, STREAM>>>(partial, sw, out, splits);
@@ -1016,7 +1156,11 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
 }
 // whether this model's tower runs in e4m3: once a model, for every layer - where the card has room for every copy
 // (`run`: the blocks this call runs - the arena is made for those, not for a whole tower that --layer or --sae stops early)
+#if LF_PLM_ESMC_SLAB_DIRECT
+inline bool towerFp8Decide(int layers, int C, int ffn, int run = -1, size_t extraBytes = 0) {
+#else
 inline bool towerFp8Decide(int layers, int C, int ffn, int run = -1) {
+#endif
   towerW8Cache();
   if (TOWER_FP8 < 0) {
 #if PLM_ESMC_OPT
@@ -1034,7 +1178,11 @@ inline bool towerFp8Decide(int layers, int C, int ffn, int run = -1) {
     // unchanged. An f16 mirror (600M, 300M): where the port's FP8 forms run (fp8Tensor) - on a GH200 e4m3 moved 600M's
     // pLDDT 1.5-1.9 on two gate cases for no time, its GEMMs being a sliver of the fold
     const bool int8 = towerResident("blocks/0/qkv/weights");
+#if LF_PLM_ESMC_SLAB_DIRECT
+    TOWER_FP8 = towerFp8Possible() && (int8 || fp8Tensor()) && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes + extraBytes) ? 1 : 0;
+#else
     TOWER_FP8 = towerFp8Possible() && (int8 || fp8Tensor()) && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes) ? 1 : 0;
+#endif
 #if PLM_ESMC_OPT
     if (TOWER_FP8 == 1) TOWER_W8_ARENA_HINT = (size_t)(run < 0 ? layers : std::min(run, layers)) * perLayer;
 #endif
@@ -1044,6 +1192,42 @@ inline bool towerFp8Decide(int layers, int C, int ffn, int run = -1) {
 // Raw unscaled FP8 GEMM: D [rows][out] (f32) = X8 [rows][in] @ W8 [in][out]; returns W8.sw for caller-side epilogue.
 inline const float* towerGemmFp8Raw(const __nv_fp8_e4m3* x8, const std::string& w, float* D, size_t rows, int in, int out) {
   TowerW8 W8 = towerW8(w, in, out);
+#if LF_PLM_ESMC_SLAB_DIRECT
+  static cublasLtHandle_t lt = nullptr;
+  if (!lt) CB(cublasLtCreate(&lt));
+  auto& plans = esmcFp8PlanCache();
+  const bool noSplit = (LF_ESMC_FP8_NOSPLIT != 0) || ESMC_FORCE_NOSPLIT;
+  auto key = std::make_tuple(rows, in, out, noSplit);
+  EsmcFp8Plan* pl = plans.find(key);
+  if (!pl) {
+    EsmcFp8Plan np{};
+    CB(cublasLtMatmulDescCreate(&np.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(np.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
+    CB(cublasLtMatmulDescSetAttribute(np.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
+    CB(cublasLtMatrixLayoutCreate(&np.a, CUDA_R_8F_E4M3, in, out, in));
+    CB(cublasLtMatrixLayoutCreate(&np.b, CUDA_R_8F_E4M3, in, (uint64_t)rows, in));
+    CB(cublasLtMatrixLayoutCreate(&np.c, CUDA_R_32F, out, (uint64_t)rows, out));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    if (noSplit) {
+      uint32_t noRed = CUBLASLT_REDUCTION_SCHEME_NONE;
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &noRed, sizeof noRed));
+    }
+    cublasLtMatmulHeuristicResult_t res; int got = 0;
+    for (size_t wsb : {(size_t)0, (size_t)32 << 20}) {
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb));
+      if (cublasLtMatmulAlgoGetHeuristic(lt, np.op, np.a, np.b, np.c, np.c, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+        np.algo = res.algo; np.ws = res.workspaceSize; break;
+      }
+    }
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (!got) { EsmcFp8PlanCache::destroy(np); fprintf(stderr, "no cuBLASLt FP8 algorithm for the tower's %zu x %d x %d\n", rows, in, out); lfExit(1); }
+    pl = &plans.put(key, np);
+  }
+  const float one = 1.f, zero = 0.f;
+  void* ws = pl->ws ? scratch<unsigned char>("esmc.fp8ws", pl->ws) : nullptr;
+  CB(cublasLtMatmul(lt, pl->op, &one, W8.w, pl->a, x8, pl->b, &zero, D, pl->c, D, pl->c, &pl->algo, ws, pl->ws, STREAM));
+#else
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; size_t ws; };
   static cublasLtHandle_t lt = nullptr;
   if (!lt) CB(cublasLtCreate(&lt));
@@ -1075,6 +1259,7 @@ inline const float* towerGemmFp8Raw(const __nv_fp8_e4m3* x8, const std::string& 
   const float one = 1.f, zero = 0.f;
   void* ws = pl.ws ? scratch<unsigned char>("esmc.fp8ws", pl.ws) : nullptr;
   CB(cublasLtMatmul(lt, pl.op, &one, W8.w, pl.a, x8, pl.b, &zero, D, pl.c, D, pl.c, &pl.algo, ws, pl.ws, STREAM));
+#endif
   return W8.sw;
 }
 // Y [rows][out] (f32) = alpha * X [rows][in] W [in][out] + beta * Y, through e4m3
@@ -1153,6 +1338,10 @@ inline bool launchLnFp8Reg(float* x, float* y1, __nv_fp8_e4m3* x8, float* sxOut,
   if (dual && !D) layerNormFp8RegK<MAX_K, true, false><<<g8, 256, 0, STREAM>>>(x, y1, x8, sxOut, rows, scale1, offset1, scale2, offset2, 1e-5f);
   else if (!dual && D) layerNormFp8RegK<MAX_K, false, true><<<g8, 256, 0, STREAM>>>(x, nullptr, x8, sxOut, rows, nullptr, nullptr, scale2, offset2, 1e-5f, D, sxIn, sw, alpha);
   else if (!dual && !D) layerNormFp8RegK<MAX_K, false, false><<<g8, 256, 0, STREAM>>>(x, nullptr, x8, sxOut, rows, nullptr, nullptr, scale2, offset2, 1e-5f);
+#if LF_PLM_ESMC_SLAB_DIRECT
+  else if (rows <= 65535u && sxIn && sw && (((uintptr_t)x | (uintptr_t)x8 | (uintptr_t)D | (uintptr_t)sw) & 15) == 0 && (!y1 || ((uintptr_t)y1 & 15) == 0))
+    layerNormFp8RegK<MAX_K, true, true><<<g8, 256, 0, STREAM>>>(x, y1, x8, sxOut, rows, scale1, offset1, scale2, offset2, 1e-5f, D, sxIn, sw, alpha);
+#endif
   else return false;
   return true;
 }
@@ -1172,6 +1361,10 @@ inline bool runLayerNormFp8(float* x, float* y1, __nv_fp8_e4m3* x8, float* sxOut
     if (dual && !D) layerNormFp8WideK<5, true, false><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, x8, sxOut, scale1, offset1, scale2, offset2, 1e-5f);
     else if (!dual && D) layerNormFp8WideK<5, false, true><<<(unsigned)rows, 128, 0, STREAM>>>(x, nullptr, x8, sxOut, nullptr, nullptr, scale2, offset2, 1e-5f, D, sxIn, sw, alpha);
     else if (!dual && !D) layerNormFp8WideK<5, false, false><<<(unsigned)rows, 128, 0, STREAM>>>(x, nullptr, x8, sxOut, nullptr, nullptr, scale2, offset2, 1e-5f);
+#if LF_PLM_ESMC_SLAB_DIRECT
+    else if (rows <= 65535u && sxIn && sw)
+      layerNormFp8WideK<5, true, true><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, x8, sxOut, scale1, offset1, scale2, offset2, 1e-5f, D, sxIn, sw, alpha);
+#endif
     else return false;
     return true;
   }
@@ -1223,6 +1416,13 @@ struct EsmcChainBatch { size_t start; int len; size_t count; };
 inline bool esmcFlash2R() {
   return !flashRegStaged() && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>());
 }
+#if LF_PLM_ESMC_SLAB_DIRECT
+inline bool esmcChainFlashReady(size_t rows, int heads, int model) {
+  if (heads <= 0 || heads > 65535 || rows > (size_t)(INT32_MAX / 32u / heads)) return false;
+  if (model != heads * 64 || FLASH_QLO || FLASH_QHI) return false;
+  return esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
+}
+#endif
 
 // Only distinct runs partition the keys exactly as softmaxSeq does. Plan once for the whole tower.
 inline std::vector<EsmcChainBatch> esmcChainBatches(const std::vector<int>& seq, const Esmc& e) {
@@ -1267,15 +1467,42 @@ __global__ void esmcHalfToBf16K(const half* __restrict__ src, __nv_bfloat16* __r
   for (size_t i = t; i < n; i += stride) dst[i] = __float2bfloat16(__half2float(src[i]));
 }
 
+#if LF_PLM_ESMC_SLAB_DIRECT
+struct EsmcPending {
+  const float* D = nullptr;
+  const float* sx = nullptr;
+  const float* sw = nullptr;
+  float alpha = 1.f;
+  int out = 0;
+  size_t rows = 0;
+  bool active() const { return D != nullptr; }
+  void clear() { D = sx = sw = nullptr; out = 0; rows = 0; }
+};
+inline void flushEsmcPending(EsmcPending& p, float* x) {
+  if (p.active()) {
+    runTowerFp8Epilogue(p.D, x, p.sx, p.sw, p.rows, p.out, p.alpha, 1.f);
+    p.clear();
+  }
+}
+inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
+                      bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false,
+                      const std::vector<EsmcChainBatch>* chainRuns = nullptr, EsmcPending* pendOut = nullptr,
+                      bool forceChainFlash = false) {
+#else
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false, const std::function<void(float*)>& afterAttention = {}, bool bf16 = false,
                       const std::vector<EsmcChainBatch>* chainRuns = nullptr) {
+#endif
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
   if (R == 0) return;
   bool useHalf = FAST && !bf16;
   const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
+#if LF_PLM_ESMC_SLAB_DIRECT
+  const bool segmented = (LF_ESMC_CHAIN_FLASH || forceChainFlash) && chainRuns && !chainRuns->empty();
+#else
   const bool segmented = LF_ESMC_CHAIN_FLASH && chainRuns && !chainRuns->empty();
+#endif
   const bool flashFits = esmcFlash2R() || fitsSmem(2 * faStage<64, 4, FA_BK>());
   const bool flashHere = (useHalf || bf16) && (ESMC_ONE_CHAIN || segmented) && C == e.heads * 64 &&
                          !FLASH_QLO && !FLASH_QHI && flashFits && e.heads > 0 && e.heads <= 65535 &&
@@ -1461,7 +1688,16 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
       towerQuantX(gh, x8, sx2, R, e.ffn);
     }
     const float* sw2 = towerGemmFp8Raw(x8, B + "fc2/weights", D, R, e.ffn, C);
+#if LF_PLM_ESMC_SLAB_DIRECT
+    if (pendOut && R <= 65535u && (C & 3) == 0 && (C == 960 || C == 1152 || C == 2560) &&
+        (((uintptr_t)D | (uintptr_t)x | (uintptr_t)sw2) & 15) == 0) {
+      *pendOut = {D, sx2, sw2, 1.f / e.residualScale, C, R};
+    } else {
+      runTowerFp8Epilogue(D, x, sx2, sw2, R, C, 1.f / e.residualScale, 1.f);
+    }
+#else
     runTowerFp8Epilogue(D, x, sx2, sw2, R, C, 1.f / e.residualScale, 1.f);
+#endif
   } else if (useHalf) {
     float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
     half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -1495,6 +1731,76 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 // onState(k, x) - k 0 the embedding, k 1..layers-1 the blocks', k layers the last block's after final_norm. lastState
 // below layers stops the tower once that state is handed over (cf-plm --layer: no block past it is run)
 // cf-plm requests EF2's fused LayerNorm rounding without writing the unused shim output.
+#if LF_PLM_ESMC_SLAB_DIRECT
+inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
+                      float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
+                      int lastState = -1, bool singleChain = false, bool matchFold = false,
+                      const int* pos = nullptr, const std::vector<EsmcChainBatch>* extRuns = nullptr) {
+  size_t R = e.rows; int C = e.model;
+  std::vector<EsmcChainBatch> chainRuns;
+  const bool useExt = extRuns && !extRuns->empty();
+  const std::vector<EsmcChainBatch>* activeRuns = useExt ? extRuns : &chainRuns;
+  ESMC_ONE_CHAIN = useExt ? false : singleChain;
+  if (!useExt && !singleChain) {
+    cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+    if (capturing == cudaStreamCaptureStatusNone && R > 0) {
+      std::vector<int> h(R);
+      CK(cudaMemcpyAsync(h.data(), seq, R * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      ESMC_ONE_CHAIN = std::all_of(h.begin(), h.end(), [&](int v) { return v == h[0]; });
+      if (LF_ESMC_CHAIN_FLASH && !ESMC_ONE_CHAIN && FAST) chainRuns = esmcChainBatches(h, e);
+    }
+  }
+  float* x = scratch<float>("esmc.x", R * C);
+  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+  if (!shimXn && lastState == 0) { onState(0, x); return; }
+  bool useHalf = FAST;
+  towerFp8Decide(e.layers, C, e.ffn, lastState);
+  const bool fp8 = (PLM_ESMC_OPT != 0) && useHalf && TOWER_FP8 == 1;
+  float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
+  if (pos) esmcRopeTablePosK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, pos, (int)R);
+  else esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
+  const bool foldNorm = shimXn || matchFold;
+  const bool useFc2Fuse = fp8 && (LF_ESMC_FC2_LN_FUSE != 0);
+  EsmcPending pend{};
+  for (int l = 0; l < e.layers; ++l) {
+    if (shimXn || (matchFold && l != lastState)) {
+      std::string B = "blocks/" + std::to_string(l) + "/";
+      if (fp8) {
+        auto* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", R * std::max(C, e.ffn));
+        float* sx = scratch<float>("esmc.x8scale", R);
+        if (!runLayerNormFp8(x, shimXn, x8, sx, R, C, shimScale, shimOffset,
+                             Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"), true,
+                             pend.D, pend.sx, pend.sw, pend.alpha)) {
+          flushEsmcPending(pend, x);
+          half* xnh = scratch<half>("esmc.xnh", R * C);
+          layerNormDual<half>(x, shimXn, xnh, R, C, shimScale, shimOffset,
+                              Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
+          towerQuantX(xnh, x8, sx, R, C);
+        } else {
+          pend.clear();
+        }
+      } else if (useHalf) {
+        flushEsmcPending(pend, x);
+        half* xnh = scratch<half>("esmc.xnh", R * C);
+        layerNormDual<half>(x, shimXn, xnh, R, C, shimScale, shimOffset,
+                            Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
+      } else {
+        flushEsmcPending(pend, x);
+        float* xn = scratch<float>("esmc.xn", R * C);
+        layerNormDual<float>(x, shimXn, xn, R, C, shimScale, shimOffset,
+                             Cw(B + "attn_norm/scale"), Cw(B + "attn_norm/offset"));
+      }
+    } else {
+      flushEsmcPending(pend, x);
+    }
+    onState(l, x);
+    if (l == lastState) return;
+    const bool nextCanFuse = useFc2Fuse && (l + 1 < e.layers) && (shimXn || (matchFold && l + 1 != lastState));
+    esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, activeRuns, nextCanFuse ? &pend : nullptr, useExt);
+  }
+  flushEsmcPending(pend, x);
+#else
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr,
                       int lastState = -1, bool singleChain = false, bool matchFold = false) {
@@ -1547,6 +1853,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     if (l == lastState) return;
     esmcBlock(e, x, seq, l, cosSin, foldNorm, {}, false, &chainRuns);
   }
+#endif
   float* last = scratch<float>("esmc.last", R * C);
   layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);
   onState(e.layers, last);
