@@ -276,6 +276,15 @@ __global__ void __launch_bounds__(256, 4) biasMaskK(
 #define LF_FL_SEER_CTA_FULL_PRETEST 0
 #endif
 
+// Mode 2 only. 1 uses the v3 XOR layout for FP32 (suggested by KITE).
+// 2 stores the two E4M3 endpoints in a single word with a 33-word row.
+#ifndef LF_FL_SEER_BOX_LAYOUT
+#define LF_FL_SEER_BOX_LAYOUT 0
+#endif
+#if LF_FL_SEER_BOX_LAYOUT < 0 || LF_FL_SEER_BOX_LAYOUT > 2
+#error "LF_FL_SEER_BOX_LAYOUT must be 0, 1 or 2"
+#endif
+
 __device__ __forceinline__ void writeRg4Mode2Header(uint32_t* spBuf, uint32_t spDiag, int tiles) {
   spBuf[0] = 2u;
   spBuf[1] = spDiag;
@@ -311,13 +320,19 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
   }
 #endif
 
-  // Static SMEM sits at the exact 48 KiB default per-block cap (3 x 16 KiB = 49,152 B, 0 dynamic SMEM);
-  // keep unpadded so 3 blocks/SM stay resident under __launch_bounds__(256, 3).
+  // Producers vary d at fixed t. Consumers vary t at fixed d.
+  // Both XOR and a stride of 33 map each warp to distinct banks in both directions.
+  static_assert(MAX_TILES == 32, "mode-2 box indexing assumes 32 tiles");
   __shared__ float sQMean[4][MAX_TILES][32];
+#if LF_FL_SEER_BOX_LAYOUT == 2
+  __shared__ half2 sKBox[4][32][MAX_TILES + 1];
+  static_assert(sizeof(sQMean) + sizeof(sKBox) == 33280u, "unexpected mode-2 packed box size");
+#else
   __shared__ float sKMin[4][32][MAX_TILES];
   __shared__ float sKMax[4][32][MAX_TILES];
   static_assert(sizeof(sQMean) + sizeof(sKMin) + sizeof(sKMax) == 49152u,
                 "seerRg4MaskK static SMEM must stay within the 48 KiB default cap");
+#endif
 
   const int totalTC = tiles * 128;
   bool badInput = false;
@@ -343,8 +358,15 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
       }
     }
     sQMean[h][t][d] = qSum * invR;
-    sKMin[h][d][t]  = kMn;
-    sKMax[h][d][t]  = kMx;
+#if LF_FL_SEER_BOX_LAYOUT == 2
+    // For valid input min/max select finite E4M3 values, all exactly representable
+    // in FP16. Keep the query mean and all arithmetic in FP32. Bad rows vote below.
+    sKBox[h][d][t] = __floats2half2_rn(kMn, kMx);
+#else
+    const int col = LF_FL_SEER_BOX_LAYOUT == 1 ? (t ^ d) : t;
+    sKMin[h][d][col] = kMn;
+    sKMax[h][d][col] = kMx;
+#endif
   }
   // One block owns these four rows. Vote at the existing barrier without adding shared storage.
   const bool denseGroup = __syncthreads_or(badInput) != 0;
@@ -369,8 +391,15 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
 #pragma unroll
       for (int d = 0; d < 32; ++d) {
         const float qv = sQMean[h][qt][d];
-        const float p0 = qv * sKMin[h][d][lane];
-        const float p1 = qv * sKMax[h][d][lane];
+#if LF_FL_SEER_BOX_LAYOUT == 2
+        const float2 box = __half22float2(sKBox[h][d][lane]);
+        const float p0 = qv * box.x;
+        const float p1 = qv * box.y;
+#else
+        const int col = LF_FL_SEER_BOX_LAYOUT == 1 ? (lane ^ d) : lane;
+        const float p0 = qv * sKMin[h][d][col];
+        const float p1 = qv * sKMax[h][d][col];
+#endif
         accHi += fmaxf(p0, p1);
         accLo += fminf(p0, p1);
       }
