@@ -22,6 +22,9 @@ if o + 1 >= len(argv): through()
 out = argv[o + 1]; args = argv[:o] + argv[o + 2:]
 srcs = [a for a in args if a.endswith('.cu')]
 if len(srcs) != 1: through()
+# nvcc selects native targets from the GPUs visible at compile time, which can differ across cache users.
+for flag in ('-arch', '--gpu-architecture'):
+    if flag + '=native' in args or (flag, 'native') in zip(args, args[1:]): through()
 # Bypass dependency generation, alternate/side-effect outputs, untracked include/compiler options, and response files.
 EXACT_THROUGH = {
     '-I', '-E', '-M', '-MM', '-MD', '-MMD', '-MP', '-MG',
