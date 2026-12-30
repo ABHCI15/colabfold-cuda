@@ -2,7 +2,7 @@
 #pragma once
 #include "flash90.cuh"
 #include "tok90_decl.cuh"
-#ifndef LF_TOK90_TU          // a port without units of its own for these kernels compiles them here
+#ifndef LF_TOK90_TU_SPLIT          // a port without units of its own for these kernels compiles them here
 namespace tk90 {
 __device__ unsigned TOK_S192_OVF_MASK = 0u;
 __device__ int TOK_S192_OVF_MAX = 0;

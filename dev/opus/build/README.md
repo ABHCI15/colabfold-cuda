@@ -40,10 +40,12 @@ Important build and editing notes:
 - **Build conventions and per-port fallbacks:** each moved family splits into `<family>_dev.cuh`
   (types, device helpers, kernel declarations; no host state or `__device__` globals),
   `<family>_kernels.cuh` (or `flash90_{core,stream8,stream16}.cuh`, included only by the family's
-  `*_tu.cu` unit(s) or inline fallback), and `<family>.cuh` (host launchers). Non-AF3 ports
-  (`af2`, `ef2`, `msap`, `mfold`, `bioemu2`, `rfd4p`) do not define AF3's driver split guards, so
-  shared headers compile their kernels inline automatically; AF3's `--define=AF3_ONE_UNIT` uses
-  the same inline fallback.
+  `*_tu.cu` unit(s) or inline fallback), and `<family>.cuh` (host launchers). Driver split guards
+  in `af3.cu` use the `LF_<FAMILY>_TU_SPLIT` suffix (source-local; leave undefined when inactive,
+  since `#ifndef` treats `=0` as defined) to avoid colliding with TU-side `LF_<FAMILY>_TU` role
+  markers used on other branches. Non-AF3 ports (`af2`, `ef2`, `msap`, `mfold`, `bioemu2`, `rfd4p`)
+  do not define `LF_*_TU_SPLIT`, so shared headers compile their kernels inline automatically;
+  AF3's `--define=AF3_ONE_UNIT` uses the same inline fallback.
 - **Moved families and `warp-quick.py`:** dispatchers whose kernels now live in native non-RDC
   TUs (`atomffn`, `atomqkv`, `flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `flashd16`, `gg`,
   `tok3`, `tok3f`, `tok3vt`, `tok4`, `tok400`, `tok90`, `tt16`) are rebuilt directly with

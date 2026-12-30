@@ -3,7 +3,7 @@
 #include "fused256.cuh"
 #include "tinw90.cuh"       // (Hopper: the wide pair's input on wgmma - a weight tile resident a block)
 #include "triingemm_dev.cuh"
-#ifndef LF_TRIINGEMM_TU          // a port without a unit of its own for these kernels compiles them here, as before
+#ifndef LF_TRIINGEMM_TU_SPLIT          // a port without a unit of its own for these kernels compiles them here, as before
 #include "triingemm_kernels.cuh"
 #endif
 inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false) {

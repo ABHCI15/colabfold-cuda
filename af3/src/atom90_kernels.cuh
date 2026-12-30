@@ -1,6 +1,6 @@
 // atom90_kernels.cuh - the Hopper atom-block kernels (atomffn90ln.cuh + atomffn90t.cuh) and the selectors that hand their
 // instances to the driver (atom90_api.h). PRIVATE to the unit that compiles the kernels: af3/src/atom90_tu.cu for cf-af3,
-// whose af3.cu says LF_ATOM90_TU and never sees this file; a port that builds as one unit (bioemu2, rfd4p, the grad tests)
+// whose af3.cu says LF_ATOM90_TU_SPLIT and never sees this file; a port that builds as one unit (bioemu2, rfd4p, the grad tests)
 // gets it through atom90_host.cuh, as it got atomffn90ln.cuh before.
 #pragma once
 #include "atom90_api.h"

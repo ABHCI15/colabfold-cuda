@@ -2,7 +2,7 @@
 #pragma once
 #include "gin90.cuh"
 #include "tout90_decl.cuh"
-#ifndef LF_TOUT90_TU          // a port without a unit of its own for these kernels (af2, msap, the tests) compiles them here, as before
+#ifndef LF_TOUT90_TU_SPLIT          // a port without a unit of its own for these kernels (af2, msap, the tests) compiles them here, as before
 #include "tout90_kernels.cuh"
 #endif
 namespace tout90 {

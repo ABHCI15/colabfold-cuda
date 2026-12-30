@@ -2,7 +2,7 @@
 #pragma once
 #include "fusedtriangle.cuh"
 #include "fusedtransition_dev.cuh"
-#ifndef LF_FUSEDTRANSITION_TU          // a port without a unit of its own for these kernels compiles them here, as before
+#ifndef LF_FUSEDTRANSITION_TU_SPLIT          // a port without a unit of its own for these kernels compiles them here, as before
 #include "fusedtransition_kernels.cuh"
 #endif
 // W1 as fusedTransitionK streams it: NC-column tiles [C][NC] contiguous (tileColumns), a's then b's

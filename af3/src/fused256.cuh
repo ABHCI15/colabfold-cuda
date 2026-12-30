@@ -4,7 +4,7 @@
 #include "tout90.cuh"      // (Hopper: the triangle output kernel on wgmma)
 #include "toutw90.cuh"     // (Hopper: wide-pair 384/512-ch triangle output on wgmma)
 #include "fused256_dev.cuh"
-#ifndef LF_FUSED256_TU          // a port without a unit of its own for these kernels compiles them here, as before
+#ifndef LF_FUSED256_TU_SPLIT          // a port without a unit of its own for these kernels compiles them here, as before
 #include "fused256_kernels.cuh"
 #endif
 // transitionUpK's weights as it streams them (see tileColumns): 2 C I halves, each half's

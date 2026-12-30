@@ -18,7 +18,7 @@ inline bool smallSetsCard() { return ccOf() == 80; }
 #include "flash.cuh"
 #include <cuda_bf16.h>
 #include "fusedtriangle_dev.cuh"
-#ifndef LF_FUSEDTRIANGLE_TU          // a port without a unit of its own for these kernels compiles them here, as before
+#ifndef LF_FUSEDTRIANGLE_TU_SPLIT          // a port without a unit of its own for these kernels compiles them here, as before
 #include "fusedtriangle_kernels.cuh"
 #endif
 

@@ -1,7 +1,7 @@
 // goutggin90.cuh - goutggin90's launchers and host state (the driver's side)
 #pragma once
 #include "goutggin90_decl.cuh"
-#ifndef LF_GOUTGGIN90_TU
+#ifndef LF_GOUTGGIN90_TU_SPLIT
 #include "goutggin90_kernels.cuh"
 #endif
 inline LF_TLS FuseGin FUSE_GIN;

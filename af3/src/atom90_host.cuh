@@ -12,7 +12,7 @@
 #include <functional>
 #include <map>
 #include "atom90_api.h"
-#ifndef LF_ATOM90_TU
+#ifndef LF_ATOM90_TU_SPLIT
 #include "atom90_kernels.cuh"   // (a port built as one unit: the kernels and their selectors here, as before. af3.cu: atom90_tu.cu)
 #endif
 

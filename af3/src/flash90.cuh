@@ -1,7 +1,7 @@
 // flash90.cuh - flash90's launchers, host state, and the kernels that are not compiled apart
 #pragma once
 #include "flash90_dev.cuh"
-#ifndef LF_FL90_STREAM_TU     // a port without units of its own for these kernels compiles them here
+#ifndef LF_FL90_STREAM_TU_SPLIT     // a port without units of its own for these kernels compiles them here
 #include "flash90_stream16.cuh"
 #include "flash90_stream8.cuh"
 #endif
@@ -14,7 +14,7 @@
 // accumulator's), S += Q K^T (wgmma m64n64k16, f16 accumulators, K as TMA laid it: 64-byte rows, 64B swizzle), P = 2^(S - ref) in
 // f16 pairs - which ARE the A fragments of O += P V (m64n32k16, V N-major as TMA laid it, the instruction's transposed B) and of the
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
-#ifndef LF_FL90_CORE_TU       // (the same for flash90K, its q6 form and the 16-wide heads' streamRows)
+#ifndef LF_FL90_CORE_TU_SPLIT       // (the same for flash90K, its q6 form and the 16-wide heads' streamRows)
 #include "flash90_core.cuh"
 #endif
 namespace fl90 {
