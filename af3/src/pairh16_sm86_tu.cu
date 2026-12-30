@@ -16,7 +16,10 @@
 namespace pairh16_sm86 {
 namespace {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 900)
+#if defined(__CUDA_ARCH__) && \
+    ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900) || \
+     (__CUDA_ARCH__ == 1200 && ((LF_PAIRH16_SM86_EXT) & (2 | 8))) || \
+     (__CUDA_ARCH__ == 1210 && ((LF_PAIRH16_SM86_EXT) & 4)))
 #define PAIRH16_DEV 1
 #else
 #define PAIRH16_DEV 0
@@ -472,17 +475,30 @@ triInH16Sm86K(const float* __restrict__ pair, const float* __restrict__ mask,
 // Kernel 2: toutTinH16Sm86K — TriOut(out) + TriIn(in), C=128 PAIR16, Phase1+Phase2 HMMA.F16
 //   8 warps (256t), R=128, 49,152 B SMEM (2 CTAs/SM = 16 warps/SM on sm_86/sm_89)
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(256, 2)
-toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
-                const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
-                const half* __restrict__ WoutSc, const float* __restrict__ scOut,
-                half* __restrict__ t2, float* __restrict__ pair,
-                const float* __restrict__ mask,
-                const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
-                const half* __restrict__ WtInSc, const float* __restrict__ scIn,
-                __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
-                int n, int np, size_t cs, int abLim, unsigned* __restrict__ ovf) {
 #if PAIRH16_DEV
+// The extension keeps the original unscaled FP32 sums at AF3 call sites.
+// A direct H16 launch still consumes prescaled weights and reports overflow.
+template <class T>
+__device__ __forceinline__ void tinMma(T* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  if constexpr (std::is_same_v<T, float>) {
+    mma16816f(d, a, b0, b1);
+  } else {
+    mma16816h(d, a, b0, b1);
+  }
+}
+
+template <bool Wide>
+__device__ __forceinline__ void
+toutTinBody(const __nv_bfloat16* __restrict__ prod,
+            const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+            const half* __restrict__ WoutSc, const float* __restrict__ scOut,
+            half* __restrict__ t2, float* __restrict__ pair,
+            const float* __restrict__ mask,
+            const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
+            const half* __restrict__ WtInSc, const float* __restrict__ scIn,
+            __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
+            int n, int np, size_t cs, int abLim, unsigned* __restrict__ ovf) {
+  using Fragment = std::conditional_t<Wide, float[4], uint32_t[2]>;
   constexpr int WARPS = 8, R = 128, NTH = 256, LDP = R + 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;    // 8 KB
   constexpr size_t ST_IN  = (size_t)4 * C * 16 * 2; // 16 KB
@@ -565,10 +581,10 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int k = ks * 16 + 2 * tig;
-    xa[ks][0] = liveRa ? packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1)) : 0u;
-    xa[ks][1] = liveRb ? packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1)) : 0u;
-    xa[ks][2] = liveRa ? packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9)) : 0u;
-    xa[ks][3] = liveRb ? packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9)) : 0u;
+    xa[ks][0] = (Wide || liveRa) ? packH2(nrm(ra, ma, ia, k),     nrm(ra, ma, ia, k + 1)) : 0u;
+    xa[ks][1] = (Wide || liveRb) ? packH2(nrm(rb, mb, ib, k),     nrm(rb, mb, ib, k + 1)) : 0u;
+    xa[ks][2] = (Wide || liveRa) ? packH2(nrm(ra, ma, ia, k + 8), nrm(ra, ma, ia, k + 9)) : 0u;
+    xa[ks][3] = (Wide || liveRb) ? packH2(nrm(rb, mb, ib, k + 8), nrm(rb, mb, ib, k + 9)) : 0u;
   }
   __syncthreads();
 
@@ -624,7 +640,12 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
   uint32_t bad = 0u;
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
 
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210 || (__CUDA_ARCH__ == 890 && ((LF_PAIRH16_SM86_EXT) & (1 | 8)))
+  // Two output tiles per loop body keep both variants within 128 registers.
+#pragma unroll 2
+#else
 #pragma unroll
+#endif
   for (int nC = 0; nC < 4; ++nC) {
     uint4 pw[2], gw[2];
 #pragma unroll
@@ -639,26 +660,31 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
     __syncthreads();
     if (nC + 1 < 4) issueOut(nC + 1, (nC & 1) ^ 1);
     const half* w = WsOut(nC & 1);
-    uint32_t accH[4][2] = {};
+    Fragment accH[4] = {};
     uint32_t fb[2][4];
     ldsm4t(fb[0], w + stageSw<32>(kl, cl));
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
       const int cur = s & 1, m = 2 * (s & 1);
       if (s + 1 < 16) ldsm4t(fb[cur ^ 1], w + stageSw<32>(((s + 1) >> 1) * 16 + kl, ((s + 1) & 1) * 16 + cl));
-      mma16816h(accH[m],     xa[s >> 1], fb[cur][0], fb[cur][1]);
-      mma16816h(accH[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
+      tinMma(accH[m],     xa[s >> 1], fb[cur][0], fb[cur][1]);
+      tinMma(accH[m + 1], xa[s >> 1], fb[cur][2], fb[cur][3]);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       uint32_t ov[2][4];
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
-        const float2 sc = __ldg(reinterpret_cast<const float2*>(scOut + nC * 32 + s * 8 + tig * 2));
-        if (prIdx[h] != 0xFFFFFFFFu) bad |= h2NonFin(accH[s][h]);
-        const float2 fh = u32ToF2(accH[s][h]);
-        ov[0][s] = __float_as_uint(fh.x * sc.x);
-        ov[1][s] = __float_as_uint(fh.y * sc.y);
+        if constexpr (Wide) {
+          ov[0][s] = __float_as_uint(accH[s][2 * h]);
+          ov[1][s] = __float_as_uint(accH[s][2 * h + 1]);
+        } else {
+          const float2 sc = __ldg(reinterpret_cast<const float2*>(scOut + nC * 32 + s * 8 + tig * 2));
+          if (prIdx[h] != 0xFFFFFFFFu) bad |= h2NonFin(accH[s][h]);
+          const float2 fh = u32ToF2(accH[s][h]);
+          ov[0][s] = __float_as_uint(fh.x * sc.x);
+          ov[1][s] = __float_as_uint(fh.y * sc.y);
+        }
       }
       q4Transpose(ov[0], lane);
       q4Transpose(ov[1], lane);
@@ -763,31 +789,39 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
         const int j = 2 * it + sub;
         if (j >= abLim) break;
         const half *w0 = WInSub(st, sub, 0), *w1 = WInSub(st, sub, 1);
-        uint32_t ph[2][2] = {}, qh[2][2] = {};
+        Fragment ph[2] = {}, qh[2] = {};
         uint32_t f0[4], f1[4];
         ldsm4t(f0, w0 + stageSw<16>(kl, cl));
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
           ldsm4t(f1, w1 + stageSw<16>(ks * 16 + kl, cl));
-          mma16816h(ph[0], xa[ks], f0[0], f0[1]); mma16816h(ph[1], xa[ks], f0[2], f0[3]);
+          tinMma(ph[0], xa[ks], f0[0], f0[1]); tinMma(ph[1], xa[ks], f0[2], f0[3]);
           if (ks + 1 < KS) ldsm4t(f0, w0 + stageSw<16>((ks + 1) * 16 + kl, cl));
-          mma16816h(qh[0], xa[ks], f1[0], f1[1]); mma16816h(qh[1], xa[ks], f1[2], f1[3]);
+          tinMma(qh[0], xa[ks], f1[0], f1[1]); tinMma(qh[1], xa[ks], f1[2], f1[3]);
         }
         const int pCol0 = j * 16 + tig * 2;
         const int qCol0 = 2 * C + pCol0;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + pCol0 + nt * 8));
-          const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + qCol0 + nt * 8));
-          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
-          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
-          const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
-          const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
-          const int ch = sub * 8 + nt * 4 + tig;
-          Ta[ch * LDT + lr0] = __float2bfloat16((fp0.x * sp.x) * sigmH(fq0.x * sq.x) * m0);
-          Tb[ch * LDT + lr0] = __float2bfloat16((fp0.y * sp.y) * sigmH(fq0.y * sq.y) * m0);
-          Ta[ch * LDT + lr1] = __float2bfloat16((fp1.x * sp.x) * sigmH(fq1.x * sq.x) * m1);
-          Tb[ch * LDT + lr1] = __float2bfloat16((fp1.y * sp.y) * sigmH(fq1.y * sq.y) * m1);
+          if constexpr (Wide) {
+            const int ch = sub * 8 + nt * 4 + tig;
+            Ta[ch * LDT + lr0] = __float2bfloat16(ph[nt][0] * sigmH(qh[nt][0]) * m0);
+            Tb[ch * LDT + lr0] = __float2bfloat16(ph[nt][1] * sigmH(qh[nt][1]) * m0);
+            Ta[ch * LDT + lr1] = __float2bfloat16(ph[nt][2] * sigmH(qh[nt][2]) * m1);
+            Tb[ch * LDT + lr1] = __float2bfloat16(ph[nt][3] * sigmH(qh[nt][3]) * m1);
+          } else {
+            const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + pCol0 + nt * 8));
+            const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + qCol0 + nt * 8));
+            if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+            if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
+            const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
+            const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
+            const int ch = sub * 8 + nt * 4 + tig;
+            Ta[ch * LDT + lr0] = __float2bfloat16((fp0.x * sp.x) * sigmH(fq0.x * sq.x) * m0);
+            Tb[ch * LDT + lr0] = __float2bfloat16((fp0.y * sp.y) * sigmH(fq0.y * sq.y) * m0);
+            Ta[ch * LDT + lr1] = __float2bfloat16((fp1.x * sp.x) * sigmH(fq1.x * sq.x) * m1);
+            Tb[ch * LDT + lr1] = __float2bfloat16((fp1.y * sp.y) * sigmH(fq1.y * sq.y) * m1);
+          }
         }
       }
       __syncthreads();
@@ -805,33 +839,40 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll 1
       for (int sub = 0; sub < 2; ++sub) {
         const half *w0 = WInSub(st, sub, 0), *w1 = WInSub(st, sub, 1);
-        uint32_t ph[2][2] = {}, qh[2][2] = {};
+        Fragment ph[2] = {}, qh[2] = {};
         uint32_t f0[4], f1[4];
         ldsm4t(f0, w0 + stageSw<16>(kl, cl));
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
           ldsm4t(f1, w1 + stageSw<16>(ks * 16 + kl, cl));
-          mma16816h(ph[0], xa[ks], f0[0], f0[1]); mma16816h(ph[1], xa[ks], f0[2], f0[3]);
+          tinMma(ph[0], xa[ks], f0[0], f0[1]); tinMma(ph[1], xa[ks], f0[2], f0[3]);
           if (ks + 1 < KS) ldsm4t(f0, w0 + stageSw<16>((ks + 1) * 16 + kl, cl));
-          mma16816h(qh[0], xa[ks], f1[0], f1[1]); mma16816h(qh[1], xa[ks], f1[2], f1[3]);
+          tinMma(qh[0], xa[ks], f1[0], f1[1]); tinMma(qh[1], xa[ks], f1[2], f1[3]);
         }
         const int c0 = (tPair * 2 + sub) * 32;
         const int gCol0 = 4 * C + c0 + tig * 2;
         uint32_t wA[4], wB[4];
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + nt * 8));
-          const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + 16 + nt * 8));
-          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
-          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
-          const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
-          const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
-          wA[nt]     = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fp0.x * sp.x, fp0.y * sp.y) : 0u;
-          wB[nt]     = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fp1.x * sp.x, fp1.y * sp.y) : 0u;
-          wA[nt + 2] = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fq0.x * sq.x, fq0.y * sq.y) : 0u;
-          wB[nt + 2] = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fq1.x * sq.x, fq1.y * sq.y) : 0u;
-          if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(wA[nt]) | h2NonFin(wA[nt + 2]);
-          if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(wB[nt]) | h2NonFin(wB[nt + 2]);
+          if constexpr (Wide) {
+            wA[nt] = packH2(ph[nt][0], ph[nt][1]);
+            wB[nt] = packH2(ph[nt][2], ph[nt][3]);
+            wA[nt + 2] = packH2(qh[nt][0], qh[nt][1]);
+            wB[nt + 2] = packH2(qh[nt][2], qh[nt][3]);
+          } else {
+            const float2 sp = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + nt * 8));
+            const float2 sq = __ldg(reinterpret_cast<const float2*>(scIn + gCol0 + 16 + nt * 8));
+            if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][0]) | h2NonFin(qh[nt][0]);
+            if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(ph[nt][1]) | h2NonFin(qh[nt][1]);
+            const float2 fp0 = u32ToF2(ph[nt][0]), fp1 = u32ToF2(ph[nt][1]);
+            const float2 fq0 = u32ToF2(qh[nt][0]), fq1 = u32ToF2(qh[nt][1]);
+            wA[nt]     = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fp0.x * sp.x, fp0.y * sp.y) : 0u;
+            wB[nt]     = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fp1.x * sp.x, fp1.y * sp.y) : 0u;
+            wA[nt + 2] = (prIdx[0] != 0xFFFFFFFFu) ? packH2(fq0.x * sq.x, fq0.y * sq.y) : 0u;
+            wB[nt + 2] = (prIdx[1] != 0xFFFFFFFFu) ? packH2(fq1.x * sq.x, fq1.y * sq.y) : 0u;
+            if (prIdx[0] != 0xFFFFFFFFu) bad |= h2NonFin(wA[nt]) | h2NonFin(wA[nt + 2]);
+            if (prIdx[1] != 0xFFFFFFFFu) bad |= h2NonFin(wB[nt]) | h2NonFin(wB[nt + 2]);
+          }
         }
         q4Transpose(wA, lane); q4Transpose(wB, lane);
         const size_t rA = row0 + lr0, rB = row0 + lr1;
@@ -840,15 +881,40 @@ toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
       }
     }
   }
-  if (__any_sync(0xffffffffu, bad != 0u) && lane == 0 && ovf) {
+  if (!Wide && __any_sync(0xffffffffu, bad != 0u) && lane == 0 && ovf) {
     atomicExch(ovf, 1u);
   }
-#else
-  (void)prod; (void)cnScale; (void)cnOffset; (void)WoutSc; (void)scOut; (void)t2; (void)pair;
-  (void)mask; (void)inLnScale; (void)inLnOffset; (void)WtInSc; (void)scIn; (void)aIn; (void)bIn;
-  (void)n; (void)np; (void)cs; (void)abLim; (void)ovf;
+}
+#endif
+
+__global__ void __launch_bounds__(256, 2)
+toutTinH16Sm86K(const __nv_bfloat16* __restrict__ prod,
+                const float* __restrict__ cnScale, const float* __restrict__ cnOffset,
+                const half* __restrict__ WoutSc, const float* __restrict__ scOut,
+                half* __restrict__ t2, float* __restrict__ pair,
+                const float* __restrict__ mask,
+                const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
+                const half* __restrict__ WtInSc, const float* __restrict__ scIn,
+                __nv_bfloat16* __restrict__ aIn, __nv_bfloat16* __restrict__ bIn,
+                int n, int np, size_t cs, int abLim, unsigned* __restrict__ ovf) {
+#if PAIRH16_DEV
+  toutTinBody<false>(prod, cnScale, cnOffset, WoutSc, scOut, t2, pair, mask, inLnScale, inLnOffset,
+                     WtInSc, scIn, aIn, bIn, n, np, cs, abLim, ovf);
 #endif
 }
+
+#if LF_PAIRH16_SM86_EXT
+__global__ void __launch_bounds__(256, 2)
+toutTinWideK(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+             const half* wout, half* t2, float* pair, const float* mask,
+             const float* inLnScale, const float* inLnOffset, const half* wtIn,
+             __nv_bfloat16* aIn, __nv_bfloat16* bIn, int n, int np, size_t cs, int abLim) {
+#if PAIRH16_DEV && ((__CUDA_ARCH__ == 890 && ((LF_PAIRH16_SM86_EXT) & (1 | 8))) || __CUDA_ARCH__ >= 1200)
+  toutTinBody<true>(prod, cnScale, cnOffset, wout, nullptr, t2, pair, mask, inLnScale, inLnOffset,
+                    wtIn, nullptr, aIn, bIn, n, np, cs, abLim, nullptr);
+#endif
+}
+#endif
 
 // -----------------------------------------------------------------------------
 // Kernel 3: toutGinH16Sm86K — TriOut(in) + GridRow In (+bias), C=128 PAIR16
@@ -1540,70 +1606,79 @@ goutGinH16Sm86K(const half* __restrict__ gatheredRow, const half* __restrict__ W
 #endif
 }
 
-struct TlsState {
-  int dev;
-  int ok;
+constexpr int EXT = LF_PAIRH16_SM86_EXT;
+constexpr size_t STATIC_LIMIT = 48 * 1024;  // All launches use zero dynamic shared memory.
+struct DeviceState {
+  std::mutex mutex;
+  std::atomic<int> cc{0};  // 0 unprobed, -1 ineligible, otherwise the verified capability
 };
-static thread_local TlsState gTls = { -1, -1 };
-static std::atomic<int> gDevState[64];
-static std::once_flag gDevInitOnce;
+static DeviceState gDevices[64];
 
-static void initDevStates() {
-  std::call_once(gDevInitOnce, [] {
-    for (int i = 0; i < 64; ++i) gDevState[i].store(-1, std::memory_order_relaxed);
-  });
-}
-
-static bool archAttrOk(const cudaFuncAttributes& a) {
-  if (a.ptxVersion < 80 || a.numRegs <= 4) return false;
-  if (a.binaryVersion > 0) return a.binaryVersion >= 80 && a.binaryVersion < 90;
-  return a.ptxVersion < 90;
+static bool archAttrOk(const cudaFuncAttributes& a, int cc, int threads) {
+  if (cc == 86 || cc == 87) {
+    // Keep the original admission of compatible 8.x images on these targets.
+    if (a.ptxVersion < 80 || a.numRegs <= 4) return false;
+    if (a.binaryVersion > 0) return a.binaryVersion >= 80 && a.binaryVersion < 90;
+    return a.ptxVersion < 90;
+  }
+  return a.ptxVersion >= cc && (a.binaryVersion == 0 || a.binaryVersion == cc) &&
+         a.numRegs > 4 && a.maxThreadsPerBlock >= threads && a.sharedSizeBytes <= STATIC_LIMIT;
 }
 
 template <class K>
-static bool checkKern(K kern) {
+static bool checkKern(K kern, int cc, int threads = 256) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, kern) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
+  const cudaError_t err = cudaFuncGetAttributes(&a, kern);
+  if (err == cudaSuccess) return archAttrOk(a, cc, threads);
+  // ready() checked for prior errors. Consume only a matching missing-image error.
+  if ((err == cudaErrorInvalidDeviceFunction || err == cudaErrorNoKernelImageForDevice) &&
+      cudaPeekAtLastError() == err) (void)cudaGetLastError();
+  return false;
+}
+
+static bool deviceOk(const cudaDeviceProp& p, int cc) {
+  if (cc != 86 && cc != 87 &&
+      (p.sharedMemPerBlock < STATIC_LIMIT || p.sharedMemPerBlockOptin < STATIC_LIMIT)) return false;
+  if (cc == 89 || cc == 120) {
+    if (!p.name[0]) return false;
+    const bool geforce = std::strstr(p.name, "GeForce") != nullptr;
+    if (!(EXT & (geforce ? (cc == 89 ? 1 : 2) : 8))) return false;
   }
-  return archAttrOk(a);
+#if LF_PAIRH16_SM86_EXT
+  if (cc != 86 && cc != 87 && !checkKern(toutTinWideK, cc)) return false;
+#endif
+  return checkKern(packTriInK, cc) && checkKern(packWoutK, cc) && checkKern(packWqK, cc) &&
+         checkKern(triInH16Sm86K<P16>, cc, 128) && checkKern(triInH16Sm86K<float>, cc, 128) &&
+         checkKern(toutTinH16Sm86K, cc) && checkKern(toutGinH16Sm86K, cc) && checkKern(goutGinH16Sm86K, cc);
 }
 
 }  // namespace
 
 bool ready(int cc, bool capturing) {
-  // Strictly sm_86/sm_87 (2x HMMA.16816.F16 rate); professional sm_89 (RTX 6000 Ada / L40S) has 1:1 F16:F32 rate.
-  if (cc != 86 && cc != 87) return false;
-  initDevStates();
+  if (cc != 86 && cc != 87 && !(cc == 89 && (EXT & (1 | 8))) &&
+      !(cc == 120 && (EXT & (2 | 8))) && !(cc == 121 && (EXT & 4))) return false;
+  if (!capturing && cudaPeekAtLastError() != cudaSuccess) return false;
   int dev = -1;
-  if (cudaGetDevice(&dev) != cudaSuccess) {
-    (void)cudaGetLastError();
-    gTls = { -1, 0 };
-    return false;
-  }
-  if (dev < 0 || dev >= 64) {
-    gTls = { -1, 0 };
-    return false;
-  }
-  if (gTls.dev == dev && gTls.ok >= 0) return gTls.ok != 0;
-  const int cached = gDevState[dev].load(std::memory_order_acquire);
-  if (cached >= 0) {
-    gTls = { dev, cached };
-    return cached != 0;
-  }
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  DeviceState& state = gDevices[dev];
+  int cached = state.cc.load(std::memory_order_acquire);
+  if (cached != 0) return cached == cc;
   if (capturing) return false;
-  const bool ok =
-      checkKern(packTriInK) && checkKern(packWoutK) && checkKern(packWqK) &&
-      checkKern(triInH16Sm86K<P16>) && checkKern(triInH16Sm86K<float>) &&
-      checkKern(toutTinH16Sm86K) && checkKern(toutGinH16Sm86K) && checkKern(goutGinH16Sm86K);
-  gDevState[dev].store(ok ? 1 : 0, std::memory_order_release);
-  gTls = { dev, ok ? 1 : 0 };
-  return ok;
+  std::lock_guard<std::mutex> lock(state.mutex);
+  cached = state.cc.load(std::memory_order_relaxed);
+  if (!cached) {
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.major * 10 + p.minor != cc) return false;
+    const bool ok = deviceOk(p, cc);
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    cached = ok ? cc : -1;
+    state.cc.store(cached, std::memory_order_release);
+  }
+  return cached == cc;
 }
 
 bool readyGoutGin(int cc, bool capturing) {
-  return (cc == 86 || cc == 87) && ready(cc, capturing);
+  return ready(cc, capturing);
 }
 
 void packTriIn(const half* Wp, const half* Wgate, const half* Wg,
@@ -1652,6 +1727,18 @@ void launchToutTin(const __nv_bfloat16* prod,
       prod, cnScale, cnOffset, woutSc, scOut, t2, pair, mask,
       inLnScale, inLnOffset, wtInSc, scIn, aIn, bIn, n, np, cs, abLim, ovf);
 }
+
+#if LF_PAIRH16_SM86_EXT
+void launchToutTinWide(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                       const half* wout, half* t2, float* pair, const float* mask,
+                       const float* inLnScale, const float* inLnOffset, const half* wtIn,
+                       __nv_bfloat16* aIn, __nv_bfloat16* bIn,
+                       int n, int np, size_t cs, int abLim, cudaStream_t stream) {
+  const unsigned nb = (unsigned)((cs + 127) / 128);
+  toutTinWideK<<<nb, 256, 0, stream>>>(prod, cnScale, cnOffset, wout, t2, pair, mask,
+                                       inLnScale, inLnOffset, wtIn, aIn, bIn, n, np, cs, abLim);
+}
+#endif
 
 void launchToutGin(const __nv_bfloat16* prod,
                    const float* cnScale, const float* cnOffset,

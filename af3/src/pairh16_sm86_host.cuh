@@ -158,7 +158,7 @@ inline LF_TLS Cache CACHE;
 inline void warm() {
   if (capturingNow()) return;
   const int cc = ccOf();
-  if (pairh16_sm86::ready(cc, false)) {
+  if (pairh16_sm86::ready(cc, false) && (cc == 86 || cc == 87)) {
     (void)fl90::pvOvfDev();
   }
 }
@@ -170,6 +170,8 @@ inline unsigned* acquire(bool needGoutGin = false) {
   const bool cap = capturingNow();
   if (cap && !fl90::pvOvfSlot()) return nullptr;
   const int cc = ccOf();
+  // The other architectures enter here from FP32-accumulating projections.
+  if (cc != 86 && cc != 87) return nullptr;
   const bool ok = needGoutGin
       ? pairh16_sm86::readyGoutGin(cc, cap)
       : pairh16_sm86::ready(cc, cap);
@@ -281,6 +283,27 @@ inline bool tryRunToutTin(const __nv_bfloat16* prod, const float* cnS, const flo
   if (!PAIR16 || !prod || !t2 || !pair || !aIn || !bIn) return false;
   if (n <= 0 || np <= 0 || np > 65535 || (np & 7) != 0 || cs != (size_t)np * np) return false;
   if (abLim <= 0 || abLim > 16 || Kout <= 0 || Kout > 128) return false;
+#if LF_PAIRH16_SM86_EXT
+  const int cc = ccOf();
+  if (cc == 89 || cc == 120 || cc == 121) {
+    if (CONF_GUARD || !lfmath::allowApprox() || !haccAllowed() ||
+        fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !Wout || !WpIn || !WgateIn || !WgIn) return false;
+    const bool cap = capturingNow();
+    if (!pairh16_sm86::ready(cc, cap)) return false;
+    // Prime the original fallback and its image check before switching schedules.
+    static LF_TLS int primed = 0;
+    if (primed != cc) {
+      if (!cap) primed = cc;
+      return false;
+    }
+    if (Kout < 128) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), cs, Kout, 128);
+    const half* wo = triangleOutTiles(Wout, 128, 32);
+    const half* wi = triInTiles(WpIn, WgateIn, WgIn, 128, 16);
+    pairh16_sm86::launchToutTinWide(prod, cnS, cnO, wo, t2, pair, mask, inLnS, inLnO,
+                                   wi, aIn, bIn, n, np, cs, abLim, STREAM);
+    return true;
+  }
+#endif
   unsigned* ovf = acquire(false);
   if (!ovf) return false;
   const WoutPack* wo = getWout(Wout, cnS, cnO);

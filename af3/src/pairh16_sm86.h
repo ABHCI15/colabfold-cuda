@@ -14,6 +14,19 @@
 #define LF_PAIRH16_SM86 0
 #endif
 
+#if (LF_PAIRH16_SM86) != 0 && (LF_PAIRH16_SM86) != 1
+#error "LF_PAIRH16_SM86 must be 0 or 1"
+#endif
+
+// With LF_PAIRH16_SM86=1, add 1 GeForce sm_89, 2 GeForce sm_120,
+// 4 sm_121, 8 other sm_89/120 devices (for controlled comparisons).
+#ifndef LF_PAIRH16_SM86_EXT
+#define LF_PAIRH16_SM86_EXT 0
+#endif
+#if (LF_PAIRH16_SM86_EXT) < 0 || (LF_PAIRH16_SM86_EXT) > 15
+#error "LF_PAIRH16_SM86_EXT must be in [0, 15]"
+#endif
+
 namespace pairh16_sm86 {
 
 constexpr int C128 = 128;
@@ -24,8 +37,9 @@ constexpr size_t WOUT_SC_ELEMS  = (size_t)C128;            // 128 floats
 constexpr size_t WQ_WT_ELEMS    = (size_t)C128 * 512;      // 65,536 halves ([128][512])
 constexpr size_t WQ_SC_ELEMS    = (size_t)512;             // 512 floats
 
-// Checks binary/PTX readiness for sm_86/sm_87/sm_89 (all 4 kernels on sm_86/87; triIn/toutTin/toutGin on sm_89).
-// If capturing is true and uncached, fails closed without CUDA API calls.
+// Both queries check all four bridges and their packers. On added targets
+// only explicit calls use H16; AF3 keeps FP32 accumulators on the wide path.
+// Readiness is cached per device ordinal; during capture, uncached devices fail closed without probing.
 bool ready(int cc, bool capturing = false);
 bool readyGoutGin(int cc, bool capturing = false);
 
@@ -58,6 +72,15 @@ void launchToutTin(const __nv_bfloat16* prod,
                    __nv_bfloat16* aIn, __nv_bfloat16* bIn,
                    int n, int np, size_t cs, int abLim,
                    unsigned* ovf, cudaStream_t stream);
+
+#if LF_PAIRH16_SM86 && LF_PAIRH16_SM86_EXT
+// Only for ready() on an added target. Pass unscaled 32- and 16-column tiles.
+void launchToutTinWide(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                       const half* wout, half* t2, float* pair, const float* mask,
+                       const float* inLnScale, const float* inLnOffset, const half* wtIn,
+                       __nv_bfloat16* aIn, __nv_bfloat16* bIn,
+                       int n, int np, size_t cs, int abLim, cudaStream_t stream);
+#endif
 
 // 3. Fused TriOut(in) + GridRow In (+bias) (C=128 PAIR16, 8-warp R=128 2-CTA/SM, Phase1+Phase2 Wq HMMA.F16)
 void launchToutGin(const __nv_bfloat16* prod,
