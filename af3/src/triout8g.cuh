@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutTinG8K(
     const float* __restrict__ inLnScale, const float* __restrict__ inLnOffset,
     const F8* __restrict__ WtIn8, float alphaIn,
     F8* __restrict__ aIn, F8* __restrict__ bIn,
-    int n, int np) {
+    int n, int np, const float* __restrict__ inSc = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890)) && LF_P8_DEVICE
   constexpr int C = 128, NTH = TOG_WARPS * 32, KS = C / 16, KG = C / 32;
   constexpr int NC = 16, CH = 8, LDT = 128 + 8;
@@ -432,13 +432,20 @@ __global__ void __launch_bounds__(TOG_WARPS * 32, 1) toutTinG8K(
         mma8f(p[0], la[ks], f0[0], f0[1]); mma8f(p[1], la[ks], f0[2], f0[3]);
         mma8f(q[0], la[ks], f1[0], f1[1]); mma8f(q[1], la[ks], f1[2], f1[3]);
       }
+      float sA[2], sB[2];
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int cIdx = jStep * CH + nt * 4 + tig;
+        sA[nt] = inSc ? __ldg(inSc + cIdx) : 1.f;
+        sB[nt] = inSc ? __ldg(inSc + C + cIdx) : 1.f;
+      }
 #pragma unroll
       for (int nt = 0; nt < 2; ++nt) {
         const int ch = nt * 4 + tig;
-        Ta[ch * LDT + lr0] = F8((p[nt][0] * alphaIn) * sigmH(q[nt][0] * alphaIn) * m0);
-        Tb[ch * LDT + lr0] = F8((p[nt][1] * alphaIn) * sigmH(q[nt][1] * alphaIn) * m0);
-        Ta[ch * LDT + lr1] = F8((p[nt][2] * alphaIn) * sigmH(q[nt][2] * alphaIn) * m1);
-        Tb[ch * LDT + lr1] = F8((p[nt][3] * alphaIn) * sigmH(q[nt][3] * alphaIn) * m1);
+        Ta[ch * LDT + lr0] = F8((p[nt][0] * alphaIn) * sigmH(q[nt][0] * alphaIn) * m0 * sA[nt]);
+        Tb[ch * LDT + lr0] = F8((p[nt][1] * alphaIn) * sigmH(q[nt][1] * alphaIn) * m0 * sB[nt]);
+        Ta[ch * LDT + lr1] = F8((p[nt][2] * alphaIn) * sigmH(q[nt][2] * alphaIn) * m1 * sA[nt]);
+        Tb[ch * LDT + lr1] = F8((p[nt][3] * alphaIn) * sigmH(q[nt][3] * alphaIn) * m1 * sB[nt]);
       }
     }
     __syncthreads();

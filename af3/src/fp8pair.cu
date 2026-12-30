@@ -49,7 +49,7 @@ bool triIn8Ready(bool pairBf16, bool t2e4m3, bool allowInit) {
 #endif
 cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, const float* sc) {
   cudaError_t status = cudaSuccess;
   const size_t smem = triIn8Smem();
   f8k::Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
@@ -62,11 +62,11 @@ cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, co
 #if LF_TRIIN8_BLOCKED
     size_t& ready = triIn8AttrReady<PT, T2>();
     if ((status = lf_fp8::smemOnce(triIn8K<PT, T2, false>, ready, smem)) != cudaSuccess) return;
-    triIn8K<PT, T2, false><<<(unsigned)((rows + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r);
+    triIn8K<PT, T2, false><<<(unsigned)((rows + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r, sc);
 #else
     static thread_local size_t ready = 0;
     if ((status = lf_fp8::smemOnce(triIn8K<PT, T2, false>, ready, smem)) != cudaSuccess) return;
-    triIn8K<PT, T2, false><<<(unsigned)((cs + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r);
+    triIn8K<PT, T2, false><<<(unsigned)((cs + 127) / 128), 128, smem, stream>>>(pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, nullptr, r, sc);
 #endif
   };
   struct BF { using type = P16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
@@ -106,16 +106,16 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                      float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
                      const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
-                     int n, int np, cudaStream_t stream) {
+                     int n, int np, cudaStream_t stream, const float* inSc) {
 #if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
   const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
   toutTinG8K<<<blocks, 32 * TOG_WARPS, toutTinG8Smem(), stream>>>(
       prodT, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
-      mask, inLnScale, inLnOffset, WtIn8, alphaIn, aIn, bIn, n, np);
+      mask, inLnScale, inLnOffset, WtIn8, alphaIn, aIn, bIn, n, np, inSc);
 #else
   (void)prodT; (void)cnScale; (void)cnOffset; (void)Wo; (void)lnScale; (void)lnOffset; (void)Wg8; (void)alphaOut;
   (void)pair; (void)mask; (void)inLnScale; (void)inLnOffset; (void)WtIn8; (void)alphaIn; (void)aIn; (void)bIn;
-  (void)n; (void)np; (void)stream;
+  (void)n; (void)np; (void)stream; (void)inSc;
 #endif
 }
 #if LF_GRID_QG_PACK

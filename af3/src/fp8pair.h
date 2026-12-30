@@ -46,7 +46,7 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                      float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
                      const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
-                     int n, int np, cudaStream_t stream);
+                     int n, int np, cudaStream_t stream, const float* inSc = nullptr);
 // sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0
 #ifndef LF_TOUT_GIN_P16
 #define LF_TOUT_GIN_P16 1
@@ -95,7 +95,7 @@ bool triIn8Ready(bool pairBf16, bool t2e4m3, bool allowInit);
 // t2: the gate, f16 or (t2e4m3) e4m3; no biases (AF3's lineage)
 cudaError_t launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
                   float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, Rect rm,
-                  cudaStream_t stream);
+                  cudaStream_t stream, const float* sc = nullptr);
 // x += SwiGLU(LN(x) W1) W2 at C 128, the hybrid form: W1t [2 I][C] e4m3 (a's rows then b's) at scale s1 (with the rows'),
 // the intermediate f16 and W2 f16 as stored ([I][C], W2h)
 cudaError_t launchTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,

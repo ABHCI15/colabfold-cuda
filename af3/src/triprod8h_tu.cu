@@ -140,25 +140,22 @@ __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf
 #define TRIPROD8H_DEV 0
 #endif
 
-// sc[0, C): a's 2^-s, sc[C, 2C): b's, sc[2C, 3C): 2^(s_a + s_b). One warp per projection column (2c: a, 2c+1: b).
+// sc[0, C): a's 2^-s, sc[C, 2C): b's, sc[2C, 3C): 2^(s_a + s_b). One thread per column (2c: a, 2c+1: b).
+// One thread per column so Wp[k * 2 * C + col] loads are stride-1 coalesced (0 shuffles, rsqrtf avoids slowpath sqrtf).
 __global__ void scalesK(const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ Wp,
                         int C, float* __restrict__ sc, int* __restrict__ sh) {
-  const int col = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)), lane = (int)threadIdx.x & 31;
+  const int col = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (col >= 2 * C) return;
   float ss = 0.f, ob = 0.f;
-  for (int k = lane; k < C; k += 32) {
+  for (int k = 0; k < C; ++k) {
     const float w = __half2float(Wp[(size_t)k * 2 * C + col]);
     const float gw = lnS[k] * w;
     ss = fmaf(gw, gw, ss);
     ob += fabsf(lnO[k] * w);
   }
-#pragma unroll
-  for (int o = 16; o; o >>= 1) {
-    ss += __shfl_xor_sync(~0u, ss, o);
-    ob += __shfl_xor_sync(~0u, ob, o);
-  }
-  if (lane) return;
-  const float B = 1.15f * (sqrtf((float)C * ss) + ob) + 0.5f;  // +0.5f floors s >= -4 (limits subnormal amplification)
+  const float prod = (float)C * ss;
+  const float norm = (prod > 0.f) ? prod * rsqrtf(prod) : 0.f;
+  const float B = 1.15f * (norm + ob) + 0.5f;  // +0.5f floors s >= -4 (limits subnormal amplification)
   int s = 0;
   if (B > 0.f && B < 3.0e38f) {
     const int e = (int)((__float_as_uint(B) >> 23) & 0xFF) - 127;
@@ -509,7 +506,7 @@ bool ready(int cc) {
 }
 
 void computeScales(const float* lnS, const float* lnO, const half* Wp, int C, float* sc, int* sh, cudaStream_t stream) {
-  scalesK<<<(unsigned)((2 * C + 7) / 8), 256, 0, stream>>>(lnS, lnO, Wp, C, sc, sh);
+  scalesK<<<(unsigned)((2 * C + 255) / 256), 256, 0, stream>>>(lnS, lnO, Wp, C, sc, sh);
   scalesJoinK<<<(unsigned)((C + 127) / 128), 128, 0, stream>>>(sh, C, sc);
 }
 

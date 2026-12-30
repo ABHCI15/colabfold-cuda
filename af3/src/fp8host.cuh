@@ -113,7 +113,7 @@ inline bool triTiles8Ready(const std::string& pre) { return cache().count(pre + 
 inline bool triIn8Applies(int C) { return on() && C == 128 && fitsSmem(triIn8Smem()); }
 // the triangle multiplication's input through triIn8K (a and b e4m3, t2 f16 or e4m3): false where it does not apply
 inline bool triIn8(const std::string& pre, const half* wt, const float* pair, const float* mask, F8* a, F8* b, void* t2, bool t2e4m3,
-                   int n, int np, size_t cs, RectMap rm, int C) {
+                   int n, int np, size_t cs, RectMap rm, int C, const float* sc = nullptr) {
   if (!triIn8Applies(C)) return false;
 #if LF_TRIIN8_BLOCKED || LF_TRI_WHOLE_FIT_FIX
   if (capturingNow() && !triTiles8Ready(pre)) return false;
@@ -121,7 +121,7 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
   const E4& w = triTiles8(pre + ".triIn#8", wt, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
   CK(launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
-               n, np, cs, r, STREAM));
+               n, np, cs, r, STREAM, sc));
   return true;
 }
 // the triangle's output with its gate made there (triout8g.cuh): asked BEFORE triIn8, which then writes no gate. prod, pair: 16-byte aligned.
@@ -195,6 +195,9 @@ struct FuseTinG8 {
   F8* a8 = nullptr;
   F8* b8 = nullptr;
   int n = 0, np = 0;
+  const float* inSc = nullptr;
+  const float* inEpi = nullptr;
+  unsigned* inOvf = nullptr;
 };
 inline LF_TLS FuseTinG8 FUSE_TIN_G8;
 inline bool toutTinG8SizeOk(int n) {
@@ -221,7 +224,7 @@ inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat1
   launchToutTinG8(prodT, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
                   W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt + 4 * 128 * 128, w.inv / XN_SCALE,
                   pair, FUSE_TIN_G8.mask, FUSE_TIN_G8.inLnScale, FUSE_TIN_G8.inLnOffset, FUSE_TIN_G8.WtIn8, FUSE_TIN_G8.alphaIn,
-                  a8, b8, n, np, STREAM);
+                  a8, b8, n, np, STREAM, FUSE_TIN_G8.inSc);
   FUSE_TIN_G8.a8 = a8;
   FUSE_TIN_G8.b8 = b8;
   FUSE_TIN_G8.done = true;

@@ -500,7 +500,7 @@ template <class PT, class T2, bool BIAS = true>
 __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
     F8* __restrict__ a, F8* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
-    const float* __restrict__ bias, Rect rm) {
+    const float* __restrict__ bias, Rect rm, const float* __restrict__ sc = nullptr) {
 #if LF_P8_DEVICE
   constexpr int C = 128, WARPS = 4, MT = 2, NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, KS = C / 32, LDT = R + 8;
   constexpr size_t STAGE = (size_t)2 * NC * C;        // two e4m3 tiles [16 n][C k]
@@ -647,16 +647,23 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
       }
     } else {
       // column 2ch is a's channel ch, 2ch+1 b's: the thread's columns nt*8 + 2 tig are channel nt*4 + tig
+      float sA[NC / 8], sB[NC / 8];
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        const int cIdx = j * CH + nt * 4 + tig;
+        sA[nt] = sc ? __ldg(sc + cIdx) : 1.f;
+        sB[nt] = sc ? __ldg(sc + C + cIdx) : 1.f;
+      }
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
         const int lr0 = lrBase + mt * 16, lr1 = lr0 + 8;
 #pragma unroll
         for (int nt = 0; nt < NC / 8; ++nt) {
           const int ch = nt * 4 + tig;
-          Ta[ch * LDT + lr0] = F8(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt]);
-          Tb[ch * LDT + lr0] = F8(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt]);
-          Ta[ch * LDT + lr1] = F8(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt]);
-          Tb[ch * LDT + lr1] = F8(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt]);
+          Ta[ch * LDT + lr0] = F8(p[mt][nt][0] * sigmH(q[mt][nt][0]) * m0[mt] * sA[nt]);
+          Tb[ch * LDT + lr0] = F8(p[mt][nt][1] * sigmH(q[mt][nt][1]) * m0[mt] * sB[nt]);
+          Ta[ch * LDT + lr1] = F8(p[mt][nt][2] * sigmH(q[mt][nt][2]) * m1[mt] * sA[nt]);
+          Tb[ch * LDT + lr1] = F8(p[mt][nt][3] * sigmH(q[mt][nt][3]) * m1[mt] * sB[nt]);
         }
       }
       __syncthreads();
