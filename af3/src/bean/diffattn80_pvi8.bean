@@ -49,7 +49,9 @@ bean diffattn80_pvi8(
 // Schedule annotation (sm_80 / sm_86 / sm_87 / sm_89 optimal from CuBeans PT-EMC @cuda evolution):
 //   target       : sm_80, sm_86, sm_87, sm_89 (4x-rate IMMA.16832.U8S8 P@V across all 4!)
 //   layout       : perm16 row-scaled int8 pair bias (ldsm4 + 0x7150u/0x7352u PRMT+1024-1152),
-//                  perm32 per-channel centered int8 V (coalesced uint4 stores, zero exchange)
+//                  perm32 midpoint-affine int8 V (vMu = 0.5*(mn+mx), vAm = 0.5*(mx-mn),
+//                  Split-K uint4 half2 MinMax statsDiffVK [rows*8 x ceil(Wd/128) CTAs = 240 CTAs at S=5 H=16] +
+//                  100%-coalesced uint4-in / 4x4 __byte_perm warp-transpose / perm32 uint4-out packDiffVK [96t, 2 KB SMEM])
 //   tiling       : MT=1 (BQ=64), BK=64, Full 2-Stage KV2B1=0 (26,624 B dyn SMEM, 0 B static SMEM)
 //   occupancy    : 154 regs, 0 B stack/spills -> 3 CTAs/SM sm_86/sm_89, 6 CTAs/SM sm_80 A100
 //   mma_qk       : mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 (seeded directly from biasI8)
