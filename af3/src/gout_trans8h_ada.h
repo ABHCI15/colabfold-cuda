@@ -12,7 +12,7 @@
 #define LF_GOUT_TRANS8H_ADA 1
 #endif
 #ifndef LF_GOUT_TRANS8H_ADA_SMS
-#define LF_GOUT_TRANS8H_ADA_SMS 58       // (measured on 142 SMs, DAYLIT RTX 4070 Ti 60 SMs: -2.3 to -5.6%, and NVIDIA L4 58 SMs: 0-ULP bit-exact, trunk -0.75% to -2.25% at L=600..1400)
+#define LF_GOUT_TRANS8H_ADA_SMS 34       // (measured on 142 SMs, RTX 4070 Ti 60 SMs, L4 58 SMs, and RTX 4060 Ti 34 SMs: 0-ULP bit-exact, trunk -6%..-8% w/ HEADS_ADA=1)
 #endif
 #ifndef LF_GOUT_TRANS8H_SM12
 #define LF_GOUT_TRANS8H_SM12 1   // RTX PRO 6000, same bytes: OpenBind-0 trunk -1.6 to -4.9%, whole folds -1.1 to -2.2%
