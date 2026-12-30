@@ -6365,7 +6365,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   AtomTomaPlan atoma{};
-  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false;
+  cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0; bool graphLate1A = false, graphTrimLate = false, graphToma = false, graphAtoma = false, graphQkWin = false, eagerQkWin = false, graphFine8A = false, eagerFine8A = false;
   const float* eagerInput = nullptr; int eagerNs = 0; bool eagerLate1A = false, eagerTrimLate = false, eagerToma = false, eagerAtoma = false;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -7677,6 +7677,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const bool winForm = ltForm && Cc == Cs && preGWinEnv != 0;
     const int winLevels = std::min(S, std::max({ 1, preGWinEnv, f.preWinWant }));
     int win = winForm && preGWinEnv > 0 ? winLevels : 0;
+    // (C366: when unset, auto-window once the full preG table exceeds 3/4 of card VRAM, e.g. >1,408 tokens on 80 GB H100;
+    //  avoids ~76 GiB allocation + ~8 s cold-alloc overhead on long jobs like 8wt6 without touching Bench7 <= 1,400)
+    if (!win && winForm && preGWinEnv < 0 && bytes * 4u > cardBytes() * 3u) win = winLevels;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) {
       return (size_t)w * n * (size_t)(ldn + ldr + 2 * Ca + (wantWn8 ? (Cc + 4) : 0)) * 2 + gTotalRows * (size_t)Ca * 4 + wn8BaseBytes + tomaPrefixBytes;
@@ -8239,11 +8242,11 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
   // size's capture died asking for dn.scaled)
   // The graph captures packed weight pointers and trim arguments. Their phase can change before the atom phase.
-  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
-  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
-  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
+  const bool late1A = lfmath::DIFF_LATE_1A, trimLate = lfmath::DTRIM_LATE, fine8A = lfmath::DIFF_FINE_8A, tomaNow = TOMA_ACTIVE && f.toma.ready, atomaNow = ATOM_TOMA_ACTIVE && f.atoma.ready;
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs || late1A != f.eagerLate1A || trimLate != f.eagerTrimLate || fine8A != f.eagerFine8A || tomaNow != f.eagerToma || atomaNow != f.eagerAtoma || lfmath::DIFF_QKVG8_WIN != f.eagerQkWin;
+  const bool needGraph = !f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || late1A != f.graphLate1A || trimLate != f.graphTrimLate || fine8A != f.graphFine8A || tomaNow != f.graphToma || atomaNow != f.graphAtoma || lfmath::DIFF_QKVG8_WIN != f.graphQkWin;
   if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && needGraph)) {
-    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
+    f.eagerInput = positionsNoisy; f.eagerNs = NS; f.eagerLate1A = late1A; f.eagerTrimLate = trimLate; f.eagerFine8A = fine8A; f.eagerToma = tomaNow; f.eagerAtoma = atomaNow; f.eagerQkWin = lfmath::DIFF_QKVG8_WIN;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
   if (needGraph) {     // (a batch of another size or phase: its own graph)
@@ -8254,7 +8257,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaStreamEndCapture(STREAM, &g));
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
-    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphToma = tomaNow; f.graphAtoma = atomaNow; f.graphQkWin = lfmath::DIFF_QKVG8_WIN;
+    f.graphInput = positionsNoisy; f.graphNs = NS; f.graphLate1A = late1A; f.graphTrimLate = trimLate; f.graphFine8A = fine8A; f.graphToma = tomaNow; f.graphAtoma = atomaNow; f.graphQkWin = lfmath::DIFF_QKVG8_WIN;
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);

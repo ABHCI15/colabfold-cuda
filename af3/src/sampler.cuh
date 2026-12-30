@@ -1059,7 +1059,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   //  switches #405 FP8 atom attention and atom FFN (AF3_ATOM_FFN_LATE1A=1 default; =0 off) back to f16 (160+40 on default
   //  geometric T=200: levels[160]=0.0844 A, levels[161]=0.0792 A, 3 captures; Fable 12/12 bond SDs <=0.81%; non-default
   //  --schedule=karras is untested for bonds at 0.08 A). Always reset on exit.)
-  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; } } late1AReset;
+  struct Late1AReset { ~Late1AReset() { lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false; } } late1AReset;
   static const double lateSigma = getenv("AF3_ATOM_LATE_SIGMA") ? atof(getenv("AF3_ATOM_LATE_SIGMA")) : 0.08;
   const bool lateEligible = lateSigma > 0.0 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             ((fp8TriHopper() && (atomAttE8Env() || affn90::atomFfnLate1AOn())) ||
@@ -1187,23 +1187,26 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #else
   if (dfOpt) dfOpt->preWinWant = 0;
 #endif
-  // Default on in 8-bit --approx=2, by noise level and so at any step count or schedule: from the first step that ends below 8.2 A
-  // (AF3_DTRIM16_SIGMA; moved up to whole loop bodies, as c1 below) to the first step that ends below .08 A; steps 93..160 of
-  // the default 200. AF3_QKVG8_WIN=0 = off, a:b = steps a <= step < b. The blocks: AF3_QKVG8_WIN_BLK (6..11).
+  // (C366: preserve the original aligned 8.2 A cut for high-noise TOK_SP, independent of trim dials: steps 93..steps at 200 / unroll=4)
+  int fine8ACut = steps + 1, winBAuto = steps + 1;
+  for (int step = steps; step >= 1; --step) {
+    if (levels[step] < dTrimSigma()) fine8ACut = step;
+    if (levels[step] < 0.08) winBAuto = step;
+  }
+#if CUDART_VERSION >= 12040
+  if (fine8ACut <= steps && fine8ACut < winBAuto)
+    fine8ACut = winBAuto - (winBAuto - fine8ACut) / unroll * unroll;
+#endif
+  // Default on in 8-bit --approx=2, by noise level and so at any step count or schedule: from step 2 to the first step that
+  // ends below .08 A (2:161 of the default 200; rollback: AF3_QKVG8_WIN=93:161). AF3_QKVG8_WIN=0 = off, a:b = steps a <= step < b.
+  // The blocks: AF3_QKVG8_WIN_BLK (7:9).
   static const std::pair<int, int> qkvgWinEnv = []() -> std::pair<int, int> {
     int a = -1, b = 0;
     if (const char* s = getenv("AF3_QKVG8_WIN")) { if (sscanf(s, "%d:%d", &a, &b) != 2) a = b = 0; }
     return {a, b};
   }();
   std::pair<int, int> qkvgWinParsed = qkvgWinEnv;
-  if (qkvgWinEnv.first < 0) {
-    int a = steps + 1, b = steps + 1;
-    for (int step = steps; step >= 1; --step) { if (levels[step] < dTrimSigma()) a = step; if (levels[step] < 0.08) b = step; }
-#if CUDART_VERSION >= 12040
-    a = b - (b - a) / unroll * unroll;
-#endif
-    qkvgWinParsed = {a, b};
-  }
+  if (qkvgWinEnv.first < 0) qkvgWinParsed = {2, winBAuto};
   const int qkWinA = std::max(2, qkvgWinParsed.first), qkWinB = std::min(steps + 1, qkvgWinParsed.second);
   const bool qkWinOn = dfOpt && qkWinB > qkWinA && fp8TriHopper() && lfmath::allowApprox2() &&
                        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV_TRUNK_REDONE;
@@ -1225,6 +1228,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;   // (#516: no plan crosses folds)
     lfmath::DIFF_LATE_1A = isLate(1);
     lfmath::DTRIM_LATE = trimCut <= 1;
+    lfmath::DIFF_FINE_8A = fine8ACut <= 1;
     TOMA_ACTIVE = isToma(1);
     ATOM_TOMA_ACTIVE = isAtomToma(1);
     lfmath::ATOM_E8_USED = false;
@@ -1263,18 +1267,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const auto warmKey = std::make_tuple(SCRATCH_RELEASES + 1, dfOpt->n, ns);
         if (warmedQkWin != warmKey) {
           const DtLnPlan svPlan = DT_LN_PLAN, svUsed = DT_LN_USED;
-          const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE;
+          const bool svByAgg = DT_LN_BY_AGG, svCap = DT_LN_CAPTURE, svPre = DT_PRE_ON, svTrim = lfmath::DTRIM_LATE, svFine8A = lfmath::DIFF_FINE_8A;
           const DtLastRes svLast = DT_LAST_RES;
           DT_LN_PLAN = DtLnPlan{}; DT_LN_USED = DtLnPlan{}; DT_LN_BY_AGG = false; DT_LN_CAPTURE = false;
           DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
           if (dfOpt->usePre && dfOpt->preG && dfOpt->preWin) preGFill(*dfOpt, nullptr, std::max(1, dfOpt->preTomaSteps), 1);
           dtCondOffZero();
-          TOMA_ACTIVE = false; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_QKVG8_WIN = true;
+          TOMA_ACTIVE = false; lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = qkWinA >= trimCut; lfmath::DIFF_FINE_8A = qkWinA >= fine8ACut; lfmath::DIFF_QKVG8_WIN = true;
           static const bool warmBlkOn = !(getenv("AF3_QKVG8_WIN_WARM_BLK") && !atoi(getenv("AF3_QKVG8_WIN_WARM_BLK")));
           DT_QKWIN_WARM = warmBlkOn && !tomaReady && !atomTomaReady;   // (with merging the pass also makes the full-row forms)
           denoiseCore(*dfOpt, dNoisy, tHats[1]);
           DT_QKWIN_WARM = false;
-          lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim;
+          lfmath::DIFF_QKVG8_WIN = false; lfmath::DTRIM_LATE = svTrim; lfmath::DIFF_FINE_8A = svFine8A;
           DT_LN_PLAN = svPlan; DT_LN_USED = svUsed; DT_LN_BY_AGG = svByAgg; DT_LN_CAPTURE = svCap;
           DT_PRE_ON = svPre; DT_LAST_RES = svLast;
           warmedQkWin = warmKey;
@@ -1501,28 +1505,28 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
       // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager; for workloads up to AF3_TOMA_HEAD_MAXR (default rows <= 7040),
       // finish steps 2..36 in the one-step prefix head while the host captures the remaining phases (#839).
-      if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn) {
+      if ((tomaReady && tomaCut > 1) || (atomTomaReady && atomTomaCut > 1) || qkWinOn || (fine8ACut <= steps && trimCut > steps)) {
         const int c0 = (tomaReady && tomaCut > 1) ? std::min(tomaCut, steps + 1) : 1;
         const int cAtom = (atomTomaReady && atomTomaCut > 1) ? std::min(atomTomaCut, steps + 1) : 1;
         const int c2 = wantSplit ? cutStep : (steps + 1);
         const int c1Raw = (trimCut < c2) ? (c2 - (c2 - trimCut) / unroll * unroll) : c2;
         const int c1 = (c1Raw < c2 && c1Raw > 1) ? c1Raw : ((trimCut > 1 && trimCut <= steps) ? trimCut : (steps + 1));
-        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine, win; };
+        struct TPh { int stopAt, bodySteps; bool toma, atoma, late, fine, win, fine8A; };
         std::vector<TPh> ph;
-        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine, bool win) {
+        auto pushSpan = [&](int start, int end, bool toma, bool atoma, bool late, bool fine, bool win, bool fine8A) {
           if (start > end) return;
           const int len = end - start + 1;
           if (unroll > 1 && len >= unroll) {
             const int rem = len % unroll;
-            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win });
-            ph.push_back({ end, unroll, toma, atoma, late, fine, win });
+            if (rem > 0) ph.push_back({ start + rem - 1, 1, toma, atoma, late, fine, win, fine8A });
+            ph.push_back({ end, unroll, toma, atoma, late, fine, win, fine8A });
           } else {
-            ph.push_back({ end, 1, toma, atoma, late, fine, win });
+            ph.push_back({ end, 1, toma, atoma, late, fine, win, fine8A });
           }
         };
         std::vector<int> cuts;
         auto addCut = [&](int c) { if (c > 2 && c <= steps) cuts.push_back(c); };
-        addCut(c0); addCut(cAtom); addCut(c1); addCut(c2);
+        addCut(c0); addCut(cAtom); addCut(c1); addCut(c2); addCut(fine8ACut);
         if (qkWinOn) { addCut(qkWinA); addCut(qkWinB); }
         std::sort(cuts.begin(), cuts.end());
         cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -1538,6 +1542,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           const bool phLate = wantSplit ? (st >= cutStep) : (lateEligible && cutStep <= 2);
           const bool phFine = (c1 <= steps) ? (st >= c1) : (trimCut <= steps);
           const bool phWin = isQkWin(st);
+          const bool phFine8A = st >= fine8ACut;
           if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll) {
             const int spanLen = en - st + 1;
             // (#839, Danial Gharaie) Finish a short ToMA prefix in the 1-step head while the host captures
@@ -1555,12 +1560,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             const bool winHeadOn = winHeadEnv >= 0 ? winHeadEnv != 0 : tomaRows <= 1500;
             const bool finishFirst = finishToma || (winHeadOn && qkWinOn && cuts[ci] <= steps);
             const int headN = finishFirst ? spanLen : (spanLen % unroll + 2 * unroll);
-            lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin;
+            lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine; lfmath::DIFF_QKVG8_WIN = phWin; lfmath::DIFF_FINE_8A = phFine8A;
             headExec = buildLoop(st - 1 + headN, 1, phToma, phAtoma);
             CK(cudaGraphLaunch(headExec, STREAM));
-            if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin });
+            if (!finishFirst) ph.push_back({ en, unroll, phToma, phAtoma, phLate, phFine, phWin, phFine8A });
           } else {
-            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin);
+            pushSpan(st, en, phToma, phAtoma, phLate, phFine, phWin, phFine8A);
           }
           st = cuts[ci];
         }
@@ -1599,6 +1604,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           lfmath::DIFF_LATE_1A = ph[i].late;
           lfmath::DTRIM_LATE = ph[i].fine;
           lfmath::DIFF_QKVG8_WIN = ph[i].win;
+          lfmath::DIFF_FINE_8A = ph[i].fine8A;
           if (ph[i].win != prevWin) DT_LN_PLAN = DtLnPlan{};       // (the plan's block-0 row is of the other mode)
           prevWin = ph[i].win;
           if (prevWasToma && !ph[i].toma) {
@@ -1615,7 +1621,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           captureBody(bodies[i], hs[i], ph[i].stopAt, ph[i].bodySteps, ph[i].toma, ph[i].atoma);
           prevWasToma = ph[i].toma;
         }
-        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false;
+        lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_QKVG8_WIN = false; lfmath::DIFF_FINE_8A = false; TOMA_ACTIVE = false; ATOM_TOMA_ACTIVE = false;
         cudaGraphExec_t exec = nullptr;
         CK(cudaGraphInstantiate(&exec, outer, 0));
         CK(cudaGraphDestroy(outer));
@@ -1633,7 +1639,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const int c1 = c2 - (c2 - trimCut) / unroll * unroll;                      // (at or just after trimCut, whole bodies to c2)
         const int headN = (c1 - 2) % unroll + 4 * unroll;
         if (trimCut < c2 && c1 < c2 && (steps + 1 - c2) % unroll == 0 && c1 - 2 >= headN + unroll) {
-          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false;
+          lfmath::DIFF_LATE_1A = lateEligible && cutStep <= 2; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
           cudaGraphExec_t headExec = buildLoop(1 + headN, 1);
           CK(cudaGraphLaunch(headExec, STREAM));
           struct Ph { int stopAt; bool late, fine; };
@@ -1660,10 +1666,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             bodies[i] = np.conditional.phGraph_out[0]; prev = node;
           }
           for (size_t i = 0; i < ph.size(); ++i) {
-            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine;
+            lfmath::DIFF_LATE_1A = ph[i].late || (lateEligible && cutStep <= 2); lfmath::DTRIM_LATE = ph[i].fine; lfmath::DIFF_FINE_8A = ph[i].fine;
             captureBody(bodies[i], hs[i], ph[i].stopAt, unroll);
           }
-          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false;
+          lfmath::DIFF_LATE_1A = false; lfmath::DTRIM_LATE = false; lfmath::DIFF_FINE_8A = false;
           cudaGraphExec_t exec = nullptr;
           CK(cudaGraphInstantiate(&exec, outer, 0));
           CK(cudaGraphDestroy(outer));
@@ -1674,6 +1680,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           return positions;
         }
         lfmath::DTRIM_LATE = trimCut <= steps;                                     // (no room for the phases: the finer rounding throughout)
+        lfmath::DIFF_FINE_8A = fine8ACut <= steps;
       }
       if (!wantSplit) {
         lfmath::DIFF_LATE_1A = (lateEligible && cutStep <= 2);
@@ -1751,6 +1758,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       lfmath::DIFF_LATE_1A = isLate(step);
       lfmath::DTRIM_LATE = step >= trimCut;
       lfmath::DIFF_QKVG8_WIN = isQkWin(step);
+      lfmath::DIFF_FINE_8A = step >= fine8ACut;
       TOMA_ACTIVE = isToma(step);
       ATOM_TOMA_ACTIVE = isAtomToma(step);
       if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : dfOpt->n, steps);
@@ -1769,6 +1777,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     lfmath::DIFF_LATE_1A = isLate(step);
     lfmath::DTRIM_LATE = step >= trimCut;
     lfmath::DIFF_QKVG8_WIN = isQkWin(step);
+    lfmath::DIFF_FINE_8A = step >= fine8ACut;
     TOMA_ACTIVE = isToma(step);
     ATOM_TOMA_ACTIVE = isAtomToma(step);
     if (dTomaTrace) tomaTraceStepK<<<1, 1, 0, STREAM>>>(nullptr, step - 1, dTomaTrace, dTomaNm, traceModeId(), TOMA_ACTIVE ? dfOpt->toma.nm : (dfOpt ? dfOpt->n : 0), steps);

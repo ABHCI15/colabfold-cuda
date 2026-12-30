@@ -13768,7 +13768,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           const PvHaccPlan pl16 = pvHaccPlan(n, heads, D, false, false);
           const bool use4x3_16 = use4x2 && pl16.use4x3;
           const int pvHaccMode16 = pl16.mode;
-          const bool useBlk32k = use4x2 && blk32kBuf && blk32kL == n && rows == (size_t)n && (at & 3u) == 0 && (r & 3u) == 0;
+          // (fable TEST AF3_BLK32K_PAD: a whole-tensor call may end in a partial row group; its box exists, see common.cuh blk32kPadOn)
+          const bool b32Pad = blk32kPadOn(n) && at == 0 && (int)r == n;
+          const bool useBlk32k = use4x2 && blk32kBuf && blk32kL == n && rows == (size_t)n && (at & 3u) == 0 && ((r & 3u) == 0 || b32Pad);
           static const int b32RhEnv = getenv("AF3_BLK32K_RH") ? atoi(getenv("AF3_BLK32K_RH")) : -1;
           static const int b32L2pEnv = getenv("AF3_BLK32K_L2P") ? atoi(getenv("AF3_BLK32K_L2P")) : 0;
           const bool useRh = useBlk32k ? (b32RhEnv >= 0 ? (b32RhEnv != 0) : blk32kRhAuto(n))
@@ -13791,7 +13793,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               p.blk32k = true;
               if (useBlk32k) ++v8tG.b32Taken;
             } else if (useBlk32k) {
-              const cuuint64_t shape4[] = { 32, (cuuint64_t)BK, (cuuint64_t)(8 * blk32kT), (cuuint64_t)r };
+              const cuuint64_t shape4[] = { 32, (cuuint64_t)BK, (cuuint64_t)(8 * blk32kT), (cuuint64_t)((r + 3u) & ~(size_t)3) };
               const cuuint64_t pitch4[] = { 64, 4096, (cuuint64_t)(32768 * blk32kT) };
               const cuuint32_t box4[] = { 32, (cuuint32_t)BK, 8u, 1u }, step4[] = { 1, 1, 1, 1 };
               const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4,
@@ -13885,7 +13887,18 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                                       pvHaccMode16 == 3 && approxExpAllowed() && lfmath::allowApprox() &&
                                       n >= spMinNEnv() && n <= 2048 && n <= flFastMax(false) &&
                                       at == 0 && (int)r == n && !tkBlk32kBuf && (useBlk32k || (!qCompact && !blk32kOnly));
-            const bool use4x4_16 = lm64Force4x4 || (!short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
+            // (fable C366, AF3_FL_SP_HOLE16, default 1) 16-bit sparse passes at lengths whose last key tile holds 49..64 keys below 961
+            // tokens (817-832, 881-896, 945-960) took the dense 4x2 form: the 4x3 LAST64 body is avoided and 4x2 has no sparse form.
+            // Rule: on a sparse pass such a length takes the sparse 4x4 form (same layout conditions as the LM64 route above).
+            static const int spHole16Env = getenv("AF3_FL_SP_HOLE16") ? atoi(getenv("AF3_FL_SP_HOLE16")) : 1;
+            // (value 2 adds the same rule for 577..768: 625-640, 689-704, 753-768, the lengths sp16_600LenOk leaves out)
+            const bool spHoleLo = spHole16EnvC() >= 2 && sp16_600Env() > 0 && n >= 577 && n <= 768 && last > 48 && fl4x3Env < 0 && fl4x4Env < 0;
+            const bool spHole4x4 = SPARSE_PASS && spHole16Env > 0 && spModeEnv() == 2 && spLm64Env() <= 0 &&
+                                   ((avoid4x3L64 && n >= spMinNEnv() && n < 961) || spHoleLo) &&
+                                   n <= flFastMax(false) && fl4x3Env <= 0 && fl4x4Env != 0 &&
+                                   pvHaccMode16 == 3 && approxExpAllowed() && lfmath::allowApprox2() &&
+                                   at == 0 && (int)r == n && !tkBlk32kBuf && (useBlk32k || (!qCompact && !blk32kOnly));
+            const bool use4x4_16 = lm64Force4x4 || spHole4x4 || (!short4x3 && (((fl4x4Env > 0 || (fl4x4Env < 0 && fl4x3Env < 0 && ((qt1 % 4) != 1 || avoid4x3L64))) &&
                                      fl4x3Env <= 0 && pvHaccMode16 >= 1 && n >= 961 && n <= flFastMax(false)) || useP8_600));
             const bool use4x3_qpk = !use4x4_16 && use4x3_16 && !avoid4x3L64 && fl4x3B32On(n);
             if (qPacked && ((!use4x4_16 && !use4x3_qpk) || !p.qHp)) {

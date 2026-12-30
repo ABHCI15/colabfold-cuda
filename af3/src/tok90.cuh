@@ -12675,7 +12675,12 @@ inline int tokSpEnvVal() {
 }
 inline bool tokSpStepOn() {
   static const int late = getenv("AF3_TOK_SP_LATE") ? atoi(getenv("AF3_TOK_SP_LATE")) : 0;
-  return late > 0 || !(lfmath::DTRIM_LATE || lfmath::DIFF_QKVG8_WIN || lfmath::DIFF_LATE_1A);
+  if (late > 0) return true;
+  // Whole-job veto under --toma so merged/full steps never share stale masks (ChatGPT); escape dial AF3_TOK_SP_WIN_VETO=1 restores all-24 window veto.
+  if (lfmath::allowToma()) return false;
+  static const int winVeto = getenv("AF3_TOK_SP_WIN_VETO") ? atoi(getenv("AF3_TOK_SP_WIN_VETO")) : 0;
+  if (winVeto > 0 && lfmath::DIFF_QKVG8_WIN) return false;
+  return !(lfmath::DTRIM_LATE || lfmath::DIFF_FINE_8A || lfmath::DIFF_LATE_1A);
 }
 inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
   const size_t W = (size_t)heads * D;
@@ -12780,7 +12785,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         return m;
       };
       const int tokSpEnv7v = tokSpEnvVal();
-      static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
+      static const int tokSpMinN7v = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau7v = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag7v = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
       static const int tokSpMinK7v = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
@@ -12864,7 +12869,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         return m;
       };
       const int tokSpEnv62 = tokSpEnvVal();
-      static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
+      static const int tokSpMinN62 = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau62 = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag62 = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
       static const int tokSpMinK62 = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);
@@ -12957,7 +12962,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         return m;
       };
       const int tokSpEnv = tokSpEnvVal();
-      static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 577;
+      static const int tokSpMinN = getenv("AF3_TOK_SP_MINN") ? atoi(getenv("AF3_TOK_SP_MINN")) : 705;
       static const float tokSpTau = getenv("AF3_TOK_SP_TAU") ? (float)atof(getenv("AF3_TOK_SP_TAU")) : 0.92f;
       static const int tokSpDiag = getenv("AF3_TOK_SP_DIAG") ? atoi(getenv("AF3_TOK_SP_DIAG")) : -1;
       static const int tokSpMinK = std::max(3, getenv("AF3_TOK_SP_MINK") ? atoi(getenv("AF3_TOK_SP_MINK")) : 4);

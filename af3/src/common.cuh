@@ -231,8 +231,10 @@ inline LF_TLS bool TRUNK_COARSE = false;   // (#1131: the denoising step now lau
 inline LF_TLS bool ATOM_E8_USED = false;
 inline LF_TLS bool ATOM_FFN_E8_USED = false;
 // (#1114: 8-bit --approx=2 only. AF3_QKVG8_WIN=a:b keeps the token transformer's Q / K in f16 (mode AF3_QKVG8_WIN_MODE, default 3)
-//  for steps a <= step < b, counted from 1; 0 = off; unset = by noise level, 8.2 to .08 A: sampler.cuh)
+//  for steps a <= step < b, counted from 1; 0 = off; unset = 2 to .08 A (2:161; rollback 93:161): sampler.cuh)
 inline LF_TLS bool DIFF_QKVG8_WIN = false;
+// (#1351 / C366: sigma-gated < 8.2 A flag, aligned to loop unroll just like the original 93:161 cut, independent of trim dials)
+inline LF_TLS bool DIFF_FINE_8A = false;
 inline void setApprox(bool on) { APPROX_MODE = on ? 1 : 0; }
 inline void setApproxLevel(int lv) { APPROX_MODE = lv < 0 ? 0 : (lv > 3 ? 3 : lv); }
 inline bool allowLegacyApprox() { return !approxManaged() || allowApprox(); }
@@ -363,6 +365,26 @@ inline bool fl4x3B32On(int n) {
   return env > 0 && p6_16On() && n >= 785 && n <= 800 && (n & 7) == 0;
 #endif
 }
+// (fable TEST, AF3_BLK32K_PAD, default 0) The 16-bit Blk32K K / V boxes are indexed by (row group of 4) x head, so the layout
+// was limited to lengths divisible by 4: three of four lengths from the Blk32K floor up fell back to the stock layout (SXM, 16a2:
+// 1,369 tokens +454 ms of trunk against 1,400). Same construction as the 8-bit kv8p pad above: the boxes are counted over n
+// rounded up to 4 in the writers' maps and scratch (goutggin90, tout90) and in the attention's map (flash90). The writers
+// store one row's slot at a time, so the missing rows' slots of the last group are never written; the readers load them with
+// the box. AF3_BLK32K_PAD_FILL=<byte> fills the last group before every writer launch (poison test only; default: no fill).
+// Level 2 only. Room, compact Q: 256 n^2 + 32,768 * rows4 * T bytes inside the rows' 1,024 n^2.
+inline int blk32kPadEnv() { static const int v = getenv("AF3_BLK32K_PAD") ? atoi(getenv("AF3_BLK32K_PAD")) : 2; return v; }
+inline int blk32kPadFill() { static const int v = getenv("AF3_BLK32K_PAD_FILL") ? (int)strtol(getenv("AF3_BLK32K_PAD_FILL"), nullptr, 0) : -1; return v; }
+inline int blk32kRows(int n) { return (n + 3) & ~3; }
+inline bool blk32kPadPass();   // (= SPARSE_PASS, defined with the sparse state below)
+// (v2, Gemini's SXM screen: in the DENSE series a tail of 17..32 keys loses the P8 + ROW_HEADS 4x4 form with Blk32K, +3.4 pct at
+// 1,369-1,371; the pad is therefore tied to the passes that run sparse attention (SPARSE_PASS: false for AF3_FL_SP_MODE=0,
+// --toma, a trunk redo and the dense confidence head - ChatGPT), where writer and reader are launched under the same flag.
+// Value 2 also lifts the n mod 8 rule of the 16-bit packed Q, q16PackedOn: same bytes as value 1 on the measured cases.)
+inline bool blk32kPadOn(int n) {
+  if (blk32kPadEnv() <= 0 || (n & 3) == 0 || n < 256 || !lfmath::allowApprox2() || !blk32kPadPass()) return false;
+  const size_t T = (size_t)(n + 63) / 64;
+  return (size_t)256 * n * n + (size_t)32768 * blk32kRows(n) * T <= (size_t)1024 * n * n;
+}
 inline bool blk32kOn(int n) {
   static const bool ok = [] {
     for (const char* e : { "AF3_FL_PER", "AF3_FL_S16_4X2", "AF3_FL_LB" })
@@ -372,7 +394,7 @@ inline bool blk32kOn(int n) {
   }();
   const int v = blk32kEnv();
   const int minN = (v >= 2) ? 769 : (lfmath::allowApprox() ? 1300 : 1200);
-  return v > 0 && ok && (n & 3) == 0 && (n >= minN || blk32kP6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
+  return v > 0 && ok && ((n & 3) == 0 || blk32kPadOn(n)) && (n >= minN || blk32kP6Win(n) || fl4x3B32On(n)) && n <= flFastMax(false);
 }
 // 16-bit head-major packed Q (SW64) for streamRows16_4x4K (port of NEON a5331177):
 // SXM 700W OB0 R10 ABBA at 1,400 (--approx=2 --no-fp8, 0/6 .cif diffs): -21.20 ms total (-22.85 ms trunk).
@@ -394,7 +416,7 @@ inline bool q16PackedOn(int n) {
   const bool rhP6 = !raw && (blk32kP6Win(n) || fl4x3B32On(n));
   return ok && lfmath::approxManaged() && !PV_HACC_OFF && !PV_HACC_HOLD &&
          ((lo > 0 && n >= lo && n >= 1089 && qt1 != 16) || rhP6) &&
-         n <= 1408 && n <= flFastMax(false) && (n & 7) == 0 && ((qt1 % 4) != 1 || fl4x3B32On(n));
+         n <= 1408 && n <= flFastMax(false) && ((n & 7) == 0 || blk32kPadEnv() >= 2) && ((qt1 % 4) != 1 || fl4x3B32On(n));   // (fable TEST: pad value 2)
 }
 // (#1122 BIO-RAT Q8E4, 16-bit --approx=2 --no-fp8: store pre-scaled Q in E4M3, decoded to FP16 before every product;
 //  AF3_Q8_E4M3=0 disables. Set by toutGin90K/goutgGin90K when HACC writes E4M3 Q, consumed and cleared by flash90::runR.
@@ -470,6 +492,7 @@ inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(ge
 
 // Hopper LM64 (1-tile BK=64 32-token landmark-background sparse TriAttn) shared state & fused producer emitters.
 inline LF_TLS bool SPARSE_PASS = false;
+inline bool blk32kPadPass() { return SPARSE_PASS; }
 inline LF_TLS unsigned SPARSE_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_QKVG_CALLS = 0;
@@ -479,7 +502,8 @@ inline int spModeEnv() { static const int v = getenv("AF3_FL_SP_MODE") ? atoi(ge
 inline int spMinNEnv() { static const int v = getenv("AF3_FL_SP_MINN") ? atoi(getenv("AF3_FL_SP_MINN")) : 769; return v; }
 inline int sp16_600Env() { static const int v = getenv("AF3_FL_SP_16_600") ? atoi(getenv("AF3_FL_SP_16_600")) : 1; return v; }
 inline bool sp16_600LenOk(int n) { return n >= 577 && n <= 768 && ((n - 1) % 64) < 48; }
-inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (!is8 && sp16_600Env() > 0 && sp16_600LenOk(n)); }
+inline int spHole16EnvC() { static const int v = getenv("AF3_FL_SP_HOLE16") ? atoi(getenv("AF3_FL_SP_HOLE16")) : 1; return v; }   // (fable C366: default 1 = 817-960 bands; 2 = 577-768 too, opt-in)
+inline bool spLenOk(int n, bool is8) { return n >= spMinNEnv() || (!is8 && sp16_600Env() > 0 && (sp16_600LenOk(n) || (spHole16EnvC() >= 2 && n >= 577 && n <= 768))); }
 inline int spConfEnv() { static const int v = getenv("AF3_FL_SP_CONF") ? atoi(getenv("AF3_FL_SP_CONF")) : 1; return v; }
 inline int spConfMinNEnv() { static const int v = getenv("AF3_FL_SP_CONF_MINN") ? atoi(getenv("AF3_FL_SP_CONF_MINN")) : 769; return v; }
 inline int spLm64Env() { static const int v = getenv("AF3_FL_LM64") ? atoi(getenv("AF3_FL_LM64")) : 0; return v; }
@@ -761,6 +785,10 @@ inline bool edgeV8T(int n) {
 inline bool edgeB32(int n) {
   static const bool on = !(getenv("AF3_EDGE_B32") && !atoi(getenv("AF3_EDGE_B32")));
   return on && (n & 63) >= 1 && (n & 63) <= 16 && lfmath::allowApprox2() && !PV_HACC_OFF && !PV_HACC_HOLD && blk32kOn(n);
+}
+inline void blk32kPadPoison(uint8_t* buf, int n, int T) {   // (fable TEST: AF3_BLK32K_PAD_FILL, whole last row group, before the writer)
+  if (!blk32kPadOn(n) || blk32kPadFill() < 0 || !buf) return;
+  CK(cudaMemsetAsync(buf + (size_t)(n & ~3) * (size_t)T * 32768u, blk32kPadFill(), (size_t)4 * (size_t)T * 32768u, STREAM));
 }
 inline uint8_t* v8tScratch(int slot, size_t need) {   // (slot 0: the row attention's V^T, 1: the column's)
   static LF_TLS uint8_t* buf[2] = { nullptr, nullptr };
