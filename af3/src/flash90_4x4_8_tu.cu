@@ -698,7 +698,23 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   (void)n; (void)tiles; (void)topK; (void)spDiag; (void)chainFloor; (void)seerQ; (void)seerK; (void)bMax; (void)spBuf;
 #endif
 }
+// Up to 16 key tiles, try four warps in the D32 joint mask builder.
+// Set 1 for four heads, 2 for wide 8-bit or 4 for wide 16-bit. Combine as a mask.
+#ifndef LF_FL_SEER_JOINT_4W
+#define LF_FL_SEER_JOINT_4W 0
+#endif
+#if LF_FL_SEER_JOINT_4W < 0 || LF_FL_SEER_JOINT_4W > 7
+#error "LF_FL_SEER_JOINT_4W must be in 0..7"
+#endif
 #if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
+// Phase B writes a full warp of probabilities, including zeroes for
+// missing keys. Keep those columns even when only 16 query tiles fit.
+template <int MAX_T> struct JointCTA {
+  static constexpr int cols = MAX_T < 32 ? 32 : MAX_T;
+  static constexpr int warps = MAX_T == 16 ? 4 : 8;
+  static constexpr int threads = 32 * warps;
+  static constexpr int minBlocks = MAX_T == 16 ? 8 : (MAX_T == 32 ? 4 : 3);
+};
 // Shared Phase B + Phase C helpers for 4-head, wide 8-bit, and wide 16-bit joint per-item selectors.
 // Exact same log2 softmax -> JointGroups (TAG=5) T%4-compacted F/T/MAX_K selection across all 3 kernels.
 // MAX_T=32 + PAIR_HF=false cuts SMEM from 41 KiB to 8.25 KiB (4 CTAs/SM, 2x CTAs) and skips lane+32 work;
@@ -722,7 +738,7 @@ template <int MAX_T>
 __device__ __forceinline__ void jointPhaseB(
     int h, int hf, int tiles, int warp, int lane,
     const half (*sQ)[32], const half (*sK)[34], const float* __restrict__ bMax,
-    float (*sW)[MAX_T][MAX_T], uint32_t* sBad) {
+    float (*sW)[MAX_T][JointCTA<MAX_T>::cols], uint32_t* sBad) {
   auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
     if (kt >= tiles) { return -1e30f; }
     const half2* q2 = reinterpret_cast<const half2*>(&sQ[qt][0]);
@@ -738,7 +754,7 @@ __device__ __forceinline__ void jointPhaseB(
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
-  for (int qt = warp; qt < tiles; qt += 8) {
+  for (int qt = warp; qt < tiles; qt += JointCTA<MAX_T>::warps) {
     const float s0 = scoreTile(qt, lane);
     if constexpr (MAX_T <= 32) {
       const bool badLane = (lane < tiles && (s0 >= 1e29f || isnan(s0)));
@@ -781,7 +797,7 @@ __device__ __forceinline__ void jointPhaseC(
     int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     int tid, int warp, int lane, bool writeChunkHeader, bool canSkipTrips, bool noPair,
-    const float (*sW)[MAX_T][MAX_T], const uint32_t* sBad,
+    const float (*sW)[MAX_T][JointCTA<MAX_T>::cols], const uint32_t* sBad,
     uint32_t* __restrict__ spBuf) {
   using Groups = fl90::JointGroups;
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
@@ -868,7 +884,7 @@ __device__ __forceinline__ void jointPhaseC(
   const int nPerHf = nQuads + nTrips;
   const int totalTasks = PAIR_HF ? (nLiveHf * nPerHf + (needPair ? 1 : 0)) : nPerHf;
 
-  for (int task = warp; task < totalTasks; task += 8) {
+  for (int task = warp; task < totalTasks; task += JointCTA<MAX_T>::warps) {
     if constexpr (PAIR_HF) {
       if (needPair && task == nLiveHf * nPerHf) {
         const bool dense = (sBad[0] != 0u) || (nLiveHf == 2 && sBad[1] != 0u) || (massFloor >= 1.f);
@@ -940,7 +956,7 @@ __device__ __forceinline__ void jointPhaseC(
 #if LF_FL_SEER_WIDE_JOINT
 // Wide 8-bit joint per-item selector (Mol-1 H=10/14, Protenix-2 H=8, OpenDDE H=6).
 template <int MAX_T, bool PAIR_HF>
-__global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerWideJointMaskK(
+__global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerWideJointMaskK(
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
     int n, int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
@@ -958,7 +974,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerWideJointMaskK(
 
   __shared__ __align__(4) half sQ[MAX_T][32];
   __shared__ __align__(4) half sK[MAX_T][34];
-  __shared__ float sW[N_HF][MAX_T][MAX_T];
+  __shared__ float sW[N_HF][MAX_T][JointCTA<MAX_T>::cols];
   __shared__ uint32_t sBad[N_HF];
 
   if (tid < N_HF) { sBad[tid] = 0u; }
@@ -970,7 +986,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerWideJointMaskK(
     bool badInput = false;
     constexpr int step = LF_FL8_SEER_WIDE_ALL ? 1 : 2;
 #pragma unroll 1
-    for (int t = warp; t < tiles; t += 8) {
+    for (int t = warp; t < tiles; t += JointCTA<MAX_T>::warps) {
       const int len = min(64, n - t * 64);
       float aq[8]{}, ak[8]{};
       int cnt = 0;
@@ -1188,6 +1204,17 @@ void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias
   const float thr = 0.01f * (float)LF_FL8_SEER_WIDE_JOINT_T;
   const bool pinLast = (last <= 48);
   const bool needPair = jointNeedPair(tiles, rg4, false);
+#if LF_FL_SEER_JOINT_4W & 2
+  if (tiles <= 16 && !needPair) {
+    seerWideJointMaskK<16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else if (tiles <= 16) {
+    seerWideJointMaskK<16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, pinLast, spBuf);
+  } else
+#endif
   if (tiles <= 32 && !needPair) {
     seerWideJointMaskK<32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
         q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
@@ -1256,7 +1283,7 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
 #if LF_FL_SEER_JOINT
 // Fresh-every-call joint per-item softmax-mass selector (heads=4, up to 64 tiles, 8-bit & 16-bit).
 template <int MAX_T, bool PAIR_HF>
-__global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerRg4JointMaskK(
+__global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerRg4JointMaskK(
     int n, int tiles, uint32_t spDiag, uint64_t chainFloor,
     float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
     const half* __restrict__ seerQ,
@@ -1273,7 +1300,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerRg4JointMaskK(
 
   __shared__ __align__(4) half sQ[MAX_T][32];
   __shared__ __align__(4) half sK[MAX_T][34];
-  __shared__ float sW[N_HF][MAX_T][MAX_T];
+  __shared__ float sW[N_HF][MAX_T][JointCTA<MAX_T>::cols];
   __shared__ uint32_t sBad[N_HF];
 
   if (tid < N_HF) { sBad[tid] = 0u; }
@@ -1285,7 +1312,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerRg4JointMaskK(
     const float invR = 1.f / (float)rCnt;
     bool badInput = false;
     const int totalV = tiles * 4;  // 32 halfs per tile = 4 uint4 loads
-    for (int idx = tid; idx < totalV; idx += 256) {
+    for (int idx = tid; idx < totalV; idx += JointCTA<MAX_T>::threads) {
       const int t = idx >> 2, c8 = (idx & 3) * 8;
       uint4 qv4[4], kv4[4];
 #pragma unroll
@@ -1350,6 +1377,15 @@ void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, 
   const float massFloor = 0.01f * (float)massFloorPct;
   const float thr = 0.01f * (float)thrPct;
   const bool needPair = jointNeedPair(tiles, rg4, false);
+#if LF_FL_SEER_JOINT_4W & 1
+  if (tiles <= 16 && !needPair) {
+    seerRg4JointMaskK<16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        n, tiles, spDiag, chainFloor, massFloor, thr, minKeep, maxKeep, pinLast, qMean, kMean, bMax, spBuf);
+  } else if (tiles <= 16) {
+    seerRg4JointMaskK<16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+        n, tiles, spDiag, chainFloor, massFloor, thr, minKeep, maxKeep, pinLast, qMean, kMean, bMax, spBuf);
+  } else
+#endif
   if (tiles <= 32 && !needPair) {
     seerRg4JointMaskK<32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
         n, tiles, spDiag, chainFloor, massFloor, thr, minKeep, maxKeep, pinLast, qMean, kMean, bMax, spBuf);
@@ -1563,7 +1599,7 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
 #if LF_FL_SEER_WIDE_JOINT
 // Wide 16-bit joint per-item selector (Mol-1, Protenix-2, OpenDDE; supports chunked rows & QBYTES).
 template <bool QBYTES, int JSTRIDE, int MAX_T, bool PAIR_HF>
-__global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerGated16JointMaskK(
+__global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::minBlocks) seerGated16JointMaskK(
     const half* __restrict__ qkvg,
     int n, int rows, int chunkRow0, int tiles, int heads, uint32_t spDiag,
     uint64_t chainFloor, float qScale,
@@ -1584,7 +1620,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerGated16JointMask
 
   __shared__ __align__(4) half sQ[MAX_T][32];
   __shared__ __align__(4) half sK[MAX_T][34];
-  __shared__ float sW[N_HF][MAX_T][MAX_T];
+  __shared__ float sW[N_HF][MAX_T][JointCTA<MAX_T>::cols];
   __shared__ uint32_t sBad[N_HF];
 
   if (tid < N_HF) { sBad[tid] = 0u; }
@@ -1594,7 +1630,7 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerGated16JointMask
     const int rg = PAIR_HF ? (2 * blkIdx + hf) : blkIdx;
     const int r0 = rg * 4, rEnd = min(rows, r0 + 4);
     bool badInput = false;
-    for (int t = warp; t < tiles; t += 8) {
+    for (int t = warp; t < tiles; t += JointCTA<MAX_T>::warps) {
       const int jStart = t * 64, jEnd = min(n, jStart + 64);
       float sq = 0.f, sk = 0.f;
       int cnt = 0;
@@ -1686,6 +1722,17 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
   const bool needPair   = jointNeedPair(tiles, rg4, noPair);
   auto launchG16 = [&](auto qbTag) {
     constexpr bool QB = decltype(qbTag)::value;
+#if LF_FL_SEER_JOINT_4W & 4
+    if (tiles <= 16 && !needPair) {
+      seerGated16JointMaskK<QB, jStride, 16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
+    } else if (tiles <= 16) {
+      seerGated16JointMaskK<QB, jStride, 16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
+    } else
+#endif
     if (tiles <= 32 && !needPair) {
       seerGated16JointMaskK<QB, jStride, 32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
           qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
