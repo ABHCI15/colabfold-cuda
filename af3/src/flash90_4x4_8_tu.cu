@@ -271,6 +271,21 @@ __global__ void __launch_bounds__(256, 4) biasMaskK(
 #define LF_FL_SEER_FULL_MASK_SHORTCUT 0
 #endif
 
+// Bypass CTA metadata staging when the bias alone retains every key tile.
+#ifndef LF_FL_SEER_CTA_FULL_PRETEST
+#define LF_FL_SEER_CTA_FULL_PRETEST 0
+#endif
+
+__device__ __forceinline__ void writeRg4Mode2Header(uint32_t* spBuf, uint32_t spDiag, int tiles) {
+  spBuf[0] = 2u;
+  spBuf[1] = spDiag;
+  spBuf[2] = (uint32_t)tiles;
+  spBuf[3] = 4u;
+  // Zero remaining header words (buf[4]=headDenseMask/dyn, buf[5]=dyn) on every graph replay & chunk.
+#pragma unroll
+  for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
+}
+
 // v2 Selector Stage 2: Per-rg4 SeerAttention Top-K U #886 mask writer (buf[0]==2, 1,048,640 B spBufDev).
 __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
     int n, int tiles, int topK, uint32_t spDiag,
@@ -285,6 +300,16 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
   const int r0 = g * 4, rEnd = min(n, r0 + 4), rCnt = max(1, rEnd - r0);
   const float invR = 1.f / (float)rCnt;
   const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
+
+#if LF_FL_SEER_CTA_FULL_PRETEST
+  static_assert(MAX_TILES == 32, "mode-2 query masks have a 32-word head stride");
+  const bool liveQuery = tid < 4 * MAX_TILES && (tid % MAX_TILES) < tiles;
+  if (__syncthreads_and(!liveQuery || (mask886[tid] & fullM) == fullM)) {
+    if (liveQuery) spBuf[16u + (size_t)g * (4 * MAX_TILES) + (size_t)tid] = fullM;
+    if (g == 0 && tid == 0) writeRg4Mode2Header(spBuf, spDiag, tiles);
+    return;
+  }
+#endif
 
   // Static SMEM sits at the exact 48 KiB default per-block cap (3 x 16 KiB = 49,152 B, 0 dynamic SMEM);
   // keep unpadded so 3 blocks/SM stay resident under __launch_bounds__(256, 3).
@@ -408,15 +433,7 @@ __global__ void __launch_bounds__(256, 3) seerRg4MaskK(
     if (lane == 0) itemMask[maskBase + (size_t)qt] = m;
   }
 
-  if (blockIdx.x == 0 && tid == 0) {
-    spBuf[0] = 2u;
-    spBuf[1] = spDiag;
-    spBuf[2] = (uint32_t)tiles;
-    spBuf[3] = 4u;
-    // Zero remaining header words (buf[4]=headDenseMask/dyn, buf[5]=dyn) on every graph replay & chunk.
-#pragma unroll
-    for (int z = 4; z < 16; ++z) spBuf[z] = 0u;
-  }
+  if (g == 0 && tid == 0) writeRg4Mode2Header(spBuf, spDiag, tiles);
 #else
   (void)n; (void)tiles; (void)topK; (void)spDiag; (void)seerQ; (void)seerK; (void)bMax; (void)mask886; (void)spBuf;
 #endif
