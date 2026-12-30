@@ -18,6 +18,16 @@
 #ifndef LF_WIDEGEMM80
 #define LF_WIDEGEMM80 1
 #endif
+// Opt-in 0-ULP SwiGLU epilogue SMEM elimination for transUpGemm80K (Mol-1 C=320/448, non-Hopper sm_80+):
+// packs the self-inverse 32-element bijection pi(i) = 8*((i>>1)&3) + 2*(i>>3) + (i&1) inside packTransUpW1K
+// so each thread's (j=0..3, e=0..1) fragment lands as 8 contiguous elements (direct 16 B uint4 store),
+// removing the 16 KiB SMEM staging writes/reads, 7 __syncwarp()s, and post-tgMain __syncthreads().
+#ifndef LF_WIDEGEMM80_PERM
+#define LF_WIDEGEMM80_PERM 0
+#endif
+#if LF_WIDEGEMM80_PERM < 0 || LF_WIDEGEMM80_PERM > 1
+#error "LF_WIDEGEMM80_PERM must be 0 or 1"
+#endif
 // GeForce Blackwell (sm_120 / sm_121): 2x-rate f16-accum m16n8k16 down-projection for wide pair transition
 // (all C in {320, 448, 512} with (I & 63) == 0, --approx only; --define=LF_TRANSDOWN_H16_SM12=0 restores base).
 #ifndef LF_TRANSDOWN_H16_SM12
@@ -212,7 +222,12 @@ packTransUpW1K(const half* __restrict__ W1, int C, int I, half* __restrict__ out
   const size_t rest = e >> 7;
   const int k = (int)(rest % (size_t)C), t = (int)(rest / (size_t)C);
   const int seg = cl >> 5, i = cl & 31;
+#if LF_WIDEGEMM80_PERM
+  const int ip = 8 * ((i >> 1) & 3) + 2 * (i >> 3) + (i & 1);
+  const int col = ((seg & 1) ? I : 0) + t * 64 + (seg >> 1) * 32 + ip;
+#else
   const int col = ((seg & 1) ? I : 0) + t * 64 + (seg >> 1) * 32 + i;
+#endif
   out[e] = W1[(size_t)k * (size_t)(2 * I) + (size_t)col];
 }
 
@@ -225,7 +240,10 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
   return;
 #endif
   extern __shared__ __align__(16) unsigned char smem[];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if !LF_WIDEGEMM80_PERM
+  const int g = lane >> 2, tig = lane & 3;
+#endif
   const int wm = warp & 1, wn = warp >> 1;
   const int nT = I >> 6;
   const int t = (gridDim.y > 1) ? (int)blockIdx.x : (int)(blockIdx.x % (unsigned)nT);
@@ -244,15 +262,20 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
     (void)pvOvf;
     tgMain<C>(X, Wt, row0, rows, smem, acc);
   }
+#if !LF_WIDEGEMM80_PERM
   __syncthreads();
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << 48 KB
   OT* Os = reinterpret_cast<OT*>(smem) + (size_t)warp * 16 * LDO;
+#endif
   const int c0 = t * 64 + wn * 32;
   const int c8 = (lane & 3) * 8;
   const int rL = lane >> 2;  // 0..7
   [[maybe_unused]] uint32_t ovf = 0u;
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
+#if LF_WIDEGEMM80_PERM
+    uint32_t o0u[4], o1u[4];
+#endif
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       float a0, a1, a2, a3, b0, b1, b2, b3;
@@ -273,6 +296,25 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
       const float v1 = a1 * sigmH(a1) * b1;
       const float v2 = a2 * sigmH(a2) * b2;
       const float v3 = a3 * sigmH(a3) * b3;
+#if LF_WIDEGEMM80_PERM
+      if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
+        const __nv_bfloat162 bh0 = __floats2bfloat162_rn(v0, v1);
+        const __nv_bfloat162 bh1 = __floats2bfloat162_rn(v2, v3);
+        o0u[j] = *reinterpret_cast<const uint32_t*>(&bh0);
+        o1u[j] = *reinterpret_cast<const uint32_t*>(&bh1);
+      } else {
+        const half2 h0 = __floats2half2_rn(v0, v1);
+        const half2 h1 = __floats2half2_rn(v2, v3);
+        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&h0);
+        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&h1);
+        if constexpr (LF_WIDEGEMM80 && LF_TRANSDOWN_H16_SM12 && !LF_PAIR_FP16) {
+          ovf |= ((u0 & 0x7C00u) == 0x7C00u) | ((u0 & 0x7C000000u) == 0x7C000000u) |
+                 ((u1 & 0x7C00u) == 0x7C00u) | ((u1 & 0x7C000000u) == 0x7C000000u);
+        }
+        o0u[j] = u0;
+        o1u[j] = u1;
+      }
+#else
       const int col = j * 8 + tig * 2;
       if constexpr (std::is_same_v<OT, __nv_bfloat16>) {
         *reinterpret_cast<__nv_bfloat162*>(Os + g * LDO + col)       = __floats2bfloat162_rn(v0, v1);
@@ -289,7 +331,15 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
         *reinterpret_cast<half2*>(Os + g * LDO + col)       = h0;
         *reinterpret_cast<half2*>(Os + (g + 8) * LDO + col) = h1;
       }
+#endif
     }
+#if LF_WIDEGEMM80_PERM
+    const size_t r0 = row0 + (size_t)(wm * 64 + mi * 16 + rL);
+    if (r0 < rows)
+      *reinterpret_cast<uint4*>(out + r0 * (size_t)I + c0 + c8) = make_uint4(o0u[0], o0u[1], o0u[2], o0u[3]);
+    if (r0 + 8 < rows)
+      *reinterpret_cast<uint4*>(out + (r0 + 8) * (size_t)I + c0 + c8) = make_uint4(o1u[0], o1u[1], o1u[2], o1u[3]);
+#else
     __syncwarp();
     const size_t r0 = row0 + (size_t)(wm * 64 + mi * 16 + rL);
     if (r0 < rows)
@@ -297,6 +347,7 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
     if (r0 + 8 < rows)
       *reinterpret_cast<uint4*>(out + (r0 + 8) * (size_t)I + c0 + c8) = *reinterpret_cast<const uint4*>(Os + (rL + 8) * LDO + c8);
     if (mi < 3) __syncwarp();
+#endif
   }
   if constexpr (LF_WIDEGEMM80 && LF_TRANSDOWN_H16_SM12 && !LF_PAIR_FP16 && std::is_same_v<OT, half>) {
     if (__any_sync(0xFFFFFFFFu, ovf != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
