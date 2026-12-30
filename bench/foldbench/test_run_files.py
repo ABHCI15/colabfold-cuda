@@ -74,7 +74,8 @@ class RunFiles(unittest.TestCase):
             (1, "empty", {}, {"T1.cif": "previous", "T1_seed1_sample0.cif": "sample"}),
         )
 
-    def test_retry_or_extension_invalidates_the_old_evaluation(self):
+    @mock.patch.object(run, "_gpu", return_value="GPU A, 12288 MiB")
+    def test_retry_or_extension_invalidates_the_old_evaluation(self, gpu):
         folder = self.root / "folds"
         binary = self.root / "cf-af3"
         binary.write_text("fixture")
@@ -105,6 +106,11 @@ class RunFiles(unittest.TestCase):
         meta = folder / "run.json"
         before = meta.read_bytes()
         self.assertEqual(json.loads(before)["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
+        gpu.return_value = "GPU B, 24576 MiB"
+        submit("T1\n", 0)  # A no-op keeps the original GPU.
+        self.assertEqual(meta.read_bytes(), before)
+        submit("T2\n", f"{folder} already contains folds with different gpu. Use another --run folder.")
+        gpu.return_value = "GPU A, 12288 MiB"
         binary.unlink()
         submit("T1\n", 0)  # A completed request needs no binary.
         binary.write_text("rebuilt")
