@@ -575,11 +575,12 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
   if (jPct) {
-    // Quads [4Q, 4Q+4) and the tail [4*(tiles/4), tiles) share one selection: the consumer unions a quad's masks anyway.
-    const int nGrp = (tiles + 3) >> 2;
+    // Each consumer item (quad or tail triple) shares one selection: the consumer unions its query tiles' masks anyway.
+    // Same items as the consumer: nQuad quads of 4, then triples (qtp = ceil(tiles/4) items), one joint set an item.
+    const int nGrp = (tiles + 3) >> 2, nQd = tiles - 3 * nGrp;
     const int kCap = min(max(jMax ? jMax : kWant, 2), tiles);
     for (int gq = wSub; gq < nGrp; gq += 2) {
-      const int qa = gq * 4, qb = min(tiles, qa + 4);
+      const int qa = gq < nQd ? gq * 4 : nQd * 4 + (gq - nQd) * 3, qb = min(tiles, qa + (gq < nQd ? 4 : 3));
       float P0 = 0.f, P1 = 0.f;
       bool bad = denseGroup;
       for (int qt = qa; qt < qb; ++qt) {
