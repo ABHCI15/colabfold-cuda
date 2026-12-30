@@ -18,6 +18,7 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
+inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
 inline LF_TLS bool PV8_E5_MODEL = false;     // Set for each model, including changes in a long-lived process.
 inline LF_TLS int PV8_E5_FROM = 0;           // ...and the token count it starts at (Mol-1: slower below)
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
@@ -2091,6 +2092,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                      seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM))) {
                   p.spBuf = seer::metaDev16().spBuf64;
                   p.spPrebuilt = true;
+                  p.spJoint = SEER_JOINT_MODEL;
                   if ((LF_FL_SEER_L2 & 1) && n <= 1024)
                     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));

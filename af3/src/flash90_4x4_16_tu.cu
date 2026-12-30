@@ -1334,7 +1334,7 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
                       (useBs3 || (!useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0)));
   // LF_FL16_SEER_NOPAIR 1: with a mask, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
   // (the pair takes the union of eight rows' key tiles, and its form is the slow one when tiles are left out)
-  const bool maskNoPair = (LF_FL16_SEER_NOPAIR != 0) && p.spBuf != nullptr && useBs3 && (qt1 & 3) == 2 && (GATED || SEER_JOINT_MODEL);
+  const bool maskNoPair = (LF_FL16_SEER_NOPAIR != 0) && p.spBuf != nullptr && useBs3 && (qt1 & 3) == 2 && (GATED || p.spJoint);
   const bool usePair8Shape = (fl16Pair8 > 0) && !maskNoPair && !st.on && (p8Rem2 || p8Rem1) && rg4 >= 2 && ((rg4 & 1) == 0);
   const bool usePair8 = usePair8Shape && (useBs3 || (!useApprox && ((LF_FL16_4X4_OPT ? (qt1 >= 10) : (qt1 >= 14)) || p8Rem1)));
   st.headPair = ((LF_FL16_HP != 0) && !st.on && !usePair8 && p.n >= 769) ? 1 : 0;
