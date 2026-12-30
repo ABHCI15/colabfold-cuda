@@ -17,9 +17,76 @@ an entry):  t <name> <offset> <length> | i ... | m <name> <value>.
 """
 import argparse
 import os
+import pathlib
+import shutil
 import sys
+import tempfile
 
 import numpy as np
+
+
+def _as_finite_f32(name, value):
+    with np.errstate(over="ignore"):
+        arr = np.ascontiguousarray(value, dtype="<f4")
+    if not np.isfinite(arr).all():
+        raise ValueError(f"{name}: contains non-finite float32 values")
+    return arr
+
+
+def _as_checked_i32(name, value):
+    arr = np.asarray(value)
+    if arr.size:
+        info = np.iinfo(np.int32)
+        min_v, max_v = int(arr.min()), int(arr.max())
+        if min_v < info.min or max_v > info.max:
+            raise ValueError(f"{name}: integer values [{min_v}, {max_v}] exceed int32 range")
+    return np.ascontiguousarray(arr, dtype="<i4")
+
+
+def _write_weights(out_dir, entries):
+    out_path = pathlib.Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path) as tmp:
+        stage = pathlib.Path(tmp)
+        lines, offset = [], 0
+        with (stage / "model.bin").open("wb") as handle:
+            for kind, name, value in entries:
+                if kind == "m":
+                    lines.append(f"m {name} {value}")
+                    continue
+                flat = np.ascontiguousarray(value).ravel()
+                lines.append(f"{kind} {name} {offset} {flat.size}")
+                handle.write(flat.tobytes())
+                offset += flat.size
+        (stage / "model.idx").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+        undo = []
+
+        def move(src, dest):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src, dest))
+            os.replace(src, dest)
+
+        index, data = out_path / "model.idx", out_path / "model.bin"
+        # Only new files belong in the automatically cleaned staging directory.
+        previous = pathlib.Path(tempfile.mkdtemp(prefix=".export-backup-", dir=out_path))
+        try:
+            for dest in (index, data):
+                if dest.is_file():
+                    move(dest, previous / dest.name)
+            move(stage / "model.bin", data)
+            move(stage / "model.idx", index)
+        except BaseException:
+            try:
+                for src, dest in reversed(undo):
+                    if not src.exists():
+                        os.replace(dest, src)
+            except OSError as error:
+                raise OSError(f"weights rollback failed. Remaining backups are in {previous}") from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
+    return offset
 
 
 def main():
@@ -47,8 +114,8 @@ def main():
     prefix = "alphafold/alphafold_iteration/"
     for module in sorted(params):
         for name, value in sorted(params[module].items()):
-            value = np.asarray(value, np.float32)
             key = "w/" + module.removeprefix(prefix) + "/" + name
+            value = _as_finite_f32(key, value)
             entries.append(("t", key, value))
             entries.append(("m", key + "#r", value.ndim))
             for k, d in enumerate(value.shape):
@@ -64,26 +131,17 @@ def main():
         # (the template torsions' chi tables are compiled into af2: src/chi_tables.cuh)
     }
     for name, value in tables.items():
-        value = np.asarray(value)
-        kind = "i" if np.issubdtype(value.dtype, np.integer) else "t"
-        entries.append((kind, "c/" + name, value.astype(np.int32 if kind == "i" else np.float32)))
+        raw = np.asarray(value)
+        key = "c/" + name
+        if np.issubdtype(raw.dtype, np.integer):
+            entries.append(("i", key, _as_checked_i32(key, raw)))
+        else:
+            entries.append(("t", key, _as_finite_f32(key, raw)))
     entries.append(("m", "meta/multimer", int(multimer)))
     entries.append(("m", "meta/position_scale", 20.0 if multimer else 10.0))
     entries.append(("m", "meta/opm_first", int(multimer)))
 
-    os.makedirs(args.out, exist_ok=True)
-    lines, offset = [], 0
-    with open(os.path.join(args.out, "model.bin"), "wb") as handle:
-        for kind, name, value in entries:
-            if kind == "m":
-                lines.append(f"m {name} {value}")
-                continue
-            flat = np.ascontiguousarray(value).ravel()
-            lines.append(f"{kind} {name} {offset} {flat.size}")
-            handle.write(flat.tobytes())
-            offset += flat.size
-    with open(os.path.join(args.out, "model.idx"), "w") as handle:
-        handle.write("\n".join(lines) + "\n")
+    offset = _write_weights(args.out, entries)
     print(f"{args.model}: {sum(1 for e in entries if e[0] != 'm')} tensors, {offset * 4 / 2**20:.0f} MiB -> {args.out}")
 
 
