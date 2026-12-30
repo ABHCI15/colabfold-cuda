@@ -7,12 +7,13 @@ the input names (FoldBench's five), or only --seeds.
 
 Writes <run>/pred/<pdb_id>/<pdb_id>.cif and its samples and JSONs, <run>/pred/<pdb_id>/fold.log, and
 <run>/status.csv (a row a target: exit status, seconds, tokens). A run skips successful folds and retries the rest.
-The status is "running" until the fold finishes, "timeout" on timeout and "empty" for exit 0 without a non-empty .cif.
+The status is "running" until the fold finishes, "binary-changed" if the executable changed, "timeout" on timeout and "empty" for exit 0 without a non-empty .cif.
 <run>/run.json records the command, the binary's git commit and the GPU.
 """
 import argparse
 import csv
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -32,6 +33,14 @@ def _sh(repo, *c):
     except OSError:
         return None
     return r.stdout.strip() if r.returncode == 0 else None
+
+
+def binary_version(path):
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        sys.exit(str(exc))
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def has_output(out):
@@ -110,10 +119,41 @@ def main(argv=None):
         out = os.path.join(args.run, "pred", t, f"{t}.cif")
         return has_output(out) and (t not in status or str(status[t]["exit"]) == "0")
 
+    completed = {t for t in run_meta["targets"] if folded_ok(t)}
+
+    def require_same(keys):
+        changed = [k for k in keys if old.get(k) != run_meta[k]]
+        if completed and changed:
+            sys.exit(f"{args.run} already contains folds with different {', '.join(changed)}. Use another --run folder.")
+
     # score.py uses run.json to identify single-sample outputs that have no ranking table.
-    changed = [k for k in ("model", "seeds", "extra") if k in old and old[k] != run_meta[k]]
-    if changed and any(folded_ok(t) for t in run_meta["targets"]):
-        sys.exit(f"{args.run} already contains folds with different {', '.join(changed)}. Use another --run folder.")
+    require_same(k for k in ("model", "seeds", "extra") if k in old)
+    if old.get("targets") == run_meta["targets"] and completed.issuperset(targets):
+        # A no-op needs no executable and keeps the original commit and GPU.
+        print(f"{len(targets)} of {len(targets)} targets folded")
+        sys.exit(0)
+
+    if completed and not all(old.get(k) for k in ("binary_sha256", "env_sha256")):
+        sys.exit(f"{args.run} has completed folds without build digests. Use another --run folder.")
+
+    # Hash once per invocation. Check for a rebuild before and after each target.
+    version = binary_version(binary)
+
+    def check_binary(target=None):
+        if binary_version(binary) != version:
+            if target is not None:
+                record(target, "binary-changed", "")
+            sys.exit(f"{binary}: binary changed during the run")
+
+    digest = hashlib.sha256()
+    with open(binary, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    check_binary()
+    run_meta["binary_sha256"] = digest.hexdigest()
+    env = {k: v for k, v in os.environ.items() if k.startswith(("LF_", "AF3_"))}
+    run_meta["env_sha256"] = hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest()
+    require_same(("binary_sha256", "env_sha256"))
 
     os.makedirs(os.path.join(args.run, "pred"), exist_ok=True)
 
@@ -121,16 +161,14 @@ def main(argv=None):
     # Mark it pending before exposing any new requests or changing a fold.
     ev = os.path.join(args.run, "eval")
     # The pool and kit reject an empty marker. Keep run.py standalone.
-    update = old.get("targets") != run_meta["targets"] or any(not folded_ok(t) for t in targets)
-    if update and os.path.isdir(ev):
+    if os.path.isdir(ev):
         lookup = os.path.join(ev, "lookup.txt")
         with open(lookup + ".part", "w"):
             pass
         os.replace(lookup + ".part", lookup)
-    if update:      # A no-op must keep the commit and GPU that produced these folds.
-        with open(run_json + ".part", "w", encoding="utf-8") as f:
-            json.dump(run_meta, f, indent=1)
-        os.replace(run_json + ".part", run_json)
+    with open(run_json + ".part", "w", encoding="utf-8") as f:
+        json.dump(run_meta, f, indent=1)
+    os.replace(run_json + ".part", run_json)
 
     def record(pdb_id, code, seconds):
         status[pdb_id] = {"pdb_id": pdb_id, "exit": code, "seconds": seconds, "tokens": tokens[pdb_id]}
@@ -145,8 +183,9 @@ def main(argv=None):
     for n, pdb_id in enumerate(targets, 1):
         out_dir = os.path.join(args.run, "pred", pdb_id)
         out = os.path.join(out_dir, f"{pdb_id}.cif")
-        if folded_ok(pdb_id):
+        if pdb_id in completed:
             continue
+        check_binary()
         os.makedirs(out_dir, exist_ok=True)
         # A fold can write outputs before failing. None may stand in for the next attempt.
         record(pdb_id, "running", "")
@@ -160,6 +199,7 @@ def main(argv=None):
         except subprocess.TimeoutExpired as e:
             code, log = "timeout", _to_text(e.stdout) + _to_text(e.stderr)
         secs = time.time() - t0
+        check_binary(pdb_id)
         with open(os.path.join(out_dir, "fold.log"), "w", encoding="utf-8") as f:
             f.write(" ".join(cmd) + "\n\n" + log)
         if code == 0 and not has_output(out):

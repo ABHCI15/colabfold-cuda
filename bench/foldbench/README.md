@@ -46,8 +46,9 @@ so MSA search is held constant rather than benchmarked.
 **4. Fold: `run.py`.**
 - Runs `./cf-af3 --model=<model> --defaults --job=<input>` for each target, for every seed (or `--seeds=`), with each
   model's own run settings.
-- A run skips successful targets. Use a separate `--run` folder when changing models, seeds or extra folding flags.
-  Repeating a completed request keeps its recorded commit and GPU.
+- A run skips successful targets. Use a separate `--run` folder when changing models, seeds, flags, the executable
+  or `AF3_*` and `LF_*` environment variables. The runner records SHA-256 digests of the executable and these settings.
+  Older runs with completed targets and no digests can still be scored, but need a new folder for further folds.
 - `run.json` records the binary's commit, whether its tree was dirty, and the GPU.
 
 **5. Score: `score.py`.**
