@@ -91,7 +91,7 @@ inline int spS1FastEnv() { static const int v = getenv("AF3_FL_SP_S1_FAST") ? at
 inline bool spDiagSetEnv() { static const bool v = getenv("AF3_FL_SP_DIAG") != nullptr; return v; }
 inline int spDiagEnv() { static const int v = getenv("AF3_FL_SP_DIAG") ? atoi(getenv("AF3_FL_SP_DIAG")) : ((spModeEnvRaw() == 2 && spSoftEnv()) ? 0 : (spModeEnvRaw() == 2 ? 3 : 7)); return v; }
 // (ChatGPT replay 12-30, fable/claude: force the row's own 64-key tile in trunk launches; AF3_FL_SP_OWN bit 0 = 8-bit trunk, bit 1 = 16-bit trunk; confidence slots untouched)
-inline int spOwnEnv() { static const int v = getenv("AF3_FL_SP_OWN") ? atoi(getenv("AF3_FL_SP_OWN")) : 1; return v; }
+inline int spOwnEnv() { static const int v = getenv("AF3_FL_SP_OWN") ? atoi(getenv("AF3_FL_SP_OWN")) : 3; return v; }
 // (fable: the narrow last key tile is optional in the 16-bit sparse consumers, default 1; 0 = rollback to forced tail; 2 = with ChatGPT's guard)
 inline int spTailEnv() { static const int v = getenv("AF3_FL_SP_TAIL") ? atoi(getenv("AF3_FL_SP_TAIL")) : 1; return v; }
 inline int spFloorEnv(bool is8, int n) { static const int v = getenv("AF3_FL_SP_FLOOR") ? atoi(getenv("AF3_FL_SP_FLOOR")) : -1; return v >= 0 ? v : (is8 && !sp8_600On(n) ? 65 : 70); }
