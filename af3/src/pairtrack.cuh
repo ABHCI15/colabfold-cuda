@@ -12,6 +12,7 @@
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
 #include "gout_trans8h_ada.h"
+#include "chai_triout90.h"
 #if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12) && defined(LF_AF3_MAIN_TU)
 namespace gout_trans8h_ada {
 struct FuseState {
@@ -1861,6 +1862,7 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   toutw90::zeroPlanes(pb, csC, K, C);
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
 }
+#include "chai_triout90_host.cuh"
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
 // then fuse both gated outputs (and optionally the 512-wide pair transition) into one pass over src -> dst.
 inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
@@ -1886,6 +1888,9 @@ inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
   };
   contract(true, preOut, prod1);
   contract(false, preIn, prod2);
+#if LF_CHAI_SHARED_TRIOUT && defined(LF_AF3_MAIN_TU)
+  if (!preTrans.empty() && chai_dt90::triOutDualTrans16(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".", preTrans + ".")) return true;
+#endif
   if (!preTrans.empty() && tri90::triOutDualTrans16(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".");
   return false;
@@ -1908,6 +1913,9 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, preIn + ".", ab8, nullptr, n, np8, true, true, ld8);
   e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
   triContractTN(mC, ld8, csA, np8, csC, C, 1.f, ab8 + csA * C, ab8, pb2, true);
+#if LF_CHAI_SHARED_TRIOUT8 && defined(LF_AF3_MAIN_TU)
+  if (!preTrans.empty() && chai_dt90::triOutDualTrans8(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".", preTrans + ".")) return true;
+#endif
   if (!preTrans.empty() && tri90::triOutDualTrans(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".", preTrans + ".")) return true;
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
