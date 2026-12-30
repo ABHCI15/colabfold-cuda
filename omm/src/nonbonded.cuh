@@ -619,7 +619,7 @@ struct Nonbonded {
         }
         const int nh = nm[2] / 2 + 1;
         const size_t nspec64 = (size_t)nm[0] * (size_t)nm[1] * (size_t)nh;
-        if (nspec64 > (size_t)INT_MAX) omm::fail("omm: spectral mesh size %zu exceeds 32-bit index limit", nspec64);
+        if (ngrid > (size_t)INT_MAX || nspec64 > (size_t)INT_MAX) omm::fail("omm: mesh size (%zu, %zu) exceeds 32-bit index limit", ngrid, nspec64);
         nspec = (int)nspec64;
         {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
             std::vector<double> qa(splitP->gx.size()), qx(splitP->gx.size());
@@ -630,14 +630,14 @@ struct Nonbonded {
         }
         chi0 = p.dbl ? splitP->chi(0) : S.chi(0); chargeTotals(hs.q);
         if (!p.dbl) {
-        CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
+        CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, (size_t)nspec * 4)); CK(dmalloc(&spec, (size_t)nspec * sizeof(cufftComplex)));
         CK(dmalloc(&spill, (65536 + 1) * 4)); CK(cudaMemset(spill, 0, 4));
-        if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, nspec * 4)); CK(dmalloc(&spec6, nspec * sizeof(cufftComplex))); }
+        if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, (size_t)nspec * 4)); CK(dmalloc(&spec6, (size_t)nspec * sizeof(cufftComplex))); }
         KeepContext keep;
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { omm::fail("omm: cuFFT plan"); }
         } else {
-        CK(dmalloc(&gridD, ngrid * 8)); CK(dmalloc(&GD, nspec * 8)); CK(dmalloc(&specD, nspec * sizeof(cufftDoubleComplex)));
-        if (p.ljpme) { CK(dmalloc(&grid6D, ngrid * 8)); CK(dmalloc(&G6D, nspec * 8)); CK(dmalloc(&spec6D, nspec * sizeof(cufftDoubleComplex))); }
+        CK(dmalloc(&gridD, ngrid * 8)); CK(dmalloc(&GD, (size_t)nspec * 8)); CK(dmalloc(&specD, (size_t)nspec * sizeof(cufftDoubleComplex)));
+        if (p.ljpme) { CK(dmalloc(&grid6D, ngrid * 8)); CK(dmalloc(&G6D, (size_t)nspec * 8)); CK(dmalloc(&spec6D, (size_t)nspec * sizeof(cufftDoubleComplex))); }
         KeepContext keep;
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_D2Z) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_Z2D) != CUFFT_SUCCESS) { omm::fail("omm: cuFFT plan"); }
         }
@@ -927,6 +927,7 @@ struct Nonbonded {
         // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
         // half skins, against the same references)
         if (direct) {
+        if (dualActive && (ljTab || ownPairs)) omm::fail("omm: dual-reach rcCoul cannot be combined with ljTab or ownPairs");
         if (beforePairs && !first) beforePairs(st);
         if (overflow) {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj, ovWork);
