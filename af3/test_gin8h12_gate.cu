@@ -12,9 +12,10 @@
 #include <vector>
 
 namespace {
-constexpr int n = 1028, logicalRows = 4, firstRow = 1, liveRows = 2;
+constexpr int n = 1028, logicalRows = 3, firstRow = 1, liveRows = 2;
 constexpr int channels = 128, columns = channels * 4, tiles = (n + 63) / 64;
-constexpr size_t qOffset = 2 * n, windowOffset = firstRow * n, liveTokens = liveRows * n;
+// Swapping offsets would move the output window past the last logical row.
+constexpr size_t qOffset = 3 * n, windowOffset = firstRow * n, liveTokens = liveRows * n;
 constexpr size_t guardHalves = 16;
 constexpr uint8_t poison = 0xff;
 
