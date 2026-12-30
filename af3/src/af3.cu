@@ -888,6 +888,10 @@ static int foldMain(int argc, char** argv) {
     GRID90_STREAM_WHOLE_MODEL = (LF_GRID90_STREAM_WHOLE_MODELS & streamBit) != 0;
 #endif
 #if LF_TRI_F16_AB
+#if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
+    TRI_F16_AB_T4 = m == "openbind0" && proc().noFp8 && !proc().f32 && proc().approx == 2 &&
+                    ccOf() == 75 && loadedArch() == 75;
+#endif
     TRI_F16_AB_R14 = LF_TRI_F16_AB == 1 && LF_TRI_OB0_SM70 && m == "openbind0" &&
                      proc().noFp8 && !proc().f32 && proc().approx == 2 && ccOf() == 70;
     TRI_F16_AB_MODEL = LF_TRI_F16_AB == 2 || m == "boltz2" || m == "rosettafold3" || TRI_F16_AB_R14;
@@ -987,6 +991,9 @@ static int foldMain(int argc, char** argv) {
     if (!proc().f32) flash8L128RR4Sm12Warm();
 #endif
     if (grid80::eligibleI8Card()) (void)fl90::pvOvfDev();      // (its first ask allocates: not inside a graph's capture)
+#if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
+    if (TRI_F16_AB_T4) (void)fl90::pvOvfDev();
+#endif
     if (triF16Ab()) (void)fl90::pvOvfDev();      // (the f16 triangle arm's product guard: first allocation before graph capture)
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER == 0 && !LF_FL_SP_QK
     if (hopperKernels()) (void)fl90::spBufDev();               // deterministic pre-capture allocation for block-sparse pair attention

@@ -3417,7 +3417,12 @@ as scored in [R14](https://github.com/sokrypton/colabfold-agents/issues/54#issue
 Set `LF_TRI_OB0_SM70=0` to disable just this arm. The choice uses the model's own name.
 Set `LF_TRI_F16_AB=0` to keep bf16, or 2 to use the experimental global scale on all models
 on sm_70. The four-warp output needs at least 70,656 bytes of shared memory per block. A T4 has 65,536.
-Other cards keep their previous paths.
+
+For native sm_75 builds, `LF_TRI_OB0_SM75=1` opts into an unscored OpenBind-0 experiment
+with `LF_TRI_F16_AB=1` and explicit `--no-fp8 --approx=2`. It uses scale 6, a four-warp input
+and a persistent two-warp output requiring 65,024 bytes per block. The default is 0.
+Held jobs, overflow retries, blocked triangles and other cards keep their previous paths.
+
 The product follows the operands because bf16 beside f16
 operands is not a pair cuBLAS offers at all (the cuBLASLt heuristic returns no algorithm for it and
 `cublasGemmStridedBatchedEx` answers `CUBLAS_STATUS_NOT_SUPPORTED`). On the f16 arm it is scaled by 2^-S before it is

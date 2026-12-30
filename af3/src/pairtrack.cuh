@@ -2391,6 +2391,15 @@ inline void triangleFused128(float* pair, const float* mask, int n, int np, size
   if constexpr (bf16ab)
     if (triOutSets(reinterpret_cast<__nv_bfloat16*>(pb), W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                    Wh(pre + ".outputProjection"), nullptr, t2, into(pair), n, np, cs)) return;
+#if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
+  if constexpr (!bf16ab && SCL == 6) {
+    if (TRI_F16_AB_T4) {
+      triOutLaunch<half, 2, false, SCL>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                        Wh(pre + ".outputProjection"), aux, t2, into(pair), n, np, cs);
+      return;
+    }
+  }
+#endif
   triOut128<PB, SCL>(pb, pre, t2, into(pair), n, np, cs, aux);
 }
 
@@ -2484,6 +2493,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
   };
   if constexpr (std::is_same_v<T, half>) {
+#if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
+    // T4 has 64 KiB per block. triInRaw selects four warps (50,176 B).
+    // Two output warps keep the persistent weight and both product stages
+    // (65,024 B). Four would need 70,656 B even without double buffering.
+    // Route before the wide fallback. Held jobs and overflow retries must
+    // follow the original T4 path, including its f32 product.
+    if (TRI_F16_AB_T4 && C == 128 && HW == C && !biased &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && (fl90::pvOvfSlot() || !capturingNow()) &&
+        fitsSmem(triInSmem(4)) && fitsSmem(triOutPSmem<half>(2))) {
+      half* t2 = scratch<half>("tri.t2whole", cs * C);
+      triangleFused128<half, 6>(pair, mask, n, np, cs, C, pre, pg, outgoing, alpha, t2);
+      return;
+    }
+#endif
     // 🔴 AT 128 CHANNELS THE STREAMING KERNELS BEAT THE NARROW ONES on an SM with an A100's shared memory: the input
     // kernel at two row tiles a warp, and the output kernel streaming its weight 16 columns a stage (four blocks an SM)
     // where triOutPK holds the whole 128 x 128 weight (one block an SM, 255 registers, the tensor pipe at 10%). The

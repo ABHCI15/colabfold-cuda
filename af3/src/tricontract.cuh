@@ -278,6 +278,14 @@ static_assert(LF_TRI_AB_SCALE_LOG2 >= 0 && LF_TRI_AB_SCALE_LOG2 < 32, "triangle 
 #ifndef LF_TRI_OB0_SM70
 #define LF_TRI_OB0_SM70 1
 #endif
+// Native sm_75 only. Opt in separately until the two-warp output is timed
+// and scored. The stock BF16 fit check remains unchanged on every card.
+#ifndef LF_TRI_OB0_SM75
+#define LF_TRI_OB0_SM75 0
+#endif
+#if LF_TRI_OB0_SM75 && LF_TRI_F16_AB == 1
+inline LF_TLS bool TRI_F16_AB_T4 = false;
+#endif
 inline LF_TLS bool TRI_F16_AB_R14 = false;
 inline LF_TLS bool TRI_F16_AB_MODEL = false;
 inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 70; }
