@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -111,6 +112,11 @@ struct HostCellGrid {
 template <class ExampleT, class LayoutT>
 inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19937_64& rng, int nChains = 20) {
   if (e.n <= 0) return {};
+  const size_t nTok = (size_t)e.n;
+  if (e.asym.size() < nTok || e.isLigand.size() < nTok ||
+      L.atomized.size() < nTok || L.start.size() < nTok || L.lddtRep.size() < nTok) {
+    throw std::invalid_argument("grad::chainCrop: per-token array shorter than e.n");
+  }
   std::vector<int> all(e.n); for (int t = 0; t < e.n; ++t) all[t] = t;
   std::vector<int> poly, lig;
   poly.reserve(64); lig.reserve(64);
@@ -210,14 +216,15 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   }
   std::unordered_set<int> keepChains(chosen.begin(), chosen.end());
   for (int c : e.preferred) keepChains.insert(c);
-  if (!lig.empty() && !chosen.empty()) {
+  if (!lig.empty() && !chosen.empty() && e.dense > 0) {
     // Bin resolved atoms of chosen polymer chains on a 5.01 A grid (matches exact v <= 25.0).
+    const size_t nAtoms = std::min(e.gm.size(), e.xt.size() / 3);
     std::vector<int> chosenAtoms;
     for (int s = 0; s < e.n; ++s) {
       if (!seen.count(e.asym[s])) continue;
       for (int b = 0; b < e.dense; ++b) {
         const size_t j = (size_t)s * (size_t)e.dense + (size_t)b;
-        if (e.gm[j] > 0) chosenAtoms.push_back((int)j);
+        if (j < nAtoms && e.gm[j] > 0) chosenAtoms.push_back((int)j);
       }
     }
     HostCellGrid atomGrid;
@@ -237,7 +244,7 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
         if (near) break;
         for (int a = 0; a < e.dense && !near; ++a) {
           const size_t i = (size_t)t * (size_t)e.dense + (size_t)a;
-          if (!(e.gm[i] > 0)) continue;
+          if (i >= nAtoms || !(e.gm[i] > 0)) continue;
           const double ax = e.xt[i * 3 + 0], ay = e.xt[i * 3 + 1], az = e.xt[i * 3 + 2];
           near = atomGrid.anyNeighbor(ax, ay, az, [&](int j) {
             const double dx = ax - e.xt[(size_t)j * 3 + 0];
