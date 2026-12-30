@@ -1812,6 +1812,71 @@ static int foldMain(int argc, char** argv) {
 #endif
 #endif
 #endif
+#if LF_SEER_SM89
+    void* seerSm89Buf = nullptr;
+    bool seerSm89Job = false;
+    seer_sm89::SPARSE_PASS = false;
+    seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+    const int seerPairD = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+        ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 0;
+    if (ccOf() == 89 && fast && approxAllowed(2) && lfmath::allowApprox() && lastPass > 0 &&
+        t.n >= LF_SEER_SM89_MIN_N && t.n <= LF_SEER_SM89_MAX_N &&
+        ((t.C == 128 && fp8Attn()) || (LF_SEER_SM89_WIDE && (t.C == 256 || t.C == 320) && seerPairD == 32)) &&
+        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      const size_t sb = seer_sm89::metaBytesFor(t.n, t.C);
+      if (roomFor(sb) && seer_sm89::ready() && (t.C == 128 || fg2rl2::readySparse(89))) {
+        ++MEM_GEN;
+        const auto err = lfMalloc(&seerSm89Buf, sb);
+        if (err == cudaErrorMemoryAllocation) {
+          (void)cudaGetLastError();
+          seerSm89Buf = nullptr;
+        } else {
+          CK(err);
+          seer_sm89::bindMeta(seerSm89Buf, t.n, t.C);
+          (void)fl90::pvOvfDev();
+#if LF_SEER_SM89_FUSE_GIN
+          (void)(t.C == 128 ? seer_sm89::readyGridInP16() : seer_sm89::readyGridIn16());
+#endif
+          const int* asym = M.i("batch.asymId");
+          struct ChainTiles89 { uint64_t mask = 0; bool full = false; };
+          std::map<int, ChainTiles89> chains;
+          for (int j0 = 0; j0 < t.n; j0 += 64) {
+            const int j1 = std::min(t.n, j0 + 64);
+            bool same = (j1 == j0 + 64);
+            for (int j = j0; j < j1; ++j) {
+              chains[asym[j]].mask |= 1ull << (j0 / 64);
+              if (asym[j] != asym[j0]) same = false;
+            }
+            if (same) chains[asym[j0]].full = true;
+          }
+          for (const auto& c : chains) if (!c.second.full) seer_sm89::CHAIN_FLOOR_MASK |= c.second.mask;
+          seerSm89Job = true;
+        }
+      }
+    }
+    struct SeerSm89Guard {
+      void*& buf;
+      cudaGraphExec_t& graph;
+      ~SeerSm89Guard() {
+        seer_sm89::SPARSE_PASS = false;
+        seer_sm89::ARMED = false;
+        seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+#if LF_SEER_SM89_FUSE_GIN
+        seer_sm89::FUSE_WANT = false;
+        seer_sm89::FUSE_SCALE = 0.f;
+        seer_sm89::clearFused();
+#endif
+        if (!buf) return;
+        if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
+        CK(cudaDeviceSynchronize());
+        seer_sm89::meta() = seer_sm89::MetaBuf{};
+        CK(lfFree(buf));
+        ++MEM_GEN;
+        buf = nullptr;
+      }
+    } seerSm89Guard{seerSm89Buf, trunkGraph};
+#endif
     for (int pass = 0; pass <= lastPass; ++pass) {
       // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
       // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
@@ -1867,6 +1932,17 @@ static int foldMain(int argc, char** argv) {
         fl90::SPARSE_PASS = wantFlSp;
       }
 #endif
+#if LF_SEER_SM89
+      {
+        const bool wantSm89Sp = seerSm89Job && pass < lastPass;
+        if (pass == 0) {
+          seer_sm89::SPARSE_PASS = wantSm89Sp;
+        } else if (wantSm89Sp != seer_sm89::SPARSE_PASS) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          seer_sm89::SPARSE_PASS = wantSm89Sp;
+        }
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -1891,6 +1967,9 @@ static int foldMain(int argc, char** argv) {
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
 #if LF_FL_SP_QK && LF_FL_SP_PASSES != 0
           (qkJob && !trunkGraph && pass == lastPass) ||
+#endif
+#if LF_SEER_SM89
+          (seerSm89Job && !trunkGraph && pass == lastPass) ||
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
           (seerJob && !trunkGraph && pass == lastPass) ||
@@ -1933,6 +2012,21 @@ static int foldMain(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
     if (seerMeanJob) { fl90::releaseSeer16(); seerGuard.active = false; }
+#endif
+#if LF_SEER_SM89
+    seer_sm89::SPARSE_PASS = false;
+    seer_sm89::CHAIN_FLOOR_MASK = 0ull;
+#if LF_SEER_SM89_FUSE_GIN
+    seer_sm89::FUSE_WANT = false;
+    seer_sm89::FUSE_SCALE = 0.f;
+    seer_sm89::clearFused();
+#endif
+    if (seerSm89Buf) {
+      seer_sm89::meta() = seer_sm89::MetaBuf{};
+      CK(lfFree(seerSm89Buf));
+      ++MEM_GEN;
+      seerSm89Buf = nullptr;
+    }
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
