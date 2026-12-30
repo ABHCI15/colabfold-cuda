@@ -880,6 +880,9 @@ static int foldMain(int argc, char** argv) {
     trimul_chroute_q4::modelOn = (LF_TRI_CHROUTE_Q4 == 2 || m == "openbind0") && lfmath::allowApprox() &&
         !proc().f32 && (ccOf() == 80 || ccOf() == 86 || ccOf() == 89) && trimul_chroute_q4::ready();
 #endif
+#if LF_TRI_QUAD
+    triquad::modelOn = (LF_TRI_QUAD == 2 || m == "openbind0") && lfmath::allowApprox() && !proc().f32;
+#endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
     const int seerBit = m == "openbind0" ? 1 : m == "boltz2" ? 2 : m == "rosettafold3" ? 4 : 0;
     seer8Model = (LF_FL_SEER8_MODELS & seerBit) != 0;
@@ -1675,9 +1678,14 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRI_QUAD
       {
+        static LF_TLS bool triQuadHooked = false;
+        if (!triQuadHooked) {
+          FORGET_HOOKS.push_back([] { triquad::forget(); });
+          triQuadHooked = true;
+        }
         const int npFold = (t.n + 15) / 16 * 16;
         const size_t need = triquad::scratchBytes(npFold, t.n, t.C);
-        bool wantQuad = approxAllowed(2) && fast && !sharded(t) && lastPass > 0 &&
+        bool wantQuad = triquad::modelOn && approxAllowed(2) && fast && !sharded(t) && lastPass > 0 &&
             !shortPair((size_t)t.n * t.n, t.C) &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
             triquad::eligible(ccOf(), t.n, npFold, (size_t)npFold * npFold, t.C) &&
