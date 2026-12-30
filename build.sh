@@ -71,8 +71,14 @@ device_zero_cc() (
   d="$(mktemp -d "$here/.cuda-device.XXXXXXXX")" || exit 1
   trap 'rm -f -- "$d/probe"; rmdir -- "$d"' EXIT
   inc=()
+  machine="$(uname -m)"
+  subs=(include "targets/$machine-linux/include")
+  [ "$machine" != aarch64 ] || subs+=("targets/sbsa-linux/include")
   for root in "${roots[@]}"; do
-    [ -n "$root" ] && [ -f "$root/include/cuda.h" ] && { inc=(-I"$root/include"); break; }
+    [ -n "$root" ] || continue
+    for sub in "${subs[@]}"; do
+      if [ -f "$root/$sub/cuda.h" ]; then inc=(-I"$root/$sub"); break 2; fi
+    done
   done
   g++ -std=c++17 ${inc[@]+"${inc[@]}"} "$here/dev/cuda_device0.cpp" -ldl -o "$d/probe" && "$d/probe"
 )
