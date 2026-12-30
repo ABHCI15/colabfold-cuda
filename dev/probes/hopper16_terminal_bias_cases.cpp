@@ -1,4 +1,7 @@
 // Host stand-ins record each ldmatrix request and return distinct register words.
+// Keep these fixture assertions active with release compiler flags.
+#undef NDEBUG
+
 #include <algorithm>
 #include <array>
 #include <cassert>
