@@ -6869,7 +6869,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
                              , toutInPtr
 #endif
-#if LF_GOUT16_GIN_WIDE
+#if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90
                              , (tr && bridge && bridge->row16.g16) ? &bridge->row16 : nullptr
 #endif
                              );
