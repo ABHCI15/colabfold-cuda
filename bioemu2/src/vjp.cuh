@@ -8,6 +8,15 @@
 // What does not depend on sigma or the coordinates comes from the Denoiser (denoise.cuh): q0, a0, the single
 // conditioner's static half sc0, every layer's pair biases (wbias, tbias). One particle a tape; every activation is
 // kept (a 640-atom input holds ~0.3 GB) - `VjpResult::bytes` reports what a call held.
+#ifndef LF_BE2_VJP_OPT
+#define LF_BE2_VJP_OPT 0
+#endif
+#ifndef LF_BE2_VJP_JVP
+#define LF_BE2_VJP_JVP 0
+#endif
+#ifndef LF_BE2_VJP_FACTOR
+#define LF_BE2_VJP_FACTOR 0
+#endif
 #pragma once
 #include <deque>
 #include "denoise_call.cuh"
@@ -32,11 +41,17 @@ struct Arena {
     at += bytes; used += bytes; high = std::max(high, used);
     return p;
   }
-  void reset() { chunk = 0; at = 0; used = 0; }
-  void release() { CK(cudaStreamSynchronize(STREAM)); for (auto& c : chunks) CK(cudaFree(c.first)); chunks.clear(); reset(); }
+  void (*onRelease)() = nullptr;
+  void reset() { chunk = 0; at = 0; used = 0;
+#if LF_BE2_VJP_OPT
+    high = 0;
+#endif
+  }
+  void release() { CK(cudaStreamSynchronize(STREAM)); if (onRelease) onRelease(); for (auto& c : chunks) CK(cudaFree(c.first)); chunks.clear(); reset(); }
   size_t held() const { size_t s = 0; for (auto& c : chunks) s += c.second; return s; }
 };
 inline Arena ARENA;
+inline void (*RESET_PLANS_HOOK)() = nullptr;
 
 struct Node {
   float* v = nullptr; float* g = nullptr;
@@ -601,8 +616,8 @@ struct VjpResult { std::vector<float> den, gx; double gs = 0; size_t bytes = 0; 
 // D(x, sigma) of one particle and, with a cotangent w (device, [N, 3]) - or one made from D by `seedOf` once the
 // forward has run (edm_fkc's: the potentials' gradient at D) - w . dD/dx and w . dD/dsigma
 using SeedOf = std::function<std::vector<float>(const std::vector<float>&)>;
-inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
-                            const SeedOf& seedOf = nullptr) {
+inline VjpResult denoiseVjpTape(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
+                                const SeedOf& seedOf = nullptr) {
   if (d.layers <= 0 || d.layers > 16) lfFailJob("BioEmu2: invalid denoiser layer count " + std::to_string(d.layers));
   validateJobInputs(d.T, d.N);
   validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", -1, d.layers - 1);
@@ -716,3 +731,32 @@ inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, 
 }
 
 }  // namespace be2vjp
+
+#if LF_BE2_VJP_OPT
+#include "vjp_plan.cuh"
+namespace be2vjp {
+inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
+                            const SeedOf& seedOf = nullptr) {
+  ARENA.onRelease = RESET_PLANS_HOOK;
+  BatchSeedOf bs = nullptr;
+  if (seedOf) {
+    bs = [&](int, const float* den, float* gD, double& up) {
+      std::vector<float> dv(den, den + (size_t)d.N * 3);
+      std::vector<float> gv = seedOf(dv);
+      std::copy(gv.begin(), gv.end(), gD);
+      up = 0.0;
+    };
+  }
+  BatchVjpResult br = denoiseVjpBatchImpl<LF_BE2_VJP_JVP != 0, LF_BE2_VJP_FACTOR != 0>(d, xDev, 1, sigma, wDev, condDev, bs);
+  return VjpResult{std::move(br.den), std::move(br.gx), br.gs.empty() ? 0.0 : br.gs[0], br.bytes};
+}
+}  // namespace be2vjp
+#else
+namespace be2vjp {
+inline void resetJobPlans() {}
+inline VjpResult denoiseVjp(const Denoiser& d, const float* xDev, double sigma, const float* wDev, const float* condDev = nullptr,
+                            const SeedOf& seedOf = nullptr) {
+  return denoiseVjpTape(d, xDev, sigma, wDev, condDev, seedOf);
+}
+}  // namespace be2vjp
+#endif
