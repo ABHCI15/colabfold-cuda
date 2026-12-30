@@ -2508,13 +2508,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
                 , const DeferTout16* fromTout16 = nullptr
 #endif
                 ) {
+  auto flushTout16 = [&] {
+#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
+    if (fromTout16 && fromTout16->done && fromTout16->flush) fromTout16->flush(STREAM);
+#endif
+  };
   auto flushTout = [&] {
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
     if (fromTout && fromTout->flush) fromTout->flush(STREAM);
 #endif
-#if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
-    if (fromTout16 && fromTout16->done && fromTout16->flush) fromTout16->flush(STREAM);
-#endif
+    flushTout16();
   };
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
   const int CP = (C + 127) & ~127;
@@ -2652,7 +2655,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       launchF16_256TU(C, grid, hacc, p, STREAM);
       return true;
     }
-    flushTout();
+    flushTout16();
     static std::map<std::pair<const half*, const half*>, half*> packed16;
     static const bool hook16 = (FORGET_HOOKS.push_back([] { packed16.clear(); }), true);
     (void)hook16;
@@ -2680,7 +2683,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   }
   static const int mode8 = 2;
   if (mode8 >= 2) {
-    flushTout();
+    flushTout16();                     // (fromTout: the kernel below that takes it writes the triangle itself)
     static std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
     static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
     (void)hook256;
