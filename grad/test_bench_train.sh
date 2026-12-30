@@ -7,6 +7,7 @@ mkdir -p "$tmp/grad" "$tmp/bin" "$tmp/ccd" "$tmp/cpp/featurise" "$tmp/lib" "$tmp
 cp "$(dirname "$0")/bench_train.sh" "$tmp/grad/"
 cd "$tmp"
 export PATH="$PWD/bin:$PATH"
+unset CUDA_VISIBLE_DEVICES
 touch build.sh lib/libnccl.so
 echo cached > ccd/components.cif
 echo cached > work/1aon/example.txt

@@ -12,25 +12,68 @@
 # where a crop does not fit without it (it parks each block's pair in host memory: free over a GH200's C2C link, ~7 GB
 # a step across PCIe at 512 tokens).
 set -uo pipefail
-cd "$(dirname "$0")/.."   # (this repository's root)
+usage() {
+  echo "usage: bash grad/bench_train.sh [--dir=<work dir>] [--python=<python3>] [crop ...]"
+}
 work=/tmp/of3-train-bench; py=python3; crops=()
-for a in "$@"; do case "$a" in --dir=*) work="${a#--dir=}" ;; --python=*) py="${a#--python=}" ;; *) crops+=("$a") ;; esac; done
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    --dir=?*) work="${a#--dir=}" ;;
+    --dir=|--dir) echo "bench_train.sh: --dir requires a non-empty value (--dir=<work dir>)" >&2; usage >&2; exit 1 ;;
+    --python=?*) py="${a#--python=}" ;;
+    --python=|--python) echo "bench_train.sh: --python requires a non-empty value (--python=<python3>)" >&2; usage >&2; exit 1 ;;
+    -[0-9]*) echo "bench_train.sh: invalid crop size '$a' (expected a positive integer)" >&2; usage >&2; exit 1 ;;
+    -*) echo "bench_train.sh: unknown option '$a'" >&2; usage >&2; exit 1 ;;
+    *)
+      if [[ ! "$a" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo "bench_train.sh: invalid crop size '$a' (expected a positive integer 1..999999999)" >&2
+        usage >&2
+        exit 1
+      fi
+      crops+=("$a")
+      ;;
+  esac
+done
 [ ${#crops[@]} -gt 0 ] || crops=(256 384 512 640 768)
-mkdir -p "$work"
+if [ -n "${CUDA_VISIBLE_DEVICES+x}" ]; then
+  gpu="${CUDA_VISIBLE_DEVICES%%,*}"
+  if [[ "$gpu" == MIG-* ]]; then
+    echo "bench_train.sh: MIG devices in CUDA_VISIBLE_DEVICES='$CUDA_VISIBLE_DEVICES' are not supported by nvidia-smi --query-gpu" >&2
+    exit 1
+  fi
+  if [[ ! "$gpu" =~ ^([0-9]+|GPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$ ]]; then
+    echo "bench_train.sh: no visible GPU in CUDA_VISIBLE_DEVICES='$CUDA_VISIBLE_DEVICES'" >&2
+    exit 1
+  fi
+else
+  gpu=0
+fi
+[[ "$work" == /* || "$work" == [A-Za-z]:/* ]] || work="$PWD/$work"
+[[ "$py" == */* && "$py" != /* && "$py" != [A-Za-z]:/* ]] && py="$PWD/$py"
+cd -- "$(dirname -- "$0")/.." || exit 1   # (this repository's root)
+mkdir -p -- "$work"
 "$py" -c "import gemmi, rdkit" 2>/dev/null || {
   echo "missing python modules: pip install gemmi rdkit" >&2; exit 1; }
-cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '. ')"
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | head -1
+cc_raw="$(nvidia-smi -i "$gpu" --query-gpu=compute_cap --format=csv,noheader)" || {
+  echo "bench_train.sh: nvidia-smi failed for GPU '$gpu'" >&2; exit 1; }
+cc="$(printf '%s\n' "$cc_raw" | head -1 | tr -d '.[:space:]')"
+if [[ ! "$cc" =~ ^[0-9]+$ ]]; then
+  echo "bench_train.sh: unexpected compute_cap '$cc_raw' for GPU '$gpu'" >&2
+  exit 1
+fi
+nvidia-smi -i "$gpu" --query-gpu=name,memory.total,driver_version --format=csv,noheader | head -1
 git log --oneline -1 2>/dev/null
-NI=""; NL=""
+nccl_inc=(); nccl_lib=()
 if [ ! -e /usr/include/nccl.h ]; then
   NCCL=$("$py" -c "import nvidia.nccl, os; print(os.path.dirname(nvidia.nccl.__file__))" 2>/dev/null || true)
   [ -n "$NCCL" ] || { echo "no NCCL: install libnccl-dev, or pip install nvidia-nccl-cu12" >&2; exit 1; }
-  NI="-I$NCCL/include"; NL="-L$NCCL/lib -Xlinker -rpath=$NCCL/lib"
+  nccl_inc=("-I$NCCL/include")
+  nccl_lib=("-L$NCCL/lib" "-Xlinker" "-rpath=$NCCL/lib")
   [ -e "$NCCL/lib/libnccl.so" ] || ln -sf "$(ls "$NCCL"/lib/libnccl.so.* | head -1)" "$NCCL/lib/libnccl.so"
 fi
 echo "building train-of3 for sm_$cc"
-nvcc -std=c++17 -arch=sm_$cc -O2 --default-stream per-thread $NI grad/train_of3.cu -o "$work/train-of3" -lcublas -lcublasLt -ldl -lcurand $NL -lnccl > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
+nvcc -std=c++17 "-arch=sm_$cc" -O2 --default-stream per-thread ${nccl_inc[@]+"${nccl_inc[@]}"} grad/train_of3.cu -o "$work/train-of3" -lcublas -lcublasLt -ldl -lcurand ${nccl_lib[@]+"${nccl_lib[@]}"} -lnccl > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
 bash build.sh featurise > "$work/build-featurise.log" 2>&1 || { tail -20 "$work/build-featurise.log"; exit 1; }
 bundle=$(cpp/featurise/fetch-weights --weights-dir="$work/weights" openbind0 | sed -n 's/^openbind0: //p' | head -1)
 cpp/featurise/fetch-weights --weights-dir="$work/weights" ccd > /dev/null
@@ -45,16 +88,30 @@ if [ ! -s "$ex/example.txt" ]; then
   "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole --a3m-dir="$work/a3m" | tail -1
 fi
 head -1 "$ex/example.txt" > "$work/big1.txt"
+W=""
+cleanup() {
+  if [ -n "$W" ]; then
+    kill "$W" 2>/dev/null || true
+    wait "$W" 2>/dev/null || true
+    W=""
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 printf "| tokens | step (s) | peak (GiB) | pairs |\n|---:|---:|---:|---|\n"
 for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
-    (while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; sleep 0.2; done) > "$work/mem.txt" & W=$!
+    : > "$work/mem.txt"
+    (while true; do nvidia-smi -i "$gpu" --query-gpu=memory.used --format=csv,noheader,nounits; sleep 0.2; done) >> "$work/mem.txt" & W=$!
     log="$work/t$n.txt"
+    off_args=()
+    [ -n "$off" ] && off_args=("$off")
     timeout 3600 "$work/train-of3" --bundle="$bundle" --family=openbind0 --examples="$work/big1.txt" --steps=1 --batch=4 --samples=48 \
-      --sample-batch=auto --max-recycles=0 --crop="$n" --warmup=1 --tf32 --bf16 --bf16-confidence $off > "$log" 2>&1
+      --sample-batch=auto --max-recycles=0 --crop="$n" --warmup=1 --tf32 --bf16 --bf16-confidence ${off_args[@]+"${off_args[@]}"} > "$log" 2>&1
     rc=$?
-    kill $W; wait $W 2>/dev/null
+    cleanup
     # Step 2 is timed before the final update. Only a completed run supplies a measurement.
     if [ "$rc" -ne 0 ]; then
       # Only the allocation errors from grad/core.cuh and af3/src/common.cuh warrant offloading.
