@@ -82,6 +82,7 @@ bool ready();
 
 inline bool eligible(int cc, int n, int heads, int d, int ns) {
   if (!ON || cc != 70 || heads <= 0 || heads > HEADS_MAX || d != D_HEAD || ns <= 0) return false;
+  if ((size_t)ns * (size_t)heads > 65535u) return false;
   if (n < LF_DIFFLSE16_MIN_N || n > MAX_N) return false;
   return true;
 }
