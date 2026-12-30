@@ -271,7 +271,8 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
       const float rstd = (qsum == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qsum * (1.f / (float)C) + 1e-5f);
 
       float mx = 0.f;
-      bool bad = false;
+      // Guard non-finite mean/qsum before rsqrtf(+Inf) == 0 collapses the row to pure offset.
+      bool bad = !isfinite(mean) || !isfinite(qsum);
       if (lane < N8) {
         uint4 u; half2* h = reinterpret_cast<half2*>(&u);
 #pragma unroll
@@ -642,10 +643,11 @@ lnBiasFullAdaK(const __nv_bfloat16* __restrict__ pair,
         ssq += __shfl_xor_sync(0xFFFFFFFFu, ssq, o);
       }
       const float mean = sum * (1.f / (float)C);
-      const float inv = rsqrtf(fmaxf(ssq * (1.f / (float)C) - mean * mean, 0.f) + 1e-5f);
+      const float rawVar = ssq * (1.f / (float)C) - mean * mean;
+      const float inv = rsqrtf(fmaxf(rawVar, 0.f) + 1e-5f);
 
       float mx = 0.f;
-      bool bad = !isfinite(mean) || !isfinite(inv);
+      bool bad = !isfinite(mean) || !isfinite(rawVar) || !isfinite(inv);
       if (lane < N8) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
