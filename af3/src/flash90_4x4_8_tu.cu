@@ -1,3 +1,4 @@
+#include <cstdlib>
 #ifndef LF_FL8_GSMEM
 #define LF_FL8_GSMEM 2
 #endif
@@ -558,7 +559,9 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   uint64_t* itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
   const size_t maskBase = (size_t)(g * 4 + h) * (size_t)MAX_TILES16;
   const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
-  const int kWant = min(max(topK, 3), tiles);
+  const int jPct = (topK >> 8) & 255;      // GENIE trial: joint quad selection, mass percent (0 = stock)
+  const int jMax = (topK >> 16) & 255;
+  const int kWant = min(max(topK & 255, 3), tiles);
   auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
     if (kt >= tiles) return -1e30f;
     const half* qP = &sQ[qt][h * 32];
@@ -571,6 +574,72 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
     return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
   };
+  if (jPct) {
+    // Quads [4Q, 4Q+4) and the tail [4*(tiles/4), tiles) share one selection: the consumer unions a quad's masks anyway.
+    const int nGrp = (tiles + 3) >> 2;
+    const int kCap = min(max(jMax ? jMax : kWant, 2), tiles);
+    for (int gq = wSub; gq < nGrp; gq += 2) {
+      const int qa = gq * 4, qb = min(tiles, qa + 4);
+      float P0 = 0.f, P1 = 0.f;
+      bool bad = denseGroup;
+      for (int qt = qa; qt < qb; ++qt) {
+        const float r0 = scoreTile(qt, lane), r1 = scoreTile(qt, lane + 32);
+        bool b = (r0 >= 1e29f) || (r1 >= 1e29f);
+        b = __any_sync(0xffffffffu, b);
+        bad = bad || b;
+        float mx = fmaxf(r0, r1);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        const float e0 = (r0 > -1e29f && r0 < 1e29f) ? __expf(r0 - mx) : 0.f;
+        const float e1 = (r1 > -1e29f && r1 < 1e29f) ? __expf(r1 - mx) : 0.f;
+        float sum = e0 + e1;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        const float inv = sum > 0.f ? 1.f / sum : 0.f;
+        P0 += e0 * inv; P1 += e1 * inv;
+      }
+      uint64_t mSel = 0ull;
+      if (bad || kCap >= tiles) {
+        mSel = fullM;
+      } else {
+        const float cut = (float)(qb - qa) * (float)jPct * 0.01f;
+        float acc = 0.f;
+        if (lane >= tiles) P0 = -1.f;
+        if (lane + 32 >= tiles) P1 = -1.f;
+        for (int sel = 0; sel < kCap; ++sel) {
+          float bestV = (P1 > P0) ? P1 : P0;
+          int bestI = (P1 > P0) ? (lane + 32) : lane;
+#pragma unroll
+          for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bestV, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bestI, o);
+            if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+          }
+          if (bestV < 0.f) break;
+          mSel |= (1ull << bestI);
+          if (lane == bestI) P0 = -1.f;
+          if (lane + 32 == bestI) P1 = -1.f;
+          acc += bestV;
+          if (sel >= 1 && acc >= cut) break;
+        }
+      }
+      for (int qt = qa; qt < qb; ++qt) {
+        uint64_t m = mSel;
+        if (m != fullM) {
+          if (spDiag & 1u) {
+            m |= (1ull << qt);
+            if (spDiag & 4u) {
+              if (qt > 0) m |= (1ull << (qt - 1));
+              if (qt + 1 < tiles) m |= (1ull << (qt + 1));
+            }
+          }
+          m = (m | chainFloor) & fullM;
+          if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+        }
+        if (lane == 0) { itemMask[maskBase + (size_t)qt] = m; }
+      }
+    }
+  } else
   for (int qt = wSub; qt < tiles; qt += 2) {
     uint64_t m = 0ull;
     if (denseGroup || kWant >= tiles) {
@@ -830,7 +899,10 @@ void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int h
   if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 > MAX_RG4_16) return;
   if (biasT) biasMaxTile16K<true><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   else       biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
-  seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topK, 2u, chainFloor, qMean, kMean, bMax, spBuf);
+  static const int jsel = getenv("GENIE_JSEL") ? atoi(getenv("GENIE_JSEL")) : 0;
+  static const int jk = getenv("GENIE_JK") ? atoi(getenv("GENIE_JK")) : 0;
+  const int topKArg = (jsel > 0 && jsel < 100) ? ((topK & 255) | (jsel << 8) | ((jk & 255) << 16)) : topK;
+  seerRg4MeanMaskK<<<rg4, 256, 0, stream>>>(n, tiles, topKArg, 2u, chainFloor, qMean, kMean, bMax, spBuf);
 }
 #if LF_FL_SEER_JOINT
 // Fresh-every-call joint per-item softmax-mass selector (heads=4, up to 64 tiles, 8-bit & 16-bit).
