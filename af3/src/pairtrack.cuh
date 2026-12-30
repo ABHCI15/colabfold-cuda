@@ -5452,7 +5452,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT = fl90::GateOut{};
 #if LF_FL_SP_PASSES != 0
         bool sparseBlock = fl90::pairformerSparseEligible(pre.c_str());
-#if (LF_FL8_SEER_WIDE & 4) && defined(LF_AF3_MAIN_TU)
+#if LF_FL_SP_SEER != 0 && (LF_FL8_SEER_WIDE & 4) && defined(LF_AF3_MAIN_TU)
         // Only the packed wide selector may skip MSA pair tiles. Keep the
         // bias-only fallback and all 128-channel paths on their old policy.
         if (const auto& wide = seer::metaWide(); wide.n && heads == wide.msaHeads) {

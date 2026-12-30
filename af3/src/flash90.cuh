@@ -3166,7 +3166,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #if LF_FL_SP_PASSES != 0
         const bool sparse = SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack &&
                             p.outSc >= 16.f && r == (size_t)n && qt1 >= 4;
-#if LF_FL8_SEER_WIDE
+#if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
         // Avoid allocating #886's separate scratch before replacing it with
         // the wide masks. An unselected stack in a wide job stays dense.
         if (auto& wide = seer::metaWide(); wide.n) {

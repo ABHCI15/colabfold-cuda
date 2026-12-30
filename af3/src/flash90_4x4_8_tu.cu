@@ -3074,7 +3074,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
 #if !LF_FL8_3W
   if (bal.kvFirst == 3) { fprintf(stderr, "flash90_4x4: bal.kvFirst==3 requires LF_FL8_3W=1\n"); exit(1); }
 #endif
-#if LF_FL8_SEER_WIDE
+#if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
   // (the gated kernel's sparse form has no split tail: with a tile choice made, the whole items win)
   const bool spWide = p.gate8 != nullptr && p.spBuf != nullptr && p.spPrebuilt && useV8tPack;
 #else
