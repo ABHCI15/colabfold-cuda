@@ -126,6 +126,7 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #define LF_FL16_SEER_NOPAIR 1
 #endif
 #include "seer_d64.h"
+#include "bilinear_qk32.h"
 #ifndef LF_FL64_SEER_JOINT
 #define LF_FL64_SEER_JOINT 0
 #endif
@@ -264,6 +265,9 @@ struct Params {
 #if LF_FL_SP_QK
   const uint8_t* spQ = nullptr;  // full 8-bit pass, [head][row][position][32] or [row][position][128]
   const uint8_t* spK = nullptr;  // packed [rg4][tile][head][16384]
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  bool qk32 = false;             // (Chai-1 D_qk=32, D_v=64 fast half-K QK kernels)
 #endif
 };
 

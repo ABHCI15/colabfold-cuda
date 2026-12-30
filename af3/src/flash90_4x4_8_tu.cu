@@ -1903,7 +1903,11 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 // D=64 64-tile SeerAttention selector (Chai-1: H=4, D=64, W=256, 16-bit and 8-bit):
 // computes per-(rg4, head) 64-dim tile means directly from qkvg in 16.25 KiB SMEM (0 qMean/kMean HBM),
 // then selects top-K + row-diagonal + !hasFullTile(c) chain floor with dense NaN/Inf fallback.
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, int JSTRIDE, bool QK32 = false>
+#else
 template <bool F8, int JSTRIDE>
+#endif
 __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     const half* __restrict__ qkvg,
     int n, int rows, int chunkRow0, int tiles, int topK, uint32_t spDiag,
@@ -1911,11 +1915,14 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     const float* __restrict__ bMax,
     uint32_t* __restrict__ spBuf) {
 #if LF_FL90
+#if LF_BILINEAR_QK_D32 == 0
+  constexpr bool QK32 = false;
+#endif
   const int g = blockIdx.x, h = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = g * 4, rEnd = min(rows, r0 + 4);
   constexpr size_t W = 256u; // 4 heads * D=64
-  constexpr size_t jStrideH = 4u * W, jStrideB = 8u * W;
+  constexpr size_t jStrideH = QK32 ? (3u * W) : (4u * W), jStrideB = 8u * W;
   const size_t rowStrideH = (size_t)n * jStrideH;
   const size_t rowStrideB = (size_t)n * jStrideB;
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
@@ -1933,26 +1940,29 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     if (!F8 && (reinterpret_cast<uintptr_t>(qkvg) & 3u) == 0u) {
       const int d = 2 * lane;
       uint32_t bad = 0u;
-      for (int r = r0; r < rEnd; ++r) {
-        const size_t off = (size_t)r * rowStrideH + (size_t)h * 64u + d;
+      if (!QK32 || lane < 16) {
+        constexpr size_t hStr = QK32 ? 32u : 64u, kGap = QK32 ? 128u : W;
+        for (int r = r0; r < rEnd; ++r) {
+          const size_t off = (size_t)r * rowStrideH + (size_t)h * hStr + d;
 #pragma unroll 4
-        for (int j = jStart; j < jEnd; ++j) {
-          const half* p = qkvg + off + (size_t)j * jStrideH;
-          const uint32_t q = *reinterpret_cast<const uint32_t*>(p);
-          const uint32_t k = *reinterpret_cast<const uint32_t*>(p + W);
-          // Even tokens skipped by the mean must force dense on NaN/Inf.
-          bad |= fl90::expCarry2_4(q) | fl90::expCarry2_4(k);
-          if ((j - jStart) % JSTRIDE != 0) continue;
-          const float2 qf = __half22float2(asH2(q)), kf = __half22float2(asH2(k));
-          sq0 += qf.x; sq1 += qf.y; sk0 += kf.x; sk1 += kf.y; ++cnt;
+          for (int j = jStart; j < jEnd; ++j) {
+            const half* p = qkvg + off + (size_t)j * jStrideH;
+            const uint32_t q = *reinterpret_cast<const uint32_t*>(p);
+            const uint32_t k = *reinterpret_cast<const uint32_t*>(p + kGap);
+            // Even tokens skipped by the mean must force dense on NaN/Inf.
+            bad |= fl90::expCarry2_4(q) | fl90::expCarry2_4(k);
+            if ((j - jStart) % JSTRIDE != 0) continue;
+            const float2 qf = __half22float2(asH2(q)), kf = __half22float2(asH2(k));
+            sq0 += qf.x; sq1 += qf.y; sk0 += kf.x; sk1 += kf.y; ++cnt;
+          }
         }
+        badInput |= (bad & 0x80008000u) != 0u;
+        const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+        sQ[t][d]     = __float2half_rn(sq0 * (inv * qScale));
+        sQ[t][d + 1] = __float2half_rn(sq1 * (inv * qScale));
+        sK[t][d]     = __float2half_rn(sk0 * inv);
+        sK[t][d + 1] = __float2half_rn(sk1 * inv);
       }
-      badInput |= (bad & 0x80008000u) != 0u;
-      const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
-      sQ[t][d]     = __float2half_rn(sq0 * (inv * qScale));
-      sQ[t][d + 1] = __float2half_rn(sq1 * (inv * qScale));
-      sK[t][d]     = __float2half_rn(sk0 * inv);
-      sK[t][d + 1] = __float2half_rn(sk1 * inv);
       continue;
     }
 #endif
@@ -1968,6 +1978,12 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
           q1v = e4m3ToF(qkvgB[bOff + 32u]);
           k0v = e4m3ToF(qkvgB[bOff + 2u * W]);
           k1v = e4m3ToF(qkvgB[bOff + 2u * W + 32u]);
+        } else if constexpr (QK32) {
+          const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)lane;
+          q0v = __half2float(qkvg[hOff]);
+          q1v = 0.f;
+          k0v = __half2float(qkvg[hOff + 128u]);
+          k1v = 0.f;
         } else {
           const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * 64u + (size_t)lane;
           q0v = __half2float(qkvg[hOff]);
@@ -1996,8 +2012,9 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
     const half* qP = &sQ[qt][0];
     const half* kP = &sK[kt][0];
     float dot = 0.f;
+    constexpr int ND = QK32 ? 32 : 64;
 #pragma unroll
-    for (int d = 0; d < 64; ++d) {
+    for (int d = 0; d < ND; ++d) {
       dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
     }
     const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
@@ -2082,7 +2099,11 @@ __global__ void __launch_bounds__(256, 3) seerD64MeanMaskK(
 #if LF_FL64_SEER_JOINT != 0
 // Fresh-every-call joint per-(2-row, 2-query-tile) softmax-mass selector for D=64 stream64x2x2K (Chai-1, H=4, D=64).
 // Stores per-rg2 item masks in the existing [maxRg4][4][64] spBuf64 slot layout as sub*32 + qi (buf[0]==5u).
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, int JSTRIDE, int MAX_T, bool QK32 = false>
+#else
 template <bool F8, int JSTRIDE, int MAX_T>
+#endif
 __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
     const half* __restrict__ qkvg,
     int n, int rows, int chunkRow0, int tiles, uint32_t spDiag,
@@ -2091,11 +2112,14 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
     const float* __restrict__ bMax,
     uint32_t* __restrict__ spBuf) {
 #if LF_FL90
+#if LF_BILINEAR_QK_D32 == 0
+  constexpr bool QK32 = false;
+#endif
   const int sg = (int)blockIdx.x, h = (int)blockIdx.y;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int r0 = sg * 2, rEnd = min(rows, r0 + 2);
   constexpr size_t W = 256u; // 4 heads * D=64
-  constexpr size_t jStrideH = 4u * W, jStrideB = 8u * W;
+  constexpr size_t jStrideH = QK32 ? (3u * W) : (4u * W), jStrideB = 8u * W;
   const size_t rowStrideH = (size_t)n * jStrideH;
   const size_t rowStrideB = (size_t)n * jStrideB;
   const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
@@ -2141,15 +2165,16 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
               sq0 += qf.x; sq1 += qf.y; sk0 += kf.x; sk1 += kf.y; ++cnt;
             }
           }
-        } else {
+        } else if (!QK32 || lane < 16) {
+          constexpr size_t hStr = QK32 ? 32u : 64u, kGap = QK32 ? 128u : W;
           half2 qp[NS], kp[NS];
 #pragma unroll
           for (int i = 0; i < NS; ++i) {
             const int j = j0 + i * JSTRIDE;
             if (j < jEnd) {
-              const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * 64u + (size_t)(2 * lane);
+              const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * hStr + (size_t)(2 * lane);
               qp[i] = *reinterpret_cast<const half2*>(qkvg + hOff);
-              kp[i] = *reinterpret_cast<const half2*>(qkvg + hOff + W);
+              kp[i] = *reinterpret_cast<const half2*>(qkvg + hOff + kGap);
             }
           }
 #pragma unroll
@@ -2179,6 +2204,14 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
           asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(kh2) : "h"(kp));
           qf = __half22float2(*reinterpret_cast<const half2*>(&qh2));
           kf = __half22float2(*reinterpret_cast<const half2*>(&kh2));
+        } else if constexpr (QK32) {
+          if (lane < 16) {
+            const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)(2 * lane);
+            qf = __half22float2(*reinterpret_cast<const half2*>(qkvg + hOff));
+            kf = __half22float2(*reinterpret_cast<const half2*>(qkvg + hOff + 128u));
+          } else {
+            qf = make_float2(0.f, 0.f); kf = make_float2(0.f, 0.f);
+          }
         } else {
           const size_t hOff = rOffH + (size_t)j * jStrideH + (size_t)h * 64u + (size_t)(2 * lane);
           qf = __half22float2(*reinterpret_cast<const half2*>(qkvg + hOff));
@@ -2208,8 +2241,9 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
       const half2* qP = reinterpret_cast<const half2*>(&sQ[qt][0]);
       const half2* kP = reinterpret_cast<const half2*>(&sK[kt][0]);
       float dot = 0.f;
+      constexpr int ND2 = QK32 ? 16 : 32;
 #pragma unroll
-      for (int d = 0; d < 32; ++d) {
+      for (int d = 0; d < ND2; ++d) {
         const float2 qf = __half22float2(qP[d]);
         const float2 kf = __half22float2(kP[d]);
         dot = fmaf(qf.x, kf.x, dot);
@@ -2344,7 +2378,11 @@ __global__ void __launch_bounds__(256, MAX_T <= 32 ? 4 : 3) seerD64JointMaskK(
 #endif
 void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                              int stride, int heads, int topK, uint64_t chainFloor,
-                             bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
+                             bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream
+#if LF_BILINEAR_QK_D32 != 0
+                             , bool qk32
+#endif
+                             ) {
   const int tiles = (n + 63) / 64;
   const int rg4 = (rows + 3) / 4;
   if (heads != 4 || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
@@ -2357,6 +2395,21 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
   const float massFloor = 0.01f * (float)LF_FL64_SEER_JOINT_F;
   const float thr = 0.01f * (float)LF_FL64_SEER_JOINT_T;
   const bool pinLast = ((n & 63) != 0);
+#if LF_BILINEAR_QK_D32 != 0
+  if (!f8 && qk32) {
+    if (tiles <= 32) {
+      seerD64JointMaskK<false, jStride, 32, true><<<dim3((unsigned)rg2, 4u), 256, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL64_SEER_JOINT_MIN_K, LF_FL64_SEER_JOINT_MAX_K, pinLast, bMax, spBuf);
+    } else {
+      seerD64JointMaskK<false, jStride, 64, true><<<dim3((unsigned)rg2, 4u), 256, 0, stream>>>(
+          qkvg, n, rows, chunkRow0, tiles, 2u, chainFloor, qScale,
+          massFloor, thr, LF_FL64_SEER_JOINT_MIN_K, LF_FL64_SEER_JOINT_MAX_K, pinLast, bMax, spBuf);
+    }
+    (void)topK;
+    return;
+  }
+#endif
   auto launchJ = [&](auto f8Tag, auto maxTTag) {
     seerD64JointMaskK<decltype(f8Tag)::value, jStride, decltype(maxTTag)::value><<<dim3((unsigned)rg2, 4u), 256, 0, stream>>>(
         qkvg, n, rows, chunkRow0, tiles, 2u, chainFloor, qScale,
@@ -2371,6 +2424,13 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
   }
   (void)topK;
   return;
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  if (!f8 && qk32) {
+    seerD64MeanMaskK<false, jStride, true><<<dim3(rg4, 4), 256, 0, stream>>>(
+        qkvg, n, rows, chunkRow0, tiles, topK, 2u, chainFloor, qScale, bMax, spBuf);
+    return;
+  }
 #endif
   if (f8) {
     seerD64MeanMaskK<true, jStride><<<dim3(rg4, 4), 256, 0, stream>>>(

@@ -525,7 +525,19 @@ static int foldMain(int argc, char** argv) {
   // the float segment was skipped. Rebuild the same half mirror in that case.
   std::function<bool(const std::string&)> skipWarmHalf;
   if (haveWeights) {
-    M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast); scanZeroWeights(0);
+    M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast);
+#if LF_BILINEAR_QK_D32 != 0
+    // Explicit policy: skip resident --serve (shared weights across jobs/precisions), non-Chai-1 families,
+    // non-Hopper / <114-SM GPUs, --f32, and --approx < 2 before reading or mutating any weights.
+    // On single-run CLI Chai-1 --approx=2, rewritten factors are zero-padded in dims 32..63 so short inputs
+    // (<192 / fallback D=64 kernels) still evaluate the exact rank-32 Q*K^T cleanly without layout mismatch.
+    if (serveDir.empty() && fast && hopperKernels() && tri90::smCount() >= 114 &&
+        lfmath::allowApprox() && approxAllowed(2) &&
+        M.flag("trunk.dialect.chaiAtomStack") &&
+        (family.empty() || lf::weights::dialectNamed(family).t->name == std::string("chai1")))
+      live::factorBilinearQkD32(0, !fast);
+#endif
+    scanZeroWeights(0);
     // Drop the f32 device copies of weights read only through their f16 mirror under --fast.
     // Keep f32 when --f32 is active, when Boltz-2's affinity second pass runs in f32, or when a
     // server holds Boltz-2 affinity weights (a future job may ask for --affinity without --fast-affinity).
