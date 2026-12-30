@@ -28,7 +28,10 @@ namespace fl90 {
 #ifndef LF_FL_SEER_JOINT
 #define LF_FL_SEER_JOINT 0
 #endif
-#if LF_FL_SEER_JOINT
+#ifndef LF_FL_SEER_WIDE_JOINT
+#define LF_FL_SEER_WIDE_JOINT 0
+#endif
+#if LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT
 // Joint per-item 64-bit tile masks (TAG=5), sharing the 64-word stride of spBuf64.
 // Quads 0..15 start at 4*i; triples 16..25 start at tiles-3-off (covering normal,
 // PAIR8=2, and SplitTail); PAIR8 shared 8-row pair lives at slot 26 (already combined

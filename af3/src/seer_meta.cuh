@@ -107,9 +107,33 @@
 #ifndef LF_FL16_SEER_JOINT_MAX_K
 #define LF_FL16_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
 #endif
+#ifndef LF_FL_SEER_WIDE_JOINT
+#define LF_FL_SEER_WIDE_JOINT 0      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_F
+#define LF_FL8_SEER_WIDE_JOINT_F 70  // wide 8-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_T
+#define LF_FL8_SEER_WIDE_JOINT_T 75  // wide 8-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL8_SEER_WIDE_JOINT_MAX_K
+#define LF_FL8_SEER_WIDE_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_F
+#define LF_FL16_SEER_WIDE_JOINT_F 70 // wide 16-bit cumulative softmax mass floor (pct)
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_T
+#define LF_FL16_SEER_WIDE_JOINT_T 60 // wide 16-bit marginal tile threshold past floor (mass * tiles >= T/100)
+#endif
+#ifndef LF_FL16_SEER_WIDE_JOINT_MAX_K
+#define LF_FL16_SEER_WIDE_JOINT_MAX_K 64
+#endif
+#ifndef LF_FL_SEER_WIDE_JOINT_MIN_K
+#define LF_FL_SEER_WIDE_JOINT_MIN_K 3
+#endif
 #define LF_FL_SEER_MEAN64 (LF_FL16_SP_SEER != 0 || LF_FL8_SP_SEER_4K != 0 || LF_FL16_SEER_WIDE != 0 || LF_FL64_SEER != 0 || LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12)
-#if LF_FL_SEER_JOINT && !LF_FL_SEER_MEAN64
-#error "LF_FL_SEER_JOINT requires LF_FL_SEER_MEAN64"
+#if (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT) && !LF_FL_SEER_MEAN64
+#error "LF_FL_SEER_JOINT / LF_FL_SEER_WIDE_JOINT require LF_FL_SEER_MEAN64"
 #endif
 
 #if LF_FL_SP_SEER != 0

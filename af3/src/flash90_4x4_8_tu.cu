@@ -636,7 +636,300 @@ __global__ void __launch_bounds__(256, 3) seerRg4MeanMaskK(
   (void)n; (void)tiles; (void)topK; (void)spDiag; (void)chainFloor; (void)seerQ; (void)seerK; (void)bMax; (void)spBuf;
 #endif
 }
+#if LF_FL_SEER_WIDE_JOINT
+// Shared Phase B + Phase C helpers for wide 8-bit and wide 16-bit joint per-item selectors.
+// Exact same log2 softmax -> JointGroups (TAG=5) T%4-compacted F/T/MAX_K selection as seerRg4JointMaskK.
+__device__ __forceinline__ float jointWarpMax(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) { v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); }
+  return v;
+}
+__device__ __forceinline__ float jointWarpSum(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(~0u, v, o); }
+  return v;
+}
+__device__ __forceinline__ void jointPhaseB(
+    int h, int hf, int tiles, int warp, int lane,
+    const half (*sQ)[32], const half (*sK)[34], const float* __restrict__ bMax,
+    float (*sW)[MAX_TILES16][64], uint32_t* sBad) {
+  auto scoreTile = [&](int qt, int kt) __attribute__((always_inline)) -> float {
+    if (kt >= tiles) { return -1e30f; }
+    const half* qP = &sQ[qt][0];
+    const half* kP = &sK[kt][0];
+    float dot = 0.f;
+#pragma unroll
+    for (int d = 0; d < 32; ++d) {
+      dot = fmaf(__half2float(qP[d]), __half2float(kP[d]), dot);
+    }
+    const float bm = bMax[(h * MAX_TILES16 + qt) * MAX_TILES16 + kt];
+    return (isfinite(dot) && isfinite(bm)) ? (dot + bm) : 1e30f;
+  };
+  for (int qt = warp; qt < tiles; qt += 8) {
+    const float s0 = scoreTile(qt, lane);
+    const float s1 = scoreTile(qt, lane + 32);
+    const bool badLane = (lane < tiles && (s0 >= 1e29f || isnan(s0))) ||
+                         (lane + 32 < tiles && (s1 >= 1e29f || isnan(s1)));
+    const bool badAny = (__any_sync(~0u, badLane) != 0);
+    const float mx = jointWarpMax(fmaxf(s0, s1));
+    const float e0 = (lane < tiles && s0 > -1e20f && mx > -1e20f) ? exp2f(s0 - mx) : 0.f;
+    const float e1 = (lane + 32 < tiles && s1 > -1e20f && mx > -1e20f) ? exp2f(s1 - mx) : 0.f;
+    const float z = jointWarpSum(e0 + e1);
+    if (badAny || !(z > 0.f) || !isfinite(z)) {
+      if (lane == 0) { atomicOr(&sBad[hf], 1u); }
+      sW[hf][qt][lane] = 0.f;
+      sW[hf][qt][lane + 32] = 0.f;
+    } else {
+      const float invZ = 1.f / z;
+      sW[hf][qt][lane] = e0 * invZ;
+      sW[hf][qt][lane + 32] = e1 * invZ;
+    }
+  }
+}
+
+__device__ __forceinline__ void jointPhaseC(
+    int g8, int h, int rows, int chunkRow0, int rg4, int nLiveHf,
+    int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
+    float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
+    int tid, int warp, int lane, bool writeChunkHeader,
+    const float (*sW)[MAX_TILES16][64], const uint32_t* sBad,
+    uint32_t* __restrict__ spBuf) {
+  using Groups = fl90::JointGroups;
+  const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
+  const int kMin = min(max(minKeep, 3), tiles);
+  const int kMax = min(max(maxKeep, kMin), tiles);
+  const uint64_t pinTailBit = pinLast ? (1ull << (tiles - 1)) : 0ull;
+  uint64_t* const itemMask = reinterpret_cast<uint64_t*>(spBuf + 16);
+
+  auto pickMask = [&](float p0, float p1, uint64_t fMask, bool forceDense) __attribute__((always_inline)) -> uint64_t {
+    if (forceDense) { return fullM; }
+    const float pSum = jointWarpSum(p0 + p1);
+    if (pSum > 0.f && isfinite(pSum)) {
+      const float invS = 1.f / pSum;
+      p0 *= invS; p1 *= invS;
+    } else {
+      const float uni = 1.f / (float)tiles;
+      p0 = (lane < tiles) ? uni : 0.f;
+      p1 = (lane + 32 < tiles) ? uni : 0.f;
+    }
+    uint64_t m = fMask & fullM;
+    float kept = jointWarpSum(
+        ((lane < tiles && (((m >> lane) & 1ull) != 0ull)) ? p0 : 0.f) +
+        ((lane + 32 < tiles && (((m >> (lane + 32)) & 1ull) != 0ull)) ? p1 : 0.f));
+    while ((kept < massFloor || __popcll(m) < kMin || thr > 0.f) && __popcll(m) < kMax && m != fullM) {
+      const float c0 = (lane < tiles && (((m >> lane) & 1ull) == 0ull)) ? p0 : -1.f;
+      const float c1 = (lane + 32 < tiles && (((m >> (lane + 32)) & 1ull) == 0ull)) ? p1 : -1.f;
+      float bestV = (c1 > c0) ? c1 : c0;
+      int bestI = (c1 > c0) ? (lane + 32) : lane;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(~0u, bestV, o);
+        const int oi = __shfl_xor_sync(~0u, bestI, o);
+        if (ov > bestV || (ov == bestV && oi < bestI)) { bestV = ov; bestI = oi; }
+      }
+      if (bestV < 0.f) { break; }
+      if (thr > 0.f && kept >= massFloor && __popcll(m) >= kMin && bestV * (float)tiles < thr) { break; }
+      m |= (1ull << bestI);
+      if (bestV > 0.f) { kept += bestV; }
+    }
+    if (__popcll(m) < 3) { m = (m | 7ull) & fullM; }
+    return m & fullM;
+  };
+
+  auto pinRowSpan = [&](uint64_t& fMask, int rStart, int rFinish) __attribute__((always_inline)) {
+    if (!(spDiag & 2u) || rFinish <= rStart) { return; }
+    const int first = (chunkRow0 + rStart) >> 6;
+    const int last  = (chunkRow0 + rFinish - 1) >> 6;
+    if (first < tiles) { fMask |= (1ull << first); }
+    if (last < tiles)  { fMask |= (1ull << last); }
+    if (spDiag & 8u) {
+      if (first > 0) { fMask |= (1ull << (first - 1)); }
+      if (last + 1 < tiles) { fMask |= (1ull << (last + 1)); }
+    }
+  };
+
+  const int rem4 = tiles & 3;
+  const bool needPair = ((rem4 == 2 && tiles >= 10) || (rem4 == 1 && tiles >= 9)) &&
+                        (rg4 >= 2) && ((rg4 & 1) == 0);
+  // In run8_4x4 the prebuilt gated mask disables SplitTail. With a
+  // two-tile remainder and paired rows, PAIR8 consumes the whole tail.
+  // Gated 16-bit can still use SplitTail or disable pairing.
+  const bool skipTrips = !writeChunkHeader && (rem4 == 0 || (rem4 == 2 && needPair));
+  const int nTrips = skipTrips ? 0
+                   : (rem4 == 0) ? (tiles >= 16 ? 4 : 0)
+                   : (rem4 == 1) ? 4
+                   : (rem4 == 2) ? 2 : 1;
+  auto tripOffsetAt = [rem4](int ti) __attribute__((always_inline)) -> int {
+    if (rem4 == 0) { return ti * 3; }
+    if (rem4 == 1) { return ti == 0 ? 0 : (ti == 1 ? 2 : (ti == 2 ? 3 : 6)); }
+    if (rem4 == 2) { return ti * 3; }
+    return 0;
+  };
+  const int nQuads = tiles >> 2;
+  const int nPerHf = nQuads + nTrips;
+  const int totalTasks = nLiveHf * nPerHf + (needPair ? 1 : 0);
+
+  for (int task = warp; task < totalTasks; task += 8) {
+    if (needPair && task == nLiveHf * nPerHf) {
+      const bool dense = (sBad[0] != 0u) || (nLiveHf == 2 && sBad[1] != 0u) || (massFloor >= 1.f);
+      const int q0 = tiles - 2;
+      float p0 = 0.f, p1 = 0.f;
+      if (!dense) {
+        for (int hf = 0; hf < nLiveHf; ++hf) {
+          p0 += sW[hf][q0][lane] + sW[hf][q0 + 1][lane];
+          p1 += sW[hf][q0][lane + 32] + sW[hf][q0 + 1][lane + 32];
+        }
+      }
+      uint64_t fMask = chainFloor | pinTailBit;
+      pinRowSpan(fMask, 8 * g8, min(rows, 8 * g8 + (nLiveHf == 2 ? 8 : 4)));
+      const uint64_t m = pickMask(p0, p1, fMask, dense);
+      if (lane == 0) {
+        itemMask[(((size_t)(2 * g8) * (size_t)heads + (size_t)h) << 6) + (size_t)Groups::PAIR] = m;
+        if (nLiveHf == 2) {
+          itemMask[(((size_t)(2 * g8 + 1) * (size_t)heads + (size_t)h) << 6) + (size_t)Groups::PAIR] = m;
+        }
+      }
+    } else {
+      const int hf = task / nPerHf;
+      const int loc = task - hf * nPerHf;
+      const int rg = 2 * g8 + hf;
+      const bool dense = (sBad[hf] != 0u) || (massFloor >= 1.f);
+      int slotIdx, q0, width;
+      if (loc < nQuads) {
+        slotIdx = loc;
+        q0 = loc * 4;
+        width = 4;
+      } else {
+        const int off = tripOffsetAt(loc - nQuads);
+        q0 = tiles - 3 - off;
+        if (q0 < 0) { continue; }
+        slotIdx = Groups::TRIP + off;
+        width = 3;
+      }
+      float p0 = 0.f, p1 = 0.f;
+      if (!dense) {
+        for (int qi = 0; qi < width; ++qi) {
+          p0 += sW[hf][q0 + qi][lane];
+          p1 += sW[hf][q0 + qi][lane + 32];
+        }
+      }
+      uint64_t fMask = chainFloor | pinTailBit;
+      pinRowSpan(fMask, rg * 4, min(rows, rg * 4 + 4));
+      const uint64_t m = pickMask(p0, p1, fMask, dense);
+      if (lane == 0) {
+        itemMask[(((size_t)rg * (size_t)heads + (size_t)h) << 6) + (size_t)slotIdx] = m;
+      }
+    }
+  }
+
+  if (g8 == 0 && h == 0 && tid == 0) {
+    spBuf[0] = Groups::TAG;
+    spBuf[1] = spDiag;
+    spBuf[2] = (uint32_t)tiles;
+    spBuf[3] = (uint32_t)heads;
+    spBuf[4] = writeChunkHeader ? (uint32_t)chunkRow0 : 0u;
+    spBuf[5] = writeChunkHeader ? (uint32_t)rows : 0u;
+#pragma unroll
+    for (int z = 6; z < 16; ++z) { spBuf[z] = 0u; }
+  }
+}
+#endif
+
 #if LF_FL8_SEER_WIDE
+#if LF_FL_SEER_WIDE_JOINT
+// Wide 8-bit joint per-item selector (Mol-1 H=10/14, Protenix-2 H=8, OpenDDE H=6).
+// Grid = (ceil(rg4/2), heads), 256 threads, 41 KiB static SMEM (3 CTAs/SM vs 130 KiB dynamic).
+__global__ void __launch_bounds__(256, 3) seerWideJointMaskK(
+    const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kv, const float* __restrict__ bMax,
+    int n, int tiles, int heads, uint32_t spDiag, uint64_t chainFloor,
+    float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g8 = (int)blockIdx.x;
+  const int h = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int rg4 = (n + 3) >> 2;
+  const int nLiveHf = (2 * g8 + 1 < rg4) ? 2 : 1;
+  const int W = heads * 32;
+  const int sub = lane >> 2;        // 0..7 (8 tokens in parallel)
+  const int c8 = (lane & 3) * 8;    // 0, 8, 16, 24 (8-byte coalesced uint2)
+
+  __shared__ half sQ[MAX_TILES16][32];
+  __shared__ half sK[MAX_TILES16][34];
+  __shared__ float sW[2][MAX_TILES16][64];
+  __shared__ uint32_t sBad[2];
+
+  if (tid < 2) { sBad[tid] = 0u; }
+  __syncthreads();
+
+  for (int hf = 0; hf < nLiveHf; ++hf) {
+    const int rg = 2 * g8 + hf;
+    const int r0 = rg * 4;
+    bool badInput = false;
+    constexpr int step = LF_FL8_SEER_WIDE_ALL ? 1 : 2;
+#pragma unroll 1
+    for (int t = warp; t < tiles; t += 8) {
+      const int len = min(64, n - t * 64);
+      float aq[8]{}, ak[8]{};
+      int cnt = 0;
+#pragma unroll 1
+      for (int rr = 0; rr < 4; ++rr) {
+        const int r = r0 + rr;
+        if (r >= n) { break; }
+        const uint8_t* qr = q8 + ((size_t)r * (size_t)n + (size_t)(t * 64)) * (size_t)(2 * W) + (size_t)h * 32u + (size_t)c8;
+        const uint8_t* kr = kv + (((size_t)rg * (size_t)tiles + (size_t)t) * (size_t)heads + (size_t)h) * 16384u + (size_t)rr * 2048u;
+#pragma unroll 1
+        for (int tok = (LF_FL8_SEER_WIDE_ALL ? 0 : (rr & 1)) + sub * step; tok < len; tok += 8 * step, ++cnt) {
+          const uint2 qv = __ldg(reinterpret_cast<const uint2*>(qr + (size_t)tok * (size_t)(2 * W)));
+          const uint2 kw = __ldg(reinterpret_cast<const uint2*>(kr + (size_t)tok * 32u + (size_t)(c8 ^ ((tok & 4) << 2))));
+          float f0, f1, f2, f3;
+          unpackE4m3x4ToF(qv.x, f0, f1, f2, f3);
+          aq[0] += f0; aq[1] += f1; aq[2] += f2; aq[3] += f3;
+          unpackE4m3x4ToF(qv.y, f0, f1, f2, f3);
+          aq[4] += f0; aq[5] += f1; aq[6] += f2; aq[7] += f3;
+          unpackE4m3x4ToF(kw.x, f0, f1, f2, f3);
+          ak[0] += f0; ak[1] += f1; ak[2] += f2; ak[3] += f3;
+          unpackE4m3x4ToF(kw.y, f0, f1, f2, f3);
+          ak[4] += f0; ak[5] += f1; ak[6] += f2; ak[7] += f3;
+        }
+      }
+#pragma unroll
+      for (int o = 4; o <= 16; o <<= 1) {
+        cnt += __shfl_xor_sync(~0u, cnt, o);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          aq[e] += __shfl_xor_sync(~0u, aq[e], o);
+          ak[e] += __shfl_xor_sync(~0u, ak[e], o);
+        }
+      }
+      if (sub == 0) {
+        const float inv = 1.f / (float)max(cnt, 1);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          if (!isfinite(aq[e]) || !isfinite(ak[e])) { badInput = true; }
+          sQ[t][c8 + e] = __float2half_rn(aq[e] * inv);
+          sK[t][c8 + e] = __float2half_rn(ak[e] * inv);
+        }
+      }
+    }
+    const bool badA = (__syncthreads_or(badInput) != 0);
+    if (badA) {
+      if (tid == 0) { sBad[hf] = 1u; }
+    } else {
+      jointPhaseB(h, hf, tiles, warp, lane, sQ, sK, bMax, sW, sBad);
+    }
+    __syncthreads();
+  }
+
+  jointPhaseC(g8, h, n, 0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+              massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, false,
+              sW, sBad, spBuf);
+#else
+  (void)q8; (void)kv; (void)bMax; (void)n; (void)tiles; (void)heads; (void)spDiag; (void)chainFloor;
+  (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep; (void)pinLast; (void)spBuf;
+#endif
+}
+#endif
 #ifndef LF_FL8_SEER_WIDE_8B
 #define LF_FL8_SEER_WIDE_8B 0
 #endif
@@ -783,6 +1076,19 @@ __global__ void __launch_bounds__(32 * WIDE_WARPS, 1) seerWideMaskK(
 void launchWideSelectorTU(const uint8_t* q8, const uint8_t* kv, const half* bias, int n, int stride, int heads, int topK,
                           uint64_t chainFloor, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
   const int tiles = (n + 63) / 64;
+#if LF_FL_SEER_WIDE_JOINT
+  const int rg4 = (n + 3) / 4;
+  if (heads < 1 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+  biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
+  const int g8Cnt = (rg4 + 1) / 2;
+  const int last = ((n - 1) & 63) + 1;
+  seerWideJointMaskK<<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+      q8, kv, bMax, n, tiles, heads, 2u, chainFloor,
+      0.01f * (float)LF_FL8_SEER_WIDE_JOINT_F, 0.01f * (float)LF_FL8_SEER_WIDE_JOINT_T,
+      LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL8_SEER_WIDE_JOINT_MAX_K, last <= 48, spBuf);
+  (void)topK;
+  return;
+#endif
   static LF_TLS bool attr = false;
   if (!attr) {
     const cudaError_t e = cudaFuncSetAttribute(seerWideMaskK, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)((size_t)MAX_TILES16 * (MAX_H * 64 + 2) * sizeof(half)));
@@ -1314,6 +1620,111 @@ __global__ void __launch_bounds__(256, 4) seerGated16MeanMaskK(
   (void)spDiag; (void)chainFloor; (void)qScale; (void)bMax; (void)spBuf;
 #endif
 }
+#if LF_FL_SEER_WIDE_JOINT
+// Wide 16-bit joint per-item selector (Mol-1, Protenix-2, OpenDDE; supports chunked rows & QBYTES).
+template <bool QBYTES, int JSTRIDE>
+__global__ void __launch_bounds__(256, 3) seerGated16JointMaskK(
+    const half* __restrict__ qkvg,
+    int n, int rows, int chunkRow0, int tiles, int heads, uint32_t spDiag,
+    uint64_t chainFloor, float qScale,
+    float massFloor, float thr, int minKeep, int maxKeep, bool pinLast,
+    const float* __restrict__ bMax,
+    uint32_t* __restrict__ spBuf) {
+#if LF_FL90
+  const int g8 = (int)blockIdx.x;
+  const int h = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int rg4 = (rows + 3) >> 2;
+  const int nLiveHf = (2 * g8 + 1 < rg4) ? 2 : 1;
+  const size_t W = (size_t)heads * 32u;
+  const size_t jStrideH = 4u * W, rowStrideH = (size_t)n * jStrideH;
+  const uint8_t* qkvgB = reinterpret_cast<const uint8_t*>(qkvg);
+  const size_t jStrideB = 8u * W, rowStrideB = (size_t)n * jStrideB;
+
+  __shared__ half sQ[MAX_TILES16][32];
+  __shared__ half sK[MAX_TILES16][34];
+  __shared__ float sW[2][MAX_TILES16][64];
+  __shared__ uint32_t sBad[2];
+
+  if (tid < 2) { sBad[tid] = 0u; }
+  __syncthreads();
+
+  for (int hf = 0; hf < nLiveHf; ++hf) {
+    const int rg = 2 * g8 + hf;
+    const int r0 = rg * 4, rEnd = min(rows, r0 + 4);
+    bool badInput = false;
+    for (int t = warp; t < tiles; t += 8) {
+      const int jStart = t * 64, jEnd = min(n, jStart + 64);
+      float sq = 0.f, sk = 0.f;
+      int cnt = 0;
+#if !LF_FL16_SEER_SCAN
+      constexpr int NS = JSTRIDE >= 8 ? 64 / JSTRIDE : 8;   // (reads in flight: 16 spill)
+      static_assert(64 % (NS * JSTRIDE) == 0, "the sampled tokens of a tile");
+#pragma unroll 1
+      for (int r = r0; r < rEnd; ++r)
+#pragma unroll 1
+      for (int j0 = jStart; j0 < jEnd; j0 += NS * JSTRIDE) {
+        const size_t rOffH = (size_t)r * rowStrideH, rOffB = (size_t)r * rowStrideB;
+        float qv[NS], kv[NS];
+#pragma unroll
+        for (int i = 0; i < NS; ++i) {
+          const int j = j0 + i * JSTRIDE;
+          qv[i] = kv[i] = 0.f;
+          if (j < jEnd) {
+            kv[i] = __half2float(qkvg[rOffH + (size_t)j * jStrideH + W + (size_t)h * 32u + (size_t)lane]);
+            if constexpr (QBYTES) { qv[i] = e4m3ToF(qkvgB[rOffB + (size_t)j * jStrideB + (size_t)h * 32u + (size_t)lane]); }
+            else                  { qv[i] = __half2float(qkvg[rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)lane]); }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < NS; ++i) {
+          if (j0 + i * JSTRIDE < jEnd) {
+            if (!isfinite(qv[i]) || !isfinite(kv[i])) { badInput = true; }
+            sq += qv[i]; sk += kv[i]; ++cnt;
+          }
+        }
+      }
+#else
+      for (int r = r0; r < rEnd; ++r) {
+        const size_t rOffH = (size_t)r * rowStrideH;
+        const size_t rOffB = (size_t)r * rowStrideB;
+        for (int j = jStart; j < jEnd; ++j) {
+          const float kv = __half2float(qkvg[rOffH + (size_t)j * jStrideH + W + (size_t)h * 32u + (size_t)lane]);
+          float qv;
+          if constexpr (QBYTES) {
+            qv = e4m3ToF(qkvgB[rOffB + (size_t)j * jStrideB + (size_t)h * 32u + (size_t)lane]);
+          } else {
+            qv = __half2float(qkvg[rOffH + (size_t)j * jStrideH + (size_t)h * 32u + (size_t)lane]);
+          }
+          if (!isfinite(qv) || !isfinite(kv)) { badInput = true; }
+          if ((j - jStart) % JSTRIDE != 0) { continue; }
+          sq += qv; sk += kv; ++cnt;
+        }
+      }
+#endif
+      const float inv = (cnt > 0) ? (1.f / (float)cnt) : 0.f;
+      sQ[t][lane] = __float2half_rn(sq * (inv * qScale));
+      sK[t][lane] = __float2half_rn(sk * inv);
+    }
+    const bool badA = (__syncthreads_or(badInput) != 0);
+    if (badA) {
+      if (tid == 0) { sBad[hf] = 1u; }
+    } else {
+      jointPhaseB(h, hf, tiles, warp, lane, sQ, sK, bMax, sW, sBad);
+    }
+    __syncthreads();
+  }
+
+  jointPhaseC(g8, h, rows, chunkRow0, rg4, nLiveHf, tiles, heads, spDiag, chainFloor,
+              massFloor, thr, minKeep, maxKeep, pinLast, tid, warp, lane, true,
+              sW, sBad, spBuf);
+#else
+  (void)qkvg; (void)n; (void)rows; (void)chunkRow0; (void)tiles; (void)heads; (void)spDiag;
+  (void)chainFloor; (void)qScale; (void)massFloor; (void)thr; (void)minKeep; (void)maxKeep;
+  (void)pinLast; (void)bMax; (void)spBuf;
+#endif
+}
+#endif
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
@@ -1324,6 +1735,23 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
     biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   }
   constexpr int jStride = (LF_FL16_SEER_WIDE_STRIDE > 0) ? LF_FL16_SEER_WIDE_STRIDE : 1;
+#if LF_FL_SEER_WIDE_JOINT
+  const int g8Cnt = (rg4 + 1) / 2;
+  const float massFloor = 0.01f * (float)LF_FL16_SEER_WIDE_JOINT_F;
+  const float thr       = 0.01f * (float)LF_FL16_SEER_WIDE_JOINT_T;
+  const bool pinLast    = ((n & 63) != 0);
+  if (qBytes) {
+    seerGated16JointMaskK<true, jStride><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
+  } else {
+    seerGated16JointMaskK<false, jStride><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
+        qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+        massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
+  }
+  (void)topK;
+  return;
+#endif
   if (qBytes) {
     seerGated16MeanMaskK<true, jStride><<<dim3(rg4, heads), 256, 0, stream>>>(
         qkvg, n, rows, chunkRow0, tiles, heads, topK, 2u, chainFloor, qScale, bMax, spBuf);
@@ -2280,9 +2708,9 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const uint32_t* buf = p.spBuf;
     const uint32_t spDiag = buf[1];
     const int qt0 = q0 >> 6;
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0 && LF_FL_SEER_JOINT
-    if (buf && heads == 4 && tiles <= 64 && buf[0] == JointGroups::TAG &&
-        buf[2] == (uint32_t)tiles && buf[3] == 4u) {
+#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0 && (LF_FL_SEER_JOINT || LF_FL_SEER_WIDE_JOINT)
+    if (buf && heads <= 16 && tiles <= 64 && buf[0] == JointGroups::TAG &&
+        buf[2] == (uint32_t)tiles && buf[3] == (uint32_t)heads) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
       const int idx = JointGroups::index(qt1, qt0, isTrip, (PAIR8 != 0) && isPair);
