@@ -43,7 +43,8 @@ bool ready(bool sm89 = false);
 bool packWeights(const half* dW1, const half* dW2, int I,
                  uint8_t* w1Dst, uint8_t* w2Dst,
                  PackedW& out, unsigned* dOvf, cudaStream_t packStream,
-                 uint32_t* dTmp3 = nullptr, bool sm89 = false);
+                 uint32_t* dTmp3 = nullptr, bool sm89 = false,
+                 bool* outNonFinite = nullptr);
 void launch(const PackedW& pw, __nv_bfloat16* pair,
             const float* lnScale, const float* lnOffset,
             size_t rows, unsigned* dOvf, cudaStream_t stream);
