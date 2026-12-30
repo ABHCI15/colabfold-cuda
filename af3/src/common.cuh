@@ -703,14 +703,14 @@ struct Json {
       for (;;) {
         ws(s, i); std::string k = string_(s, i); ws(s, i); ++i;     // ':'
         v.obj.push_back({k, value(s, i)}); ws(s, i);
-        if (s[i] == ',') { ++i; continue; }
+        if (i < s.size() && s[i] == ',') { ++i; continue; }
         ++i; return v;                                            // '}'
       }
     }
     if (c == '[') {
       v.t = ARR; ++i; ws(s, i);
       if (s[i] == ']') { ++i; return v; }
-      for (;;) { v.arr.push_back(value(s, i)); ws(s, i); if (s[i] == ',') { ++i; continue; } ++i; return v; }
+      for (;;) { v.arr.push_back(value(s, i)); ws(s, i); if (i < s.size() && s[i] == ',') { ++i; continue; } ++i; return v; }
     }
     if (c == '"') { v.t = STR; v.str = string_(s, i); return v; }
     if (!strncmp(s.c_str() + i, "true", 4)) { v.t = BOOL; v.num = 1; i += 4; return v; }
