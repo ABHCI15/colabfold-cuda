@@ -43,6 +43,10 @@ struct Plan {
     stepLeftIdx.clear();
     tNorm.clear();
     tRaw.clear();
+    invalidate();
+  }
+
+  void invalidate() {
     for (int i = 0; i < 4; ++i) loadedAnc[i] = -1;
   }
 

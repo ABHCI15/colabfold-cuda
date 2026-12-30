@@ -1272,6 +1272,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 #endif
       dropStep();
       dfOpt->preWinAt = -1;
+#if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
+      dfOpt->preAnc.invalidate();
+#endif
       precision.use(low);
       inLow = low;
     }

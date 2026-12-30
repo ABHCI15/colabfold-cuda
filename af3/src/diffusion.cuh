@@ -9467,7 +9467,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
     f.preAnc.reset();
     int ancSlots = 0;
-    if (winForm && !f.preWinWant && !noCn && !useRaw8 && !ADA_RAW && !capturingNow() &&
+    if (winForm && !f.preWinWant && f.low16 == DiffLow16::Off && !noCn && !useRaw8 && !ADA_RAW && !capturingNow() &&
         S >= preg_anchor::kMinS && S <= preg_anchor::kMaxS &&
         (Cc & 7) == 0 && (ldn & 7) == 0 && (ldr & 7) == 0 &&
         lfmath::allowApprox() && haccAllowed() &&
@@ -9483,9 +9483,9 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
         }
       }
     }
-    // Cap or expand winLevels to the exact anchor ring size so roomFor matches the allocated window
-    // and no extra unused slots are reserved when LF_PREG_WIN12 would have picked winLevels > ancSlots.
-    if (ancSlots > 0) winLevels = ancSlots;
+    // Expand winLevels if smaller than ancSlots; only shrink f.preWin once buildPlan activates
+    // so a fallback (active == false) retains the full window size chosen above.
+    if (ancSlots > winLevels) winLevels = ancSlots;
 #endif
     int win = winForm && winLevels < S && LF_PREG_CAP && bytes > cardBytes() / LF_PREG_CAP ? winLevels : 0;
     bool take = false;
@@ -9610,6 +9610,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
             if (skBuf) {
               CK(preg_anchor::buildPlan(STREAM, f.preCn, f.preCondT, S, n, Cc, ldn, ldr, ancSlots, skBuf, f.preAnc));
               if (f.preAnc.active) {
+                f.preWin = ancSlots;
                 fl90::PV_HACC_USED = true;
                 (void)fl90::pvOvfDev();
               }
@@ -9622,7 +9623,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
           static LF_TLS std::set<std::tuple<int, int, int, int, bool, bool, bool>> ranEager;      // (rows, the two widths, K, e4m3, f16N, f16R)
           const bool f16n = f.preNorm16Safe && preGF16Active();
           const bool f16r = !f.preCond8 && f.preRaw16Safe && preGF16Active();
-          for (int lv : { 1, std::max(1, std::min(f.preWinWant, win)), win })
+          for (int lv : { 1, std::max(1, std::min(f.preWinWant, f.preWin)), f.preWin })
             preGFill(f, nullptr, 1, lv, !ranEager.insert({ lv * n, ldn, ldr, Cc, f.preCond8 != nullptr, f16n, f16r }).second);
 #if LF_PREG_ANCHOR && defined(LF_AF3_MAIN_TU)
           if (f.preAnc.active) {
