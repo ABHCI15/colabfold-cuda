@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&qkvg, nq * 2)); CK(cudaMalloc(&bias, nb * 2));
   CK(cudaMalloc(&o1, rows * n * W * 2)); CK(cudaMalloc(&o2, rows * n * W * 2));
   CK(cudaMemcpy(qkvg, hq.data(), nq * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(bias, hb.data(), nb * 2, cudaMemcpyHostToDevice));
-  CK(cudaMemset(o1, 0, rows * n * W * 2)); CK(cudaMemset(o2, 0, rows * n * W * 2));
+  // A skipped FP16 store leaves a NaN in the copied preflight output.
+  CK(cudaMemsetAsync(o1, 0xff, rows * n * W * 2, STREAM));
+  CK(cudaMemsetAsync(o2, 0xff, rows * n * W * 2, STREAM));
   CK(cudaDeviceSynchronize());
   auto old = [&] {
     if (rows * (size_t)n >= 4096) flashGridHalfRun<48, 4, 64, false, 4>(qkvg, bias, stride, nullptr, o1, n, heads, 0, rows, false, scale, nullptr);
@@ -61,10 +63,21 @@ int main(int argc, char** argv) {
       n1 += (x - o) * (x - o); n2 += (y - o) * (y - o); d12 += (x - y) * (x - y); den += o * o;
     }
   }
-  double all = 0, alld = 0; size_t nonfin = 0;
-  for (size_t k = 0; k < a.size(); ++k) { const double x = __half2float(a[k]), y = __half2float(b[k]); all += (x - y) * (x - y); alld += x * x; nonfin += !std::isfinite(y); }
+  double all = 0, alld = 0;
+  size_t baselineNonfinite = 0, candidateNonfinite = 0;
+  for (size_t k = 0; k < a.size(); ++k) {
+    const double x = __half2float(a[k]), y = __half2float(b[k]);
+    all += (x - y) * (x - y);
+    alld += x * x;
+    baselineNonfinite += !std::isfinite(x);
+    candidateNonfinite += !std::isfinite(y);
+  }
+  if (baselineNonfinite || candidateNonfinite) {
+    fprintf(stderr, "non-finite preflight outputs: flashGridHalf %zu, tok90 %zu\n", baselineNonfinite, candidateNonfinite);
+    return 1;
+  }
   printf("n %d samples %zu: relRMS from the f32 reference: flashGridHalf %.3e, tok90 %.3e; between them (sample) %.3e, (all) %.3e; non-finite %zu\n",
-         n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), nonfin);
+         n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), candidateNonfinite);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   std::vector<float> t1, t2;
   for (int k = 0; k < reps; ++k)
