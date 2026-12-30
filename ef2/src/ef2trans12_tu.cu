@@ -20,6 +20,14 @@ static __global__ void __launch_bounds__(32) ef2Tr12ProbeK() {}
 static __global__ void ef2Tr12ProbeK() {}
 #endif
 
+#if LF_EF2_TRANS12_H16W1
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define EF2TR12_H16_TOOLKIT 1
+#else
+#define EF2TR12_H16_TOOLKIT 0
+#endif
+#endif
+
 using B16  = __nv_bfloat16;
 using B162 = __nv_bfloat162;
 
@@ -109,11 +117,6 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, uint32_t a) {
 #define LF_SM12_MX8_UNIT_MMA 0
 #endif
 #if LF_EF2_TRANS12_H16W1
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
-#define EF2TR12_H16_TOOLKIT 1
-#else
-#define EF2TR12_H16_TOOLKIT 0
-#endif
 __device__ __forceinline__ void qmma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if EF2TR12_DEV && EF2TR12_H16_TOOLKIT
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
