@@ -3143,6 +3143,7 @@ static int foldMain(int argc, char** argv) {
            !pvRedone && pvStageRedone ? " (pv-redo: repeated only the affected stages)" :
 #endif
            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
+    fflush(stdout);  // Keep the next input's --mem diagnostics from splitting this line in a combined log.
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
