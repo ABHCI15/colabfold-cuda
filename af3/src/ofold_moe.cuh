@@ -10,6 +10,16 @@
 #include "ofold_ops.cuh"
 #include <atomic>
 #include <mma.h>
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <tuple>
+#include <type_traits>
+#endif
 
 #ifndef LF_OFOLD_MOE80
 #define LF_OFOLD_MOE80 1
@@ -7484,6 +7494,8 @@ inline bool moeSwiglu80(const L& ff, const float* x, float* out, size_t P, int C
 }  // namespace moe80
 #endif
 
+#include "ofold_moe120_mx8.cuh"
+
 // a SwiGLU MoE (MoEExperts, act swiglu) on P positions of width C: out[P, C] = MoE(x); `ff` is the feed_forward
 // layer (router/weight, routing_bias, global_routing_bias, gate_weight, value_weight, output_weight, shared_expert/*);
 // groups[P] the routing group, valid[P] (nullable: all) the mask. x must be zero where invalid (the caller masks).
@@ -7499,6 +7511,9 @@ inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, 
 #endif
   const Wp w1 = ff("gate_weight"), w2 = ff("value_weight"), w3 = ff("output_weight");
   const bool half16 = !EXACT && w1.h;         // the default path: the experts' f16 weights
+#if LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  if (half16 && w2.h && w3.h && moe120::moeSwiglu120(ff, x, out, P, C, Hd, w1, w2, w3, groups, valid)) return;
+#endif
 #if LF_OFOLD_MOE80_ANY
   if (half16 && w2.h && w3.h && moe80::canDispatch80(C, Hd)) {
     const L se = ff.sub("shared_expert");

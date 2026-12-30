@@ -3660,6 +3660,9 @@ int main(int argc, char** argv) {
 #if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
     ofo::dmx8::userNoFp8() = s.noFp8;
 #endif
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    ofo::moe120::userNoFp8() = s.noFp8;
+#endif
     s.noFp8 = true;
     s.fp8Asked = s.hopper8 = false;
     s.approx = 0;

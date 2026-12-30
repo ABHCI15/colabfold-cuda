@@ -1290,6 +1290,12 @@ inline int ofoldMain(int argc, char** argv) {
           return 1;
         }
 #endif
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+        if (f == "--no-fp8" && !f32 && !ofo::moe120::userNoFp8() && ofo::moe120::st().ready()) {
+          fprintf(stderr, "--no-fp8: this OFold server runs with MoE MXFP8 enabled (LF_OFOLD_MOE120_MX8=1) - start one with --no-fp8 for this fold\n");
+          return 1;
+        }
+#endif
         if (int r = foldFlag(f, job, jobSeed, jd, ja)) { if (r < 0) return 1; }
         else if (int p = jobPrecisionFlag(f, f32)) { if (p < 0) return 1; }
         else { fprintf(stderr, "%s: not a flag a served OFold fold takes (--out, --samples, --steps, --recycles, --seed, "
