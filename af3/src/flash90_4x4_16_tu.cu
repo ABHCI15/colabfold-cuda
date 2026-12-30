@@ -1415,12 +1415,32 @@ FL16_4X4_HOT_LIST(FL16_HOT_EXTERN)
 #ifdef FL16_4X4_LAST
 uint32_t* fl16TicketDev4x4(cudaStream_t stream);
 #else
+// Bound to the first (device, stream) seen on this host thread outside graph capture.
+// Capture before first alloc, a different device/stream on this thread, or cudaMalloc failure
+// returns nullptr and falls back cleanly to the bit-identical static schedule.
 uint32_t* fl16TicketDev4x4(cudaStream_t stream) {
   static LF_TLS uint32_t* d = nullptr;
+  static LF_TLS int dDev = -1;
+  static LF_TLS cudaStream_t dStream = nullptr;
+  // A failed earlier launch must reach the caller's CUDA check. Only a
+  // matching OOM from this optional allocation belongs to the fallback.
+  if (cudaPeekAtLastError() != cudaSuccess) return nullptr;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return nullptr;
   if (!d) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) return nullptr;
-    if (cudaMalloc(&d, 256) != cudaSuccess) { d = nullptr; fprintf(stderr, "flash90_4x4_16: ticket cudaMalloc failed\n"); exit(1); }
+    uint32_t* fresh = nullptr;
+    const cudaError_t err = cudaMalloc(&fresh, 256);
+    if (err != cudaSuccess) {
+      if (err == cudaErrorMemoryAllocation && cudaPeekAtLastError() == err) (void)cudaGetLastError();
+      return nullptr;
+    }
+    d = fresh;
+    dDev = dev;
+    dStream = stream;
+  } else if (dev != dDev || stream != dStream) {
+    return nullptr;
   }
   return d;
 }
@@ -1501,9 +1521,10 @@ static void run16_4x4(const Params& p, int sms, bool useRh, cudaStream_t stream,
               if (!pdlUse) {
                 if ((tk = fl16TicketDev4x4(stream)) != nullptr) {
                   if (cudaMemsetAsync(tk, 0, sizeof(uint32_t), stream) != cudaSuccess) {
-                    fprintf(stderr, "flash90_4x4_16: ticket memset failed\n"); exit(1);
+                    tk = nullptr;
+                  } else {
+                    stSp.kvFirst = 0;
                   }
-                  stSp.kvFirst = 0;
                 }
               }
               launchPdl4Split16(k, dim3((unsigned)g), dim3(640), sm, p, stSp, stream, pdlUse, pairedPeriod, tk);
