@@ -1,14 +1,14 @@
 #!/bin/bash
-# dev/check_cpp.sh [check|--faster|pull|push]: cpp/ is sokrypton/colabfold-cpp, a git SUBMODULE here and in the other port
+# dev/check_cpp.sh [check|--faster|--next|pull|push]: cpp/ is sokrypton/colabfold-cpp, a git SUBMODULE here and in the other port
 # (colabfold-cuda / colabfold-metal). With no argument it FAILS unless cpp/ is checked out at the commit this port pins,
 # with nothing uncommitted, and that commit is colabfold-cpp's main - so both ports build the same featuriser.
-#   --faster  check the pin against colabfold-cpp's faster branch (pull and push still target main)
+#   --faster, --next  check the pin against the corresponding branch (pull and push still target main)
 #   pull  move cpp/ to colabfold-cpp's main and stage the new pin (then commit it)
 #   push  push cpp/'s current commit to colabfold-cpp's main, then stage the pin here (and pull in the other port)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -e cpp/.git ] || { echo "cpp/ is not checked out: git submodule update --init" >&2; exit 1; }
-usage() { echo "usage: dev/check_cpp.sh [check|--faster|pull|push]" >&2; exit 2; }
+usage() { echo "usage: dev/check_cpp.sh [check|--faster|--next|pull|push]" >&2; exit 2; }
 [ "$#" -le 1 ] || usage
 case "${1:-check}" in
   pull) git -C cpp fetch -q origin refs/heads/main
@@ -19,7 +19,7 @@ case "${1:-check}" in
         git add cpp
         echo "pushed cpp/ $(git -C cpp rev-parse --short HEAD) to colabfold-cpp's main; commit the pin, then pull in the other port"; exit 0 ;;
   check) branch=main ;;
-  --faster) branch=faster ;;
+  --faster|--next) branch=${1#--} ;;
   *) usage ;;
 esac
 pin=$(git rev-parse HEAD:cpp); have=$(git -C cpp rev-parse HEAD)
