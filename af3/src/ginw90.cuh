@@ -23,6 +23,9 @@
 #ifndef LF_GINW90_W40K
 #define LF_GINW90_W40K 1
 #endif
+#ifndef LF_W40K_384
+#define LF_W40K_384 0
+#endif
 #ifndef LF_GINW90_W40K_ROW
 #define LF_GINW90_W40K_ROW 1
 #endif
@@ -2533,7 +2536,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         lfExit(1);
       }
 #if LF_GINW90_W40K
-      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST))) useW40K();
+      if (kvPack && (C == 320 || (C == 448 && LF_GINW90_FAST) || (LF_W40K_384 && C == 384))) useW40K();
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
       if (fromTout && C == 320 && kvPack && p.w40k && !tr && !p.statsIn) {

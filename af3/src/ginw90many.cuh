@@ -677,9 +677,11 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
               asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
                            :: "r"(sX_u + s128 * SLAB + off), "r"(w0), "r"(w1) : "memory");
             } else {
-              const uint32_t off = swz64(trow, (uint32_t)(slane << 3)) + (JOIN ? (uint32_t)cw * 4096u : 0u);
-              asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
-                           :: "r"(sX_u + (uint32_t)K_FULL * SLAB + off), "r"(w0), "r"(w1) : "memory");
+              if constexpr ((C & 127) != 0) {
+                const uint32_t off = swz64(trow, (uint32_t)(slane << 3)) + (JOIN ? (uint32_t)cw * 4096u : 0u);
+                asm volatile("st.shared.v2.b32 [%0], {%1,%2};\n"
+                             :: "r"(sX_u + (uint32_t)K_FULL * SLAB + off), "r"(w0), "r"(w1) : "memory");
+              }
             }
           } else
 #endif
@@ -900,7 +902,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
             if (kc == 0) chunk128s8z(acc, dx, dw);
             else chunk128s8<0>(acc, dx, dw);
           }
-          {
+          if constexpr ((C & 127) != 0) {
             const uint64_t dx = smem_desc64(sX_u + (uint32_t)K_FULL * SLAB + (uint32_t)(cw * X_TAIL));
             const uint64_t dw = smem_desc64(sW_u + (uint32_t)(s * SLOT + K_FULL * 16384));
             chunk128s8Half(acc, dx, dw);
@@ -975,7 +977,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
           if (kc == 0) chunk16s8<1>(acc, dx, dw);
           else chunk16s8<0>(acc, dx, dw);
         }
-        {
+        if constexpr ((C & 127) != 0) {
           const uint64_t dx = smem_desc64(sX_u + (uint32_t)K_FULL * SLAB + (uint32_t)(cw * X_TAIL));
           const uint64_t dw = smem_desc64(sW_u + (uint32_t)(s * SLOT + K_FULL * 2048));
           chunk16s8Half(acc, dx, dw);
@@ -1279,7 +1281,7 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
     constexpr int CC = decltype(c)::value;
     if (pack) {
 #if LF_GINW90_W40K
-      if constexpr (CC == 320 || (CC == 448 && LF_GINW90_FAST)) {
+      if constexpr (CC == 320 || (CC == 448 && LF_GINW90_FAST) || (LF_W40K_384 && CC == 384)) {
         if (p.w40k) {
           using LW = LayMany<CC, 3, true, false, true>;
           dispatchPackV(p, [&](auto tag) {

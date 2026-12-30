@@ -18,6 +18,9 @@
 #ifndef LF_TINW90_W40K_STM
 #define LF_TINW90_W40K_STM 1
 #endif
+#ifndef LF_W40K_384
+#define LF_W40K_384 0
+#endif
 #ifndef LF_TINW90_F16_C512
 #define LF_TINW90_F16_C512 1
 #endif
@@ -2451,15 +2454,16 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 // - WGMMA(tt+1) overlapped with both a/b stmatrix.x4.trans + STG.128 AND gate stmatrix.x4 + TMA store (!T) / coalesced STG.128 (T)
 // - Handles arbitrary even or odd p.idle (PACK32) natively on 128-col tiles.
 template <int C, int NW = 3> struct LayW40K {
-  static constexpr int K_FULL = C / 128, KC = K_FULL + 1, NAB = C / 32, NT = NAB + KC;
+  static constexpr bool HAS_TAIL = (C % 128) == 64;
+  static constexpr int K_FULL = C / 128, KC = (C + 127) / 128, NAB = C / 32, NT = NAB + KC;
   static constexpr int NTH = 128 * (NW + 1), SLOT = 128 * C;
   static constexpr int SLAB128 = NW * 8192, SLAB64 = NW * 4096;
-  static constexpr int X = K_FULL * SLAB128 + SLAB64;
+  static constexpr int X = K_FULL * SLAB128 + (HAS_TAIL ? SLAB64 : 0);
   static constexpr int OUT_WG = 8192, OUT = NW * OUT_WG;
   static constexpr int NSL = (C == 320) ? 3 : 2;
   static constexpr int A_O = 0, W_O = X, OUT_O = W_O + NSL * SLOT, BAR_O = OUT_O + OUT, LN_O = BAR_O + 256;
   static constexpr int SMEM = LN_O + 2 * C * 4 + 1024;
-  static_assert((C % 128) == 64 && (X % 1024) == 0 && (SLOT % 1024) == 0 && SMEM <= 232448, "tinw90 LayW40K");
+  static_assert((HAS_TAIL || (LF_W40K_384 && C == 384)) && (X % 1024) == 0 && (SLOT % 1024) == 0 && SMEM <= 232448, "tinw90 LayW40K");
 };
 
 template <int C, int NW = 3>
@@ -2512,14 +2516,14 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
   const int wg = group - 1, wt = tid & 127, warp = wt >> 5, lane = wt & 31, g = lane >> 2;
   const uint32_t sA_u = su(sA) + (uint32_t)(wg * 8192);
-  const uint32_t sA64_u = su(sA) + (uint32_t)(K_FULL * SLAB128 + wg * 4096);
+  [[maybe_unused]] const uint32_t sA64_u = su(sA) + (uint32_t)(K_FULL * SLAB128 + wg * 4096);
   const uint32_t sW_u = su(sW);
   uint16_t* sOa = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(sO0) + wg * L::OUT_WG);
   const float inv = 1.f / (16.f * scaleOf(p.mxBits));
   const int rowInW = lane >> 3, sub = lane & 7;
   auto bflo = [](uint32_t u) { return __uint_as_float((u & 0xffffu) << 16); };
   auto bfhi = [](uint32_t u) { return __uint_as_float(u & 0xffff0000u); };
-  auto desc64 = [](uint32_t a) -> uint64_t {
+  [[maybe_unused]] auto desc64 = [](uint32_t a) -> uint64_t {
     return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
   };
   auto slotAB = [](int w, int v) { return 64 * w + (v ^ (w & 1) ^ ((w & 2) << 1)); };
@@ -2604,8 +2608,10 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
         const uint32_t addr = sA_u + (uint32_t)(sl >> 1) * SLAB128 + (base128 ^ ((uint32_t)(sl & 1) * 64u));
         asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(addr), "r"(packed[sl].x), "r"(packed[sl].y) : "memory");
       }
-      const uint32_t off64 = trow * 64u + (((uint32_t)sub * 8u) ^ (((trow >> 1) & 3u) << 4));
-      asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA64_u + off64), "r"(packed[NSL64 - 1].x), "r"(packed[NSL64 - 1].y) : "memory");
+      if constexpr (L::HAS_TAIL) {
+        const uint32_t off64 = trow * 64u + (((uint32_t)sub * 8u) ^ (((trow >> 1) & 3u) << 4));
+        asm volatile("st.shared.v2.u32 [%0], {%1,%2};\n" :: "r"(sA64_u + off64), "r"(packed[NSL64 - 1].x), "r"(packed[NSL64 - 1].y) : "memory");
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     barSync(1 + wg);
@@ -2622,7 +2628,7 @@ __global__ void __launch_bounds__(LayW40K<C, NW>::NTH, 1) tinw90W40KStmK(const _
         if (ks == 0) slab<true,  0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
         else         slab<false, 0, 1, 2, 3>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
       }
-      {
+      if constexpr (L::HAS_TAIL) {
         const uint64_t da = desc64(sA64_u);
         const uint64_t db = desc64(sW_u + s * (uint32_t)SLOT + (uint32_t)(K_FULL * 16384));
         slab<false, 0, 1>(acc, (uint32_t)da, (uint32_t)(da >> 32), (uint32_t)db, (uint32_t)(db >> 32));
@@ -2856,7 +2862,7 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
       using L2 = Lay8_256<C>;
       const int rt128 = (p.rowTiles + 1) / 2;
 #if LF_TINW90_W40K_STM
-      if constexpr (C == 320 || C == 448) {
+      if constexpr (C == 320 || C == 448 || (LF_W40K_384 && C == 384)) {
         if (usePP && t2E8 && p.w40k) {
           using LW = LayW40K<C, 3>;
           static LF_TLS bool aw = false;
@@ -3036,7 +3042,7 @@ inline uint8_t* plane(size_t pp) {
 // scale. Allocate them together so neither path needs the older W8 layout.
 template <int C>
 inline std::pair<uint8_t*, unsigned*> getPackedW40K(const half* wTiles, const std::string& key, bool allowAlloc = true) {
-  static_assert(C == 320 || C == 448);
+  static_assert(C == 320 || C == 448 || (LF_W40K_384 && C == 384));
   constexpr size_t bytes = (size_t)Lay<C>::NT * 128 * C;
   static LF_TLS std::map<std::string, uint8_t*> packed;
   static LF_TLS bool hooked = false;
@@ -3140,7 +3146,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
       const bool t2E8 = toutw90::willUseFp8T2E8() && (n >= h90TriMin()) && ((np % 8) == 0);
 #endif
 #if LF_TINW90_W40K_STM
-      if constexpr (C == 320 || C == 448) {
+      if constexpr (C == 320 || C == 448 || (LF_W40K_384 && C == 384)) {
         if (usePP && t2E8) {
           const auto w = getPackedW40K<C>(wTiles, key);
           p.w40k = w.first;
