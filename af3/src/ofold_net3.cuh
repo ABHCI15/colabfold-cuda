@@ -125,7 +125,7 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
       pairformerStack("pairformer_stack/", t.s, z, c.T, c, mask2T);
   };
 #if LF_OFOLD_GRAPH
-  if (GRAPHS && !STAGES && !taps) {
+  if (graphsEnabled() && !STAGES && !taps) {
     auto& gc = trunkGraphCache();
     TrunkGraphKey cur{&c, c.T, t.Cs, t.Cz, t.s, t.sInit, t.z, mask2T, t.z16, EXACT, tempArena().epoch, MEM_GEN};
     if (!(cur == gc.key)) { gc.destroy(); gc.key = cur; }
@@ -1673,7 +1673,7 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   if (!gc.dParams) gc.dParams = directAlloc<SigmaParams>(1);
   const int hi = sigma >= 16.f ? 1 : 0;
   setSigmaParamsK<<<1, 1, 0, STREAM>>>(gc.dParams, cin, cskip, cout, cnoise);
-  if (!GRAPHS || STAGES) {
+  if (!graphsEnabled() || STAGES) {
     denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
     return;
   }

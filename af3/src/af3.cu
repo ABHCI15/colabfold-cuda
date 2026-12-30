@@ -40,7 +40,24 @@
 #include "structural.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
-#include "ofold.cuh"      // OFold: its own network (--family=ofold)
+#include "ofold_driver.h"
+
+namespace ofo {
+bool graphsEnabled() { return GRAPHS; }
+bool guidanceActive() {
+#if (defined(LF_BOLTZ2_FORCE) && LF_BOLTZ2_FORCE) || (defined(LF_PHYS_GUIDE) && LF_PHYS_GUIDE)
+  return lf::force::active() || lf::force::connActive();
+#else
+  return false;
+#endif
+}
+std::vector<float> runSampler(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
+                              const std::function<const float*(const float*, float, const float*)>& denoiseFn,
+                              double gamma0, double gammaMin, double noiseScale, double stepScale,
+                              const std::function<void(const std::vector<float>&)>& onLevels, const DiffusionOptions& opt) {
+  return ::sample(steps, seeds, mask, denoiseFn, gamma0, gammaMin, noiseScale, stepScale, onLevels, opt);
+}
+}  // namespace ofo
 
 // --samples, --seed and --seeds: read strictly, as every port reads them (cpp/featurise/run_flags.h)
 using lf::samplesFlag;
@@ -3920,31 +3937,7 @@ int main(int argc, char** argv) {
   bool ofold = false;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--model=ofold") || !strcmp(argv[i], "--family=ofold")) ofold = true;
-  if (ofold) {
-    auto& s = processSettingsHeld();
-#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-    ofo::mx8lt::userNoFp8() = s.noFp8;
-#endif
-#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-    ofo::dmx8::userNoFp8() = s.noFp8;
-#endif
-#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    ofo::moe120::userNoFp8() = s.noFp8;
-#endif
-#if LF_OFOLD_RUNTIME_FP8
-    if (s.approx) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
-    const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
-    s.fp8Asked = explicitFp8;
-    s.noFp8 = !explicitFp8;
-    s.hopper8 = false;
-    s.approx = 0;
-#else
-    if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
-    s.noFp8 = true;
-    s.fp8Asked = s.hopper8 = false;
-    s.approx = 0;
-#endif
-  }
+  if (ofold) ofo::configurePrecision(processSettingsHeld());
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);

@@ -1,0 +1,40 @@
+// OFold driver and private kernels. As in af3.cu, the flash80 implementation lives in its own unit.
+#define LF_AF3_MAIN_TU 1
+#define LF_FLASH90_LINKED 1
+#define LF_OFOLD_DRIVER_TU 1
+#include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/run_defaults.h"
+#include "../../cpp/featurise/run_flags.h"
+#include "ofold_driver.h"
+#include "common.cuh"
+#include "confidence_output.cuh"
+#include "sampler_options.h"
+#include "sampler_shared.cuh"
+#include "profile.cuh"
+#include "ofold.cuh"
+
+void ofo::configurePrecision(ProcessSettings& s) {
+  // Save the explicit --no-fp8 request before deriving OFold's effective precision.
+#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  ofo::mx8lt::userNoFp8() = s.noFp8;
+#endif
+#if LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+  ofo::dmx8::userNoFp8() = s.noFp8;
+#endif
+#if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  ofo::moe120::userNoFp8() = s.noFp8;
+#endif
+#if LF_OFOLD_RUNTIME_FP8
+  if (s.approx) fprintf(stderr, "OFold ignores --approx and uses its own precision settings\n");
+  const bool explicitFp8 = s.fp8Asked && !s.noFp8 && !s.f32;
+  s.fp8Asked = explicitFp8;
+  s.noFp8 = !explicitFp8;
+  s.hopper8 = false;
+  s.approx = 0;
+#else
+  if (s.fp8Asked || s.approx) fprintf(stderr, "OFold ignores --fp8 and --approx and uses its own precision settings\n");
+  s.noFp8 = true;
+  s.fp8Asked = s.hopper8 = false;
+  s.approx = 0;
+#endif
+}

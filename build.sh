@@ -482,11 +482,12 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
-  # Start the heaviest AF3 Hopper TUs first so they overlap with smaller units instead of forming a serial tail.
+  # Start OFold and the heavy AF3 Hopper units first so they overlap with the AF3 driver.
   if [ "$port" = af3 ] && [ ${#others[@]} -gt 1 ]; then
     heavy=(); rest=()
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
+        ofold_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|gout90_gin_bias_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_long.cu|flash90_4x4_8_tu.cu|flash90_4x4_8_l32_tu.cu|flash90_4x4_8_l48_tu.cu|flash90_4x4_8_l64_tu.cu|flash90_4x4_16_tu.cu|flash90_4x4_16_l32_tu.cu|flash90_4x4_16_l48_tu.cu|flash90_4x4_16_l64_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu|ofold_flash80_tu.cu)
           heavy+=("$x") ;;
         *) rest+=("$x") ;;

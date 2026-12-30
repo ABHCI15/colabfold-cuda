@@ -2,11 +2,7 @@
 // Transcribed from cpu/af3/diffusion/diffusion-sampler.js.
 #pragma once
 #include "confidence_output.cuh"
-#include "../../cpp/featurise/run_flags.h"   // lf::doubleFlag
-#include <cctype>    // (isdigit, std::isfinite, strtod, strlen: diffusionFlag below, which
-#include <cmath>     // tests/af3_sampler_validation_test.cpp compiles alone under LF_SAMPLER_OPTIONS_ONLY)
-#include <cstdlib>
-#include <cstring>
+#include "../../cpp/featurise/run_flags.h"
 #ifndef LF_SAMPLER_OPTIONS_ONLY
 #include <charconv>
 #include "matrixjson.cuh"
@@ -29,41 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-struct Normal {                 // seeded Gaussian deviates
-  std::mt19937_64 gen; std::normal_distribution<double> dist{0.0, 1.0};
-  explicit Normal(uint64_t seed) : gen(seed) {}
-  double operator()() { return dist(gen); }
-};
-
-inline double noiseSchedule(double t, double sigmaData = 16, double sigmaMin = 0.0004, double sigmaMax = 160,
-                            double rho = 7) {
-  double lo = std::pow(sigmaMin, 1 / rho), hi = std::pow(sigmaMax, 1 / rho);
-  return sigmaData * std::pow(hi + t * (lo - hi), rho);
-}
-
-// AF3's sampler, every step on the device: each step centres the real atoms, rotates by a random
-// rotation, translates by a unit normal, injects noise and takes the Euler step. The per-atom
-// Gaussians (the start and every step's injected noise) are a counter-based hash of (seed, step,
-// element) evaluated where they are used - drawing them on the host was 7.5 million deviates and
-// ~200 ms a fold at 522 tokens - and the augmentation's twelve per step come from the host's
-// seeded stream. Nothing synchronises until the end. The samples run as one batch (NS), each with
-// its own seed: sample k of seed s draws from sampleSeed(s, k) = s + k 2^32 - sample 0 is what a
-// single-sample run with that seed draws, and no two (seed, sample) pairs of distinct seeds below
-// 2^32 share a stream (AF3's seeds are small integers, and five samples of seeds 1 and 2 would
-// overlap under s + k).
-__device__ __forceinline__ uint64_t mix64(uint64_t z) {        // splitmix64's finaliser
-  z += 0x9e3779b97f4a7c15ull;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-  return z ^ (z >> 31);
-}
-// a standard normal from (seed, step, index): Box-Muller on two 32-bit uniforms
-__device__ __forceinline__ float gaussian(uint64_t seed, uint32_t step, uint64_t index) {
-  uint64_t h = mix64(seed * 0x2545f4914f6cdd1dull ^ mix64(((uint64_t)step << 40) ^ index));
-  float u1 = ((uint32_t)h + 1.f) * 2.3283064e-10f, u2 = (uint32_t)(h >> 32) * 2.3283064e-10f;
-  return sqrtf(-2.f * logf(u1)) * cospif(2.f * u2);
-}
-inline uint64_t sampleSeed(uint64_t seed, int k) { return seed + ((uint64_t)k << 32); }
+#include "sampler_shared.cuh"
 __global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float scale, size_t total) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < total) x[i] = scale * gaussian(seeds[i / n3], 0, i % n3);
@@ -717,12 +679,6 @@ __global__ void multistepK(float* x, const float* noisy, const float* denoised, 
     previous[a * 3 + d] = now;
   }
 }
-// --sigma-max=X: where the diffusion schedule starts, in sigma_data units (AF3's own is 160); 0 is the model's
-// own. A probe's knob - the page's short schedule that used it is gone (docs/AF3.md, "The default sampler").
-inline LF_TLS double SAMPLER_SIGMA_MAX = 0;
-// what a sampler step's prediction is handed to (FrameStreamer, below): the denoised positions on the device
-// and the step, called on the host between steps - it must not wait on the GPU
-inline std::function<void(const float*, int, int)> FRAME_HOOK;
 // x' = noisy + dt g1 (g1 = (noisy - D1) / tHat, kept), and the second call's input is x'
 __global__ void chaiEulerK(float* x, float* g1, const float* noisy, const float* d1, float tHat, float dt, size_t n3) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -917,89 +873,7 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
 //                below - measured, NOT a default: steps above ~4 A place assemblies and steps below settle ligands,
 //                and every reallocation of the default's 25 cost one or the other (docs/AF3.md)
 #endif
-// The defaults are the exponential update on the geometric schedule with churn - every fold's, the page's too
-// (webgpu/af3/fold.js DIFFUSION_DEFAULTS): 200 Euler steps' ligand geometry at 25, level elsewhere (docs/AF3.md).
-// --update=euler --schedule=karras is AlphaFold 3's own sampler, for an oracle comparison.
-struct DiffusionOptions {
-  bool geometric = true, exponential = true, churn = true;
-  bool multistep = false;      // exponential with DPM-Solver++ 2M's extrapolation from the previous prediction
-  double multistepBelow = 1e30;  // ...only at steps whose noise level (A) is below this; plain exponential above
-  double splitAt = 0; int splitAbove = 0;  // geometric in two segments: splitAbove steps down to splitAt (A), the rest below
-  double stepScale = 0;        // --step-scale=S: the step's scale (0: the model's own - AF3's 1.5, chai-1's 2)
-  bool scheduleGiven = false;  // --schedule= said (chai-1's default schedule is its own, not the geometric one)
-  bool given = false;          // a flag set one
-  // 🔴 MOTIF INPAINTING ON THE ANSWER (--motif=<file>, 2026-10-30): each step's denoised estimate has the listed atoms
-  // replaced by their target coordinates, the target rigidly fitted onto the estimate's own atoms first (so the motif
-  // keeps its internal geometry and the fold chooses where it sits); the noisy walk then steps toward that. Lines of
-  // the file are "<token> <atom name> <x> <y> <z>", resolved to dense slots by the caller (motifSlots/motifXyz).
-  // --motif-until=<A>: only while the step's noise level is above A, so the last steps are the model's own
-  std::string motifFile; double motifUntil = 0;
-  std::vector<int> motifSlots; std::vector<float> motifXyz;
-};
-// a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
-// caller fails the fold, or on a server the job, never the process
-inline int diffusionFlag(const char* f, DiffusionOptions& o) {
-  bool bad = false;
-  auto value = [&](const char* name, const char* a, const char* b, bool& set) {
-    const size_t n = strlen(name);
-    if (strncmp(f, name, n)) return false;
-    if (!strcmp(f + n, a)) set = false; else if (!strcmp(f + n, b)) set = true;
-    else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); bad = true; }
-    return true;
-  };
-  if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
-  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
-  if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
-  if (!strncmp(f, "--step-scale=", 13)) {
-    if (!lf::doubleFlag("--step-scale", f + 13, o.stepScale, 0)) return -1;
-    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
-    o.given = true; return 1;
-  }
-  if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return 1; }
-  if (!strncmp(f, "--motif-until=", 14)) { if (!lf::doubleFlag("--motif-until", f + 14, o.motifUntil, 0)) return -1; return 1; }
-  if (!strncmp(f, "--multistep-below=", 18)) { if (!lf::doubleFlag("--multistep-below", f + 18, o.multistepBelow, 0)) return -1; o.given = true; return 1; }
-  if (!strncmp(f, "--schedule-split=", 17)) {
-    const char* colon = strchr(f + 17, ':');
-    if (!colon) { fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1; }
-    // sscanf took whatever its conversions would swallow: "nan:5" and "inf:5" passed the splitAt <= 0
-    // test (no comparison with a NaN is true, and inf is positive), "0x10:5" became 16, and "3:1e2"
-    // became 1 step above rather than 100, since %d stops at the 'e' and still counts as converted
-    const std::string at(f + 17, (size_t)(colon - (f + 17)));
-    if (!lf::doubleFlag("--schedule-split", at.c_str(), o.splitAt, 0)) { o.splitAt = 0; return -1; }
-    if (o.splitAt <= 0) {
-      fprintf(stderr, "--schedule-split takes a level above 0, not %s\n", at.c_str());
-      o.splitAt = 0; return -1;
-    }
-    if (!lf::intFlag("--schedule-split", colon + 1, o.splitAbove, 1)) { o.splitAt = 0; return -1; }
-    o.geometric = true; o.given = true; return 1;
-  }
-  return 0;
-}
-// Check per-job sampler options against the loaded model's dialect; prints to stderr and returns false on error
-// so a resident server (--serve) fails the job instead of terminating the process.
-inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
-  if (M.flag("trunk.dialect.chaiSampler")) {
-    if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n");
-      return false;
-    }
-    return true;
-  }
-  const int tail = M.has("trunk.dialect.sampler.scheduleTail") ? (int)M.meta("trunk.dialect.sampler.scheduleTail") : 0;
-  if (opt.splitAt > 0) {
-    if (opt.splitAbove >= steps) {
-      fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps);
-      return false;
-    }
-    if (tail != 0) {
-      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail);
-      return false;
-    }
-  }
-  return true;
-}
+#include "sampler_options.h"
 #ifndef LF_SAMPLER_OPTIONS_ONLY
 // The denoised estimate with the motif's atoms replaced (DiffusionOptions::motifFile): per sample, the target fitted
 // onto the estimate's own motif atoms (Kabsch, rigid.cuh) and written over them. A copy - `d` is the denoiser's.

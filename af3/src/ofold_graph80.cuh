@@ -1174,20 +1174,18 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
   // guidance is active, or if LF_OFOLD_GRAPH arena/denoiseCore is unavailable.
 #if !LF_OFOLD_GRAPH
   (void)allowGraph;
-  return sample(steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
+  return runSampler(steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
     denoise(c, d, noisy, tHat, den, (int)seeds.size());
     return den;
   }, 0.8, 1.0, 1.003, 1.5, {}, opt);
 #else
   const std::string S = "trunk.dialect.sampler.";
   const bool fallback = !allowGraph || steps < 2 || opt.multistep || (bool)FRAME_HOOK || !opt.motifSlots.empty() ||
-#if (defined(LF_BOLTZ2_FORCE) && LF_BOLTZ2_FORCE) || (defined(LF_PHYS_GUIDE) && LF_PHYS_GUIDE)
-                        lf::force::active() || lf::force::connActive() ||
-#endif
+                        guidanceActive() ||
                         M.has(S + "gamma0") || M.has(S + "scheduleTail") || M.flag("trunk.dialect.realignSampler") ||
                         M.flag("trunk.dialect.chaiSampler") || M.has("trunk.dialect.samplerGammaTokenCutoff");
   if (fallback) {
-    return sample(steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
+    return runSampler(steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
       denoise(c, d, noisy, tHat, den, (int)seeds.size());
       return den;
     }, 0.8, 1.0, 1.003, 1.5, {}, opt);

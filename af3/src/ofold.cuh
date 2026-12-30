@@ -665,7 +665,7 @@ namespace ofo {
 inline int foldOne(const Opts& o) {
 #if LF_OFOLD_GRAPH_V2
   graph80::FoldGuardV2 graphGuardV2;
-  const bool allowGraphV2 = GRAPHS && !STAGES && !::prof::on;
+  const bool allowGraphV2 = graphsEnabled() && !STAGES && !::prof::on;
 #endif
 #if LF_OFOLD_GRAPH
   struct OfoldGraphGuard {
@@ -891,7 +891,7 @@ inline int foldOne(const Opts& o) {
 #if LF_OFOLD_GRAPH_V2
   std::vector<float> x = graph80::sampleOfoldV2(c, d, den, o.steps, seeds, mask, o.diff, allowGraphV2);
 #else
-  std::vector<float> x = sample(o.steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
+  std::vector<float> x = runSampler(o.steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
     denoise(c, d, noisy, tHat, den, o.samples);
     return den;
   }, 0.8, 1.0, 1.003, 1.5, {}, o.diff);
@@ -1167,7 +1167,7 @@ inline void resolveOfoldRuntimeFp8(bool f32) {
 }
 #endif
 
-inline int ofoldMain(int argc, char** argv) {
+int ofoldMain(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
   bool doProfile = false;
