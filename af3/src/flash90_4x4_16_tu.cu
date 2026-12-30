@@ -14,6 +14,12 @@
 #define LF_FL16_SEER_ROT4 0
 #endif
 
+// Rotate (h, qi) by row-group in wide sparse PAIR8 & multi-head items to prevent
+// G=132 head/slot pinning (e.g. Mol-1 H=12, L=1400 PAIR8 perSgP8=11 => 12*11 == 132).
+#ifndef LF_FL16_SEER_ROT_P8
+#define LF_FL16_SEER_ROT_P8 0
+#endif
+
 namespace fl90 {
 
 #ifndef LF_E8_UNPACK_MOV
@@ -160,6 +166,17 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
       }
 #endif
+      if constexpr (SPARSE && LF_FL16_SEER_ROT_P8 && ROW_HEADS) {
+#if LF_FL_FASTDIV
+        const int rH = (heads == 4) ? (sg & 3) : (sg - st.fdH.div(sg) * heads);
+        const int rQ = sg - st.fdPerSg.div(sg) * perSgP8;
+#else
+        const int rH = sg % heads;
+        const int rQ = sg % perSgP8;
+#endif
+        h += rH; if (h >= heads) { h -= heads; }
+        qi += rQ; if (qi >= perSgP8) { qi -= perSgP8; }
+      }
       if (qi < perRowP8) {
         isPair = false; isTrip = p8Rem1 && (qi == qFullP8); row0 = (sg << 3); q0 = (qi << 2) * BQ;
       } else if (qi < 2 * perRowP8) {
@@ -278,8 +295,25 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
 #endif
       if constexpr (SPARSE && LF_FL16_SEER_ROT4) {
-        if (qt1 == 16 && (G & 3) == 0)
+        if (qt1 == 16 && (G & 3) == 0) {
           qi = (int)(((unsigned)qi - (unsigned)(row0 >> 2)) & 3u);
+        }
+      }
+      if constexpr (SPARSE && LF_FL16_SEER_ROT_P8 && ROW_HEADS) {
+        if (heads > 4) {
+          const int rg = row0 >> 2;
+#if LF_FL_FASTDIV
+          const int rH = rg - st.fdH.div(rg) * heads;
+          const int rQ = rg - st.fdQ.div(rg) * qtp;
+#else
+          const int rH = rg % heads;
+          const int rQ = rg % qtp;
+#endif
+          h += rH; if (h >= heads) { h -= heads; }
+          if (!(LF_FL16_SEER_ROT4 && qt1 == 16 && (G & 3) == 0)) {
+            qi += rQ; if (qi >= qtp) { qi -= qtp; }
+          }
+        }
       }
       isTrip = (qi >= nQuad);
       q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
