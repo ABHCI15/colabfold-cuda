@@ -38,24 +38,46 @@ template<class T> void test(int n, bool transpose) {
   // Three base-32 digits identify every (row, query, head) in these shapes.
   // A digit selects one Q channel. Two overlapping 3-bit slices identify that
   // channel using the eight possible key positions within every full block.
-  for (int digit = 0; digit < 3; ++digit) {
-    for (int shift : {0, 2}) {
+  // In two more forwards each 16-byte Q fragment encodes its own index and
+  // one byte of the position ID. The four signed tags cancel in a correct
+  // read. Substituting one other fragment breaks the even/odd key tie.
+  for (int digit = 0; digit < 5; ++digit) {
+    const bool fragmentTag = digit >= 3;
+    for (int shift = 0; shift <= (fragmentTag ? 0 : 2); shift += 2) {
       std::fill_n(input, 4 * words, half(0.f));
       for (int pos = 0; pos < rows * n; ++pos) {
         for (int h = 0; h < heads; ++h) {
           half* q = input + size_t(pos) * 4 * width + h * sg::D_HEAD;
+          const int key = (pos % n) & 7;
+          if (fragmentTag) {
+            const int tag = ((pos * heads + h) >> (8 * (digit - 3))) & 255;
+            // Zero K in the partial block to give it zero rounded weight.
+            const bool fullBlock = pos % n < n - n % sg::BK;
+            for (int frag = 0; frag < 4; ++frag) {
+              const int d = frag * 8;
+              // Both the tag and the fragment offsets sum to zero under +--+.
+              const int sign = frag == 0 || frag == 3 ? 1 : -1;
+              q[d] = half(float(tag + 256 * frag));
+              q[d + 1] = half(8.f);
+              if (fullBlock) {
+                q[width + d] = half(float((key & 1) ? sign : -sign));
+                q[width + d + 1] = half(1.f);
+              }
+            }
+            for (int d = 0; d < sg::D_HEAD; ++d)
+              q[2 * width + d] = half(float((d & 1) == (key & 1)));
+            continue;
+          }
           const int channel = ((pos * heads + h) >> (5 * digit)) & 31;
           q[channel] = half(32.f);
-          const int key = (pos % n) & 7;
           for (int d = 0; d < sg::D_HEAD; ++d) {
             q[width + d] = half(float(((d >> shift) & 7) == key));
             q[2 * width + d] = half(float((d & 7) == key));
           }
         }
       }
-      // Winning keys have dot product 32, all others 0. In the fixed half
-      // exponent path the losing weights round to zero. Selection order and
-      // the partial last key block cannot change a winner's value, 0 or 1.
+      // Winning keys score 32. The fixed half exponent path rounds the
+      // zero-score keys' weights to zero, including a suppressed tail.
       *overflow = 0;
       std::fill_n(buffer, words + 2 * guard, T(-3.f));
       if (!sg::launchWide<T>(input, bias, stride, out, n, heads, rows, 1.f, transpose,
@@ -81,7 +103,8 @@ template<class T> void test(int n, bool transpose) {
           for (int c = 0; c < width; ++c) {
             const int id = (r * n + q) * heads + c / sg::D_HEAD;
             const int winner = (id >> (5 * digit + shift)) & 7;
-            const float want = (c & 7) == winner ? 0.5f : 0.f;  // sigmoid(0) = 1/2
+            // Two equal key-parity classes in the fragment passes. All gates are zero.
+            const float want = fragmentTag ? 0.25f : ((c & 7) == winner ? 0.5f : 0.f);
             const float got = float(out[pos * width + c]);
             if (got != want) {
               std::fprintf(stderr, "N=%d tr=%d digit=%d shift=%d r=%d q=%d c=%d got=%g want=%g\n",
