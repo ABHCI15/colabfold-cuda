@@ -43,14 +43,15 @@ def parse_args(argv):
     i = 0
     while i < len(argv):
         x = argv[i]
-        if x.startswith("--show="):
-            show = x[7:]
-        elif x == "--show":
-            if i + 1 >= len(argv):
-                print("--show requires a value")
+        if x == "--show" or x.startswith("--show="):
+            if x == "--show":
+                i += 1
+                show = argv[i] if i < len(argv) else ""
+            else:
+                show = x[7:]
+            if not show.strip() or show.lstrip().startswith("--"):
+                print("--show requires a value (field name or all)")
                 sys.exit(1)
-            show = argv[i + 1]
-            i += 1
         elif x.startswith("--ref-pos-tol="):
             try:
                 rtol = float(x[14:])

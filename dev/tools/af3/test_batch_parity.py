@@ -333,6 +333,18 @@ class BatchParityTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("every compared field identical", out)
 
+    def test_show_requires_a_field(self):
+        for args in (("--show",), ("--show=",), ("--show", ""), ("--show", " "),
+                     ("--show", "--typo"), ("--show=--typo",), ("--show", "--ref-pos-tol=1")):
+            with self.subTest(args=args):
+                code, out = run_cli(self.mod, self.root, self.root / "unused", *args)
+                self.assertEqual(code, 1, out)
+                self.assertIn("--show requires a value", out)
+        for args, field in ((("--show=all",), "all"), (("--show", "all"), "all"), (("--show", "asym_id"), "asym_id")):
+            with self.subTest(args=args):
+                self.assertEqual(self.mod.parse_args(["native", "dump", *args, "--ref-pos-tol=1"]),
+                                 ("native", "dump", field, 1.0))
+
     def test_flat_gather_length_mismatch_and_show_all(self):
         _, meta, tensors, jax = make_matching_case(self.root)
         tensors["batch.queriesToTokenAtoms.indices"] = ("i", np.zeros(10, dtype=np.int32))
