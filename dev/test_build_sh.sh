@@ -211,6 +211,9 @@ cat > "$SB3/bin/g++" <<'EOF'
 #!/usr/bin/env bash
 case " $* " in
   *"/dev/cuda_device0.cpp "*)
+    if [ -n "${WANT_INCLUDE:-}" ]; then
+      [[ " $* " == *" -I$WANT_INCLUDE "* ]] || exit 1
+    fi
     printf '%s\n' '#!/bin/sh' '[ "$CUDA_VISIBLE_DEVICES" = 1 ] || exit 1' 'echo 89' > "${!#}"
     chmod +x "${!#}" ;;
   *) exec "$(dirname "$0")/g++-stub" "$@" ;;
@@ -222,6 +225,12 @@ CUDA_VISIBLE_DEVICES=1 build3
 grep -q -- '-arch=sm_89' "$SB3/bin/nvcc.log" || { echo "FAIL: native build chose the wrong GPU" >&2; exit 1; }
 if CUDA_VISIBLE_DEVICES=-1 build3; then echo "FAIL: guessed after a failed probe" >&2; exit 1; fi
 CUDA_VISIBLE_DEVICES=-1 build3 --archs=90a
+# A toolkit may only install headers under targets. Prefer the explicit toolkit.
+inc="$SB3/CUDA Toolkit/targets/$(uname -m)-linux/include"
+mkdir -p "$inc" "$SB3/include"
+touch "$inc/cuda.h" "$SB3/include/cuda.h"
+CUDA_VISIBLE_DEVICES=1 WANT_INCLUDE="$inc" build3 "--cuda-home=$SB3/CUDA Toolkit" ||
+  { echo "FAIL: mixed GPU probe missed target cuda.h" >&2; exit 1; }
 mv "$SB3/bin/g++-stub" "$SB3/bin/g++"
 mv "$SB3/bin/nvidia-smi-stub" "$SB3/bin/nvidia-smi"
 

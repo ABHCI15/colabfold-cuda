@@ -104,11 +104,11 @@ if ! mkdir -p -- "$_fastcc_w/bin" || ! install -m 755 -- "$_fastcc_src/nvcc" "$_
 fi
 [ ! -e "$_fastcc_r/extras" ] || ln -s -- "$_fastcc_r/extras" "$_fastcc_w/extras"
 [ ! -e "$_fastcc_r/bin/ptxas" ] || ln -s -- "$_fastcc_r/bin/ptxas" "$_fastcc_w/bin/ptxas"
-# build.sh locates libcudart_static.a relative to this wrapper for its direct g++ link.
-for _fastcc_libdir in lib64 targets lib; do
-  [ ! -d "$_fastcc_r/$_fastcc_libdir" ] || ln -s -- "$_fastcc_r/$_fastcc_libdir" "$_fastcc_w/$_fastcc_libdir"
+# build.sh finds cuda.h for the mixed GPU probe and libcudart_static.a relative to nvcc.
+for _fastcc_subdir in include lib64 targets lib; do
+  [ ! -d "$_fastcc_r/$_fastcc_subdir" ] || ln -s -- "$_fastcc_r/$_fastcc_subdir" "$_fastcc_w/$_fastcc_subdir"
 done
-unset _fastcc_libdir
+unset _fastcc_subdir
 if [ -n "$_fastcc_cc" ]; then
   if ! printf '#!/bin/bash\n[[ "$*" == *compute_cap* ]] && echo %s\nexit 0\n' "$_fastcc_cc" > "$_fastcc_w/bin/nvidia-smi" \
     || ! chmod 755 -- "$_fastcc_w/bin/nvidia-smi"; then
