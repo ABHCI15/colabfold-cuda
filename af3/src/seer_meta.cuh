@@ -65,9 +65,7 @@
 #ifndef LF_FL16_SEER_WIDE_STRIDE
 #define LF_FL16_SEER_WIDE_STRIDE 4
 #endif
-#ifndef LF_FL64_SEER
-#define LF_FL64_SEER 0
-#endif
+#include "seer_d64.h"
 #ifndef LF_FL64_SEER_MIN_N
 #define LF_FL64_SEER_MIN_N 961
 #endif
@@ -647,6 +645,7 @@ struct MetaBufD64 {
   bool      (*prepare)(int) = nullptr;
   bool      biasReady = false; // chunk zero of this grid produced bMax
   bool      used = false;      // at least one selector was issued in this group
+  bool      packedOnly = false; // R11 must not enable the R2 path on a fallback
 };
 inline MetaBufD64& metaDevD64() {
   static LF_TLS MetaBufD64 m{};
@@ -657,6 +656,7 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
                                   int stride, int heads, bool f8, float qScale, cudaStream_t stream,
                                   int minN = LF_FL64_SEER_MIN_N, int topK = LF_FL64_SEER_K) {
   auto& m = metaDevD64();
+  if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
   const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads != SELECTOR_HEADS ||
       rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||

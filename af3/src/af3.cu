@@ -1752,13 +1752,16 @@ static int foldMain(int argc, char** argv) {
     constexpr bool seer16WideJob = false;
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+    // A packed 8-bit experiment also enables SPARSE_PASS. Keep its 16-bit
+    // fallback dense unless the user explicitly requested LF_FL64_SEER.
+    const bool d64PackedOnly = LF_FL64_SEER_AUTO && fp8Asked90();
     const bool seerD64Job = seerD64Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
         hopperKernels() && flSpLimit > 0 && t.C == 256 &&
         t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
         gemm16Sms() >= 114 &&
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
-        ((LF_FL64_SEER != 0 && t.n >= LF_FL64_SEER_MIN_N && LF_FL64_2X2 && LF_FLASH64_PVHACC) ||
+        ((LF_FL64_SEER != 0 && !d64PackedOnly && t.n >= LF_FL64_SEER_MIN_N && LF_FL64_2X2 && LF_FLASH64_PVHACC) ||
          (LF_FL64_SEER8 != 0 && t.n >= LF_FL64_SEER8_MIN_N && fp8Asked90()));
 #else
     constexpr bool seerD64Job = false;
@@ -1842,6 +1845,7 @@ static int foldMain(int argc, char** argv) {
       auto& md = seer::metaDevD64();
       md.pendingN = t.n;
       md.prepare = fl90::prepareSeerD64;
+      md.packedOnly = d64PackedOnly;
     }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12

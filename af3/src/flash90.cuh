@@ -151,7 +151,10 @@ inline bool prepareSeerD64(int n) {
   const auto err = lfMalloc(&b, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  m = {b, reinterpret_cast<uint32_t*>(b + scores), maxRg4};
+  // Keep the job's packedOnly policy across the lazy allocation.
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
   return true;
 }
 #endif

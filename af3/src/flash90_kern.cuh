@@ -121,9 +121,7 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #ifndef LF_FL16_SEER_NOPAIR
 #define LF_FL16_SEER_NOPAIR 1
 #endif
-#ifndef LF_FL64_SEER
-#define LF_FL64_SEER 0      // --approx=2, D=64 (Chai-1) 64-tile SeerAttention in stream64x2x2K
-#endif
+#include "seer_d64.h"
 #ifndef LF_FL64_SEER_JOINT
 #define LF_FL64_SEER_JOINT 0
 #endif
