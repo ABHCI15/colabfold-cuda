@@ -8,6 +8,7 @@
 //   - v2 Selector  : biasTileK<BIAS_T> + biasMaskK + seerRg4MaskK (defined in flash90_4x4_8_tu.cu),
 //                    with per-rg4 uncertain-row dense fallback (LF_FL_SP_SEER_FB_TAU=12 log2 units).
 #pragma once
+#include "seer16_adapt.h"
 
 #ifndef LF_FL_SP_SEER
 #define LF_FL_SP_SEER 1
@@ -158,6 +159,28 @@
 // matching existing spDiag=2u / WARP C364 OWN=1; bit 0 = 8-bit, bit 1 = 16-bit; 0 disables own-row forcing).
 #ifndef LF_FL_SEER_JOINT_OWN
 #define LF_FL_SEER_JOINT_OWN 3
+#endif
+// Derived defaults for LF_FL16_SEER_ADAPT (primary switch & schedule bounds in seer16_adapt.h).
+#ifndef LF_FL16_SEER_ADAPT_K0
+#define LF_FL16_SEER_ADAPT_K0 LF_FL16_SEER_K
+#endif
+#ifndef LF_FL16_SEER_ADAPT_EK
+#define LF_FL16_SEER_ADAPT_EK LF_FL16_SEER_K
+#endif
+#ifndef LF_FL16_SEER_ADAPT_F0
+#define LF_FL16_SEER_ADAPT_F0 LF_FL16_SEER_JOINT_F
+#endif
+#ifndef LF_FL16_SEER_ADAPT_F1
+#define LF_FL16_SEER_ADAPT_F1 LF_FL16_SEER_ADAPT_F0
+#endif
+#ifndef LF_FL16_SEER_ADAPT_T0
+#define LF_FL16_SEER_ADAPT_T0 LF_FL16_SEER_JOINT_T
+#endif
+#ifndef LF_FL16_SEER_ADAPT_EF
+#define LF_FL16_SEER_ADAPT_EF LF_FL16_SEER_JOINT_F
+#endif
+#ifndef LF_FL16_SEER_ADAPT_ET
+#define LF_FL16_SEER_ADAPT_ET LF_FL16_SEER_JOINT_T
 #endif
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 1      // 1: joint per-item softmax-mass selector for wide 8-bit (LF_FL8_SEER_WIDE) & 16-bit (LF_FL16_SEER_WIDE)
@@ -611,22 +634,72 @@ inline bool launchMeanSelector(const half* bias, bool biasT, int n, int stride, 
                        m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }
+#if LF_FL16_SEER_ADAPT != 0
+inline int interpPos16(int v0, int v1, int blk, int s0, int s1) {
+  if (blk < s0 || blk >= s1 || s1 <= s0) return v0;
+  const int den = (s1 - 1 > s0) ? (s1 - 1 - s0) : 1;
+  const int num = blk - s0;
+  const int a = (v0 > 0) ? v0 : 0;
+  const int b = (v1 > 0) ? v1 : 0;
+  return (a * (den - num) + b * num + den / 2) / den;
+}
+inline int adapt16TopK(int blk, int pass, int nBlks) {
+  const int kBase = (LF_FL16_SEER_K >= 3) ? LF_FL16_SEER_K : 3;
+  if (blk < 0) return kBase;
+  if (LF_FL16_SEER_ADAPT == 2 && pass < LF_FL16_SEER_ADAPT_R_LATE) {
+    return (LF_FL16_SEER_ADAPT_EK >= 3) ? LF_FL16_SEER_ADAPT_EK : 3;
+  }
+  const int tot = (nBlks > 0) ? nBlks : 48;
+  const int s1 = (tot > LF_FL16_SEER_ADAPT_TAIL) ? (tot - LF_FL16_SEER_ADAPT_TAIL) : tot;
+  if (blk >= s1) return (LF_FL16_SEER_ADAPT_K0 >= 3) ? LF_FL16_SEER_ADAPT_K0 : 3;
+  const int k = interpPos16(LF_FL16_SEER_ADAPT_K0, LF_FL16_SEER_ADAPT_K1, blk, LF_FL16_SEER_ADAPT_S0, s1);
+  return (k >= 3) ? k : 3;
+}
+inline void adapt16JointFT(int blk, int pass, int nBlks, int& flrPct, int& thrPct) {
+  if (blk < 0) { flrPct = LF_FL16_SEER_JOINT_F; thrPct = LF_FL16_SEER_JOINT_T; return; }
+  if (LF_FL16_SEER_ADAPT == 2 && pass < LF_FL16_SEER_ADAPT_R_LATE) {
+    flrPct = LF_FL16_SEER_ADAPT_EF;
+    thrPct = LF_FL16_SEER_ADAPT_ET;
+    return;
+  }
+  const int f0 = LF_FL16_SEER_ADAPT_F0 > 0 ? LF_FL16_SEER_ADAPT_F0 : LF_FL16_SEER_JOINT_F;
+  const int f1 = (LF_FL16_SEER_ADAPT_F1 > 0 && LF_FL16_SEER_ADAPT_F1 < f0) ? LF_FL16_SEER_ADAPT_F1 : f0;
+  const int t0 = LF_FL16_SEER_ADAPT_T0 > 0 ? LF_FL16_SEER_ADAPT_T0 : LF_FL16_SEER_JOINT_T;
+  const int t1 = (LF_FL16_SEER_ADAPT_T1 > t0) ? LF_FL16_SEER_ADAPT_T1 : t0;
+  const int tot = (nBlks > 0) ? nBlks : 48;
+  const int s1 = (tot > LF_FL16_SEER_ADAPT_TAIL) ? (tot - LF_FL16_SEER_ADAPT_TAIL) : tot;
+  if (blk >= s1) { flrPct = f0; thrPct = t0; return; }
+  flrPct = interpPos16(f0, f1, blk, LF_FL16_SEER_ADAPT_S0, s1);
+  thrPct = interpPos16(t0, t1, blk, LF_FL16_SEER_ADAPT_S0, s1);
+}
+#endif
 #if LF_FL_SEER_JOINT
 inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int stride, int heads,
                                     bool is8, cudaStream_t stream,
-                                    int minN = LF_FL16_SEER_MIN_N) {
+                                    int minN = LF_FL16_SEER_MIN_N
+#if LF_FL16_SEER_ADAPT != 0
+                                    , int massFloorPctOverride = -1, int thrPctOverride = -1
+#endif
+                                    ) {
   auto& m = metaDev16();
   if (!m.spBuf64 || !bias || heads != SELECTOR_HEADS || n < minN || n > MAX_N16 ||
       stride < n || (n + 63) / 64 < 4) return false;
+#if LF_FL16_SEER_ADAPT != 0
+  const int massFloorPct = (massFloorPctOverride > 0) ? massFloorPctOverride : (is8 ? LF_FL8_SEER_JOINT_F : LF_FL16_SEER_JOINT_F);
+  const int thrPct       = (thrPctOverride > 0)       ? thrPctOverride       : (is8 ? LF_FL8_SEER_JOINT_T : LF_FL16_SEER_JOINT_T);
+  const int minKeep      = (LF_FL_SEER_JOINT_MIN_K >= 3) ? LF_FL_SEER_JOINT_MIN_K : 3;
+#else
   const int massFloorPct = is8 ? LF_FL8_SEER_JOINT_F : LF_FL16_SEER_JOINT_F;
   const int thrPct       = is8 ? LF_FL8_SEER_JOINT_T : LF_FL16_SEER_JOINT_T;
+  const int minKeep      = LF_FL_SEER_JOINT_MIN_K;
+#endif
   const int maxKeep      = is8 ? LF_FL8_SEER_JOINT_MAX_K : LF_FL16_SEER_JOINT_MAX_K;
   const int last         = ((n - 1) & 63) + 1;
   const uint32_t spDiag  = ((LF_FL_SEER_JOINT_OWN & (is8 ? 1 : 2)) != 0) ? 2u : 0u;
   // Match consumer tail-tile pinning: 8-bit pins tiles-1 for LAST<64 (last<=48); 16-bit pins when n%64!=0.
   const bool pinLast     = is8 ? (last <= 48) : ((n & 63) != 0);
   launchJointMeanSelectorTU(bias, biasT, n, stride, heads, spDiag, massFloorPct, thrPct,
-                            LF_FL_SEER_JOINT_MIN_K, maxKeep, pinLast, FL16_CHAIN_FLOOR_MASK,
+                            minKeep, maxKeep, pinLast, FL16_CHAIN_FLOOR_MASK,
                             m.qMean, m.kMean, m.bMax, m.spBuf64, stream);
   return true;
 }

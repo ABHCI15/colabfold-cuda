@@ -18,7 +18,11 @@ inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
-inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
+inline LF_TLS bool SEER_JOINT_MODEL = false;
+#if LF_FL16_SEER_ADAPT != 0
+inline LF_TLS int SP_PASS = 0;
+inline LF_TLS int SP_NBLKS = 48;
+#endif  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
 #ifndef LF_ROWCOL8
 #define LF_ROWCOL8 1
 #endif
@@ -2148,11 +2152,20 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 if (SPARSE_PASS && seerReady && GATE_OUT.sparseOk && p.approx && p.pv8tPack && p.outSc >= 16.f &&
                     !PV_HACC_OFF && !PV_HACC_HOLD && p.rows == p.n && !qBias && !p.gate8 &&
 #if LF_FL_SEER_JOINT
-                    (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM) :
+#if LF_FL16_SEER_ADAPT != 0
+                    (SEER_JOINT_MODEL ? [&]() { int fP = LF_FL16_SEER_JOINT_F, tP = LF_FL16_SEER_JOINT_T; seer::adapt16JointFT(GATE_OUT.spBlk, SP_PASS, SP_NBLKS, fP, tP); return seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM, LF_FL16_SEER_MIN_N, fP, tP); }() :
+                     seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL16_SEER_MIN_N, seer::adapt16TopK(GATE_OUT.spBlk, SP_PASS, SP_NBLKS)))) {
 #else
-                    (
-#endif
+                    (SEER_JOINT_MODEL ? seer::launchJointMeanSelector(bias, p.biasT, p.n, stride, p.heads, false, STREAM) :
                      seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM))) {
+#endif
+#else
+#if LF_FL16_SEER_ADAPT != 0
+                    seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM, LF_FL16_SEER_MIN_N, seer::adapt16TopK(GATE_OUT.spBlk, SP_PASS, SP_NBLKS))) {
+#else
+                    seer::launchMeanSelector(bias, p.biasT, p.n, stride, p.heads, STREAM)) {
+#endif
+#endif
                   p.spBuf = seer::metaDev16().spBuf64;
                   p.spPrebuilt = true;
                   p.spJoint = SEER_JOINT_MODEL;

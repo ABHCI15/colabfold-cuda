@@ -8,6 +8,7 @@
 // f16 pairs - which ARE the A fragments of O += P V (m64n32k16, V N-major as TMA laid it, the instruction's transposed B) and of the
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
+#include "seer16_adapt.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -67,6 +68,9 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
   bool sparseOk = false;   // (block-sparse 8-bit pair attention: Pairformer blocks >= LF_FL_SP_SKIP_B)
+#if LF_FL16_SEER_ADAPT != 0
+  int spBlk = -1;          // (Pairformer block index 0..B-1, -1 for non-Pairformer blocks)
+#endif
   int row0 = 0;            // (chunk starting row offset in [0, n) for chunked SeerAttention)
   bool wantGatherE8 = false, gatherE8 = false;   // (--approx: flash90 writes E4M3 permuted gathered tile; gout90 consumes E4M3)
   float qs = 0.f; bool q8 = false;   // (the caller's score scale times log2 e, armed with `want`; q8: gin90 wrote the queries e4m3 at qs / 4)
@@ -177,24 +181,45 @@ inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS bool SEER_READY = false;
 #endif
 
-inline bool pairformerSparseEligible(const char* pre, bool allowWhere = false) {
+inline bool pairformerSparseEligible(const char* pre, bool allowWhere = false
+#if LF_FL16_SEER_ADAPT != 0
+                                     , int* blkOut = nullptr
+#endif
+                                     ) {
+#if LF_FL16_SEER_ADAPT != 0
+  if (blkOut) *blkOut = -1;
+#endif
   if (!pre) return false;
   auto startsWith = [](const char* s, const char* pref, int len) -> bool {
     for (int i = 0; i < len; ++i) if (s[i] != pref[i]) return false;
     return true;
   };
-  auto parseIdx = [](const char* p, int minIdx, bool allowTilde) -> bool {
+  auto parseIdx = [](const char* p, int minIdx, bool allowTilde, int* outIdx = nullptr) -> bool {
     if (*p < '0' || *p > '9') return false;
     int idx = 0;
     while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
     if (allowTilde && p[0] == '~' && p[1] == 'c' && p[2] == '1' && p[3] == '2' && p[4] == '8') p += 5;
-    return (*p == '\0' || *p == '.') && idx >= minIdx;
+    if ((*p == '\0' || *p == '.') && idx >= minIdx) { if (outIdx) *outIdx = idx; return true; }
+    return false;
   };
   if (startsWith(pre, "trunk.pairformerBlocks.", 23)) {
-    if (!allowWhere) return parseIdx(pre + 23, LF_FL_SP_SKIP_B, false);
-    const bool valid = parseIdx(pre + 23, 0, false);
+    int idx = -1;
+    if (!allowWhere) {
+      if (!parseIdx(pre + 23, LF_FL_SP_SKIP_B, false, &idx)) return false;
+#if LF_FL16_SEER_ADAPT != 0
+      if (blkOut) *blkOut = idx;
+#endif
+      return true;
+    }
+    const bool valid = parseIdx(pre + 23, 0, false, &idx);
     const bool late  = parseIdx(pre + 23, LF_FL_SP_SKIP_B, false);
-    return valid && ((LF_FL_SP_WHERE & (late ? 1 : 8)) != 0);
+    if (valid && ((LF_FL_SP_WHERE & (late ? 1 : 8)) != 0)) {
+#if LF_FL16_SEER_ADAPT != 0
+      if (blkOut) *blkOut = idx;
+#endif
+      return true;
+    }
+    return false;
   }
   if (allowWhere && (LF_FL_SP_WHERE & 2) != 0 && startsWith(pre, "trunk.msaBlocks.", 16)) {
     return parseIdx(pre + 16, LF_FL_SP_MSA_SKIP_B, false);
