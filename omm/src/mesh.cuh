@@ -6,6 +6,9 @@
 // The influence function G(k) = k_coul 4 pi / k^2 chihat(k rc) h^6 / (What(k)^2 L^3) (k = 0: zero) folds the window's
 // deconvolution and every normalisation in; cuFFT's transforms are unnormalised, so
 //   E = 1/2 sum_k G |B_k|^2,   c = C2R(G B),   F_i = -q_i sum_m grad phi(x_i - m h) c_m.
+#ifndef LF_OMM_MESH_C32
+#define LF_OMM_MESH_C32 0
+#endif
 #pragma once
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -312,3 +315,6 @@ __global__ void interpolateForces(int nslots, const float4* spos, const int* slo
 }
 
 }  // namespace omm
+#if LF_OMM_MESH_C32
+#include "mesh_c32.cuh"
+#endif

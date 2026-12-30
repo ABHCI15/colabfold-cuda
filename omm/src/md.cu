@@ -46,6 +46,9 @@ static int run(int argc, char** argv) {
 #if LF_OMM_LEAN_STEP
                " --step=double|lean"
 #endif
+#if LF_OMM_MESH_C32
+               " --mesh-bands=0|-1|auto|N --mesh-sandwich"
+#endif
                "; see omm/README.md)\n"); return 0; }
         if (matchFlag(a, "--system=", v)) { if (v.empty()) { fprintf(stderr, "Error: omm-md: --system requires a path (--help)\n"); return 1; } sys_path = v; }
         else if (matchFlag(a, "--steps=", v)) { if (!parseLL("omm-md", "--steps", v, 0, steps)) return 1; }
@@ -67,6 +70,10 @@ static int run(int argc, char** argv) {
         else if (matchFlag(a, "--nf=", v)) { if (!parseInt("omm-md", "--nf", v, 0, INT_MAX, prm.nf)) return 1; }
         else if (matchFlag(a, "--rc-coul=", v)) { if (!parseDouble("omm-md", "--rc-coul", v, 0.0, false, prm.rcCoul)) return 1; }
         else if (a == "--sorted") prm.sorted = true;
+#if LF_OMM_MESH_C32
+        else if (matchFlag(a, "--mesh-bands=", v)) { if (v == "auto") prm.meshBands = -1; else if (!parseInt("omm-md", "--mesh-bands", v, -1, 32, prm.meshBands)) return 1; }
+        else if (a == "--mesh-sandwich") prm.meshSandwich = true;
+#endif
 #if LF_OMM_LEAN_STEP
         else if (matchFlag(a, "--step=", v)) {
             if (v == "lean") useLean = true;
