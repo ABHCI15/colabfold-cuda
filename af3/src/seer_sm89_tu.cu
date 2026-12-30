@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(128, 4) biasMaxTileSm89K(
 
 // Per-(rg4, head) selector: 64 threads, 8.25 KiB SMEM (supports any heads <= 16).
 __global__ void __launch_bounds__(64, 6) seerRg4HeadMeanMaskSm89K(
-    int rows, int T, int W, int heads, int topK, uint32_t spDiag, uint64_t chainFloor,
+    int rows, int T, int W, int heads, int topK, uint32_t spDiag, uint64_t chainFloor, int chunkRow0,
     const half* __restrict__ qMean, const half* __restrict__ kMean,
     const float* __restrict__ bMax, uint64_t* __restrict__ itemMask) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
@@ -303,13 +303,19 @@ __global__ void __launch_bounds__(64, 6) seerRg4HeadMeanMaskSm89K(
           if (qt + 1 < T) m |= (1ull << (qt + 1));
         }
       }
+      if (spDiag & 2u) {
+        const int rt0 = (chunkRow0 + r0) >> 6;
+        const int rt1 = (chunkRow0 + rEnd - 1) >> 6;
+        if (rt0 >= 0 && rt0 < T) m |= (1ull << rt0);
+        if (rt1 >= 0 && rt1 < T) m |= (1ull << rt1);
+      }
       m = (m | chainFloor) & fullM;
       if (__popcll(m) < 3) m = (m | 7ull) & fullM;
     }
     if (lane == 0) itemMask[maskBase + (size_t)qt] = m;
   }
 #else
-  (void)rows; (void)T; (void)W; (void)heads; (void)topK; (void)spDiag; (void)chainFloor; (void)qMean; (void)kMean; (void)bMax; (void)itemMask;
+  (void)rows; (void)T; (void)W; (void)heads; (void)topK; (void)spDiag; (void)chainFloor; (void)chunkRow0; (void)qMean; (void)kMean; (void)bMax; (void)itemMask;
 #endif
 }
 
@@ -636,7 +642,7 @@ void launchFlash8h(bool nogate, bool qgPack, const half* qkvg, const uint8_t* K8
     m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads;
   }
   seerRg4HeadMeanMaskSm89K<<<dim3(rg4, heads), 64, 0, stream>>>(
-      (int)rows, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK,
+      (int)rows, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK, ROW0,
       m.qMean, m.kMean, m.bMax, m.itemMask);
   dim3 g12((unsigned)T, (unsigned)(((rows + 3) / 4) * heads));
   constexpr int B12 = 49152;
@@ -673,7 +679,7 @@ const uint64_t* buildMaskF16(const half* qkvg, const half* bias, int biasStride,
     m.bMaxBias = bias; m.bMaxN = n; m.bMaxH = heads;
   }
   seerRg4HeadMeanMaskSm89K<<<dim3(rg4, heads), 64, 0, stream>>>(
-      (int)rows, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK,
+      (int)rows, T, W, heads, LF_SEER_SM89_K, (uint32_t)LF_SEER_SM89_DIAG, CHAIN_FLOOR_MASK, ROW0,
       m.qMean, m.kMean, m.bMax, m.itemMask);
   outT64 = T;
   return m.itemMask;
@@ -691,7 +697,7 @@ __device__ __forceinline__ void cpAsync16U(uint32_t dst, const void* src, bool o
 }
 __device__ __forceinline__ void ldsm4U(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 }
 __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);

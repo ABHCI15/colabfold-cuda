@@ -60,19 +60,24 @@ inline MetaBuf& meta() {
 inline LF_TLS bool SPARSE_PASS = false;
 inline LF_TLS bool ARMED = false;
 inline LF_TLS bool FRESH_BIAS = true;
+inline LF_TLS int ROW0 = 0;
 inline LF_TLS uint64_t CHAIN_FLOOR_MASK = 0ull;
 inline LF_TLS bool FUSE_WANT = false;
 inline LF_TLS float FUSE_SCALE = 0.f;
 
 struct Scope {
   bool prevArmed, prevFresh;
-  Scope(bool arm, bool fresh) : prevArmed(ARMED), prevFresh(FRESH_BIAS) {
+  int prevRow0;
+  Scope(bool arm, bool fresh, int row0 = 0)
+      : prevArmed(ARMED), prevFresh(FRESH_BIAS), prevRow0(ROW0) {
     ARMED = arm;
     FRESH_BIAS = fresh;
+    ROW0 = row0;
   }
   ~Scope() {
     ARMED = prevArmed;
     FRESH_BIAS = prevFresh;
+    ROW0 = prevRow0;
   }
 };
 
