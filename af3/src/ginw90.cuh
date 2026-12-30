@@ -5,7 +5,7 @@
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
 #ifndef LF_GINW16_RS320          // (here, above the LF_GINW90_TU guard: ginw90pp.cuh reads it in ginw90_tu.cu as well as in the main unit)
-#define LF_GINW16_RS320 0          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
+#define LF_GINW16_RS320 1          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
 #endif
 #ifndef LF_GOUTW_GIN90
 #define LF_GOUTW_GIN90 1
