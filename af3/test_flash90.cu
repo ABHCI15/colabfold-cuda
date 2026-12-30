@@ -25,7 +25,9 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&qkvg, nq * 2)); CK(cudaMalloc(&bias, nb * 2));
   CK(cudaMalloc(&o1, rows * n * W * 2)); CK(cudaMalloc(&o2, rows * n * W * 2));
   CK(cudaMemcpy(qkvg, hq.data(), nq * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(bias, hb.data(), nb * 2, cudaMemcpyHostToDevice));
-  CK(cudaMemset(o1, 0, rows * n * W * 2)); CK(cudaMemset(o2, 0, rows * n * W * 2));
+  // A skipped FP16 store leaves a NaN in the copied preflight output.
+  CK(cudaMemsetAsync(o1, 0xff, rows * n * W * 2, STREAM));
+  CK(cudaMemsetAsync(o2, 0xff, rows * n * W * 2, STREAM));
   auto old = [&] {
     if (D == 16) flashGrid2RRun<16, 2, 48, 2, 2>(qkvg, bias, stride, o1, n, heads, rows, scale, nullptr);
     else flashGrid2RRun<32, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, o1, n, heads, rows, scale, nullptr);
@@ -41,7 +43,7 @@ int main(int argc, char** argv) {
   old(); neu(); CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
   std::vector<half> a(rows * n * W), b(rows * n * W);
   CK(cudaMemcpy(a.data(), o1, a.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), o2, b.size() * 2, cudaMemcpyDeviceToHost));
-  double n1 = 0, n2 = 0, d12 = 0, den = 0; size_t bad = 0;
+  double n1 = 0, n2 = 0, d12 = 0, den = 0;
   for (int t = 0; t < 1024; ++t) {
     const size_t r = (size_t)(t * 2654435761u) % rows; const int i = t < 64 ? n - 1 - t % std::min(n, 64) : (t * 40503) % n, h = t % heads;
     std::vector<double> sc(n); double mx = -1e30;
@@ -58,13 +60,23 @@ int main(int argc, char** argv) {
       const size_t k = (r * n + i) * W + h * D + d;
       const double x = __half2float(a[k]), y = __half2float(b[k]);
       n1 += (x - o) * (x - o); n2 += (y - o) * (y - o); d12 += (x - y) * (x - y); den += o * o;
-      bad += !std::isfinite(y);
     }
   }
-  double all = 0, alld = 0; size_t nonfin = 0;
-  for (size_t k = 0; k < a.size(); ++k) { const double x = __half2float(a[k]), y = __half2float(b[k]); all += (x - y) * (x - y); alld += x * x; nonfin += !std::isfinite(y); }
+  double all = 0, alld = 0;
+  size_t baselineNonfinite = 0, candidateNonfinite = 0;
+  for (size_t k = 0; k < a.size(); ++k) {
+    const double x = __half2float(a[k]), y = __half2float(b[k]);
+    all += (x - y) * (x - y);
+    alld += x * x;
+    baselineNonfinite += !std::isfinite(x);
+    candidateNonfinite += !std::isfinite(y);
+  }
+  if (baselineNonfinite || candidateNonfinite) {
+    fprintf(stderr, "non-finite preflight outputs: flashGrid2R %zu, flash90 %zu\n", baselineNonfinite, candidateNonfinite);
+    return 1;
+  }
   printf("n %d rows %zu: relRMS from the f32 reference: flashGrid2R %.3e, flash90 %.3e; between them (sample) %.3e, (all) %.3e; non-finite %zu\n",
-         n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), nonfin);
+         n, rows, sqrt(n1 / den), sqrt(n2 / den), sqrt(d12 / den), sqrt(all / alld), candidateNonfinite);
   cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
   const double flop = 4.0 * D * (double)n * n * rows * heads;
   std::vector<float> t1, t2;
