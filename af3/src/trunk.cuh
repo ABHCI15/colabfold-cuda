@@ -4474,7 +4474,8 @@ inline bool st90Eligible(bool pair16, int n, int C, int heads, int d, const floa
   static const int env = 1;
   static const bool lnhOn = true;
   return env > 0 && lnhOn && hopperKernels() && pair16 && C == 128 && heads == 16 && d == 24 &&
-         (!seqMask || MASK_ALL_ONES) && (n & 7) == 0 && n >= std::max(64, h90Min()) && n <= 4096;
+         (!seqMask || MASK_ALL_ONES) && ((n & 7) == 0 || (LF_ST90_RAGGED && approxAllowed(2))) &&
+         n >= std::max(64, h90Min()) && n <= 4096;
 }
 // phase 1: only the pair logits (the one read of the pair), returned; phase 2: the rest, from `plGiven` - the whole-pair
 // form's two halves, for the trunk's second stream (pairformerBlockAt)
