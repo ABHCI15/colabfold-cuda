@@ -3130,15 +3130,12 @@ inline void e8SatReport() {
   }
 }
 // a weight packed s8 once, by name (forgotten with the derived weights)
-template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack,
-                                                        bool guardCapture = false) {
+template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
   static LF_TLS std::map<std::string, unsigned char*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
   auto it = made.find(key);
   if (it != made.end()) return it->second;
-  // A warm Ada pack is valid during capture. Only a miss needs cudaMalloc.
-  if (guardCapture && capturingNow()) return nullptr;
   unsigned char* d; CK(cudaMalloc(&d, bytes));
   pack(d);
   return made.emplace(key, d).first->second;

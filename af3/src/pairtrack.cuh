@@ -3261,6 +3261,123 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "glu90.cuh"
 #include "glu80.cuh"
 #include "../../ef2/src/transi8.cuh"
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+namespace ti8f_sm89 {
+struct Packed {
+  wide_ada_slab::HeldSlab slab{};
+  const half* w1 = nullptr;
+  const half* w2 = nullptr;
+  int I = 0;
+};
+struct State {
+  bool prepared = false;
+  bool declined = false;
+  bool hooked = false;
+  std::map<std::string, Packed> cache;
+};
+inline State& state() {
+  static LF_TLS State s;
+  return s;
+}
+inline void clearCache(bool trimPoolAfter = false) {
+  State& s = state();
+  s.prepared = s.declined = false;
+  wide_ada_slab::freeHeldSlabs([&](auto&& fn) {
+    for (auto& kv : s.cache) fn(kv.second.slab);
+  }, trimPoolAfter);
+  s.cache.clear();
+}
+inline void decline() { clearCache(/*trimPoolAfter=*/true); state().declined = true; }
+inline void prepareModel() {
+  State& s = state();
+  if (!s.hooked) {
+    FORGET_HOOKS.push_back([] { clearCache(); });
+    s.hooked = true;
+  }
+  if (s.prepared || s.declined || capturingNow()) return;
+  if (ccOf() != 89 || !fp8Tensor() || !lfmath::allowApprox() || INT8_HELD ||
+      !smHolds(2, ti8f::smem()))
+    return;
+  struct Target { std::string pre; int I; };
+  std::vector<Target> targets;
+  const std::string t1Suffix = ".pairTransition.transition1";
+  const size_t cutSuffix = sizeof(".transition1") - 1;
+  for (const auto& [name, e] : M.index) {
+    if (!weightOnDevice(name, e)) continue;
+    if (name.size() <= t1Suffix.size() ||
+        name.compare(name.size() - t1Suffix.size(), t1Suffix.size(), t1Suffix) != 0)
+      continue;
+    const std::string pre = name.substr(0, name.size() - cutSuffix);
+    if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0 ||
+        pre.compare(0, 9, "affinity.") == 0)
+      continue;
+    if (!hasW(pre + ".transition2") || !hasW(pre + ".inputLayerNormScale")) continue;
+    if ((int)lenW(pre + ".inputLayerNormScale") != ti8::C) continue;
+    const size_t w1Len = lenW(pre + ".transition1");
+    if (w1Len == 0 || (w1Len % (2 * (size_t)ti8::C)) != 0) continue;
+    const int I = (int)(w1Len / (2 * (size_t)ti8::C));
+    if (I <= 0 || (I % ti8f::NC) != 0 || lenW(pre + ".transition2") != (size_t)I * (size_t)ti8::C) continue;
+    targets.push_back({pre, I});
+  }
+  if (targets.empty()) { s.prepared = true; return; }
+  size_t needBytes = 0;
+  std::vector<std::string> cold;
+  for (const Target& t : targets) {
+    if (s.cache.find(t.pre) == s.cache.end()) {
+      needBytes += wide_ada_slab::alignUp256(ti8f::packedBytes(t.I));
+      cold.push_back(t.pre + ".transition1");
+      cold.push_back(t.pre + ".transition2");
+    }
+  }
+  needBytes += coldHalfBytes(cold);
+  if (needBytes > 0 && !roomFor(needBytes)) { decline(); return; }
+  struct Rollback {
+    bool committed = false;
+    ~Rollback() { if (!committed) clearCache(/*trimPoolAfter=*/true); }
+  } rb;
+  bool packedAny = false;
+  bool primed = false;
+  for (const Target& t : targets) {
+    const half* W1 = Wh(t.pre + ".transition1");
+    const half* W2 = Wh(t.pre + ".transition2");
+    if (!W1 || !W2) { rb.committed = true; decline(); return; }
+    auto it = s.cache.find(t.pre);
+    if (it != s.cache.end() && it->second.w1 == W1 && it->second.w2 == W2 && it->second.I == t.I)
+      continue;
+    if (it != s.cache.end()) {
+      wide_ada_slab::HeldSlab old = it->second.slab;
+      s.cache.erase(it);
+      wide_ada_slab::freeHeldSlabOne(old, false);
+    }
+    wide_ada_slab::HeldSlabGuard guard;
+    if (!wide_ada_slab::allocHeldSlab(guard.slab, wide_ada_slab::alignUp256(ti8f::packedBytes(t.I)))) {
+      rb.committed = true; decline(); return;
+    }
+    if (!primed) { ti8f::primeSmem<P16>(); primed = true; }
+    ti8f::pack(W1, W2, guard.slab.ptr, t.I);
+    CK(cudaGetLastError());
+    Packed p{};
+    p.w1 = W1; p.w2 = W2; p.I = t.I;
+    auto inserted = s.cache.emplace(t.pre, p);
+    if (inserted.second) inserted.first->second.slab = guard.release();
+    packedAny = true;
+  }
+  if (packedAny) pdlMarkPack();
+  rb.committed = true;
+  s.prepared = true;
+}
+inline const unsigned char* lookup(const std::string& pre, int I) {
+  const State& s = state();
+  if (!s.prepared) return nullptr;
+  const auto it = s.cache.find(pre);
+  if (it == s.cache.end() || it->second.I != I) return nullptr;
+  // Missing mirrors must fall through without allocating during capture.
+  const auto w1 = WH.find(pre + ".transition1"), w2 = WH.find(pre + ".transition2");
+  if (w1 == WH.end() || w2 == WH.end() || it->second.w1 != w1->second || it->second.w2 != w2->second) return nullptr;
+  return it->second.slab.ptr;
+}
+}  // namespace ti8f_sm89
+#endif
 #include "gridi8.cuh"
 #if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
 #include "mx8hyb12host.cuh"
@@ -3430,19 +3547,18 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>)
     if (!xnGiven && !last16 && PAIR16 && C == ti8::C && I % ti8f::NC == 0 &&
         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS) {
+      const unsigned char* wq = nullptr;
 #if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
-      const bool ada = proc().fp8Asked && adaInt8Eligible(pre) && smHolds(2, ti8f::smem());
-#else
-      constexpr bool ada = false;
+      if (adaInt8Eligible(pre) && smHolds(2, ti8f::smem())) wq = ti8f_sm89::lookup(pre, I);
 #endif
-      if (ada || (int8Asked() && smHolds(3, ti8f::smem()))) {
-        const auto* wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I), [&](unsigned char* d) {
+      if (!wq && int8Asked() && smHolds(3, ti8f::smem())) {
+        wq = i8Packed(pre + ".ti8f", ti8f::packedBytes(I), [&](unsigned char* d) {
           ti8f::pack(Wh(pre + ".transition1"), Wh(pre + ".transition2"), d, I);
-        }, ada);
-        if (wq) {
-          ti8f::run<P16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));
-          return;
-        }
+        });
+      }
+      if (wq) {
+        ti8f::run<P16>(x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), wq, rows, I, into(x));
+        return;
       }
     }
   // (512 channels on an A100, a bf16 pair - IntelliFold-2: the widening on the INT8 tensor cores, ti8w, 1.4x transitionUpK<512>'s;

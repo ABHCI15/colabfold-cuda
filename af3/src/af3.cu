@@ -572,6 +572,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) trans_wide_ada::prepareModel();
 #endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) ti8f_sm89::prepareModel();
+#endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) gridwa::prepareModel();
 #endif
@@ -605,7 +608,7 @@ static int foldMain(int argc, char** argv) {
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
     constexpr bool countSlabs = true;
 #elif LF_TRANS_WIDE_ADA
     const bool countSlabs = trans_wide_ada::enabled();
@@ -661,6 +664,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     if (fast) trans_wide_ada::prepareModel();
+#endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+    if (fast) ti8f_sm89::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     if (fast) gridwa::prepareModel();
@@ -760,6 +766,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
+#endif
+#if LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+    ti8f_sm89::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
