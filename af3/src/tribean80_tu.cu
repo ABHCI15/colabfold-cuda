@@ -9,6 +9,7 @@
 #if LF_TRI_BEAN80
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -1377,24 +1378,23 @@ tribean80_mask_ij(const float* __restrict__ An,
 namespace tribean80 {
 
 bool ready() {
-  static bool checked[16] = {};
-  static bool ok[16] = {};
+  // 0 = uninitialized, -1 = unsupported/failed, 1 = supported
+  static std::atomic<int> state[16]{};
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
     (void)cudaGetLastError();
     return false;
   }
-  if (checked[dev]) return ok[dev];
+  const int cached = state[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
   cudaFuncAttributes attr{};
   if (cudaFuncGetAttributes(&attr, tri_p0_i8_64_kernel) != cudaSuccess) {
     (void)cudaGetLastError();
-    checked[dev] = true;
-    ok[dev] = false;
+    state[dev].store(-1, std::memory_order_release);
     return false;
   }
   const bool valid = (attr.binaryVersion >= 80 || attr.ptxVersion >= 80);
-  checked[dev] = true;
-  ok[dev] = valid;
+  state[dev].store(valid ? 1 : -1, std::memory_order_release);
   return valid;
 }
 
