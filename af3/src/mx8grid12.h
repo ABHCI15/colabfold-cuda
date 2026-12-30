@@ -104,6 +104,12 @@ bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K, int N);
 // Packs row-major half W[K, N] -> MXFP8 w8[NT*128, K] + sfW[NT, K/64, 128] uint16.
 // Zero-pads columns >= N when N is not a multiple of 128. Elementwise !isfinite check traps into *ovf.
 void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsigned* ovf, cudaStream_t stream);
+#if LF_MPFA12_SM12
+bool nv4GiReady(cudaStream_t stream);
+bool encodeWeightMapNv4(CUtensorMap* out, const uint8_t* w4);
+bool packWeightsNv4(const half* W, uint8_t* w4, uint32_t* sfW4, float* dScale, unsigned* amaxBits,
+                    unsigned* ovf, cudaStream_t stream);
+#endif
 
 // Launches L2-chunked 2-pass MXFP8 wide gridIn from already-normed half act[prs, C] -> half qkvgOut[prs, N]
 // (+ optional fused gateBias[Wd] on columns [3*Wd, 4*Wd)). Pre-encodes full+tail TMA maps before launching any chunk.
