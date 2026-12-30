@@ -845,6 +845,8 @@ __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, in
 // coordinates - so they are made for all the schedule's levels in one batch before sampling (precomputeNow), the same products
 // in the same precision, and a step's kernels read their slice at these element offsets, which the step's pre-copy writes
 // ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
+// Keep every kernel that reads or writes these offsets in the driver (LF_OWN(0)). Each
+// separately compiled CUDA unit has its own copy. The sampler updates the driver's copy.
 __device__ __align__(16) unsigned long long LF_DT_OFF[2];
 __device__ __forceinline__ uint32_t adaPk16(float a, float b) { const __half2 h = __floats2half2_rn(a * (1.f / 64.f), b * (1.f / 64.f)); return *reinterpret_cast<const uint32_t*>(&h); }   // (adaln_f16_90.cuh's residual)
 struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* actBf; unsigned* f16Ovf; };   // (f16Ovf set: actBf holds f16 / 64, adaln_f16_90.cuh)
@@ -1109,7 +1111,7 @@ gatedAddAdaLnTokDualK(float* __restrict__ act, const half* __restrict__ y, const
                       int period, const half* __restrict__ scale2, const half* __restrict__ shift2, half* __restrict__ out2,
                       const half* __restrict__ y2, const half* __restrict__ gate2, float e8b,
                       uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
-#if LF_OWN(2)
+#if LF_OWN(0)
 {
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; scale2 += oN; shift2 += oN; if (gate) gate += oR; if (gate2) gate2 += oR; } }
@@ -1304,7 +1306,7 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
                   const TI* __restrict__ y2 = nullptr, const TI* __restrict__ gate2 = nullptr, float e8 = 0.f, float e8b = 0.f,
                   uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr,
                   __nv_bfloat16* __restrict__ actBfInit = nullptr, bool initF16 = false)
-#if LF_OWN(5)
+#if LF_OWN(0)
 {
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     if (oN | oR) { scale += oN; shift += oN; if (scale2) { scale2 += oN; shift2 += oN; } if (gate) gate += oR; if (gate2) gate2 += oR; } }
@@ -1886,7 +1888,7 @@ gatedAddAdaLnSamplesK(float* __restrict__ act, const half* y, const half* gate, 
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2,
                       float e8 = 0.f, uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr,
                       uint64_t aProp = 0)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
   constexpr int B = Dual ? 2 : 1;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
@@ -2151,7 +2153,7 @@ __global__ void __launch_bounds__(K_TOK * 480)
 gatedAddAdaLnBundledK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                       const half* scale, const half* shift, int lds, half* out, int period,
                       float e8 = 0.f, uint64_t aProp = 0)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
   constexpr int NGRP = K_TOK * 5;
   if (!PRE_COND) { PDL_WAIT(); PDL_TRIGGER(); }
@@ -2288,7 +2290,7 @@ __global__ void __launch_bounds__(K_TOK * 160, (K_TOK == 2) ? 2 : 4)
 gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period,
                   float e8 = 0.f, uint64_t aProp = 0)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
   auto ldActBf = [&](size_t off) -> uint2 {
     const uint2* ptr = reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(act) + off);
@@ -2450,7 +2452,7 @@ template <int MODE, bool GH = false, int ADROP = 0, bool HAD = (LF_QKV_HAD256 ==
 __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
                  half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
   constexpr bool RAW = false;                      // (ADA_EPS)
   uint64_t aPol = 0;
@@ -2617,7 +2619,7 @@ __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                   const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
                   uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
-#if LF_OWN(4)
+#if LF_OWN(0)
 {
   constexpr int NS = 5;
   auto ldActBf = [&](size_t off) -> uint2 {
@@ -3002,7 +3004,7 @@ __global__ void __launch_bounds__(96, 10)
 gatedAddAdaLnTokSmK(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
                     uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
-#if LF_OWN(2)
+#if LF_OWN(0)
 {
   constexpr int NS = 5;
   __shared__ float4 sAct[NS][2][96];
@@ -3202,7 +3204,7 @@ __global__ void __launch_bounds__(96)
 gatedAddAdaLnTokW8K(float* __restrict__ act, const half* y, const half* gate, int ldg,
                     const half* scale, const half* shift, int lds, half* out, int period, float e8, uint64_t aProp = 0,
                     uint8_t* __restrict__ dual8 = nullptr, float* __restrict__ dualSc = nullptr)
-#if LF_OWN(1)
+#if LF_OWN(0)
 {
   constexpr int NS = NSV;
   auto ldActBf8 = [&](size_t off) -> uint4 {
@@ -3970,7 +3972,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
                           const half* scale, const half* shift, int lds, int8_t* out8, float* outSc, int period,
                           const half* scale2, const half* shift2, int8_t* out8_2, float* outSc_2,
                           const half* y2, const half* gate2, half* out16 = nullptr)
-#if LF_OWN(2)
+#if LF_OWN(0)
 {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
