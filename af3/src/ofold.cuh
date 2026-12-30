@@ -4,6 +4,7 @@
 // an oracle (--oracle=<dir>, dev/tools/af3/ofold_oracle/) is checked seam by seam.
 #pragma once
 #include "ofold_net3.cuh"
+#include "../../cpp/featurise/json.h"      // (lf::parseJson: the confidence template's check, below and in ofold_graph80.cuh)
 #include "../../cpp/featurise/ptm.h"
 #include "../../cpp/featurise/run_defaults.h"
 #include "../../cpp/featurise/run_flags.h"
@@ -307,6 +308,18 @@ struct OfoldPdbTemplate {
   std::vector<Slot> slots;
   bool loaded = false;
 };
+// one 8-column half of a record's atom index (atom / 1000, atom % 1000): a number and nothing else, or false
+inline bool ofoldPdbIndexField(const std::string& field, double& v) {
+  char* end = nullptr;
+  v = std::strtod(field.c_str(), &end);
+  if (end == field.c_str()) return false;
+  while (*end && std::isspace((unsigned char)*end)) ++end;
+  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
+}
+// A record's atom index is read here (a number, and one an int holds) and bounded in writeOfoldPdb, against the pLDDT
+// it indexes. One outside the fold - a template copied from another input, a corrupt one - fails the job by name, where
+// writeOfoldPdb read past the sample and the pLDDT (a far index ended a --serve process; a near one wrote whatever
+// lay there as coordinates and reported success)
 inline OfoldPdbTemplate loadOfoldPdbTemplate(const std::string& tmpl) {
   std::ifstream in(tmpl);
   if (!in) lfFailJob("no " + tmpl + " (cpp/featurise writes it with the OFold input)");
@@ -314,8 +327,12 @@ inline OfoldPdbTemplate loadOfoldPdbTemplate(const std::string& tmpl) {
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      const int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      t.slots.push_back({t.text.size() + 30, atom});
+      double hi = 0, lo = 0;
+      if (!ofoldPdbIndexField(line.substr(30, 8), hi) || !ofoldPdbIndexField(line.substr(38, 8), lo))
+        lfFailJob("ofold: bad atom index in pdb.template");
+      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
+      if (atom < 0 || atom != (int64_t)(int)atom) lfFailJob("ofold: bad atom index " + std::to_string(atom) + " in pdb.template");
+      t.slots.push_back({t.text.size() + 30, (int)atom});
     }
     t.text.append(line);
     t.text.push_back('\n');
@@ -363,6 +380,8 @@ inline void writeOfoldPdb(const std::string& tmpl, const std::string& out, const
   for (const auto& s : tpl.slots) {
     char* p = base + s.offset;
     const int atom = s.atom;
+    if ((size_t)atom >= plddt.size())   // (never negative: loadOfoldPdbTemplate)
+      lfFailJob("ofold: bad atom index " + std::to_string(atom) + " in pdb.template (the fold has " + std::to_string(plddt.size()) + " atoms)");
     const double x0 = x[atom * 3], x1 = x[atom * 3 + 1], x2 = x[atom * 3 + 2], pl = plddt[atom];
     if (formatOfoldFixedInPlace(p,      x0, 8, 3, 1000.0, 9999.0) &&
         formatOfoldFixedInPlace(p + 8,  x1, 8, 3, 1000.0, 9999.0) &&
@@ -436,6 +455,8 @@ struct OfoldWriter {
     }
     // The exporter left-pads nucleotide names for PDB. Keep res (used
     // for scoring) intact. Only comp goes into the CIF categories.
+    // (slots are range-checked against h.A where the rows are read, ofoldOutputs / ofoldOutputsFromContact; this one
+    // is `row`'s own bound, below: the same number only while both readers hold atoms.size() == h.A)
     for (auto& a : oo.atoms) {
       if (a.slot >= atoms.size()) lfFailJob("ofold: bad atom slot in confidence.template.json");
       a.comp.erase(0, a.comp.find_first_not_of(' '));
@@ -490,7 +511,12 @@ inline OfoldOut ofoldOutputs(const Host& h, const std::string& dir, const std::v
   OfoldOut o; const int T = h.T;
   std::ifstream in(dir + "/confidence.template.json");
   if (!in) lfFailJob("no " + dir + "/confidence.template.json (cpp/featurise writes it with the OFold input)");
-  o.ref = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+  // Json::parse ends the PROCESS on a short file (Json::value: lfExit), after the fold is paid for and with a server's
+  // other jobs waiting. The featuriser's reader throws instead, so it goes first and a bad template fails this job alone.
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  try { (void)lf::parseJson(text); }
+  catch (const std::runtime_error& e) { lfFailJob("ofold: bad JSON in confidence.template.json (" + std::string(e.what()) + ")"); }
+  o.ref = Json::parse(text);
   for (const char* name : {"tokens", "token_chain_ids", "token_res_ids"}) {
     const Json* col = o.ref.get(name);
     if (!col || (int)col->arr.size() != T)
@@ -500,7 +526,18 @@ inline OfoldOut ofoldOutputs(const Host& h, const std::string& dir, const std::v
   if (!atoms || (int)atoms->arr.size() != h.A)
     lfFailJob("confidence.template.json needs " + std::to_string(h.A) + " atom rows");
   for (auto& row : atoms->arr) {
-    const auto& v = row.arr; ScoreAtom a;
+    // [slot, chain, residue, component, atom, element, molecule, hetero] (cpp/featurise/ofold_features.h); a row of
+    // another shape was read past its end, and a number no int holds is undefined when it is cast to one
+    const auto& v = row.arr;
+    const auto isInt = [](const Json& j) { return j.t == Json::NUM && std::fabs(j.num) <= 2e9; };
+    if (row.t != Json::ARR || v.size() < 8 || v[0].t != Json::NUM || v[1].t != Json::STR || !isInt(v[2]) || v[3].t != Json::STR ||
+        v[4].t != Json::STR || v[5].t != Json::STR || !isInt(v[6]) || (v[7].t != Json::NUM && v[7].t != Json::BOOL))
+      lfFailJob("ofold: bad atom row in confidence.template.json");
+    // Every output path indexes plddt and atomTok by slot (not only the CIF writer). The test is on the
+    // double, so NaN, negatives and fractions fail it too.
+    if (!(v[0].num >= 0 && v[0].num < (double)h.A) || v[0].num != std::floor(v[0].num))
+      lfFailJob("ofold: bad atom slot in confidence.template.json");
+    ScoreAtom a;
     a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num; a.res = a.comp = v[3].str; a.name = v[4].str;
     a.element = v[5].str; a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
     o.atoms.push_back(a);
