@@ -5211,7 +5211,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool approxGrid = gridFp8Approx(f8 ? C : 0, n);
 #if LF_GRID_QG_PACK
       const bool wantQ8 = (approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
-                          (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
+                          (ccOf() == 120 || (LF_GRID_Q8_SM121 && !approxGrid && ccOf() == 121) || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
                           gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
       const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
       const bool kv8CanHalf = f8 && ccOf() == 89 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens(n) && !mg::splitting(pair);
@@ -5523,7 +5523,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_QG_PACK
         if (wantQ8) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); GRID_Q8.qgPack = wantQgPack; }
 #else
-        if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
+        if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM121 && !approxGrid && ccOf() == 121) || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
 #if LF_ROWCOL8
