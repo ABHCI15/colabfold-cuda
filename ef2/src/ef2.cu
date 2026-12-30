@@ -33,6 +33,7 @@
 #if LF_EF2_ATOM_FUSED
 #include "atomffn90.cuh"
 #endif
+#include "ef2dn8host.cuh"
 #include "atoms.cuh"
 #include "msa.cuh"
 #include "sampler.cuh"
