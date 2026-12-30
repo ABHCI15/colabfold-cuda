@@ -12,6 +12,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 BENCH_SH = REPO / "grad" / "bench_train.sh"
+TEST_BENCH_SH = REPO / "grad" / "test_bench_train.sh"
 
 
 def _find_bash():
@@ -334,6 +335,27 @@ echo "step    2  loss 0.1  1500 ms"
         self.assertTrue((rel_work / "big1.txt").is_file())
         self.assertFalse((self.root / "relwork").exists(), "relative --dir must resolve against caller cwd, not repo root")
         self.assertTrue(self.py_log.exists(), "relative --python=./rel-python must be invoked")
+
+    def test_shell_harness_ignores_caller_cuda_visible_devices(self):
+        harness_sh = _to_shell_path(self.bash, TEST_BENCH_SH)
+        for val in ("", "MIG-GPU-1234/0/0"):
+            with self.subTest(CUDA_VISIBLE_DEVICES=val):
+                env = dict(os.environ)
+                env["CUDA_VISIBLE_DEVICES"] = val
+                r = subprocess.run(
+                    [self.bash, harness_sh],
+                    cwd=str(REPO),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    r.returncode,
+                    0,
+                    f"test_bench_train.sh failed under CUDA_VISIBLE_DEVICES={val!r}: stdout={r.stdout!r} stderr={r.stderr!r}",
+                )
+                self.assertIn("PASS test_bench_train", r.stdout)
 
 
 if __name__ == "__main__":
