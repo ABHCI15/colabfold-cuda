@@ -680,6 +680,15 @@ void packWeights(const PackParams& p, cudaStream_t stream) {
   packPairTransI8K<<<PT_H + PT_P, 64, 0, stream>>>(p);
 }
 
+static bool streamCapturingPt(cudaStream_t stream) {
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &st) != cudaSuccess) {
+    cudaGetLastError();
+    return true;
+  }
+  return st != cudaStreamCaptureStatusNone;
+}
+
 bool launch(const RunParams& p, cudaStream_t stream) {
   if (p.rows < PT_MIN_ROWS || !kernelReady()) return false;
   const bool twoCta = maxSmemPerSmPt() >= 152576;
@@ -687,6 +696,7 @@ bool launch(const RunParams& p, cudaStream_t stream) {
   if (twoCta) {
     static thread_local int attr64 = 0;
     if (attr64 == 0) {
+      if (streamCapturingPt(stream)) return false;
       if (cudaFuncSetAttribute(pairTransI8K<64, 8, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                (int)SMEM_BM64) != cudaSuccess) {
         cudaGetLastError();
@@ -701,6 +711,7 @@ bool launch(const RunParams& p, cudaStream_t stream) {
   }
   static thread_local int attr64_1 = 0;
   if (attr64_1 == 0) {
+    if (streamCapturingPt(stream)) return false;
     if (cudaFuncSetAttribute(pairTransI8K<64, 8, 3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)SMEM_BM64) != cudaSuccess) {
       cudaGetLastError();
