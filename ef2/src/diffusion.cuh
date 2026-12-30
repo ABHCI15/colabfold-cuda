@@ -1168,14 +1168,21 @@ inline void singleProjections(const Denoiser& d) {
 #ifndef LF_EF2_ADALN5
 #define LF_EF2_ADALN5 0      // (off: 2 - 5% slower below 200 tokens on an H100 and B200, level above)
 #endif
+#ifndef LF_EF2_ADALN_TWOPASS
+#define LF_EF2_ADALN_TWOPASS 0  // off by default: register-resident two-pass variance + __fmul_rn; stages paired multi-seed check separately
+#endif
 template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false, int NS = 1>
 __global__ void __launch_bounds__(192, NS == 1 ? 8 : 4)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
               const float* __restrict__ ogb = nullptr, int T0 = 0) {
+#if LF_EF2_ADALN_TWOPASS
   __shared__ float warpSum[NS][6];
   __shared__ float warpVar[NS][6];
+#else
+  __shared__ float2 warpStat[NS][6];
+#endif
   const size_t first = blockIdx.x;
   const size_t grow = (NS == 1 && T0) ? first % (size_t)T0 : first;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1204,9 +1211,19 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     }
     x[k] = x4;
     float s = (x4.x + x4.y) + (x4.z + x4.w);
+#if LF_EF2_ADALN_TWOPASS
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
     if (lane == 0) warpSum[k][warp] = s;
+#else
+    float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      s += __shfl_xor_sync(~0u, s, off);
+      s2 += __shfl_xor_sync(~0u, s2, off);
+    }
+    if (lane == 0) warpStat[k][warp] = make_float2(s, s2);
+#endif
   }
   const float4 g4 = gLoad4<GH>(g, grow, ld, tid);
   const float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
@@ -1217,6 +1234,7 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   };
   const float4 scale = make_float4(gate(g4.x + gb4.x), gate(g4.y + gb4.y), gate(g4.z + gb4.z), gate(g4.w + gb4.w));
   __syncthreads();
+#if LF_EF2_ADALN_TWOPASS
   #pragma unroll
   for (int k = 0; k < NS; ++k) {
     const float* ws = warpSum[k];
@@ -1236,7 +1254,8 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   #pragma unroll
   for (int k = 0; k < NS; ++k) {
     const float* wv = warpVar[k];
-    const float var = ((wv[0] + wv[1]) + (wv[2] + wv[3]) + (wv[4] + wv[5])) * (1.f / 768.f);
+    const float var = __fmul_rn((wv[0] + wv[1]) + (wv[2] + wv[3]) + (wv[4] + wv[5]), 1.f / 768.f);
+    // isfinite(var) subsumes mean: NaN/Inf mean produces NaN/+Inf d and var.
     const float inv = isfinite(var) ? rsqrtf(var + 1e-5f) : __int_as_float(0x7fc00000);
     auto norm = [&](float d, float f, float shift) {
       const float n = d * inv;
@@ -1249,6 +1268,25 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
     reinterpret_cast<uint2*>(out + row * 768)[tid] =
         make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
   }
+#else
+  #pragma unroll
+  for (int k = 0; k < NS; ++k) {
+    const float2* w = warpStat[k];
+    const float mean = ((w[0].x + w[1].x) + (w[2].x + w[3].x) + (w[4].x + w[5].x)) * (1.f / 768.f);
+    const float var = fmaxf(((w[0].y + w[1].y) + (w[2].y + w[3].y) + (w[4].y + w[5].y)) * (1.f / 768.f) - mean * mean, 0.f);
+    const float inv = rsqrtf(var + 1e-5f);
+    auto norm = [&](float v, float f, float shift) {
+      const float n = (v - mean) * inv;
+      return __fadd_rn(TANH ? n * f : n / f, shift);
+    };
+    const float4 x4 = x[k];
+    const __half2 h0 = __floats2half2_rn(norm(x4.x, scale.x, sh4.x), norm(x4.y, scale.y, sh4.y));
+    const __half2 h1 = __floats2half2_rn(norm(x4.z, scale.z, sh4.z), norm(x4.w, scale.w, sh4.w));
+    const size_t row = first + (size_t)k * T0;
+    reinterpret_cast<uint2*>(out + row * 768)[tid] =
+        make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+  }
+#endif
 }
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
