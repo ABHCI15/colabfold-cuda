@@ -48,7 +48,9 @@
 #endif
 // LF_GOUTTRANS_H16_SM86: 16-bit sums in goutTrans80V2K (grid column output + pair transition; both the plain form and the
 // trans-heads form NH=16, whose own heads product stays f32) on sm_86 only, under
-// --approx=2, where the f16-sum mma runs at twice the f32-sum rate. A bit per product, so each can be timed alone:
+// --approx=2 and transition width I = 512 (the shape measured), where the f16-sum mma runs at twice the f32-sum rate (GeForce
+// Ampere; GA100 has no such split). Cards and graph safety: pairfuse80::goutTransH16Wanted, pairtrack.cuh. A bit per product,
+// so each can be timed alone (mask 6, both transition products, is the proposed form):
 //   1 the grid output (gathered x Wout, K = 128)    2 transition 1 (LN(z) x W1, K = 128, both SwiGLU halves)
 //   4 transition 2 (SwiGLU x W2, K = I: one f16 sum over all of K, widened to f32 for the residual add)
 // A non-finite 16-bit sum raises fl90's pvOvf flag and the fold runs again on the original kernel (PV_HACC_OFF).

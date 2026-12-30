@@ -3909,10 +3909,16 @@ inline unsigned* pvHaccAcquire() {
 #if LF_GOUTTRANS_H16_SM86 && LF_PAIRFUSE80_F16_V2_GOUTTRANS
 namespace pairfuse80 {
 // Whether goutTrans80V2K may hold 16-bit sums (pairfuse80.cuh): sm_86, --approx=2, half sums allowed and not refused for
-// this run. No side effects; runGoutTrans asks it on its launch path, then goutTransH16Acquire for the flag.
+// this run, and the transition width measured (I = 512, OpenBind-0's C = 128 x 4: transition 2's one f16 sum is K = I, and
+// the caller would take any I divisible by 32). No side effects; runGoutTrans asks it on its launch path, then
+// goutTransH16Acquire for the flag.
+// Cards: sm_86 alone. GeForce Ampere runs the f16-sum mma at twice the f32-sum rate; GA100 (sm_80) has no such split, so
+// nothing to gain there. sm_89 has the same split but is out of this change's measured scope.
+// Graph capture: this reads PV_HACC_OFF on the host while the trunk may be capturing. That holds because the trunk graph is
+// destroyed at the end of the pass loop, before retryGroup can set PV_HACC_OFF (af3.cu), so a graph never outlives the value
+// it was captured under. Moving that teardown after retryGroup would break it.
 inline bool goutTransH16Wanted(int I) {
-  (void)I;
-  return ccOf() == 86 && approxAllowed(2) && lfmath::allowApprox() && haccAllowed() &&
+  return I == 512 && ccOf() == 86 && approxAllowed(2) && lfmath::allowApprox() && haccAllowed() &&
          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 }
 // fl90's pvOvf flag for a 16-bit-sum launch, marking PV_HACC_USED so the group's end reads it. Null if it would first be
