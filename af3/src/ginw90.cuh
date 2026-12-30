@@ -29,6 +29,9 @@
 #ifndef LF_GINW90_W40K_ROW
 #define LF_GINW90_W40K_ROW 1
 #endif
+#ifndef LF_GINW90_ROW3
+#define LF_GINW90_ROW3 0
+#endif
 #ifndef LF_GINW90_COL_WRES
 #define LF_GINW90_COL_WRES 1
 #endif
@@ -2515,7 +2518,17 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.rowW = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->w, {z, z, 1}, {z, z*z}, {128, 128, 1}, sw);
         p.rowAlpha = fromRow->alpha;
 #if LF_GINW90_W40K && LF_GINW90_W40K_ROW
-        if (C == 320 && kvPack) useW40K();
+        if (C == 320 && kvPack) {
+          useW40K();
+#if LF_GINW90_ROW3 && LF_GINW90_COL_WRES && LF_GOUTW_LN90
+          if (p.w40k && n >= 600) {
+            p.colWres = getColWres320(fromRow->w);
+            if (p.colWres) {
+              p.rowX64 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, fromRow->x, {z, m, m}, {z, z*m}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_64B);
+            }
+          }
+#endif
+        }
 #endif
         lf_stats::ARMED = false; lf_stats::ARMED_N = 0;
 #if LF_PAIR_BRIDGE_256
