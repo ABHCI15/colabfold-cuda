@@ -5,11 +5,13 @@
 #include "src/common.cuh"
 #include "src/flash.cuh"
 #include "src/tok90.cuh"
+#include "bench_timing.h"
 
 int main(int argc, char** argv) {
   const int n = argc > 1 ? atoi(argv[1]) : 512, heads = 16, D = 48, W = heads * D, stride = (n + 7) / 8 * 8;
   const size_t rows = argc > 2 ? atoi(argv[2]) : 1;
   const int reps = argc > 3 ? atoi(argv[3]) : 20;
+  if (reps < 1) { fprintf(stderr, "reps must be positive\n"); return 1; }
   const float scale = 1.f / sqrtf(48.f);
   const int rpb = argc > 4 ? atoi(argv[4]) : 1, nst = argc > 5 ? atoi(argv[5]) : 3, mb = argc > 6 ? atoi(argv[6]) : 1;
   if (!hopperKernels()) { fprintf(stderr, "no sm_90a kernels here\n"); return 1; }
@@ -70,7 +72,6 @@ int main(int argc, char** argv) {
       CK(cudaEventRecord(e0, STREAM)); for (int c = 0; c < 24; ++c) { if (w) neu(); else old(); } CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms / 24 * 1000);
     }
-  std::sort(t1.begin(), t1.end()); std::sort(t2.begin(), t2.end());
-  printf("  median: flashGridHalf %.1f us a call, tok90 %.1f us\n", t1[reps / 2], t2[reps / 2]);
+  printf("  median: flashGridHalf %.1f us a call, tok90 %.1f us\n", bench::medianTime(t1), bench::medianTime(t2));
   return 0;
 }

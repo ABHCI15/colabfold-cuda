@@ -4,11 +4,13 @@
 //   [MB=<blocks an SM>] ./test-flash90 [n=512] [rows=n] [reps=20] [skew=1] [rows a block=4] [stages=3]
 #include "src/common.cuh"
 #include "src/flash.cuh"
+#include "bench_timing.h"
 
 int main(int argc, char** argv) {
   const int n = argc > 1 ? atoi(argv[1]) : 512, heads = 4, D = getenv("D16") ? 16 : 32, W = heads * D, stride = (n + 7) / 8 * 8;   // (D16=1: the template stack's 16-wide heads)
   const size_t rows = argc > 2 ? atoi(argv[2]) : n;
   const int reps = argc > 3 ? atoi(argv[3]) : 20;
+  if (reps < 1) { fprintf(stderr, "reps must be positive\n"); return 1; }
   const float skew = argc > 4 ? atof(argv[4]) : 1.f, scale = 0.17f;
   const int rpb = argc > 5 ? atoi(argv[5]) : 4, nst = argc > 6 ? atoi(argv[6]) : 3;
   if (!hopperKernels()) { fprintf(stderr, "no sm_90a kernels here\n"); return 1; }
@@ -73,8 +75,8 @@ int main(int argc, char** argv) {
       CK(cudaEventRecord(e0, STREAM)); if (w) neu(); else old(); CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (w ? t2 : t1).push_back(ms);
     }
-  std::sort(t1.begin(), t1.end()); std::sort(t2.begin(), t2.end());
-  printf("  median: flashGrid2R %.3f ms (%.0f TFLOP/s), flash90 %.3f ms (%.0f TFLOP/s)\n", t1[reps / 2], flop / t1[reps / 2] * 1e-9,
-         t2[reps / 2], flop / t2[reps / 2] * 1e-9);
+  const double gridMs = bench::medianTime(t1), flashMs = bench::medianTime(t2);
+  printf("  median: flashGrid2R %.3f ms (%.0f TFLOP/s), flash90 %.3f ms (%.0f TFLOP/s)\n", gridMs, flop / gridMs * 1e-9,
+         flashMs, flop / flashMs * 1e-9);
   return 0;
 }
