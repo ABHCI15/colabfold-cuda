@@ -210,48 +210,53 @@ inline std::vector<int> chainCrop(const ExampleT& e, const LayoutT& L, std::mt19
   }
   std::unordered_set<int> keepChains(chosen.begin(), chosen.end());
   for (int c : e.preferred) keepChains.insert(c);
-  if (!lig.empty() && !chosen.empty()) {
+  if (!lig.empty() && !chosen.empty() && e.dense > 0) {
+    const size_t nAtoms = std::min(e.gm.size(), e.xt.size() / 3);
     // Bin resolved atoms of chosen polymer chains on a 5.01 A grid (matches exact v <= 25.0).
     std::vector<int> chosenAtoms;
     for (int s = 0; s < e.n; ++s) {
       if (!seen.count(e.asym[s])) continue;
       for (int b = 0; b < e.dense; ++b) {
         const size_t j = (size_t)s * (size_t)e.dense + (size_t)b;
+        if (j >= nAtoms) break;
         if (e.gm[j] > 0) chosenAtoms.push_back((int)j);
       }
     }
-    HostCellGrid atomGrid;
-    atomGrid.build(chosenAtoms.size(), 5.01, [&](size_t i, double& x, double& y, double& z) {
-      const int j = chosenAtoms[i];
-      x = e.xt[(size_t)j * 3 + 0]; y = e.xt[(size_t)j * 3 + 1]; z = e.xt[(size_t)j * 3 + 2];
-      return j;
-    });
-    std::vector<std::vector<int>> ligToks(lig.size());
-    for (int t = 0; t < e.n; ++t) {
-      auto it = std::lower_bound(lig.begin(), lig.end(), e.asym[t]);
-      if (it != lig.end() && *it == e.asym[t]) ligToks[(size_t)(it - lig.begin())].push_back(t);
-    }
-    for (size_t li = 0; li < lig.size(); ++li) {
-      bool near = false;
-      for (int t : ligToks[li]) {
-        if (near) break;
-        for (int a = 0; a < e.dense && !near; ++a) {
-          const size_t i = (size_t)t * (size_t)e.dense + (size_t)a;
-          if (!(e.gm[i] > 0)) continue;
-          const double ax = e.xt[i * 3 + 0], ay = e.xt[i * 3 + 1], az = e.xt[i * 3 + 2];
-          near = atomGrid.anyNeighbor(ax, ay, az, [&](int j) {
-            const double dx = ax - e.xt[(size_t)j * 3 + 0];
-            const double dy = ay - e.xt[(size_t)j * 3 + 1];
-            const double dz = az - e.xt[(size_t)j * 3 + 2];
-            double v = 0;
-            v += dx * dx;
-            v += dy * dy;
-            v += dz * dz;
-            return v <= 25.0;
-          });
-        }
+    if (!chosenAtoms.empty()) {
+      HostCellGrid atomGrid;
+      atomGrid.build(chosenAtoms.size(), 5.01, [&](size_t i, double& x, double& y, double& z) {
+        const int j = chosenAtoms[i];
+        x = e.xt[(size_t)j * 3 + 0]; y = e.xt[(size_t)j * 3 + 1]; z = e.xt[(size_t)j * 3 + 2];
+        return j;
+      });
+      std::vector<std::vector<int>> ligToks(lig.size());
+      for (int t = 0; t < e.n; ++t) {
+        auto it = std::lower_bound(lig.begin(), lig.end(), e.asym[t]);
+        if (it != lig.end() && *it == e.asym[t]) ligToks[(size_t)(it - lig.begin())].push_back(t);
       }
-      if (near) keepChains.insert(lig[li]);
+      for (size_t li = 0; li < lig.size(); ++li) {
+        bool near = false;
+        for (int t : ligToks[li]) {
+          if (near) break;
+          for (int a = 0; a < e.dense && !near; ++a) {
+            const size_t i = (size_t)t * (size_t)e.dense + (size_t)a;
+            if (i >= nAtoms) break;
+            if (!(e.gm[i] > 0)) continue;
+            const double ax = e.xt[i * 3 + 0], ay = e.xt[i * 3 + 1], az = e.xt[i * 3 + 2];
+            near = atomGrid.anyNeighbor(ax, ay, az, [&](int j) {
+              const double dx = ax - e.xt[(size_t)j * 3 + 0];
+              const double dy = ay - e.xt[(size_t)j * 3 + 1];
+              const double dz = az - e.xt[(size_t)j * 3 + 2];
+              double v = 0;
+              v += dx * dx;
+              v += dy * dy;
+              v += dz * dz;
+              return v <= 25.0;
+            });
+          }
+        }
+        if (near) keepChains.insert(lig[li]);
+      }
     }
   }
   std::vector<int> keep;
