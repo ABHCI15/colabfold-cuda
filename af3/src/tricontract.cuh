@@ -195,14 +195,25 @@ inline int bf16TileBig(bool nt, int m, int batch = 0) {
 }
 // Small Ada (sm_89, <=72 SMs, e.g. RTX 4070 Ti SUPER 66 SMs / RTX 4070 Ti 60 SMs): cuBLASLt's default batched pick falls to 64x64 (tile 15)
 // for square bf16 triangle contractions from np>=696, losing 1.15-2.55x across C=128/256 and both out_TN/inc_NT.
-// Stop tile 24 at m < 1408 so np=1408 keeps the baseline oneChannelFrom() selection (matching 60-SM cards).
+// By default m=1408 keeps the baseline oneChannelFrom() selection.
 // Off: --define=LF_BF16_TRI_SM89_SMALL=0
 #ifndef LF_BF16_TRI_SM89_SMALL
 #define LF_BF16_TRI_SM89_SMALL 1
 #endif
+#ifndef LF_BF16_TRI_SM89_TN1408
+#define LF_BF16_TRI_SM89_TN1408 0
+#endif
+#if LF_BF16_TRI_SM89_TN1408 != 0 && LF_BF16_TRI_SM89_TN1408 != 1
+#error "LF_BF16_TRI_SM89_TN1408 must be 0 or 1"
+#endif
 struct Bf16Sm89Pick { int tile, fallback; bool oneFirst; };
 inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, int batch) {
   if (!LF_BF16_TRI_SM89_SMALL || m != n || n != k || ccOf() != 89 || gemm16Sms() > 72) return {0, 0, false};
+#if LF_BF16_TRI_SM89_TN1408
+  // QWEN3 on 60 SMs found tile 24 in the single-matrix list. Keep NT and batch 64 on their usual plans.
+  if (ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && m == 1408 && gemm16Sms() == 60 && batch == 128)
+    return {24, 20, true};
+#endif
   if (m > 1088 && m < 1408) {
     // On 60 SMs, 128x128 wins for NT when the last 256-row tile is at most half full.
     if (ta == CUBLAS_OP_N && tb == CUBLAS_OP_T && batch == 128 && gemm16Sms() == 60 &&
