@@ -109,7 +109,8 @@ def _ca_chains(path):
                     raise ValueError(f"column-shifted coordinates in {loc}")
                 if raw.startswith(".") and line[start - 1:start].isdigit():
                     raise ValueError(f"column-shifted coordinates in {loc}")
-            if line[53:54] in "0123456789." and line[54:55] in "0123456789.":
+            c53, c54 = line[53:54], line[54:55]
+            if c53 and c54 and c53 in "0123456789." and c54 in "0123456789.":
                 occ = line[54:60]
                 if "." not in occ or len(occ.strip()) < 6:
                     raise ValueError(f"column-shifted coordinates in {loc}")

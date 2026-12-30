@@ -145,6 +145,17 @@ class ScoreNonFiniteTests(unittest.TestCase):
         self.assertEqual(chains["A"][2][1], [10.0, -100.123, 1000.0])
         self.assertEqual(chains["A"][3][1], [1000.0, 1000.0, -999.999])
 
+        # Valid 54-column and 53-column ATOM lines at EOF with no trailing newline.
+        for label, eof_line, expected_z in (
+            ("54col_eof", f"ATOM      1  CA  ALA A   1    {1.0:8.3f}{2.0:8.3f}{3.0:8.3f}", 3.0),
+            ("53col_eof", f"ATOM      1  CA  ALA A   1    {1.0:8.3f}{2.0:8.3f}   3.00", 3.0),
+        ):
+            with self.subTest(case=label):
+                p = self.tmp / f"{label}.pdb"
+                p.write_text(eof_line, encoding="utf-8")
+                eof_chains = score._ca_chains(p)
+                self.assertEqual(eof_chains["A"][1][1], [1.0, 2.0, expected_z])
+
     def test_valid_finite_monomer_and_complex_smoke(self):
         mono = self.tmp / "mono.pdb"
         mono.write_text(
