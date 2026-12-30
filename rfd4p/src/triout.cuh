@@ -12,6 +12,7 @@
 #include <climits>
 #include "ops.cuh"
 #include "fp8.cuh"
+#include "tc5triout.h"
 #include "../../af3/src/fusedtriangle.cuh"
 
 namespace rfd4p {
@@ -429,6 +430,19 @@ inline bool triOut(const half* xT, const float* lnOutW, const float* lnOutB,
                      nextNorm, std::is_same_v<TN, F8>, nextW, nextB, nextStats,
                      rows, ps, gn, gnp, STREAM);
       return true;
+    }
+#endif
+#if LF_TC5_RFD4P_TRIOUT
+    tc5triout::Device device{};
+    if (ccOf() == 100 && (!nextNorm || std::is_same_v<TN, half> || std::is_same_v<TN, F8>) &&
+        tc5triout::ready(STREAM, device)) {
+      if (lenW(wzName) != 384u * 256u) lfFailJob(wzName + " must have 384 x 256 elements");
+      if (tc5triout::launch(device, xT, lnOutW, lnOutB, Wh(wzName), zBias, gate, pairMask, z,
+                            nextNorm, std::is_same_v<TN, F8>, nextW, nextB, nextStats, rows, ps, gn, gnp, STREAM)) {
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) lfFailJob(std::string("tc5triout launch failed: ") + cudaGetErrorString(err));
+        return true;
+      }
     }
 #endif
     if (nextNorm == nullptr) {
