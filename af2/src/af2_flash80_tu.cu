@@ -443,12 +443,15 @@ af2Flash80K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 
 bool tu_ready() {
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, af2Flash80K<false, half>) != cudaSuccess || attr.ptxVersion != 80) {
+  cudaError_t err = cudaFuncGetAttributes(&attr, af2Flash80K<false, half>);
+  if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 80) return false;
   auto setAttr = [](auto k, int bytes) -> bool {
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+    cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (e != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
@@ -464,17 +467,26 @@ bool tu_flash80(bool noBias, bool outBf16,
                 const half* qkvg, const half* bias, int biasStride,
                 void* out, int n, int heads, size_t rows, float scale,
                 unsigned* pvOvf, cudaStream_t stream) {
-  constexpr int BQ = 64, RR = 2;
+  if (n <= 0 || rows == 0 || heads <= 0 || heads > 65535) return false;
+  constexpr int BQ = 64, RR = 2, D = 32;
   const int sb = noBias ? 32768 : 49152;
   const int sw = (!noBias && n >= 3500) ? 4 : -1;
-  dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((rows + RR - 1) / RR * heads));
+  const size_t Wd = (size_t)heads * D;
+  const size_t rowStride = (size_t)n * 4 * Wd;
+  const size_t outRowStride = (size_t)n * Wd;
+  const size_t per = (size_t)(65535 / heads) * RR;
 
-  if (noBias) {
-    if (outBf16) af2Flash80K<true, __nv_bfloat16><<<grid, 128, sb, stream>>>(qkvg, bias, biasStride, (__nv_bfloat16*)out, n, heads, rows, scale, sw, pvOvf);
-    else         af2Flash80K<true, half><<<grid, 128, sb, stream>>>(qkvg, bias, biasStride, (half*)out, n, heads, rows, scale, sw, pvOvf);
-  } else {
-    if (outBf16) af2Flash80K<false, __nv_bfloat16><<<grid, 128, sb, stream>>>(qkvg, bias, biasStride, (__nv_bfloat16*)out, n, heads, rows, scale, sw, pvOvf);
-    else         af2Flash80K<false, half><<<grid, 128, sb, stream>>>(qkvg, bias, biasStride, (half*)out, n, heads, rows, scale, sw, pvOvf);
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = (rows - at < per) ? (rows - at) : per;
+    const dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)(((r + RR - 1) / RR) * (size_t)heads));
+    const half* qk = qkvg + at * rowStride;
+    if (noBias) {
+      if (outBf16) af2Flash80K<true, __nv_bfloat16><<<grid, 128, sb, stream>>>(qk, bias, biasStride, (__nv_bfloat16*)out + at * outRowStride, n, heads, r, scale, sw, pvOvf);
+      else         af2Flash80K<true, half><<<grid, 128, sb, stream>>>(qk, bias, biasStride, (half*)out + at * outRowStride, n, heads, r, scale, sw, pvOvf);
+    } else {
+      if (outBf16) af2Flash80K<false, __nv_bfloat16><<<grid, 128, sb, stream>>>(qk, bias, biasStride, (__nv_bfloat16*)out + at * outRowStride, n, heads, r, scale, sw, pvOvf);
+      else         af2Flash80K<false, half><<<grid, 128, sb, stream>>>(qk, bias, biasStride, (half*)out + at * outRowStride, n, heads, r, scale, sw, pvOvf);
+    }
   }
   return true;
 }

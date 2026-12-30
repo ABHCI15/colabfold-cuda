@@ -22,6 +22,9 @@
 #define LF_AF2_ATTN89 0
 #endif
 
+#if LF_AF2_ATTN89 && !defined(LF_ATTN89_TU)
+#include <atomic>
+#endif
 namespace attn89 {
 
 constexpr float O8_SCALE   = 4.f;  // attention output scale into e4m3 (covers |o| <= 112 without saturation)
@@ -55,9 +58,24 @@ void tu_gridOut8h(bool pairBf16, const uint8_t* O8, const __nv_fp8_e4m3* Wout8h,
 
 #if !defined(LF_ATTN89_TU)
 inline bool on() {
-  static LF_TLS int st = -1;
-  if (st < 0) st = (ccOf() == 89 && tu_ready()) ? 1 : 0;
-  return st == 1 && lfmath::allowApprox();
+#if !defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE
+  if (ccOf() != 89) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (dev < 0 || dev >= 64) return tu_ready() && lfmath::allowApprox();
+  static std::atomic<int> cache[64]{};
+  int v = cache[dev].load(std::memory_order_acquire);
+  if (v == 0) {
+    v = tu_ready() ? 2 : 1;
+    cache[dev].store(v, std::memory_order_release);
+  }
+  return v == 2 && lfmath::allowApprox();
+#else
+  return false;
+#endif
 }
 #endif
 #else

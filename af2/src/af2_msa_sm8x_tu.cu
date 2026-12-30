@@ -21,7 +21,8 @@ namespace {
 #define LF_MSA16_DEV 0
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && \
+    defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
 #define LF_MSA8_DEV 1
 #else
 #define LF_MSA8_DEV 0
@@ -104,7 +105,10 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
            const float* __restrict__ lnS, const float* __restrict__ lnO,
            TO* __restrict__ xn, int N, int L, size_t live, float xnScale = 1.f) {
 #if LF_MSA16_DEV
-  if constexpr (std::is_same_v<TO, __nv_fp8_e4m3> && !LF_MSA8_DEV) { return; }
+  if constexpr (std::is_same_v<TO, __nv_fp8_e4m3> && !LF_MSA8_DEV) {
+    if (threadIdx.x == 0) __trap();
+    return;
+  } else {
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, rg = warp & 3, chh = warp >> 2;
   const size_t rows = (size_t)N * L;
@@ -256,6 +260,7 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
       *reinterpret_cast<uint4*>(xn + dstRow * OL_C + c0) = xo;
     }
   }
+  }
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -263,23 +268,46 @@ outLnColTK(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict_
 
 bool tu_ready() {
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, outLnColTK<half, 1>) != cudaSuccess ||
-      (attr.ptxVersion != 80 && attr.ptxVersion != 89)) {
+  cudaError_t err = cudaFuncGetAttributes(&attr, outLnColTK<half, 1>);
+  if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 80 && attr.ptxVersion != 89) return false;
   auto setAttr = [](auto k) -> bool {
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)OL_SMEM) != cudaSuccess) {
+    cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)OL_SMEM);
+    if (e != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
     return true;
   };
-  bool ok = setAttr(outLnColTK<half, 1>) && setAttr(outLnColTK<__nv_bfloat16, 1>) &&
-            setAttr(outLnColTK<half, 2>) && setAttr(outLnColTK<__nv_bfloat16, 2>);
-  if (attr.ptxVersion == 89)
-    ok = ok && setAttr(outLnColTK<__nv_fp8_e4m3, 1>) && setAttr(outLnColTK<__nv_fp8_e4m3, 2>);
-  return ok;
+  return setAttr(outLnColTK<half, 1>) && setAttr(outLnColTK<__nv_bfloat16, 1>) &&
+         setAttr(outLnColTK<half, 2>) && setAttr(outLnColTK<__nv_bfloat16, 2>);
+}
+
+bool tu_readyF8() {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
+  auto checkF8 = [](auto k) -> bool {
+    cudaFuncAttributes attr{};
+    cudaError_t err = cudaFuncGetAttributes(&attr, k);
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (attr.ptxVersion != 89) return false;
+    err = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)OL_SMEM);
+    if (err != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return true;
+  };
+  return checkF8(outLnColTK<__nv_fp8_e4m3, 1>) && checkF8(outLnColTK<__nv_fp8_e4m3, 2>);
+#else
+  return false;
+#endif
 }
 
 void tu_outLnColT16(int transMode, bool toHalf,
@@ -643,13 +671,18 @@ msaQkvg8K(const __nv_bfloat16* __restrict__ msa, const __nv_fp8_e4m3* __restrict
 }
 
 bool tu_ready8() {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204)
   cudaFuncAttributes attr{};
-  if (cudaFuncGetAttributes(&attr, msaQkvg8K<true>) != cudaSuccess || attr.ptxVersion != 89) {
+  cudaError_t err = cudaFuncGetAttributes(&attr, msaQkvg8K<true>);
+  if (err != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (attr.ptxVersion != 89) return false;
   auto setAttr = [](auto k, int bytes) -> bool {
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+    cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (e != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
@@ -658,6 +691,9 @@ bool tu_ready8() {
   return setAttr(outLn8K<0>, (int)OL8_SMEM) && setAttr(outLn8K<1>, (int)OL8_SMEM) &&
          setAttr(outLn8K<2>, (int)OL8_SMEM) && setAttr(msaQkvg8K<true>, (int)MQ8_SMEM) &&
          setAttr(msaQkvg8K<false>, (int)MQ8_SMEM);
+#else
+  return false;
+#endif
 }
 
 void tu_outLn8(int transMode,
@@ -679,13 +715,26 @@ void tu_msaQkvg8(bool fuseLn,
                  float alphaQ, float alphaK, float alphaV, float alphaG,
                  uint8_t* Q8, uint8_t* K8, uint8_t* Vt8, uint8_t* G8,
                  int batch, int n, int NK, cudaStream_t stream) {
-  const dim3 grid((unsigned)((NK + 127) / 128), (unsigned)batch);
-  if (fuseLn) {
-    msaQkvg8K<true><<<grid, 256, MQ8_SMEM, stream>>>(
-        msa, nullptr, lnS, lnO, xnScale, W8, qkvgBias, alphaQ, alphaK, alphaV, alphaG, Q8, K8, Vt8, G8, batch, n, NK);
-  } else {
-    msaQkvg8K<false><<<grid, 256, MQ8_SMEM, stream>>>(
-        nullptr, xn8, nullptr, nullptr, xnScale, W8, qkvgBias, alphaQ, alphaK, alphaV, alphaG, Q8, K8, Vt8, G8, batch, n, NK);
+  if (batch <= 0 || n <= 0 || NK <= 0) return;
+  constexpr int C = 256;
+  constexpr int MAX_GY = 65535;
+  const unsigned gx = (unsigned)((NK + 127) / 128);
+  const size_t rowStride = (size_t)n * C;
+  const size_t vtStride  = (size_t)C * NK;
+  for (int b0 = 0; b0 < batch; b0 += MAX_GY) {
+    const int bc = (batch - b0 < MAX_GY) ? (batch - b0) : MAX_GY;
+    const dim3 grid(gx, (unsigned)bc);
+    const size_t off = (size_t)b0 * rowStride;
+    const size_t vtOff = (size_t)b0 * vtStride;
+    if (fuseLn) {
+      msaQkvg8K<true><<<grid, 256, MQ8_SMEM, stream>>>(
+          msa + off, nullptr, lnS, lnO, xnScale, W8, qkvgBias, alphaQ, alphaK, alphaV, alphaG,
+          Q8 + off, K8 + off, Vt8 + vtOff, G8 + off, bc, n, NK);
+    } else {
+      msaQkvg8K<false><<<grid, 256, MQ8_SMEM, stream>>>(
+          nullptr, xn8 + off, nullptr, nullptr, xnScale, W8, qkvgBias, alphaQ, alphaK, alphaV, alphaG,
+          Q8 + off, K8 + off, Vt8 + vtOff, G8 + off, bc, n, NK);
+    }
   }
 }
 #endif  // LF_AF2_ATTN89
