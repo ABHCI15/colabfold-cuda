@@ -24,6 +24,9 @@ is open - kept as measurement logs.
 
 ## Building quickly
 
+[How the CUDA build is split](compile-split.md) traces a kernel from its header to its object file and explains
+which code and state need to stay together.
+
 | you have | use |
 |---|---|
 | one checkout, edited again and again | `bash build.sh af3 --incremental`, every time: units whose sources did not change keep their objects |
