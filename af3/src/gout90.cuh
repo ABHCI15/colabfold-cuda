@@ -3760,6 +3760,61 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
 #endif
 
 #if LF_ROWCOL8 && !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
+// Try grouping the four K=32 instructions of an existing half-accumulating
+// product in one asm, as in DUKECHRIS #1525 on opus-55-opt-h100. Bit 1
+// selects the pair transition and bit 2 the next outgoing triangle input.
+// Keep both descriptor words from tr90::desc and all waits at the caller.
+#ifndef LF_GT3B_CHAIN
+#define LF_GT3B_CHAIN 0
+#endif
+#if LF_GT3B_CHAIN < 0 || LF_GT3B_CHAIN > 3
+#error "LF_GT3B_CHAIN must be in 0..3"
+#endif
+#if (LF_GT3B_CHAIN & 1) && LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+TR90_DEVI void gt3bChain128(uint32_t (&d)[32], const uint32_t (&a)[4][4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l1, l2, l3;\n.reg .b64 d0, d1, d2, d3;\n"
+    "add.u32 l1, %48, 2;\nadd.u32 l2, %48, 4;\nadd.u32 l3, %48, 6;\n"
+    "mov.b64 d0, {%48, %49};\nmov.b64 d1, {l1, %49};\nmov.b64 d2, {l2, %49};\nmov.b64 d3, {l3, %49};\n"
+    "wgmma.fence.sync.aligned;\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%32,%33,%34,%35}, d0, 0, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%36,%37,%38,%39}, d1, 1, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%40,%41,%42,%43}, d2, 1, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n128k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, {%44,%45,%46,%47}, d3, 1, 1, 1;\n"
+    "wgmma.commit_group.sync.aligned;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15]),
+      "=r"(d[16]), "=r"(d[17]), "=r"(d[18]), "=r"(d[19]), "=r"(d[20]), "=r"(d[21]), "=r"(d[22]), "=r"(d[23]),
+      "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
+    : "r"(a[0][0]), "r"(a[0][1]), "r"(a[0][2]), "r"(a[0][3]),
+      "r"(a[1][0]), "r"(a[1][1]), "r"(a[1][2]), "r"(a[1][3]),
+      "r"(a[2][0]), "r"(a[2][1]), "r"(a[2][2]), "r"(a[2][3]),
+      "r"(a[3][0]), "r"(a[3][1]), "r"(a[3][2]), "r"(a[3][3]),
+      "r"(lo), "r"(hi) : "memory");
+}
+#endif
+#if (LF_GT3B_CHAIN & 2) && LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
+TR90_DEVI void gt3bChain64(uint32_t (&d)[16], const uint32_t (&a)[4][4], uint32_t lo, uint32_t hi) {
+  asm volatile(
+    "{\n.reg .b32 l1, l2, l3;\n.reg .b64 d0, d1, d2, d3;\n"
+    "add.u32 l1, %32, 2;\nadd.u32 l2, %32, 4;\nadd.u32 l3, %32, 6;\n"
+    "mov.b64 d0, {%32, %33};\nmov.b64 d1, {l1, %33};\nmov.b64 d2, {l2, %33};\nmov.b64 d3, {l3, %33};\n"
+    "wgmma.fence.sync.aligned;\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, d0, 0, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%20,%21,%22,%23}, d1, 1, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%24,%25,%26,%27}, d2, 1, 1, 1;\n"
+    "wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%28,%29,%30,%31}, d3, 1, 1, 1;\n"
+    "wgmma.commit_group.sync.aligned;\n}\n"
+    : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7]),
+      "=r"(d[8]), "=r"(d[9]), "=r"(d[10]), "=r"(d[11]), "=r"(d[12]), "=r"(d[13]), "=r"(d[14]), "=r"(d[15])
+    : "r"(a[0][0]), "r"(a[0][1]), "r"(a[0][2]), "r"(a[0][3]),
+      "r"(a[1][0]), "r"(a[1][1]), "r"(a[1][2]), "r"(a[1][3]),
+      "r"(a[2][0]), "r"(a[2][1]), "r"(a[2][2]), "r"(a[2][3]),
+      "r"(a[3][0]), "r"(a[3][1]), "r"(a[3][2]), "r"(a[3][3]),
+      "r"(lo), "r"(hi) : "memory");
+}
+#endif
+
 // ---- goutTrans3BothK: parallel Row+Col pair-attention output + pairTransition (+ optional next-block outgoing tin90 & inline LNH).
 // Built on goutTrans3K / goutTrans3TinK (LayT3W2, 0 B extra SMEM, after bio-rat #1234 & WARP):
 //   - Reads pair Z_2 contiguously once; shared single exact FP32 LN1(Z_2) feeds both Wg_row (WR_O) and Wg_col (resident sWg).
@@ -4249,10 +4304,14 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
             const uint64_t dw = desc(sW1 + (uint32_t)H * 16384u);
             const uint32_t lo = (uint32_t)dw, hi = (uint32_t)(dw >> 32);
             uint32_t ab[32];
+#if LF_GT3B_CHAIN & 1
+            gt3bChain128(ab, af8, lo, hi);
+#else
             wgFence();
             mma128e8hz<0>(ab, af8[0], lo, hi); mma128e8h<32>(ab, af8[1], lo, hi);
             mma128e8h<64>(ab, af8[2], lo, hi); mma128e8h<96>(ab, af8[3], lo, hi);
             wgCommit();
+#endif
             wgWait0();
             fenceR32(ab); fenceR4(hf8); fenceR4(hf8b);
             __syncwarp(); if (lane == 0) barArrive(wEmpty + H);
@@ -4500,16 +4559,24 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
 #pragma unroll
       for (int jj = 0; jj < 4; ++jj) fenceR4(fa8[jj]);
       auto prod64L = [&](uint32_t (&d)[16], uint32_t lo, uint32_t hi) __attribute__((always_inline)) {
+#if LF_GT3B_CHAIN & 2
+        gt3bChain64(d, fa8, lo, hi);
+#else
         wgFence();
         mma64e8hz<0>(d, fa8[0], lo, hi); mma64e8h<32>(d, fa8[1], lo, hi);
         mma64e8h<64>(d, fa8[2], lo, hi); mma64e8h<96>(d, fa8[3], lo, hi);
         wgCommit();
+#endif
       };
       auto prod64R = [&](uint32_t (&d)[16], uint32_t lo, uint32_t hi) __attribute__((always_inline)) {
+#if LF_GT3B_CHAIN & 2
+        gt3bChain64(d, fa8, lo + (8192u >> 4), hi);
+#else
         wgFence();
         mma64e8hz<8192>(d, fa8[0], lo, hi);      mma64e8h<8192 + 32>(d, fa8[1], lo, hi);
         mma64e8h<8192 + 64>(d, fa8[2], lo, hi);  mma64e8h<8192 + 96>(d, fa8[3], lo, hi);
         wgCommit();
+#endif
       };
       barWait(wFull + 0, phT0);
       prod64L(accH,  lo0, hi0);
