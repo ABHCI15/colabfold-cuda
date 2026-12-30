@@ -58,6 +58,8 @@ bool ready(bool sm89 = false);
 // caller-allocated device buffers w1Dst (size (I/64)*128*256) and w2Dst (size 256*I) on packStream.
 // Encodes SWIZZLE_64B TMA maps on Blackwell (!sm89), or prepares direct cp.async pointers on Ada (sm89),
 // and returns false if non-finite weights or TMA encode failure occurs.
+// With w2Safe=true (LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89), a supplied dTmp3 must hold 4 uint32_t words
+// (word 3 stores the max K=64 L1 norm), and W2 may use a lower power-of-2 scale than stock 448/amax (invS2 updated).
 bool packWeights(const half* dW1, const half* dW2, int I,
                  uint8_t* w1Dst, uint8_t* w2Dst,
                  PackedW& out, unsigned* dOvf, cudaStream_t packStream,
