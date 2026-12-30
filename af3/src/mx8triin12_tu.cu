@@ -177,7 +177,11 @@ packTriInMx8K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const
     }
   } else if (C == 320 || C == 512) {
 #else
+#if LF_MX8TI12_448_4W
+  if (C == 320 || C == 384 || C == 448 || C == 512) {
+#else
   if (C == 320 || C == 384 || C == 512) {
+#endif
 #endif
     // 128-row tile layout for single-pass C in {320, 512} (BN=128, 4x32-col warp strips):
     //   ab tiles t=0..NAB-1: four 32-row strips each [16 cols Wp, 16 cols Wgate] (8 channels/warp)
@@ -432,7 +436,8 @@ mx8TriInGemm2PK(const __grid_constant__ CUtensorMap tmX, const __grid_constant__
 
   const int rA0 = loc0 + wm * WM + g + ((lane & 1) << 3);
   // The shared one-pass pack interleaves projection/gate every 16 columns.
-  constexpr bool interleave16 = LF_MXFP8_TRIIN_1PWIDE_SM12 && (C == 320 || C == 384 || C == 512);
+  constexpr bool interleave16 = LF_MXFP8_TRIIN_1PWIDE_SM12 &&
+                                (C == 320 || C == 384 || C == 512 || (LF_MX8TI12_448_4W && C == 448));
   constexpr int sfRows = (interleave16 && C == 384 && !LF_MXFP8_TRIIN_1PBIG_SM12) ? 64 : 128;
   const int sfTile = sfRows == 64 ? 2 * t + wn : t;
   const int rB0 = sfRows == 64 ? g : wn * 64 + g;
@@ -1345,7 +1350,7 @@ mx8TriIn1PWideK(const __grid_constant__ CUtensorMap tmW,
 }
 #endif
 
-#if LF_MXFP8_TRIIN_1P448_SM12
+#if LF_MXFP8_TRIIN_1P448_SM12 && !LF_MX8TI12_448_4W
 // Single-pass zero-scratch zero-sEpi MXFP8 Triangle Input for Mol-1 C=448 (0-ULP bit-exact to 2-pass):
 //   - BM=128, BN=128, 4x2=8w  (256 th, WM=32, WN=64, MT=2, NT=8, ST=3): 82,480 B SMEM, 0 B spills (n in [304, 599])
 //   - BM=160, BN=128, 5x2=10w (320 th, WM=32, WN=64, MT=2, NT=8, ST=3): 96,816 B SMEM, 0 B spills (n >= 600)
@@ -1776,7 +1781,7 @@ static bool launch1PWide(bool pairBf16, bool tr,
 }
 #endif
 
-#if LF_MXFP8_TRIIN_1P448_SM12
+#if LF_MXFP8_TRIIN_1P448_SM12 && !LF_MX8TI12_448_4W
 template <int BM, int WM_W, int ST, size_t SM>
 static bool prep1P448One() {
   int dev = 0, maj = 0, min = 0, maxSmem = 0;
@@ -1843,6 +1848,50 @@ static bool launch1P448(bool pairBf16, bool tr,
 }
 #endif
 
+#if LF_MX8TI12_448_4W
+static bool prep1P448_4w() {
+  int dev = 0, maj = 0, min = 0, maxSmem = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (maj != 12 || (min != 0 && min != 1) || maxSmem <= 0 || SMEM_1P448_128 > (size_t)maxSmem) return false;
+  const int targetBin = maj * 10 + min;
+  auto checkOne = [&](auto k) -> bool {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (a.binaryVersion != targetBin || a.ptxVersion < 120 || a.numRegs <= 4 ||
+        (size_t)a.sharedSizeBytes + SMEM_1P448_128 > (size_t)maxSmem) {
+      return false;
+    }
+    {
+      static std::mutex mu;
+      std::lock_guard<std::mutex> lk(mu);
+      if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_1P448_128) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+    int blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, k, 512, SMEM_1P448_128) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return blocks >= 1;
+  };
+  return checkOne(mx8TriIn1PWideK<448, false, P16,   128, 128, 4, 4, 3, 1>) &&
+         checkOne(mx8TriIn1PWideK<448, true,  P16,   128, 128, 4, 4, 3, 1>) &&
+         checkOne(mx8TriIn1PWideK<448, false, float, 128, 128, 4, 4, 3, 1>) &&
+         checkOne(mx8TriIn1PWideK<448, true,  float, 128, 128, 4, 4, 3, 1>);
+}
+#endif
+
 int readyMask() {
   cudaFuncAttributes p{};
   if (cudaFuncGetAttributes(&p, mx8ti12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32) {
@@ -1876,7 +1925,10 @@ int readyMask() {
   if (prepWidth<384>()) mask |= widthBit(384);
   if (prepWidth<512>()) mask |= widthBit(512);
 #endif
-#if LF_MXFP8_TRIIN_1P448_SM12
+#if LF_MX8TI12_448_4W
+  if (prep1P448_4w()) mask |= widthBit(448);
+  if (prepWidth<448>()) mask |= widthBit(448, true);
+#elif LF_MXFP8_TRIIN_1P448_SM12
   if (prep1P448One<128, 4, 3, SMEM_1P448_128>()) mask |= widthBit(448);
   if (prep1P448One<160, 5, 3, SMEM_1P448_160>()) mask |= WIDTH_BIT_448_160;
   if (prepWidth<448>()) mask |= widthBit(448, true);
@@ -2000,7 +2052,13 @@ bool launch(bool pairBf16, bool tr, int C,
       return launch1PWide<384, 96,  64, 3, 2, 3, 2, SMEM_1P384>(
         pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
 #endif
-#if LF_MXFP8_TRIIN_1P448_SM12
+#if LF_MX8TI12_448_4W
+    case 448:
+      if (x8 != nullptr) return go(std::integral_constant<int, 448>{});
+      if (liveAb < 0 || liveAb > 14) return false;
+      return launch1PWide<448, 128, 128, 4, 4, 3, 1, SMEM_1P448_128>(
+          pairBf16, tr, pair, mask, lnScale, lnOffset, *tmW, sfW, a8, b8, t2, n, np, cs, liveAb, ovf, stream);
+#elif LF_MXFP8_TRIIN_1P448_SM12
     case 448:
       if (x8 != nullptr) return go(std::integral_constant<int, 448>{});
       if (rChunk == 160)
