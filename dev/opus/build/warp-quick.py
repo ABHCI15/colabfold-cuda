@@ -432,10 +432,10 @@ def dev_text(files, n):
 
 def moved_to_tu(files, route):
     """Return a replacement-command message if route's kernels now live in a native non-RDC TU."""
-    if route in ("flash16", "flash16x2", "flash16x3", "flash8", "flash8x3") and "af3/src/flash90_stream.cuh" in files:
+    if route in ("flash16", "flash16x2", "flash16x3", "flash8", "flash8x3") and "af3/src/flash90_stream16.cuh" in files:
         return (
             f"Dispatcher '{route}' kernels now live in native non-RDC TUs (af3/src/flash90_stream*_tu.cu). "
-            "Edit af3/src/flash90_stream.cuh (or af3/src/flash90.cuh) and rebuild with: bash build.sh af3 --incremental"
+            "Edit af3/src/flash90_stream16.cuh / flash90_stream8.cuh (or af3/src/flash90.cuh) and rebuild with: bash build.sh af3 --incremental"
         )
     if route == "flashd16" and "af3/src/flash90_core.cuh" in files:
         return (

@@ -1,4 +1,4 @@
-// flash90_dev.cuh - flash90's types, device helpers and the declarations of the kernels compiled apart (flash90_stream.cuh). No host state, no __device__ variable.
+// flash90_dev.cuh - flash90's types, device helpers and the declarations of the kernels compiled apart (flash90_stream16.cuh, flash90_stream8.cuh, flash90_core.cuh). No host state, no __device__ variable.
 // flash90.cuh - the dense 32-wide grid (triangle) attention on Hopper (sm_90a): flashGrid2R's contract and arithmetic - q and the
 // gate f16 out of qkvg ([row][pos][4W]: q, k, v, gate), the pair bias f16 (already times log2 e) seeding f16 scores, the speculative
 // softmax in f16 pairs, P's row sums by the tensor cores, O in f32 - with the tiles by TMA and the products by wgmma.

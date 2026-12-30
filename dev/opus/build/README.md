@@ -17,7 +17,7 @@ overrides are set, or `libcudart_static.a` is absent):
 # Cold cache fill (bounded concurrency; keeps per-TU objects under .build/cf-af3/)
 bash build.sh af3 --incremental
 
-# Subsequent edit to af3.cu or a single moved family's private *_kernels.cuh / flash90_stream.cuh:
+# Subsequent edit to af3.cu or a single moved family's private *_kernels.cuh / flash90_stream{8,16}.cuh:
 # recompiles only the affected TU(s) and relinks cleanly (0 compiles / 0 links on no-op).
 bash build.sh af3 --incremental
 

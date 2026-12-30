@@ -2,7 +2,8 @@
 #pragma once
 #include "flash90_dev.cuh"
 #ifndef LF_FL90_STREAM_TU     // a port without units of its own for these kernels compiles them here
-#include "flash90_stream.cuh"
+#include "flash90_stream16.cuh"
+#include "flash90_stream8.cuh"
 #endif
 // flash90.cuh - the dense 32-wide grid (triangle) attention on Hopper (sm_90a): flashGrid2R's contract and arithmetic - q and the
 // gate f16 out of qkvg ([row][pos][4W]: q, k, v, gate), the pair bias f16 (already times log2 e) seeding f16 scores, the speculative

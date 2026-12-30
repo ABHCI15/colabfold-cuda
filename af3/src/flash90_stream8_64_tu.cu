@@ -5,7 +5,7 @@
 #ifndef AF3_Z_F16
 #define AF3_Z_F16 1
 #endif
-#include "flash90_stream.cuh"
+#include "flash90_stream8.cuh"
 #if LF_FL90
 namespace fl90 {
 template __global__ void streamRows8_4x2K<64, false, 0, false, false, false, false, false>(const __grid_constant__ Params p);
