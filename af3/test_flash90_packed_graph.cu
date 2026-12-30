@@ -147,7 +147,10 @@ int main() {
     for (int h = 0; h < heads; ++h) {
       for (int t = 0; t < tiles; ++t) {
         const int first = secondTriplet(flip, h, 64 * t) ? 3 : 0;
-        masks[8 + h * 64 + t] = (7u << first) | (1u << (tiles - 1));
+        // Each query tile selects two full key tiles and the tail. The last query tile
+        // in both the quad and the triple contributes the third full tile.
+        const unsigned pair = (t == 3 || t == 6) ? 6u : 3u;
+        masks[8 + h * 64 + t] = (pair << first) | (1u << (tiles - 1));
       }
     }
     check(cudaMemcpyAsync(meta.ptr, masks.data(), masks.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
