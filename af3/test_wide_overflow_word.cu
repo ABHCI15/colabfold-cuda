@@ -30,15 +30,15 @@ template<class T> void run(int n, bool transpose) {
   auto* input = allocate<half>(4 * count);
   auto* bias = allocate<half>(size_t(heads) * n * stride);
   auto* buffer = allocate<T>(count + 2 * guard);
-  T* output = buffer + guard;
   auto* meta = allocate<unsigned char>(sg::metaBytesWide(n, rows, heads));
   auto* overflow = allocate<unsigned>(1);
   std::fill_n(input, 4 * count, half(0.f));
   std::fill_n(bias, size_t(heads) * n * stride, half(0.f));
   for (size_t pos = 0; pos < size_t(rows) * n; ++pos)
     std::fill_n(input + pos * 4 * width + 2 * width, width, half(1.f));
-  const auto replay = [&](int marked, unsigned flag) {
+  const auto replay = [&](int marked, unsigned flag, size_t prefix) {
     std::fill_n(buffer, count + 2 * guard, T(-8.f));
+    T* output = buffer + prefix;
     if (!sg::launchWide<T>(input, bias, stride, output, n, heads, rows, 1.f, transpose,
                            meta, overflow, nullptr)) {
       std::fprintf(stderr, "fixed WIDE declined N=%d\n", n);
@@ -54,8 +54,8 @@ template<class T> void run(int n, bool transpose) {
     // All live V values are one. Exactly one marked gate can change sigmoid(0) = 1/2.
     for (size_t i = 0; i < count + 2 * guard; ++i) {
       const float value = float(buffer[i]);
-      const bool isGuard = i < guard || i >= guard + count;
-      const bool isMarked = marked >= 0 && i == guard + size_t(marked);
+      const bool isGuard = i < prefix || i >= prefix + count;
+      const bool isMarked = marked >= 0 && i == prefix + size_t(marked);
       if (isMarked ? !std::isnan(value) : value != (isGuard ? -8.f : 0.5f)) {
         std::fprintf(stderr, "N=%d tr=%d marked=%d index=%zu value=%g\n",
                      n, int(transpose), marked, i, value);
@@ -72,12 +72,17 @@ template<class T> void run(int n, bool transpose) {
     half& gate = input[((size_t(r) * n + q) * 4 + 3) * width + c];
     gate = half(NAN);
     *overflow = 0;
-    replay(at, 1);
+    replay(at, 1, guard);
+    if (word == 7) {
+      // The fixed launcher accepts 16-byte alignment. Check both phases modulo 32.
+      *overflow = 0;
+      replay(at, 1, guard / 2);
+    }
     gate = half(0.f);
   }
-  replay(-1, 1);
+  replay(-1, 1, guard);
   *overflow = 0;
-  replay(-1, 0);
+  replay(-1, 0, guard);
   check(cudaFree(overflow));
   check(cudaFree(meta));
   check(cudaFree(buffer));
