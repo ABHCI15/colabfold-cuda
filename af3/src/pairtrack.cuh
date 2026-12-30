@@ -1912,7 +1912,7 @@ inline int trianglePlaneM(int n);
 // Extend Eridian's #808 beyond Mol-1's 64/128-plane cases. Keep full scratch
 // for all other producers. 1 shortens the contraction, 2 also the input.
 #ifndef LF_TRI8_LIVE_H90
-#define LF_TRI8_LIVE_H90 0
+#define LF_TRI8_LIVE_H90 2
 #endif
 #ifndef LF_TRI_ROW32
 #define LF_TRI_ROW32 1
