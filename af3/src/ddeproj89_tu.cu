@@ -63,8 +63,8 @@ struct Layout {
   }
 };
 
-// Match lnPlaneK, layerNormK and lnPairRowsTransposedK, including their
-// different reduction orders, variance formulas and half rounding.
+// Match lnPlaneK, layerNormK and lnPairRowsTransposedK sum reduction orders and
+// half rounding, using unified two-pass centered variance for all kinds (NAEV95).
 template<Kind K>
 __device__ __forceinline__ void normalize(const BF* x, const float* sc, const float* of, half* s,
                                          int row, int rows, Layout layout, int warp, int lane) {
@@ -88,24 +88,19 @@ __device__ __forceinline__ void normalize(const BF* x, const float* sc, const fl
     }
     if constexpr (K != ROW) {
 #pragma unroll
-      for (int j = 0; j < 12; j += 2) {
-        sum += v[j] + v[j + 1];
-        if constexpr (K == COLUMN) ss += v[j] * v[j] + v[j + 1] * v[j + 1];
-      }
+      for (int j = 0; j < 12; j += 2) sum += v[j] + v[j + 1];
     } else {
 #pragma unroll
-      for (int j = 0; j < 12; ++j) { sum += v[j]; ss += v[j] * v[j]; }
+      for (int j = 0; j < 12; ++j) sum += v[j];
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
     float mean = sum / C;
-    if constexpr (K == OUTGOING || K == INCOMING) {
 #pragma unroll
-      for (int j = 0; j < 12; ++j) { float d = v[j] - mean; ss += d * d; }
-    }
+    for (int j = 0; j < 12; ++j) { float d = v[j] - mean; ss += d * d; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
-    float inv = rsqrtf(((K == ROW || K == COLUMN) ? fmaxf(ss / C - mean * mean, 0.f) : ss / C) + 1.e-5f);
+    float inv = rsqrtf(ss / C + 1.e-5f);
 #pragma unroll
     for (int k = 0; k < 12 / V; ++k) {
       int c = (lane + 32 * k) * V;
