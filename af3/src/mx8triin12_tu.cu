@@ -2618,23 +2618,36 @@ mx8TriIn1PNv4K(const __grid_constant__ CUtensorMap tmW4,
 bool nv4Ready(cudaStream_t stream) {
   static std::array<std::atomic<int>, 64> cache{};
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
+  if (dev < 0 || dev >= 64) return false;
   const int v = cache[dev].load(std::memory_order_acquire) - 1;
   if (v >= 0) return v != 0;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
   int maj = 0;
-  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 12) {
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
+  if (maj < 12) {
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
   cudaFuncAttributes p{};
-  if (cudaFuncGetAttributes(&p, mx8ti12ProbeK) != cudaSuccess || p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
+  if (cudaFuncGetAttributes(&p, mx8ti12ProbeK) != cudaSuccess) {
     (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) {
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
@@ -2645,18 +2658,26 @@ bool nv4Ready(cudaStream_t stream) {
 #else
   const cudaError_t te = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &tmaSym, cudaEnableDefault, &qr);
 #endif
-  if (te != cudaSuccess || qr != cudaDriverEntryPointSuccess || !tmaSym) {
+  if (te != cudaSuccess) {
     (void)cudaGetLastError();
+    cache[dev].store(1, std::memory_order_release);
+    return false;
+  }
+  if (qr != cudaDriverEntryPointSuccess || !tmaSym) {
     cache[dev].store(1, std::memory_order_release);
     return false;
   }
   auto prep = [](auto k, size_t sm) {
     cudaFuncAttributes a{};
-    if (cudaFuncGetAttributes(&a, k) != cudaSuccess || a.maxThreadsPerBlock < 512 || a.binaryVersion < 120) {
+    if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    if (a.maxThreadsPerBlock < 512 || a.binaryVersion < 120) return false;
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
     return true;
   };
   const bool ok = prep(mx8TriIn1PNv4K<false, P16>, SMEM_1P512_NV4) &&
