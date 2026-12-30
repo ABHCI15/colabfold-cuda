@@ -5581,6 +5581,38 @@ inline bool flashGrid2R64Sm12Try(const half* qkvg, const half* bias, int stride,
   }
 }
 #endif
+#include "fg2r16_sm12.h"
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+template <class OT>
+inline bool flashGrid2R16Sm12Try(const half* qkvg, const half* bias, int stride, OT* out,
+                                 int n, int heads, size_t rows, float scale, const float* qBias,
+                                 size_t rs, size_t ps, size_t ors, size_t ops) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) {
+    return false;
+  } else {
+    const int cc = ccOf();
+    if ((cc != 120 && cc != 121) || rows < 32 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) {
+      return false;
+    }
+    if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7u) != 0) { return false; }
+    if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) { return false; }
+    if (qBias && (((uintptr_t)qBias & 3u) != 0)) { return false; }
+    const size_t needSmem = (n >= fg2r16_sm12::RR8_MIN_N && rows >= fg2r16_sm12::RR8_MIN_ROWS)
+                            ? fg2r16_sm12::RR8_SMEM : fg2r16_sm12::RR4_SMEM;
+    if (!fitsSmem(needSmem) || !fg2r16_sm12::ready(capturingNow())) { return false; }
+    const int sw = (n >= 3500) ? 4 : FA2_SW_SMALL;
+    bool launched = false;
+    if constexpr (std::is_same_v<OT, half>) {
+      launched = fg2r16_sm12::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    } else {
+      launched = fg2r16_sm12::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, STREAM);
+    }
+    if (!launched) { return false; }
+    CK(cudaGetLastError());
+    return true;
+  }
+}
+#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -5734,6 +5766,15 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
           if (!FLASH_QHI && tc5attn2::flashTc16DirectRun<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D)) break;
 #endif
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+          {
+            const size_t W = (size_t)heads * 16;
+            if (flashGrid2R16Sm12Try<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                           (size_t)n * 4 * W, 4 * W, (size_t)n * W, W)) {
+              break;
+            }
+          }
+#endif
           flashGrid2RRun<16, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
       }
@@ -5833,6 +5874,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   }
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
   if (D == 16 && tc5attn2::flashTc16DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
+#if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
+  if (D == 16 && flashGrid2R16Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops)) {
+    return true;
+  }
 #endif
   if (D == 16 && rows >= 32 && fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) {
     flashGrid2RRun<16, 2, 48, 2, 2, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
