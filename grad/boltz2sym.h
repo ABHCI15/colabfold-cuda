@@ -19,16 +19,19 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -187,6 +190,8 @@ struct WorkerPool {
   std::condition_variable cvDone;
   std::vector<std::thread> threads;
   const std::function<void(size_t)>* curFn = nullptr;
+  std::fenv_t curEnv{};
+  std::exception_ptr firstErr = nullptr;
   std::atomic<size_t> nextIdx{0};
   size_t nItems = 0;
   uint64_t gen = 0;
@@ -215,6 +220,7 @@ struct WorkerPool {
     uint64_t seenGen = 0;
     for (;;) {
       const std::function<void(size_t)>* fn = nullptr;
+      std::fenv_t env{};
       size_t limit = 0;
       {
         std::unique_lock<std::mutex> lk(mtx);
@@ -222,15 +228,24 @@ struct WorkerPool {
         if (stop) return;
         seenGen = gen;
         fn = curFn;
+        env = curEnv;
         limit = nItems;
       }
-      for (;;) {
-        const size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
-        if (i >= limit) break;
-        (*fn)(i);
+      std::exception_ptr err = nullptr;
+      try {
+        if (std::fesetenv(&env) != 0)
+          throw std::runtime_error("boltz2sym worker could not set floating-point environment");
+        for (;;) {
+          const size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
+          if (i >= limit) break;
+          (*fn)(i);
+        }
+      } catch (...) {
+        err = std::current_exception();
       }
       {
         std::lock_guard<std::mutex> lk(mtx);
+        if (err && !firstErr) firstErr = err;
         if (--activeWorkers == 0) cvDone.notify_one();
       }
     }
@@ -245,7 +260,8 @@ struct WorkerPool {
       return;
     }
     ensureInit();
-    if (numHelpers <= 0) {
+    std::fenv_t env{};
+    if (numHelpers <= 0 || std::fegetenv(&env) != 0) {
       for (size_t i = 0; i < count; ++i) fn(i);
       return;
     }
@@ -253,21 +269,32 @@ struct WorkerPool {
     {
       std::lock_guard<std::mutex> lk(mtx);
       curFn = &fn;
+      curEnv = env;
+      firstErr = nullptr;
       nItems = count;
       activeWorkers = numHelpers;
       ++gen;
     }
     cvStart.notify_all();
-    for (;;) {
-      const size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
-      if (i >= count) break;
-      fn(i);
+    std::exception_ptr callerErr = nullptr;
+    try {
+      for (;;) {
+        const size_t i = nextIdx.fetch_add(1, std::memory_order_relaxed);
+        if (i >= count) break;
+        fn(i);
+      }
+    } catch (...) {
+      callerErr = std::current_exception();
     }
+    std::exception_ptr rethrowErr = nullptr;
     {
       std::unique_lock<std::mutex> lk(mtx);
       cvDone.wait(lk, [&]() { return activeWorkers == 0; });
       curFn = nullptr;
+      rethrowErr = callerErr ? callerErr : firstErr;
+      firstErr = nullptr;
     }
+    if (rethrowErr) std::rethrow_exception(rethrowErr);
   }
 
   ~WorkerPool() {
@@ -385,9 +412,18 @@ inline void prepareTileBandsAvx2(PairTile& tile) {
   tile.prepareBandsScalar(k);
 }
 
+#if defined(__FMA__)
+__attribute__((target("avx512f,fma")))
+#elif defined(__AVX512F__) || defined(__clang__)
 __attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
 inline void scoreTileFullAvx512(const PairTile& tile, const double* xp1X, const double* xp1Y, const double* xp1Z,
                                 const double* xp2X, const double* xp2Y, const double* xp2Z, LddtAcc& acc) {
+#if defined(__clang__) && !defined(__FMA__) && !defined(__AVX512F__)
+#pragma clang fp contract(off)
+#endif
   const size_t n = tile.n;
   acc.c += n;
   size_t k = 0;
@@ -497,10 +533,19 @@ inline void scoreTileFullAvx2(const PairTile& tile, const double* xp1X, const do
   }
 }
 
+#if defined(__FMA__)
+__attribute__((target("avx512f,fma")))
+#elif defined(__AVX512F__) || defined(__clang__)
 __attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
 inline void scorePointVsExtAvx512(double pqx, double pqy, double pqz, const double* rx, const double* ry,
                                   const double* rz, const double* dt, const double* hi2, const double* lo2,
                                   size_t b, size_t e, LddtAcc& acc) {
+#if defined(__clang__) && !defined(__FMA__) && !defined(__AVX512F__)
+#pragma clang fp contract(off)
+#endif
   acc.c += (e - b);
   size_t k = b;
   if (e - b >= 8) {
@@ -588,9 +633,18 @@ inline void scorePointVsExtAvx2(double pqx, double pqy, double pqz, const double
 }
 
 template <class EmitFn>
+#if defined(__FMA__)
+__attribute__((target("avx512f,fma")))
+#elif defined(__AVX512F__) || defined(__clang__)
 __attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
 inline void scanSoARangeAvx512(double ax, double ay, double az, const double* tx, const double* ty, const double* tz,
                                const uint32_t* tId, uint32_t b, uint32_t e, EmitFn&& emit) {
+#if defined(__clang__) && !defined(__FMA__) && !defined(__AVX512F__)
+#pragma clang fp contract(off)
+#endif
   uint32_t j = b;
   if (e - b >= 8) {
     const __m512d vax = _mm512_set1_pd(ax);
