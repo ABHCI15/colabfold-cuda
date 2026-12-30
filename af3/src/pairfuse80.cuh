@@ -11,6 +11,7 @@
 // and leave non-Ampere architectures (sm_75, sm_89, sm_90a, sm_100, sm_120) 100% untouched.
 // Compile with -DLF_PAIRFUSE80=0 to restore exact baseline dispatch.
 #pragma once
+#include "pairh16_sm86.h"
 
 #ifndef LF_PAIRFUSE80
 #define LF_PAIRFUSE80 1

@@ -56,9 +56,7 @@
 #define LF_DIFF16_GA_64X64_SM80 1
 #endif
 
-#ifndef LF_TC5_DIFF16
-#define LF_TC5_DIFF16 0
-#endif
+#include "tc5_flags.h"
 #if LF_TC5_DIFF16 && defined(LF_AF3_MAIN_TU)
 #include "tc5diff16.h"
 #define LF_DIFF16_TC5 1

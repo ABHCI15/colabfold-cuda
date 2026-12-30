@@ -6,6 +6,9 @@
 // Every channel a launch; a, b or t2 may be null (the blocked triangle writes b whole, then a and t2 a rectangle - rm's
 // i0, J, j0 and size, triIn256K's meaning; no transposed or strided rectangle).
 #pragma once
+#ifndef LF_TRI8_WIDE_SM89
+#define LF_TRI8_WIDE_SM89 0
+#endif
 #include "i8mma.cuh"
 #include <type_traits>
 

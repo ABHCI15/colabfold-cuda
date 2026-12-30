@@ -2,10 +2,7 @@
 #include "tu_common.cuh"
 #include <atomic>
 #include "ofold_attnp.h"
-
-#ifndef LF_OFOLD_MOE_LP
-#define LF_OFOLD_MOE_LP 0
-#endif
+#include "ofold_moe_flags.h"
 
 namespace {
 thread_local cudaStream_t gStream = cudaStreamPerThread;

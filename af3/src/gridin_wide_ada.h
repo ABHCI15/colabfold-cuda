@@ -20,6 +20,7 @@
 //   -DLF_GRIDIN_WIDE_ADA=1 : on sm_89, --approx, for the widths FoldBench passed (384: OpenDDE; 320 and 448: Mol-1)
 //   -DLF_GRIDIN_WIDE_ADA=2 : 256 (Protenix-2 and Chai-1 missed) and 512 (not scored) too
 #pragma once
+#include "pair16.h"
 #ifndef LF_GRIDIN_WIDE_ADA
 #define LF_GRIDIN_WIDE_ADA 1
 #endif

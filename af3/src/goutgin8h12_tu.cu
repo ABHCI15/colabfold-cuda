@@ -3,9 +3,7 @@
 #ifndef LF_LN8
 #define LF_LN8 1
 #endif
-#ifndef LF_PAIR_FP16
-#define LF_PAIR_FP16 0
-#endif
+#include "pair16.h"
 #include "goutgin8h12.h"
 #if LF_GOUT_GIN8H_SM12 && !LF_PAIR_FP16
 #include <cuda_bf16.h>

@@ -6,9 +6,7 @@
 #ifndef LF_GRID_LINES
 #define LF_GRID_LINES 1
 #endif
-#ifndef LF_PAIR_FP16
-#define LF_PAIR_FP16 0
-#endif
+#include "pair16.h"
 #include "goutgin12.h"
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && !LF_PAIR_FP16
 #include <cuda_bf16.h>

@@ -37,10 +37,7 @@
 #include <vector>
 #endif
 
-// Independent of the INT8 modes. 1 enables all three layouts for BF16 pairs on sm_100a.
-#ifndef LF_TC5_GRIDOUT_WIDE
-#define LF_TC5_GRIDOUT_WIDE 0
-#endif
+#include "tc5_flags.h"
 #if LF_TC5_GRIDOUT_WIDE && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !defined(LF_GRIDOUT80_STANDALONE)
 #include "tc5gridout.h"
 #include "tc5optional.cuh"

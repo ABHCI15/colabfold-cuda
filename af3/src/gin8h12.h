@@ -2,15 +2,7 @@
 // of the unit it is compiled in, dev/af2.md): what af3.cu's unit calls. The host half (gin8h12host.cuh, in af3.cu's unit)
 // decides when the form applies and prepares its e4m3 weights. --define=LF_GRIDIN8H_SM12=0: none of it compiled.
 #pragma once
-#ifndef LF_GRIDIN8H_SM12
-#define LF_GRIDIN8H_SM12 1
-#endif
-#ifndef LF_GRIDIN8H_SM89
-#define LF_GRIDIN8H_SM89 0
-#endif
-#ifndef LF_GIN8H_SEER_SM12
-#define LF_GIN8H_SEER_SM12 0
-#endif
+#include "gin8h12_flags.h"
 #if LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89
 #include <cstdint>
 #include <cstddef>

@@ -1,6 +1,7 @@
 // Persistent 256-row clusters. Each CTA retains half of W in shared memory while
 // three stages of gathered rows stream through the tensor core in K=64 steps.
-#if defined(LF_TC5_GRIDOUT_WIDE) && LF_TC5_GRIDOUT_WIDE
+#include "tc5_flags.h"
+#if LF_TC5_GRIDOUT_WIDE
 #include "tc5gridout.h"
 
 namespace tc5gridout {

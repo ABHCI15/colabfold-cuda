@@ -5,9 +5,7 @@
 // Included inside namespace ofo (after namespace moe80); system/CUDA headers live at top of ofold_moe.cuh.
 #pragma once
 
-#ifndef LF_OFOLD_MOE120_MX8
-#define LF_OFOLD_MOE120_MX8 0
-#endif
+#include "ofold_moe_flags.h"
 #if LF_OFOLD_MOE120_MX8 < 0 || LF_OFOLD_MOE120_MX8 > 1
 #error "LF_OFOLD_MOE120_MX8 must be 0 or 1"
 #endif

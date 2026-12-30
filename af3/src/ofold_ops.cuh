@@ -6,6 +6,7 @@
 // A transcription of colabfold-jax's network/ofold.py (held to genuine OFold, docs/parity_log.md there).
 #pragma once
 #include "common.cuh"
+#include "ofold_moe_flags.h"
 #include <atomic>
 #include <cstdint>
 #include <type_traits>
@@ -372,9 +373,6 @@ template <> struct XOf<float> { using T = float; };
 // ---------------------------------------------------------------- GEMM, row-major, torch weights
 // Y[rows, out] = X[rows, in] W[out, in]^T (+ bias) + beta Y; TF32 unless EXACT (the activations' own products - attention,
 // the triangle's contraction, the outer product - on the default path; a weight's GEMM takes the f16 one below)
-#ifndef LF_OFOLD_MOE_LP
-#define LF_OFOLD_MOE_LP 0
-#endif
 #if LF_OFOLD_MOE_LP
 inline LF_TLS bool EXACT = false;
 inline LF_TLS int OFOLD_LP_MODE = 0;  // 0: V3 baseline, 1: I8W6, 2: F16W6

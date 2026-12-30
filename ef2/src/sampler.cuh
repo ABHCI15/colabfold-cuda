@@ -16,10 +16,10 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include "diffusion.cuh"
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_DN8 && defined(LF_TEST_DN8_OVF) && LF_TEST_DN8_OVF
 #include <cstdlib>
 #endif
-#include "diffusion.cuh"
 
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
 // Blitz) - the levels evenly spaced in log sigma (the zero and max_sigma's cap kept), the step

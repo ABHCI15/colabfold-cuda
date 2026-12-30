@@ -2,7 +2,6 @@
 // (sm_80 / sm_86 / sm_87 / sm_89 / sm_120 / sm_121; EXIT stubs on sm_75, sm_90a, sm_100a).
 #include "glu256_80.h"
 #if LF_GLU256_80
-#include "pair16.h"
 #include <type_traits>
 
 namespace glu256_80 {

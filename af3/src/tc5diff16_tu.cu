@@ -1,5 +1,6 @@
 // One CTA owns all 768 channels of its rows. W^T X^T puts the short row
 // tile on the flexible N axis of tcgen05, with six independent M=128 panels.
+#include "tc5_flags.h"
 #if LF_TC5_DIFF16
 #include "tc5diff16.h"
 #include <cuda_bf16.h>

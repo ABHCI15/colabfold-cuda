@@ -5057,9 +5057,7 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
 #endif
 }
 
-#ifndef LF_GIN8H_SEER_SM12
-#define LF_GIN8H_SEER_SM12 0
-#endif
+#include "gin8h12_flags.h"
 struct BlackwellSelector {
   int n = 0, quantum = 0;
   bool tried = false, used = false, biasReady = false;

@@ -730,9 +730,6 @@ constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always in chunks)
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
-#ifndef LF_TRI8_WIDE_SM89
-#define LF_TRI8_WIDE_SM89 0
-#endif
 #include "../../ef2/src/trii8.cuh"
 #include "triin80.cuh"
 #include "triin128_i8.cuh"
@@ -3048,7 +3045,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (h16sc) {
               half* ah = reinterpret_cast<half*>(ab);
               half* bh = reinterpret_cast<half*>(bb);
-#if LF_TRIIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_TRIIN_H16_SM12
               if (triinh16::runImpl<half>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                           Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), h16sc,
                                           ah, bh, t2, n, np, cs, K, h16ovf)) {
@@ -3196,7 +3193,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                                  Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                                                  ab, bb, t2, n, np, cs, products)))
 #endif
-#if LF_TRIIN_H16_SM12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_TRIIN_H16_SM12
             if (!(CC == 128 && C == 128 && HW == C && n <= 640 &&
                   triinh16::runImpl<__nv_bfloat16>(pre, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                                    Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), nullptr,
@@ -3530,7 +3527,7 @@ inline bool ti8fPrefersHere(const std::string& pre, size_t rows, int C, int I) {
 #endif
 }
 #include "gridi8.cuh"
-#if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_MX8_HYBTRANS12
 #include "mx8hyb12host.cuh"
 #endif
 #include "tc5glu.h"
@@ -3557,7 +3554,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // Keep the last trunk pair transition on the existing 16-bit paths, including when another
   // 8-bit implementation would take the call after the first one declines it.
   const bool last16 = std::is_same_v<T, half> && !xnGiven && lastTrunkTransition(pre);
-#if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_MX8_HYBTRANS12
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && mx8hyb12::run(x, into(x), rows, C, I, pre)) return;
 #endif
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
@@ -8479,7 +8476,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
 #endif
-#if LF_GOUT_TRANS8H_SM12 && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && LF_MXFP8_TRANS_SM12 != 2 && !LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_GOUT_TRANS8H_SM12 && LF_PTRANS8H_SM12 && !LF_PAIR_FP16 && LF_MXFP8_TRANS_SM12 != 2 && !LF_MX8_HYBTRANS12
       if (!pairfuse80::FUSE_TRANS.want && !gout_trans8h_ada::FUSE.want &&
           (ccOf() == 120 || ccOf() == 121) && gemm16Sms() >= LF_GOUT_TRANS8H_SM12_SMS && n >= LF_GOUT_TRANS8H_SM12_MIN &&
           PAIR16 && C == 128 && heads * D == 128 &&
@@ -8515,7 +8512,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
 #endif
-#if LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && !LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_MXFP8_TRANS_SM12 && LF_GOUT_MX8TR_SM12 && !LF_PAIR_FP16 && !LF_MX8_HYBTRANS12
       if (!pairfuse80::FUSE_TRANS.want
 #if (LF_GOUT_TRANS8H_ADA || LF_GOUT_TRANS8H_SM12)
           && !gout_trans8h_ada::FUSE.want

@@ -2978,12 +2978,7 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
 // bias on f32 sums, two 8-warp blocks an SM where gridInK seats one (gridIn8hSm12K, gin8h12_tu.cu; its host half
 // gin8h12host.cuh) - cf-af3's unit alone (LF_AF3_MAIN_TU: what else includes this header links no gin8h12_tu.cu);
 // --define=LF_GRIDIN8H_SM12=0: base bit-exact (its lines numbered as base's again below)
-#ifndef LF_GRIDIN8H_SM12
-#define LF_GRIDIN8H_SM12 1
-#endif
-#ifndef LF_GRIDIN8H_SM89
-#define LF_GRIDIN8H_SM89 0
-#endif
+#include "gin8h12_flags.h"
 #if (LF_GRIDIN8H_SM12 || LF_GRIDIN8H_SM89) && defined(LF_AF3_MAIN_TU)
 #include "gin8h12host.cuh"
 #endif

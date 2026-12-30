@@ -11,6 +11,7 @@
 //
 // Opt-out with --define=LF_GLU256_80=0.
 #pragma once
+#include "pair16.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
