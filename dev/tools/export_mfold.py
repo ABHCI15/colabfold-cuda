@@ -169,6 +169,9 @@ def write_export(out_dir, entries, meta):
     idx_path = os.path.join(out_dir, "model.idx")
     bin_part = bin_path + ".part"
     idx_part = idx_path + ".part"
+    bin_bak = bin_path + ".prev"
+    had_bin = False
+    bin_installed = False
     try:
         with open(bin_part, "wb") as f:
             for name, arr in entries:
@@ -188,15 +191,37 @@ def write_export(out_dir, entries, meta):
         lines += ["m meta/%s %r" % (k, x) for k, x in meta.items()]
         with open(idx_part, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
+        if os.path.exists(bin_path):
+            os.replace(bin_path, bin_bak)
+            had_bin = True
         os.replace(bin_part, bin_path)
+        bin_installed = True
         os.replace(idx_part, idx_path)
     except BaseException:
+        if bin_installed:
+            try:
+                if had_bin:
+                    os.replace(bin_bak, bin_path)
+                else:
+                    os.unlink(bin_path)
+            except OSError:
+                pass
+        elif had_bin:
+            try:
+                os.replace(bin_bak, bin_path)
+            except OSError:
+                pass
         for part in (bin_part, idx_part):
             try:
                 os.unlink(part)
             except FileNotFoundError:
                 pass
         raise
+    if had_bin:
+        try:
+            os.unlink(bin_bak)
+        except FileNotFoundError:
+            pass
     return total, size
 
 

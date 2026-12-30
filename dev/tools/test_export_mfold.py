@@ -1,6 +1,7 @@
-"""Pure-CPU regression tests for dev/tools/export_mfold.py: non-finite guard, <f4 endianness, and atomic staging."""
+"""Pure-CPU regression tests for dev/tools/export_mfold.py: non-finite guard, <f4 endianness, and staged rollback."""
 import builtins
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -217,6 +218,51 @@ class ExportMfoldAtomicTests(unittest.TestCase):
             em.write_export(str(out_ovf), [("f/mfold/ovf", ovf)], {"layers": 1})
         self.assertFalse((out_ovf / "model.bin").exists())
         self.assertFalse((out_ovf / "model.bin.part").exists())
+
+    def test_second_rename_failure_restores_prior_valid_export(self):
+        out_dir = self.tmp / "prior_rename_fail"
+        old_arr = np.array([1.0, 2.0, 3.0], dtype="<f4")
+        em.write_export(str(out_dir), [("f/mfold/old", old_arr)], {"layers": 1})
+        old_bin = (out_dir / "model.bin").read_bytes()
+        old_idx = (out_dir / "model.idx").read_text(encoding="utf-8")
+
+        real_replace = os.replace
+
+        def fail_idx_replace(src, dst):
+            if str(src).endswith("model.idx.part"):
+                raise OSError("simulated idx rename failure")
+            return real_replace(src, dst)
+
+        new_arr = np.array([9.0, 8.0, 7.0, 6.0], dtype="<f4")
+        with mock.patch("os.replace", side_effect=fail_idx_replace):
+            with self.assertRaisesRegex(OSError, "simulated idx rename failure"):
+                em.write_export(str(out_dir), [("f/mfold/new", new_arr)], {"layers": 2})
+
+        self.assertEqual((out_dir / "model.bin").read_bytes(), old_bin)
+        self.assertEqual((out_dir / "model.idx").read_text(encoding="utf-8"), old_idx)
+        self.assertFalse((out_dir / "model.bin.part").exists())
+        self.assertFalse((out_dir / "model.idx.part").exists())
+        self.assertFalse((out_dir / "model.bin.prev").exists())
+
+    def test_second_rename_failure_in_fresh_dir_leaves_no_published_files(self):
+        out_dir = self.tmp / "fresh_rename_fail"
+        real_replace = os.replace
+
+        def fail_idx_replace(src, dst):
+            if str(src).endswith("model.idx.part"):
+                raise OSError("simulated fresh idx rename failure")
+            return real_replace(src, dst)
+
+        new_arr = np.array([4.0, 5.0], dtype="<f4")
+        with mock.patch("os.replace", side_effect=fail_idx_replace):
+            with self.assertRaisesRegex(OSError, "simulated fresh idx rename failure"):
+                em.write_export(str(out_dir), [("f/mfold/new", new_arr)], {"layers": 1})
+
+        self.assertFalse((out_dir / "model.bin").exists())
+        self.assertFalse((out_dir / "model.idx").exists())
+        self.assertFalse((out_dir / "model.bin.part").exists())
+        self.assertFalse((out_dir / "model.idx.part").exists())
+        self.assertFalse((out_dir / "model.bin.prev").exists())
 
 
 if __name__ == "__main__":
