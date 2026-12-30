@@ -1232,7 +1232,10 @@ inline bool gridIn256(const float* pair, const float* lnScale, const float* lnOf
     const size_t KT = ((size_t)n + 63) / 64, N = (size_t)n, W = (size_t)heads * 64;
     if (!k8q8 || p.nblk != 8 || heads != 4 || q0 || rows != N * N || wRows != rows) { fprintf(stderr, "gin256: packed keys and values asked for a part of the pair\n"); lfExit(1); }
     p.tiles = (int)((N * KT + 1) / 2); p.wRows = (size_t)p.tiles * T_BM;
-    p.invV = p.inv * 0.0625f;
+#ifndef LF_FLASH64_V8T_LONG
+#define LF_FLASH64_V8T_LONG 0
+#endif
+    p.invV = p.inv * ((LF_FLASH64_V8T_LONG && n > 2047) ? 0.03125f : 0.0625f);
     p.tm_o8 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * W), N, N}, {(uint64_t)(2 * W), N * 2 * W}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_vt = map3(CU_TENSOR_MAP_DATA_TYPE_UINT32, kvPack + 8192, {256, 8, (uint64_t)((N + 1) / 2) * KT * heads}, {1024, 16384}, {128, 8, 2}, CU_TENSOR_MAP_SWIZZLE_NONE);
     static LF_TLS bool attrP = false;
