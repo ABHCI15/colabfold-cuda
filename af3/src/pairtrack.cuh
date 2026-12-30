@@ -1966,7 +1966,9 @@ inline int trianglePlaneM(int n) {
     static const int lp32 = 1;
     static const bool tc8On = true;
     static const bool tc8_528On = tc8On;
-    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008 };
+    // (1,200: GENIE, H100 SXM, OpenBind-0 --approx=2 dense, batch 49: plane 1,216 instead of contracting 1,200 inside a 1,280
+    // stride, warm whole fold -0.41%, same bytes. C > 128 already took 1,216 at 1,200, so wide models are unchanged)
+    static const int faster32[] = { 272, 304, 400, 432, 528, 624, 688, 752, 784, 816, 848, 880, 976, 1008, 1200 };
     if (lp32 && fp8TriHopper()) {
       const bool handTc8 = (lp32 == 1) && ((tc8On && np8 >= 160 && np8 <= 384) || (tc8_528On && np8 > 384 && np8 <= 528));
       if (!handTc8) {
