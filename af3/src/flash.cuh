@@ -15,6 +15,9 @@
 #include "fg2rl2.h"
 #include "fg2r86.h"
 #include "f8l128.h"
+#if defined(LF_AF3_MAIN_TU)
+#include "diffnative48.h"
+#endif
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM)) return false;
@@ -5502,6 +5505,11 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #endif
              n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+#if LF_DIFF_NATIVE48 && defined(LF_AF3_MAIN_TU)
+    else if (D == 48 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS && r0 == 0 && !tr &&
+             ccOf() == 70 &&
+             diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}
+#endif
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 16) flashGridHalfLaunch<16>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 8 && flashNarrow(mask)) {
