@@ -171,7 +171,9 @@ class Module:
             t = self.text(i); w = t[t.index(b' = ') + 3:].split(None, 12); link = None; kind = None; aspace = b'0'
             for tok in w:
                 if tok in LINKAGES: link = tok
-                elif tok.startswith(b'addrspace('): aspace = tok[10:tok.index(b')')]
+                elif tok.startswith(b'addrspace('):
+                    if b')' not in tok: raise Refuse('an addrspace the reader does not know: ' + g.decode('latin-1')[:80])
+                    aspace = tok[10:tok.index(b')')]
                 elif tok.startswith(b'thread_local'): raise Refuse('a thread-local variable: ' + g.decode('latin-1')[:80])
                 elif tok in (b'global', b'constant'): kind = tok; break
                 elif tok in (b'alias', b'ifunc'): raise Refuse('an alias or ifunc: ' + g.decode('latin-1')[:80])

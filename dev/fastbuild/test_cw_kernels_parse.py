@@ -129,6 +129,11 @@ class ModuleParseBoundsAndEofTests(unittest.TestCase):
         self.assertNotEqual(ma.cut_text(b"k"), mb.cut_text(b"k"))
         self.assertNotEqual(ma.key(b"k", b"base"), mb.key(b"k", b"base"))
 
+    def test_spaced_addrspace_raises_refuse_not_value_error(self):
+        ir = b"@g = internal addrspace( 3 ) global i32 0\ndefine void @k() {\n  ret void\n}\n"
+        with self.assertRaises(ck.Refuse):
+            ck.Module(ir)
+
 
 if __name__ == "__main__":
     unittest.main()
