@@ -522,7 +522,7 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 #ifndef LF_FLASH64_V8T_LONG
-#define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4096, 2^-5 V/ones + g256 perRow budget)
+#define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4094, 2^-5 V/ones + g256 perRow budget)
 #endif
 static inline bool d64v8Takes(int n, int heads) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
