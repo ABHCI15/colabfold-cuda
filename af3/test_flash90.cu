@@ -4,6 +4,7 @@
 //   [MB=<blocks an SM>] ./test-flash90 [n=512] [rows=n] [reps=20] [skew=1] [rows a block=4] [stages=3]
 #include "src/common.cuh"
 #include "src/flash.cuh"
+#include "bench_reference_query.h"
 #include "bench_timing.h"
 
 int main(int argc, char** argv) {
@@ -47,7 +48,8 @@ int main(int argc, char** argv) {
   CK(cudaMemcpy(a.data(), o1, a.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), o2, b.size() * 2, cudaMemcpyDeviceToHost));
   double n1 = 0, n2 = 0, d12 = 0, den = 0;
   for (int t = 0; t < 1024; ++t) {
-    const size_t r = (size_t)(t * 2654435761u) % rows; const int i = t < 64 ? n - 1 - t % std::min(n, 64) : (t * 40503) % n, h = t % heads;
+    const size_t r = (size_t)(t * 2654435761u) % rows;
+    const int i = t < 64 ? n - 1 - t % std::min(n, 64) : bench::referenceQuery(t, n), h = t % heads;
     std::vector<double> sc(n); double mx = -1e30;
     for (int j = 0; j < n; ++j) {
       double acc = 0;
