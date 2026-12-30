@@ -2281,6 +2281,11 @@ inline bool adaInt8Eligible(const std::string& pre) {
          pre.compare(0, 9, "affinity.") != 0;
 }
 #endif
+// Does the INT8 transition (ti8f) take this call, so that #691's wide-Ada transition should stand aside? Every condition of
+// the ti8f block below, the packed-weight lookup included, so a true answer means that block runs the kernel. 1 on, 0 off.
+#ifndef LF_TI8F_PREFER_SM89
+#define LF_TI8F_PREFER_SM89 0
+#endif
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
 namespace trimul_chroute_q4 {
 inline LF_TLS bool modelOn = false;
@@ -3386,6 +3391,18 @@ inline const unsigned char* lookup(const std::string& pre, int I) {
 }
 }  // namespace ti8f_sm89
 #endif
+// LF_TI8F_PREFER_SM89: does ti8f take this transition? Every condition the block below applies, in its order, so that a true
+// answer means the INT8 kernel runs and #691 may stand aside. Without the switch, or built without either path, always false.
+inline bool ti8fPrefersHere(const std::string& pre, size_t rows, int C, int I) {
+#if LF_TI8F_PREFER_SM89 && LF_TI8F_SM89 && defined(LF_AF3_MAIN_TU)
+  return PAIR16 && C == ti8::C && I % ti8f::NC == 0 &&
+         rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS &&
+         adaInt8Eligible(pre) && smHolds(2, ti8f::smem()) && ti8f_sm89::lookup(pre, I) != nullptr;
+#else
+  (void)pre; (void)rows; (void)C; (void)I;
+  return false;
+#endif
+}
 #include "gridi8.cuh"
 #if LF_MX8_HYBTRANS12 && defined(LF_AF3_MAIN_TU)
 #include "mx8hyb12host.cuh"
@@ -3426,7 +3443,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && mx8w12::run(x, into(x), rows, C, I, pre)) return;
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
+  // ...unless the INT8 transition below (ti8f, #1365) is ready for this very call: #691 is reached first and returns, so on an
+  // RTX 4090 Protenix-2 never saw the INT8 kernel. Its trunk at 1,000 tokens, --fp8 --approx=2, three folds a process, A B B A:
+  // #691 24.59 s, INT8 24.16 s (-1.74%), neither 25.73 s - so #691 is worth 4.7% over neither, and the INT8 path 5.8% over that.
+  // Off by default: a fold's bytes change where it takes over. The test repeats every condition of the ti8f block, lookup
+  // included, so #691 is skipped only where the INT8 kernel is certain to run - and nowhere else, since #691 also declines at
+  // short lengths, on a missing cache entry and during an overflow fallback, and must stay the path there.
+  if constexpr (std::is_same_v<T, half>)
+    if (!xnGiven && !last16 && !ti8fPrefersHere(pre, rows, C, I) && trans_wide_ada::run(x, into(x), rows, C, I, pre)) return;
 #endif
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !last16 && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
