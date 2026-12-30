@@ -260,7 +260,7 @@ inline bool runIn(const std::string& pre, const float* pair, const float* mask,
   fl90::PV_HACC_USED = true;
   return launchTriIn(PAIR16, tr, C, pair, mask, lnScale, lnOffset,
                      p->w8, p->colInv, x8, rowInv, rChunk,
-                     a8, b8, reinterpret_cast<__nv_fp8_e4m3*>(t2), n, np, cs, liveAb, s.ovf, STREAM);
+                     a8, b8, reinterpret_cast<T2In*>(t2), n, np, cs, liveAb, s.ovf, STREAM);
 }
 
 template <int C, class T2>
