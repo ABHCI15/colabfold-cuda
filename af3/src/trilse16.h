@@ -38,6 +38,21 @@
 #ifndef LF_TRILSE16_ALPHA_MILLI
 #define LF_TRILSE16_ALPHA_MILLI 350
 #endif
+#ifndef LF_TRILSE16_BLSE_MILLI
+#define LF_TRILSE16_BLSE_MILLI 1000
+#endif
+#ifndef LF_TRILSE16_BMEAN_MILLI
+#define LF_TRILSE16_BMEAN_MILLI 0
+#endif
+#ifndef LF_TRILSE16_BSTD_MILLI
+#define LF_TRILSE16_BSTD_MILLI 0
+#endif
+#ifndef LF_TRILSE16_QKM_MILLI
+#define LF_TRILSE16_QKM_MILLI 1000
+#endif
+#ifndef LF_TRILSE16_CENT_MILLI
+#define LF_TRILSE16_CENT_MILLI 0
+#endif
 #ifndef LF_TRILSE16_ALL_MODELS
 #define LF_TRILSE16_ALL_MODELS 0
 #endif
@@ -151,7 +166,7 @@ inline size_t bytesPerRow(int n, int heads) {
 bool launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, int heads, size_t r0, size_t rows, float scale,
             const float* qBias, const uint64_t* chainFloor4,
-            void* work, cudaStream_t stream);
+            void* work, cudaStream_t stream, cudaError_t* outErr = nullptr);
 
 }  // namespace trilse16
 
