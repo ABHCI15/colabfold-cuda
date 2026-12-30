@@ -2496,6 +2496,9 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
     }
     const half* w = (hh == 0) ? Wout0 : Wout1;
     float acc1[8][4] = {};
+#if LF_GOUTTRANS_H16_SM86
+    [[maybe_unused]] uint32_t acc1h[8][2] = {};      // (H16 & 1: the grid output's sums in f16, K = 128)
+#endif
     uint32_t f[2][4];
     ldsm4t(f[0], w + sw64(kl, cl));
 #pragma unroll
@@ -2505,10 +2508,23 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
         const int cur = (ks * 4 + n2) & 1;
         if (n2 + 1 < 4) ldsm4t(f[cur ^ 1], w + sw64(ks * 16 + kl, (n2 + 1) * 16 + cl));
         else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], w + sw64((ks + 1) * 16 + kl, cl));
+#if LF_GOUTTRANS_H16_SM86
+        if constexpr ((H16 & 1) != 0) {
+          gtMmaH(acc1h[2 * n2],     xa[ks], f[cur][0], f[cur][1]);
+          gtMmaH(acc1h[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
+          continue;
+        }
+#endif
         mma16816(acc1[2 * n2],     xa[ks], f[cur][0], f[cur][1]);
         mma16816(acc1[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
     }
+#if LF_GOUTTRANS_H16_SM86
+    if constexpr ((H16 & 1) != 0) {
+#pragma unroll
+      for (int t = 0; t < 8; ++t) h16Bad |= gtToF32(acc1h[t], acc1[t]);
+    }
+#endif
 #pragma unroll
     for (int h4 = 0; h4 < 2; ++h4) {
       const int cBase = hh * 64 + h4 * 32 + tig * 8;
