@@ -2441,6 +2441,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TOUTW90_GIN8
     toutw90::DEFER_GIN8 = {};
 #endif
+#if LF_TOUTW16_TIN16
+    tinw90::FUSE_TOUT16 = {};
+#endif
     if (tin90::LNH.want) tin90::lnhStandalone();      // (the block before's pair logits, asked of this triangle: made before an update writes the pair - CODEX's finding)
     return;
   }
@@ -2996,7 +2999,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           return;
         }
       }
+#if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
+      bool privOutT2_16 = false;
+      if (outgoing && C == 320 && bf16Tensor() && tinw90::FUSE_TOUT16.want && tinw90::FUSE_TOUT16.privT2) {
+        privOutT2_16 = leverForScratch("toutgin.priv", { {"toutgin.pbf", cs * (size_t)C * sizeof(__nv_bfloat16)},
+                                                         {"toutgin.t2whole", cs * (size_t)C * sizeof(half)} });
+        if (!privOutT2_16) tinw90::FUSE_TOUT16.privT2 = false;
+      }
+      half* t2 = scratch<half>(privOutT2_16 ? "toutgin.t2whole" : "tri.t2whole", cs * C);
+#else
       half* t2 = scratch<half>("tri.t2whole", cs * C);
+#endif
       if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
         wideWidth(C, [&](auto width) {
@@ -3144,6 +3157,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                  pairfuse80::FUSE_TIN.cs == cs;
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
+#if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 448) {
+            if (!outgoing && tinw90::FUSE_TOUT16.done && tinw90::FUSE_TOUT16.C == CC &&
+                tinw90::FUSE_TOUT16.n == n && tinw90::FUSE_TOUT16.np == np &&
+                tinw90::FUSE_TOUT16.aIn == ab && tinw90::FUSE_TOUT16.bIn == bb &&
+                tinw90::FUSE_TOUT16.t2 == t2 &&
+                tinw90::FUSE_TOUT16.liveIn == (inputPlanes ? inputPlanes : K)) {
+              tinw90::FUSE_TOUT16 = {};
+              i8In = true;
+            } else if (!outgoing) {
+              tinw90::FUSE_TOUT16 = {};
+            }
+          }
+#endif
           if constexpr (CC == 128 && LF_TRIIN128_I8) {
             if (!i8In && C == 128 && PAIR16 && int8Asked() &&
                 triin128_i8::run(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -3254,6 +3281,29 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
 #endif
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+#if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 320 || CC == 448) {
+            if (outgoing && C == CC && PAIR16 && into(pair) == pair && (np & 7) == 0 && (K & 63) == 0 &&
+                tinw90::FUSE_TOUT16.want && !tinw90::FUSE_TOUT16.done &&
+                tinw90::FUSE_TOUT16.C == CC && tinw90::FUSE_TOUT16.n == n && tinw90::FUSE_TOUT16.np == np &&
+                toutw90::WIDE_T2_E8_PTR == t2 &&
+                (((uintptr_t)t2 | (uintptr_t)pair | (uintptr_t)ab | (uintptr_t)bb | (uintptr_t)pb) & 15) == 0) {
+              tinw90::tu_runToutTin16(CC, pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                      ptc::kMajor(Wh(pre + ".outputProjection"), CC, CC),
+                                      reinterpret_cast<__nv_bfloat16*>(pair),
+                                      tinw90::FUSE_TOUT16.wIn, tinw90::FUSE_TOUT16.lnScIn, tinw90::FUSE_TOUT16.lnOfIn,
+                                      tinw90::FUSE_TOUT16.mask, ab, bb, t2, n, np, K, products,
+                                      tinw90::FUSE_TOUT16.liveIn, tinw90::FUSE_TOUT16.pvOvf, STREAM);
+              CK(cudaGetLastError());
+              toutw90::WIDE_T2_E8_PTR = t2;
+              tinw90::FUSE_TOUT16.aIn = ab;
+              tinw90::FUSE_TOUT16.bIn = bb;
+              tinw90::FUSE_TOUT16.t2 = t2;
+              tinw90::FUSE_TOUT16.done = true;
+              return;
+            }
+          }
+#endif
 #if LF_TRI16_LIVE_H90 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 384 || CC == 448) {
             if (live90) {
@@ -7832,6 +7882,36 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       }
     }
 #endif
+#if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
+    if (hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Asked90() && !fp8Tensor() &&
+        tinw90::enabled16() && toutw90::willUseBytes16() && approxAllowed(2) && haccAllowed() &&
+        (C == 320 || C == 448) &&
+        !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
+        !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
+        !TIGHT_STACK && n >= 768 && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
+      const std::string inPre = pre + ".triangleMultiplicationIncoming";
+      const int np16 = triPlane16(n, true) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
+      if ((np16 & 7) == 0 && lenW(inPre + ".projection") == (size_t)2 * C * C) {
+        int liveIn = live::planes(inPre, C);
+#if LF_TRI16_LIVE_H90
+        if (liveIn < C) {
+          const int prodIn = std::min(liveIn, std::max(8, (live::products(inPre, C) + 7) & ~7));
+          if (prodIn < liveIn && LF_TRI16_LIVE_H90 >= 2) liveIn = std::min(liveIn, (prodIn + 31) & ~31);
+        }
+#endif
+        unsigned* pvOvf = tr90::wideHaccFlag();
+        if (pvOvf && liveIn > 0 && liveIn <= C && (liveIn & 31) == 0) {
+          const half* wIn = triInGemmWeights(inPre, C, true, !capturingNow());
+          if (wIn) {
+            tinw90::FUSE_TOUT16 = { true, false, C, n, np16, liveIn,
+                                    W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
+                                    MASK_ALL_ONES ? nullptr : mask, wIn,
+                                    nullptr, nullptr, nullptr, pvOvf, false };
+          }
+        }
+      }
+    }
+#endif
     if (pairfuse80::onAmpere() && !((ccOf() == 120 || ccOf() == 121) && LF_TRICONTRACT_H16_SM12 && lfmath::allowApprox() && haccAllowed() && n >= 256) &&
         PAIR16 && !fp8Tensor() && !fp8TriHopper() && C == 128 &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
@@ -7918,6 +7998,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
 #if LF_TOUTW90_TIN8
   if (!toutw90::FUSE_TIN8.done) toutw90::FUSE_TIN8 = {};
+#endif
+#if LF_TOUTW16_TIN16
+  if (!tinw90::FUSE_TOUT16.done) tinw90::FUSE_TOUT16 = {};
 #endif
   if (!pairfuse80::FUSE_TIN.done) pairfuse80::FUSE_TIN = {};
   if (!f8a::FUSE_TIN_G8.done) f8a::FUSE_TIN_G8 = {};
@@ -8227,6 +8310,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   tout90::FUSE_TIN8 = {};
 #if LF_TOUTW90_TIN8
   toutw90::FUSE_TIN8 = {};
+#endif
+#if LF_TOUTW16_TIN16
+  tinw90::FUSE_TOUT16 = {};
 #endif
   pairfuse80::FUSE_TIN = {};
   f8a::FUSE_TIN_G8 = {};

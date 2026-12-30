@@ -610,7 +610,7 @@ __global__ void triInGemmPackK(const half* __restrict__ Wp, const half* __restri
   }
   out[dst] = v;
 }
-inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false) {
+inline const half* triInGemmWeights(const std::string& pre, int C, bool direct = false, bool okAlloc = true) {
   // (a derived weight: forgotten with the others - see Wbf in common.cuh for what a kept one cost)
   static LF_TLS std::map<std::string, half*> cache;
   static LF_TLS bool hooked = false;
@@ -618,6 +618,7 @@ inline const half* triInGemmWeights(const std::string& pre, int C, bool direct =
   const auto key = direct ? pre + ".tin16" : pre;
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
+  if (!okAlloc) return nullptr;
   size_t nel = (size_t)(C / 32 + (C + 127) / 128) * C * 128;
   half* w = poolAllocT<half>(nel);
   triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w, direct);

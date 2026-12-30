@@ -43,6 +43,9 @@
 #ifndef LF_TINW90_FP8_C512_CENTERED
 #define LF_TINW90_FP8_C512_CENTERED 1
 #endif
+#ifndef LF_TOUTW16_TIN16
+#define LF_TOUTW16_TIN16 0
+#endif
 #include "tu_common.cuh"
 #include "t2bytes16.h"
 #include "wide_hacc90.cuh"
@@ -3075,6 +3078,13 @@ void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf,
                    const Params& p, const PlaneParams* dp, cudaStream_t stream);
 void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
               const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, unsigned* pvOvf, cudaStream_t stream);
+#if LF_TOUTW16_TIN16
+void tu_runToutTin16(int C, const __nv_bfloat16* prod, const float* gammaOut, const float* betaOut,
+                     const half* wOutKMajor, __nv_bfloat16* pair,
+                     const half* wIn, const float* lnScIn, const float* lnOfIn, const float* mask,
+                     __nv_bfloat16* aIn, __nv_bfloat16* bIn, half* t2,
+                     int n, int np, int Kout, int productsOut, int liveIn, unsigned* pvOvf, cudaStream_t stream);
+#endif
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8Asked90();
   return on;
@@ -3273,3 +3283,6 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
 }
 #endif
 }  // namespace tinw90
+#if LF_TOUTW16_TIN16 && !defined(LF_TINW90_TU)
+#include "touttin16_90.cuh"
+#endif
