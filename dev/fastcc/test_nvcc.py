@@ -248,6 +248,22 @@ class FastccNvccTests(unittest.TestCase):
                 k, _, _, _ = self._run_wrapper(["-c", str(self.src), "-o", str(out1)], extra_env={var: "val"})
                 self.assertEqual(k, "passthrough")
 
+    def test_retargeted_include_with_both_candidates_still_present(self):
+        self.src.write_text('#include <config.h>\nint x = VALUE;\n')
+        for name, value in [("first", 3), ("second", 7)]:
+            (self.tree / name).mkdir()
+            (self.tree / name / "config.h").write_text(f"#define VALUE {value}\n")
+        args = ["-Iselected", "-Ifirst", "-Isecond", "-c", str(self.src), "-o", "unit.o"]
+        link = self.tree / "selected"
+        for target, expected in [("first", 1), ("second", 1), ("second", 0), ("first", 0)]:
+            link.unlink(missing_ok=True)
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            kind, code, _, calls = self._run_wrapper(args)
+            self.assertEqual((kind, code, len(calls)), ("exit", 0, expected), target)
+
     def test_symlinked_header_tracks_sibling_beside_symlink(self):
         # GCC/nvcc resolves `#include "leaf.h"` inside `left/link.h -> ../right/start.h`
         # beside `left/link.h` (`left/leaf.h`), NOT beside `right/start.h`.
