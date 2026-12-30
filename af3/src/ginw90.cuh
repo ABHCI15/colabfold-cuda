@@ -2312,6 +2312,9 @@ inline const uint8_t* getColWres320(const uint8_t* w8) {
 #if !defined(LF_GINW16_RS)
 #define LF_GINW16_RS 1                   // (384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256)
 #endif
+#if !defined(LF_GINW16_RS320)
+#define LF_GINW16_RS320 0                // (320-ch Mol-1 16-bit non-approx RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK)
+#endif
 struct PackedW {
   uint8_t* w8 = nullptr;
   unsigned* mx = nullptr; // [0] = mxQ, [1] = mxB
@@ -2396,7 +2399,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
 #if defined(LF_AF3_MAIN_TU)
 #if LF_GINW16_RS
-      if (C == 384) {
+      if (C == 384 || (LF_GINW16_RS320 && C == 320 && !hacc)) {
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM);
