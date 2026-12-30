@@ -123,7 +123,7 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   w.offQMean  = cur; cur = align16(cur + qkBytes);
   w.offKMid   = cur; cur = align16(cur + qkBytes);
   w.offKHalf  = cur; cur = align16(cur + qkBytes);
-  w.offRowBad = cur; cur = align16(cur + rows * sizeof(uint8_t));
+  w.offRowBad = cur; cur = align16(cur + rows * sizeof(unsigned));
   w.offMask   = cur; cur = align16(cur + rp * (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t));
   w.totalBytes = cur;
   return w;

@@ -178,24 +178,25 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
   const int anyBad = __any_sync(0xffffffffu, bad);
 
-  __shared__ float sW[8];
+  __shared__ float sMax[8];
+  __shared__ float sSum[8];
   __shared__ int sBad;
   if (tid == 0) sBad = 0;
   __syncthreads();
   if ((tid & 31) == 0) {
-    sW[tid >> 5] = mx;
+    sMax[tid >> 5] = mx;
     if (anyBad) atomicOr(&sBad, 1);
   }
   __syncthreads();
 
-  float bMax = sW[0];
+  float bMax = sMax[0];
 #pragma unroll
-  for (int i = 1; i < 8; ++i) bMax = fmaxf(bMax, sW[i]);
+  for (int i = 1; i < 8; ++i) bMax = fmaxf(bMax, sMax[i]);
 
   float ex = (ok && bMax > -1e30f && isfinite(v)) ? exp2f(fmaxf(v - bMax, -80.f)) : 0.f;
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) ex += __shfl_xor_sync(0xffffffffu, ex, off);
-  if ((tid & 31) == 0) sW[tid >> 5] = ex;
+  if ((tid & 31) == 0) sSum[tid >> 5] = ex;
   __syncthreads();
 
   if (tid == 0) {
@@ -205,7 +206,7 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
     } else {
       float sum = 0.f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) sum += sW[i];
+      for (int i = 0; i < 8; ++i) sum += sSum[i];
       const int qCnt = min(BK, n - qw * BK);
       const int kCnt = min(BK, n - kb * BK);
       const float cnt = (float)max(1, qCnt * kCnt);
@@ -221,7 +222,7 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
 __global__ void __launch_bounds__(256, 4) prepQKBox16K(
     const half* __restrict__ qkvg, const float* __restrict__ qBias,
     half* __restrict__ qMean, half* __restrict__ kMid, half* __restrict__ kHalf,
-    uint8_t* __restrict__ rowBad,
+    unsigned* __restrict__ rowBad,
     int n, int heads, int rows, int nk, float scale2, float alpha) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   const size_t tileId = (size_t)blockIdx.x * (size_t)(blockDim.x >> 2) + (size_t)(threadIdx.x >> 2);
@@ -268,8 +269,6 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
       kMx[i] = fmaxf(kMx[i], fk);
     }
   }
-  if (bad) rowBad[row] = 1u;
-
   alignas(16) half oQ[8], oM[8], oH[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -280,9 +279,10 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
     oM[i] = __float2half_rn(km);
     oH[i] = __float2half_rn(kh);
     if (!isfinite(__half2float(oQ[i])) || !isfinite(__half2float(oM[i])) || !isfinite(__half2float(oH[i]))) {
-      rowBad[row] = 1u;
+      bad = true;
     }
   }
+  if (bad) atomicOr(rowBad + row, 1u);
   const size_t outOff = (rh * (size_t)nk + (size_t)kb) * (size_t)D_HEAD + (size_t)dGrp;
   *reinterpret_cast<uint4*>(qMean + outOff) = *reinterpret_cast<const uint4*>(oQ);
   *reinterpret_cast<uint4*>(kMid  + outOff) = *reinterpret_cast<const uint4*>(oM);
@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
 // SMEM: 4,096 B (double-buffered sKm + sKh) -> 0 B spills, ~0.75 ms @ N=1384.
 __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
     const half* __restrict__ qMean, const half* __restrict__ kMid, const half* __restrict__ kHalf,
-    const float* __restrict__ bLse, const uint8_t* __restrict__ rowBad,
+    const float* __restrict__ bLse, const unsigned* __restrict__ rowBad,
     uint64_t* __restrict__ tileMask,
     int n, int heads, int rows, int nk, int nq64, int r0Global,
     float invTau, float tau, float delta,
@@ -763,11 +763,11 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   half*     qMean    = reinterpret_cast<half*>(base + wl.offQMean);
   half*     kMid     = reinterpret_cast<half*>(base + wl.offKMid);
   half*     kHalf    = reinterpret_cast<half*>(base + wl.offKHalf);
-  uint8_t*  rowBad   = reinterpret_cast<uint8_t*>(base + wl.offRowBad);
+  unsigned* rowBad   = reinterpret_cast<unsigned*>(base + wl.offRowBad);
   uint64_t* tileMask = reinterpret_cast<uint64_t*>(base + wl.offMask);
 
   const size_t maskBytes = (size_t)rp * (size_t)heads * (size_t)nq64 * (size_t)MASK_WORDS * sizeof(uint64_t);
-  if (cudaMemsetAsync(rowBad, 0, rows * sizeof(uint8_t), stream) != cudaSuccess ||
+  if (cudaMemsetAsync(rowBad, 0, rows * sizeof(unsigned), stream) != cudaSuccess ||
       cudaMemsetAsync(tileMask, 0, maskBytes, stream) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
