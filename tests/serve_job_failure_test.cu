@@ -2,6 +2,7 @@
 // Verify that per-job failures inside --serve (openOut/closeOut on unwritable path, AsyncTap writer thread failure)
 // fail only that job with exit code 1, unwind cleanly, and keep the server alive for subsequent jobs.
 #include "common.cuh"
+#undef NDEBUG  // Keep the queue waits and test assertions active under release build flags.
 #include <cassert>
 #include <chrono>
 #include <cstdio>
