@@ -721,7 +721,9 @@ bool ready(int cc) {
   const int cur2 = gReady[dev].load(std::memory_order_acquire);
   if (cur2 != 0) return cur2 > 0;
   cudaFuncAttributes attr{};
+  // (below compute_80 the kernels hold only a trap: a fatbin that stops at an older target must not take this path)
   if (cudaFuncGetAttributes(&attr, diffAttnPvI8K) != cudaSuccess ||
+      attr.ptxVersion < 80 || attr.ptxVersion >= 90 || attr.binaryVersion < 80 || attr.binaryVersion >= 90 ||
       cudaFuncSetAttribute(diffAttnPvI8K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_PVI8) != cudaSuccess) {
     cudaGetLastError();
     gReady[dev].store(-1, std::memory_order_release);
