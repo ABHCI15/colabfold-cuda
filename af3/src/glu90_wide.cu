@@ -750,13 +750,14 @@ __global__ void packWoutR3F16K(const half* __restrict__ Wout, half* __restrict__
 template <int C, bool CL2 = false>
 __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_constant__ GoutFusedWideR3Params p) {
 #if LF_GLU90W
-  static_assert(C == 320 || C == 384, "goutGlu90FusedWide16R3K supports C=320 or C=384");
+  static_assert(C == 320 || C == 384 || C == 448, "goutGlu90FusedWide16R3K supports C=320, 384, or 448");
   using G = Wide16Cfg<C>;
   constexpr int KC = G::KC, BI = G::BI, HW = G::HW, ACC_R = G::ACC_R;
   constexpr int W1_NST = G::W1_NST, H_SLOTS = G::H_SLOTS;
   constexpr int SX_WG = G::SX_WG, W1_STG = G::W1_STG, H_SL = G::H_SL, W2_STG = G::W2_STG;
-  constexpr int KEEP_H = (C == 320) ? 4 : 2;
-  static_assert(H_SLOTS == 2, "goutGlu90FusedWide16R3K requires H_SLOTS==2");
+  constexpr bool PIPE = (H_SLOTS == 2);
+  constexpr int KEEP_H = (C == 320) ? 4 : ((C == 384) ? 2 : 1);
+  constexpr int EXTRA_H = 4 - KEEP_H;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sX  = smem;
   uint8_t* sW1 = sX  + 2 * SX_WG;
@@ -819,13 +820,20 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
           if (++w2s == 2) { w2s = 0; ++w2p; }
         }
       };
-      if (NI > 0) {
-        loadW1(0);
-        for (int it = 1; it < NI; ++it) {
-          loadW1(it);
-          loadW2(it - 1);
+      if constexpr (PIPE) {
+        if (NI > 0) {
+          loadW1(0);
+          for (int it = 1; it < NI; ++it) {
+            loadW1(it);
+            loadW2(it - 1);
+          }
+          loadW2(NI - 1);
         }
-        loadW2(NI - 1);
+      } else {
+        for (int it = 0; it < NI; ++it) {
+          loadW1(it);
+          loadW2(it);
+        }
       }
     }
     if constexpr (CL2) {
@@ -861,7 +869,12 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
     };
     auto mmaW2 = [&](uint32_t (&acc)[ACC_R], uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi) {
       r3WgFence();
-      if constexpr (HW == 192) {
+      if constexpr (HW == 224) {
+        mma224s16h<0, 0, 1>(acc, alo, ahi, blo, bhi);
+        mma224s16h<32, 32, 1>(acc, alo, ahi, blo, bhi);
+        mma224s16h<64, 64, 1>(acc, alo, ahi, blo, bhi);
+        mma224s16h<96, 96, 1>(acc, alo, ahi, blo, bhi);
+      } else if constexpr (HW == 192) {
         mma192s16h<0, 0, 1>(acc, alo, ahi, blo, bhi);
         mma192s16h<32, 32, 1>(acc, alo, ahi, blo, bhi);
         mma192s16h<64, 64, 1>(acc, alo, ahi, blo, bhi);
@@ -1007,11 +1020,11 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
 #pragma unroll
         for (int k = 0; k < KC; ++k) pmKeep[h][k] = srcP ? srcP[k * 8] : z4;
       }
-      uint4 extraRow[2][KC];
-      if constexpr (KEEP_H == 2) {
+      uint4 extraRow[EXTRA_H > 0 ? EXTRA_H : 1][KC];
+      if constexpr (EXTRA_H > 0) {
 #pragma unroll
-        for (int eh = 0; eh < 2; ++eh) {
-          const long long row = rowBase + warp * 16 + (2 + eh) * 4 + (lane >> 3);
+        for (int eh = 0; eh < EXTRA_H; ++eh) {
+          const long long row = rowBase + warp * 16 + (KEEP_H + eh) * 4 + (lane >> 3);
           const uint4* srcP = (row < p.rows) ? (reinterpret_cast<const uint4*>(p.dst + row * C) + (lane & 7)) : nullptr;
 #pragma unroll
           for (int k = 0; k < KC; ++k) extraRow[eh][k] = srcP ? srcP[k * 8] : z4;
@@ -1019,9 +1032,9 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
       }
 #pragma unroll
       for (int h = 0; h < KEEP_H; ++h) processRow(h, pmKeep[h], false);
-      if constexpr (KEEP_H == 2) {
-        processRow(2, extraRow[0], true);
-        processRow(3, extraRow[1], true);
+      if constexpr (EXTRA_H > 0) {
+#pragma unroll
+        for (int eh = 0; eh < EXTRA_H; ++eh) processRow(KEEP_H + eh, extraRow[eh], true);
       }
     }
     asm volatile("fence.proxy.async.shared::cta;\nbarrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
@@ -1033,7 +1046,7 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
     const uint32_t scH2 = pack_h2(p.hsc, p.hsc);
     auto storeAct = [&](int it, uint32_t (&d1)[32]) {
       r3FenceU(d1);
-      const int hsl = it & 1;
+      const int hsl = (H_SLOTS == 1) ? 0 : (it & 1);
       const uint32_t hsU = smU + O_SH + (uint32_t)(hsl * H_SL + wg * 8192);
       const int gg = lane >> 2, qq = lane & 3;
 #pragma unroll
@@ -1047,114 +1060,191 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
       asm volatile("fence.proxy.async.shared::cta;\nbarrier.cta.sync %0, 128;\n" :: "r"(wg + 1) : "memory");
     };
     r3FenceU(acc0); r3FenceU(acc1);
-    {
-      uint32_t d1[32];
+    if constexpr (PIPE) {
       {
-        waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
-        uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG));
-        uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
-        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-        r3WgFence();
-        mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi);
-        mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
-        r3WgCommit();
-      }
-      int prevS = w1s;
-      if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+        uint32_t d1[32];
+        {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+        }
+        int prevS = w1s;
+        if (++w1s == W1_NST) { w1s = 0; ++w1p; }
 #pragma unroll 1
-      for (int kc = 1; kc < KC; ++kc) {
-        waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
-        uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG + kc * 8192));
-        uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
-        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-        r3WgFence();
-        mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+        for (int kc = 1; kc < KC; ++kc) {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG + kc * 8192));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+          r3WgWait1();
+          arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+          prevS = w1s;
+          if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+        }
+        r3WgWait0();
+        arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+        storeAct(0, d1);
+      }
+      int pW2s0 = -1, pW2s1 = -1;
+#pragma unroll 1
+      for (int it = 1; it < NI; ++it) {
+        uint32_t d1[32];
+        {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+          if (pW2s0 >= 0) { r3WgWait1(); arriveE(smU + O_W2E + (uint32_t)(pW2s0 * 8)); arriveE(smU + O_W2E + (uint32_t)(pW2s1 * 8)); }
+        }
+        int prevS = w1s;
+        if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+#pragma unroll 1
+        for (int kc = 1; kc < KC; ++kc) {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG + kc * 8192));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+          r3WgWait1();
+          arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+          prevS = w1s;
+          if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+        }
+        const int phsl = (it - 1) & 1;
+        uint64_t daH = r3Desc128(smU + O_SH + (uint32_t)(phsl * H_SL + wg * 8192));
+        uint32_t aloH = (uint32_t)daH, ahiH = (uint32_t)(daH >> 32);
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc0, aloH, ahiH, (uint32_t)db0, (uint32_t)(db0 >> 32));
+        r3WgCommit();
+        pW2s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc1, aloH, ahiH, (uint32_t)db1, (uint32_t)(db1 >> 32));
+        r3WgCommit();
+        pW2s1 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        r3WgWait2();
+        arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+        storeAct(it, d1);
+      }
+      if (pW2s0 >= 0) { r3WgWait0(); arriveE(smU + O_W2E + (uint32_t)(pW2s0 * 8)); arriveE(smU + O_W2E + (uint32_t)(pW2s1 * 8)); }
+      {
+        const int phsl = (NI - 1) & 1;
+        uint64_t da = r3Desc128(smU + O_SH + (uint32_t)(phsl * H_SL + wg * 8192));
+        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
+        r3WgCommit();
+        int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
         r3WgCommit();
         r3WgWait1();
-        arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
-        prevS = w1s;
+        arriveE(smU + O_W2E + (uint32_t)(s0 * 8));
+        r3WgWait0();
+        arriveE(smU + O_W2E + (uint32_t)(w2s * 8));
+      }
+    } else {
+      auto runW1AndAct = [&](int it, int prevW2s) {
+        uint32_t d1[32];
+        {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+          if (prevW2s >= 0) { r3WgWait1(); arriveE(smU + O_W2E + (uint32_t)(prevW2s * 8)); }
+        }
+        int prevS = w1s;
         if (++w1s == W1_NST) { w1s = 0; ++w1p; }
-      }
-      r3WgWait0();
-      arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
-      storeAct(0, d1);
-    }
-    int pW2s0 = -1, pW2s1 = -1;
 #pragma unroll 1
-    for (int it = 1; it < NI; ++it) {
-      uint32_t d1[32];
-      {
-        waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
-        uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG));
-        uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
-        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-        r3WgFence();
-        mma128s16h<0, 0, 0>(d1, alo, ahi, blo, bhi);
-        mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+        for (int kc = 1; kc < KC; ++kc) {
+          waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
+          uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG + kc * 8192));
+          uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
+          uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          r3WgFence();
+          mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
+          mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+          r3WgCommit();
+          r3WgWait1();
+          arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+          prevS = w1s;
+          if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+        }
+        r3WgWait0();
+        arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
+        storeAct(it, d1);
+      };
+      runW1AndAct(0, -1);
+#pragma unroll 1
+      for (int it = 1; it < NI; ++it) {
+        uint64_t da = r3Desc128(smU + O_SH + (uint32_t)(wg * 8192));
+        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
         r3WgCommit();
-        if (pW2s0 >= 0) { r3WgWait1(); arriveE(smU + O_W2E + (uint32_t)(pW2s0 * 8)); arriveE(smU + O_W2E + (uint32_t)(pW2s1 * 8)); }
-      }
-      int prevS = w1s;
-      if (++w1s == W1_NST) { w1s = 0; ++w1p; }
-#pragma unroll 1
-      for (int kc = 1; kc < KC; ++kc) {
-        waitBarU(smU + O_W1F + (uint32_t)(w1s * 8), w1p & 1u);
-        uint64_t da = r3Desc128(smU + O_SX + (uint32_t)(wg * SX_WG + kc * 8192));
-        uint64_t db = r3Desc128(smU + O_SW1 + (uint32_t)(w1s * W1_STG));
-        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-        r3WgFence();
-        mma128s16h<0, 0, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<32, 32, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<64, 64, 1>(d1, alo, ahi, blo, bhi);
-        mma128s16h<96, 96, 1>(d1, alo, ahi, blo, bhi);
+        int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
         r3WgCommit();
         r3WgWait1();
-        arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
-        prevS = w1s;
-        if (++w1s == W1_NST) { w1s = 0; ++w1p; }
+        arriveE(smU + O_W2E + (uint32_t)(s0 * 8));
+        int s1 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        runW1AndAct(it, s1);
       }
-      const int phsl = (it - 1) & 1;
-      uint64_t daH = r3Desc128(smU + O_SH + (uint32_t)(phsl * H_SL + wg * 8192));
-      uint32_t aloH = (uint32_t)daH, ahiH = (uint32_t)(daH >> 32);
-      waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
-      uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
-      mmaW2(acc0, aloH, ahiH, (uint32_t)db0, (uint32_t)(db0 >> 32));
-      r3WgCommit();
-      pW2s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-      waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
-      uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
-      mmaW2(acc1, aloH, ahiH, (uint32_t)db1, (uint32_t)(db1 >> 32));
-      r3WgCommit();
-      pW2s1 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-      r3WgWait2();
-      arriveE(smU + O_W1E + (uint32_t)(prevS * 8));
-      storeAct(it, d1);
-    }
-    if (pW2s0 >= 0) { r3WgWait0(); arriveE(smU + O_W2E + (uint32_t)(pW2s0 * 8)); arriveE(smU + O_W2E + (uint32_t)(pW2s1 * 8)); }
-    {
-      const int phsl = (NI - 1) & 1;
-      uint64_t da = r3Desc128(smU + O_SH + (uint32_t)(phsl * H_SL + wg * 8192));
-      uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
-      waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
-      uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
-      mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
-      r3WgCommit();
-      int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
-      waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
-      uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
-      mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
-      r3WgCommit();
-      r3WgWait1();
-      arriveE(smU + O_W2E + (uint32_t)(s0 * 8));
-      r3WgWait0();
-      arriveE(smU + O_W2E + (uint32_t)(w2s * 8));
+      {
+        uint64_t da = r3Desc128(smU + O_SH + (uint32_t)(wg * 8192));
+        uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32);
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db0 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc0, alo, ahi, (uint32_t)db0, (uint32_t)(db0 >> 32));
+        r3WgCommit();
+        int s0 = w2s; if (++w2s == 2) { w2s = 0; ++w2p; }
+        waitBarU(smU + O_W2F + (uint32_t)(w2s * 8), w2p & 1u);
+        uint64_t db1 = r3Desc128(smU + O_SW2 + (uint32_t)(w2s * W2_STG));
+        mmaW2(acc1, alo, ahi, (uint32_t)db1, (uint32_t)(db1 >> 32));
+        r3WgCommit();
+        r3WgWait1();
+        arriveE(smU + O_W2E + (uint32_t)(s0 * 8));
+        r3WgWait0();
+        arriveE(smU + O_W2E + (uint32_t)(w2s * 8));
+      }
     }
     r3FenceU(acc0); r3FenceU(acc1);
 
@@ -1198,24 +1288,24 @@ __global__ void __launch_bounds__(384, 1) goutGlu90FusedWide16R3K(const __grid_c
                                      addH2ToBf16(v.z, a.z, inv), addH2ToBf16(v.w, a.w, inv));
         }
       }
-      if constexpr (KEEP_H == 2) {
-        uint4 oldE[2][KC];
+      if constexpr (EXTRA_H > 0) {
+        uint4 oldE[EXTRA_H][KC];
 #pragma unroll
-        for (int eh = 0; eh < 2; ++eh) {
-          if (!dst[2 + eh]) continue;
+        for (int eh = 0; eh < EXTRA_H; ++eh) {
+          if (!dst[KEEP_H + eh]) continue;
 #pragma unroll
-          for (int k = 0; k < KC; ++k) oldE[eh][k] = dst[2 + eh][k * 8];
+          for (int k = 0; k < KC; ++k) oldE[eh][k] = dst[KEEP_H + eh][k * 8];
         }
 #pragma unroll
-        for (int eh = 0; eh < 2; ++eh) {
-          if (!dst[2 + eh]) continue;
-          const int r = (2 + eh) * 4 + (lane >> 3);
+        for (int eh = 0; eh < EXTRA_H; ++eh) {
+          if (!dst[KEEP_H + eh]) continue;
+          const int r = (KEEP_H + eh) * 4 + (lane >> 3);
 #pragma unroll
           for (int k = 0; k < KC; ++k) {
             const uint4 a = *reinterpret_cast<const uint4*>(tile + k * 8192 + r3Swz128(r, (lane & 7) * 16));
             const uint4 v = oldE[eh][k];
-            dst[2 + eh][k * 8] = make_uint4(addH2ToBf16(v.x, a.x, inv), addH2ToBf16(v.y, a.y, inv),
-                                            addH2ToBf16(v.z, a.z, inv), addH2ToBf16(v.w, a.w, inv));
+            dst[KEEP_H + eh][k * 8] = make_uint4(addH2ToBf16(v.x, a.x, inv), addH2ToBf16(v.y, a.y, inv),
+                                                 addH2ToBf16(v.z, a.z, inv), addH2ToBf16(v.w, a.w, inv));
           }
         }
       }
@@ -1278,8 +1368,9 @@ void launchGoutFusedWide16R3TU(int C, const CUtensorMap& tm_wout, const CUtensor
                                unsigned* pvOvf, float hsc, float inv2, long long rows, int nt,
                                cudaStream_t stream) {
   GoutFusedWideR3Params p{ tm_wout, tm_w1, tm_w2, g16, dst, gamma, beta, pvOvf, hsc, inv2, rows, nt };
-  if (C == 384) launchGoutOne<384>(p, stream);
-  else          launchGoutOne<320>(p, stream);
+  if (C == 448)      launchGoutOne<448>(p, stream);
+  else if (C == 384) launchGoutOne<384>(p, stream);
+  else               launchGoutOne<320>(p, stream);
 }
 #endif
 }  // namespace glu90

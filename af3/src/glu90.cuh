@@ -2382,7 +2382,7 @@ inline void launchGoutFusedWide16R3(const __nv_bfloat16* g16, __nv_bfloat16* dst
 
 inline bool tryGoutFusedWide16(const std::string& trPre, const std::string& outWName,
                                const __nv_bfloat16* g16, __nv_bfloat16* dst, size_t rows, int C) {
-  if (C != 320 && C != 384) return false;
+  if (C != 320 && C != 384 && C != 448) return false;
   if (!hopperKernels() || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() || mg::WORLD > 1) return false;
   if (isDeadTransition(trPre) || lastTrunkTransition(trPre) ||
       !hasW(trPre + ".transition1") || !hasW(trPre + ".transition2") ||
@@ -2396,6 +2396,7 @@ inline bool tryGoutFusedWide16(const std::string& trPre, const std::string& outW
   if ((((uintptr_t)g16 | (uintptr_t)dst) & 15) != 0) return false;
   unsigned* pvOvf = tr90::wideHaccFlag();
   if (!pvOvf) return false;
+  if (C == 448) { launchGoutFusedWide16R3<448>(g16, dst, rows, I, trPre, outWName, pvOvf); return true; }
   if (C == 384) { launchGoutFusedWide16R3<384>(g16, dst, rows, I, trPre, outWName, pvOvf); return true; }
   if (C == 320) { launchGoutFusedWide16R3<320>(g16, dst, rows, I, trPre, outWName, pvOvf); return true; }
   return false;

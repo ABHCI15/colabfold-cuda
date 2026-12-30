@@ -7110,7 +7110,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             bool didOutC = false;
 #if LF_GOUT16_GLU_WIDE && (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
             if (column && trOutWhole && !GRID_JOIN.want && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
-                !mg::splitting(pair) && Wd == C && (C == 320 || C == 384) &&
+                !mg::splitting(pair) && Wd == C && (C == 320 || C == 384 || C == 448) &&
                 glu90::tryGoutFusedWide16(column->block + ".pairTransition", pre + ".outputProjection",
                                           g16, reinterpret_cast<__nv_bfloat16*>(pair), prs, C)) {
               column->done = true;
