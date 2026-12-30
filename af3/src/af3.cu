@@ -1119,7 +1119,7 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SPARSE_GRID80_D64
     const bool d64SparseModel = (m == "chai1") || (LF_SPARSE_GRID80_D64 >= 2);
-    sparsegrid80_d64::ON = lfmath::allowApprox() && d64SparseModel &&
+    sparsegrid80_d64::ON = sparseAllowed() && d64SparseModel &&
                            sparsegrid80_d64::ready() && sparsegrid80_d64::prepareCfg(STREAM);
     if (sparsegrid80_d64::ON) {
       (void)fl90::pvOvfDev();  // allocate before graph capture
