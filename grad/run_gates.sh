@@ -692,11 +692,15 @@ run grad/test-rfd4trunk-f64
 run grad/test-rfd4ae
 run grad/test-rfd4ae --encoder
 run grad/test-rfd4ae-f64
-# Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds
+# Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds, and the
+# *_perf_parity_test.cpp differential suites. The latter assert 0-ULP parity against a verbatim reference
+# with live assert() (no -DNDEBUG here) and never assert a timing, so they are correctness gates that also
+# print a benchmark table; run() keeps only the matching lines. They also hold paths no other host test
+# reaches: rf3sym_perf_parity_test is the only gate whose crops clear the 8000000 totalWorkEst threshold in
+# rf3sym::residues, so without it ResidueWorkerTeam's parallel work-stealing evaluation is never executed.
 HT=$(mktemp -d) || exit 1
 host_tests=()
 for f in grad/*_test.cpp; do
-  [[ $f == *_perf_parity_test.cpp ]] && continue
   b=$(basename "$f" .cpp)
   host_tests+=("$b")
   wait_for_build_slot
