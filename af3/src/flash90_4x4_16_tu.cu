@@ -1655,9 +1655,19 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
                     return;
                   }
                 }
-                auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 1, GATED, RF3, true>;
-                static thread_local bool ready = false;
-                launchSp(k, gridP8, SMEM_P8, ready);
+                // With LF_FL16_SEER_NOPAIR!=0, maskNoPair disables p8Rem2 (PAIR8=1) unconditionally
+                // for GATED and whenever p.spJoint is set (all default AF3 16b Seer models under SEER_JOINT).
+                constexpr bool CAN_SP_P8_1 = (LF_FL16_SEER_NOPAIR == 0) ||
+                    (!GATED && ((LF_AF2_SEER16 != 0) || (LF_AF2_SP != 0) || (LF_FL_SP_128TILE != 0) || (LF_FL_SEER_JOINT == 0) || ((LF_FL_SEER16_MODELS & ~LF_FL_SEER_JOINT_MODELS) != 0)));
+                if constexpr (CAN_SP_P8_1) {
+                  auto k = streamRows16_4x4K<LAST, rowFirst, true, false, true, true, BT, 1, GATED, RF3, true>;
+                  static thread_local bool ready = false;
+                  launchSp(k, gridP8, SMEM_P8, ready);
+                } else {
+                  fprintf(stderr, "flash90_4x4: unreachable 16b sparse PAIR8=1 (n=%d, gated=%d, spJoint=%d)\n",
+                          p.n, (int)GATED, (int)p.spJoint);
+                  exit(1);
+                }
                 return;
               }
             }

@@ -5801,6 +5801,13 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
     // Both computeSplitTail (qt1>=16 => n>=961) and head-major callers (qPackedOn n>=961 or n>1400)
     // guarantee p.n >= fl8QwgMinN (700), so useQwg8 is always true when SP or !RH.
     constexpr bool CAN_NO_QWG = (!SP && RH) || fl8Qwg == 0 || fl8QwgMinN > 961;
+    // Under default Seer switches, every ungated 4-head sparse model (OpenBind-0, Boltz-2, RF3)
+    // selects E5M2 PV8 (PV8_E5_MODEL=true, PV8_E5_FROM=0), so E5==false ungated sparse is unreachable
+    // unless E5 is disabled, Seer is off, sampled-QK is on, or AF2 8-bit Seer is enabled.
+#if LF_FL_SP_PASSES != 0
+    constexpr bool CAN_SP_UNGATED = E5 || (LF_FL8_PV8_E5 == 0) || (LF_FL_SP_SEER == 0) || (LF_FL_SP_QK != 0) || LF_AF2_SEER8_ON || (LF_AF2_SP != 0) || (LF_FL_SP_128TILE != 0);
+    (void)CAN_SP_UNGATED;
+#endif
     if constexpr (V8T_M == 2) {
       auto goBt = [&](auto btTag) {
         constexpr bool BT = decltype(btTag)::value;
@@ -5812,10 +5819,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
                 if (gatherE8) {
                   if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
 #if LF_FL_SP_PASSES != 0
-                  if (spRun) {
-                    static thread_local bool sReady = false;
-                    launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
-                    return;
+                  if constexpr (CAN_SP_UNGATED) {
+                    if (spRun) {
+                      static thread_local bool sReady = false;
+                      launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+                      return;
+                    }
+                  } else if (spRun) {
+                    fprintf(stderr, "flash90_4x4: unreachable E4M3 ungated sparse PAIR8 gatherE8 (n=%d)\n", p.n);
+                    exit(1);
                   }
 #endif
 #if LF_FL8_P8_TEN && !LF_FL8_EPILOGUE_OPT
@@ -5842,10 +5854,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
               }
               if constexpr (CAN_1F_QWG && fl8_1f != 0) {
 #if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
-                if (spRun) {
-                  static thread_local bool sReady = false;
-                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
-                  return;
+                if constexpr (CAN_SP_UNGATED) {
+                  if (spRun) {
+                    static thread_local bool sReady = false;
+                    launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+                    return;
+                  }
+                } else if (spRun) {
+                  fprintf(stderr, "flash90_4x4: unreachable E4M3 ungated sparse PAIR8 (n=%d)\n", p.n);
+                  exit(1);
                 }
 #endif
                 auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>>();
@@ -5879,10 +5896,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
             if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
             if (useQwg8) {
 #if LF_FL_SP_PASSES != 0
-              if (spRun) {
-                static thread_local bool sReady = false;
-                launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
-                return;
+              if constexpr (CAN_SP_UNGATED) {
+                if (spRun) {
+                  static thread_local bool sReady = false;
+                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
+                  return;
+                }
+              } else if (spRun) {
+                fprintf(stderr, "flash90_4x4: unreachable E4M3 ungated sparse gatherE8 (n=%d)\n", p.n);
+                exit(1);
               }
 #endif
               auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true>>();
@@ -5908,10 +5930,15 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
         if (useQwg8) {
           if constexpr (CAN_1F_QWG && fl8_1f != 0) {
 #if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
-            if (spRun) {
-              static thread_local bool sReady = false;
-              launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, false, 0, false, true>>(), grid, SM, sReady);
-              return;
+            if constexpr (CAN_SP_UNGATED) {
+              if (spRun) {
+                static thread_local bool sReady = false;
+                launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, false, 0, false, true>>(), grid, SM, sReady);
+                return;
+              }
+            } else if (spRun) {
+              fprintf(stderr, "flash90_4x4: unreachable E4M3 ungated sparse (n=%d)\n", p.n);
+              exit(1);
             }
 #endif
             auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT>>();
@@ -5946,8 +5973,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       if (p.biasT) goBt(std::true_type{});
       else         goBt(std::false_type{});
       return;
-    }
-    if constexpr (V8T_M == 0 && !AP) {
+    } else if constexpr (V8T_M == 0 && !AP) {
       constexpr int fl8dQwg = 1;
       constexpr int fl8dQwgG2 = 1;
       auto goBt0 = [&](auto btTag) {
@@ -5979,41 +6005,46 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
             }
           }
         }
-        // Head-major callers guarantee n >= 961 >= 577, so LAST==16/48 without SP already returned above.
-        if constexpr (!(!SP && !RH && (LAST == 48 || LAST == 16) && fl8dQwgG2 > 0)) {
+        // Ungated 4x4 requires n>=385 (stream8 n>=449), head-major guarantees n>=961, and BT=true
+        // requires kv816Pack (n>=LF_STREAM_PACK_MIN=577), so LAST==16 and head-major/BT LAST==48
+        // without SP have already returned above.
+        constexpr bool SKIP_8D_FALLBACK = !SP && fl8dQwgG2 > 0 &&
+            (LAST == 16 || (LAST == 48 && (!RH || (BT && LF_STREAM_PACK_MIN >= 577))));
+        if constexpr (!SKIP_8D_FALLBACK) {
           auto k = fl8HotK<F8x4<LAST, false, RH, false, SP, 0, false, false, BT>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
           launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
         } else {
-          fprintf(stderr, "flash90_4x4: unreachable head-major 8d fallback (n=%d)\n", p.n);
+          fprintf(stderr, "flash90_4x4: unreachable 8d fallback (n=%d, last=%d, rh=%d, bt=%d)\n", p.n, LAST, (int)RH, (int)BT);
           exit(1);
         }
       };
       if (p.biasT) goBt0(std::true_type{});
       else         goBt0(std::false_type{});
       return;
-    }
-#if LF_AF2_SEER8_ON
-    if constexpr (V8T_M == 0 && AP) {
-      if (p.spBuf && p.spBuf == seer::af2Mask8 && p.spPrebuilt && p.pv8tPack && !p.biasT) {
-        static thread_local bool sReady = false;
-        launchSp(std::false_type{}, fl8HotK<F8x4<LAST, false, RH, true, SP, 0, false, false, false, false, 0, false, true>>(),
-                 grid, SM, sReady);
-        return;
-      }
-    }
-#endif
-    if constexpr (CAN_1F && fl8_1f != 0) {
-      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, CAN_1F, false>>();
-      static thread_local bool ready = false;
-      setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
     } else {
-      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, false, false>>();
-      static thread_local bool ready = false;
-      setSmemOnce4(k, ready, SM);
-      launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+#if LF_AF2_SEER8_ON
+      if constexpr (V8T_M == 0 && AP) {
+        if (p.spBuf && p.spBuf == seer::af2Mask8 && p.spPrebuilt && p.pv8tPack && !p.biasT) {
+          static thread_local bool sReady = false;
+          launchSp(std::false_type{}, fl8HotK<F8x4<LAST, false, RH, true, SP, 0, false, false, false, false, 0, false, true>>(),
+                   grid, SM, sReady);
+          return;
+        }
+      }
+#endif
+      if constexpr (CAN_1F && fl8_1f != 0) {
+        auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, CAN_1F, false>>();
+        static thread_local bool ready = false;
+        setSmemOnce4(k, ready, SM);
+        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+      } else {
+        auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, false, false>>();
+        static thread_local bool ready = false;
+        setSmemOnce4(k, ready, SM);
+        launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+      }
     }
   };
   auto goSp = [&](auto rhTag, auto apTag, auto v8tTag) {
