@@ -7,7 +7,7 @@
 #define LF_BILINEAR_QK_D32 0
 #endif
 #ifndef LF_BILINEAR_QK_D32_8
-#define LF_BILINEAR_QK_D32_8 0
+#define LF_BILINEAR_QK_D32_8 1      // (8 bits: FoldBench, 88 interface targets, six seeds: mean DockQ -0.0017 [-0.0083, +0.0048])
 #endif
 #ifndef LF_BILINEAR_QK_D32_MIN_E
 #define LF_BILINEAR_QK_D32_MIN_E 0.95
