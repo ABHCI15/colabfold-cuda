@@ -8,6 +8,7 @@
 #include "../../ef2/src/ops.cuh"
 #include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
 #include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
+#include "s2q80.h"
 
 namespace be2 {
 
@@ -1914,6 +1915,113 @@ inline int validateS2QMixerWeights(const std::string& p, int expectedLayers, int
   return I;
 }
 
+#if LF_BE2_S2Q_SM80
+// Contiguous heldPool() slab holding pre-packed FP16 atom-side w12Atom[2*I, 128] weights for all
+// denoiser layers (~28 MiB for 16 layers, I=3584). Primed once at staticContext() prep time so
+// s2qMixerHalf() never allocates or probes inside CUDA Graph capture; falls back to bit-exact stock
+// s2qAtomSwigluK on OOM or non-Ampere / incompatible PTX builds.
+using S2Q80Key = std::tuple<const float*, const float*, int>;
+struct S2Q80SlabCache {
+  wide_ada_slab::HeldSlab storage{};
+  uint8_t* slab = nullptr;
+  be2_s2q80::Ready readyState{};
+  bool hooked = false;
+  bool declined = false;
+  std::map<S2Q80Key, const half*> entries;
+
+  void evict() {
+    wide_ada_slab::freeHeldSlabOne(storage);
+    slab = nullptr;
+    readyState = {};
+    declined = false;
+    entries.clear();
+  }
+
+  void decline() {
+    evict();
+    declined = true;
+  }
+
+  void ensureHook() {
+    if (hooked) return;
+    FORGET_HOOKS.push_back([this] { evict(); });
+    hooked = true;
+  }
+};
+inline LF_TLS S2Q80SlabCache S2Q80_SLAB;
+
+inline bool prepareS2Q80Slab(const std::string& p, int layers, int I) {
+  // During capture use only the already-published lookup. In particular a
+  // miss must not probe a device, evict a live slab or install a hook.
+  if (capturingNow()) return false;
+  auto& cache = S2Q80_SLAB;
+  cache.ensureHook();
+  if (cache.declined) return false;
+  if (layers <= 0 || I <= 0 || (I & 7) != 0 || (2 * I) % 128 != 0 || (2 * I) / 128 > 65535) return false;
+  const int cc = ccOf();
+  if (cc < 80 || cc >= 89) { cache.decline(); return false; }
+
+  struct LayerSpec { const float* w1; const float* w2; const half** slot; };
+  std::vector<LayerSpec> uniq;
+  uniq.reserve((size_t)layers);
+  decltype(cache.entries) entries;
+  const size_t layerBytes = wide_ada_slab::alignUp256(be2_s2q80::packedBytes(I));
+  size_t totalBytes = 0;
+  for (int l = 0; l < layers; ++l) {
+    const float* w1 = PL(p + "fc1/weight", l);
+    const float* w2 = PL(p + "fc2/weight", l);
+    auto [it, inserted] = entries.emplace(S2Q80Key(w1, w2, I), nullptr);
+    if (inserted) {
+      if (totalBytes > SIZE_MAX - layerBytes) { cache.decline(); return false; }
+      totalBytes += layerBytes;
+      uniq.push_back({w1, w2, &it->second});
+    }
+  }
+  if (uniq.empty()) return true;
+
+  // Reuse the current slab when every requested pair is present.
+  if (cache.slab != nullptr && (cache.readyState.v1 || cache.readyState.v5)) {
+    bool allPresent = true;
+    for (const auto& kv : entries) {
+      if (!cache.entries.count(kv.first)) { allPresent = false; break; }
+    }
+    if (allPresent) return true;
+  }
+
+  const be2_s2q80::Ready r = be2_s2q80::ready();
+  if (!r.v1 && !r.v5) { cache.decline(); return false; }
+
+  // Evict any prior slab BEFORE allocating replacement (peak-VRAM bound).
+  cache.evict();
+  wide_ada_slab::HeldSlabGuard guard;
+  if (!wide_ada_slab::allocHeldSlab(guard.slab, totalBytes)) {
+    cache.decline();
+    return false;
+  }
+
+  size_t off = 0;
+  for (const auto& u : uniq) {
+    half* dst = reinterpret_cast<half*>(guard.slab.ptr + off);
+    off += layerBytes;
+    be2_s2q80::packFromF32(u.w1, u.w2, dst, I, STREAM);
+    CK(cudaGetLastError());
+    *u.slot = dst;
+  }
+  cache.entries.swap(entries);
+  cache.storage = guard.release();
+  cache.slab = cache.storage.ptr;
+  cache.readyState = r;
+  return true;
+}
+
+inline const half* lookupS2Q80(const float* w1, const float* w2, int I) {
+  const auto& cache = S2Q80_SLAB;
+  if (cache.declined || !cache.slab) return nullptr;
+  auto it = cache.entries.find(S2Q80Key(w1, w2, I));
+  return (it != cache.entries.end()) ? it->second : nullptr;
+}
+#endif
+
 template <class T> inline T* s2qScratch(const char* name, size_t n) {
   T* ptr = scratch<T>(name, n, false);
   if (!ptr) {
@@ -2187,6 +2295,10 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     static bool attr = false;
     if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
   }
+#if LF_BE2_S2Q_SM80
+  const half* w12Atom80 = useFused ? lookupS2Q80(w1Ptr, w("fc2/weight"), I) : nullptr;
+  const be2_s2q80::Ready s2q80R = w12Atom80 ? S2Q80_SLAB.readyState : be2_s2q80::Ready{};
+#endif
   for (int s0 = 0; s0 < S; ) {
     const int sc = std::min(sChunk, S - s0);
     const size_t scT = (size_t)sc * (size_t)T;
@@ -2199,8 +2311,21 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
       const size_t r0 = (size_t)s0 * (size_t)N + (size_t)al0;
       const size_t r = (size_t)sc * (size_t)alCount;
       if (useFused) {
-        s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((r + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
-            sqhAtom + r0 * 128, w12, h12U, h12Vb, atomScale, atomTok, atomPad, g, r0, (int)r, s0, N, T, I);
+#if LF_BE2_S2Q_SM80
+        const bool useV5 = w12Atom80 && s2q80R.v5 && al0 == 0 && alCount == N && sc >= 4 && N > 1024 &&
+                           ((size_t)N + 63) / 64 <= 65535;
+        if (useV5) {
+          be2_s2q80::launchV5(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale + r0,
+                              atomTok, atomPad, g, sc, N, T, I, STREAM);
+        } else if (w12Atom80 && s2q80R.v1 && (r + 127) / 128 <= 65535) {
+          be2_s2q80::launchV1(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale,
+                              atomTok, atomPad, g, r0, (int)r, s0, N, T, I, STREAM);
+        } else
+#endif
+        {
+          s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((r + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
+              sqhAtom + r0 * 128, w12, h12U, h12Vb, atomScale, atomTok, atomPad, g, r0, (int)r, s0, N, T, I);
+        }
       } else {
         gemmTN(w12 + 768, sqhAtom + r0 * 128, CUDA_R_16F, h12Atom, CUDA_R_16F, r, 128, 2 * I, one, zero, 2 * I, C, 128);
         const size_t nBase = (size_t)alCount * (size_t)(I >> 3);

@@ -212,7 +212,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   d.layers = metaIntSafe(SCOPE + ab + "proj_z/weight#0", "BioEmu2");
   if (d.layers <= 0 || d.layers > 16)
     lfFailJob("BioEmu2: invalid denoiser layer count " + std::to_string(d.layers) + " (requires 1..16)");
-  validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", d.layers);
+  const int s2qI = validateS2QMixerWeights(SM + "layers/coupling/s_to_q_mixer/", d.layers);
   const int Ha = dimP(ab + "proj_z/weight", 1), Ht = dimP(tb + "proj_z/weight", 1);
   const int Dt = dimP(sc + "single_embed/weight", 0), Wi = Cs + Si;
   const size_t wb = (size_t)N * WK * Ha, tbn = (size_t)Ht * Pn;
@@ -341,6 +341,11 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
       d.tbias = d.z;
     }
   }
+#endif
+#if LF_BE2_S2Q_SM80
+  if (GEMM_HALF) (void)prepareS2Q80Slab(SM + "layers/coupling/s_to_q_mixer/", d.layers, s2qI);
+#else
+  (void)s2qI;
 #endif
   ctxGuard.commit = true;
   return d;
