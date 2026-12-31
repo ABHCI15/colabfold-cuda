@@ -3829,8 +3829,17 @@ bool msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     if (use90) {
       const bool blk90 = !defer && (shortPair(pairs, C) || !roomFor(most90 + pendingCacheBytes(), {use90_16 ? "msaatt.v16" : "msaatt.v8"}));
       int Sc90 = blk90 ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / (np90 * Wd * elem90))) : defer ? S : (int)std::min<size_t>(S, cap90);
+#if LF_MPWA_OUT_TRANS64
+      // Keep the short-row fallback of tr90::run64. The transition normally sees all S rows.
+      const bool otShape = Cm == 64 && (size_t)S * n >= (size_t)h90Min() * h90Min();
+      const std::string otPre = (otShape && !defer && !PAIR16 && !RESIDUAL_INTO && !MSA_OT_PRE.empty() &&
+                                 !isDeadTransition(MSA_OT_PRE)) ? MSA_OT_PRE : std::string();
+      if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update, otPre, &MSA_OT_DONE);
+      else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update, otPre, &MSA_OT_DONE);
+#else
       if (use90_16) mpwa90::runF16(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
       else          mpwa90::run(t.msa, ln, t.msaMask, chaiMask, flat, keyMask, headMajor, S, n, Cm, Sc90, pre, defer, update);
+#endif
       if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
       return false;
     }

@@ -59,11 +59,9 @@ void tu_launchVg8(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
   }
 }
 
-void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaParams& pp,
-                      const uint8_t* out8, const uint8_t* WoutSw, float* msaC, const float* dInvScale,
-                      int sc, int n, cudaStream_t stream) {
-  ensureAttr8();
-  const int smemOut64 = 16384 + 32768, smemOut128 = 32768 + 32768;
+// The stock and fused outputs consume the same PWA, including the long-row stream path.
+static inline void launchPwa8(bool useResV, int chunks, const PwaParams& pp,
+                              int sc, int n, cudaStream_t stream) {
   const int nsg = (sc + 3) / 4;
   if (useResV) {
 #if LF_MPWA_WS
@@ -92,9 +90,36 @@ void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaPa
     pwa90StreamK<<<(unsigned)(pp.heads * it * nsg), 256, smemStream, stream>>>(pp, chunks);
 #endif
   }
+}
+
+void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaParams& pp,
+                      const uint8_t* out8, const uint8_t* WoutSw, float* msaC, const float* dInvScale,
+                      int sc, int n, cudaStream_t stream) {
+  ensureAttr8();
+  const int smemOut64 = 16384 + 32768, smemOut128 = 32768 + 32768;
+  launchPwa8(useResV, chunks, pp, sc, n, stream);
   if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, stream>>>(out8, WoutSw, msaC, dInvScale, sc, n);
   else          msaOut8K<128><<<gridOut, 256, smemOut128, stream>>>(out8, WoutSw, msaC, dInvScale, sc, n);
 }
+
+#if LF_MPWA_OUT_TRANS64
+static inline void ensureAttrOutTrans8() {
+  static LF_TLS bool attrSet = false;
+  if (attrSet) return;
+  CK(cudaFuncSetAttribute(msaOutTrans8K, cudaFuncAttributeMaxDynamicSharedMemorySize, OUT_TRANS_SMEM8));
+  attrSet = true;
+}
+
+void tu_launchPwaOutTrans8(bool useResV, int chunks, int gridOut, const PwaParams& pp,
+                           const uint8_t* out8, const uint8_t* WoutSw, float* msaC,
+                           const float* dInvScale, const OutTransParams& tp,
+                           int sc, int n, cudaStream_t stream) {
+  ensureAttr8();
+  ensureAttrOutTrans8();
+  launchPwa8(useResV, chunks, pp, sc, n, stream);
+  if (gridOut > 0) msaOutTrans8K<<<gridOut, OUT_TRANS_NW * 128, OUT_TRANS_SMEM8, stream>>>(out8, WoutSw, msaC, dInvScale, tp, sc, n);
+}
+#endif
 
 static inline void ensureAttr16() {
   static LF_TLS bool attrSet = false;
@@ -147,11 +172,9 @@ void tu_launchVg16(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
   }
 }
 
-void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
-                       const half* out16, const half* WoutSw, float* msaC,
-                       int sc, int n, cudaStream_t stream) {
-  ensureAttr16();
-  const int smemOut64 = 32768 + 32768, smemOut128 = 65536 + 32768;
+// The stock and fused outputs consume the same PWA, including the long-row stream path.
+static inline void launchPwa16(bool useResV, bool use4Wg, int chunks, const PwaParams16& pp,
+                              int sc, int n, cudaStream_t stream) {
   const int smemStream = 2 * (16384 + 16384) + 64;
   const int smemPwa = useResV ? (2 * (use4Wg ? 32768 : 16384) + chunks * 16384 + 64) : smemStream;
   const int nsg = (sc + 3) / 4;
@@ -183,8 +206,34 @@ void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOu
     pwa90Stream16K<<<(unsigned)(pp.heads * it * nsg), 256, smemPwa, stream>>>(pp, chunks);
 #endif
   }
+}
+
+void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
+                       const half* out16, const half* WoutSw, float* msaC,
+                       int sc, int n, cudaStream_t stream) {
+  ensureAttr16();
+  const int smemOut64 = 32768 + 32768, smemOut128 = 65536 + 32768;
+  launchPwa16(useResV, use4Wg, chunks, pp, sc, n, stream);
   if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, stream>>>(out16, WoutSw, msaC, sc, n);
   else          msaOut16K<128><<<gridOut, 256, smemOut128, stream>>>(out16, WoutSw, msaC, sc, n);
 }
+
+#if LF_MPWA_OUT_TRANS64
+static inline void ensureAttrOutTrans16() {
+  static LF_TLS bool attrSet = false;
+  if (attrSet) return;
+  CK(cudaFuncSetAttribute(msaOutTrans16K, cudaFuncAttributeMaxDynamicSharedMemorySize, OUT_TRANS_SMEM16));
+  attrSet = true;
+}
+
+void tu_launchPwaOutTrans16(bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
+                            const half* out16, const half* WoutSw, float* msaC,
+                            const OutTransParams& tp, int sc, int n, cudaStream_t stream) {
+  ensureAttr16();
+  ensureAttrOutTrans16();
+  launchPwa16(useResV, use4Wg, chunks, pp, sc, n, stream);
+  if (gridOut > 0) msaOutTrans16K<<<gridOut, OUT_TRANS_NW * 128, OUT_TRANS_SMEM16, stream>>>(out16, WoutSw, msaC, tp, sc, n);
+}
+#endif
 
 }  // namespace mpwa90

@@ -1414,6 +1414,10 @@ void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaPa
                       int sc, int n, cudaStream_t stream);
 #endif
 
+}  // namespace mpwa90
+#include "msapwa90_outtrans.cuh"
+namespace mpwa90 {
+
 #if !defined(LF_MSAPWA90_TU)
 struct PackedW {
   half* WvSw = nullptr;
@@ -1438,10 +1442,32 @@ inline void makeMap2D128(CUtensorMap* m, void* ptr, int rows, int cols, int boxR
   if (r != CUDA_SUCCESS) { fprintf(stderr, "mpwa90: cuTensorMapEncodeTiled err %d\n", (int)r); lfExit(1); }
 }
 
+#if LF_MPWA_OUT_TRANS64
+inline void makeMap2D128_F16(CUtensorMap* m, void* ptr, int rows, int cols, int boxR, int boxC);
+inline bool prepareOutTrans64(int Cm, bool defer, float* msa, const std::string& transPre, OutTransParams& tp) {
+  if (Cm != 64 || defer || transPre.empty() || ((uintptr_t)msa & 15)) return false;
+  if (!hasW(transPre + ".inputLayerNormScale") || !hasW(transPre + ".inputLayerNormOffset") ||
+      !hasW(transPre + ".transition1") || !hasW(transPre + ".transition2") ||
+      hasW(transPre + ".transition1Bias") || hasW(transPre + ".transition2Bias")) return false;
+  if (lenW(transPre + ".inputLayerNormScale") != 64 || lenW(transPre + ".inputLayerNormOffset") != 64 ||
+      lenW(transPre + ".transition1") != (size_t)2 * 64 * 256 ||
+      lenW(transPre + ".transition2") != (size_t)256 * 64) return false;
+  makeMap2D128_F16(&tp.m1, const_cast<half*>(ptc::kMajor(Wh(transPre + ".transition1"), 64, 512)), 512, 64, 64, 64);
+  makeMap2D128_F16(&tp.m2, const_cast<half*>(ptc::kMajor(Wh(transPre + ".transition2"), 256, 64)), 64, 256, 64, 64);
+  tp.gamma = W(transPre + ".inputLayerNormScale");
+  tp.beta  = W(transPre + ".inputLayerNormOffset");
+  return true;
+}
+#endif
+
 template <class Transition>
 inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMask,
                 const float* flat, const float* keyMask, bool headMajor,
-                int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition) {
+                int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition
+#if LF_MPWA_OUT_TRANS64
+                , const std::string& transPre = "", bool* transDone = nullptr
+#endif
+                ) {
   const int heads = 8, D = 32, Wd = 256;
   const int n_pad = (n + 31) & ~31;
   const float* Wv = W(pre + ".vProjection");
@@ -1504,9 +1530,17 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
     CK(cudaFuncSetAttribute(pwa90Stream8WsK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
+#if LF_MPWA_OUT_TRANS64
+    CK(cudaFuncSetAttribute(msaOutTrans8K, cudaFuncAttributeMaxDynamicSharedMemorySize, OUT_TRANS_SMEM8));
+#endif
     attrSet = true;
   }
   const int smemPwa = useResV ? (2 * 16384 + chunks * 16384 + 64) : smemStream;
+#endif
+
+#if LF_MPWA_OUT_TRANS64
+  OutTransParams otParams{};
+  const bool fuseTrans = prepareOutTrans64(Cm, defer, msa, transPre, otParams);
 #endif
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
@@ -1525,7 +1559,15 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
     makeMap2D128(&pp.tmV, v8, heads * sc * D, n_pad, 128, 128);
     pp.sig8 = sig8; pp.out8 = out8; pp.S = sc; pp.n = n; pp.heads = heads;
     pp.scale = 1.f / (256.f * 255.f);
+#if LF_MPWA_OUT_TRANS64
+    if (fuseTrans) {
+      tu_launchPwaOutTrans8(useResV, chunks, outTransGrid(sm, sc, n), pp, out8, pw.WoutSw, msaC, pw.dInvScale, otParams, sc, n, STREAM);
+    } else {
+      tu_launchPwaOut8(Cm, useResV, chunks, gridOut, pp, out8, pw.WoutSw, msaC, pw.dInvScale, sc, n, STREAM);
+    }
+#else
     tu_launchPwaOut8(Cm, useResV, chunks, gridOut, pp, out8, pw.WoutSw, msaC, pw.dInvScale, sc, n, STREAM);
+#endif
 #else
     if (Cm == 64) {
       if (defer) {
@@ -1572,12 +1614,23 @@ inline void run(float* msa, const half* lnIn, const float* msaMask, bool chaiMas
 #endif
     }
 
+#if LF_MPWA_OUT_TRANS64
+    if (fuseTrans) {
+      const int gridOt = outTransGrid(sm, sc, n);
+      if (gridOt > 0) msaOutTrans8K<<<gridOt, OUT_TRANS_NW * 128, OUT_TRANS_SMEM8, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, otParams, sc, n);
+    } else if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+    else                 msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+#else
     if (Cm == 64) msaOut8K<64><<<gridOut, 256, smemOut64, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
     else          msaOut8K<128><<<gridOut, 256, smemOut128, STREAM>>>(out8, pw.WoutSw, msaC, pw.dInvScale, sc, n);
+#endif
 #endif
     e8Sat("trunk: MSA averaging values (v8)", v8, (size_t)heads * sc * D * n_pad);
     e8Sat("trunk: MSA averaging output (out8)", out8, (size_t)sc * n * Wd);
   }
+#if LF_MPWA_OUT_TRANS64
+  if (fuseTrans && transDone) *transDone = true;
+#endif
 }
 #endif
 
@@ -2797,7 +2850,11 @@ inline void makeMap2D128_F16(CUtensorMap* m, void* ptr, int rows, int cols, int 
 template <class Transition>
 inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chaiMask,
                    const float* flat, const float* keyMask, bool headMajor,
-                   int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition) {
+                   int S, int n, int Cm, int Sc, const std::string& pre, bool defer, Transition transition
+#if LF_MPWA_OUT_TRANS64
+                   , const std::string& transPre = "", bool* transDone = nullptr
+#endif
+                   ) {
   const int heads = 8, D = 32, Wd = 256;
   const int n_pad = (n + 63) & ~63;
   const float* Wv = W(pre + ".vProjection");
@@ -2859,9 +2916,17 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
     CK(cudaFuncSetAttribute(pwa90Stream16WsLongK, cudaFuncAttributeMaxDynamicSharedMemorySize, 4 * 3 * 16384 + 128));
 #endif
+#if LF_MPWA_OUT_TRANS64
+    CK(cudaFuncSetAttribute(msaOutTrans16K,      cudaFuncAttributeMaxDynamicSharedMemorySize, OUT_TRANS_SMEM16));
+#endif
     attrSet = true;
   }
   const int smemPwa = useResV ? (2 * (use4Wg ? 32768 : 16384) + chunks * 16384 + 64) : smemStream;
+#endif
+
+#if LF_MPWA_OUT_TRANS64
+  OutTransParams otParams{};
+  const bool fuseTrans = prepareOutTrans64(Cm, defer, msa, transPre, otParams);
 #endif
 
   for (int s0 = 0; s0 < S; s0 += Sc) {
@@ -2879,7 +2944,15 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
     makeMap2D128_F16(&pp.tmW, w16, heads * n, n_pad, use4Wg ? 256 : 128, 64);
     makeMap2D128_F16(&pp.tmV, v16, heads * sc * D, n_pad, 128, 64);
     pp.sig16 = sig16; pp.out16 = out16; pp.S = sc; pp.n = n; pp.heads = heads;
+#if LF_MPWA_OUT_TRANS64
+    if (fuseTrans) {
+      tu_launchPwaOutTrans16(useResV, use4Wg, chunks, outTransGrid(sm, sc, n), pp, out16, pw.WoutSw, msaC, otParams, sc, n, STREAM);
+    } else {
+      tu_launchPwaOut16(Cm, useResV, use4Wg, chunks, gridOut, pp, out16, pw.WoutSw, msaC, sc, n, STREAM);
+    }
+#else
     tu_launchPwaOut16(Cm, useResV, use4Wg, chunks, gridOut, pp, out16, pw.WoutSw, msaC, sc, n, STREAM);
+#endif
 #else
     if (Cm == 64) {
       if (defer) {
@@ -2926,10 +2999,21 @@ inline void runF16(float* msa, const half* lnIn, const float* msaMask, bool chai
 #endif
     }
 
+#if LF_MPWA_OUT_TRANS64
+    if (fuseTrans) {
+      const int gridOt = outTransGrid(sm, sc, n);
+      if (gridOt > 0) msaOutTrans16K<<<gridOt, OUT_TRANS_NW * 128, OUT_TRANS_SMEM16, STREAM>>>(out16, pw.WoutSw, msaC, otParams, sc, n);
+    } else if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
+    else                 msaOut16K<128><<<gridOut, 256, smemOut128, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
+#else
     if (Cm == 64) msaOut16K<64><<<gridOut, 256, smemOut64, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
     else          msaOut16K<128><<<gridOut, 256, smemOut128, STREAM>>>(out16, pw.WoutSw, msaC, sc, n);
 #endif
+#endif
   }
+#if LF_MPWA_OUT_TRANS64
+  if (fuseTrans && transDone) *transDone = true;
+#endif
 }
 #endif
 
