@@ -662,7 +662,8 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     size_t wsLim = TRI_FP8_WS_LIMIT;     // (the offers ask for a few bytes; ws below is a scratch buffer)
     CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsLim, sizeof(wsLim)));
-    cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
+    const cublasStatus_t query = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 16, res, &got);
+    if (query != CUBLAS_STATUS_SUCCESS) got = 0;
     CB(cublasLtMatmulPreferenceDestroy(pref));
     const int first = lt8Tile(m, n, k, lda, fp8Out, batch);
     // Try 160 x 128 (e4m3) or 128 x 160 (bf16) first. Keep the old preference if that offer is ineligible.
@@ -678,7 +679,15 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
     }
     for (int i = 0; i < got && pick < 0; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= FP8LT_WS) pick = i;
     for (int i = 0; i < got && pick < 0; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS) pick = i;
-    if (pick < 0) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
+    if (pick < 0) {
+      // The same binary and shape can have different offers with a different runtime library.
+      fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d "
+                      "(cuBLASLt %zu, sm_%d, batch %d, ld %d/%d/%d, output %d, fast %d, amax %d, "
+                      "workspace limit %zu, query %d, offers %d, first state %d)\n",
+              m, n, k, cublasLtGetVersion(), ccOf(), batch, lda, ldb, ldc, (int)ct, (int)fastAccum, (int)useAmax,
+              wsLim, (int)query, got, got > 0 ? (int)res[0].state : -1);
+      lfExit(1);
+    }
     pl.algo = res[pick].algo; pl.ws = res[pick].workspaceSize;
     it = plans.emplace(key, pl).first;
   }
