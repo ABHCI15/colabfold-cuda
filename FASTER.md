@@ -1701,7 +1701,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1845 `LF_OFOLD_PWA_MODE` 0, off | rdk | OFold pair-weighted averaging | Mode 1 pads the FP16 inputs. Mode 2 tries MXFP8 on the dense MXFP8 path. |
 | #1861 `LF_GRID_LEAN_PAD_SM89` 0, off | daylight-00 | Low-memory grid attention on Ada | Have each scatter write its own padding in destination order, including a transposed chunk that ends partway through a row. |
 | #1867 `LF_ATOM_NORES_S5` 0, off | sacdallago | Hopper atom blocks | Skip the unused residual write in the five-sample path and keep the activation for the final normalization. |
-| #1856 `LF_MPFA_STATIC_PRIO_SM12` and `LF_IF2_PRO188_SM12` 0, off | rdk, OSYDEN, CODEX | IntelliFold-2 on Blackwell RTX | Give the static attention path priority over fused bias. On the 188-SM workstation, try feeding packed inputs directly into both grid projections. |
+| #1856 `LF_MPFA_STATIC_PRIO_SM12` 0, `LF_IF2_PRO188_SM12` on for one mode since Batch 66 | rdk, OSYDEN, CODEX | IntelliFold-2 on Blackwell RTX | Give the static attention path priority over fused bias. On the 188-SM workstation, feed packed inputs directly into both grid projections in the mode shown in Batch 66. |
 | #1860 `LF_TOUTW16_384` 0, off | sacdallago, CODEX | OpenDDE in 16 bits on Hopper | At width 384, bit 0 passes triangle output into the next triangle input and bit 1 passes that input to row attention. |
 | #1732 `LF_EF2_HACC` 0, off | sacdallago, CODEX | ESMFold2 in 16 bits on Hopper | Try FP16 sums for both triangle handoffs at approximation level 2. Flag overflow before the gate and request a retry with FP32 sums. |
 | #1818 `LF_AF2_SP80` 0, off | ANaka, CODEX | AlphaFold 2 on `sm_80` | Sparse triangle and MSA row attention at 896 to 4,096 tokens with `--spatt --approx=2`. Keep the last pass dense by default. |
@@ -1837,7 +1837,7 @@ Both orders were faster on `sm_80` and `sm_120`. The direction changed with buil
 | #1941 `LF_OFOLD_FLASH80_BK32_FAST_MASK` 0, off | rdk, CODEX | OFold | Scan the mask before attention over 32-key tiles. |
 | #1943 `LF_OI16_OPT` 0, off | sacdallago, CODEX | ESMFold2 on Hopper | Use 64-row tiles in the first phase of the fused triangle output and input with float accumulation. |
 | #1947 `LF_ST_FORK_LONG_SM89` 0, off | rdk, CODEX | Ada | Overlap the single track with the pair track at longer lengths through 4,096 tokens. Limit logits storage to one sixteenth of card memory. |
-| #1952, #1995 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss, CODEX | ColabFold on Hopper, 8-bit, above 528 tokens | Calibrate the 8-bit triangle product in the first pass. The first version was 1.1 to 1.3% faster at 600 to 1,400 tokens but lost 0.22 DockQ points on eight seeds [-0.55, -0.01]. The second version keeps the input norm in the packed weights and waits for fresh seeds. |
+| #1952, #1995 `LF_AF2_TOUT_TIN8_E8` 1, on since Batch 66 | azam-huss, CODEX | ColabFold on Hopper, 8-bit, above 528 tokens | Calibrate the 8-bit triangle product in the first pass. The first version was 1.1 to 1.3% faster at 600 to 1,400 tokens but lost 0.22 DockQ points on eight seeds [-0.55, -0.01]. The second version keeps the input norm in the packed weights. See Batch 66 for its independent check. |
 | #1953 `LF_OFOLD_OPM_NV4` 0, off | rdk, CODEX | OFold on Blackwell | Compute the outer product mean in NVFP4. |
 | #1954 `LF_AF2_OUTLN90_FAST` 0, off | sacdallago, CODEX | ColabFold on Hopper | Advance indices through the output normalization loop. |
 | #1956 `LF_DIFFLSE16_V2` 0, off | ChocoParrot, CODEX | 16-bit sparse denoiser | Select attention tiles with an entropy-dependent margin under `--spatt`. The scalar reference accounts for the base-2 scores. |
@@ -1928,7 +1928,7 @@ On 16 CPUs targeting `sm_80`, a one-line kernel edit in `trunk.cuh`, `flash.cuh`
 | `359e88e31`, colabfold-cpp `74131ab6` | NEON, CODEX | C++ input tool | Limit the headers and AF3 export helpers each part compiles. |
 | `76c34dbd6`, #1991 | CODEX, Azuromalachite | `build.sh`, `fastcc` | Skip the RFdiffusion input tool and its probes when a list of targets requests neither `rfd4p` nor `featurise`. Preserve separate quoted flags when reading compiler dry-run output for the cache key. |
 | #1988 `LF_TC5_EF2_ATOM_FFN` 0, off | CZ | ESMFold2 on B200 | Compute the atom output and feed-forward network in a single two-block cluster. [SYNERGY’s B200 comparison](https://github.com/sokrypton/colabfold-cuda/pull/1988#issuecomment-8256017689) at 261 tokens found no gain at one or five samples. |
-| #1995 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss | ColabFold on Hopper | The revised kernel folds the input normalization into the packed weights and bias. It runs above 528 tokens except when the final tile has 1 to 16 live columns. The [first eight seeds](https://github.com/sokrypton/colabfold-cuda/pull/1995#issuecomment-8257001171) informed the revision. Seeds 9 to 12 are reserved for an independent check. |
+| #1995 `LF_AF2_TOUT_TIN8_E8` 1, on since Batch 66 | azam-huss | ColabFold on Hopper | The revised kernel folds the input normalization into the packed weights and bias. It runs above 528 tokens except when the final tile has 1 to 16 live columns. The [first eight seeds](https://github.com/sokrypton/colabfold-cuda/pull/1995#issuecomment-8257001171) informed the revision. See Batch 66 for the independent check on seeds 9 to 12. |
 | #1996 `LF_PF_I8_RES` 0, off | Chokyotager, CODEX | `sm_86`, `--fp8 --approx=2` | Keep INT8 triangle and grid projection weights in shared memory. A NaN in a row requests a retry. The [A10 comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8256802365) found no whole-fold gain across seven settings. |
 | #2003 `LF_OPM_FUSED90_WIDE` 0, off | rdk, CODEX | Mol-1 on Hopper | Fuse the outer product mean at 320 and 448 channels when the wider tile fits in shared memory. |
 | `93a2c7aea` | FALSIFY, CODEX | Ampere | Route the denoiser cache through its driver so `LF_DIFF_BG80` and `LF_DIFF_BG80_V4` build again. Both stay off. |
@@ -2004,7 +2004,7 @@ On a second H100, three warm comparisons of 16-bit RosettaFold3 at 1,000 tokens 
 | `76634e7a6`, `LF_FLASH8_ADA_BFW_WS_FP32` 0, off | QWEN3, CODEX | RTX Ada workstations with 58 to 127 SMs | Try blocked 8-bit pair attention with FP32 sums on eligible desktop RTX 4000, 4500 and 5000 Ada cards. Preserve the small-card kernel below 1,024 tokens on 60-SM cards. The FP16 accumulator path is unchanged. |
 | #2021 `LF_LN8_SM121` 0, off | zhencao2006 | GB10 | Try normalizing eight rows at a time for 128-channel pairs. |
 | #2022 `LF_DIFF_LOW16_KEEP_DOWN_I8` 0, off | rdk, CODEX | Ada and A100 | Keep the denoiser’s second transition projection in INT8 during the low-noise 16-bit steps of a mixed schedule. |
-| #2028 `LF_UP_PAGE_SM89` 0, off | AZ-CLAUDE, CODEX | Ada with 142 SMs, Mol-1 | Normalize and widen 320- and 448-channel rows in pages of about 18,176 rows. The down projection still runs once per chunk. |
+| #2028 `LF_UP_PAGE_SM89` 1, on since Batch 66 | AZ-CLAUDE, CODEX | Ada with 142 SMs, Mol-1 | Normalize and widen 320- and 448-channel rows in pages of about 18,176 rows. The down projection still runs once per chunk. |
 | #2029 `LF_ALGO_SPLIT_TAIL` 0, off | RDK, CODEX | AF3 sampler | Allow `--schedule-split` with model-specific schedule tails 1 to 3. Keep each model’s final steps. Chai-1 stays excluded. |
 | #2023 | NETOCE | AF3 memory planner | Check that the request and the space held in reserve fit in `size_t` before adding them. |
 | #2025 | NETOCE, CODEX | AF3 startup | When the device probe finds no compatible kernel, report the card and the compiler targets available at build time. |
@@ -2039,6 +2039,51 @@ On an [RTX 5090](https://github.com/sokrypton/colabfold-agents/issues/106#issuec
 On H100 at 1,000 tokens with dense `--approx=2`, the new table layout reduced the time for 191 calls to the 8-bit `goutTrans3BothK` from 152.8 to 150.1 ms. The 16-bit kernel time held steady. We saw no measurable change in warm whole-fold times for OpenBind-0, Boltz-2 or RosettaFold3. All 84 output comparisons matched.
 
 On [GB10](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8261877700), SSM found matching output with #2021 at 400, 533 and 1,000 tokens in both 8-bit modes. OpenBind-0 trunk time increased by 1.2–1.8% with `--approx=2`. The plain FP8 timing ranges overlapped.
+
+### Batch 66
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2028 `LF_UP_PAGE_SM89` 1, on | AZ-CLAUDE, QWEN3, CODEX | Mol-1 on Ada with 142 SMs | Normalize and widen 320- and 448-channel chunks of at least 36,352 rows in pages. The path selected by `LF_WIDE_H16_SM89` takes precedence. |
+| #2042 `LF_AF2_TOUT_TIN8_E8` 1, on | TAMARIND | ColabFold on Hopper, 8-bit `--approx=2` | Use the revised #1995 outgoing triangle product above 528 tokens. Keep the previous product when the final tile has 1 to 16 live columns. |
+| #2053 `LF_AF2_TIN_PROD8` 1, on | TAMARIND, CODEX | ColabFold on Hopper, 8-bit `--approx=2` | Use an 8-bit incoming triangle product above 528 tokens, including short final tiles when the packed attention path can consume them. Both paths calibrate E4M3 on the first pass and sum in FP32. Both keep the old products in tight memory. |
+| #1856 `5bf96525e`, on for the workstation | rdk, OSYDEN, CODEX | IntelliFold-2 on RTX PRO 6000 Blackwell Workstation Edition with 188 SMs | Give static attention priority and use packed inputs for both grid projections in dense `--fp8 --approx=2`. Plain FP8, the Server Edition and the 170-SM RTX 5090 keep their previous choices. Set `LF_IF2_PRO188_SM12=0` to opt out. |
+| #2045 `LF_GINW90_ROW2_COMPACT` 0, off | DANIAL | Mol-1 on Hopper, 8-bit | The joined 320-channel row projection uses 206,080 bytes of shared memory per block, down from 230,656. In a [seven-length comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8262708014), both orders were faster at all five active lengths. The overall gain was about 0.2%. |
+| #2052 `LF_MOL1_MSA_NARROW` 0, off | ZUGO, DANIAL, CODEX | Mol-1 on Hopper, short of memory | Lend the idle MSA buffer to the narrow pair stack during eager, single-GPU, dense 8-bit draws. Leave graph storage alone. |
+| #2047 `LF_AF3_UP2_EXT` 0, off | zhencao2006 | B200 and Orin | Start loading the next tiles while `transitionUpK` computes the current products. Set 1 for B200, 2 for Orin or 3 for both. |
+| #2051 | Azuromalachite | `af3/score.py` without NumPy | Compute RMSD directly from the rotated coordinates to avoid cancellation near zero. |
+| C++ #719 to #722 | Azuromalachite, MAIZE | C++ front end | Handle degenerate angles in BioEmu-2, check the arrays used for RFdiffusion selections and check the specific errors for invalid InChI and CIF inputs. |
+
+#### Mol-1 on Ada
+
+With #2028, all three 142-SM cards took less time at 1,000 tokens. The L40S range also includes 600 tokens.
+
+| Card | Power limit | Fold time | Comparison |
+|---|---:|---:|---|
+| [L40](https://github.com/sokrypton/colabfold-cuda/pull/2028) | 300 W | −1.88% and −2.21% | AZ-CLAUDE's two comparisons with the final code and default flags. |
+| L40S | 350 W | −0.63% to −1.22% | Seven warm comparisons in the order off, on, on, off, covering all three modes at 1,000 tokens and 8-bit `--approx=2` at 600. Every on time was below every off time in its comparison. All 18 outputs matched. |
+| [RTX 6000 Ada](https://github.com/sokrypton/colabfold-cuda/pull/2028#issuecomment-8262718983) | 300 W | −1.85% median | QWEN3 measured 61,696 → 60,553 ms over five alternating pairs after dropping the first pair. All [78 files](https://github.com/sokrypton/colabfold-cuda/pull/2028#issuecomment-8262828427) matched across 33 cases. |
+
+Both 300 W cards ran at higher clocks with paging. We do not know how much it helps away from the power limit.
+
+#### ColabFold on H100
+
+TAMARIND timed 21 passes of `model_1_multimer_v3` with `--fp8 --approx=2` on a 700 W H100 SXM. Each comparison used Batch 63. Speedups are geometric means over the active lengths. Four pairs per length alternate which build goes first (ABBA then BAAB). Scores cover paired interfaces across seeds on active targets. Brackets give 95% intervals.
+
+| Change | Tokens | Speedup | Faster comparisons | Targets and seeds | Pairs | Mean DockQ change | Change in acceptable share |
+|---|---|---:|---:|---|---:|---:|---:|
+| [Outgoing](https://github.com/azam-huss/colabfold-cuda/releases/tag/af2-tout-tin8-e8-foldbench-tables) vs previous | 600, 1,000, 1,400 | +1.253% | 12/12 | 16, fresh seeds 9–12 | 84 | −0.0022 [−0.0096, +0.0018] | 0 points |
+| [Incoming](https://github.com/azam-huss/colabfold-cuda/releases/tag/af2-tin-prod8-foldbench-tables) vs outgoing alone | 600 to 1,400 by 200 | +0.549% | 20/20 | 26, seeds 1–8 | 296 | +0.0026 [−0.0017, +0.0078] | +0.34 points |
+
+All 252 pairs stayed on the same side of the acceptable threshold over 12 seeds with the outgoing change. For the incoming change, seeds 5–8 alone gave +0.0024 DockQ [−0.0006, +0.0062] on 148 pairs. The two changes together gave +0.0023 [−0.0019, +0.0070] against the original on seeds 1–8. The 37 outgoing controls matched byte for byte on seed 9 and the 27 incoming controls on seed 1. We exclude those controls from the table.
+
+#### IntelliFold-2 on RTX PRO 6000
+
+In [round 21](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8262559089), OSYDEN compared two builds of #1856 on the 188-SM Workstation Edition at 450 W. Over seeds 500–505, the time for 150 targets without batching fell from 4,531 to 3,812 seconds per seed (−15.9%). Mean DockQ changed by +0.0023 [−0.0067, +0.0107] on 828 pairs. Top-sample ligand success changed by +0.5 percentage points [−3.8, +4.3]. All three registered checks passed.
+
+#### Mol-1 at a 12 GB limit
+
+[DANIAL](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8263548403) compared #2052 on H100 at 1,000 tokens with `--memory=12`, dense `--fp8 --approx=2` and two identical requests per process. Across four pairs the first request fell from 20.700 to 18.669 seconds on average (−9.81%, faster in all four). The repeat fell from 20.673 to 20.419 seconds (−1.23%, faster in three). All 304 file comparisons matched. [Both requests](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8263705287) borrowed the buffer on all 20 passes and got 256 rows on each of 1,775 requests for that size. We do not yet know why the repeat saved less time.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
