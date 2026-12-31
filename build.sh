@@ -888,6 +888,19 @@ for port in "${ports[@]}"; do
     case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
+  # Keep the link order above. On Hopper these long compiles were starting
+  # after most of the other heavy objects, leaving a mostly idle last wave.
+  if [ -z "$omit_h90_attn" ] && { [ "$port" = af3 ] || [ "$port" = af2 ]; }; then
+    first=(); long_h90=(); remaining=()
+    for x in "${others[@]}"; do
+      case "$port:${x##*/}" in
+        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu) first+=("$x") ;;
+        af3:ginw90_tu.cu|af3:flash90_d1664_tu.cu|af2:flash90_d32_tu.cu) long_h90+=("$x") ;;
+        *) remaining+=("$x") ;;
+      esac
+    done
+    others=(${first[@]+"${first[@]}"} ${long_h90[@]+"${long_h90[@]}"} ${remaining[@]+"${remaining[@]}"})
+  fi
   unit_key="$archflags ${ptxsplit[*]+${ptxsplit[*]}} $fast"
   if [ "$port" = af3 ] && [ -n "$share_pair" ] && mkdir "$share_dir"; then share_key="$unit_key"; fi
   ( cd "$here/$port" && {
