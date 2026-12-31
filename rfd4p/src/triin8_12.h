@@ -42,6 +42,16 @@ struct PackedW {
 // Runtime probe: validates sm_120a/121a SASS via 32-thread launch-bound probe, resolves TMA encoder,
 // raises dynamic SMEM & sets MaxShared carveout. Safe on plain compute_120 PTX / non-Blackwell GPUs.
 // When capturing=true, returns cached probe state only and declines if unprimed.
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool ready(bool = false) { return false; }
+inline bool packWeights(const float*, const float*, const float*, const float*, const float*,
+                        const float*, const float*, bool,
+                        uint8_t*, uint16_t*, PackedW&, cudaStream_t) { return false; }
+inline bool launch(const half*, const float*, const PackedW&,
+                   half*, half*, half*,
+                   size_t, size_t, const float2*, const float*, const float*,
+                   unsigned, unsigned, cudaStream_t) { return false; }
+#else
 bool ready(bool capturing = false);
 
 // Packs [ap, ag, bp, bg, gl] FP32 weights + optional raw LN (g, b) into MXFP8 + TMA map on `stream`.
@@ -55,6 +65,7 @@ bool launch(const half* X, const float* mask, const PackedW& pw,
             half* a, half* b, half* t2,
             size_t pp, size_t cs, const float2* stats, const float* lnW, const float* lnB,
             unsigned gn, unsigned gnp, cudaStream_t stream);
+#endif
 
 }  // namespace triin8_12
 }  // namespace rfd4p

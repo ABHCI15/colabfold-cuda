@@ -23,10 +23,18 @@ struct Input {
   unsigned gn, gnp;
 };
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool ready(const Input&, cudaStream_t) { return false; }
+inline bool launch(const Input&, const half*, const float2*, cudaStream_t, cudaError_t& status) {
+  status = cudaSuccess;
+  return false;
+}
+#else
 bool ready(const Input& p, cudaStream_t stream);
 // A false return permits fallback. Once submitted, the caller checks status
 // and never issues a second projection, including on a launch error.
 bool launch(const Input& p, const half* w, const float2* uv, cudaStream_t stream, cudaError_t& status);
+#endif
 
 }  // namespace rfd4p::tc5triin
 #endif

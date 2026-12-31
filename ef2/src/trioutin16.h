@@ -2,6 +2,10 @@
 // Built in ef2/src/trioutin16_tu.cu, guarded by LF_EF2_OUTIN16 (default 1) and LF_EF2_MAIN_TU.
 // --define=LF_EF2_OUTIN16=0 reverts to standalone triOutG90K<0> + incoming triIn90K.
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -26,6 +30,20 @@
 
 namespace tri90 {
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_triOutIn16Launch(const __nv_bfloat16*, float*, __nv_bfloat16*,
+                                const half*, const half*,
+                                const float*, const float*, const float*, const float*,
+                                const float*, const float*,
+                                int, int, int, cudaStream_t, int) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#if LF_EF2_HACC
+inline void tu_triOutIn16LaunchHacc(const __nv_bfloat16*, float*, __nv_bfloat16*,
+                                    const half*, const half*,
+                                    const float*, const float*, const float*, const float*,
+                                    const float*, const float*,
+                                    int, int, int, cudaStream_t, unsigned*) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#endif
+#else
 void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
@@ -39,10 +57,17 @@ void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat
                              int L, int Lp, int sms, cudaStream_t s, unsigned* ovf);
 #endif
 #endif
+#endif
 #if LF_TRANS256_HACC
 inline bool TRANS256_MODEL = false;      // set by cf-af3 for the models that passed with it (Chai-1 has 256 channels too and is not scored)
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_launchTrans256Hacc(int, const CUtensorMap&, const CUtensorMap&,
+                                  const CUtensorMap&, const void*, const float*,
+                                  const float*, long long, int, unsigned*, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,
                            const CUtensorMap& tm_o, const void* x, const float* gamma,
                            const float* beta, long long P, int sms, unsigned* ovf, cudaStream_t s);
+#endif
 #endif
 }  // namespace tri90

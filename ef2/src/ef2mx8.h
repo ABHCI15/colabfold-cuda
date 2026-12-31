@@ -38,6 +38,29 @@ constexpr int READY_EF2TR12 = 1 << 4;
 
 // Device eligibility only. initMask also checks the native image and shared memory.
 // Cached per device outside CUDA graph capture.
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool geforce12() { return false; }
+inline int initMask(cudaStream_t = nullptr) { return 0; }
+inline void warm(cudaStream_t = nullptr) { /* warm-up only */ }
+inline int triPadLp(int L, cudaStream_t = nullptr) { return (L + 15) / 16 * 16; }
+inline bool launchTriContract(int, int, size_t, int, size_t, int, float,
+                              const void*, const void*, __nv_bfloat16*, cudaStream_t) { return false; }
+inline bool launchTriIn8_256(bool, const float*, const float*,
+                             const float*, const float*,
+                             const __nv_fp8_e4m3*, float,
+                             __nv_fp8_e4m3*, __nv_fp8_e4m3*, __nv_fp8_e4m3*,
+                             int, int, size_t,
+                             int, int, int, size_t, bool, int, int,
+                             cudaStream_t) { return false; }
+inline bool launchTransitionUpF8(const float*, const float*, const float*,
+                                 const __nv_fp8_e4m3*, float,
+                                 __nv_fp8_e4m3*, size_t, int,
+                                 cudaStream_t) { return false; }
+inline bool launchEf2Trans1P(const CUtensorMap&, const CUtensorMap&,
+                             float, float,
+                             __nv_bfloat16*, const float*, const float*,
+                             size_t, int, unsigned*, cudaStream_t) { return false; }
+#else
 bool geforce12();
 int initMask(cudaStream_t stream = nullptr);
 void warm(cudaStream_t stream = nullptr);
@@ -70,5 +93,6 @@ bool launchEf2Trans1P(const CUtensorMap& tmW1, const CUtensorMap& tmW2,
                       float invS1, float invS2,
                       __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
                       size_t rows, int I, unsigned* ovf, cudaStream_t stream);
+#endif
 }  // namespace ef2mx8
 #endif

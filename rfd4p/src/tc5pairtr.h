@@ -45,8 +45,16 @@ struct Maps { CUtensorMap w1, w2; };
 using Cache = std::map<std::tuple<int, uintptr_t, uintptr_t, uintptr_t>, Maps>;
 
 // Only a pre-launch rejection permits another transition on the same z.
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool launch(Cache&, const Input&, int, int, const void*, const void*,
+                   cudaStream_t, cudaError_t& status) {
+  status = cudaSuccess;
+  return false;
+}
+#else
 bool launch(Cache& cache, const Input& in, int P, int hidden, const void* w1, const void* w2,
             cudaStream_t stream, cudaError_t& status);
+#endif
 
 }  // namespace rfd4p::tc5pairtr
 #endif

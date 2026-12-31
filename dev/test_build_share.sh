@@ -5,11 +5,11 @@ unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 here="$(cd "$(dirname "$0")/.." && pwd)"; TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 sandbox() {
   local r="$TMP/$1"
-  mkdir -p "$r"/{af3,af2,ef2}/src "$r"/cpp/featurise "$r"/cpp/rfd4p/{featurise,src} "$r"/omm/relax "$r"/cpp/relax "$r"/bin
+  mkdir -p "$r"/{af3,af2,ef2,rfd4p}/src "$r"/cpp/featurise "$r"/cpp/rfd4p/{featurise,src} "$r"/omm/relax "$r"/cpp/relax "$r"/bin
   sed "s|/tmp/localfold-cuda-build|$r/build-marker|g" "$here/build.sh" > "$r/build.sh"
   for f in cpp/featurise/{featurise.cpp,standalone.cpp,a.h,a.inc} cpp/rfd4p/featurise/{featurise.cpp,a.h,a.inc,assign-probe.cpp,superpose-probe.cpp} \
            cpp/rfd4p/src/{assign.h,superpose.h,schedule.h,metrics_tags.h} cpp/a.h ef2/src/{a.inc,a.cuh} af3/src/{a.cuh,a.h} omm/relax/relax_lib.cu \
-           af3/src/{af3,flash90_one_tu,flash90_two_tu,gout90_tu,tout90_tu,tout90_hot_tu,opmfused90_tu}.cu af2/src/{af2,kshard1_tu}.cu ef2/src/ef2.cu; do echo "// $f" > "$r/$f"; done
+           af3/src/{af3,flash90_one_tu,flash90_two_tu,gout90_tu,tout90_tu,tout90_hot_tu,opmfused90_tu}.cu af2/src/{af2,kshard1_tu}.cu ef2/src/ef2.cu rfd4p/src/rfd4p.cu af3/src/glu256_80_tu.cu; do echo "// $f" > "$r/$f"; done
   echo '#ifdef LF_TLS' >> "$r/af3/src/flash90_two_tu.cu"
   printf '%s\n' '#!/bin/sh' 'exit 1' > "$r/bin/nvidia-smi"
   cat > "$r/bin/g++" <<'E'
@@ -55,7 +55,7 @@ if [ -e "$dir/retry" ]; then
   fi
 fi
 if [ -n "$src" ]; then
-  port=af3; [[ $all != *LF_TLS* && $out != *cf-af2* ]] || port=af2; [[ $out != *cf-ef2* ]] || port=ef2
+  port=af3; [[ $all != *LF_TLS* && $out != *cf-af2* ]] || port=af2; [[ $out != *cf-ef2* ]] || port=ef2; [[ $out != *cf-rfd4p* ]] || port=rfd4p
   echo "$port $(basename "$src" .cu)" >> "$dir/calls"
   if [[ $all == *" -DLF_BUILD_NO_H90_ATTN=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no120"; fi
@@ -237,6 +237,38 @@ targets() {
   test_archs="130"
   run "$r" af2
   want "af2 sm130 keeps >=120" "$(grep -Ec ' (af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12)_tu$' "$r/bin/calls")" 8
+  # Non-AF3 ports (ef2, rfd4p) + shared af3:trioutin16_tu + future >=120 target
+  echo "// trioutin16_tu" > "$r/af3/src/trioutin16_tu.cu"
+  for f in ef2gemm90_tu pass90_tu trioutin16_tu tc5ef2tr_tu tc5ef2tri_tu ef2mx8_tu ef2trans12_tu ef2trans89pc_tu ef2triout89_tu ef2triprod8h_tu; do
+    echo "// $f" > "$r/ef2/src/$f.cu"
+  done
+  for f in tc5pairtr_tu tc5triin_tu tc5triout_tu triin8_12_tu; do
+    echo "// $f" > "$r/rfd4p/src/$f.cu"
+  done
+  test_archs="80"
+  run "$r" ef2
+  if grep -Eq ' (ef2gemm90|pass90|trioutin16|tc5ef2tr|tc5ef2tri|ef2mx8|ef2trans12|ef2trans89pc|ef2triout89|ef2triprod8h)_tu$' "$r/bin/calls"; then return 1; fi
+  run "$r" rfd4p
+  if grep -Eq ' (tc5pairtr|tc5triin|tc5triout|triin8_12)_tu$' "$r/bin/calls"; then return 1; fi
+  run "$r" af3
+  if grep -Eq ' trioutin16_tu$' "$r/bin/calls"; then return 1; fi
+  test_archs="90a"
+  run "$r" ef2
+  want "ef2 sm90a keeps Hopper" "$(grep -Ec ' (ef2gemm90|pass90|trioutin16)_tu$' "$r/bin/calls")" 3
+  if grep -Eq ' (tc5ef2tr|tc5ef2tri|ef2mx8|ef2trans12|ef2trans89pc|ef2triout89|ef2triprod8h)_tu$' "$r/bin/calls"; then return 1; fi
+  test_archs="100a"
+  run "$r" ef2
+  want "ef2 sm100a keeps tc5" "$(grep -Ec ' (tc5ef2tr|tc5ef2tri)_tu$' "$r/bin/calls")" 2
+  run "$r" rfd4p
+  want "rfd4p sm100a keeps tc5" "$(grep -Ec ' (tc5pairtr|tc5triin|tc5triout)_tu$' "$r/bin/calls")" 3
+  test_archs="89"
+  run "$r" ef2
+  want "ef2 sm89 keeps ada+trans12" "$(grep -Ec ' (ef2trans12|ef2trans89pc|ef2triout89|ef2triprod8h)_tu$' "$r/bin/calls")" 4
+  test_archs="130"
+  run "$r" ef2
+  want "ef2 sm130 keeps >=120" "$(grep -Ec ' (ef2mx8|ef2trans12)_tu$' "$r/bin/calls")" 2
+  run "$r" rfd4p
+  want "rfd4p sm130 keeps triin8_12" "$(grep -Ec ' triin8_12_tu$' "$r/bin/calls")" 1
 }
 shard_retry() {
   local r scenario expected links status

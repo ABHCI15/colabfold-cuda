@@ -7,6 +7,10 @@
 //     in-place BF16 residual TMA add, 2.17x-2.40x over stock cf-ef2 with zero intermediate scratch).
 // Compiled in separate TU tc5ef2tr_tu.cu; -DLF_TC5_EF2_TRANS=0 leaves the TU empty and keeps ef2.o SASS bit-exact.
 #pragma once
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
@@ -20,6 +24,17 @@
 
 namespace tc5ef2tr {
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool ready() { return false; }
+inline void packW1UpLaunch(const half*, half*, int, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline void packW1Fused128Launch(const half*, half*, int, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline void packW2Fused256Launch(const float*, __nv_bfloat16*, int, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline bool upSw128Launch(const CUtensorMap&, const CUtensorMap&, const CUtensorMap&,
+                          const float*, const float*, int, int, int, cudaStream_t) { return false; }
+inline bool fused1PN128Launch(const CUtensorMap&, const CUtensorMap&,
+                              const CUtensorMap&, const CUtensorMap&,
+                              const float*, const float*, int, int, int, cudaStream_t) { return false; }
+#else
 bool ready();
 
 void packW1UpLaunch(const half* w1, half* out, int I, cudaStream_t stream);
@@ -32,5 +47,6 @@ bool upSw128Launch(const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUte
 bool fused1PN128Launch(const CUtensorMap& mapX, const CUtensorMap& mapDst,
                        const CUtensorMap& mapW1, const CUtensorMap& mapW2,
                        const float* lnScale, const float* lnOffset, int rows, int I, int sms, cudaStream_t stream);
+#endif
 
 }  // namespace tc5ef2tr

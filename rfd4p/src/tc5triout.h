@@ -13,6 +13,13 @@
 namespace tc5triout {
 struct Device { void* encode; };
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool ready(cudaStream_t, Device&) { return false; }
+inline bool launch(const Device&, const half*, const float*, const float*,
+                   const half*, const float*, const half*, const float*,
+                   half*, void*, bool, const float*, const float*,
+                   float2*, size_t, size_t, unsigned, unsigned, cudaStream_t) { return false; }
+#else
 bool ready(cudaStream_t stream, Device& device);
 
 // False means no launch was attempted. The caller checks the launch error
@@ -21,5 +28,6 @@ bool launch(const Device& device, const half* xT, const float* cnScale, const fl
             const half* wout, const float* zBias, const half* gate, const float* pairMask,
             half* z, void* nextNorm, bool nextIsF8, const float* nextW, const float* nextB,
             float2* statsOut, size_t rows, size_t ps, unsigned gn, unsigned gnp, cudaStream_t stream);
+#endif
 }  // namespace tc5triout
 #endif

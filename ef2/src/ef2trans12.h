@@ -1,6 +1,10 @@
 // ef2trans12.h - Blackwell (sm_120 / sm_121) & Ada (sm_89) single-pass zero-scratch fused C=256 SwiGLU pair transition for cf-ef2.
 // Compiles cleanly across all target archs; set -DLF_EF2_TRANS12=0 for 0-diff opt-out (or -DLF_EF2_TRANS89=0 for Ada only).
 #pragma once
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 #ifndef LF_EF2_TRANS12
 #define LF_EF2_TRANS12 1
 #endif
@@ -53,6 +57,31 @@ struct PackedW {
 };
 
 #if LF_EF2_TRANS12
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready(bool = false) { return false; }
+inline bool packWeights(const half*, const half*, int,
+                        uint8_t*, uint8_t*,
+                        PackedW&, unsigned*, cudaStream_t,
+                        uint32_t* = nullptr, bool = false,
+                        bool* = nullptr
+#if LF_EF2_TRANS_W2H_SM89 && LF_EF2_MMA8H_SM89
+                        , bool = false
+#endif
+                        ) { return false; }
+inline void launch(const PackedW&, __nv_bfloat16*,
+                   const float*, const float*,
+                   size_t, unsigned*, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#if LF_EF2_TRANS12_H16W1
+inline void launchH16W1(const PackedW&, __nv_bfloat16*,
+                        const float*, const float*,
+                        size_t, unsigned*, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#endif
+#if LF_EF2_MMA8H_SM89
+inline void launchH16W1Sm89(const PackedW&, __nv_bfloat16*,
+                            const float*, const float*,
+                            size_t, unsigned*, cudaStream_t) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#endif
+#else
 bool ready(bool sm89 = false);
 // Computes stock-identical per-tensor 448/amax E4M3 packing for W1 [256][2*I] and W2 [I][256] into
 // caller-allocated device buffers w1Dst (size (I/64)*128*256) and w2Dst (size 256*I) on packStream.
@@ -81,6 +110,7 @@ void launchH16W1(const PackedW& pw, __nv_bfloat16* pair,
 void launchH16W1Sm89(const PackedW& pw, __nv_bfloat16* pair,
                      const float* lnScale, const float* lnOffset,
                      size_t rows, unsigned* dOvf, cudaStream_t stream);
+#endif
 #endif
 #endif
 }  // namespace ef2tr12
