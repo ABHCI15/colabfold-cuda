@@ -349,6 +349,8 @@ struct OmmBig {
     int* flag; int maxIt; float tol;
 };
 constexpr int OMM_BIGT = 1024;
+__device__ __forceinline__ float ommResFinite(float e, float ok) { return isfinite(e) ? ok : __int_as_float(0x7f800000); }
+__device__ __forceinline__ float ommResFinite(float e) { return ommResFinite(e, e); }
 template <typename P>
 __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* internal, P* posq, float4* corr, double4* velm, const long long* force, int padded,
                                                        const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins,
@@ -364,7 +366,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     double *X = G.X + 3 * (size_t)a0, *V = G.V + 3 * (size_t)a0; const double* W = G.aW + a0; const unsigned short* perm = G.perm + a0; const float* Wf = G.aWf + a0;
     const unsigned short *cA = G.cA + c0, *cB = G.cB + c0; const float *cS = G.cS + c0, *cInvD = G.cInvD + c0; const double* cD = G.cD + c0;
     float *bx = G.cBv + c0, *by = bx + G.NC, *bz = by + G.NC; double *cRV = G.cRV + c0, *dux = G.cDU + c0, *duy = dux + G.NC, *duz = duy + G.NC;
-    auto blockMax = [&](float v) { for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    auto blockMax = [&](float v) { v = ommResFinite(v); for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
                                    if (lane == 0) shm[t >> 5] = v; __syncthreads(); float q = 0; for (int k = 0; k < OMM_BIGT / 32; k++) q = fmaxf(q, shm[k]); __syncthreads(); return q; };
     auto zero = [&]() { for (int i = t; i < na; i += OMM_BIGT) u[3 * i] = u[3 * i + 1] = u[3 * i + 2] = 0; if (t < 3) f[3 * nc + t] = 0; __syncthreads(); };
     double3 vcm = make_double3(0, 0, 0);
@@ -451,7 +453,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         for (int c = t; c < nc; c += OMM_BIGT) {
             const int a = cA[c], b = cB[c];
             const double rv = cRV[c] + (double)(bx[c] * (u[3 * a] - u[3 * b]) + by[c] * (u[3 * a + 1] - u[3 * b + 1]) + bz[c] * (u[3 * a + 2] - u[3 * b + 2]));
-            r[c] = (float)(cS[c] * rv); worst = fmaxf(worst, (float)(fabs(rv) * omm::IC.dt) * cInvD[c]);
+            r[c] = (float)(cS[c] * rv); worst = fmaxf(worst, ommResFinite((float)(fabs(rv) * omm::IC.dt) * cInvD[c]));
         }
         worst = blockMax(worst);
         if (worst < G.tol) break;
@@ -504,8 +506,8 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         for (int c = t; c < nc; c += OMM_BIGT) {
             const int a = cA[c], b = cB[c]; const double d = cD[c];
             const double dx = dux[c] + (double)(u[3 * a] - u[3 * b]), dy = duy[c] + (double)(u[3 * a + 1] - u[3 * b + 1]), dz = duz[c] + (double)(u[3 * a + 2] - u[3 * b + 2]);
-            if (it == 0) { r[c] = (float)(cS[c] * (bx[c] * dx + by[c] * dy + bz[c] * dz - d)); worst = 1.f; }
-            else { const double l2 = dx * dx + dy * dy + dz * dz, p2 = 2 * d * d - l2; r[c] = (float)(cS[c] * (d - (p2 > 0 ? sqrt(p2) : 0.0))); worst = fmaxf(worst, (float)fabs(sqrt(l2) - d) * cInvD[c]); }
+            if (it == 0) { const float rc = (float)(cS[c] * (bx[c] * dx + by[c] * dy + bz[c] * dz - d)); r[c] = rc; worst = fmaxf(worst, ommResFinite(rc, 1.f)); }
+            else { const double l2 = dx * dx + dy * dy + dz * dz, p2 = 2 * d * d - l2; r[c] = (float)(cS[c] * (d - (p2 > 0 ? sqrt(p2) : 0.0))); worst = fmaxf(worst, ommResFinite((float)fabs(sqrt(l2) - d) * cInvD[c])); }
         }
         worst = blockMax(worst);
         if (worst < G.tol) break;
@@ -608,10 +610,10 @@ __device__ __forceinline__ float ommGridResOf(const OmmGrid& G, int phase, int p
     double ux = 0, uy = 0, uz = 0;   // what the constraints so far moved x_a - x_b (v_a - v_b) by
     for (int q = 0; q < len; q++) { const int j = G.nbJ[o + (size_t)q * 32]; const double cf = G.nbC[o + (size_t)q * 32]; ux += cf * G.F[3 * j]; uy += cf * G.F[3 * j + 1]; uz += cf * G.F[3 * j + 2]; }
     const double S = G.cS[c];
-    if (phase == 0) { const double rv = G.rv[c] + G.B[c] * ux + G.B[N + c] * uy + G.B[2 * N + c] * uz; G.r[c] = (float)(S * rv); return (float)(fabs(rv) * omm::IC.dt) * G.cInvD[c]; }
+    if (phase == 0) { const double rv = G.rv[c] + G.B[c] * ux + G.B[N + c] * uy + G.B[2 * N + c] * uz; G.r[c] = (float)(S * rv); return ommResFinite((float)(fabs(rv) * omm::IC.dt) * G.cInvD[c]); }
     const double d = G.cD[c], dx = G.du[c] + ux, dy = G.du[N + c] + uy, dz = G.du[2 * N + c] + uz;
-    if (pass == 0) { G.r[c] = (float)(S * (G.B[c] * dx + G.B[N + c] * dy + G.B[2 * N + c] * dz - d)); return 1.f; }
-    const double l2 = dx * dx + dy * dy + dz * dz, p2 = 2 * d * d - l2; G.r[c] = (float)(S * (d - (p2 > 0 ? sqrt(p2) : 0.0))); return (float)fabs(sqrt(l2) - d) * G.cInvD[c];
+    if (pass == 0) { const float rc = (float)(S * (G.B[c] * dx + G.B[N + c] * dy + G.B[2 * N + c] * dz - d)); G.r[c] = rc; return ommResFinite(rc, 1.f); }
+    const double l2 = dx * dx + dy * dy + dz * dz, p2 = 2 * d * d - l2; G.r[c] = (float)(S * (d - (p2 > 0 ? sqrt(p2) : 0.0))); return ommResFinite((float)fabs(sqrt(l2) - d) * G.cInvD[c]);
 }
 __device__ __forceinline__ void ommGridPassOf(const OmmGrid& G, int pass, int c) {   // the constraint's solution K r, into its multiplier and F
     const int g = c >> 5, len = G.kLen[g]; const size_t o = (size_t)G.kOff[g] + (c & 31), N = G.NC;
