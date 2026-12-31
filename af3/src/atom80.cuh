@@ -2123,6 +2123,9 @@ inline void runFfnQkv80(float* act, const half* y,
   fresh = fresh || qFresh;
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, nullptr,
               nextQScale, nextQShift, nextKScale, nextKShift, wQkv, qg, kv, q1, I, 1};
+  // Two SACT CTAs need 2 * (80 KiB + 1 KiB) = 165,888 B per SM. The 100 KiB parts
+  // (sm_86/89/120/121) take !SACT. Here FUSE_QKV is true, so either SACT variant
+  // can use sampleRows when the device schedule is enabled.
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
 #if LF_ATOM80_BOLTZ_W10
   if (up) {
@@ -2156,6 +2159,8 @@ inline void runFfnLast80(float* act, const half* y,
   const half* w1t = packFfnW1Cached(w1, I, up, fresh);
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out,
               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, q1, I, roundOut ? 1 : 0};
+  // Same 165,888 B budget for two SACT CTAs. This last FFN has FUSE_QKV=false,
+  // so neither SACT variant runs the next block's sampleRows schedule.
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
 #if LF_ATOM80_BOLTZ_W10
   if (up) {
