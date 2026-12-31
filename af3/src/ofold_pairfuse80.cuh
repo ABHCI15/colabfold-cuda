@@ -71,6 +71,14 @@
 #warning "LF_OFOLD_TOKBIAS_ALL24 requires LF_OFOLD_PAIRFUSE80_V3=1 and LF_OFOLD_FLASH80_V2=1"
 #endif
 
+#ifndef LF_OFOLD_TRI_LR4_L2
+#define LF_OFOLD_TRI_LR4_L2 0
+#endif
+#if LF_OFOLD_TRI_LR4_L2 < 0 || LF_OFOLD_TRI_LR4_L2 > 1
+#error "LF_OFOLD_TRI_LR4_L2 must be 0 or 1"
+#elif LF_OFOLD_TRI_LR4_L2 == 1 && !PF80_HAS_MX8
+#warning "LF_OFOLD_TRI_LR4_L2=1 requires LF_OFOLD_PAIRFUSE80_MX8=1 and its prerequisites; ignored"
+#endif
 #ifndef LF_OFOLD_PWA_LN_BIAS_TC
 #define LF_OFOLD_PWA_LN_BIAS_TC 0
 #endif
@@ -5075,6 +5083,28 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
 }
 
 #if PF80_HAS_MX8
+#if LF_OFOLD_TRI_LR4_L2
+// Rebase a C=512 slice starting inside a 128x4 scale tile. Each word
+// covers four adjacent UE8M0 bytes at 4-byte aligned offsets.
+__global__ void __launch_bounds__(256)
+repackSc128x4_C512K(const uint8_t* __restrict__ srcSc, uint8_t* __restrict__ dstSc,
+                    int row0, int nRows, int nPad)
+#if LF_OFOLD_OWN(8)
+{
+  const int r = (int)blockIdx.x * blockDim.x + (int)threadIdx.x;
+  if (r >= nPad) return;
+#pragma unroll
+  for (int kb = 0; kb < 16; kb += 4) {
+    const uint32_t word = r < nRows
+        ? *reinterpret_cast<const uint32_t*>(srcSc + dmx8::sfOff128x4(row0 + r, kb, 16)) : 0u;
+    *reinterpret_cast<uint32_t*>(dstSc + dmx8::sfOff128x4(r, kb, 16)) = word;
+  }
+}
+#else
+;
+#endif
+#endif
+
 // Bypass dmx8::gemmPreQuantX's 1.0e9 FLOP heuristic floor for small pair-tail slices (rows >= 256 always holds for T >= 416).
 inline bool gemmPreQuantXPair(const uint8_t* xQ, const uint8_t* xSc, const half* wH, void* Y,
                               size_t rows, int in, int out, cudaDataType dtOut) {
@@ -5153,9 +5183,13 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
   const size_t P = (size_t)T * (size_t)T;
   const half* wLR4Dmx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
-  const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
   const int Tp = (T + 31) & ~31;
+#if LF_OFOLD_TRI_LR4_L2
+  const int rowsPerPage = std::min(T, 32);
+#else
+  const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
   const int rowsPerPage = std::min(T, (maxRowsDmx / 128) * 128);
+#endif
   const size_t qMat = (size_t)Tp * (size_t)Tp;
   const size_t sOne = dmx8::sfSize(Tp, Tp);
   dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/false);
@@ -5167,17 +5201,36 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
   CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
   dmx8::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/false);
   if (!lr4) lfFailJob("ofold: triMultFused80Mx8 lr4 alloc failed");
+#if LF_OFOLD_TRI_LR4_L2
+  // No repack or workspace when 32*T already spans whole scale tiles.
+  const size_t pageRows = (size_t)rowsPerPage * (size_t)T;
+  const bool needRepack = (pageRows & 127u) != 0;
+  dmx8::TmpGuard<uint8_t> xScSub(needRepack ? dmx8::sfSize((int)pageRows, C) : 0, /*allowFail=*/false);
+  if (needRepack && !xScSub) lfFailJob("ofold: triMultFused80Mx8 xScSub alloc failed");
+#endif
   for (int r0 = 0; r0 < T;) {
     const int nr = std::min(rowsPerPage, T - r0);
     const size_t rowOff = (size_t)r0 * (size_t)T;
     const size_t nRows = (size_t)nr * (size_t)T;
-    if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, xSc + dmx8::sfRowOff(rowOff, C),
+    const uint8_t* scPtr = xSc + dmx8::sfRowOff(rowOff, C);
+#if LF_OFOLD_TRI_LR4_L2
+    if (rowOff & 127u) {
+      const int nPad = ((int)nRows + 127) & ~127;
+      repackSc128x4_C512K<<<blocks((size_t)nPad, 256), 256, 0, STREAM>>>(
+          xSc, xScSub.get(), (int)rowOff, (int)nRows, nPad);
+      scPtr = xScSub.get();
+    }
+#endif
+    if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, scPtr,
                            wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F)) {
       lfFailJob("ofold: triMultFused80Mx8 LR4 gemmPreQuantXPair failed");
     }
     dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
     r0 += nr;
   }
+#if LF_OFOLD_TRI_LR4_L2
+  xScSub.reset();
+#endif
   lr4.reset();
   dmx8::TmpGuard<__nv_bfloat16> ubMx((size_t)Tp * (size_t)Tp * (size_t)Hm, /*allowFail=*/false);
   if (!ubMx) lfFailJob("ofold: triMultFused80Mx8 ubMx alloc failed");
@@ -5225,9 +5278,13 @@ inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
   const size_t P = (size_t)T * (size_t)T;
   if (EXACT || dmx8::skip() || !z || (((uintptr_t)z) & 15u) != 0) return false;
   if (T < 416 || P > 1600000u || !ready80() || !ofoldFlash80::readyV2() || !dmx8::st().ready()) return false;
+#if LF_OFOLD_TRI_LR4_L2
+  const int rowsPerPage = std::min(T, 32);
+#else
   const int maxRowsDmx = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * 512u));
   if (maxRowsDmx < 128) return false;
   const int rowsPerPage = std::min(T, (maxRowsDmx / 128) * 128);
+#endif
   const int rowsAtMax = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)84 << 20) / ((size_t)T * 512u)));
   if (rowsAtMax < 128) return false;
   const int rowsAtMx8 = (rowsAtMax / 128) * 128;
