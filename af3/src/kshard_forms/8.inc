@@ -94,3 +94,7 @@ template __global__ void ofo::pairfuse80_diff::resMulSigLnAdaVec8K<float, __half
 template __global__ void ofo::pairfuse80_diff::resMulSigLnAdaVec8K<float, float, true, 1>(float*, float const*, __half const*, float const*, int, float*, float const*, __half const*, float const*, int, unsigned int, unsigned int, float);
 template __global__ void ofo::pairfuse80_diff::resMulSigLnAdaVec8K<float, float, true, 2>(float*, float const*, __half const*, float const*, int, float*, float const*, __half const*, float const*, int, unsigned int, unsigned int, float);
 template __global__ void ofo::pairfuse80_diff::resMulSigLnAdaVec8K<float, float, true, 3>(float*, float const*, __half const*, float const*, int, float*, float const*, __half const*, float const*, int, unsigned int, unsigned int, float);
+#if PF80_HAS_MX8 && LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+template __global__ void ofo::pairfuse80::triGateOutProjAddLn512K<false>(__half const*, __half const*, unsigned char const*, unsigned char const*, __nv_bfloat16*, unsigned char*, unsigned char*, unsigned long, unsigned long, float const*, float const*, float, __half const*, __half*, float*, unsigned long, int, int);
+template __global__ void ofo::pairfuse80::triGateOutProjAddLn512K<true>(__half const*, __half const*, unsigned char const*, unsigned char const*, __nv_bfloat16*, unsigned char*, unsigned char*, unsigned long, unsigned long, float const*, float const*, float, __half const*, __half*, float*, unsigned long, int, int);
+#endif
