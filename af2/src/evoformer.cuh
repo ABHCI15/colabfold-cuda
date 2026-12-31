@@ -37,6 +37,9 @@
 #include "af2_flash80.h"   // (Ampere sm_80: 3-CTA/SM XOR-swizzled D=32 BK=64 Flash Attention, LF_AF2_FLASH80 / LF_AF2_SM8X)
 #include "af2_msa_sm8x.h"  // (Ampere/Ada sm_80/sm_89: BF16 outLnColTK zero-cost transpose + opt-in FP8 MSA, LF_AF2_MSA_SM8X)
 #include "af2_attn89.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+#include "af2_sp80.h"      // (Ampere sm_80 --approx=2 --spatt: Block-Sparse Evoformer TriAttn + MSA RowAttn, LF_AF2_SP80=0)
+#endif
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -1068,6 +1071,20 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         return;
       }
       B16* o = scratch<B16>("fatt.o16", rows * Wp);
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+      if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+          af2sp80::msaEligible(R.c_str(), blk, L, stride, w.H, w.Dp, C, !t.msaOnes || !t.pairOnes, vs)) {
+        const int nkKeep = af2sp80::msaNkKeep(L);
+        const size_t spBytes = af2sp80::metaBytes(L, (size_t)rowsN, w.H, nkKeep);
+        char* spMeta = scratch<char>("fatt.sp80.meta", spBytes);
+        if (!af2sp80::launch(qkvg, bias, stride, o, L, w.H, (size_t)rowsN,
+                             1.f / sqrtf((float)w.D), nkKeep, spMeta, fl90::pvOvfDev(), STREAM)) {
+          fprintf(stderr, "af2 msa row attention: af2sp80 launch failed (L=%d, rows=%d, stride=%d)\n", L, rowsN, stride);
+          lfExit(1);
+        }
+        fl90::PV_HACC_USED = true;
+      } else
+#endif
       msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D), 0, 0, 0, 0, vs);
       if (emitLn) {
         // the output projection writes the column attention's LayerNorm'd rows as well (outln.cuh): no LN pass there
@@ -3776,9 +3793,16 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // memory and the fold went 63.7 -> 104.4 s
   int triLp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
   size_t triPlane = (size_t)triLp * triLp;
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+  if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
+      (!(af2sp80::forceChunk() && af2sp80::isPassActive()) &&
+       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
+               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"}))) {
+#else
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+#endif
 #if LF_AF2_PAIR_ADA && defined(LF_FLASH90_LINKED)
     if (!fusedRowGin && !fusedColGin && !fusedRowGin80 && !fusedColGin80 && !FLASH_QHI &&
         af2_pair_ada::canUseGrid(f8, PAIR16, C, Wp, w.Dp, mask != nullptr, dst == pair, H, L)) {
@@ -3917,6 +3941,20 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if LF_AF2_FLASH16_12
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, (size_t)L, scale)) {}
 #endif
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+    else if (!fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::GATE_OUT.in && !FLASH_QHI &&
+             af2sp80::triEligible(A.c_str(), blk, L, stride, H, w.Dp, C, mask != nullptr)) {
+      const int nkKeep = af2sp80::triNkKeep(L);
+      const size_t spBytes = af2sp80::metaBytes(L, (size_t)L, H, nkKeep);
+      char* spMeta = scratch<char>("fatt.sp80.meta", spBytes);
+      if (!af2sp80::launchF16(qkvg, bias, stride, o, L, H, (size_t)L, scale,
+                              nkKeep, spMeta, fl90::pvOvfDev(), STREAM)) {
+        fprintf(stderr, "af2 triangle attention: af2sp80 launch failed (L=%d, rows=%d, stride=%d)\n", L, L, stride);
+        lfExit(1);
+      }
+      fl90::PV_HACC_USED = true;
+    }
+#endif
 #if LF_AF2_FLASH80
     else if (!mask && !FLASH_QHI && w.Dp == 32 && flash80::on() && (!LF_FLASH80_V2 || L >= 768) &&
              flash2RWideKeysFor(L) && L >= 64 && (stride % 8) == 0) {
@@ -3977,8 +4015,17 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     }
   }
   size_t R = std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 4 * Wp)));
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+  const bool sp80TriChunk = !f8 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !FLASH_QHI &&
+      af2sp80::triEligible(A.c_str(), blk, L, stride, H, w.Dp, C, mask != nullptr);
+  if (sp80TriChunk) R = af2sp80::alignChunkRows(R);
+#endif
   half* qkvg = scratch<half>("fatt.qkvg", (R * L + 128) * 4 * Wp);
   half* o = scratch<half>("fatt.o", R * L * Wp);
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+  const int sp80NkKeep = sp80TriChunk ? af2sp80::triNkKeep(L) : 0;
+  char* sp80Meta = sp80TriChunk ? scratch<char>("fatt.sp80.meta", af2sp80::metaBytes(L, R, H, sp80NkKeep)) : nullptr;
+#endif
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
   uint8_t* vt8Base = nullptr;
 #if LF_TC5_AF2_GRID && defined(LF_FLASH90_LINKED)
@@ -4034,6 +4081,17 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     }
 #if LF_AF2_FLASH16_12
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, bc, scale)) {}
+#endif
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+    else if (sp80TriChunk) {
+      if (!af2sp80::launchF16(qkvg, bias, stride, o, L, H, bc, scale,
+                              sp80NkKeep, sp80Meta, fl90::pvOvfDev(), STREAM, b0 > 0)) {
+        fprintf(stderr, "af2 triangle attention: af2sp80 chunk launch failed (L=%d, b0=%zu, bc=%zu, stride=%d)\n",
+                L, b0, bc, stride);
+        lfExit(1);
+      }
+      fl90::PV_HACC_USED = true;
+    }
 #endif
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
 #if LF_AF2_PAIRFUSE80
@@ -4334,8 +4392,14 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
       const int stride = (L + 7) / 8 * 8;
       const int triLp = triPlane16(L) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
       const size_t triPlane = (size_t)triLp * triLp;
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+      if (!(af2sp80::forceChunk() && af2sp80::isPassActive()) &&
+          roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
+                  {"fbias.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+#else
       if (roomFor(((pairs + 128) * 4 * 128 + pairs * 128 + (size_t)w0.H * L * stride) * 2 + 5 * triPlane * 128 * 2,
                   {"fbias.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
+#endif
         const half* Wb0 = paddedFeat2dWeight(P(A0 + "/feat_2d_weights", blk), 128, w0.H);
         af2pf80::FUSE_GIN = { true, false, P(A0 + "/query_norm/scale", blk), P(A0 + "/query_norm/offset", blk),
                               w0.qkvg, Wb0, w0.qkvgBias ? w0.qkvgBias + 384 : nullptr, nullptr, nullptr, L, w0.H, stride };
@@ -4378,7 +4442,11 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
     }
 #endif
 #if LF_AF2_PAIRFUSE80
+#if defined(LF_AF2_SP80) && LF_AF2_SP80
+    if (pf80Base && af2pf80::onGoutGin() && !fp8Attn() && gridFusedFits(128) && !(af2sp80::forceChunk() && af2sp80::isPassActive())) {
+#else
     if (pf80Base && af2pf80::onGoutGin() && !fp8Attn() && gridFusedFits(128)) {
+#endif
       const std::string A1 = S + "triangle_attention_ending_node";
       AttnW w1 = attnWeights(A1 + "/attention", blk, 128);
       // (the row pass's output kernel fills the column pass's bias with its own head count)
