@@ -23,6 +23,7 @@ separates a convention from that rounding).
 """
 import argparse
 import glob
+import math
 import os
 import pathlib
 import shutil
@@ -48,6 +49,13 @@ def read_native(path):
             if kind == "m":
                 if len(parts) != 3:
                     raise ValueError(f"{name}: malformed metadata line")
+                try:
+                    value = float(parts[2])
+                except ValueError:
+                    pass
+                else:
+                    if not math.isfinite(value):
+                        raise ValueError(f"{name}: non-finite metadata value {parts[2]!r}")
                 entries[name] = parts[2]
                 continue
             if kind not in ("i", "t"):
@@ -59,8 +67,10 @@ def read_native(path):
                 raise ValueError(
                     f"{name}: slice [{offset}, {offset + length}) exceeds model.bin length {raw.size // 4}"
                 )
-            dtype = np.int32 if kind == "i" else np.float32
+            dtype = "<i4" if kind == "i" else "<f4"
             entries[name] = raw[offset * 4:(offset + length) * 4].view(dtype).copy()
+    if raw.size % 4 != 0:
+        raise ValueError(f"model.bin size {raw.size} is not a multiple of 4 bytes")
     return entries
 
 
@@ -72,11 +82,31 @@ def write_native(path, tensors, metas):
         lines, offset = [], 0
         with (stage / "model.bin").open("wb") as handle:
             for name, value in tensors.items():
-                flat = np.ascontiguousarray(np.asarray(value, np.float32)).ravel()
+                if not isinstance(name, str) or not name or any(ch.isspace() for ch in name):
+                    raise ValueError(f"invalid tensor name {name!r}")
+                with np.errstate(over="ignore"):
+                    flat = np.asarray(value, dtype="<f4", order="C").ravel()
+                if not np.isfinite(flat).all():
+                    raise ValueError(f"{name}: non-finite values cannot be written to model.bin")
                 lines.append(f"t {name} {offset} {flat.size}")
                 handle.write(flat.tobytes())
                 offset += flat.size
-        lines += [f"m {k} {v}" for k, v in metas.items()]
+        for k, v in metas.items():
+            if not isinstance(k, str) or not k or any(ch.isspace() for ch in k):
+                raise ValueError(f"invalid metadata key {k!r}")
+            if k in tensors:
+                raise ValueError(f"duplicate model.idx entry: {k}")
+            text = str(v)
+            if not text or any(ch.isspace() for ch in text):
+                raise ValueError(f"{k}: invalid metadata value {v!r}")
+            try:
+                num = float(text)
+            except ValueError:
+                pass
+            else:
+                if not math.isfinite(num):
+                    raise ValueError(f"{k}: non-finite metadata value {v!r}")
+            lines.append(f"m {k} {text}")
         (stage / "model.idx").write_text("\n".join(lines) + "\n")
 
         undo = []

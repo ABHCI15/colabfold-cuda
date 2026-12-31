@@ -169,6 +169,88 @@ class NativeDumpTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b"keep")
         self.assertEqual(set(self.root.iterdir()), {self.data, self.index, marker})
 
+    def test_nonfinite_metadata_rejected_by_read_native(self):
+        self.index.write_text("m meta/model ef2_600m\ni res_type 0 3\n", encoding="utf-8")
+        self.assertEqual(oracle.read_native(self.root)["meta/model"], "ef2_600m")
+        for bad in ("nan", "NaN", "inf", "-inf", "+inf", "Infinity", "1e999", "-1e999"):
+            with self.subTest(bad=bad):
+                self.index.write_text(f"m o/step0/t_hat {bad}\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "o/step0/t_hat"):
+                    oracle.read_native(self.root)
+
+    def test_partial_trailing_bytes_rejected(self):
+        raw = self.data.read_bytes()
+        self.data.write_bytes(raw[:-1])
+        self.index.write_text("i res_type 0 2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            oracle.read_native(self.root)
+        self.data.write_bytes(raw + b"\x00")
+        self.index.write_text("i res_type 0 3\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "multiple of 4"):
+            oracle.read_native(self.root)
+
+    def test_little_endian_round_trip_from_big_endian_input(self):
+        big = np.array([1.25, -2.5, 0.0, 3.5], dtype=">f4")
+        oracle.write_native(self.root, {"vals": big}, {"o/loops": 2})
+        expected = big.astype("<f4")
+        self.assertEqual(self.data.read_bytes(), expected.tobytes())
+        got = oracle.read_native(self.root)
+        self.assertEqual(got["vals"].dtype, np.dtype("<f4"))
+        np.testing.assert_array_equal(got["vals"], expected)
+        self.assertEqual(got["o/loops"], "2")
+
+        ints = np.array([-7, 0, 42], dtype="<i4")
+        self.data.write_bytes(ints.tobytes())
+        self.index.write_text("i res_type 0 3\n", encoding="utf-8")
+        got_int = oracle.read_native(self.root)
+        self.assertEqual(got_int["res_type"].dtype, np.dtype("<i4"))
+        np.testing.assert_array_equal(got_int["res_type"], ints)
+
+    def test_write_native_rejects_nonfinite_without_overwriting_valid_dump(self):
+        oracle.write_native(self.root, {"o/coords": [1.0, 2.0]}, {"o/loops": 1})
+        before = self.index.read_bytes(), self.data.read_bytes()
+        for label, bad in (
+            ("nan", [1.0, float("nan")]),
+            ("inf", [float("inf")]),
+            ("ninf", [float("-inf")]),
+            ("overflow", np.array([1e39], dtype=np.float64)),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "o/coords"):
+                    oracle.write_native(self.root, {"o/coords": bad}, {"o/loops": 2})
+                self.assertEqual((self.index.read_bytes(), self.data.read_bytes()), before)
+                np.testing.assert_array_equal(oracle.read_native(self.root)["o/coords"], [1.0, 2.0])
+
+    def test_write_native_rejects_invalid_metadata_and_names_without_overwriting(self):
+        oracle.write_native(self.root, {"o/coords": [1.0, 2.0]}, {"o/loops": 1})
+        before = self.index.read_bytes(), self.data.read_bytes()
+        bad_calls = [
+            ("meta_nan", {"o/coords": [3.0]}, {"o/step0/t_hat": float("nan")}),
+            ("meta_inf", {"o/coords": [3.0]}, {"o/step0/t_hat": float("inf")}),
+            ("meta_ninf", {"o/coords": [3.0]}, {"o/step0/t_hat": float("-inf")}),
+            ("meta_str_nan", {"o/coords": [3.0]}, {"o/step0/t_hat": "nan"}),
+            ("meta_str_inf", {"o/coords": [3.0]}, {"o/step0/t_hat": "1e999"}),
+            ("meta_val_space", {"o/coords": [3.0]}, {"o/note": "a b"}),
+            ("meta_val_newline", {"o/coords": [3.0]}, {"o/note": "a\nb"}),
+            ("meta_val_empty", {"o/coords": [3.0]}, {"o/note": ""}),
+            ("meta_val_blank", {"o/coords": [3.0]}, {"o/note": "   "}),
+            ("meta_key_empty", {"o/coords": [3.0]}, {"": 1}),
+            ("meta_key_space", {"o/coords": [3.0]}, {"bad key": 1}),
+            ("meta_key_newline", {"o/coords": [3.0]}, {"bad\nkey": 1}),
+            ("meta_dup_tensor", {"o/coords": [3.0]}, {"o/coords": 1}),
+            ("tensor_name_empty", {"": [3.0]}, {}),
+            ("tensor_name_space", {"bad name": [3.0]}, {}),
+            ("tensor_name_newline", {"bad\nname": [3.0]}, {}),
+        ]
+        for label, tensors, metas in bad_calls:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    oracle.write_native(self.root, tensors, metas)
+                self.assertEqual((self.index.read_bytes(), self.data.read_bytes()), before)
+                got = oracle.read_native(self.root)
+                np.testing.assert_array_equal(got["o/coords"], [1.0, 2.0])
+                self.assertEqual(got["o/loops"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()
