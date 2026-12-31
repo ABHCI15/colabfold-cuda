@@ -6889,10 +6889,10 @@ template <class T>
 void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* out, int n, int heads,
                int D, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
   if constexpr (std::is_same_v<T, half>) {
-#if LF_TRI_NATIVE32 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_TRI_NATIVE32
     if (D == 32 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS &&
         (rows >= 2 || n > 192) && ccOf() == 70 &&
-#if LF_TRI_NATIVE32 == 2 && defined(LF_AF3_MAIN_TU)
+#if LF_TRI_NATIVE32 == 2
         VOLTA_R6_MODEL &&
 #endif
         trinative32::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {
@@ -6917,10 +6917,10 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #endif
              n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-#if LF_DIFF_NATIVE48 && defined(LF_AF3_MAIN_TU)
+#if defined(LF_AF3_MAIN_TU) && LF_DIFF_NATIVE48
     else if (D == 48 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS && r0 == 0 && !tr &&
              ccOf() == 70 &&
-#if LF_DIFF_NATIVE48 == 2 && defined(LF_AF3_MAIN_TU)
+#if LF_DIFF_NATIVE48 == 2
              VOLTA_R6_MODEL &&
 #endif
              diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}
