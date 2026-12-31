@@ -11,7 +11,7 @@
 //      stopRotGradient it only runs (the stop is not the forward's derivative: (2) is its check).
 //
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
-//   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59] [--dump=<dir>]
+//   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59] [--dump=<dir>] [--save-attention]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2sm-f64 grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
 #include <fstream>
 #include "cli.h"
@@ -61,11 +61,13 @@ static g::af2::ResidueTables tables(const int* aatype) {
 int main(int argc, char** argv) {
   int failed = 0;
   std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59", dump;
+  bool keepAttention = false;
   bool sens = false;            // --sens: the port against itself, its inputs moved by float32's last place
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strcmp(argv[i], "--sens")) sens = true;
+    else if (!strcmp(argv[i], "--save-attention")) keepAttention = true;
     else if (!strncmp(argv[i], "--dump=", 7)) dump = argv[i] + 7;
     else g::cli::unknown(argv[i]);
   }
@@ -100,6 +102,7 @@ int main(int argc, char** argv) {
   auto T = tables(Idev("aatype"));
   g::ARENA.reset();
   g::af2::SmRun r;
+  r.keepAttention = keepAttention;
   g::af2::smForward(m, r, single, pair, mask, T, L);
   StructureOut o = structureModule(sD, zD, L, 10.f);
   CK(cudaStreamSynchronize(STREAM));
@@ -135,6 +138,7 @@ int main(int argc, char** argv) {
     const int N = m.iterations;
     g::ARENA.reset();
     g::af2::SmRun q;
+    q.keepAttention = keepAttention;
     g::af2::smForward(m, q, single, pair, mask, T, L);
     auto dev = [&](const std::vector<double>& h) { return devReal(h); };
     std::vector<double> cTraj = gauss((size_t)N * L * 12, 51, 1), cAct = gauss((size_t)L * m.C, 52, 1),
@@ -212,6 +216,7 @@ int main(int argc, char** argv) {
     auto fwd = [&] {
       g::ARENA.reset();
       g::af2::SmRun r;
+      r.keepAttention = keepAttention;
       g::af2::smForward(m, r, single, pair, mask, T, L);
       auto cp = [&](g::real* d, const g::real* s, size_t n) { GK(cudaMemcpyAsync(d, s, n * sizeof(g::real), cudaMemcpyDeviceToDevice, g::STREAM)); };
       cp(oTraj, r.traj, (size_t)m.iterations * L * 12); cp(oAct, r.acts[m.iterations], (size_t)L * m.C);
@@ -221,6 +226,7 @@ int main(int argc, char** argv) {
     ps.zeroGrad();
     g::ARENA.reset();
     g::af2::SmRun r;
+    r.keepAttention = keepAttention;
     g::af2::smForward(m, r, single, pair, mask, T, L);
     g::af2::smBackward(m, r, mask, T, ctTraj, ctAct, ctUn, ctAng, ct14, ct37, ctFr, ds, dz);
     g::GradCheck gc;
