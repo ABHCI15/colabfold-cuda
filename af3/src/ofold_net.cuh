@@ -108,12 +108,25 @@ inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int
   }
   fr(g); fr(v);
 }
+#ifndef LF_OFOLD_SWIGLU_L2_PAGE
+#define LF_OFOLD_SWIGLU_L2_PAGE 0
+#endif
+#if LF_OFOLD_SWIGLU_L2_PAGE < 0 || LF_OFOLD_SWIGLU_L2_PAGE > 1
+#error "LF_OFOLD_SWIGLU_L2_PAGE must be 0 or 1"
+#elif LF_OFOLD_SWIGLU_L2_PAGE == 1 && !LF_OFOLD_LIN80
+#warning "LF_OFOLD_SWIGLU_L2_PAGE requires LF_OFOLD_LIN80=1"
+#endif
 #if LF_OFOLD_LIN80
 inline void swigluDenseH(const L& p, const half* xH, float* out, size_t rows, int C, float beta) {
   const int Hd = p.dim("gate_projection/weight", 0);
   const Wp wG = p("gate_projection/weight"), wV = p("value_projection/weight"), wO = p("output_projection/weight");
   const half* wGV = lin80::getConcat2Half(wG.h, Hd, wV.h, Hd, C);
+#if LF_OFOLD_SWIGLU_L2_PAGE
+  // Keep gvH (4 B/Hd) + sQ (1 B/Hd) inside ~80 MiB (< 96 MiB L2 on Blackwell): 16 MiB / Hd => 8192 rows at Hd=2048.
+  const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)16 << 20) / (size_t)Hd));
+#else
   const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)128 << 20) / Hd));
+#endif
   if (wGV) {
     half* gvH = tmp<half>(std::min(rows, page) * (size_t)(2 * Hd));
     half* sH = tmp<half>(std::min(rows, page) * (size_t)Hd);
