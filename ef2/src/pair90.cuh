@@ -1317,7 +1317,7 @@ T90_DEVI void reduceAmaxWarp(uint32_t mx, float* dst) {
 #endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
 __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP p)
-#if LF_OWN(1)
+#if LF_OWN2(1, 6)
 {
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, EDGE = std::is_same_v<GP, GEdgeParams>;
   constexpr bool SEPARATE = std::is_same_v<GP, GResidualParams>;

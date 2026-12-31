@@ -1099,7 +1099,7 @@ toutW90F16R2K(const __grid_constant__ Params p)
 template <int C, bool HACC = false, bool LIVE = false>
 __global__ void __launch_bounds__(128, 2)
 toutW90F16R3K(const __grid_constant__ Params p)
-#if LF_OWN(5)
+#if LF_OWN2(5, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NSL = C / 64, BN = C / 2, W_RING = (C <= 320 ? 3 : 2);

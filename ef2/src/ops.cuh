@@ -349,7 +349,7 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
 template <int V, class TY>
 __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
                                                       const float* __restrict__ scale, const float* __restrict__ offset, float eps)
-#if LF_OWN(1)
+#if LF_OWN2(1, 6)
 {
   __shared__ float red[8];
   float v[V][4], mean, inv;

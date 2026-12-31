@@ -3545,7 +3545,7 @@ static_assert(Lay2x2<true>::BYTES <= 232448, "tok90_2x2K PIPE shared memory");
 
 template <bool E8 = false, int LAST_W = 64, bool PEAKS = true, bool DOKK = true, bool PIPE = false, bool EREL = false, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __grid_constant__ Params p)
-#if LF_OWN(2)
+#if LF_OWN2(2, 7)
 {
 #if LF_FL90
   using L = Lay2x2<PIPE>;
@@ -4973,7 +4973,7 @@ static_assert(Lay7Wg::BYTES <= 232448, "tok90_7wg600K shared memory");
 #endif
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid_constant__ SixWgParams p)
-#if LF_OWN(3)
+#if LF_OWN2(3, 8)
 {
 #if LF_FL90
   using L = Lay7Wg;

@@ -1179,7 +1179,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x2K(const __grid_con
 #endif
 template <int LAST, int EXP_FMA = 0>
 __global__ void __launch_bounds__(640, 1) streamRows16_D16_4x4K(const __grid_constant__ Params p)
-#if LF_OWN(4)
+#if LF_OWN2(4, 8)
 {
 #if LF_FL90
   constexpr int D = 16, NST = 3;

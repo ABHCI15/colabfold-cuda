@@ -9,6 +9,7 @@
 //                                                                              lm/esmc*.bin.zst, read as published)
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] ...   (a float32 export in model.idx/model.bin, for the oracles)
 #define LF_ZERO_PART 6         // (kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
+#define LF_MORE_PARTS          // (kshard.h: the largest families in kshard7_tu.cu and kshard8_tu.cu)
 #include "../../af3/src/kshard.h"
 #define LF_EF2_MAIN_TU 1     // (this unit links ef2's own *_tu.cu; the other ports that include ef2/src do not)
 #include <future>

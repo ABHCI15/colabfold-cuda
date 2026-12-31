@@ -11,8 +11,15 @@
 #else
 #define LF_OWN(n) (LF_KSHARD == (n))
 #endif
+// LF_OWN2(n, m): part n, but part m where the driver has more files (LF_MORE_PARTS: ef2.cu, with parts 7 and 8), for the largest families.
+#ifdef LF_MORE_PARTS
+#define LF_OWN2(n, m) (LF_KSHARD == (m))
+#else
+#define LF_OWN2(n, m) LF_OWN(n)
+#endif
 #else
 #define LF_OWN(n) 1
+#define LF_OWN2(n, m) 1
 #endif
 // WHICH CARDS' CODE A KERNEL STANDS IN. Every card's program is built from the same kernels, so one for a Hopper card also
 // compiled the kernels that an Ampere card alone is given: a third of the shared parts. A kernel that the host never picks on the

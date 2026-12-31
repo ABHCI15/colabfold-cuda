@@ -187,7 +187,7 @@ __device__ __forceinline__ bool isWideEdge(const EdgeParams& p) { return !p.a; }
 
 template <bool GATE = true, int NST = 2, class P = Params, bool P16 = false, int RR = R, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool PK = true, bool HACC = false, bool AF2_BIAS = false, bool E8 = false, bool RF3_TRIM = false>
 __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P p)
-#if LF_OWN(4)
+#if LF_OWN2(4, 7)
 {
 #if LF_GIN90
   constexpr bool EDGE = std::is_same_v<P, EdgeParams>;
