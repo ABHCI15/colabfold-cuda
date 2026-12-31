@@ -5601,18 +5601,19 @@ inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
 // Keep the first pass on its usual kernel. A retry must skip the regular
 // A16 fallback too, even when another shape set the overflow flag.
 inline bool fg2rl2Retry(int n) {
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80) && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
   if (fl90::PV_HACC_OFF) {
     const int cc = ccOf();
     return (LF_FG2R_L2_SM89 && cc == 89 && n >= 512) || (LF_FG2R_L2_SM12 && cc == 120) ||
-           (LF_FG2R_L2_SM80 && cc == 80 && n >= LF_FG2R_L2_SM80_MIN_N);
+           (LF_FG2R_L2_SM80 && cc == 80 && n >= LF_FG2R_L2_SM80_MIN_N) ||
+           (LF_FG2R_L2_SM86 && cc == 86 && n >= LF_FG2R_L2_SM86_MIN_N);
   }
 #else
   (void)n;
 #endif
   return false;
 }
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80) && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
 inline LF_TLS int FG2RL2_STATE = -1;
 inline bool fg2rl2Ready(int cc) {
   if (FG2RL2_STATE < 0) {
@@ -5639,8 +5640,9 @@ inline bool fg2rl2RR4Ready() {
 #endif
 inline void fg2rl2Warm() {
   const int cc = ccOf();
-  if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM80 && cc == 80))) return;
-  if (!capturingNow() && flash2RA16() && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc)) {
+  const bool sm86Ok = (LF_FG2R_L2_SM86 && cc == 86);
+  if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM80 && cc == 80) || sm86Ok)) return;
+  if (!capturingNow() && (flash2RA16() || (sm86Ok && LF_FA2_A16)) && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc)) {
     (void)fl90::pvOvfDev();
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
     if (cc == 120) (void)fg2rl2RR4Ready();
@@ -5655,14 +5657,16 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
   else {
     const int cc = ccOf();
     const bool sm80Ok = (LF_FG2R_L2_SM80 && cc == 80);
-    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89) || sm80Ok) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
+    const bool sm86Ok = (LF_FG2R_L2_SM86 && cc == 86);
+    if (!((LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM89 && cc == 89) || sm80Ok || sm86Ok) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || stride < n || !bias || !qkvg || !out) return false;
     // Locked RTX 4090 (--no-fp8): L=400 -0.26%, L=600 +1.94%, L=800 +4.41%, L=1000 +4.65%, L=1400 +5.72%
     if (cc == 89 && n < 512) return false;
     if (sm80Ok && n < LF_FG2R_L2_SM80_MIN_N) return false;
+    if (sm86Ok && n < LF_FG2R_L2_SM86_MIN_N) return false;
     const size_t blks = (size_t)((n + fg2rl2::BQ - 1) / fg2rl2::BQ) * ((rows + fg2rl2::RR - 1) / fg2rl2::RR) * (size_t)heads;
-    // Ada and sm_80 already gate on n. A short final chunk can fall below 256 CTAs
+    // Ada, sm_80 and sm_86 already gate on n. A short final chunk can fall below 256 CTAs
     // and switch kernels solely because the row budget changed.
-    if (cc != 89 && !sm80Ok && blks < 256) return false;
+    if (cc != 89 && !sm80Ok && !sm86Ok && blks < 256) return false;
     if ((stride & 7) != 0 || ((rs | ps | ors | ops) & 7) != 0) return false;
     if (((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
@@ -5816,6 +5820,14 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     }
     // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
+#if LF_FG2R_L2_SM86 && defined(LF_AF3_MAIN_TU)
+      if (LF_FA2_A16 && ccOf() == 86 && !fg2rl2Retry(n)) {
+        const size_t W = (size_t)heads * D;
+        if (flashGrid2RL2Sm12Try<half, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                              (size_t)n * 4 * W, 4 * W, (size_t)n * W, W, n >= 3500 ? 4 : FA2_SW_SMALL))
+          return;
+      }
+#endif
 #if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
       if (LF_FA2_A16) {
         const size_t W = (size_t)heads * D;
@@ -5825,7 +5837,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
       }
 #endif
       if (flash2RA16() && !fg2rl2Retry(n)) {
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80) && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
         {
           const size_t W = (size_t)heads * D;
           if (flashGrid2RL2Sm12Try<half, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
@@ -6216,7 +6228,7 @@ void flashGrid2RNoGate(const half* qkvg, const half* bias, int stride, half* out
   static_assert(D == 32, "go12's attention is the 32-wide heads'");
   if constexpr (!LF_ACC16) {
     if (flash2RA16() && !fg2rl2Retry(n)) {
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80) && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
       {
         const size_t W = (size_t)heads * D;
         if (flashGrid2RL2Sm12Try<half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
@@ -6826,13 +6838,19 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     // 2,048 33.9 / 31.9, 4,096 (256 rows) 15.8 / 14.8; relRMS from a float64 reference 6.0e-4 / 1.8e-3 at 256 to 3.7e-3 at 4,096
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
+#if LF_FG2R_L2_SM86 && defined(LF_AF3_MAIN_TU)
+      if (LF_FA2_A16 && ccOf() == 86 && !fg2rl2Retry(n) &&
+          flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                          rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
+        return true;
+#endif
 #if LF_FG2R_SM86 && defined(LF_AF3_MAIN_TU)
       if (LF_FA2_A16 && flashGrid2RSm86Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                                rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
         return true;
 #endif
       if (flash2RA16() && !fg2rl2Retry(n)) {
-#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80) && defined(LF_AF3_MAIN_TU)
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
         if (flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                             rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
           return true;
