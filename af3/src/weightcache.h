@@ -523,7 +523,10 @@ inline std::string findBlob(const std::string& dir) {
   if (found.size() > 1) {
     std::ifstream src(dir + "/.source");
     std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
-    std::string named = url.substr(url.rfind('/') + 1);
+    while (!url.empty() && (url.back() == '\n' || url.back() == '\r' || url.back() == ' ' || url.back() == '\t'))
+      url.pop_back();
+    const size_t slash = url.rfind('/');
+    std::string named = slash == std::string::npos ? url : url.substr(slash + 1);
     for (const std::string& n : found) if (n == named) { found = {n}; break; }
   }
   if (found.size() != 1) {
