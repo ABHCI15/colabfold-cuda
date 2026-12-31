@@ -1019,6 +1019,9 @@ inline std::vector<double> samplerLevels(int steps, const DiffusionOptions& opt,
     if (tail == 2) levels[points - 1] = 0;
     steps = (int)levels.size() - 1;
   }
+#if LF_ALGO_PHI_TAPER
+  if (opt.gammaMinOverride >= 0.0) gammaMin = opt.gammaMinOverride;
+#endif
   if (!opt.churn) gamma0 = 0;
   // helixfold3 samples without churn above 1400 real tokens (colabfold-jax SAMPLER_GAMMA_TOKEN_CUTOFF)
   if (M.has("trunk.dialect.samplerGammaTokenCutoff")) {
@@ -1029,7 +1032,17 @@ inline std::vector<double> samplerLevels(int steps, const DiffusionOptions& opt,
   tHats.resize(steps);
   for (int s = 0; s < steps; ++s) {
     double previous = levels[s], level = levels[s + 1];
+#if LF_ALGO_PHI_TAPER
+    double gEff = 0.0;
+    if (level > gammaMin) {
+      gEff = gamma0;
+      if (opt.gammaTaperHi > gammaMin && level < opt.gammaTaperHi)
+        gEff = gamma0 * (level - gammaMin) / (opt.gammaTaperHi - gammaMin);
+    }
+    tHats[s] = (float)(previous * (1 + gEff));
+#else
     tHats[s] = (float)(previous * (1 + (level > gammaMin ? gamma0 : 0)));
+#endif
   }
   return levels;
 }
@@ -1500,11 +1513,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   const auto pairwise = lf::force::readPairwise(atoms);
 #endif
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
+#if LF_ALGO_PHI_TAPER
+  int phiWCnt = 0, phiChurnOff = 0, phiTermW0 = 0;
+  double phiWSum = 0.0, phiWMin = 1e30, phiWMax = -1e30;
+#endif
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)
         ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
+#if LF_ALGO_PHI_TAPER
+    if (injected == 0.0) ++phiChurnOff;
+#endif
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
@@ -1528,8 +1548,61 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
+#if LF_ALGO_PHI_TAPER
+      if (opt.termW0Sigma > 0.0 && level <= opt.termW0Sigma) {
+        w = 0.0;
+        ++phiTermW0;
+      } else if (h > 0 && hPrev > 0 && std::isfinite(h) && std::isfinite(hPrev)) {
+        if (opt.msWeightMode == 0) {
+          if (h < 2 * hPrev) w = h / (2 * hPrev);
+        } else if (opt.msWeightMode == 1) {
+          const double z = stepScale * h;
+          const double em = -std::expm1(-z);
+          const double f = (z > 1e-6 && em > 0) ? (1.0 / em - 1.0 / z) : (0.5 + z / 12.0);
+          const double wc = (h / hPrev) * f;
+          if (std::isfinite(wc) && wc > 0 && wc < 1.0) w = wc;
+        } else if (opt.msWeightMode == 2) {
+          const double p = opt.phiP;
+          const double z = stepScale * h;
+          const double y = p * h;
+          const double emz = -std::expm1(-z);
+          double wc = 0.0;
+          if (y <= 1e-6) {
+            const double fLog = (z > 1e-6 && emz > 0.0) ? (1.0 / emz - 1.0 / z) : (0.5 + z / 12.0);
+            const double ph = p * hPrev;
+            const double invDenomP = (ph > 1e-6) ? (p / std::expm1(ph)) : (1.0 / (hPrev * (1.0 + 0.5 * ph)));
+            wc = h * fLog * invDenomP;
+          } else {
+            double num = 0.0;
+            if (z <= 1e-6 || !(emz > 0.0)) {
+              num = 1.0 - (-std::expm1(-y)) / y;
+            } else {
+              const double d = z - y;
+              if (std::fabs(d) <= 1e-5) {
+                num = 1.0 - (z * std::exp(-z) / emz) * (1.0 + d * (0.5 + d / 6.0));
+              } else if (d > 0.0) {
+                num = 1.0 - (z / d) * (std::exp(-y) * (-std::expm1(-d)) / emz);
+              } else {
+                num = 1.0 - (z / (-d)) * (std::exp(-z) * (-std::expm1(d)) / emz);
+              }
+            }
+            const double denom = std::expm1(p * hPrev);
+            wc = (denom > 0.0 && std::isfinite(num) && std::isfinite(denom)) ? (num / denom) : 0.0;
+          }
+          if (std::isfinite(wc) && wc > 0.0 && wc < 1.0) w = wc;
+        } else {
+          w = 0.0;
+        }
+        if (w > 0) {
+          ++phiWCnt; phiWSum += w;
+          if (w < phiWMin) phiWMin = w;
+          if (w > phiWMax) phiWMax = w;
+        }
+      }
+#else
       // (so is any whose w would reach 1: churn makes it 5 at 200 steps, which diverges, and a last step to 0 infinite)
       if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
+#endif
     }
     if (opt.multistep)
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
@@ -1539,6 +1612,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
+#if LF_ALGO_PHI_TAPER
+  if (proc().mem && (opt.msWeightMode != 0 || opt.gammaMinOverride >= 0.0 || opt.gammaTaperHi > 0.0 || opt.termW0Sigma > 0.0))
+    fprintf(stderr, "[algo-phi] mode=%d p=%.2f term_w0=%.3f term_w0_hits=%d steps=%d gamma_min=%.3f taper_hi=%.3f churn_off=%d w_cnt=%d w_mean=%.4f w_min=%.4f w_max=%.4f\n",
+            opt.msWeightMode, opt.phiP, opt.termW0Sigma, phiTermW0, steps, gammaMin, opt.gammaTaperHi, phiChurnOff, phiWCnt,
+            phiWCnt > 0 ? phiWSum / phiWCnt : 0.0,
+            phiWCnt > 0 ? phiWMin : 0.0,
+            phiWCnt > 0 ? phiWMax : 0.0);
+#endif
   return download(dX, all3);
 }
 

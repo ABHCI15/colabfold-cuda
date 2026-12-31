@@ -1205,7 +1205,11 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
   }, 0.8, 1.0, 1.003, 1.5, {}, opt);
 #else
   const std::string S = "trunk.dialect.sampler.";
-  const bool fallback = !allowGraph || steps < 2 || opt.multistep || (bool)FRAME_HOOK || !opt.motifSlots.empty() ||
+  const bool fallback = !allowGraph || steps < 2 || opt.multistep
+#if LF_ALGO_PHI_TAPER
+                        || opt.gammaMinOverride >= 0.0 || opt.gammaTaperHi > 0.0
+#endif
+                        || (bool)FRAME_HOOK || !opt.motifSlots.empty() ||
                         guidanceActive() ||
                         M.has(S + "gamma0") || M.has(S + "scheduleTail") || M.flag("trunk.dialect.realignSampler") ||
                         M.flag("trunk.dialect.chaiSampler") || M.has("trunk.dialect.samplerGammaTokenCutoff");
