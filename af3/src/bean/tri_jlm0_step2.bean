@@ -1,0 +1,21 @@
+// tri_jlm0_step2.bean - Stage 2 of Strided JL-M0 (s=8, r=8) for Triangle Multiplication.
+// Computes v[c, r, i] = sum_j A[c, i*s, j] * U[c, r, j], then per-channel energy sum v^2.
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/jlm0_bean tri_jlm0_step2.bean
+
+bean tri_jlm0_step2(
+    A:      f32[C, MS, N],
+    U:      f32[C, R, N]
+) -> (
+    V2:     f32[C, R, MS]
+) {
+  par c in 0..C {
+    par r in 0..R {
+      par i in 0..MS {
+        let v = tile_fold j in 0..N using Sum {
+          A[c, i, j] * U[c, r, j]
+        }
+        V2[c, r, i] := v * v
+      }
+    }
+  }
+}
