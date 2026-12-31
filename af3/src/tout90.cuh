@@ -1003,13 +1003,13 @@ __device__ __forceinline__ void updateProdPeak(uint32_t& peak, const uint32_t (&
     asm("max.NaN.xorsign.abs.bf16x2 %0, %0, %1;\n" : "+r"(peak) : "r"(fa[ks][3]));
   }
 }
-__device__ __forceinline__ void commitProdPeak(float* scalePtr, uint32_t peak, int lane) {
+__device__ __forceinline__ void commitProdPeak(float* scalePtr, uint32_t peak, int lane, int scBase = 260) {
   uint32_t mag = max(peak & 0x7fffu, (peak >> 16) & 0x7fffu);
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) mag = max(mag, __shfl_xor_sync(~0u, mag, off));
   if (lane == 0) {
     const int exp = (mag >= 0x7f80u) ? 255 : (int)((mag + 127u) >> 7);
-    int scExp = 260 - exp;
+    int scExp = scBase - exp;
     if (scExp < 80) scExp = 80;
     if (scExp > 144) scExp = 144;
     atomicMin(reinterpret_cast<int*>(scalePtr), scExp << 23);
@@ -3874,6 +3874,7 @@ struct ParamsTT8 {
   float* scalePtr = nullptr;
 #if LF_AF2_TOUT_TIN8_E8
   const float4* inBias = nullptr;
+  int scBase = 260;
 #endif
 };
 
@@ -3967,7 +3968,8 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
   return made[key] = Win8{ buf, reinterpret_cast<const float4*>(scalesF) };
 }
 #if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
-__global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __restrict__ inBias,
+__global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __restrict__ g_in,
+                                   const float* __restrict__ b_in, const float* __restrict__ inBias,
                                    uint8_t* __restrict__ out, float* __restrict__ scalesF, float* __restrict__ biasF)
 #if LF_OWN(3)
 {
@@ -3976,14 +3978,20 @@ __global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __
   const bool isGate = r128 >= 64;
   const int r64 = r128 & 63, col = piece * 64 + r64;
   const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
-  const float v = __half2float(wpg[(size_t)ch * 512 + (isGate ? 256 : 0) + col]);
+  const float wRaw = __half2float(wpg[(size_t)ch * 512 + (isGate ? 256 : 0) + col]);
+  const float v = wRaw * (g_in ? g_in[ch] : 1.f);
+  float bTerm = wRaw * (b_in ? b_in[ch] : 0.f);
   float mx = fabsf(v);
 #pragma unroll
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-  __shared__ float pm[4];
-  if ((k & 31) == 0) pm[k >> 5] = mx;
+  for (int o = 16; o; o >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+    bTerm += __shfl_xor_sync(~0u, bTerm, o);
+  }
+  __shared__ float pm[4], pb[4];
+  if ((k & 31) == 0) { pm[k >> 5] = mx; pb[k >> 5] = bTerm; }
   __syncthreads();
   const float colMax = fmaxf(fmaxf(pm[0], pm[1]), fmaxf(pm[2], pm[3]));
+  const float bFold = pb[0] + pb[1] + pb[2] + pb[3];
   const float sc = colMax > 0.f ? (448.f / colMax) : 1.f;
   const __nv_fp8_e4m3 e(v * sc);
   out[(size_t)row * 128 + k] = *reinterpret_cast<const uint8_t*>(&e);
@@ -3993,7 +4001,7 @@ __global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __
     const int idx = (piece * 8 + nbSlot) * 4 + qVal;
     const int slot = idx * 4 + (isOdd ? 2 : 0) + (isGate ? 1 : 0);
     scalesF[slot] = isGate ? (0.5f / sc) : (1.f / sc);
-    const float b = inBias ? inBias[(isGate ? 256 : 0) + col] : 0.f;
+    const float b = (inBias ? inBias[(isGate ? 256 : 0) + col] : 0.f) + bFold;
     biasF[slot] = isGate ? (0.5f * b) : b;
   }
 }
@@ -4001,14 +4009,15 @@ __global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __
 ;
 #endif
 struct Win8Biased { uint8_t* w = nullptr; const float4* scales = nullptr; const float4* bias = nullptr; };
-inline Win8Biased packedWin8Biased(const half* wpg, const float* inBias) {
-  static LF_TLS std::map<std::pair<const half*, const float*>, Win8Biased> made;
+inline Win8Biased packedWin8Biased(const half* wpg, const float* g_in, const float* b_in, const float* inBias) {
+  using Key = std::tuple<const half*, const float*, const float*, const float*>;
+  static LF_TLS std::map<Key, Win8Biased> made;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] { for (auto& e : made) { if (e.second.w) CK(cudaFreeAsync(e.second.w, STREAM)); } made.clear(); });
     hooked = true;
   }
-  const auto key = std::make_pair(wpg, inBias);
+  const Key key{ wpg, g_in, b_in, inBias };
   auto it = made.find(key);
   if (it != made.end()) return it->second;
   uint8_t* buf = nullptr;
@@ -4018,13 +4027,13 @@ inline Win8Biased packedWin8Biased(const half* wpg, const float* inBias) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   if (cap == cudaStreamCaptureStatusNone) {
-    packWin8ColBiasedK<<<512, C, 0, STREAM>>>(wpg, inBias, buf, scalesF, biasF);
+    packWin8ColBiasedK<<<512, C, 0, STREAM>>>(wpg, g_in, b_in, inBias, buf, scalesF, biasF);
     pdlMarkPack();
   } else {
     CaptureRelaxed scope;
     static LF_TLS cudaStream_t side = nullptr;
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
-    packWin8ColBiasedK<<<512, C, 0, side>>>(wpg, inBias, buf, scalesF, biasF);
+    packWin8ColBiasedK<<<512, C, 0, side>>>(wpg, g_in, b_in, inBias, buf, scalesF, biasF);
     CK(cudaStreamSynchronize(side));
   }
   return made[key] = Win8Biased{ buf, reinterpret_cast<const float4*>(scalesF), reinterpret_cast<const float4*>(biasF) };
@@ -4150,8 +4159,13 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
 
   if (tid < tout90::C) {
     sOb[tid]  = p.ob[tid];
+#if LF_AF2_TOUT_TIN8_E8
+    sGin[tid] = p.g_in ? p.g_in[tid] : 1.f;
+    sBin[tid] = p.b_in ? p.b_in[tid] : 0.f;
+#else
     sGin[tid] = p.g_in[tid];
     sBin[tid] = p.b_in[tid];
+#endif
   } else if (tid < tout90::C + 64) {
     const int c = 2 * (tid - tout90::C);
     sGb[c / 2] = packB(0.5f * p.gb[c], 0.5f * p.gb[c + 1]);
@@ -4743,7 +4757,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
     }
   }
   if constexpr (!PROD_E8 && GO_E8) {
+#if LF_AF2_TOUT_TIN8_E8
+    if (doProdCal && nIter > 0) commitProdPeak(p.scalePtr, prodPeak, lane, p.scBase);
+#else
     if (doProdCal && nIter > 0) commitProdPeak(p.scalePtr, prodPeak, lane);
+#endif
   }
   if (issuer) asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory");
 #endif
@@ -4810,7 +4828,7 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   const bool useEdge = !FUSE_TIN8.win8 && (L % 64) >= 1 && (L % 64) <= 16;   // (toutgTin90K8H has no edge kernel: the last column a whole tile)
 #if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
   const Folded fo = foldLn(Wout, gc, bc, ob), fg = foldLn(Wg, gi, bi, gb);
-  const Win8Biased wb = FUSE_TIN8.wpg ? packedWin8Biased(FUSE_TIN8.wpg, FUSE_TIN8.inBias) : Win8Biased{};
+  const Win8Biased wb = FUSE_TIN8.wpg ? packedWin8Biased(FUSE_TIN8.wpg, FUSE_TIN8.g_in, FUSE_TIN8.b_in, FUSE_TIN8.inBias) : Win8Biased{};
   const Win8 w8 = FUSE_TIN8.wpg ? Win8{ wb.w, wb.scales } : packedWin8(FUSE_TIN8.Wp, FUSE_TIN8.Wgate);
 #else
   const Folded fo = foldLn(Wout, gc, bc, nullptr), fg = foldLn(Wg, gi, bi, nullptr);
@@ -4866,6 +4884,11 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
   p.ob = fo.bias; p.gb = fg.bias; p.g_in = FUSE_TIN8.g_in; p.b_in = FUSE_TIN8.b_in; p.mask = FUSE_TIN8.mask;
   p.scales = w8.scales;
 #if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+  if (FUSE_TIN8.wpg) {
+    p.g_in = nullptr;
+    p.b_in = nullptr;
+    p.scBase = 261;
+  }
   p.inBias = wb.bias;
 #endif
   p.a = FUSE_TIN8.a8; p.b = FUSE_TIN8.b8;
