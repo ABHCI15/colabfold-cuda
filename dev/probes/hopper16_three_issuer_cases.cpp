@@ -13,6 +13,7 @@ namespace {
 #define LF_FL16_PAIR8_LUT 0
 #define LF_FLASH90_GATED_LUT 1
 #define LF_Q16_BYTES 1
+#define LF_AF2_ONLY_ON 0
 #include "smem_layout.inc"
 static_assert(BQ == 64 && BK == 64 && BIAS_B == 2 * BQ * BK, "update the modeled tile geometry");
 
