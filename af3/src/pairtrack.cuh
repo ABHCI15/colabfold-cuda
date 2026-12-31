@@ -4751,6 +4751,9 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_CHAIN_F8_HI_SM12
 #define LF_GRID_CHAIN_F8_HI_SM12 1
 #endif
+#ifndef LF_GRID_LEAN_ALIGNED
+#define LF_GRID_LEAN_ALIGNED 0
+#endif
 #ifndef LF_GRID_REUSE_TG8_SM89
 #define LF_GRID_REUSE_TG8_SM89 0
 #endif
@@ -5288,7 +5291,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
         float* raw = scratch<float>("grid.raw16", per * 16);
-        CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));     // the padding columns
+        // The chunks cover every (head, i, j) once. Only the columns beyond n need clearing.
+        const bool aligned = LF_GRID_LEAN_ALIGNED && mg::WORLD == 1 && stride == n;
+        if (!aligned) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));
         for (size_t r0 = 0; r0 < pairs; r0 += per) {
           size_t r = std::min(per, pairs - r0);
           lnHeads128<16>(pairRow(pair, r0, C), pre + ".actNormScale", pre + ".actNormOffset", wb, raw, r);
