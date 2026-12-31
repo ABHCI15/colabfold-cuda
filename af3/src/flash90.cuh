@@ -656,7 +656,28 @@ static inline bool shortTail(int sms) {
 #endif
 #endif
 
-#if !defined(LF_FLASH90_LINKED)
+#if defined(LF_EF2_MAIN_TU) && LF_EF2_ONLY && !defined(LF_FLASH90_TU) && !defined(LF_FLASH90_LINKED)
+// No grid attention in ESMFold2's trunk or MSA. The denoiser passes at most five rows
+// (sampler.cuh, sampleBatch), below use()'s 64. Keep the separate D=48 tok90 kernels.
+// ESM-C's D=64, even for many chains, uses flashGrid2RRun on Hopper: esmcFlash2R()
+// asks for 41,984 bytes, less than the fallback's 55,808. Keep the entry points loud.
+[[noreturn]] inline void unexpectedEf2Grid(int d, int n, size_t rows) {
+  fprintf(stderr, "cf-ef2: unexpected flash90 grid (D=%d, n=%d, rows=%zu). Rebuild with --define=LF_EF2_ONLY=0\n", d, n, rows);
+  lfExit(1);
+}
+template <class OT, int D = 32>
+inline void run(const half*, const half*, int, OT*, int n, int, size_t rows, float, const float*, size_t, size_t) {
+  unexpectedEf2Grid(D, n, rows);
+}
+template <class OT>
+inline void runStrided(const half*, const half*, int, OT*, int n, int, size_t rows, float, size_t, size_t, size_t, size_t) {
+  unexpectedEf2Grid(32, n, rows);
+}
+template <int D>
+inline void runGated8(const half*, const half*, int, uint8_t*, int n, int, size_t rows, float, size_t, size_t, float) {
+  unexpectedEf2Grid(D, n, rows);
+}
+#elif !defined(LF_FLASH90_LINKED)
 // Above the resident bias limit (833..1400 tokens on 114 SMs, H100A 82bbbee / d378f349), share one streamed
 // bias tile over four rows with 16- or 32-key tail trimming and optional 6-stage panel prefix.
 template <bool GATED, int LAST, int PREFIX = 0>

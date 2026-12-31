@@ -12,6 +12,10 @@
 #define LF_MORE_PARTS          // (kshard.h: the largest families in kshard7_tu.cu and kshard8_tu.cu)
 #include "../../af3/src/kshard.h"
 #define LF_EF2_MAIN_TU 1     // (this unit links ef2's own *_tu.cu; the other ports that include ef2/src do not)
+// In the driver and every kshard that includes it. --define=LF_EF2_ONLY=0 keeps all AF3 forms.
+#ifndef LF_EF2_ONLY
+#define LF_EF2_ONLY 1
+#endif
 #include <future>
 #include <memory>
 #include <thread>
