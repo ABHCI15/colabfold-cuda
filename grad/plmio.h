@@ -24,11 +24,12 @@ inline void require(bool ok, const string& what) {
 
 inline Config config(const string& model) {
   struct Size { const char* name; int C, H, F, layers; };
-  for (Size s : {Size{"esmc-300m", 960, 15, 2560, 30}, {"esmc-600m", 1152, 18, 3072, 36},
-                 {"esmc-6b", 2560, 40, 6912, 80}, {"esm2-8m", 320, 20, 1280, 6},
-                 {"esm2-35m", 480, 20, 1920, 12}, {"esm2-150m", 640, 20, 2560, 30},
-                 {"esm2-650m", 1280, 20, 5120, 33}, {"esm2-3b", 2560, 40, 10240, 36},
-                 {"esm2-15b", 5120, 40, 20480, 48}}) {
+  static const Size sizes[] = {{"esmc-300m", 960, 15, 2560, 30}, {"esmc-600m", 1152, 18, 3072, 36},
+                               {"esmc-6b", 2560, 40, 6912, 80}, {"esm2-8m", 320, 20, 1280, 6},
+                               {"esm2-35m", 480, 20, 1920, 12}, {"esm2-150m", 640, 20, 2560, 30},
+                               {"esm2-650m", 1280, 20, 5120, 33}, {"esm2-3b", 2560, 40, 10240, 36},
+                               {"esm2-15b", 5120, 40, 20480, 48}};
+  for (const Size& s : sizes) {
     if (model != s.name) continue;
     Config c;
     c.C = s.C; c.H = s.H; c.D = s.C / s.H; c.F = s.F; c.layers = s.layers;

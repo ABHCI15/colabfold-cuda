@@ -68,7 +68,7 @@ build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
 build grad/test-af2-block -O2 grad/test_af2_block.cu
 build grad/test-af2-block-f64 -O2 -DGRAD_F64 grad/test_af2_block.cu
-build grad/test-af2sm -O1 grad/test_af2sm.cu
+build grad/test-af2sm -O1 grad/test_af2sm.cu af2/src/ipa90_tu.cu
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
