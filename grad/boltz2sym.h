@@ -1435,7 +1435,7 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
                                const std::vector<std::string>& standard, std::mt19937_64& gen,
                                std::vector<double>& xtOut, std::vector<double>& gmOut) {
   SymReport rep;
-  if (P.dense < 0) throw std::invalid_argument("b2::symmetryTruth: negative dense slot count");
+  if (P.n < 0 || P.dense < 0) throw std::invalid_argument("b2::symmetryTruth: negative token or dense slot count");
   if (keep.size() > (size_t)std::numeric_limits<int>::max())
     throw std::invalid_argument("b2::symmetryTruth: keep size overflows int");
   const int D = P.dense, m = (int)keep.size();
