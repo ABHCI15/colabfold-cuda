@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every kernel that a split driver reads has one owner (af3/src/kshard.h).
 
-The five large drivers compile in six files each, and all six read the same headers. A kernel whose body stands there
+The seven split drivers compile in six files each, and all six read the same headers. A kernel whose body stands there
 without `#if LF_OWN(n)` is compiled six times, or fails to link. Walks each driver's includes and names such kernels.
     python3 dev/check_kshard.py [tree]        exit 1 if there is one
 A new kernel in a shared header is written as
@@ -15,7 +15,7 @@ with any n from 1 to 5; 0 (the driver itself) if it reads a variable on the card
 import os, re, sys
 
 root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), ".."))
-DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p")]
+DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p", "plm", "msap")]
 
 
 def blank(t):   # comments blanked, every offset kept

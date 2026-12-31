@@ -7,6 +7,7 @@
 // xn [rows][C] f16 (C a multiple of 8; the K tail zero-filled), W1i: W1 [C][2I] re-laid by swigluInterleave - each
 // 64-column block of the gate followed by the same block of the value - and gated [rows][I] f16 (I a multiple of 64)
 #pragma once
+#include "../../af3/src/kshard.h"
 #include <array>
 #include <climits>
 #include <cstdint>
@@ -43,7 +44,9 @@ __device__ __forceinline__ int sgB(int r, int c) { return r * 2 * SG_BN + ((((c 
 constexpr int SG_C = 464, SG_I = 1856;
 template <bool Full, int STAGES = 0>
 __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ xn, const half* __restrict__ W1i,
-                                                        half* __restrict__ gated, int rows, int width, int inner) {
+                                                        half* __restrict__ gated, int rows, int width, int inner)
+#if LF_OWN(4)
+{
   constexpr int S = STAGES > 0 ? STAGES : SG_STAGES;
   static_assert(S >= 2, "STAGES must be >= 2");
   const int C = Full ? SG_C : width, I = Full ? SG_I : inner;
@@ -195,13 +198,21 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
       *reinterpret_cast<uint4*>(gated + (size_t)(row0 + r) * I + n0 + c) = *reinterpret_cast<const uint4*>(out + r * LDO + c);
   }
 }
+#else
+;
+#endif
 // W1 [C][2I] (the gate's I columns, then the value's) -> [C][2I] in 64-column blocks: gate block j, value block j, ...
-__global__ void swigluInterleaveK(const half* W1, half* out, int C, int I) {
+__global__ void swigluInterleaveK(const half* W1, half* out, int C, int I)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)C * 2 * I) return;
   const int k = (int)(t / (2 * I)), col = (int)(t % (2 * I)), blk = col / (2 * SG_BN), w = col % (2 * SG_BN);
   out[t] = W1[(size_t)k * 2 * I + (w < SG_BN ? 0 : I) + blk * SG_BN + (w % SG_BN)];
 }
+#else
+;
+#endif
 #if LF_MSAP_SWIGLU_OPT
 namespace swiglu_opt {
 
@@ -282,7 +293,9 @@ constexpr size_t TMA_SMEM = (size_t)TMA_TS * (128 * 64 + 64 * 256) * 2 + 8192 + 
 
 __global__ void __launch_bounds__(192, 1)
 swigluTmaK(const __grid_constant__ CUtensorMap mapA, const __grid_constant__ CUtensorMap mapB,
-           half* __restrict__ gated, int rows, int C, int I) {
+           half* __restrict__ gated, int rows, int C, int I)
+#if LF_OWN(5)
+{
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   constexpr int BM = 128, BN = 128, MN = 256, KT = 64, TS = TMA_TS, AB = 2, GM = 8;
   constexpr uint32_t A_BYTES = 128 * KT * 2, B_BOX = 64 * KT * 2, B_BYTES = 4 * B_BOX, STAGE_BYTES = A_BYTES + B_BYTES;
@@ -418,6 +431,9 @@ swigluTmaK(const __grid_constant__ CUtensorMap mapA, const __grid_constant__ CUt
   }
 #endif
 }
+#else
+;
+#endif
 
 // Graph-safe, thread-safe, per-device capability cache (zero stream-0 work or allocations).
 struct DevInfo {

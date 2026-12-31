@@ -1,4 +1,5 @@
 #pragma once
+#include "../af3/src/kshard.h"
 #include "esmc.cuh"
 #include <fstream>
 
@@ -13,7 +14,9 @@ static_assert(sizeof(Row) == 42 * 4);
 
 __global__ void encode(const Row* rows, float* x, int n, const float* seq, const float* avg,
                        const float* conf, const float* structure, const float* ss8, const float* sasa,
-                       const float* function, const float* residue) {
+                       const float* function, const float* residue)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * C) return;
   const Row& r = rows[i / C];
@@ -24,11 +27,16 @@ __global__ void encode(const Row* rows, float* x, int n, const float* seq, const
   for (int j : r.residue) if (j) sum += residue[j * C + d];
   x[i] = a + sum;
 }
+#else
+;
+#endif
 
 // Project five 3-vectors per head to a common frame. Distance queries and keys
 // include translation. The head-major layout keeps keys contiguous within a warp.
 template<int H>
-__global__ void project(const Row* rows, const float* in, float3* out, int n) {
+__global__ void project(const Row* rows, const float* in, float3* out, int n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (size_t)n * H * 5) return;
   int r = (int)(i / (5 * H)), v = (int)(i % (5 * H));
@@ -42,6 +50,9 @@ __global__ void project(const Row* rows, const float* in, float3* out, int n) {
   }
   out[(size_t)v * n + r] = y;
 }
+#else
+;
+#endif
 
 __device__ inline float reduce(float x) {
   for (int i=16; i; i>>=1) x += __shfl_down_sync(0xffffffff, x, i);
@@ -54,7 +65,9 @@ template<int H>
 __global__ void geometry(const Row* __restrict__ rows, const float3* __restrict__ vectors, float* __restrict__ out,
                          int n, int window, const float* __restrict__ rotationScale,
                          const float* __restrict__ distanceScale, const int* __restrict__ validIdx = nullptr,
-                         int nValid = 0) {
+                         int nValid = 0)
+#if LF_OWN(0)
+{
   const bool useValid = (validIdx != nullptr && window == n);
   size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int h = (int)(warp % H), qIdx = (int)(warp / H), lane = threadIdx.x & 31;
@@ -108,13 +121,21 @@ __global__ void geometry(const Row* __restrict__ rows, const float3* __restrict_
     }
   }
 }
+#else
+;
+#endif
 
-__global__ void addBias(float* x, const float* bias, int count, int width, bool gelu) {
+__global__ void addBias(float* x, const float* bias, int count, int width, bool gelu)
+#if LF_OWN(0)
+{
   int i=blockIdx.x*blockDim.x+threadIdx.x;
   if (i>=count) return;
   float a=x[i]+(bias ? bias[i%width] : 0.f);
   x[i]=gelu ? 0.5f*a*(1.f+erff(a*0.7071067811865475f)) : a;
 }
+#else
+;
+#endif
 
 inline void geometricBlock(float* x, const Row* rows, const Esmc& e, bool bf16,
                            const int* validIdx = nullptr, int nValid = 0) {

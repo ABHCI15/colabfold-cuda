@@ -1,3 +1,6 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // MSA Pairformer (Akiyama et al., Cell 2026; yoakiyama/MSA_Pairformer) in CUDA: an alignment in, residue contacts
 // (Cb and ConFind), the query's language-model logits and the embeddings out. 22 layers of
 //
@@ -18,6 +21,7 @@
 // The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "FAST" below; --fast is
 // accepted, as every port takes it) is the default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
 // (1B70). --f32 runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
+#include "../../af3/src/kshard.h"
 #include "../../ef2/src/shim.cuh"   // (trunk.cuh's streamed z_init reads it; unused here)
 #include "../../ef2/src/msa.cuh"
 #include <chrono>
@@ -41,17 +45,24 @@ inline const half* swigluWeight(const std::string& name, int C, int I) {
   return made[name] = w;
 }
 // m[s][l][:] = W[token][:]: the one-hot's projection is a row gather
-__global__ void msaEmbedK(const int* tok, const float* W, float* m, size_t rows, int C) {
+__global__ void msaEmbedK(const int* tok, const float* W, float* m, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   m[t] = W[(size_t)tok[t / C] * C + (int)(t % C)];
 }
+#else
+;
+#endif
 // The pair's initial value: RelativePositionEncoding's one-hot over [d_res (66) | d_token (66) | same entity (1) |
 // d_chain (6)] times its weight, plus the bond feature. Only d_token varies (d_res is r_max everywhere, d_chain 2 s_max
 // + 1 and same entity 1 - the release's single-chain form), the token index shifted 100 past each chain break so a
 // cross-chain pair clips to the edge bin; the bond (|i - j| = 1) is over the UNSHIFTED index, so it spans a chain break
 template <class PT>
-__global__ void pairInitK(const int* shifted, const float* W, const float* bondW, PT* z, int L, int C) {
+__global__ void pairInitK(const int* shifted, const float* W, const float* bondW, PT* z, int L, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * C) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / L), j = (int)(ij % L);
@@ -60,16 +71,24 @@ __global__ void pairInitK(const int* shifted, const float* W, const float* bondW
   if (abs(i - j) == 1) v += bondW[c];
   z[t] = fromF<PT>(v);
 }
+#else
+;
+#endif
 
 // The pair held in bf16 from its first value to the last layer (--fast, where ef2 keeps ESMFold2's pair bf16:
 // trunk.cuh's EF2_Z16 - every pair-block path then has a bf16 form) - half the pair's bytes, and its stores at AF3's
 // activation precision. The modules here read and write it through PT; ef2's run under PAIR16
 inline bool PAIR_BF16 = false;
 // a copy of the pair in f32, for a comparison or the embeddings
-__global__ void pairWidenK(const __nv_bfloat16* in, float* out, size_t n) {
+__global__ void pairWidenK(const __nv_bfloat16* in, float* out, size_t n)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __bfloat162float(in[i]);
 }
+#else
+;
+#endif
 inline const float* pairF32(const float* z, size_t n) {
   if (!PAIR_BF16) return z;
   float* w = scratch<float>("pair.f32", n);
@@ -79,7 +98,9 @@ inline const float* pairF32(const float* z, size_t n) {
 
 // ---------------------------------------------------------------- the query-biased outer product
 // LayerNorm of each 128-wide half of a [rows][256] q or k (both halves take the same scale and offset)
-__global__ void halvesNormK(float* x, size_t rows, const float* sc, const float* of) {
+__global__ void halvesNormK(float* x, size_t rows, const float* sc, const float* of)
+#if LF_OWN(0)
+{
   size_t r = (size_t)blockIdx.x;                     // a block a (row, half), 128 threads
   if (r >= rows * 2) return;
   float* v = x + r * 128;
@@ -96,8 +117,13 @@ __global__ void halvesNormK(float* x, size_t rows, const float* sc, const float*
   float var = (red[0] + red[1] + red[2] + red[3]) / 128.f;
   v[threadIdx.x] = d * rsqrtf(var + 1e-5f) * sc[threadIdx.x] + of[threadIdx.x];
 }
+#else
+;
+#endif
 // raw[t][s] = scale * mean over l of q_t[l] . k_t[s][l] (t the half): a block a (s, t)
-__global__ void seqScoresK(const float* q, const float* k, float* raw, int S, int L, float scale) {
+__global__ void seqScoresK(const float* q, const float* k, float* raw, int S, int L, float scale)
+#if LF_OWN(0)
+{
   int s = blockIdx.x, t = blockIdx.y;
   float acc = 0.f;
   for (int l = threadIdx.y; l < L; l += blockDim.y) {
@@ -116,8 +142,13 @@ __global__ void seqScoresK(const float* q, const float* k, float* raw, int S, in
     raw[(size_t)t * S + s] = sum / L * scale;
   }
 }
+#else
+;
+#endif
 // w = softmax_s(raw0 - lambda raw1), and its sum (the outer product's denominator) - one block
-__global__ void seqWeightsK(const float* raw, float lambda, float* w, float* sumOut, int S) {
+__global__ void seqWeightsK(const float* raw, float lambda, float* w, float* sumOut, int S)
+#if LF_OWN(0)
+{
   __shared__ float red[1024];
   float mx = -INFINITY;
   for (int s = threadIdx.x; s < S; s += blockDim.x) mx = fmaxf(mx, raw[s] - lambda * raw[S + s]);
@@ -133,33 +164,53 @@ __global__ void seqWeightsK(const float* raw, float lambda, float* w, float* sum
   __syncthreads();
   if (threadIdx.x == 0) { float t = 0.f; for (int s = 0; s < S; ++s) t += w[s]; *sumOut = t; }
 }
+#else
+;
+#endif
 // a [S][L][16] scaled by sqrt(w_s + eps), laid out [L*16][S] for the contraction (column (l, c) contiguous over s)
-__global__ void opmScaleK(const float* x, const float* w, float* out, int S, int L) {
+__global__ void opmScaleK(const float* x, const float* w, float* out, int S, int L)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * 16) return;
   int c = (int)(t % 16); size_t r = t / 16; int l = (int)(r % L), s = (int)(r / L);
   out[((size_t)l * 16 + c) * S + s] = x[t] * sqrtf(w[s] + 1e-32f);
 }
+#else
+;
+#endif
 // prod [(i, c)][(j, e)] -> [i][j][c * 16 + e] / denominator
-__global__ void opmPermuteK(const float* prod, float* out, int L, const float* denom) {
+__global__ void opmPermuteK(const float* prod, float* out, int L, const float* denom)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L * 256) return;
   int ce = (int)(t % 256); size_t ij = t / 256; int i = (int)(ij / L), j = (int)(ij % L);
   int c = ce / 16, e = ce % 16;
   out[t] = prod[((size_t)i * 16 + c) * ((size_t)L * 16) + (size_t)j * 16 + e] / (*denom + 1e-32f);
 }
+#else
+;
+#endif
 // pair += SwiGLU(h) - h [rows][512] with the bias added (the gate is the first half: the export swapped them)
-__global__ void opmGateAddK(const float* h, const float* bias, float* pair, size_t rows) {
+__global__ void opmGateAddK(const float* h, const float* bias, float* pair, size_t rows)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 256) return;
   size_t r = t / 256; int c = (int)(t % 256);
   float g = h[r * 512 + c] + bias[c], x = h[r * 512 + 256 + c] + bias[256 + c];
   pair[t] += g / (1.f + expf(-g)) * x;
 }
+#else
+;
+#endif
 // --fast: the same in f16 - the scaled operands, the contraction's product (f32 accumulation), the permuted outer
 // product and the projection's 512 columns (its bias in cuBLASLt's epilogue)
 // a thread a (i, j, c): the 16 e of one product row, 32 contiguous bytes in and out (i over a block of Ib rows)
-__global__ void opmPermuteHK(const half* prod, half* out, int Ib, int L, const float* denom) {
+__global__ void opmPermuteHK(const half* prod, half* out, int Ib, int L, const float* denom)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)Ib * L * 16) return;
   int c = (int)(t % 16); size_t ij = t / 16; int i = (int)(ij / L), j = (int)(ij % L);
@@ -174,12 +225,20 @@ __global__ void opmPermuteHK(const half* prod, half* out, int Ib, int L, const f
     dst[v] = q;
   }
 }
+#else
+;
+#endif
 // one layer's query-biased outer product: pair += SwiGLU(Linear(outer(a sqrt w, b sqrt w) / sum w))
 // The sequence weights with the query biasing off (--no-query-bias; the reference's turn_off_query_biasing): uniform
-__global__ void seqWeightsUniformK(float* w, float* sumOut, int S) {
+__global__ void seqWeightsUniformK(float* w, float* sumOut, int S)
+#if LF_OWN(0)
+{
   for (int s = threadIdx.x; s < S; s += blockDim.x) w[s] = 1.f / S;
   if (threadIdx.x == 0) *sumOut = S * (1.f / S);
 }
+#else
+;
+#endif
 inline bool QUERY_BIAS = true;
 // lambda = exp(sum lq1 lk1) - exp(sum lq2 lk2) + lambda_init (the host's: four 128-vectors)
 inline float opmLambda(const std::string& O, int l) {
@@ -224,7 +283,9 @@ inline void qOpmF32(float* pair, const float* m, int S, int L, int l, float* w) 
 // --fast: raw[t][s] straight from the k projection's f16 rows, each 128-wide half LayerNormed on the way (the normed k
 // is never stored): a block a sequence, a warp a column at a time, a lane four channels of each half
 __global__ void seqScoresHK(const float* q, const half* kab, int ld, const float* sc, const float* of, float* raw, int S, int L,
-                            float scale) {
+                            float scale)
+#if LF_OWN(0)
+{
   const int s = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   float4 g = reinterpret_cast<const float4*>(sc)[lane], o = reinterpret_cast<const float4*>(of)[lane];
   float acc[2] = { 0.f, 0.f };
@@ -257,14 +318,22 @@ __global__ void seqScoresHK(const float* q, const half* kab, int ld, const float
     raw[(size_t)threadIdx.x * S + s] = x / L * scale;
   }
 }
+#else
+;
+#endif
 // as [s][l 16 + c] = left[s][l][c] sqrt(w_s + eps), in the projection's own order (the contraction reads it transposed);
 // rows: every variant's (B S L), the sequence the row's index modulo S
-__global__ void opmScaleRowsHK(const half* kab, int ld, int off, const float* w, half* out, int S, int L, size_t rows) {
+__global__ void opmScaleRowsHK(const half* kab, int ld, int off, const float* w, half* out, int S, int L, size_t rows)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * 16) return;
   size_t r = t / 16; int c = (int)(t % 16); int s = (int)((r / L) % S);
   out[t] = __float2half(__half2float(kab[r * ld + off + c]) * sqrtf(w[s] + 1e-32f));
 }
+#else
+;
+#endif
 // The outer product's projection in one kernel (--fast): for a block of rows i,
 //   pair[i][j][c] += SwiGLU(prod_ij W / (sum w + eps) + bias)[c]
 // where prod_ij [(c', e)] is the contraction's product read where it lies - [(i, c')][(j, e)], so a row block's 128 j by
@@ -276,7 +345,9 @@ __global__ void opmScaleRowsHK(const half* kab, int ld, int off, const float* w,
 template <class PT>
 __global__ void __launch_bounds__(SG_NTH, 2) opmProjectK(const half* __restrict__ prod, int ib, int L, const half* __restrict__ Wi,
                                                          const float* __restrict__ bias, const float* __restrict__ denom,
-                                                         PT* __restrict__ pair, int i0) {
+                                                         PT* __restrict__ pair, int i0)
+#if LF_OWN(0)
+{
   constexpr int K = 256, I = 256;                    // (the outer product's 16 x 16, the pair's channels)
   extern __shared__ __align__(16) unsigned char smem[];
   auto As = [&](int st) { return (half*)(smem + st * SG_STAGE); };
@@ -447,6 +518,9 @@ __global__ void __launch_bounds__(SG_NTH, 2) opmProjectK(const half* __restrict_
   }
 #endif
 }
+#else
+;
+#endif
 // one layer's query-biased outer product under --fast: pair += SwiGLU(Linear(outer(a sqrt w, b sqrt w) / sum w))
 inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w) {
   const std::string O = "msap/blocks/" + std::to_string(l) + "/opm/";
@@ -494,13 +568,23 @@ inline void qOpm(float* pair, const float* m, int S, int L, int l, float* w) {
 // (the variant passes: the first pass's weights, the reference's fix_weights) - no query scores, so of the k | left | right
 // projection only the last 32 columns: left and right, sliced from opm/kab once; every variant's rows in one GEMM, the
 // contraction and projection a variant at a time
-__global__ void sliceColsHK(const half* in, half* out, int rows, int ldIn, int off, int n) {
+__global__ void sliceColsHK(const half* in, half* out, int rows, int ldIn, int off, int n)
+#if LF_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * n) out[t] = in[(size_t)(t / n) * ldIn + off + t % n];
 }
-__global__ void sumWeightsK(const float* w, float* out, int S) {     // (seqWeightsK's order: one thread, s ascending)
+#else
+;
+#endif
+__global__ void sumWeightsK(const float* w, float* out, int S)
+#if LF_OWN(0)
+{     // (seqWeightsK's order: one thread, s ascending)
   float t = 0.f; for (int s = 0; s < S; ++s) t += w[s]; *out = t;
 }
+#else
+;
+#endif
 inline const half* opmLeftRight(const std::string& O) {
   static std::map<std::string, half*> made;
   auto it = made.find(O);
@@ -545,7 +629,9 @@ inline void qOpmFixed(float* pair, const float* m, int B, int S, int L, int l, c
 // ---------------------------------------------------------------- the heads
 // contacts[i][j] = (sigmoid(LN(z_ij) . w + b) + sigmoid(LN(z_ji) . w + b)) / 2: one warp a pair
 template <class PT>
-__global__ void contactK(const PT* z, const float* sc, const float* of, const float* w, const float* b, float* logit, size_t P) {
+__global__ void contactK(const PT* z, const float* sc, const float* of, const float* w, const float* b, float* logit, size_t P)
+#if LF_OWN(0)
+{
   size_t warp = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32; int lane = threadIdx.x & 31;
   if (warp >= P) return;
   const PT* v = z + warp * 256;
@@ -560,12 +646,20 @@ __global__ void contactK(const PT* z, const float* sc, const float* of, const fl
   for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(~0u, dot, o);
   if (lane == 0) logit[warp] = 1.f / (1.f + expf(-(dot + b[0])));
 }
-__global__ void symmetriseK(const float* p, float* out, int L) {
+#else
+;
+#endif
+__global__ void symmetriseK(const float* p, float* out, int L)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * L) return;
   int i = (int)(t / L), j = (int)(t % L);
   out[t] = 0.5f * (p[t] + p[(size_t)j * L + i]);
 }
+#else
+;
+#endif
 inline void contacts(const float* z, int L, const std::string& head, float* out) {
   size_t P = (size_t)L * L;
   float* p = scratch<float>("head.p", P);
@@ -574,17 +668,27 @@ inline void contacts(const float* z, int L, const std::string& head, float* out)
   else contactK<<<blocks(P * 32), 256, 0, STREAM>>>(z, F(head + "normScale"), F(head + "normOffset"), F(head + "weight"), F(head + "bias"), p, P);
   symmetriseK<<<blocks(P), 256, 0, STREAM>>>(p, out, L);
 }
-__global__ void lmGateK(const float* h, const float* bias, float* out, int L) {
+__global__ void lmGateK(const float* h, const float* bias, float* out, int L)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * 464) return;
   size_t r = t / 464; int c = (int)(t % 464);
   float g = h[r * 928 + c] + bias[c], x = h[r * 928 + 464 + c] + bias[464 + c];
   out[t] = g / (1.f + expf(-g)) * x;
 }
-__global__ void addRowBiasK(float* x, const float* b, size_t rows, int C) {
+#else
+;
+#endif
+__global__ void addRowBiasK(float* x, const float* b, size_t rows, int C)
+#if LF_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] += b[t % C];
 }
+#else
+;
+#endif
 // the LM head over the query row: logits [L][26]
 inline void lmHead(const float* mq, int L, float* logits) {
   float* x = scratch<float>("lm.x", (size_t)L * 464); float* h = scratch<float>("lm.h", (size_t)L * 928);
@@ -601,7 +705,9 @@ inline void lmHead(const float* mq, int L, float* logits) {
 // the reference's greedy_select on the device: from the query, repeatedly the row with the largest mean Hamming
 // distance (every column, a gap a token like any other) to the rows chosen so far - summed here as integers, so a
 // tie is a tie (the first row wins, numpy's argmax) - over rows [n][L] of tokens
-__global__ void hammingAddK(const unsigned char* tok, int n, int L, const int* last, int* sum, const char* chosen) {
+__global__ void hammingAddK(const unsigned char* tok, int n, int L, const int* last, int* sum, const char* chosen)
+#if LF_OWN(0)
+{
   int k = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (k >= n || chosen[k]) return;
   const unsigned char *a = tok + (size_t)k * L, *b = tok + (size_t)*last * L;
@@ -610,7 +716,12 @@ __global__ void hammingAddK(const unsigned char* tok, int n, int L, const int* l
   for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(~0u, d, o);
   if (lane == 0) sum[k] += d;
 }
-__global__ void argmaxPickK(const int* sum, int n, char* chosen, int* last, int* picks, int step) {
+#else
+;
+#endif
+__global__ void argmaxPickK(const int* sum, int n, char* chosen, int* last, int* picks, int step)
+#if LF_OWN(0)
+{
   __shared__ int bv[1024], bi[1024];
   int v = -1, at = n;
   for (int k = threadIdx.x; k < n; k += blockDim.x) if (!chosen[k] && sum[k] > v) { v = sum[k]; at = k; }
@@ -624,6 +735,9 @@ __global__ void argmaxPickK(const int* sum, int n, char* chosen, int* last, int*
   }
   if (threadIdx.x == 0) { chosen[bi[0]] = 1; *last = bi[0]; picks[step] = bi[0]; }
 }
+#else
+;
+#endif
 inline std::vector<int> greedyRows(const std::vector<std::string>& rows, const std::vector<int>& from, int depth) {
   const int n = (int)from.size(), L = (int)rows[0].size();
   if (n <= depth) return from;

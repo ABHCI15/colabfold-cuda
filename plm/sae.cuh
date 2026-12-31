@@ -1,5 +1,6 @@
 // One Biohub ESM-C SAE per cf-plm invocation. Only residue rows reach the encoder.
 #pragma once
+#include "../af3/src/kshard.h"
 #include "esmc.cuh"
 #include "safetensors.cuh"
 #include <cub/block/block_reduce.cuh>
@@ -111,7 +112,9 @@ struct Snapshot : plm::SafeTensors {
 };
 
 // Center first, then sample standard deviation (correction=1), epsilon outside sqrt.
-__global__ void centerK(const float* x, const float* prev, const float* bias, float* y, int C) {
+__global__ void centerK(const float* x, const float* prev, const float* bias, float* y, int C)
+#if LF_OWN(0)
+{
   using Reduce = cub::BlockReduce<float, 256>;
   __shared__ Reduce::TempStorage tmp;
   __shared__ float mean, scale;
@@ -136,13 +139,18 @@ __global__ void centerK(const float* x, const float* prev, const float* bias, fl
   for (int c = threadIdx.x; c < C; c += blockDim.x)
     y[base+c] = (y[base+c] - mean) / scale - bias[c];
 }
+#else
+;
+#endif
 
 // Each block keeps the best k entries of a contiguous tile. A dropped entry
 // already has k predecessors in its own tile, so it cannot enter the row's top k.
 // Stable passes in tile order preserve the lowest feature IDs for equal keys.
 constexpr int tile = 2048;
 __global__ void reduceK(const float* in, const int* ids, float* out, int* order,
-                        int width, int k, const float* maxima, const float* idf) {
+                        int width, int k, const float* maxima, const float* idf)
+#if LF_OWN(0)
+{
   using Sort = cub::BlockRadixSort<float, 256, tile / 256, int>;
   __shared__ Sort::TempStorage storage;
   float keys[tile / 256];
@@ -168,8 +176,13 @@ __global__ void reduceK(const float* in, const int* ids, float* out, int* order,
     }
   }
 }
+#else
+;
+#endif
 
-__global__ void reluK(float* scores, int* ids, int* offsets, int rows, int D) {
+__global__ void reluK(float* scores, int* ids, int* offsets, int rows, int D)
+#if LF_OWN(0)
+{
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i <= rows) offsets[i] = i * D;
   if (i < rows * D) {
@@ -177,9 +190,14 @@ __global__ void reluK(float* scores, int* ids, int* offsets, int rows, int D) {
     ids[i] = i % D;
   }
 }
+#else
+;
+#endif
 
 __global__ void gatherK(const float* scores, const int* ids, const float* maxima, const float* idf,
-                        int* indices, float* values, int rows, int D, int k) {
+                        int* indices, float* values, int rows, int D, int k)
+#if LF_OWN(0)
+{
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * k) return;
   unsigned j = (i / k) * D + i % k;
@@ -187,6 +205,9 @@ __global__ void gatherK(const float* scores, const int* ids, const float* maxima
   indices[i] = id;
   values[i] = (scores[j] / (maxima ? maxima[id] : 1.f)) * (idf ? idf[id] : 1.f);
 }
+#else
+;
+#endif
 
 struct Encoder : Snapshot {
   using Snapshot::Snapshot;

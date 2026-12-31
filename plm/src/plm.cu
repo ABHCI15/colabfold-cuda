@@ -1,4 +1,8 @@
+#ifndef LF_KSHARD
+#define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
+#endif
 // Standalone protein language models (ESM-C, ESM2, ESM3 Small Open), masked predictions and ESM-C SAEs.
+#include "../../af3/src/kshard.h"
 #include "../esmc.cuh"
 #if LF_PLM_ESMC_SLAB_DIRECT
 #include <chrono>

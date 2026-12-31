@@ -693,7 +693,7 @@ for port in "${ports[@]}"; do
       fi
       subpids=()
       driver_mib=4608; [ "$port" != ef2 ] || driver_mib=10240
-      stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
+      stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
         ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
@@ -701,7 +701,7 @@ for port in "${ports[@]}"; do
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
           kshard*_tu.cu|diffusion_driver_tu.cu)
-            unit_mib=4608; case "$port" in ef2) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
+            unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
           denoisegemm90_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu) unit_mib=3072 ;;
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;

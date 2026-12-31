@@ -1,12 +1,15 @@
 // Leave one residue out at a time. Only the final, normalized state at the
 // masked position reaches the language-model head.
 #pragma once
+#include "../af3/src/kshard.h"
 #include "esmc.cuh"
 #include "esm2.cuh"
 #include "safetensors.cuh"
 
 namespace masked {
-__global__ void maskK(const int* tokens, int* ids, int length, int first, int copies, int* positions) {
+__global__ void maskK(const int* tokens, int* ids, int length, int first, int copies, int* positions)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= length * copies) return;
   int row = i / length, pos = i % length;
@@ -14,11 +17,19 @@ __global__ void maskK(const int* tokens, int* ids, int length, int first, int co
   // BOS is at zero. Repeat the last mask in any unused rows of the final group.
   ids[i] = pos == min(first + row + 1, length - 2) ? 32 : tokens[pos];
 }
+#else
+;
+#endif
 
-__global__ void biasGeluK(float* x, const float* bias, int rows, int C) {
+__global__ void biasGeluK(float* x, const float* bias, int rows, int C)
+#if LF_OWN(0)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < (size_t)rows * C) x[i] = geluF(x[i] + bias[i % C]);
 }
+#else
+;
+#endif
 
 // Published weights are [out, in]. Keep the head in FP32 for all tower modes.
 inline void project(const float* x, const float* w, float* y, int n, int in, int out) {

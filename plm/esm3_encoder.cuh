@@ -1,22 +1,35 @@
 #pragma once
+#include "../af3/src/kshard.h"
 #include "esm3.cuh"
 
 namespace esm3forward {
 // The structure codebook consumes neighborhoods of at most 16 residues. Keep
 // one chunk in device memory and select the query row after the second block.
-__global__ void relativePosition(const Row* rows, const float* table, float* x, int count) {
+__global__ void relativePosition(const Row* rows, const float* table, float* x, int count)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) x[i] = table[rows[i / 1024].seq * 1024 + i % 1024];
 }
+#else
+;
+#endif
 
-__global__ void gatherQueries(const Row* rows, const float* states, float* selected, int k, int count) {
+__global__ void gatherQueries(const Row* rows, const float* states, float* selected, int k, int count)
+#if LF_OWN(0)
+{
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   int row = (i / 1024) * k;
   selected[i] = rows[row].valid ? states[row*1024 + i%1024] : 0.f;
 }
+#else
+;
+#endif
 
-__global__ void nearestCode(const float* __restrict__ z, const float* __restrict__ book, int* __restrict__ ids) {
+__global__ void nearestCode(const float* __restrict__ z, const float* __restrict__ book, int* __restrict__ ids)
+#if LF_OWN(0)
+{
   __shared__ __align__(16) float q[128];
   __shared__ float errors[256];
   __shared__ int best[256];
@@ -64,6 +77,9 @@ __global__ void nearestCode(const float* __restrict__ z, const float* __restrict
   }
   if (!tx) ids[blockIdx.x] = best[0];
 }
+#else
+;
+#endif
 
 inline void encodeNeighborhoods(const Row* rows, int queries, int k, int* ids) {
   int n = queries*k;
