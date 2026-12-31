@@ -33,6 +33,12 @@
 #if LF_MX8_UP_NV4_DN_SM12 < 0 || LF_MX8_UP_NV4_DN_SM12 > 1
 #error "LF_MX8_UP_NV4_DN_SM12 must be 0 or 1"
 #endif
+#ifndef LF_UP_NV4_ST2_SM12
+#define LF_UP_NV4_ST2_SM12 0         // 1: ST=2, nopad, tail-fence skip (32,832 B, 0-BYTE) for mx8WideUpSwigluOutNv4K
+#endif
+#if LF_UP_NV4_ST2_SM12 != 0 && LF_UP_NV4_ST2_SM12 != 1
+#error "LF_UP_NV4_ST2_SM12 must be 0 or 1"
+#endif
 #ifndef LF_MXFP8_WIDE_BM96_SM12
 #define LF_MXFP8_WIDE_BM96_SM12 1    // 1: 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P for C in {256, 320} on sm_120 (>= 4 waves)
 #endif
