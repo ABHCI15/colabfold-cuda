@@ -8,7 +8,11 @@ One pair of scored run folders (score.py's) per model; a model run at several se
 <default>,<default>:<mode>,<mode>, its seeds' interfaces counted together and resampled with their target. The interval is a paired percentile bootstrap: 20,000 resamples
 of the targets within each model, both runs of a pair on the same targets, the models then pooled over interfaces.
 
---subset=<file> (a list of targets, such as subset-smoke.txt) compares those targets alone, on both sides."""
+--subset=<file> (a list of targets, such as subset-smoke.txt) compares those targets alone, on both sides.
+--coverage-floors=80,80,25 optionally checks each paired folder. In order, the percentages are the
+minimum requested targets with a finite ranking, listed interfaces scored by each arm (using the
+union of listings), and requested targets with a scored interface. These example limits depend on
+the task mix. Omit the option to keep the usual scoring rule. Use one folder per seed to check seeds separately."""
 import csv, json, math, os, sys
 import numpy as np
 
@@ -52,7 +56,8 @@ def same_lookup(runs):
         sys.exit("These runs used different interface lookups. Run score.py again on the older runs.\n" + groups)
 
 
-def _parse_arguments(argv, allow_manifest=False):
+def _parse_arguments(argv, allow_manifest=False, allow_coverage=False):
+    floors = None
     pairs, path, manifest, rest = [], None, None, iter(argv)
     for a in rest:
         if a == "--subset" or a.startswith("--subset="):
@@ -63,6 +68,12 @@ def _parse_arguments(argv, allow_manifest=False):
             if manifest is not None: sys.exit("--manifest may be given only once")
             manifest = a[11:] if "=" in a else next(rest, "")
             if not manifest: sys.exit("--manifest needs a file")
+        elif allow_coverage and (a == "--coverage-floors" or a.startswith("--coverage-floors=")):
+            if floors is not None: sys.exit("--coverage-floors may be given only once")
+            fields = (a.split("=", 1)[1] if "=" in a else next(rest, "")).split(",")
+            if len(fields) != 3 or not all(v.isascii() and v.isdigit() and len(v) <= 3 and int(v) <= 100 for v in fields):
+                sys.exit("--coverage-floors needs three integer percentages in [0,100], such as 80,80,25")
+            floors = tuple(map(int, fields))
         elif a.startswith("-"): sys.exit(f"{a}: unknown option")
         else: pairs.append(a)
     if not pairs: sys.exit("no runs to compare")
@@ -71,6 +82,7 @@ def _parse_arguments(argv, allow_manifest=False):
     else:
         with open(path) as f: wanted = set(f.read().split())
         if not wanted: sys.exit(f"{path}: no targets in it")
+    if allow_coverage: return pairs, wanted, manifest, floors
     return (pairs, wanted, manifest) if allow_manifest else (pairs, wanted)
 
 
@@ -275,13 +287,14 @@ def check_requested_tables(runs, required_files):
                     sys.exit(str(exc))
 
 
-def top(run, listed=None, wanted=None):
+def top(run, listed=None, wanted=None, ranked=None):
     """(target, chain, chain) -> DockQ in the one sample the model ranks first of the target (ties: the lowest seed, then
     sample); an interface that sample has no score for is reported, never taken from another sample, and so is every
     interface of a target none of whose samples has a finite ranking score. Every interface the run lists is added to `listed`"""
     out, seen = {}, set()
     with open(os.path.join(run, "eval/run/prediction_reference.csv"), newline="") as fp:
         best, unranked = top_samples(selected(csv.DictReader(fp), wanted))
+    if ranked is not None: ranked.update(best)
     if unranked: print(f"  {os.path.basename(os.path.normpath(run))}: {len(unranked)} targets without a finite ranking score, counted as unscored: {unranked[:4]}")
     for f in FILES:
         p = os.path.join(run, "eval/run/raw", f)
@@ -341,7 +354,33 @@ def paired_by_seed(a, b, wanted=None):
     return b
 
 
-def main(pairs, wanted=None, manifest=None):
+def check_coverage(a, b, targets, listed, ranked, scores, floors):
+    """Check each matched pair of folders before bootstrap resampling."""
+    min_ranked, min_interfaces, min_targets = floors
+    by_folder = [[set(), set()] for _ in listed]
+    for arm, table in enumerate(scores):
+        for target, ch1, ch2, i in table:
+            by_folder[i][arm].add((target, ch1, ch2))
+    for i, (left, right) in enumerate(zip(a, b)):
+        for run, ranks in zip((left, right), ranked):
+            n = len(ranks[i])
+            if 100 * n < min_ranked * len(targets):
+                sys.exit(f"{run}: {n} of {len(targets)} requested targets ranked (need {min_ranked}%)")
+        listed_union = listed[i]
+        scored = by_folder[i]
+        neither = listed_union - scored[0] - scored[1]
+        if 100 * (len(listed_union) - len(neither)) < min_interfaces * len(listed_union):
+            sys.exit(f"{left}, {right}: {len(neither)} of {len(listed_union)} listed interfaces scored in neither run "
+                     f"(need {min_interfaces}% scored)")
+        for arm, run, keys in zip(("reference run", "candidate run"), (left, right), scored):
+            if 100 * len(keys) < min_interfaces * len(listed_union):
+                sys.exit(f"{run}: {len(keys)} of {len(listed_union)} listed interfaces scored in {arm} (need {min_interfaces}%)")
+            n = len({k[0] for k in keys})
+            if 100 * n < min_targets * len(targets):
+                sys.exit(f"{run}: {n} of {len(targets)} requested targets have a scored interface in {arm} (need {min_targets}%)")
+
+
+def main(pairs, wanted=None, manifest=None, coverage_floors=None):
     rng, models = np.random.default_rng(0), []
     parsed = checked_pairs(pairs, wanted, manifest)
     # Pairs are resampled independently. A run may stand on both sides of one pair.
@@ -354,7 +393,12 @@ def main(pairs, wanted=None, manifest=None):
     for p, a, b, targets in parsed:
         b = paired_by_seed(a, b, targets)
         listed = [set() for _ in a]      # (each seed's interfaces, in either run)
-        A, B = ({k + (i,): v for i, r in enumerate(rs) for k, v in top(r, listed[i], targets).items()} for rs in (a, b))
+        ranked = [[set() if coverage_floors is not None else None for _ in runs] for runs in (a, b)]
+        A, B = ({k + (i,): v for i, r in enumerate(runs)
+                 for k, v in top(r, listed[i], targets, ranks[i]).items()}
+                for runs, ranks in zip((a, b), ranked))
+        if coverage_floors is not None:
+            check_coverage(a, b, targets, listed, ranked, (A, B), coverage_floors)
         b = os.path.normpath(b[0])
         keys = sorted(A.keys() | B.keys())
         if not A.keys() & B.keys(): sys.exit(f"{p}: no interface scored in both")
@@ -380,6 +424,6 @@ def main(pairs, wanted=None, manifest=None):
 if __name__ == "__main__":
     if len(sys.argv) < 2: sys.exit(__doc__)
     try:
-        sys.exit(main(*_parse_arguments(sys.argv[1:], allow_manifest=True)))
+        sys.exit(main(*_parse_arguments(sys.argv[1:], allow_manifest=True, allow_coverage=True)))
     except (ValueError, OSError) as exc:
         sys.exit(str(exc))

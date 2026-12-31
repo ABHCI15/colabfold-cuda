@@ -602,5 +602,183 @@ class PoolRequestedTableTests(unittest.TestCase):
             self._assert_rejected(res_miss, "mode", "interface_protein_rna_dockqv2.csv", "missing requested task table")
 
 
+class PoolCoverageTests(unittest.TestCase):
+    def _run_pool(self, tmp):
+        return subprocess.run(
+            [sys.executable, pool.__file__, "--coverage-floors=80,80,25", "default:mode"],
+            check=False, cwd=tmp, capture_output=True, text=True,
+        )
+
+    def _assert_rejected(self, res):
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertNotIn("PASS", res.stdout)
+
+    def test_floors_require_explicit_three_percentages(self):
+        for value in ("", "80,80", "80,90,101", "-1,80,25", "x,80,25", "1.5,80,25"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "three integer percentages"):
+                pool._parse_arguments(["--coverage-floors=" + value, "a:b"], allow_coverage=True)
+        with self.assertRaisesRegex(SystemExit, "only once"):
+            pool._parse_arguments(["--coverage-floors=1,2,3", "--coverage-floors", "4,5,6", "a:b"], allow_coverage=True)
+        self.assertEqual(pool._parse_arguments(["a:b"], allow_coverage=True), (["a:b"], None, None, None))
+
+    def test_exact_floor_and_mixed_subsets_remain_valid_by_default(self):
+        targets = [f"t{i:03d}" for i in range(10)]
+        ranks = [[t, "42", "0", "0.9"] for t in targets[:8]]
+        scores = [["t000", "A", "B", "42", "0", "0.8"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(os.path.join(tmp, arm), ranks, scores, targets=targets)
+            for flags in ([], ["--coverage-floors", "80,100,10"]):
+                res = subprocess.run([sys.executable, pool.__file__, *flags, "default:mode"],
+                                     cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("PASS", res.stdout)
+            self._assert_rejected(self._run_pool(tmp))
+
+    def test_reordered_candidate_seeds_cannot_hide_an_empty_folder(self):
+        targets = ["a", "b"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("ref", "mode"):
+                for seed in ("42", "43"):
+                    ranks = [[t, seed, "0", "0.9"] for t in targets]
+                    raw = [[t, "A", "B", seed, "0", "0.8"] for t in targets]
+                    if arm == "mode" and seed == "43":
+                        raw = []
+                    _write_run(os.path.join(tmp, arm + seed), ranks, raw, targets=targets)
+            res = subprocess.run([sys.executable, pool.__file__, "--coverage-floors=80,80,25",
+                                  "ref42,ref43:mode43,mode42"], cwd=tmp, capture_output=True, text=True)
+            self._assert_rejected(res)
+            self.assertIn("mode43", res.stderr)
+            self.assertIn("candidate run", res.stderr)
+
+    def test_1_of_150_missing_targets_rejected(self):
+        targets = [f"t{i:03d}" for i in range(150)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(
+                    os.path.join(tmp, arm),
+                    ref_rows=[["t000", "42", "0", "0.90"]],
+                    raw_rows=[["t000", "A", "B", "42", "0", "0.80"]],
+                    targets=targets,
+                )
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("requested targets", res.stderr)
+
+    def test_1_of_150_scored_with_149_in_neither_rejected(self):
+        targets = [f"t{i:03d}" for i in range(150)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        raw_rows = [["t000", "A", "B", "42", "0", "0.80"]] + [
+            [t, "A", "B", "42", "0", ""] for t in targets[1:]
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(os.path.join(tmp, arm), ref_rows, raw_rows, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("neither run", res.stderr)
+
+    def test_1_of_150_raw_truncated_while_ranked_full_rejected(self):
+        targets = [f"t{i:03d}" for i in range(150)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        raw_rows = [["t000", "A", "B", "42", "0", "0.80"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(os.path.join(tmp, arm), ref_rows, raw_rows, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("scored interface", res.stderr)
+
+    def test_broken_reference_raw_cannot_pass_regressed_mode(self):
+        targets = [f"t{i:03d}" for i in range(100)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        # Reference has 99 blank dockq_scores while mode regressed to 20% acceptable.
+        default_raw = [["t000", "A", "B", "42", "0", "0.80"]] + [
+            [t, "A", "B", "42", "0", ""] for t in targets[1:]
+        ]
+        mode_raw = [
+            [t, "A", "B", "42", "0", "0.80" if i < 20 else "0.05"]
+            for i, t in enumerate(targets)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_run(os.path.join(tmp, "default"), ref_rows, default_raw, targets=targets)
+            _write_run(os.path.join(tmp, "mode"), ref_rows, mode_raw, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("reference run", res.stderr)
+
+    def test_truncated_reference_raw_cannot_pass_regressed_mode(self):
+        targets = [f"t{i:03d}" for i in range(100)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        default_raw = [["t000", "A", "B", "42", "0", "0.80"]]
+        mode_raw = [
+            [t, "A", "B", "42", "0", "0.80" if i < 20 else "0.05"]
+            for i, t in enumerate(targets)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_run(os.path.join(tmp, "default"), ref_rows, default_raw, targets=targets)
+            _write_run(os.path.join(tmp, "mode"), ref_rows, mode_raw, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("reference run", res.stderr)
+
+    def test_missing_candidate_scores_cannot_pass_via_reference_union(self):
+        # 10 requested & ranked targets, 1 listed interface apiece:
+        # A scores t00 at 0.6 and t01..t09 at 0.1; B scores t00 at 0.6 and leaves t01..t09 blank.
+        targets = [f"t{i:02d}" for i in range(10)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        default_raw = [["t00", "A", "B", "42", "0", "0.60"]] + [
+            [t, "A", "B", "42", "0", "0.10"] for t in targets[1:]
+        ]
+        mode_raw = [["t00", "A", "B", "42", "0", "0.60"]] + [
+            [t, "A", "B", "42", "0", ""] for t in targets[1:]
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_run(os.path.join(tmp, "default"), ref_rows, default_raw, targets=targets)
+            _write_run(os.path.join(tmp, "mode"), ref_rows, mode_raw, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("candidate run", res.stderr)
+
+    def test_truncated_candidate_raw_cannot_pass_via_reference_union(self):
+        targets = [f"t{i:02d}" for i in range(10)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        default_raw = [["t00", "A", "B", "42", "0", "0.60"]] + [
+            [t, "A", "B", "42", "0", "0.10"] for t in targets[1:]
+        ]
+        mode_raw = [["t00", "A", "B", "42", "0", "0.60"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_run(os.path.join(tmp, "default"), ref_rows, default_raw, targets=targets)
+            _write_run(os.path.join(tmp, "mode"), ref_rows, mode_raw, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("candidate run", res.stderr)
+
+    def test_realistic_mixed_subset_with_monomers_and_one_unscorable_passes(self):
+        # 10 requested targets: 2 monomers + 2 ligand (no interface rows) + 6 interface targets (60%),
+        # with 1 of 10 listed interfaces unscorable in both runs (90% scored).
+        targets = [f"t{i:02d}" for i in range(10)]
+        ref_rows = [[t, "42", "0", "0.90"] for t in targets]
+        raw_rows = [
+            ["t00", "A", "B", "42", "0", "0.80"],
+            ["t00", "A", "C", "42", "0", "0.70"],
+            ["t01", "A", "B", "42", "0", "0.60"],
+            ["t01", "A", "C", "42", "0", "0.50"],
+            ["t02", "A", "B", "42", "0", "0.90"],
+            ["t02", "A", "C", "42", "0", "0.40"],
+            ["t03", "A", "B", "42", "0", "0.30"],
+            ["t04", "A", "B", "42", "0", "0.85"],
+            ["t05", "A", "B", "42", "0", "0.75"],
+            ["t05", "A", "C", "42", "0", ""],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for arm in ("default", "mode"):
+                _write_run(os.path.join(tmp, arm), ref_rows, raw_rows, targets=targets)
+            res = self._run_pool(tmp)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("PASS", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
