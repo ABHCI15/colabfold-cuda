@@ -1435,8 +1435,30 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
                                const std::vector<std::string>& standard, std::mt19937_64& gen,
                                std::vector<double>& xtOut, std::vector<double>& gmOut) {
   SymReport rep;
+  if (P.n < 0 || P.dense < 0)
+    throw std::invalid_argument("b2::symmetryTruth: negative token or dense count");
   const int D = P.dense, m = (int)keep.size();
-  const int nTok = P.n > 0 ? P.n : 0;
+  const int nTok = P.n;
+  if (nTok == 0 && m > 0)
+    throw std::out_of_range("b2::symmetryTruth: keep index out of range");
+  if (D > 0 && ((size_t)nTok > std::numeric_limits<size_t>::max() / (size_t)D ||
+                (size_t)keep.size() > std::numeric_limits<size_t>::max() / (size_t)D))
+    throw std::invalid_argument("b2::symmetryTruth: dense slot count overflow");
+  const size_t nSlots = (size_t)nTok * (size_t)D;
+  const size_t cropSlots = keep.size() * (size_t)D;
+  if (nSlots > std::numeric_limits<size_t>::max() / 3u || cropSlots > std::numeric_limits<size_t>::max() / 3u)
+    throw std::invalid_argument("b2::symmetryTruth: coordinate count overflow");
+  if (P.asym.size() < (size_t)nTok || P.ent.size() < (size_t)nTok ||
+      P.name.size() < nSlots || P.xt.size() < nSlots * 3u || P.gm.size() < nSlots)
+    throw std::invalid_argument("b2::symmetryTruth: PermInput buffer shorter than P.n / P.n * P.dense");
+  if (standard.size() < keep.size() || xp.size() < cropSlots * 3u)
+    throw std::invalid_argument("b2::symmetryTruth: standard or xp buffer shorter than crop");
+  if (!P.perms.empty() && m > 0 && P.ri.size() < (size_t)nTok)
+    throw std::invalid_argument("b2::symmetryTruth: PermInput.ri shorter than P.n");
+  for (int k = 0; k < m; ++k) {
+    if (keep[k] < 0 || keep[k] >= nTok)
+      throw std::out_of_range("b2::symmetryTruth: keep index out of range");
+  }
 
   // Flat CSR of chains in P's order and each chain's existing atom slots (matching Boltz-2's atom_idx + offset).
   std::vector<int> chainOf((size_t)nTok);
