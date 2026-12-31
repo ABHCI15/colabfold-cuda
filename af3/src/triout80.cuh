@@ -60,6 +60,12 @@
 #ifndef LF_TRIOUT80_COMPACT
 #define LF_TRIOUT80_COMPACT 1
 #endif
+#ifndef LF_TRIOUT80_COMPACT_SM86
+#define LF_TRIOUT80_COMPACT_SM86 0
+#endif
+#if LF_TRIOUT80_COMPACT_SM86 != 0 && LF_TRIOUT80_COMPACT_SM86 != 1
+#error "LF_TRIOUT80_COMPACT_SM86 must be 0 or 1"
+#endif
 
 namespace triout80 {
 
