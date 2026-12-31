@@ -171,7 +171,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
-printf "| tokens | step (s) | peak (GiB) | pairs |\n|---:|---:|---:|---|\n"
+# the bundle's precision is part of a result: the fetcher's default for OpenBind-0 is int8, and a float32 bundle is
+# a different measurement. "device peak" is nvidia-smi's memory.used sampled every 0.2 s - the context, the library
+# workspaces and every allocation outside the arena are in it, and MiB/1024 is not the decimal GB --mem prints.
+bundle_file="$bundle"                       # --bundle takes the directory; the weights are the .bin.zst inside it
+[ -d "$bundle" ] && bundle_file=$(ls "$bundle"/*.bin.zst 2>/dev/null | head -1)
+bundle_prec=$(basename -- "${bundle_file:-$bundle}" | sed -nE 's/^[a-z0-9]+\.([a-z0-9]+)\.bin.*/\1/p')
+printf "bundle %s (%s), device peak sampled from nvidia-smi every 0.2 s\n" "$(basename -- "${bundle_file:-$bundle}")" "${bundle_prec:-unknown}"
+printf "| tokens | step (s) | device peak (GiB) | pairs | chunk |\n|---:|---:|---:|---|---:|\n"
 for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
@@ -202,10 +209,11 @@ for n in "${crops[@]}"; do
     fi
     break
   done
-  if [ -z "$ms" ]; then echo "| $n | out of memory | | |"; break; fi
+  if [ -z "$ms" ]; then echo "| $n | out of memory | | | |"; break; fi
   # Missing or unsupported memory readings are distinct from a measured zero.
-  awk -v n="$n" -v ms="$ms" -v o="${off:-on the card}" '
+  chunk=$(grep -oE '[0-9]+ samples a batch at most' "$log" 2>/dev/null | tail -1 | grep -oE '^[0-9]+')
+  awk -v n="$n" -v ms="$ms" -v o="${off:-on the card}" -v c="${chunk:--}" '
     /^[[:space:]]*[0-9]+[[:space:]]*$/ { if (!seen || $1 + 0 > peak) peak = $1 + 0; seen = 1 }
-    END { printf "| %d | %.2f | %s | %s |\n", n, ms / 1000, seen ? sprintf("%.1f", peak / 1024) : "N/A", o }
+    END { printf "| %d | %.2f | %s | %s | %s |\n", n, ms / 1000, seen ? sprintf("%.1f", peak / 1024) : "N/A", o, c }
   ' "$work/mem.txt" || exit 1
 done
