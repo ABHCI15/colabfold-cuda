@@ -43,17 +43,29 @@ PREFIX_THROUGH = (
     '--dependency-output', '--dependency-target-name',
 )
 if any(a in EXACT_THROUGH or a.startswith(PREFIX_THROUGH) for a in args): through()
-# ptxas can read an untracked options file or print a report that a cache hit would skip.
+# Tool pass-through flags can read an untracked options file or (for ptxas) print diagnostics a cache hit would skip.
+TOOL_OPT_FLAGS = (
+    '-Xptxas', '--ptxas-options',
+    '-Xcicc', '--cicc-options',
+    '-Xfatbin', '--fatbin-options',
+    '-Xnvlink', '--nvlink-options',
+)
+PTXAS_DIAG_OPTS = (
+    '-v', '--verbose', '-v2', '--verbose2',
+    '-warn-spills', '--warn-on-spills',
+    '-warn-lmem-usage', '--warn-on-local-memory-usage',
+    '-warn-double-usage', '--warn-on-double-precision-use',
+)
 for i, arg in enumerate(args):
     flag, eq, value = arg.partition('=')
-    if flag not in ('-Xptxas', '--ptxas-options'): continue
+    if flag not in TOOL_OPT_FLAGS: continue
     if not eq:
         if i + 1 == len(args): through()
         value = args[i + 1]
     # Leave quoting, escapes and whitespace splitting to nvcc.
     if any(c.isspace() or c in "'\"\\" for c in value): through()
-    if any(opt.partition('=')[0] in ('-optf', '--options-file', '-v', '--verbose', '-v2', '--verbose2')
-           for opt in value.split(',')): through()
+    bad = ('-optf', '--options-file') + (PTXAS_DIAG_OPTS if flag in ('-Xptxas', '--ptxas-options') else ())
+    if any(opt.partition('=')[0] in bad for opt in value.split(',')): through()
 # The include walk treats -Idir as one literal path. nvcc also accepts -I=dir and -Ia,b.
 if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): through()
 src_abs = os.path.join(os.getcwd(), srcs[0])
@@ -130,8 +142,8 @@ for c in ([real, '--version'], ['g++', '--version']):
     h.update(vr.stdout + b'\0')
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
-root_re = re.compile(r'(^|^-I|[=:"\'])' + re.escape(root) + r'(?=$|' + re.escape(os.sep) + r')')
-norm_arg = lambda a: root_re.sub(r'\1@', a)
+root_re = re.compile(r'^-I' + re.escape(root) + r'(?=$|' + re.escape(os.sep) + r')')
+norm_arg = lambda a: root_re.sub('-I@', a) if a.startswith('-I') else a
 h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
 h.update(lookups.digest())
 for f in sorted(seen, key=rel): h.update(f'\0{rel(f)} {seen[f]}'.encode())

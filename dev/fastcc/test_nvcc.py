@@ -487,6 +487,124 @@ class FastccNvccTests(unittest.TestCase):
         finally:
             self.tree = old_tree
 
+    def test_xcicc_xfatbin_xnvlink_options_files_and_quoting_pass_through(self):
+        out = self.tmp / "o.o"
+        cases = []
+        for short_flag, long_flag in (
+            ("-Xcicc", "--cicc-options"),
+            ("-Xfatbin", "--fatbin-options"),
+            ("-Xnvlink", "--nvlink-options"),
+        ):
+            cases.extend(
+                [
+                    [f"{short_flag}=-optf=opts", "-c", str(self.src), "-o", str(out)],
+                    [f"{long_flag}=--options-file=opts", "-c", str(self.src), "-o", str(out)],
+                    [short_flag, "-O0,-optf=opts", "-c", str(self.src), "-o", str(out)],
+                    [long_flag, "-O0,--options-file=opts", "-c", str(self.src), "-o", str(out)],
+                    [short_flag, "-O0 -optf=opts", "-c", str(self.src), "-o", str(out)],
+                    [f"{short_flag}=-O0,\"-optf=opts\"", "-c", str(self.src), "-o", str(out)],
+                    [rf"{short_flag}=\-O0", "-c", str(self.src), "-o", str(out)],
+                    ["-c", str(self.src), "-o", str(out), short_flag],
+                ]
+            )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                kind, payload, _, _ = self._run_wrapper(argv)
+                self.assertEqual(kind, "passthrough")
+                self.assertEqual(payload, [self.real_nvcc, *argv])
+
+        # Safe tool options (such as build.sh's -Xfatbin=-compress-all) must still cache.
+        out1 = self.tmp / "fb1.o"
+        out2 = self.tmp / "fb2.o"
+        k1, c1, log1, calls1 = self._run_wrapper(["-Xfatbin=-compress-all", "-c", str(self.src), "-o", str(out1)])
+        k2, c2, log2, calls2 = self._run_wrapper(["-Xfatbin=-compress-all", "-c", str(self.src), "-o", str(out2)])
+        self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+        self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 0))
+        self.assertIn("fastcc compiled", log1)
+        self.assertIn("fastcc reused", log2)
+
+    def test_xptxas_warning_flags_pass_through(self):
+        out = self.tmp / "o.o"
+        warn_opts = (
+            "-warn-spills",
+            "--warn-on-spills",
+            "-warn-lmem-usage",
+            "--warn-on-local-memory-usage",
+            "-warn-double-usage",
+            "--warn-on-double-precision-use",
+        )
+        cases = []
+        for opt in warn_opts:
+            cases.extend(
+                [
+                    ["-Xptxas", opt, "-c", str(self.src), "-o", str(out)],
+                    [f"-Xptxas={opt}", "-c", str(self.src), "-o", str(out)],
+                    [f"--ptxas-options={opt}", "-c", str(self.src), "-o", str(out)],
+                    ["-Xptxas", f"-O2,{opt}", "-c", str(self.src), "-o", str(out)],
+                ]
+            )
+        for argv in cases:
+            with self.subTest(argv=argv):
+                kind, payload, _, _ = self._run_wrapper(argv)
+                self.assertEqual(kind, "passthrough")
+                self.assertEqual(payload, [self.real_nvcc, *argv])
+
+    def test_root_normalization_skips_define_values_but_normalizes_include_paths(self):
+        tree_a = self.tmp / "tree_a"
+        tree_b = self.tmp / "tree_b"
+        for td in (tree_a, tree_b):
+            (td / "inc").mkdir(parents=True)
+            (td / "build.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (td / "inc" / "defs.h").write_text("#define K 1\n", encoding="utf-8")
+            (td / "u.cu").write_text('#include "defs.h"\nint f() { return K; }\n', encoding="utf-8")
+        real_a = os.path.realpath(str(tree_a))
+        real_b = os.path.realpath(str(tree_b))
+        out_a = self.tmp / "da.o"
+        out_b = self.tmp / "db.o"
+        old_tree = self.tree
+        try:
+            # Path-valued -D defines pointing inside each checkout must NOT collide on @.
+            for label, flag_a, flag_b in (
+                ("-D path", f"-DDATA_DIR={real_a}{os.sep}data", f"-DDATA_DIR={real_b}{os.sep}data"),
+                ("-D quoted path", f'-DDATA_DIR="{real_a}{os.sep}data"', f'-DDATA_DIR="{real_b}{os.sep}data"'),
+                (
+                    "--define-macro path",
+                    f"--define-macro=DATA_DIR={real_a}{os.sep}data",
+                    f"--define-macro=DATA_DIR={real_b}{os.sep}data",
+                ),
+            ):
+                with self.subTest(case=label):
+                    self.tree = tree_a
+                    k1, c1, log1, calls1 = self._run_wrapper(
+                        ["-c", str(tree_a / "u.cu"), f"-I{real_a}{os.sep}inc", flag_a, "-o", str(out_a)]
+                    )
+                    self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+                    self.assertIn("fastcc compiled", log1)
+
+                    self.tree = tree_b
+                    k2, c2, log2, calls2 = self._run_wrapper(
+                        ["-c", str(tree_b / "u.cu"), f"-I{real_b}{os.sep}inc", flag_b, "-o", str(out_b)]
+                    )
+                    self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 1), f"{label} falsely hit sibling cache")
+                    self.assertIn("fastcc compiled", log2)
+
+            # -I<root>/inc across sibling checkouts must still normalize and reuse the cache.
+            self.tree = tree_a
+            k3, c3, log3, calls3 = self._run_wrapper(
+                ["-c", str(tree_a / "u.cu"), f"-I{real_a}{os.sep}inc", "-o", str(out_a)]
+            )
+            self.assertEqual((k3, c3, len(calls3)), ("exit", 0, 1))
+            self.assertIn("fastcc compiled", log3)
+
+            self.tree = tree_b
+            k4, c4, log4, calls4 = self._run_wrapper(
+                ["-c", str(tree_b / "u.cu"), f"-I{real_b}{os.sep}inc", "-o", str(out_b)]
+            )
+            self.assertEqual((k4, c4, len(calls4)), ("exit", 0, 0))
+            self.assertIn("fastcc reused", log4)
+        finally:
+            self.tree = old_tree
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
