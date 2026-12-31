@@ -267,6 +267,70 @@ inline bool everyRankHas(size_t bytes) {
   return all;
 }
 constexpr size_t SEGMENT = (size_t)1 << 30, SEGMENT_ALIGN = 4096;
+// The driver can report peer-to-peer access where a kernel's writes into the other card's memory are lost without an error,
+// in one allocation and not in the next, while copies between the cards are right (two RTX 6000 Ada on PCIe, #2065). A
+// fold would then wait at a fence for ever, or read what was never written. So each rank writes a value of its own into up
+// to 1,024 pages of every rank's new segment, its first and last among them, and each counts what did not arrive.
+struct PeerProbe { int* at[MAX_RANKS]; int* lost; size_t step, last; int pages, world, rank, segment;
+  __device__ size_t word(int page) const { return page == pages - 1 ? last : page * step; }
+  __device__ int value(int page, int from, int to) const { return 1 + ((segment * 1024 + page) * MAX_RANKS + from) * MAX_RANKS + to; } };
+__global__ void peerClearK(PeerProbe p)   // (what an earlier run left there could be the very values)
+#if LF_OWN(0)
+{
+  const int page = blockIdx.x, t = threadIdx.x;
+  if (t < p.world) { p.at[p.rank][p.word(page) + t] = 0; if (page == 0) p.lost[t] = 0; }
+}
+#else
+;
+#endif
+__global__ void peerWriteK(PeerProbe p)
+#if LF_OWN(0)
+{
+  const int page = blockIdx.x, t = threadIdx.x;
+  if (t < p.world) ((volatile int*)p.at[t])[p.word(page) + p.rank] = p.value(page, p.rank, t);
+  __threadfence_system();
+}
+#else
+;
+#endif
+__global__ void peerCountK(PeerProbe p)
+#if LF_OWN(0)
+{
+  const int page = blockIdx.x, t = threadIdx.x;
+  if (t < p.world && ((volatile int*)p.at[p.rank])[p.word(page) + t] != p.value(page, t, p.rank)) atomicAdd(p.lost + t, 1);
+}
+#else
+;
+#endif
+// (a stream of its own: STREAM may be capturing a graph)
+inline void probeSegment(const Segment& g, int segment) {
+  constexpr size_t PAGE = 4096;
+  if (WORLD == 1 || g.size < PAGE) return;
+  const size_t all = g.size / PAGE;
+  PeerProbe p{};
+  p.pages = (int)std::min<size_t>(all, 1024); p.world = WORLD; p.rank = RANK; p.segment = segment;
+  p.step = all / p.pages * (PAGE / sizeof(int)); p.last = (all - 1) * (PAGE / sizeof(int));
+  for (int r = 0; r < WORLD; ++r) p.at[r] = (int*)g.peer[r];
+  p.lost = p.at[RANK] + MAX_RANKS;       // (in the first page, past the values)
+  cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  peerClearK<<<(unsigned)p.pages, 32, 0, s>>>(p);
+  CK(cudaGetLastError()); CK(cudaStreamSynchronize(s));
+  barrier();
+  peerWriteK<<<(unsigned)p.pages, 32, 0, s>>>(p);
+  CK(cudaGetLastError()); CK(cudaStreamSynchronize(s));
+  barrier();
+  peerCountK<<<(unsigned)p.pages, 32, 0, s>>>(p);
+  CK(cudaGetLastError());
+  int lost[MAX_RANKS] = {};
+  CK(cudaMemcpyAsync(lost, p.lost, WORLD * sizeof(int), cudaMemcpyDeviceToHost, s)); CK(cudaStreamSynchronize(s));
+  CK(cudaStreamDestroy(s));
+  for (int r = 0; r < WORLD; ++r) if (lost[r]) {
+    fprintf(stderr, "GPU %d did not receive %d of %d test writes from GPU %d. --gpus needs working peer writes between the cards. "
+            "Leave out --gpus to fold on one card, or check peer-to-peer access and, on bare-metal Linux, the IOMMU setting.\n",
+            RANK, lost[r], p.pages, r);
+    lfExit(1);
+  }
+}
 // a new segment of `bytes` on every rank, each peer's opened (collective)
 inline int openSegment(size_t bytes, const std::string& name) {
   Segment g; g.size = bytes;
@@ -299,6 +363,8 @@ inline int openSegment(size_t bytes, const std::string& name) {
     CK(cudaIpcOpenMemHandle(&g.peer[r], SHM->slot[idx].handle[r], cudaIpcMemLazyEnablePeerAccess));
   }
   barrier();
+  probeSegment(g, idx);
+  barrier();                             // (no rank's caller writes the segment before every rank has counted)
   segments().push_back(g);
   return (int)segments().size() - 1;
 }
