@@ -61,7 +61,7 @@
 #include "structural.cuh"
 #endif
 #if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
-#include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
+#include "bundle_driver.h"   // the weight walk compiles in bundle_driver_tu.cu
 #include "profile.cuh"
 #include "ofold_driver.h"
 
@@ -189,7 +189,7 @@ static bool msaDrawFlag(const std::string& v) {
 // chai-1's second-order sampler
 static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bool setSteps, int& recycles, int& samples, int& steps) {
   lf::RunDefaults d;
-  const std::string name = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  const std::string name = family.empty() ? "" : af3bundle::dialectName(family);
   if (!lf::nativeRunSettings(name, d)) {
     fprintf(stderr, "--defaults: no run settings recorded for %s (%s) - set --recycles, --samples and --steps\n",
             name.empty() ? "a fold with no --family" : name.c_str(), lf::nativeRunFamilies());
@@ -210,7 +210,7 @@ static void applyNativeSampler(const std::string& family, bool setUpdate, bool s
   if (!setUpdate) { diffusion.exponential = false; diffusion.multistep = false; }
   if (!setSchedule) { diffusion.geometric = false; diffusion.scheduleGiven = true; }
   if (!setMsaDraw) MSA_DRAW = "pass";
-  const std::string name = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  const std::string name = family.empty() ? "" : af3bundle::dialectName(family);
   if (name == "chai1") CHAI_SECOND_ORDER = true;
 }
 
@@ -402,8 +402,7 @@ static int foldMain(int argc, char** argv) {
   // worker pass the family the blob belongs to)
   if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
-      lf::weights::Shapes S; S.shape = shapes;
-      return lf::weights::af3WeightLines(family, S);
+      return af3bundle::weightLines(family, shapes);
     });
   // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
@@ -582,7 +581,7 @@ static int foldMain(int argc, char** argv) {
     if (launchWorld == 1 && fast && !proc().f32 && approxAllowed(2) &&
         hopperKernels() && (qk32Want16 || qk32Want8) && tri90::smCount() >= 114 &&
         M.flag("trunk.dialect.chaiAtomStack") &&
-        (family.empty() || lf::weights::dialectNamed(family).t->name == std::string("chai1")))
+        (family.empty() || af3bundle::dialectName(family) == std::string("chai1")))
       live::factorBilinearQkD32(0, !fast);
 #endif
     scanZeroWeights(0);
@@ -614,7 +613,7 @@ static int foldMain(int argc, char** argv) {
     }
   }      // now, beside the cuBLAS warm-up (both are needed before any fold)
   auto ownModelName = [&family]() -> std::string {
-    return family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+    return family.empty() ? "" : af3bundle::dialectName(family);
   };
 #if LF_TRANS_WIDE_ADA
   // Set this before glu256_80 too. Score each variant under its own name.
@@ -966,7 +965,7 @@ static int foldMain(int argc, char** argv) {
   {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
-    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+    const std::string m = family.empty() ? "" : af3bundle::dialectName(family);
 #if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
     // R6 paired both widths on a native V100 build with explicit --no-fp8.
     // This selects only flashGrid attention. The separate triangle product
@@ -1434,7 +1433,7 @@ static int foldMain(int argc, char** argv) {
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   {   // (the short-of-room rule's multiple for this input: common.cuh, LF_SHORT_PAIR_FAST)
-    const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+    const std::string m = family.empty() ? "" : af3bundle::dialectName(family);
     const int pc = (int)M.meta("trunk.embedder.pairChannels");
     // (not with --save-embeddings, whose pair is widened after the trunk, nor a pair loaded from a file)
     // (nor an affinity job: its head holds nine f32 pairs of its own - CODEX)
@@ -1991,13 +1990,13 @@ static int foldMain(int argc, char** argv) {
     // and its fixed-draw graph alone. Sparse plans can vary by pass.
     if (fast && t.native && t.p16 && t.C == 448 && lastPass >= 3 && !t.mcOn && !trunkOracle &&
         GRAPHS && !STAGES && !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 &&
-        hopperKernels() && !family.empty() && lf::weights::dialectNamed(family).t->name == std::string("mol1"))
+        hopperKernels() && !family.empty() && af3bundle::dialectName(family) == std::string("mol1"))
       narrowGraph = &molGraph;
     // Protenix-2 the same way: its MSA draw and MC dropout stay eager, its pairformer blocks replay as one graph
     // (H100, --fp8 --approx=2, same bytes: 400 tokens 1391.1 -> 1379.8 ms, 1000 tokens 7065.3 -> 7054.3 ms)
     else if (fast && t.p16 && (t.native || t.mcOn) && lastPass >= 3 && !trunkOracle && GRAPHS && !STAGES &&
              !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 && hopperKernels() && !family.empty() &&
-             lf::weights::dialectNamed(family).t->name == std::string("protenix2"))
+             af3bundle::dialectName(family) == std::string("protenix2"))
       narrowGraph = &molGraph;
 #endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
