@@ -33,13 +33,38 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #include "atomatt90_s5.cuh"
 #endif
 
+namespace {
+// One host thread may alternate devices. Keep the last successful device
+// separately at each launch site, including each templated specialization.
+int atomDevice() {
+  int device = -1;
+  CK(cudaGetDevice(&device));
+  return device;
+}
+
+int atomSms(int device) {
+  static thread_local int lastDevice = -1;
+  static thread_local int sms = 0;
+  if (lastDevice != device) {
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    lastDevice = device;
+  }
+  return sms;
+}
+}
+
 namespace affn90 {
 #if LF_ATOM_ATT_E8
 // Keep the projection's weight format, CTA geometry and sample order. The guarded output
 // specializations handle both full tiles and tails. First-use weight packing precedes an ordinary launch.
 template <class K, class P>
-static void launchByteQkv(K k, unsigned blocks, size_t smem, bool pdl, const P& p) {
+static void launchByteQkv(int device, K k, unsigned blocks, size_t smem, bool pdl, const P& p) {
   static thread_local std::map<const void*, bool> ready;
+  static thread_local int readyDevice = -1;
+  if (readyDevice != device) {
+    ready.clear();
+    readyDevice = device;
+  }
   bool& ok = ready[reinterpret_cast<const void*>(k)];
   lf_tu::setSmemOnce(k, ok, smem, "atom byte projection");
   if (pdl) pdlLaunch(k, dim3(blocks), dim3(512), smem, p);
@@ -49,11 +74,12 @@ static void launchByteQkv(K k, unsigned blocks, size_t smem, bool pdl, const P& 
 
 void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
-  static bool attr = false;
-  if (!attr) {
+  const int device = atomDevice();
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     CK(cudaFuncSetAttribute(atomQkv90LnK<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
     CK(cudaFuncSetAttribute(atomQkv90LnK<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LN_SMEM));
-    attr = true;
+    attrDevice = device;
   }
   static const int tOn = 1;
   static const bool qkvPre = true;
@@ -65,7 +91,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
 #else
   const bool haccEnvTop = haccAllowed();
 #endif
-  static const int smsQ = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
+  const int smsQ = atomSms(device);
 #ifndef LF_ATOM_QKV2_WAVE
 #define LF_ATOM_QKV2_WAVE 1
 #endif
@@ -88,12 +114,12 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
       auto k = preNormed ? atomQkv90Ln2K<true, false, false, false, true>
                          : p.cond16 ? atomQkv90Ln2K<false, false, true, true, true>
                                     : atomQkv90Ln2K<false, false, true, false, true>;
-      launchByteQkv(k, (A + NA - 1) / NA, SM, !fresh, p);
+      launchByteQkv(device, k, (A + NA - 1) / NA, SM, !fresh, p);
       return;
     }
 #endif
-    static LF_TLS bool attr2 = false;
-    if (!attr2) {
+    static thread_local int attr2Device = -1;
+    if (attr2Device != device) {
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
@@ -101,7 +127,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
       CK(cudaFuncSetAttribute((atomQkv90Ln2K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
-      attr2 = true;
+      attr2Device = device;
     }
     const unsigned grid = (unsigned)((A + NA - 1) / NA);
     const bool isS5 = s5Env && !preNormed && q1 > 0 && A == 5 * q1;
@@ -132,12 +158,12 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
           auto k = preNormed ? atomQkv90LnTK<true, NA, true, false, false, false, true, true>
                              : p.cond16 ? atomQkv90LnTK<false, NA, true, false, true, true, true, true>
                                         : atomQkv90LnTK<false, NA, true, false, true, false, true, true>;
-          launchByteQkv(k, (A + NA - 1) / NA, Q4LNT_SMEM_V<NA>, !fresh, p);
+          launchByteQkv(device, k, (A + NA - 1) / NA, Q4LNT_SMEM_V<NA>, !fresh, p);
           return;
         }
 #endif
-        static LF_TLS bool attrT = false;
-        if (!attrT) {
+        static thread_local int attrTDevice = -1;
+        if (attrTDevice != device) {
           CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           CK(cudaFuncSetAttribute((atomQkv90LnTK<true,  NA, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
@@ -156,7 +182,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
             CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true, true,  false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
             CK(cudaFuncSetAttribute((atomQkv90LnTK<false, NA, true,  true, true,  true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, Q4LNT_SMEM_V<NA>));
           }
-          attrT = true;
+          attrTDevice = device;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
@@ -196,7 +222,7 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
 #if LF_ATOM_ATT_E8
   if (p.out8.ovf) {
     auto k = preNormed ? atomQkv90LnK<true, true> : atomQkv90LnK<false, true>;
-    launchByteQkv(k, (A + 63) / 64, Q4LN_SMEM, false, p);
+    launchByteQkv(device, k, (A + 63) / 64, Q4LN_SMEM, false, p);
     return;
   }
 #endif
@@ -206,17 +232,18 @@ void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fr
 
 void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+  const int device = atomDevice();
   constexpr int SM0_0 = SX_B + 4 * STG_B + 256, SM0_1 = SM0_0 + SX_B;
   constexpr int SM1_0 = SX_B + 3 * (STG_B + 16384) + 256, SM1_1 = SM1_0 + SX_B;
-  static bool attr = false;
-  if (!attr) {
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, false, true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute((atomFfn90LnK<true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
     CK(cudaFuncSetAttribute((atomFfn90LnK<true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
-    attr = true;
+    attrDevice = device;
   }
   static const int tOn = 1;
   static const int sactMode = 1;
@@ -231,8 +258,8 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
         using L0 = TLay<NA, false, false>; using L1 = TLay<NA, true, false>;
         using L0S = TLay<NA, false, true>; using L1S = TLay<NA, true, true>;
         using L0R = TLay<NA, false, true, true>; using L1R = TLay<NA, true, true, true>;
-        static LF_TLS bool attrT = false;
-        if (!attrT) {
+        static thread_local int attrTDevice = -1;
+        if (attrTDevice != device) {
           CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
           CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0::SMEM));
           CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1::SMEM));
@@ -271,7 +298,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true,  true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, true,  true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
-          attrT = true;
+          attrTDevice = device;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
@@ -347,8 +374,8 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
         constexpr int NA = decltype(tag)::value;
         using L1S = TLay<NA, true, true, false, true>;
         using L1R = TLay<NA, true, true, true,  true>;
-        static LF_TLS bool attrU = false;
-        if (!attrU) {
+        static thread_local int attrUDevice = -1;
+        if (attrUDevice != device) {
           if constexpr (NA == 96) {
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, false, false, true, true,  false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
@@ -364,7 +391,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, false, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true, NA, false, true, true,  true,  true, true,  true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
-          attrU = true;
+          attrUDevice = device;
         }
         const unsigned gridT = (unsigned)((A + NA - 1) / NA);
         static const bool pdl = true;
@@ -412,6 +439,7 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
 
 void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+  const int device = atomDevice();
   static const bool pdl = true;
   static const bool s5Env = true;
   static const bool fullEnv = true;
@@ -422,12 +450,12 @@ void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed,
     auto k = preNormed ? e8::atomQkv90LnE8K<true, false, false, false, true>
                        : p.cond16 ? e8::atomQkv90LnE8K<false, false, true, true, true>
                                   : e8::atomQkv90LnE8K<false, false, true, false, true>;
-    launchByteQkv(k, (A + NA - 1) / NA, SM, !fresh, p);
+    launchByteQkv(device, k, (A + NA - 1) / NA, SM, !fresh, p);
     return;
   }
 #endif
-  static LF_TLS bool attr = false;
-  if (!attr) {
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<true,  true,  false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<true,  false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
@@ -435,7 +463,7 @@ void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed,
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
     CK(cudaFuncSetAttribute((e8::atomQkv90LnE8K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM));
-    attr = true;
+    attrDevice = device;
   }
   const unsigned grid = (unsigned)((A + NA - 1) / NA);
   const bool isS5 = s5Env && !preNormed && q1 > 0 && A == 5 * q1;
@@ -457,14 +485,15 @@ void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed,
 
 void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+  const int device = atomDevice();
   static const bool pdl = true;
   static const bool s5Env = true;
   static const bool fullEnv = true;
   constexpr int NA = 64;
   constexpr size_t SM0_0 = e8::FfnE8Lay64<false, false>::SMEM, SM0_1 = e8::FfnE8Lay64<false, true>::SMEM;
   constexpr size_t SM1_0 = e8::FfnE8Lay64<true,  false>::SMEM, SM1_1 = e8::FfnE8Lay64<true,  true>::SMEM;
-  static LF_TLS bool attr = false;
-  if (!attr) {
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  true,  true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  true,  true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_0));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<true,  false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM1_1));
@@ -475,7 +504,7 @@ void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool 
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, true,  true>),  cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_1));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
     CK(cudaFuncSetAttribute((e8::atomFfn90LnE8K<false, false, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, SM0_0));
-    attr = true;
+    attrDevice = device;
   }
   const unsigned grid = (unsigned)((A + NA - 1) / NA);
   const bool isS5 = s5Env && q1 > 0 && A == 5 * q1;
@@ -511,14 +540,17 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
                              int subsets, int heads, int ns, float scale, float outScale,
                              int ord, cudaStream_t stream, bool usePdl, bool hacc) {
   gStream = stream; gPdl = usePdl;
+  const int device = atomDevice();
   struct Cache {
+    int device = -1;
+    int heads = 0;
     const half* kv = nullptr;
     size_t q1 = 0;
     int ns = 0;
     CUtensorMap mk{};
   };
   static thread_local Cache cache{};
-  if (cache.kv != kvAtomAll || cache.q1 != q1 || cache.ns != ns) {
+  if (cache.device != device || cache.heads != heads || cache.kv != kvAtomAll || cache.q1 != q1 || cache.ns != ns) {
     const int W2 = 2 * heads * 32;
     cuuint64_t dims[3] = { (cuuint64_t)W2, (cuuint64_t)q1, (cuuint64_t)ns };
     cuuint64_t strides[2] = { (cuuint64_t)W2 * 2ull, (cuuint64_t)q1 * (cuuint64_t)W2 * 2ull };
@@ -528,6 +560,7 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
                                      CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
                                      CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "atomatt90: mk encode err %d\n", (int)r); exit(1); }
+    cache.device = device; cache.heads = heads;
     cache.kv = kvAtomAll; cache.q1 = q1; cache.ns = ns;
   }
   Params p{};
@@ -539,11 +572,11 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
   p.scale = scale; p.outScale = outScale;
   const int hp = heads >> 1;
   if (hacc) {
-    static thread_local bool carved = false;
-    if (!carved) {
+    static thread_local int carvedDevice = -1;
+    if (carvedDevice != device) {
       cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<0>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
       cudaFuncSetAttribute(atomAtt2HDenseRsHaccK<1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-      carved = true;
+      carvedDevice = device;
     }
     if (ord == 0) {
       const dim3 grid((unsigned)hp, (unsigned)ns, (unsigned)subsets);
@@ -570,9 +603,10 @@ void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvA
 void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
                        int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+  const int device = atomDevice();
 #if LF_ATOM_WIN6_S5
-  static thread_local bool attr = false;
-  if (!attr) {
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     cudaStreamCaptureMode cm = cudaStreamCaptureModeRelaxed;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const bool relaxed = (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone &&
@@ -582,14 +616,9 @@ void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll
     CK(cudaFuncSetAttribute(atomAttWin6MultiShmK,  cudaFuncAttributeMaxDynamicSharedMemorySize, WIN6_MULTI_SMEM));
     CK(cudaFuncSetAttribute(atomAttWin6MultiShmK,  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     if (relaxed) (void)cudaThreadExchangeStreamCaptureMode(&cm);
-    attr = true;
+    attrDevice = device;
   }
-  static const int smCount = [] {
-    int d = 0, n = 132;
-    CK(cudaGetDevice(&d));
-    CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
-    return n;
-  }();
+  const int smCount = atomSms(device);
   const int sChunk = chooseAtomWin6SChunk(subsets, ns, smCount);
   WinS5Params p{};
   cuuint64_t dims[3] = { 256u, (cuuint64_t)w.rows, (cuuint64_t)ns }, strides[2] = { 512u, (cuuint64_t)q1 * 512u };
@@ -613,11 +642,11 @@ void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll
   }
 #else
   constexpr int SMEM = 32768 + 64;
-  static thread_local bool attr = false;
-  if (!attr) {
+  static thread_local int attrDevice = -1;
+  if (attrDevice != device) {
     CK(cudaFuncSetAttribute(atomAttWin6K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
     CK(cudaFuncSetAttribute(atomAttWin6K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-    attr = true;
+    attrDevice = device;
   }
   WinParams p{};
   cuuint64_t dims[3] = { 256u, (cuuint64_t)w.rows, (cuuint64_t)ns }, strides[2] = { 512u, (cuuint64_t)q1 * 512u };
