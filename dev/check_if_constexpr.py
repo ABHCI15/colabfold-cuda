@@ -233,9 +233,23 @@ def branch_starts(t, i, prefixes=True):
     return out
 
 
+def head_open(t, i):
+    """Offset of `(` opening a control header, skipping preprocessor directives."""
+    n = len(t)
+    while i < n:
+        i = skip(t, i)
+        if i >= n:
+            return -1
+        if t[i] == "(":
+            return i
+        w = word(t, i)
+        i += len(w) if w else 1
+    return -1
+
+
 def head(t, i):
     """Past `for (...)`, `if constexpr (...)` and the like."""
-    lp = t.find("(", i)
+    lp = head_open(t, i)
     return closing(t, lp) if lp >= 0 else len(t)
 
 
@@ -303,8 +317,8 @@ def risky_positions(t, i, depth=0):
             if "{" in t[pos:statement(t, pos)] or has_block(t, pos + 2 if w == "do" else head(t, pos), depth + 1):
                 hits.append(pos)
         elif w == "if":
-            lp = t.find("(", pos)
-            if lp >= 0 and "constexpr" not in t[pos:lp]:
+            lp = head_open(t, pos)
+            if lp >= 0 and word(t, skip(t, pos + 2)) != "constexpr":
                 body = closing(t, lp)
                 if risky_positions(t, body, depth + 1):
                     hits.append(pos)
