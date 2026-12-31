@@ -172,6 +172,52 @@ inline uint64_t packSmallName8(std::string_view sv) {
   return v;
 }
 
+// Only re-read the points if the covariance is outside the useful range
+// for the squared Jacobi convergence test. No max-reduction in the hot loop.
+struct ScaledMoments {
+  V3 a{}, b{};
+  double cov[3][3]{};
+};
+inline bool scaleMoments(const V3* a, const V3* b, const double* w, size_t n, ScaledMoments& out) {
+  double ma = 0, mb = 0, mw = 0;
+  for (size_t i = 0; i < n; ++i) if (w[i] > 0) {
+    mw = std::max(mw, w[i]);
+    for (int j = 0; j < 3; ++j) {
+      if (!std::isfinite(a[i][j]) || !std::isfinite(b[i][j])) return false;
+      ma = std::max(ma, std::fabs(a[i][j]));
+      mb = std::max(mb, std::fabs(b[i][j]));
+    }
+  }
+  if (!(mw > 0) || !std::isfinite(mw)) return false;
+  // Positive power-of-two factors cancel in the rotation. Scale before
+  // forming weighted means, which can overflow even for finite points.
+  const int ea = ma ? -std::ilogb(ma) : 0, eb = mb ? -std::ilogb(mb) : 0, ew = -std::ilogb(mw);
+  double sw = 0;
+  for (size_t i = 0; i < n; ++i) if (w[i] > 0) {
+    const double wi = std::ldexp(w[i], ew);
+    sw += wi;
+    for (int j = 0; j < 3; ++j) {
+      out.a[j] += wi * std::ldexp(a[i][j], ea);
+      out.b[j] += wi * std::ldexp(b[i][j], eb);
+    }
+  }
+  for (int j = 0; j < 3; ++j) { out.a[j] /= sw; out.b[j] /= sw; }
+  for (size_t i = 0; i < n; ++i) if (w[i] > 0) {
+    const double wi = std::ldexp(w[i], ew);
+    V3 wa, db;
+    for (int j = 0; j < 3; ++j) {
+      wa[j] = wi * (std::ldexp(a[i][j], ea) - out.a[j]);
+      db[j] = std::ldexp(b[i][j], eb) - out.b[j];
+    }
+    for (int j = 0; j < 3; ++j) for (int k = 0; k < 3; ++k) out.cov[j][k] += wa[j] * db[k];
+  }
+  for (int j = 0; j < 3; ++j) {
+    out.a[j] = std::ldexp(out.a[j], -ea);
+    out.b[j] = std::ldexp(out.b[j], -eb);
+  }
+  return true;
+}
+
 }  // namespace detail
 
 // R, t minimising sum w |R a_i + t - b_i|^2, a proper rotation (align_pred_to_true without reflection: a, the pose
@@ -199,6 +245,19 @@ inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, con
     s00 += wa0 * db0; s01 += wa0 * db1; s02 += wa0 * db2;
     s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
     s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
+  }
+  const double mag = std::fabs(s00) + std::fabs(s01) + std::fabs(s02)
+                   + std::fabs(s10) + std::fabs(s11) + std::fabs(s12)
+                   + std::fabs(s20) + std::fabs(s21) + std::fabs(s22);
+  if (!(mag >= 1e-120 && mag <= 1e120)) {
+    detail::ScaledMoments m;
+    if (detail::scaleMoments(ap, bp, wp, n, m)) {
+      ca0 = m.a[0]; ca1 = m.a[1]; ca2 = m.a[2];
+      cb0 = m.b[0]; cb1 = m.b[1]; cb2 = m.b[2];
+      s00 = m.cov[0][0]; s01 = m.cov[0][1]; s02 = m.cov[0][2];
+      s10 = m.cov[1][0]; s11 = m.cov[1][1]; s12 = m.cov[1][2];
+      s20 = m.cov[2][0]; s21 = m.cov[2][1]; s22 = m.cov[2][2];
+    }
   }
   double A[4][4] = {{s00 + s11 + s22, s12 - s21, s20 - s02, s01 - s10},
                     {s12 - s21, s00 - s11 - s22, s01 + s10, s20 + s02},
@@ -282,6 +341,19 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
       s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
       s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
     }
+    const double mag = std::fabs(s00) + std::fabs(s01) + std::fabs(s02)
+                     + std::fabs(s10) + std::fabs(s11) + std::fabs(s12)
+                     + std::fabs(s20) + std::fabs(s21) + std::fabs(s22);
+    if (!(mag >= 1e-120 && mag <= 1e120)) {
+      detail::ScaledMoments m;
+      if (detail::scaleMoments(ap, bp, mp, n, m)) {
+        ca0 = m.a[0]; ca1 = m.a[1]; ca2 = m.a[2];
+        cb0 = m.b[0]; cb1 = m.b[1]; cb2 = m.b[2];
+        s00 = m.cov[0][0]; s01 = m.cov[0][1]; s02 = m.cov[0][2];
+        s10 = m.cov[1][0]; s11 = m.cov[1][1]; s12 = m.cov[1][2];
+        s20 = m.cov[2][0]; s21 = m.cov[2][1]; s22 = m.cov[2][2];
+      }
+    }
     double A[4][4] = {{s00 + s11 + s22, s12 - s21, s20 - s02, s01 - s10},
                       {s12 - s21, s00 - s11 - s22, s01 + s10, s20 + s02},
                       {s20 - s02, s01 + s10, -s00 + s11 - s22, s12 + s21},
@@ -325,7 +397,36 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
     double dd = 0; dd += dx * dx; dd += dy * dy; dd += dz * dz;
     s += mi * dd;
   }
-  return std::sqrt(s / sw + eps);
+  const double mean = s / sw;
+  if (std::isfinite(sw) && std::isfinite(mean) &&
+      ((s >= std::numeric_limits<double>::min() && mean >= std::numeric_limits<double>::min()) ||
+       (sw >= 1 && mean < std::numeric_limits<double>::min() && eps >= std::numeric_limits<double>::min())))
+    return std::sqrt(mean + eps);
+  // A squared residual can overflow or underflow even when its RMS fits.
+  // Scale the coordinates first and add sqrt(eps) in the original units.
+  if (eps < 0) return std::sqrt(mean + eps);
+  double md = std::max({std::fabs(t0), std::fabs(t1), std::fabs(t2)}), mw = 0;
+  for (size_t i = 0; i < n; ++i) if (mp[i] > 0) {
+    mw = std::max(mw, mp[i]);
+    for (int j = 0; j < 3; ++j)
+      md = std::max({md, std::fabs(ap[i][j]), std::fabs(bp[i][j])});
+  }
+  if (!(md > 0 && mw > 0) || !std::isfinite(md) || !std::isfinite(mw)) return std::sqrt(mean + eps);
+  const int ed = -std::ilogb(md), ew = -std::ilogb(mw);
+  double ss = 0, sumW = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double wi = std::ldexp(mp[i], ew);
+    sumW += wi;
+    if (!(wi > 0)) continue;
+    const V3 scaled{std::ldexp(ap[i][0], ed), std::ldexp(ap[i][1], ed), std::ldexp(ap[i][2], ed)};
+    for (int j = 0; j < 3; ++j) {
+      double v = std::ldexp(r.t[j], ed);
+      for (int k = 0; k < 3; ++k) v += r.R[j][k] * scaled[k];
+      const double d = v - std::ldexp(bp[i][j], ed);
+      ss += wi * d * d;
+    }
+  }
+  return std::hypot(std::ldexp(std::sqrt(ss / sumW), -ed), std::sqrt(eps));
 }
 inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask, double eps) {
   if (pd.size() != gt.size() || pd.size() != mask.size()) {
