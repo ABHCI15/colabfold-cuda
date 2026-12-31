@@ -26,6 +26,12 @@
 #ifndef LF_AF2_EXACT_HALVELAST
 #define LF_AF2_EXACT_HALVELAST 0
 #endif
+#ifndef LF_AF2_OUTLN90_FAST
+#define LF_AF2_OUTLN90_FAST 0
+#endif
+#if LF_AF2_OUTLN90_FAST != 0 && LF_AF2_OUTLN90_FAST != 1
+#error "LF_AF2_OUTLN90_FAST must be 0 or 1"
+#endif
 
 namespace outln90 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
@@ -293,6 +299,22 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
     *reinterpret_cast<float4*>(of + 4) = __ldg(reinterpret_cast<const float4*>(p.lnO + c0 + 4));
 
     // Warp-private 2-pass epilogue: h=0 handles rows [0..7], h=1 handles rows [8..15] of this warp
+#if LF_AF2_OUTLN90_FAST
+    size_t srH = 0, lrH = 0;
+    if constexpr (TRANS_MODE == 1) {
+      if (rowBase < p.rows) {
+        if ((unsigned long long)p.rows <= 0xffffffffull) {
+          const uint32_t r32 = (uint32_t)rowBase, l32 = (uint32_t)p.L;
+          const uint32_t s32 = r32 / l32;
+          srH = (size_t)s32;
+          lrH = (size_t)(r32 - s32 * l32);
+        } else {
+          srH = (size_t)rowBase / (size_t)p.L;
+          lrH = (size_t)rowBase - srH * (size_t)p.L;
+        }
+      }
+    }
+#endif
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       if (h == 1 && rowBase + 8 >= p.rows) break;
@@ -339,6 +361,63 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
       }
 #endif
       __syncwarp();
+#if LF_AF2_OUTLN90_FAST
+      // 3. Warp-per-row: store msa, prefetch h=1 msa into freed Vw slot, exact 2-pass LN, store xn
+#pragma unroll 1
+      for (int r8 = 0; r8 < 8; ++r8) {
+        const long long row = rowBase + 8 * h + r8;
+        if (row >= p.rows) break;
+        const uint4 ob = *reinterpret_cast<const uint4*>(Vw + r8 * LDV + c0);
+        if (h == 0) {
+          const long long row1 = rowBase + 8 + r8;
+          if (row1 < p.rows) cpAsync16(Vw + r8 * LDV + c0, p.msa + msaRowOf(row1) * C + c0);
+          else *reinterpret_cast<uint4*>(Vw + r8 * LDV + c0) = make_uint4(0, 0, 0, 0);
+        }
+        const size_t mRow = msaRowOf(row);
+        *reinterpret_cast<uint4*>(p.msa + mRow * C + c0) = ob;
+        float v[8];
+        const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&ob);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { const float2 f = __bfloat1622float2(bp[e]); v[2 * e] = f.x; v[2 * e + 1] = f.y; }
+        float s = 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s += v[e];
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+        const float mean = s / C;
+        float q2 = 0.f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q2 += d * d; }
+        for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(~0u, q2, o);
+        const float inv = rsqrtf(q2 / C + 1e-5f);
+        size_t dstRow = mRow;
+        if constexpr (TRANS_MODE == 1) {
+          dstRow = lrH * (size_t)p.N + srH;
+          if (++lrH == (size_t)p.L) { lrH = 0; ++srH; }
+        }
+        if constexpr (std::is_same_v<TO, __nv_fp8_e4m3>) {
+          const float k0 = (v[0] - mean) * inv * sc[0] + of[0], k1 = (v[1] - mean) * inv * sc[1] + of[1];
+          const float k2 = (v[2] - mean) * inv * sc[2] + of[2], k3 = (v[3] - mean) * inv * sc[3] + of[3];
+          const float k4 = (v[4] - mean) * inv * sc[4] + of[4], k5 = (v[5] - mean) * inv * sc[5] + of[5];
+          const float k6 = (v[6] - mean) * inv * sc[6] + of[6], k7 = (v[7] - mean) * inv * sc[7] + of[7];
+          const uint32_t p0 = e8x2(k0 * OLN_F8_SCALE, k1 * OLN_F8_SCALE) | (e8x2(k2 * OLN_F8_SCALE, k3 * OLN_F8_SCALE) << 16);
+          const uint32_t p1 = e8x2(k4 * OLN_F8_SCALE, k5 * OLN_F8_SCALE) | (e8x2(k6 * OLN_F8_SCALE, k7 * OLN_F8_SCALE) << 16);
+          *reinterpret_cast<uint2*>(p.xn + dstRow * C + c0) = make_uint2(p0, p1);
+        } else {
+          uint4 xo;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const float a = (v[2 * e]     - mean) * inv * sc[2 * e]     + of[2 * e];
+            const float b = (v[2 * e + 1] - mean) * inv * sc[2 * e + 1] + of[2 * e + 1];
+            if constexpr (std::is_same_v<TO, half>) {
+              reinterpret_cast<half2*>(&xo)[e] = __floats2half2_rn(a, b);
+            } else {
+              reinterpret_cast<__nv_bfloat162*>(&xo)[e] = __floats2bfloat162_rn(a, b);
+            }
+          }
+          *reinterpret_cast<uint4*>(p.xn + dstRow * C + c0) = xo;
+        }
+      }
+#else
       // 3. Warp-per-row: store msa, prefetch h=1 msa into freed Vw slot, exact 2-pass LN, store xn
 #pragma unroll 1
       for (int r8 = 0; r8 < 8; ++r8) {
@@ -400,6 +479,7 @@ __global__ void __launch_bounds__(NTHR, 1) outLn90K(const __grid_constant__ Para
           *reinterpret_cast<uint4*>(p.xn + dstRow * C + c0) = xo;
         }
       }
+#endif
       if (h == 0) cpAsyncCommit();
     }
   }
