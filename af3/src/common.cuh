@@ -64,7 +64,7 @@
 #if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT
 // Kernel parts (compiled from dev/host_cut.py with explicit instantiations only) export no host code using CK/CB;
 // fixing file/line here keeps line insertions in headers from perturbing every unrelated shard's preprocessed text.
-#define LF_CK_FILE ""
+#define LF_CK_FILE "a kernel part"
 #define LF_CK_LINE 0
 #else
 #define LF_CK_FILE __FILE__
