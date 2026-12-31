@@ -20,6 +20,8 @@
 // Not emulated: Adam's weight_decay 1e-8 (coupled L2, use_adamw false - a hundred-millionth of each weight a step);
 // the scheduler's first decay one step later (Protenix decays at step 50,000 itself, OpenFold3's from 50,001).
 #pragma once
+#include <limits>
+#include <stdexcept>
 #include "recipe_of3.h"
 #include "protenixcrop.h"
 #include "protenixperm.h"
@@ -98,15 +100,27 @@ struct ProtenixRecipe : Of3Recipe {
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
     const int n = base.n;
-    if (n < 0 || L.atomized.size() < (size_t)n || L.start.size() < (size_t)n ||
-        L.lddtRep.size() < (size_t)n || base.asym.size() < (size_t)n || base.uid.size() < (size_t)n)
-      throw std::invalid_argument("ProtenixRecipe::cropTokens: invalid token count or short layout/example arrays");
+    if (n < 0 || base.dense < 0)
+      throw std::invalid_argument("ProtenixRecipe::cropTokens: negative base.n or base.dense");
+    if (n > 0 && base.dense > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)base.dense)
+      throw std::invalid_argument("ProtenixRecipe::cropTokens: base.n * base.dense overflows size_t");
+    const size_t totalAtoms = (size_t)n * (size_t)base.dense;
+    if (L.atomized.size() < (size_t)n || L.start.size() < (size_t)n || L.lddtRep.size() < (size_t)n ||
+        base.asym.size() < (size_t)n)
+      throw std::invalid_argument("ProtenixRecipe::cropTokens: token array shorter than base.n");
+    if (base.uid.size() < totalAtoms)
+      throw std::invalid_argument("ProtenixRecipe::cropTokens: base.uid shorter than base.n * base.dense");
     std::vector<int> centre((size_t)n);
     int* centrePtr = centre.data();
     const char* atomizedPtr = L.atomized.data();
     const int* startPtr = L.start.data();
     const int* lddtRepPtr = L.lddtRep.data();
-    for (int t = 0; t < n; ++t) centrePtr[t] = atomizedPtr[t] ? startPtr[t] : lddtRepPtr[t];
+    for (int t = 0; t < n; ++t) {
+      const int c = atomizedPtr[t] ? startPtr[t] : lddtRepPtr[t];
+      if (c >= 0 && (size_t)c >= base.uid.size())
+        throw std::invalid_argument("ProtenixRecipe::cropTokens: token centre exceeds base.uid size");
+      centrePtr[t] = c;
+    }
     const auto tok = pxcrop::tokens(n, base.dense, base.asym.data(), centre, L.exists, base.uid.data(), base.xt, base.gm);
     // (the reference chains: the example's preferred chain or interface, by pxcrop::tokens's numbering; else every one)
     std::vector<int> ref;
