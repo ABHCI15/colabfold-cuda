@@ -2700,6 +2700,7 @@ inline bool probeQkvOnly48() {
   }
   static LF_TLS int8_t state[64] = {};
   if (state[dev] != 0) return state[dev] > 0;
+  if (capturingNow()) return false;     // first use primes attributes on an eager pass
   CaptureRelaxed scope;
   const int cc = ccOf();
   cudaFuncAttributes a{};

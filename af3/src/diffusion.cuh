@@ -7456,6 +7456,19 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     }
   }
 #endif
+#if LF_CHAI_QKV_NOGATE_SM80 && LF_DIFF_ATTN80 && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
+  // The three projections use a separate packed weight even if the four-column pack is resident.
+  // A cached block remains usable with no spare room. A capture may only reuse warmed weights.
+  int qkvOnlyRoom80 = -1;
+  auto haveQkvOnly80 = [&](const std::string& block) {
+    if (WH.count(block + ".qkv~")) return true;
+    if (qkvOnlyRoom80 < 0) {
+      const size_t need = (size_t)tc.nblocks * 2u * (size_t)C * (size_t)(3 * Wd) * sizeof(half);
+      qkvOnlyRoom80 = !capturingNow() && roomFor(need);
+    }
+    return qkvOnlyRoom80 != 0;
+  };
+#endif
   for (int b = 0; b < tc.nblocks; ++b) {
     std::string B = Tn + ".superBlocks." + std::to_string(b / perSuper) + ".blocks." + std::to_string(b % perSuper);
     const T* g = gNorm + (size_t)b * 4 * C; const T* z = gRaw + (size_t)b * 2 * C;
@@ -7574,7 +7587,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           b < (int)tc.biasHalf.size() && tc.biasHalf[b] &&
           D == 48 && C == 768 && Wd == 768 && (tc.stride & 7) == 0 && krows >= 64 && grows >= 64 &&
           !(NS == 1 && n <= 192) &&
-          diffattn80::canRunQkvOnly(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, Wopt(B + ".qBias"))) {
+          diffattn80::canRunQkvOnly(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, Wopt(B + ".qBias")) &&
+          haveQkvOnly80(B)) {
         sm80NoGateOk = true;
         qkvOnly = true;
       }
