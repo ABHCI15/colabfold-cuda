@@ -702,43 +702,65 @@ struct Json {
   enum T { NUL, BOOL, NUM, STR, ARR, OBJ } t = NUL;
   double num = 0; std::string str; std::vector<Json> arr; std::vector<std::pair<std::string, Json>> obj;
   const Json* get(const std::string& k) const { for (auto& [n, v] : obj) if (n == k) return &v; return nullptr; }
-  static Json parse(const std::string& text) { size_t i = 0; Json v = value(text, i); return v; }
+  [[noreturn]] static void fail(const char* msg) { fprintf(stderr, "JSON: %s\n", msg); lfExit(1); }
+  static Json parse(const std::string& text) {
+    size_t i = 0; Json v = value(text, i); ws(text, i);
+    if (i != text.size()) fail("trailing garbage");
+    return v;
+  }
   static void ws(const std::string& s, size_t& i) { while (i < s.size() && isspace((unsigned char)s[i])) ++i; }
   static std::string string_(const std::string& s, size_t& i) {
+    if (i >= s.size() || s[i] != '"') fail("expected string");
     std::string out; ++i;
     while (i < s.size() && s[i] != '"') {
       if (s[i] == '\\') {
-        ++i; char c = s[i++];
-        if (c == 'n') out += '\n'; else if (c == 't') out += '\t'; else if (c == 'u') { out += '?'; i += 4; }
+        ++i;
+        if (i >= s.size()) fail("unterminated escape");
+        char c = s[i++];
+        if (c == 'n') out += '\n'; else if (c == 't') out += '\t';
+        else if (c == 'u') { if (s.size() - i < 4) fail("truncated unicode escape"); out += '?'; i += 4; }
         else out += c;
       } else out += s[i++];
     }
+    if (i >= s.size() || s[i] != '"') fail("unterminated string");
     ++i; return out;
   }
   static Json value(const std::string& s, size_t& i) {
     ws(s, i); Json v;
-    if (i >= s.size()) { fprintf(stderr, "JSON: unexpected end\n"); lfExit(1); }
+    if (i >= s.size()) fail("unexpected end");
     char c = s[i];
     if (c == '{') {
       v.t = OBJ; ++i; ws(s, i);
+      if (i >= s.size()) fail("unexpected end");
       if (s[i] == '}') { ++i; return v; }
       for (;;) {
-        ws(s, i); std::string k = string_(s, i); ws(s, i); ++i;     // ':'
+        ws(s, i); std::string k = string_(s, i); ws(s, i);
+        if (i >= s.size() || s[i] != ':') fail("expected ':'");
+        ++i;
         v.obj.push_back({k, value(s, i)}); ws(s, i);
         if (i < s.size() && s[i] == ',') { ++i; continue; }
-        ++i; return v;                                            // '}'
+        if (i >= s.size() || s[i] != '}') fail("expected '}'");
+        ++i; return v;
       }
     }
     if (c == '[') {
       v.t = ARR; ++i; ws(s, i);
+      if (i >= s.size()) fail("unexpected end");
       if (s[i] == ']') { ++i; return v; }
-      for (;;) { v.arr.push_back(value(s, i)); ws(s, i); if (i < s.size() && s[i] == ',') { ++i; continue; } ++i; return v; }
+      for (;;) {
+        v.arr.push_back(value(s, i)); ws(s, i);
+        if (i < s.size() && s[i] == ',') { ++i; continue; }
+        if (i >= s.size() || s[i] != ']') fail("expected ']'");
+        ++i; return v;
+      }
     }
     if (c == '"') { v.t = STR; v.str = string_(s, i); return v; }
-    if (!strncmp(s.c_str() + i, "true", 4)) { v.t = BOOL; v.num = 1; i += 4; return v; }
-    if (!strncmp(s.c_str() + i, "false", 5)) { v.t = BOOL; i += 5; return v; }
-    if (!strncmp(s.c_str() + i, "null", 4)) { i += 4; return v; }
-    char* end; v.t = NUM; v.num = strtod(s.c_str() + i, &end); i = end - s.c_str(); return v;
+    if (s.size() - i >= 4 && !strncmp(s.c_str() + i, "true", 4)) { v.t = BOOL; v.num = 1; i += 4; return v; }
+    if (s.size() - i >= 5 && !strncmp(s.c_str() + i, "false", 5)) { v.t = BOOL; i += 5; return v; }
+    if (s.size() - i >= 4 && !strncmp(s.c_str() + i, "null", 4)) { i += 4; return v; }
+    char* end = nullptr; v.t = NUM; v.num = strtod(s.c_str() + i, &end);
+    if (end == s.c_str() + i || !std::isfinite(v.num)) fail("invalid value");
+    i = (size_t)(end - s.c_str()); return v;
   }
 };
 // the decode, one tensor of the shard a blockIdx.y
@@ -1233,7 +1255,9 @@ struct Model {
       if (hostOnly.count(name)) { e.devOffset = DROPPED; continue; }      // (read on the host alone: no device copy)
       ts.push_back(&e);
     }
-    std::sort(ts.begin(), ts.end(), [](const Entry* a, const Entry* b) { return a->offset < b->offset; });
+    std::sort(ts.begin(), ts.end(), [](const Entry* a, const Entry* b) {
+      return a->offset < b->offset || (a->offset == b->offset && a->length > b->length);
+    });
     size_t at = 0, end = 0;          // a tensor sharing (or overlapping) the last one's range keeps its place in it
     for (Entry* e : ts) {
       if (!sg.runs.empty() && e->offset < end) {
