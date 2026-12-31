@@ -134,12 +134,11 @@ fi
 if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
-# Only sm_90a has bodies for the 4x4 Hopper attention tails. Keep the
-# dispatch and hot units on every card (including the Blackwell selectors).
-# External nvcc options can add targets that archflags does not describe.
-omit_fl90_tails=""
-if [[ "$archflags" != *sm_90* && "$archflags" != *compute_90* && -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ]]; then
-  omit_fl90_tails=1
+# Omit a family only when none of the requested images can use it. Extra
+# nvcc options can add targets beyond archflags, so keep all units then.
+omit_h90_attn=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_90* && "$archflags" != *compute_90* ]]; then
+  omit_h90_attn=1
 fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
@@ -655,6 +654,12 @@ for port in "${ports[@]}"; do
   fi
   # Standalone cf-af2 prunes Hopper forms AF2 cannot reach (LF_AF2_ONLY=1); joint af3+af2 builds
   # omit it so both ports share the same Hopper attention objects via share_pair.
+  target_defs=()
+  case "$port" in
+    af3|af2)
+      [ -z "$omit_h90_attn" ] || target_defs+=(-DLF_BUILD_NO_H90_ATTN=1)
+      ;;
+  esac
   af2_only=""; af2_only_flag=()
   if [ "$port" = af2 ] && [ -z "$share_pair" ]; then
     af2_only=1; has_af2_only=""
@@ -689,6 +694,7 @@ for port in "${ports[@]}"; do
   if [ "${CFW_KERNELS:-0}" = 1 ] && [ -n "${CFW_KEYBASE:-}" ]; then stamp+=" cfw-kernels"; fi
   # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
   [ -z "$af2_only" ] || stamp+=" af2only-shards"
+  [ ${#target_defs[@]} -eq 0 ] || stamp+=" ${target_defs[*]}"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
@@ -717,11 +723,20 @@ for port in "${ports[@]}"; do
   if [ ${#others[@]} -gt 1 ]; then
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
-      if [ -n "$omit_fl90_tails" ]; then
-        case "${x##*/}" in
-          flash90_4x4_16_l[0-9]*_tu.cu|flash90_4x4_16_rh_tu.cu|flash90_4x4_8_l[0-9]*_tu.cu|flash90_4x4_8_e[01]_r[01]_tu.cu) continue ;;
-        esac
-      fi
+      # The 8-bit 4x4 root also implements Blackwell selectors. Keep it,
+      # and keep new files until their host and device callers are checked.
+      case "$port:${x##*/}" in
+        af[23]:flash90_4x4_8_tu.cu) ;;
+        af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e[01]_r[01]_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu|\
+        af[23]:flash90_4x4_16_tu.cu|af[23]:flash90_4x4_16_rh_tu.cu|af[23]:flash90_4x4_16_hot_tu.cu|\
+        af[23]:flash90_4x4_16_l[0-9]*_tu.cu|af[23]:flash90_4x2_16_tu.cu|af[23]:flash90_keepkv_tu.cu|\
+        af[23]:flash90_d32_tu.cu|af[23]:flash90_d1664_tu.cu|af[23]:flash90_d64_2x2_tu.cu|af[23]:flash90_d64v8_tu.cu|\
+        af[23]:flash90_long.cu|af[23]:flash90_long_4x2_16_tu.cu|af[23]:flash90_long_4x2_8_tu.cu|af[23]:flash90_long_4x3_tu.cu|\
+        af[23]:flash90_med_gated_tu.cu|af[23]:flash90_med_gated_hacc_tu.cu|af[23]:flash90_med_nogate_tu.cu|\
+        af[23]:flash90_short_gated_tu.cu|af[23]:flash90_short_gated_hacc_tu.cu|af[23]:flash90_short_nogate_tu.cu|\
+        af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu)
+          [ -z "$omit_h90_attn" ] || continue ;;
+      esac
       case "$(basename "$x")" in
         kshard*_tu.cu) shards+=("$x") ;;
         ofold_driver_tu.cu|diffusion_driver_tu.cu|trunk_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
@@ -756,7 +771,7 @@ for port in "${ports[@]}"; do
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+        ${target_defs[@]+"${target_defs[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
@@ -770,11 +785,9 @@ for port in "${ports[@]}"; do
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
-          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
-        if [ -n "$omit_fl90_tails" ]; then
-          case "${x##*/}" in
-            flash90_4x4_16_tu.cu|flash90_4x4_8_tu.cu) cmd+=(-DLF_BUILD_NO_FL90_TAILS=1) ;;
-          esac
+          ${cupti[@]+"${cupti[@]}"} ${target_defs[@]+"${target_defs[@]}"} ${defines[@]+"${defines[@]}"})
+        if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
+          cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj
         if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then

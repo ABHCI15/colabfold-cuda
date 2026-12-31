@@ -111,6 +111,10 @@ inline bool wantV512(int n, int heads, int D, size_t rows) {
 }
 template <bool QKV = false>
 inline void run(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+#if defined(LF_BUILD_NO_H90_ATTN)
+  fprintf(stderr, "tok90: Hopper attention requested without an sm_90a image (n=%d, rows=%zu)\n", n, rows);
+  lfExit(1);
+#else
 #ifdef LF_EF2_BUILD
   const bool allowHacc = false;
 #else
@@ -121,6 +125,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
   const bool approx = lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
   if ((allowHacc && n >= 193) || approx) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
   tu_run(QKV, qkvg, bias, stride, out, n, heads, rows, scale, qBias, TOK90_E8, TOK90_BIASPRE, allowHacc, ovf, &TOK90_RAN, STREAM, pdlUse(), approx, TOK90_V512, TOK90_VT8, TOK90_VT8_SCALE, &TOK90_VT8_RAN, TOK90_QK8, TOK90_BIAS_E8);
+#endif
 }
 inline bool use(int n, size_t rows) {
   static const bool on = hopperKernels();

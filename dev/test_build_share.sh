@@ -25,6 +25,7 @@ if [[ $all == *" -E "* ]]; then cat "$src"; ! grep -q LF_TLS "$src" || [[ $all !
 if [ -n "$src" ]; then
   port=af3; [[ $all != *LF_TLS* && $out != *cf-af2* ]] || port=af2; [[ $out != *cf-ef2* ]] || port=ef2
   echo "$port $(basename "$src" .cu)" >> "$dir/calls"
+  if [[ $all == *" -DLF_BUILD_NO_H90_ATTN=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90"; fi
   if [[ $all == *" -DLF_AF2_ONLY=1 "* ]]; then echo "$(basename "$src" .cu)" >> "$dir/only"; fi
   if [ -f "$dir/fail" ] && [ "$port $(basename "$src" .cu)" = "$(cat "$dir/fail")" ]; then exit 1; fi
 fi
@@ -32,7 +33,7 @@ fi
 E
   chmod +x "$r"/bin/*; echo "$r"
 }
-run() { local r="$1"; shift; : > "$r/bin/calls"; PATH="$r/bin:/usr/bin:/bin" timeout 60 bash "$r/build.sh" --archs=90a "$@" > "$r/out" 2>&1; }
+run() { local r="$1"; shift; : > "$r/bin/calls"; PATH="$r/bin:/usr/bin:/bin" timeout 60 bash "$r/build.sh" --archs="${test_archs:-90a}" "$@" > "$r/out" 2>&1; }
 calls() { grep flash90 "$1/bin/calls" | sort | paste -sd';' || true; }
 want() { [ "$2" = "$3" ] || { echo "FAIL $1: $2, not $3" >&2; exit 1; }; }
 
@@ -62,5 +63,28 @@ options() {     # same preprocessed source, different code generation in each po
   want options "$(calls "$r")" "af2 flash90_one_tu;af2 flash90_two_tu;af3 flash90_one_tu;af3 flash90_two_tu"
   [ -x "$r/cf-af3" ] && [ -x "$r/cf-af2" ]
 }
-pids=(); for t in both alone failing options; do $t & pids+=($!); done
+targets() {
+  local r test_archs
+  r="$(sandbox targets)"
+  for f in flash90_4x4_8_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu; do
+    echo "// $f" > "$r/af3/src/$f.cu"
+  done
+  test_archs="80 120"
+  run "$r" af3 af2
+  # The selector is shared, the caller and every driver part have the same build flag.
+  want selectors "$(grep -c ' flash90_4x4_8_tu$' "$r/bin/calls")" 1
+  if grep -Eq ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls"; then return 1; fi
+  want stubs "$(grep -E ' (af[23]|kshard1_tu|diffusion_driver_tu)$' "$r/bin/no90" | sort | paste -sd';')" \
+    "af2 af2;af2 kshard1_tu;af3 af3;af3 diffusion_driver_tu;af3 kshard1_tu"
+  : > "$r/bin/no90"
+  test_archs="80 90a 120"
+  run "$r" af3 af2
+  [ ! -s "$r/bin/no90" ]
+  want mixed "$(grep -Ec ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls")" 4
+  test_archs=89
+  NVCC_APPEND_FLAGS="-gencode arch=compute_90a,code=sm_90a" run "$r" af3
+  [ ! -s "$r/bin/no90" ]
+  want appended "$(grep -c ' tok90_tu$' "$r/bin/calls")" 1
+}
+pids=(); for t in both alone failing options targets; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"
