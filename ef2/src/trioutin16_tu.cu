@@ -82,6 +82,35 @@ T90_DEVI void oi16_chain32(float (&acc)[16], const uint32_t (&f)[KS][4], uint64_
   oi16_chain32_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS>{});
 }
 
+
+#if LF_EF2_HACC
+template <int OFF, int SD = 1>
+T90_DEVI void oi16_mma32H(uint32_t (&d)[8], const uint32_t (&a)[4], uint32_t lo, uint32_t hi) {
+  if constexpr (SD == 0) {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %12, %14;\nmov.b64 ds, {l, %13};\n"
+      "wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, ds, 0, 1, 1, 0;\n}\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]), "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  } else {
+    asm volatile(
+      "{\n.reg .b32 l;\n.reg .b64 ds;\nadd.u32 l, %12, %14;\nmov.b64 ds, {l, %13};\n"
+      "wgmma.mma_async.sync.aligned.m64n32k16.f16.f16.f16 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9,%10,%11}, ds, 1, 1, 1, 0;\n}\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]), "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
+  }
+}
+template <int... Is>
+T90_DEVI void oi16_chain32H_(uint32_t (&acc)[8], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
+  (oi16_mma32H<(Is >> 2) * 4096 + (Is & 3) * 32, Is ? 1 : 0>(acc, f[Is], lo, hi), ...);
+}
+T90_DEVI void oi16_chain32H(uint32_t (&acc)[8], const uint32_t (&f)[KS][4], uint64_t desc) {
+  oi16_chain32H_(acc, f, (uint32_t)desc, (uint32_t)(desc >> 32), std::make_integer_sequence<int, KS>{});
+}
+#endif
+
 T90_DEVI void oi16_ln_regs_ldg(uint32_t (&fa)[KS][4], const float* g, const float* b, int lane, float eps) {
   const int q = lane & 3;
   float sa = 0.f, sb = 0.f;
@@ -167,14 +196,26 @@ struct OI16EParams : OI16Params {
   CUtensorMap tm_xe, tm_ze, tm_zoe, tm_abe;
   int body_tiles;
 };
+#if LF_EF2_HACC
+struct OI16ParamsH : OI16Params { alignas(64) unsigned* ovf; };
+struct OI16EParamsH : OI16EParams { alignas(64) unsigned* ovf; };
+#endif
 
 constexpr int OI16_SMEM = 65536 + 65536 + 3 * 32768 + 256;
 static_assert(OI16_SMEM <= 232448, "triOutIn90F16K shared memory over sm_90's 227 KB");
 
+#if LF_EF2_HACC
+template <class P, bool HACC = false>
+#else
 template <class P>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant__ P p) {
 #if LF_TRI90
+#if LF_EF2_HACC
+  constexpr bool EDGE = std::is_same_v<P, OI16EParams> || std::is_same_v<P, OI16EParamsH>;
+#else
   constexpr bool EDGE = std::is_same_v<P, OI16EParams>;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sZ     = smem;                                   // [  0.. 64 KB) <-> sW128[0]
   uint8_t* sX     = smem + 65536;                           // [ 64..128 KB) <-> sW128[1] (WG-private: 2 x 32 KB)
@@ -350,17 +391,30 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 
     // ---- Phase 1: 16-bit RS-WGMMA outgoing triOutG<0> (8 x m64n32k16, fx in regs -> frees sX before b=0)
     float sa_in = 0.f, sb_in = 0.f;
+#if LF_EF2_HACC
+    uint32_t bad = 0;
+#endif
     {
       uint32_t fz[KS][4];
       mbar_wait(zFull, t & 1);
       oi16_ln_frag_ldg(fz, sZ_u, rho0, p.gi, p.bi, lane, p.eps);
 
+#if LF_EF2_HACC
+      float ag[HACC ? 1 : 16];
+      uint32_t agH[HACC ? 8 : 1];
+#else
       float ag[16];
+#endif
       auto issue_ag = [&](int b) {
         const int s = b % 3;
         mbar_wait(p1Full + s, ((s == 2 ? 0 : t) + b / 3) & 1);
         wgmma_fence();
+#if LF_EF2_HACC
+        if constexpr (HACC) { oi16_chain32H(agH, fz, smem_desc(sW_u + (uint32_t)(s * 32768))); }
+        else { oi16_chain32(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768))); }
+#else
         oi16_chain32(ag, fz, smem_desc(sW_u + (uint32_t)(s * 32768)));
+#endif
         wgmma_commit();
       };
       if (t > 0) {
@@ -387,11 +441,21 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       }
 
       auto runP1 = [&](int b) {
+#if LF_EF2_HACC
+        float ap[HACC ? 1 : 16];
+        uint32_t apH[HACC ? 8 : 1];
+#else
         float ap[16];
+#endif
         const int s = b % 3;
         issue_ag(b);
         wgmma_fence();
+#if LF_EF2_HACC
+        if constexpr (HACC) { oi16_chain32H(apH, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384))); }
+        else { oi16_chain32(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384))); }
+#else
         oi16_chain32(ap, fx, smem_desc(sW_u + (uint32_t)(s * 32768 + 16384)));
+#endif
         wgmma_commit();
 
         uint32_t r[2][4];
@@ -403,10 +467,26 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
           ldsm_x4(r[h], base + swz128(row, col0 + (uint32_t)(32 * h + 16 * (m >> 1))));
 
         wgmma_wait1();
-        fence_regs(ag);
         float act[16];
+#if LF_EF2_HACC
+        if constexpr (HACC) {
+          fence_regs(agH);
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float2 gv = h2f2(agH[e]);
+            act[2 * e + 0] = fmaf(0.5f, tanhf_(gv.x * 0.5f), 0.5f);
+            act[2 * e + 1] = fmaf(0.5f, tanhf_(gv.y * 0.5f), 0.5f);
+          }
+        } else {
+          fence_regs(ag);
+#pragma unroll
+          for (int e = 0; e < 16; ++e) act[e] = fmaf(0.5f, tanhf_(ag[e] * 0.5f), 0.5f);
+        }
+#else
+        fence_regs(ag);
 #pragma unroll
         for (int e = 0; e < 16; ++e) act[e] = fmaf(0.5f, tanhf_(ag[e] * 0.5f), 0.5f);
+#endif
 #if LF_EF2_TRIOUTIN16_OPT
         oi16_wgmma_wait0_after16(act, zero_u);
 #else
@@ -414,7 +494,12 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 
         wgmma_wait0();
 #endif
+#if LF_EF2_HACC
+        if constexpr (HACC) { fence_regs(apH); }
+        else { fence_regs(ap); }
+#else
         fence_regs(ap);
+#endif
         __syncwarp();
         if (lane == 0) {
           mbar_arrive(p1Empty + s);
@@ -425,7 +510,17 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const int u = 8 * h + 2 * j;
+#if LF_EF2_HACC
+            if constexpr (HACC) {
+              bad |= (apH[4 * h + j] & 0x7c007c00u) + 0x04000400u;
+              const float2 pv = h2f2(apH[4 * h + j]);
+              r[h][j] = pack_bf16(bflo(r[h][j]) + pv.x * act[u], bfhi(r[h][j]) + pv.y * act[u + 1]);
+            } else {
+              r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * act[u], bfhi(r[h][j]) + ap[u + 1] * act[u + 1]);
+            }
+#else
             r[h][j] = pack_bf16(bflo(r[h][j]) + ap[u] * act[u], bfhi(r[h][j]) + ap[u + 1] * act[u + 1]);
+#endif
           }
           sa_in += (bflo(r[h][0]) + bfhi(r[h][0])) + (bflo(r[h][2]) + bfhi(r[h][2]));
           sb_in += (bflo(r[h][1]) + bfhi(r[h][1])) + (bflo(r[h][3]) + bfhi(r[h][3]));
@@ -479,15 +574,27 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       const CUtensorMap* abm = &p.tm_ab;
       if constexpr (EDGE) { if (isEdge) abm = &p.tm_abe; }
 
-      auto project = [&](float (&acc)[64], int h) {
+#if LF_EF2_HACC
+      using AccT = std::conditional_t<HACC, uint32_t, float>;
+      constexpr int ACC_N = HACC ? 32 : 64;
+#else
+      using AccT = float;
+      constexpr int ACC_N = 64;
+#endif
+      auto project = [&](AccT (&acc)[ACC_N], int h) {
         const int s = (h + 1) % 3;
         mbar_wait(w2Full + s, ((s ? t : 0) + h / 3) & 1);
         wgmma_fence();
+#if LF_EF2_HACC
+        if constexpr (HACC) { chain128fH(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
+        else { chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{}); }
+#else
         chain128f(acc, fa, smem_desc(sW128_u + (uint32_t)(s * 65536)), std::make_integer_sequence<int, KS>{});
+#endif
         wgmma_commit();
       };
 
-      float ac[64], bc[64];
+      AccT ac[ACC_N], bc[ACC_N];
       project(ac, 0);
 
       if (elect) tma_wait_read0();
@@ -495,7 +602,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
       named_bar_sync(bar, 128);
       if (lane == 0) mbar_arrive(zEmpty);
 
-      auto retire = [&](float (&acc)[64], int h) {
+      auto retire = [&](AccT (&acc)[ACC_N], int h) {
         fence_regs(acc);
         __syncwarp();
         if (lane == 0) {
@@ -508,8 +615,35 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
         const uint32_t offS = (uint32_t)(buf * 8192);
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-          const int base = 32 * half;
           uint32_t pk[4][2];
+#if LF_EF2_HACC
+          if constexpr (HACC) {
+            const int base = 16 * half;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              bad |= ((acc[base + 2 * q + 0] & 0x7c007c00u) + 0x04000400u) | ((acc[base + 2 * q + 1] & 0x7c007c00u) + 0x04000400u) |
+                     ((acc[base + 2 * (q + 4) + 0] & 0x7c007c00u) + 0x04000400u) | ((acc[base + 2 * (q + 4) + 1] & 0x7c007c00u) + 0x04000400u);
+              const float2 gA = h2f2(acc[base + 2 * q + 0]);
+              const float2 gB = h2f2(acc[base + 2 * q + 1]);
+              const float2 pA = h2f2(acc[base + 2 * (q + 4) + 0]);
+              const float2 pB = h2f2(acc[base + 2 * (q + 4) + 1]);
+              pk[q][0] = pack_bf16(__fmul_rn(__fmul_rn(sigm(gA.x), pA.x), mA), __fmul_rn(__fmul_rn(sigm(gA.y), pA.y), mA));
+              pk[q][1] = pack_bf16(__fmul_rn(__fmul_rn(sigm(gB.x), pB.x), mB), __fmul_rn(__fmul_rn(sigm(gB.y), pB.y), mB));
+            }
+          } else {
+            const int base = 32 * half;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const float a0 = __fmul_rn(__fmul_rn(sigm(acc[base + 4 * q + 0]), acc[base + 4 * (q + 4) + 0]), mA);
+              const float a1 = __fmul_rn(__fmul_rn(sigm(acc[base + 4 * q + 1]), acc[base + 4 * (q + 4) + 1]), mA);
+              const float b0 = __fmul_rn(__fmul_rn(sigm(acc[base + 4 * q + 2]), acc[base + 4 * (q + 4) + 2]), mB);
+              const float b1 = __fmul_rn(__fmul_rn(sigm(acc[base + 4 * q + 3]), acc[base + 4 * (q + 4) + 3]), mB);
+              pk[q][0] = pack_bf16(a0, a1);
+              pk[q][1] = pack_bf16(b0, b1);
+            }
+          }
+#else
+          const int base = 32 * half;
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
             const float a0 = __fmul_rn(__fmul_rn(sigm(acc[base + 4 * q + 0]), acc[base + 4 * (q + 4) + 0]), mA);
@@ -519,6 +653,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
             pk[q][0] = pack_bf16(a0, a1);
             pk[q][1] = pack_bf16(b0, b1);
           }
+#endif
           const uint32_t sbuf = stage_u + offS + (uint32_t)(half * 4096);
           stsm_x4_t(sbuf + store0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
           stsm_x4_t(sbuf + store1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
@@ -545,6 +680,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90F16K(const __grid_constant_
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
     }
+#if LF_EF2_HACC
+    if constexpr (HACC) { if (__any_sync(0xffffffffu, (bad & 0x80008000u) != 0) && lane == 0 && p.ovf) atomicOr(p.ovf, 1u); }
+#endif
   }
 #if LF_EF2_HOPPER_WAVE_GEN
   if (idle) {
@@ -621,11 +759,11 @@ static CUtensorMap oi16Map3(CUtensorMapDataType t, const void* ptr, std::array<u
   return m;
 }
 
-void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
-                         const half* wOut, const half* wIn,
-                         const float* gi, const float* bi, const float* go, const float* bo,
-                         const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s) {
+static void tu_triOutIn16LaunchImpl(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                                    const half* wOut, const half* wIn,
+                                    const float* gi, const float* bi, const float* go, const float* bo,
+                                    const float* gin, const float* bin,
+                                    int L, int Lp, int sms, cudaStream_t s, bool hacc, unsigned* ovf) {
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
   // Flat 1D contiguous path when Lp == L and 8 | L (so L*L is a multiple of 64): matches triIn90K/triOutG90K's
   // 1D grid (zero wasted right-edge tiles at e.g. 400/600/800/1200) and uses 100% contiguous pair TMA loads/stores.
@@ -654,6 +792,11 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
     p.num_tiles = (int)((nr + BI - 1) / BI);
 #endif
     p.eps = 1e-5f;
+#if LF_EF2_HACC
+    if (hacc) { OI16ParamsH ph{}; static_cast<OI16Params&>(ph) = p; ph.ovf = ovf; static thread_local bool rFH = false; launchOI16(triOutIn90F16K<OI16ParamsH, true>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rFH); return; }
+#else
+    (void)hacc; (void)ovf;
+#endif
     static thread_local bool rF = false;
     launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rF);
     return;
@@ -699,6 +842,9 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                         {64, 16, 4}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_abe = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {np, np, (uint64_t)2 * CZ}, {np * 2, np * np * 2},
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+#if LF_EF2_HACC
+    if (hacc) { OI16EParamsH ph{}; static_cast<OI16EParams&>(ph) = p; ph.ovf = ovf; static thread_local bool rEH = false; launchOI16(triOutIn90F16K<OI16EParamsH, true>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rEH); return; }
+#endif
     static thread_local bool rE = false;
     launchOI16(triOutIn90F16K<OI16EParams>, p, (unsigned)std::min(p.num_tiles, sms), s, rE);
     return;
@@ -711,9 +857,29 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
 #else
   p.num_tiles = full_tiles;
 #endif
+#if LF_EF2_HACC
+  if (hacc) { OI16ParamsH ph{}; static_cast<OI16Params&>(ph) = p; ph.ovf = ovf; static thread_local bool rBH = false; launchOI16(triOutIn90F16K<OI16ParamsH, true>, ph, (unsigned)std::min(ph.num_tiles, sms), s, rBH); return; }
+#endif
   static thread_local bool rB = false;
   launchOI16(triOutIn90F16K<OI16Params>, p, (unsigned)std::min(p.num_tiles, sms), s, rB);
 }
+
+void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                         const half* wOut, const half* wIn,
+                         const float* gi, const float* bi, const float* go, const float* bo,
+                         const float* gin, const float* bin,
+                         int L, int Lp, int sms, cudaStream_t s) {
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, false, nullptr);
+}
+#if LF_EF2_HACC
+void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                             const half* wOut, const half* wIn,
+                             const float* gi, const float* bi, const float* go, const float* bo,
+                             const float* gin, const float* bin,
+                             int L, int Lp, int sms, cudaStream_t s, unsigned* ovf) {
+  tu_triOutIn16LaunchImpl(prod, pair, ab, wOut, wIn, gi, bi, go, bo, gin, bin, L, Lp, sms, s, true, ovf);
+}
+#endif
 #endif
 
 #if LF_TRANS256_HACC

@@ -16,6 +16,9 @@
 #ifndef LF_TRANS256_HACC
 #define LF_TRANS256_HACC 1   // (Protenix-2 in 16 bits with --approx, the model scored with it: TRANS256_MODEL)
 #endif
+#ifndef LF_EF2_HACC
+#define LF_EF2_HACC 0      // 16a2 f16-accum WGMMA (triOutTrans90F16K + triOutIn90F16K)
+#endif
 
 namespace tri90 {
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
@@ -24,6 +27,13 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
                          int L, int Lp, int sms, cudaStream_t s);
+#if LF_EF2_HACC
+void tu_triOutIn16LaunchHacc(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+                             const half* wOut, const half* wIn,
+                             const float* gi, const float* bi, const float* go, const float* bo,
+                             const float* gin, const float* bin,
+                             int L, int Lp, int sms, cudaStream_t s, unsigned* ovf);
+#endif
 #endif
 #if LF_TRANS256_HACC
 inline bool TRANS256_MODEL = false;      // set by cf-af3 for the models that passed with it (Chai-1 has 256 channels too and is not scored)
