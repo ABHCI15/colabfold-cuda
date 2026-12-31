@@ -55,6 +55,24 @@ __device__ __forceinline__ void mmaE8F32(float* d, const uint32_t* a, uint32_t b
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if LF_GRIDIN_WIDE_ADA_I8
+__device__ __forceinline__ void mmaI8S32(int32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t pack4_s8(float a, float b, float c, float d, float qsc) {
+  const uint32_t b0 = __float_as_uint(fmaf(a, qsc, 12582912.f));
+  const uint32_t b1 = __float_as_uint(fmaf(b, qsc, 12582912.f));
+  const uint32_t b2 = __float_as_uint(fmaf(c, qsc, 12582912.f));
+  const uint32_t b3 = __float_as_uint(fmaf(d, qsc, 12582912.f));
+  return __byte_perm(__byte_perm(b0, b1, 0x0040), __byte_perm(b2, b3, 0x0040), 0x5410);
+}
+__device__ __forceinline__ uint8_t quantS8(float v, float qsc) {
+  const int q = __float2int_rn(fminf(fmaxf(v * qsc, -127.f), 127.f));
+  return (uint8_t)(int8_t)q;
+}
+#endif
 __device__ __forceinline__ uint32_t e4m3x2h(uint32_t h) {
   unsigned short d;
   asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(d) : "r"(h));
@@ -136,11 +154,24 @@ packQkvgDirectK(const half* __restrict__ Wq, const half* __restrict__ Wk,
 #pragma unroll
     for (int i = 0; i < KPL; ++i) {
       const int k = i * 32 + lane;
+#if LF_GRIDIN_WIDE_ADA_I8
+      base[(size_t)(k >> 6) * 4096u + (size_t)nl * 64u + (k & 63)] = 0x00u;
+#else
       base[(size_t)(k >> 6) * 4096u + (size_t)nl * 64u + (k & 63)] = 0x7Fu;
+#endif
     }
     return;
   }
 
+#if LF_GRIDIN_WIDE_ADA_I8
+  const float qsc = (mx > 1e-30f) ? (127.f / mx) : 0.f;
+  if (lane == 0) colInv[col] = (mx > 1e-30f) ? (mx * (1.f / 127.f)) : 0.f;
+#pragma unroll
+  for (int i = 0; i < KPL; ++i) {
+    const int k = i * 32 + lane;
+    base[(size_t)(k >> 6) * 4096u + (size_t)nl * 64u + (k & 63)] = quantS8(v[i], qsc);
+  }
+#else
   const float qsc = (mx > 1e-30f) ? (448.f / mx) : 0.f;
   if (lane == 0) colInv[col] = (mx > 1e-30f) ? (mx * (1.f / 448.f)) : 0.f;
 #pragma unroll
@@ -149,6 +180,7 @@ packQkvgDirectK(const half* __restrict__ Wq, const half* __restrict__ Wk,
     const uint8_t q = (uint8_t)__nv_cvt_float_to_fp8(v[i] * qsc, __NV_SATFINITE, __NV_E4M3);
     base[(size_t)(k >> 6) * 4096u + (size_t)nl * 64u + (k & 63)] = q;
   }
+#endif
 #else
   (void)Wq; (void)Wk; (void)Wv; (void)Wg; (void)W8; (void)colInv; (void)ovf;
 #endif
@@ -304,6 +336,14 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
       bad = __any_sync(0xFFFFFFFFu, bad);
 #pragma unroll
       for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+#if LF_GRIDIN_WIDE_ADA_I8
+      if (mx > 1e-30f && mx < (127.f / 65504.f)) bad = true;
+      if (bad) ovf = true;
+      if (lane == 0) {
+        sRowInv[(warp * MT + mt) * 16 + r] = bad ? __uint_as_float(0x7FC00000u)
+                                                 : ((mx > 1e-30f) ? (mx * (1.f / 127.f)) : 0.f);
+      }
+#else
       // The compact packer multiplies by 448/mx in half. An infinite multiplier
       // can turn every nonzero lane into +/-448 without leaving a nonfinite output.
       if (mx > 1e-30f && mx < (448.f / 65504.f)) bad = true;
@@ -312,6 +352,7 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
         sRowInv[(warp * MT + mt) * 16 + r] = bad ? __uint_as_float(0x7FC00000u)
                                                  : ((mx > 1e-30f) ? (mx * (1.f / 448.f)) : 0.f);
       }
+#endif
     }
     __syncwarp();
 
@@ -373,6 +414,27 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
       __syncwarp();
       const float ri0 = sRowInv[(warp * MT + mt) * 16 + g];
       const float ri1 = sRowInv[(warp * MT + mt) * 16 + g + 8];
+#if LF_GRIDIN_WIDE_ADA_I8
+      const float q0 = (isfinite(ri0) && ri0 > 0.f) ? (1.f / ri0) : 0.f;
+      const float q1 = (isfinite(ri1) && ri1 > 0.f) ? (1.f / ri1) : 0.f;
+      const int sr0 = warp * 16 + g, sr1 = sr0 + 8, c4_lo = tig * 4;
+#pragma unroll
+      for (int ks = 0; ks < KS32; ++ks) {
+        auto pack4 = [&](int sr, int c8Idx, int sub4, float q) -> uint32_t {
+          const uint2 u = *reinterpret_cast<const uint2*>(Xs16 + swX16<C>(sr, c8Idx) + sub4);
+          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+          return pack4_s8(f0.x, f0.y, f1.x, f1.y, q);
+        };
+        const int c8_0 = ks * 4 + (c4_lo >> 3);
+        const int c8_1 = ks * 4 + 2 + (c4_lo >> 3);
+        const int sub4 = c4_lo & 4;
+        xa8[mt][ks][0] = pack4(sr0, c8_0, sub4, q0);
+        xa8[mt][ks][1] = pack4(sr1, c8_0, sub4, q1);
+        xa8[mt][ks][2] = pack4(sr0, c8_1, sub4, q0);
+        xa8[mt][ks][3] = pack4(sr1, c8_1, sub4, q1);
+      }
+#else
       const __half2 hq0 = __float2half2_rn((isfinite(ri0) && ri0 > 0.f) ? (1.f / ri0) : 0.f);
       const __half2 hq1 = __float2half2_rn((isfinite(ri1) && ri1 > 0.f) ? (1.f / ri1) : 0.f);
       const int sr0 = warp * 16 + g, sr1 = sr0 + 8, c4_lo = tig * 4;
@@ -393,6 +455,7 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
         xa8[mt][ks][2] = pack4(sr0, c8_1, sub4, hq0);
         xa8[mt][ks][3] = pack4(sr1, c8_1, sub4, hq1);
       }
+#endif
     }
     __syncthreads();
   }
@@ -422,7 +485,11 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
 
 #pragma unroll 1
   for (int step = 0; step < TOT_CH; ++step) {
+#if LF_GRIDIN_WIDE_ADA_I8
+    int32_t acc[MT][8][4] = {};
+#else
     float acc[MT][8][4] = {};
+#endif
 #pragma unroll
     for (int kc = 0; kc < KC64; ++kc) {
       const int sl = step * KC64 + kc;
@@ -443,8 +510,13 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
           if (p + 1 < 4) ldsm4(fb[cur ^ 1], w + sw64B((p + 1) * 16 + bRow, c16));
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
+#if LF_GRIDIN_WIDE_ADA_I8
+            mmaI8S32(acc[mt][2 * p],     xa8[mt][ks], fb[cur][0], fb[cur][1]);
+            mmaI8S32(acc[mt][2 * p + 1], xa8[mt][ks], fb[cur][2], fb[cur][3]);
+#else
             mmaE8F32(acc[mt][2 * p],     xa8[mt][ks], fb[cur][0], fb[cur][1]);
             mmaE8F32(acc[mt][2 * p + 1], xa8[mt][ks], fb[cur][2], fb[cur][3]);
+#endif
           }
         }
       }
@@ -471,11 +543,11 @@ gridInCompactAdaK(const __nv_bfloat16* __restrict__ pair,
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         *reinterpret_cast<uint32_t*>(Ys + swY64(g, nt) + tig * 2) =
-            packH2(fmaf(acc[mt][nt][0], rSc0 * cSc[nt].x, qbV[nt].x),
-                   fmaf(acc[mt][nt][1], rSc0 * cSc[nt].y, qbV[nt].y));
+            packH2(fmaf((float)acc[mt][nt][0], rSc0 * cSc[nt].x, qbV[nt].x),
+                   fmaf((float)acc[mt][nt][1], rSc0 * cSc[nt].y, qbV[nt].y));
         *reinterpret_cast<uint32_t*>(Ys + swY64(g + 8, nt) + tig * 2) =
-            packH2(fmaf(acc[mt][nt][2], rSc1 * cSc[nt].x, qbV[nt].x),
-                   fmaf(acc[mt][nt][3], rSc1 * cSc[nt].y, qbV[nt].y));
+            packH2(fmaf((float)acc[mt][nt][2], rSc1 * cSc[nt].x, qbV[nt].x),
+                   fmaf((float)acc[mt][nt][3], rSc1 * cSc[nt].y, qbV[nt].y));
       }
       __syncwarp();
       if (quarter == 2) {
@@ -674,6 +746,27 @@ lnBiasFullAdaK(const __nv_bfloat16* __restrict__ pair,
       if (writeX8) {
 #pragma unroll
         for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+#if LF_GRIDIN_WIDE_ADA_I8
+        const float qsc = (!bad && mx > 1e-30f) ? (127.f / mx) : 0.f;
+        const size_t locRow = (size_t)grLoc * (size_t)n + (size_t)(p0 + r);
+        if (lane == 0) {
+          rowInv[locRow] = bad ? __uint_as_float(0x7FC00000u)
+                               : ((mx > 1e-30f) ? (mx * (1.f / 127.f)) : 0.f);
+        }
+        uint2* y8 = reinterpret_cast<uint2*>(x8 + locRow * (size_t)C);
+        if (lane < N8) {
+          y8[lane] = make_uint2(
+              pack4_s8(v0[0], v0[1], v0[2], v0[3], qsc),
+              pack4_s8(v0[4], v0[5], v0[6], v0[7], qsc));
+        }
+        if constexpr (N8 > 32) {
+          if (lane + 32 < N8) {
+            y8[lane + 32] = make_uint2(
+                pack4_s8(v1[0], v1[1], v1[2], v1[3], qsc),
+                pack4_s8(v1[4], v1[5], v1[6], v1[7], qsc));
+          }
+        }
+#else
         const float qsc = (!bad && mx > 1e-30f) ? (448.f / mx) : 0.f;
         const size_t locRow = (size_t)grLoc * (size_t)n + (size_t)(p0 + r);
         if (lane == 0) {
@@ -693,6 +786,7 @@ lnBiasFullAdaK(const __nv_bfloat16* __restrict__ pair,
                 e4m3x2f(v1[4] * qsc, v1[5] * qsc) | (e4m3x2f(v1[6] * qsc, v1[7] * qsc) << 16));
           }
         }
+#endif
       }
       if (bias) {
         if (lane < N8) {
@@ -920,6 +1014,147 @@ gridInFullE8F32K(const uint8_t* __restrict__ x8, const float* __restrict__ rowIn
 #endif
 }
 
+#if LF_GRIDIN_WIDE_ADA_I8
+// ============================================================================
+// MODE B2 (INT8 IMMA): 128x128x64 ST=3 (48 KB SMEM, 8 warps, 2 CTAs/SM)
+// 660-TOPS mma.m16n8k32.s32.s8.s8.s32 -> FP16 qkvgOut.
+// ============================================================================
+template <int C>
+__global__ void __launch_bounds__(256, 2)
+gridInFullI8K(const uint8_t* __restrict__ x8, const float* __restrict__ rowInv,
+              const uint8_t* __restrict__ W8, const float* __restrict__ colInv,
+              const float* __restrict__ qb, half* __restrict__ qkvgOut,
+              size_t cntRows, size_t outRowBase, unsigned* __restrict__ pvOvf) {
+#if GRIDWA_DEV
+  constexpr int KC = C / 64;
+  constexpr size_t STG = 128u * 64u + 128u * 64u;  // 16 KB/stage -> 48 KB total
+  extern __shared__ __align__(16) uint8_t smem[];
+
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wy = warp >> 1, wx = warp & 1, g = lane >> 2, tig = lane & 3;
+  const int t = (int)blockIdx.x;
+  const size_t row0 = (size_t)blockIdx.y * 128u;
+  const int colAbs = t * 128;
+
+  auto As = [&](int s) { return smem + (size_t)s * STG; };
+  auto Bs = [&](int s) { return As(s) + 128u * 64u; };
+
+  const int r0_cp = tid >> 2, c16 = tid & 3;
+  const int dAB0 = sw64B(r0_cp, c16);
+  const int dAB1 = sw64B(r0_cp + 64, c16);
+  const size_t q0 = row0 + (size_t)r0_cp;
+  const size_t q1 = q0 + 64u;
+  const bool okA0 = q0 < cntRows;
+  const bool okA1 = q1 < cntRows;
+  const uint8_t* sA0 = x8 + (okA0 ? q0 : 0u) * (size_t)C + c16 * 16;
+  const uint8_t* sA1 = x8 + (okA1 ? q1 : 0u) * (size_t)C + c16 * 16;
+  const uint8_t* sB0 = W8 + (size_t)(2 * t) * (size_t)C * 64u + (size_t)r0_cp * 64u + c16 * 16;
+  const uint8_t* sB1 = W8 + (size_t)(2 * t + 1) * (size_t)C * 64u + (size_t)r0_cp * 64u + c16 * 16;
+
+  auto issue = [&](int kc) {
+    if (kc >= KC) return;
+    const int s = kc % 3;
+    uint8_t *A = As(s), *B = Bs(s);
+    cp16_ca_z(A + dAB0, sA0 + kc * 64, okA0);
+    cp16_ca_z(A + dAB1, sA1 + kc * 64, okA1);
+    cp16_cg(B + dAB0, sB0 + (size_t)kc * 4096u);
+    cp16_cg(B + dAB1, sB1 + (size_t)kc * 4096u);
+    cpCommit();
+  };
+
+  const int l4 = lane >> 4, ar = wy * 32 + (lane & 15);
+  const int br = wx * 64 + (lane & 7) + ((lane >> 4) ? 8 : 0);
+  const int bHalf = (lane >> 3) & 1;
+  const int aBase = sw64B(ar, l4);
+  const int bBase = sw64B(br, bHalf);
+
+  int32_t acc[2][8][4] = {};
+  uint32_t af[2][2][4], bf[2][4][4];
+  auto load = [&](int buf, const uint8_t* A, const uint8_t* B, int ks) {
+    const int kOff = ks * 32;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) ldsm4(af[buf][mi], A + (aBase ^ kOff) + mi * 1024);
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) ldsm4(bf[buf][nj], B + (bBase ^ kOff) + nj * 1024);
+  };
+  auto mmas = [&](int buf) {
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int nj = 0; nj < 4; ++nj) {
+        mmaI8S32(acc[mi][2 * nj],     af[buf][mi], bf[buf][nj][0], bf[buf][nj][1]);
+        mmaI8S32(acc[mi][2 * nj + 1], af[buf][mi], bf[buf][nj][2], bf[buf][nj][3]);
+      }
+  };
+
+  issue(0);
+  issue(1);
+#pragma unroll 1
+  for (int kc = 0; kc < KC; ++kc) {
+    if (kc + 2 < KC) { issue(kc + 2); cpWait<2>(); }
+    else if (kc + 1 < KC) cpWait<1>();
+    else cpWait<0>();
+    __syncthreads();
+    const int s = kc % 3;
+    const uint8_t *A = As(s), *B = Bs(s);
+    load(0, A, B, 0);
+    load(1, A, B, 1);
+    mmas(0);
+    mmas(1);
+    __syncthreads();
+  }
+  cpWait<0>();
+
+  constexpr int LDO = 72;
+  half* Ys = reinterpret_cast<half*>(smem) + (size_t)warp * 16u * LDO;
+  const int colBase = colAbs + wx * 64;
+  float2 cSc[8], qbV[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int c = colBase + j * 8 + tig * 2;
+    cSc[j] = __ldg(reinterpret_cast<const float2*>(colInv + c));
+    if (qb && c >= 3 * C) qbV[j] = __ldg(reinterpret_cast<const float2*>(qb + (c - 3 * C)));
+    else qbV[j] = make_float2(0.f, 0.f);
+  }
+
+  bool ovf = false;
+  const int c8 = (lane & 7) * 8, rL = lane >> 3;
+#pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    const size_t rA = row0 + (size_t)(wy * 32 + mi * 16 + g);
+    const size_t rB = rA + 8u;
+    const float rSc0 = (rA < cntRows) ? rowInv[rA] : 0.f;
+    const float rSc1 = (rB < cntRows) ? rowInv[rB] : 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = j * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(Ys + g * LDO + col) =
+          packH2(fmaf((float)acc[mi][j][0], rSc0 * cSc[j].x, qbV[j].x),
+                 fmaf((float)acc[mi][j][1], rSc0 * cSc[j].y, qbV[j].y));
+      *reinterpret_cast<uint32_t*>(Ys + (g + 8) * LDO + col) =
+          packH2(fmaf((float)acc[mi][j][2], rSc1 * cSc[j].x, qbV[j].x),
+                 fmaf((float)acc[mi][j][3], rSc1 * cSc[j].y, qbV[j].y));
+    }
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int rr = k * 4 + rL;
+      const size_t loc = row0 + (size_t)(wy * 32 + mi * 16 + rr);
+      if (loc >= cntRows) continue;
+      const uint4 h = *reinterpret_cast<const uint4*>(Ys + rr * LDO + c8);
+      if (badH2(h.x) || badH2(h.y) || badH2(h.z) || badH2(h.w)) { ovf = true; continue; }
+      *reinterpret_cast<uint4*>(qkvgOut + (outRowBase + loc) * (4 * (size_t)C) + (size_t)(colBase + c8)) = h;
+    }
+    if (mi < 1) __syncwarp();
+  }
+  if (__any_sync(0xFFFFFFFFu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#else
+  (void)x8; (void)rowInv; (void)W8; (void)colInv; (void)qb; (void)qkvgOut;
+  (void)cntRows; (void)outRowBase; (void)pvOvf;
+#endif
+}
+#endif
+
 // ============================================================================
 // Host API (ready, packQkvgDirect, launchCompact, launchFull)
 // ============================================================================
@@ -943,11 +1178,19 @@ bool ready() {
   ok = ok && setSmem((const void*)lnBiasFullAdaK<384>, lnBiasFullSmem(384));
   ok = ok && setSmem((const void*)lnBiasFullAdaK<448>, lnBiasFullSmem(448));
   ok = ok && setSmem((const void*)lnBiasFullAdaK<512>, lnBiasFullSmem(512));
+#if LF_GRIDIN_WIDE_ADA_I8
+  ok = ok && setSmem((const void*)gridInFullI8K<256>, fullGemmSmem());
+  ok = ok && setSmem((const void*)gridInFullI8K<320>, fullGemmSmem());
+  ok = ok && setSmem((const void*)gridInFullI8K<384>, fullGemmSmem());
+  ok = ok && setSmem((const void*)gridInFullI8K<448>, fullGemmSmem());
+  ok = ok && setSmem((const void*)gridInFullI8K<512>, fullGemmSmem());
+#else
   ok = ok && setSmem((const void*)gridInFullE8F32K<256>, fullGemmSmem());
   ok = ok && setSmem((const void*)gridInFullE8F32K<320>, fullGemmSmem());
   ok = ok && setSmem((const void*)gridInFullE8F32K<384>, fullGemmSmem());
   ok = ok && setSmem((const void*)gridInFullE8F32K<448>, fullGemmSmem());
   ok = ok && setSmem((const void*)gridInFullE8F32K<512>, fullGemmSmem());
+#endif
   return ok;
 }
 
@@ -1016,9 +1259,15 @@ static bool launchFullImpl(const __nv_bfloat16* pair, const float* lnScale, cons
         n, heads, stride, grStart, nStrips, per16, tr, swap, /*writeX8=*/true, pvOvf);
     const size_t rowTiles = (cntRows + 127u) / 128u;
     const dim3 gGrid((unsigned)nColTiles, (unsigned)rowTiles);
+#if LF_GRIDIN_WIDE_ADA_I8
+    gridInFullI8K<C><<<gGrid, 256, smGemm, stream>>>(
+        x8Scratch, rowInvScratch, W8, colInv, qb, qkvgOut,
+        cntRows, (size_t)grOff * (size_t)n, pvOvf);
+#else
     gridInFullE8F32K<C><<<gGrid, 128, smGemm, stream>>>(
         x8Scratch, rowInvScratch, W8, colInv, qb, qkvgOut,
         cntRows, (size_t)grOff * (size_t)n, pvOvf);
+#endif
   }
   // If chunked (r0 == 0 && rows < n) and bias != nullptr, finish bias for remaining grid-rows [rows, n)
   if (bias && r0 == 0 && rows < n) {

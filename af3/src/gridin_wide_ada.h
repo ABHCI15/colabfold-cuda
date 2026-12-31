@@ -24,6 +24,16 @@
 #ifndef LF_GRIDIN_WIDE_ADA
 #define LF_GRIDIN_WIDE_ADA 1
 #endif
+// Opt-in (default OFF) 660-TOPS INT8 IMMA (s8 x s8 -> s32) path for Ada wide grid-in:
+//   0 : OFF (default E4M3 f32.e4m3.e4m3 path, 0-instruction SASS diff)
+//   1 : INT8 IMMA for default-ON wide widths (320, 384, 448: Mol-1 / OpenDDE)
+//   2 : INT8 IMMA also enables Full-FP16 QKVG for 256 (Protenix-2) and 512 (IntelliFold-2)
+#ifndef LF_GRIDIN_WIDE_ADA_I8
+#define LF_GRIDIN_WIDE_ADA_I8 0
+#endif
+#if LF_GRIDIN_WIDE_ADA_I8 < 0 || LF_GRIDIN_WIDE_ADA_I8 > 2
+#error "LF_GRIDIN_WIDE_ADA_I8 must be 0, 1, or 2"
+#endif
 
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16
 #include <cuda_bf16.h>
@@ -48,7 +58,11 @@ constexpr size_t lnBiasFullSmem(int C) {
 }
 
 constexpr size_t fullGemmSmem() {
-  return 2u * (128u * 64u + 128u * 64u);                         // 32 KB (2 CTAs/SM)
+#if LF_GRIDIN_WIDE_ADA_I8
+  return 3u * (128u * 64u + 128u * 64u);                         // 48 KB (ST=3, 8 warps, 2 CTAs/SM on 100 KB sm_89)
+#else
+  return 2u * (128u * 64u + 128u * 64u);                         // 32 KB (ST=2, 4 warps, 2 CTAs/SM)
+#endif
 }
 
 // Runtime probe: returns true iff this binary carries native sm_89 SASS (CUDA >= 12.4,

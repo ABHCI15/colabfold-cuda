@@ -69,7 +69,8 @@ inline void decline() {
 }
 
 inline bool isWideC(int C) {
-  return C == 320 || C == 384 || C == 448 || (LF_GRIDIN_WIDE_ADA >= 2 && (C == 256 || C == 512));
+  return C == 320 || C == 384 || C == 448 ||
+         ((LF_GRIDIN_WIDE_ADA >= 2 || LF_GRIDIN_WIDE_ADA_I8 >= 2) && (C == 256 || C == 512));
 }
 
 // Probe readiness & pre-pack ALL eligible wide non-confidence pair-attention Q/K/V/G weights
@@ -223,6 +224,9 @@ inline bool runCompact(const std::string& pre, int C,
   if (IN_CONF_HEAD || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
   if (pre.compare(0, 11, "confidence.") == 0 || pre.compare(0, 14, "ddeConfidence.") == 0) return false;
   if (C != 256 && C != 384) return false;
+#if LF_GRIDIN_WIDE_ADA_I8
+  if (C == 256 && LF_GRIDIN_WIDE_ADA < 2) return false;
+#endif
   if (!pair || !lnScale || !lnOffset || !Wb || !qgOut || !k8 || !vt8 || !bias || !pvOvf) return false;
   if (n <= 0 || heads <= 0 || heads > 16 || stride < n) return false;
   if (!fitsSmem(compactSmem(C))) return false;
