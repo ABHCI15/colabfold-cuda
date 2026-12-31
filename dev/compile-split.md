@@ -107,6 +107,27 @@ includes both drivers so that its existing `LF_OWN(n)` kernels still see the cal
 that instantiate them. In programs that leave `LF_DIFF_OWNER` undefined,
 `LF_OWN_DIFF` follows `LF_OWN(0)`. Check both kinds of ownership when moving a kernel.
 
+### Cold builds with 16 CPUs
+
+The first build with the separate AF3 diffusion driver and the smaller ESMFold2
+workers gave these wall times. Both columns are in seconds.
+
+| Program | Target | Before | With these changes |
+|---|---|---:|---:|
+| AF3 | `sm_90a` | 522 | 539 |
+| AF3 | `sm_89` | 277 | 273 |
+| ESMFold2 | `sm_90a` | 260 | 244 |
+| ESMFold2 | `sm_89` | 167 | 176 |
+
+The machines varied by up to about 13%, so these measurements show no clear
+change in wall time. AF3 on `sm_90a` used 8,532 CPU seconds. Even with perfect
+scheduling, 16 CPUs would need about 533 seconds. Reducing the number of
+template instantiations can lower that floor.
+
+These timings precede the removal of unused Hopper attention variants and the
+move of the 44 `gridInK` variants in [fusedtriangle.cuh](../af3/src/fusedtriangle.cuh)
+from the AF3 driver to worker 2.
+
 ### When AF2 can reuse an AF3 object
 
 In a joint, non-incremental build, AF3 starts first and keeps eligible `flash90*.cu`
