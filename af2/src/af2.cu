@@ -1252,7 +1252,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_SEER8_ON
   const bool seerAf28 = fp8TriHopper() && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
       L >= std::max(LF_FL8_SEER_4K_MIN_N, 961) && L <= seer::MAX_N16 &&
-      (multimer ? fl90::pv8tWillConsume(L, 4, 32) : fl90::kv816PackWillConsume(L, 4, 32));
+      // LF_AF2_PV8T can select the packed V8 path for a monomer as well.
+      (!fl90::PV8T_REFUSED ? fl90::pv8tWillConsume(L, 4, 32) : fl90::kv816PackWillConsume(L, 4, 32));
 #else
   constexpr bool seerAf28 = false;
 #endif
