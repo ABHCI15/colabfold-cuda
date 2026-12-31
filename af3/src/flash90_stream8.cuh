@@ -849,7 +849,8 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool PV8, bool V8T, bool BT, int QSL, bool PV8_E5>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p) {
   constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = EXPF >= 100;   // (#756: see flFrozen16 / flFrozen8)
-  constexpr bool SPARSE = (EXPF >= 200 && EXPF < 300);
+  constexpr bool SPARSE = (EXPF >= 200 && EXPF < 400);
+  constexpr bool LIST = (EXPF >= 300);     // (ORBIT, Matthew Caponi: 3xx = 2xx reading its items and their masks from the planner's balanced list)
   static_assert(!SPARSE || V8T, "SPARSE 8-bit requires V8T (convV non-V8T uses per-step u&1)");
   constexpr bool HOIST_U = SPARSE && (!PV8 || V8T);
 #if LF_FL90
@@ -882,7 +883,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   constexpr int O_Q = O_ONES + 2048;               // 174080
   constexpr int O_BARS = O_Q + QSLOTS * Q_TRIPLE;  // 206848
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8; // 206912 <= 232448
-  static_assert(TOTAL_B + (SPARSE ? 64 : 0) <= 232448, "streamRows8_4x4K smem");
+  static_assert(TOTAL_B + (SPARSE ? 64 : 0) + (LIST ? 512 : 0) <= 232448, "streamRows8_4x4K smem");
   constexpr int V8_BUF = 40 * 64;                  // (PV8) a warpgroup's e4m3 [40][64] V tile, 2 per warpgroup
   constexpr int O_V8 = (TOTAL_B + 1023) / 1024 * 1024;
   static_assert(!PV8 || V8T || O_V8 + 8 * V8_BUF <= 232448, "streamRows8_4x4K PV8 smem");
@@ -954,212 +955,16 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   const bool qOrdK = (LAST > 32) && ((FZ && !SPARSE) ? 1 : p.qOrd);
   const bool qHintK = (LAST > 32) && ((FZ && !SPARSE) ? 1 : p.qHint) >= 1;
   const bool bHintK = (FZ ? 0 : p.bHint) || ((LAST > 32) && (FZ ? 1 : p.qHint) >= 2);
-  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int c = (int)blockIdx.x;
-    if constexpr (EXP_FMA == 28) {
-      // DANIAL (@Danialgharaie): 19 query tiles per four rows = four quads and a triple (grid coprime to 5, R2UR=2).
-      const int raw = k * G + c;
-      if (raw >= p.items) return false;
-      int g, qi;
-      if (k < p.tailP) {
-        g = (int)((unsigned)raw / 5u);
-        qi = raw - 5 * g;
-      } else {
-        const int j = k - p.tailP, x = j * G + c;
-        const int u = j * p.tailE + min(c, p.tailE), v = x - u;
-        const int quads = min(u, p.tailHA) + min(v, p.tailHB);
-        const bool full = c < p.tailE ? u < p.tailHA : v < p.tailHB;
-        g = (int)((unsigned)p.tailP / 5u) * G + (full ? quads >> 2 : x - quads);
-        qi = full ? (quads & 3) : 4;
-      }
-      const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
-      h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
-      isPair = qi == 4;
-      q0 = qi * 4 * BQ;
-      return true;
-    }
-    if constexpr (P8T) {
-      const int qF = qt1 / 4, nQ = 2 * (qF - 1), per = nQ + 3;
-      int grp, kd;
-      if (p.tailHA == 0) {
-        int item;
-        if (k < p.fullWaves) {
-          const int rm = (int)p.rotMode;
-          const uint32_t t = (uint32_t)(c + k * rm);
-          const int b = (rm == 0) ? c : (int)(t - __umulhi(t + 1u, p.invG) * (uint32_t)G);
-          item = b + k * G;
-        } else { item = c + k * G; if (item >= p.items) return false; }
-        grp = (int)__umulhi((uint32_t)item + 1u, p.invQ); kd = item - per * grp;
-      }
-      else if (k < p.tailP) { const int item = k * G + c; grp = (int)((unsigned)item / 7u); kd = item - 7 * grp; }
-      else {
-        const int a = p.tailHA, d = p.tailHB, tc = G - a - d, r = k - p.tailP;
-        const int cls = c < a ? 0 : (c < a + d ? 1 : 2);
-        const int nb = cls == 0 ? 6 : (cls == 1 ? 5 : 3), nt = cls == 0 ? 1 : (cls == 1 ? 2 : 5);
-        if (r >= nb + nt) return false;
-        if (r < nb) { const int j = (r < 3) ? r * G + c : 3 * G + (r - 3) * (a + d) + c; const int q5 = (int)((unsigned)j / 5u); grp = p.tailG0 + q5; kd = j - 5 * q5; }
-        else {
-          const int q = r - nb, j = (q == 0) ? c : (q == 1 ? G + c - a : G + d + tc + (q - 2) * tc + c - a - d);
-          grp = p.tailG0 + (j >> 1); kd = 5 + (j & 1);
-        }
-      }
-      const int rg8 = (p.rows + 7) / 8;
-      int g8;
-      if (!ROW_HEADS || (heads == 4 && qOrdK)) {
-        if (heads == 4) {
-          const int hi = (grp >= 2 * rg8), r = grp - hi * (2 * rg8), lo = (r >= rg8);
-          h = 2 * hi + lo; g8 = r - lo * rg8;
-        } else { h = (int)__umulhi((uint32_t)grp + 1u, p.invRg); g8 = grp - h * rg8; }
-      } else if (heads == 4) { g8 = grp >> 2; h = grp & 3; }
-      else { g8 = (int)__umulhi((uint32_t)grp + 1u, p.invH); h = grp - g8 * heads; }
-      isPair = (kd == nQ);
-      if (kd < nQ) { const int hf = (kd >= qF - 1) ? 1 : 0; row0 = g8 * 8 + hf * 4; q0 = (kd - hf * (qF - 1)) * 4 * BQ; }
-      else if (kd == nQ) { row0 = g8 * 8; q0 = 2 * nQ * BQ; }
-      else { row0 = g8 * 8 + (kd - nQ - 1) * 4; q0 = triQ0; }
-      return true;
-    }
-    if constexpr (P8) {
-      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
-      int item;
-      if (k < p.fullWaves) {
-        const int rm = (int)p.rotMode;
-        const uint32_t t = (uint32_t)(c + k * rm);
-        const int b = (rm == 0) ? c : (int)(t - __umulhi(t + 1u, p.invG) * (uint32_t)G);
-        item = b + k * G;
-      } else {
-        item = c + k * G;
-        if (item >= p.items) return false;
-      }
-      const uint32_t grp = __umulhi((uint32_t)item + 1u, p.invQ);
-      const int qi = item - (int)grp * p8PerG8;
-      int g8;
-      if constexpr (ROW_HEADS) {
-        if (heads == 4 && qOrdK) {
-          const int g = (int)grp;
-          const int hi = (g >= 2 * p8Rg8), r = g - hi * (2 * p8Rg8), lo = (r >= p8Rg8);
-          h = 2 * hi + lo; g8 = r - lo * p8Rg8;
-        } else if (heads == 4) {
-          g8 = (int)(grp >> 2); h = (int)(grp & 3u);
-        } else {
-          g8 = (int)__umulhi(grp + 1u, p.invH); h = (int)grp - g8 * heads;
-        }
-      } else {
-        if (heads == 4) {
-          const int g = (int)grp;
-          const int hi = (g >= 2 * p8Rg8), r = g - hi * (2 * p8Rg8), lo = (r >= p8Rg8);
-          h = 2 * hi + lo; g8 = r - lo * p8Rg8;
-        } else {
-          h = (int)__umulhi(grp + 1u, p.invRg); g8 = (int)grp - h * p8Rg8;
-        }
-      }
-      if (qi < p8FullQ) { isPair = false; row0 = g8 * 8; q0 = qi * 4 * BQ; }
-      else if (qi < 2 * p8FullQ) { isPair = false; row0 = g8 * 8 + 4; q0 = (qi - p8FullQ) * 4 * BQ; }
-      else { isPair = true; row0 = g8 * 8; q0 = p8FullQ * 4 * BQ; }
-      return true;
-    }
-    if constexpr (SPLIT) {
-      if (!split16Item(p, k, c, G, heads, q0, row0, h, isPair)) return false;
-      if (heads == 4 && qOrdK) {
-        const int g = row0 + h;
-        const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
-        h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
-      }
-      if constexpr (SPARSE) {
-        // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4, so every CTA kept ONE query quarter for all its full quartets; with
-        //  sparse masks the quarters cost unequal work. Rotate the full quartets by their row group; lone quads and triples keep their
-        //  place. Same items, same bytes, other owners)
-        if (!isPair && (k < p.tailP || (k == p.tailP && c < p.tailE)) && (k * G + c) < p.tailHA)
-          q0 = (((q0 / (4 * BQ)) - (row0 >> 2)) & 3) * (4 * BQ);
-      }
-      return true;
-    }
-    uint32_t grp;
-    int qi;
-    if (k < p.tailP) {
-      const int rm = (int)p.rotMode;
-      const uint32_t t = (uint32_t)(c + k * rm);
-      const int b = (rm == 0) ? c : (int)(t - __umulhi(t + 1u, p.invG) * (uint32_t)G);
-      const int item = b + k * G;
-      if (item >= p.items) return false;
-      grp = __umulhi((uint32_t)item + 1u, p.invQ);
-      qi = item - (int)grp * qtp;
-    } else {
-      if (c + k * G >= p.items) return false;
-      const int j = k - p.tailP, x = j * G + c;
-      const int u = j * p.tailE + min(c, p.tailE), v = x - u;
-      const int D = min(u, p.tailHA) + min(v, p.tailHB);
-      if ((c < p.tailE) ? (u < p.tailHA) : (v < p.tailHB)) {
-        const uint32_t loc = __umulhi((uint32_t)D + 1u, p.invF);
-        grp = (uint32_t)p.tailG0 + loc;
-        qi = D - (int)loc * nTrip;
-      } else {
-        const int rr = x - D;
-        const uint32_t loc = __umulhi((uint32_t)rr + 1u, p.invS);
-        grp = (uint32_t)p.tailG0 + loc;
-        qi = nTrip + rr - (int)loc * nPair;
-      }
-    }
-    if constexpr (ROW_HEADS) {
-      if (heads == 4 && qOrdK) {
-        const int g = (int)grp;
-        const int hi = (g >= 2 * rg4), r = g - hi * (2 * rg4), lo = (r >= rg4);
-        h = 2 * hi + lo; row0 = 4 * (r - lo * rg4);
-      } else if (heads == 4) {
-        row0 = (int)(grp >> 2) * 4; h = (int)(grp & 3u);
-      } else {
-        const int rg = (int)__umulhi(grp + 1u, p.invH);
-        h = (int)grp - rg * heads; row0 = rg * 4;
-      }
-    } else {
-      h = (int)__umulhi(grp + 1u, p.invRg);
-      row0 = ((int)grp - h * rg4) * 4;
-    }
-    isPair = (qi >= nTrip);
-    q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
-    return true;
-  };
-  auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
-    if constexpr (!SPARSE) { return 0xffffffffu; }
-    if (row0 >= p.rows) {
-      const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
-      uint32_t mPad = 7u;
-      if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
-      return mPad & padFull;
-    }
-    const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
-    const bool isRg4 = (buf[0] == 2u);
-    const int qt0 = q0 >> 6;
-    const int nq = (P8 && isPair) ? 2 : ((P8T ? isTri(isPair, q0) : (!P8 && isPair)) ? 3 : 4);
-    const uint32_t* base = buf + 16 + ((isRg4 ? ((row0 >> 2) * heads) : 0) + h) * 32 + qt0;
-    uint32_t m = base[0];
-    if (qt0 + 1 < qt1) m |= base[1];
-    if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
-    if (nq > 3 && qt0 + 3 < qt1) m |= base[3];
-    if constexpr (P8) {
-      if (isRg4 && isPair && row0 + 4 < p.rows) {
-        const uint32_t* base2 = base + heads * 32;
-        m |= base2[0];
-        if (qt0 + 1 < qt1) m |= base2[1];
-      }
-    }
-    const uint32_t spDiag = buf[1];
-    if (spDiag & 2u) {
-      const int rt = row0 >> 6;
-      if (rt < tiles) m |= (1u << rt);
-      if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
-      if (P8 && isPair && row0 + 4 < p.rows) {
-        const int rt2 = (row0 + 4) >> 6;
-        if (rt2 < tiles) m |= (1u << rt2);
-        if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
-      }
-    }
-    // Single-loop LAST < 64 collapse: force short tail tile (tiles - 1) kept so consumer keeps one dense-shaped loop.
-    if constexpr (LAST < 64) { m |= (1u << (tiles - 1)); }
-    const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
-    m &= fullM;
-    const int minPop = (buf[6] != 0u) ? 2 : 3;
-    if (__popc(m) < minPop) m = (m | ((minPop == 2) ? 3u : 7u)) & fullM;
-    return m;
+  const uint32_t* jobs = nullptr;
+  if constexpr (LIST) {
+    uint32_t* j = spMeta + 16;
+    if (tid < 128) j[tid] = reinterpret_cast<const uint32_t*>(p.qBias)[SP_LIST_AT + (int)blockIdx.x * 128 + tid];
+    __syncthreads();
+    jobs = j;
+  }
+#include "flash90_items8.inc"
+  auto itemMask = [&](int k, int q0, int row0, int h, bool isPair) __attribute__((always_inline)) -> uint32_t {
+    if constexpr (LIST) return jobs[64 + k]; else return getItemMask(q0, row0, h, isPair);
   };
   if (wg == 4) {
     const uint32_t spFullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
@@ -1185,7 +990,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isPair;
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
           const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) + (P8_KVB_BIAS ? (uint32_t)K_BLK + V_TX : 0u) : (uint32_t)(4 * BIAS_B);
-          uint32_t spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+          uint32_t spRem0 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
             if (spLmCfg && spRem0 != spFullM) {
               const int s = (int)(u % NST);
@@ -1260,7 +1065,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         int q0, row0, h; bool isPair;
         constexpr uint32_t kvBytes = (uint32_t)K_BLK + V_TX;   // (one box; a P8 pair stage brings two)
         for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-          uint32_t spRem32 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+          uint32_t spRem32 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
           if constexpr (SPARSE) {
             if (spLmCfg && spRem32 != spFullM) {
               const int s = (int)(u % NST);
@@ -1328,7 +1133,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const uint32_t qDst = qDst0 + (uint32_t)qs * (uint32_t)Q_TRIPLE;
           if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
           if constexpr (SPARSE) {
-            const uint32_t mTmp = getItemMask(q0, row0, h, isPair);
+            const uint32_t mTmp = itemMask(k, q0, row0, h, isPair);
             const bool useLm = spLmCfg && (mTmp != spFullM);
             wrSpMeta(qs, (((uint32_t)__popc(mTmp) + (useLm ? 1u : 0u)) << 1) | ((mTmp >> (tiles - 1)) & 1u));
             wrSpMeta(4 + qs, useLm ? mTmp : 0u);
@@ -1362,7 +1167,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         if (k >= QSLOTS) barWait(qEmpty + qs, (uint32_t)((k / QSLOTS - 1) & 1));
         uint32_t spRem1 = 0u;
         if constexpr (SPARSE) {
-          spRem1 = getItemMask(q0, row0, h, isPair);
+          spRem1 = itemMask(k, q0, row0, h, isPair);
           const bool useLm = spLmCfg && (spRem1 != spFullM);
           wrSpMeta(qs, (((uint32_t)__popc(spRem1) + (useLm ? 1u : 0u)) << 1) | ((spRem1 >> (tiles - 1)) & 1u));
           wrSpMeta(4 + qs, useLm ? spRem1 : 0u);
@@ -2256,4 +2061,55 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
   }
 #endif
 }
+
+// --- balanced item lists for the sparse 8-bit reuse passes (idea and first form: ORBIT, Matthew Caponi, colabfold-agents #106) ---
+// A reuse pass reads masks that are already known, so the cost of every item is known too. itemTable8K writes the consumer's own deal once a
+// shape: [wave][CTA] = first mask word | query tiles << 16, then the number of waves. itemPlan8K, one CTA a slot, cuts every CTA's list into
+// four spans of waves, pairs heavy spans with light ones twice, and writes a list of 64 items and 64 masks a CTA into the slot's unused words.
+// If the estimated peak does not fall, the consumer's own deal stays. Same items, same masks: same output.
+#define LF_ITEM8_NAMES \
+  constexpr int EXP_FMA = EXPF % 100; constexpr bool FZ = true, SPARSE = true, LIST = false; \
+  constexpr bool P8T = (EXP_FMA == 27), P8 = (EXP_FMA == 26) || P8T; \
+  const uint32_t* jobs = nullptr; (void)jobs; (void)FZ; \
+  const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK); \
+  const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4; \
+  const int triQ0 = (qt1 - 3) * BQ; \
+  auto isTri = [triQ0](bool pr, int q) { return P8T && !pr && q >= triQ0; }; \
+  const int nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4, qtp = nTrip + nPair; (void)qtp; \
+  const bool qOrdK = (LAST > 32) && p.qOrd; (void)qOrdK;
+template <int LAST, int EXPF, bool SPLIT>
+__global__ void __launch_bounds__(64) itemTable8K(const __grid_constant__ Params p, uint32_t* table) {
+#if LF_FL90
+  constexpr bool ROW_HEADS = true;
+  LF_ITEM8_NAMES
+  const int G = (int)gridDim.x;
+#include "flash90_items8.inc"
+  const int k = threadIdx.x, c0 = (int)blockIdx.x;
+  int q0 = 0, row0 = 0, h = 0; bool isPair = false;
+  uint32_t d = 0u;
+  if (itemAt(k, q0, row0, h, isPair)) {
+    const uint32_t nq = (P8 && isPair) ? 2u : ((P8T ? isTri(isPair, q0) : (!P8 && isPair)) ? 3u : 4u);
+    d = (uint32_t)(16 + ((row0 >> 2) * heads + h) * 32 + (q0 >> 6)) | (nq << 16);
+    atomicMax(table + 64 * G, (uint32_t)(k + 1));
+  }
+  table[k * G + c0] = d;
+#endif
+}
+template <int LAST, int EXPF>
+__global__ void __launch_bounds__(640) itemPlan8K(const __grid_constant__ Params pIn, const uint32_t* table, uint32_t* slots, const uint32_t* ids, int G) {
+#if LF_FL90
+  constexpr bool ROW_HEADS = true, SPLIT = false;
+  __shared__ ItemPlanMem M;
+  uint32_t* slot = slots + (size_t)ids[blockIdx.x] * SP_SLOT_WORDS;
+  Params p = pIn; p.qBias = reinterpret_cast<const float*>(slot);
+  LF_ITEM8_NAMES
+#include "flash90_items8.inc"
+  (void)itemAt;
+  itemPlanBody(M, table, slot, G, [&](uint32_t d) -> uint32_t {
+    const uint32_t o = (d & 0xffffu) - 16u, nq = d >> 16;
+    return getItemMask((int)(o & 31u) * BQ, (int)((o >> 5) & ~3u), (int)((o >> 5) & 3u), nq == 2u || (!P8T && nq == 3u));
+  });
+#endif
+}
+#undef LF_ITEM8_NAMES
 }  // namespace fl90

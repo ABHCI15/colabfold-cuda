@@ -1474,6 +1474,7 @@ static int foldMain(int argc, char** argv) {
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
       const bool shardGraph = sharded(t);
       const bool useReuseGraph = wantSpReuse && !wantSpSel;
+      if (useReuseGraph) fl90::splist::plan(); else if (wantSpReuse) fl90::splist::DIRTY = true;     // (AF3_FL_SP_LIST: the masks are known, the stream is not captured yet)
       cudaGraphExec_t& activeGraph = useReuseGraph ? trunkGraphSpReuse : trunkGraph;
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (skipLateGraph || !(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||

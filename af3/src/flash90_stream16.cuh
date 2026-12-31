@@ -1548,7 +1548,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constan
 template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool BT, bool HPAIR, bool QPK>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p) {
   constexpr bool FZ_NO195 = (EXPF >= 4000 && EXPF < 5000);
-  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195;
+  constexpr bool LIST = (EXPF >= 6000);     // (6xxx = 2xxx reading its items and masks from the planner's balanced list, as 3xx in streamRows8_4x4K)
+  constexpr bool SPARSE = (EXPF >= 2000 && EXPF < 3000) || FZ_NO195 || LIST;
   constexpr int EXPF_B = EXPF % 2000;
   constexpr bool Q6_OPT = (EXPF_B >= 200);
   constexpr int EF_RAW = EXPF_B % 200;
@@ -1582,7 +1583,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   constexpr int O_BARS = O_Q + (Q6 ? 6 * Q_TILE : QSLOTS * Q_TRIPLE);  // 231424 (P8, Q6) or 198656
   constexpr int NQB = Q6 ? 3 : QSLOTS;                                 // (Q6: lo bank 0, lo bank 1, hi)
   constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * NQB) * 8; // 231472 (P8), 231504 (Q6) or 198704 <= 232448
-  static_assert(TOTAL_B + (SPARSE ? 64 : 0) <= 232448, "streamRows16_4x4K smem");
+  static_assert(TOTAL_B + (SPARSE ? 64 : 0) + (LIST ? 512 : 0) <= 232448, "streamRows16_4x4K smem");
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full   = reinterpret_cast<uint64_t*>(smem + O_BARS);
   uint64_t* empty  = full + NST;
@@ -1621,136 +1622,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   PDL_WAIT();
   PDL_TRIGGER();
   const int G = (int)gridDim.x;
-  auto itemAt = [&](int k, int& q0, int& row0, int& h, bool& isPair) -> bool {
-    const int c = (int)blockIdx.x;
-    if constexpr (P8) {
-      const int p8FullQ = qt1 / 4, p8PerG8 = 2 * p8FullQ + 1, p8Rg8 = (p.rows + 7) / 8;
-      int item;
-      if (k < p.fullWaves) {
-        const int rm = (int)p.rotMode;
-        const uint32_t t = (uint32_t)(c + k * rm);
-        const int b = (rm == 0) ? c : (int)(t - __umulhi(t + 1u, p.invG) * (uint32_t)G);
-        item = b + k * G;
-      } else {
-        item = c + k * G;
-        if (item >= p.items) return false;
-      }
-      const uint32_t grp = __umulhi((uint32_t)item + 1u, p.invQ);
-      const int qi = item - (int)grp * p8PerG8;
-      int g8;
-      if constexpr (ROW_HEADS) {
-        if (heads == 4) { g8 = (int)(grp >> 2); h = (int)(grp & 3u); }
-        else { g8 = (int)__umulhi(grp + 1u, p.invH); h = (int)grp - g8 * heads; }
-      } else {
-        h = (int)__umulhi(grp + 1u, p.invRg); g8 = (int)grp - h * p8Rg8;
-      }
-      if (qi < p8FullQ) { isPair = false; row0 = g8 * 8; q0 = qi * 4 * BQ; }
-      else if (qi < 2 * p8FullQ) { isPair = false; row0 = g8 * 8 + 4; q0 = (qi - p8FullQ) * 4 * BQ; }
-      else { isPair = true; row0 = g8 * 8; q0 = p8FullQ * 4 * BQ; }
-      return true;
-    }
-    if constexpr (SPLIT) {
-      if constexpr (QUAD_Q6) {
-        const int item = c + k * G;
-        if (item >= p.items) return false;
-        const uint32_t grp = (uint32_t)(item >> 2);
-        const int rg = (heads == 4) ? (int)(grp >> 2) : (int)__umulhi(grp + 1u, p.invH);
-        // (#1256, ChatGPT's deal + fable's test: G is a multiple of 4 here, so item & 3 gave every CTA ONE query quarter for the whole
-        //  launch; with sparse masks the quarters cost unequal work. Rotate the quartet by its row group: same items, same bytes,
-        //  other owners. Sparse forms only)
-        h = (int)grp - rg * heads; row0 = rg * 4; q0 = ((SPARSE ? (item - rg) : item) & 3) * (4 * BQ); isPair = false;
-        return true;
-      }
-      return split16Item(p, k, c, G, heads, q0, row0, h, isPair);
-    }
-    uint32_t grp;
-    int qi;
-    if (k < p.tailP) {
-      const int rm = (int)p.rotMode;
-      const uint32_t t = (uint32_t)(c + k * rm);
-      const int b = (rm == 0) ? c : (int)(t - __umulhi(t + 1u, p.invG) * (uint32_t)G);
-      const int item = b + k * G;
-      if (item >= p.items) return false;
-      grp = __umulhi((uint32_t)item + 1u, p.invQ);
-      qi = item - (int)grp * qtp;
-    } else {
-      if (c + k * G >= p.items) return false;
-      const int j = k - p.tailP, x = j * G + c;
-      const int u = j * p.tailE + min(c, p.tailE), v = x - u;
-      const int D = min(u, p.tailHA) + min(v, p.tailHB);
-      if ((c < p.tailE) ? (u < p.tailHA) : (v < p.tailHB)) {
-        const uint32_t loc = __umulhi((uint32_t)D + 1u, p.invF);
-        grp = (uint32_t)p.tailG0 + loc;
-        qi = D - (int)loc * nTrip;
-      } else {
-        const int rr = x - D;
-        const uint32_t loc = __umulhi((uint32_t)rr + 1u, p.invS);
-        grp = (uint32_t)p.tailG0 + loc;
-        qi = nTrip + rr - (int)loc * nPair;
-      }
-    }
-    if constexpr (ROW_HEADS) {
-      int rg;
-      if (heads == 4) { rg = (int)(grp >> 2); h = (int)(grp & 3u); }
-      else { rg = (int)__umulhi(grp + 1u, p.invH); h = (int)grp - rg * heads; }
-      row0 = rg * 4;
-      if constexpr (HPAIR) {
-        if (heads == 4) {
-          const int x = 2 * rg + (h >> 1), u = (x >= rg4) ? 1 : 0;
-          row0 = 4 * (x - u * rg4); h = 2 * u + (h & 1);
-        }
-      }
-    } else {
-      h = (int)__umulhi(grp + 1u, p.invRg);
-      row0 = ((int)grp - h * rg4) * 4;
-    }
-    isPair = (qi >= nTrip);
-    q0 = (isPair ? (nTrip * 4 + (qi - nTrip) * 3) : (qi * 4)) * BQ;
-    return true;
-  };
-  auto getItemMask = [&](int q0, int row0, int h, bool isPair) -> uint32_t {
-    if constexpr (!SPARSE) { return 0xffffffffu; }
-    if (row0 >= p.rows) {
-      const uint32_t padFull = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
-      uint32_t mPad = 7u;
-      if constexpr (LAST < 64) { mPad |= (1u << (tiles - 1)); }
-      return mPad & padFull;
-    }
-    const uint32_t* buf = reinterpret_cast<const uint32_t*>(p.qBias);
-    const bool isRg4 = (buf[0] == 2u);
-    const int qt0 = q0 >> 6;
-    const int nq = (P8 && isPair) ? 2 : ((!P8 && isPair) ? 3 : 4);
-    const uint32_t* base = buf + 16 + ((isRg4 ? ((row0 >> 2) * heads) : 0) + h) * 32 + qt0;
-    uint32_t m = base[0];
-    if (qt0 + 1 < qt1) m |= base[1];
-    if (nq > 2 && qt0 + 2 < qt1) m |= base[2];
-    if (nq > 3 && qt0 + 3 < qt1) m |= base[3];
-    if constexpr (P8) {
-      if (isRg4 && isPair && row0 + 4 < p.rows) {
-        const uint32_t* base2 = base + heads * 32;
-        m |= base2[0];
-        if (qt0 + 1 < qt1) m |= base2[1];
-      }
-    }
-    const uint32_t spDiag = buf[1];
-    if (spDiag & 2u) {
-      const int rt = row0 >> 6;
-      if (rt < tiles) m |= (1u << rt);
-      if (spDiag & 8u) { if (rt > 0) m |= (1u << (rt - 1)); if (rt + 1 < tiles) m |= (1u << (rt + 1)); }
-      if constexpr (P8) {
-        if (isPair && row0 + 4 < p.rows) {
-          const int rt2 = (row0 + 4) >> 6;
-          if (rt2 < tiles) m |= (1u << rt2);
-          if (spDiag & 8u) { if (rt2 > 0) m |= (1u << (rt2 - 1)); if (rt2 + 1 < tiles) m |= (1u << (rt2 + 1)); }
-        }
-      }
-    }
-    if constexpr (LAST < 64) { if (!(buf[1] & 32u) || buf[6] != 0u) m |= (1u << (tiles - 1)); }     // (#1270: tail optional)
-    const uint32_t fullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
-    m &= fullM;
-    const int minPop = (buf[6] != 0u && m != fullM) ? 2 : 3;
-    if (__popc(m) < minPop) m = (m | ((minPop == 2) ? 3u : 7u)) & fullM;
-    return m;
+  const uint32_t* jobs = nullptr;
+  if constexpr (LIST) {
+    uint32_t* j = spMeta + 16;
+    if (tid < 128) j[tid] = reinterpret_cast<const uint32_t*>(p.qBias)[SP_LIST_AT + (int)blockIdx.x * 128 + tid];
+    __syncthreads();
+    jobs = j;
+  }
+#include "flash90_items16.inc"
+  auto itemMask = [&](int k, int q0, int row0, int h, bool isPair) __attribute__((always_inline)) -> uint32_t {
+    if constexpr (LIST) return jobs[64 + k]; else return getItemMask(q0, row0, h, isPair);
   };
   if (wg == 4) {
     const uint32_t spFullM = (tiles >= 32) ? 0xffffffffu : ((1u << tiles) - 1u);
@@ -1775,7 +1656,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           int q0, row0, h; bool isPair;
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             const uint32_t bBytes = isPair ? (uint32_t)((P8 ? 2 : 3) * BIAS_B) : (uint32_t)(4 * BIAS_B);
-            uint32_t spRem0 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+            uint32_t spRem0 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
             if constexpr (SPARSE) {
               if (spLmCfg && spRem0 != spFullM) {
                 const int s = (int)(u % NST);
@@ -1832,7 +1713,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           constexpr uint32_t kvBytes4 = (uint32_t)(4 * KV_ROW);
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
             const uint32_t kvBytes = (P8 && isPair) ? (uint32_t)(8 * KV_ROW) : kvBytes4;
-            uint32_t spRem32 = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+            uint32_t spRem32 = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
             int spIt = 0;
             if constexpr (SPARSE) {
               if (spLmCfg && spRem32 != spFullM) {
@@ -1883,7 +1764,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               const int b = k & 1;
               // (fable #1255: the mask comes from global memory, by now usually out of L2. Ask for it BEFORE the wait for the query slot: the
               //  read then runs under the wait in place of ~1 us at every item start. Same values, same order of everything else)
-              const uint32_t mTmp = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;
+              const uint32_t mTmp = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;
               if (k > 1) barWait(qEmpty + b, (uint32_t)(((k >> 1) - 1) & 1));
               if constexpr (SPARSE) {
                 const bool useLm = spLmCfg && (mTmp != spFullM);
@@ -1910,7 +1791,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             }
           } else {
           for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
-            const uint32_t mTmp = SPARSE ? getItemMask(q0, row0, h, isPair) : 0u;     // (fable #1255: before the wait, see loLoad)
+            const uint32_t mTmp = SPARSE ? itemMask(k, q0, row0, h, isPair) : 0u;     // (fable #1255: before the wait, see loLoad)
             if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
             if constexpr (SPARSE) {
               const bool useLm = spLmCfg && (mTmp != spFullM);
@@ -1948,7 +1829,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       const uint32_t qB   = (FZO ? true : p.q8_16) ? (uint32_t)(Q_TILE / 2) : (uint32_t)Q_TILE;
       for (int k = 0; itemAt(k, q0, row0, h, isPair); ++k) {
         uint32_t spRemS = 0u;
-        if constexpr (SPARSE) { spRemS = getItemMask(q0, row0, h, isPair); }     // (fable #1255: before the wait, see loLoad)
+        if constexpr (SPARSE) { spRemS = itemMask(k, q0, row0, h, isPair); }     // (fable #1255: before the wait, see loLoad)
         if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
         if constexpr (SPARSE) {
           const bool useLm = spLmCfg && (spRemS != spFullM);
@@ -3365,4 +3246,47 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   }
 #endif
 }
+
+// --- balanced item lists, 16-bit forms: see itemTable8K / itemPlan8K in flash90_stream8.cuh ---
+#define LF_ITEM16_NAMES \
+  constexpr int EXP_FMA = (EXPF % 2000) % 100; constexpr bool SPARSE = true, LIST = false; \
+  constexpr bool P6 = (EXP_FMA == 28 || EXP_FMA == 30), P8 = (EXP_FMA == 26 || EXP_FMA == 30), QUAD_Q6 = SPLIT && ROW_HEADS && P6 && LAST == 48 && AF3_BS16; \
+  const uint32_t* jobs = nullptr; (void)jobs; (void)P6; (void)QUAD_Q6; \
+  const int n = p.n, heads = p.heads, tiles = p.nk ? p.nk : ((n + BK - 1) / BK); \
+  const int qt1 = (n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4; (void)rg4; \
+  const int nPair = (4 - (qt1 % 4)) % 4, nTrip = (qt1 - 3 * nPair) / 4, qtp = nTrip + nPair; (void)qtp;
+template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool HPAIR>
+__global__ void __launch_bounds__(64) itemTable16K(const __grid_constant__ Params p, uint32_t* table) {
+#if LF_FL90
+  LF_ITEM16_NAMES
+  const int G = (int)gridDim.x;
+#include "flash90_items16.inc"
+  (void)getItemMask;
+  const int k = threadIdx.x, c0 = (int)blockIdx.x;
+  int q0 = 0, row0 = 0, h = 0; bool isPair = false;
+  uint32_t d = 0u;
+  if (itemAt(k, q0, row0, h, isPair)) {
+    d = (uint32_t)(16 + ((row0 >> 2) * heads + h) * 32 + (q0 >> 6)) | ((isPair ? (P8 ? 2u : 3u) : 4u) << 16);
+    atomicMax(table + 64 * G, (uint32_t)(k + 1));
+  }
+  table[k * G + c0] = d;
+#endif
+}
+template <int LAST, int EXPF>
+__global__ void __launch_bounds__(640) itemPlan16K(const __grid_constant__ Params pIn, const uint32_t* table, uint32_t* slots, const uint32_t* ids, int G) {
+#if LF_FL90
+  constexpr bool ROW_HEADS = true, SPLIT = false, HPAIR = false;
+  __shared__ ItemPlanMem M;
+  uint32_t* slot = slots + (size_t)ids[blockIdx.x] * SP_SLOT_WORDS;
+  Params p = pIn; p.qBias = reinterpret_cast<const float*>(slot);
+  LF_ITEM16_NAMES
+#include "flash90_items16.inc"
+  (void)itemAt;
+  itemPlanBody(M, table, slot, G, [&](uint32_t d) -> uint32_t {
+    const uint32_t o = (d & 0xffffu) - 16u, nq = d >> 16;
+    return getItemMask((int)(o & 31u) * BQ, (int)((o >> 5) & ~3u), (int)((o >> 5) & 3u), nq == (P8 ? 2u : 3u));
+  });
+#endif
+}
+#undef LF_ITEM16_NAMES
 }  // namespace fl90

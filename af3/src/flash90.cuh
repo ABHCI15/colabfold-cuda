@@ -162,11 +162,13 @@ inline uint32_t* spSlotBase() {
   return d;
 }
 inline uint32_t* spCurDev() { return (spReuse() && SP_SLOT >= 0) ? (spSlotBase() + (size_t)SP_SLOT * SP_SLOT_WORDS) : spBufDev(); }
+inline LF_TLS bool SP_LIST_RESET = false;      // (the lists of the fold before are void: splist below)
 inline void spFoldReset() {
   if (!spReuse()) return;
   (void)spSlotBase();
   SP_SLOT = -1;
   for (bool& c : SP_CHOSEN) c = false;
+  SP_LIST_RESET = true;
   SPARSE_SELECT_PASS = true;
 }
 inline int spGatePct(int n, bool is8) { static const int v = getenv("AF3_FL_SP_GATE") ? atoi(getenv("AF3_FL_SP_GATE")) : -1; return v >= 0 ? v : (is8 && sp8_600On(n) ? 75 : 0); }
@@ -1951,6 +1953,99 @@ inline bool flMultiProd48(int n) {
   static const int lo = getenv("AF3_FL_MP48_MIN") ? atoi(getenv("AF3_FL_MP48_MIN")) : 961;
   return n >= lo;
 }
+// --- balanced item lists for the reuse passes of the sparse attention (AF3_FL_SP_LIST: 0 = off, 1 = 8-bit, 2 = 16-bit, 3 = both [default]; idea ORBIT, Matthew Caponi) ---
+// A selecting pass records each slot's launch (record); before a reuse pass, outside any graph, plan() lays out the lists of all recorded
+// slots, one CTA a slot; the reuse launch reads its slot's list where its deal is still the recorded one, else it runs the ordinary kernel.
+inline int spListEnv() { static const int v = getenv("AF3_FL_SP_LIST") ? atoi(getenv("AF3_FL_SP_LIST")) : 3; return v; }
+namespace splist {
+using Kern = void (*)(Params);
+using TabFn = void (*)(Params, uint32_t*);
+using PlanFn = void (*)(Params, const uint32_t*, uint32_t*, const uint32_t*, int);
+struct Fns { Kern list = nullptr; TabFn tab = nullptr; PlanFn plan = nullptr; };
+template <int LAST, bool RHV, int EXPF, bool SPLIT, bool BTV> inline Fns fns() {
+  Fns f; if (!(spListEnv() & 1)) return f;
+  if constexpr (RHV) { f.list = streamRows8_4x4K<LAST, true, EXPF + 100, SPLIT, true, true, BTV, 2, true>; f.tab = itemTable8K<LAST, EXPF, SPLIT>; f.plan = itemPlan8K<LAST, EXPF>; }
+  return f;
+}
+struct Key {   // everything the item map reads
+  TabFn tab; int n, rows, heads, items, grid, tailP, tailE, tailHA, tailHB, tailTotS, tailG0, fullWaves, rotMode, qOrd, nk; uint32_t invG, invQ, invF, invS, invH, invRg;
+  bool operator==(const Key& o) const {
+    return tab == o.tab && n == o.n && rows == o.rows && heads == o.heads && items == o.items && grid == o.grid && tailP == o.tailP && tailE == o.tailE && tailHA == o.tailHA && tailHB == o.tailHB &&
+           tailTotS == o.tailTotS && tailG0 == o.tailG0 && fullWaves == o.fullWaves && rotMode == o.rotMode && qOrd == o.qOrd && nk == o.nk && invG == o.invG && invQ == o.invQ && invF == o.invF &&
+           invS == o.invS && invH == o.invH && invRg == o.invRg;
+  }
+};
+struct Cfg { Key key; Params p; PlanFn plan; uint32_t* table; };
+inline LF_TLS std::vector<Cfg>* CFGS = nullptr;     // (a table is a function of its key alone: kept from fold to fold)
+inline LF_TLS int SLOT_CFG[SP_SLOTS] = {};          // 1 + index of the slot's Cfg, 0 = none
+inline LF_TLS bool PLANNED[SP_SLOTS] = {};
+inline LF_TLS bool DIRTY = false;                   // a selecting pass ran since the last plan
+inline LF_TLS uint32_t* IDS = nullptr;
+inline Key keyOf(const Params& p, TabFn tab, int grid) {
+  return Key{tab, p.n, p.rows, p.heads, p.items, grid, p.tailP, p.tailE, p.tailHA, p.tailHB, p.tailTotS, p.tailG0, p.fullWaves, (int)p.rotMode, (int)p.qOrd, p.nk, p.invG, p.invQ, p.invF, p.invS, p.invH, p.invRg};
+}
+inline bool slotLaunch(const Params& p) {
+  return spListEnv() > 0 && spReuse() && SP_SLOT >= 0 && SP_SLOT < SP_SLOTS && p.heads == 4 && p.qBias == reinterpret_cast<const float*>(spSlotBase() + (size_t)SP_SLOT * SP_SLOT_WORDS);
+}
+inline void foldReset() { SP_LIST_RESET = false; for (int s = 0; s < SP_SLOTS; ++s) { SLOT_CFG[s] = 0; PLANNED[s] = false; } }
+inline void record(const Params& p, const Fns& f, int grid) {
+  if (!slotLaunch(p)) return;
+  if (SP_LIST_RESET) foldReset();
+  SLOT_CFG[SP_SLOT] = 0; PLANNED[SP_SLOT] = false;
+  if (!f.list || p.rows > SP_LIST_MAX_ROWS || grid > SP_LIST_MAX_G || (p.items + grid - 1) / grid > 60) return;
+  if (!CFGS) CFGS = new std::vector<Cfg>();
+  const Key k = keyOf(p, f.tab, grid);
+  for (size_t i = 0; i < CFGS->size(); ++i) if ((*CFGS)[i].key == k) { SLOT_CFG[SP_SLOT] = (int)i + 1; return; }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap != cudaStreamCaptureStatusNone) return;   // (a new shape first seen inside a capture: that slot keeps the ordinary kernel)
+  Cfg c{k, p, f.plan, nullptr};
+  const size_t words = (size_t)64 * grid + 1;
+  CK(cudaMalloc(&c.table, words * 4)); CK(cudaMemsetAsync(c.table, 0, words * 4, STREAM));
+  f.tab<<<(unsigned)grid, 64, 0, STREAM>>>(p, c.table); CK(cudaGetLastError());
+  CFGS->push_back(c); SLOT_CFG[SP_SLOT] = (int)CFGS->size();
+}
+inline void plan() {     // before a reuse pass, on STREAM, never inside a capture
+  if (!spListEnv() || !DIRTY || !CFGS || SP_LIST_RESET) return;
+  DIRTY = false;
+  if (!IDS) CK(cudaMalloc(&IDS, SP_SLOTS * 4));
+  uint32_t ids[SP_SLOTS]; int at = 0;
+  struct Run { int cfg, from, cnt; }; std::vector<Run> runs;
+  for (size_t i = 0; i < CFGS->size(); ++i) {
+    const int from = at;
+    for (int s = 0; s < SP_SLOTS; ++s) if (SLOT_CFG[s] == (int)i + 1 && SP_CHOSEN[s]) { ids[at++] = (uint32_t)s; PLANNED[s] = true; }
+    if (at > from) runs.push_back({(int)i, from, at - from});
+  }
+  if (!at) return;
+  CK(cudaMemcpyAsync(IDS, ids, (size_t)at * 4, cudaMemcpyHostToDevice, STREAM));     // (pageable, below 64 KiB: staged before the call returns)
+  for (const Run& r : runs) {
+    const Cfg& c = (*CFGS)[r.cfg];
+    c.plan<<<(unsigned)r.cnt, 640, 0, STREAM>>>(c.p, c.table, spSlotBase(), IDS + r.from, c.key.grid); CK(cudaGetLastError());
+  }
+  static const bool say = getenv("AF3_FL_SP_TRACE") && atoi(getenv("AF3_FL_SP_TRACE"));
+  if (say) fprintf(stderr, "[FL_SP_LIST] planned %d slots in %d deals\n", at, (int)runs.size());
+}
+inline Kern choose(const Params& p, const Fns& f, int grid) {     // the list kernel of a reuse launch, or nullptr
+  if (SP_LIST_RESET || SPARSE_SELECT_PASS || !slotLaunch(p) || !f.list || !PLANNED[SP_SLOT] || !SLOT_CFG[SP_SLOT]) return nullptr;
+  return (*CFGS)[SLOT_CFG[SP_SLOT] - 1].key == keyOf(p, f.tab, grid) ? f.list : nullptr;
+}
+// The 16-bit sparse launch: true = the list kernel ran. A selecting pass is recorded, and runs the ordinary kernel.
+template <int LAST, bool RHV, int EXPF, bool SPLIT, bool BTV, bool HPV, bool QPV> inline bool run16(const Params& ps, int sms, size_t smem) {
+  if constexpr (EXPF == 2128 || EXPF == 2130 || EXPF == 2328) {
+    if (!(spListEnv() & 2)) return false;
+    const int grid = std::min(ps.items, sms);
+    Fns f; f.list = streamRows16_4x4K<LAST, RHV, EXPF + 4000, SPLIT, BTV, HPV, QPV>; f.tab = itemTable16K<LAST, RHV, EXPF, SPLIT, HPV>; f.plan = itemPlan16K<LAST, EXPF>;
+    if (SPARSE_SELECT_PASS) { record(ps, f, grid); return false; }
+    Kern lk = choose(ps, f, grid);
+    if (!lk) return false;
+    static LF_TLS bool ready = false;
+    if (!ready) { CK(cudaFuncSetAttribute(lk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem + 512))); ready = true; }
+    trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), lk, dim3((unsigned)grid), dim3(640), smem + 512, ps);
+    return true;
+  }
+  return false;
+}
+}  // namespace splist
 template <int LAST>
 inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, bool hPair = false) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
@@ -1978,7 +2073,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
         if constexpr (decltype(btTag)::value) ++BIAST16_LAUNCHES;
-        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        if (splist::run16<LAST, true, flFz(decltype(efTag)::value) + 2000, true, BTV, false, QPV>(ps, sms, SMEM_SP)) return;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
       if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
@@ -2041,6 +2137,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               if constexpr (BTV) ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, RHV, flFz(decltype(efTag)::value) + 2000, false, BTV, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2098,6 +2195,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, false, flFz(EF) + 2000, false, true, false, decltype(qpkTag)::value>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2141,6 +2239,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
               ++BIAST16_LAUNCHES;
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, true, HPV, QPV>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2183,6 +2282,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               constexpr size_t SMEM_SP = SMEM + 64;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, true>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2212,6 +2312,7 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
               constexpr size_t SMEM_SP = SMEM + 64;
               static LF_TLS bool readySp = false;
               if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
+              if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
               trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
               return;
             }
@@ -2246,7 +2347,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             constexpr size_t SMEM_SP = SMEM + 64;
             static LF_TLS bool readySp = false;
             if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
-            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            if (splist::run16<LAST, true, flFz(EF) + 2000, false, false, true, false>(ps, sms, SMEM_SP)) return;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
           if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
@@ -2279,7 +2381,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
             constexpr size_t SMEM_SP = SMEM + 64;
             static LF_TLS bool readySp = false;
             if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
-            trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+            if (splist::run16<LAST, decltype(rhTag)::value, flFz(EF) + 2000, false, false, false, true>(ps, sms, SMEM_SP)) return;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
             return;
           }
           if constexpr (EF == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
@@ -2311,7 +2414,8 @@ inline void streamRows16_4x4(const Params& p, int sms, bool useRh, int mode, boo
         constexpr size_t SMEM_SP = SMEM + 64;
         static LF_TLS bool readySp = false;
         if (!readySp) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_SP)); readySp = true; }
-        trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
+        if (splist::run16<LAST, decltype(rhTag)::value, flFz(decltype(efTag)::value) + 2000, false, false, false, false>(ps, sms, SMEM_SP)) return;
+              trunkPdlLaunchMask<3>(trunkPdlMask(false, ps.n), kernel, dim3((unsigned)std::min(ps.items, sms)), dim3(640), SMEM_SP, ps);
         return;
       }
       if constexpr (decltype(efTag)::value == 28) if (ps.qBias != nullptr && flFrozen16No195(ps, true, true)) {
@@ -2465,6 +2569,7 @@ inline bool flQ8Slots2(int n, int lastKeys) {
   const int qt1 = (n + BQ - 1) / BQ;
   return env >= 0 ? env != 0 : (((n >= 577 && n <= 1408) || (n >= 385 && n <= 448)) && (qt1 != 16 || qPackedOn(n) || n == 984 || n == 992));   // (Danial Gharaie: 984/992; claude: 385..448 -0.84ms 6/6 SXM, 11/12 GH200)
 }
+
 template <int LAST>
 inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   checkPvHaccScale(p.outSc, p.n, p.use195);
@@ -2476,7 +2581,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
   constexpr size_t SMEM8T = 3 * 51200 + 2048 + 32768 + 8 * 8;   // (V8T: 188480)
   constexpr size_t QS2_MORE = 32768 + 2 * 8;                    // (#720: the second Q slot and its two barriers: 221,264, P8 227,408)
   const bool spRun = (ps.qBias != nullptr);
-  auto launchQS = [&](auto oneSlot, auto twoSlots, auto oneFz, auto twoFz, size_t smem1, auto tag, auto twoFzSp) {   // (tag: one ready flag a kernel pair)
+  auto launchQS = [&](auto oneSlot, auto twoSlots, auto oneFz, auto twoFz, size_t smem1, auto tag, auto twoFzSp, splist::Fns sl = splist::Fns{}) {   // (tag: one ready flag a kernel pair)
     const bool sp = spRun && twoFzSp != nullptr;
     const bool two = sp ? true : flQ8Slots2(ps.n, LAST);
     // (#770 / #763f, found and measured by Danial Gharaie: with two Q slots both the frozen and ordinary kernels run faster
@@ -2492,6 +2597,16 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
         spReady = true;
       }
       twoFz = twoFzSp; smem1 += 64;
+      if (sl.list) {
+        const int grid = std::min(ps.items, sms);
+        if (SPARSE_SELECT_PASS) splist::record(ps, sl, grid);
+        else if (splist::Kern lk = splist::choose(ps, sl, grid)) {
+          static LF_TLS bool lkReady = false;
+          if (!lkReady) { CK(cudaFuncSetAttribute(lk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem1 + QS2_MORE + 512))); lkReady = true; }
+          trunkPdlLaunchMask<3>(trunkPdlMask(true, ps.n), lk, dim3((unsigned)grid), dim3(640), smem1 + QS2_MORE + 512, ps);
+          return;
+        }
+      }
     }
     auto kernel = fz ? (two ? twoFz : oneFz) : (two ? twoSlots : oneSlot);
     const size_t smem = smem1 + (two ? QS2_MORE : 0);
@@ -2516,10 +2631,10 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
           constexpr int tOff = E5 ? 100 : 0;
           if (ps.pv8t && ps.biasT) {
             ++V8T_LAUNCHES;
-            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 0>{}, E5 ? streamRows8_4x4K<LAST, true, 224, true, true, true, true, 2, true> : nullptr);
+            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, true, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 0>{}, E5 ? streamRows8_4x4K<LAST, true, 224, true, true, true, true, 2, true> : nullptr, E5 ? splist::fns<LAST, true, 224, true, true>() : splist::Fns{});
           } else if (ps.pv8t) {
             ++V8T_LAUNCHES;
-            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 4>{}, E5 ? streamRows8_4x4K<LAST, true, 224, true, true, true, false, 2, true> : nullptr);
+            launchQS(streamRows8_4x4K<LAST, true, 24, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 24, true, true, true, false, 2, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 1, E5>, streamRows8_4x4K<LAST, true, 124, true, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 4>{}, E5 ? streamRows8_4x4K<LAST, true, 224, true, true, true, false, 2, true> : nullptr, E5 ? splist::fns<LAST, true, 224, true, false>() : splist::Fns{});
           } else {
             constexpr size_t SMEM8 = 207872 + 8 * 2560;
             auto kernel = streamRows8_4x4K<LAST, true, 24, true, true, false, false, 1, E5>;
@@ -2551,7 +2666,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       ++V8T_LAUNCHES;
       auto launchP8 = [&](auto rhTag, auto btTag, auto e5Tag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value, E5 = decltype(e5Tag)::value;
-        launchQS(streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 8 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 226, false, true, true, BTV, 2, true> : nullptr);
+        launchQS(streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 26, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 126, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 8 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 226, false, true, true, BTV, 2, true> : nullptr, E5 ? splist::fns<LAST, RHV, 226, false, BTV>() : splist::Fns{});
       };
       auto goP8 = [&](auto e5Tag) {
         if (useRh) { if (ps.biasT) launchP8(std::true_type{}, std::true_type{}, e5Tag); else launchP8(std::true_type{}, std::false_type{}, e5Tag); }
@@ -2580,7 +2695,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       ++V8T_LAUNCHES;
       auto launchT = [&](auto rhTag, auto btTag, auto e5Tag) {
         constexpr bool RHV = decltype(rhTag)::value, BTV = decltype(btTag)::value, E5 = decltype(e5Tag)::value;
-        launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 227, false, true, true, BTV, 2, true> : nullptr);
+        launchQS(streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 27, false, true, true, BTV, 2, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 1, E5>, streamRows8_4x4K<LAST, RHV, 127, false, true, true, BTV, 2, E5>, SMEM_P8, std::integral_constant<int, (E5 ? 100 : 0) + 20 + (RHV ? 1 : 0) + (BTV ? 2 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 227, false, true, true, BTV, 2, true> : nullptr, E5 ? splist::fns<LAST, RHV, 227, false, BTV>() : splist::Fns{});
       };
       auto goT = [&](auto e5Tag) {
         if (useRh) { if (ps.biasT) launchT(std::true_type{}, std::true_type{}, e5Tag); else launchT(std::true_type{}, std::false_type{}, e5Tag); }
@@ -2609,7 +2724,7 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
           ++V8T_LAUNCHES;
           auto launch19 = [&](auto btTag) {
             constexpr bool BTV = decltype(btTag)::value;
-            launchQS(streamRows8_4x4K<48, true, 24, false, true, true, BTV, 1, true>, streamRows8_4x4K<48, true, 24, false, true, true, BTV, 2, true>, streamRows8_4x4K<48, true, 124, false, true, true, BTV, 1, true>, streamRows8_4x4K<48, true, 128, false, true, true, BTV, 2, true>, SMEM8T, std::integral_constant<int, 118 + (BTV ? 1 : 0)>{}, streamRows8_4x4K<48, true, 228, false, true, true, BTV, 2, true>);
+            launchQS(streamRows8_4x4K<48, true, 24, false, true, true, BTV, 1, true>, streamRows8_4x4K<48, true, 24, false, true, true, BTV, 2, true>, streamRows8_4x4K<48, true, 124, false, true, true, BTV, 1, true>, streamRows8_4x4K<48, true, 128, false, true, true, BTV, 2, true>, SMEM8T, std::integral_constant<int, 118 + (BTV ? 1 : 0)>{}, streamRows8_4x4K<48, true, 228, false, true, true, BTV, 2, true>, splist::fns<48, true, 228, false, BTV>());
           };
           if (ps.biasT) launch19(std::true_type{}); else launch19(std::false_type{});
           return;
@@ -2617,12 +2732,12 @@ inline void streamRows8_4x4(const Params& p, int sms, bool useRh, int mode) {
       }
       if (ps.pv8t && ps.biasT) {
         ++V8T_LAUNCHES;
-        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 12 + (RHV ? 1 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 224, false, true, true, true, 2, true> : nullptr);
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, true, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, true, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 12 + (RHV ? 1 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 224, false, true, true, true, 2, true> : nullptr, E5 ? splist::fns<LAST, RHV, 224, false, true>() : splist::Fns{});
         return;
       }
       if (ps.pv8t) {
         ++V8T_LAUNCHES;
-        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 16 + (RHV ? 1 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 224, false, true, true, false, 2, true> : nullptr);
+        launchQS(streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 24, false, true, true, false, 2, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 1, E5>, streamRows8_4x4K<LAST, RHV, 124, false, true, true, false, 2, E5>, SMEM8T, std::integral_constant<int, tOff + 16 + (RHV ? 1 : 0)>{}, E5 ? streamRows8_4x4K<LAST, RHV, 224, false, true, true, false, 2, true> : nullptr, E5 ? splist::fns<LAST, RHV, 224, false, false>() : splist::Fns{});
         return;
       }
       constexpr size_t SMEM8 = 207872 + 8 * 2560;

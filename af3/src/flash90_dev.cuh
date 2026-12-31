@@ -54,6 +54,7 @@ constexpr int SP_SLOTS = 128;
 constexpr int SP_CONF_SLOT_BASE = 96;   // (BIO-RAT #1155: slots 96..103 = the confidence blocks, trunk 0..95, MSA stacks 112..)
 constexpr int SP_CONF_SLOT_CNT  = 8;
 constexpr size_t SP_SLOT_WORDS = 70656;     // header 16 + masks 512 * 4 * 32 + pad, bias LSE 4096 at 65568, bad flags after it
+constexpr int SP_LIST_AT = 46080, SP_LIST_MAX_G = 144, SP_LIST_MAX_ROWS = 1436;   // (balanced item lists: [CTA][64 items, 64 masks] behind the masks of up to 1,439 rows)
 constexpr int SP_GATE_SLOTS = 8;
 constexpr size_t SP_GATE_WORDS = 16 + (size_t)512 * 4 * 32;
 struct PvHaccPlan {
@@ -118,6 +119,63 @@ static_assert(sizeof(CUtensorMap) == 128 &&
               "fl90::Params size");
 #define FL90_DEVI __device__ __forceinline__
 #if LF_FL90
+// The planner of the balanced item lists, one CTA a slot (idea ORBIT, Matthew Caponi): cost of every CTA's list in four spans of waves, heavy spans
+// paired with light ones twice, the slot's lists written; the consumer's own deal stays unless the estimated peak falls.
+struct ItemPlanMem { uint32_t cost[4 * SP_LIST_MAX_G], index[4 * SP_LIST_MAX_G], halves[2 * SP_LIST_MAX_G], pid[2 * SP_LIST_MAX_G], next[SP_LIST_MAX_G], masks[SP_LIST_MAX_G * 64], peak[2], hole; };
+template <class F> FL90_DEVI void itemPlanBody(ItemPlanMem& M, const uint32_t* table, uint32_t* slot, int G, F maskOf) {
+  auto& cost = M.cost; auto& index = M.index; auto& halves = M.halves; auto& pid = M.pid; auto& next = M.next; auto& masks = M.masks; auto& peak = M.peak; auto& hole = M.hole;
+  const int tid = threadIdx.x, NT = blockDim.x, K = (int)table[64 * G], span = (K + 3) / 4;
+  if (tid == 0) { peak[0] = peak[1] = 0u; hole = (K < 4) ? 1u : 0u; }
+  __syncthreads();
+  for (int i = tid; i < 4 * G; i += NT) {
+    const int c = i % G, s = i / G;
+    uint32_t w = 0u;
+    for (int k = s * span; k < min((s + 1) * span, K); ++k) {
+      const uint32_t d = table[k * G + c];
+      uint32_t m = 0u;
+      if (d) {
+        const uint32_t nq = d >> 16;
+        m = maskOf(d);
+        w += (nq == 3u ? 3u : 4u) * (1u + (uint32_t)__popc(m));
+      } else if (s < 3) hole = 1u;       // (a CTA that ends before the last span: its list would get a gap)
+      masks[k * G + c] = m;
+    }
+    cost[i] = w;
+  }
+  __syncthreads();
+  auto rankOf = [&](const uint32_t* a, int c, bool high) {
+    int r = 0; const uint32_t v = a[c];
+    for (int j = 0; j < G; ++j) r += (high ? a[j] > v : a[j] < v) || (a[j] == v && j < c);
+    return r;
+  };
+  for (int i = tid; i < 4 * G; i += NT) { const int s = i / G; index[s * G + rankOf(cost + s * G, i % G, !(s & 1))] = i % G; }
+  __syncthreads();
+  for (int i = tid; i < 2 * G; i += NT) {
+    const int s = 2 * (i / G), j = i % G;
+    const uint32_t x = index[s * G + j], y = index[(s + 1) * G + j];
+    halves[i] = cost[s * G + x] + cost[(s + 1) * G + y]; pid[i] = x | (y << 8);
+  }
+  __syncthreads();
+  for (int i = tid; i < 2 * G; i += NT) { const int s = i / G; index[s * G + rankOf(halves + s * G, i % G, s == 0)] = i % G; }
+  __syncthreads();
+  for (int i = tid; i < G; i += NT) {
+    const uint32_t x = index[i], y = index[G + i];
+    next[pid[x] & 255u] = pid[x] | (pid[G + y] << 16);
+    atomicMax(&peak[1], halves[x] + halves[G + y]);
+    atomicMax(&peak[0], cost[i] + cost[G + i] + cost[2 * G + i] + cost[3 * G + i]);
+  }
+  __syncthreads();
+  const bool keep = hole != 0u || peak[1] >= peak[0];
+  for (int j = tid; j < 64 * G; j += NT) {
+    const int c = j >> 6, k = j & 63;
+    uint32_t d = 0u, m = 0u;
+    if (k < K) {
+      const int src = k * G + (keep ? c : (int)((next[c] >> (8 * (k / span))) & 255u));
+      d = table[src]; m = masks[src];
+    }
+    slot[SP_LIST_AT + 128 * c + k] = d; slot[SP_LIST_AT + 128 * c + 64 + k] = m;
+  }
+}
 FL90_DEVI int tailBalItem(const Params& p, int k, int c, int G, int qtp, int nFull) {
   const int j = k - p.tailP, x = j * G + c;
   const int u = j * p.tailE + min(c, p.tailE), v = x - u;
@@ -1301,6 +1359,10 @@ template <int LAST, bool ROW_HEADS, int EXPF = 16>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x3K(const __grid_constant__ Params p);
 template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool BT = false, bool HPAIR = false, bool QPK = false>
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p);
+template <int LAST, bool ROW_HEADS, int EXPF, bool SPLIT, bool HPAIR>
+__global__ void __launch_bounds__(64) itemTable16K(const __grid_constant__ Params p, uint32_t* table);
+template <int LAST, int EXPF>
+__global__ void __launch_bounds__(640) itemPlan16K(const __grid_constant__ Params pIn, const uint32_t* table, uint32_t* slots, const uint32_t* ids, int G);
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 0, bool ODD_SOLO = false, bool PV_HACC = false, bool PV8 = false, bool V8T = false, bool PV8_E5 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant__ Params p);
 template <int LAST, bool ROW_HEADS, int EXP_FMA = 16>
@@ -1315,6 +1377,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x3K(const __grid_constant
 template <bool V> struct HintTag { static constexpr bool value = V; };
 template <int LAST, bool ROW_HEADS, int EXPF = 16, bool SPLIT = false, bool PV8 = false, bool V8T = false, bool BT = false, int QSL = 1, bool PV8_E5 = false>
 __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant__ Params p);
+template <int LAST, int EXPF, bool SPLIT>
+__global__ void __launch_bounds__(64) itemTable8K(const __grid_constant__ Params p, uint32_t* table);
+template <int LAST, int EXPF>
+__global__ void __launch_bounds__(640) itemPlan8K(const __grid_constant__ Params pIn, const uint32_t* table, uint32_t* slots, const uint32_t* ids, int G);
 extern "C" __attribute__((weak)) bool spSoftWgmmaSelect(
     const void* smpPtr, const void* qPtr, const void* kPtr,
     int qLayout, int kInfo, int kvRg4, uint32_t* spBuf,
