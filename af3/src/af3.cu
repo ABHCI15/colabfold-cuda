@@ -1984,6 +1984,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL_SP_SEER != 0
 #if LF_FL_SEER_MEAN64
     seer::FL16_CHAIN_FLOOR_MASK = 0;
+#if LF_FL8_SEER_OB_CAP6 && LF_FL_SEER_JOINT && LF_FL8_SP_SEER_4K
+    // Reset per input, including mixed batches and served jobs.
+    seer::OB_CAP6_ON = seer8Box && hopperKernels();
+#endif
 #endif
     // Gate the whole sparse pass, including the bias-only fallback and the graph transition.
     const bool seer8Base = seer8Model && fast && fp8Asked90() && lfmath::allowApprox() && flSpLimit > 0 &&

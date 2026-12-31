@@ -177,6 +177,11 @@
 #ifndef LF_FL8_SEER_JOINT_MAX_K
 #define LF_FL8_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
 #endif
+// GENIE #1399 isolated the cap from the joint selection algorithm.
+// Limit the experiment to the measured 8-bit model and length interval.
+#ifndef LF_FL8_SEER_OB_CAP6
+#define LF_FL8_SEER_OB_CAP6 0
+#endif
 #ifndef LF_FL16_SEER_JOINT_MAX_K
 #define LF_FL16_SEER_JOINT_MAX_K 64 // max tiles per item (64 = uncapped WARP F/T policy)
 #endif
@@ -671,6 +676,9 @@ void launchSelectorTU(const half* bias, bool biasT, int n, int stride, int heads
                       uint32_t* mask886, uint32_t* spBuf, cudaStream_t stream);
 #if LF_FL_SEER_MEAN64
 inline LF_TLS uint64_t FL16_CHAIN_FLOOR_MASK = 0ull;
+#if LF_FL8_SEER_OB_CAP6 && LF_FL_SEER_JOINT && LF_FL8_SP_SEER_4K
+inline LF_TLS bool OB_CAP6_ON = false;
+#endif
 void launchMeanSelectorTU(const half* bias, bool biasT, int n, int stride, int heads, int topK, uint64_t chainFloor,
                           half* qMean, const half* kMean, float* bMax,
                           uint32_t* spBuf, cudaStream_t stream);
@@ -850,7 +858,11 @@ inline bool launchJointMeanSelector(const half* bias, bool biasT, int n, int str
   const int thrPct       = is8 ? LF_FL8_SEER_JOINT_T : LF_FL16_SEER_JOINT_T;
   const int minKeep      = LF_FL_SEER_JOINT_MIN_K;
 #endif
-  const int maxKeep      = is8 ? LF_FL8_SEER_JOINT_MAX_K : LF_FL16_SEER_JOINT_MAX_K;
+  int maxKeep = is8 ? LF_FL8_SEER_JOINT_MAX_K : LF_FL16_SEER_JOINT_MAX_K;
+#if LF_FL8_SEER_OB_CAP6 && LF_FL8_SP_SEER_4K
+  // The selector starts with mandatory pins. Only cap further picks.
+  if (OB_CAP6_ON && is8 && n >= 1000 && n <= 1400 && maxKeep > 6) maxKeep = 6;
+#endif
   const int last         = ((n - 1) & 63) + 1;
   const uint32_t spDiag  = ((LF_FL_SEER_JOINT_OWN & (is8 ? 1 : 2)) != 0) ? 2u : 0u;
   // Match consumer tail-tile pinning: 8-bit pins tiles-1 for LAST<64 (last<=48); 16-bit pins when n%64!=0.
