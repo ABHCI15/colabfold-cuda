@@ -31,12 +31,19 @@ LF_D64_HD constexpr bool headsValid(int heads) {
 }
 
 LF_D64_HD constexpr size_t bMaxElems(int heads) {
-  return (size_t)heads * (size_t)MAX_TILES * (size_t)MAX_TILES;
+  if (heads <= 0) return 0u;
+  constexpr size_t kTileArea = (size_t)MAX_TILES * (size_t)MAX_TILES;
+  if ((size_t)heads > (~(size_t)0) / kTileArea) return 0u;
+  return (size_t)heads * kTileArea;
 }
 
 LF_D64_HD constexpr size_t spBufBytes(int maxRg4, int heads) {
-  return 16u * sizeof(uint32_t) +
-         (size_t)maxRg4 * (size_t)heads * (size_t)MAX_TILES * sizeof(uint64_t);
+  if (maxRg4 <= 0 || heads <= 0) return 0u;
+  constexpr size_t kHeader = 16u * sizeof(uint32_t);
+  constexpr size_t kPerRgHead = (size_t)MAX_TILES * sizeof(uint64_t);
+  constexpr size_t kMaxRgHeads = (~(size_t)0 - kHeader) / kPerRgHead;
+  if ((size_t)maxRg4 > kMaxRgHeads / (size_t)heads) return 0u;
+  return kHeader + (size_t)maxRg4 * (size_t)heads * kPerRgHead;
 }
 
 inline constexpr bool h8Enabled() { return true; }
@@ -70,9 +77,9 @@ LF_D64_HD constexpr bool chunkArgsValid(int n, int rows, int chunkRow0, int stri
                                         bool biasReady, bool qk32) {
   if (!headsValid(heads) || heads > maxH) return false;
   if (qk32 && heads != 4) return false;
-  if (n < minN || n > MAX_N || stride < n || ((n + 63) / 64) < 4) return false;
-  if (rows < ROW_GROUP || chunkRow0 < 0 || (chunkRow0 & (ROW_GROUP - 1)) != 0 ||
-      chunkRow0 + rows > n) return false;
+  if (n < 1 || n < minN || n > MAX_N || stride < n || ((n + 63) / 64) < 4) return false;
+  if (rows < ROW_GROUP || rows > n || chunkRow0 < 0 ||
+      (chunkRow0 & (ROW_GROUP - 1)) != 0 || chunkRow0 > n - rows) return false;
   if (chunkRow0 != 0 && !biasReady) return false;
   const int rg4 = (rows + 3) / 4;
   if (rg4 < 1 || rg4 > maxRg4 || rg4 > MAX_RG4) return false;
@@ -113,9 +120,12 @@ LF_D64_HD uint64_t decodeItemMask(const uint32_t* buf, int n, int rows, int head
                                   int tiles, int qt, int q0, int row0, int h, int kind,
                                   bool allowJoint) {
   const uint64_t fullM = fullMaskForTiles(tiles);
+  if (!buf || !headsValid(heads) || n < 1 || rows < 1 || rows > n ||
+      tiles < 1 || tiles > MAX_TILES || qt < 1 || qt > tiles || q0 < 0) {
+    return fullM;
+  }
   const int qt0 = q0 >> 6;
-  if (!buf || !headsValid(heads) || n < 1 || tiles < 1 || tiles > MAX_TILES ||
-      (unsigned)row0 >= (unsigned)rows || (unsigned)h >= (unsigned)heads ||
+  if ((unsigned)row0 >= (unsigned)rows || (unsigned)h >= (unsigned)heads ||
       (unsigned)qt0 >= (unsigned)tiles ||
       (buf[0] != 3u && !(allowJoint && buf[0] == 5u)) ||
       buf[2] != (uint32_t)tiles || buf[3] != (uint32_t)heads ||
@@ -137,7 +147,7 @@ LF_D64_HD uint64_t decodeItemMask(const uint32_t* buf, int n, int rows, int head
   const uint32_t spDiag = buf[1];
   const uint64_t* base = m64 + meanMaskSlot(g, h, heads, qt0);
   uint64_t m = base[0];
-  if (kind > 1 && qt0 + 1 < qt) m |= base[1];
+  if (kind > 1 && qt0 + 1 < qt && qt0 + 1 < tiles) m |= base[1];
   if (spDiag & 2u) {
     const int chunkRow0 = (int)buf[4];
     const int rt = (chunkRow0 + row0) >> 6;
@@ -146,7 +156,7 @@ LF_D64_HD uint64_t decodeItemMask(const uint32_t* buf, int n, int rows, int head
       if (rt > 0 && rt - 1 < tiles) m |= (1ull << (rt - 1));
       if (rt + 1 >= 0 && rt + 1 < tiles) m |= (1ull << (rt + 1));
     }
-    const int rowEnd = (row0 + 2 < rows) ? (row0 + 2) : rows;
+    const int rowEnd = (rows - row0 > 2) ? (row0 + 2) : rows;
     const int rtLast = (chunkRow0 + rowEnd - 1) >> 6;
     if (rtLast >= 0 && rtLast < tiles) m |= (1ull << rtLast);
     if ((spDiag & 8u) && rtLast + 1 >= 0 && rtLast + 1 < tiles) m |= (1ull << (rtLast + 1));
@@ -161,17 +171,21 @@ LF_D64_HD uint64_t decodePack8ItemMask(const uint32_t* buf, int n, int rows, int
                                        int tiles, int q0, int row0, int h, int kind,
                                        bool pairMode) {
   const uint64_t fullM = fullMaskForTiles(tiles);
-  if (!buf || !headsValid(heads) || n < 1 || tiles < 1 || tiles > MAX_TILES ||
+  if (!buf || !headsValid(heads) || n < 1 || rows < 1 || rows > n ||
+      tiles < 1 || tiles > MAX_TILES ||
       (unsigned)row0 >= (unsigned)rows || (unsigned)h >= (unsigned)heads ||
       buf[0] != 6u || buf[2] != (uint32_t)tiles || buf[3] != (uint32_t)heads ||
       buf[4] != 0u || buf[5] != (uint32_t)rows) {
     return fullM;
   }
   const uint32_t g4 = (uint32_t)(row0 >> 2);
-  const uint32_t slot = (pairMode && kind == 2)
-      ? 32u
-      : ((((uint32_t)((row0 >> 1) & 1)) << 4) | (uint32_t)(q0 >> 8));
-  if (slot >= 64u) return fullM;
+  uint32_t slot = 32u;
+  if (!(pairMode && kind == 2)) {
+    if (q0 < 0) return fullM;
+    const uint32_t qSlot = (uint32_t)(q0 >> 8);
+    if (qSlot >= 16u) return fullM;
+    slot = (((uint32_t)((row0 >> 1) & 1)) << 4) | qSlot;
+  }
   const uint64_t* m64 = reinterpret_cast<const uint64_t*>(buf + 16);
   uint64_t m = m64[pack8MaskSlot(g4, h, heads, slot)];
   m &= fullM;
@@ -183,16 +197,22 @@ LF_D64_HD uint64_t decodePack8ItemMask(const uint32_t* buf, int n, int rows, int
 // Exact flat-item -> (q0, row0, h, kind) bijection used by stream64x2x2K.
 LF_D64_HD bool itemCoords(int item, int total, int nq, int heads, int qt, bool rot,
                           int& q0, int& row0, int& h, int& kind) {
-  if (item < 0 || item >= total) return false;
+  if (item < 0 || total <= 0 || item >= total || nq <= 0 || heads <= 0 || qt <= 0) {
+    return false;
+  }
   const int grp = item / nq;
   const int sg = grp / heads;
-  h = grp - sg * heads;
+  if (sg > 0x3fffffff) return false;
+  const int lh = grp - sg * heads;
   int qi = item - grp * nq;
-  if (rot) qi = (qi + sg) % nq;
+  if (rot) qi = (int)(((int64_t)qi + (int64_t)sg) % (int64_t)nq);
+  if (qi > 0x00ffffff) return false;
+  const int64_t rem = (int64_t)qt - 2ll * (int64_t)qi;
+  if (rem <= 0) return false;
+  h = lh;
   row0 = 2 * sg;
   q0 = 2 * qi * 64;
-  const int rem = qt - 2 * qi;
-  kind = (rem < 2) ? rem : 2;
+  kind = (rem < 2) ? (int)rem : 2;
   return true;
 }
 
