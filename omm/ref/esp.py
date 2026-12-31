@@ -2,22 +2,78 @@
 
 The oracle the CUDA kernels are held to. Exact Ewald (ewald_exact) is the oracle for this.
 """
+import math
 import numpy as np
 from scipy.special import erfc
 from prolate import Prolate, psi0
 
+
+def _check_positive_finite(name, val):
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive finite number, got bool {val!r}")
+    try:
+        v = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive finite number, got {val!r}") from exc
+    if not math.isfinite(v) or v <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {val!r}")
+    return v
+
+
+def _check_int(name, val, min_value):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {val!r}")
+    iv = int(val)
+    if iv < min_value:
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {val!r}")
+    return iv
+
+
+def _check_x(x):
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError(f"x must have shape (N, 3), got {x.shape}")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("x must contain only finite coordinates")
+    return x
+
+
+def _check_xq(x, q):
+    x = _check_x(x)
+    q = np.asarray(q, dtype=float)
+    if q.ndim != 1 or q.shape[0] != x.shape[0]:
+        raise ValueError(f"q must have shape ({x.shape[0]},), got {q.shape}")
+    if not np.all(np.isfinite(q)):
+        raise ValueError("q must contain only finite charges")
+    return x, q
+
+
 def pairs_min_image(x, L, rc):
+    x = _check_x(x)
+    L = _check_positive_finite("L", L)
+    rc = _check_positive_finite("rc", rc)
     d = x[:, None, :] - x[None, :, :]
     d -= L * np.round(d / L)
     r = np.sqrt((d**2).sum(-1))
+    if not np.all(np.isfinite(r)):
+        raise ValueError("non-finite pair distance")
     i, j = np.where(np.triu(r < rc, 1))
     return i, j, d[i, j], r[i, j]
 
 def ewald_exact(x, q, L, alpha=3.0, rcut=None, mmax=15):
     """Energy and forces by classical Ewald to ~1e-10 (real space one image, needs rcut <= L/2)."""
-    rcut = rcut or 0.5 * L * 0.999
+    x, q = _check_xq(x, q)
+    L = _check_positive_finite("L", L)
+    alpha = _check_positive_finite("alpha", alpha)
+    if rcut is None:
+        rcut = 0.5 * L * 0.999
+    else:
+        rcut = _check_positive_finite("rcut", rcut)
+    mmax = _check_int("mmax", mmax, 0)
     N = len(q); F = np.zeros((N, 3))
     i, j, d, r = pairs_min_image(x, L, rcut)
+    if np.any(r <= 0):
+        raise ValueError("coincident atoms in ewald_exact")
     e_r = (q[i]*q[j]*erfc(alpha*r)/r).sum()
     fr = q[i]*q[j]*(erfc(alpha*r)/r**2 + 2*alpha/np.sqrt(np.pi)*np.exp(-(alpha*r)**2)/r) / r
     np.add.at(F, i, fr[:, None]*d); np.add.at(F, j, -fr[:, None]*d)
@@ -35,9 +91,24 @@ def ewald_exact(x, q, L, alpha=3.0, rcut=None, mmax=15):
 class ESP:
     """rc: cutoff; c: split shape; P: window points a dimension; c1: window shape; nf: mesh (None: the paper's rule)."""
     def __init__(self, L, rc, c, P, c1, nf=None, os=1.0):
+        L = _check_positive_finite("L", L)
+        rc = _check_positive_finite("rc", rc)
+        c = _check_positive_finite("c", c)
+        c1 = _check_positive_finite("c1", c1)
+        os = _check_positive_finite("os", os)
+        P = _check_int("P", P, 1)
+        if nf is not None:
+            nf = _check_int("nf", nf, 1)
+        else:
+            raw_nf = os * c * L / (np.pi * rc)
+            if not math.isfinite(raw_nf) or raw_nf <= 0.0:
+                raise ValueError(f"derived mesh size is invalid: {raw_nf!r}")
+            nf = int(np.ceil(raw_nf))
+            if nf < 1:
+                raise ValueError(f"derived mesh size must be >= 1, got {nf}")
         self.L, self.rc, self.P = L, rc, P
         self.split = Prolate(c); self.win = Prolate(c1)
-        self.nf = nf or int(np.ceil(os * c * L / (np.pi * rc)))
+        self.nf = nf
         self.h = L / self.nf
         self.half = P * self.h / 2
         n = self.nf; m = np.fft.fftfreq(n, 1.0/n)
@@ -50,6 +121,8 @@ class ESP:
             G = 4*np.pi/k**2 * self.split.chihat(k*rc)
         G[0, 0, 0] = 0
         self.G = G * self.h**6 / W**2 / L**3
+        if not np.all(np.isfinite(self.G)):
+            raise ValueError("non-finite reciprocal Green's function in ESP")
 
     def window(self, t):
         """phi and dphi/dt for 1D offsets t (any shape)"""
@@ -57,8 +130,12 @@ class ESP:
         return psi0(self.win.c, s), self.win.dpsi(s) * 2/(self.P*self.h)
 
     def stencil(self, x):
+        x = _check_x(x)
         n, h, P = self.nf, self.h, self.P
-        base = np.floor(x/h - P/2 + 0.5).astype(int) + 0   # first grid index whose point is within the window
+        scaled = x/h - P/2 + 0.5
+        if not np.all(np.isfinite(scaled)) or np.any(np.abs(scaled) >= 2**62):
+            raise ValueError("coordinates exceed stencil grid index range")
+        base = np.floor(scaled).astype(np.int64) + 0   # first grid index whose point is within the window
         offs = np.arange(P+1)
         idx = base[:, :, None] + offs[None, None, :]           # N,3,P+1
         t = x[:, :, None] - idx*h
@@ -66,6 +143,7 @@ class ESP:
         return idx % n, f, df
 
     def long_range(self, x, q):
+        x, q = _check_xq(x, q)
         n = self.nf
         idx, f, df = self.stencil(x)
         N = len(q); Q = P1 = idx.shape[2]
@@ -84,7 +162,10 @@ class ESP:
         return E, F
 
     def short_range(self, x, q):
+        x, q = _check_xq(x, q)
         i, j, d, r = pairs_min_image(x, self.L, self.rc)
+        if np.any(r <= 0):
+            raise ValueError("coincident atoms in short_range")
         s = r/self.rc
         g = self.split.g(s); chi = self.split.chi(s)
         E = (q[i]*q[j]*(1-g)/r).sum()
@@ -94,6 +175,7 @@ class ESP:
         return E, F
 
     def __call__(self, x, q):
+        x, q = _check_xq(x, q)
         El, Fl = self.long_range(x, q); Es, Fs = self.short_range(x, q)
         Eself = -self.split.chi(0.0)/self.rc*(q**2).sum()
         return El + Es + Eself, Fl + Fs
