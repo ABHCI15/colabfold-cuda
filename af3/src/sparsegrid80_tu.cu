@@ -20,17 +20,17 @@
 #endif
 #endif
 
+// Opt-in warp vote for the fixed launch's flattened head and row-pair index.
+#ifndef LF_SPARSE_GRID80_WIDE_HEAD_VOTE
+#define LF_SPARSE_GRID80_WIDE_HEAD_VOTE 0
+#endif
+
 #ifndef LF_SPARSE_GRID80_FAST_SELECTOR
 #define LF_SPARSE_GRID80_FAST_SELECTOR 1
 #endif
 
 #ifndef LF_SPARSE_GRID80_TRANSPOSE
 #define LF_SPARSE_GRID80_TRANSPOSE 0
-#endif
-
-// Opt-in warp vote for the fixed launch's flattened head and row-pair index.
-#ifndef LF_SPARSE_GRID80_WIDE_HEAD_VOTE
-#define LF_SPARSE_GRID80_WIDE_HEAD_VOTE 0
 #endif
 
 // Opt-in selected-slot ballot for the SM80 fixed-WIDE register-list path.
