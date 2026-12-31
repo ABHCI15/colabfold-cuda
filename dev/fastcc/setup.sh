@@ -109,6 +109,17 @@ for _fastcc_subdir in include lib64 targets lib; do
   [ ! -d "$_fastcc_r/$_fastcc_subdir" ] || ln -s -- "$_fastcc_r/$_fastcc_subdir" "$_fastcc_w/$_fastcc_subdir"
 done
 unset _fastcc_subdir
+# Distro-packaged toolkits (/usr/bin/nvcc) put libcudart_static.a under /usr/lib/<arch>-linux-gnu.
+case "$_fastcc_real" in
+  /usr/bin/*)
+    _fastcc_gnu_lib="/usr/lib/$(uname -m)-linux-gnu"
+    if [ ! -f "$_fastcc_w/lib64/libcudart_static.a" ] && [ -f "$_fastcc_gnu_lib/libcudart_static.a" ]; then
+      rm -rf -- "$_fastcc_w/lib64"
+      ln -s -- "$_fastcc_gnu_lib" "$_fastcc_w/lib64"
+    fi
+    unset _fastcc_gnu_lib
+    ;;
+esac
 if [ -n "$_fastcc_cc" ]; then
   if ! printf '#!/bin/bash\n[[ "$*" == *compute_cap* ]] && echo %s\nexit 0\n' "$_fastcc_cc" > "$_fastcc_w/bin/nvidia-smi" \
     || ! chmod 755 -- "$_fastcc_w/bin/nvidia-smi"; then

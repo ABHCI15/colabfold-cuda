@@ -1,7 +1,12 @@
 import os
+from pathlib import Path
+import sys
 import tempfile
 import unittest
 
+HERE = str(Path(__file__).resolve().parent)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 import helico_contacts_from_pdb as hc
 
 
