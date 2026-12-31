@@ -26,6 +26,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -101,6 +102,10 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   int len = 0;
   for (int q = 0; q < 4; ++q) {
     const int ch = names4[q];
+    if (ch < 0 || ch > 95) {
+      lenOut = -1;
+      return 0u;
+    }
     if (ch > 0) {
       u |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
       ++len;
@@ -248,7 +253,13 @@ struct Layout {
   std::vector<int> start;                           // [n]: an atomised token's atom (its first existing slot)
   std::vector<double> bondTok;                      // [n * n]: the token bonds (token_bonds), 0/1; empty without any
   std::vector<int> headRows;                        // [n * dense]: a slot's row of the pLDDT and resolved logits; empty: its own
-  size_t headRow(size_t i) const { return headRows.empty() ? i : headRows[i]; }
+  size_t headRow(size_t i) const {
+    if (headRows.empty()) return i;
+    if (i >= headRows.size() || headRows[i] < 0) {
+      throw std::out_of_range("of3::Layout::headRow: index out of range or negative row");
+    }
+    return (size_t)headRows[i];
+  }
   size_t atoms() const { return n > 0 && dense > 0 ? (size_t)n * (size_t)dense : 0; }
   bool nucleotide(int t) const {
     if (t < 0) return false;
@@ -262,6 +273,15 @@ inline Layout makeLayout(int n, int dense, const float* exists, const int* names
                          const int* isLigand, const int* isModified, const int* asym, const float* bonds) {
   Layout L; L.n = n; L.dense = dense;
   if (n <= 0 || dense <= 0) return L;
+  if ((size_t)n > SIZE_MAX / (size_t)dense || (size_t)n * (size_t)dense > SIZE_MAX / 4u) {
+    throw std::invalid_argument("of3::makeLayout: n * dense overflows size_t");
+  }
+  if (bonds && (size_t)n > SIZE_MAX / (size_t)n) {
+    throw std::invalid_argument("of3::makeLayout: n * n overflows size_t");
+  }
+  if (!exists || !names || !asym) {
+    throw std::invalid_argument("of3::makeLayout: null exists, names, or asym pointer");
+  }
   L.exists.assign((size_t)n * (size_t)dense, 0);
   for (size_t i = 0; i < L.exists.size(); ++i) L.exists[i] = exists[i] > 0;
   L.protein.assign((size_t)n, 0); L.dna.assign((size_t)n, 0); L.rna.assign((size_t)n, 0);
@@ -300,7 +320,7 @@ inline Layout makeLayout(int n, int dense, const float* exists, const int* names
       ++count;
       int len = 0;
       const uint32_t u = detail::packSlotName4(names + i * 4, len);
-      if (len == 4) continue;
+      if (len <= 0 || len == 4) continue;
       if (L.protein[t]) {
         if (cb < 0 && u == kCB) cb = (int)i;
         if (ca < 0 && u == kCA) ca = (int)i;
@@ -541,7 +561,14 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
   Diffusion D;
   const size_t A = L.atoms();
   if (A == 0) return D;
+  if (!std::isfinite(t) || !(t > 0) || !std::isfinite(W.sigmaData) || !(W.sigmaData > 0) || !std::isfinite(scale)) {
+    return D;
+  }
   const double wt = (t * t + W.sigmaData * W.sigmaData) / ((t * W.sigmaData) * (t * W.sigmaData));
+  if (!std::isfinite(wt)) return D;
+  if (dx && dx->size() / 3 < A) {
+    throw std::invalid_argument("of3::diffusionLoss: gradient buffer dx is too small for layout atoms");
+  }
   std::vector<double> w(A, 0), m(A, 0);
   std::vector<size_t> live;
   live.reserve(A);
@@ -1023,7 +1050,7 @@ inline void reps(const Layout& L, const std::vector<double>& am, std::vector<int
 // distogram: logits [n * n * K] (K 64), gradient * scale into g [n * n * K]
 template <class R> inline double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
                                                 const R* logits, int K, double scale, double* g) {
-  if (K <= 0 || L.n <= 0) return 0;
+  if (K <= 0 || L.n <= 0 || !logits) return 0;
   std::vector<int> ri; std::vector<char> ok; reps(L, gm, ri, ok, &xt);
   std::vector<int> okJ;
   okJ.reserve((size_t)L.n);
@@ -1061,7 +1088,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
 // pLDDT: logits [atoms * K] (a slot's at its headRow, K 50)
 template <class R> inline double plddtLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                             const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
-  if (K <= 0 || L.n <= 0) return 0;
+  if (K <= 0 || L.n <= 0 || !logits) return 0;
   const size_t A = L.atoms();
   std::vector<size_t> live;
   for (size_t i = 0; i < A && i < L.exists.size() && i < gm.size(); ++i)
@@ -1236,7 +1263,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
 // PDE: logits [n * n * K]; the prediction's representatives under every existing atom
 template <class R> inline double pdeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
-  if (K <= 0 || L.n <= 0) return 0;
+  if (K <= 0 || L.n <= 0 || !logits) return 0;
   std::vector<int> ri; std::vector<char> ok; reps(L, gm, ri, ok, &xt);
   std::vector<int> okJ;
   okJ.reserve((size_t)L.n);
@@ -1384,7 +1411,7 @@ inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, c
 // PAE: logits [n * n * K], i the frame token
 template <class R> inline double paeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
-  if (K <= 0 || L.n <= 0) return 0;
+  if (K <= 0 || L.n <= 0 || !logits) return 0;
   const size_t A = L.atoms();
   std::vector<double> all(A, 0); for (size_t i = 0; i < A && i < L.exists.size(); ++i) all[i] = L.exists[i];
   std::vector<std::array<int, 3>> fp, fg; std::vector<char> vp, vg;
@@ -1436,6 +1463,7 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
 // experimentally resolved: logits [atoms * 2]
 template <class R> inline double resolvedLoss(const Layout& L, const std::vector<double>& gm, const R* logits, double scale,
                                                double* g) {
+  if (!logits) return 0;
   const size_t A = std::min(L.atoms(), std::min(L.exists.size(), gm.size()));
   double sum = 0, cnt = 0;
   for (size_t i = 0; i < A; ++i) cnt += L.exists[i] != 0;
