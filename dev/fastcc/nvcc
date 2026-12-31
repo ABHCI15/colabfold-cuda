@@ -71,13 +71,18 @@ if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): 
 src_abs = os.path.join(os.getcwd(), srcs[0])
 if not os.path.isfile(src_abs): through()
 src = os.path.realpath(src_abs)
-# A dev/host_cut.py copy (e.g. build.sh's .jobs.XXXXXXXX/cut or .kcut/v1) carries .host-cut-files.json at its root.
+# A dev/host_cut.py or dev/device_cut.py copy (build.sh's .jobs.XXXXXXXX/{cut,dcut} or .{kcut,dcut}/v1) carries a manifest at its root.
 # Key files inside it relative to the cut root so per-build temporary cut dirs share cache entries.
 cut_root = None
+cut_kind = b'src\0'
+cut_tag = None
 d = os.path.dirname(src)
 while True:
-    if cut_root is None and os.path.exists(os.path.join(d, '.host-cut-files.json')):
-        cut_root = d
+    if cut_root is None:
+        if os.path.exists(os.path.join(d, '.host-cut-files.json')):
+            cut_root, cut_kind, cut_tag = d, b'cut\0', '@cut'
+        elif os.path.exists(os.path.join(d, '.device-cut-files.json')):
+            cut_root, cut_kind, cut_tag = d, b'dcut\0', '@dcut'
     if os.path.exists(os.path.join(d, 'build.sh')):
         repo_root = d
         break
@@ -150,7 +155,7 @@ def counts(a):
     m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
     return not m or m[1].encode() in lf_names
 # Older entries can omit a dependency reached through a directory symlink.
-h = hashlib.sha256(b'fastcc-v6\0' + (b'cut\0' if cut_root else b'src\0'))
+h = hashlib.sha256(b'fastcc-v6\0' + cut_kind)
 for c in ([real, '--version'], ['g++', '--version']):
     try: vr = subprocess.run(c, capture_output=True)
     except OSError: through()
@@ -163,7 +168,7 @@ cut_re = re.compile(r'^-I' + re.escape(cut_root) + r'(?=$|' + re.escape(os.sep) 
 def norm_arg(a):
     if not a.startswith('-I'): return a
     if cut_re is not None:
-        a2 = cut_re.sub('-I@cut', a)
+        a2 = cut_re.sub('-I' + cut_tag, a)
         if a2 != a: return a2
     return root_re.sub('-I@', a)
 h.update('\0'.join([os.path.relpath(os.getcwd(), repo_root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
@@ -209,8 +214,9 @@ def _compute_pp():
     if helper_dir not in sys.path:
         sys.path.insert(0, helper_dir)
     import preproc_key
-    roots = [(repo_root, '@')] + ([(cut_root, '@cut')] if cut_root else [])
-    extra = (b'cut\0' if cut_root else b'src\0') + os.path.relpath(os.getcwd(), repo_root).encode('utf-8', errors='surrogateescape')
+    # Normalize the deeper cut root before repo_root so .jobs.*/{cut,dcut} inside the repo does not leak into __FILE__.
+    roots = ([(cut_root, cut_tag)] if cut_root else []) + [(repo_root, '@')]
+    extra = cut_kind + os.path.relpath(os.getcwd(), repo_root).encode('utf-8', errors='surrogateescape')
     return preproc_key.compute_preproc_key([real] + argv, srcs[0], cwd=os.getcwd(), extra_id=extra, normalize_roots=roots)
 
 pp_hex = None

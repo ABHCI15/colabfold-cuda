@@ -635,6 +635,88 @@ class FastccNvccTests(unittest.TestCase):
         self.assertIn("fastcc reused", log2)
         self.assertEqual(out_b.read_bytes(), out_a.read_bytes())
 
+    def test_device_cut_dirs_share_cache_and_isolate_from_host_cut(self):
+        # build.sh compiles empty-device drivers from .jobs.XXXXXXXX/dcut or .dcut/v1 with .device-cut-files.json.
+        dcut_a = self.tree / ".jobs.cccc1111" / "dcut"
+        dcut_b = self.tree / ".dcut" / "v1"
+        hcut = self.tree / ".jobs.dddd2222" / "cut"
+        for root, manifest in ((dcut_a, ".device-cut-files.json"), (dcut_b, ".device-cut-files.json"), (hcut, ".host-cut-files.json")):
+            (root / "af3" / "src").mkdir(parents=True)
+            (root / manifest).write_text('["af3/src/af3.cu"]\n', encoding="utf-8")
+            (root / "af3" / "src" / "hdr.cuh").write_text("int h = 1;\n", encoding="utf-8")
+            (root / "af3" / "src" / "af3.cu").write_text('#include "hdr.cuh"\nint drv() { return h; }\n', encoding="utf-8")
+        out_a = self.tmp / "da.o"
+        out_b = self.tmp / "db.o"
+        out_h = self.tmp / "dh.o"
+        k1, c1, log1, calls1 = self._run_wrapper(
+            ["-c", str(dcut_a / "af3" / "src" / "af3.cu"), "-o", str(out_a)],
+            cwd=self.tree / "af3",
+        )
+        self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log1)
+
+        k2, c2, log2, calls2 = self._run_wrapper(
+            ["-c", str(dcut_b / "af3" / "src" / "af3.cu"), "-o", str(out_b)],
+            cwd=self.tree / "af3",
+        )
+        self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 0))
+        self.assertIn("fastcc reused", log2)
+        self.assertEqual(out_b.read_bytes(), out_a.read_bytes())
+
+        # Host-cut copy uses a distinct namespace so it cannot collide with device-cut entries.
+        k3, c3, log3, calls3 = self._run_wrapper(
+            ["-c", str(hcut / "af3" / "src" / "af3.cu"), "-o", str(out_h)],
+            cwd=self.tree / "af3",
+        )
+        self.assertEqual((k3, c3, len(calls3)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log3)
+
+    def test_device_cut_preprocessed_key_hits_across_temp_job_dirs(self):
+        # Nested .jobs.*/dcut inside repo_root must normalize to @dcut before repo_root -> @ so pp keys hit across jobs.
+        gxx = shutil.which("g++")
+        if not gxx:
+            self.skipTest("g++ not available")
+        dcut_a = self.tree / ".jobs.eeee1111" / "dcut"
+        dcut_b = self.tree / ".jobs.ffff2222" / "dcut"
+        for root, comment in ((dcut_a, "// edit 1\n"), (dcut_b, "// edit 2\n\n")):
+            (root / "af3" / "src").mkdir(parents=True)
+            (root / ".device-cut-files.json").write_text('["af3/src/af3.cu"]\n', encoding="utf-8")
+            (root / "af3" / "src" / "hdr.cuh").write_text(comment + "inline int f() { return 42; }\n", encoding="utf-8")
+            (root / "af3" / "src" / "af3.cu").write_text('#include "hdr.cuh"\nint drv() { return f(); }\n', encoding="utf-8")
+
+        def make_dryrun(cmd):
+            s = cmd[cmd.index("--compile") + 1]
+            out = "\n".join([
+                "#$ TOP=/fake/cuda",
+                "#$ CICC_PATH=/fake/cuda/nvvm/bin",
+                f'#$ {gxx} -std=c++17 -E -x c++ "{s}" -o "/tmp/tmpxft_00000001_00000000-5_af3.cpp4.ii"',
+                f'#$ cudafe++ --orig_src_file_name "{s}" "/tmp/tmpxft_00000001_00000000-5_af3.cpp4.ii"',
+                f'#$ {gxx} -std=c++17 -D__CUDA_ARCH__=800 -E -x c++ "{s}" -o "/tmp/tmpxft_00000001_00000000-7_af3.cpp1.ii"',
+                f'#$ "$CICC_PATH/cicc" -arch compute_80 "/tmp/tmpxft_00000001_00000000-7_af3.cpp1.ii" -o "/tmp/tmpxft_00000001_00000000-6_af3.ptx"',
+                f'#$ ptxas -arch=sm_80 "/tmp/tmpxft_00000001_00000000-6_af3.ptx" -o "/tmp/tmpxft_00000001_00000000-8_af3.cubin"',
+                f'#$ {gxx} -std=c++17 -c -x c++ "/tmp/tmpxft_00000001_00000000-6_af3.cudafe1.cpp" -o "/dev/null"',
+            ]) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
+
+        out_a = self.tmp / "ppa.o"
+        out_b = self.tmp / "ppb.o"
+        k1, c1, log1, calls1 = self._run_wrapper(
+            ["-O1", "-std=c++17", "-c", str(dcut_a / "af3" / "src" / "af3.cu"), "-o", str(out_a)],
+            cwd=self.tree / "af3",
+            fake_dryrun=make_dryrun,
+        )
+        self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log1)
+
+        k2, c2, log2, calls2 = self._run_wrapper(
+            ["-O1", "-std=c++17", "-c", str(dcut_b / "af3" / "src" / "af3.cu"), "-o", str(out_b)],
+            cwd=self.tree / "af3",
+            fake_dryrun=make_dryrun,
+        )
+        self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 0))
+        self.assertIn("fastcc reused (preprocessed)", log2)
+        self.assertEqual(out_b.read_bytes(), out_a.read_bytes())
+
     def test_preprocessed_second_key_hits_on_unrelated_edit_and_misses_on_device_edit(self):
         # Use real g++ as the preprocessor inside a fake nvcc --dryrun plan.
         gxx = shutil.which("g++")

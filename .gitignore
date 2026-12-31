@@ -33,6 +33,7 @@ __pycache__/
 /build.log
 /build.pid
 /.kcut/
+/.dcut/
 omm/nbtest
 omm/omm-md
 omm/openmm/lib/

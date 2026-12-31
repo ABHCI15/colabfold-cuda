@@ -66,14 +66,25 @@
 // fixing file/line here keeps line insertions in headers from perturbing every unrelated shard's preprocessed text.
 #define LF_CK_FILE "a kernel part"
 #define LF_CK_LINE 0
-#else
-#define LF_CK_FILE __FILE__
-#define LF_CK_LINE __LINE__
-#endif
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
   fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
   fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
+#elif defined(LF_DEVICE_CUT) && LF_DEVICE_CUT
+// Incremental/fastcc empty-device drivers (dev/device_cut.py): identify failures by function and call expression
+// instead of __FILE__:__LINE__, so line shifts inside kernel bodies and temporary .jobs.*/dcut paths leave host drivers identical.
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+  fprintf(stderr, "CUDA %s in %s: %s\n", cudaGetErrorString(e_), __func__, #x); lfExit(1); } } while (0)
+#define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
+  fprintf(stderr, "cuBLAS %d in %s: %s\n", (int)s_, __func__, #x); lfExit(1); } } while (0)
+#else
+#define LF_CK_FILE __FILE__
+#define LF_CK_LINE __LINE__
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
+#define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
+  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
+#endif
 
 using half = __half;
 inline LF_TLS cublasHandle_t H;

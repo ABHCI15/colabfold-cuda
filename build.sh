@@ -205,7 +205,7 @@ fi
 # written by the next, and two checkouts building at once shared one log)
 marker="$here/build.pid" log="$here/build.log"
 job_dir="$(mktemp -d "$here/.jobs.XXXXXXXX")" || exit 1
-kcut="" kcut_done=""      # (the copy of the sources the kernel parts are compiled from)
+kcut="" kcut_done="" dcut="" dcut_done=""      # (host-cut copy for kernel parts; device-cut copy for empty-device drivers)
 echo $$ > "$marker"
 # (LocalFold's Colab worker still waits on the old name; best effort, and another user's file there is left alone)
 oldmarker=/tmp/localfold-cuda-build
@@ -656,6 +656,20 @@ full_shard() {
   compile_obj "${args[@]}" -DLF_KSHARD_EXPLICIT=0 || return 1
   echo "$port ${name%_tu.cu}: $why, compiled the full way (dev/gen_kshard_forms.py updates the list)" | tee -a "$log" >&8
 }
+# Empty-device host drivers compile from the device-cut copy (dev/device_cut.py) in incremental/fastcc builds.
+# Fall back to the original file if an unexpected syntax fails to compile from the cut copy.
+cut_driver() {
+  local compiler_failed="" orig="$2" cut_src="$dcut/${2#"$here"/}"
+  if compile_obj "$1" "$cut_src" "${@:3}" -DLF_DEVICE_CUT=1; then
+    return 0
+  elif [ -n "$compiler_failed" ]; then
+    compile_obj "$1" "$orig" "${@:3}" || return 1
+    echo "$port ${orig##*/}: device-cut compile failed, compiled the full way" | tee -a "$log" >&8
+  else
+    return 1
+  fi
+}
+
 # (the short form is compiled from the copy without host bodies, dev/host_cut.py; the full form from the sources themselves)
 listed_shard() {
   local compiler_failed="" part="${2##*/kshard}"
@@ -849,6 +863,13 @@ for port in "${ports[@]}"; do
     inc_files+=("$here/dev/host_cut.py")
     use_cut=1
   fi
+  use_dcut=""
+  if [ -n "$use_cut" ] && [ -f "$here/dev/device_cut.py" ] && { [ -n "$incremental" ] || [ -n "${FASTCC_DIR-}" ]; }; then
+    case "$port" in af3|af2|ef2|bioemu2|msap|rfd4p)
+      inc_files+=("$here/dev/device_cut.py")
+      use_dcut=1 ;;
+    esac
+  fi
   optin_filter=""
   if [ "$port" = af3 ] && [ -f "$here/dev/optin_units.py" ]; then
     optin_filter="$here/dev/optin_units.py"
@@ -960,6 +981,15 @@ for port in "${ports[@]}"; do
       python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut=""; } ;;
     esac
   fi
+  if [ -n "$use_dcut" ] && [ -z "$dcut_done" ]; then
+    dcut_done=1
+    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+      *sm_7[0-9]*|*"LF_DEVICE_CUT=0 "*|*" -g "*|*" -G "*|*" -lineinfo "*|*" --generate-line-info "*|*" --debug "*|*" --device-debug "*) ;;
+      *)
+        dcut="$job_dir/dcut"; [ -z "$incremental" ] || dcut="$here/.dcut/v1"
+        python3 "$here/dev/device_cut.py" "$here" "$dcut" >> "$log" 2>&1 || { echo "no device-cut drivers (dev/device_cut.py)" >> "$log"; dcut=""; } ;;
+    esac
+  fi
   # Queue each port independently but account for all compilers, including the C++ jobs, together.
   # (MiB: the peaks of sm_89 and sm_90 builds with CUDA 12.8, rounded up)
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do
@@ -998,7 +1028,14 @@ for port in "${ports[@]}"; do
       # (a driver with parts has an empty device pass)
       [ ! -f "src/kshard1_tu.cu" ] || driver_mib=2560
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
-      start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
+      driver_how=compile_obj; driver_src="src/$port.cu"
+      case "$port" in
+        af3|af2|ef2|bioemu2|msap|rfd4p)
+          if [ -n "$use_dcut" ] && [ -n "$dcut" ]; then
+            driver_how=cut_driver; driver_src="$here/$port/src/$port.cu"
+          fi ;;
+      esac
+      start_build_job "$driver_mib" "$driver_how" "$out.o" "$driver_src" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
         ${target_defs[@]+"${target_defs[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
       subpids+=("$build_pid")
@@ -1023,6 +1060,8 @@ for port in "${ports[@]}"; do
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj
         if [ -n "$use_cut" ] && [ -n "$kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x"; then
           how=listed_shard full_mib=$unit_mib unit_mib=2816
+        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
+          how=cut_driver
         fi
         if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then
           case "$port" in
