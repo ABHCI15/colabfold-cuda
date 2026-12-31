@@ -143,13 +143,20 @@ __device__ __forceinline__ uint2 selectU2(const uint2 (&a)[N], int c) {
 // S5 (OPUS 42252ea8 generalized to NA=80 and NA=96): map logical slot idx = b*NA + srow to (pos = idx/5, samp = idx%5)
 // so row = samp*q1 + pos. A consumer warp covers RW=10 (NA=80 -> NC=2) or RW=12 (NA=96 -> NC=4) rows sharing only NC
 // step-invariant conditioning rows (gate, scale, shift, tg, postMask), also unlocking REG_ACT + NST=3 on NA=96!
+#ifndef LF_ATOM_NORES_S5
+#define LF_ATOM_NORES_S5 0
+#endif
 template <bool HAS_TR2, int NA, bool NO_RES = false, bool SACT = false, bool FULL = false, bool REG_ACT = false, bool S5 = false, bool C16 = false, bool HACC = false, bool UP = false>
 __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ LnParams p)
 #if LF_OWN(0)
 {
 #if LF_TRI90
   static_assert(NA == 80 || NA == 96, "mmaSST supports NA=80 or NA=96");
+#if LF_ATOM_NORES_S5
+  static_assert(!(SACT && NO_RES && HAS_TR2), "SACT + NO_RES requires !HAS_TR2");
+#else
   static_assert(!(SACT && NO_RES), "SACT requires !NO_RES");
+#endif
   static_assert(!FULL || SACT, "atomFfn90LnTK FULL requires SACT");
   static_assert(!REG_ACT || FULL || S5, "atomFfn90LnTK REG_ACT requires FULL or S5");
   static_assert(!S5 || SACT, "atomFfn90LnTK S5 requires SACT");
@@ -461,7 +468,12 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
         const int row = rowOf(r);
+#if LF_ATOM_NORES_S5
+        const bool ldY = (!NO_RES || !p.out) && okOf(r);
+        y10[r] = ldY ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+#else
         y10[r] = okOf(r) ? __ldg(reinterpret_cast<const uint2*>(p.y + (size_t)row * 128) + lane) : make_uint2(0u, 0u);
+#endif
       }
 #pragma unroll
       for (int r = 0; r < RW; ++r) {
@@ -477,10 +489,26 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnTK(const __grid_constant__ 
           } else {
             gv = selectF4<NC>(gPre, c); sc = selectF4<NC>(scPre, c); sh = selectF4<NC>(shPre, c);
           }
+#if LF_ATOM_NORES_S5
+          if constexpr (NO_RES) {
+            if (!p.out) {
+              float4 nextA = v;
+              nextA.x += dv.x * gv.x; nextA.y += dv.y * gv.y; nextA.z += dv.z * gv.z; nextA.w += dv.w * gv.w;
+              if constexpr (REG_ACT) { aReg[r] = nextA; }
+              else { reinterpret_cast<float4*>(sAct + srow * 128)[lane] = nextA; }
+            }
+          } else {
+            v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
+            if (p.out) { reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v; }
+            else if constexpr (REG_ACT) { aReg[r] = v; }
+            else { reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v; }
+          }
+#else
           v.x += dv.x * gv.x; v.y += dv.y * gv.y; v.z += dv.z * gv.z; v.w += dv.w * gv.w;
           if (p.out) { reinterpret_cast<float4*>(p.act + (size_t)row * 128)[lane] = v; }
           else if constexpr (REG_ACT) { aReg[r] = v; }
           else { reinterpret_cast<float4*>(sAct + srow * 128)[lane] = v; }
+#endif
           float sum = (v.x + v.y) + (v.z + v.w);
 #pragma unroll
           for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }

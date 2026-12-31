@@ -284,7 +284,17 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true, false, true, true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true, false, true, true, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1R::SMEM));
           }
+#if LF_ATOM_NORES_S5
+          if constexpr (NA == 96) {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true, true, false, false, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
+          } else {
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true, true, false, true,  true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+          }
+#endif
           if constexpr (NA == 80) {
+#if LF_ATOM_NORES_S5
+            CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, true, true, true, true, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
+#endif
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0S::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<true,  NA, false, true,  true, false, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L1S::SMEM));
             CK(cudaFuncSetAttribute((atomFfn90LnTK<false, NA, false, true,  true, true,  false>), cudaFuncAttributeMaxDynamicSharedMemorySize, L0R::SMEM));
@@ -304,6 +314,22 @@ void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool
         static const bool pdl = true;
         static const bool s5Env = true;
         const bool haccEnv = haccAllowed();
+#if LF_ATOM_NORES_S5
+        if (noResidual && !hasTr2 && (sactMode == 1 || (sactMode == 2 && NA == 80)) && s5Env && regActEnv && q1 > 0 && A == 5 * q1) {
+          if constexpr (NA == 80) {
+            const bool useFull = fullEnv && ((A % NA) == 0) && (q1 >= NA / 8);
+            auto kr = useFull ? atomFfn90LnTK<false, NA, true, true, true,  true, true>
+                              : atomFfn90LnTK<false, NA, true, true, false, true, true>;
+            if (pdl && !fresh) pdlLaunch(kr, dim3(gridT), dim3(384), L0R::SMEM, p);
+            else kr<<<gridT, 384, L0R::SMEM, STREAM>>>(p);
+          } else {
+            auto ks = atomFfn90LnTK<false, NA, true, true, false, false, true>;
+            if (pdl && !fresh) pdlLaunch(ks, dim3(gridT), dim3(384), L0S::SMEM, p);
+            else ks<<<gridT, 384, L0S::SMEM, STREAM>>>(p);
+          }
+          return;
+        }
+#endif
         const bool useSact = !noResidual && (sactMode == 1 || (sactMode == 2 && NA == 80));
         if (useSact) {
           const bool isS5 = s5Env && regActEnv && q1 > 0 && A == 5 * q1;
