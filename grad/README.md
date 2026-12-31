@@ -160,6 +160,11 @@ nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/train-of3 gr
 The same line builds `train-boltz2`, `train-protenix`, `train-mol1` and `train-rf3` from their `.cu` files. Set
 `-arch=` to your card (sm_80 is an A100). Adding `-DGRAD_F64` builds a float64 copy, which only the gradient checks use.
 
+For `train-boltz2`, add `-DLF_GRAD_B2_BFACTOR_HOST=1 grad/boltz2_bfactor_host.cpp` to that command
+to build the B-factor linear passes with the host C++ compiler. They select AVX-512F, AVX2 or scalar
+code at run time. The single-file CUDA build keeps the scalar implementation. The two `run_gates.sh`
+builds include the C++ file.
+
 Get weights and build a training example from a deposited structure (the example builder needs a Python with gemmi,
 RDKit and numpy):
 

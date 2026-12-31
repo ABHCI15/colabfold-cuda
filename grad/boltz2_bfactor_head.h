@@ -5,6 +5,17 @@
 // original order of each double-precision sum and avoid FMA contraction.
 // A standalone CUDA translation unit uses the scalar implementation.
 #pragma once
+
+// In a split build the CUDA driver needs only these declarations. The
+// .cpp file instantiates both precisions using the host compiler.
+#if defined(__CUDACC__) && defined(LF_GRAD_B2_BFACTOR_HOST) && LF_GRAD_B2_BFACTOR_HOST
+namespace b2 {
+template <class R>
+void bfactorLinearForward(int, int, int, const R*, const R*, const R*, double*);
+template <class R>
+void bfactorLinearBackward(int, int, int, const R*, const R*, const double*, double*, double*, double*) noexcept;
+}  // namespace b2
+#else
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -649,7 +660,7 @@ inline void backwardAvx512(int n, int Cs, int bfBins,
 }  // namespace bfactor_detail
 
 template <class R>
-inline void bfactorLinearForward(int n, int Cs, int bfBins,
+void bfactorLinearForward(int n, int Cs, int bfBins,
                                  const R* __restrict__ sData,
                                  const R* __restrict__ wData,
                                  const R* __restrict__ bData,
@@ -671,7 +682,7 @@ inline void bfactorLinearForward(int n, int Cs, int bfBins,
 }
 
 template <class R>
-inline void bfactorLinearBackward(int n, int Cs, int bfBins,
+void bfactorLinearBackward(int n, int Cs, int bfBins,
                                   const R* __restrict__ sData,
                                   const R* __restrict__ wData,
                                   const double* __restrict__ glData,
@@ -695,3 +706,4 @@ inline void bfactorLinearBackward(int n, int Cs, int bfBins,
 }
 
 }  // namespace b2
+#endif  // split host implementation
