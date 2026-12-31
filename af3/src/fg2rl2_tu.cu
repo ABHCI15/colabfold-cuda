@@ -1,8 +1,8 @@
-// fg2rl2_tu.cu - Ada (sm_89) / GeForce Blackwell (sm_120 / sm_121) L2-tiled 32-wide FP16-accum grid attention (flashGrid2R A16).
-// Guarded by #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 (empty TU when both 0); device body guarded by sm_89/sm_120/sm_121
+// fg2rl2_tu.cu - Ampere (sm_80, opt-in) / Ada (sm_89) / GeForce Blackwell (sm_120 / sm_121) L2-tiled 32-wide FP16-accum grid attention (flashGrid2R A16).
+// Guarded by #if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 (empty TU when all 0); device body guarded by sm_80/sm_89/sm_120/sm_121
 // so 8-arch builds (sm_75,80,86,89,90a,100a,120,121) stay clean.
 #include "fg2rl2.h"
-#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89
+#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -21,14 +21,16 @@ static_assert(SMEM <= 101376 && (size_t)MINB * (SMEM + 1024) <= 101376, "fits sm
 static_assert((size_t)WARPS * RR * 16 * 64 <= 2 * STAGE, "epilogue Os fits stages");
 
 #if (LF_FG2R_L2_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890) || \
-    (LF_FG2R_L2_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210))
+    (LF_FG2R_L2_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
+    (LF_FG2R_L2_SM80 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800)
 #define FG2RL2_DEV 1
 #else
 #define FG2RL2_DEV 0
 #endif
 
 #if (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
-    (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_ST3_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890)
+    (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_ST3_SM89 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890) || \
+    (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM80 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800)
 #define FG2RL2_ST3_DEV 1
 #else
 #define FG2RL2_ST3_DEV 0
@@ -719,11 +721,12 @@ flashGrid2RL2Sm12K(const half* __restrict__ qkvg, const half* __restrict__ bias,
 static size_t launchSmemFor(int cc) {
   if (cc >= 120 && ST3_SM12) return 3 * STAGE;
   if (cc == 89 && ST3_SM89) return 3 * STAGE;
+  if (cc == 80 && ST3_SM80) return 3 * STAGE;
   return 2 * STAGE;
 }
 
 static size_t launchSmemNow() {
-  if constexpr (!ST3_SM12 && !ST3_SM89) return 2 * STAGE;
+  if constexpr (!ST3_SM12 && !ST3_SM89 && !ST3_SM80) return 2 * STAGE;
   // (a card that cannot be asked: the larger size, which CUDA refuses where it was not granted)
   static std::atomic<int> devSmem[64]{};
   int dev = 0;
@@ -744,7 +747,10 @@ static size_t launchSmemNow() {
 bool ready(int cc) {
   cudaFuncAttributes a{}, b{}, c{};
   const auto okArch = [&](const cudaFuncAttributes& x) {
-    return (cc == 89 ? (LF_FG2R_L2_SM89 && x.binaryVersion == 89 && x.ptxVersion >= 89) : (LF_FG2R_L2_SM12 && x.ptxVersion >= 120)) && x.numRegs > 4;
+    if (x.numRegs <= 4) return false;
+    if (cc == 80) return LF_FG2R_L2_SM80 && x.binaryVersion == 80 && x.ptxVersion == 80;
+    return (cc == 89 ? (LF_FG2R_L2_SM89 && x.binaryVersion == 89 && x.ptxVersion >= 89)
+                     : (LF_FG2R_L2_SM12 && x.ptxVersion >= 120));
   };
   if (cudaFuncGetAttributes(&a, flashGrid2RL2Sm12K<half, false>) != cudaSuccess || !okArch(a) ||
       cudaFuncGetAttributes(&b, flashGrid2RL2Sm12K<half, true>) != cudaSuccess || !okArch(b) ||
