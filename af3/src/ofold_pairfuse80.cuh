@@ -79,6 +79,14 @@
 #elif LF_OFOLD_PWA_LN_BIAS_TC == 1 && !LF_OFOLD_PAIRFUSE80_V3
 #warning "LF_OFOLD_PWA_LN_BIAS_TC requires LF_OFOLD_PAIRFUSE80_V3=1"
 #endif
+#ifndef LF_OFOLD_TRI_GATE_L2_PAGE
+#define LF_OFOLD_TRI_GATE_L2_PAGE 0
+#endif
+#if LF_OFOLD_TRI_GATE_L2_PAGE < 0 || LF_OFOLD_TRI_GATE_L2_PAGE > 1
+#error "LF_OFOLD_TRI_GATE_L2_PAGE must be 0 or 1"
+#elif LF_OFOLD_TRI_GATE_L2_PAGE == 1 && !PF80_HAS_MX8
+#warning "LF_OFOLD_TRI_GATE_L2_PAGE=1 requires LF_OFOLD_PAIRFUSE80_MX8=1 and its prerequisites; ignored"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_COMBINE_CS_ILP
 #define LF_OFOLD_COMBINE_CS_ILP 0
@@ -5079,11 +5087,26 @@ inline bool gemmPreQuantXPair(const uint8_t* xQ, const uint8_t* xSc, const half*
   return dmx8::runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut);
 }
 
+// The preflight and both gate projections must use exactly the same GEMM shapes.
+inline size_t pairGatePage(int C) {
+#if LF_OFOLD_TRI_GATE_L2_PAGE
+  (void)C;
+  return 43520u;  // 340 * 128 rows, 42.5 MiB of half gates at C=512
+#else
+  return (((size_t)128 << 20) / (size_t)C) & ~size_t(127u);
+#endif
+}
+
+inline size_t pairGateCount(size_t rem, size_t page) {
+  const size_t tailMin = LF_OFOLD_TRI_GATE_L2_PAGE ? page / 2u : 16384u;
+  // Balance small tails. Every non-final page must end on a 128x4 scale tile.
+  if (rem > page && rem - page < tailMin) return ((rem / 2u) + 127u) & ~size_t(127u);
+  return std::min(page, rem);
+}
+
 inline bool checkPairGatePlans(size_t P, int C, size_t page) {
   for (size_t r0 = 0; r0 < P;) {
-    const size_t rem = P - r0;
-    size_t n = std::min(page, rem);
-    if (rem > page && rem - page < 16384u) n = ((rem / 2u) + 127u) & ~size_t(127u);
+    const size_t n = pairGateCount(P - r0, page);
     if (n < 256u || !dmx8::st().ensurePlan(C, (int)n, C, 1, CUDA_R_16F)) return false;
     r0 += n;
   }
@@ -5168,16 +5191,13 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
       ubMx.get(), ah.get(), T, Tp, p("output_norm/weight"), p("output_norm/bias"));
   ubMx.reset();
 
-  const size_t page = (((size_t)128 << 20) / (size_t)C) & ~size_t(127u);  // multiple of 128 for 128x4 sfOff!
+  const size_t page = pairGatePage(C);
   dmx8::TmpGuard<half> g(std::min(P, page) * (size_t)C, /*allowFail=*/false);
   if (!g) lfFailJob("ofold: triMultFused80Mx8 g alloc failed");
   const half* wOutH = p("output_projection/weight").h;
   const bool fuseBias = (nextBiasW != nullptr && nextBiasTH != nullptr);
   for (size_t r0 = 0; r0 < P;) {
-    const size_t rem = P - r0;
-    size_t n = std::min(page, rem);
-    // Keep both final chunks >= 8192 rows and aligned to 128 for 128x4 sfRowOff.
-    if (rem > page && rem - page < 16384u) n = ((rem / 2u) + 127u) & ~size_t(127u);
+    const size_t n = pairGateCount(P - r0, page);
     const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
     uint8_t* xScPage = xSc + dmx8::sfRowOff(r0, C);
     if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, p("gate_projection/weight").h, g.get(), n, C, C, CUDA_R_16F)) {
@@ -5212,7 +5232,7 @@ inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
   if (rowsAtMax < 128) return false;
   const int rowsAtMx8 = (rowsAtMax / 128) * 128;
   const int TpMx = (T + 31) & ~31;
-  const size_t gatePage = (((size_t)128 << 20) / 512u) & ~size_t(127u);
+  const size_t gatePage = pairGatePage(512);
   if (!dmx8::st().ensurePlan(TpMx, TpMx, TpMx, 128, CUDA_R_16BF)) return false;
   if (!checkPairRowPlans(T, rowsPerPage, 512, 512)) return false;
   if (!checkPairRowPlans(T, rowsAtMx8, 512, 512)) return false;
