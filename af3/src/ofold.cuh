@@ -1390,7 +1390,14 @@ int ofoldMain(int argc, char** argv) {
         return 1;
       }
 #endif
-      return run(job, jobSeed || seed0, false, false);
+      int code = 1;
+      try {
+        code = run(job, jobSeed || seed0, false, false);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
+      CK(cudaStreamSynchronize(STREAM));
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
+      return code;
     }, lf::standalone::OWN_QUEUE == serveDir);
     return 0;
   }
