@@ -76,6 +76,8 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I)
 #if LF_OWN(1)
 {
+  if constexpr ((MT == 2 && LF_NEVER_ONLY_80) ||              // (pairtrack.cuh LF_AF3_UP2: ccOf() == 80 && bf16Kernels())
+                (XROUNDS > 1 && LF_ON_SM90A)) LF_TRAP         // (pairtrack.cuh oneBlock/fitsSmem(8,32,1), ef2 !fused256Big()/mid: sm_90a has 227 KB/SM)
   constexpr int RW = 16 * MT, R = RW * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)2 * C * NC * 2;
   auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
@@ -342,21 +344,23 @@ constexpr size_t transitionUpSmem() {
 // chunk in whole waves. A chunk of 32768 rows was 256 blocks on an A100 at two a multiprocessor, 1.19
 // waves: two rounds with the second nearly empty, then a 25-block tail at 0.12 waves - five rounds of the
 // device where three do (Nsight Compute, ESMFold2 at 262 tokens).
-template <int C, int WARPS, int NC = 32, int XROUNDS = 1>
+template <int C, int WARPS, int NC = 32, int XROUNDS = 1,
+          int MINB = (C <= 256 && WARPS == 8 && XROUNDS == 1) ? 2 : 1>
 size_t transitionUpWaveRows(size_t smem) {
   static LF_TLS size_t rows = [smem] {
-    smemAttr((transitionUpK<C, WARPS, NC, XROUNDS>), (int)smem);
+    smemAttr((transitionUpK<C, WARPS, NC, XROUNDS, float, half, MINB>), (int)smem);
     int perSm = 0, dev = 0, sms = 0;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, transitionUpK<C, WARPS, NC, XROUNDS>, 32 * WARPS, smem));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, transitionUpK<C, WARPS, NC, XROUNDS, float, half, MINB>, 32 * WARPS, smem));
     CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     return (size_t)std::max(1, perSm) * sms * 16 * WARPS;
   }();
   return rows;
 }
 // ...and the largest whole number of those waves inside a budget of rows (at least one wave)
-template <int C, int WARPS, int NC = 32, int XROUNDS = 1>
+template <int C, int WARPS, int NC = 32, int XROUNDS = 1,
+          int MINB = (C <= 256 && WARPS == 8 && XROUNDS == 1) ? 2 : 1>
 size_t transitionUpChunkRows(size_t smem, size_t budgetRows) {
-  size_t wave = transitionUpWaveRows<C, WARPS, NC, XROUNDS>(smem);
+  size_t wave = transitionUpWaveRows<C, WARPS, NC, XROUNDS, MINB>(smem);
   return std::max<size_t>(1, budgetRows / wave) * wave;
 }
 
@@ -443,7 +447,11 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     bool m8tile = false)
 #if LF_OWN(3)
 {   // ob: AF2's output bias; K: live output columns (LIVE only, else C; LF_TRI_LIVE_PROD_SM89 packs prodLim+1 in high 16 bits); m8tile: Woutt is laid [col][k] by tileRowsM8
-  if constexpr (VST && LF_NEVER_80UP_BUT_90) LF_TRAP      // (triangleOutRun() picks the VST forms by the card: 8.x, 10.0, 12.x)
+  if constexpr ((VST && LF_NEVER_80UP_BUT_90) ||                                      // (triangleOutRun() picks the VST forms by the card: 8.x, 10.0, 12.x)
+                (VST && C >= 448 && MINB == 2 && LF_NEVER_ONLY_80) ||                 // (triangleOutRun(): C 448/512 MINB 2 is ccOf() == 80 && bf16Kernels() alone)
+                (sizeof(TP) == 4 && !BIAS && LF_NEVER_PRE_AMPERE) ||                  // (pairtrack.cuh !bf16Tensor(), ef2 !bf16Mma(): ccMajor() < 8)
+                (sizeof(T2) == 1 && LF_NEVER_FP8_TENSOR) ||                           // (fp8Tensor(): ptxVersion >= 89, ccOf() >= 89 && != 90)
+                (sizeof(T2) == 1 && C >= 320 && LF_NEVER_ONLY_89)) LF_TRAP            // (pairtrack.cuh: inAda / triwa::readyIn() is ccOf() == 89 && fp8Tensor())
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
   // PADDED pair space, so eight consecutive rows are 16 contiguous, aligned bytes of a channel and the tile
@@ -1135,6 +1143,24 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     )
 #if LF_OWN(5)
 {   // m8tile: Wt is [col][k]
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
+  constexpr bool IS_OSC = OSC;
+#else
+  constexpr bool IS_OSC = false;
+#endif
+#if LF_TRIM16_SM89
+  constexpr bool IS_TRIM16 = TRIM16;
+#else
+  constexpr bool IS_TRIM16 = false;
+#endif
+  if constexpr ((std::is_same_v<TA, half> && !BIAS && !IS_OSC && LF_NEVER_PRE_AMPERE) ||                                   // (pairtrack.cuh !bf16Tensor(), ef2 !bf16Mma(): ccMajor() < 8)
+                (IS_OSC && LF_NEVER_80UP_BUT_90) ||                                                                        // (th16::plan() sm_12x, th16_sm86::admits() sm_86..89; neither on <80 or 9.0)
+                (IS_TRIM16 && LF_NEVER_ONLY_89) ||                                                                         // (pairtrack.cuh: ccOf() == 89 && ptxVersion >= 89)
+                (C <= 256 && WARPS == 4 && MT == 1 && XROUNDS == 1 && LF_ON_SM90A) ||                                      // (wideTriInWarps(): sm_90a 227 KB/SM takes TRIIN_TWO_TILES; ef2/af2 never launch 4w MT=1)
+                (sizeof(TA) == 1 && LF_ON_SM90A && (sizeof(PT) == 2 || C == 384 || C == 512 || (C <= 256 && WARPS == 8)))) LF_TRAP  // (sm_90a: fp8Tensor() false; f8+PAIR16 caught by tin90/tri90/tinw90; C 384/512 caught by tinw90::plane)
+#if defined(LF_AF3_MAIN_TU)
+  if constexpr (C <= 256 && (XROUNDS == 8 || (C == 64 && WARPS == 8)) && LF_ON_SM90A) LF_TRAP                              // (wideTriInWarps(): sm_90a 227 KB/SM always returns TRIIN_TWO_TILES; sharded only calls 8w at C 128/256)
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -1864,7 +1890,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC, bool m8 = f
 // the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
-template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>
+template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16, bool HAS_OB = true>
 void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                     int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr, bool tc = true,
                     int K = C, bool wtM8 = false, int prodLim = -1) {   // K: live output columns (LIVE only, else C); wtM8: the wtIn tile is the m8 [col][k] layout (fast.cuh's prepack says so)
@@ -2143,7 +2169,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   constexpr bool M8T = C == 64 && sizeof(TP) == 4;
   const bool m8t = M8T && ob != nullptr && m8Runnable() && (wtIn ? wtM8 : true);
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16, m8t);
-  if constexpr (C <= 128) {
+  if constexpr (HAS_OB && C <= 128) {
     if (ob) {
       if constexpr (std::is_same_v<TP, __nv_bfloat16>)
         toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
@@ -2173,6 +2199,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       }
       return;
     }
+  } else {
+    if (ob) { fprintf(stderr, "triangleOutRun: unexpected output bias\n"); lfExit(1); }
   }
   {
     constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, NCO, TP>();

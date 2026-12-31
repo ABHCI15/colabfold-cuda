@@ -1210,6 +1210,25 @@ template <class F> void wideWidth256(int C, F f) {
   if (C == 128) f(std::integral_constant<int, 128>{});
   else f(std::integral_constant<int, 256>{});
 }
+template <class F> void wideTriWidths(int C, F f) {
+  switch (C) {
+    case 128: f(std::integral_constant<int, 128>{}); break;
+    case 256: f(std::integral_constant<int, 256>{}); break;
+    case 320: f(std::integral_constant<int, 320>{}); break;
+    case 384: f(std::integral_constant<int, 384>{}); break;
+    case 448: f(std::integral_constant<int, 448>{}); break;
+    case 512: f(std::integral_constant<int, 512>{}); break;
+    default: fprintf(stderr, "wideTriWidths: unexpected width %d\n", C); lfExit(1);
+  }
+}
+template <class F> void wideUpWidths(int C, F f) {
+  switch (C) {
+    case 256: f(std::integral_constant<int, 256>{}); break;
+    case 384: f(std::integral_constant<int, 384>{}); break;
+    case 512: f(std::integral_constant<int, 512>{}); break;
+    default: fprintf(stderr, "wideUpWidths: unexpected width %d\n", C); lfExit(1);
+  }
+}
 template <class F> void wideWidth(int C, F f) {
   switch (C) {
     case 64: f(std::integral_constant<int, 64>{}); break;
@@ -1714,7 +1733,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   auto gemm = [&](int m, int nn, const TQ* A, int lda, long long sA, const TQ* B, long long sB, int ldc, long long sC) {
     fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, K);
   };
-  wideWidth(C, [&](auto cw) {
+  wideTriWidths(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
 #if LF_WIDEGEMM80
     if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
@@ -1730,12 +1749,12 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
             RectMap rm{k0, np, 0, rs};
             widegemm80::runBlockedAT2<CC, __nv_fp8_e4m3>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, false, k0, np, 0, rs, K);
             gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
-            triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
           } else {
             widegemm80::runBlockedAT2<CC, __nv_fp8_e4m3>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, true, k0, np, 0, rs, K);
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
-            triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
@@ -1762,7 +1781,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
             e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
             e8Sat("trunk: triangle blocked t2 (triIn8)", t2q, rs * C);
             gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
-            triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, B16, TQ, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                             Wh(pre + ".outputProjection"), t2q, into(pair), n, np, nullptr, rm, nullptr, true, K);
           } else {
             RectMap rin{k0, np, 0, rs}; rin.T = true; if (K < C) rin.ab1 = K / 8;
@@ -1771,7 +1790,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
             e8Sat("trunk: triangle blocked a (triIn8)", a, rs * K, rs, (size_t)np, liveW);
             e8Sat("trunk: triangle blocked t2 (triIn8)", t2q, rs * C);
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
-            triangleOutRun<CC, WO, B16, TQ>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, B16, TQ, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                             Wh(pre + ".outputProjection"), t2q, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
@@ -1800,14 +1819,14 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
             RectMap rm{k0, np, 0, rs}; if (K < C) rm.ab1 = K / 8;
             in(rm, rs, a, nullptr, t2);
             gemm(np, w, b, np, (long long)cs, a, (long long)rs, np, (long long)rs);
-            triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, B16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                         Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
           } else {
             // p[i][j] (j in the block) = sum_k a[k][j] b[k][i] = sum_k a'[j][k] b'[i][k], a' z^T's rows j (z's columns)
             RectMap rin{k0, np, 0, rs}; rin.T = true; if (K < C) rin.ab1 = K / 8;
             in(rin, rs, a, nullptr, t2);
             gemm(w, np, a, np, (long long)rs, b, (long long)cs, w, (long long)rs);
-            triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, B16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                         Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, RectMap{0, w, k0, rs}, nullptr, true, K);
           }
         }
@@ -1848,7 +1867,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
     releaseScratch({ "trib.abf", "trib.pbf", "trib.t2" });
   }
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
-  wideWidth(C, [&](auto cw) {
+  wideTriWidths(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
 #if LF_WIDEGEMM80
     if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
@@ -1863,7 +1882,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
           widegemm80::runBlockedAT2<CC, __nv_bfloat16>(pair, mask, lnS, lnO, wBlk, reinterpret_cast<half*>(prod), xLnRows, a, t2, n, np, false, rm.i0, rm.J, rm.j0, rm.size, K);
           if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, K);
           else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, alpha, a, w, rm.size, b, np, cs, prod, w, rm.size, K);
-          triangleOutRun<CC, WO, __nv_bfloat16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+          triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                 Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
         }
         return;
@@ -1890,7 +1909,7 @@ inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, c
           in(rmIn, rm.size, a, nullptr, t2);
           if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, w, np, alpha, b, np, cs, a, np, rm.size, prod, np, rm.size, K);
           else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, np, np, alpha, a, w, rm.size, b, np, cs, prod, w, rm.size, K);
-          triangleOutRun<CC, WO, B16>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+          triangleOutRun<CC, WO, B16, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                       Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, rm, nullptr, true, K);
         }
       );
@@ -2791,7 +2810,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         half* t2 = outG8 ? nullptr : scratch<half>("tri.t2whole", cs8 * C);
 #endif
         RectMap rm; rm.T = !outgoing;
-        wideWidth(C, [&](auto width) {
+        wideTriWidths(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           // (a B200: pair_tc5.cuh's triInTc where it takes this form)
 #if LF_TC5_FP8 && defined(LF_AF3_MAIN_TU)
@@ -3021,7 +3040,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               const bool direct = toutw90::run<CC>(PAIR16, pb, g, z, w, t2, into(pair), n, np8, K, products);
               if (!direct) {
                 toutw90::zeroPlanes(pb, cs8, products, K);
-                triangleOutRun<CC, WO, __nv_bfloat16>(pb, g, z, w, t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
+                triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, g, z, w, t2, into(pair), n, np8, nullptr, {}, nullptr, true, K);
               }
 #if LF_TOUTW90_TIN8
               if (fuseTinW8 && !toutw90::FUSE_TIN8.done) {
@@ -3078,10 +3097,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             if (!in8) { fprintf(stderr, "triOutG8K wants triIn8K\n"); lfExit(1); }
 #endif
             f8a::triOutG8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pb, pair, n, np8, !outgoing);
-          } else if (in8 || (inAda && !LF_TRI_WIDE_ADA_HALFGATE)) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                                        Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
-          else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
+          } else if (in8 || (inAda && !LF_TRI_WIDE_ADA_HALFGATE)) {
+            if constexpr (CC == 128 || (CC >= 256 && !LF_TRI_WIDE_ADA_HALFGATE)) {
+              triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                              Wh(pre + ".outputProjection"), reinterpret_cast<__nv_fp8_e4m3*>(t2), into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
+            } else {
+              fprintf(stderr, "triangle: unexpected e4m3 gate at width %d\n", CC); lfExit(1);
+            }
+          } else {
+            triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np8, nullptr, {}, nullptr, true, K, false, prodLim);
+          }
 #if LF_TOUTW90_TIN8
           if (fuseTinW8 && !toutw90::FUSE_TIN8.done) {
             fprintf(stderr, "toutw90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
@@ -3207,7 +3233,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                           Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), h16sc,
                                           ah, bh, t2, n, np, cs, K, h16ovf)) {
                 th16::run(outgoing, np, cs, K, alpha, ah, bh, pb, h16sc, C, h16ovf);
-                triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                       Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
                 return;
               }
@@ -3230,7 +3256,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                     n, np, cs, h16sc, RectMap{});
               }
               th16::run(outgoing, np, cs, K, alpha, ah, bh, pb, h16sc, C, h16ovf);
-              triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+              triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
               return;
             }
@@ -3281,7 +3307,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 }
               }
               if (!outFused80) {
-                triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                       Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
               }
               return;
@@ -3349,8 +3375,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               i8In = true;
 #endif
           if (i8In) {} else
-          if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                           pre, ab, bb, t2, n, np, cs, false, live90 ? K : products, inputPlanes)) {
+          if (!triInGemm<CC, __nv_bfloat16, false>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                                   pre, ab, bb, t2, n, np, cs, false, live90 ? K : products, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
@@ -3510,7 +3536,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
           if (!outFused80)
-            triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+            triangleOutRun<CC, WO, __nv_bfloat16, half, 16, false>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
         });
         return;
@@ -3529,7 +3555,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, RectMap{}, /*m8tile=*/false LF_TRIIN_NO_OVF));
         });
         contract();
-        triangleOutRun<CC, WO>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), t2, into(pair), n, np);
+        triangleOutRun<CC, WO, float, half, 16, false>(prod, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), t2, into(pair), n, np);
       });
       return;
     }
@@ -4009,7 +4035,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // would leave channels unwritten or read past the packed weight. Use the generic path for it.
     if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C) && I % 32 == 0 && !(PAIR16 && bf16Kernels() && glutc::use(C, I, rows))) {   // (the B200: glu80.cuh below, on tcgen05)
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
-      wideWidth(C, [&](auto width) {
+      wideUpWidths(C, [&](auto width) {
         constexpr int CC = decltype(width)::value;
         // whole waves of transitionUpK<CC, WU, NC, XR> inside a 512M-element budget where the card has the room (as ef2's
         // transition256): at 261 tokens (5CAJ) the 32M-element CHUNK/2 budget split each transition into 3 chunks
@@ -4029,9 +4055,9 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           const size_t budget = widei8::transitionBudget(rows, rowsMost, C, (size_t)I, neverWhole, CHUNK / 2, {"tr.gated", "tr.gatedbf"});
           const size_t budgetRows = std::max<size_t>(R, budget / I);
 #if LF_WIDE_I8_80
-          size_t rowsPer = (widei8::ampere80() && rows <= budgetRows) ? rows : transitionUpChunkRows<CC, WU, NC, XR>(smem, budgetRows);
+          size_t rowsPer = (widei8::ampere80() && rows <= budgetRows) ? rows : transitionUpChunkRows<CC, WU, NC, XR, MB>(smem, budgetRows);
 #else
-          size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, budgetRows);
+          size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR, MB>(smem, budgetRows);
 #endif
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
@@ -4090,14 +4116,21 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
             return;
           }
         }
-        if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>()))
+        if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>())) {
           runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}, I0{});
-        else if (fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
-        else if (fitsSmem(transitionUpSmem<CC, 8, 16, 8>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, I0{});
-        else
-          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, I0{});
+        } else {
+          // (wideFits(C) already checked fitsSmem(wideUpFitsSmem(C)): 256 fits (8,32,1), 384 fits (8,16,4), 512 fits (8,16,8))
+          if constexpr (CC == 384) {
+            runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
+          } else if constexpr (CC == 512) {
+            if (fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
+              runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
+            else
+              runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, I0{});
+          } else {
+            fprintf(stderr, "pairTransition: width %d failed wideFits smem invariant\n", CC); lfExit(1);
+          }
+        }
       });
       return;
     }

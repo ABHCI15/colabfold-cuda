@@ -436,7 +436,9 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
     half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
 #if LF_OWN(2)
 {
-  if constexpr (HACC && LF_NEVER_TG_H16) LF_TRAP      // (tgH16Acquire())
+  if constexpr ((HACC && LF_NEVER_TG_H16) ||                    // (tgH16Acquire())
+                (C == 448 && LF_NEVER_80UP_BUT_90) ||           // (triInGemm(): wide448 is widegemm80::eligibleCard(); wide90 returns via tinw90)
+                (sizeof(TA) == 1 && LF_NEVER_FP8_TENSOR)) LF_TRAP  // (pairtrack.cuh f8: fp8Tensor() off Hopper; tinw90::plane() takes 384/512 on sm_90a)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -647,9 +649,12 @@ inline const half* triInGemmWeights(const std::string& pre, int C, bool direct =
   triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w, direct);
   return cache[key] = w;
 }
-template <int C, class TA>
+template <int C, class TA, bool MAY_TR = true>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
                       half* t2, int n, int np, size_t cs, bool tr = false, int products = 0, int inputPlanes = 0) {
+  if constexpr (!(C == 320 || C == 384 || C == 448 || C == 512)) {
+    return false;
+  } else {
   // (from 384 channels: at 256 the LN pass it needs costs more than the GEMM saves - protenix2's trunk 713 -> 719 ms,
   // where OpenDDE's goes 1453 -> 1422 and IntelliFold-2's 2309 -> 2261; on FP8 tensor-core cards (sm_89, sm_120),
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
@@ -710,6 +715,9 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
 #endif
   dim3 grid = rowTiles <= 65535 ? dim3((unsigned)ntLive, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * ntLive), 1);
   if (tr) {
+    if constexpr (!MAY_TR) {
+      fprintf(stderr, "triInGemm: unexpected tr=true\n"); lfExit(1);
+    } else {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
       static const bool fp8_256 = true;
@@ -730,6 +738,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
         return true;
       }
     }
+    if constexpr (C == 384 || C == 512 || (LF_WIDEGEMM80 && C == 448)) {
     half* X = scratch<half>("tri.lnplane", pp * C);
 #if LF_WIDEGEMM80
     if constexpr (C == 448) {
@@ -737,7 +746,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       else        lnPlaneK<448, float, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of);
     } else
 #endif
-    WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+    { WITH_PAIR_T(lnPlaneK<C, PT, true><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of)); }
 #if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
     if constexpr (C == 384 || C == 448 || C == 512) {
       if (PAIR16) {
@@ -753,6 +762,10 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     static LF_TLS bool attrT = false;
     if (!attrT) { smemAttr((triInGemmK<C, TA, true>), (int)smem); attrT = true; }
     triInGemmK<C, TA, true><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);
+    } else {
+      fprintf(stderr, "triInGemm: width %d fell past tinw90\n", C); lfExit(1);
+    }
+    }
   } else {
     if constexpr (C == 320 || C == 384 || C == 448 || C == 512) {
       static const int ln8Mode = -1;
@@ -774,6 +787,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
         return true;
       }
     }
+    if constexpr (C == 384 || C == 512 || (LF_WIDEGEMM80 && C == 448)) {
     half* X = scratch<half>("tri.lnplane", pp * C);
 #if LF_WIDEGEMM80
     if constexpr (C == 448) {
@@ -781,7 +795,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
       else        lnPlaneK<448, float, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of);
     } else
 #endif
-    WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of));
+    { WITH_PAIR_T(lnPlaneK<C, PT, false><<<(unsigned)((pp + 7) / 8), 256, 0, STREAM>>>(pair, X, n, np, sc, of)); }
 #if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
     if constexpr (C == 384 || C == 448 || C == 512) {
       if (PAIR16) {
@@ -797,7 +811,11 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInGemmK<C, TA, false>), (int)smem); attr = true; }
     triInGemmK<C, TA, false><<<grid, 128, smem, STREAM>>>(X, pair, mask, Wg, a, b, t2, n, np, cs, liveAb);
+    } else {
+      fprintf(stderr, "triInGemm: width %d fell past tinw90\n", C); lfExit(1);
+    }
   }
   return true;
+  }
 }
 

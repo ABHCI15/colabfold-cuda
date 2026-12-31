@@ -1452,6 +1452,15 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
     )
 #if LF_OWN(2)
 {
+#if LF_TRIM16_SM89
+  constexpr bool IS_TRIM16 = TRIM16;
+#else
+  constexpr bool IS_TRIM16 = false;
+#endif
+  if constexpr ((MT == 2 && LF_NEVER_PRE_AMPERE) ||                                           // (gridInRaw(): ccMajor() < 8)
+                (IS_TRIM16 && LF_NEVER_ONLY_89) ||                                            // (gridInAt(): ccOf() == 89 && ptxVersion >= 89)
+                (VT16 && LF_NEVER_FP8_TENSOR) ||                                              // (gridInAt(): kv8/vt8 require fp8Tensor())
+                ((HACC || NOGATE || (WARPS == 16 && NCI == 16)) && LF_ON_SM90A)) LF_TRAP      // (gridInAt()/gridInRaw(): HACC 89/120, go12 89/12x, wide 12x; none on 9.0)
   constexpr int R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDX = C + 8, NC = NCI, LDW = NC + 8, KS = C / 16;   // NC: weight columns a stage
   // (the f16 P V accumulators are an sm_89 / sm_120 form: gridInAt asks for those instantiations whatever the
   // architecture, so a Volta build compiles them too, but it never launches one - the overflow word they report
@@ -2852,7 +2861,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #if LF_TRIM16_SM89
     using Ht = decltype(H); using Vt = decltype(V); using Gt = decltype(G);      // (named here: inside `launch` gcc 13 takes them for references)
     auto launch = [&](auto trimTag) {
-      constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && Ht::value && C == 128 && NQ == 512 && MT == 1;
+      constexpr bool TR = LF_TRIM16_SM89 && decltype(trimTag)::value && Ht::value && !Vt::value && C == 128 && NQ == 512 && MT == 1;
       constexpr auto kern = gridInK<C, NQ, WARPS, PT, NCI, MT, MB, Ht::value, Vt::value, Gt::value, TR>;
       static LF_TLS bool attr = false, ptxOk = true;
       if (!attr) {
@@ -2890,7 +2899,7 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
 #endif
                                                   );
     };
-    if constexpr (Ht::value && C == 128 && NQ == 512 && MT == 1) {
+    if constexpr (Ht::value && !Vt::value && C == 128 && NQ == 512 && MT == 1) {
       if (!kv8 && proc().noFp8 && !fp8Tensor() && ccOf() == 89 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) trim16::dispatch(launch);
       else launch(std::false_type{});
     } else {

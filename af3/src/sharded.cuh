@@ -589,7 +589,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
         for (int k = 0; k < 2; ++k) if (used[k]) CK(cudaStreamWaitEvent(STREAM, pushed[k], 0));
         mg::fence();                                  // (every rank's product rows here)
         if (rows > 0 && !rounds)
-          triangleOutRun<CC, WO, B16>((const B16*)pS.local, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
+          triangleOutRun<CC, WO, B16, half, 16, false>((const B16*)pS.local, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                       Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, mineRm);
         for (int r0 = 0; rounds && r0 < rows; r0 += gateRows) {      // (rows are independent: a chunk's gate reads its
           const int cr = std::min(gateRows, rows - r0);                //  own rows, unwritten until its output)
@@ -599,7 +599,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           kern<<<(unsigned)((rm.size + triInRowsOf(WI) - 1) / triInRowsOf(WI)), 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
             base, mask, lnS, lnO, wt, (TQ*)nullptr, (TQ*)nullptr, t2, n, np, cs, nullptr, gm, /*m8tile=*/false LF_TRIIN_NO_OVF);
           rm.stride = mineRm.size;
-          triangleOutRun<CC, WO, B16>((const B16*)pS.local + (size_t)r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
+          triangleOutRun<CC, WO, B16, half, 16, false>((const B16*)pS.local + (size_t)r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                       Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);
         }
       );

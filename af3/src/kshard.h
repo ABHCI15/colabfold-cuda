@@ -31,6 +31,31 @@
 #else
 #define LF_NEVER_80UP_BUT_90 0
 #endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 890 || defined(__CUDA_ARCH_FEAT_SM90_ALL))
+#define LF_NEVER_FP8_TENSOR 1       // fp8Tensor(): ptxVersion >= 89, compute capability 8.9 on, not 9.0
+#else
+#define LF_NEVER_FP8_TENSOR 0
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define LF_NEVER_PRE_AMPERE 1       // ccMajor() < 8 (!bf16Tensor(), !bf16Mma(), gridInRaw() T4 MT=2)
+#else
+#define LF_NEVER_PRE_AMPERE 0
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 800
+#define LF_NEVER_ONLY_80 1          // ccOf() == 80 && bf16Kernels(): ptxVersion >= 80, compute capability 8.0 alone
+#else
+#define LF_NEVER_ONLY_80 0
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 890
+#define LF_NEVER_ONLY_89 1          // ccOf() == 89 && (ptxVersion >= 89 / fp8Tensor()): compute capability 8.9 alone
+#else
+#define LF_NEVER_ONLY_89 0
+#endif
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#define LF_ON_SM90A 1               // sm_90a code runs on compute capability 9.0 alone (227 KB/SM, ccOf() == 90)
+#else
+#define LF_ON_SM90A 0
+#endif
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
 #elif defined(LF_KSHARD)
