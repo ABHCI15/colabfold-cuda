@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <set>
 
 namespace colattn90 {
 
@@ -443,17 +444,35 @@ bool run(const half* qkvg, void* out, int n, int heads, size_t rows, float scale
   if (n < 64 || n > MAX_T * BK || heads < 1 || heads > 16 || rows < 8) return false;
   if ((inRowStride & 7) != 0 || (inPosStride & 7) != 0) return false;
   const size_t W = (size_t)heads * D;
-  static const int sms = [] {
-    int dev = 0, s = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev);
-    return s;
-  }();
-  static thread_local bool attrReady = false;
-  if (!attrReady) {
-    cudaFuncSetAttribute(colAttn90K<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
-    cudaFuncSetAttribute(colAttn90K<half>,          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
-    attrReady = true;
+  int dev = -1;
+  if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess || dev < 0) {
+    if (e != cudaSuccess && cudaPeekAtLastError() == e) (void)cudaGetLastError();
+    return false;
+  }
+  static thread_local int lastDev = -1;
+  static thread_local int sms = 0;
+  if (lastDev != dev) {
+    int s = 0;
+    if (const cudaError_t e = cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); e != cudaSuccess || s <= 0) {
+      if (e != cudaSuccess && cudaPeekAtLastError() == e) (void)cudaGetLastError();
+      return false;
+    }
+    sms = s;
+    lastDev = dev;
+  }
+  static thread_local std::set<int> readyDevs;
+  if (!readyDevs.count(dev)) {
+    const cudaError_t e1 = cudaFuncSetAttribute(colAttn90K<__nv_bfloat16>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+    if (e1 != cudaSuccess) {
+      if (cudaPeekAtLastError() == e1) (void)cudaGetLastError();
+      return false;
+    }
+    const cudaError_t e2 = cudaFuncSetAttribute(colAttn90K<half>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+    if (e2 != cudaSuccess) {
+      if (cudaPeekAtLastError() == e2) (void)cudaGetLastError();
+      return false;
+    }
+    readyDevs.insert(dev);
   }
   Params p{};
 #if LF_AF2_COLATTN90_TMA4
