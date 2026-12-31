@@ -30,6 +30,9 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 #define LF_SEER_KERNEL_TU 1
 #include "seer_meta.cuh"
 #undef LF_SEER_KERNEL_TU
+#ifndef LF_AF2_SP
+#define LF_AF2_SP 0
+#endif
 
 // Experimental dense LAST=64 schedule. Bit 0 selects 9 items per group,
 // bit 1 selects 15. Leave the existing 11-item schedule unchanged.
@@ -69,7 +72,7 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
-#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON) && defined(LF_FL8_4X4_HOT)
+#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP) && defined(LF_FL8_4X4_HOT)
 namespace seer {
 #if LF_FL_SP_SEER_V3 != 0
 
@@ -4746,7 +4749,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
     }
   };
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
   using SpMaskT = uint64_t;
 #else
   using SpMaskT = uint32_t;
@@ -4773,7 +4776,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
     SpMaskT m = 0;
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
     if (buf[0] == 3u) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
@@ -4825,7 +4828,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
       }
     }
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
     m &= fullM;
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
@@ -5642,7 +5645,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-#if LF_AF2_SEER8_ON
+#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0)
       if constexpr (SPARSE && LAST == 64) {
         const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
         const int spMid = (int)(spM >> 1) - 2;
@@ -6002,7 +6005,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-#if LF_AF2_SEER8_ON
+#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0)
       if constexpr (SPARSE && LAST == 64) {
         const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
         const int spMid = (int)(spM >> 1) - 2;
@@ -6108,6 +6111,10 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
     if (want && pp.spBuf == seer::af2Mask8) bb.ticket = seer::af2Ticket8();
     else
 #endif
+#if LF_AF2_SP && LF_FL_SP_SEER
+    if (want && pp.spBuf == seer::af2SoftMask) bb.ticket = seer::af2SoftTicket;
+    else
+#endif
     if (want && (bb.ticket = flTicketDev4x4(strm)) != nullptr) {
       if (cudaMemsetAsync(bb.ticket, 0, sizeof(uint32_t), strm) != cudaSuccess) { fprintf(stderr, "flash90_4x4: ticket memset failed\n"); exit(1); }
     }
@@ -6170,8 +6177,14 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
 #else
   constexpr bool shortJoint = false;
 #endif
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) :
+                       (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448) ||
+                        (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && useV8tPack && p.n >= 577));
+#else
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) :
                        (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
+#endif
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
   constexpr int r1Bit = LAST == 16 ? 1 : LAST == 48 ? 2 : LAST == 64 ? 4 : 0;
@@ -6264,6 +6277,22 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
       }
       if constexpr (!E5) {
         static thread_local bool r0 = false, r2 = false, r4 = false;
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+        if (useApprox) {
+          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6) {
+            auto k = streamRows8_4x4K<LAST, false, true, 0, false, false, false, 0, true, true>;
+            static thread_local bool sReady = false;
+            BalSched balSp = bal;
+            balSp.kvFirst = 0;
+            balSp.on = 0;
+            SplitTail stSp{};
+            const size_t smSp = SMEM + GLUT_B + 64;
+            setSmemOnce4(k, sReady, smSp);
+            lp4(k, dim3((unsigned)grid), dim3(640), smSp, p, balSp, stSp, stream, pdlUse);
+            return;
+          }
+        }
+#endif
         if (useApprox) { launch(fl8HotK<F8x4<LAST, false, true, 0, false, false, false, 0, true>>(), grid, SMEM, r0); return; }
         if (usePair8_8d) {
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
@@ -6301,7 +6330,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
           auto launchP8 = [&](auto p8Tag) {
             constexpr int P8_M = decltype(p8Tag)::value;
             if constexpr (CAN_1F_QWG && fl8_1f != 0) {
-#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
+#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON || LF_AF2_SP)
               if constexpr (CAN_SP_UNGATED) {
                 if (spRun) {
                   static thread_local bool sReady = false;
@@ -6353,7 +6382,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
         }
         if (useQwg8) {
           if constexpr (CAN_1F_QWG && fl8_1f != 0) {
-#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
+#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON || LF_AF2_SP)
             if constexpr (CAN_SP_UNGATED) {
               if (spRun) {
                 static thread_local bool sReady = false;
@@ -6480,6 +6509,26 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
         setSmemOnce4(k, ready, SM);
         launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
       } else {
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+        if constexpr (V8T_M == 0 && AP) {
+          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6) {
+            auto launchSpV0 = [&](auto btTag) {
+              auto k = streamRows8_4x4K<LAST, false, true, 0, false, false, decltype(btTag)::value, 0, false, true>;
+              static thread_local bool sReady = false;
+              BalSched balSp = bal;
+              balSp.kvFirst = 0;
+              balSp.on = 0;
+              SplitTail stSp{};
+              const size_t smSp = SM + 64;
+              setSmemOnce4(k, sReady, smSp);
+              lp4(k, dim3((unsigned)grid), dim3(640), smSp, p, balSp, stSp, stream, pdlUse);
+            };
+            if (p.biasT) { launchSpV0(std::true_type{}); }
+            else         { launchSpV0(std::false_type{}); }
+            return;
+          }
+        }
+#endif
         auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), AP, V8T_M, false, false>>();
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SM);

@@ -14,6 +14,20 @@ namespace fl90 {
 // Uses a 4-byte device allocation (works identically in split-TU and single-unit builds, zero symbol pinning).
 inline LF_TLS bool PV_HACC_OFF = false;
 inline LF_TLS bool PV_HACC_HOLD = false;
+#ifndef LF_AF2_SP
+#define LF_AF2_SP 0
+#endif
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+using Af2SpHookFn = uint32_t* (*)(
+    void* ctx,
+    const void* qPtr, const void* kPtr, const half* bias, int stride, bool biasT,
+    int n, int r, int heads,
+    bool is8, bool pv8t, bool pv8tPack, bool qPacked, bool qCompact,
+    int kT, int kvRg4, int qHp, float qkScale, int itemKind,
+    int nr, int stag, cudaStream_t stream, bool pdlUse);
+inline LF_TLS Af2SpHookFn AF2_SP_FN = nullptr;
+inline LF_TLS void*       AF2_SP_CTX = nullptr;
+#endif
 // The 16-bit trunk selects both its packed inputs and its kernels per pass. OFF can change on a retry.
 inline bool trunkHacc16() { return haccAllowed() && !PV_HACC_OFF && !PV_HACC_HOLD; }
 inline LF_TLS bool PV_HACC_USED = false;
@@ -222,6 +236,10 @@ inline void resetJobPvHacc() {
 #endif
 #if LF_FL_SP_SEER != 0
   SEER_READY = false;
+#if LF_AF2_SP != 0
+  AF2_SP_FN = nullptr;
+  AF2_SP_CTX = nullptr;
+#endif
 #endif
 #if LF_BILINEAR_QK_D32_ANY
   QK32_ATTN = false;
@@ -2236,11 +2254,35 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
                 }
-#if LF_FL16_4X2_BS
-                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
 #endif
-#else
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+                if (!p.spBuf && AF2_SP_FN && p.approx && !PV_HACC_OFF && !PV_HACC_HOLD && !qBias && !p.qBytes &&
+                    p.outSc >= 16.f && !p.gate8 && !GATE_OUT.k8 && !GATE_OUT.q8 && p.rows <= p.n && (at & 7) == 0) {
+                  const bool qCompact16 = (kv16Buf && p.pv8tPack && !qPacked);
+                  const void* qPtr16 = p.pv8tPack
+                      ? (qPacked ? static_cast<const void*>(qkvg + at * (size_t)n * 32u)
+                                 : static_cast<const void*>(qkvg + at * (size_t)n * 128u))
+                      : static_cast<const void*>(qkvg + at * rowS);
+                  const void* kPtr16 = p.pv8tPack
+                      ? static_cast<const void*>(kv16Buf + (at >> 2) * (size_t)kv16T * 131072u)
+                      : static_cast<const void*>(qkvg + at * rowS);
+                  const int kT16 = p.pv8tPack ? kv16T : 0;
+                  const float qkScale16 = p.qPre ? 1.0f : (scale * LOG2E);
+                  if (uint32_t* spAf2 = AF2_SP_FN(
+                          AF2_SP_CTX, qPtr16, kPtr16, bias, stride, p.biasT,
+                          p.n, p.rows, p.heads, false, false, p.pv8tPack, p.qHp != 0, qCompact16,
+                          kT16, rg4, p.qHp, qkScale16, 1, 2, 0, STREAM, usePdl3)) {
+                    CK(cudaGetLastError());
+                    CK(cudaMemsetAsync(seer::af2SoftTicket, 0, sizeof(uint32_t), STREAM));
+                    p.spBuf = spAf2;
+                    p.spPrebuilt = true;
+                  }
+                }
+#endif
 #if LF_FL16_4X2_BS
+#if (LF_FL_SP_PASSES != 0 || LF_AF2_SP != 0) && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+#else
                 if (!launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
 #endif
 #endif
@@ -2563,6 +2605,31 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #if LF_AF2_SEER8_ON
                   if (p.spBuf && p.spBuf == seer::af2Mask8) {
                     CK(cudaMemsetAsync(seer::af2Ticket8(), 0, sizeof(uint32_t), STREAM));
+                  }
+#endif
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+                  if (!p.spBuf && AF2_SP_FN && p.approx && !PV_HACC_OFF && !PV_HACC_HOLD && !qBias &&
+                      p.outSc >= 16.f && p.rows <= p.n && !(p.pv8t && !p.pv8tPack) && (at & 7) == 0) {
+                    const bool qCompact8 = (p.pv8tPack && !qPacked);
+                    const void* qPtr8 = p.pv8tPack
+                        ? (qPacked ? static_cast<const void*>(reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 32u)
+                                   : static_cast<const void*>(reinterpret_cast<const uint8_t*>(qkvg) + at * (size_t)n * 128u))
+                        : static_cast<const void*>(qkvg + at * rowS);
+                    const void* kPtr8 = p.pv8tPack
+                        ? (p.pv8t
+                            ? static_cast<const void*>(v8tBuf + (at >> 2) * (size_t)v8tT * 65536u)
+                            : static_cast<const void*>(kv16Buf + (at >> 2) * (size_t)kv16T * 98304u))
+                        : static_cast<const void*>(qkvg + at * rowS);
+                    const int kT8 = p.pv8tPack ? (p.pv8t ? v8tT : kv16T) : 0;
+                    if (uint32_t* spAf2 = AF2_SP_FN(
+                            AF2_SP_CTX, qPtr8, kPtr8, bias, stride, p.biasT,
+                            p.n, p.rows, p.heads, true, p.pv8t, p.pv8tPack, p.qHp != 0, qCompact8,
+                            kT8, rg4, p.qHp, 1.0f, 1, 2, 0, STREAM, usePdl3)) {
+                      CK(cudaGetLastError());
+                      CK(cudaMemsetAsync(seer::af2SoftTicket, 0, sizeof(uint32_t), STREAM));
+                      p.spBuf = spAf2;
+                      p.spPrebuilt = true;
+                    }
                   }
 #endif
                   if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)
@@ -3451,6 +3518,20 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
 #endif
         {
           p.spBuf = (sparse && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 <= 32) ? spBufDev() : nullptr;
+        }
+#endif
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+        if (!p.spBuf && AF2_SP_FN && p.approx && !PV_HACC_OFF && !PV_HACC_HOLD && p.outSc >= 16.f &&
+            (at & 7) == 0 && !p.pv8t && !p.pv8tPack && GATE_OUT.k8 && GATE_OUT.q8) {
+          if (uint32_t* spAf2 = AF2_SP_FN(
+                  AF2_SP_CTX, qkvg + at * n * 4 * W, qkvg + at * n * 4 * W, bias, stride, p.biasT,
+                  p.n, p.rows, p.heads, true, false, false, false, false,
+                  0, rg4, 0, 1.0f, 1, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0)) {
+            CK(cudaGetLastError());
+            CK(cudaMemsetAsync(seer::af2SoftTicket, 0, sizeof(uint32_t), STREAM));
+            p.spBuf = spAf2;
+            p.spPrebuilt = true;
+          }
         }
 #endif
         if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)

@@ -1629,6 +1629,10 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
               SplitTail stSp = st;
               uint32_t* tk = nullptr;
               if (!pdlUse) {
+#if defined(LF_AF2_SP) && LF_AF2_SP && LF_FL_SP_SEER
+                if (p.spBuf == seer::af2SoftMask) { tk = seer::af2SoftTicket; stSp.kvFirst = 0; }
+                else
+#endif
                 if ((tk = fl16TicketDev4x4(stream)) != nullptr) {
                   if (cudaMemsetAsync(tk, 0, sizeof(uint32_t), stream) != cudaSuccess) {
                     tk = nullptr;

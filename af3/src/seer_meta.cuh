@@ -300,6 +300,12 @@
 #endif
 
 namespace seer {
+#if defined(LF_AF2_SP) && LF_AF2_SP && LF_FL_SP_SEER
+// The AF2 selector and its ticket share a fold lifetime. A sibling stream
+// may already be capturing when the first sparse launch on this one runs.
+inline thread_local uint32_t* af2SoftMask = nullptr;
+inline thread_local uint32_t* af2SoftTicket = nullptr;
+#endif
 #if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
 // Share the mask address with the launcher in the 4x4 tail units, without
 // changing the device parameter layout. Its final allocation also holds one ticket.

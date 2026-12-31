@@ -1,7 +1,7 @@
 // af2_only.h - compile-time defaults for standalone cf-af2 (LF_AF2_ONLY=1).
 // Prunes Hopper attention and pair-fusion forms that AlphaFold2 cannot reach
 // (E5M2 PV8, RF3 16-bit trim, D=64, wide-head SeerAttention, unbiased goutgGin,
-// SwiGLU goutTrans, gatherE8, and sparse forms when LF_AF2_SEER/LF_AF2_SEER16 are off)
+// SwiGLU goutTrans, gatherE8, and sparse forms when all AF2 selectors are off)
 // without changing any live kernel's SASS or blocking opt-in AF2 switches
 // (LF_AF2_SEER, LF_AF2_SEER16, LF_AF2_GG_HACC, LF_AF2_MULTI_VSMOOTH, LF_AF2_PV8T).
 // Joint af3+af2 builds omit LF_AF2_ONLY so both ports share objects cleanly.
@@ -46,12 +46,12 @@
 // Keep LF_FL_SP_SEER=1, LF_FL8_SP_SEER_4K=1, and LF_FL_SEER_JOINT=1 so ParamsGG/ParamsTG layouts
 // and dense streamRows8_4x4K device code (and surviving live kernel SASS) stay bit-identical.
 // Prune sparse kernel instantiations via LF_FL_SP_PASSES / LF_FL16_SP_SEER when AF2 Seer is off.
-#if LF_AF2_SEER16 == 0
+#if LF_AF2_SEER16 == 0 && !LF_AF2_SP
 #ifndef LF_FL16_SP_SEER
 #define LF_FL16_SP_SEER 0
 #endif
 #endif
-#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0
+#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP
 #ifndef LF_FL_SP_PASSES
 #define LF_FL_SP_PASSES 0
 #endif
