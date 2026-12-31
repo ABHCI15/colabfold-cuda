@@ -386,7 +386,8 @@ __global__ void rowDotK(const float* __restrict__ dO, int lddo, const float* __r
   } else {
     for (int d = lane; d < D; d += 8) s += x[d] * y[d];
   }
-  for (int off = 4; off; off >>= 1) s += __shfl_xor_sync(~0u, s, off);
+  const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+  for (int off = 4; off; off >>= 1) s += __shfl_xor_sync(mask8, s, off);
   if (!lane) Di[row] = s;
 }
 inline void rowDot(const float* dO, int lddo, const float* o, int ldo, float* Di, int B, int H, int Q, int D) {
