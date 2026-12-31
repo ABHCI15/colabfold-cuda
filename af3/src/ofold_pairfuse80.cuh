@@ -3280,6 +3280,13 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
 #endif
 }
 
+#ifndef LF_OFOLD_MOE120_COMBINE_ADD_ONLY
+#define LF_OFOLD_MOE120_COMBINE_ADD_ONLY 0
+#endif
+#if LF_OFOLD_MOE120_COMBINE_ADD_ONLY < 0 || LF_OFOLD_MOE120_COMBINE_ADD_ONLY > 1
+#error "LF_OFOLD_MOE120_COMBINE_ADD_ONLY must be 0 or 1"
+#endif
+
 #if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK && LF_OFOLD_PAIRFUSE80_V3
 // Split 2-stage ZERO-o direct-into-z MoE combine + DualLn (0-BYTE exact to combine80Mx8K + addBf16FloatDualLnTc512K):
 //   1. combineDirectZp512K: 0 B SMEM -> 64 warps/SM for TOPK=7 random YbQ gathers (__ldg, uint4), writes BF16 zp once.
@@ -3475,6 +3482,9 @@ struct CombineDualLnCtx {
   float* paBiasOut;
   int paH;
   bool out2Mx8;
+#if LF_OFOLD_MOE120_COMBINE_ADD_ONLY
+  bool addOnly;
+#endif
 };
 inline bool combineDualLnHookFn(void* vctx, size_t p0, size_t np, size_t totalP, const float* sharedO,
                                 const uint8_t* Yq, const uint8_t* Ysc, const int* posSlot,
@@ -3489,6 +3499,9 @@ inline bool combineDualLnHookFn(void* vctx, size_t p0, size_t np, size_t totalP,
   } else
 #endif
   combineDirectZp512K<false><<<blocks(np, 4), 128, 0, STREAM>>>(c->z, sharedO, Yq, Ysc, posSlot, wsel, valid, np, p0);
+#if LF_OFOLD_MOE120_COMBINE_ADD_ONLY
+  if (c->addOnly) return true;
+#endif
   if (c->out2Mx8) {
 #if PF80_HAS_MX8
     dualLnTc512NoOK<true, true><<<blocks(padNp, 16), 128, 0, STREAM>>>(
@@ -4379,18 +4392,30 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
 #endif
         const bool cdlNoOut = (!nextIsMx8 && !nextXI8 && !nextXOut && paBiasL && fusePaBias && useTcPaBias &&
                                ((((uintptr_t)zp | (uintptr_t)o) & 15u) == 0));
-        CombineDualLnCtx cdlCtx{};
-        if (cdlMx8 || cdlNoOut) {
-          cdlCtx.z = zp; cdlCtx.padN = cdlPadN; cdlCtx.paLnW = paLnW; cdlCtx.paLnB = paLnB;
-#if PF80_HAS_MX8
-          if (cdlMx8) {
-            cdlCtx.out2Q = reinterpret_cast<uint8_t*>(nextXI8 + r0 * (size_t)C);
-            cdlCtx.out2Sc = reinterpret_cast<uint8_t*>(nextXSc) + dmx8::sfRowOff(r0, C);
-            cdlCtx.nextLnW = nextLnW; cdlCtx.nextLnB = nextLnB;
-          }
+#if LF_OFOLD_MOE120_COMBINE_ADD_ONLY
+        const bool cdlAddOnly = (!cdlMx8 && !cdlNoOut && !nextIsMx8 && !nextXI8 && !nextXOut && !paBiasL &&
+                                 ((((uintptr_t)zp | (uintptr_t)o) & 15u) == 0));
+#else
+        constexpr bool cdlAddOnly = false;
 #endif
-          cdlCtx.paBiasW = paBiasW.h; cdlCtx.paBiasOut = paBiasOut + r0 * (size_t)paH; cdlCtx.paH = paH;
-          cdlCtx.out2Mx8 = cdlMx8;
+        CombineDualLnCtx cdlCtx{};
+        if (cdlMx8 || cdlNoOut || cdlAddOnly) {
+          cdlCtx.z = zp; cdlCtx.padN = cdlPadN;
+#if LF_OFOLD_MOE120_COMBINE_ADD_ONLY
+          cdlCtx.addOnly = cdlAddOnly;
+#endif
+          if (!cdlAddOnly) {
+            cdlCtx.paLnW = paLnW; cdlCtx.paLnB = paLnB;
+#if PF80_HAS_MX8
+            if (cdlMx8) {
+              cdlCtx.out2Q = reinterpret_cast<uint8_t*>(nextXI8 + r0 * (size_t)C);
+              cdlCtx.out2Sc = reinterpret_cast<uint8_t*>(nextXSc) + dmx8::sfRowOff(r0, C);
+              cdlCtx.nextLnW = nextLnW; cdlCtx.nextLnB = nextLnB;
+            }
+#endif
+            cdlCtx.paBiasW = paBiasW.h; cdlCtx.paBiasOut = paBiasOut + r0 * (size_t)paH; cdlCtx.paH = paH;
+            cdlCtx.out2Mx8 = cdlMx8;
+          }
         }
         bool cdlConsumed = false;
 #endif
@@ -4409,7 +4434,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
                 r0, n, T, triPr.page, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
           }
 #if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
-          if (cdlMx8 || cdlNoOut) {
+          if (cdlMx8 || cdlNoOut || cdlAddOnly) {
             moe120::ScopedCombineDualLn cdlG(combineDualLnHookFn, &cdlCtx);
             moe120::moeSwigluPreRouted(p.sub("feed_forward"), triPr, o, n, C, groups + r0, validR);
             cdlConsumed = (cdlG.rowsDone() == n);
@@ -4434,7 +4459,7 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
                 zp, h, validR, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
           }
 #if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
-          if (cdlMx8 || cdlNoOut) {
+          if (cdlMx8 || cdlNoOut || cdlAddOnly) {
             moe120::ScopedCombineDualLn cdlG(combineDualLnHookFn, &cdlCtx);
             moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, validR);
             cdlConsumed = (cdlG.rowsDone() == n);
