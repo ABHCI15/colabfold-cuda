@@ -13,6 +13,12 @@ constexpr size_t UP8DN4_SMEM_UP_ST2 = 2u * 128u * 128u + 64u;  // 32,832 B (1024
 static_assert(UP8DN4_SMEM_UP_ST2 >= 4u * 64u * 32u + 512u, "ew + sScale must fit ST=2 SMEM");
 static_assert(2u * ((UP8DN4_SMEM_UP_ST2 + 1023u) & ~size_t(1023u)) <= 101376u, "2 CTAs/SM fit sm_120a opt-in");
 #endif
+#if LF_DN_NV4_16W_SM12
+constexpr int UP8DN4_DN_ST = 2;
+constexpr size_t UP8DN4_SMEM_DN_16W = (size_t)UP8DN4_DN_ST * 128u * 128u + (size_t)UP8DN4_DN_ST * 16u;
+static_assert(UP8DN4_SMEM_DN_16W >= 8u * 16u * 32u * 4u, "Ys epilogue overlay must fit DN 16w SMEM");
+static_assert(2u * ((UP8DN4_SMEM_DN_16W + 1023u) & ~size_t(1023u)) <= 101376u, "2 CTAs/SM fit sm_120a opt-in");
+#endif
 
 #if MX8W12_DEV
 __device__ __forceinline__ void up8dn4_mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1,
@@ -359,20 +365,30 @@ mx8WideUpSwigluOutNv4K(const __grid_constant__ CUtensorMap tmA, const __grid_con
 
 // Pass 2 (NVFP4 G4 @ W2_4 -> residual add into dst).
 template <int BN = 128, int GRP = 4>
-static __global__ void __launch_bounds__(128, 2)
+static __global__ void __launch_bounds__(LF_DN_NV4_16W_SM12 ? 256 : 128, 2)
 nvfp4WideDownResK(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CUtensorMap tmB,
                   const uint32_t* __restrict__ sfA, const uint32_t* __restrict__ sfB,
                   const float* __restrict__ dScale, float invAG,
                   P16* __restrict__ dst, int M, int N, int K, int Mp, int Np, unsigned* __restrict__ ovf) {
 #if MX8W12_DEV
-  constexpr int BM = 128, BK_B = 64, NW = 4, ST = 3, WM = 64, WN = 64, MT = 4, NT = 8;
+#if LF_DN_NV4_16W_SM12
+  constexpr int BM = 128, BK_B = 64, WM_W = 2, WN_W = 4, NW = 8, ST = UP8DN4_DN_ST;
+#else
+  constexpr int BM = 128, BK_B = 64, WM_W = 2, WN_W = 2, NW = 4, ST = 3;
+#endif
+  constexpr int WM = BM / WM_W, WN = BN / WN_W, MT = WM / 16, NT = WN / 8;
   constexpr int A_BYTES = BM * BK_B, B_BYTES = BN * BK_B, STG = A_BYTES + B_BYTES;
   extern __shared__ __align__(1024) uint8_t smraw[];
+#if LF_DN_NV4_16W_SM12
+  const uint32_t sbase = su(smraw);
+  uint8_t* sg = smraw;
+#else
   const uint32_t s0 = su(smraw), pad = (512u - (s0 & 511u)) & 511u, sbase = s0 + pad;
+#endif
   const uint32_t bars = sbase + (uint32_t)(ST * STG);
 
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int wm = warp >> 1, wn = warp & 1;
+  const int wm = warp / WN_W, wn = warp % WN_W;
   const int gridM = (M + BM - 1) / BM, gridN = (N + BN - 1) / BN, lin = (int)blockIdx.x;
   const int grpTiles = GRP * gridN, grpId = lin / grpTiles, grpRem = lin - grpId * grpTiles;
   const int mStart = grpId * GRP, mSpan = min(GRP, gridM - mStart);
@@ -449,12 +465,65 @@ nvfp4WideDownResK(const __grid_constant__ CUtensorMap tmA, const __grid_constant
         if (kb64 + 2 < nkb) ldSF(kb64 + 2, sA_n, sB_n);
       }
     }
+#if LF_DN_NV4_16W_SM12
+    if (kt + ST < nk) {
+      fence_async_smem(); __syncwarp();
+      if (lane == 0) mb_arrive(bars + 8 * (ST + s));
+    }
+#else
     fence_async_smem(); __syncwarp();
     if (lane == 0) mb_arrive(bars + 8 * (ST + s));
+#endif
   }
   const float sd = dScale[1] * invAG;
-  const int c0 = n0 + wn * WN;
   bool bad = false;
+#if LF_DN_NV4_16W_SM12
+  __syncthreads();
+  float* Ys = reinterpret_cast<float*>(sg) + warp * 16 * 32;
+  constexpr int Q32 = WN / 32;
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int q = 0; q < Q32; ++q) {
+      const int colBase = n0 + wn * WN + q * 32;
+#pragma unroll
+      for (int e8 = 0; e8 < 4; ++e8) {
+        const int c = (e8 * 8 + 2 * t) ^ ((g & 3) << 3);
+        *reinterpret_cast<float2*>(Ys + g * 32 + c)       = make_float2(af[mt][q * 4 + e8][0], af[mt][q * 4 + e8][1]);
+        *reinterpret_cast<float2*>(Ys + (g + 8) * 32 + c) = make_float2(af[mt][q * 4 + e8][2], af[mt][q * 4 + e8][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        const int rl = p * 8 + (lane >> 2);
+        const int c8 = (lane & 3);
+        const int cl = c8 * 8;
+        const int sw0 = ((c8 * 2) ^ ((rl & 3) << 1)) * 4;
+        const int sw1 = ((c8 * 2 + 1) ^ ((rl & 3) << 1)) * 4;
+        const int m = m0 + wm * WM + mt * 16 + rl;
+        if (m < M && colBase + cl < N) {
+          const float4 a0 = *reinterpret_cast<const float4*>(Ys + rl * 32 + sw0);
+          const float4 a1 = *reinterpret_cast<const float4*>(Ys + rl * 32 + sw1);
+          uint4* dp = reinterpret_cast<uint4*>(dst + (size_t)m * N + colBase + cl);
+          const uint4 cur = *dp;
+          const float2 f0 = ldP16x2(&cur.x), f1 = ldP16x2(&cur.y);
+          const float2 f2 = ldP16x2(&cur.z), f3 = ldP16x2(&cur.w);
+          const P162 o0 = f2p(fmaf(a0.x, sd, f0.x), fmaf(a0.y, sd, f0.y));
+          const P162 o1 = f2p(fmaf(a0.z, sd, f1.x), fmaf(a0.w, sd, f1.y));
+          const P162 o2 = f2p(fmaf(a1.x, sd, f2.x), fmaf(a1.y, sd, f2.y));
+          const P162 o3 = f2p(fmaf(a1.z, sd, f3.x), fmaf(a1.w, sd, f3.y));
+          uint4 out4;
+          memcpy(&out4.x, &o0, 4); memcpy(&out4.y, &o1, 4);
+          memcpy(&out4.z, &o2, 4); memcpy(&out4.w, &o3, 4);
+          bad |= packedP162Bad(out4.x) || packedP162Bad(out4.y) || packedP162Bad(out4.z) || packedP162Bad(out4.w);
+          *dp = out4;
+        }
+      }
+      __syncwarp();
+    }
+  }
+#else
+  const int c0 = n0 + wn * WN;
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
     const int r0 = m0 + wm * WM + mt * 16 + g, r1 = r0 + 8;
@@ -477,6 +546,7 @@ nvfp4WideDownResK(const __grid_constant__ CUtensorMap tmA, const __grid_constant
       }
     }
   }
+#endif
   if (__any_sync(~0u, bad) && lane == 0 && ovf) atomicExch(ovf, 1u);
 #else
   (void)tmA; (void)tmB; (void)sfA; (void)sfB; (void)dScale; (void)invAG;
@@ -511,13 +581,13 @@ bool up8dn4Ready() {
     return false;
   }
   if (p.maxThreadsPerBlock != 32 || p.binaryVersion < 120) return false;
-  auto prep = [](auto k, size_t sm) {
+  auto prep = [](auto k, size_t sm, int minThreads) {
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, k) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
-    if (a.maxThreadsPerBlock < 128 || a.binaryVersion < 120) return false;
+    if (a.maxThreadsPerBlock < minThreads || a.binaryVersion < 120) return false;
     if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
@@ -525,12 +595,16 @@ bool up8dn4Ready() {
     return true;
   };
 #if LF_UP_NV4_ST2_SM12
-  return prep(mx8WideUpSwigluOutNv4K<4>, UP8DN4_SMEM_UP_ST2) &&
-         prep(nvfp4WideDownResK<128, 4>, SMEM_2P);
+  const bool upOk = prep(mx8WideUpSwigluOutNv4K<4>, UP8DN4_SMEM_UP_ST2, 128);
 #else
-  return prep(mx8WideUpSwigluOutNv4K<4>, SMEM_2P) &&
-         prep(nvfp4WideDownResK<128, 4>, SMEM_2P);
+  const bool upOk = prep(mx8WideUpSwigluOutNv4K<4>, SMEM_2P, 128);
 #endif
+#if LF_DN_NV4_16W_SM12
+  const bool dnOk = prep(nvfp4WideDownResK<128, 4>, UP8DN4_SMEM_DN_16W, 256);
+#else
+  const bool dnOk = prep(nvfp4WideDownResK<128, 4>, SMEM_2P, 128);
+#endif
+  return upOk && dnOk;
 }
 
 bool packUp8Dn4(const half* W2, uint8_t* w2_4, uint32_t* sf2,
@@ -560,6 +634,11 @@ bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float*
                   cudaError_t* launchErr) {
   if (launchErr) *launchErr = cudaSuccess;
   if (rows == 0 || chunkRows == 0 || C != 512 || I < 128 || (I % 128) != 0) return false;
+#if LF_DN_NV4_16W_SM12
+  // The 16-warp epilogue uses uint4 reads and writes. C=512 preserves
+  // alignment for every row. Decline a misaligned view before any work.
+  if ((reinterpret_cast<uintptr_t>(dst) & (alignof(uint4) - 1u)) != 0) return false;
+#endif
   const int Np1 = 2 * I, Np2 = (C + 127) & ~127;
   const int gridNUp = I / 64;
   const int gridNDn = (C + 127) / 128;
@@ -595,8 +674,13 @@ bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float*
         tmX, tmW1, sfX8, sf1_8, G4, sfG4, r, I, C, rp, Np1, ovf);
     err = cudaGetLastError();
     if (err != cudaSuccess) { if (launchErr) *launchErr = err; return false; }
+#if LF_DN_NV4_16W_SM12
+    nvfp4WideDownResK<128, 4><<<(unsigned)((rp / 128) * gridNDn), 256, UP8DN4_SMEM_DN_16W, stream>>>(
+        tmG, tmW2, sfG4, sf2_4, dScale, UP8DN4_INV_ALPHA_G, dr, r, C, I, rp, Np2, ovf);
+#else
     nvfp4WideDownResK<128, 4><<<(unsigned)((rp / 128) * gridNDn), 128, SMEM_2P, stream>>>(
         tmG, tmW2, sfG4, sf2_4, dScale, UP8DN4_INV_ALPHA_G, dr, r, C, I, rp, Np2, ovf);
+#endif
     err = cudaGetLastError();
     if (err != cudaSuccess) { if (launchErr) *launchErr = err; return false; }
   }
