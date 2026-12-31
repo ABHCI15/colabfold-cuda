@@ -6,6 +6,13 @@
 #ifndef LF_TOUT_GIN8H_SM12
 #define LF_TOUT_GIN8H_SM12 0
 #endif
+// On sm_121 this also needs LF_TOUT_GIN8H_SM12 and LF_TRIOUT_G8_SM121 for incoming triOutG8.
+#ifndef LF_TOUT_GIN8H_SM121
+#define LF_TOUT_GIN8H_SM121 0
+#endif
+#if LF_TOUT_GIN8H_SM121 != 0 && LF_TOUT_GIN8H_SM121 != 1
+#error "LF_TOUT_GIN8H_SM121 must be 0 or 1"
+#endif
 #ifndef LF_TOUT_GIN8H_SM12_MIN
 #define LF_TOUT_GIN8H_SM12_MIN 384
 #endif

@@ -5459,7 +5459,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
       const bool fusedRowGin8h12 = !tr && toutgin8h12::FUSE.done && toutgin8h12::FUSE.n == n && toutgin8h12::FUSE.stride == stride &&
                                    toutgin8h12::FUSE.heads == heads && (MASK_ALL_ONES || !mask) && fp8Attn() && D == 32 &&
-                                   gridFp8Approx(C, n) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && gemm16Sms() >= 150;
+                                   gridFp8Approx(C, n) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                                   (gemm16Sms() >= 150 || (LF_TOUT_GIN8H_SM121 && ccOf() == 121));
       if (!tr && toutgin8h12::FUSE.done && !fusedRowGin8h12) {
         releaseScratchStream({ "tg." });
         toutgin8h12::FUSE = {};

@@ -18,7 +18,7 @@
 namespace toutgin8h12 {
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LN8_DEVICE && \
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ == 1200 && LN8_DEVICE) || (LF_TOUT_GIN8H_SM121 && __CUDA_ARCH__ == 1210)) && \
     ((__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208)
 #define TOUTGIN8H12_DEV 1
 #else
@@ -567,7 +567,7 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
-  if (maj != 12 || min != 0 || (size_t)maxSmem < SMEM) return false;
+  if (maj != 12 || !(min == 0 || (LF_TOUT_GIN8H_SM121 && min == 1)) || (size_t)maxSmem < SMEM) return false;
   static std::mutex mu;
   const auto checkOne = [maxSmem](auto k) {
     cudaFuncAttributes a{};

@@ -5,6 +5,13 @@
 #ifndef LF_GOUT_GIN8H_SM12
 #define LF_GOUT_GIN8H_SM12 0
 #endif
+// Allow sm_121 when LF_GOUT_GIN8H_SM12 is built. The sm_120 SMS and MIN limits are unchanged.
+#ifndef LF_GOUT_GIN8H_SM121
+#define LF_GOUT_GIN8H_SM121 0
+#endif
+#if LF_GOUT_GIN8H_SM121 != 0 && LF_GOUT_GIN8H_SM121 != 1
+#error "LF_GOUT_GIN8H_SM121 must be 0 or 1"
+#endif
 #ifndef LF_GOUT_GIN8H_SM12_MIN
 #define LF_GOUT_GIN8H_SM12_MIN 725
 #endif

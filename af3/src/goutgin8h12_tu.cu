@@ -15,7 +15,7 @@
 namespace goutgin8h12 {
 namespace {
 
-#if LN8_DEVICE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && ((LN8_DEVICE && __CUDA_ARCH__ == 1200) || (LF_GOUT_GIN8H_SM121 && __CUDA_ARCH__ == 1210))
 #define GOUTGIN8H12_DEVICE 1
 static constexpr float LOG2E = 1.4426950408889634f;
 static __device__ __forceinline__ half2 asH2(uint32_t v) { half2 h; memcpy(&h, &v, 4); return h; }
@@ -560,7 +560,7 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
-  if (maj != 12 || min != 0 || (size_t)maxSmem < SMEM) return false;
+  if (maj != 12 || !(min == 0 || (LF_GOUT_GIN8H_SM121 && min == 1)) || (size_t)maxSmem < SMEM) return false;
   static std::mutex mu;
   const auto checkOne = [maxSmem](auto k) {
     cudaFuncAttributes a{};
