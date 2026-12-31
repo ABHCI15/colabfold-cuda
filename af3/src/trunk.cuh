@@ -2565,9 +2565,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
     static const bool opm8FusedOn = true;
     if (opm8Base && opm8FusedOn && hopperKernels()
         && opmFused90::canRunShape(t.p16, n, S, Cm, O, C, hasProjBias && !allowBias8, sharded(t))
+#if LF_OPM_FUSED90_WIDE
+        && (C == 128 || (!hasProjBias && fitsSmem(opmFused90::wideSmem(C, true))))
+#endif
         && (lnGiven || Cm == 64)) {
       Sp8 = (S + 127) & ~127;
-      opm8_3Wg = LF_OPM8_3WG && S > 1024 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
+      opm8_3Wg = C == 128 && LF_OPM8_3WG && S > 1024 && opmP8Env > 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD
                  && opmFused90::canRun3Wg(lfmath::allowApprox(), n);
       np8 = opm8_3Wg ? std::max(((n + 23) / 24) * 24, (n + 15) & ~15) : ((n + 15) & ~15);
       const size_t lr8Bytes = (size_t)2 * np8 * O * Sp8;
@@ -2590,9 +2593,12 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
   if constexpr (std::is_same_v<T, half>) {
     if (!opm8 && hopperKernels()
         && opmFused90::canRun(t.p16, n, S, Cm, O, C, hasProjBias && !allowBias16, sharded(t))
+#if LF_OPM_FUSED90_WIDE
+        && (C == 128 || (!hasProjBias && fitsSmem(opmFused90::wideSmem(C, false))))
+#endif
         && (lnGiven || Cm == 64)) {
       Sp16 = (S + 63) & ~63;
-      opm16_3Wg = opmFused90::canRun3Wg(lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, n);
+      opm16_3Wg = C == 128 && opmFused90::canRun3Wg(lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, n);
       np16 = opm16_3Wg ? (((n + 23) / 24) * 24) : ((n + 15) & ~15);
       const size_t lr16Bytes = (size_t)2 * np16 * O * Sp16 * sizeof(half);
       if (roomFor(lr16Bytes, {"opm.lr16", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"}))
@@ -2768,12 +2774,25 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
         const float upP8 = std::ldexp(1.f, shift) / (opmP8Sc * w8Sc);
         fl90::PV_HACC_USED = true;
         float* keep = keep0 ? opm0::plane(t) : nullptr;
+#if LF_OPM_FUSED90_WIDE
+        if (C != 128)
+          opmFused90::tu_runFused8P8Wide(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8, C,
+                                        downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), keep);
+        else
+#endif
         opmFused90::tu_runFused8P8(Lt8, Rt8, w8Ptr, W(pre + ".outputB"), norm, pairBase(t), n, Sp8,
                                    downP8, upP8, after, STREAM, pdlUse(), fl90::pvOvfDev(), keep, opm8_3Wg);
         if (keep) opm0::kept(t, true);
       } else {
         const float down = std::ldexp(1.f, -shift) / (opm8ScUse * opm8ScUse), up = std::ldexp(1.f, shift);
         float* keep = keep0 ? opm0::plane(t) : nullptr;
+#if LF_OPM_FUSED90_WIDE
+        if (C != 128)
+          opmFused90::tu_runFused8Wide(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
+                                      W(pre + ".outputB"), norm, pairBase(t), n, Sp8, C, down, up, after,
+                                      STREAM, pdlUse(), keep);
+        else
+#endif
         opmFused90::tu_runFused8(Lt8, Rt8, ptc::kMajor(weight, O * O, C),
                                  W(pre + ".outputB"), norm, pairBase(t), n, Sp8, down, up, after,
                                  STREAM, pdlUse(), keep);
@@ -2787,6 +2806,13 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr,
       unsigned* ovf = nullptr;
       if (opm16_3Wg) { ovf = fl90::pvOvfDev(); fl90::PV_HACC_USED = true; }
       float* keep = keep0 ? opm0::plane(t) : nullptr;
+#if LF_OPM_FUSED90_WIDE
+      if (C != 128)
+        opmFused90::tu_runFusedWide(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
+                                    W(pre + ".outputB"), norm, pairBase(t), n, Sp16, C, down, up, after,
+                                    STREAM, pdlUse(), keep);
+      else
+#endif
       opmFused90::tu_runFused(Lt16, Rt16, ptc::kMajor(Wh(pre + ".outputW"), O * O, C),
                               W(pre + ".outputB"), norm, pairBase(t), n, Sp16, down, up, after,
                               STREAM, pdlUse(), opm16_3Wg, ovf, keep);
@@ -4101,6 +4127,9 @@ void msaBlock(Trunk& t, int k, bool last) {
                             || hasW(B + ".outerProductMean.rightProjectionBias");
       const bool noBias = !hasProjBias;
       const bool biasFusedShape = hasProjBias && hopperKernels() && t.Cm == 64
+#if LF_OPM_FUSED90_WIDE
+                               && t.C == 128  // The wide experiment does not take biased inputs.
+#endif
                                && opmFused90::canRunShape(t.p16, t.n, t.S, t.Cm, Oopm, t.C, false, sharded(t));
       const bool biasFused8 = biasFusedShape && (LF_OPM90_BIAS >= 2);
       const bool biasFused16 = biasFusedShape && (LF_OPM90_BIAS >= 1);
