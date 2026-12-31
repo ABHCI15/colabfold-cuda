@@ -4304,8 +4304,8 @@ inline void layoutBias(const float* raw, TB* bias, int n, int stride, int heads,
   biasLayoutK<HeadMajor><<<grid, dim3(32, 8), 0, STREAM>>>(raw, bias, n, stride, heads, swap, scale);
 }
 // the same from a chunk of pairs [r0, r0 + cnt) of raw (head-major over the chunk: [heads'][cnt]) - the
-// padding columns are the caller's to zero
-template <class TB>
+// padding columns are the caller's to zero unless Pad is set
+template <class TB, bool Pad = false>
 __global__ void biasFromRawRowsK(const float* raw, TB* bias, size_t r0, size_t cnt, int n, int stride, int heads,
                                  bool swap, float scale)
 #if LF_OWN(0)
@@ -4315,6 +4315,8 @@ __global__ void biasFromRawRowsK(const float* raw, TB* bias, size_t r0, size_t c
   size_t h = t / cnt, q = t % cnt, p = r0 + q, a = p / n, b = p % n;      // pair p is (a, b)
   size_t i = swap ? b : a, j = swap ? a : b;
   bias[(h * n + i) * stride + j] = fromF<TB>(scale * raw[h * cnt + q]);
+  // Use the destination column after the swap, even when a chunk ends inside a row.
+  if constexpr (Pad) if (j < stride - n) bias[(h * n + i) * stride + n + j] = fromF<TB>(0.f);
 }
 #else
 ;
@@ -4807,6 +4809,12 @@ inline int gridBiasStride(int n) {
 #endif
 #ifndef LF_GRID_CHAIN_F8_HI_SM12
 #define LF_GRID_CHAIN_F8_HI_SM12 1
+#endif
+#ifndef LF_GRID_LEAN_ALIGNED
+#define LF_GRID_LEAN_ALIGNED 0
+#endif
+#ifndef LF_GRID_LEAN_PAD_SM89
+#define LF_GRID_LEAN_PAD_SM89 0
 #endif
 #ifndef LF_GRID_REUSE_TG8_SM89
 #define LF_GRID_REUSE_TG8_SM89 0
@@ -5345,12 +5353,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
         float* raw = scratch<float>("grid.raw16", per * 16);
-        CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));     // the padding columns
+        // The chunks cover every (head, i, j) once. Only the columns beyond n need clearing.
+        const bool aligned = LF_GRID_LEAN_ALIGNED && mg::WORLD == 1 && stride == n;
+        const bool pad = LF_GRID_LEAN_PAD_SM89 && mg::WORLD == 1 && stride > n && stride - n <= n && ccOf() == 89;
+        if (!aligned && !pad) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));
         for (size_t r0 = 0; r0 < pairs; r0 += per) {
           size_t r = std::min(per, pairs - r0);
           lnHeads128<16>(pairRow(pair, r0, C), pre + ".actNormScale", pre + ".actNormOffset", wb, raw, r);
-          biasFromRawRowsK<half><<<blocks((size_t)heads * r), 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads,
-                                                                              tr && swapBias, LOG2E);
+          const unsigned grid = blocks((size_t)heads * r);
+          if (pad) biasFromRawRowsK<half, true><<<grid, 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads, tr && swapBias, LOG2E);
+          else biasFromRawRowsK<half><<<grid, 256, 0, STREAM>>>(raw, bias, r0, r, n, stride, heads, tr && swapBias, LOG2E);
         }
       } else if (!g128I8) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));    // (the padding columns)
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
