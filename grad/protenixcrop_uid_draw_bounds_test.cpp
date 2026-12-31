@@ -175,6 +175,103 @@ void testSpatialAndInterfaceDrawBounds() {
   }
 }
 
+void testContiguousRandpermPermutationValidation() {
+  // Single-chain 2-token ligand (shared uid): cropSize=1 drops the ligand on the first visit (added stays 0).
+  // An overlong duplicate randperm {0, 0, 0} previously drove remaining=-2 -> lo=2 > hi=1 -> empty randint(2, 2).
+  const std::vector<pxcrop::Token> twoTokLigand = {
+      {0, {0.f, 0.f, 0.f}, true, 7, 1},
+      {0, {1.f, 0.f, 0.f}, true, 7, 1},
+  };
+  {
+    int randintCalls = 0;
+    bool sawEmptyRange = false;
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [&](int lo, int hi) {
+      ++randintCalls;
+      if (lo >= hi) sawEmptyRange = true;
+      return lo;
+    };
+    D.randperm = [](int) { return std::vector<int>{0, 0, 0}; };
+    expectThrows<std::out_of_range>([&] {
+      (void)pxcrop::crop(twoTokLigand, 1, {0}, D);
+    }, "overlong duplicate randperm {0, 0, 0} must throw out_of_range");
+    check(randintCalls == 0 && !sawEmptyRange,
+          "overlong duplicate randperm rejected before any randint call");
+  }
+
+  // Two-chain 4-token input (chain 0: tokens 0..1, chain 1: tokens 2..3).
+  const std::vector<pxcrop::Token> twoChains = {
+      {0, {0.f, 0.f, 0.f}, true, 0, 2},
+      {0, {1.f, 0.f, 0.f}, true, 1, 2},
+      {1, {2.f, 0.f, 0.f}, true, 2, 2},
+      {1, {3.f, 0.f, 0.f}, true, 3, 2},
+  };
+
+  // Duplicate same-length {0, 0} previously returned duplicate tokens {0, 0, 1, 1}.
+  {
+    int randintCalls = 0;
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [&](int lo, int) { ++randintCalls; return lo; };
+    D.randperm = [](int) { return std::vector<int>{0, 0}; };
+    expectThrows<std::out_of_range>([&] {
+      (void)pxcrop::crop(twoChains, 4, {0}, D);
+    }, "same-length duplicate randperm {0, 0} must throw out_of_range");
+    check(randintCalls == 0, "duplicate same-length randperm rejected before randint");
+  }
+
+  // Truncated {0} previously silently under-cropped.
+  {
+    int randintCalls = 0;
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [&](int lo, int) { ++randintCalls; return lo; };
+    D.randperm = [](int) { return std::vector<int>{0}; };
+    expectThrows<std::out_of_range>([&] {
+      (void)pxcrop::crop(twoChains, 4, {0}, D);
+    }, "truncated randperm {0} must throw out_of_range");
+    check(randintCalls == 0, "truncated randperm rejected before randint");
+  }
+
+  // Empty {} must also throw out_of_range.
+  {
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [](int lo, int) { return lo; };
+    D.randperm = [](int) { return std::vector<int>{}; };
+    expectThrows<std::out_of_range>([&] {
+      (void)pxcrop::crop(twoChains, 4, {0}, D);
+    }, "empty randperm {} must throw out_of_range");
+  }
+
+  // Positive controls: valid permutations succeed cleanly with no empty randint ranges.
+  {
+    bool sawEmptyRange = false;
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [&](int lo, int hi) {
+      if (lo >= hi) sawEmptyRange = true;
+      return lo;
+    };
+    D.randperm = [](int) { return std::vector<int>{0}; };
+    const auto c1 = pxcrop::crop(twoTokLigand, 1, {0}, D);
+    check(c1.keep.empty() && !sawEmptyRange, "valid {0} on 2-token ligand with cropSize=1 drops whole ligand");
+    const auto c2 = pxcrop::crop(twoTokLigand, 2, {0}, D);
+    check(c2.keep == std::vector<int>({0, 1}) && !sawEmptyRange,
+          "valid {0} on 2-token ligand with cropSize=2 keeps both tokens");
+  }
+  for (const auto& perm : {std::vector<int>{0, 1}, std::vector<int>{1, 0}}) {
+    pxcrop::Draws D;
+    D.choice = [](const std::vector<double>&) { return 0; };
+    D.randint = [](int lo, int hi) { return hi - 1 >= lo ? hi - 1 : lo; };
+    D.randperm = [perm](int) { return perm; };
+    const auto c = pxcrop::crop(twoChains, 4, {0}, D);
+    check(c.keep == std::vector<int>({0, 1, 2, 3}),
+          "valid 2-chain permutation returns all 4 unique tokens in order");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +279,7 @@ int main() {
   testCropNegativeSizeAndIntMin();
   testContiguousDrawBounds();
   testSpatialAndInterfaceDrawBounds();
+  testContiguousRandpermPermutationValidation();
   if (gFails) {
     std::cerr << "protenixcrop_uid_draw_bounds_test FAILED (" << gFails << " checks)\n";
     return 1;
