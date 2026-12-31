@@ -708,6 +708,25 @@ class PoolCoverageTests(unittest.TestCase):
             self._assert_rejected(res)
             self.assertIn("reference run", res.stderr)
 
+    def test_missing_dockq_field_cannot_hide_a_loss(self):
+        targets = list("ABCDE")
+        refs = [[t, "42", "0", "0.90"] for t in targets]
+        baseline = [[t, "X", "Y", "42", "0", "0.80"] for t in targets]
+        mode = baseline[:-1] + [baseline[-1][:-1] + ["0.05"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            default = os.path.join(tmp, "default")
+            _write_run(os.path.join(tmp, "mode"), refs, mode, targets=targets)
+            _write_run(default, refs, baseline, targets=targets)
+            self.assertIn("FAIL", self._run_pool(tmp).stdout)
+
+            # Four of five scores still meet the 80% floor. Losing the final
+            # field must not turn the reference win on E into a tie.
+            baseline[-1].pop()
+            _write_run(default, refs, baseline, targets=targets)
+            res = self._run_pool(tmp)
+            self._assert_rejected(res)
+            self.assertIn("dockq_score", res.stderr)
+
     def test_truncated_reference_raw_cannot_pass_regressed_mode(self):
         targets = [f"t{i:03d}" for i in range(100)]
         ref_rows = [[t, "42", "0", "0.90"] for t in targets]
