@@ -9,6 +9,7 @@
 // (Horner), fitted here by Chebyshev interpolation in u - as omm/ref/prolate.py does in numpy.
 #pragma once
 #include <array>
+#include <climits>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -86,7 +87,7 @@ inline const ChebBasis* cachedChebBasis(int K) {
 inline double evalSeriesScaled(const double* bs, int M, double x) noexcept {
     double p0 = 1, p1 = x, s = bs[0];
     for (int n = 2; n < 2 * M; n++) {
-        double p2 = ((2 * n - 1) * x * p1 - (n - 1) * p0) / n; p0 = p1; p1 = p2;
+        double p2 = ((2.0 * n - 1.0) * x * p1 - (n - 1) * p0) / n; p0 = p1; p1 = p2;
         if ((n & 1) == 0) s += bs[n >> 1] * p1;
     }
     return s;
@@ -104,8 +105,8 @@ struct Prolate {
     explicit Prolate(double c_, int terms = 48, int degree = 14) : c(c_) {
         const double c2 = c_ * c_;
         if (!std::isfinite(c_) || !std::isfinite(c2)) throw std::invalid_argument("Prolate: c must be finite with finite c^2");
-        if (terms <= 0) throw std::invalid_argument("Prolate: terms must be positive");
-        if (degree < 0) throw std::invalid_argument("Prolate: degree must be non-negative");
+        if (terms <= 0 || terms > INT_MAX / 2) throw std::invalid_argument("Prolate: terms must be in [1, INT_MAX / 2]");
+        if (degree < 0 || degree > 512) throw std::invalid_argument("Prolate: degree must be in [0, 512]");
         const int M = terms;
         if (c2 <= 1e-30) {
             // For c^2 <= 1e-30, |b[1]/b[0]| < 5e-32 << DBL_EPSILON; avoid tiny-c^2 0/0 or y[0]^2 overflow in Thomas solve.
@@ -114,22 +115,26 @@ struct Prolate {
         } else {
             double sBuf[6 * 64];
             std::vector<double> hBuf;
-            double* buf = M <= 64 ? sBuf : (hBuf.resize(6 * (size_t)M), hBuf.data());
+            const size_t stride = (size_t)M;
+            double* buf = M <= 64 ? sBuf : (hBuf.resize(6 * stride), hBuf.data());
             double* d = buf;
-            double* e = buf + M;
-            double* cp = buf + 2 * M;
-            double* denom = buf + 3 * M;
-            double* dp = buf + 4 * M;
-            double* y = buf + 5 * M;
+            double* e = buf + stride;
+            double* cp = buf + 2 * stride;
+            double* denom = buf + 3 * stride;
+            double* dp = buf + 4 * stride;
+            double* y = buf + 5 * stride;
             for (int k = 0; k < M; k++) {
                 double n = 2.0 * k;
-                d[k] = n * (n + 1) + c2 * (2 * n * n + 2 * n - 1) / ((2 * n + 3) * (2 * n - 1));
-                e[k] = (k + 1 < M) ? c2 * (n + 1) * (n + 2) / ((2 * n + 3) * std::sqrt((2 * n + 1) * (2 * n + 5))) : 0.0;
+                d[k] = n * (n + 1) + c2 * ((2 * n * n + 2 * n - 1) / ((2 * n + 3) * (2 * n - 1)));
+                e[k] = (k + 1 < M) ? c2 * (((n + 1) * (n + 2)) / ((2 * n + 3) * std::sqrt((2 * n + 1) * (2 * n + 5)))) : 0.0;
+                if (!std::isfinite(d[k]) || !std::isfinite(e[k])) throw std::invalid_argument("Prolate: non-finite tridiagonal matrix");
             }
             // Hoist static Thomas LU sweeps out of the 200-step inverse-iteration loop.
+            if (d[0] == 0.0) throw std::invalid_argument("Prolate: zero pivot in Thomas factorization");
             cp[0] = e[0] / d[0];
             for (int k = 1; k < M; k++) {
                 denom[k] = d[k] - e[k - 1] * cp[k - 1];
+                if (!std::isfinite(denom[k]) || denom[k] == 0.0) throw std::invalid_argument("Prolate: singular Thomas pivot");
                 cp[k] = e[k] / denom[k];
             }
             b.assign(M, 1.0);
@@ -157,6 +162,7 @@ struct Prolate {
             for (int k = 0; k < M; k++) { b[k] = -b[k]; bs[k] = -bs[k]; }
         }
         mass = std::sqrt(2.0) * b[0];                 // only Pb_0 integrates to nonzero: sqrt(1/2) * 2
+        if (!std::isfinite(mass) || mass == 0.0) throw std::invalid_argument("Prolate: non-finite or zero mass");
         // Chebyshev interpolation of psi(sqrt(u)) on u in [0,1] at degree+1 nodes, then to monomials in u
         const int D = degree, K = D + 1;
         const prolate_detail::ChebBasis* cb = prolate_detail::cachedChebBasis(K);
@@ -188,11 +194,20 @@ struct Prolate {
         for (int j = 0; j < K; j++) { t0[j] = 0.0; t1[j] = 0.0; }
         t0[0] = 1; t1[0] = -1; if (K > 1) t1[1] = 2;
         double* ap = a.data();
-        for (int j = 0; j < K; j++) ap[j] += ch[0] * t0[j] + (K > 1 ? ch[1] * t1[j] : 0);
+        for (int j = 0; j < K; j++) {
+            ap[j] += ch[0] * t0[j] + (K > 1 ? ch[1] * t1[j] : 0);
+            if (!std::isfinite(ap[j])) throw std::invalid_argument("Prolate: non-finite monomial coefficient");
+        }
         for (int m = 2; m < K; m++) {
             // T_m = 2 (2u-1) T_{m-1} - T_{m-2}
-            for (int j = 0; j < K; j++) t2[j] = -2 * t1[j] - t0[j] + (j ? 4 * t1[j - 1] : 0);
-            for (int j = 0; j < K; j++) ap[j] += ch[m] * t2[j];
+            for (int j = 0; j < K; j++) {
+                t2[j] = -2 * t1[j] - t0[j] + (j ? 4 * t1[j - 1] : 0);
+                if (!std::isfinite(t2[j])) throw std::invalid_argument("Prolate: Chebyshev-to-monomial overflow");
+            }
+            for (int j = 0; j < K; j++) {
+                ap[j] += ch[m] * t2[j];
+                if (!std::isfinite(ap[j])) throw std::invalid_argument("Prolate: non-finite monomial coefficient");
+            }
             double* tmp = t0; t0 = t1; t1 = t2; t2 = tmp;
         }
         // Gauss-Legendre, 160 points (cached once per process)
@@ -201,7 +216,10 @@ struct Prolate {
         gw.assign(gl.gw.begin(), gl.gw.end());
         // Precompute Pg coefficients, quadrature weights gw[i]*psi(gx[i]), and second moment x2.
         pg_.resize(K);
-        for (int j = 0; j < K; j++) pg_[j] = 2 * ap[j] / ((2 * (size_t)j + 1) * mass);
+        for (int j = 0; j < K; j++) {
+            pg_[j] = 2 * ap[j] / ((2 * (size_t)j + 1) * mass);
+            if (!std::isfinite(pg_[j])) throw std::invalid_argument("Prolate: non-finite Pg coefficient");
+        }
         gwPsi_.resize(160);
         double sx2 = 0;
         for (int i = 0; i < 160; i++) {
@@ -210,6 +228,7 @@ struct Prolate {
             sx2 += wp * gl.gx[i] * gl.gx[i];
         }
         x2_ = sx2 / mass;
+        if (!std::isfinite(x2_)) throw std::invalid_argument("Prolate: non-finite second moment");
     }
     // psi from the Legendre series (the reference the fit is checked against)
     double eval_series(double x) const {
