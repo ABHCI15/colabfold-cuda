@@ -95,6 +95,8 @@ worker can call the omitted code at runtime and that it supplies no device defin
 [`build.sh`](../build.sh) queues the workers early so the long compilations overlap.
 The driver and the workers use host `-O1`. There g++ drops the host functions that nothing in a
 worker calls, which `-O0` compiles: 21 s for 56 in one AF3 worker, and an object of 10 MB for 48.
+Builds that include a card before `sm_80` keep `-O0` for the workers, because the driver names launchers
+of kernels that have no code on those cards.
 Worker objects go last at link time so the optimized
 objects can supply shared weak host functions. CUDA 13 defaults to local template launch stubs.
 The driver and its workers use `--static-global-template-stub=false` so a launch can resolve
