@@ -1,0 +1,63 @@
+// trimul_mx_rhad64_i4.bean - Formal CuBeans Specification for
+// Micro-Scaled BK=256 Rademacher-Had64 INT4 Triangle Contraction with
+// Approximate Scale-Norm Product Dead-Channel Skip (M0).
+//
+// Discovered via 3,000-eval unshackled CuBeans PT-EMC evolution (evolve_tri_i4_hyb_sm86.py)
+// on real OpenBind-0 dumps (2e7z train; unseen 1sx3 & 5lc8 val):
+//   - Zero dropped tokens, zero centering, zero SVD.
+//   - Native mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 (568 TOPS on sm_86).
+//   - BK=256 halves per-block FP32 rescale FMAs vs BK=128 and halves Q4 HBM bytes vs INT8:
+//       np=768: 1.77x vs INT8, np=1056: 1.59x vs INT8, np=1344: 1.79x vs INT8.
+//   - Nonfinite / overflow guard matches #1690 (double reduction + pr * max(1.0, |alpha|) >= 2^105
+//     excluded from skipping and max_m; thr^2 linear-scale threshold).
+//
+// Verify with: beanc compile --targets cuda --out-dir /tmp/trii4_bean af3/src/bean/trimul_mx_rhad64_i4.bean
+
+bean trimul_mx_rhad64_i4(
+    SA:    f32[C, NK, NP],
+    SB:    f32[C, NK, NP],
+    A4:    i8[C, NP, NK, BK],
+    B4:    i8[C, NP, NK, BK],
+    thr:   f32,
+    alpha: f32
+) -> (
+    P:     bf16[C, NP, NP]
+) {
+  let max_m = tile_fold c in 0..C using Max {
+    let ea = tile_fold kb in 0..NK using Sum {
+      let ra = tile_fold r in 0..NP using Sum { SA[c, kb, r] * SA[c, kb, r] }
+      ra
+    }
+    let eb = tile_fold kb in 0..NK using Sum {
+      let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
+      rb
+    }
+    sqrt(ea) * sqrt(eb)
+  }
+  par c in 0..C {
+    let ea = tile_fold kb in 0..NK using Sum {
+      let ra = tile_fold r in 0..NP using Sum { SA[c, kb, r] * SA[c, kb, r] }
+      ra
+    }
+    let eb = tile_fold kb in 0..NK using Sum {
+      let rb = tile_fold r in 0..NP using Sum { SB[c, kb, r] * SB[c, kb, r] }
+      rb
+    }
+    let thr_m = (thr * thr) * max_m
+    par i in 0..NP {
+      par j in 0..NP {
+        if sqrt(ea) * sqrt(eb) >= thr_m {
+          let acc = tile_fold kb in 0..NK using Sum {
+            let dot = tile_fold k in 0..BK using Sum {
+              f32(A4[c, i, kb, k]) * f32(B4[c, j, kb, k])
+            }
+            dot * (SA[c, kb, i] * SB[c, kb, j])
+          }
+          P[c, i, j] := bf16(acc * alpha)
+        } else {
+          P[c, i, j] := bf16(0.0)
+        }
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
+#include "trimul_mx_rhad64_i4.cuh"
 #include "trimul_pure32_i8.h"
 #include "tri_quad.h"
 #include "mx8tri12host.cuh"
@@ -972,6 +973,58 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
     CK(trimul_pure32_i8::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, p32Buf, fl90::pvOvfSlot()));
     return;
   }
+#endif
+#if LF_TRI_MX_I4 && defined(LF_AF3_MAIN_TU)
+#if LF_TRI_MX_I4_RHO_MILLI > 0 && !LF_TRI_MX_RHAD64_I8
+#if !defined(LF_KSHARD) || LF_KSHARD == 0
+#warning "Gated LF_TRI_MX_I4 requires LF_TRI_MX_RHAD64_I8=1. Using the ordinary contraction."
+#endif
+#else
+  // A positive threshold requires both kernels. If either one declines,
+  // continue with the ordinary dispatch below. Only zero selects direct I4.
+  if (bf16ab && cd == CUDA_R_16BF && !SCRATCH_NS && approxAllowed(2) && int8Asked() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+#if LF_TRI_MX_I4_RHO_MILLI > 0
+      trimul_mx_rhad64::eligible(ccOf(), np, cs, C) &&
+#endif
+      trimul_mx_rhad64_i4::eligible(ccOf(), np, cs, C)) {
+    bool ready;
+    {
+      CaptureRelaxed scope;
+      ready = trimul_mx_rhad64_i4::ready();
+#if LF_TRI_MX_I4_RHO_MILLI > 0
+      ready = ready && trimul_mx_rhad64::ready();
+#endif
+    }
+    if (ready) {
+      if (!capturingNow()) (void)fl90::pvOvfDev();
+      if (unsigned* ovf = fl90::pvOvfSlot()) {
+        size_t bytes = trimul_mx_rhad64_i4::scratchBytes(np, C);
+#if LF_TRI_MX_I4_RHO_MILLI > 0
+        bytes = 256u + std::max(bytes, trimul_mx_rhad64::scratchBytes(np, C));
+#endif
+        if (leverForScratch("tri.mxi4", { {"tri.mxi4", bytes} })) {
+          if (auto* ws = scratch<unsigned char>("tri.mxi4", bytes, false)) {
+            fl90::PV_HACC_USED = true;
+#if LF_TRI_MX_I4_RHO_MILLI > 0
+            uint8_t* useI8 = ws;
+            ws += 256u;
+            trimul_mx_rhad64_i4::probeRho(STREAM, outgoing, np, C, a16, b16, useI8);
+            CK(cudaGetLastError());
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf, useI8);
+            CK(cudaGetLastError());
+            trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, useI8);
+#else
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf);
+#endif
+            CK(cudaGetLastError());
+            return;
+          }
+        }
+      }
+    }
+  }
+#endif
 #endif
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
   if (bf16ab && lfmath::allowApprox() && int8Asked() && trimul_mx_rhad64::eligible(ccOf(), np, cs, C)) {
