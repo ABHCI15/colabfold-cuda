@@ -10,6 +10,7 @@
 // Shared by af3/src/diffusion.cuh and ef2/src/diffusion.cuh. AF3_DGEMM90=0 disables; AF3_DGEMM90_MASK
 // bitmask (1=fp8Out, 2=fp8Down, 4=f16Qkv, 8=f16Out, default 15) selects individual stages.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 
 // Optional Hopper denoiser GEMM geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
@@ -7450,35 +7451,35 @@ inline bool useF16Out(int M, int K, int N, bool scaled = false) {
 }
 
 #if LF_CHAI_HN8_RHT
-void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent, cudaStream_t stream);
-void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent, cudaStream_t stream));
 #else
-void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream);
-void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, cudaStream_t stream));
 #endif
-void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
+LF_H90_LAUNCH(void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                         const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
-                        uint8_t* vt = nullptr, int ntok = 0);
-void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
+                        uint8_t* vt = nullptr, int ntok = 0));
+LF_H90_LAUNCH(void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
                        half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
-                       uint8_t* vt = nullptr, int ntok = 0, uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr);
-void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl);
-void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
-void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl);
-void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl);
-void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl);
-void tu_launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, const float* qBias, uint8_t* qk8,
-                       uint8_t* vt, uint8_t* g8, int ntok, int samples, int sms, cudaStream_t stream, bool usePdl);   // (qkvw8.cuh)
-void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl);
-void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
-void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl);
-void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl);
-void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl);
-void tu_launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, cudaStream_t stream, bool usePdl);
-void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl);
-void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
+                       uint8_t* vt = nullptr, int ntok = 0, uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr));
+LF_H90_LAUNCH(void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, const float* qBias, uint8_t* qk8,
+                       uint8_t* vt, uint8_t* g8, int ntok, int samples, int sms, cudaStream_t stream, bool usePdl));   // (qkvw8.cuh)
+LF_H90_LAUNCH(void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runF16QkvChai(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,
-                    float alpha, bool hacc, cudaStream_t stream, bool usePdl);
+                    float alpha, bool hacc, cudaStream_t stream, bool usePdl));
 
 #if LF_CHAI_HN8_RHT
 inline void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent = false) { tu_launchPackColW8(wKM, w8, wSc, N, K, had, bent, STREAM); pdlMarkPack(); }

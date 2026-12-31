@@ -7,6 +7,7 @@
 //                out8 [8][S][n][32] e4m3 (contiguous)
 //   3. msaOut8K: e4m3 wgmma over out8 against W_out/colScaleV -> residual f32 add into t.msa.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -1405,13 +1406,13 @@ struct PwaParams {
   int S, n, heads;
   float scale;
 };
-void tu_launchVg8(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
+LF_H90_LAUNCH(void tu_launchVg8(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
                   const float* msaC, const half* lnC, const float* gamma, const float* beta,
                   const float* maskC, const half* WvSw, const half* WgSw,
-                  uint8_t* v8, uint8_t* sig8, int sc, int n, int n_pad, cudaStream_t stream);
-void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaParams& pp,
+                  uint8_t* v8, uint8_t* sig8, int sc, int n, int n_pad, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchPwaOut8(int Cm, bool useResV, int chunks, int gridOut, const PwaParams& pp,
                       const uint8_t* out8, const uint8_t* WoutSw, float* msaC, const float* dInvScale,
-                      int sc, int n, cudaStream_t stream);
+                      int sc, int n, cudaStream_t stream));
 #endif
 
 }  // namespace mpwa90
@@ -2815,13 +2816,13 @@ struct PwaParams16 {
   half* out16;
   int S, n, heads;
 };
-void tu_launchVg16(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
+LF_H90_LAUNCH(void tu_launchVg16(int Cm, bool defer, bool fromLn, bool chaiMask, int gridVg,
                    const float* msaC, const half* lnC, const float* gamma, const float* beta,
                    const float* maskC, const half* WvSw, const half* WgSw,
-                   half* v16, half* sig16, int sc, int n, int n_pad, cudaStream_t stream);
-void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
+                   half* v16, half* sig16, int sc, int n, int n_pad, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchPwaOut16(int Cm, bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
                        const half* out16, const half* WoutSw, float* msaC,
-                       int sc, int n, cudaStream_t stream);
+                       int sc, int n, cudaStream_t stream));
 #endif
 
 #if !defined(LF_MSAPWA90_TU)

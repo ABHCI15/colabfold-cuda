@@ -427,13 +427,13 @@ msaOutTrans16K(const half* __restrict__ out16, const half* __restrict__ WoutSw,
 ;
 #endif
 #else
-void tu_launchPwaOutTrans8(bool useResV, int chunks, int gridOut, const PwaParams& pp,
+LF_H90_LAUNCH(void tu_launchPwaOutTrans8(bool useResV, int chunks, int gridOut, const PwaParams& pp,
                            const uint8_t* out8, const uint8_t* WoutSw, float* msaC,
                            const float* dInvScale, const OutTransParams& tp,
-                           int sc, int n, cudaStream_t stream);
-void tu_launchPwaOutTrans16(bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
+                           int sc, int n, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchPwaOutTrans16(bool useResV, bool use4Wg, int chunks, int gridOut, const PwaParams16& pp,
                             const half* out16, const half* WoutSw, float* msaC,
-                            const OutTransParams& tp, int sc, int n, cudaStream_t stream);
+                            const OutTransParams& tp, int sc, int n, cudaStream_t stream));
 #endif
 
 }  // namespace mpwa90

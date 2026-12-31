@@ -1,3 +1,4 @@
+#include "h90_api.h"
 // goutw90.cuh - the grid-attention output projection, width-generic.
 //
 // gout90.cuh fixes C at 128 (a namespace constant), so Protenix-2 (pair 256), Mol-1 (320/448) and
@@ -202,7 +203,7 @@ struct Params {
 
 // Defined in goutw90_tu.cu, as gout90's tu_launchGout is: the kernel lives in its own translation
 // unit so the main one does not pay to compile it. Returns false for a width with no instantiation.
-bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stream);
+LF_H90_TRY(bool tu_launchGoutwE8(const Params& p, int C, int Wd, int sms, cudaStream_t stream));
 
 }  // namespace goutw90
 

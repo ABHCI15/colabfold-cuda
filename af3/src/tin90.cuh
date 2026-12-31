@@ -9,6 +9,7 @@
 // thereby permuted within each sixteen, a and b alike: the axis the contraction sums over), the gate staged f16, all three stored
 // by TMA out of the stage the tile came in.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include "tu_common.cuh"
 #include "trim16.h"
@@ -1420,8 +1421,8 @@ inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n6
 }
 #else
 #if LF_AF2_TIN3WG
-bool tu_launchAf2ThreeP(bool p16, const Params& p, int sms, cudaStream_t stream, bool usePdl);
-bool tu_launchAf2ThreeE(bool p16, const EdgeParams& p, int sms, cudaStream_t stream, bool usePdl);
+LF_H90_TRY(bool tu_launchAf2ThreeP(bool p16, const Params& p, int sms, cudaStream_t stream, bool usePdl));
+LF_H90_TRY(bool tu_launchAf2ThreeE(bool p16, const EdgeParams& p, int sms, cudaStream_t stream, bool usePdl));
 template <bool P16, class P>
 inline bool launchAf2Three(const P& p, int sms) {
   const bool usePdl = ((trunkPdlMask() & 1) != 0) && pdlUse();
@@ -1429,9 +1430,9 @@ inline bool launchAf2Three(const P& p, int sms) {
   else return tu_launchAf2ThreeP(P16, p, sms, STREAM, usePdl);
 }
 #endif
-bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
-bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl);
-void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl);
+LF_H90_TRY(bool tu_launchThreeP(bool p16, const Params& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl));
+LF_H90_TRY(bool tu_launchThreeE(bool p16, const EdgeParams& p, int sms, bool swz, bool fold, bool n64pp, bool hacc64, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchTin2Wg(int mode, const Params* p, const EdgeParams* ep, int sms, cudaStream_t stream, bool usePdl));
 template <bool P16, class P>
 inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false, bool hacc64 = false) {
   const bool usePdl = ((trunkPdlMask() & 1) != 0) && pdlUse();

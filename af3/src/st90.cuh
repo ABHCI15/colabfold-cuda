@@ -2,6 +2,7 @@
 // 1 WG/CTA (128 threads), 64 query rows, 3 stages by TMA: the bias {64,64,1} SW128, K and V {24,64} into SW64 [64][32],
 // K[:,24..31]=0, V[:,24..31]=1.0h so m64n32k16 computes O[24] and softmax denominator l in one WGMMA.
 #pragma once
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -19,8 +20,8 @@
 
 namespace st90 {
 
-void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
-            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl, half* pad = nullptr);
+LF_H90_LAUNCH(void tu_run(const half* qkvg, const float* qBias, const half* pl, size_t plHead, half* out,
+            int n, int heads, float scale, float gateBias, cudaStream_t stream, bool usePdl, half* pad = nullptr));
 // (LF_ST90_RAGGED=3: `pad`, heads x n x roundup8(n) halves from the caller's scratch, lets an odd n copy the logits into
 // TMA-aligned rows; nullptr, or any even n, takes the direct kernel)
 

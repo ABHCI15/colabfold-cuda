@@ -16,6 +16,7 @@
 // shared memory and stored by TMA. (Direct 4-byte stores of the [rows, I] result cost 5% of an IntelliFold-2 trunk; ping-pong with a
 // ring a consumer and 128-column tiles was slower than one ring and 256.)
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #ifndef LF_GLU90_FUSED8
 // Opt in until H100 scoring checks the change in W2 reduction order.
@@ -539,7 +540,8 @@ inline bool use(int C, int I, size_t rows) {
 }
 
 #if defined(LF_AF3_MAIN_TU)
-bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream);
+LF_H90_TRY(bool tu_launchRes(int form, int C, const ParamsR& p, int sms, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream));
 #endif
 // The held-weights widening of rows [rows][C] at x by the tile-ordered weights at w (both bf16, or both e4m3) into out, if it takes the call
 inline bool launchHeld(int form, const void* x, const void* w, void* out, size_t rows, int C, int I, ParamsR p, int sms) {
@@ -604,7 +606,6 @@ inline void upFromBf16(const __nv_bfloat16* x, const float2* st, size_t rows, in
   p.num_tiles = p.tiles_m * p.tiles_n;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
 #if defined(LF_AF3_MAIN_TU)
-  void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
   // (at every size it takes: from 100,000 rows only until 2026-12-23, and a 200-token wide pair streamed its weights)
   ParamsR r{};
   r.stats = st; r.colsum = f.colsum; r.bias = f.bias;
@@ -1323,8 +1324,7 @@ inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (the cal
   launchFp8Up<OUT8>(p, rows, sms);
 }
 #else
-void tu_launchBf16(int opt, const Params& p, int sms, cudaStream_t stream);
-void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchFp8Up(bool out8, int C, Params8& p, size_t rows, int sms, cudaStream_t stream));
 template <bool OUT8>
 inline void launchFp8Up(Params8& p, int C, size_t rows, int sms) {   // (C: the unit sets halfLast - KITE)
   tu_launchFp8Up(OUT8, C, p, rows, sms, STREAM);
@@ -1450,10 +1450,10 @@ inline void up8Bf16(const __nv_bfloat16* x, size_t rows, int C, int I, const std
 }
 
 #if (LF_GOUTW_GLU90 || LF_GOUTW_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
-bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bfloat16* dst,
+LF_H90_TRY(bool tu_launchGout8(const uint8_t* gx, const uint8_t* gw, float alpha, __nv_bfloat16* dst,
                     size_t rows, int C, int I, const float* gamma, const float* beta,
                     const uint8_t* w1, const uint8_t* w2, float inv1, float hsc, float inv2,
-                    cudaStream_t stream);
+                    cudaStream_t stream));
 
 // Optional argument of the column pass. Only the owner can skip transition().
 struct ColumnTransition {
@@ -1498,9 +1498,9 @@ inline bool tryGout8(const std::string& pre, const uint8_t* gx, const uint8_t* g
 #endif
 
 #if LF_GLU90_FUSED8 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
-bool tu_launchFused8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I,
+LF_H90_TRY(bool tu_launchFused8(const __nv_bfloat16* x, __nv_bfloat16* dst, size_t rows, int C, int I,
                      const float* gamma, const float* beta, const uint8_t* w1, const uint8_t* w2,
-                     float inv1, float hsc, float inv2, cudaStream_t stream);
+                     float inv1, float hsc, float inv2, cudaStream_t stream));
 
 // A capture cannot fetch absMaxH to the host. On a missing or partial pack,
 // run the BF16 widening and beta=1 GEMM without populating a cache from graph
@@ -1619,13 +1619,13 @@ inline void upDown8Float(const float* x, float* dst, size_t rows, int C, int I, 
 }
 
 #if LF_MSA_OUT_GLU90 && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT
-void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* dst,
+LF_H90_LAUNCH(void tu_launchMsaNorm(const half* oh, const half* gate, const half* wo, float* dst,
                       int n, int S, int base, int rows, const float* gamma, const float* beta,
-                      uint8_t* x8, cudaStream_t stream);
+                      uint8_t* x8, cudaStream_t stream));
 #if LF_MSA_OUT_GLU90 >= 2
-bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
+LF_H90_TRY(bool tu_launchMsaFused8(const half* oh, const half* gate, const half* wo, float* dst,
                         int n, int S, int I, const float* gamma, const float* beta, const uint8_t* w1,
-                        const uint8_t* w2, float inv1, float inv2, cudaStream_t stream);
+                        const uint8_t* w2, float inv1, float inv2, cudaStream_t stream));
 #endif
 
 inline bool msaRoute192(int n, int S, int sc, const char* route, bool taken = false) {
@@ -2279,8 +2279,8 @@ inline void launchDown16H(const half* gated16, const half* w2, __nv_bfloat16* ds
   glu90DownF16HaccCoopK<C><<<(unsigned)std::min(pd.num_tiles, sms), NTHR, SMEM_D, STREAM>>>(pd);
 }
 #else
-void tu_launchF16HaccUp(bool outBf16, Params16H& p, int sms, cudaStream_t stream);
-void tu_launchDown16H(int C, const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchF16HaccUp(bool outBf16, Params16H& p, int sms, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_launchDown16H(int C, const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms, cudaStream_t stream));
 template <int C>
 inline void launchDown16H(const half* gated16, const half* w2, __nv_bfloat16* dst, size_t rows, int I, float invHsc, int sms) {
   tu_launchDown16H(C, gated16, w2, dst, rows, I, invHsc, sms, STREAM);
