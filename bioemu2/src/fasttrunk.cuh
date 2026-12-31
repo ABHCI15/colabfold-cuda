@@ -151,6 +151,35 @@ inline const float* pairOnes(size_t P) {
 inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Triangle(p, l, !outgoing);
+  // From BIOEMU2_FUSED_MIN (80) tokens a card without m16n8k16 (m8Runnable()) takes the unfused triangleFast,
+  // whose scratch is 13 plane-sized units of plane*C*2 bytes: pg 5C, a/b/cn/xn C each (f16) and prod/out 2C each
+  // (f32, two units each). The MSA pair-weighted averaging holds its own buffers across the layers, so check the
+  // whole footprint with roomFor() here -- before the short-pair guard below, which budgets only 5 units and
+  // releases the MSA scratch, after which the next call would see room that the following MSA layer's buffers
+  // take back. If the unfused form does not fit, keep the MSA buffers and take the low-memory blocked form: at
+  // T=1384 about 1.56 GB against 4.9 GB for fused (at T around 540 and below its fixed chunk and weight slab make
+  // it larger than fused, e.g. T=255 about 0.59 GB vs 0.17 GB, with ample headroom on V100). A failed allocation
+  // is left to the allocator's out-of-memory report -- fail-closed.
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && m8Runnable()) {
+    const int Lp = (T + 7) / 8 * 8; const size_t plane = (size_t)Lp * Lp;
+    const bool unfused = roomFor(13 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" });
+    if (unfused) {
+      if (proc().mem) fprintf(stderr, "  memory triangle T=%d: unfused triangleFast (roomFor yes)\n", T);
+      triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
+      return;
+    }
+    // (the blocked form reads the f32 interleaved projection and gate; ef2Triangle derives only the f16 weights)
+    const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
+    for (auto& [name, src] : names) {
+      if (WF.count("f/" + Tn + name)) continue;
+      float* d = wpool<float>((size_t)C * 2 * C);
+      interleaveFloatK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(PL(p + src, l), d, C, !outgoing);
+      deviceWeight("f/" + Tn + name, d, (size_t)C * 2 * C);
+    }
+    if (proc().mem) fprintf(stderr, "  memory triangle T=%d: blocked fallback (roomFor no)\n", T);
+    triangleBlockedEf2(z, nullptr, T, C, Tn, outgoing);
+    return;
+  }
   if (shortPair((size_t)T * T, C)) {
     int Lp = (T + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
@@ -173,13 +202,18 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       return;
     }
   }
-  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
+  // The fused 256-channel kernels lower mma16816 to software emulation on code loaded below sm_75
+  // (m8Runnable(): a V100's sm_70 image); take the unfused f16 cuBLASLt forms there. A T4's sm_75 target image,
+  // an A100's sm_80+ image and newer keep the fused kernels (a sm_70-only image run on a T4 still has
+  // m8Runnable() true and takes these unfused forms).
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && !m8Runnable()) triangle256(z, nullptr, T, C, Tn, outgoing);
   else triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
 }
 inline void pairTransitionFast(float* z, const std::string& p, int l) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Transition(p, l);
-  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
+  // (as in trimulFast: sm_70 takes the unfused f16 transition; T4's sm_75 / A100's sm_80+ target images keep fused)
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && !m8Runnable()) transition256(z, (size_t)T * T, C, Tn);
   else transitionFast(z, (size_t)T * T, C, Tn);
 }
 
