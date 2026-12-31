@@ -976,7 +976,9 @@ pwa90StreamK(const __grid_constant__ PwaParams p, int chunks)
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
 // Kernel 2b-ws (FP8): 3-WG warp-specialized persistent pwa90Stream8WsK (BM=256, BN=128, BK=128, NST=4, h-outer L2 order, bit-exact)
 __global__ void __launch_bounds__(384, 1)
-pwa90Stream8WsK(const __grid_constant__ PwaParams p, int chunks, int totalTiles) {
+pwa90Stream8WsK(const __grid_constant__ PwaParams p, int chunks, int totalTiles)
+#if LF_OWN(2)
+{
 #if LF_MPWA90
   constexpr int BM_HALF = 128, BM = 256, BN = 128, BK = 128, D = 32, SG = BN / D, NST = 4;
   constexpr int ABYTES = BM_HALF * BK, BBYTES = BN * BK, STAGE = 2 * ABYTES + BBYTES;
@@ -1130,6 +1132,9 @@ pwa90Stream8WsK(const __grid_constant__ PwaParams p, int chunks, int totalTiles)
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // Kernel 2a-ws (FP8): 3-WG warp-specialized pwa90ResVWs_K (4-stage sA ring + resident sB for n <= 1024, wgmma_wait1, bit-exact)
@@ -2472,7 +2477,9 @@ pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTil
 #if LF_MPWA_WS && LF_MPWA_STREAM_WS
 // Kernel 2b-ws-long (FP16): 3-WG persistent pwa90Stream16WsLongK for n > 1280 (BM=256, BN=128, NST=4, h-outer L2 order, bit-exact)
 __global__ void __launch_bounds__(384, 1)
-pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int totalTiles) {
+pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int totalTiles)
+#if LF_OWN(3)
+{
 #if LF_MPWA90
   constexpr int BM_HALF = 128, BM = 256, BN = 128, BK = 64, D = 32, SG = BN / D, NST = 4;
   constexpr int ABYTES = BM_HALF * BK * 2, BBYTES = BN * BK * 2, STAGE = 2 * ABYTES + BBYTES;
@@ -2629,6 +2636,9 @@ pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int tota
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // Kernel 3 (FP16): msaOut16K<CM>
