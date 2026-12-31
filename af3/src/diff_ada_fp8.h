@@ -1,13 +1,17 @@
 // diff_ada_fp8.h - Ada Lovelace (sm_89) exact FP32-accum E4M3 diffusion token-transformer GEMM & fused SwiGLU engine.
 //
-// Compile-time flag (default 1, for the models FoldBench has passed: DIFF_E8_ADA_MODEL; =0 emits an empty TU):
-//   - LF_DIFF_ADA_FP8=0 : off
-//   - LF_DIFF_ADA_FP8=1 : default --fp8 mode (!allowApprox): Hybrid FP16 Q/K + exact FP32-accum E4M3 V/G, Out,
-//                         and fused Up+SwiGLU (2-branch & Boltz-2 3-branch) -> block-32 E4M3 -> Down
-//                         (--approx is untouched and continues using cuBLASLt fastAccum diffE8Lt)
+// Compile-time flags:
+//   - LF_DIFF_ADA_FP8=0    : off (emits an empty TU)
+//   - LF_DIFF_ADA_FP8=1    : default --fp8 mode (!allowApprox): Hybrid FP16 Q/K + exact FP32-accum E4M3 V/G, Out,
+//                            and fused Up+SwiGLU (2-branch & Boltz-2 3-branch) -> block-32 E4M3 -> Down
+//                            (--approx is untouched and continues using cuBLASLt fastAccum diffE8Lt)
+//   - LF_DIFF_ADA_F16ACC=0 : default OFF; when =1 (on CUDA >= 12.8 and Consumer GeForce Ada sm_89 fmla32=1 only),
+//                            routes row-scaled GEMMs (V+G, Out,
+//                            Up+SwiGLU; never block-32 Down) through K_acc=64 FP8->FP16 two-level accumulation
+//                            with exact power-of-2-of-448 caps (A <= 56.0, W <= 14.0; 64*56*14 = 50,176 <= 65,504).
 //
 // Precision & safety contract (matches FoldBench-passed Ampere #597 & Blackwell mx8df2):
-//   - Q & K stay exact FP16 (CUBLAS_COMPUTE_32F); V/G, Out, Up+SwiGLU, Down use exact FP32-accum
+//   - Q & K stay exact FP16 (CUBLAS_COMPUTE_32F); by default V/G, Out, Up+SwiGLU and Down use FP32-accum
 //     mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (native on both CUDA 12.4 and CUDA 12.8).
 //   - Exact FP32 per-row dynamic E4M3 activation scaling (V/G, Out, Up), exact FP32 block-32 dynamic E4M3
 //     activation scaling between fused Up+SwiGLU and Down (eliminating wide[M,2I/3I], swigluK, gated[M,I] FP16,
@@ -19,6 +23,36 @@
 #ifndef LF_DIFF_ADA_FP8
 #define LF_DIFF_ADA_FP8 1
 #endif
+
+#ifndef LF_DIFF_ADA_F16ACC
+#define LF_DIFF_ADA_F16ACC 0
+#endif
+
+#include <cstring>
+
+namespace diff_ada_fp8 {
+
+// Consumer Ada (sm_89, fmla32=1) isolated row-scaled K_acc=64 FP8->FP16 accumulation contract.
+// 56.0f = 448/8 and 14.0f = 448/32 are exact IEEE/OCP E4M3FN values with zero mantissa re-phasing vs 448.0f.
+// Worst-case 64-term aligned-sign sum: 64 * 56.0 * 14.0 = 50,176.0 <= 65,504.0 (IEEE FP16 max finite).
+inline constexpr int   kF16AccKAcc      = 64;
+inline constexpr float kF16AccActMax    = 56.0f;
+inline constexpr float kF16AccWeightMax = 14.0f;
+inline constexpr float kFp16MaxFinite   = 65504.0f;
+inline constexpr int   kF16AccMinCuda   = 1208;
+static_assert(kF16AccKAcc == 2 * 32);
+static_assert(kF16AccKAcc * kF16AccActMax * kF16AccWeightMax <= kFp16MaxFinite);
+
+inline bool isGeForceAdaName(const char* name) {
+  return name && name[0] != '\0' && std::strstr(name, "GeForce") != nullptr;
+}
+
+inline bool f16AccEligible(int compileFlag, int cudaVer, int cc, const char* devName) {
+  return compileFlag != 0 && cudaVer >= kF16AccMinCuda && cc == 89 &&
+         isGeForceAdaName(devName);
+}
+
+}  // namespace diff_ada_fp8
 
 #if LF_DIFF_ADA_FP8
 #include <cstddef>
@@ -61,6 +95,32 @@ bool launchUpSwiglu2(const uint8_t* x8, const float* xSc, const uint8_t* w8, con
 bool launchUpSwiglu3(const uint8_t* x8, const float* xSc, const uint8_t* w8, const float* wSc,
                      uint8_t* g8, float* gSc, int rows, int C, int I,
                      int sms, unsigned* ovf, cudaStream_t stream);
+
+#if LF_DIFF_ADA_F16ACC
+// Consumer Ada (sm_89, GeForce, CUDA >= 12.8) opt-in K_acc=64 FP8->FP16 probe (never call during graph capture).
+bool readyF16Acc();
+
+// Row-scaled weight packers capped at 14.0f (NEVER used for block-32 Down weights).
+void packLinearF16Acc(const half* W, uint8_t* w8, float* wSc, int K, int N, unsigned* ovf, cudaStream_t stream);
+void packLinearSliceF16Acc(const half* W, uint8_t* w8, float* wSc, int K, int ldW, int colOff, int N,
+                           unsigned* ovf, cudaStream_t stream);
+void packUp2F16Acc(const half* W1, uint8_t* w8, float* wSc, int C, int I, unsigned* ovf, cudaStream_t stream);
+void packUp3F16Acc(const half* W1, uint8_t* w8, float* wSc, int C, int I, unsigned* ovf, cudaStream_t stream);
+
+// Row-scaled activation quantizer capped at 56.0f.
+void quantRowF16Acc(const half* x, uint8_t* x8, float* xSc, int rows, int K, unsigned* ovf, cudaStream_t stream);
+
+// Row-scaled (block32A == false ONLY) K_acc=64 FP8->FP16->FP32 GEMM and fused SwiGLU Up.
+bool launchGemmRowF16Acc(const uint8_t* a8, const float* aSc, const uint8_t* w8, const float* wSc,
+                         half* out, int rows, int K, int N, int ldy, float alpha,
+                         int sms, unsigned* ovf, cudaStream_t stream);
+bool launchUpSwiglu2F16Acc(const uint8_t* x8, const float* xSc, const uint8_t* w8, const float* wSc,
+                           uint8_t* g8, float* gSc, int rows, int C, int I,
+                           int sms, unsigned* ovf, cudaStream_t stream);
+bool launchUpSwiglu3F16Acc(const uint8_t* x8, const float* xSc, const uint8_t* w8, const float* wSc,
+                           uint8_t* g8, float* gSc, int rows, int C, int I,
+                           int sms, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace diff_ada_fp8
 #endif

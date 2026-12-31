@@ -6,6 +6,11 @@
 #if LF_DIFF_ADA_FP8
 #include <cuda_fp8.h>
 #include <cmath>
+#if LF_DIFF_ADA_F16ACC && ((__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__) >= 1208)
+#define DA8_F16ACC_HOST 1
+#else
+#define DA8_F16ACC_HOST 0
+#endif
 
 namespace diff_ada_fp8 {
 
@@ -15,6 +20,18 @@ static __global__ void __launch_bounds__(32) probeF32K() {}
 #else
 #define DA8_DEV 0
 static __global__ void probeF32K() {}
+#endif
+
+#if DA8_F16ACC_HOST
+#if DA8_DEV
+#define DA8_F16ACC_DEV 1
+static __global__ void __launch_bounds__(32) probeF16AccK() {}
+#else
+#define DA8_F16ACC_DEV 0
+static __global__ void probeF16AccK() {}
+#endif
+#else
+#define DA8_F16ACC_DEV 0
 #endif
 
 __device__ __forceinline__ uint32_t su32(const void* p) {
@@ -74,15 +91,40 @@ __device__ __forceinline__ void mma8f(float (&c)[4], const uint32_t (&a)[4], uin
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#if DA8_F16ACC_DEV
+// Non-volatile mma8hZ overlaps ldsm4(bf1) with k32=0 MMAs and uses RZ zero accumulators;
+// volatile mma8hC pins the per-nj2 boundary so ptxas cannot hoard t16 across unrolled nj2 strips and spill.
+__device__ __forceinline__ void mma8hZ(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+      "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
+      : "=r"(c[0]), "=r"(c[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0u), "r"(0u));
+}
+__device__ __forceinline__ void mma8hC(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+      "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+      : "+r"(c[0]), "+r"(c[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void promoteH2(float (&dst)[4], const uint32_t (&src)[2]) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&src[0]));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&src[1]));
+  dst[0] += f0.x;
+  dst[1] += f0.y;
+  dst[2] += f1.x;
+  dst[3] += f1.y;
+}
+#endif
 #endif
 
 // ============================================================================
 // 1. WEIGHT PACKERS (pre-fmaxf bitwise !isfinite traps -> *ovf)
 // ============================================================================
 // mode: 0 = linear [K, N], 1 = slice [K, ldW] cols [colOff..colOff+N), 2 = up2 (arg=I), 3 = up3 (arg=I)
-template <int MODE>
-__global__ void __launch_bounds__(256)
-packWeightE4K(const half* W, uint8_t* w8, float* wSc, int K, int N, int ldW, int arg, unsigned* ovf) {
+template <int MODE, int CAP_NUM>
+__device__ __forceinline__ void packWeightE4Body(
+    const half* W, uint8_t* w8, float* wSc, int K, int N, int ldW, int arg, unsigned* ovf) {
   const int n = (int)blockIdx.x;
   if (n >= N) return;
   int col = n;
@@ -146,22 +188,38 @@ packWeightE4K(const half* W, uint8_t* w8, float* wSc, int K, int N, int ldW, int
     }
     return;
   }
+  constexpr float kCap = (float)CAP_NUM;
+  constexpr float kInvCap = 1.f / kCap;
   const float rmx = smMx[0];
   const bool ok = (rmx > 1e-30f);
-  const float qSc = ok ? (448.f / rmx) : 0.f;
-  if (tid == 0) wSc[n] = ok ? (rmx * (1.f / 448.f)) : 0.f;
+  const float qSc = ok ? (kCap / rmx) : 0.f;
+  if (tid == 0) wSc[n] = ok ? (rmx * kInvCap) : 0.f;
   for (int k = tid; k < K; k += 256) {
     const float fv = __half2float(W[(size_t)k * (size_t)ldW + (size_t)col]);
     dst[k] = ok ? (uint8_t)__nv_cvt_float_to_fp8(fv * qSc, __NV_SATFINITE, __NV_E4M3) : uint8_t(0);
   }
 }
 
+template <int MODE>
+__global__ void __launch_bounds__(256)
+packWeightE4K(const half* W, uint8_t* w8, float* wSc, int K, int N, int ldW, int arg, unsigned* ovf) {
+  packWeightE4Body<MODE, 448>(W, w8, wSc, K, N, ldW, arg, ovf);
+}
+
+#if DA8_F16ACC_HOST
+template <int MODE>
+__global__ void __launch_bounds__(256)
+packWeightE4F16AccK(const half* W, uint8_t* w8, float* wSc, int K, int N, int ldW, int arg, unsigned* ovf) {
+  packWeightE4Body<MODE, int(kF16AccWeightMax)>(W, w8, wSc, K, N, ldW, arg, ovf);
+}
+#endif
+
 // ============================================================================
 // 2. ACTIVATION QUANTIZER (1 warp/row, 0 SMEM, pre-fmaxf bitwise !isfinite trap)
 // ============================================================================
-template <int K>
-__global__ void __launch_bounds__(128)
-quantRowE4K(const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf) {
+template <int K, int CAP_NUM>
+__device__ __forceinline__ void quantRowE4Body(
+    const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf) {
   static_assert(K % 256 == 0, "K multiple of 256");
   constexpr int VECS = K / 256;
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
@@ -195,9 +253,11 @@ quantRowE4K(const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf)
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  constexpr float kCap = (float)CAP_NUM;
+  constexpr float kInvCap = 1.f / kCap;
   const bool ok = (mx > 1e-30f);
-  const float qSc = ok ? (448.f / mx) : 0.f;
-  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 448.f)) : 0.f;
+  const float qSc = ok ? (kCap / mx) : 0.f;
+  if (lane == 0) outSc[row] = ok ? (mx * kInvCap) : 0.f;
 #pragma unroll
   for (int i = 0; i < VECS; ++i) {
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v[i].x));
@@ -211,8 +271,15 @@ quantRowE4K(const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf)
   }
 }
 
+template <int K>
 __global__ void __launch_bounds__(128)
-quantRowE4GenK(const half* x, uint8_t* out8, float* outSc, int rows, int K, unsigned* ovf) {
+quantRowE4K(const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf) {
+  quantRowE4Body<K, 448>(x, out8, outSc, rows, ovf);
+}
+
+template <int CAP_NUM>
+__device__ __forceinline__ void quantRowE4GenBody(
+    const half* x, uint8_t* out8, float* outSc, int rows, int K, unsigned* ovf) {
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
   const int row = (int)blockIdx.x * 4 + warp;
   if (row >= rows) return;
@@ -242,9 +309,11 @@ quantRowE4GenK(const half* x, uint8_t* out8, float* outSc, int rows, int K, unsi
   float mx = fmaxf(__low2float(mx2), __high2float(mx2));
 #pragma unroll
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  constexpr float kCap = (float)CAP_NUM;
+  constexpr float kInvCap = 1.f / kCap;
   const bool ok = (mx > 1e-30f);
-  const float qSc = ok ? (448.f / mx) : 0.f;
-  if (lane == 0) outSc[row] = ok ? (mx * (1.f / 448.f)) : 0.f;
+  const float qSc = ok ? (kCap / mx) : 0.f;
+  if (lane == 0) outSc[row] = ok ? (mx * kInvCap) : 0.f;
   for (int i = lane; i < n8; i += 32) {
     const uint4 v = xr[i];
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
@@ -257,6 +326,24 @@ quantRowE4GenK(const half* x, uint8_t* out8, float* outSc, int rows, int K, unsi
     or8[i] = q;
   }
 }
+
+__global__ void __launch_bounds__(128)
+quantRowE4GenK(const half* x, uint8_t* out8, float* outSc, int rows, int K, unsigned* ovf) {
+  quantRowE4GenBody<448>(x, out8, outSc, rows, K, ovf);
+}
+
+#if DA8_F16ACC_HOST
+template <int K>
+__global__ void __launch_bounds__(128)
+quantRowE4F16AccK(const half* x, uint8_t* out8, float* outSc, int rows, unsigned* ovf) {
+  quantRowE4Body<K, int(kF16AccActMax)>(x, out8, outSc, rows, ovf);
+}
+
+__global__ void __launch_bounds__(128)
+quantRowE4GenF16AccK(const half* x, uint8_t* out8, float* outSc, int rows, int K, unsigned* ovf) {
+  quantRowE4GenBody<int(kF16AccActMax)>(x, out8, outSc, rows, K, ovf);
+}
+#endif
 
 // ============================================================================
 // 3. SHARED 2D SWIZZLE + BK=64 PIPELINED E4M3 MAINLOOP
@@ -277,11 +364,14 @@ __device__ __forceinline__ void ctaCoords2D(int rows, int N, int& nt, int& m0) {
 }
 
 // Unified BK=64 cp.async ring mainloop for per-row (BLOCK32_A=false) and block-32 (BLOCK32_A=true) activations.
-template <int BM, int BN, int WM, int WN, int ST, bool BLOCK32_A>
+// When F16ACC==true (strictly row-scaled BLOCK32_A==false, CUDA >= 12.8, sm_89), uses triProd8hK-style per-nj2
+// K_acc=64 FP8->FP16->FP32 two-level accumulation (mma8hZ -> mma8hC -> promoteH2).
+template <int BM, int BN, int WM, int WN, int ST, bool BLOCK32_A, bool F16ACC = false>
 __device__ __forceinline__ void mainloopE4(
     const uint8_t* A, const float* aSc, const uint8_t* B,
     int m0, int n0, int rows, int K, uint8_t* smem,
     float (&acc)[BM / (WM * 16)][BN / (WN * 8)][4]) {
+  static_assert(!(F16ACC && BLOCK32_A), "F16ACC is strictly row-scaled (BLOCK32_A == false)");
 #if DA8_DEV
   constexpr int BK = 64;
   constexpr int NTHR = WM * WN * 32;
@@ -411,8 +501,44 @@ __device__ __forceinline__ void mainloopE4(
     __syncthreads();
     if (k + ST - 1 < kc) { issue(wrOff, k + ST - 1); wrOff = nextOff(wrOff); }
     cp_commit();
-    step32(k * 2,     aOff0 + rdOff, bOff0 + rdOff);
-    step32(k * 2 + 1, aOff1 + rdOff, bOff1 + rdOff);
+    if constexpr (F16ACC && !BLOCK32_A) {
+#if DA8_F16ACC_DEV
+      const uint32_t aB0 = aOff0 + rdOff;
+      const uint32_t aB1 = aOff1 + rdOff;
+      const uint32_t bB0 = bOff0 + rdOff;
+      const uint32_t bB1 = bOff1 + rdOff;
+      uint32_t af0[MI][4], af1[MI][4];
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        ldsm4(af0[mi], aB0 + (uint32_t)(mi * 1024));
+        ldsm4(af1[mi], aB1 + (uint32_t)(mi * 1024));
+      }
+#pragma unroll
+      for (int nj2 = 0; nj2 < NJ2; ++nj2) {
+        uint32_t bf0[4], bf1[4];
+        ldsm4(bf0, bB0 + (uint32_t)(nj2 * 1024));
+        ldsm4(bf1, bB1 + (uint32_t)(nj2 * 1024));
+        uint32_t t16[MI][2][2];
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi) {
+          mma8hZ(t16[mi][0], af0[mi], bf0[0], bf0[1]);
+          mma8hZ(t16[mi][1], af0[mi], bf0[2], bf0[3]);
+        }
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi) {
+          mma8hC(t16[mi][0], af1[mi], bf1[0], bf1[1]);
+          mma8hC(t16[mi][1], af1[mi], bf1[2], bf1[3]);
+          promoteH2(acc[mi][2 * nj2],     t16[mi][0]);
+          promoteH2(acc[mi][2 * nj2 + 1], t16[mi][1]);
+        }
+      }
+#else
+      __trap();
+#endif
+    } else {
+      step32(k * 2,     aOff0 + rdOff, bOff0 + rdOff);
+      step32(k * 2 + 1, aOff1 + rdOff, bOff1 + rdOff);
+    }
     rdOff = nextOff(rdOff);
   }
   cp_wait<0>();
@@ -425,10 +551,10 @@ __device__ __forceinline__ void mainloopE4(
 // ============================================================================
 // 4. UNIFIED GEMM KERNEL (V+G slice, Out, and Block-32 Down)
 // ============================================================================
-template <int BM, int BN, int WM, int WN, int ST, int MINB, bool BLOCK32_A>
-__global__ void __launch_bounds__(WM * WN * 32, MINB)
-diffAdaGemmE4K(const uint8_t* A, const float* aSc, const uint8_t* B, const float* bSc,
-               half* out, int rows, int K, int N, int ldy, float alpha, unsigned* pvOvf) {
+template <int BM, int BN, int WM, int WN, int ST, bool BLOCK32_A, bool F16ACC>
+__device__ __forceinline__ void diffAdaGemmE4Body(
+    const uint8_t* A, const float* aSc, const uint8_t* B, const float* bSc,
+    half* out, int rows, int K, int N, int ldy, float alpha, unsigned* pvOvf) {
 #if DA8_DEV
   constexpr int MI = BM / (WM * 16);
   constexpr int NJ = BN / (WN * 8);
@@ -448,7 +574,7 @@ diffAdaGemmE4K(const uint8_t* A, const float* aSc, const uint8_t* B, const float
   int nt, m0;
   ctaCoords2D<BM, BN>(rows, N, nt, m0);
   const int n0 = nt * BN;
-  mainloopE4<BM, BN, WM, WN, ST, BLOCK32_A>(A, aSc, B, m0, n0, rows, K, smem, acc);
+  mainloopE4<BM, BN, WM, WN, ST, BLOCK32_A, F16ACC>(A, aSc, B, m0, n0, rows, K, smem, acc);
   __syncthreads();
 
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
@@ -507,13 +633,29 @@ diffAdaGemmE4K(const uint8_t* A, const float* aSc, const uint8_t* B, const float
 #endif
 }
 
+template <int BM, int BN, int WM, int WN, int ST, int MINB, bool BLOCK32_A>
+__global__ void __launch_bounds__(WM * WN * 32, MINB)
+diffAdaGemmE4K(const uint8_t* A, const float* aSc, const uint8_t* B, const float* bSc,
+               half* out, int rows, int K, int N, int ldy, float alpha, unsigned* pvOvf) {
+  diffAdaGemmE4Body<BM, BN, WM, WN, ST, BLOCK32_A, false>(A, aSc, B, bSc, out, rows, K, N, ldy, alpha, pvOvf);
+}
+
+#if DA8_F16ACC_HOST
+template <int BM, int BN, int WM, int WN, int ST, int MINB>
+__global__ void __launch_bounds__(WM * WN * 32, MINB)
+diffAdaGemmE4F16AccK(const uint8_t* A, const float* aSc, const uint8_t* B, const float* bSc,
+                     half* out, int rows, int K, int N, int ldy, float alpha, unsigned* pvOvf) {
+  diffAdaGemmE4Body<BM, BN, WM, WN, ST, false, true>(A, aSc, B, bSc, out, rows, K, N, ldy, alpha, pvOvf);
+}
+#endif
+
 // ============================================================================
 // 5. FUSED 2-BRANCH SWIGLU UP -> BLOCK-32 DYNAMIC E4M3 (g8 [M, I], gSc [I/32, M])
 // ============================================================================
-template <int BM, int WM, int ST, int MINB>
-__global__ void __launch_bounds__(WM * 64, MINB)
-diffAdaUpSwiglu2E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
-                    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+template <int BM, int WM, int ST, bool F16ACC>
+__device__ __forceinline__ void diffAdaUpSwiglu2E4Body(
+    const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
 #if DA8_DEV
   constexpr int BN = 128;
   constexpr int WN = 2;
@@ -533,7 +675,7 @@ diffAdaUpSwiglu2E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const
   int nt, m0;
   ctaCoords2D<BM, BN>(rows, 2 * I, nt, m0);
   const int n0 = nt * BN;
-  mainloopE4<BM, BN, WM, WN, ST, false>(X, xSc, W1, m0, n0, rows, C, smem, acc);
+  mainloopE4<BM, BN, WM, WN, ST, false, F16ACC>(X, xSc, W1, m0, n0, rows, C, smem, acc);
   __syncthreads();
 
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
@@ -629,13 +771,29 @@ diffAdaUpSwiglu2E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const
 #endif
 }
 
+template <int BM, int WM, int ST, int MINB>
+__global__ void __launch_bounds__(WM * 64, MINB)
+diffAdaUpSwiglu2E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+                    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+  diffAdaUpSwiglu2E4Body<BM, WM, ST, false>(X, xSc, W1, w1Sc, g8, gSc, rows, C, I, pvOvf);
+}
+
+#if DA8_F16ACC_HOST
+template <int BM, int WM, int ST, int MINB>
+__global__ void __launch_bounds__(WM * 64, MINB)
+diffAdaUpSwiglu2E4F16AccK(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+                          uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+  diffAdaUpSwiglu2E4Body<BM, WM, ST, true>(X, xSc, W1, w1Sc, g8, gSc, rows, C, I, pvOvf);
+}
+#endif
+
 // ============================================================================
 // 6. FUSED 3-BRANCH SWIGLU UP (Boltz-2) -> BLOCK-32 DYNAMIC E4M3 (g8 [M, I], gSc [I/32, M])
 // ============================================================================
-template <int BM, int WM, int ST, int MINB>
-__global__ void __launch_bounds__(WM * 32, MINB)
-diffAdaUpSwiglu3E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
-                    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+template <int BM, int WM, int ST, bool F16ACC>
+__device__ __forceinline__ void diffAdaUpSwiglu3E4Body(
+    const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
 #if DA8_DEV
   constexpr int BN = 96;
   constexpr int WN = 1;
@@ -655,7 +813,7 @@ diffAdaUpSwiglu3E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const
   int nt, m0;
   ctaCoords2D<BM, BN>(rows, 3 * I, nt, m0);
   const int n0 = nt * BN;
-  mainloopE4<BM, BN, WM, WN, ST, false>(X, xSc, W1, m0, n0, rows, C, smem, acc);
+  mainloopE4<BM, BN, WM, WN, ST, false, F16ACC>(X, xSc, W1, m0, n0, rows, C, smem, acc);
   __syncthreads();
 
   const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
@@ -752,6 +910,22 @@ diffAdaUpSwiglu3E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const
   __trap();
 #endif
 }
+
+template <int BM, int WM, int ST, int MINB>
+__global__ void __launch_bounds__(WM * 32, MINB)
+diffAdaUpSwiglu3E4K(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+                    uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+  diffAdaUpSwiglu3E4Body<BM, WM, ST, false>(X, xSc, W1, w1Sc, g8, gSc, rows, C, I, pvOvf);
+}
+
+#if DA8_F16ACC_HOST
+template <int BM, int WM, int ST, int MINB>
+__global__ void __launch_bounds__(WM * 32, MINB)
+diffAdaUpSwiglu3E4F16AccK(const uint8_t* X, const float* xSc, const uint8_t* W1, const float* w1Sc,
+                          uint8_t* g8, float* gSc, int rows, int C, int I, unsigned* pvOvf) {
+  diffAdaUpSwiglu3E4Body<BM, WM, ST, true>(X, xSc, W1, w1Sc, g8, gSc, rows, C, I, pvOvf);
+}
+#endif
 
 // ============================================================================
 // 7. HOST WRAPPERS & STRAGGLER-AWARE WAVE TILE SELECTOR
@@ -886,6 +1060,166 @@ bool launchUpSwiglu3(const uint8_t* x8, const float* xSc, const uint8_t* w8, con
   }
   return true;
 }
+
+#if LF_DIFF_ADA_F16ACC
+bool readyF16Acc() {
+#if DA8_F16ACC_HOST
+  // Called once per model preparation, outside capture. The packed cache keeps
+  // the result until its weights are released.
+  int dev = -1;
+  cudaDeviceProp p{};
+  if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (!f16AccEligible(LF_DIFF_ADA_F16ACC, __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__,
+                      10 * p.major + p.minor, p.name)) return false;
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, probeF16AccK) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  return a.maxThreadsPerBlock == 32 && a.binaryVersion == 89 && a.ptxVersion >= 89;
+#else
+  return false;
+#endif
+}
+
+void packLinearF16Acc(const half* W, uint8_t* w8, float* wSc, int K, int N, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  packWeightE4F16AccK<0><<<(unsigned)N, 256, 0, stream>>>(W, w8, wSc, K, N, N, 0, ovf);
+#else
+  packLinear(W, w8, wSc, K, N, ovf, stream);
+#endif
+}
+
+void packLinearSliceF16Acc(const half* W, uint8_t* w8, float* wSc, int K, int ldW, int colOff, int N,
+                           unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  packWeightE4F16AccK<1><<<(unsigned)N, 256, 0, stream>>>(W, w8, wSc, K, N, ldW, colOff, ovf);
+#else
+  packLinearSlice(W, w8, wSc, K, ldW, colOff, N, ovf, stream);
+#endif
+}
+
+void packUp2F16Acc(const half* W1, uint8_t* w8, float* wSc, int C, int I, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  packWeightE4F16AccK<2><<<(unsigned)(2 * I), 256, 0, stream>>>(W1, w8, wSc, C, 2 * I, 2 * I, I, ovf);
+#else
+  packUp2(W1, w8, wSc, C, I, ovf, stream);
+#endif
+}
+
+void packUp3F16Acc(const half* W1, uint8_t* w8, float* wSc, int C, int I, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  packWeightE4F16AccK<3><<<(unsigned)(3 * I), 256, 0, stream>>>(W1, w8, wSc, C, 3 * I, 3 * I, I, ovf);
+#else
+  packUp3(W1, w8, wSc, C, I, ovf, stream);
+#endif
+}
+
+void quantRowF16Acc(const half* x, uint8_t* x8, float* xSc, int rows, int K, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  if (rows <= 0) return;
+  const unsigned grid = (unsigned)((rows + 3) / 4);
+  if (K == 768)       quantRowE4F16AccK<768><<<grid, 128, 0, stream>>>(x, x8, xSc, rows, ovf);
+  else if (K == 1536) quantRowE4F16AccK<1536><<<grid, 128, 0, stream>>>(x, x8, xSc, rows, ovf);
+  else                quantRowE4GenF16AccK<<<grid, 128, 0, stream>>>(x, x8, xSc, rows, K, ovf);
+#else
+  quantRow(x, x8, xSc, rows, K, ovf, stream);
+#endif
+}
+
+#if DA8_F16ACC_HOST
+template <int BM, int BN, int WM, int WN, int ST, int MINB>
+static void runGemmTileF16Acc(const uint8_t* a8, const float* aSc, const uint8_t* w8, const float* wSc,
+                              half* out, int rows, int K, int N, int ldy, float alpha, unsigned* ovf,
+                              cudaStream_t stream) {
+  constexpr size_t sm = (size_t)ST * (size_t)(BM + BN) * 64u;
+  static_assert(sm <= 49152u, "a larger tile needs a shared-memory opt-in before capture");
+  const unsigned ctas = (unsigned)((N / BN) * ((rows + BM - 1) / BM));
+  diffAdaGemmE4F16AccK<BM, BN, WM, WN, ST, MINB><<<ctas, WM * WN * 32, sm, stream>>>(
+      a8, aSc, w8, wSc, out, rows, K, N, ldy, alpha, ovf);
+}
+#endif
+
+bool launchGemmRowF16Acc(const uint8_t* a8, const float* aSc, const uint8_t* w8, const float* wSc,
+                         half* out, int rows, int K, int N, int ldy, float alpha,
+                         int sms, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  if (rows <= 0 || K <= 0 || (K & 63) != 0 || N <= 0 || (N & 63) != 0) return false;
+  if (sms <= 0) sms = 128;
+
+  const bool can128 = ((N & 127) == 0);
+  const float c128    = can128 ? waveCost(rows, N, 128, 128, 2, 1.00f, sms) : 1e30f;
+  const float c128x64 = waveCost(rows, N, 128, 64, 2, 0.90f, sms);
+  const float c64x64  = waveCost(rows, N, 64,  64, 4, 0.84f, sms);
+  if (c128 <= c128x64 && c128 <= c64x64)
+    runGemmTileF16Acc<128, 128, 4, 2, 3, 2>(a8, aSc, w8, wSc, out, rows, K, N, ldy, alpha, ovf, stream);
+  else if (c128x64 <= c64x64)
+    runGemmTileF16Acc<128, 64, 2, 2, 3, 2>(a8, aSc, w8, wSc, out, rows, K, N, ldy, alpha, ovf, stream);
+  else
+    runGemmTileF16Acc<64, 64, 2, 2, 3, 4>(a8, aSc, w8, wSc, out, rows, K, N, ldy, alpha, ovf, stream);
+  return true;
+#else
+  (void)a8; (void)aSc; (void)w8; (void)wSc; (void)out; (void)rows; (void)K; (void)N; (void)ldy; (void)alpha;
+  (void)sms; (void)ovf; (void)stream;
+  return false;
+#endif
+}
+
+bool launchUpSwiglu2F16Acc(const uint8_t* x8, const float* xSc, const uint8_t* w8, const float* wSc,
+                           uint8_t* g8, float* gSc, int rows, int C, int I,
+                           int sms, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  if (rows <= 0 || C <= 0 || (C & 63) != 0 || I <= 0 || (I & 63) != 0) return false;
+  if (sms <= 0) sms = 128;
+  const int N = 2 * I;
+  const float c128 = waveCost(rows, N, 128, 128, 2, 1.00f, sms);
+  const float c64  = waveCost(rows, N, 64,  128, 2, 0.86f, sms);
+  if (c128 <= c64) {
+    constexpr size_t sm = (size_t)3 * 256u * 64u;
+    const unsigned ctas = (unsigned)((N / 128) * ((rows + 127) / 128));
+    diffAdaUpSwiglu2E4F16AccK<128, 4, 3, 2><<<ctas, 256, sm, stream>>>(x8, xSc, w8, wSc, g8, gSc, rows, C, I, ovf);
+  } else {
+    constexpr size_t sm = (size_t)3 * 192u * 64u;
+    const unsigned ctas = (unsigned)((N / 128) * ((rows + 63) / 64));
+    diffAdaUpSwiglu2E4F16AccK<64, 2, 3, 2><<<ctas, 128, sm, stream>>>(x8, xSc, w8, wSc, g8, gSc, rows, C, I, ovf);
+  }
+  return true;
+#else
+  (void)x8; (void)xSc; (void)w8; (void)wSc; (void)g8; (void)gSc; (void)rows; (void)C; (void)I;
+  (void)sms; (void)ovf; (void)stream;
+  return false;
+#endif
+}
+
+bool launchUpSwiglu3F16Acc(const uint8_t* x8, const float* xSc, const uint8_t* w8, const float* wSc,
+                           uint8_t* g8, float* gSc, int rows, int C, int I,
+                           int sms, unsigned* ovf, cudaStream_t stream) {
+#if DA8_F16ACC_HOST
+  if (rows <= 0 || C <= 0 || (C & 63) != 0 || I <= 0 || (I & 31) != 0) return false;
+  if (sms <= 0) sms = 128;
+  const int N = 3 * I;
+  const float c128 = waveCost(rows, N, 128, 96, 2, 1.00f, sms);
+  const float c64  = waveCost(rows, N, 64,  96, 3, 0.88f, sms);
+  if (c128 <= c64) {
+    constexpr size_t sm = (size_t)3 * (128u + 96u) * 64u;
+    const unsigned ctas = (unsigned)((N / 96) * ((rows + 127) / 128));
+    diffAdaUpSwiglu3E4F16AccK<128, 4, 3, 2><<<ctas, 128, sm, stream>>>(x8, xSc, w8, wSc, g8, gSc, rows, C, I, ovf);
+  } else {
+    constexpr size_t sm = (size_t)3 * (64u + 96u) * 64u;
+    const unsigned ctas = (unsigned)((N / 96) * ((rows + 63) / 64));
+    diffAdaUpSwiglu3E4F16AccK<64, 2, 3, 3><<<ctas, 64, sm, stream>>>(x8, xSc, w8, wSc, g8, gSc, rows, C, I, ovf);
+  }
+  return true;
+#else
+  (void)x8; (void)xSc; (void)w8; (void)wSc; (void)g8; (void)gSc; (void)rows; (void)C; (void)I;
+  (void)sms; (void)ovf; (void)stream;
+  return false;
+#endif
+}
+#endif
 
 }  // namespace diff_ada_fp8
 #endif
