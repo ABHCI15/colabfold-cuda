@@ -1,10 +1,8 @@
 // Host C++17 unit test for Ampere sm_80 BK=16 sparsegrid80 long-sequence extension (N=4097..8192).
 //
 // Build & run (no GPU/nvcc required):
-//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_SPARSE_GRID80_LONG=1 -DLF_SPARSE_GRID80_LONG_ENV=0 \
-//       af3/test_sparsegrid80_long.cpp -o /tmp/test_sparsegrid80_long && /tmp/test_sparsegrid80_long
-//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_SPARSE_GRID80_LONG=0 -DLF_SPARSE_GRID80_LONG_ENV=0 \
-//       af3/test_sparsegrid80_long.cpp -o /tmp/test_sparsegrid80_long_off && /tmp/test_sparsegrid80_long_off
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_SPARSE_GRID80_LONG=1 -DLF_SPARSE_GRID80_LONG_ENV=0 af3/test_sparsegrid80_long.cpp -o /tmp/test_sparsegrid80_long && /tmp/test_sparsegrid80_long
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror -DLF_SPARSE_GRID80_LONG=0 -DLF_SPARSE_GRID80_LONG_ENV=0 af3/test_sparsegrid80_long.cpp -o /tmp/test_sparsegrid80_long_off && /tmp/test_sparsegrid80_long_off
 
 #include "src/sparsegrid80_long_common.h"
 

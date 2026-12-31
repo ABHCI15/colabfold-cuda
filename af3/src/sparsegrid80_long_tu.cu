@@ -48,7 +48,7 @@ constexpr int   LONG_HYB_EXP   = LF_SPARSE_GRID80_WIDE_HYB_EXP;
 
 inline bool wideLongImage(const cudaFuncAttributes& a) {
   const int ver = a.binaryVersion > 0 ? a.binaryVersion : a.ptxVersion;
-  return ver == 80 && a.numRegs > 4;
+  return a.ptxVersion == 80 && ver == 80 && a.numRegs > 4;
 }
 
 #if SG80_LONG_DEV
@@ -2160,6 +2160,7 @@ inline bool launchWideLongImpl(const half* qkvg, const half* bias, int stride, O
 
 bool wideLongReady() {
 #if LF_SPARSE_GRID80_WIDE_SM80
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
     (void)cudaGetLastError();
@@ -2220,6 +2221,7 @@ bool wideLongReady() {
 
 bool wideAdaptLongReady() {
 #if LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_ADAPTIVE
+  if (cudaPeekAtLastError() != cudaSuccess) return false;
   int dev = -1;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
     (void)cudaGetLastError();
