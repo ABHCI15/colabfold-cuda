@@ -1002,6 +1002,15 @@ inline std::vector<double> samplerLevels(int steps, const DiffusionOptions& opt,
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;
     levels.assign(points + (tail == 1 || tail == 3 ? 1 : 0), 0.0);
+#if LF_ALGO_SPLIT_TAIL
+    const int last = points - 1;
+    if (opt.splitAt > 0 && opt.splitAbove >= 1 && opt.splitAbove < last) {
+      const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
+      for (int k = 0; k < points; ++k)
+        levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
+                                                 : mid + (double)(k - opt.splitAbove) / (last - opt.splitAbove) * (bottom - mid));
+    } else
+#endif
     for (int k = 0; k < points; ++k) {
       const double t = points == 1 ? 0.0 : (double)k / (points - 1);
       levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + t * (std::log(sigmaMin) - std::log(sigmaMax)))

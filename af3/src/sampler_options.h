@@ -77,6 +77,12 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   }
   return 0;
 }
+#ifndef LF_ALGO_SPLIT_TAIL
+#define LF_ALGO_SPLIT_TAIL 0
+#endif
+#if LF_ALGO_SPLIT_TAIL != 0 && LF_ALGO_SPLIT_TAIL != 1
+#error "LF_ALGO_SPLIT_TAIL must be 0 or 1"
+#endif
 // Check per-job sampler options against the loaded model's dialect; prints to stderr and returns false on error
 // so a resident server (--serve) fails the job instead of terminating the process.
 inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
@@ -89,6 +95,19 @@ inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
   }
   const int tail = M.has("trunk.dialect.sampler.scheduleTail") ? (int)M.meta("trunk.dialect.sampler.scheduleTail") : 0;
   if (opt.splitAt > 0) {
+#if LF_ALGO_SPLIT_TAIL
+    if (tail < 0 || tail > 3) {
+      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split supports "
+                      "scheduleTail 0..3\n", tail);
+      return false;
+    }
+    const int lastIdx = tail == 1 ? steps - 1 : steps;
+    if (opt.splitAbove < 1 || opt.splitAbove >= lastIdx) {
+      fprintf(stderr, "--schedule-split: %d steps above, of %d (tail %d, last %d)\n",
+              opt.splitAbove, steps, tail, lastIdx);
+      return false;
+    }
+#else
     if (opt.splitAbove >= steps) {
       fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps);
       return false;
@@ -98,6 +117,7 @@ inline bool validateDiffusionOptions(const DiffusionOptions& opt, int steps) {
                       "endpoints\n", tail);
       return false;
     }
+#endif
   }
   return true;
 }
