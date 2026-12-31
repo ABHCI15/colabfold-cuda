@@ -1787,6 +1787,38 @@ Cold builds without the object cache on 16 CPUs, batch 58 against batch 59, each
 | RFD4-Proteina | `sm_80` | 109 s | 75 s | −31% | 432 to 419 s |
 | RFD4-Proteina | `sm_90a` | 167 s | 155 s | −7% | 1,163 to 1,063 s |
 
+### Batch 60
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| 5711f2ae8 and 40252f548, on | NEON | AF3 and OFold builds | Compile the diffusion kernels in AF3 part 7 and the OFold kernels in two parts of their own. Both drivers keep the host code. |
+| 94390e7d3, on | CODEX, NEON | Hopper builds | Start the long Hopper files as soon as the kernel parts enter the build queue. |
+| #1897 `LF_BILINEAR_QK_D16` 0, off | sacdallago, CODEX | Hopper, dense 16-bit attention | Form queries and keys through a rank-16 product. The three-issuer probe checks both widths. |
+| #1899 `LF_OFOLD_MASK_LN_FUSE` 0, off | rdk, CODEX | OFold | Apply the row mask inside 64-channel layer normalization and vectorize the standalone mask. |
+| #1901 `LF_TRIIN16_REG80` 0, off | CubeJerry, CODEX | AF3 on Ampere, `--no-fp8` | Fuse normalization, projection and gating of wide triangle inputs. Keep intermediate values in registers. |
+| #1905 and part of #1904, on | Azuromalachite, CODEX | Gradients | Keep alignment and loss calculations finite at large coordinate scales in Protenix and RoseTTAFold-3. |
+| #1909 `LF_OFOLD_SWIGLU_L2_PAGE` 0, off | rdk, CODEX | OFold | Split eligible dense SwiGLU pages at 8,192 rows and rebalance short tails to keep the same precision. |
+| #1910 `LF_OFOLD_COMBINE_CS_ILP` 0, off | rdk, CODEX | OFold | Prefetch and stream the seven expert gathers when combining their outputs. |
+| #1911 `LF_OFOLD_TRIOUT_STREAM_CS` 0, off | rdk, CODEX | OFold | Stream the gate and second-stage pair values read once by the triangle output kernel. |
+| #1915 `LF_FL_SP_CONF` 0, off | ANaka, CODEX | Sparse confidence attention on Hopper and Ampere | Build fresh masks for the confidence blocks with `--approx=2 --spatt`. |
+| #1916 `LF_FL64_SEER_H8` 0, off | ANaka, CODEX | IntelliFold-2 on Hopper | Select sparse tiles for eight heads of width 64. Requires `LF_FL_SP_SEER=1` and `LF_FL64_SEER=1`. |
+| 0eb53e76b `LF_FL8_QPACKED_ODD` 0, off | DANIAL, CODEX | Hopper, dense 8-bit attention | Extend packed queries to selected unaligned lengths up to 1,408 with `--approx=2`. Leave sparse jobs unchanged. |
+| #1917, on in C++ builds | Azuromalachite, CODEX | AF2 softmax loss on the CPU | Use four lanes on CPUs with AVX2 and FMA when AVX-512 is unavailable. Recheck ambiguous results with the scalar function. CUDA translation units keep the scalar path. |
+| #1949, on | yoakiyama | Gradient memory planning | For `--sample-batch=auto`, estimate the retained samples from their own memory use and cap the next batch by the work left. |
+| colabfold-cpp #680–692, on | Azuromalachite, ours, CODEX | C++ featurisers | Update the shared featurisers, preserving the split across nine build parts. The batch 60 comparison matched batch 59 on all 1,500 jobs. |
+
+
+Cold AF3 builds on 16 CPUs with the object cache off. Each target ran twice per revision, once in each order. The table gives wall time in seconds. These runs have their own batch 59 baseline.
+
+| Target | Batch 59, built first / second | Batch 60, built first / second | Batch 59 mean | Batch 60 mean | Change |
+|---|---:|---:|---:|---:|---:|
+| `sm_80` | 149 / 125 | 119 / 134 | 137 | 126.5 | −10.5 s |
+| `sm_89` | 126 / 132 | 125 / 128 | 129 | 126.5 | −2.5 s |
+| `sm_90a` | 296 / 240 | 249 / 291 | 268 | 270 | +2 s |
+| `sm_120` | 135 / 140 | 136 / 132 | 137.5 | 134 | −3.5 s |
+
+Both orders were faster on `sm_80` and `sm_120`. The direction changed with build order on `sm_89` and `sm_90a`. The Hopper mean was within 1% of batch 59.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
