@@ -24,6 +24,7 @@
 #define LF_MXFP8_GOUT_MIN_C 256
 #endif
 #if LF_MXFP8_GOUT_SM12
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -45,30 +46,30 @@ inline constexpr size_t smemBytes(int K) {
 
 // Runtime readiness check (sm_120a / sm_121a SASS probe + dynamic cuTensorMapEncodeTiled + SMEM attr setup).
 // Call under relaxed capture mode; returns false cleanly on non-sm_120a/121a GPUs.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Encodes 2D TMA descriptor for packed W8[N, K] (CU_TENSOR_MAP_SWIZZLE_64B, 64x64 box). Zero -lcuda linkage.
-bool encodeWeightMap(CUtensorMap* out, uint8_t* w8, int K, int N);
+LF_SM120_FALSE(bool encodeWeightMap(CUtensorMap* out, uint8_t* w8, int K, int N));
 
 // One-time direct-FP32 weight packer: row-major float W[K, N] -> W8[N, K] (kperm32 + nperm32) + sfW[N/64 * K/64 * 8] uint4.
 // Checks !isfinite strictly before fmaxf; poisons non-finite entries with 0x7Fu / 0xFFu for sticky cached NaN propagation.
-void packWeightsF32(const float* W, uint8_t* w8, uint16_t* sfW16, int K, int N, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packWeightsF32(const float* W, uint8_t* w8, uint16_t* sfW16, int K, int N, unsigned* ovf, cudaStream_t stream));
 
 // Launches single-pass zero-scratch TMA MXFP8 contiguous gridOut: pair[r, :] += g16[r, :] * Wout (r in [0, prs)).
 #if LF_GOUT_IF2_SM12
-bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
+LF_SM120_FALSE(bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
                   const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream,
-                  const uint8_t* sfG8 = nullptr);
-bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
+                  const uint8_t* sfG8 = nullptr));
+LF_SM120_FALSE(bool launchContigRowColIn(const CUtensorMap* tmW, const uint4* sfW,
                           const void* g16, void* pairDst, int n, int nPad, int rChunk, int allocPad,
                           unsigned* ovf, const float* lnScale, const float* lnOffset,
                           const void* wbT, void* preBias, int biasStride, bool biasSwap, float biasScale,
                           uint8_t* preX8, uint16_t* preSfX8, cudaStream_t stream,
                           uint32_t* preSfX4 = nullptr, float* preInvAX = nullptr,
-                          const uint8_t* sfG8 = nullptr, cudaError_t* launchErr = nullptr);
+                          const uint8_t* sfG8 = nullptr, cudaError_t* launchErr = nullptr));
 #else
-bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
-                  const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream);
+LF_SM120_FALSE(bool launchContig(int K, const CUtensorMap* tmW, const uint4* sfW,
+                  const void* g16, void* pairDst, size_t prs, int C, unsigned* ovf, cudaStream_t stream));
 #endif
 
 }  // namespace mx8go12

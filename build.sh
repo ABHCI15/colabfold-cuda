@@ -144,6 +144,10 @@ omit_h90_attn=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_90* && "$archflags" != *compute_90* ]]; then
   omit_h90_attn=1
 fi
+omit_sm120=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_12* && "$archflags" != *compute_12* ]]; then
+  omit_sm120=1
+fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
 if [ -n "$uncompressed" ]; then
@@ -843,6 +847,7 @@ for port in "${ports[@]}"; do
   case "$port" in
     af3|af2)
       [ -z "$omit_h90_attn" ] || target_defs+=(-DLF_BUILD_NO_H90_ATTN=1)
+      [ -z "$omit_sm120" ] || target_defs+=(-DLF_BUILD_NO_SM120=1)
       ;;
   esac
   af2_only=""; af2_only_flag=()
@@ -961,6 +966,11 @@ for port in "${ports[@]}"; do
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
+        af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
+        af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
+        af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
+        af3:mx8wide12_tu.cu)
+          [ -z "$omit_sm120" ] || continue ;;
       esac
       case "$port:$(basename "$x")" in
         af3:kshard[789]_tu.cu) heavy+=("$x") ;;

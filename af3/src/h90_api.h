@@ -14,3 +14,22 @@
 #define LF_H90_LAUNCH(decl) decl
 #define LF_H90_TRY(decl) decl
 #endif
+
+// Non-sm_120/sm_121 builds omit the sm_120-only MXFP8/MPFA translation units.
+// Questions and fallible try-launchers return false/0/fallback; void actions stop loudly.
+#if defined(LF_BUILD_NO_SM120)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM120_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM120_FALSE(...) inline __VA_ARGS__ { return false; }
+#define LF_SM120_ZERO(...) inline __VA_ARGS__ { return 0; }
+#define LF_SM120_RET(val, ...) inline __VA_ARGS__ { return (val); }
+#else
+#define LF_SM120_ACTION(...) __VA_ARGS__
+#define LF_SM120_FALSE(...) __VA_ARGS__
+#define LF_SM120_ZERO(...) __VA_ARGS__
+#define LF_SM120_RET(val, ...) __VA_ARGS__
+#endif

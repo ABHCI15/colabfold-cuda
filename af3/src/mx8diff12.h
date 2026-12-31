@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include "h90_api.h"
 namespace mx8df12 {
 // The UE8M0 code of a 32-channel block from its largest magnitude, and what its values are multiplied by before they are cast to e4m3.
 __device__ __forceinline__ uint32_t ue8m0Of(float amax) {
@@ -36,28 +37,28 @@ __device__ __forceinline__ float ue8m0Inv(uint32_t code) {
 
 // Returns true iff this binary carries sm_120a SASS (verified via runtime probe launch-bound == 32), raises dynamic SMEM
 // for all TMA MXFP8 kernels, and resolves cuTensorMapEncodeTiled. Never called during graph capture.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Quantizes row-major f16 [rows, K] (K%128==0) -> e4m3 [rows, K] + sf [K/128][rows_pad] uint32 (padding rows -> 0x7F7F7F7F).
 // Pre-quant isfinite() trap sets *ovf = 1 before SATFINITE clamp.
-void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K, unsigned* ovf, cudaStream_t stream));
 
 // One-time strided weight packer: W [inK][ldw] f16 cols [colOff .. colOff+outN) -> w8 [outN][inK] e4m3 + sfW [inK/128][Np].
-void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream, unsigned* ovf = nullptr);
+LF_SM120_ACTION(void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np, int ldw, int colOff, cudaStream_t stream, unsigned* ovf = nullptr));
 
 // One-time paired Up weight packer for mx8UpSwigluK: W1 [inK][2*I] -> 64-row paired blocks [32 Wa, 32 Wb] + sfW [inK/128][Np].
-void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream, unsigned* ovf = nullptr);
+LF_SM120_ACTION(void quantUpSwigluW(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np, cudaStream_t stream, unsigned* ovf = nullptr));
 
 // Launches MXFP8 2D-TMA GEMM: Y[M, N] (stride ldy, f16) = alpha * X8[M, K] @ W8[N, K]^T (K%128==0, N%16==0, M>=1).
 // Traps any non-finite f32 or f16 output (0x7C00) into *ovf.
-bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
-                half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream);
+LF_SM120_FALSE(bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+                half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream));
 
 // Launches Fused MXFP8 Up + FP32 SwiGLU + Per-32 UE8M0 MXFP8 Quantizer:
 //   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (Mp = (M+127)&~127; the last tile's padding rows -> 0x7F7F7F7F).
 // Eliminates wide[M, 2*I], gated[M, I], swigluK, and quantF16K(gated). Traps non-finite SwiGLU into *ovf.
-bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
-                    uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np, unsigned* ovf, cudaStream_t stream);
+LF_SM120_FALSE(bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+                    uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np, unsigned* ovf, cudaStream_t stream));
 
 // The token attention's q/k/v/gate product, 768 -> 3,072, in exact f16 (f32 sums, cuBLAS's bytes) on tiles that fill a 70-SM card's waves
 // (RTX PRO 4000): 4% less at 1,000 rows (200 tokens, five samples), 9% at 1,500 to 1,664, 1 to 6% from 2,800. takesQkv16 has the rule.
@@ -82,15 +83,15 @@ bool launchUpSwiglu(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, c
 #define LF_DT_TILES12 1      // 0: the tiles above alone
 #endif
 #if LF_DT_TILES12
-bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
-               half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream);
+LF_SM120_FALSE(bool launchFew(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+               half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_DT_QKV12
 // side: the shorter of two chains that run side by side (diffusion.cuh, LF_DT_SPLIT) keeps today's tiles. The costs here are of a chain alone: new
 // tiles on the shorter one as well gained nothing more at 600 to 1,000 tokens, and on it alone lost 1 to 2% of the diffusion at 800 and 880
 enum class Qkv16 { no, yes, roomy };      // roomy: cuBLASLt's tile until LF_DT_TILES12, so wt is a copy the fold would not hold otherwise
-Qkv16 takesQkv16(int M, int N, int K, bool side, cudaStream_t stream);
-bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream);
+LF_SM120_RET(Qkv16::no, Qkv16 takesQkv16(int M, int N, int K, bool side, cudaStream_t stream));
+LF_SM120_FALSE(bool launchQkv16(const half* x, const half* wt, half* y, int M, int N, int K, bool side, cudaStream_t stream));
 #endif
 }  // namespace mx8df12
 #endif

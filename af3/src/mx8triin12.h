@@ -67,6 +67,7 @@
 #ifndef LF_MXFP8_TRIIN_1PWIDE_MIN_N
 #define LF_MXFP8_TRIIN_1PWIDE_MIN_N 304
 #endif
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -115,40 +116,40 @@ constexpr size_t CHUNK_X8_BYTES = 16ull << 20;                  // 16 MB L2-hot 
 // Keep the short-input two-pass setup independent of the one-pass kernel.
 constexpr int widthBit(int C, bool shortWide = false) { return 1 << (C / 64 + (shortWide ? 5 : 0)); }
 constexpr int WIDTH_BIT_512_DEEP = 1 << 15;
-int readyMask();
+LF_SM120_ZERO(int readyMask());
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [ntot*128, C].
-bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C);
-bool encodeWeightMap2P(CUtensorMap* out, const uint8_t* w8, int C);
+LF_SM120_FALSE(bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C));
+LF_SM120_FALSE(bool encodeWeightMap2P(CUtensorMap* out, const uint8_t* w8, int C));
 
 // Packs Wp[C, 2C], Wgate[C, 2C], Wgl[C, C] -> MXFP8 w8[ntot*128, C] + sfW[ntot, C/64, 128] uint16.
 // Zero padding on C=320 and C=448. Elementwise !isfinite check traps into *ovf.
-void packWeights(const half* Wp, const half* Wgate, const half* Wgl,
-                 uint8_t* w8, uint16_t* sfW, int C, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packWeights(const half* Wp, const half* Wgate, const half* Wgl,
+                 uint8_t* w8, uint16_t* sfW, int C, unsigned* ovf, cudaStream_t stream));
 #if LF_TRIIN_NV4_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
 constexpr size_t SMEM_1P512_NV4 = 512u + 3u * 128u * 64u + 4u * 128u * 64u + 64u;
 static_assert(SMEM_1P512_NV4 <= 101376, "sm_120 NVFP4 triIn SMEM budget");
-bool nv4Ready(cudaStream_t stream);
-bool makeWeightMapNv4(CUtensorMap* out, const uint8_t* w4);
-bool packWeightsNv4(const half* Wp, const half* Wgate, const half* Wgl,
+LF_SM120_FALSE(bool nv4Ready(cudaStream_t stream));
+LF_SM120_FALSE(bool makeWeightMapNv4(CUtensorMap* out, const uint8_t* w4));
+LF_SM120_FALSE(bool packWeightsNv4(const half* Wp, const half* Wgate, const half* Wgl,
                     uint8_t* w4, uint32_t* sfW4, float* dScale, unsigned* amaxBits,
-                    unsigned* ovf, cudaStream_t stream);
-bool launchNv4(bool pairBf16, bool tr,
+                    unsigned* ovf, cudaStream_t stream));
+LF_SM120_FALSE(bool launchNv4(bool pairBf16, bool tr,
                const float* pair, const float* mask, const float* lnScale, const float* lnOffset,
                const CUtensorMap* tmW4, const uint32_t* sfW4, const float* dScale,
                __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
-               int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream);
+               int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream));
 #endif
 
 // At C=320,384,512, null x8 requests the one-pass kernel when enabled.
 // A non-null x8 selects L2-chunked 2-pass MXFP8 wide triIn:
 //   1) lnQuantPlaneMx8K<C, TR, PT>: LayerNorm(pair) + KITE pre-fmaxf !isfinite + per-32 UE8M0 MXFP8 quant -> x8 + sfX
 //   2) mx8TriInGemm2PK<C, TR>: 2D-TMA SWIZZLE_64B 128x128x64 2-CTA/SM QMMA.SF -> gated e4m3 a8, b8 + half t2
-bool launch(bool pairBf16, bool tr, int C,
+LF_SM120_FALSE(bool launch(bool pairBf16, bool tr, int C,
             const float* pair, const float* mask, const float* lnScale, const float* lnOffset,
             const CUtensorMap* tmW, const uint16_t* sfW,
             uint8_t* x8, uint16_t* sfX, int rChunk,
             __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
-            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream, bool useDeep = false);
+            int n, int np, size_t cs, int liveAb, unsigned* ovf, cudaStream_t stream, bool useDeep = false));
 }  // namespace mx8ti12
 #endif

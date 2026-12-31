@@ -34,6 +34,7 @@
 #define LF_GOUT_MX8TR_HEADS_SM12 1  // 1: also fuse NH=16 TRANS_HEADS (lnHeadsK<128,16>) epilogue off Z_new in SMEM
 #endif
 #if LF_MXFP8_TRANS_SM12
+#include "h90_api.h"
 #include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
@@ -49,32 +50,32 @@ struct Heads { const float *scale = nullptr, *offset = nullptr; const half* w = 
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS for mx8Trans12K (verified via runtime probe launch-bound == 32),
 // AND raises dynamic SMEM for both P16 and float instantiations. Called once eagerly (never during capture).
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Packs W1 f16 [C][2*I] (a's cols then b's) and W2 f16 [I][C] into (I/NC) * STG bytes of pre-swizzled, pre-permuted
 // MXFP8 chunk images (e4m3 + per-32 UE8M0 scales). Executed once per weight.
-void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream, unsigned* ovf = nullptr);
+LF_SM120_ACTION(void packWeights(const half* W1, const half* W2, uint8_t* img, int I, cudaStream_t stream, unsigned* ovf = nullptr));
 
 // Launches mx8Trans12K<PT>: x += SwiGLU(LN(x) W1) W2 (rows, C=128, I%32==0). Traps any non-finite LN/SwiGLU/acc to *ovf.
 // heads (a bf16 pair only): the rows' pair logits as well, lnHeadsK's bytes.
-void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const uint8_t* wimg,
-            size_t rows, int I, unsigned* pvOvf, cudaStream_t stream, const Heads* heads = nullptr);
+LF_SM120_ACTION(void launch(bool pairBf16, float* x, const float* lnScale, const float* lnOffset, const uint8_t* wimg,
+            size_t rows, int I, unsigned* pvOvf, cudaStream_t stream, const Heads* heads = nullptr));
 
 #if LF_GOUT_MX8TR_SM12
 constexpr size_t GOUT_SMEM = 49152; // 32 KB Zmid + 16 KB staged weights -> 2 CTAs/SM (16 warps/SM) on sm_120a/sm_121a
 // Verifies native sm_120a/sm_121a SASS (probe launch-bound == 32 and ptxVersion in {120, 121}) and raises dynamic SMEM
 // on the current device for all fused goutMx8Trans12K forms. Must be called outside CUDA graph capture.
-bool readyGout();
+LF_SM120_FALSE(bool readyGout());
 
 // Launches fused GridCol Out (+ optional go12::GATE_OUT12 gate recompute) + MXFP8 SwiGLU pairTransition (+ optional NH=16 lnHeadsK).
 // 0-ULP bit-exact to stock go12::gridOutGK/gridOutK(tr=true) + mx8Trans12K<P16, NH> on BF16 pairs (C=128, I%32==0).
-void launchGout(bool makeGate,
+LF_SM120_ACTION(void launchGout(bool makeGate,
                 const half* gathered, const half* Wout, const float* ob,
                 const half* Wq, const float* goGamma, const float* goBeta, const float* qb,
                 float* pair, const float* lnScale, const float* lnOffset,
                 const uint8_t* wimg,
                 int n, size_t r0Chunk, size_t rowsChunk, int I, unsigned* pvOvf,
-                const Heads* heads, cudaStream_t stream);
+                const Heads* heads, cudaStream_t stream));
 #endif
 }  // namespace mx8tr12
 #endif

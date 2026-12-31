@@ -45,6 +45,7 @@
 #define LF_MXFP8_GRID_1PBIG_448_BIG_MIN_N 600  // BM=128 -> BM=160 crossover for C=448 (when LF_MXFP8_GRID_1PBIG_448_SM12=1)
 #endif
 #if LF_MXFP8_GRID_SM12
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -127,106 +128,106 @@ inline constexpr size_t smem1PBig(int C) {
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS (verified via runtime probe launch-bound == 32),
 // resolves cuTensorMapEncodeTiled, and raises dynamic SMEM for all wide mx8GridInGemm2PK / mx8GridOutGemm2PK kernels.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor for packed weight tensor w8 [((N+127)/128)*128, K].
-bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int K, int N);
+LF_SM120_FALSE(bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int K, int N));
 #if LF_MXFP8_GRID_1P256_SM12 || LF_MXFP8_GRID_1PWIDE_SM12
 // Encodes a 64-row-box 2D SWIZZLE_64B TMA descriptor for single-pass C in {256, 320, 384} gridIn over the same packed w8.
-bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K, int N);
+LF_SM120_FALSE(bool encodeWeightMap64(CUtensorMap* out, const uint8_t* w8, int K, int N));
 #endif
 
 // Packs row-major half W[K, N] -> MXFP8 w8[NT*128, K] + sfW[NT, K/64, 128] uint16.
 // Zero-pads columns >= N when N is not a multiple of 128. Elementwise !isfinite check traps into *ovf.
-void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packWeights(const half* W, uint8_t* w8, uint16_t* sfW, int K, int N, unsigned* ovf, cudaStream_t stream));
 #if LF_MPFA12_SM12
-bool nv4GiReady(cudaStream_t stream);
-bool encodeWeightMapNv4(CUtensorMap* out, const uint8_t* w4);
-bool packWeightsNv4(const half* W, uint8_t* w4, uint32_t* sfW4, float* dScale, unsigned* amaxBits,
-                    unsigned* ovf, cudaStream_t stream);
+LF_SM120_FALSE(bool nv4GiReady(cudaStream_t stream));
+LF_SM120_FALSE(bool encodeWeightMapNv4(CUtensorMap* out, const uint8_t* w4));
+LF_SM120_FALSE(bool packWeightsNv4(const half* W, uint8_t* w4, uint32_t* sfW4, float* dScale, unsigned* amaxBits,
+                    unsigned* ovf, cudaStream_t stream));
 #endif
 
 // Launches L2-chunked 2-pass MXFP8 wide gridIn from already-normed half act[prs, C] -> half qkvgOut[prs, N]
 // (+ optional fused gateBias[Wd] on columns [3*Wd, 4*Wd)). Pre-encodes full+tail TMA maps before launching any chunk.
-bool launchGridInAct(int C, const half* act, const CUtensorMap* tmW, const uint16_t* sfW,
+LF_SM120_FALSE(bool launchGridInAct(int C, const half* act, const CUtensorMap* tmW, const uint16_t* sfW,
                      const float* gateBias, half* qkvgOut, uint8_t* x8, uint16_t* sfX,
-                     size_t prs, int N, int Wd, int rChunk, unsigned* ovf, cudaStream_t stream);
+                     size_t prs, int N, int Wd, int rChunk, unsigned* ovf, cudaStream_t stream));
 
 // Launches L2-chunked 2-pass MXFP8 wide gridIn directly from P16 (BF16) pair (fused FP32 LayerNorm + KITE check +
 // per-32 UE8M0 quant -> TMA GEMM -> half qkvgOut[rows*n, N] + optional fused gateBias[Wd]).
 // TR=false reads pair[(r0*n + q)*C]; TR=true reads transposed pair[((q%n)*n + r0 + q/n)*C].
-bool launchGridInPair(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPair(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                       const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                       uint8_t* x8, uint16_t* sfX, int n, size_t r0, size_t rows, int N, int Wd, int rChunk,
-                      unsigned* ovf, cudaStream_t stream);
+                      unsigned* ovf, cudaStream_t stream));
 #if LF_MXFP8_GRID_1P256_SM12
 // Single-pass zero-scratch C=256 wide gridIn directly from P16 pair (0-ULP bit-exact to launchGridInPair<256>).
-bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPair1P256(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                            const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
-                           int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                           int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
 // Single-pass zero-scratch C in {320, 384} wide gridIn directly from P16 pair (0-ULP bit-exact to launchGridInPair<C>).
-bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPair1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                             const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
-                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                            int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
 // 1-CTA/SM BN=128 single-pass zero-scratch C in {320, 384, 512} wide gridIn (0-ULP bit-exact to launchGridInPair<C>).
-bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPair1PBig(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                            const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
-                           int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                           int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 
 // Launches L2-chunked 2-pass MXFP8 wide gridOut for strided chunked column direction (trOutChunk):
 // reads contiguous P16 g16[rows*n, Wd] and accumulates FP32 product + P16 residual into
 // pairP16[((q/rows)*n + r0 + (q%rows))*C]. Replaces cuBLAS linearStrided wmma_bf16_32x32 fallback.
-bool launchGridOutTrChunk(int Wd, const void* g16P16, const CUtensorMap* tmW, const uint16_t* sfW,
+LF_SM120_FALSE(bool launchGridOutTrChunk(int Wd, const void* g16P16, const CUtensorMap* tmW, const uint16_t* sfW,
                           void* pairP16, uint8_t* x8, uint16_t* sfX, int C, int n, size_t r0, size_t rows,
-                          int rChunk, unsigned* ovf, cudaStream_t stream);
+                          int rChunk, unsigned* ovf, cudaStream_t stream));
 
 #if LF_MXFP8_GRID_BIAS_SM12
 // Packs row-major half Wb[C, heads] -> transposed half WbT[hPad, C] (rows >= heads zeroed, hPad in {4, 8, 12, 16}).
-void packBiasWeights(const half* Wb, half* wbT, int C, int heads, int hPad, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packBiasWeights(const half* Wb, half* wbT, int C, int heads, int hPad, unsigned* ovf, cudaStream_t stream));
 
 // Fused wide gridIn from BF16 pair (whole-pair R == n): computes exact FP32-accum bias alongside MXFP8 x8/sfX
 // in a single pair read, then runs mx8GridInGemm2PK. Eliminates the separate lnNormHeadsK pass over pair.
-bool launchGridInPairBias(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairBias(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                           const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                           const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
                           uint8_t* x8, uint16_t* sfX, int n, int N, int Wd, int rChunk,
-                          unsigned* ovf, cudaStream_t stream);
+                          unsigned* ovf, cudaStream_t stream));
 #if LF_MXFP8_GRID_1P256_SM12
 // Single-pass zero-scratch C=256 wide gridIn + fused exact FP32-accum pair bias (heads <= 8, 0-ULP bit-exact).
-bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairBias1P256(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
-                               int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                               int n, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
 // Single-pass zero-scratch C in {320, 384} wide gridIn + fused exact FP32-accum pair bias (heads <= 8, 0-ULP bit-exact).
-bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairBias1PWide(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                 const CUtensorMap* tmW64, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                 const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
-                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                                int n, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
 // 1-CTA/SM BN=128 single-pass zero-scratch C in {320, 384, 512} wide gridIn + fused exact pair bias (heads <= 8, 0-ULP).
-bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, half* qkvgOut,
                                const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
-                               int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                               int n, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #endif
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
-bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                              const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
-                             int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                             int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #if LF_MXFP8_GRID_BIAS_SM12
-bool launchGridInPairBias1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairBias1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                  const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
                                  const half* wbT, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
-                                 int n, int N, int Wd, unsigned* ovf, cudaStream_t stream);
+                                 int n, int N, int Wd, unsigned* ovf, cudaStream_t stream));
 #endif
 #endif
 }  // namespace mx8g12

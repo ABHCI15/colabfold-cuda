@@ -51,6 +51,7 @@
 #define LF_BZ2_MX8DF2_SM12 0
 #endif
 #if LF_MXFP8_DIFF2_SM12
+#include "h90_api.h"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -75,50 +76,50 @@ inline bool approxMode();
 // Returns true iff this binary carries sm_120a or sm_121a SASS (runtime probe launch-bound == 32),
 // resolves cuTensorMapEncodeTiled via cudaGetDriverEntryPointByVersion (zero -lcuda), and raises
 // dynamic shared memory for all TMA MXFP8 kernels (capture-safe via RelaxedCaptureGuard).
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Quantizes row-major f16 [rows, K] (K%128==0) -> e4m3 [rows, K] + sf [K/128][rows_pad] uint32
 // (padding rows [rows, rows_pad) -> 0x7F7F7F7F). Uses 128-bit vectorized loads when K%256==0 and
 // 16B/8B aligned. Bitwise non-finite trap (0x7C00) sets *ovf = 1 before FMNMX/SATFINITE.
-void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K,
-              unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void quantF16(const half* src, uint8_t* q8, uint32_t* sf, int rows, int rows_pad, int K,
+              unsigned* ovf, cudaStream_t stream));
 
 // One-time strided KITE-safe weight packer: W [inK][ldw] f16 cols [colOff .. colOff+outN) ->
 // w8 [outN][inK] e4m3 + sfW [inK/128][Np]. Non-finite weights set *ovf = 1 AND encode 0x7Fu (E4M3
 // NaN) + 0xFFu (UE8M0 NaN scale) so every cached reuse propagates NaN even with zero activations.
-void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np,
-                   int ldw, int colOff, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void quantWeightKM(const half* wInOut, uint8_t* w8, uint32_t* sfW, int inK, int outN, int Np,
+                   int ldw, int colOff, unsigned* ovf, cudaStream_t stream));
 
 // One-time KITE-safe paired 2-way Up weight packer: W1 [inK][2*I] -> 64-row paired blocks [32 a, 32 b].
-void quantUpSwiglu2W(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np,
-                     unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void quantUpSwiglu2W(const half* w1, uint8_t* w8, uint32_t* sfW, int inK, int I, int Np,
+                     unsigned* ovf, cudaStream_t stream));
 
 // Multi-CTA <= 49.7 KB MXFP8 2D-TMA GEMM (128x128 ST3, or 64x128 ST3 when tiles128 < SMs):
 //   Y[M, N] (stride ldy, f16) = alpha * X8[M, K] @ W8[N, K]^T (K%128==0, N%16==0, ldy%8==0, M>=1).
 // Traps any non-finite post-cast f16 output (0x7C00, incl. 65520.f tie-to-Inf) into *ovf. side: mx8diff12.h's
-bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+LF_SM120_FALSE(bool launchGemm(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                 half* Y, int M, int N, int K, int Mp, int Np, int ldy, float alpha,
-                unsigned* ovf, cudaStream_t stream, bool side = false);
+                unsigned* ovf, cudaStream_t stream, bool side = false));
 
 #if LF_MX8DF2_1P_SM12
 // Single-pass zero-scratch 2-CTA TMA half->MXFP8 GEMM (32x192 / 64x192, ST=2, 0-ULP bit-exact to
 // quantF16 + launchGemm). Active on sms >= 170 when !side, N % 192 == 0, K % 128 == 0, and
 // tiles64 <= 2 * sms (one full 2-CTA/SM wave). Returns false to fall back to 2-pass quantF16 + launchGemm.
-bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
+LF_SM120_FALSE(bool launchGemm1P(const half* X, const uint8_t* w8, const uint32_t* sfW,
                   half* Y, int M, int N, int K, int Np, int ldy, float alpha,
-                  unsigned* ovf, cudaStream_t stream, bool side = false);
+                  unsigned* ovf, cudaStream_t stream, bool side = false));
 #endif
 
 // Multi-CTA 49.7 KB Fused 2-way Up + FP32 SwiGLU + Per-32 UE8M0 MXFP8 Quantizer (U2_128x128_ST3):
 //   X8[M, K] + sfX -> G8[M, I] e4m3 + sfG[I/128][Mp] uint32 (I%128==0, Mp=(M+127)&~127).
-bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
+LF_SM120_FALSE(bool launchUpSwiglu2(const uint8_t* x8, const uint32_t* sfX, const uint8_t* w8, const uint32_t* sfW,
                      uint8_t* G8, uint32_t* sfG, int M, int I, int K, int Mp, int Np,
-                     unsigned* ovf, cudaStream_t stream);
+                     unsigned* ovf, cudaStream_t stream));
 
 #if LF_MX8DF2_SHORT_SM12
 // Returns true when launching exact FP16 Q+K and MXFP8 V+G concurrently on a forked
 // CUDA-graph stream reduces total SM wave occupancy (general wave-count predicate in M, N, sms).
-bool wantQkvFork(int M, int N, int K);
+LF_SM120_FALSE(bool wantQkvFork(int M, int N, int K));
 #endif
 
 }  // namespace mx8df2

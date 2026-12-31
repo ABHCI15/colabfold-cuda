@@ -15,6 +15,7 @@
 #define LF_MX8_HYBTRANS12 0
 #endif
 #if LF_MX8_HYBTRANS12
+#include "h90_api.h"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -41,22 +42,22 @@ inline size_t sfBytes256(int I)  { return (size_t)(I / NC256) * 32u * sizeof(uin
 
 // Returns true iff this binary carries sm_120a / sm_121a SASS for mx8hyb12 kernels (probe launch_bounds==32)
 // and dynamic SMEM attributes were raised cleanly. Called once outside graph capture.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // One-time weight packers (W2 packed directly from FP32 -> BF16/FP16 to avoid double-rounding; KITE pre-fmaxf !isfinite traps to *ovf).
-void packWeights128(const half* W1, const float* W2, uint8_t* img, uint32_t* sfW1,
-                    int I, unsigned* ovf, cudaStream_t stream);
-void packWeights256(bool w2H16, const half* W1, const float* W2, uint8_t* img, uint2* sfW1,
-                    int I, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packWeights128(const half* W1, const float* W2, uint8_t* img, uint32_t* sfW1,
+                    int I, unsigned* ovf, cudaStream_t stream));
+LF_SM120_ACTION(void packWeights256(bool w2H16, const half* W1, const float* W2, uint8_t* img, uint2* sfW1,
+                    int I, unsigned* ovf, cudaStream_t stream));
 
 // Single-pass zero-scratch pair transitions (PAIR16 storage: P16 = BF16 or FP16 via pair16.h).
 // Supports dst == x (in-place) and dst != x (out-of-place). Traps non-finite / H16 / FP16-pair overflow to *ovf.
-void launch128(const void* x, void* dst, const float* lnScale, const float* lnOffset,
+LF_SM120_ACTION(void launch128(const void* x, void* dst, const float* lnScale, const float* lnOffset,
                const uint8_t* wimg, const uint32_t* sfW1,
-               size_t rows, int I, unsigned* ovf, cudaStream_t stream);
-void launch256(bool w2H16, const void* x, void* dst, const float* lnScale, const float* lnOffset,
+               size_t rows, int I, unsigned* ovf, cudaStream_t stream));
+LF_SM120_ACTION(void launch256(bool w2H16, const void* x, void* dst, const float* lnScale, const float* lnOffset,
                const uint8_t* wimg, const uint2* sfW1,
-               size_t rows, int I, unsigned* ovf, cudaStream_t stream);
+               size_t rows, int I, unsigned* ovf, cudaStream_t stream));
 
 }  // namespace mx8hyb12
 #endif

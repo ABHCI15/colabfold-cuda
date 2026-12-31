@@ -24,6 +24,7 @@
 #endif
 
 #if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -44,14 +45,14 @@ constexpr size_t smemBytes(int C) {
 
 // Returns bitmask of widthBit(C) ready on the current device (sm_120a/sm_121a SASS verified via binaryVersion,
 // ptxVersion >= 120, numRegs > 4, sharedSizeBytes + smem <= maxSmem, occupancy >= 1, mutex-protected SMEM attr).
-int readyMask();
+LF_SM120_ZERO(int readyMask());
 
 // Launches 0-ULP bit-exact fused outgoing-triOut + incoming-triIn (BM=128, BN2=128, ST1=3, ST2=3):
 //   - C=320: 16 warps (8x2 Phase 1 -> 4x4 Phase 2), 66,144 B SMEM, 0 B stack / 0 B spills
 //   - C=448:  8 warps (8x1 Phase 1 -> 4x2 Phase 2), 82,528 B SMEM, 0 B stack / 0 B spills
 // prodT is the transposed outgoing product prodT[k][j * Lp + i] == prod[k][i * Lp + j] produced by swapped triContractTN.
 // pair is updated in-place; t2 is read (outgoing gate) then overwritten in-place (incoming gate); a8/b8 written in-place.
-bool launch(int C,
+LF_SM120_FALSE(bool launch(int C,
             const CUtensorMap* tmWout, const CUtensorMap* tmWin,
             const uint4* sfWout, const __nv_bfloat16* prodT,
             const float* cnScale, const float* cnOffset,
@@ -60,7 +61,7 @@ bool launch(int C,
             const uint16_t* sfWin,
             __nv_fp8_e4m3* a8, __nv_fp8_e4m3* b8, half* t2,
             int L, int Lp, size_t cs, int Kout, int liveAbIn,
-            unsigned* ovf, cudaStream_t stream);
+            unsigned* ovf, cudaStream_t stream));
 
 }  // namespace mx8tt12
 #endif

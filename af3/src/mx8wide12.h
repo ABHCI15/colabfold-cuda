@@ -61,6 +61,7 @@
 #define LF_MXFP8_WIDE_BM96_384_SM12 0 // 1: extend 0-ULP BM=96 NW=12 1P + GoutWide fusion to C=384 (OpenDDE trunk & refiner; default OFF pending Linux ABBA)
 #endif
 #if LF_MXFP8_WIDE_SM12
+#include "h90_api.h"
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 #include <cuda.h>
 #endif
@@ -146,38 +147,38 @@ inline constexpr size_t sf2Count2P(int C, int I) { return (size_t)(I / 64) * (si
 // One-pass preparation is per width. The two-pass pair is shared across widths.
 inline constexpr int onePassBit(int C) { return 1 << (C / 64); }  // supportedC only
 inline constexpr int TWO_PASS_BIT = 1;
-int readyMask();
-bool ready();  // all compiled variants, for the standalone check
+LF_SM120_ZERO(int readyMask());
+LF_SM120_FALSE(bool ready());  // all compiled variants, for the standalone check
 
 // One-time weight packers with KITE pre-fmaxf !isfinite traps into *ovf.
-void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,
-            int C, int I, unsigned* ovf, cudaStream_t stream);
-void pack2P(const half* W1, const half* W2, uint8_t* w1_8, uint16_t* sf1, uint8_t* w2_8, uint16_t* sf2,
-            int C, int I, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void pack1P(const half* W1, const half* W2, uint8_t* w1_8, uint4* sf1, uint8_t* w2_8, uint32_t* sf2,
+            int C, int I, unsigned* ovf, cudaStream_t stream));
+LF_SM120_ACTION(void pack2P(const half* W1, const half* W2, uint8_t* w1_8, uint16_t* sf1, uint8_t* w2_8, uint16_t* sf2,
+            int C, int I, unsigned* ovf, cudaStream_t stream));
 
 // Single-pass fused transition (C=384, I<=768; 0 G8 HBM, 0 scratch VRAM; supports dst == x and dst != x).
-bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launch1P(const float* x, float* dst, const float* lnScale, const float* lnOffset,
               const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
-              size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream);
+              size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream));
 
 // L2-chunked 2-pass fused transition (C in {320, 384, 448, 512}, supports dst == x and dst != x).
 // Encodes weight TMA descriptors once and reuses scratch TMA descriptors across all full chunks.
-bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launch2P(const float* x, float* dst, const float* lnScale, const float* lnOffset,
               const uint8_t* w1_8, const uint16_t* sf1, const uint8_t* w2_8, const uint16_t* sf2,
               uint8_t* X8, uint16_t* sfX, uint8_t* G8, uint16_t* sfG,
-              size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream);
+              size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream));
 
 #if LF_MX8_UP_NV4_DN_SM12
-bool up8dn4Ready();
-bool packUp8Dn4(const half* W2, uint8_t* w2_4, uint32_t* sf2,
+LF_SM120_FALSE(bool up8dn4Ready());
+LF_SM120_FALSE(bool packUp8Dn4(const half* W2, uint8_t* w2_4, uint32_t* sf2,
                 float* dScale, unsigned* amaxBits, int C, int I,
-                unsigned* ovf, cudaStream_t stream);
-bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float* lnOffset,
+                unsigned* ovf, cudaStream_t stream));
+LF_SM120_FALSE(bool launchUp8Dn4(const float* x, float* dst, const float* lnScale, const float* lnOffset,
                   const uint8_t* w1_8, const uint16_t* sf1_8,
                   const uint8_t* w2_4, const uint32_t* sf2_4, const float* dScale,
                   uint8_t* X8, uint16_t* sfX8, uint8_t* G4, uint32_t* sfG4,
                   size_t rows, size_t chunkRows, int C, int I, unsigned* ovf, cudaStream_t stream,
-                  cudaError_t* launchErr = nullptr);
+                  cudaError_t* launchErr = nullptr));
 #endif
 
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && (LF_MXFP8_WIDE_BM96_SM12 || LF_GOUT_MX8WIDE_SM12)
@@ -193,23 +194,23 @@ inline constexpr int BM96_GOUT_320_BIT = 1 << 3;
 inline constexpr int BM96_1P_384_BIT   = 1 << 4;
 inline constexpr int BM96_GOUT_384_BIT = 1 << 5;
 #endif
-int readyBM96Mask();
+LF_SM120_ZERO(int readyBM96Mask());
 #endif
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_MXFP8_WIDE_BM96_SM12
 // 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P pairTransition for C in {256, 320} (+ C=384 under BM96_384; supports dst == x and dst != x).
-bool launch1PBM96(const float* x, float* dst, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launch1PBM96(const float* x, float* dst, const float* lnScale, const float* lnOffset,
                   const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
-                  size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream);
+                  size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream));
 #endif
 #if (LF_MXFP8_WIDE256_SM12 || LF_MXFP8_WIDE320_1P_SM12 || LF_MXFP8_WIDE_BM96_384_SM12) && LF_GOUT_MX8WIDE_SM12
 // 0-ULP L2-resident BM=96 NW=12 fused contiguous GridCol Out (mx8go12) + 1P pairTransition (mx8w12)
 // for C in {256, 320} (+ C=384 under BM96_384; + optional NH=16 lnNormHeadsK<256,4> epilogue when C == 256).
-bool launchGoutWide(int C, const CUtensorMap* tmWout, const uint4* sfWout,
+LF_SM120_FALSE(bool launchGoutWide(int C, const CUtensorMap* tmWout, const uint4* sfWout,
                     const uint8_t* w1_8, const uint4* sf1, const uint8_t* w2_8, const uint32_t* sf2,
                     const void* g16, void* pair, const float* lnScale, const float* lnOffset,
                     size_t rows, int I, unsigned* ovf, cudaStream_t stream,
                     const float* hScale = nullptr, const float* hOffset = nullptr,
-                    const half* hW = nullptr, float* hOut = nullptr);
+                    const half* hW = nullptr, float* hOut = nullptr));
 #endif
 }  // namespace mx8w12
 #endif

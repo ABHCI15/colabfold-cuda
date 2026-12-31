@@ -41,6 +41,7 @@
 #endif
 
 #if LF_MPFA12_SM12
+#include "h90_api.h"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -86,20 +87,20 @@ struct Buffers {
 };
 
 // GeForce sm_120 (RTX 5090, 170 SMs) capability check. Non-caching under capture.
-bool geforce12(cudaStream_t stream);
-bool ready(cudaStream_t stream);
-bool producerReady(cudaStream_t stream);
+LF_SM120_FALSE(bool geforce12(cudaStream_t stream));
+LF_SM120_FALSE(bool ready(cudaStream_t stream));
+LF_SM120_FALSE(bool producerReady(cudaStream_t stream));
 
 // Launch fused producer attention (writes Bf16 or Half directly, or E4M3 + UE8M0 sfG8 when sfG8 != nullptr).
-void launchAttnBf16(const Buffers& b, const half* bias, int biasStride, __nv_bfloat16* out,
+LF_SM120_ACTION(void launchAttnBf16(const Buffers& b, const half* bias, int biasStride, __nv_bfloat16* out,
                     size_t outRowStride, size_t outPosStride, int sw, unsigned* pvOvf, cudaStream_t stream,
-                    uint8_t* sfG8 = nullptr);
-void launchAttnHalf(const Buffers& b, const half* bias, int biasStride, half* out,
+                    uint8_t* sfG8 = nullptr));
+LF_SM120_ACTION(void launchAttnHalf(const Buffers& b, const half* bias, int biasStride, half* out,
                     size_t outRowStride, size_t outPosStride, int sw, unsigned* pvOvf, cudaStream_t stream,
-                    uint8_t* sfG8 = nullptr);
+                    uint8_t* sfG8 = nullptr));
 
 // Fused producer entrypoint (implemented in mx8grid12_tu.cu using mx8GridInMpfa512* kernels).
-bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
+LF_SM120_FALSE(bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                           const void* tmW, const uint16_t* sfW, const float* gateBias,
                           const Buffers& b, uint8_t* x8, uint16_t* sfX,
                           size_t r0, int rChunk, unsigned* ovf, cudaStream_t stream,
@@ -108,6 +109,6 @@ bool launchGridInPairMpfa(bool tr, const void* pairP16, const float* lnScale, co
                           const float* dScaleW4 = nullptr, uint8_t* x4 = nullptr,
                           uint32_t* sfX4 = nullptr, float* invAX4 = nullptr,
                           int nv4Mask = 0, const uint32_t* preSfX4 = nullptr, const float* preInvAX4 = nullptr,
-                          cudaError_t* launchErr = nullptr);
+                          cudaError_t* launchErr = nullptr));
 }  // namespace mpfa12
 #endif

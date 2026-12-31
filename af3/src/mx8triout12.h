@@ -24,6 +24,7 @@
 #error "LF_TRIOUT_ROWIN_SM12 must be 0 or 1"
 #endif
 #if LF_MXFP8_TRIOUT_SM12
+#include "h90_api.h"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -47,14 +48,14 @@ constexpr size_t smemBytes(int C) {
 
 // Returns true iff this binary carries sm_120a or sm_121a SASS (verified via 32-thread probe launch bound),
 // resolves cuTensorMapEncodeTiled, and configures dynamic shared memory for all wide 1P instantiations.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Encodes a 2D SWIZZLE_64B TMA descriptor (box 64x64) for packed weight matrix w8 [C][C] (e4m3).
-bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C);
+LF_SM120_FALSE(bool encodeWeightMap(CUtensorMap* out, const uint8_t* w8, int C));
 
 // Packs Wout [C][C] half -> MXFP8 w8 [C][C] (kperm on K, nperm32 on N) + sfW [(C/64)*(C/64)*8] uint4.
 // Checks elementwise !isfinite strictly before fmaxf reduction and traps into *ovf.
-void packWeights(const half* Wout, uint8_t* w8, uint4* sfW, int C, unsigned* ovf, cudaStream_t stream);
+LF_SM120_ACTION(void packWeights(const half* Wout, uint8_t* w8, uint4* sfW, int C, unsigned* ovf, cudaStream_t stream));
 
 // Launches zero-scratch single-pass MXFP8 triangleOut:
 //   pair[pe] += (centerNorm(prod) @ Wout) * sigmoid(t2)
@@ -73,18 +74,18 @@ struct RowInDesc {
   uint32_t* preSfX4 = nullptr;
   float* preInvAX = nullptr;
 };
-bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
+LF_SM120_FALSE(bool launchRowIn(const CUtensorMap* tmW, const uint4* sfW,
                  const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
                  const half* t2, void* pair,
                  int L, int Lp, RectDesc rm, int K, const RowInDesc& ri,
-                 unsigned* ovf, cudaStream_t stream, cudaError_t* launchErr = nullptr);
+                 unsigned* ovf, cudaStream_t stream, cudaError_t* launchErr = nullptr));
 #endif
 
-void launch(int C, bool use8W,
+LF_SM120_ACTION(void launch(int C, bool use8W,
             const CUtensorMap* tmW, const uint4* sfW,
             const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
             const half* t2, void* pair,
-            int L, int Lp, RectDesc rm, int K, int prodLim, unsigned* ovf, cudaStream_t stream);
+            int L, int Lp, RectDesc rm, int K, int prodLim, unsigned* ovf, cudaStream_t stream));
 
 }  // namespace mx8to12
 #endif
