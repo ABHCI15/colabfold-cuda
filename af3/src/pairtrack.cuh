@@ -1672,6 +1672,10 @@ inline bool blockedFused(int n, int C) {
 // Size of the fixed operand `b` kept live across blocks in triangleBlocked* (used as LEVER_FLOOR).
 inline size_t blockedTriBFloor(int n, int C, bool fast) {
   const bool fp8 = fast && blockedFused(n, C) && fp8Tensor();
+  // `fp8` pads to 16 on its own here (an FP8 GEMM's leading dimensions), so at THIS call site
+  // LF_TRI_PAD16_SM89 changes the plane only off the FP8 path: measure it with --no-fp8, as #1446
+  // did. The other two callers (triangleBlocked below, and the sm_86 16-bit contraction) have no
+  // such guard and follow the switch in both precisions.
   const int np = (fp8 || triPlane16(n, true)) ? (n + 15) / 16 * 16 : (n + 7) / 8 * 8;
   return (size_t)np * np * C * (fp8 ? 1 : fast ? 2 : 4);
 }
