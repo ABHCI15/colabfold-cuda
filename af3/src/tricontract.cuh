@@ -185,7 +185,7 @@ inline bool ltStripTile(size_t ltVer, uint32_t tile) {
 inline bool ltBenchWidth(int m) { return m == 400 || m == 416 || m == 608 || m == 800 || m == 1008 || m == 1024 || m == 1200 || m == 1408; }
 inline bool ltFirstPlain(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                          cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int offEnv, int nReq, const char* site, int m,
-                         cublasLtMatmulAlgo_t* algo) {
+                         cublasLtMatmulAlgo_t* algo, bool allow131Rect = false) {
   static const size_t ltVer = cublasLtGetVersion();
   static const bool say = getenv("AF3_TC16_LT_SAY") && atoi(getenv("AF3_TC16_LT_SAY"));
   static const int plainEnv = getenv("AF3_LT_PLAIN") ? atoi(getenv("AF3_LT_PLAIN")) : 1;
@@ -217,8 +217,32 @@ inline bool ltFirstPlain(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtM
     else if (!leadCoop && !leadStrip) why = "the leading candidate is plain";
     else {
       firstTile = c0.tile; coop = leadCoop ? 1 : 0; strip = leadStrip ? 1 : 0; why = "coop or strip candidates only";
+#if defined(CUBLAS_VERSION) && CUBLAS_VERSION == 130101
+      // (#1923, Matthew Caponi): on cuBLASLt 13.1.1 (132 SMs, 128-plane square bf16ContractLt), prefer an exact non-coop
+      // 112x128 cover (tile 165) for 320x128-led widths divisible by both 112 and 128 (np=896: -23.35 ms / -0.717%, 4/4,
+      // byte-exact on SXM). Rollback: AF3_TC16_LT_RECT=0. Leaves 12.8.4, AF3_LT_PLAIN=2, OFFGRID=2, and all ltBenchWidth untouched.
+      static const bool rect131 = !(getenv("AF3_TC16_LT_RECT") && !atoi(getenv("AF3_TC16_LT_RECT")));
+      if (rect131 && allow131Rect && strips && offEnv == 1 && ltVer == 130101 && leadCoop &&
+          c0.tile == CUBLASLT_MATMUL_TILE_320x128 && m % 112 == 0 && m % 128 == 0) {
+        int dev = 0, sms = 0;
+        CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        if (sms == 132) {
+          for (int i = 1; i < got; ++i) {
+            const Cfg c = read(i);
+            if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+            if (!c.ok || c.splitk > 1 || c.id != c0.id || (c.custom & 4u)) continue;
+            if (c.tile == CUBLASLT_MATMUL_TILE_112x128) {
+              *algo = res[i].algo; took = true; tookTile = c.tile; break;
+            }
+          }
+        }
+      }
+#else
+      (void)allow131Rect;
+#endif
       bool readAll = true;
-      for (int i = 1; i < got; ++i) {
+      for (int i = 1; !took && i < got; ++i) {
         const Cfg c = read(i);
         if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;     // (not a plan this site could take)
         if (!c.ok) { why = "an attribute could not be read"; readAll = false; break; }
@@ -475,13 +499,50 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
     // (gemini), the rule's pick forced by AF3_TC16_LT_TILE: 976 -19.4 ms, 6/6, bit-exact. The 8-bit sites were timed too and
     // left alone: mixed (1,104 -0.7%, 912 / 992 -0.5%, 976 / 720 / 864 level) and mostly int8 after #727)
     if (!pl.ok && wantTile == 0 && tileEnv < 0 && offEnv > 0)
-      pl.ok = ltFirstPlain(lt, pl.op, pl.l, pl.l, pl.l, pl.l, offEnv, 8, "bf16ContractLt", np, &pl.algo);
+      pl.ok = ltFirstPlain(lt, pl.op, pl.l, pl.l, pl.l, pl.l, offEnv, 8, "bf16ContractLt", np, &pl.algo,
+                           C == 128 && ld == np && cs == (size_t)ld * ld);
     const bool plainTook = pl.ok && !offTook;
     cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
     // (no heuristic for the shape - NOT_SUPPORTED - is a plan that falls back, not an error; a split-K pick is passed over)
     const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.l, pl.l, pl.l, pl.l, pref, wantTile ? 16 : 8, res, &got);
     CB(cublasLtMatmulPreferenceDestroy(pref));
     if (hs == CUBLAS_STATUS_NOT_SUPPORTED) got = 0; else CB(hs);
+    // (#1923, Matthew Caponi) AF3_TC16_LT_RECT=1 (opt-in on cuBLASLt 13.3.0, preprocessed away on earlier toolkits):
+    // H100 SXM rebalance of wide x64 strips at equal area or exact non-coop 112x128 cover for 320x128.
+    bool rectTook = false;
+#if defined(CUBLAS_VERSION) && CUBLAS_VERSION == 130300
+    static const bool rect = getenv("AF3_TC16_LT_RECT") && atoi(getenv("AF3_TC16_LT_RECT")) == 1;
+    if (rect && !pl.ok && !wantTile && !ltBenchWidth(np) && tileEnv < 0 && offEnv == 1 && !getenv("AF3_LT_PLAIN") &&
+        ltVer == 130300 && C == 128 && np >= 640 && np <= 1408 && np % 16 == 0 &&
+        ld == (np + 63) / 64 * 64 && cs == (size_t)ld * ld) {
+      int dev, sms;
+      CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      uint32_t target = 0;
+      for (int i = 0; sms == 132 && i < got; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize) break;
+        auto attr = [&](cublasLtMatmulAlgoConfigAttributes_t key, uint32_t& v) {
+          size_t sz = 0;
+          return cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, key, &v, sizeof(v), &sz) == CUBLAS_STATUS_SUCCESS && sz == sizeof(v);
+        };
+        uint32_t id, split, tile;
+        if (!attr(CUBLASLT_ALGO_CONFIG_ID, id) || id != 66 || !attr(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, split) ||
+            split > 1 || !attr(CUBLASLT_ALGO_CONFIG_TILE_ID, tile)) break;
+        if (i == 0) {
+          if (tile == CUBLASLT_MATMUL_TILE_336x64) target = CUBLASLT_MATMUL_TILE_168x128;
+          else if (tile == CUBLASLT_MATMUL_TILE_352x64) target = CUBLASLT_MATMUL_TILE_176x128;
+          else if (tile == CUBLASLT_MATMUL_TILE_320x128 && np % 112 == 0 && np % 128 == 0) target = CUBLASLT_MATMUL_TILE_112x128;
+          else break;
+        } else if (tile == target) {
+          uint32_t custom = 0;
+          if (!attr(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, custom) || (custom & 4u)) continue;
+          pl.algo = res[i].algo;
+          pl.ok = rectTook = true;
+          break;
+        }
+      }
+    }
+#endif
     for (int pass = wantTile ? 0 : 1; pass < 2 && !pl.ok; ++pass)
       for (int i = 0; i < (pass == 0 ? got : std::min(got, 8)) && !pl.ok; ++i) {
         if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
@@ -498,7 +559,7 @@ inline bool bf16ContractLt(int np, size_t cs, int C, float alpha, const __nv_bfl
       uint32_t tile = 0; size_t sz = 0;
       if (pl.ok) cublasLtMatmulAlgoConfigGetAttribute(&pl.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
       fprintf(stderr, "tc16 cuBLASLt %zu: np %d ld %d -> %s tile %u%s\n", ltVer, np, ld, pl.ok ? "plan" : "no plan", tile,
-              offTook ? " (off-grid 201)" : plainTook ? " (off-grid: first plain tile)" : offList ? " (off-grid: 201 not taken, old request)" : wantTile ? " (measured tile asked)" : "");
+              rectTook ? " (compact)" : offTook ? " (off-grid 201)" : plainTook ? " (off-grid: first plain tile)" : offList ? " (off-grid: 201 not taken, old request)" : wantTile ? " (measured tile asked)" : "");
     }
     it = plans.emplace(std::make_tuple(np, ld, cs, C), pl).first;
   }
