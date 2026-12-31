@@ -1775,12 +1775,7 @@ static int foldMain(int argc, char** argv) {
   // On Volta the half triangle reports nonfinite row sums during the centre norm. It uses the
   // same overflow slot, so PV_HACC_OFF routes the repeat through the bf16 arm.
   fl90::resetJobPvHacc();
-#if LF_DIFF_BG80
-  TCACHE.diffBg80Used = false;
-#endif
-#if LF_DIFF_BG80_V4
-  TCACHE.diffBg80V4Used = false;
-#endif
+  diffdrv::resetJobBg80Used();
   fl90::clearPvOvfDev();      // (closes standalone dead-drain across resetJobPvHacc even if PV_HACC_OFF/!PV_HACC_USED skipped pvOverflowed)
   fl90::PV_HACC_HOLD = mg::WORLD > 1 || !framesDir.empty() || embeddingsOnly;
   prof::Window trace;

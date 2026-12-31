@@ -123,6 +123,16 @@ void resetInputBg80() {
 #endif
 }
 
+// Per job, clear only the usage flags. Input setup owns the row thresholds.
+void resetJobBg80Used() {
+#if LF_DIFF_BG80
+  TCACHE.diffBg80Used = false;
+#endif
+#if LF_DIFF_BG80_V4
+  TCACHE.diffBg80V4Used = false;
+#endif
+}
+
 void setBg80MinRows(size_t rows) {
 #if LF_DIFF_BG80
   TCACHE.diffBg80MinRows = rows;
