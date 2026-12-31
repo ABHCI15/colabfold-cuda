@@ -116,9 +116,17 @@ __device__ __forceinline__ float fastSigm(float u) {
   return d;
 }
 
+// One NaN must invalidate the whole row and request a retry. Preserve it at
+// both reduction levels, including values introduced by the affine transform.
+__device__ __forceinline__ float rowMax(float a, float b) {
+  float out;
+  asm("max.NaN.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+  return out;
+}
+
 __device__ __forceinline__ float quadMax(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-  return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+  v = rowMax(v, __shfl_xor_sync(0xffffffffu, v, 1));
+  return rowMax(v, __shfl_xor_sync(0xffffffffu, v, 2));
 }
 
 __device__ __forceinline__ uint32_t pack4_s8(float a, float b, float c, float d, float inv) {
@@ -297,7 +305,7 @@ __device__ __forceinline__ void prepRowHalfNoNorm(const half* __restrict__ src, 
     v[ks][0] = f0.x; v[ks][1] = f0.y; v[ks][2] = f1.x; v[ks][3] = f1.y;
     v[ks][4] = f2.x; v[ks][5] = f2.y; v[ks][6] = f3.x; v[ks][7] = f3.y;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(v[ks][i]));
+    for (int i = 0; i < 8; ++i) mx = rowMax(mx, fabsf(v[ks][i]));
   }
   mx = quadMax(mx);
   const bool nf = live && !(mx < 3.4e38f);
@@ -366,7 +374,7 @@ __device__ __forceinline__ void prepRowPair(const __nv_bfloat16* __restrict__ sr
     v[ks][4] = fmaf(v[ks][4] * iv, s1.x, o1.x); v[ks][5] = fmaf(v[ks][5] * iv, s1.y, o1.y);
     v[ks][6] = fmaf(v[ks][6] * iv, s1.z, o1.z); v[ks][7] = fmaf(v[ks][7] * iv, s1.w, o1.w);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(v[ks][i]));
+    for (int i = 0; i < 8; ++i) mx = rowMax(mx, fabsf(v[ks][i]));
   }
   mx = quadMax(mx);
   const bool nf = live && (!(vr < 3.4e38f) || !(mx < 3.4e38f));
@@ -476,7 +484,7 @@ __device__ __forceinline__ void prepTilePlanarCoalesced(const __nv_bfloat16* __r
     v1[ks][4] = fmaf(v1[ks][4] * iv1, s1.x, o1.x); v1[ks][5] = fmaf(v1[ks][5] * iv1, s1.y, o1.y);
     v1[ks][6] = fmaf(v1[ks][6] * iv1, s1.z, o1.z); v1[ks][7] = fmaf(v1[ks][7] * iv1, s1.w, o1.w);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { mx0 = fmaxf(mx0, fabsf(v0[ks][i])); mx1 = fmaxf(mx1, fabsf(v1[ks][i])); }
+    for (int i = 0; i < 8; ++i) { mx0 = rowMax(mx0, fabsf(v0[ks][i])); mx1 = rowMax(mx1, fabsf(v1[ks][i])); }
   }
   mx0 = quadMax(mx0); mx1 = quadMax(mx1);
   const bool nf0 = l0 && (!(vr0 < 3.4e38f) || !(mx0 < 3.4e38f));
