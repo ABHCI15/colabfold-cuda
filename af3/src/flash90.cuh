@@ -75,17 +75,17 @@ inline uint32_t* spBufDev() {
 inline bool prepareSeer16(int n) {
   auto& m = seer::metaDev16();
   if (capturingNow() || m.qMean || n < 1 || n > seer::MAX_N16) return false;
-  const size_t elems = (size_t)n * ((n + 63) / 64) * 128u;
+  const size_t blockElems = seer::meanMetaElems(n, (n + 63) / 64);
   constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
-  const size_t bytes = 2 * elems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES;
+  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES;
   if (!roomFor(bytes)) return false;
   half* q = nullptr;
   ++MEM_GEN;
   const auto err = lfMalloc(&q, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
-  auto* b = reinterpret_cast<float*>(q + 2 * elems);
-  m = {q, q + elems, b, reinterpret_cast<uint32_t*>(b + scores)};
+  auto* b = reinterpret_cast<float*>(q + 2 * blockElems);
+  m = {q, q + blockElems, b, reinterpret_cast<uint32_t*>(b + scores)};
   return true;
 }
 #if LF_FL8_SEER_WIDE

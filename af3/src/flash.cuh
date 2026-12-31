@@ -5075,6 +5075,9 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
   const uint8_t* kBase = K8 + baseTok * 128u + (size_t)(lane * 4);
   float sq0 = 0.f, sq1 = 0.f, sq2 = 0.f, sq3 = 0.f;
   float sk0 = 0.f, sk1 = 0.f, sk2 = 0.f, sk3 = 0.f;
+#if LF_FL_SEER_VARISO
+  float qSq = 0.f, kSq = 0.f;
+#endif
   if constexpr (Q8) {
     const uint8_t* qBase = reinterpret_cast<const uint8_t*>(qkvg + baseTok * 512u) + (size_t)(lane * 4);
 #pragma unroll 4
@@ -5086,6 +5089,10 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
       seer::unpackE4m3x4ToF(kw, k0, k1, k2, k3);
       sq0 += q0; sq1 += q1; sq2 += q2; sq3 += q3;
       sk0 += k0; sk1 += k1; sk2 += k2; sk3 += k3;
+#if LF_FL_SEER_VARISO
+      qSq = fmaf(q0, q0, qSq); qSq = fmaf(q1, q1, qSq); qSq = fmaf(q2, q2, qSq); qSq = fmaf(q3, q3, qSq);
+      kSq = fmaf(k0, k0, kSq); kSq = fmaf(k1, k1, kSq); kSq = fmaf(k2, k2, kSq); kSq = fmaf(k3, k3, kSq);
+#endif
     }
   } else {
     const half* qBase = qkvg + baseTok * 512u + (size_t)(lane * 4);
@@ -5099,10 +5106,20 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
       seer::unpackE4m3x4ToF(kw, k0, k1, k2, k3);
       sq0 += qa.x; sq1 += qa.y; sq2 += qb.x; sq3 += qb.y;
       sk0 += k0;   sk1 += k1;   sk2 += k2;   sk3 += k3;
+#if LF_FL_SEER_VARISO
+      qSq = fmaf(qa.x, qa.x, qSq); qSq = fmaf(qa.y, qa.y, qSq); qSq = fmaf(qb.x, qb.x, qSq); qSq = fmaf(qb.y, qb.y, qSq);
+      kSq = fmaf(k0, k0, kSq); kSq = fmaf(k1, k1, kSq); kSq = fmaf(k2, k2, kSq); kSq = fmaf(k3, k3, kSq);
+#endif
     }
   }
   __shared__ float4 sQ[4][32];
   __shared__ float4 sK[4][32];
+#if LF_FL_SEER_VARISO
+  __shared__ float sQSq[4][32];
+  __shared__ float sKSq[4][32];
+  sQSq[warp][lane] = qSq;
+  sKSq[warp][lane] = kSq;
+#endif
   sQ[warp][lane] = make_float4(sq0, sq1, sq2, sq3);
   sK[warp][lane] = make_float4(sk0, sk1, sk2, sk3);
   __syncthreads();
@@ -5120,6 +5137,26 @@ __global__ void __launch_bounds__(128, 4) seerMeanQKBlackwellK(
     const half2 h23 = __floats2half2_rn((a.z + b.z + c.z + d.z) * invLen, (a.w + b.w + c.w + d.w) * invLen);
     *reinterpret_cast<uint2*>(seerK + outOff) = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
   }
+#if LF_FL_SEER_VARISO
+  else if (warp == 2) {
+    float v = sQSq[0][lane] + sQSq[1][lane] + sQSq[2][lane] + sQSq[3][lane];
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, o); }
+    if ((lane & 7) == 0) {
+      const float sc2 = Q8 ? invLen : ((qs * qs) * invLen);
+      float* sqOut = reinterpret_cast<float*>(seerQ + (size_t)n * (size_t)tiles * 128u);
+      sqOut[((size_t)row * (size_t)tiles + (size_t)t) * 4u + (size_t)(lane >> 3)] = v * sc2;
+    }
+  } else if (warp == 3) {
+    float v = sKSq[0][lane] + sKSq[1][lane] + sKSq[2][lane] + sKSq[3][lane];
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, o); }
+    if ((lane & 7) == 0) {
+      float* sqOut = reinterpret_cast<float*>(seerK + (size_t)n * (size_t)tiles * 128u);
+      sqOut[((size_t)row * (size_t)tiles + (size_t)t) * 4u + (size_t)(lane >> 3)] = v * invLen;
+    }
+  }
+#endif
 #else
   (void)qkvg; (void)K8; (void)seerQ; (void)seerK; (void)n; (void)rows; (void)tiles; (void)qs;
 #endif
@@ -5195,7 +5232,7 @@ inline const uint32_t* blackwellMask(const half* qkvg, const uint8_t* K8, const 
   const int tiles = (n + 63) / 64;
 #if LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12
   const float qs = scale * LOG2E;
-  const bool meanDone = (job.fusedQkvg == qkvg && job.fusedK8 == K8 && job.fusedN == n &&
+  const bool meanDone = (!LF_FL_SEER_VARISO && job.fusedQkvg == qkvg && job.fusedK8 == K8 && job.fusedN == n &&
                          job.fusedRows == (int)rows && job.fusedQ8 == q8 && job.fusedQs == qs);
   job.clearFused();
   if (!meanDone) {
