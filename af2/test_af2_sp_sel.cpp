@@ -384,8 +384,35 @@ void testChunkAlignmentAndWholeVsChunkedInvariance() {
     }
   }
 
+#if LF_AF2_SP_CHUNK64
+  // At 1985, 66 rows still fit. One token later 66 rows would
+  // require four more pairs than the 131072-pair budget permits.
+  assert(af2sp::alignChunkSize(1985, 131072 / 1985) == 65);
+  assert(af2sp::alignChunkSize(1986, 131072 / 1986) > 65);
+  assert(af2sp::alignChunkSize(2048, 131072 / 2048) == 64);
+  assert(af2sp::alignChunkSize(2049, 131072 / 2049) > 63);
+  // For each cap there is just one legal non-final height. Enumerate
+  // final heights independently, including the just-too-long remainder.
+  for (size_t cap = 64; cap < 72; ++cap) {
+    for (size_t L = 769; L <= 4096; ++L) {
+      size_t finalRows = 0;
+      for (size_t f = 64; f <= cap; ++f)
+        if ((L - f) % 64 == 0) finalRows = f;
+      const size_t R = af2sp::alignChunkSize(L, cap);
+      if (!finalRows) { assert(R > cap); continue; }
+      assert(R == finalRows && R <= cap);
+      size_t left = L;
+      while (left > finalRows) {
+        assert(af2sp::nextChunkRows(left, R) == 64);
+        left -= 64;
+      }
+      assert(af2sp::nextChunkRows(left, R) == finalRows);
+    }
+  }
+#endif
+
   // 2. Bit-exact whole vs forced-chunked selector mask invariance across diverse shapes.
-  const int shapes[] = {769, 896, 900, 1000, 1024, 1500, 2610};
+  const int shapes[] = {769, 896, 900, 1000, 1024, 1500, 1857, 1924, 1985, 2048, 2610};
   for (int L : shapes) {
     const int tiles = (L + 63) / 64;
     // Generate deterministic pseudo-random non-uniform softmax weights per (row, qt, kt).
@@ -414,8 +441,15 @@ void testChunkAlignmentAndWholeVsChunkedInvariance() {
     }
 
     const auto whole = runSelectorSliceRef(rw, L, 0, L, 50, 0.70f, 50, 3);
-    // Force aggressive chunking (rawR = 72) and assert bit-exact equality on every (rg, qt).
-    const size_t R = af2sp::alignChunkSize((size_t)L, 72u);
+    // Exercise the actual narrow limits, including partially filled last groups.
+    const bool narrow = L == 1857 || L == 1924 || L == 1985 || L == 2048;
+    const size_t raw = narrow ? ((size_t)64 << 20) / ((size_t)L * 512u) : 72u;
+    const size_t R = af2sp::alignChunkSize((size_t)L, raw);
+#if LF_AF2_SP_CHUNK64
+    if (narrow) assert(R <= raw);
+#else
+    if (narrow) assert(R > raw);
+#endif
     assert(R < (size_t)L);
     for (size_t b0 = 0u; b0 < (size_t)L;) {
       const size_t bc = af2sp::nextChunkRows((size_t)L - b0, R);

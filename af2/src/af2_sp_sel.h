@@ -210,10 +210,31 @@ inline WorkspaceLayout computeWorkspaceLayout(int L, int msaRows, int maxH) {
   return lay;
 }
 
+// Optional narrow schedule for the Hopper sparse path. For example, at
+// L=2048 the normal memory cap is 64 rows. All 32 chunks can be 64.
+#ifndef LF_AF2_SP_CHUNK64
+#define LF_AF2_SP_CHUNK64 0
+#endif
+#if LF_AF2_SP_CHUNK64 != 0 && LF_AF2_SP_CHUNK64 != 1
+#error "LF_AF2_SP_CHUNK64 must be 0 or 1"
+#endif
+#if LF_AF2_SP_CHUNK64
+inline size_t narrowTail(size_t rows, size_t cap) {
+  // From 64 to 71 available rows, every non-final chunk must have exactly
+  // 64 rows. Only the last may carry the remainder. Zero declines.
+  if (rows <= cap || cap < CHUNK_MIN_ROWS || cap >= CHUNK_MIN_ROWS + CHUNK_ALIGN) return 0;
+  const size_t tail = CHUNK_MIN_ROWS + rows % CHUNK_MIN_ROWS;
+  return tail <= cap ? tail : 0;
+}
+#endif
+
 // Align chunked triangleAttentionGrid row count so every chunk has >= 64 rows (fl90::use)
 // and every non-final chunk is a multiple of 8 rows (af2SpSoftWgmmaK 8-row CTA alignment).
 inline size_t alignChunkSize(size_t L, size_t rawR) {
   if (L <= CHUNK_MIN_ROWS || rawR >= L) { return L; }
+#if LF_AF2_SP_CHUNK64
+  if (const size_t tail = narrowTail(L, rawR)) { return tail; }
+#endif
   const size_t last = CHUNK_MIN_ROWS + (L % CHUNK_ALIGN);
   if (L <= last + CHUNK_MIN_ROWS) { return L; }
   const size_t body = L - last;
@@ -230,6 +251,9 @@ inline size_t alignChunkSize(size_t L, size_t rawR) {
 
 inline size_t nextChunkRows(size_t remaining, size_t R) {
   if (R == 0u || remaining <= R) { return remaining; }
+#if LF_AF2_SP_CHUNK64
+  if (narrowTail(remaining, R)) { return CHUNK_MIN_ROWS; }
+#endif
   const size_t last = CHUNK_MIN_ROWS + (remaining % CHUNK_ALIGN);
   if (remaining < last + CHUNK_MIN_ROWS) { return remaining; }
   const size_t body = remaining - last;
