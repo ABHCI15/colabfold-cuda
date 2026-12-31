@@ -383,18 +383,21 @@ void runBench() {
     // makeGroupInput injects no duplicate names here, so every residue keeps all kM rows and
     // every row is a permutation of that group's own slot set.  Structural, not a blessed number.
     CHECK(lastGs.size() == static_cast<size_t>(kRes), "groups_120x12xM6: one group per residue");
-    for (const auto& g : lastGs) {
+    for (size_t gi = 0; gi < lastGs.size(); ++gi) {
+      const auto& g = lastGs[gi];
       CHECK(g.size() == static_cast<size_t>(kM), "groups_120x12xM6: all rows retained");
       for (const auto& r : g) {
         CHECK(r.size() == static_cast<size_t>(kDense), "groups_120x12xM6: row width");
-        // Distinctness alone admits distinct but incorrect slot ids, so require every row to be
-        // a permutation of the group's own slot set, taking row 0 as that set.
-        std::vector<int> s = r, ref = g[0];
-        std::sort(s.begin(), s.end()); std::sort(ref.begin(), ref.end());
+        // Every row must be a permutation of THIS group's own input slots, which makeGroupInput
+        // lays out as gi*kDense + 0..kDense-1.  Taking row 0 as the reference instead would pass a
+        // group whose every row carries the same wrong set, so the reference comes from the input.
+        std::vector<int> s = r, ref(kDense);
+        for (int d = 0; d < kDense; ++d) ref[d] = static_cast<int>(gi) * kDense + d;
+        std::sort(s.begin(), s.end());
         bool bij = (s == ref);
         for (size_t i2 = 1; i2 < s.size(); ++i2)
           if (s[i2] == s[i2 - 1]) bij = false;
-        CHECK(bij, "groups_120x12xM6: row must be a permutation of the group's slots");
+        CHECK(bij, "groups_120x12xM6: row must be a permutation of its group's input slots");
       }
     }
     std::cout << "groups_120x12xM6     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
