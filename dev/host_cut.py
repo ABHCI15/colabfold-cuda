@@ -7,9 +7,9 @@ is thrown away at the link. `inline void f(int a) { ... }` becomes `inline void 
 messages keep their line numbers. Left whole: kernels and device functions, constexpr functions, structs, members defined
 outside their class, macros, and host templates under 40 lines (a struct's own code may use them).
 
-    dev/host_cut.py <repository> <copy>      only files whose text changed are written
+    dev/host_cut.py <repository> <copy>      start with a new or empty output directory
 """
-import glob, os, re, sys
+import glob, json, os, re, sys, tempfile
 from multiprocessing import Pool
 
 PORTS = ('af3', 'ef2', 'af2', 'bioemu2', 'rfd4p', 'plm', 'msap', 'mfold')
@@ -67,7 +67,7 @@ def skip(t, i):
 
 
 def closing(t, i):
-    """The brace that closes the one at i. The branches of an #if close the same braces: each starts at the depth of the #if."""
+    """The brace that closes the one at i, as the first branch of every #if has it (a brace may stand in one branch only)."""
     depth, open_ifs = 0, []
     while i < len(t):
         j = skip(t, i)
@@ -75,11 +75,17 @@ def closing(t, i):
             if t[i] == '#':
                 w = re.match(r'#[ \t]*(\w*)', t[i:j])[1]
                 if w in ('if', 'ifdef', 'ifndef'):
-                    open_ifs.append(depth)
+                    open_ifs.append([depth, None])
                 elif w in ('else', 'elif'):
-                    depth = open_ifs[-1] if open_ifs else 0
+                    if not open_ifs:           # the head itself stands in the branches
+                        depth = 0
+                    else:
+                        if open_ifs[-1][1] is None:
+                            open_ifs[-1][1] = depth
+                        depth = open_ifs[-1][0]
                 elif w == 'endif' and open_ifs:
-                    open_ifs.pop()
+                    first = open_ifs.pop()[1]
+                    depth = depth if first is None else first
             i = j
             continue
         if t[i] == '{':
@@ -103,7 +109,7 @@ def bare(pattern, s):
 def host_function(head, device):
     """Whether a brace after `head` opens the body of a host function that can stand as a declaration."""
     p, words = head.find('('), set(re.findall(r'\w+', head))
-    if p <= 0 or words & {'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
+    if p <= 0 or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return', 'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
         return False
     flat = bare(r'\([^()]*\)', head)           # without argument lists
     plain = bare(r'<[^<>]*>', flat)            # ... and template lists
@@ -124,6 +130,8 @@ def declaration(body):
     two = re.match(r'\{[ \t]*(//[^\n]*)?\n([ \t]*#[ \t]*else[^\n]*\n)([^{}]*)\{([ \t]*(//[^\n]*)?\n[ \t]*#[ \t]*endif[^\n]*\n)', body)
     if two:                                    # one body under the two heads of an #if
         if re.search(r'^[ \t]*#[ \t]*(?:define|undef)\b', body, re.M):
+            return None
+        if sum(w.startswith('if') - (w == 'endif') for w in re.findall(r'^[ \t]*#[ \t]*(\w+)', body[two.end():], re.M)):
             return None
         r = ';\n' + two[2] + two[3] + ';' + two[4]
         return r + '\n' * (len(lines) - 1 - r.count('\n'))
@@ -210,9 +218,42 @@ def one(job):
     os.replace(tmp, dst)
 
 
+def prepare_copy(root, copy, jobs):
+    """Reserve output names before workers start. Only forget files we wrote."""
+    root, copy = os.path.realpath(root), os.path.realpath(copy)
+    if not jobs or os.path.commonpath((root, copy)) == copy:
+        raise ValueError('host_cut needs a source tree and a separate output directory')
+    os.makedirs(copy, exist_ok=True)
+    path = os.path.join(copy, '.host-cut-files.json')
+    try:
+        with open(path) as f:
+            previous = set(json.load(f))
+    except FileNotFoundError:
+        if os.listdir(copy):
+            raise ValueError(f'{copy}: expected an empty directory for the first host cut')
+        previous = set()
+    current = set(jobs)
+    if previous == current:
+        return
+    for name in current - previous:
+        if os.path.lexists(os.path.join(copy, name)):
+            raise ValueError(f'{name}: already exists outside the host cut')
+    if previous - current:
+        for d, _, names in os.walk(copy):
+            for name in names:
+                p = os.path.join(d, name)
+                rel = os.path.relpath(p, copy)
+                if rel in previous and rel not in current:
+                    os.remove(p)
+    # A later invocation can identify partial output after an interrupted cut.
+    with tempfile.NamedTemporaryFile(mode='w', dir=copy, delete=False) as f:
+        json.dump(sorted(current), f)
+    os.replace(f.name, path)
+
+
 def main(root, copy):
     jobs = {}
-    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/relax', 'cpp', '.'):
+    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/rfd4p/featurise', 'cpp/relax', 'cpp', '.'):
         for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
             for f in glob.glob(os.path.join(root, top, d, '*')):
                 if f.endswith(('.cuh', '.h', '.hpp', '.cu', '.inc')) and os.path.isfile(f):
@@ -222,6 +263,7 @@ def main(root, copy):
         with open(os.path.join(root, f), encoding='utf-8', errors='surrogateescape') as h:
             texts.append(h.read())
     device = device_macros(texts)
+    prepare_copy(root, copy, jobs)
     cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/'))
     work = [(os.path.join(root, f), os.path.join(copy, f), device if f.startswith(cutting) and f.endswith(('.cuh', '.cu')) else None)
             for f in jobs]
@@ -229,10 +271,6 @@ def main(root, copy):
     with Pool(min(16, os.cpu_count() or 1)) as pool:
         for _ in pool.imap_unordered(one, work):
             pass
-    for d, _, names in os.walk(copy):          # a header taken out of the repository
-        for n in names:
-            if os.path.normpath(os.path.relpath(os.path.join(d, n), copy)) not in jobs:
-                os.remove(os.path.join(d, n))
     print(f'{len(work)} files, {len(device) - 2} device macros')
 
 

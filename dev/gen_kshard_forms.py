@@ -35,14 +35,13 @@ def end_of_list(t, i):
 
 
 def declarations():
-    """Which arguments of a kernel are __grid_constant__ (its symbol does not say), and the forms a header instantiates itself."""
-    marked, own = {}, set()
+    """Which arguments of a kernel are __grid_constant__ (its symbol does not say)."""
+    marked = {}
     name = re.compile(r'(\w+)\s*\(')
     files = [f for d in ('*/src/', 'cpp/*/src/') for e in ('*.cuh', '*.cu', '*.h') for f in glob.glob(os.path.join(ROOT, d + e))]
     for f in files:
         with open(f, errors='replace') as h:
             t = re.sub(r'//[^\n]*', '', h.read())
-        own.update(re.findall(r'template\s+__global__\s+void\s+(\w+<[^()]*>)\s*\(', t))
         for m in re.finditer(r'__global__', t):
             k = name.search(t, m.end())
             while k and k[1] in ('__launch_bounds__', '__attribute__', '__maxnreg__'):
@@ -52,11 +51,11 @@ def declarations():
                 s = frozenset(i for i, x in enumerate(a) if '__grid_constant__' in x)
                 if s:
                     marked.setdefault(k[1], set()).add((len(a), s))
-    return marked, own
+    return marked
 
 
 def forms(obj):
-    marked, own = declarations()
+    marked = declarations()
     found = sorted({n[len('.text.'):] for n, sm, h in kernels.kernels(obj)[0] if n.startswith('.text.')})
     out = set()
     for x in subprocess.run(['c++filt'], input='\n'.join(found), capture_output=True, text=True, check=True).stdout.splitlines():
@@ -68,8 +67,6 @@ def forms(obj):
             depth += (x[i] == '<') - (x[i] == '>')
             i += 1
         name, targs, args = m[2], split(x[m.end():i - 1]), split(x[i + 1:x.rindex(')')])
-        if name + x[m.end() - 1:i] in own:
-            continue
         for k, a in enumerate(args):
             if 'is_same_v' in a:               # TriOutAux<TP, BIAS> of af3/src/fusedtriangle.cuh: the symbol leaves out what is compared
                 assert name in ('triOutK', 'triOutPK'), x

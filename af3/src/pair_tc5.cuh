@@ -71,7 +71,7 @@ __global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K,
 #else
 ;
 #endif
-#if LF_OWN(0) && defined(LF_DIFFUSION_TU_SPLIT)
+#if LF_OWN(0) && defined(LF_DIFFUSION_TU_SPLIT) && !LF_KSHARD_EXPLICIT      // (else its list names it, kshard_forms)
 template __global__ void kMajorK<true>(const half* __restrict__, half* __restrict__, int, int, int);
 #endif
 template <bool Perm32 = false>

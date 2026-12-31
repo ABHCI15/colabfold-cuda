@@ -298,6 +298,7 @@ template __global__ void pairfuse80_i8::packWoutI8K<false>(__half const*, unsign
 template __global__ void pairfuse80_i8::packWqkvgWbRawI8K<false>(__half const*, __half const*, __half const*, __half const*, __half const*, int, unsigned char*);
 template __global__ void pairfuse80_i8::packWtInRawI8K<false>(__half const*, __half const*, __half const*, unsigned char*);
 template __global__ void ptc::kMajorK<false>(__half const*, __half*, int, int, int);
+template __global__ void ptc::kMajorK<true>(__half const*, __half*, int, int, int);
 template __global__ void ptc::transTc<1>(const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, const __grid_constant__ CUtensorMap_st, __nv_bfloat16*, float const*, float const*, unsigned long);
 template __global__ void rectCenterNormK<__half>(float const*, __half*, unsigned long, unsigned long, int, unsigned long, float const*, float const*);
 template __global__ void rectCenterNormK<float>(float const*, float*, unsigned long, unsigned long, int, unsigned long, float const*, float const*);

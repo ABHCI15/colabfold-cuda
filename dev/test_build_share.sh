@@ -33,7 +33,7 @@ if [ -e "$dir/retry" ]; then
     mode=short; [[ "$all" != *" -DLF_KSHARD_EXPLICIT=0 "* ]] || mode=full
     echo "$part $mode" >> "$dir/shards"
     # (the short form comes from the copy without host bodies, the full form from the sources)
-    case "$mode:$src" in short:*cut/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
+    case "$mode:$src" in short:*cut/af3/src/*|short:*/.kcut/v1/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
     [ -n "$quoted" ] || exit 1
     if [[ "$part" == 1 && ( "$scenario" == broken || ( "$scenario" == compile && "$mode" == short ) ) ]]; then exit 1; fi
     echo "$mode" > "$out"; exit 0
@@ -71,6 +71,7 @@ want() { [ "$2" = "$3" ] || { echo "FAIL $1: $2, not $3" >&2; exit 1; }; }
 
 both() {        # the unit of one text once, the other twice, whatever the order of the ports; both programs are there
   local r; r="$(sandbox both)"; run "$r" af2 af3 || { cat "$r/out" "$r/build.log"; exit 1; }
+  if grep -Fq 'kshard_forms/*.inc' "$r/out"; then echo 'FAIL: unmatched kernel list glob' >&2; exit 1; fi
   [ ! -s "$r/bin/only" ] || { echo "FAIL: LF_AF2_ONLY in shared build" >&2; exit 1; }
   want both "$(calls "$r")" "af2 flash90_two_tu;af3 flash90_one_tu;af3 flash90_two_tu"
   [ -x "$r/cf-af3" ] && [ -x "$r/cf-af2" ]; want "left over" "$(ls -d "$r"/.jobs.* "$r"/cf-*.o 2>/dev/null || true)" ""

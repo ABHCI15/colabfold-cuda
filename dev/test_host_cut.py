@@ -13,6 +13,15 @@ class CutTests(unittest.TestCase):
         self.assertEqual(text.count('\n'), result.count('\n'))
         return result
 
+    def test_brace_in_one_branch(self):
+        src = ('#if A\ninline void f(int* p, int n) {\n#else\ninline void f(int* p) {\n#endif\n#if A\n  if (!p) {\n    p = get();\n#else\n'
+               '  p = get();\n#endif\n    use(p);\n#if A\n  }\n#endif\n  for (int i = 0; i < 4; i++) {\n    use(p + i);\n  }\n}\nint after;\n')
+        got = self.cut(src)
+        self.assertNotIn('use', got)
+        self.assertNotIn('for', got)
+        self.assertEqual([l for l in got.split('\n') if l.strip()],
+                         ['#if A', 'inline void f(int* p, int n) ;', '#else', 'inline void f(int* p) ;', '#endif', 'int after;'])
+
     def test_device_aliases_across_headers(self):
         header = ('#define ATTR DEV\n#define DEV __device__\n'
                   '#define GL(x) __global__ \\\n __launch_bounds__(x)\n'
@@ -54,6 +63,38 @@ class CutTests(unittest.TestCase):
         dual = ('#if USE\ninline void first() {\n#else\ninline void second() {\n#endif\n'
                 '#define TILE 8\n}\n')
         self.assertEqual(dual, self.cut(dual))
+
+    def test_copy_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'cut'
+            source = root / 'driver.cu'
+            source.write_text('driver')
+            with self.assertRaises(ValueError):
+                host_cut.prepare_copy(root, root, ['driver.cu'])
+            with self.assertRaises(ValueError):
+                host_cut.prepare_copy(out, root, ['driver.cu'])
+            self.assertEqual(source.read_text(), 'driver')
+            out.mkdir()
+            note = out / 'note.txt'
+            note.write_text('keep')
+            with self.assertRaises(ValueError):
+                host_cut.prepare_copy(root, out, ['driver.cu'])
+            self.assertEqual(note.read_text(), 'keep')
+
+    def test_forget_only_previous_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'cut'
+            host_cut.prepare_copy(root, out, ['old.cuh', 'driver.cu'])
+            for name in ['old.cuh', 'driver.cu', 'extra.h']:
+                (out / name).write_text(name)
+            host_cut.prepare_copy(root, out, ['driver.cu'])
+            self.assertFalse((out / 'old.cuh').exists())
+            self.assertEqual((out / 'driver.cu').read_text(), 'driver.cu')
+            self.assertEqual((out / 'extra.h').read_text(), 'extra.h')
+            with self.assertRaises(ValueError):
+                host_cut.prepare_copy(root, out, ['driver.cu', 'extra.h'])
 
     def test_changed_text_only(self):
         with tempfile.TemporaryDirectory() as tmp:
