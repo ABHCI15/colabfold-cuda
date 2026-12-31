@@ -48,6 +48,9 @@ void tu_runToutTin16(int C, const __nv_bfloat16* prod, const float* gammaOut, co
                      int n, int np, int Kout, int productsOut, int liveIn, unsigned* pvOvf, cudaStream_t stream) {
   gStream = stream;
   if (C == 320) launchToutTin16<320>(prod, gammaOut, betaOut, wOutKMajor, pair, wIn, lnScIn, lnOfIn, mask, aIn, bIn, t2, n, np, Kout, productsOut, liveIn, pvOvf);
+#if (LF_TOUTW16_384 & 1)
+  else if (C == 384) launchToutTin16<384>(prod, gammaOut, betaOut, wOutKMajor, pair, wIn, lnScIn, lnOfIn, mask, aIn, bIn, t2, n, np, Kout, productsOut, liveIn, pvOvf);
+#endif
   else if (C == 448) launchToutTin16<448>(prod, gammaOut, betaOut, wOutKMajor, pair, wIn, lnScIn, lnOfIn, mask, aIn, bIn, t2, n, np, Kout, productsOut, liveIn, pvOvf);
   else {
     fprintf(stderr, "tinw90::tu_runToutTin16: unsupported width %d\n", C);

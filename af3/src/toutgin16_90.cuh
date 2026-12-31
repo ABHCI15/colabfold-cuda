@@ -6,6 +6,7 @@
 // during Phase 1C. Eliminates the full L*L*C BF16 pair HBM read of pairAttention1 + 1 launch/block.
 // Requires LF_TOUTW16_GIN16=1 (default 0).
 #pragma once
+#include "toutw16_384.h"
 #include "kshard.h"
 
 #if LF_TOUTW16_GIN16
@@ -742,6 +743,11 @@ cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStrea
   if (C == 320) {
     return useCl2 ? launchToutRowOne<320, true>(dev, sms, pt, stream) : launchToutRowOne<320, false>(dev, sms, pt, stream);
   }
+#if (LF_TOUTW16_384 & 2)
+  if (C == 384) {
+    return useCl2 ? launchToutRowOne<384, true>(dev, sms, pt, stream) : launchToutRowOne<384, false>(dev, sms, pt, stream);
+  }
+#endif
   fprintf(stderr, "ginw90::launchF16ToutGinTU: unsupported width C=%d\n", C);
   return cudaErrorInvalidValue;
 }
