@@ -16,6 +16,8 @@ KT_OUT=k.csv KT_RAW=k.raw.csv LD_PRELOAD=./libktrace.so \
   --recycles=10 --samples=5 --steps=200 --seed=1 --approx=2 --spatt --out=a,b,c
 ```
 
+Put `timeout` before `env`, e.g. `timeout 300s env KT_OUT=k.csv KT_RAW=k.raw.csv LD_PRELOAD=./libktrace.so ./cf-af3 ...`. Preloading the wrapper too can overwrite the trace when it exits.
+
 | variable | meaning |
 |---|---|
 | `KT_OUT` | per-kernel aggregate CSV |
