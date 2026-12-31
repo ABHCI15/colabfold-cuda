@@ -17,7 +17,7 @@
 #define LF_MX8TRI12_TAIL 1
 #endif
 #ifndef LF_MX8TRI12_BK128
-#define LF_MX8TRI12_BK128 0
+#define LF_MX8TRI12_BK128 1
 #endif
 #if LF_MX8TRI12_BK128 != 0 && LF_MX8TRI12_BK128 != 1
 #error "LF_MX8TRI12_BK128 must be 0 or 1"
