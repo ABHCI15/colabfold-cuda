@@ -2956,6 +2956,7 @@ goutTrans80V2K(const half* __restrict__ gathered, const half* __restrict__ Wout,
 // -----------------------------------------------------------------------------
 }  // namespace pairfuse80
 #include "pairfuse80_i8.cuh"
+#include "pf_i8_res.cuh"
 #if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
 #include "pairh16_sm86_host.cuh"
 #endif
@@ -3170,6 +3171,9 @@ inline void warm() {
   (void)v2TransPtxOk();
 #endif
 #endif
+#if LF_PF_I8_RES && defined(LF_AF3_MAIN_TU) && !LF_REG_STAGES && !LF_PAIR_FP16
+  pf_i8_res::warm();
+#endif
 }
 
 inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
@@ -3200,6 +3204,19 @@ inline bool runToutTin(const __nv_bfloat16* prod, const float* cnScale, const fl
     }
 #endif
     return false;
+  }
+#endif
+#if LF_PF_I8_RES && defined(LF_AF3_MAIN_TU) && !LF_REG_STAGES && !LF_PAIR_FP16
+  if (pf_i8_res::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
+                               FUSE_TIN.inLnScale, FUSE_TIN.inLnOffset, aIn, bIn,
+                               n, np, cs, FUSE_TIN.abLim, Kout)) {
+    FUSE_TIN.done = true;
+    FUSE_TIN.a = aIn;
+    FUSE_TIN.b = bIn;
+    FUSE_TIN.t2 = t2;
+    FUSE_TIN.np = np;
+    FUSE_TIN.cs = cs;
+    return true;
   }
 #endif
   if (pairfuse80_i8::tryRunToutTin(prod, cnScale, cnOffset, Wout, t2, pair, FUSE_TIN.mask,
@@ -3291,6 +3308,15 @@ inline bool runToutGin(const __nv_bfloat16* prod, const float* cnScale, const fl
     return true;
   }
 #endif
+#if LF_PF_I8_RES && defined(LF_AF3_MAIN_TU) && !LF_REG_STAGES && !LF_PAIR_FP16
+  if (pf_i8_res::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
+                               FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.qb,
+                               FUSE_GIN.out, FUSE_GIN.bias,
+                               n, np, cs, FUSE_GIN.heads, FUSE_GIN.stride, Kout)) {
+    FUSE_GIN.done = true;
+    return true;
+  }
+#endif
   if (pairfuse80_i8::tryRunToutGin(prod, cnScale, cnOffset, Wout, t2In, pair,
                                    FUSE_GIN.gLnScale, FUSE_GIN.gLnOffset, FUSE_GIN.Wq, FUSE_GIN.Wb,
                                    FUSE_GIN.qb, FUSE_GIN.out, FUSE_GIN.bias,
@@ -3345,6 +3371,18 @@ inline bool runGoutGin(const half* gatheredRow, const half* WoutRow, const float
                        half* qkvgCol, half* biasCol, int n, int heads, int stride) {
 #if LF_PAIRFUSE80 && !LF_REG_STAGES
   if (!FUSE_GOUT_GIN.want || !PAIR16 || !onAmpere() || !fitsSmem(SMEM_GOUT_GIN) || FUSE_GOUT_GIN.n != n) return false;
+#if LF_PF_I8_RES && defined(LF_AF3_MAIN_TU) && !LF_REG_STAGES && !LF_PAIR_FP16
+  if (pf_i8_res::tryRunGoutGin(gatheredRow, WoutRow, obRow, pair,
+                               FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset, FUSE_GOUT_GIN.qbCol,
+                               qkvgCol, biasCol, n, heads, stride, FUSE_GOUT_GIN.swapBias)) {
+    FUSE_GOUT_GIN.done = true;
+    FUSE_GOUT_GIN.out = qkvgCol;
+    FUSE_GOUT_GIN.bias = biasCol;
+    FUSE_GOUT_GIN.heads = heads;
+    FUSE_GOUT_GIN.stride = stride;
+    return true;
+  }
+#endif
   if (pairfuse80_i8::tryRunGoutGin(gatheredRow, WoutRow, obRow, pair,
                                    FUSE_GOUT_GIN.gLnScale, FUSE_GOUT_GIN.gLnOffset,
                                    FUSE_GOUT_GIN.WqCol, FUSE_GOUT_GIN.WbCol, FUSE_GOUT_GIN.qbCol,

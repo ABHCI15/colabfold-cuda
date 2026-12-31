@@ -1,0 +1,54 @@
+// pf_i8_res.bean - Formal CuBeans Algorithmic Specification for SMEM-Resident INT8 Pairformer
+// Projection Kernels (triInI8Res80K, toutTinI8Res96K, toutGinI8Res82K, goutGinI8Res82K).
+//
+// Hits 9,851 ms (~30.4% of default sm_86 dense OpenBind-0 trunk, 100% dense, zero merging).
+// Production CUDA implementation: af3/src/pf_i8_res.cuh behind opt-in -DLF_PF_I8_RES=0.
+// Emit recipe:
+//   python3 external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/bean_out af3/src/bean/pf_i8_res.bean
+
+bean pf_i8_res_proj_i8(
+    X: bf16[M, C],
+    LnS: f32[C],
+    LnO: f32[C],
+    Mask: f32[M],
+    WpA: i8[C, C],
+    ScPA: f32[C],
+    WgtA: i8[C, C],
+    ScGtA: f32[C],
+    Wg: i8[C, C],
+    ScG: f32[C]
+) -> (
+    AOut: bf16[C, M],
+    T2Out: f16[M, C]
+) {
+  par r in 0..M {
+    par c in 0..C {
+      let z_sum = tile_fold k in 0..C using Sum { f32(X[r, k]) }
+      let z_mu = z_sum / f32(C)
+      let z_var = tile_fold k in 0..C using Sum {
+        (f32(X[r, k]) - z_mu) * (f32(X[r, k]) - z_mu)
+      }
+      let z_iv = rsqrt(z_var / f32(C) + 1e-5)
+      let z_mx = tile_fold k in 0..C using Max {
+        abs((f32(X[r, k]) - z_mu) * z_iv * LnS[k] + LnO[k])
+      }
+      let z_sc = z_mx / 127.0
+      let z_inv = 127.0 / (z_mx + 1e-30)
+      let pa_i32 = tile_fold k in 0..C using Sum {
+        let zn = (f32(X[r, k]) - z_mu) * z_iv * LnS[k] + LnO[k]
+        clamp(zn * z_inv, -127.0, 127.0) * f32(WpA[c, k])
+      }
+      let ga_i32 = tile_fold k in 0..C using Sum {
+        let zn = (f32(X[r, k]) - z_mu) * z_iv * LnS[k] + LnO[k]
+        clamp(zn * z_inv, -127.0, 127.0) * f32(WgtA[c, k])
+      }
+      let tl_i32 = tile_fold k in 0..C using Sum {
+        let zn = (f32(X[r, k]) - z_mu) * z_iv * LnS[k] + LnO[k]
+        clamp(zn * z_inv, -127.0, 127.0) * f32(Wg[c, k])
+      }
+      let sa = 1.0 / (1.0 + exp(-(ga_i32 * z_sc * ScGtA[c])))
+      AOut[c, r] := bf16(pa_i32 * z_sc * ScPA[c] * sa * Mask[r])
+      T2Out[r, c] := f16(tl_i32 * z_sc * ScG[c])
+    }
+  }
+}
