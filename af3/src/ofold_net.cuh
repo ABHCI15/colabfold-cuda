@@ -2,6 +2,7 @@
 // embedder, the row-gated MSA stack, 32 OFormer blocks), the coordinate denoiser with its noise-gated token refiner,
 // the confidence head and the distogram.
 #pragma once
+#include <climits>
 #include "ofold_moe.cuh"
 
 #ifndef LF_OFOLD_TRIMULT80_MX8
@@ -544,16 +545,17 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
     half* x = tmp<half>(P * (size_t)C);
     ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
     half* ah = nullptr;
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-    const half* wLR4Mx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
-                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
-    const int TpMx = (T + 31) & ~31;
-    const int maxRowsMx = (T > 0 && Hm > 0) ? (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))) : 0;
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    const bool tryMx = T >= 128 && T <= INT_MAX - 31 && Hm == 128 && (C & 31) == 0 &&
+                       ((uintptr_t)x & 15u) == 0 && !dmx8::userNoFp8() && !dmx8::skip() && dmx8::st().ready();
+    const int TpMx = tryMx ? (T + 31) & ~31 : 0;
+    const int maxRowsMx = tryMx ? (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))) : 0;
     const int rowsPerPageMx = outgoing ? std::min(T, maxRowsMx) : std::min(T, (maxRowsMx / 128) * 128);
-    if (wLR4Mx && T >= 128 && Hm == 128 && (C & 31) == 0 && rowsPerPageMx > 0 &&
-        (((uintptr_t)x | (uintptr_t)wLR4Mx) & 15u) == 0 &&
-        !dmx8::userNoFp8() && !dmx8::skip() && dmx8::st().ready() &&
-        dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF)) {
+    const half* wLR4Mx = nullptr;
+    if (rowsPerPageMx > 0 && dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF))
+      wLR4Mx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                     p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+    if (wLR4Mx && ((uintptr_t)wLR4Mx & 15u) == 0) {
       const size_t qMat = (size_t)TpMx * (size_t)TpMx;
       const size_t sOne = dmx8::sfSize(TpMx, TpMx);
       dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/true);
@@ -581,44 +583,37 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
         }
       }
     }
-    if (!ah) {
 #endif
 #if LF_OFOLD_LIN80 && LF_OFOLD_TRIMULT80_I8
-    const half* wLR4I8 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
-                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
-    const int maxRowsI8 = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
-    if (wLR4I8 && T >= 128 && Hm == 128 && lin80::ready80() && (outgoing || maxRowsI8 >= 256)) {
-      const int rowsPerPage = outgoing ? std::min(T, maxRowsI8) : std::min(T, (maxRowsI8 / 256) * 256);
-      const int Kp = (T + 63) & ~63;
-      const int nChunks = outgoing ? 1 : ((Kp + 255) >> 8);
-      int8_t* aI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
-      int8_t* bI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
-      float* aSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
-      float* bSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
-      half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
-      for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
-        const int nr = std::min(rowsPerPage, T - r0);
-        lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4I8, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
-        lin80::triGatePermI8LR(aI8, aSc, bI8, bSc, lr4, mask2, r0, nr, T, Kp, Hm, outgoing, outgoing ? 0 : (r0 >> 8));
+    if (!ah) {
+      const half* wLR4I8 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                                 p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+      const int maxRowsI8 = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+      if (wLR4I8 && T >= 128 && Hm == 128 && lin80::ready80() && (outgoing || maxRowsI8 >= 256)) {
+        const int rowsPerPage = outgoing ? std::min(T, maxRowsI8) : std::min(T, (maxRowsI8 / 256) * 256);
+        const int Kp = (T + 63) & ~63;
+        const int nChunks = outgoing ? 1 : ((Kp + 255) >> 8);
+        int8_t* aI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+        int8_t* bI8 = tmp<int8_t>((size_t)Hm * (size_t)T * (size_t)Kp);
+        float* aSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+        float* bSc = tmpf((size_t)nChunks * (size_t)Hm * (size_t)T);
+        half* lr4 = tmp<half>((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm));
+        for (int r0 = 0; r0 < T; r0 += rowsPerPage) {
+          const int nr = std::min(rowsPerPage, T - r0);
+          lin80::gemmHalfOutRaw(x + (size_t)r0 * (size_t)T * (size_t)C, wLR4I8, lr4, (size_t)nr * (size_t)T, C, 4 * Hm);
+          lin80::triGatePermI8LR(aI8, aSc, bI8, bSc, lr4, mask2, r0, nr, T, Kp, Hm, outgoing, outgoing ? 0 : (r0 >> 8));
+        }
+        fr(lr4);
+        __nv_bfloat16* ub = tmp<__nv_bfloat16>(P_pad * (size_t)Hm);
+        lin80::triContractI8<__nv_bfloat16>(aI8, aSc, bI8, bSc, ub, T, Kp, Hm, Tp, (long long)P_pad, outgoing ? 0 : 256);
+        fr(aI8); fr(bI8); fr(aSc); fr(bSc);
+        ah = tmp<half>(P * (size_t)Hm);
+        lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ub, ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
+        fr(ub);
       }
-      fr(lr4);
-      __nv_bfloat16* ub = tmp<__nv_bfloat16>(P_pad * (size_t)Hm);
-      lin80::triContractI8<__nv_bfloat16>(aI8, aSc, bI8, bSc, ub, T, Kp, Hm, Tp, (long long)P_pad, outgoing ? 0 : 256);
-      fr(aI8); fr(bI8); fr(aSc); fr(bSc);
-      ah = tmp<half>(P * (size_t)Hm);
-      lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ub, ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
-      fr(ub);
     }
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-#else
-    else
 #endif
-#endif
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-    }
-    if (!ah)
-#endif
-    {
+    if (!ah) {
       half* lh = tmp<half>(P_pad * (size_t)Hm);
       half* rh = tmp<half>(P_pad * (size_t)Hm);
 #if LF_OFOLD_LIN80
