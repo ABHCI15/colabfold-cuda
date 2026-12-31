@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -114,6 +115,7 @@ static inline uint32_t packSlotName4(const int* names4) noexcept {
   int shift = 0;
   for (int q = 0; q < 4; ++q) {
     const int ch = names4[q];
+    if (ch < 0 || ch > 95) return 0xFFFFFFFFu;
     if (ch > 0) {
       u |= (uint32_t)(uint8_t)(char)(ch + 32) << shift;
       shift += 8;
@@ -1128,7 +1130,12 @@ inline int framePriority(int z) {
 inline std::vector<std::array<int, 4>> atomFrames(int n, int dense, const float* predMask, const int* element, const int* asym,
                                                   const int* isLigand, const int* isMod, const float* bonds) {
   std::vector<std::array<int, 4>> out;
+  if (dense < 0) throw std::invalid_argument("rf3::atomFrames: negative dense");
   if (n <= 0) return out;
+  if (dense > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)dense)
+    throw std::invalid_argument("rf3::atomFrames: slot count overflow");
+  if (!isLigand || !isMod || !asym)
+    throw std::invalid_argument("rf3::atomFrames: null token metadata pointer");
 
   // Group atomised tokens by asym in O(n + C log C) instead of O(C * n).
   detail::FlatIntMap asymMap;
@@ -1155,6 +1162,7 @@ inline std::vector<std::array<int, 4>> atomFrames(int n, int dense, const float*
     byChain[(size_t)cid].push_back(t);
   }
   if (rawAsym.empty()) return out;
+  if (!predMask || !element) throw std::invalid_argument("rf3::atomFrames: null predMask or element pointer");
 
   std::vector<size_t> cOrder(rawAsym.size());
   for (size_t i = 0; i < cOrder.size(); ++i) cOrder[i] = i;
@@ -1240,7 +1248,15 @@ struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::v
 // rf3_frames.py's (token a b c, the crop's token indices - each token's one atom), none otherwise
 
 inline Frames frames(const of3::Layout& L, const int* names, const std::vector<std::array<int, 4>>& lig) {
+  if (L.n < 0 || L.dense < 0)
+    throw std::invalid_argument("rf3::frames: negative token or dense count");
   const int n = L.n, D = L.dense;
+  if (D > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)D)
+    throw std::invalid_argument("rf3::frames: slot count overflow");
+  const size_t nSlots = (size_t)n * (size_t)D;
+  if (L.atomized.size() < (size_t)n || L.start.size() < (size_t)n ||
+      L.protein.size() < (size_t)n || L.exists.size() < nSlots)
+    throw std::invalid_argument("rf3::frames: Layout vectors shorter than n / n * dense");
   Frames F; F.f.assign((size_t)std::max(0, n), {-1, -1, -1}); F.has.assign((size_t)std::max(0, n), 0); F.ca.assign((size_t)std::max(0, n), -1);
   constexpr uint32_t kN   = detail::packLit4("N");
   constexpr uint32_t kCA  = detail::packLit4("CA");
@@ -1259,6 +1275,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
     for (int k = 0; k < D; ++k) {
       const size_t i = (size_t)t * (size_t)D + (size_t)k;
       if (!L.exists[i]) continue;
+      if (!names) throw std::invalid_argument("rf3::frames: null atom names for existing polymer atom");
       if (names[i * 4 + 3] > 0) {
         // Guard rare 4+ non-zero char edge case identically to baseline string match (none of N/CA/C/O4'/C1'/C2' is 4 chars).
         int nonZero = 0;
