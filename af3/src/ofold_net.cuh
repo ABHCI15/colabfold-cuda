@@ -186,6 +186,17 @@ inline void moeTransition(const L& p, TX* x, size_t rows, int C, const int* grou
     }
     maskRows(h, xp, valid + r0, n, C);
     ln(h, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+#if LF_OFOLD_MOE80_FS_H16 && LF_OFOLD_MOE80_FS_H16_ADD
+    if constexpr (std::is_same_v<TX, float>) {
+      if (C == 64 && (((uintptr_t)xp) & 15u) == 0) {
+        moe80::ScopedCombineAddDst cad(xp);
+        moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);
+        const size_t d = cad.rowsDone();
+        if (d < n) add(xp + d * (size_t)C, o + d * (size_t)C, (n - d) * (size_t)C);
+        continue;
+      }
+    }
+#endif
     moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);   // (a routed transition always has its mask)
     add(xp, o, n * C);
   }
