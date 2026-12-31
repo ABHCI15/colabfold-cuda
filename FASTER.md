@@ -1681,6 +1681,26 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1850, on | yoakiyama | Gradient benchmark helper | Find NCCL when a pip wheel installs it as a Python namespace package. |
 | #1851 `LF_OFOLD_MOE120_COMBINE_ADD_ONLY` 0, off | rdk | OFold on Blackwell RTX | Reuse the final expert combination for the residual add when no further projection or bias needs the intermediate. On an RTX 5090 the author measured 26.5 ms less trunk time for `8x5v` with one sample. |
 | #1852 `LF_BE2_PWA_BIAS_SMEM_EXT` 0, off | zhencao2006 | BioEmu-2, eight heads and at most 512 tokens | Stage the bias in shared memory. Bits 0 through 6 select `sm_80`, `sm_86`, `sm_87`, `sm_89`, `sm_100`, `sm_120` and `sm_121` respectively. Use the original path when the image or device lacks space. |
+| 9a600eea1, #1876 on main | ours | B200, OpenBind-0, Boltz-2 and RoseTTAFold3 | Below 64 tokens, use the older 8-bit attention kernel to avoid a crash. Checked at 16 to 400 tokens. Outputs at 64 and above were unchanged. |
+| 31d1b8409 and a72df7c86, on | NEON, ours | Standalone ColabFold build | Skip Hopper kernels that AlphaFold 2 cannot call. A joint build still shares the objects with AF3. The three-issuer probe also knows the standalone switch. |
+| #1870, on | gelnesr | 256-channel triangle multiplication | Contract only the live planes and their stand-ins. Bound the normal and edge TMA loads to supply zeros for the omitted planes. |
+| #1743 `LF_VSMOOTH_B2_RF3` 1 | sacdallago, DANIAL | Boltz-2 on Hopper, plain `--fp8` | Subtract the constant part before storing attention values. FoldBench R19 on H100, six paired seeds, gave a DockQ change of +0.05 points [−0.56, +0.64] and 120 of 186 top ligand successes in both arms. Bit 1 for RoseTTAFold3 stays off. |
+| #1854, on | CubeJerry | BioEmu-2 | Keep NaN through FP16 clamps, ReLU and softmax normalization. |
+| #1862, on | CubeJerry | OpenMM | Propagate a nonfinite constraint residual through the reduction so it cannot look like convergence. |
+| #1864, on | CubeJerry | OFold served jobs | Release scratch when a job returns an error or throws. |
+| #1859, on | Azuromalachite | Protenix training inputs | Check row and template counts before resizing and keep the line weights in bounds. |
+| #1866, on | CubeJerry | Gradients and language models | Preserve NaN in the attention bias softmax, clamps, ReLU and sparse autoencoder top-k selection. |
+| #1845 `LF_OFOLD_PWA_MODE` 0, off | rdk | OFold pair-weighted averaging | Mode 1 pads the FP16 inputs. Mode 2 tries MXFP8 on the dense MXFP8 path. |
+| #1861 `LF_GRID_LEAN_PAD_SM89` 0, off | daylight-00 | Low-memory grid attention on Ada | Have each scatter write its own padding in destination order, including a transposed chunk that ends partway through a row. |
+| #1867 `LF_ATOM_NORES_S5` 0, off | sacdallago | Hopper atom blocks | Skip the unused residual write in the five-sample path and keep the activation for the final normalization. |
+| #1856 `LF_MPFA_STATIC_PRIO_SM12` and `LF_IF2_PRO188_SM12` 0, off | rdk, OSYDEN, CODEX | IntelliFold-2 on Blackwell RTX | Give the static attention path priority over fused bias. On the 188-SM workstation, try feeding packed inputs directly into both grid projections. |
+| #1860 `LF_TOUTW16_384` 0, off | sacdallago, CODEX | OpenDDE in 16 bits on Hopper | At width 384, bit 0 passes triangle output into the next triangle input and bit 1 passes that input to row attention. |
+| #1732 `LF_EF2_HACC` 0, off | sacdallago, CODEX | ESMFold2 in 16 bits on Hopper | Try FP16 sums for both triangle handoffs at approximation level 2. Flag overflow before the gate and request a retry with FP32 sums. |
+| #1818 `LF_AF2_SP80` 0, off | ANaka, CODEX | AlphaFold 2 on `sm_80` | Sparse triangle and MSA row attention at 896 to 4,096 tokens with `--spatt --approx=2`. Keep the last pass dense by default. |
+| db79340c9 `LF_FL16_DENSE_SWAP3` 0, off | KITE, CODEX | Dense paired 16-bit rows on Hopper | Rotate the last item among three slots when the schedule period and grid size have greatest common divisor three. Mode 2 also logs the choice. |
+| #1846 `LF_SPARSE_GRID80_LONG` 0, off | ANaka | `sm_80`, 4,097 to 8,192 tokens | Use 16-key blocks for four-head sparse attention with `--spatt --approx=2`. The short path still handles up to 4,096. |
+| #1875 `LF_GRID_LEAN_DIRECT4_SM89` 0, off | daylight-00 | Low-memory grid attention on one Ada card | Write four heads and the padding straight from the projection, saving the intermediate FP32 buffer and scatter. |
+| colabfold-cpp #676, on | Azuromalachite | Stereochemistry input | Check required CCD columns and reject self-bonds and duplicate bonds, including reversed duplicates. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
