@@ -167,6 +167,7 @@ inline void biasTransposeScale(half* dst, const TSrc* src, int B, int Lq, int Lk
 #endif  // LF_OFOLD_FLASH80_V2
 
 #else  // !LF_AF3_MAIN_TU
+#if LF_OFOLD_OWN(0)
 
 #if defined(LF_OFOLD_FLASH80_TU)
 #define LF_OFOLD_FLASH80_INLINE static inline
@@ -8309,6 +8310,7 @@ LF_OFOLD_FLASH80_INLINE bool tryLaunch16(const AttnP16& p) {
 #endif  // LF_OFOLD_FLASH80_V2
 
 #undef LF_OFOLD_FLASH80_INLINE
+#endif  // LF_OFOLD_OWN(0)
 #endif  // !LF_AF3_MAIN_TU
 
 }  // namespace ofoldFlash80

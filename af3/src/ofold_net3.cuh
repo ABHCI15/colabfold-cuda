@@ -176,7 +176,9 @@ struct DenoiseCtx {
 };
 // NormalizedFeatureProjection's normalisation: LN over [prefix, tail] with the tail's moments from the stored sum and gram
 __global__ void nfpK(const float* x, float* y, int Cin, int nf, const float* fsum, const float* gram, const float* origin,
-                     float width, float eps) {
+                     float width, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const int r = blockIdx.x;
   const float* xr = x + (size_t)r * Cin; float* yr = y + (size_t)r * Cin;
   const int np = Cin - nf;
@@ -211,19 +213,27 @@ __global__ void nfpK(const float* x, float* y, int Cin, int nf, const float* fsu
   for (int k = threadIdx.x; k < np; k += blockDim.x) yr[k] = (xr[k] - mean) * inv;
   for (int k = threadIdx.x; k < nf; k += blockDim.x) yr[np + k] = tail[k] * inv;
 }
+#else
+;
+#endif
 inline void concatCols(float* dst, const float* a, int ca, const float* b, int cb, size_t rows) {
   CK(cudaMemcpy2DAsync(dst, (ca + cb) * 4, a, ca * 4, ca * 4, rows, cudaMemcpyDeviceToDevice, STREAM));
   CK(cudaMemcpy2DAsync(dst + ca, (ca + cb) * 4, b, cb * 4, cb * 4, rows, cudaMemcpyDeviceToDevice, STREAM));
 }
 // dst[r] = [a[r], b[r]] in dst's type
 template <class TD, class TA>
-__global__ void concatColsK(TD* dst, const TA* a, int ca, const float* b, int cb, size_t rows) {
+__global__ void concatColsK(TD* dst, const TA* a, int ca, const float* b, int cb, size_t rows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const int w = ca + cb;
   if (t >= rows * (size_t)w) return;
   size_t r = t / w; int k = (int)(t % w);
   dst[t] = stf<TD>(k < ca ? ldf(a[r * ca + k]) : b[r * cb + k - ca]);
 }
+#else
+;
+#endif
 #ifndef LF_OFOLD_BIAS_PAGE_MIB
 #define LF_OFOLD_BIAS_PAGE_MIB 0
 #endif
@@ -455,44 +465,76 @@ inline void denoiseBatch(const Ctx& c, DenoiseCtx& d, int NS) {
 
 // ---------------------------------------------------------------- one denoiser call for NS samples at one noise level
 // aq[r] = cond[r % AP] + W (x[r] c_in)
-__global__ void noisyPosK(float* aq, const float* cond, const float* x, const float* Wp, size_t R, int AP, int C, float cin) {
+__global__ void noisyPosK(float* aq, const float* cond, const float* x, const float* Wp, size_t R, int AP, int C, float cin) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * (size_t)C) return;
   size_t r = t / C; int c = (int)(t % C);
   const float* xr = x + r * 3;
   aq[t] = cond[(r % AP) * C + c] + (Wp[c * 3] * (xr[0] * cin) + Wp[c * 3 + 1] * (xr[1] * cin) + Wp[c * 3 + 2] * (xr[2] * cin));
 }
+#else
+;
+#endif
 // aq[s*AP + a] += y[s*T + tok(a)]
-__global__ void tokToAtomK(float* aq, const float* y, const int* atomTok, int NS, int AP, int T, int C) {
+__global__ void tokToAtomK(float* aq, const float* y, const int* atomTok, int NS, int AP, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)NS * AP * C) return;
   size_t r = t / C; int c = (int)(t % C); int s = (int)(r / AP), a = (int)(r % AP);
   aq[t] += y[((size_t)s * T + atomTok[a]) * C + c];
 }
-__global__ void noiseEmbK(float* e, const float* w, const float* b, int n, float cnoise) {
+#else
+;
+#endif
+__global__ void noiseEmbK(float* e, const float* w, const float* b, int n, float cnoise) 
+#if LF_OFOLD_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) e[t] = cosf(6.283185307179586f * (w[t] * cnoise + b[t]));
 }
+#else
+;
+#endif
 // out = c_skip x + c_out upd (x masked off atom_mask)
-__global__ void edmOutK(float* out, const float* x, const float* upd, const float* atomMask, size_t R, int AP, float cskip, float cout) {
+__global__ void edmOutK(float* out, const float* x, const float* upd, const float* atomMask, size_t R, int AP, float cskip, float cout) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * 3) return;
   float m = atomMask[(t / 3) % AP];
   out[t] = cskip * (x[t] * m) + cout * upd[t];
 }
-__global__ void maskPosK(float* y, const float* x, const float* atomMask, size_t R, int AP) {
+#else
+;
+#endif
+__global__ void maskPosK(float* y, const float* x, const float* atomMask, size_t R, int AP) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < R * 3) y[t] = atomMask[(t / 3) % AP] != 0.f ? x[t] : 0.f;
 }
+#else
+;
+#endif
 #if LF_OFOLD_GRAPH
 struct SigmaParams { float cin, cskip, cout, cnoise; };
-__global__ void setSigmaParamsK(SigmaParams* p, float cin, float cskip, float cout, float cnoise) {
+__global__ void setSigmaParamsK(SigmaParams* p, float cin, float cskip, float cout, float cnoise) 
+#if LF_OFOLD_OWN(0)
+{
   if (threadIdx.x == 0 && blockIdx.x == 0) {
     p->cin = cin; p->cskip = cskip; p->cout = cout; p->cnoise = cnoise;
   }
 }
+#else
+;
+#endif
 __global__ void noisyPosDevK(float* aq, const float* cond, const float* x, const float* Wp, size_t R, int AP, int C,
-                             const SigmaParams* sp) {
+                             const SigmaParams* sp) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * (size_t)C) return;
   const float cin = sp->cin;
@@ -500,17 +542,30 @@ __global__ void noisyPosDevK(float* aq, const float* cond, const float* x, const
   const float* xr = x + r * 3;
   aq[t] = cond[(r % AP) * C + c] + (Wp[c * 3] * (xr[0] * cin) + Wp[c * 3 + 1] * (xr[1] * cin) + Wp[c * 3 + 2] * (xr[2] * cin));
 }
-__global__ void noiseEmbDevK(float* e, const float* w, const float* b, int n, const SigmaParams* sp) {
+#else
+;
+#endif
+__global__ void noiseEmbDevK(float* e, const float* w, const float* b, int n, const SigmaParams* sp) 
+#if LF_OFOLD_OWN(0)
+{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) e[t] = cosf(6.283185307179586f * (w[t] * sp->cnoise + b[t]));
 }
+#else
+;
+#endif
 __global__ void edmOutDevK(float* out, const float* x, const float* upd, const float* atomMask, size_t R, int AP,
-                           const SigmaParams* sp) {
+                           const SigmaParams* sp) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= R * 3) return;
   const float m = atomMask[(t / 3) % AP];
   out[t] = sp->cskip * (x[t] * m) + sp->cout * upd[t];
 }
+#else
+;
+#endif
 #endif
 #if LF_OFOLD_FUSE_ELEM
 // Fused AdaLN helpers (avoiding toHalfRowsK + xn round-trips; 0-ULP exact vs adaLN + toHalfRowsK)
@@ -990,12 +1045,17 @@ inline void localAtomAttentionFused(const L& tr, const Ctx& c, float* h, const f
 #if LF_OFOLD_FLASH80_V2
 // Only needed on a late rejection (e.g. the actual sample batch does not
 // fit the launch grid). Read a single block, ignoring all padded columns.
-__global__ void unpackTokBiasK(float* dst, const half* src, size_t n, int T, int H, int pitch) {
+__global__ void unpackTokBiasK(float* dst, const half* src, size_t n, int T, int H, int pitch) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const size_t pair = i / H, h = i % H;
   dst[i] = __half2float(src[(h * T + pair / T) * pitch + pair % T]) * 0.6931471805599453f;
 }
+#else
+;
+#endif
 #endif
 
 // All token loops must consume the representation tokenBiasesT produced.
@@ -1891,7 +1951,9 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 // z += left(emb)[i] + right(emb)[j] + onehot(bins(d)) W + d w_d, d the representative atoms' distance
 template <class PT>
 __global__ void confPairK(PT* z, const float* l, const float* r, const float* coords, const int* rep, const float* Wb,
-                          const float* Wd, int T, int C) {
+                          const float* Wd, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
@@ -1905,20 +1967,35 @@ __global__ void confPairK(PT* z, const float* l, const float* r, const float* co
   }
   z[t] = stf<PT>(ldf(z[t]) + v);
 }
+#else
+;
+#endif
 // zn[i, j] = z[j, i] + z[i, j]
 template <class TD, class PT>
-__global__ void symAddK(TD* zn, const PT* z, int T, int C) {
+__global__ void symAddK(TD* zn, const PT* z, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
   zn[t] = stf<TD>(ldf(z[((size_t)j * T + i) * C + c]) + 1.f * ldf(z[t]));
 }
-__global__ void clipK(float* y, const float* x, size_t n, float lim) {
+#else
+;
+#endif
+__global__ void clipK(float* y, const float* x, size_t n, float lim) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = fminf(fmaxf(x[t], -lim), lim);
 }
+#else
+;
+#endif
 // out[a, b] = LN(s[tok a]) . W[slot a][:, b]
-__global__ void atomProjK(float* out, const float* sn, const int* atomTok, const int* slot, const float* W, int A, int C, int B) {
+__global__ void atomProjK(float* out, const float* sn, const int* atomTok, const int* slot, const float* W, int A, int C, int B) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)A * B) return;
   int a = (int)(t / B), b = (int)(t % B);
@@ -1927,6 +2004,9 @@ __global__ void atomProjK(float* out, const float* sn, const int* atomTok, const
   for (int c = 0; c < C; ++c) acc += x[c] * w[(size_t)c * B + b];
   out[t] = acc;
 }
+#else
+;
+#endif
 struct Confidence { std::vector<float> plddt, pae, pde, resolved; };   // logits: [A,50], [T,T,64], [T,T,64], [A,2]
 template <class PT>
 inline Confidence confidenceT(const Ctx& c, const Trunk& t, const float* coords /* [AP,3] device */, const float* mask2T) {

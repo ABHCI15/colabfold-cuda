@@ -103,7 +103,9 @@ __device__ __forceinline__ void mmaNv4_4x(float d[4], const uint32_t a[4], uint3
 // 1 warp per row; 4 lanes x 4 half = 16 elems (1 exact NVFP4 block).
 __global__ void __launch_bounds__(256)
 quantRowHalfToNv4K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                   size_t rows, int K) {
+                   size_t rows, int K) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   const size_t row = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
   if (row >= rows) return;
@@ -138,6 +140,9 @@ quantRowHalfToNv4K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_t*
   (void)X; (void)Q; (void)Sc; (void)rows; (void)K; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Fused FP16-TC router (exact match to routeAndPrep80TcK) + fused FP32->NVFP4(4X) xQ [P,C/2] + xSc [P,C/16].
 template <int BM_R>
@@ -147,7 +152,9 @@ routeAndPrep120Nv4K(const float* __restrict__ xp, const half* __restrict__ wRout
                     const float* __restrict__ rbias, const float* __restrict__ gbias,
                     int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                     uint8_t* __restrict__ xQ, uint8_t* __restrict__ xSc,
-                    size_t P, int C) {
+                    size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -384,6 +391,9 @@ routeAndPrep120Nv4K(const float* __restrict__ xp, const half* __restrict__ wRout
   (void)sel; (void)wsel; (void)counts; (void)xQ; (void)xSc; (void)P; (void)C; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Register-only NO-Had hw cvt.e2m1x2 epilogue shared by both MX8->NV4 and NV4->NV4 Up kernels!
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
@@ -442,7 +452,9 @@ groupedUp120Mx8ToNv4K(const uint8_t* __restrict__ A, const uint8_t* __restrict__
                       const uint8_t* __restrict__ W2, const uint8_t* __restrict__ W2Sc,
                       long long wStride, long long wsStride,
                       int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                      size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) {
+                      size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int BM = 128, BN = 64, ST = 2;
   constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + 2u * SB_B, RING_B = ST * STAGE_B;
@@ -549,6 +561,9 @@ groupedUp120Mx8ToNv4K(const uint8_t* __restrict__ A, const uint8_t* __restrict__
   (void)sharedP; (void)HbQ; (void)HbSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // P2: Native NVFP4(4X) Up<128, 64, 2> (OMMA.SF.16864, 71.6 us!) -> register-only NO-Had hw-cvt NVFP4(4X)!
 template <bool SHARED>
@@ -559,7 +574,9 @@ groupedUp120Nv4K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__ ASc
                  const uint8_t* __restrict__ W2Q, const uint8_t* __restrict__ W2Sc,
                  long long wStride, long long wsStride,
                  int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                 size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) {
+                 size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int BM = 128, BN = 64, ST = 2;
   constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + 2u * SB_B, RING_B = ST * STAGE_B;
@@ -672,6 +689,9 @@ groupedUp120Nv4K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__ ASc
   (void)sharedP; (void)HbQ; (void)HbSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Native sm_120a NVFP4(4X) Down<64, 128, 2, 3> (62.0 us!) emitting MXFP8 Yb (64.9MB < 96MB L2!) or FP32 shared out.
 template <bool SHARED, bool SPLIT128, bool OUT_MX8, bool OUT_BF16 = false>
@@ -681,7 +701,9 @@ groupedDown120Nv4Y8K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict_
                      const uint8_t* __restrict__ W3Q, const uint8_t* __restrict__ W3Sc,
                      long long wStride, long long wsStride, int N, int K,
                      const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                     size_t sharedP, void* __restrict__ outQ, uint8_t* __restrict__ outSc) {
+                     size_t sharedP, void* __restrict__ outQ, uint8_t* __restrict__ outSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int BM = 64, BN = 128, ST = 2, NTHR = 128;
   constexpr int WM_WARPS = 2, MI = 2, NJ = 4, R_STEP = 32, PA = 2, PB = 4;
@@ -890,6 +912,9 @@ groupedDown120Nv4Y8K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict_
   (void)sharedP; (void)outQ; (void)outSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
 // Small-batch Blackwell NVFP4(4X) BM=32 Up/Down kernels for token_encoder (P<=1500, C=768, Hd=192):
@@ -902,7 +927,9 @@ groupedUp120Nv4Bm32K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__
                      const uint8_t* __restrict__ W2Q, const uint8_t* __restrict__ W2Sc,
                      long long wStride, long long wsStride, int N, int C,
                      const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                     size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) {
+                     size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int BM = 32, BN = 64, ST = 2, NTHR = 128;
   constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + 2u * SB_B, RING_B = ST * STAGE_B;
@@ -1040,6 +1067,9 @@ groupedUp120Nv4Bm32K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__
   (void)sharedP; (void)HbQ; (void)HbSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 template <bool SHARED, bool OUT_MX8>
 __global__ void __launch_bounds__(128, 4)
@@ -1048,7 +1078,9 @@ groupedDown120Nv4Bm32K(const uint8_t* __restrict__ HbQ, const uint8_t* __restric
                        const uint8_t* __restrict__ W3Q, const uint8_t* __restrict__ W3Sc,
                        long long wStride, long long wsStride, int N, int K,
                        const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                       size_t sharedP, void* __restrict__ outQ, uint8_t* __restrict__ outSc) {
+                       size_t sharedP, void* __restrict__ outQ, uint8_t* __restrict__ outSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int BM = 32, BN = 128, ST = 2, NTHR = 128, NJ = 4;
   constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + SB_B, RING_B = ST * STAGE_B;
@@ -1200,6 +1232,9 @@ groupedDown120Nv4Bm32K(const uint8_t* __restrict__ HbQ, const uint8_t* __restric
   (void)sharedP; (void)outQ; (void)outSc; __trap();
 #endif
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
 
 struct Nv4State {

@@ -120,7 +120,9 @@ inline size_t sfRowOff(size_t row0, int kp) {
 // Fast vectorized row-major half [M, K] (K%32==0, 16B aligned) -> [M, K] E4M3 + 128x4 ue8m0 (no cudaMemsetAsync).
 __global__ void __launch_bounds__(256)
 quantRowHalfVec8ToMx8K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                       int M, int K, int nKb) {
+                       int M, int K, int nKb) 
+#if LF_OFOLD_OWN(0)
+{
   const int row = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
   const int mPad = (M + 127) & ~127;
@@ -169,6 +171,9 @@ quantRowHalfVec8ToMx8K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint
     }
   }
 }
+#else
+;
+#endif
 
 inline void launchQuantRowHalf(const half* X, uint8_t* Q, uint8_t* Sc, size_t rows, int K) {
   if (!rows || K <= 0) return;
@@ -182,7 +187,9 @@ inline void launchQuantRowHalf(const half* X, uint8_t* Q, uint8_t* Sc, size_t ro
 // GV layout: [rows, 2*K] half (g = [0..K), v = [K..2K)). K must be multiple of 32.
 __global__ void __launch_bounds__(256)
 swigluHalfSplitToMx8K(const half* __restrict__ GV, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                      int n, int K, int nKb) {
+                      int n, int K, int nKb) 
+#if LF_OFOLD_OWN(0)
+{
   const int tid = (int)threadIdx.x;
   const int row = (int)blockIdx.x * 8 + (tid >> 5);
   const int lane = tid & 31;
@@ -247,6 +254,9 @@ swigluHalfSplitToMx8K(const half* __restrict__ GV, uint8_t* __restrict__ Q, uint
     }
   }
 }
+#else
+;
+#endif
 
 inline void launchSwigluHalfSplitToMx8(const half* gvH, uint8_t* Q, uint8_t* Sc, size_t rows, int K) {
   if (!rows || K <= 0) return;
@@ -260,7 +270,9 @@ __global__ void __launch_bounds__(256)
 triGatePermDmx8OutK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
                     uint8_t* __restrict__ bQ, uint8_t* __restrict__ bSc,
                     const half* __restrict__ lr4, const float* __restrict__ mask2,
-                    int r0, int nr, int T, int Tp, int Hm, size_t sOne) {
+                    int r0, int nr, int T, int Tp, int Hm, size_t sOne) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smL[32][33];
   __shared__ float smR[32][33];
   __shared__ float mTile[32];
@@ -334,12 +346,17 @@ triGatePermDmx8OutK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 triGatePermDmx8InK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
                    uint8_t* __restrict__ bQ, uint8_t* __restrict__ bSc,
                    const half* __restrict__ lr4, const float* __restrict__ mask2,
-                   int r0, int nr, int T, int Tp, int Hm, size_t sOne) {
+                   int r0, int nr, int T, int Tp, int Hm, size_t sOne) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smL[4][32][33];
   __shared__ float smR[4][32][33];
   const int c0 = (int)blockIdx.x * 4, kb = (r0 >> 5) + (int)blockIdx.y, rb0 = kb * 32;
@@ -402,6 +419,9 @@ triGatePermDmx8InK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
     }
   }
 }
+#else
+;
+#endif
 
 inline void launchTriGatePermDmx8(uint8_t* aQ, uint8_t* aSc, uint8_t* bQ, uint8_t* bSc,
                                   const half* lr4, const float* mask2,
@@ -419,7 +439,9 @@ inline void launchTriGatePermDmx8(uint8_t* aQ, uint8_t* aSc, uint8_t* bQ, uint8_
 __global__ void __launch_bounds__(256, 2)
 triTransposeLnBf16ToHalf128K(const __nv_bfloat16* __restrict__ ag, half* __restrict__ outH,
                              int T, int Tp, const float* __restrict__ nw,
-                             const float* __restrict__ nb, float eps = 1e-5f) {
+                             const float* __restrict__ nb, float eps = 1e-5f) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smem[32][129];
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int j0 = (int)blockIdx.x * 32, i = (int)blockIdx.y;
@@ -465,6 +487,9 @@ triTransposeLnBf16ToHalf128K(const __nv_bfloat16* __restrict__ ag, half* __restr
     }
   }
 }
+#else
+;
+#endif
 
 struct State {
   cublasLtHandle_t lt = nullptr;

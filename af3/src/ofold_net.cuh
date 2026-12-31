@@ -48,13 +48,18 @@ inline void lin(const TX* x, const Wp& w, float* y, size_t rows, int in, int out
   gemm(x, w, y, rows, in, out, b, beta);
 }
 // AdaptiveLayerNorm: sigmoid(scale + scale_bias) * LN(x) + shift, (scale, shift) = proj(LN_w(c)); c rows repeat with period cRows
-__global__ void adaFinishK(float* y, const float* xn, const float* ss, const float* sb, size_t rows, int C, size_t cRows) {
+__global__ void adaFinishK(float* y, const float* xn, const float* ss, const float* sb, size_t rows, int C, size_t cRows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   size_t r = t / C; int c = (int)(t % C);
   const float* s = ss + (r % cRows) * 2 * C;
   y[t] = sigm(s[c] + sb[c]) * xn[t] + s[C + c];
 }
+#else
+;
+#endif
 inline void adaLN(const L& p, const float* x, size_t rows, int C, const float* c, size_t cRows, int Cc, float* y) {
   float* cn = tmpf(cRows * Cc); float* ss = tmpf(cRows * 2 * C); float* xn = tmpf(rows * C);
   ln(c, cn, cRows, Cc, p("conditioning_norm/weight"));
@@ -65,12 +70,17 @@ inline void adaLN(const L& p, const float* x, size_t rows, int C, const float* c
 }
 // y[r] (+)= x[r] * sigmoid(g[r % gRows])
 template <class TY>
-__global__ void mulSigPeriodK(TY* y, const float* x, const float* g, size_t rows, int C, size_t gRows, int acc) {
+__global__ void mulSigPeriodK(TY* y, const float* x, const float* g, size_t rows, int C, size_t gRows, int acc) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   float v = x[t] * sigm(g[(t / C % gRows) * C + t % C]);
   y[t] = stf<TY>(acc ? ldf(y[t]) + v : v);
 }
+#else
+;
+#endif
 inline size_t linIntoPage(size_t rows, int out) {
   return std::max<size_t>(1, std::min<size_t>(rows, ((size_t)64 << 20) / out));
 }
@@ -135,11 +145,16 @@ inline void linInto(const TX* x, const Wp& w, PT* z, size_t rows, int in, int ou
 }
 // x where valid (rows) else 0
 template <class TY, class TX>
-__global__ void maskRowsK(TY* y, const TX* x, const float* valid, size_t rows, int C, size_t vRows) {
+__global__ void maskRowsK(TY* y, const TX* x, const float* valid, size_t rows, int C, size_t vRows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   y[t] = stf<TY>(valid[(t / C) % vRows] != 0.f ? ldf(x[t]) : 0.f);
 }
+#else
+;
+#endif
 #ifndef LF_OFOLD_MASK_LN_FUSE
 #define LF_OFOLD_MASK_LN_FUSE 0
 #endif
@@ -151,7 +166,9 @@ __global__ void maskRowsK(TY* y, const TX* x, const float* valid, size_t rows, i
 // Vectorized float4 maskRows (4x fewer threads, skips % when vRows == rows).
 __global__ void __launch_bounds__(256)
 maskRowsVec4K(float4* y, const float4* x, const float* __restrict__ valid,
-              size_t rows, int C4, size_t vRows) {
+              size_t rows, int C4, size_t vRows) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t total = rows * (size_t)C4;
   if (t >= total) return;
@@ -159,13 +176,18 @@ maskRowsVec4K(float4* y, const float4* x, const float* __restrict__ valid,
   const size_t vr = (vRows == rows) ? r : (r % vRows);
   y[t] = (valid[vr] != 0.f) ? x[t] : make_float4(0.f, 0.f, 0.f, 0.f);
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_FUSE_ELEM
 // Fused maskRows<float,float> + lnRegK<float,float,2> for C==64.
 // Uses explicit sequential accumulation (v = 0; v += d0*d0; v += d1*d1;) to match lnRegK FMA order (0-ULP).
 __global__ void __launch_bounds__(256)
 maskLnReg64K(const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ valid,
-             size_t rows, const float* __restrict__ w, const float* __restrict__ b, float eps) {
+             size_t rows, const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = (int)(threadIdx.x & 31);
   if (r >= rows) return;
@@ -195,6 +217,9 @@ maskLnReg64K(const float* __restrict__ x, float* __restrict__ y, const float* __
     yr[c] = t;
   }
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_FUSE_ELEM
 #endif
 
@@ -512,7 +537,9 @@ inline AttnP noBias() { AttnP p{}; p.bP = 1; p.mP = 1; return p; }
 // Used for both outgoing (r=i, c=k) and incoming (r=k, c=i); incoming uses transA=true, transB=false in bgemm16.
 __global__ void __launch_bounds__(256) triGatePerm16K(half* __restrict__ dst, const float* __restrict__ a,
                                                       const float* __restrict__ ag, const float* __restrict__ mask2,
-                                                      int T, int Tp, int Hm) {
+                                                      int T, int Tp, int Hm) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ uint32_t smem[32][33];
   __shared__ float mTile[32];
   const int tx = threadIdx.x;
@@ -554,12 +581,17 @@ __global__ void __launch_bounds__(256) triGatePerm16K(half* __restrict__ dst, co
     }
   }
 }
+#else
+;
+#endif
 
 // Fused SMEM-tiled transpose [Hm, Tp, Tp] (float) -> [T, T, Hm] (half) + LayerNorm (eps=1e-5) + cast-to-half
 template <int HM>
 __global__ void __launch_bounds__(256) triTransposeLnToHalfK(const float* __restrict__ ag, half* __restrict__ out,
                                                              int T, int Tp, const float* __restrict__ nw,
-                                                             const float* __restrict__ nb, float eps) {
+                                                             const float* __restrict__ nb, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smem[32][HM + 1];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -617,10 +649,15 @@ __global__ void __launch_bounds__(256) triTransposeLnToHalfK(const float* __rest
     }
   }
 }
+#else
+;
+#endif
 
 // Fallback tiled FP32 transpose [Hm, Tp, Tp] -> [T, T, Hm] for any Hm != 64, 128
 __global__ void __launch_bounds__(256) triTransposeF32GeneralK(const float* __restrict__ ag, float* __restrict__ dst,
-                                                               int T, int Tp, int Hm) {
+                                                               int T, int Tp, int Hm) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smem[32][33];
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
@@ -646,11 +683,16 @@ __global__ void __launch_bounds__(256) triTransposeF32GeneralK(const float* __re
     }
   }
 }
+#else
+;
+#endif
 
 // Vectorized z += o * sigmoid(g) with half o, g and bf16 or float z (4 elements/thread, zero integer division)
 template <class PT>
 __global__ void __launch_bounds__(256) triOutGateAddVec4K(PT* __restrict__ z, const half* __restrict__ o,
-                                                          const half* __restrict__ g, size_t n4) {
+                                                          const half* __restrict__ g, size_t n4) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n4) return;
   const uint2 ov = reinterpret_cast<const uint2*>(o)[q];
@@ -681,13 +723,21 @@ __global__ void __launch_bounds__(256) triOutGateAddVec4K(PT* __restrict__ z, co
     *zp = zv;
   }
 }
+#else
+;
+#endif
 
 template <class PT>
-__global__ void triOutGateAddScalarK(PT* __restrict__ z, const half* __restrict__ o, const half* __restrict__ g, size_t n) {
+__global__ void triOutGateAddScalarK(PT* __restrict__ z, const half* __restrict__ o, const half* __restrict__ g, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   z[t] = stf<PT>(ldf(z[t]) + __half2float(o[t]) * sigm(__half2float(g[t])));
 }
+#else
+;
+#endif
 
 inline void triGatePerm16(half* dst, const float* a, const float* ag, const float* mask2, int T, int Tp, int Hm) {
   if (!T || !Hm) return;
@@ -898,17 +948,24 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
 }
 // z[b, a] += u[a - a0, b] for the rows a0 .. a0 + n of u
 template <class PT>
-__global__ void addTransposedK(PT* z, const float* u, int a0, int n, int T, int C) {
+__global__ void addTransposedK(PT* z, const float* u, int a0, int n, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * T * C) return;
   int c = (int)(t % C); size_t q = t / C; int b = (int)(q % T), a = a0 + (int)(q / T);
   PT* zp = z + ((size_t)b * T + a) * C + c;
   *zp = stf<PT>(ldf(*zp) + u[t]);
 }
+#else
+;
+#endif
 #if LF_OFOLD_TRIMULT80
 template <class PT>
 __global__ void __launch_bounds__(128) addTransposedVecK(PT* __restrict__ z, const float* __restrict__ u,
-                                                         int a0, int nb, int T, int C) {
+                                                         int a0, int nb, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -940,6 +997,9 @@ __global__ void __launch_bounds__(128) addTransposedVecK(PT* __restrict__ z, con
     }
   }
 }
+#else
+;
+#endif
 #endif
 // TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k];
 // its update onto zOut (transposed: zOut[j, i] - the ending node's, run on the transposed pair)
@@ -1085,24 +1145,36 @@ __device__ __forceinline__ float relValue(const float* w, const int* bk, size_t 
 #error "LF_OFOLD_RELEMB_TRANSPOSE must be 0 or 1"
 #endif
 
-__global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
+__global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * (size_t)C) z[t] = relValue(w, bk, P, t / C, (int)(t % C));
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_RELEMB_TRANSPOSE
 __global__ void __launch_bounds__(256)
-transposeRelWK(float* __restrict__ wT, const float* __restrict__ w, int C) {
+transposeRelWK(float* __restrict__ wT, const float* __restrict__ w, int C) 
+#if LF_OFOLD_OWN(0)
+{
   const int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= C * 139) return;
   const int c = idx / 139, k = idx - c * 139;
   wT[k * C + c] = w[idx];
 }
+#else
+;
+#endif
 
 // Coalesced float4 relEmb (one warp = 32 float4 = 128 floats; uniform bk[] broadcast per row).
 __global__ void __launch_bounds__(256)
 relEmbVec4K(float4* __restrict__ z, const float4* __restrict__ wT, const int* __restrict__ bk,
-            size_t P, int C4, size_t rows) {
+            size_t P, int C4, size_t rows) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t q = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
   if (q >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1120,13 +1192,18 @@ relEmbVec4K(float4* __restrict__ z, const float4* __restrict__ wT, const int* __
                           ((v0.z + v1.z) + v3.z) + v2.z, ((v0.w + v1.w) + v3.w) + v2.w);
   }
 }
+#else
+;
+#endif
 
 // Fused relEmb + zInit + FP32->BF16 in one coalesced pass.
 __global__ void __launch_bounds__(256)
 zInitRelBf16Vec4K(__nv_bfloat16* __restrict__ z, const float4* __restrict__ wT, const int* __restrict__ bk,
                   const float4* __restrict__ left, const float4* __restrict__ right,
                   const float4* __restrict__ wb, const float* __restrict__ bonds,
-                  const float* __restrict__ mask2, int T, int C4) {
+                  const float* __restrict__ mask2, int T, int C4) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t P = (size_t)T * (size_t)T;
   const size_t q = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
   if (q >= P) return;
@@ -1156,6 +1233,9 @@ zInitRelBf16Vec4K(__nv_bfloat16* __restrict__ z, const float4* __restrict__ wT, 
     dst[c4] = make_uint2(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1));
   }
 }
+#else
+;
+#endif
 
 inline void launchRelEmb(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
   if (!rows || C <= 0) return;
@@ -1174,7 +1254,9 @@ inline void launchRelEmb(float* z, const float* w, const int* bk, size_t P, int 
 // z_init = (left s)[i] + (right s)[j] + rel + bonds * w_bond, masked by the pair mask
 template <class PT>
 __global__ void zInitK(PT* z, const float* left, const float* right, const float* wb, const float* bonds,
-                      const float* mask2, int T, int C, const float* rw, const int* bk) {
+                      const float* mask2, int T, int C, const float* rw, const int* bk) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
@@ -1182,12 +1264,17 @@ __global__ void zInitK(PT* z, const float* left, const float* right, const float
   float v = left[(size_t)i * C + c] + right[(size_t)j * C + c] + rel + bonds[q] * wb[c];
   z[t] = stf<PT>(v * mask2[q]);
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- the atom side
 // LocalAtomWindowing + AtomPairEncoder's linear terms: s[w,i,j] = dv(d)*m + inv(d)*m + dm(m) + left[q] + right[k] (+ pair)
 __global__ void atomPairInitK(float* s, const float* dvec, const float* dmask, const float* left, const float* right,
                               const int* kIdx, const float* Wdv, const float* Winv, const float* Wdm, int NW, int C,
-                              const float* zl, const int* atomTok, int T) {
+                              const float* zl, const int* atomTok, int T) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)NW * WQ * WK * C) return;
   size_t q = t / C; int c = (int)(t % C);
@@ -1204,6 +1291,9 @@ __global__ void atomPairInitK(float* s, const float* dvec, const float* dmask, c
   }
   s[t] = v;
 }
+#else
+;
+#endif
 // per_block_pair_bias: out[b][q][h] = LN_wb(s[q]) . W_b[h]  (no LN bias); allocated here
 inline float* perBlockBias(const std::string& p, const float* s, size_t Q, int C, int& nb, int& H) {
   nb = dimP(p + "pair_norms/weight", 0); H = dimP(p + "bias_projections/weight", 1);
@@ -1237,7 +1327,9 @@ inline float* atomPairEncoder(const L& p, const Ctx& c, const float* atomState, 
 // AtomConditioner: c = pos(ref_pos) + charge(asinh q) + feats(f), every input zeroed off ref_mask (and, at the input
 // embedding, off atom_mask), the sum times ref_mask; `out` holds the feature projection of the unmasked features
 __global__ void atomCondK(float* out, const float* pos, const float* charge, const float* refMask, const float* atomMask,
-                          int zeroOffAtom, const float* Wp, const float* Wq, size_t A, int C) {
+                          int zeroOffAtom, const float* Wp, const float* Wq, size_t A, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= A * (size_t)C) return;
   size_t a = t / C; int c = (int)(t % C);
@@ -1248,6 +1340,9 @@ __global__ void atomCondK(float* out, const float* pos, const float* charge, con
   v += Wq[c] * asinhf(charge[a] * am);
   out[t] = v;
 }
+#else
+;
+#endif
 inline float* atomConditioner(const L& p, const Ctx& c, bool zeroOffAtom) {
   const int C = p.dim("atom_feature_projection/weight", 0);
   float* out = tmpf((size_t)c.AP * C);
@@ -1283,7 +1378,9 @@ inline void localAtomAttention(const L& tr, const Ctx& c, float* h, const float*
 }
 // atom_to_token_mean of relu(x): out[s*T + t] = mean over the token's atoms (atom_mask-weighted) - CSR, deterministic
 __global__ void tokenMeanK(float* out, const float* x, const int* start, const int* list, const float* atomMask, int T,
-                           int AP, int C, int NS, int ldo) {
+                           int AP, int C, int NS, int ldo) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)NS * T * C) return;
   int c = (int)(t % C); size_t st = t / C; int tok = (int)(st % T), s = (int)(st / T);
@@ -1294,6 +1391,9 @@ __global__ void tokenMeanK(float* out, const float* x, const int* start, const i
   }
   out[st * ldo + c] = acc / (wsum > 0.f ? wsum : 1.f);
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- input embeddings and the trunk
 // the pair (z, and z_init it recycles from) bf16 on the default path, float32 on --f32 (z16 says which)
@@ -1316,10 +1416,15 @@ inline void restorePairInit(const Ctx& c, const Trunk& t, PT* z) {
       c.bonds, c.pairMask, c.T, t.Cz, P_("relative_position_embedder/output_projection/weight"), c.buckets);
 }
 template <class TD, class TS>
-__global__ void cvtK(TD* d, const TS* s, size_t n) {
+__global__ void cvtK(TD* d, const TS* s, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) d[t] = stf<TD>(ldf(s[t]));
 }
+#else
+;
+#endif
 template <class TD, class TS> inline void cvt(TD* d, const TS* s, size_t n) { if (n) cvtK<<<blocks(n), 256, 0, STREAM>>>(d, s, n); }
 // a pair to the host as float32, and back (the oracle's taps and its teacher forcing)
 inline std::vector<float> downPair(const void* z, bool z16, size_t n) {
@@ -1429,7 +1534,9 @@ __global__ void __launch_bounds__(256)
 templInitVec4K(float* __restrict__ tp, const float* __restrict__ proj,
                const float* __restrict__ wtp, const float* __restrict__ dist, const float* __restrict__ pb,
                const float* __restrict__ uv, const float* __restrict__ fr_, const int* __restrict__ rt,
-               const float* __restrict__ gmask, const float* __restrict__ pm, int T) {
+               const float* __restrict__ gmask, const float* __restrict__ pm, int T) 
+#if LF_OFOLD_OWN(0)
+{
   constexpr int C = 64, C4 = 16;
   __shared__ float sW[44][C + 1];
   __shared__ float sD[PAIRS_PER_CTA][39];
@@ -1486,10 +1593,15 @@ templInitVec4K(float* __restrict__ tp, const float* __restrict__ proj,
     reinterpret_cast<float4*>(tp)[t4] = o;
   }
 }
+#else
+;
+#endif
 #endif
 
 __global__ void templInitK(float* tp, const float* proj, const float* wtp, const float* dist, const float* pb,
-                           const float* uv, const float* fr_, const int* rt, const float* gmask, const float* pm, int T, int C) {
+                           const float* uv, const float* fr_, const int* rt, const float* gmask, const float* pm, int T, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int i = (int)(q / T), j = (int)(q % T);
@@ -1504,6 +1616,9 @@ __global__ void templInitK(float* tp, const float* proj, const float* wtp, const
   v *= g;      // (the geometry times same-chain & mask, before the projection: linear, so after is the same sum)
   tp[t] = proj[t] + v + w[40 + rt[i]] + w[112 + rt[j]];
 }
+#else
+;
+#endif
 template <class PT>
 inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
   using XT = typename XOf<PT>::T;

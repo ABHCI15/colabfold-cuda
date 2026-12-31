@@ -257,7 +257,9 @@ __global__ void __launch_bounds__(1024) ofoldStepAugmentK(
     float* __restrict__ c, const float* __restrict__ rotAll, const uint64_t* __restrict__ seeds,
     const float* __restrict__ denoised, const StepEntry* __restrict__ stepTab,
     const int* __restrict__ dStepIdx, SigmaParams* __restrict__ dParams,
-    int ns, size_t atoms) {
+    int ns, size_t atoms) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float s[4][32];
   __shared__ float ck[3];
   const int idx = *dStepIdx;
@@ -347,12 +349,20 @@ __global__ void __launch_bounds__(1024) ofoldStepAugmentK(
     nsPtr[i * 3 + 2] = v2 + injected * gaussian(seed, step, i * 3 + 2);
   }
 }
+#else
+;
+#endif
 
-__global__ void ofoldStepAdvanceK(int* __restrict__ dStepIdx) {
+__global__ void ofoldStepAdvanceK(int* __restrict__ dStepIdx) 
+#if LF_OFOLD_OWN(0)
+{
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     ++(*dStepIdx);
   }
 }
+#else
+;
+#endif
 #endif
 
 // Deterministic fixed-tree warp reduction helpers (sm_75+ portable, zero atomics).
@@ -408,7 +418,9 @@ __device__ __forceinline__ float distContactWarp(const float* ij, const float* j
 // exactly opposite rows tie, so only the smaller row owns that offset.
 __global__ void __launch_bounds__(256) distContactWarpK(
     const float* __restrict__ distLogits, const float* __restrict__ pairMask,
-    float* __restrict__ contactOut, unsigned T, int B) {
+    float* __restrict__ contactOut, unsigned T, int B) 
+#if LF_OFOLD_OWN(0)
+{
   const unsigned d = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (d > T / 2) return;
   for (unsigned i = blockIdx.y; i < T; i += gridDim.y) {
@@ -424,11 +436,16 @@ __global__ void __launch_bounds__(256) distContactWarpK(
     }
   }
 }
+#else
+;
+#endif
 
 // GPU pLDDT expectation over [0, 100]: 1 warp per atom.
 // Matches ofold.cuh::plddtOf; propagates NaN/+Inf/all-(-Inf) cleanly.
 __global__ void __launch_bounds__(256) plddtReduceWarpK(
-    const float* __restrict__ logits, float* __restrict__ plddtOut, int A, int bins) {
+    const float* __restrict__ logits, float* __restrict__ plddtOut, int A, int bins) 
+#if LF_OFOLD_OWN(0)
+{
   const int a = (int)(((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5);
   if (a >= A) return;
   const int lane = threadIdx.x & 31;
@@ -447,6 +464,9 @@ __global__ void __launch_bounds__(256) plddtReduceWarpK(
   e = warpSumF64(e);
   if (lane == 0) plddtOut[a] = (float)(e / s);
 }
+#else
+;
+#endif
 
 // Fused GPU PAE + global TM term + per-chain-pair interface TM term: 1 warp per (i, j) pair.
 // Replaces BOTH host loops (ofold.cuh::ofoldScores AND ptm::interfaceTerm) in one HBM read pass.
@@ -455,7 +475,9 @@ __global__ void __launch_bounds__(256) paeGtermTmReduceWarpK(
     const int* __restrict__ chainOf, const float* __restrict__ tmTab,
     const float* __restrict__ centres, const double* __restrict__ gWeight,
     float* __restrict__ paeOut, double* __restrict__ gtermOut, float* __restrict__ tmTermOut,
-    int T, int B, int nc, size_t first, size_t count) {
+    int T, int B, int nc, size_t first, size_t count) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t q = ((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x) >> 5;
   if (q >= count) return;
   const int lane = threadIdx.x & 31;
@@ -509,6 +531,9 @@ __global__ void __launch_bounds__(256) paeGtermTmReduceWarpK(
     tmTermOut[q] = chainOk ? (wF / totF) : 0.f;
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- 3. Graph V2 Cache State & Lifecycle
 

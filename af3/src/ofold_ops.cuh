@@ -417,15 +417,22 @@ inline constexpr bool useOfoldRuntimeI8() { return false; }
 #endif
 inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, const float* bias = nullptr,
                  float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0);
-__global__ void addBiasK(float* y, const float* b, size_t rows, int C, int ld) {
+__global__ void addBiasK(float* y, const float* b, size_t rows, int C, int ld) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   y[(t / C) * ld + t % C] += b[t % C];
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
 inline bool isAligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 inline bool isAligned8(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0; }
-__global__ void addBiasVec4K(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C4) {
+__global__ void addBiasVec4K(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C4) return;
   const int c4 = (int)(t % (size_t)C4);
@@ -434,7 +441,12 @@ __global__ void addBiasVec4K(float* __restrict__ y, const float* __restrict__ b,
   yv.x += bv.x; yv.y += bv.y; yv.z += bv.z; yv.w += bv.w;
   reinterpret_cast<float4*>(y)[t] = yv;
 }
-__global__ void toHalfContigVec4K(const float* __restrict__ x, half* __restrict__ y, size_t n4) {
+#else
+;
+#endif
+__global__ void toHalfContigVec4K(const float* __restrict__ x, half* __restrict__ y, size_t n4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const float4 v = reinterpret_cast<const float4*>(x)[t];
@@ -445,6 +457,9 @@ __global__ void toHalfContigVec4K(const float* __restrict__ x, half* __restrict_
   u.y = *reinterpret_cast<const unsigned int*>(&b);
   reinterpret_cast<uint2*>(y)[t] = u;
 }
+#else
+;
+#endif
 inline void addBiasDispatch(float* y, const float* b, size_t rows, int C, int ld) {
   if (ld == C && (C & 3) == 0 && isAligned16(y) && isAligned16(b)) {
     const int C4 = C >> 2;
@@ -477,11 +492,16 @@ inline void gemm(const float* X, const float* Wt, float* Y, size_t rows, int in,
 // the default path's GEMM: the weight's f16 mirror, X in f16 (a LayerNorm's output written so) or converted a page at a
 // time from float or bf16, float32 accumulation and output. --f32 takes the float32 weight and a float X alone
 template <class TX>
-__global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size_t rows, int in, int ldx) {
+__global__ void toHalfRowsK(const TX* __restrict__ x, half* __restrict__ y, size_t rows, int in, int ldx) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)in) return;
   y[t] = __float2half_rn(ldf(x[(t / in) * ldx + t % in]));
 }
+#else
+;
+#endif
 }  // namespace ofo
 #include "ofold_dense_mx8.cuh"
 #include "ofold_lin80.cuh"
@@ -652,7 +672,9 @@ inline void bgemm16(const half* A, const half* B, float* C, int m, int n, int k,
 // y = (x - mean) rsqrt(var + eps) (* w) (+ b); a warp a row (some calls are in place: x and y may be one array)
 template <class TI, class TO>
 __global__ void lnK(const TI* x, TO* y, size_t rows, int C, int ldx, int ldy,
-                    const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                    const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -673,12 +695,17 @@ __global__ void lnK(const TI* x, TO* y, size_t rows, int C, int ldx, int ldy,
     yr[c] = stf<TO>(t);
   }
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
 // Single-read register-cached LayerNorm for OFold's warp-aligned widths (C = K * 32): preserves exact warp-stride-32
 // reduction order (0-ULP bit-exact vs lnK) while eliminating 2 of 3 global reads of x.
 template <class TI, class TO, int K>
 __global__ void lnRegK(const TI* x, TO* y, size_t rows, int ldx, int ldy,
-                       const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                       const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   constexpr int C = K * 32;
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
@@ -712,6 +739,9 @@ __global__ void lnRegK(const TI* x, TO* y, size_t rows, int ldx, int ldy,
     yr[c] = stf<TO>(t);
   }
 }
+#else
+;
+#endif
 inline int lnBlockThreads(size_t rows) { return rows <= 512 ? 32 : (rows <= 2048 ? 64 : 256); }
 #endif
 template <class TI, class TO>
@@ -736,7 +766,9 @@ inline void ln(const TI* x, TO* y, size_t rows, int C, const float* w = nullptr,
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
 // y = act(a) * b (act 0 sigmoid, 1 silu, 2 none); with optional per-row mask
-__global__ void gateK(float* y, const float* a, const float* b, size_t n, int act, const float* rowMask, int C) {
+__global__ void gateK(float* y, const float* a, const float* b, size_t n, int act, const float* rowMask, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   float g = act == 0 ? sigm(a[t]) : act == 1 ? silu(a[t]) : a[t];
@@ -744,10 +776,15 @@ __global__ void gateK(float* y, const float* a, const float* b, size_t n, int ac
   if (rowMask) v *= rowMask[t / C];
   y[t] = v;
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
 // Both gate(g, g, v, ...) and gate(v, g, v, ...) load the two vectors before replacing one.
 __global__ void gateVec4NoMaskK(float* y, const float* a, const float* b,
-                                size_t n4, int act) {
+                                size_t n4, int act) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const float4 av = reinterpret_cast<const float4*>(a)[t];
@@ -762,8 +799,13 @@ __global__ void gateVec4NoMaskK(float* y, const float* a, const float* b,
   }
   reinterpret_cast<float4*>(y)[t] = out;
 }
+#else
+;
+#endif
 __global__ void gateVec4MaskK(float* __restrict__ y, const float* __restrict__ a, const float* __restrict__ b,
-                              size_t n4, int act, const float* __restrict__ rowMask, int C4) {
+                              size_t n4, int act, const float* __restrict__ rowMask, int C4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const float m = rowMask[t / (size_t)C4];
@@ -779,6 +821,9 @@ __global__ void gateVec4MaskK(float* __restrict__ y, const float* __restrict__ a
   }
   reinterpret_cast<float4*>(y)[t] = out;
 }
+#else
+;
+#endif
 #endif
 inline void gate(float* y, const float* a, const float* b, size_t n, int act, const float* rowMask = nullptr, int C = 1) {
   if (!n) return;
@@ -791,22 +836,34 @@ inline void gate(float* y, const float* a, const float* b, size_t n, int act, co
   gateK<<<blocks(n), 256, 0, STREAM>>>(y, a, b, n, act, rowMask, C);
 }
 // y[r, c] (+)= x[r, c] * s[r] (s may be null: 1)
-__global__ void scaleRowsK(float* y, const float* x, const float* s, size_t rows, int C, int accumulate) {
+__global__ void scaleRowsK(float* y, const float* x, const float* s, size_t rows, int C, int accumulate) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   float v = x[t] * (s ? s[t / C] : 1.f);
   y[t] = accumulate ? y[t] + v : v;
 }
+#else
+;
+#endif
 inline void scaleRows(float* y, const float* x, const float* s, size_t rows, int C, bool acc = false) {
   if (rows) scaleRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, s, rows, C, acc ? 1 : 0);
 }
 template <class TY, class TX>
-__global__ void addK(TY* y, const TX* x, size_t n, float a) {
+__global__ void addK(TY* y, const TX* x, size_t n, float a) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = stf<TY>(ldf(y[t]) + a * ldf(x[t]));
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
-__global__ void addFloatVec4K(float* __restrict__ y, const float* __restrict__ x, size_t n4, float a) {
+__global__ void addFloatVec4K(float* __restrict__ y, const float* __restrict__ x, size_t n4, float a) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   float4 yv = reinterpret_cast<const float4*>(y)[t];
@@ -814,8 +871,13 @@ __global__ void addFloatVec4K(float* __restrict__ y, const float* __restrict__ x
   yv.x += a * xv.x; yv.y += a * xv.y; yv.z += a * xv.z; yv.w += a * xv.w;
   reinterpret_cast<float4*>(y)[t] = yv;
 }
+#else
+;
+#endif
 struct Bf16x4Pack { __nv_bfloat16 v[4]; };
-__global__ void addBf16FloatVec4K(__nv_bfloat16* __restrict__ y, const float* __restrict__ x, size_t n4, float a) {
+__global__ void addBf16FloatVec4K(__nv_bfloat16* __restrict__ y, const float* __restrict__ x, size_t n4, float a) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const uint2 yu = reinterpret_cast<const uint2*>(y)[t];
@@ -827,6 +889,9 @@ __global__ void addBf16FloatVec4K(__nv_bfloat16* __restrict__ y, const float* __
   p.v[3] = __float2bfloat16_rn(__bfloat162float(p.v[3]) + a * xv.w);
   reinterpret_cast<uint2*>(y)[t] = *reinterpret_cast<const uint2*>(&p);
 }
+#else
+;
+#endif
 #endif
 template <class TY, class TX>
 inline void add(TY* y, const TX* x, size_t n, float a = 1.f) {
@@ -844,18 +909,30 @@ inline void add(TY* y, const TX* x, size_t n, float a = 1.f) {
 #endif
   addK<TY, TX><<<blocks(n), 256, 0, STREAM>>>(y, x, n, a);
 }
-__global__ void reluK(float* y, const float* x, size_t n) {
+__global__ void reluK(float* y, const float* x, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = fmaxf(x[t], 0.f);
 }
+#else
+;
+#endif
 inline void relu(float* y, const float* x, size_t n) { if (n) reluK<<<blocks(n), 256, 0, STREAM>>>(y, x, n); }
 // y = x * sigmoid(g + gb) elementwise over rows x C, g with leading dim ldg
-__global__ void mulSigK(float* y, const float* g, size_t n) {
+__global__ void mulSigK(float* y, const float* g, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] *= sigm(g[t]);
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
-__global__ void mulSigVec4K(float* __restrict__ y, const float* __restrict__ g, size_t n4) {
+__global__ void mulSigVec4K(float* __restrict__ y, const float* __restrict__ g, size_t n4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   float4 yv = reinterpret_cast<const float4*>(y)[t];
@@ -863,7 +940,12 @@ __global__ void mulSigVec4K(float* __restrict__ y, const float* __restrict__ g, 
   yv.x *= sigm(gv.x); yv.y *= sigm(gv.y); yv.z *= sigm(gv.z); yv.w *= sigm(gv.w);
   reinterpret_cast<float4*>(y)[t] = yv;
 }
-__global__ void mulSigToHalfVec4K(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n4) {
+#else
+;
+#endif
+__global__ void mulSigToHalfVec4K(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const float4 ov = reinterpret_cast<const float4*>(o)[t];
@@ -875,10 +957,18 @@ __global__ void mulSigToHalfVec4K(half* __restrict__ y, const float* __restrict_
   u.y = *reinterpret_cast<const unsigned int*>(&b);
   reinterpret_cast<uint2*>(y)[t] = u;
 }
-__global__ void mulSigToHalfK(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n) {
+#else
+;
+#endif
+__global__ void mulSigToHalfK(half* __restrict__ y, const float* __restrict__ o, const float* __restrict__ g, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = __float2half_rn(o[t] * sigm(g[t]));
 }
+#else
+;
+#endif
 inline void mulSigToHalf(half* y, const float* o, const float* g, size_t n) {
   if (!n) return;
   if ((n & 3u) == 0 && isAligned8(y) && isAligned16(o) && isAligned16(g)) {
@@ -888,7 +978,9 @@ inline void mulSigToHalf(half* y, const float* o, const float* g, size_t n) {
   }
 }
 __global__ void mulSigPeriodBiasVec4K(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ g,
-                                      const float* __restrict__ bias, size_t rows, int C4, size_t gRows) {
+                                      const float* __restrict__ bias, size_t rows, int C4, size_t gRows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C4) return;
   const size_t r = t / (size_t)C4;
@@ -904,8 +996,13 @@ __global__ void mulSigPeriodBiasVec4K(float* __restrict__ y, const float* __rest
   yv.w = __fadd_rn(yv.w, __fmul_rn(xv.w, sigm(gv.w + bv.w)));
   reinterpret_cast<float4*>(y)[t] = yv;
 }
+#else
+;
+#endif
 __global__ void mulSigPeriodBiasK(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ g,
-                                  const float* __restrict__ bias, size_t rows, int C, size_t gRows) {
+                                  const float* __restrict__ bias, size_t rows, int C, size_t gRows) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   const size_t r = t / (size_t)C;
@@ -913,6 +1010,9 @@ __global__ void mulSigPeriodBiasK(float* __restrict__ y, const float* __restrict
   const float gv = g[(r % gRows) * (size_t)C + c] + (bias ? bias[c] : 0.f);
   y[t] = __fadd_rn(y[t], __fmul_rn(x[t], sigm(gv)));
 }
+#else
+;
+#endif
 inline void mulSigPeriodBias(float* y, const float* x, const float* g, const float* bias, size_t rows, int C, size_t gRows) {
   if (!rows || !C) return;
   if ((C & 3) == 0 && isAligned16(y) && isAligned16(x) && isAligned16(g) && (!bias || isAligned16(bias))) {
@@ -927,7 +1027,9 @@ inline void mulSigPeriodBias(float* y, const float* x, const float* g, const flo
 template <class TO, bool MASKED, int K>
 __global__ void lnAdaFinishRegK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
                                 const float* __restrict__ ss, const float* __restrict__ sb,
-                                size_t rows, size_t cRows, float eps) {
+                                size_t rows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   constexpr int C = K * 32;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
@@ -960,10 +1062,15 @@ __global__ void lnAdaFinishRegK(TO* __restrict__ y, const float* __restrict__ x,
     yr[c] = stf<TO>(sigm(sr[c] + sb[c]) * xn + sr[C + c]);
   }
 }
+#else
+;
+#endif
 template <class TO, bool MASKED>
 __global__ void lnAdaFinishGenK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
                                 const float* __restrict__ ss, const float* __restrict__ sb,
-                                size_t rows, int C, size_t cRows, float eps) {
+                                size_t rows, int C, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -989,6 +1096,9 @@ __global__ void lnAdaFinishGenK(TO* __restrict__ y, const float* __restrict__ x,
     yr[c] = stf<TO>(sigm(sr[c] + sb[c]) * xn + sr[C + c]);
   }
 }
+#else
+;
+#endif
 template <class TO, bool MASKED>
 inline void lnAdaFinish(TO* y, const float* x, const float* valid, const float* ss, const float* sb,
                         size_t rows, int C, size_t cRows, float eps = 1e-5f) {
@@ -1003,7 +1113,9 @@ inline void lnAdaFinish(TO* y, const float* x, const float* valid, const float* 
 template <int K>
 __global__ void lnAdaFinishDualRegK(float* __restrict__ yF, half* __restrict__ yH, const float* __restrict__ x,
                                     const float* __restrict__ ss, const float* __restrict__ sb,
-                                    size_t rows, size_t cRows, float eps) {
+                                    size_t rows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   constexpr int C = K * 32;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
@@ -1031,9 +1143,14 @@ __global__ void lnAdaFinishDualRegK(float* __restrict__ yF, half* __restrict__ y
     yrH[c] = __float2half_rn(out);
   }
 }
+#else
+;
+#endif
 __global__ void lnAdaFinishDualGenK(float* __restrict__ yF, half* __restrict__ yH, const float* __restrict__ x,
                                     const float* __restrict__ ss, const float* __restrict__ sb,
-                                    size_t rows, int C, size_t cRows, float eps) {
+                                    size_t rows, int C, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -1055,6 +1172,9 @@ __global__ void lnAdaFinishDualGenK(float* __restrict__ yF, half* __restrict__ y
     yrH[c] = __float2half_rn(out);
   }
 }
+#else
+;
+#endif
 inline void lnAdaFinishDual(float* yF, half* yH, const float* x, const float* ss, const float* sb,
                             size_t rows, int C, size_t cRows, float eps = 1e-5f) {
   if (!rows) return;
@@ -1067,7 +1187,9 @@ inline void lnAdaFinishDual(float* yF, half* yH, const float* x, const float* ss
 }
 __global__ void prepCondVec4K(const float* __restrict__ c, const float* __restrict__ valid,
                               half* __restrict__ cH, float* __restrict__ cm, half* __restrict__ cmH,
-                              size_t rows, int C4) {
+                              size_t rows, int C4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C4) return;
   const size_t r = t / (size_t)C4;
@@ -1086,9 +1208,14 @@ __global__ void prepCondVec4K(const float* __restrict__ c, const float* __restri
     reinterpret_cast<uint2*>(cmH)[t] = make_uint2(0u, 0u);
   }
 }
+#else
+;
+#endif
 __global__ void prepCondK(const float* __restrict__ c, const float* __restrict__ valid,
                           half* __restrict__ cH, float* __restrict__ cm, half* __restrict__ cmH,
-                          size_t rows, int C) {
+                          size_t rows, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   const size_t r = t / (size_t)C;
@@ -1098,6 +1225,9 @@ __global__ void prepCondK(const float* __restrict__ c, const float* __restrict__
   if (!valid || valid[r] != 0.f) { cm[t] = v; cmH[t] = h; }
   else { cm[t] = 0.f; cmH[t] = __float2half_rn(0.f); }
 }
+#else
+;
+#endif
 inline void prepCond(const float* c, const float* valid, half* cH, float* cm, half* cmH, size_t rows, int C) {
   if (!rows || !C) return;
   if ((C & 3) == 0 && isAligned16(c) && isAligned8(cH) && isAligned16(cm) && isAligned8(cmH)) {
@@ -1120,17 +1250,24 @@ inline void mulSig(float* y, const float* g, size_t n) {
 // a strided copy: dst (contiguous over d0 x d1 x d2) [i0, i1, i2] = src[i0 s0 + i1 s1 + i2 s2]
 template <class TD, class TS>
 __global__ void permK(TD* dst, const TS* src, long long d1, long long d2, long long s0, long long s1, long long s2,
-                      size_t n) {
+                      size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   long long i2 = t % d2, r = t / d2, i1 = r % d1, i0 = r / d1;
   dst[t] = stf<TD>(ldf(src[i0 * s0 + i1 * s1 + i2 * s2]));
 }
+#else
+;
+#endif
 #if LF_OFOLD_TRIMULT80
 // Vectorized 16-byte row-copy perm for contiguous inner axis (s2 == 1, same element type, 1 warp per (i0, i1) row)
 __global__ void __launch_bounds__(128) permVec16K(uint4* __restrict__ dst, const uint4* __restrict__ src,
                                                   long long d1, long long d2v, long long s0v, long long s1v,
-                                                  size_t rows) {
+                                                  size_t rows) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t row = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (row >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -1140,6 +1277,9 @@ __global__ void __launch_bounds__(128) permVec16K(uint4* __restrict__ dst, const
   const uint4* __restrict__ sr = src + (size_t)(i0 * s0v + i1 * s1v);
   for (long long v = lane; v < d2v; v += 32) dr[v] = sr[v];
 }
+#else
+;
+#endif
 #endif
 template <class TD, class TS>
 inline void perm(TD* dst, const TS* src, long long d0, long long d1, long long d2, long long s0, long long s1,
@@ -1162,16 +1302,23 @@ inline void perm(TD* dst, const TS* src, long long d0, long long d1, long long d
   permK<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, s0, s1, s2, n);
 }
 // rows gathered: y[r] = x[idx[r]] (idx < 0: zeros); width C
-__global__ void gatherRowsK(float* y, const float* x, const int* idx, size_t rows, int C, int ldx) {
+__global__ void gatherRowsK(float* y, const float* x, const int* idx, size_t rows, int C, int ldx) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   size_t r = t / C; int c = (int)(t % C);
   int s = idx[r];
   y[t] = s < 0 ? 0.f : x[(size_t)s * ldx + c];
 }
+#else
+;
+#endif
 #if LF_OFOLD_FUSE_ELEM
 __global__ void gatherRowsVec4K(float* __restrict__ y, const float* __restrict__ x, const int* __restrict__ idx,
-                                size_t rows, int C4) {
+                                size_t rows, int C4) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C4) return;
   const size_t r = t / (size_t)C4;
@@ -1180,8 +1327,13 @@ __global__ void gatherRowsVec4K(float* __restrict__ y, const float* __restrict__
   reinterpret_cast<float4*>(y)[t] = s < 0 ? make_float4(0.f, 0.f, 0.f, 0.f)
                                           : reinterpret_cast<const float4*>(x)[(size_t)s * (size_t)C4 + (size_t)c4];
 }
+#else
+;
+#endif
 __global__ void gatherRowsHalfVec8K(half* __restrict__ y, const half* __restrict__ x, const int* __restrict__ idx,
-                                    size_t rows, int C8) {
+                                    size_t rows, int C8) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C8) return;
   const size_t r = t / (size_t)C8;
@@ -1190,8 +1342,13 @@ __global__ void gatherRowsHalfVec8K(half* __restrict__ y, const half* __restrict
   reinterpret_cast<uint4*>(y)[t] = s < 0 ? make_uint4(0u, 0u, 0u, 0u)
                                          : reinterpret_cast<const uint4*>(x)[(size_t)s * (size_t)C8 + (size_t)c8];
 }
+#else
+;
+#endif
 __global__ void gatherRowsHalfK(half* __restrict__ y, const half* __restrict__ x, const int* __restrict__ idx,
-                                size_t rows, int C) {
+                                size_t rows, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   const size_t r = t / (size_t)C;
@@ -1199,6 +1356,9 @@ __global__ void gatherRowsHalfK(half* __restrict__ y, const half* __restrict__ x
   const int s = idx[r];
   y[t] = s < 0 ? __float2half_rn(0.f) : x[(size_t)s * (size_t)C + (size_t)c];
 }
+#else
+;
+#endif
 inline void gatherRowsHalf(half* y, const half* x, const int* idx, size_t rows, int C) {
   if (!rows || !C) return;
   if ((C & 7) == 0 && isAligned16(y) && isAligned16(x)) {
@@ -1222,12 +1382,17 @@ inline void gatherRows(float* y, const float* x, const int* idx, size_t rows, in
   gatherRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, idx, rows, C, sx);
 }
 // y[r] += x[idx[r]] (idx < 0: nothing)
-__global__ void addGatherK(float* y, const float* x, const int* idx, size_t rows, int C) {
+__global__ void addGatherK(float* y, const float* x, const int* idx, size_t rows, int C) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   int s = idx[t / C];
   if (s >= 0) y[t] += x[(size_t)s * C + t % C];
 }
+#else
+;
+#endif
 inline void addGather(float* y, const float* x, const int* idx, size_t rows, int C) {
   if (rows) addGatherK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, idx, rows, C);
 }
@@ -1238,7 +1403,9 @@ inline void addGather(float* y, const float* x, const int* idx, size_t rows, int
 }  // namespace ofo
 #include "ofold_attnp.h"
 namespace ofo {
-__global__ void __launch_bounds__(128) attnK(AttnP p) {
+__global__ void __launch_bounds__(128) attnK(AttnP p) 
+#if LF_OFOLD_OWN(0)
+{
   size_t w = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
   if (w >= (size_t)p.B * p.H * p.Lq) return;
@@ -1288,12 +1455,17 @@ __global__ void __launch_bounds__(128) attnK(AttnP p) {
   if (lane < p.D) orow[lane] = o0 * inv;
   if (lane + 32 < p.D) orow[lane + 32] = o1 * inv;
 }
+#else
+;
+#endif
 // the same attention a block of AQ query rows at a time (two a warp), each key tile staged once in shared memory for all
 // of them: a lane scores one key of the tile against a query, the warp then accumulates the tile's values over the
 // head's dimensions. DP: the head width rounded up to 32 (32 or 64)
 constexpr int AQ = 16, AK = 32;
 template <int DP>
-__global__ void __launch_bounds__(256) attnTileK(AttnP p) {
+__global__ void __launch_bounds__(256) attnTileK(AttnP p) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float Qs[AQ][DP];
   __shared__ float Ks[AK][DP + 1];
   __shared__ float Vs[AK][DP + 1];
@@ -1363,6 +1535,9 @@ __global__ void __launch_bounds__(256) attnTileK(AttnP p) {
     }
   }
 }
+#else
+;
+#endif
 
 // Query the current active CUDA device's compute capability (major * 10 + minor), cached per device ID.
 // Avoids stale process-static ccOf() across multi-GPU cudaSetDevice switches.
@@ -1414,7 +1589,9 @@ inline void attention(const AttnP& p) {
 }
 
 // softmax over the last axis, in place: rows x n; mask (rows broadcast by period, n) replaces a masked logit with `fill`
-__global__ void softmaxRowsK(float* x, size_t rows, int n, const float* mask, size_t maskPeriod, float fill) {
+__global__ void softmaxRowsK(float* x, size_t rows, int n, const float* mask, size_t maskPeriod, float fill) 
+#if LF_OFOLD_OWN(0)
+{
   size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
@@ -1428,6 +1605,9 @@ __global__ void softmaxRowsK(float* x, size_t rows, int n, const float* mask, si
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   for (int c = lane; c < n; c += 32) xr[c] /= s;
 }
+#else
+;
+#endif
 inline void softmaxRows(float* x, size_t rows, int n, const float* mask = nullptr, size_t maskPeriod = 1, float fill = 0.f) {
   if (rows) softmaxRowsK<<<blocks(rows * 32), 256, 0, STREAM>>>(x, rows, n, mask, maskPeriod, fill);
 }

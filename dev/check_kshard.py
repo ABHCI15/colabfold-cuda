@@ -17,11 +17,13 @@ A kernel that reads LF_DT_OFF, which the driver sets on the card, takes `#if LF_
 import os, re, sys
 
 DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p", "plm", "msap")]
-# AF3's driver no longer includes diffusion.cuh or sampler.cuh directly.
+# AF3's driver no longer includes diffusion.cuh, sampler.cuh, or ofold.cuh directly.
 DRIVERS.append("af3/src/diffusion_driver_tu.cu")
+DRIVERS.append("af3/src/ofold_driver_tu.cu")
 
 OWNER_ATOM = re.compile(
     r"^(?:LF_OWN\s*\(\s*\d+\s*\)|LF_OWN2\s*\(\s*\d+\s*,\s*\d+\s*\)"
+    r"|LF_OFOLD_OWN\s*\(\s*\d+\s*\)"
     r"|LF_OWN_DIFF|LF_KSHARD\s*==\s*\d+|\d+\s*==\s*LF_KSHARD)$"
 )
 DIFF_OWNER_ATOM = re.compile(r"^LF_OWN_DIFF$")

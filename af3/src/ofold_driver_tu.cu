@@ -1,4 +1,8 @@
-// OFold driver and private kernels. As in af3.cu, the flash80 implementation lives in its own unit.
+// OFold driver and private kernels. As in af3.cu, the flash80 implementation lives in its own unit;
+// pairfuse80 kernels compile in kshard8_tu.cu and lin80/moe kernels compile in kshard9_tu.cu.
+#ifndef LF_OFOLD_SHARD
+#define LF_OFOLD_SHARD 0
+#endif
 #define LF_AF3_MAIN_TU 1
 #define LF_FLASH90_LINKED 1
 #define LF_COMMON_KERNEL_DECLS 1
@@ -13,6 +17,7 @@
 #include "profile.cuh"
 #include "ofold.cuh"
 
+#if LF_OFOLD_OWN(0)
 void ofo::configurePrecision(ProcessSettings& s) {
   // Save the explicit --no-fp8 request before deriving OFold's effective precision.
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
@@ -38,3 +43,4 @@ void ofo::configurePrecision(ProcessSettings& s) {
   s.approx = 0;
 #endif
 }
+#endif

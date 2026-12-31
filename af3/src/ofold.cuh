@@ -1205,7 +1205,7 @@ inline void resolveOfoldRuntimeFp8(bool f32) {
 }
 #endif
 
-int ofoldMain(int argc, char** argv) {
+inline int ofoldMainImpl(int argc, char** argv) {
   Opts o; std::string weights, serveDir;
   bool f32 = false, seedGiven = false, defaults = false, af3Defaults = false, waitInput = false, waitForever = false, detach = false;
   bool doProfile = false;
@@ -1405,5 +1405,11 @@ int ofoldMain(int argc, char** argv) {
   if (detach && !code) { printf("af3: done\n"); fflush(stdout); fflush(stderr); fclose(stdout); }
   return code;
 }
+
+#if LF_OFOLD_OWN(0)
+int ofoldMain(int argc, char** argv) { return ofoldMainImpl(argc, argv); }
+#else
+[[maybe_unused]] static int ofoldPartMain(int argc, char** argv) { return ofoldMainImpl(argc, argv); }
+#endif
 
 }  // namespace ofo

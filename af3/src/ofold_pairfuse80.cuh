@@ -498,7 +498,9 @@ __device__ __forceinline__ void projectPaBiasFromReg512(const float (&a)[16], co
 // 1 warp per row, 4 x uint2 (16 elements/lane = 512 elements/warp), 100% coalesced 256B loads/stores, 0 B SMEM.
 __global__ void __launch_bounds__(128)
 lnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, size_t rows,
-                 const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                 const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -534,6 +536,9 @@ lnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, size
     yr[k * 32 + lane] = packHalfx4(o0, o1, o2, o3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 2: Fused triOutGateAdd + Next LN->Half (C=512)
 // Updates z[r] = bf16(z[r] + o[r] * sigm(g[r])) AND computes LN(z_new[r]) -> half into xNext[r] (can alias x[r]!).
@@ -541,7 +546,9 @@ lnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, size
 __global__ void __launch_bounds__(128)
 triOutGateAddLnToHalf512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ o, const half* __restrict__ g,
                           half* __restrict__ xNext, size_t rows,
-                          const float* __restrict__ wNext, const float* __restrict__ bNext, float eps) {
+                          const float* __restrict__ wNext, const float* __restrict__ bNext, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -589,6 +596,9 @@ triOutGateAddLnToHalf512K(__nv_bfloat16* __restrict__ z, const half* __restrict_
     xr[k * 32 + lane] = packHalfx4(y0, y1, y2, y3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 3: FP16-in 64x64 Coalesced triGatePerm16HalfK
 // Fused gate + mask + 0-pad + bank-conflict-free SMEM transpose: [T, T, Hm] (half) -> [Hm, Tp, Tp] (half).
@@ -596,7 +606,9 @@ triOutGateAddLnToHalf512K(__nv_bfloat16* __restrict__ z, const half* __restrict_
 // SMEM = 64 * 65 * 2B + 256B = 8,576 B -> high occupancy on sm_80/sm_86/sm_75.
 __global__ void __launch_bounds__(256)
 triGatePerm16HalfK(half* __restrict__ dst, const half* __restrict__ a, const half* __restrict__ ag,
-                   const float* __restrict__ mask2, int T, int Tp, int Hm) {
+                   const float* __restrict__ mask2, int T, int Tp, int Hm) 
+#if LF_OFOLD_OWN(8)
+{
   __shared__ uint16_t smem[64][65];
   __shared__ float mTile[64];
   const int tid = threadIdx.x;
@@ -663,12 +675,17 @@ triGatePerm16HalfK(half* __restrict__ dst, const half* __restrict__ a, const hal
     }
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 4: Bank-conflict-free triTransposeLnToHalf128K
 // [128, Tp, Tp] (float) -> [T, T, 128] (half) with LayerNorm, zero SMEM bank conflicts (smem[32][129]).
 __global__ void __launch_bounds__(256)
 triTransposeLnToHalf128K(const float* __restrict__ ag, half* __restrict__ out, int T, int Tp,
-                         const float* __restrict__ nw, const float* __restrict__ nb, float eps) {
+                         const float* __restrict__ nw, const float* __restrict__ nb, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   __shared__ float smem[32][129];
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -721,11 +738,16 @@ triTransposeLnToHalf128K(const float* __restrict__ ag, half* __restrict__ out, i
     }
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 5: Fused triAttn mulSigToHalf (FP16 gate)
 // Reads float4 o + uint2 gH (4 halfs) and writes uint2 oH (4 halfs): oH[i] = half(o[i] * sigm(half2f(gH[i]))).
 __global__ void __launch_bounds__(256)
-mulSigToHalfFromHalfGateVec4K(half* __restrict__ oH, const float* __restrict__ o, const half* __restrict__ gH, size_t n4) {
+mulSigToHalfFromHalfGateVec4K(half* __restrict__ oH, const float* __restrict__ o, const half* __restrict__ gH, size_t n4) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n4) return;
   const float4 ov = reinterpret_cast<const float4*>(o)[q];
@@ -733,6 +755,9 @@ mulSigToHalfFromHalfGateVec4K(half* __restrict__ oH, const float* __restrict__ o
   unpackHalfx4(reinterpret_cast<const uint2*>(gH)[q], g0, g1, g2, g3);
   reinterpret_cast<uint2*>(oH)[q] = packHalfx4(ov.x * sigm(g0), ov.y * sigm(g1), ov.z * sigm(g2), ov.w * sigm(g3));
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 6: Fused triAttnStart Add + Transpose + LN->Half
 // Updates z[b0+da, j, :] = bf16(z[b0+da, j, :] + updH[da, j, :]) AND writes LN(z_new) -> xEnd[j, b0+da, :] (half).
@@ -741,7 +766,9 @@ mulSigToHalfFromHalfGateVec4K(half* __restrict__ oH, const float* __restrict__ o
 __global__ void __launch_bounds__(128)
 addBf16HalfTransposeLnToHalf512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updH,
                                  half* __restrict__ xEnd, int b0, int nb, int T,
-                                 const float* __restrict__ wEnd, const float* __restrict__ bEnd, float eps) {
+                                 const float* __restrict__ wEnd, const float* __restrict__ bEnd, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -788,11 +815,16 @@ addBf16HalfTransposeLnToHalf512K(__nv_bfloat16* __restrict__ z, const half* __re
     xer[k * 32 + lane] = packHalfx4(y0, y1, y2, y3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 7A: Vectorized addTransposed (BF16 += Half, C=512)
 // z[b, a0+da, :] = bf16(z[b, a0+da, :] + updH[da, b, :]). 1 warp per row, 4 x uint2 coalesced loads/stores.
 __global__ void __launch_bounds__(128)
-addTransposedBf16HalfVec512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updH, int a0, int nb, int T) {
+addTransposedBf16HalfVec512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updH, int a0, int nb, int T) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -812,6 +844,9 @@ addTransposedBf16HalfVec512K(__nv_bfloat16* __restrict__ z, const half* __restri
     zr[idx] = packBf16x4(z0 + u0, z1 + u1, z2 + u2, z3 + u3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 7B: Fused addTransposed + maskLn -> Float (C=512)
 // Used when P <= 262,144 (T <= 512) for routed pair MoE: updates z[b, a] += updH[da, b] AND computes
@@ -820,7 +855,9 @@ __global__ void __launch_bounds__(128)
 addTransposedMaskLnBf16ToFloat512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updH,
                                    float* __restrict__ hOut, const float* __restrict__ valid,
                                    int a0, int nb, int T,
-                                   const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                   const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -880,13 +917,18 @@ addTransposedMaskLnBf16ToFloat512K(__nv_bfloat16* __restrict__ z, const half* __
     hr[k * 32 + lane] = make_float4(y0, y1, y2, y3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 8: Fused maskRows + LN (BF16 -> Float, C=512)
 // Replaces maskRowsK<float, bf16> + lnK<float, float> in paged pair moeTransition (7 GB -> 3 GB HBM traffic!).
 // On masked rows (valid[r] == 0.f), outputs nb_ ? nb_[c] : 0.f (exact match to maskRows -> 0 -> ln).
 __global__ void __launch_bounds__(128)
 maskLnBf16ToFloat512K(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, const float* __restrict__ valid,
-                      size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                      size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -929,6 +971,9 @@ maskLnBf16ToFloat512K(const __nv_bfloat16* __restrict__ x, float* __restrict__ y
     yr[k * 32 + lane] = make_float4(y0, y1, y2, y3);
   }
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Kernel 9: Fused Add + Dual LN->Half (C=512)
 // Updates z[r] = bf16(z[r] + o[r]) AND computes up to 2 LayerNorm->half outputs from the same single (mu, inv):
@@ -939,7 +984,9 @@ __global__ void __launch_bounds__(128)
 addBf16FloatDualLnToHalf512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ o, size_t rows,
                              half* __restrict__ out1, const float* __restrict__ w1, const float* __restrict__ b1,
                              half* __restrict__ out2, const float* __restrict__ w2, const float* __restrict__ b2,
-                             float eps) {
+                             float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = threadIdx.x & 31;
@@ -991,10 +1038,15 @@ addBf16FloatDualLnToHalf512K(__nv_bfloat16* __restrict__ z, const float* __restr
     }
   }
 }
+#else
+;
+#endif
 
 // Dense SwiGLU helper: silu(g) * v -> half (used by confidence_pairformer_stack dense pair transitions)
 __global__ void __launch_bounds__(256)
-siluMulToHalfVec4K(half* __restrict__ out, const float* __restrict__ g, const float* __restrict__ v, size_t n4) {
+siluMulToHalfVec4K(half* __restrict__ out, const float* __restrict__ g, const float* __restrict__ v, size_t n4) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n4) return;
   const float4 gf = reinterpret_cast<const float4*>(g)[q];
@@ -1002,6 +1054,9 @@ siluMulToHalfVec4K(half* __restrict__ out, const float* __restrict__ g, const fl
   reinterpret_cast<uint2*>(out)[q] = packHalfx4(silu(gf.x) * vf.x, silu(gf.y) * vf.y,
                                                 silu(gf.z) * vf.z, silu(gf.w) * vf.w);
 }
+#else
+;
+#endif
 
 // ================================================================ Wave-3 V2 & INT8 Fused Kernels
 #if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
@@ -1009,7 +1064,9 @@ siluMulToHalfVec4K(half* __restrict__ out, const float* __restrict__ g, const fl
 // V2 Kernel 1: 128-bit uint4 C=512 BF16 -> Half LN (0 B SMEM, float4 affine)
 __global__ void __launch_bounds__(128)
 lnBf16ToHalf512V2K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, size_t rows,
-                   const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                   const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1038,6 +1095,9 @@ lnBf16ToHalf512V2K(const __nv_bfloat16* __restrict__ x, half* __restrict__ y, si
 #pragma unroll
   for (int k = 0; k < 2; ++k) yr[k * 32 + lane] = packHalfx8(yv + k * 8);
 }
+#else
+;
+#endif
 
 // V2 Kernel 2: 128-bit uint4 triOutGateAdd + Next LN->Half + optional fused H=4 triAttn bias projection!
 template <bool FUSE_BIAS_H4>
@@ -1046,7 +1106,9 @@ triOutGateAddLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const half* __restric
                             half* __restrict__ xNext, size_t rows,
                             const float* __restrict__ wNext, const float* __restrict__ bNext, float eps,
                             const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                            size_t rowBase, int T, int Tpad) {
+                            size_t rowBase, int T, int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1093,6 +1155,9 @@ triOutGateAddLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const half* __restric
     projectBiasH4FromReg512(yv, biasW, biasTH, biasF, rowI, colJ, T, Tpad, globalRow, lane);
   }
 }
+#else
+;
+#endif
 
 // V2 Kernel 3: 128-bit uint4 triAttnStart Add + Transpose + triAttnEnd LN->Half + optional fused H=4 bias projection!
 template <bool FUSE_BIAS_H4>
@@ -1101,7 +1166,9 @@ addBf16HalfTransposeLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const half* __
                                    half* __restrict__ xEnd, int b0, int nb, int T,
                                    const float* __restrict__ wEnd, const float* __restrict__ bEnd, float eps,
                                    const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                                   int Tpad) {
+                                   int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -1150,6 +1217,9 @@ addBf16HalfTransposeLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const half* __
     projectBiasH4FromReg512(yv, biasW, biasTH, biasF, j, i, T, Tpad, xEndRow, lane);
   }
 }
+#else
+;
+#endif
 
 // V2 Kernel 4: Single-pass paged N=1000 bridge: z[rowIdx] += updT[a*T + b] AND maskLn(z_new) -> float h[localR]!
 // Eliminates the 2-pass addTransposedBf16HalfVec512K + maskLnBf16ToFloat512K double-read of 1 GB z at T=1000.
@@ -1158,7 +1228,9 @@ __global__ void __launch_bounds__(128)
 addTransposedMaskLnBf16Paged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
                                  float* __restrict__ hPage, const float* __restrict__ valid,
                                  size_t r0, size_t n, int T,
-                                 const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                 const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= n) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1228,6 +1300,9 @@ addTransposedMaskLnBf16Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
     hr[fIdx + 1] = make_float4(ys[4], ys[5], ys[6], ys[7]);
   }
 }
+#else
+;
+#endif
 
 #if PF80_HAS_HALF_BRIDGE
 // Wave-8 Half-MoE Bridge: single-pass paged z[rowIdx] += updT[a*T + b] + masked LN -> half* hPageH (C=512).
@@ -1236,7 +1311,9 @@ __global__ void __launch_bounds__(128)
 addTransposedMaskLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
                                        half* __restrict__ hPageH, const float* __restrict__ valid,
                                        size_t r0, size_t n, int T,
-                                       const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                       const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= n) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1294,13 +1371,18 @@ addTransposedMaskLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half
 #pragma unroll
   for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(yv + k * 8);
 }
+#else
+;
+#endif
 #endif
 
 // V2 Kernel 5: Single-pass paged dense-transition bridge: z[rowIdx] += updT[a*T + b] AND LN(z_new) -> half hDenseH!
 __global__ void __launch_bounds__(128)
 addTransposedLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
                                    half* __restrict__ hDenseH, size_t r0, size_t n, int T,
-                                   const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                   const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= n) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1342,6 +1424,9 @@ addTransposedLnBf16ToHalfPaged512K(__nv_bfloat16* __restrict__ z, const half* __
 #pragma unroll
   for (int k = 0; k < 2; ++k) hr[k * 32 + lane] = packHalfx8(yv + k * 8);
 }
+#else
+;
+#endif
 
 // V2 Kernel 6: 128-bit uint4 Add + Dual LN->Half + optional fused pair_attention bias projection (eliminates znPage + GEMM!)
 template <bool HAS_OUT1, bool HAS_OUT2, bool FUSE_PA_BIAS>
@@ -1349,7 +1434,9 @@ __global__ void __launch_bounds__(128)
 addBf16FloatDualLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const float* __restrict__ o, size_t rows,
                                half* __restrict__ out1, const float* __restrict__ w1, const float* __restrict__ b1,
                                half* __restrict__ out2, const float* __restrict__ w2, const float* __restrict__ b2,
-                               float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) {
+                               float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1401,6 +1488,9 @@ addBf16FloatDualLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const float* __res
     }
   }
 }
+#else
+;
+#endif
 
 #endif  // LF_OFOLD_PAIRFUSE80_V2 || LF_OFOLD_PAIRFUSE80_I8
 
@@ -1408,7 +1498,9 @@ addBf16FloatDualLnToHalf512V2K(__nv_bfloat16* __restrict__ z, const float* __res
 // Wave-8 Half-MoE Bridge: standalone masked BF16 -> Half LN (C=512; requires 16-byte alignment of x and yH).
 __global__ void __launch_bounds__(128)
 maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH, const float* __restrict__ valid,
-                     size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                     size_t rows, const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1449,6 +1541,9 @@ maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH,
 #pragma unroll
   for (int k = 0; k < 2; ++k) yr[k * 32 + lane] = packHalfx8(yv + k * 8);
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_HALF_MOE_BRIDGE
 
 // ================================================================ Wave-3 Fused LN -> INT8 + Scale Kernels (-DLF_OFOLD_PAIRFUSE80_I8=1)
@@ -1458,7 +1553,9 @@ maskLnBf16ToHalf512K(const __nv_bfloat16* __restrict__ x, half* __restrict__ yH,
 __global__ void __launch_bounds__(128)
 lnBf16ToI8_512K(const __nv_bfloat16* __restrict__ x, int8_t* __restrict__ xI8, float* __restrict__ xSc,
                 size_t rows, size_t padRows,
-                const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1492,6 +1589,9 @@ lnBf16ToI8_512K(const __nv_bfloat16* __restrict__ x, int8_t* __restrict__ xI8, f
   applyLnAffine512(yv, v, inv, w, b, lane);
   quantReg512ToI8(yv, dstRow, xSc, r, lane);
 }
+#else
+;
+#endif
 
 // I8 Kernel 2: Fused triOutGateAdd + LN -> (int8_t* xNextI8, float* xNextSc) + optional fused H=4 bias projection!
 // Overwrites (xI8, xSc) in-place (1 B/elem write instead of 2 B/elem, ZERO quantRowI8K round-trip!).
@@ -1501,7 +1601,9 @@ triOutGateAddLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __restrict__
                          int8_t* __restrict__ xNextI8, float* __restrict__ xNextSc, size_t rows, size_t padRows,
                          const float* __restrict__ wNext, const float* __restrict__ bNext, float eps,
                          const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                         size_t rowBase, int T, int Tpad) {
+                         size_t rowBase, int T, int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1554,6 +1656,9 @@ triOutGateAddLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __restrict__
     projectBiasH4FromReg512(yv, biasW, biasTH, biasF, rowI, colJ, T, Tpad, globalRow, lane);
   }
 }
+#else
+;
+#endif
 
 // I8 Kernel 3: Fused triAttnStart Add + Transpose + LN -> (int8_t* xEndI8, float* xEndSc) + optional fused H=4 bias!
 template <bool FUSE_BIAS_H4>
@@ -1563,7 +1668,9 @@ addBf16HalfTransposeLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __res
                                 int b0, int nb, int T, size_t padP,
                                 const float* __restrict__ wEnd, const float* __restrict__ bEnd, float eps,
                                 const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                                int Tpad) {
+                                int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -1619,6 +1726,9 @@ addBf16HalfTransposeLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __res
     }
   }
 }
+#else
+;
+#endif
 
 // I8 Kernel 4: Fused Add + Dual LN (pair_attention bias / znPage + next block LN -> INT8 + scale)!
 template <bool HAS_OUT1, bool HAS_OUT2, bool FUSE_PA_BIAS>
@@ -1627,7 +1737,9 @@ addBf16FloatDualLnToI8_512K(__nv_bfloat16* __restrict__ z, const float* __restri
                             half* __restrict__ out1, const float* __restrict__ w1, const float* __restrict__ b1,
                             int8_t* __restrict__ out2I8, float* __restrict__ out2Sc,
                             const float* __restrict__ w2, const float* __restrict__ b2,
-                            float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) {
+                            float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1686,13 +1798,18 @@ addBf16FloatDualLnToI8_512K(__nv_bfloat16* __restrict__ z, const float* __restri
     }
   }
 }
+#else
+;
+#endif
 
 // I8 Kernel 5: Single-pass paged dense-transition bridge -> (int8_t* hDenseI8, float* hDenseSc)
 __global__ void __launch_bounds__(128)
 addTransposedLnBf16ToI8Paged512K(__nv_bfloat16* __restrict__ z, const half* __restrict__ updT,
                                  int8_t* __restrict__ hDenseI8, float* __restrict__ hDenseSc,
                                  size_t r0, size_t n, size_t padN, int T,
-                                 const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                 const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= padN) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1739,6 +1856,9 @@ addTransposedLnBf16ToI8Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
   applyLnAffine512(yv, v, inv, nw, nb_, lane);
   quantReg512ToI8(yv, hDenseI8 + localR * 512u, hDenseSc, localR, lane);
 }
+#else
+;
+#endif
 
 #endif  // LF_OFOLD_PAIRFUSE80_I8
 
@@ -1948,7 +2068,9 @@ __device__ __forceinline__ void pf80_quantReg512ToMx8(const float (&v)[16], uint
 // Same BF16->FP32 LN accumulation order (including alt +/-2^64 semantics) as lnBf16ToHalf512K.
 __global__ void __launch_bounds__(128)
 lnBf16ToMx8_512V2K(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ qOut, uint8_t* __restrict__ scOut,
-                   size_t rows, size_t padRows, const float* __restrict__ w, const float* __restrict__ b, float eps) {
+                   size_t rows, size_t padRows, const float* __restrict__ w, const float* __restrict__ b, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1978,6 +2100,9 @@ lnBf16ToMx8_512V2K(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ qO
   applyLnAffine512(yv, v, inv, w, b, lane);
   pf80_quantReg512ToMx8(yv, qOut, scOut, (int)r, lane);
 }
+#else
+;
+#endif
 #endif
 
 template <bool OUT_I8, bool FUSE_BIAS_H4, bool OUT_MX8 = false>
@@ -1988,7 +2113,9 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
                         size_t rows, size_t padRows,
                         const float* __restrict__ wNext, const float* __restrict__ bNext, float eps,
                         const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                        size_t rowBase, int T, int Tpad) {
+                        size_t rowBase, int T, int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[4][128 * 64];
   __shared__ __align__(16) union {
@@ -2225,6 +2352,9 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // V3 Mega-Fusion #2: Fused K=128 -> N=512 triAttnStart output_projection (HMMA.16816, BM=128, BK=32, 8 warps)
 // + residual add into z + transpose + triAttnEnd LayerNorm -> (xEndI8/xEndSc OR xEndH) + optional H=4 eaBias!
@@ -2237,7 +2367,9 @@ triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* _
                                       int b0, int nb, int T, size_t padP,
                                       const float* __restrict__ wEnd, const float* __restrict__ bEnd, float eps,
                                       const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
-                                      int Tpad) {
+                                      int Tpad) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[4][128 * 64];
   __shared__ __align__(16) union {
@@ -2461,6 +2593,9 @@ triAttnStartOutProjAddTransposeLn512K(const half* __restrict__ oH, const half* _
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // V3 Mega-Fusion #3: Fused transposed triAttnEnd K=128 -> N=512 output_projection (HMMA.16816, BM=128, BK=32, 8 warps)
 // + residual add + transition LayerNorm (MODE 0=masked F32 hPage, MODE 1=dense Half hDenseH, MODE 2=dense INT8)!
@@ -2474,7 +2609,9 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
                                       int8_t* __restrict__ hDenseI8, float* __restrict__ hDenseSc,
                                       const float* __restrict__ valid,
                                       size_t r0, size_t n, size_t padN, int T,
-                                      const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                                      const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[4][128 * 64];
   __shared__ __align__(16) union {
@@ -2715,6 +2852,9 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if defined(LF_OFOLD_TRI_ROUTE_FUSE) && LF_OFOLD_TRI_ROUTE_FUSE && \
     !(defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3)
@@ -2725,9 +2865,19 @@ triAttnEndOutProjTransposedBridge512K(const half* __restrict__ oHAll, const half
 // KESTREL rule: sm_120a-only PTX (cvt.e2m1x2 / e4m3x2) guarded strictly on __CUDA_ARCH_FEAT_SM120_ALL
 // with deterministic __launch_bounds__(32) probe kernel. QMODE=0 (MXFP8) uses sm_80+ PTX only.
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-__global__ void __launch_bounds__(32) probeTriRouteNv4K() {}
+__global__ void __launch_bounds__(32) probeTriRouteNv4K() 
+#if LF_OFOLD_OWN(8)
+{}
 #else
-__global__ void __launch_bounds__(1024) probeTriRouteNv4K() {}
+;
+#endif
+#else
+__global__ void __launch_bounds__(1024) probeTriRouteNv4K() 
+#if LF_OFOLD_OWN(8)
+{}
+#else
+;
+#endif
 #endif
 inline bool triRouteNv4Supported() {
   int dev = 0;
@@ -2782,7 +2932,9 @@ triAttnEndOutProjRoute512K(const half* __restrict__ oHAll, const half* __restric
                            int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                            uint8_t* __restrict__ xQ, uint8_t* __restrict__ xSc,
                            size_t r0, size_t n, int T, size_t pageMoe,
-                           const float* __restrict__ nw, const float* __restrict__ nb_, float eps) {
+                           const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) union {
     uint8_t raw[4][128 * 64];  // 32768 B (Phase 1)
@@ -3158,6 +3310,9 @@ triAttnEndOutProjRoute512K(const half* __restrict__ oHAll, const half* __restric
   __trap();
 #endif
 }
+#else
+;
+#endif
 #endif
 
 // V3 Kernel #4: Tensor-Core HMMA.16816 fused Add + Dual LN + pair_attention bias (paH <= 16)!
@@ -3170,7 +3325,9 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
                          const float* __restrict__ w1, const float* __restrict__ b1,
                          half* __restrict__ out2H, int8_t* __restrict__ out2I8, float* __restrict__ out2Sc,
                          const float* __restrict__ w2, const float* __restrict__ b2,
-                         float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) {
+                         float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[32][16 * 32];  // 16,384 B: 32 K-tiles x (16 rows x 16 half swizzled)
   __shared__ __align__(16) uint8_t sB[4][16 * 32];   //  2,048 B: per-warp 16x16 half weight tile
@@ -3322,6 +3479,9 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #ifndef LF_OFOLD_MOE120_COMBINE_ADD_ONLY
 #define LF_OFOLD_MOE120_COMBINE_ADD_ONLY 0
@@ -3339,7 +3499,9 @@ __global__ void __launch_bounds__(128, 8)
 combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sharedO,
                     const uint8_t* __restrict__ Yq, const uint8_t* __restrict__ Ysc,
                     const int* __restrict__ posSlot, const float* __restrict__ wsel,
-                    const float* __restrict__ valid, size_t rows, size_t outRowOff) {
+                    const float* __restrict__ valid, size_t rows, size_t outRowOff) 
+#if LF_OFOLD_OWN(8)
+{
   const int tid = (int)threadIdx.x, sl = tid & 31, lp = tid >> 5;
   const size_t r = (size_t)blockIdx.x * 4u + (size_t)lp;
   if (r >= rows || (valid && valid[r] == 0.f)) return;
@@ -3444,6 +3606,9 @@ combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sha
     }
   }
 }
+#else
+;
+#endif
 
 #endif  // OFOLD_MOE120_COMBINE_DUALLN_OK (combineDirectZp512K)
 
@@ -3454,7 +3619,9 @@ dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows
                 const float* __restrict__ w1, const float* __restrict__ b1,
                 uint8_t* __restrict__ out2Q, uint8_t* __restrict__ out2Sc,
                 const float* __restrict__ w2, const float* __restrict__ b2,
-                float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) {
+                float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[32][16 * 32];
   __shared__ __align__(16) uint8_t sB[4][16 * 32];
@@ -3565,6 +3732,9 @@ dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows
   (void)w2; (void)b2; (void)eps; (void)paBiasW; (void)paBiasOut; (void)paH; __trap();
 #endif
 }
+#else
+;
+#endif
 #endif  // dualLnTc512NoOK
 
 #if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK && LF_OFOLD_PAIRFUSE80_V3
@@ -3689,7 +3859,9 @@ inline bool ready80() {
 __global__ void __launch_bounds__(256)
 buildTokBiasEffWK(half* __restrict__ wEff, const float* __restrict__ lnW,
                   const half* __restrict__ projH, const float* __restrict__ projF,
-                  int nBlk, int H, float scale) {
+                  int nBlk, int H, float scale) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t total = (size_t)nBlk * (size_t)H * 512u;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
@@ -3699,13 +3871,18 @@ buildTokBiasEffWK(half* __restrict__ wEff, const float* __restrict__ lnW,
   const float pw = projH ? __half2float(projH[idx]) : projF[idx];
   wEff[idx] = __float2half_rn(lw * pw * scale);
 }
+#else
+;
+#endif
 
 // Single-pass all-nBlk LN(z BF16 [T*T, 512], no bias) + proj(H=16) + log2(e) + transpose -> biasTH [nBlk, 16, T, Tpad].
 // Uses BM=32 contiguous j-cols per CTA so 8 warps process 8 blocks in parallel with zero CTA syncs in Phase 2.
 template <int BM>
 __global__ void __launch_bounds__(256)
 tokBiasAllBlkTc512K(const __nv_bfloat16* __restrict__ z, const half* __restrict__ wEff,
-                    half* __restrict__ biasTH, int nBlk, int T, int Tpad, float eps) {
+                    half* __restrict__ biasTH, int nBlk, int T, int Tpad, float eps) 
+#if LF_OFOLD_OWN(8)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) uint8_t sA[32][BM * 32];
   __shared__ __align__(16) uint8_t sB[8][16 * 32];
@@ -3812,6 +3989,9 @@ tokBiasAllBlkTc512K(const __nv_bfloat16* __restrict__ z, const half* __restrict_
   (void)z; (void)wEff; (void)biasTH; (void)nBlk; (void)T; (void)Tpad; (void)eps; __trap();
 #endif
 }
+#else
+;
+#endif
 
 inline bool tryTokBiasAllBlk512(const __nv_bfloat16* z, half* biasTH,
                                 const float* lnW, const half* projH, const float* projF,
@@ -6026,7 +6206,9 @@ inline int diffAdaBlockThreads(size_t rows) { return rows <= 512 ? 32 : (rows <=
 // Standalone folded-AdaLN + strided half gate/AdaLN helpers when ofold_lin80.cuh is not enabled.
 __global__ void __launch_bounds__(256)
 foldAdaWeightHalfK(const half* __restrict__ wBase, const float* __restrict__ lnBase, half* __restrict__ dst,
-                   int nb, int outPerBlk, int in, int* __restrict__ badFlag) {
+                   int nb, int outPerBlk, int in, int* __restrict__ badFlag) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t total = (size_t)nb * (size_t)outPerBlk * (size_t)in;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= total) return;
@@ -6038,6 +6220,9 @@ foldAdaWeightHalfK(const half* __restrict__ wBase, const float* __restrict__ lnB
   if (u >= 0x7f800000u || fabsf(v) > 32768.f) atomicOr(badFlag, 1);
   dst[t] = __float2half_rn(v);
 }
+#else
+;
+#endif
 
 struct FoldAdaCache {
   using FoldKey = std::tuple<const half*, const float*, int, int, int>;
@@ -6132,7 +6317,9 @@ inline const half* getFoldedAdaHalf(const half* wBase, const float* lnBase, int 
 
 __global__ void __launch_bounds__(256)
 mulSigPeriodBiasHalfVec4K(float* __restrict__ y, const float* __restrict__ x, const half* __restrict__ gBase,
-                          const float* __restrict__ bias, size_t rows, int C4, size_t gRows, int gStride4) {
+                          const float* __restrict__ bias, size_t rows, int C4, size_t gRows, int gStride4) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C4) return;
   const size_t r = t / (size_t)C4;
@@ -6149,10 +6336,15 @@ mulSigPeriodBiasHalfVec4K(float* __restrict__ y, const float* __restrict__ x, co
   yv.w = __fadd_rn(yv.w, __fmul_rn(xv.w, sigm(g23.y + bv.w)));
   reinterpret_cast<float4*>(y)[t] = yv;
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 mulSigPeriodBiasHalfScalarK(float* __restrict__ y, const float* __restrict__ x, const half* __restrict__ gBase,
-                            const float* __restrict__ bias, size_t rows, int C, size_t gRows, int gStride) {
+                            const float* __restrict__ bias, size_t rows, int C, size_t gRows, int gStride) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)C) return;
   const size_t r = t / (size_t)C;
@@ -6160,6 +6352,9 @@ mulSigPeriodBiasHalfScalarK(float* __restrict__ y, const float* __restrict__ x, 
   const float gv = __half2float(gBase[(r % gRows) * (size_t)gStride + (size_t)c]) + (bias ? bias[c] : 0.f);
   y[t] = __fadd_rn(y[t], __fmul_rn(x[t], sigm(gv)));
 }
+#else
+;
+#endif
 
 inline void mulSigPeriodBiasHalf(float* y, const float* x, const half* gBase, const float* bias,
                                  size_t rows, int C, size_t gRows, int gStride) {
@@ -6180,7 +6375,9 @@ template <class TO, bool MASKED, int K>
 __global__ void __launch_bounds__(256)
 lnAdaFinishHalfSSRegK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
                       const half* __restrict__ ssBase, const float* __restrict__ sb,
-                      size_t rows, size_t cRows, int ssStride, float eps) {
+                      size_t rows, size_t cRows, int ssStride, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C = K * 32;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = (int)(threadIdx.x & 31);
@@ -6211,12 +6408,17 @@ lnAdaFinishHalfSSRegK(TO* __restrict__ y, const float* __restrict__ x, const flo
     yr[c] = stf<TO>(sigm(__half2float(sr[c]) + sb[c]) * xn + __half2float(sr[C + c]));
   }
 }
+#else
+;
+#endif
 
 template <class TO, bool MASKED>
 __global__ void __launch_bounds__(256)
 lnAdaFinishHalfSSGenK(TO* __restrict__ y, const float* __restrict__ x, const float* __restrict__ valid,
                       const half* __restrict__ ssBase, const float* __restrict__ sb,
-                      size_t rows, int C, size_t cRows, int ssStride, float eps) {
+                      size_t rows, int C, size_t cRows, int ssStride, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const int lane = (int)(threadIdx.x & 31);
   if (r >= rows) return;
@@ -6239,6 +6441,9 @@ lnAdaFinishHalfSSGenK(TO* __restrict__ y, const float* __restrict__ x, const flo
     yr[c] = stf<TO>(sigm(__half2float(sr[c]) + sb[c]) * ((xr[c] - mu) * inv) + __half2float(sr[C + c]));
   }
 }
+#else
+;
+#endif
 
 template <class TO, bool MASKED>
 inline void lnAdaFinishHalfSS(TO* y, const float* x, const float* valid, const half* ssBase, const float* sb,
@@ -6308,7 +6513,9 @@ resMulSigLnAdaVec8K(float* __restrict__ h, const TUPD* __restrict__ upd,
                     const half* __restrict__ gBase, const float* __restrict__ gBias, int gStride8,
                     TO* __restrict__ y, const float* __restrict__ valid,
                     const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride8,
-                    uint32_t rows, uint32_t cRows, float eps) {
+                    uint32_t rows, uint32_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C8 = K8 * 32;
   constexpr int C4 = K8 * 64;
   constexpr int C = K8 * 256;
@@ -6416,6 +6623,9 @@ resMulSigLnAdaVec8K(float* __restrict__ h, const TUPD* __restrict__ upd,
     }
   }
 }
+#else
+;
+#endif
 
 #if PF80_HAS_I8
 template <int K8>
@@ -6469,7 +6679,9 @@ resMulSigLnAdaToI8Vec8K(float* __restrict__ h, const float* __restrict__ upd,
                         const half* __restrict__ gBase, const float* __restrict__ gBias, int gStride8,
                         int8_t* __restrict__ yI8, float* __restrict__ ySc,
                         const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride8,
-                        uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) {
+                        uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C8 = K8 * 32;
   constexpr int C4 = K8 * 64;
   constexpr int C = K8 * 256;
@@ -6543,6 +6755,9 @@ resMulSigLnAdaToI8Vec8K(float* __restrict__ h, const float* __restrict__ upd,
   }
   quantRegVec8ToI8D<K8>(xv, dstRow, ySc, r, lane);
 }
+#else
+;
+#endif
 
 template <int K8>
 __global__ void __launch_bounds__(128)
@@ -6552,7 +6767,9 @@ resMulSigLnAdaChainedDualToI8Vec8K(float* __restrict__ h, const float* __restric
                                    int8_t* __restrict__ kbI8, float* __restrict__ kbSc,
                                    const half* __restrict__ ssC, const float* __restrict__ sbC,
                                    const half* __restrict__ ssK, const float* __restrict__ sbK,
-                                   int ssStride8, uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) {
+                                   int ssStride8, uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C8 = K8 * 32;
   constexpr int C4 = K8 * 64;
   constexpr int C = K8 * 256;
@@ -6662,6 +6879,9 @@ resMulSigLnAdaChainedDualToI8Vec8K(float* __restrict__ h, const float* __restric
   }
   quantRegVec8ToI8D<K8>(xv, kbI8 + (size_t)r * (size_t)C, kbSc, r, lane);
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_PAIRFUSE80_I8
 
 template <class TO, bool MASKED>
@@ -6688,7 +6908,9 @@ resMulSigLnAdaVec4K(float* __restrict__ h, const float* __restrict__ upd,
                     const half* __restrict__ gBase, const float* __restrict__ gBias, int gStride4,
                     TO* __restrict__ y, const float* __restrict__ valid,
                     const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride4,
-                    size_t rows, size_t cRows, float eps) {
+                    size_t rows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -6759,6 +6981,9 @@ resMulSigLnAdaVec4K(float* __restrict__ h, const float* __restrict__ upd,
     }
   }
 }
+#else
+;
+#endif
 
 template <class TO, bool MASKED>
 __global__ void __launch_bounds__(128, 4)
@@ -6766,7 +6991,9 @@ resMulSigLnAdaGenK(float* __restrict__ h, const float* __restrict__ upd,
                    const half* __restrict__ gBase, const float* __restrict__ gBias, int gStride,
                    TO* __restrict__ y, const float* __restrict__ valid,
                    const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride,
-                   size_t rows, int C, size_t cRows, float eps) {
+                   size_t rows, int C, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= rows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -6798,6 +7025,9 @@ resMulSigLnAdaGenK(float* __restrict__ h, const float* __restrict__ upd,
     yr[c] = stf<TO>(sigm(__half2float(sr[c]) + sb[c]) * ((hr[c] - mu) * inv) + __half2float(sr[C + c]));
   }
 }
+#else
+;
+#endif
 
 template <class TO, bool MASKED>
 inline void launchResMulSigLnAda(float* h, const float* upd, const half* gBase, const float* gBias, int gStride,
@@ -6835,7 +7065,9 @@ __global__ void __launch_bounds__(128)
 lnAdaChainedDualHalfVec4K(half* __restrict__ nqH, half* __restrict__ kbH, const float* __restrict__ h,
                           const half* __restrict__ ssC, const float* __restrict__ sbC,
                           const half* __restrict__ ssK, const float* __restrict__ sbK,
-                          int ssStride4, size_t rows, size_t cRows, float eps) {
+                          int ssStride4, size_t rows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -6896,6 +7128,9 @@ lnAdaChainedDualHalfVec4K(half* __restrict__ nqH, half* __restrict__ kbH, const 
     kbHr[idx] = packH4(b0, b1, b2, b3);
   }
 }
+#else
+;
+#endif
 
 template <int K4>
 __global__ void __launch_bounds__(128)
@@ -6904,7 +7139,9 @@ resMulSigLnAdaChainedDualHalfVec4K(float* __restrict__ h, const float* __restric
                                    half* __restrict__ nqH, half* __restrict__ kbH,
                                    const half* __restrict__ ssC, const float* __restrict__ sbC,
                                    const half* __restrict__ ssK, const float* __restrict__ sbK,
-                                   int ssStride4, size_t rows, size_t cRows, float eps) {
+                                   int ssStride4, size_t rows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -6976,6 +7213,9 @@ resMulSigLnAdaChainedDualHalfVec4K(float* __restrict__ h, const float* __restric
     kbHr[idx] = packH4(b0, b1, b2, b3);
   }
 }
+#else
+;
+#endif
 
 inline bool canChainedDualVec4(int C, int ssStride, const void* h, const void* nqH, const void* kbH,
                                const void* ssC, const void* ssK) {
@@ -7057,7 +7297,9 @@ template <int K4>
 __global__ void __launch_bounds__(128)
 lnAdaFinishToI8Vec4K(int8_t* __restrict__ yI8, float* __restrict__ ySc, const float* __restrict__ h,
                      const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride4,
-                     size_t rows, size_t padRows, size_t cRows, float eps) {
+                     size_t rows, size_t padRows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7099,6 +7341,9 @@ lnAdaFinishToI8Vec4K(int8_t* __restrict__ yI8, float* __restrict__ ySc, const fl
   }
   quantRegVec4ToI8<K4>(xv, dstRow, ySc, r, lane);
 }
+#else
+;
+#endif
 
 template <int K4>
 __global__ void __launch_bounds__(128)
@@ -7106,7 +7351,9 @@ resMulSigLnAdaToI8Vec4K(float* __restrict__ h, const float* __restrict__ upd,
                         const half* __restrict__ gBase, const float* __restrict__ gBias, int gStride4,
                         int8_t* __restrict__ yI8, float* __restrict__ ySc,
                         const half* __restrict__ ssBase, const float* __restrict__ sb, int ssStride4,
-                        size_t rows, size_t padRows, size_t cRows, float eps) {
+                        size_t rows, size_t padRows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7160,6 +7407,9 @@ resMulSigLnAdaToI8Vec4K(float* __restrict__ h, const float* __restrict__ upd,
   }
   quantRegVec4ToI8<K4>(xv, dstRow, ySc, r, lane);
 }
+#else
+;
+#endif
 
 template <int K4>
 __global__ void __launch_bounds__(128)
@@ -7168,7 +7418,9 @@ lnAdaChainedDualToI8Vec4K(int8_t* __restrict__ nqI8, float* __restrict__ nqSc,
                           const float* __restrict__ h,
                           const half* __restrict__ ssC, const float* __restrict__ sbC,
                           const half* __restrict__ ssK, const float* __restrict__ sbK,
-                          int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) {
+                          int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7235,6 +7487,9 @@ lnAdaChainedDualToI8Vec4K(int8_t* __restrict__ nqI8, float* __restrict__ nqSc,
   }
   quantRegVec4ToI8<K4>(xv, kbI8 + r * (size_t)C, kbSc, r, lane);
 }
+#else
+;
+#endif
 
 template <int K4>
 __global__ void __launch_bounds__(128)
@@ -7244,7 +7499,9 @@ resMulSigLnAdaChainedDualToI8Vec4K(float* __restrict__ h, const float* __restric
                                    int8_t* __restrict__ kbI8, float* __restrict__ kbSc,
                                    const half* __restrict__ ssC, const float* __restrict__ sbC,
                                    const half* __restrict__ ssK, const float* __restrict__ sbK,
-                                   int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) {
+                                   int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) 
+#if LF_OFOLD_OWN(8)
+{
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7322,11 +7579,16 @@ resMulSigLnAdaChainedDualToI8Vec4K(float* __restrict__ h, const float* __restric
   }
   quantRegVec4ToI8<K4>(xv, kbI8 + r * (size_t)C, kbSc, r, lane);
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(128)
 gatherRowsI8Vec16K(int8_t* __restrict__ kwI8, float* __restrict__ kwSc,
                    const int8_t* __restrict__ kbI8, const float* __restrict__ kbSc,
-                   const int* __restrict__ idx, size_t rows, size_t padRows, int C16) {
+                   const int* __restrict__ idx, size_t rows, size_t padRows, int C16) 
+#if LF_OFOLD_OWN(8)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -7341,6 +7603,9 @@ gatherRowsI8Vec16K(int8_t* __restrict__ kwI8, float* __restrict__ kwSc,
   const uint4* __restrict__ src = reinterpret_cast<const uint4*>(kbI8) + (size_t)srcR * (size_t)C16;
   for (int i = lane; i < C16; i += 32) dst[i] = src[i];
 }
+#else
+;
+#endif
 
 inline void launchLnAdaFinishToI8(int8_t* yI8, float* ySc, const float* h,
                                   const half* ssBase, const float* sb, int ssStride,

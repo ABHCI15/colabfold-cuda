@@ -114,7 +114,9 @@ __device__ __forceinline__ void mmaMx8_1x(float d[4], const uint32_t a[4], uint3
 // Vectorized row-major half [M, K] (K%32==0, 16B aligned) -> E4M3 [M, K] + plain row-major UE8M0 [M, K/32].
 __global__ void __launch_bounds__(256)
 quantRowHalfPlainVec8ToMx8K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                            size_t M, int K) {
+                            size_t M, int K) 
+#if LF_OFOLD_OWN(9)
+{
   const size_t row = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
   if (row >= M) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -147,6 +149,9 @@ quantRowHalfPlainVec8ToMx8K(const half* __restrict__ X, uint8_t* __restrict__ Q,
     }
   }
 }
+#else
+;
+#endif
 
 // Fused FP16-TC router (exact match to moe80::routeAndPrep80TcK: cp16 wRouterH, ldsm4, mmaH,
 // FP32 accumulators & top-7 selection) + fused FP32->E4M3/UE8M0(32) xQ/xSc with 0x00 padding.
@@ -158,7 +163,9 @@ routeAndPrep120Mx8K(const float* __restrict__ xp, const half* __restrict__ wRout
                     const float* __restrict__ rbias, const float* __restrict__ gbias,
                     int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                     uint8_t* __restrict__ xQ, uint8_t* __restrict__ xSc,
-                    size_t P, int C) {
+                    size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -422,6 +429,9 @@ routeAndPrep120Mx8K(const float* __restrict__ xp, const half* __restrict__ wRout
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Native sm_120a MXFP8 fused Up+SwiGLU+MXFP8 quant kernel (BK=64, 8KB smem coalesced uint4 Hb store!).
 // SPLIT128=true: sub-tiles a BM=128 slotPos layout into two 64-row CTAs without touching scan80V2K/assign80K!
@@ -433,7 +443,9 @@ groupedUp120Mx8K(const uint8_t* __restrict__ A, const uint8_t* __restrict__ ASc,
                  const uint8_t* __restrict__ W2, const uint8_t* __restrict__ W2Sc,
                  long long wStride, long long wsStride,
                  int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                 size_t sharedP, uint8_t* __restrict__ Hb, uint8_t* __restrict__ HbSc) {
+                 size_t sharedP, uint8_t* __restrict__ Hb, uint8_t* __restrict__ HbSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int NTHR = ((BM == 128 && BN == 64) || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int WM_WARPS = (BM == 128) ? 4 : 2;
@@ -625,6 +637,9 @@ groupedUp120Mx8K(const uint8_t* __restrict__ A, const uint8_t* __restrict__ ASc,
   (void)sharedP; (void)Hb; (void)HbSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Native sm_120a MXFP8 Down-projection (OUT_BF16=true for routed Yb -> L2-resident combine, false for shared FP32 out).
 template <int BM, int BN, int ST, int MINB, bool SHARED, bool SPLIT128, bool TILE_X, bool OUT_BF16>
@@ -634,7 +649,9 @@ groupedDown120Mx8K(const uint8_t* __restrict__ Hb, const uint8_t* __restrict__ H
                    const uint8_t* __restrict__ W3, const uint8_t* __restrict__ W3Sc,
                    long long wStride, long long wsStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                   size_t sharedP, void* __restrict__ out) {
+                   size_t sharedP, void* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int WM_WARPS = (BM == 128) ? 4 : 2;
@@ -800,6 +817,9 @@ groupedDown120Mx8K(const uint8_t* __restrict__ Hb, const uint8_t* __restrict__ H
   (void)sharedP; (void)out; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Native sm_120a MXFP8 Down-projection emitting MXFP8 Yb (E4M3 + UE8M0(32)) via 8KB SMEM coalesced uint4 stores.
 // Halves Yb footprint (64.9 MB < 96 MB L2 at P=16384, C=512!) so combine80Mx8K hits L2 at full page width.
@@ -810,7 +830,9 @@ groupedDown120Mx8Y8K(const uint8_t* __restrict__ Hb, const uint8_t* __restrict__
                      const uint8_t* __restrict__ W3, const uint8_t* __restrict__ W3Sc,
                      long long wStride, long long wsStride, int N, int K,
                      const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                     uint8_t* __restrict__ outQ, uint8_t* __restrict__ outSc) {
+                     uint8_t* __restrict__ outQ, uint8_t* __restrict__ outSc) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int WM_WARPS = (BM == 128) ? 4 : 2;
@@ -970,6 +992,9 @@ groupedDown120Mx8Y8K(const uint8_t* __restrict__ Hb, const uint8_t* __restrict__
   (void)outQ; (void)outSc; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // FP16 Down-projection writing BF16 Yb (for isolated BF16-Yb ablation via LF_OFOLD_MOE120_MX8_USE_MX8=0).
 template <int BM, int BN, int ST, bool TILE_X>
@@ -977,7 +1002,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 12
 groupedDown80Bf16K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                    const half* __restrict__ W3, long long wStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                   __nv_bfloat16* __restrict__ out) {
+                   __nv_bfloat16* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -1083,13 +1110,18 @@ groupedDown80Bf16K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
   (void)tileExpert; (void)nTiles; (void)out; __trap();
 #endif
 }
+#else
+;
+#endif
 
 // 100% deterministic fixed-order combine reading BF16 Yb (2x less traffic -> fits 96MB L2 on RTX 5090!).
 template <bool USE_LDCS>
 __global__ void __launch_bounds__(128, 4)
 combine80Bf16TK(float* __restrict__ out, const __nv_bfloat16* __restrict__ Y,
                 const int* __restrict__ posSlot, const float* __restrict__ wsel,
-                const float* __restrict__ valid, size_t P, int C) {
+                const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = (int)threadIdx.x, sl = tid & 31, localPos = tid >> 5;
   const size_t p = (size_t)blockIdx.x * 4u + (size_t)localPos;
   if (p >= P) return;
@@ -1132,10 +1164,15 @@ combine80Bf16TK(float* __restrict__ out, const __nv_bfloat16* __restrict__ Y,
     out4[c8 * 2 + 1] = make_float4(o1.x + a4, o1.y + a5, o1.z + a6, o1.w + a7);
   }
 }
+#else
+;
+#endif
 __global__ void __launch_bounds__(128, 4)
 combine80Bf16K(float* __restrict__ out, const __nv_bfloat16* __restrict__ Y,
                const int* __restrict__ posSlot, const float* __restrict__ wsel,
-               const float* __restrict__ valid, size_t P, int C) {
+               const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = (int)threadIdx.x, sl = tid & 31, localPos = tid >> 5;
   const size_t p = (size_t)blockIdx.x * 4u + (size_t)localPos;
   if (p >= P) return;
@@ -1177,12 +1214,17 @@ combine80Bf16K(float* __restrict__ out, const __nv_bfloat16* __restrict__ Y,
     out4[c8 * 2 + 1] = make_float4(o1.x + a4, o1.y + a5, o1.z + a6, o1.w + a7);
   }
 }
+#else
+;
+#endif
 
 // 100% deterministic fixed-order combine reading MXFP8 Yb (64.9 MB < 96 MB L2 at P=16384, C=512!).
 __global__ void __launch_bounds__(128, 4)
 combine80Mx8K(float* __restrict__ out, const uint8_t* __restrict__ Yq, const uint8_t* __restrict__ Ysc,
               const int* __restrict__ posSlot, const float* __restrict__ wsel,
-              const float* __restrict__ valid, size_t P, int C) {
+              const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = (int)threadIdx.x, sl = tid & 31, localPos = tid >> 5;
   const size_t p = (size_t)blockIdx.x * 4u + (size_t)localPos;
   if (p >= P) return;
@@ -1231,13 +1273,26 @@ combine80Mx8K(float* __restrict__ out, const uint8_t* __restrict__ Yq, const uin
     }
   }
 }
+#else
+;
+#endif
 
 // Both sm_120 targets report binaryVersion 120. Only the device pass
 // with the MXFP8 instructions sets the probe's 32-thread launch bound.
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
-__global__ void __launch_bounds__(32) moe120Sm120aProbeK() {}
+__global__ void __launch_bounds__(32) moe120Sm120aProbeK() 
+#if LF_OFOLD_OWN(9)
+{}
 #else
-__global__ void moe120Sm120aProbeK() {}
+;
+#endif
+#else
+__global__ void moe120Sm120aProbeK() 
+#if LF_OFOLD_OWN(9)
+{}
+#else
+;
+#endif
 #endif
 
 inline bool probeSm120aBuild() {

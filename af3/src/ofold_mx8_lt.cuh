@@ -73,7 +73,9 @@ __device__ __forceinline__ size_t sfOff128x4(int row, int kb, int nKb) {
 // Coalesced SMEM-tiled transpose + quantize [S, N] half (row stride ldn) -> [N, Sp] E4M3 + 128x4 ue8m0.
 __global__ void __launch_bounds__(256)
 quantSbyNToMx8128x4K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                     int S, int N, int Sp, int ldn, int colOffset) {
+                     int S, int N, int Sp, int ldn, int colOffset) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float sm[32][33];
   const int s0 = (int)blockIdx.y * 32;
   const int n0 = (int)blockIdx.x * 32;
@@ -122,13 +124,18 @@ quantSbyNToMx8128x4K(const half* __restrict__ X, uint8_t* __restrict__ Q, uint8_
     if (lane == 0) Sc[sfOff128x4(nc, kb, nKb)] = (uint8_t)code;
   }
 }
+#else
+;
+#endif
 
 // Fused triGatePerm + MXFP8 E4M3 + 128x4 ue8m0 (outgoing: !transA && transB).
 __global__ void __launch_bounds__(256)
 triGatePermMx8OutK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
                    uint8_t* __restrict__ bQ, uint8_t* __restrict__ bSc,
                    const half* __restrict__ lr4, const float* __restrict__ mask2,
-                   int r0, int nr, int T, int Tp, int Hm, size_t sOne) {
+                   int r0, int nr, int T, int Tp, int Hm, size_t sOne) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smL[32][33];
   __shared__ float smR[32][33];
   __shared__ float mTile[32];
@@ -203,13 +210,18 @@ triGatePermMx8OutK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
     }
   }
 }
+#else
+;
+#endif
 
 // Fused triGatePerm + MXFP8 E4M3 + 128x4 ue8m0 (incoming: transA && !transB). Requires r0 % 32 == 0.
 __global__ void __launch_bounds__(256)
 triGatePermMx8InK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
                   uint8_t* __restrict__ bQ, uint8_t* __restrict__ bSc,
                   const half* __restrict__ lr4, const float* __restrict__ mask2,
-                  int r0, int nr, int T, int Tp, int Hm, size_t sOne) {
+                  int r0, int nr, int T, int Tp, int Hm, size_t sOne) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float smL[4][32][33];
   __shared__ float smR[4][32][33];
   const int c0 = (int)blockIdx.x * 4, kb = (r0 >> 5) + (int)blockIdx.y, rb0 = kb * 32;
@@ -272,6 +284,9 @@ triGatePermMx8InK(uint8_t* __restrict__ aQ, uint8_t* __restrict__ aSc,
     }
   }
 }
+#else
+;
+#endif
 
 inline void launchTriGatePermMx8(uint8_t* aQ, uint8_t* aSc, uint8_t* bQ, uint8_t* bSc,
                                  const half* lr4, const float* mask2,

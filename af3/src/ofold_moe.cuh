@@ -92,7 +92,9 @@ constexpr int NE = 64, TOPK = 7, TM = 64;   // experts, chosen, tile height (a s
 // one position a thread: sel ascending by expert (the combine's summation order), w the renormalised scores
 __global__ void routeK(const float* __restrict__ logits, const int* __restrict__ groups, const float* __restrict__ valid,
                        const float* __restrict__ rbias, const float* __restrict__ gbias, int* __restrict__ sel,
-                       float* __restrict__ wsel, int* __restrict__ counts, size_t P) {
+                       float* __restrict__ wsel, int* __restrict__ counts, size_t P) 
+#if LF_OFOLD_OWN(9)
+{
   size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= P) return;
   if (valid && valid[p] == 0.f) {
@@ -124,8 +126,13 @@ __global__ void routeK(const float* __restrict__ logits, const int* __restrict__
     atomicAdd(&counts[chosen[k]], 1);
   }
 }
+#else
+;
+#endif
 // per expert: its segment's offset (padded to TM) and the expert of every tile; cursor zeroed
-__global__ void scanK(const int* counts, int* offset, int* cursor, int* tileExpert, int* nTiles, int tm) {
+__global__ void scanK(const int* counts, int* offset, int* cursor, int* tileExpert, int* nTiles, int tm) 
+#if LF_OFOLD_OWN(9)
+{
   __shared__ int off[NE + 1];
   if (threadIdx.x == 0) {
     int o = 0;
@@ -139,7 +146,12 @@ __global__ void scanK(const int* counts, int* offset, int* cursor, int* tileExpe
     for (int t = off[e] / tm; t < off[e + 1] / tm; ++t) tileExpert[t] = e;
   }
 }
-__global__ void assignK(const int* sel, const int* offset, int* cursor, int* slotPos, int* posSlot, size_t P) {
+#else
+;
+#endif
+__global__ void assignK(const int* sel, const int* offset, int* cursor, int* slotPos, int* posSlot, size_t P) 
+#if LF_OFOLD_OWN(9)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= P * TOPK) return;
   int e = sel[t];
@@ -148,6 +160,9 @@ __global__ void assignK(const int* sel, const int* offset, int* cursor, int* slo
   slotPos[s] = (int)(t / TOPK);
   posSlot[t] = s;
 }
+#else
+;
+#endif
 // Y[slot, n] = sum_c A[row(slot), c] W_e[n, c]   (DUAL: silu(A W1_e^T) * (A W2_e^T))
 // row(slot) = gather[slot] (or slot); a padding slot (gather -1) reads zeros. One TM x 64 tile a block.
 __device__ __forceinline__ float wf(float v) { return v; }
@@ -156,7 +171,9 @@ template <bool DUAL, class TW>
 __global__ void __launch_bounds__(256) groupedK(const float* __restrict__ A, int lda, const int* __restrict__ gather,
                                                 const TW* __restrict__ W1, const TW* __restrict__ W2, long long wStride,
                                                 int N, int C, const int* __restrict__ tileExpert,
-                                                const int* __restrict__ nTiles, float* __restrict__ Y) {
+                                                const int* __restrict__ nTiles, float* __restrict__ Y) 
+#if LF_OFOLD_OWN(9)
+{
   const int tile = blockIdx.x;
   if (tile >= *nTiles) return;
   const int e = tileExpert[tile];
@@ -210,6 +227,9 @@ __global__ void __launch_bounds__(256) groupedK(const float* __restrict__ A, int
       Y[s * N + n] = v;
     }
 }
+#else
+;
+#endif
 // groupedK on the tensor cores, the default path: the experts' f16 weights, A converted to f16 as it is staged,
 // float32 accumulation (sm_70 and later). One TC_M x 64 tile a block (segments padded to TC_M), eight warps of
 // 32 x 32, K in steps of 32 with the next step's loads issued before this step's products. DUAL's SwiGLU is applied
@@ -219,7 +239,9 @@ template <bool DUAL>
 __global__ void __launch_bounds__(256) groupedHK(const float* __restrict__ A, int lda, const int* __restrict__ gather,
                                                  const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
                                                  int N, int C, const int* __restrict__ tileExpert,
-                                                 const int* __restrict__ nTiles, float* __restrict__ Y) {
+                                                 const int* __restrict__ nTiles, float* __restrict__ Y) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
   using namespace nvcuda;
   const int tile = blockIdx.x;
@@ -296,13 +318,18 @@ __global__ void __launch_bounds__(256) groupedHK(const float* __restrict__ A, in
   __trap();
 #endif
 }
+#else
+;
+#endif
 inline bool moeTensorCores(int C, int Hd) {
   static int cc = -1;
   if (cc < 0) { int dev = 0; CK(cudaGetDevice(&dev)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, dev)); cc = pr.major * 10 + pr.minor; }
   return cc >= 70 && C % 32 == 0 && Hd % 32 == 0;
 }
 // out[p, :] = (out[p, :] + sum_k w[p,k] Y[slot(p,k), :]) * valid[p]   (out holds the shared expert)
-__global__ void combineK(float* out, const float* Y, const int* posSlot, const float* wsel, const float* valid, size_t P, int C) {
+__global__ void combineK(float* out, const float* Y, const int* posSlot, const float* wsel, const float* valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= P * (size_t)C) return;
   size_t p = t / C; int c = (int)(t % C);
@@ -314,6 +341,9 @@ __global__ void combineK(float* out, const float* Y, const int* posSlot, const f
   }
   out[t] = out[t] + acc;
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE80_ANY
 // ---------------------------------------------------------------- sm_80+ Adaptive mma.sync.m16n8k16 MoE Crusher
@@ -358,7 +388,9 @@ __device__ __forceinline__ void mmaH(float (&c)[4], const uint32_t (&)[4], uint3
 
 // Vectorized float4 -> half4 conversion with optional row-masking (zeroes invalid rows before reading x).
 __global__ void __launch_bounds__(256)
-toHalfMaskK(const float* __restrict__ x, half* __restrict__ y, const float* __restrict__ valid, size_t P, int C) {
+toHalfMaskK(const float* __restrict__ x, half* __restrict__ y, const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t c4 = (size_t)(C >> 2);
   if (q >= P * c4) return;
@@ -375,10 +407,15 @@ toHalfMaskK(const float* __restrict__ x, half* __restrict__ y, const float* __re
   }
   reinterpret_cast<uint2*>(y)[q] = out;
 }
+#else
+;
+#endif
 
 // Vectorized SwiGLU directly into half: out[i] = half(silu(g[i]) * v[i]).
 __global__ void __launch_bounds__(256)
-swigluToHalfK(const float* __restrict__ g, const float* __restrict__ v, half* __restrict__ out, size_t n4) {
+swigluToHalfK(const float* __restrict__ g, const float* __restrict__ v, half* __restrict__ out, size_t n4) 
+#if LF_OFOLD_OWN(9)
+{
   const size_t q = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= n4) return;
   const float4 gf = reinterpret_cast<const float4*>(g)[q];
@@ -394,6 +431,9 @@ swigluToHalfK(const float* __restrict__ g, const float* __restrict__ v, half* __
   u.y = *reinterpret_cast<const uint32_t*>(&b);
   reinterpret_cast<uint2*>(out)[q] = u;
 }
+#else
+;
+#endif
 
 // Sub-warp coalesced top-7 router: 8 threads per position (8 experts/thread via 2x float4 loads, 16 positions/CTA),
 // single expf per expert, order-preserving uint64_t (val, 63-e) bit encoding for branchless 3-step sub-warp top-7
@@ -401,7 +441,9 @@ swigluToHalfK(const float* __restrict__ g, const float* __restrict__ v, half* __
 __global__ void __launch_bounds__(128)
 route80K(const float* __restrict__ logits, const int* __restrict__ groups, const float* __restrict__ valid,
          const float* __restrict__ rbias, const float* __restrict__ gbias, int* __restrict__ sel,
-         float* __restrict__ wsel, int* __restrict__ counts, size_t P) {
+         float* __restrict__ wsel, int* __restrict__ counts, size_t P) 
+#if LF_OFOLD_OWN(9)
+{
   __shared__ __align__(16) float sGb[NE];
   __shared__ int sCounts[NE];
   const int tid = threadIdx.x;
@@ -509,13 +551,18 @@ route80K(const float* __restrict__ logits, const int* __restrict__ groups, const
   __syncthreads();
   if (tid < NE && sCounts[tid]) atomicAdd(&counts[tid], sCounts[tid]);
 }
+#else
+;
+#endif
 
 // Per-expert prefix sum, tileExpert table, tail padding slotPos=-1 (eliminates full-buffer memset),
 // and resets counts[e]=0 for the next page.
 __global__ void __launch_bounds__(64)
 scan80K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cursor,
         int* __restrict__ tileExpert, int* __restrict__ nTiles,
-        int* __restrict__ slotPos, int bm) {
+        int* __restrict__ slotPos, int bm) 
+#if LF_OFOLD_OWN(9)
+{
   __shared__ int off[NE + 1];
   __shared__ int cnt[NE];
   const int e = threadIdx.x;
@@ -540,12 +587,17 @@ scan80K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cu
     slotPos[s] = -1;
   }
 }
+#else
+;
+#endif
 
 // Integer counters assign private slots. Only thread t uses sel[t] here, so replace the
 // expert id in place with the resulting slot for combineK. A masked row keeps its -1.
 __global__ void __launch_bounds__(128)
 assign80K(int* __restrict__ sel, const int* __restrict__ offset,
-          int* __restrict__ cursor, int* __restrict__ slotPos, uint32_t tot) {
+          int* __restrict__ cursor, int* __restrict__ slotPos, uint32_t tot) 
+#if LF_OFOLD_OWN(9)
+{
   __shared__ int sCnt[NE];
   __shared__ int sBase[NE];
   const int tid = threadIdx.x;
@@ -572,6 +624,9 @@ assign80K(int* __restrict__ sel, const int* __restrict__ offset,
     sel[t] = s;
   }
 }
+#else
+;
+#endif
 
 // Adaptive sm_80 Up+Gate+SiLU grouped GEMM:
 //   Hb[slot, n] = half(silu((A[row(slot)] @ W1_e^T)[n]) * (A[row(slot)] @ W2_e^T)[n])
@@ -582,7 +637,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 
 groupedUp80K(const half* __restrict__ A, const int* __restrict__ slotPos,
              const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
              int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-             half* __restrict__ Hb) {
+             half* __restrict__ Hb) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 64 : 128);
   constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64 || (BM == 32 && BN == 32)) ? 2 : 1);
@@ -749,6 +806,9 @@ groupedUp80K(const half* __restrict__ A, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Adaptive sm_80 down projection. The tile owns the rows [tile * BM, (tile + 1) * BM).
 // Valid (BM, BN) combos: (128,128)[256t, dyn 48KB], (64,128), (32,128), (64,64), (32,64), (16,64). ST=3, BK=32.
@@ -756,7 +816,9 @@ template <int BM, int BN, int ST>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
 groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                const half* __restrict__ W3, long long wStride, int N, int K,
-               const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
+               const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -905,13 +967,18 @@ groupedDown80K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // C=64, HD in {16,32}. Keep the intermediate Hb in shared memory and write just the final slot.
 template <int BM, int HD>
 __global__ void __launch_bounds__((BM / 16) * 32, 2)
 groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos,
                      const half* __restrict__ W1, const half* __restrict__ W2, const half* __restrict__ W3,
-                     const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
+                     const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM / 16) * 32;
   constexpr int R_STEP = NTHR >> 2;
@@ -1088,6 +1155,9 @@ groupedFusedSmall80K(const half* __restrict__ A, const int* __restrict__ slotPos
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE80_FS_H16
 // Default-OFF FP16-Yb variant of groupedFusedSmall80K (C=64, HD in {16,32}):
@@ -1097,7 +1167,9 @@ template <int BM, int HD>
 __global__ void __launch_bounds__((BM / 16) * 32)
 groupedFusedSmall80H16K(const half* __restrict__ A, const int* __restrict__ slotPos,
                         const half* __restrict__ W1, const half* __restrict__ W2, const half* __restrict__ W3,
-                        const int* __restrict__ tileExpert, const int* __restrict__ nTiles, half* __restrict__ outH) {
+                        const int* __restrict__ tileExpert, const int* __restrict__ nTiles, half* __restrict__ outH) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM / 16) * 32;
   constexpr int R_STEP = NTHR >> 2;
@@ -1244,6 +1316,9 @@ groupedFusedSmall80H16K(const half* __restrict__ A, const int* __restrict__ slot
   (void)tileExpert; (void)nTiles; (void)outH; __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE80_FS_H16_ADD
 struct CombineAddDstHook {
@@ -1269,7 +1344,9 @@ combine80FsH16K(float* __restrict__ out, const half* __restrict__ Yh,
 #if LF_OFOLD_MOE80_FS_H16_ADD
                 , float* __restrict__ addDst = nullptr
 #endif
-                ) {
+                ) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = (int)threadIdx.x, sl = tid & 15, lp = tid >> 4;
   const size_t p = (size_t)blockIdx.x * 8u + (size_t)lp;
   if (p >= P) return;
@@ -1319,6 +1396,9 @@ combine80FsH16K(float* __restrict__ out, const half* __restrict__ Yh,
     dst[sl * 2 + 1] = s1;
   }
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_MOE80_FS_H16
 
 #if LF_OFOLD_MOE80_V2_ANY
@@ -1367,7 +1447,9 @@ routeAndPrep80K(const float* __restrict__ xp, const float* __restrict__ wRouter,
                 const float* __restrict__ rbias, const float* __restrict__ gbias,
                 int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                 half* __restrict__ xph, int8_t* __restrict__ xi8, float* __restrict__ xScale,
-                size_t P, int C) {
+                size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   constexpr int R_PER_T = BM_R / 8;  // 2 for BM_R=16, 4 for BM_R=32
   __shared__ union {
     struct {
@@ -1640,6 +1722,9 @@ routeAndPrep80K(const float* __restrict__ xp, const float* __restrict__ wRouter,
   __syncthreads();
   if (tid < NE && sCounts[tid]) atomicAdd(&counts[tid], sCounts[tid]);
 }
+#else
+;
+#endif
 
 // Vectorized fixed-order combine (bit-exact with stock combineK):
 // out[p, :] = (out[p, :] + sum_{k=0..TOPK-1} wsel[p, k] * Y[posSlot[p, k], :]) * valid[p]
@@ -1650,7 +1735,9 @@ template <int SUB_W>
 __global__ void __launch_bounds__(128, 4)
 combine80K(float* __restrict__ out, const float* __restrict__ Y,
            const int* __restrict__ posSlot, const float* __restrict__ wsel,
-           const float* __restrict__ valid, size_t P, int C) {
+           const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
   constexpr int POS_PER_CTA = 128 / SUB_W;
   const int tid = threadIdx.x;
@@ -1703,6 +1790,9 @@ combine80K(float* __restrict__ out, const float* __restrict__ Y,
     outRow[c4] = make_float4(o.x + acc.x, o.y + acc.y, o.z + acc.z, o.w + acc.w);
   }
 }
+#else
+;
+#endif
 
 inline void launchCombine80(float* op, const float* Yb, const int* posSlot, const float* wsel,
                             const float* vp, size_t np, int C) {
@@ -1717,7 +1807,9 @@ inline void launchCombine80(float* op, const float* Yb, const int* posSlot, cons
 __global__ void __launch_bounds__(256)
 scan80V2K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ cursor,
           int* __restrict__ tileExpert, int* __restrict__ nTiles,
-          int* __restrict__ slotPos, int bmShift) {
+          int* __restrict__ slotPos, int bmShift) 
+#if LF_OFOLD_OWN(9)
+{
   __shared__ int off[NE + 1];
   __shared__ int cnt[NE];
   __shared__ int wSum[2];
@@ -1760,6 +1852,9 @@ scan80V2K(int* __restrict__ counts, int* __restrict__ offset, int* __restrict__ 
     slotPos[s] = -1;
   }
 }
+#else
+;
+#endif
 
 
 // V2 FP16 Up+Gate+SiLU grouped/shared GEMM:
@@ -1771,7 +1866,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 
 groupedUp80V2K(const half* __restrict__ A, const int* __restrict__ slotPos,
                const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
                int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-               size_t sharedP, half* __restrict__ Hb) {
+               size_t sharedP, half* __restrict__ Hb) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 64 : 128);
   constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64 || (BM == 32 && BN == 32)) ? 2 : 1);
@@ -1946,6 +2043,9 @@ groupedUp80V2K(const half* __restrict__ A, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // V2 FP16 Down-projection writing unweighted private slots Yb[slot, 0..N-1] (deterministic combine80K):
 //   - Tile-major grid dim3(tiles, nDn) for L2-pinned W3.
@@ -1954,7 +2054,9 @@ template <int BM, int BN, int ST>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
 groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                  const half* __restrict__ W3, long long wStride, int N, int K,
-                 const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
+                 const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -2126,13 +2228,18 @@ groupedDown80V2K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE80_I8_ANY
 // Per-channel symmetric INT8 weight packer: W[E*N, K] half -> W_i8[E*N, K] int8 + wScale[E*N] float.
 // 1 warp per output channel (4 warps/CTA). Enforces Rule-1 non-finite propagation via quiet NaN scale.
 __global__ void __launch_bounds__(128)
 packMoeWeightI8K(const half* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ wScale,
-                 size_t totalRows, int K) {
+                 size_t totalRows, int K) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -2176,11 +2283,16 @@ packMoeWeightI8K(const half* __restrict__ W, int8_t* __restrict__ Wi8, float* __
     *reinterpret_cast<uint2*>(dst + c) = out8;
   }
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE_LP
 __global__ void __launch_bounds__(128)
 packMoeWeightI8FromF32K(const float* __restrict__ W, int8_t* __restrict__ Wi8, float* __restrict__ wScale,
-                        size_t totalRows, int K) {
+                        size_t totalRows, int K) 
+#if LF_OFOLD_OWN(9)
+{
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -2228,6 +2340,9 @@ packMoeWeightI8FromF32K(const float* __restrict__ W, int8_t* __restrict__ Wi8, f
     }
   }
 }
+#else
+;
+#endif
 #endif
 
 // Native sm_80 INT8 IMMA (m16n8k32) Up+Gate+SiLU + fused per-BN-group INT8 quantization epilogue!
@@ -2243,7 +2358,9 @@ groupedUp80I8K(const int8_t* __restrict__ A, const float* __restrict__ xScale, c
                const int8_t* __restrict__ W2, const float* __restrict__ W2s,
                long long wStride, int N, int C,
                const int* __restrict__ tileExpert, const int* __restrict__ nTiles, size_t sharedP,
-               int8_t* __restrict__ Hb, float* __restrict__ hbScale) {
+               int8_t* __restrict__ Hb, float* __restrict__ hbScale) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16) ? 64 : 128);
   constexpr int NWARP = NTHR >> 5;
@@ -2458,6 +2575,9 @@ groupedUp80I8K(const int8_t* __restrict__ A, const float* __restrict__ xScale, c
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Native sm_80 INT8 IMMA (m16n8k32) Down-projection + fused per-group dequant + direct slot store (Yb for routed, op for SHARED).
 // Supports ANY K % 32 == 0 (incl. K=96 via predicated cp.async.cg zero-fill on the tail k-slice!) and GRP in {32, 64}.
@@ -2468,7 +2588,9 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
                  const int8_t* __restrict__ W3, const float* __restrict__ W3s,
                  long long wStride, int N, int K,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                 size_t sharedP, const float* __restrict__ valid, float* __restrict__ out) {
+                 size_t sharedP, const float* __restrict__ valid, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -2719,6 +2841,9 @@ groupedDown80I8K(const int8_t* __restrict__ Hb, const float* __restrict__ hbScal
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // Per-weight-pointer INT8 packed weight cache (single contiguous slab [W_i8 | wScale] per weight tensor).
 // Populated on eager warmup before CUDA Graph capture; cleaned up via FORGET_HOOKS on weight unload.
@@ -2820,7 +2945,9 @@ routeAndPrep80TcK(const float* __restrict__ xp, const half* __restrict__ wRouter
                   const float* __restrict__ rbias, const float* __restrict__ gbias,
                   int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                   half* __restrict__ xph, int8_t* __restrict__ xi8, float* __restrict__ xScale,
-                  size_t P, int C) {
+                  size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -3144,6 +3271,9 @@ routeAndPrep80TcK(const float* __restrict__ xp, const half* __restrict__ wRouter
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // V3 FP16 Up+Gate+SiLU grouped/shared GEMM with true tile-major grid dim3(nTiles, tiles):
 // blockIdx.x = nTile varies fastest so sibling N-tiles share the same gathered A rows in L2 simultaneously,
@@ -3154,7 +3284,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 
 groupedUp80V3K(const half* __restrict__ A, const int* __restrict__ slotPos,
                const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
                int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-               size_t sharedP, half* __restrict__ Hb) {
+               size_t sharedP, half* __restrict__ Hb) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 64 : 128);
   constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64 || (BM == 32 && BN == 32)) ? 2 : 1);
@@ -3329,6 +3461,9 @@ groupedUp80V3K(const half* __restrict__ A, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // V3 FP16 Down-projection writing unweighted private slots Yb[slot, 0..N-1] (deterministic combine80K):
 //   - TILE_X=false: dim3(nDn, tiles) for BM=128 & Hd>=256 (large Hb > L2 -> sibling N-tiles share Hb in L2).
@@ -3337,7 +3472,9 @@ template <int BM, int BN, int ST, bool TILE_X>
 __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 128) ? 4 : 2)
 groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                  const half* __restrict__ W3, long long wStride, int N, int K,
-                 const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) {
+                 const int* __restrict__ tileExpert, const int* __restrict__ nTiles, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -3509,6 +3646,9 @@ groupedDown80V3K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_MOE80_I8_V2
 // Native sm_80 INT8 IMMA (m16n8k32) V2 Up+Gate+SiLU + fused per-BN-group INT8 quantization:
@@ -3523,7 +3663,9 @@ groupedUp80I8V2K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
                  const int8_t* __restrict__ W2, const float* __restrict__ W2s,
                  long long wStride, int N, int C,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles, size_t sharedP,
-                 int8_t* __restrict__ Hb, float* __restrict__ hbScale, size_t hbStride) {
+                 int8_t* __restrict__ Hb, float* __restrict__ hbScale, size_t hbStride) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16) ? 64 : 128);
   constexpr int NWARP = NTHR >> 5;
@@ -3743,6 +3885,9 @@ groupedUp80I8V2K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // High-Throughput BN=128 Native sm_80 INT8 IMMA (m16n8k32) Down-projection V2:
 //   - Upgrades BM=128 to BN=128 (256 threads = 4x2 warps, BK=64, ST=3, 48 KB dyn SMEM + 1 KB static -> 2 CTAs/SM on sm_80/sm_86!):
@@ -3758,7 +3903,9 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
                    const int8_t* __restrict__ W3, const float* __restrict__ W3s,
                    long long wStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                   size_t sharedP, const float* __restrict__ valid, float* __restrict__ out) {
+                   size_t sharedP, const float* __restrict__ valid, float* __restrict__ out) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -4063,6 +4210,9 @@ groupedDown80I8V2K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
   __trap();
 #endif
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_MOE80_I8_V2
 
 #if LF_OFOLD_MOE80_W6
@@ -4111,7 +4261,9 @@ routeAndPrep80W6K(const float* __restrict__ xp, const half* __restrict__ wRouter
                   const float* __restrict__ rbias, const float* __restrict__ gbias,
                   int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                   half* __restrict__ xph, int8_t* __restrict__ xi8, float* __restrict__ xScale,
-                  size_t P, int C) {
+                  size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -4387,6 +4539,9 @@ routeAndPrep80W6K(const float* __restrict__ xp, const half* __restrict__ wRouter
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // W6 INT8 Up+Gate+SiLU: tanh.approx.f32 siluHalfW6 + factored xsA + pipelined ldsm4 (0 B spills, 2 CTAs/SM!)
 template <int BM, int BN, int ST, bool SHARED>
@@ -4397,7 +4552,9 @@ groupedUp80I8W6K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
                  const int8_t* __restrict__ W2, const float* __restrict__ W2s,
                  long long wStride, int N, int C,
                  const int* __restrict__ tileExpert, const int* __restrict__ nTiles, size_t sharedP,
-                 int8_t* __restrict__ Hb, float* __restrict__ hbScale, size_t hbStride) {
+                 int8_t* __restrict__ Hb, float* __restrict__ hbScale, size_t hbStride) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16) ? 64 : 128);
   constexpr int NWARP = NTHR >> 5;
@@ -4598,6 +4755,9 @@ groupedUp80I8W6K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // W6 INT8 Down writing half* Yb (OUT_HALF=true, halves Yb HBM writes + doubles page!) or float* op (SHARED=true).
 // Exact 0 B spills, <= 128 regs, 2 CTAs/SM on sm_80 & sm_86.
@@ -4608,7 +4768,9 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
                    const int8_t* __restrict__ W3, const float* __restrict__ W3s,
                    long long wStride, int N, int K,
                    const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                   size_t sharedP, const float* __restrict__ valid, void* __restrict__ outPtr) {
+                   size_t sharedP, const float* __restrict__ valid, void* __restrict__ outPtr) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -4918,13 +5080,18 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // W6 Deterministic FP16-Yb Combine (INT8 mode): reads uint2 (4 halves = 8B -> 2x less Yb HBM!), 9 CTAs/SM.
 template <int SUB_W>
 __global__ void __launch_bounds__(128, 4)
 combine80H16W6K(float* __restrict__ out, const half* __restrict__ Yh,
                 const int* __restrict__ posSlot, const float* __restrict__ wsel,
-                const float* __restrict__ valid, size_t P, int C) {
+                const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
   constexpr int POS_PER_CTA = 128 / SUB_W;
   const int tid = threadIdx.x;
@@ -4982,6 +5149,9 @@ combine80H16W6K(float* __restrict__ out, const half* __restrict__ Yh,
     outRow[c4] = make_float4(o.x + acc.x, o.y + acc.y, o.z + acc.z, o.w + acc.w);
   }
 }
+#else
+;
+#endif
 
 // W6 Exact 16-bit Up+Gate+SiLU: tanh.approx.f32 siluHalfW6 (10x fewer epilogue FFMA, 2x fewer MUFU!) + pipelined ldsm4.
 template <int BM, int BN, int ST, bool SHARED>
@@ -4990,7 +5160,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 
 groupedUp80F16W6K(const half* __restrict__ A, const int* __restrict__ slotPos,
                   const half* __restrict__ W1, const half* __restrict__ W2, long long wStride,
                   int N, int C, const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                  size_t sharedP, half* __restrict__ Hb) {
+                  size_t sharedP, half* __restrict__ Hb) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 64 : 128);
   constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64 || (BM == 32 && BN == 32)) ? 2 : 1);
@@ -5149,6 +5321,9 @@ groupedUp80F16W6K(const half* __restrict__ A, const int* __restrict__ slotPos,
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // W6 Exact 16-bit Down writing fixed 64-channel-group int16_t* Yb + contiguous row-major yScale[slot * numG64 + g64]
 // (halves Yb HBM writes, raises page 9.5K->15.6K, rl2 ~ 4e-5 <= 1e-4, zero overflow at any FP32 magnitude, Rule-1 NaN/Inf).
@@ -5157,7 +5332,9 @@ __global__ void __launch_bounds__((BM == 128) ? 256 : 128, (BM == 64 && BN == 12
 groupedDown80F16S16W6K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
                        const half* __restrict__ W3, long long wStride, int N, int K,
                        const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
-                       int16_t* __restrict__ outS16, float* __restrict__ yScale) {
+                       int16_t* __restrict__ outS16, float* __restrict__ yScale) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -5342,6 +5519,9 @@ groupedDown80F16S16W6K(const half* __restrict__ Hb, const int* __restrict__ slot
   __trap();
 #endif
 }
+#else
+;
+#endif
 
 // W6 Deterministic S16-Yb Combine (Exact 16-bit mode): reads uint2 (4 int16_t = 8B) + fixed 64-channel yScale[slot * numG64 + (c >> 6)].
 template <int SUB_W, int BN_GRP>
@@ -5349,7 +5529,9 @@ __global__ void __launch_bounds__(128, 4)
 combine80S16W6K(float* __restrict__ out, const int16_t* __restrict__ Ys16,
                 const float* __restrict__ yScale,
                 const int* __restrict__ posSlot, const float* __restrict__ wsel,
-                const float* __restrict__ valid, size_t P, int C) {
+                const float* __restrict__ valid, size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
   static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
   static_assert(BN_GRP == 64, "BN_GRP must be 64");
   constexpr int POS_PER_CTA = 128 / SUB_W;
@@ -5408,6 +5590,9 @@ combine80S16W6K(float* __restrict__ out, const int16_t* __restrict__ Ys16,
     outRow[c4] = make_float4(o.x + acc.x, o.y + acc.y, o.z + acc.z, o.w + acc.w);
   }
 }
+#else
+;
+#endif
 
 inline void launchCombine80H16W6(float* op, const half* Yh, const int* posSlot, const float* wsel,
                                  const float* vp, size_t np, int C) {
@@ -5447,7 +5632,9 @@ routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRo
                       const float* __restrict__ rbias, const float* __restrict__ gbias,
                       int* __restrict__ sel, float* __restrict__ wsel, int* __restrict__ counts,
                       int8_t* __restrict__ xi8, float* __restrict__ xScale,
-                      size_t P, int C) {
+                      size_t P, int C) 
+#if LF_OFOLD_OWN(9)
+{
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -5711,6 +5898,9 @@ routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRo
   __trap();
 #endif
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_HALF_MOE_BRIDGE
 #endif  // LF_OFOLD_MOE80_V3_ANY
 #endif  // LF_OFOLD_MOE80_V2_ANY
@@ -7898,10 +8088,15 @@ inline void moeSwiglu(const L& ff, const float* x, float* out, size_t P, int C, 
 }
 
 // Explicit self-contained half -> float helper (avoids dependency on ofold_net.cuh::cvt defined later).
-__global__ void moeHalfToFloatK(float* __restrict__ d, const half* __restrict__ s, size_t n) {
+__global__ void moeHalfToFloatK(float* __restrict__ d, const half* __restrict__ s, size_t n) 
+#if LF_OFOLD_OWN(9)
+{
   const size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
   if (i < n) d[i] = __half2float(s[i]);
 }
+#else
+;
+#endif
 inline void moeHalfToFloat(float* d, const half* s, size_t n) {
   if (n) moeHalfToFloatK<<<blocks(n), 256, 0, STREAM>>>(d, s, n);
 }
@@ -8010,7 +8205,9 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
                          const float* __restrict__ valid, size_t P, const float* __restrict__ Wr,
                          const float* __restrict__ rb, const float* __restrict__ gb, const float* __restrict__ W1,
                          const float* __restrict__ W2, const float* __restrict__ W3, const float* __restrict__ S1,
-                         const float* __restrict__ S2, const float* __restrict__ S3) {
+                         const float* __restrict__ S2, const float* __restrict__ S3) 
+#if LF_OFOLD_OWN(9)
+{
   size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= P) return;
   float* o = out + p * C;
@@ -8055,6 +8252,9 @@ __global__ void moeReluK(const float* __restrict__ x, float* __restrict__ out, c
   expert(S1, S2, S3, y);
   for (int c = 0; c < C; ++c) o[c] = y[c] + acc[c];
 }
+#else
+;
+#endif
 inline void moeRelu(const L& ff, const float* x, float* out, size_t P, int C, const int* groups, const float* valid) {
   if (!P) return;
   const L se = ff.sub("shared_expert");

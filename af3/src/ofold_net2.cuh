@@ -14,7 +14,9 @@ namespace ofo {
 
 // ---------------------------------------------------------------- the MSA stack (MsaEncoder, OuterProductFirst blocks)
 // m[s,t] = W[:, tok] + W[:, 72] clip(del, 0, 1) + W[:, 73] atan(del/3) 2/pi + query[t]
-__global__ void msaEmbedK(float* m, const float* W, const int* tok, const int* del, const float* query, int S, int T, int C, int Wd) {
+__global__ void msaEmbedK(float* m, const float* W, const int* tok, const int* del, const float* query, int S, int T, int C, int Wd) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * C) return;
   size_t q = t / C; int c = (int)(t % C); int tt = (int)(q % T);
@@ -22,6 +24,9 @@ __global__ void msaEmbedK(float* m, const float* W, const int* tok, const int* d
   float f0 = fminf(fmaxf(d, 0.f), 1.f), f1 = atanf(d / 3.f) * (2.f / 3.14159265358979f);
   m[t] = W[(size_t)c * Wd + tok[q]] + (W[(size_t)c * Wd + Wd - 2] * f0 + W[(size_t)c * Wd + Wd - 1] * f1) + query[(size_t)tt * C + c];
 }
+#else
+;
+#endif
 inline int rowGateWidth(const L& g) {
   const int Hg = g.dim("msa_projection/weight", 0);
   if (Hg > 64) lfFailJob("OpenFold: the MSA row gate has more than 64 channels");      // (rowGateK pools 64)
@@ -29,7 +34,9 @@ inline int rowGateWidth(const L& g) {
 }
 // MsaRowGate's per-row scores: pooled hidden (H wide) over the scoring columns and the four alignment statistics
 __global__ void rowGateK(const float* hid, const int* tok, const int* del, const int* qtok, const float* scoreCol,
-                         const float* tokMask, int S, int T, int H, const float* Ws, const float* bs, float* score) {
+                         const float* tokMask, int S, int T, int H, const float* Ws, const float* bs, float* score) 
+#if LF_OFOLD_OWN(0)
+{
   const int s = blockIdx.x;
   __shared__ float red[4][64];
   __shared__ int4 counts[8];
@@ -95,8 +102,13 @@ __global__ void rowGateK(const float* hid, const int* tok, const int* del, const
   }
   (void)tokMask;
 }
+#else
+;
+#endif
 // the row weights: (floor + (1 - floor) n softmax(score)) over the S (valid) rows, then their square roots
-__global__ void rowWeightsK(const float* score, float* root, int S, int anyScoring) {
+__global__ void rowWeightsK(const float* score, float* root, int S, int anyScoring) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float red[256];
   float mx = -INFINITY;
   for (int s = threadIdx.x; s < S; s += blockDim.x) mx = fmaxf(mx, anyScoring ? score[s] : 0.f);
@@ -114,14 +126,22 @@ __global__ void rowWeightsK(const float* score, float* root, int S, int anyScori
     root[s] = w > 0.f ? sqrtf(fmaxf(w, 1.17549435e-38f)) : 0.f;
   }
 }
+#else
+;
+#endif
 // outer[i (chunk), j, h*K + k] = O[(i*K + h), (j*K + k)], times 1 / (count[i, j] + eps) when count is given
-__global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, const float* count = nullptr, float eps = 0.f) {
+__global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, const float* count = nullptr, float eps = 0.f) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)ci * T * K * K) return;
   int k = (int)(t % K); size_t r = t / K; int h = (int)(r % K); r /= K; int j = (int)(r % T); int i = (int)(r / T);
   const float v = O[((size_t)i * K + h) * ((size_t)T * K) + (size_t)j * K + k];
   out[t] = count ? v / (count[(size_t)i * T + j] + eps) : v;
 }
+#else
+;
+#endif
 #ifndef LF_OFOLD_OPM_MX8_FUSE
 #define LF_OFOLD_OPM_MX8_FUSE 0
 #endif
@@ -150,7 +170,9 @@ __global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, 
 __global__ void __launch_bounds__(128)
 opmRearrangeBf16ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
                        const uint4* __restrict__ O, int nPairs, int T,
-                       const float* __restrict__ count, float eps) {
+                       const float* __restrict__ count, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const int pair = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
   if (pair >= nPairs) {
@@ -197,10 +219,15 @@ opmRearrangeBf16ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
   reinterpret_cast<uint2*>(Q + (size_t)pair * 1024u)[tid] = qo;
   if (sub == 0) Sc[dmx8::sfOff128x4(pair, h, 32)] = (uint8_t)code;
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 opmRearrangeBf16ToHalfK(half* __restrict__ outerH, const __nv_bfloat16* __restrict__ O,
-                        int n, int T, const float* __restrict__ count, float eps) {
+                        int n, int T, const float* __restrict__ count, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t total = (size_t)n * (size_t)T * 1024u;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
@@ -212,13 +239,18 @@ opmRearrangeBf16ToHalfK(half* __restrict__ outerH, const __nv_bfloat16* __restri
   const float v = __bfloat162float(O[((size_t)(i * 32 + h) * (size_t)T + (size_t)j) * 32u + (size_t)k]);
   outerH[idx] = __float2half_rn(v / d);
 }
+#else
+;
+#endif
 #endif
 // Bit-exact match to opmRearrange32K + dmx8::quantRowHalfVec8ToMx8K (K=32, K*K=1024, nKb=32, 128x4 ue8m0).
 // One CTA (128 threads = 4 warps) processes one (i, j) pair (32 h-rows x 32 k-cols = 32 MX8 blocks).
 __global__ void __launch_bounds__(128)
 opmRearrange32ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
                      const float4* __restrict__ O, int nPairs, int T,
-                     const float* __restrict__ count, float eps) {
+                     const float* __restrict__ count, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const int pair = (int)blockIdx.x;
   const int tid = (int)threadIdx.x;
   if (pair >= nPairs) {
@@ -264,12 +296,17 @@ opmRearrange32ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
   reinterpret_cast<uint2*>(Q + (size_t)pair * 1024u)[tid] = qo;
   if (sub == 0) Sc[dmx8::sfOff128x4(pair, h, 32)] = (uint8_t)code;
 }
+#else
+;
+#endif
 
 #if LF_OFOLD_OPM_MX8_BETA
 // Adds bias / (count + eps) into BF16 z [P, 512] after in-place beta=1.0f MXFP8 matmul.
 __global__ void __launch_bounds__(128)
 opmBias512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ bias,
-            const float* __restrict__ count, size_t P, float eps) {
+            const float* __restrict__ count, size_t P, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= P) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -291,12 +328,17 @@ opmBias512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ bias,
     zr[idx] = zu;
   }
 }
+#else
+;
+#endif
 #endif
 
 // Bit-exact vectorized C=512 BF16 opmFinishMean (1 warp/row, uint4 BF16 z, float4 y/bias, 0 int div/mod).
 __global__ void __launch_bounds__(128)
 opmFinishMeanVec512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ y,
-                     const float* __restrict__ bias, const float* __restrict__ count, size_t P, float eps) {
+                     const float* __restrict__ bias, const float* __restrict__ count, size_t P, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= P) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -320,22 +362,35 @@ opmFinishMeanVec512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ y,
     zr[idx] = zu;
   }
 }
+#else
+;
+#endif
 #endif  // LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8
 
 // z[i, j] += y[i, j] + bias / (count[i, j] + eps): the default path's finish, its sum divided before the projection
 template <class PT>
-__global__ void opmFinishMeanK(PT* z, const float* y, const float* bias, const float* count, size_t P, int C, float eps) {
+__global__ void opmFinishMeanK(PT* z, const float* y, const float* bias, const float* count, size_t P, int C, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= P * (size_t)C) return;
   z[t] = stf<PT>(ldf(z[t]) + y[t] + bias[t % C] / (count[t / C] + eps));
 }
+#else
+;
+#endif
 // z[i, j] += y[i, j] / (count[i, j] + eps)
 template <class PT>
-__global__ void opmFinishK(PT* z, const float* y, const float* count, size_t P, int C, float eps) {
+__global__ void opmFinishK(PT* z, const float* y, const float* count, size_t P, int C, float eps) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= P * (size_t)C) return;
   z[t] = stf<PT>(ldf(z[t]) + y[t] / (count[t / C] + eps));
 }
+#else
+;
+#endif
 // PostProjectionOuterProductMean: z += out(sum_s l[s,i] (x) r[s,j]) / (count + eps); mm the row-weighted mask [S, T]
 template <class PT>
 inline void opm(const L& p, const float* m, const float* mm, const float* count, PT* z, int S, int T, int Cm, int Cz) {
@@ -578,12 +633,17 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
 }
 // a generic 4-axis strided copy: dst contiguous (d0, d1, d2, d3)
 __global__ void perm4K(float* dst, const float* src, long long d1, long long d2, long long d3, long long s0, long long s1,
-                       long long s2, long long s3, size_t n) {
+                       long long s2, long long s3, size_t n) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   long long i3 = t % d3, r = t / d3, i2 = r % d2; r /= d2; long long i1 = r % d1, i0 = r / d1;
   dst[t] = src[i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3];
 }
+#else
+;
+#endif
 inline void perm4(float* dst, const float* src, long long d0, long long d1, long long d2, long long d3, long long s0,
                   long long s1, long long s2, long long s3) {
   size_t n = (size_t)(d0 * d1 * d2 * d3);
@@ -602,7 +662,9 @@ inline void perm4(float* dst, const float* src, long long d0, long long d1, long
 #if LF_OFOLD_PWA_MODE == 1 && LF_OFOLD_LIN80
 // Pad [H, T, T] -> [H, Tp, Tp] (zero out padded tail) for align8 s16816 Tensor Core bgemm16.
 __global__ void __launch_bounds__(256)
-padHalfBatchSqK(half* __restrict__ dst, const half* __restrict__ src, int H, int T, int Tp) {
+padHalfBatchSqK(half* __restrict__ dst, const half* __restrict__ src, int H, int T, int Tp) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)H * (size_t)Tp * (size_t)Tp;
   if (idx >= tot) return;
@@ -612,12 +674,17 @@ padHalfBatchSqK(half* __restrict__ dst, const half* __restrict__ src, int H, int
   const int h = (int)(r / (size_t)Tp);
   dst[idx] = (i < T && j < T) ? src[((size_t)h * (size_t)T + (size_t)i) * (size_t)T + (size_t)j] : __float2half_rn(0.f);
 }
+#else
+;
+#endif
 
 // [S, T, H, D] -> [H, Tp, S, D] padded in T (zero rows i >= T), groups of 4 channels.
 template <bool Gate>
 __global__ void __launch_bounds__(256)
 pairHead4PadK(half* __restrict__ dst, const float* __restrict__ src, const float* __restrict__ g,
-              unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned inner4, unsigned d4) {
+              unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned inner4, unsigned d4) 
+#if LF_OFOLD_OWN(0)
+{
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const unsigned row = t / inner4, col = t - row * inner4;
@@ -632,10 +699,15 @@ pairHead4PadK(half* __restrict__ dst, const float* __restrict__ src, const float
   }
   reinterpret_cast<uint2*>(dst)[Gate ? t : u] = make_uint2(lin80::packH2(v.x, v.y), lin80::packH2(v.z, v.w));
 }
+#else
+;
+#endif
 
 // Zero padded rows T..Tp-1 in [H, Tp, S*d4] uint2 layout (only if Tp > T).
 __global__ void __launch_bounds__(256)
-zeroPadRowsU2K(uint2* __restrict__ dst, unsigned H, unsigned T, unsigned Tp, unsigned rowU2) {
+zeroPadRowsU2K(uint2* __restrict__ dst, unsigned H, unsigned T, unsigned Tp, unsigned rowU2) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned padR = Tp - T;
   const size_t tot = (size_t)H * (size_t)padR * (size_t)rowU2;
@@ -646,11 +718,16 @@ zeroPadRowsU2K(uint2* __restrict__ dst, unsigned H, unsigned T, unsigned Tp, uns
   const unsigned h = (unsigned)(r / (size_t)padR);
   dst[((size_t)h * (size_t)Tp + (size_t)(T + dr)) * (size_t)rowU2 + (size_t)c] = make_uint2(0u, 0u);
 }
+#else
+;
+#endif
 
 // Fused return trip when bgemm16 writes half [H, Tp, S*D] (saves 50% DRAM on oh!): read half2/uint2, apply sigmoid(g), write half.
 __global__ void __launch_bounds__(256)
 pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const float* __restrict__ g,
-                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) {
+                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) 
+#if LF_OFOLD_OWN(0)
+{
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const unsigned row = t / inner4, col = t - row * inner4;
@@ -665,6 +742,9 @@ pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const 
       lin80::packH2(lin80::sigmF(gate.x) * v0.x, lin80::sigmF(gate.y) * v0.y),
       lin80::packH2(lin80::sigmF(gate.z) * v1.x, lin80::sigmF(gate.w) * v1.y));
 }
+#else
+;
+#endif
 
 // Pad [H, Tp, Tp] half rows/cols & launch bgemm16 -> half [H, Tp, S*hs] (align8 s16816 Tensor Core!)
 inline void bgemm16HalfOut(const half* A, const half* B, half* C, int m, int n, int k, int batch,
@@ -679,7 +759,9 @@ inline void bgemm16HalfOut(const half* A, const half* B, half* C, int m, int n, 
 // Quantize wH [H, T, T] -> wQ [H, Tp, Tp] + 128x4 ue8m0 wSc (1 warp per 32-col K-block? 1 warp per row).
 __global__ void __launch_bounds__(256)
 quantPwaWToMx8K(const half* __restrict__ wH, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-                int H, int T, int Tp) {
+                int H, int T, int Tp) 
+#if LF_OFOLD_OWN(0)
+{
   const int row = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
   const int h = (int)blockIdx.y;
@@ -727,13 +809,18 @@ quantPwaWToMx8K(const half* __restrict__ wH, uint8_t* __restrict__ Q, uint8_t* _
     }
   }
 }
+#else
+;
+#endif
 
 // Transpose + quantize v [S, T, H, D] (float) -> vhQ [H, Np, Tp] + 128x4 ue8m0 vhSc (Np = S*D rounded to 32).
 // Tile: 32 j-rows (K) x 32 d-cols (N) per block, dim3(Tp/32, (S*D+31)/32, H).
 // Wait: N = S*D -> d varies fastest in v[s, j, h, d] -> 100% coalesced load along d, SMEM transpose, 100% coalesced MX8 store along j!
 __global__ void __launch_bounds__(256)
 perm4VToMx8K(const float* __restrict__ v, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
-             int S, int T, int Tp, int H, int hs, int Np) {
+             int S, int T, int Tp, int H, int hs, int Np) 
+#if LF_OFOLD_OWN(0)
+{
   __shared__ float sm[32][33];
   const int kb = (int)blockIdx.x, j0 = kb * 32;
   const int nb = (int)blockIdx.y, n0 = nb * 32;
@@ -778,10 +865,15 @@ perm4VToMx8K(const float* __restrict__ v, uint8_t* __restrict__ Q, uint8_t* __re
     }
   }
 }
+#else
+;
+#endif
 
 __global__ void __launch_bounds__(256)
 pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const float* __restrict__ g,
-                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) {
+                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) 
+#if LF_OFOLD_OWN(0)
+{
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n4) return;
   const unsigned row = t / inner4, col = t - row * inner4;
@@ -796,6 +888,9 @@ pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const 
       lin80::packH2(lin80::sigmF(gate.x) * v0.x, lin80::sigmF(gate.y) * v0.y),
       lin80::packH2(lin80::sigmF(gate.z) * v1.x, lin80::sigmF(gate.w) * v1.y));
 }
+#else
+;
+#endif
 #endif
 
 // MsaPairWeightedAveraging: m += out(gate(x) * sum_j softmax_j(pair logits[h,i,j]) v[s,j,h])
@@ -1103,7 +1198,9 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
 // The query covers one [T,H] row. Add it to each hidden row at the
 // original float rounding point before applying SiLU.
 template <class V>
-__global__ void msaQuerySiluK(V* __restrict__ hid, const V* __restrict__ q, size_t stride, unsigned rows) {
+__global__ void msaQuerySiluK(V* __restrict__ hid, const V* __restrict__ q, size_t stride, unsigned rows) 
+#if LF_OFOLD_OWN(0)
+{
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= stride) return;
   const V b = q[i];
@@ -1119,6 +1216,9 @@ __global__ void msaQuerySiluK(V* __restrict__ hid, const V* __restrict__ q, size
     hid[j] = v;
   }
 }
+#else
+;
+#endif
 
 // The embedding has consumed query. Both trunk paths can reuse it in place.
 inline float* msaGateHidden(const Ctx& c, const L& g, float* query, const float* m, int S, int Cm, int H) {
@@ -1149,10 +1249,15 @@ inline float* msaGateHidden(const Ctx& c, const L& g, float* query, const float*
   fr(q);
   return hid;
 }
-__global__ void outerMaskK(float* mm, const float* root, const float* tokMask, int S, int T) {
+__global__ void outerMaskK(float* mm, const float* root, const float* tokMask, int S, int T) 
+#if LF_OFOLD_OWN(0)
+{
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)S * T) mm[t] = tokMask[t % T] * root[t / T];
 }
+#else
+;
+#endif
 // the per-pass MSA: rows (S of the pool), drawn on the host
 struct MsaPass { int S; int *tok, *del; int* groups; float* valid; };
 #if LF_OFOLD_MSA_ROWCHUNK
