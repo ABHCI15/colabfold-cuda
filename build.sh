@@ -723,7 +723,7 @@ for port in "${ports[@]}"; do
   if [ ${#others[@]} -gt 1 ]; then
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
-      # The 8-bit 4x4 root also implements Blackwell selectors. Keep it,
+      # Keep the 8-bit dispatcher and the hot unit with Blackwell selectors,
       # and keep new files until their host and device callers are checked.
       case "$port:${x##*/}" in
         af[23]:flash90_4x4_8_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu) ;;      # (the hot unit holds the Blackwell selector itself)

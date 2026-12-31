@@ -66,13 +66,15 @@ options() {     # same preprocessed source, different code generation in each po
 targets() {
   local r test_archs
   r="$(sandbox targets)"
-  for f in flash90_4x4_8_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu; do
+  for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
   test_archs="80 120"
   run "$r" af3 af2
-  # The selector is shared, the caller and every driver part have the same build flag.
-  want selectors "$(grep -c ' flash90_4x4_8_tu$' "$r/bin/calls")" 1
+  # The root holds the dispatcher. Blackwell's selector itself lives in the hot unit.
+  want "8-bit dispatcher" "$(grep -c ' flash90_4x4_8_tu$' "$r/bin/calls")" 1
+  want "Blackwell selector" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
+  want "selector target flags" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/no90")" 1
   if grep -Eq ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls"; then return 1; fi
   want stubs "$(grep -E ' (af[23]|kshard1_tu|diffusion_driver_tu)$' "$r/bin/no90" | sort | paste -sd';')" \
     "af2 af2;af2 kshard1_tu;af3 af3;af3 diffusion_driver_tu;af3 kshard1_tu"
@@ -80,6 +82,7 @@ targets() {
   test_archs="80 90a 120"
   run "$r" af3 af2
   [ ! -s "$r/bin/no90" ]
+  want "mixed hot unit" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
   want mixed "$(grep -Ec ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls")" 4
   test_archs=89
   NVCC_APPEND_FLAGS="-gencode arch=compute_90a,code=sm_90a" run "$r" af3
