@@ -17,7 +17,7 @@ import sys
 # it: `metal/af2/gate.py` reported "unscored: No module named numpy" on all seven cases, and
 # `metal/af3/gate.py` printed `RMSD   -` on nineteen and called every one of them MOVED, which reads as a moved
 # fold rather than an absent scorer. The arrays here are a few hundred alpha carbons; the only real work is a
-# 3 x 3 SVD, and Kabsch needs its singular VALUES alone (the rotation never appears in the RMSD). Same precedent as
+# 3 x 3 SVD to reconstruct the proper Kabsch rotation and sum explicit rotated residuals. Same precedent as
 # `cpp/featurise/jsnum.h`'s `__APPLE__` branch for `to_chars`.
 try:
     import numpy as np
@@ -59,10 +59,19 @@ def _centre_np(arr):
     return out
 
 
-def _singular_values(h):
-    """One-sided Jacobi on three columns. Forming H^T H loses small singular values on long thin chains."""
-    cols = list(zip(*h))
-    for _ in range(12):
+def _cross3(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def _kabsch_rotation(h):
+    """Optimal proper rotation R (det R = +1) maximizing tr(R^T H) via one-sided Jacobi SVD."""
+    cols = [list(col) for col in zip(*h)]
+    vcols = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    for _ in range(32):
         changed = False
         for i, j in ((0, 1), (0, 2), (1, 2)):
             a, b = cols[i], cols[j]
@@ -73,14 +82,47 @@ def _singular_values(h):
                 raise ValueError("non-finite matrix")
             if abs(ab) <= 1e-15 * math.sqrt(aa) * math.sqrt(bb):
                 continue
-            angle = 0.5 * math.atan2(2 * ab, aa - bb)
+            angle = 0.5 * math.atan2(2.0 * ab, aa - bb)
             c, s = math.cos(angle), math.sin(angle)
             cols[i] = [c * x + s * y for x, y in zip(a, b)]
             cols[j] = [c * y - s * x for x, y in zip(a, b)]
+            va, vb = vcols[i], vcols[j]
+            vcols[i] = [c * x + s * y for x, y in zip(va, vb)]
+            vcols[j] = [c * y - s * x for x, y in zip(va, vb)]
             changed = True
         if not changed:
             break
-    return sorted((math.hypot(*col) for col in cols), reverse=True)
+    norms = [math.hypot(*col) for col in cols]
+    order = sorted(range(3), key=lambda k: norms[k], reverse=True)
+    w0, w1, _ = (cols[k] for k in order)
+    v0, v1, v2 = (vcols[k] for k in order)
+    s0, s1 = norms[order[0]], norms[order[1]]
+    if s0 == 0.0:
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    u0 = [x / s0 for x in w0]
+    dot01 = sum(a * b for a, b in zip(u0, w1))
+    w1p = [b - dot01 * a for a, b in zip(u0, w1)]
+    n1 = math.hypot(*w1p)
+    if s1 > 1e-300 and n1 > 0.5 * s1:
+        u1 = [x / n1 for x in w1p]
+        dot01 = sum(a * b for a, b in zip(u0, u1))
+        u1 = [b - dot01 * a for a, b in zip(u0, u1)]
+        n1 = math.hypot(*u1)
+        u1 = [x / n1 for x in u1]
+    else:
+        axis = min(range(3), key=lambda k: abs(u0[k]))
+        e = [0.0, 0.0, 0.0]
+        e[axis] = 1.0
+        u1 = _cross3(u0, e)
+        n1 = math.hypot(*u1)
+        u1 = [x / n1 for x in u1]
+    u2 = _cross3(u0, u1)
+    if _det3([v0, v1, v2]) < 0.0:
+        u2 = [-x for x in u2]
+    return [
+        [u0[i] * v0[j] + u1[i] * v1[j] + u2[i] * v2[j] for j in range(3)]
+        for i in range(3)
+    ]
 
 
 def _det3(m):
@@ -270,8 +312,8 @@ def kabsch_rmsd(p, q):
         if not math.isfinite(rmsd):
             raise ValueError("non-finite RMSD")
         return rmsd
-    # 🔴 THE SINGULAR VALUES ALONE, because the rotation cancels out of the residual:
-    # `N rmsd^2 = sum|p|^2 + sum|q|^2 - 2 (s1 + s2 + sign(det H) s3)` for `H = p^T q`.
+    # Explicit rotated residuals (p @ R - q)^2 match the NumPy branch and avoid O(sqrt(eps))
+    # catastrophic cancellation on zero-RMSD congruent poses from sq - 2 * sum(sv).
     scale = max(max(abs(v) for r in p for v in r), max(abs(v) for r in q for v in r))
     if scale == 0.0:
         return 0.0
@@ -282,16 +324,19 @@ def kabsch_rmsd(p, q):
     h_scale = max(abs(v) for row in h for v in row)
     if h_scale > 0.0:
         hn = [[v / h_scale for v in row] for row in h]
-        sv = [v * h_scale for v in _singular_values(hn)]
-        if _det3(hn) < 0.0:
-            sv[2] = -sv[2]
+        r = _kabsch_rotation(hn)
     else:
-        sv = [0.0, 0.0, 0.0]
-    sq = sum(v * v for r in p for v in r) + sum(v * v for r in q for v in r)
-    val = (sq - 2.0 * sum(sv)) / n
+        r = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    sq = 0.0
+    for pi, qi in zip(p, q):
+        dx = pi[0] * r[0][0] + pi[1] * r[1][0] + pi[2] * r[2][0] - qi[0]
+        dy = pi[0] * r[0][1] + pi[1] * r[1][1] + pi[2] * r[2][1] - qi[1]
+        dz = pi[0] * r[0][2] + pi[1] * r[1][2] + pi[2] * r[2][2] - qi[2]
+        sq += dx * dx + dy * dy + dz * dz
+    val = sq / n
     if not math.isfinite(val):
         raise ValueError("non-finite RMSD")
-    rmsd = math.sqrt(max(0.0, val)) * scale * units
+    rmsd = math.sqrt(val) * scale * units
     if not math.isfinite(rmsd):
         raise ValueError("non-finite RMSD")
     return rmsd
