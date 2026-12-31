@@ -31,6 +31,14 @@
 #if LF_OFOLD_DENSE_MX8_DIFF_MODE < 0 || LF_OFOLD_DENSE_MX8_DIFF_MODE > 2
 #error "LF_OFOLD_DENSE_MX8_DIFF_MODE must be 0, 1, or 2"
 #endif
+#ifndef LF_OFOLD_LININTO_BF16
+#define LF_OFOLD_LININTO_BF16 0
+#endif
+#if LF_OFOLD_LININTO_BF16 < 0 || LF_OFOLD_LININTO_BF16 > 1
+#error "LF_OFOLD_LININTO_BF16 must be 0 or 1"
+#elif LF_OFOLD_LININTO_BF16 == 1 && !(LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800)
+#warning "LF_OFOLD_LININTO_BF16 requires LF_OFOLD_DENSE_MX8=1 and CUDA >= 12.8"
+#endif
 
 namespace ofo {
 namespace dmx8 {
@@ -559,6 +567,29 @@ inline bool gemmHalf(const half* X, const half* wH, void* Y, size_t rows, int in
   launchQuantRowHalf(X, xQ.get(), xSc.get(), rows, in);
   return runGemm(out, n, in, 1, wp->q, wp->sc, xQ.get(), xSc.get(), Y, dtOut);
 }
+
+#if LF_OFOLD_LININTO_BF16 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+inline const State::WPack* prepareHalfBeta(const half* wH, void* Y, size_t rows, int in, int out, cudaDataType dtOut) {
+  if (EXACT || skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return nullptr;
+  if ((((uintptr_t)wH | (uintptr_t)Y) & 15u) != 0 || !wH || !Y) return nullptr;
+  if ((double)out * (double)rows * (double)in < 1.0e9) return nullptr;
+  const int n = (int)rows;
+  if (!st().ready() || !st().ensurePlan(out, n, in, 1, dtOut)) return nullptr;
+  return st().getWeight(wH, out, in);
+}
+
+// Beta-aware hardened MXFP8 GEMM from half activations (allows in-place beta=1.0f into initialized BF16 Y).
+inline cublasStatus_t gemmHalfBetaStatus(const half* X, const State::WPack* wp, void* Y,
+                                         size_t rows, int in, int out, cudaDataType dtOut, float beta) {
+  if (!X || !wp || !Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+  const int n = (int)rows;
+  TmpGuard<uint8_t> xQ((size_t)n * (size_t)in, /*allowFail=*/false);
+  TmpGuard<uint8_t> xSc(sfSize(n, in), /*allowFail=*/false);
+  if (!xQ || !xSc) lfFailJob("ofold: linInto mx8 buffer alloc failed");
+  launchQuantRowHalf(X, xQ.get(), xSc.get(), rows, in);
+  return runGemmStatus(out, n, in, 1, wp->q, wp->sc, xQ.get(), xSc.get(), Y, dtOut, beta);
+}
+#endif
 
 inline bool gemmHalfOut(const half* X, const half* wH, half* Y, size_t rows, int in, int out,
                         int ldx = 0, int ldy = 0, int ldw = 0) {

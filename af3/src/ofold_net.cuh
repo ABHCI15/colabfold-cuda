@@ -72,6 +72,45 @@ inline void linInto(const TX* x, const Wp& w, PT* z, size_t rows, int in, int ou
   if constexpr (std::is_same_v<PT, float>) gemm(x, w, z, rows, in, out, nullptr, 1.f);
   else {
     const size_t page = linIntoPage(rows, out);
+#if LF_OFOLD_LININTO_BF16 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+      if (!EXACT && w.h && (in & 31) == 0 && (out & 15) == 0 && (((uintptr_t)w.h | (uintptr_t)z) & 15u) == 0 &&
+          !dmx8::userNoFp8()) {
+        half* xH = nullptr;
+        float* yFallback = nullptr;
+        for (size_t r0 = 0; r0 < rows; r0 += page) {
+          const size_t n = std::min(page, rows - r0);
+          const auto* wp = dmx8::prepareHalfBeta(w.h, z + r0 * (size_t)out, n, in, out, CUDA_R_16BF);
+          if (wp) {
+            const half* xPtr = nullptr;
+            if constexpr (std::is_same_v<TX, half>) {
+              xPtr = x + r0 * (size_t)in;
+            } else {
+              if (!xH) xH = tmp<half>(std::min(rows, page) * (size_t)in);
+              if constexpr (std::is_same_v<TX, float>) {
+                if (((n * (size_t)in) & 3u) == 0 && (((uintptr_t)(x + r0 * (size_t)in) | (uintptr_t)xH) & 15u) == 0)
+                  toHalfContigVec4K<<<blocks((n * (size_t)in) >> 2), 256, 0, STREAM>>>(x + r0 * (size_t)in, xH, (n * (size_t)in) >> 2);
+                else
+                  toHalfRowsK<float><<<blocks(n * (size_t)in), 256, 0, STREAM>>>(x + r0 * (size_t)in, xH, n, in, in);
+              } else {
+                toHalfRowsK<TX><<<blocks(n * (size_t)in), 256, 0, STREAM>>>(x + r0 * (size_t)in, xH, n, in, in);
+              }
+              xPtr = xH;
+            }
+            const cublasStatus_t st = dmx8::gemmHalfBetaStatus(xPtr, wp, z + r0 * (size_t)out, n, in, out, CUDA_R_16BF, 1.0f);
+            if (st == CUBLAS_STATUS_SUCCESS) continue;
+            if (st != CUBLAS_STATUS_NOT_SUPPORTED) lfFailJob("ofold: linInto mx8 bf16 gemm failed");
+          }
+          if (!yFallback) yFallback = tmpf(std::min(rows, page) * (size_t)out);
+          gemm(x + r0 * (size_t)in, w, yFallback, n, in, out);
+          add(z + r0 * (size_t)out, yFallback, n * (size_t)out);
+        }
+        fr(yFallback);
+        fr(xH);
+        return;
+      }
+    }
+#endif
     float* y = tmpf(std::min(rows, page) * out);
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
