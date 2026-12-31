@@ -56,7 +56,7 @@ inline WideOpmScratch wideOpmScratch(int n, int S) {
 // Drift-guarded by af3/test_deep_msa_plan.cpp against lf::msaNativeRows(...).size().
 inline int msaNativeDrawCount(uint64_t seed, int pass, int rows, int cutoff) {
   if (rows <= 0 || cutoff <= 0) return 0;
-  uint32_t state = lf::msaMix32(lf::msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + 0x632be5abu);
+  uint32_t state = lf::msaMix32(lf::msaSeedKey(seed) + ((uint32_t)pass + 1u) * 0x9e3779b9u + 0x632be5abu);
   state += 0x9e3779b9u;
   return std::min(cutoff, 1 + (int)(((uint64_t)lf::msaMix32(state) * (uint32_t)rows) >> 32));
 }
@@ -89,13 +89,26 @@ struct DeepMsaPlan {
 };
 
 inline int deepMsaBalBi(int rowsN, int cap) {
+  if (rowsN <= 0) return 0;
+  if (cap <= 0) return 1;
   if (cap >= rowsN) return rowsN;
-  const int nCh = (rowsN + cap - 1) / cap;
-  const int even = (rowsN + nCh - 1) / nCh;
-  const int a4 = (even + 3) & ~3;
-  if (a4 <= cap && (rowsN + a4 - 1) / a4 == nCh) return a4;
+  const int nCh = (rowsN - 1) / cap + 1;
+  const int even = (rowsN - 1) / nCh + 1;
+  const int64_t a4 = ((int64_t)even + 3) & ~int64_t(3);
+  if (a4 <= cap && (rowsN - 1) / (int)a4 + 1 == nCh) return (int)a4;
   const int c4 = cap & ~3;
-  return (c4 >= 4 && (rowsN + c4 - 1) / c4 == nCh) ? c4 : cap;
+  return (c4 >= 4 && (rowsN - 1) / c4 + 1 == nCh) ? c4 : cap;
+}
+
+inline size_t doubleToSizeClamped(double x) {
+  if (!(x > 0.0)) return 0;
+  constexpr double kSizeLimit = static_cast<double>(SIZE_MAX / 2 + 1) * 2.0;
+  if (!std::isfinite(x) || x >= kSizeLimit) return SIZE_MAX;
+  return static_cast<size_t>(x);
+}
+
+inline size_t satAddSize(size_t a, size_t b) {
+  return a > SIZE_MAX - b ? SIZE_MAX : a + b;
 }
 
 inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
@@ -104,6 +117,10 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
   plan.rows = rows;
   if (!(in.chai || in.native) || in.numMsa < 1024 || rows <= 1024) return plan;
   plan.applies = true;
+  if (in.n < 0 || in.C < 0 || in.Cm < 0 || in.outerCh < 0) {
+    plan.fits = false;
+    return plan;
+  }
 
   const double pair = (double)in.n * in.n * in.C * 4;
   const double msaChannels = in.Cm + 3.0 + (in.msaPairedBits ? 1.0 : 0.0);
@@ -117,11 +134,12 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
     if (!in.seeds.empty()) {
       const int endPass = std::max(0, in.lastPass);
       for (uint64_t sd : in.seeds) {
-        for (int p = 0; p <= endPass; ++p) {
+        for (int p = 0;; ++p) {
           // Explicit (uint32_t) truncation matches af3.cu:1262 (t.drawSeed = (uint32_t)seedGroups[gi][0]).
           const int s = msaNativeDrawCount((uint32_t)sd, p, rows, rows);
           if (in.fast && s <= OPM_SHALLOW) plan.maxShallow = std::max(plan.maxShallow, s);
           else plan.maxDeep = std::max(plan.maxDeep, s);
+          if (p == endPass) break;
         }
       }
     } else {
@@ -158,7 +176,7 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
                                (!in.hasProjBias || in.opm90Bias >= 1);
 
     const double opmOperands = plainOpm8
-        ? (2.0 * in.n * outerCh * (double)((S + 63) & ~63))
+        ? (2.0 * in.n * outerCh * (double)(((size_t)S + 63) & ~size_t(63)))
         : (2.0 * S * in.n * outerCh * elem);
 
     const bool validOutC = (in.C == 128 || in.C == 256 || in.C == 320 || in.C == 384 || in.C == 448 || in.C == 512);
@@ -166,22 +184,29 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
     const bool fusedOut80 = in.fast && !fusedOut90 && in.msa80 && in.ccMajor >= 8 && outerCh == 32 &&
                             in.n >= 1 && validOutC && in.fitsOpmOut80Smem;
 
-    const size_t per = (size_t)in.n * (size_t)outerCh * (size_t)outerCh;
-    const size_t biMin = std::max<size_t>(1, std::min<size_t>((size_t)in.n, in.chunkElems / per));
+    const size_t outerSq = (size_t)outerCh * (size_t)outerCh;
+    const bool perOverflow = outerSq == 0 || (size_t)in.n > SIZE_MAX / outerSq;
+    const double perD = (double)in.n * (double)outerCh * (double)outerCh;
+    const size_t biMin = perOverflow
+        ? 1
+        : std::max<size_t>(1, std::min<size_t>((size_t)in.n, in.chunkElems / ((size_t)in.n * outerSq)));
     double contractWork = 0.0;
     if (fusedOut90 && plainOpm8) {
-      const int capLo = (int)std::max<size_t>(1, std::min<size_t>((size_t)in.n, (in.chunkElems * 2) / per));
+      const size_t chunk2 = in.chunkElems > SIZE_MAX / 2 ? SIZE_MAX : in.chunkElems * 2;
+      const int capLo = perOverflow
+          ? 1
+          : (int)std::max<size_t>(1, std::min<size_t>((size_t)in.n, chunk2 / ((size_t)in.n * outerSq)));
       const int biP8 = deepMsaBalBi(in.n, capLo);
       int biF16 = (int)biMin;
       if (biF16 < in.n) {
         const int bi4 = biF16 & ~3;
-        if (bi4 >= 4 && (in.n + bi4 - 1) / bi4 == (in.n + biF16 - 1) / biF16) biF16 = bi4;
+        if (bi4 >= 4 && (in.n - 1) / bi4 + 1 == (in.n - 1) / biF16 + 1) biF16 = bi4;
       }
-      contractWork = std::min((double)biP8 * per, (double)biF16 * per * elem);
+      contractWork = std::min((double)biP8 * perD, (double)biF16 * perD * elem);
     } else if (fusedOut90 || fusedOut80) {
-      contractWork = (double)biMin * per * elem;
+      contractWork = (double)biMin * perD * elem;
     } else {
-      contractWork = 2.0 * (double)biMin * per * elem + (double)biMin * in.n * in.C * 4.0;
+      contractWork = 2.0 * (double)biMin * perD * elem + (double)biMin * in.n * in.C * 4.0;
     }
 
     // GeForce Blackwell (sm_120/sm_121) single-kernel opm12 replaces opm.Pt/opm.Pp/opm.X when eligible.
@@ -193,8 +218,8 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
       contractWork = std::max(contractWork, (double)wideOpmScratch(in.n, S).bytes());
 #endif
     if (opm12Eligible && in.cc == 120 && in.C == 128 && (in.opm12Mx8 || in.opm12H16)) {
-      const size_t nRows = ((size_t)(in.n + 15) / 16) * 512 + ((size_t)(in.n + 3) / 4) * 128;
-      const size_t sp12 = (size_t)((S + 127) & ~127);
+      const size_t nRows = (((size_t)in.n + 15) / 16) * 512 + (((size_t)in.n + 3) / 4) * 128;
+      const size_t sp12 = ((size_t)S + 127) & ~size_t(127);
       const double opm12Extra = in.opm12Mx8
           ? ((double)nRows * sp12 + (double)(sp12 >> 7) * nRows * 4.0)
           : ((double)nRows * sp12 * 2.0);
@@ -203,14 +228,14 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
 
     deepPeak = opmOperands + opmNorm + contractWork;
     if (canOpm8Fused) {
-      const int np8 = (in.n + 15) & ~15;
-      const int sp8f = (S + 127) & ~127;
-      deepPeak = std::min(deepPeak, 2.0 * np8 * outerCh * sp8f + opmNorm);
+      const size_t np8 = ((size_t)in.n + 15) & ~size_t(15);
+      const size_t sp8f = ((size_t)S + 127) & ~size_t(127);
+      deepPeak = std::min(deepPeak, 2.0 * (double)np8 * outerCh * (double)sp8f + opmNorm);
     } else if (canOpm16Fused) {
-      int np16 = (in.n + 15) & ~15;
-      if (in.allowApprox && in.n >= 192) np16 = std::min(np16, ((in.n + 23) / 24) * 24);
-      const int sp16f = (S + 63) & ~63;
-      deepPeak = std::min(deepPeak, 2.0 * np16 * outerCh * sp16f * 2.0 + opmNorm);
+      size_t np16 = ((size_t)in.n + 15) & ~size_t(15);
+      if (in.allowApprox && in.n >= 192) np16 = std::min(np16, (((size_t)in.n + 23) / 24) * 24);
+      const size_t sp16f = ((size_t)S + 63) & ~size_t(63);
+      deepPeak = std::min(deepPeak, 2.0 * (double)np16 * outerCh * (double)sp16f * 2.0 + opmNorm);
     }
   }
 
@@ -226,7 +251,8 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
   // gives gopm.* back before msaatt.*. A padded 8-bit operand also fits this
   // half-sized bound because rows > 1024 and Sp8 rounds up by at most 63.
   bool groupedRetry = false;
-  if (plan.needBytes > in.freeBytes && in.chaiGroupedHalf && in.chai && !in.native &&
+  if (std::isfinite(plan.needBytes) && std::isfinite(in.freeBytes) && plan.needBytes > in.freeBytes &&
+      in.chaiGroupedHalf && in.chai && !in.native &&
       in.fast && in.ccMajor >= 8 && in.Cm == 64 && outerCh == 64 && in.n > 0 && in.C > 0) {
     const double lrHalf = 2.0 * rows * in.n * outerCh * 2;
     const double lnHalf = (double)rows * in.n * in.Cm * 2;
@@ -234,14 +260,16 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
     const double oneRow = (double)in.n * (2.0 * 8 * 8 * 8 + in.C);
     const double work = 4.0 * std::max<double>(in.chunkElems, oneRow);
     const double reserve = lrHalf + lnHalf + work + in.pendingCache;
-    if (reserve < operands) {
+    if (std::isfinite(reserve) && reserve >= 0.0 && reserve < operands) {
       plan.mandatoryBytes -= operands - reserve;
       plan.baselineBytes -= operands - reserve;
       plan.needBytes = std::max(plan.mandatoryBytes, plan.baselineBytes);
       groupedRetry = true;
     }
   }
-  if (plan.needBytes > in.freeBytes) {
+  if (!std::isfinite(plan.mandatoryBytes) || !std::isfinite(plan.baselineBytes) ||
+      !std::isfinite(plan.needBytes) || !std::isfinite(in.freeBytes) ||
+      plan.needBytes > in.freeBytes) {
     plan.fits = false;
     return plan;
   }
@@ -255,12 +283,13 @@ inline DeepMsaPlan computeDeepMsaPlan(const DeepMsaInputs& in) {
     plan.clampShortPair = true;
     plan.clampRem = 1;
   } else if (plan.leftBytes >= plan.ordinaryBytes) {
-    plan.deepMsaFloor = (size_t)(operands + plan.ordinaryBytes) + (size_t)in.pendingCache;
+    plan.deepMsaFloor = satAddSize(doubleToSizeClamped(operands + plan.ordinaryBytes),
+                                   doubleToSizeClamped(in.pendingCache));
   } else {
     // Below ordinary room: bound shortPair()'s room for the whole input (kept across per-seed
     // trunks and pvRedo retries, matching Hopper HEAD semantics; >= 1 avoids re-measurement).
     plan.clampShortPair = true;
-    plan.clampRem = plan.leftBytes > 1.0 ? (size_t)plan.leftBytes : 1;
+    plan.clampRem = plan.leftBytes > 1.0 ? doubleToSizeClamped(plan.leftBytes) : 1;
   }
   return plan;
 }
