@@ -2468,8 +2468,8 @@ LF_H90_TRY(bool launchShort320TU(Params p, unsigned grid, const half* w16, half*
 #if !defined(LF_GINW90_TU)
 #if LF_GINW90_COL_WRES && LF_GOUTW_LN90
 inline const uint8_t* getColWres320(const uint8_t* w8) {
-  static std::map<const uint8_t*, uint8_t*> cache;
-  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  static LF_TLS std::map<const uint8_t*, uint8_t*> cache;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hook;
   auto it = cache.find(w8);
   if (it != cache.end()) return it->second;
@@ -2589,8 +2589,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
     const bool use256 = (mode16() >= 2);
     if (use256) {
-      static std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
-      static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
+      static LF_TLS std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
+      static LF_TLS const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
       (void)hook256;
 #if LF_BILINEAR_QK_D16
       const bool qk16 = (NQ == 3 * C) && (C == 320 || C == 384);
@@ -2735,8 +2735,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       return true;
     }
     flushTout16();
-    static std::map<std::pair<const half*, const half*>, half*> packed16;
-    static const bool hook16 = (FORGET_HOOKS.push_back([] { packed16.clear(); }), true);
+    static LF_TLS std::map<std::pair<const half*, const half*>, half*> packed16;
+    static LF_TLS const bool hook16 = (FORGET_HOOKS.push_back([] { packed16.clear(); }), true);
     (void)hook16;
     half*& w16 = packed16[{Wq, Wb}];
     if (!w16) {
@@ -2763,8 +2763,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   static const int mode8 = 2;
   if (mode8 >= 2) {
     flushTout16();                     // (fromTout: the kernel below that takes it writes the triangle itself)
-    static std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
-    static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
+    static LF_TLS std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
+    static LF_TLS const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
     (void)hook256;
     const bool k8q8 = qScaleLog2e > 0.f;
     auto& pw = packed256[k8q8][{Wq, Wb}];
@@ -2917,8 +2917,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     return true;
   }
   flushTout();
-  static std::map<std::pair<const half*, const half*>, PackedW> packed[2];
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
+  static LF_TLS std::map<std::pair<const half*, const half*>, PackedW> packed[2];
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
   (void)hook;
   const bool k8q8 = qScaleLog2e > 0.f;
   auto& pw = packed[k8q8][{Wq, Wb}];
