@@ -1035,7 +1035,11 @@ static int foldMain(int argc, char** argv) {
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
+#if LF_IF2_PRO188_SM12
+    NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && (gemm16Sms() == 170 || gemm16Sms() == 188);
+#else
     NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;     // (the RTX 5090, where the steps were scored together)
+#endif
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
 #if LF_GOUT_IF2_SM12
                        // The ordinary MXFP8 output also runs on sm_121, where the IF2 stack is absent.

@@ -766,8 +766,14 @@ bool geforce12(cudaStream_t stream) {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_IF2_PRO188_SM12
+  const bool ok = p.major == 12 && p.minor == 0 &&
+                  ((p.multiProcessorCount == 170 && std::strstr(p.name, "GeForce") != nullptr) ||
+                   (p.multiProcessorCount == 188 && std::strstr(p.name, "RTX PRO 6000 Blackwell Workstation Edition") != nullptr));
+#else
   const bool ok = p.major == 12 && p.minor == 0 && p.multiProcessorCount == 170 &&
                   std::strstr(p.name, "GeForce") != nullptr;
+#endif
   cache[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
 }
