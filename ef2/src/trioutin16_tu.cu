@@ -15,6 +15,7 @@
 #include <array>
 #include <cuda_fp8.h>
 #include "triin90.cuh"
+#include "live256_gran.h"
 #include "trioutin16.h"
 
 namespace tri90 {
@@ -731,6 +732,9 @@ struct Trans256HaccP {
   int num_tiles;
   float eps, inv2;
   unsigned* ovf;
+#if LF_LIVE_UNITS_256_GRAN
+  int ti;
+#endif
 };
 
 constexpr int TH_BM = 128, TH_W1_STG = 32768, TH_W1_NST = 3, TH_W2_STG = 32768, TH_W2_NST = 2;
@@ -851,7 +855,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90HaccK(const __grid_constant_
   if constexpr (CL2) {
     asm volatile("barrier.cluster.arrive.release.aligned;\n barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
   }
+#if LF_LIVE_UNITS_256_GRAN
+  const int NHCr = (TIK ? TIK : p.ti) / 64;
+#else
   constexpr int NHCr = TIK / 64;
+#endif
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
@@ -1163,9 +1171,16 @@ static void launchTrans256One(const Trans256HaccP& p, int sms, cudaStream_t s) {
 void tu_launchTrans256Hacc(int TI, const CUtensorMap& tm_w1, const CUtensorMap& tm_w2,
                            const CUtensorMap& tm_o, const void* x, const float* gamma,
                            const float* beta, long long P, int sms, unsigned* ovf, cudaStream_t s) {
+#if LF_LIVE_UNITS_256_GRAN
+  Trans256HaccP p{ tm_w1, tm_w2, tm_o, x, gamma, beta, P, (int)((P + 127) / 128), 1e-5f, 4.f, ovf, TI };
+  if (TI == 512) launchTrans256One<512>(p, sms, s);
+  else if (TI != 1024 && TI >= 128 && TI <= 1024 && (TI % 128) == 0) launchTrans256One<0>(p, sms, s);
+  else           launchTrans256One<1024>(p, sms, s);
+#else
   Trans256HaccP p{ tm_w1, tm_w2, tm_o, x, gamma, beta, P, (int)((P + 127) / 128), 1e-5f, 4.f, ovf };
   if (TI == 512) launchTrans256One<512>(p, sms, s);
   else           launchTrans256One<1024>(p, sms, s);
+#endif
 }
 #endif
 }  // namespace tri90

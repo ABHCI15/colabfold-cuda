@@ -19,6 +19,7 @@
 #define LF_PAIR_GOUT_TRANS_256 1
 #endif
 #include "triin90.cuh"
+#include "live256_gran.h"
 #include "trioutin16.h"
 
 namespace tri90 {
@@ -34,7 +35,11 @@ constexpr int STG_LD = 36, STG_WARP = 16 * STG_LD * 4;            // a warp's ep
 constexpr int O_SMEM = 2 * 64 * CZ * 2 + CZ * CZ * 2 + 2 * CZ * 4 + 128;   // the product tile, W_out resident, the centre norm's affine
 static_assert(O_SMEM <= 232448, "output kernel shared memory");
 
-struct TParams { CUtensorMap tm_w1, tm_w2, tm_o; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; float swScale; void* dst; };   // inv2: W8's down projection, 1 / (swScale x W2's scale)
+#if LF_LIVE_UNITS_256_GRAN
+struct TParams { CUtensorMap tm_w1, tm_w2, tm_o; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; float swScale; void* dst; int ti; };
+#else
+struct TParams { CUtensorMap tm_w1, tm_w2, tm_o; const void* x; const float* gamma; const float* beta; long long P; int num_tiles; float eps; float inv; float inv2; float swScale; void* dst; };
+#endif   // inv2: W8's down projection, 1 / (swScale x W2's scale)
 struct OParams { CUtensorMap tm_x, tm_wo; const half* t2; void* pair; const float* gamma; const float* beta; int L, Lp, tiles_j, num_tiles; float eps; };
 
 #if LF_TRI90
@@ -201,7 +206,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
       constexpr int PER = W8 ? 2 : 3;
+#if LF_LIVE_UNITS_256_GRAN
+      const int TIr = TIK ? TIK : p.ti, NHCr = TIr / BH;
+#else
       constexpr int NHCr = TIK / BH, TIr = TIK;
+#endif
       const uint32_t total = (uint32_t)nIter * NHCr * PER;
       for (uint32_t w = 0; w < total; ++w) {
         const int s = w % T_NSLOT; const uint32_t u = w / T_NSLOT;
@@ -315,7 +324,12 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
     fence_regs(out);                                       //  serialises every wgmma of a kernel that does)
     if constexpr (W8) {
 #pragma unroll 1
+#if LF_LIVE_UNITS_256_GRAN
+      const int nhc8 = (TIK ? TIK : p.ti) / BH;
+      for (int j = 0; j < nhc8; ++j, w += 2) {
+#else
       for (int j = 0; j < TIK / BH; ++j, w += 2) {
+#endif
         const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT;
         const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT;
         float ab[64];
@@ -362,8 +376,14 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
         for (int s = 0; s < 2; ++s) fence_regs(hf[s]);
       }
     } else {
+#if LF_LIVE_UNITS_256_GRAN
+    const int nhc16 = (TIK ? TIK : p.ti) / BH;
+#pragma unroll 1
+    for (int j = 0; j < nhc16; ++j, w += 3) {
+#else
 #pragma unroll 1
     for (int j = 0; j < TIK / BH; ++j, w += 3) {
+#endif
       const int s1 = w % T_NSLOT, s2 = (w + 1) % T_NSLOT, s3 = (w + 2) % T_NSLOT;
       const uint32_t w1 = sW_u + s1 * T_SLOT, w2 = sW_u + s2 * T_SLOT, w3 = sW_u + s3 * T_SLOT;
       // H100A e80f5de: alternate the two warpgroups' up projections on the 114-SM BF16 residual path.
@@ -379,7 +399,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       chainSS<true>(b, dxa, smem_desc(w2));
       wgmma_commit();
       if constexpr (TMA) {
+#if LF_LIVE_UNITS_256_GRAN
+        if (!cw || j + 1 < nhc16) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#else
         if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#endif
       }
       wgmma_wait1();                                      // a retired (and the previous slice's down projection before it)
       fence_regs(a);
@@ -397,7 +421,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TP
       // After both up projections retire, this warpgroup's normalized rows are dead.
       // Reload the residual over those rows while computing the last down projection.
       if constexpr (TMA) {
+#if LF_LIVE_UNITS_256_GRAN
+        if (j == nhc16 - 1) {
+#else
         if (j == TIK / BH - 1) {
+#endif
           named_bar_sync(bar, 128);
           if (elect) {
             mbar_expect(residual + cw, 32768);
@@ -535,7 +563,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
+#if LF_LIVE_UNITS_256_GRAN
+      constexpr int PER = 2; const int NHCr = (TIK ? TIK : p.ti) / BH;
+#else
       constexpr int PER = 2, NHCr = TIK / BH, TIr = TIK;
+#endif
       const uint32_t total = (uint32_t)nIter * NHCr * PER;
       for (uint32_t w = 0; w < total; ++w) {
         const int s = w % T_NSLOT_SR; const uint32_t u = w / T_NSLOT_SR;
@@ -647,7 +679,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
       wgmma_fence();
       chainSS128_8(ab, dxa, smem_desc(w1));
       wgmma_commit();
+#if LF_LIVE_UNITS_256_GRAN
+      if (!cw || j + 1 < (TIK ? TIK : p.ti) / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#else
       if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#endif
       wgmma_wait0();
       fence_regs(ab);
       __syncwarp();
@@ -688,7 +724,11 @@ __global__ void __launch_bounds__(NTHR, 1) transIn90SRK(const __grid_constant__ 
     };
     step(0, true);
 #pragma unroll 1
+#if LF_LIVE_UNITS_256_GRAN
+    for (int j = 1; j < (TIK ? TIK : p.ti) / BH; ++j) step(j, false);
+#else
     for (int j = 1; j < TIK / BH; ++j) step(j, false);
+#endif
     wgmma_wait0();
     fence_regs(out);
     __syncwarp();
@@ -768,7 +808,11 @@ __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant
   if (wg == 0) {
     setmaxnreg_dec<24>();
     if (warp == 0 && lane == 0) {
+#if LF_LIVE_UNITS_256_GRAN
+      const int NHCr = (TIK ? TIK : p.ti) / BH;
+#else
       constexpr int NHCr = TIK / BH;
+#endif
       uint32_t w = 0;
       for (int t = 0; t < nIter; ++t) {
         if (t > 0) mbar_wait(xEmpty, (t - 1) & 1);
@@ -944,14 +988,22 @@ __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant
       wgmma_fence();
       chainSS128_8(ab, dxa, smem_desc(w1));
       wgmma_commit();
+#if LF_LIVE_UNITS_256_GRAN
+      if (!cw || j + 1 < (TIK ? TIK : p.ti) / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#else
       if (!cw || j + 1 < TIK / BH) asm volatile("barrier.cta.arrive %0, 256;" :: "r"(4 - cw) : "memory");
+#endif
       wgmma_wait0();
       fence_regs(ab);
       __syncwarp();
       if (lane == 0) {
         if (!first) mbar_arrive(wEmpty + (w - 1) % T_NSLOT_SR);
         mbar_arrive(wEmpty + s1);
+#if LF_LIVE_UNITS_256_GRAN
+        if (j + 1 == (TIK ? TIK : p.ti) / BH) mbar_arrive(xEmpty);
+#else
         if (j + 1 == TIK / BH) mbar_arrive(xEmpty);
+#endif
       }
       uint32_t hf[2][4];
 #pragma unroll
@@ -986,7 +1038,11 @@ __global__ void __launch_bounds__(NTHR, 1) goutTrans256SRK(const __grid_constant
     };
     step(0, true);
 #pragma unroll 1
+#if LF_LIVE_UNITS_256_GRAN
+    for (int j = 1; j < (TIK ? TIK : p.ti) / BH; ++j) step(j, false);
+#else
     for (int j = 1; j < TIK / BH; ++j) step(j, false);
+#endif
     wgmma_wait0();
     fence_regs(out);
     __syncwarp();
@@ -1656,6 +1712,9 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
                  {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = pair; p.dst = dst == pair ? nullptr : dst; p.gamma = TRI90_F(Tn + "inputLayerNormScale"); p.beta = TRI90_F(Tn + "inputLayerNormOffset");
   p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f; p.inv = 1.f; p.swScale = swScale;
+#if LF_LIVE_UNITS_256_GRAN
+  p.ti = TI;
+#endif
   // (the e4m3 up-projections where the card's FP8 forms are on - a bf16 pair on Hopper; --no-fp8 off)
   if (w8) {
     p.tm_w2 = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, tw.w2e, {(uint64_t)TI, (uint64_t)CZ, 1}, {(uint64_t)TI, (uint64_t)CZ * TI}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_64B);
@@ -1669,7 +1728,12 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)T_SMEM, "tri90::transIn90K");
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
+#if LF_LIVE_UNITS_256_GRAN
+  const bool tiGran = (TI >= 128 && TI <= 1024 && (TI % 128) == 0);
+  const bool residualTma = !w8 && PAIR16 && (TI == 1024 || TI == 512 || tiGran) && smCount() >= 114;
+#else
   const bool residualTma = !w8 && PAIR16 && (TI == 1024 || TI == 512) && smCount() >= 114;
+#endif
   if ((w8 || residualTma) && P < ((size_t)1 << 31)) {
     p.tm_o = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.dst ? p.dst : pair, {(uint64_t)CZ, (uint64_t)P, 1}, {(uint64_t)CZ * 2, (uint64_t)P * CZ * 2},
                   {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1688,24 +1752,48 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
       }
 #endif
       if (TI == 512) launch(transIn90K<true, false, 512, true>);
+#if LF_LIVE_UNITS_256_GRAN
+      else if (TI != 1024 && tiGran) launch(transIn90K<true, false, 0, true>);
+#endif
       else launch(transIn90K<true, false, 1024, true>);
     } else if (p.dst) {
-      if (TI == 512) launch(transIn90SRK<512, true>); else launch(transIn90SRK<1024, true>);
+      if (TI == 512) launch(transIn90SRK<512, true>);
+#if LF_LIVE_UNITS_256_GRAN
+      else if (TI != 1024 && tiGran) launch(transIn90SRK<0, true>);
+#endif
+      else launch(transIn90SRK<1024, true>);
     } else {
-      if (TI == 512) launch(transIn90SRK<512, false>); else launch(transIn90SRK<1024, false>);
+      if (TI == 512) launch(transIn90SRK<512, false>);
+#if LF_LIVE_UNITS_256_GRAN
+      else if (TI != 1024 && tiGran) launch(transIn90SRK<0, false>);
+#endif
+      else launch(transIn90SRK<1024, false>);
     }
     return;
   }
   if (TI == 512) {                                         // (chai-1; a bf16 pair)
     if (!PAIR16) { fprintf(stderr, "tri90::transition: a 512-wide hidden needs a bf16 pair\n"); lfExit(1); }
     if (w8) launch(transIn90K<true, true, 512>); else launch(transIn90K<true, false, 512>);
-  } else if (w8) launch(transIn90K<true, true>); else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
+  }
+#if LF_LIVE_UNITS_256_GRAN
+  else if (TI != 1024 && tiGran) {
+    if (!PAIR16) { fprintf(stderr, "tri90::transition: a %d-wide hidden needs a bf16 pair\n", TI); lfExit(1); }
+    if (w8) launch(transIn90K<true, true, 0>); else launch(transIn90K<true, false, 0>);
+  }
+#endif
+  else if (w8) launch(transIn90K<true, true>); else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
 }
 #if LF_PAIR_GOUT_TRANS_256
 inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutAlpha,
                               float* pair, size_t P, const std::string& Tn, int TI = tri90::TI, float swScale = 4.f) {
+#if LF_LIVE_UNITS_256_GRAN
+  const bool tiGran = (TI >= 128 && TI <= 1024 && (TI % 128) == 0);
+  if (!PAIR16 || !fp8TriHopper() || fullKeeps16() || (TI != 512 && TI != 1024 && !tiGran) || P == 0 || P >= ((size_t)1 << 31))
+    return false;
+#else
   if (!PAIR16 || !fp8TriHopper() || fullKeeps16() || (TI != 512 && TI != 1024) || P == 0 || P >= ((size_t)1 << 31))
     return false;
+#endif
   const TransW& tw = getTransW(Tn, TI, true);
   using tc5a::map3;
   GoutTParams p{};
@@ -1724,6 +1812,9 @@ inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutA
   p.P = (long long)P; p.num_tiles = (int)((P + T_BM - 1) / T_BM); p.eps = 1e-5f;
   p.inv = 1.f / (16.f * tw.s1); p.inv2 = 1.f / (swScale * tw.s2); p.swScale = swScale;
   p.goutAlpha = goutAlpha;
+#if LF_LIVE_UNITS_256_GRAN
+  p.ti = TI;
+#endif
   const unsigned grid = (unsigned)std::min(p.num_tiles, smCount());
   auto launch = [&](auto kernel) {
     static std::set<const void*> attrs;
@@ -1731,6 +1822,9 @@ inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutA
     kernel<<<grid, NTHR, T_SMEM, STREAM>>>(p);
   };
   if (TI == 512) launch(goutTrans256SRK<512>);
+#if LF_LIVE_UNITS_256_GRAN
+  else if (TI != 1024 && tiGran) launch(goutTrans256SRK<0>);
+#endif
   else launch(goutTrans256SRK<1024>);
   return true;
 }

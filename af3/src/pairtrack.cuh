@@ -3775,7 +3775,11 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
 #if LF_TC5_GLU_WIDE && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && tc5glu::run(x, into(x), rows, C, I, pre, neverWhole, rowsMost)) return;
 #endif
+#if LF_LIVE_UNITS_256_GRAN
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C == tri90::CZ && (I == tri90::TI || I == 512 || (I >= 128 && I <= tri90::TI && (I % 128) == 0)) && rows >= (size_t)h90Min() * h90Min() && hopperKernels()) {
+#else
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C == tri90::CZ && (I == tri90::TI || I == 512) && rows >= (size_t)h90Min() * h90Min() && hopperKernels()) {
+#endif
     // Hopper, C=256, I=1024 (Protenix-2): single fused wgmma SwiGLU kernel (no [rows, 1024] HBM round-trip)
     // (...with its e4m3 up-projection where the card's FP8 forms are on, as ESMFold2 runs it: that form measured FREE there - the
     // same seed 0.07 A from --no-fp8, pLDDT -0.00, dev/ef2.md - and here: Protenix-2 on 5CAJ with its alignment 94.89 with glu90,
@@ -7525,7 +7529,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                     !hasW(trP + ".transition1Bias") && !hasW(trP + ".transition2Bias") && !hasW(trP + ".transition1a")) {
                   const size_t w1Len = lenW(trP + ".transition1");
                   const int trI = (w1Len % (2 * (size_t)C) == 0) ? (int)(w1Len / (2 * (size_t)C)) : 0;
+#if LF_LIVE_UNITS_256_GRAN
+                  if ((trI == 512 || trI == 1024 || (trI >= 128 && trI <= 1024 && (trI % 128) == 0)) &&
+#else
                   if ((trI == 512 || trI == 1024) &&
+#endif
                       tri90::goutTransition256(g8, w8.first, gp.alpha, pair, prs, trP + ".", trI)) {
                     column->done = true;
                     continue;
