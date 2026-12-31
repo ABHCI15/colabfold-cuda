@@ -21,7 +21,7 @@
 #define LF_AF2_ROWQKVG90 1
 #endif
 #ifndef LF_AF2_ROWPACK
-#define LF_AF2_ROWPACK 0
+#define LF_AF2_ROWPACK 1
 #endif
 
 namespace rowqkvg90 {
