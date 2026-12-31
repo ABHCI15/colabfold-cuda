@@ -2026,6 +2026,8 @@ Each row compares two cold AF3 builds per setting, one in each order. The first 
 | `sm_80` | 30 | Wider build | 96.1 → 71.3 | −25.8% | +12.1% |
 | `sm_90a` | 16 | Start long files first | 172.30 → 156.75 | −9.0% | −3.6% |
 
+On a 16-CPU host targeting `sm_80`, the automatic choice kept the regular build. It took 93.63 seconds in a single comparison. Forcing the wider build took 123.83 seconds. Four successive `--incremental` builds alternated between regular and wide, and each produced the kernel sections expected for its setting.
+
 On `sm_80`, all 5,827 existing kernel sections matched. Six new empty kernels let the program load the second halves before the first fold. With `LF_BUILD_WIDE=0` the sections matched without additions. OpenBind-0, Boltz-2, Mol-1 and RosettaFold3 gave identical output at 200 and 600 tokens across the original, wide and forced-off builds. On `sm_90a`, all 10,340 AF3 kernel sections matched. A single pair of ColabFold builds on the same target took 98.79 and 90.11 seconds.
 
 #### Output and timing checks
