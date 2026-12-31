@@ -1649,6 +1649,29 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #659, #666, on | Azuromalachite | RFD4P metrics | Check bond and clash array bounds. Handle empty spatial grids, nonfinite queries and out-of-range cell indices. |
 | colabfold-cpp #660, #661, #665, on | Azuromalachite | RFD4P symmetry and chirality | Validate heavy atom counts and view columns. Handle repeated edges and self-loops. Avoid overflow in double bond classification. |
 | colabfold-cpp #667, on | Azuromalachite | Relaxation | Check the range of coordinates before converting from double to float. |
+| #1585, follow-up | sacdallago, CODEX | AlphaFold 2 sparse FP8 attention on Hopper | Choose the value packing that attention consumes, including a monomer built with `LF_AF2_PV8T=1`. The monomer default stays 0. |
+| #1789, follow-up | akors | `cf-af3` interchain exports | Close files already opened if a served job fails partway through a set of chains. |
+| #1792, follow-up | rdk, CODEX | Mol-1 on `sm_120a` | Connect the optional 128-key attention to the split grid code with typed FP8 outputs. `LF_MOL1_F8L128_SM12` stays off. |
+| #1829, on | CubeJerry, CODEX | AF3 and ESMFold2 on Ampere | Preserve nonfinite input through INT8 packing and the ReLU. Very small finite rows retain their scales. |
+| #1830 `LF_BE2_COND_BIAS_FUSE` 0, off | CubeJerry | BioEmu-2 | Add the conditioning bias in the cuBLASLt epilogue. |
+| #1830 `LF_BE2_SAMPLER_GRAPH` 0, off | CubeJerry | BioEmu-2 | Replay the EDM sampler with a CUDA graph. |
+| #1832, on | kierandidi | AlphaFold 2 templates | Clamp the residue index to 0 through 20 before looking up torsion features. |
+| #1833 `LF_DIFF_I8_RHT64_MODELS` 63 | rdk, CODEX | AF3 diffusion on Ada | Select models by bit mask when INT8 denoising is enabled. All six bits preserve the previous selection. `LF_DIFF_I8_RHT64` stays off. |
+| #1833 `LF_DIFF_LOW16_SM89` 0, off | rdk | AF3 diffusion on Ada | Allow the model's low-noise steps to use 16-bit arithmetic. |
+| #1834 `LF_MOL1_NARROW_GRAPH` 1, on | gelnesr, CODEX | Protenix-2 on one Hopper GPU, dense | Replay the pairformer blocks as one graph. MSA sampling and dropout stay outside. Restart from block zero if capture fails. H100 at 400 tokens with `--fp8 --approx=2` took 1.4% less time, flat at 1,000. Same output bytes even when capture failed. |
+| #1835, on | Azuromalachite | BioEmu-2 steering probe | Check chain pairs, active chain indices and the length of the noise array. |
+| #1836, #1837, on | Azuromalachite | Boltz-2 training | Check symmetry buffers, retained indices and the dimensions and names in the loss layout. |
+| #1838, #1839, on | Azuromalachite | Protenix and Boltz-2 training | Check crop draws against their ranges and validate Protenix token indices and crop size. |
+| #1840 `LF_OFOLD_TRIMULT80_MX8` 0, off | rdk, CODEX | OFold, non-fused triangle multiplication | Allow MXFP8 for the contraction from 128 tokens with 128 hidden channels. The dense triangle switch must also be on. |
+| #1841 `LF_LIVE_UNITS_256_GRAN` 0, off | sacdallago | Hopper, 256-channel pair transition | Round the number of live hidden units up to a multiple of 128. Keep the specialized paths for 512 and 1,024. |
+| #1842 `LF_AF2_GG_HACC` 0, off | sacdallago | AlphaFold 2 on Hopper | Allow the three-warpgroup attention projection with half accumulation in dense `--approx=2` runs from 256 residues. |
+| `LF_FLASH8_ADA_BFW_ODD_140`, `LF_FLASH8_ADA_BFW_H16_ODD_140`, both 800 | CODEX | Ada, 140 SMs or more | Set independent minimum lengths for an odd number of 64-query tiles with FP32 and FP16 accumulation. Even counts are unchanged. |
+| `LF_TRICONTRACT_H16_SM12=0`, fix | CODEX | RoseTTAFold-3 on Ada | When the `sm_86` contraction is built without the `sm_12x` one, keep the rounding flag in its own slot so the input kernel does not read missing scales. |
+| colabfold-cpp #668, #670, on | Azuromalachite | BioEmu-2 steering | Validate parallel arrays and active chain indices. Use the graph’s atom and residue names even when the label vector is empty. |
+| colabfold-cpp #669, on | Azuromalachite | Relaxation | Check energy array sizes, atom indices and alternate-location tags. |
+| colabfold-cpp #671, on | Azuromalachite, CODEX | Feature construction | Use the remaining atom count when the caller supplies only an offset and check that the key table size fits an integer. Validate stereo and gather indices. |
+| colabfold-cpp #672, on | Azuromalachite | RFD4P | Check subset and component indices, frame alignment, ligand distances and refolding metrics. |
+| colabfold-cpp #673, on | Azuromalachite | AF3 exports | Check copy counts before distributing rows and validate coverage, numbered residues and guidance arrays. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
