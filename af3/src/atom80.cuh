@@ -2123,6 +2123,10 @@ inline void runFfnQkv80(float* act, const half* y,
   fresh = fresh || qFresh;
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, nullptr,
               nextQScale, nextQShift, nextKScale, nextKShift, wQkv, qg, kv, q1, I, 1};
+  // SACT when 2 CTAs/SM still fit (A100/A30 164 KB, B200 228 KB), as on the residual path below: 80 KB a CTA
+  // and the driver's 1 KB make 165,888 B, so the 100 KB parts - 86, 89, 120 and 121 - seat one and take the
+  // !SACT variant. That says which variant launches and nothing about what runs inside it: LF_ATOM80_FFN_SAMPLE
+  // _DEVICE is read by both, so a per-arch schedule still applies on the parts that seat one.
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
 #if LF_ATOM80_BOLTZ_W10
   if (up) {
@@ -2156,6 +2160,10 @@ inline void runFfnLast80(float* act, const half* y,
   const half* w1t = packFfnW1Cached(w1, I, up, fresh);
   FqW10Args p{act, y, gate, scale, shift, wTr2, w1t, w2, tg, postMask, act16Out,
               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, q1, I, roundOut ? 1 : 0};
+  // SACT when 2 CTAs/SM still fit (A100/A30 164 KB, B200 228 KB), as on the residual path below: 80 KB a CTA
+  // and the driver's 1 KB make 165,888 B, so the 100 KB parts - 86, 89, 120 and 121 - seat one and take the
+  // !SACT variant. That says which variant launches and nothing about what runs inside it: LF_ATOM80_FFN_SAMPLE
+  // _DEVICE is read by both, so a per-arch schedule still applies on the parts that seat one.
   const bool useSact = smHolds(2, (size_t)ffnW10Smem<true>());
 #if LF_ATOM80_BOLTZ_W10
   if (up) {
