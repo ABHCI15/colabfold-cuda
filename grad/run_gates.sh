@@ -692,12 +692,16 @@ run grad/test-rfd4trunk-f64
 run grad/test-rfd4ae
 run grad/test-rfd4ae --encoder
 run grad/test-rfd4ae-f64
-# Host unit tests (grad/*_test.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds
+# Host unit tests (grad/*_test.cpp and grad/test_*.cpp): CLI parsing, loss edge cases, symmetry/permutation bounds.
+# Both spellings: grad/test_of3_msa_step.cpp is a host test too and the *_test.cpp glob alone never saw it.
 HT=$(mktemp -d) || exit 1
 host_tests=()
-for f in grad/*_test.cpp; do
+seen_host=" "
+for f in grad/*_test.cpp grad/test_*.cpp; do
   [[ $f == *_perf_parity_test.cpp ]] && continue
   b=$(basename "$f" .cpp)
+  case "$seen_host" in *" $b "*) continue ;; esac   # (a name both globs match is built once)
+  seen_host="$seen_host$b "
   host_tests+=("$b")
   wait_for_build_slot
   ( g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
