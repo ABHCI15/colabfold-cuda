@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Hopper16 sparse three-issuer schedule on the host."""
+"""Check the Hopper16 sparse and dense three-issuer schedules on the host."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -46,7 +46,8 @@ def main():
         producer = producer_body(kernel)
         tiles = excerpt(common, "constexpr int BQ =", ";")
         bias_bytes = excerpt(common, "constexpr int BIAS_B =", ";")
-        layout = "template <bool IS_P8, bool APPROX, bool GATED>\n" + excerpt(kernel, "struct Fl16SmemCfg {", "\n};")
+        layout = excerpt(kernel, "#if LF_BILINEAR_QK_D16\ntemplate <bool IS_P8, bool APPROX, bool GATED, int DQK = 32>", "\n};")
+        offsets = [excerpt(kernel, f"constexpr uint32_t {name} =", ";") for name in ("K_ROW_B", "V_OFF_B")]
         compiler = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -59,11 +60,14 @@ def main():
         (work / "barrier_init.inc").write_text(barriers + "\n")
         (work / "three_issuer.inc").write_text(producer + "\n")
         (work / "smem_layout.inc").write_text("\n".join((tiles, bias_bytes, layout, "")))
-        binary = work / "three_issuer"
-        subprocess.run([*compiler, *flags, "-std=c++17", "-O2", f"-I{work}",
-                        str(HERE / "hopper16_three_issuer_cases.cpp"), "-o", str(binary)],
-                       check=True, timeout=45)
-        subprocess.run([str(binary)], check=True, timeout=20)
+        (work / "kv_offsets.inc").write_text("\n".join(offsets) + "\n")
+        for enabled in (0, 1):
+            binary = work / f"three_issuer_{enabled}"
+            subprocess.run([*compiler, *flags, "-std=c++17", "-O2", f"-I{work}",
+                            f"-DLF_BILINEAR_QK_D16={enabled}",
+                            str(HERE / "hopper16_three_issuer_cases.cpp"), "-o", str(binary)],
+                           check=True, timeout=45)
+            subprocess.run([str(binary)], check=True, timeout=20)
 
 
 if __name__ == "__main__":

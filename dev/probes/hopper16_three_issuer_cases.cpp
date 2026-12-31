@@ -1,4 +1,4 @@
-// Host trace of the three independent Hopper16 sparse producers.
+// Host trace of the three independent Hopper16 producers, sparse D32 and dense D16.
 #undef NDEBUG
 #include <array>
 #include <cassert>
@@ -19,7 +19,7 @@ namespace {
 static_assert(BQ == 64 && BK == 64 && BIAS_B == 2 * BQ * BK, "update the modeled tile geometry");
 
 enum Op { Init, InitFence, ReadMask, Wait, Fence, Expect, Copy };
-enum Tensor { Bias, KeyValue, Query };
+enum Tensor { Bias, KeyValue, Query, Key, Value };
 enum Barrier { Full0, Full1, Empty0, Empty1, QueryFull, QueryEmpty };
 enum Issuer { BiasWarp = 0, KeyValueWarp = 32, QueryWarp = 64 };
 struct Item { int q, row, head; bool trip, pair; uint64_t rawMask; };
@@ -28,7 +28,7 @@ struct Params {
   bool qBytes;
   int qHp = 0;
   bool pv8tPack = true;
-  Tensor mb = Bias, mk8 = KeyValue, mq8 = Query;
+  Tensor mb = Bias, mk8 = KeyValue, mq8 = Query, mg = Value;
 };
 
 struct Trace {
@@ -47,10 +47,20 @@ uint32_t su(const void* address) {
   return 0;
 }
 
-template <int PAIR8, int LF_FL16_SEER_EARLY, bool BIAS_T>
+template <int Pair, int Width>
+#if LF_BILINEAR_QK_D16
+using Storage = Fl16SmemCfg<(Pair != 0), true, false, Width>;
+#else
+using Storage = Fl16SmemCfg<(Pair != 0), true, false>;
+#endif
+
+template <int PAIR8, int LF_FL16_SEER_EARLY, bool BIAS_T, int DQK>
 Trace traceProducer(const Params& p, const std::vector<Item>& items, Issuer pTid) {
-  constexpr bool APPROX = true, SPARSE = true, LF_FL16_4X4_OPT = true;
-  using Sm = Fl16SmemCfg<(PAIR8 != 0), APPROX, false>;
+  constexpr bool APPROX = true, SPARSE = DQK == 32, LF_FL16_4X4_OPT = true;
+  using Sm = Storage<PAIR8, DQK>;
+  static_assert(DQK == 32 || (LF_BILINEAR_QK_D16 && DQK == 16));
+#include "kv_offsets.inc"
+  static_assert(Sm::Q_TILE == 4 * BQ * DQK * 2 && Sm::KV_ROW == BK * (DQK + 32) * 2);
   constexpr int D = Sm::D, NST = Sm::NST, STG = Sm::STG, Q_TILE = Sm::Q_TILE, O_Q = Sm::O_Q;
   constexpr int KV_ROW = Sm::KV_ROW, KV0_OFF = Sm::KV0_OFF, KV1_OFF = Sm::KV1_OFF;
   static_assert(NST == 2 && Sm::QSLOTS == 1, "update the modeled barrier layout");
@@ -103,9 +113,10 @@ bool selected(const Params& p, const Item& item, int key) {
   return ((item.rawMask >> key) & 1) || (p.n % BK != 0 && key == last);
 }
 
-template <int Pair, bool Transposed>
+template <int Pair, bool Transposed, int Width>
 Trace expectedTrace(const Params& p, const std::vector<Item>& items, Issuer issuer, bool early) {
-  using Sm = Fl16SmemCfg<(Pair != 0), true, false>;
+  using Sm = Storage<Pair, Width>;
+  constexpr bool sparse = Width == 32;
   Trace trace;
   if (issuer == BiasWarp) {
     trace(Init, Full0, 2);
@@ -121,15 +132,15 @@ Trace expectedTrace(const Params& p, const std::vector<Item>& items, Issuer issu
     const Item& item = items[k];
     const int last = (p.n - 1) / BK, queryTiles = item.trip ? 3 : 4;
     if (issuer == QueryWarp) {
-      if (early) trace(ReadMask);
+      if (sparse && early) trace(ReadMask);
       if (k != 0) trace(Wait, QueryEmpty, (k - 1) % 2);
-      if (!early) trace(ReadMask);
+      if (sparse && !early) trace(ReadMask);
       int count = 0;
       for (int key = 0; key <= last; ++key) count += selected(p, item, key);
-      trace(Fence, QueryFull, count);
+      if (sparse) trace(Fence, QueryFull, count);
       const int bytes = Sm::Q_TILE / (p.qBytes ? 2 : 1);
       const int destination = Sm::O_Q + Sm::Q_TILE - bytes;
-      const int channel = p.qHp ? 0 : item.head * Sm::D;
+      const int channel = p.qHp ? 0 : item.head * Width;
       const int row = item.row + item.head * p.qHp;
       trace(Expect, QueryFull, queryTiles * bytes);
       for (int tile = 0; tile < queryTiles; ++tile) {
@@ -139,9 +150,9 @@ Trace expectedTrace(const Params& p, const std::vector<Item>& items, Issuer issu
       }
       continue;
     }
-    trace(ReadMask);
+    if (sparse) trace(ReadMask);
     for (int key = 0; key <= last; ++key) {
-      if (!selected(p, item, key)) continue;
+      if (sparse && !selected(p, item, key)) continue;
       const int buffer = stage % Sm::NST;
       const int destination = buffer * Sm::STG;
       if (stage >= Sm::NST) {
@@ -159,10 +170,20 @@ Trace expectedTrace(const Params& p, const std::vector<Item>& items, Issuer issu
       } else {
         const int rows = item.pair ? 8 : 4;
         trace(Expect, Full0 + buffer, rows * Sm::KV_ROW);
-        const int packedKey = (key * 4 + item.head) * 256;
-        trace(Copy, Full0 + buffer, KeyValue, destination + Sm::KV0_OFF, 0, packedKey, item.row / 4);
-        if (item.pair)
-          trace(Copy, Full0 + buffer, KeyValue, destination + Sm::KV1_OFF, 0, packedKey, item.row / 4 + 1);
+        const auto expectRows = [&](int offset, int row) {
+          if constexpr (Width == 16) {
+            // Four K rows, then four V rows. Compute the boundary from
+            // the element counts independently of the producer's V_OFF_B.
+            constexpr int keyBytes = 4 * BK * 16 * 2;
+            trace(Copy, Full0 + buffer, Key, destination + offset, item.head * 16, key * BK, row);
+            trace(Copy, Full0 + buffer, Value, destination + offset + keyBytes, item.head * 32, key * BK, row);
+          } else {
+            const int packedKey = (key * 4 + item.head) * 256;
+            trace(Copy, Full0 + buffer, KeyValue, destination + offset, 0, packedKey, row / 4);
+          }
+        };
+        expectRows(Sm::KV0_OFF, item.row);
+        if (item.pair) expectRows(Sm::KV1_OFF, item.row + 4);
       }
       ++stage;
     }
@@ -170,7 +191,7 @@ Trace expectedTrace(const Params& p, const std::vector<Item>& items, Issuer issu
   return trace;
 }
 
-template <int Pair, int Early, bool Transposed>
+template <int Pair, int Early, bool Transposed, int Width = 32>
 size_t check(int n, bool packedQuery) {
   const int tiles = (n + BK - 1) / BK, qItems = (tiles + 3) / 4;
   const int quad = Pair == 2 ? (tiles - 5) / 4 : tiles - 3 * qItems;
@@ -183,17 +204,21 @@ size_t check(int n, bool packedQuery) {
                           {q, 8, 1, trip, Pair == 1, endKeys},
                           {0, 12, 3, false, false, all}};
   if (Pair == 2) items.push_back({(tiles - 2) * BQ, 16, 0, false, true, someKeys});
-  const Params p{n, packedQuery, packedQuery ? 32 : 0};
+  Params p{n, packedQuery, packedQuery ? 32 : 0};
+  if constexpr (Width == 16) {
+    p.pv8tPack = false;
+    p.mk8 = Key;
+  }
   size_t total = 0;
   for (const Issuer issuer : {BiasWarp, KeyValueWarp, QueryWarp}) {
-    const auto actual = traceProducer<Pair, Early, Transposed>(p, items, issuer);
-    const auto expected = expectedTrace<Pair, Transposed>(p, items, issuer, Early != 0);
+    const auto actual = traceProducer<Pair, Early, Transposed, Width>(p, items, issuer);
+    const auto expected = expectedTrace<Pair, Transposed, Width>(p, items, issuer, Early != 0);
     if (actual.events != expected.events) {
       size_t i = 0;
       while (i < actual.events.size() && i < expected.events.size() && actual.events[i] == expected.events[i])
         ++i;
-      std::fprintf(stderr, "n=%d PAIR8=%d EARLY=%d issuer=%d: first mismatch at event %zu\n",
-                   n, Pair, Early, issuer, i);
+      std::fprintf(stderr, "n=%d DQK=%d PAIR8=%d EARLY=%d issuer=%d: first mismatch at event %zu\n",
+                   n, Width, Pair, Early, issuer, i);
       assert(actual.events == expected.events);
     }
     total += actual.events.size();
@@ -213,6 +238,14 @@ size_t checkModes() {
 }  // namespace
 
 int main() {
-  const size_t events = checkModes<0>() + checkModes<1>() + checkModes<2>();
-  std::printf("24 Hopper16 three-issuer cases, %zu exact producer events\n", events);
+  size_t events = checkModes<0>() + checkModes<1>() + checkModes<2>();
+  int cases = 24;
+#if LF_BILINEAR_QK_D16
+  events += check<0, 0, true, 16>(1025, false);
+  events += check<1, 0, false, 16>(1400, false);
+  events += check<2, 0, true, 16>(2065, false);
+  cases += 3;
+#endif
+  std::printf("%d Hopper16 three-issuer cases (LF_BILINEAR_QK_D16=%d), %zu exact producer events\n",
+              cases, LF_BILINEAR_QK_D16, events);
 }
