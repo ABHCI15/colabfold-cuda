@@ -39,6 +39,15 @@
 #if LF_UP_NV4_ST2_SM12 != 0 && LF_UP_NV4_ST2_SM12 != 1
 #error "LF_UP_NV4_ST2_SM12 must be 0 or 1"
 #endif
+#ifndef LF_DN_NV4_16W_SM12
+#define LF_DN_NV4_16W_SM12 0         // 1: 2x4 ST=2 nopad uint4-RMW (16 w/SM, 0-BYTE) for nvfp4WideDownResK
+#endif
+#if LF_DN_NV4_16W_SM12 != 0 && LF_DN_NV4_16W_SM12 != 1
+#error "LF_DN_NV4_16W_SM12 must be 0 or 1"
+#endif
+#if LF_DN_NV4_16W_SM12 == 1 && (!LF_MXFP8_WIDE_SM12 || !LF_MX8_UP_NV4_DN_SM12)
+#warning "LF_DN_NV4_16W_SM12=1 has no effect unless LF_MXFP8_WIDE_SM12!=0 and LF_MX8_UP_NV4_DN_SM12=1"
+#endif
 #ifndef LF_MXFP8_WIDE_BM96_SM12
 #define LF_MXFP8_WIDE_BM96_SM12 1    // 1: 0-ULP 1-CTA/SM BM=96 NW=12 standalone 1P for C in {256, 320} on sm_120 (>= 4 waves)
 #endif
