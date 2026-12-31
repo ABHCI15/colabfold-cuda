@@ -106,6 +106,12 @@ def closing(t, i, open_c='{', close_c='}'):
                     depth = depth if first is None else first
             i = j
             continue
+        if depth == 0 and open_c == '{' and t[i] == '(':     # the head again, in another branch: a default's {} is no body
+            e = closing(t, i, '(', ')')
+            if e < 0:
+                return -1
+            i = e + 1
+            continue
         if t[i] == open_c:
             depth += 1
         elif t[i] == close_c:

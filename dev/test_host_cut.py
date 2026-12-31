@@ -188,6 +188,13 @@ class CutTests(unittest.TestCase):
         self.assertIn('int x = b;', out)
         self.assertNotIn('call(1)', out)
 
+    def test_head_in_both_branches_with_brace_default(self):
+        src = ('#if FLAG\ninline void foo(int a, const F& f = {}, int b = 0) {\n#else\n'
+               'inline void foo(int a, const F& f = {}) {\n#endif\n  call(a);\n}\ninline void after() { other(); }\n')
+        out = self.cut(src)
+        self.assertTrue(out.startswith(src[:src.index('inline void after')]))      # left whole, both heads
+        self.assertNotIn('other()', out)
+
 
 if __name__ == '__main__':
     unittest.main()
