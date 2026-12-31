@@ -827,9 +827,35 @@ __global__ void gatedAddAdaLnK(float* act, const float* y, const float* gate, in
 // coordinates - so they are made for all the schedule's levels in one batch before sampling (precomputeNow), the same products
 // in the same precision, and a step's kernels read their slice at these element offsets, which the step's pre-copy writes
 // ([0]: into gNorm - scale / shift; [1]: into gRaw - gates). Zero unless that path runs. AF3_PRE_G=0: the per-step GEMMs.
-// Keep every kernel that reads or writes these offsets in the driver (LF_OWN_DIFF). Each
-// separately compiled CUDA unit has its own copy. The sampler updates the driver's copy.
+// Keep every kernel that reads or writes these offsets in one owner TU (LF_OWN_DIFF, kshard7_tu.cu). Each
+// separately compiled CUDA unit has its own copy. The driver updates that unit's copy via lfDtOffSetAsync().
+#if LF_OWN_DIFF
 __device__ __align__(16) unsigned long long LF_DT_OFF[2];
+#if defined(LF_DIFF_OWNER)
+void lfDtOffSetAsync(unsigned long long o0, unsigned long long o1, cudaStream_t stream) {
+  const unsigned long long o[2] = {o0, o1};
+  CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, stream));
+}
+const unsigned long long* lfDtOffSymbolAddr() {
+  void* p = nullptr;
+  CK(cudaGetSymbolAddress(&p, LF_DT_OFF));
+  return static_cast<const unsigned long long*>(p);
+}
+#else
+inline void lfDtOffSetAsync(unsigned long long o0, unsigned long long o1, cudaStream_t stream) {
+  const unsigned long long o[2] = {o0, o1};
+  CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, stream));
+}
+inline const unsigned long long* lfDtOffSymbolAddr() {
+  void* p = nullptr;
+  CK(cudaGetSymbolAddress(&p, LF_DT_OFF));
+  return static_cast<const unsigned long long*>(p);
+}
+#endif
+#else
+void lfDtOffSetAsync(unsigned long long o0, unsigned long long o1, cudaStream_t stream);
+const unsigned long long* lfDtOffSymbolAddr();
+#endif
 __device__ __forceinline__ uint32_t adaPk16(float a, float b) { const __half2 h = __floats2half2_rn(a * (1.f / 64.f), b * (1.f / 64.f)); return *reinterpret_cast<const uint32_t*>(&h); }   // (adaln_f16_90.cuh's residual)
 struct DtLastRes { const half* y; const half* g; int ld; int period; bool pending; const __nv_bfloat16* actBf; unsigned* f16Ovf; };   // (f16Ovf set: actBf holds f16 / 64, adaln_f16_90.cuh)
 inline LF_TLS DtLastRes DT_LAST_RES{};
@@ -853,8 +879,7 @@ inline bool dtAct16On() {
   return bf16Kernels() && lfmath::allowApprox();
 }
 inline void dtCondOffZero() {
-  static const unsigned long long z[2] = {0, 0};
-  CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, z, sizeof z, 0, cudaMemcpyHostToDevice, STREAM));
+  lfDtOffSetAsync(0ull, 0ull, STREAM);
 }
 #ifndef LF_RF3_DIFF_TOK
 #define LF_RF3_DIFF_TOK 1
@@ -10813,8 +10838,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
         reinterpret_cast<float4*>(dnSnProj), reinterpret_cast<const float4*>(f.preSnProj + s * nSnProj), nP4,
         f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull);
     } else {
-      { const unsigned long long o[2] = { f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull, f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull };
-        CK(cudaMemcpyToSymbolAsync(LF_DT_OFF, o, sizeof o, 0, cudaMemcpyHostToDevice, STREAM)); }
+      lfDtOffSetAsync(f.preG ? (unsigned long long)gSlot * n * f.preLdn : 0ull,
+                      f.preG ? (unsigned long long)gSlot * n * f.preLdr : 0ull, STREAM);
       if (deviceLevel) {
         if (!noiseParams) setNoise(noiseLevel);
         CK(cudaMemcpyAsync(noiseParams, deviceLevel, 4, cudaMemcpyDeviceToDevice, STREAM));

@@ -1,32 +1,40 @@
-// Separate driver unit for AF3's diffusion and sampler host code plus their owner-0 kernels
-// (including LF_DT_OFF, its writers and every kernel that reads it directly).
-// Also included by kshard1..6_tu.cu (with LF_KSHARD=1..6, LF_DIFF_OWNER=0) so the shards keep
-// reading all headers and instantiating any non-zero-owner diffusion kernels (e.g. LF_OWN(1)).
+// Separate host driver unit for AF3's diffusion and sampler code (no device kernels here;
+// kshard7_tu.cu owns LF_OWN_DIFF, LF_DT_OFF, its writers, and rigidAlignK).
+// Also included by kshard1..7_tu.cu (kshard1..6 with LF_DIFF_OWNER=0; kshard7 with LF_DIFF_OWNER=1).
+#if !defined(LF_KSHARD) && defined(__CUDA_ARCH__)
+// Empty device pass: every kernel launched here belongs to kshard1..7.
+#else
 #ifndef LF_KSHARD
 #define LF_KSHARD -1
-#define LF_DIFF_OWNER 1
+#define LF_DIFF_OWNER 0
+#define LF_ZERO_PART 6
 #define LF_AF3_MAIN_TU 1
 #define LF_FLASH90_LINKED 1
 #define LF_DIFFUSION_TU 1
+#define LF_DIFF_HOST 1
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
 #endif
 #ifndef LF_DIFF_OWNER
 #define LF_DIFF_OWNER 0
 #endif
+#ifndef LF_DIFF_HOST
+#define LF_DIFF_HOST 0
+#endif
 
-#ifdef LF_DIFFUSION_TU
+#if LF_DIFF_OWNER
 // cpp/af3/src/rigid.cuh guards rigidAlignK with (!defined(LF_KSHARD) || LF_KSHARD == 0);
-// af3.cu no longer includes rigid.cuh, so own rigidAlignK here alongside its sole caller sample().
+// own rigidAlignK alongside the diffusion/sampler kernels in kshard7_tu.cu.
+#pragma push_macro("LF_KSHARD")
 #undef LF_KSHARD
 #include "../../cpp/af3/src/rigid.cuh"
-#define LF_KSHARD -1
+#pragma pop_macro("LF_KSHARD")
 #endif
 
 #include "diffusion.cuh"
 #include "sampler.cuh"
 #include "ofold_driver.h"
 
-#if LF_DIFF_OWNER
+#if LF_DIFF_HOST
 namespace ofo {
 bool guidanceActive() {
 #if (defined(LF_BOLTZ2_FORCE) && LF_BOLTZ2_FORCE) || (defined(LF_PHYS_GUIDE) && LF_PHYS_GUIDE)
@@ -46,7 +54,7 @@ std::vector<float> runSampler(int steps, const std::vector<uint64_t>& seeds, con
 
 namespace diffdrv {
 
-#if LF_DIFF_OWNER
+#if LF_DIFF_HOST
 DiffusionFold* createFold() { return new DiffusionFold(); }
 void destroyFold(DiffusionFold* df) { delete df; }
 
@@ -289,13 +297,8 @@ std::vector<float> runAf3Sampler(int steps, const std::vector<uint64_t>& seeds, 
   }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, opt, &df);
 }
 
-static __global__ void diffDriverTouchK() {}
-void preload() {
-  cudaFuncAttributes a;
-  if (cudaFuncGetAttributes(&a, diffDriverTouchK) != cudaSuccess) (void)cudaGetLastError();
-}
 #else
-// Included by kshard1..6_tu.cu so the shards instantiate any LF_OWN(1..5) diffusion/sampler templates.
+// Included by kshard1..7_tu.cu so full-way shard compiles instantiate any diffusion/sampler templates.
 [[maybe_unused]] static void lfDiffShardInst(DiffusionFold& df, const float* p, int n, DiffLow16 low16,
                                              const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                              const DiffusionOptions& opt) {
@@ -305,7 +308,19 @@ void preload() {
     return (const float*)denoiseStep(df, noisy, tHat, dLevel);
   }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, opt, &df);
   (void)foldTransformerCondHalf();
+#if LF_DIFFGLU80_SLAB_SM80
+  diffglu80::prepareModel();
+#endif
+}
+#endif
+
+#if LF_DIFF_OWNER
+static __global__ void diffDriverTouchK() {}
+void preload() {
+  cudaFuncAttributes a;
+  if (cudaFuncGetAttributes(&a, diffDriverTouchK) != cudaSuccess) (void)cudaGetLastError();
 }
 #endif
 
 }  // namespace diffdrv
+#endif  // !(!defined(LF_KSHARD) && defined(__CUDA_ARCH__))

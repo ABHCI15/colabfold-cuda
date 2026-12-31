@@ -93,7 +93,7 @@ inline void lfShardLoadAll() {
 #endif
   lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>();
 }
-#if LF_KSHARD > 0
+#if LF_KSHARD > 0 && !(defined(LF_DIFF_OWNER) && LF_DIFF_OWNER)
 static __global__ void kshardTouchK() {}
 template <> void lfShardLoad<LF_KSHARD>() {
   cudaFuncAttributes a;

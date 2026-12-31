@@ -1025,9 +1025,7 @@ inline bool tc5Ready() {
   if (capturingNow()) return false;
   state = -1;
   if (!tc5diff16::configure()) return false;
-  void* p = nullptr;
-  CK(cudaGetSymbolAddress(&p, LF_DT_OFF));
-  tc5Offsets = static_cast<const unsigned long long*>(p);
+  tc5Offsets = lfDtOffSymbolAddr();
   (void)tc5a::encoder();
   state = 1;
   return true;

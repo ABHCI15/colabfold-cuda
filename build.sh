@@ -909,8 +909,7 @@ for port in "${ports[@]}"; do
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
-          diffusion_driver_tu.cu) unit_mib=3328 ;;
-          trunk_driver_tu.cu) unit_mib=2048 ;;
+          diffusion_driver_tu.cu|trunk_driver_tu.cu) unit_mib=2048 ;;
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
