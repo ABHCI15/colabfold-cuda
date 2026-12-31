@@ -1042,7 +1042,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   // arena bytes as shared + per a sample, and the transformer's saves a sample on top where kept; what replaying the
   // transformer costs a sample and what a chunk costs besides its samples, in ms (< 0: not measured yet); the events
   // that time them
-  struct { size_t atoms = 0; double shared = 0, per = 0, keptPer = 0, replayMs = -1, chunkMs = -1; std::vector<cudaEvent_t> ev; } sbSeen;
+  struct { size_t atoms = 0; double shared = 0, per = 0, keptPer = 0, replayMs = -1, chunkMs = -1; int widestOk = 0; std::vector<cudaEvent_t> ev; } sbSeen;
   // the trunk's like it: the pairformer's last `keep` blocks keep their saves from the forward for the backward instead
   // of recomputing them, as many as the step's peak left unused - grown only while the diffusion's chunk plan is its
   // widest (every sample at once, its saves kept), so the trunk takes only memory nothing else would use. perNN: a
@@ -2168,8 +2168,15 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       const size_t perK = (size_t)((sbSeen.per + sbSeen.keptPer) * sc);
       const int nK = sbSeen.keptPer > 0 && free >= perK ? fitIn(free, perK, nSamples) : 0;
       if (diffSaves == 0) keepDiff = keepWins(nSamples, nK, nN);
-      nextS = even(nSamples, keepDiff && nK ? nK : nN);
-      planned = true;
+      // the fit is good inside the widths it was measured over and not outside them: at 512 tokens on an RTX 4090 it
+      // was fitted over 4..10 samples, applied at 48, and under-predicted the step's bytes by more than a fifth (the
+      // arena by 22%, the stream pool by 14%), so the chunk died mapping memory the plan said was there. A width that
+      // has never run is a guess: take at most twice the widest that has, and where that binds, measure it and plan
+      // again from it rather than keep a width nothing has tested.
+      const int sbFit = keepDiff && nK ? nK : nN;
+      const int sbCap = sbSeen.widestOk > 0 ? 2 * sbSeen.widestOk : sbFit;
+      nextS = even(nSamples, std::min(sbFit, sbCap));
+      planned = sbFit <= sbCap;   // (capped: the chunk below plans again from what this width actually cost)
     }
     // (RF3's start for the noise, atomworks' featurize_unresolved_residues.py: an unresolved atom of a polymer token
     // placed on its token's representative atom - its centre atom (CA, C1') where that is unresolved too; then every
@@ -2281,6 +2288,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         if (keepDiff) sbSeen.keptPer = (double)dn.run.keptBytes / S;
       }
       if (autoSB) {
+        sbSeen.widestOk = std::max(sbSeen.widestOk, S);   // it ran: the planner may now reach twice this width
         const size_t perSample = (g::ARENA.high - used0 + pooled + S - 1) / S;
         const size_t perNo = keepDiff ? (perSample > dn.run.keptBytes / S ? perSample - dn.run.keptBytes / S : 1) : perSample;
         const int rest = nSamples - s0 - S;
@@ -2291,7 +2299,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
             const int nN = fitIn(rm, perNo, rest);         // where a sample with them does not fit)
             if (rm < perSample || !keepWins(rest, nK, nN)) { keepDiff = false; nK = nN; }
           }
-          nextS = even(rest, nK);
+          nextS = even(rest, std::min(nK, 2 * sbSeen.widestOk));   // (the same bound: one measured width at a time)
         }
       }
       if (s0 == 0) memPhase("diffusion chunk");   // (after the measurements above: it resets the arena's high-water mark)
