@@ -56,6 +56,7 @@
 #define LF_FL_SP_128TILE_JSTRIDE 4
 #endif
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -180,15 +181,17 @@ inline constexpr int sp128JStride()   {
 //   buf[5] = rows
 // Payload (buf + 16): uint64_t mask[2] per (rg4, h, qt), stride MAX_TILES * 2 = 256 u64 per (rg4, h).
 LF_SP128_HD constexpr size_t spBufBytes(int maxRows, int heads) {
-  const int rg4 = (maxRows > 0) ? ((maxRows + 3) / 4) : 0;
+  if (heads <= 0) return 0u;
+  const size_t rg4 = (maxRows > 0) ? (((size_t)maxRows - 1u) / 4u + 1u) : 0u;
   return (size_t)HEADER_U32 * sizeof(uint32_t) +
-         (size_t)rg4 * (size_t)heads * (size_t)MAX_TILES * 2u * sizeof(uint64_t);
+         rg4 * (size_t)heads * (size_t)MAX_TILES * 2u * sizeof(uint64_t);
 }
 LF_SP128_HD constexpr size_t spBuf128Bytes(int maxRows, int heads) {
   return spBufBytes(maxRows, heads);
 }
 
 LF_SP128_HD constexpr size_t scratchAllocBytes(int n, int maxH) {
+  if (n <= 0 || maxH <= 0) return 0u;
   const size_t scores = (size_t)maxH * (size_t)MAX_TILES * (size_t)MAX_TILES;
   const size_t badWords = ((size_t)maxH + 3u) & ~size_t(3);
   return scores * 2u * sizeof(float) + badWords * sizeof(uint32_t) + spBufBytes(n, maxH);
@@ -199,15 +202,17 @@ LF_SP128_HD constexpr size_t mask128Index(int g, int h, int qt, int heads) {
 }
 
 LF_SP128_HD constexpr bool isEligible128N(int n) {
+  if (n < MIN_N || n > MAX_N) return false;
   const int tiles = (n + 63) / 64;
-  return n >= MIN_N && n <= MAX_N && tiles >= MIN_TILES && tiles <= MAX_TILES;
+  return tiles >= MIN_TILES && tiles <= MAX_TILES;
 }
 
 LF_SP128_HD constexpr bool sp128ShapeOk(int n, int rows, int chunkRow0, int heads, int dHead) {
   return dHead == D_HEAD &&
          isEligible128N(n) &&
          heads >= MIN_H && heads <= MAX_H &&
-         rows >= 1 && chunkRow0 >= 0 && (chunkRow0 & 3) == 0 && chunkRow0 + rows <= n;
+         rows >= 1 && chunkRow0 >= 0 && (chunkRow0 & 3) == 0 &&
+         chunkRow0 <= n && rows <= n - chunkRow0;
 }
 
 // Keep 4-row selector groups aligned across chunk boundaries without ever raising the caller's
@@ -308,11 +313,12 @@ LF_SP128_HD Mask128 readConsumerMask(
     int qt0, int qt1, int nq, int row0, int h, bool isPair) {
   const uint64_t fLo = fullMaskLo(tiles);
   const uint64_t fHi = fullMaskHi(tiles);
-  if (!buf || tiles < MIN_TILES || tiles > MAX_TILES || heads < MIN_H || heads > MAX_H ||
+  if (!buf || n < MIN_N || n > MAX_N || rows <= 0 || rows > n || nq <= 0 ||
+      tiles < MIN_TILES || tiles > MAX_TILES || heads < MIN_H || heads > MAX_H ||
       (unsigned)row0 >= (unsigned)rows || (unsigned)h >= (unsigned)heads ||
       (unsigned)qt0 >= (unsigned)tiles ||
       buf[0] != TAG || buf[2] != (uint32_t)tiles || buf[3] != (uint32_t)heads ||
-      (buf[4] & 3u) != 0u ||
+      (buf[4] & 3u) != 0u || (uint64_t)buf[4] + (uint64_t)rows > (uint64_t)n ||
       (buf[5] == 0u ? (rows != n) : (buf[5] != (uint32_t)rows))) {
     return Mask128{fLo, fHi};
   }
@@ -587,8 +593,13 @@ struct Roi128Estimate {
 // latency / VRAM / cost-ROI model for pairformer TriAttn (row+col across 48 blocks).
 inline Roi128Estimate estimate128TileModel(int n, int heads, int chunkRows, double keepRatio,
                                            int nBlocks = 48, int nPasses = 10, double triShareOfFold = 0.62) {
-  const int tiles = (n + 63) / 64;
-  const int chunks = (n + chunkRows - 1) / chunkRows;
+  if (n <= 0 || heads <= 0 || chunkRows <= 0 || nBlocks <= 0 || nPasses <= 0 ||
+      !std::isfinite(keepRatio) || keepRatio <= 0.0 || keepRatio > 1.0 ||
+      !std::isfinite(triShareOfFold) || triShareOfFold <= 0.0 || triShareOfFold > 1.0) {
+    return Roi128Estimate{};
+  }
+  const int64_t tiles = ((int64_t)n + 63) / 64;
+  const int64_t chunks = ((int64_t)n + (int64_t)chunkRows - 1) / (int64_t)chunkRows;
   const double flopsPerPass = 2.0 * (double)nBlocks * 2.0 * (double)n * (double)n * (double)n * (double)heads * 32.0;
   const double effTflops = 650.0e12;
   const double densePassMs = (flopsPerPass / effTflops) * 1e3;
