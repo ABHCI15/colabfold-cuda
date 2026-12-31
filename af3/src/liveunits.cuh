@@ -22,6 +22,7 @@
 #include "kshard.h"
 #include "bilinear_qk32.h"
 #include "liveplanes.cuh"
+#include "../../ef2/src/live256_gran.h"
 #ifndef LF_LIVE_UNITS
 #define LF_LIVE_UNITS 1
 #endif
@@ -156,7 +157,9 @@ inline void compactTransitions(int seg, bool f32) {
     if (!live) CK(cudaMemsetAsync(W2, 0, (size_t)l.I * l.C * 4, STREAM));
     int K = std::max(GRAN, (live + GRAN - 1) / GRAN * GRAN);
     // (Hopper's one-kernel transition at 256 channels is built for 1,024 and 512 units, and 1,024 there beats two passes at 640 or more)
+#if !LF_LIVE_UNITS_256_GRAN
     if (l.C == 256 && hopperKernels()) K = K <= 512 ? std::min(512, l.I) : l.I;
+#endif
     if (K >= l.I) continue;
     order.resize(K); std::sort(order.begin(), order.end());
     keeps.push_back(std::move(order));
