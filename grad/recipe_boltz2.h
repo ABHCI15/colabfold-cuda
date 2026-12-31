@@ -15,6 +15,8 @@
 // weight decay by Boltz-2's names. The crop is Boltz-2's (boltz2crop.h, BoltzCropper: no chain crop, a neighbourhood of
 // 0-40, at most --crop tokens - 384, its max_tokens - and --crop-atoms atoms, 3,456); the data mix is not ported.
 #pragma once
+#include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include "cli.h"
@@ -187,6 +189,20 @@ struct Boltz2Recipe {
   void msaStep(Example& e, std::mt19937_64& gen) const {
     if (e.P < 0 || e.n < 0 || e.profW < 0)
       throw std::invalid_argument("Boltz2Recipe::msaStep: negative Example dimension");
+    const size_t srcP = (size_t)e.P, srcN = (size_t)e.n, srcW = (size_t)e.profW;
+    if (srcP > e.msaPaired.size())
+      throw std::invalid_argument("Boltz2Recipe::msaStep: msaPaired shorter than e.P");
+    if (srcN > 0) {
+      if ((srcP > 0 && srcP > std::numeric_limits<size_t>::max() / srcN) ||
+          (srcW > 0 && srcN > std::numeric_limits<size_t>::max() / srcW))
+        throw std::invalid_argument("Boltz2Recipe::msaStep: dimension overflow");
+      const size_t srcCells = srcP * srcN;
+      if (e.msaCode.size() < srcCells || e.msaDel.size() < srcCells || e.msaMask.size() < srcCells ||
+          (!e.msaPairedCell.empty() && e.msaPairedCell.size() < srcCells))
+        throw std::invalid_argument("Boltz2Recipe::msaStep: MSA matrix buffer shorter than P*n");
+      if (e.delMean.size() < srcN || e.profile.size() < srcN * srcW)
+        throw std::invalid_argument("Boltz2Recipe::msaStep: delMean/profile buffer shorter than n or n*profW");
+    }
     std::uniform_real_distribution<double> U(0, 1);
     const int depth = U(gen) > 0.05 ? std::uniform_int_distribution<int>(1, 8193)(gen) : 1;
     std::vector<int> rows;
@@ -209,13 +225,6 @@ struct Boltz2Recipe {
     std::fill(e.profile.begin(), e.profile.end(), 0.f);
     std::fill(e.delMean.begin(), e.delMean.end(), 0.f);
     if (P <= 0 || n <= 0) return;
-    if ((size_t)P > std::numeric_limits<size_t>::max() / (size_t)n ||
-        (W > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)W))
-      throw std::invalid_argument("Boltz2Recipe::msaStep: dimension overflow");
-    const size_t cells = (size_t)P * (size_t)n;
-    if (e.msaCode.size() < cells || e.msaDel.size() < cells ||
-        e.delMean.size() < (size_t)n || e.profile.size() < (size_t)n * (size_t)W)
-      throw std::invalid_argument("Boltz2Recipe::msaStep: Example MSA/profile buffers shorter than P*n or n*profW");
     const float fP = (float)P;
     const double invP = 1.0 / (double)P;
     const int* codeData = e.msaCode.data();

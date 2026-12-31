@@ -57,12 +57,35 @@ struct Example {
   std::string set = "pdb", method = "other", input = "test";
   std::vector<int> asym, ri, aatype, isDna, isRna, isLigand, isMod, preferred, msaCode;
   std::vector<int> names;
-  std::vector<float> msaDel, profile, delMean;
+  std::vector<float> msaDel, msaMask, profile, delMean;
+  std::vector<char> msaPaired;
+  std::vector<unsigned char> msaPairedCell;
   std::vector<double> xt, gm, bf;
   std::vector<int> bfMask;
   size_t atoms() const { return (size_t)n * (size_t)dense; }
 };
-inline void keepMsaRows(Example& e, const std::vector<int>& rows) { e.P = (int)rows.size(); }
+static bool gKeepMsaRowsEntered = false;
+// Mirrors grad/train_core.cuh:995-1007 (reads source vectors before swapping outputs).
+inline void keepMsaRows(Example& e, const std::vector<int>& rows) {
+  gKeepMsaRowsEntered = true;
+  const int n = e.n;
+  std::vector<int> code(rows.size() * (size_t)n);
+  std::vector<float> del(rows.size() * (size_t)n), mask(rows.size() * (size_t)n);
+  std::vector<char> pr(rows.size());
+  std::vector<unsigned char> cell(e.msaPairedCell.empty() ? 0 : rows.size() * (size_t)n);
+  for (size_t k = 0; k < rows.size(); ++k) {
+    pr[k] = e.msaPaired[(size_t)rows[k]];
+    if (n > 0) {
+      std::copy_n(&e.msaCode[(size_t)rows[k] * (size_t)n], n, &code[k * (size_t)n]);
+      std::copy_n(&e.msaDel[(size_t)rows[k] * (size_t)n], n, &del[k * (size_t)n]);
+      std::copy_n(&e.msaMask[(size_t)rows[k] * (size_t)n], n, &mask[k * (size_t)n]);
+      if (!cell.empty()) std::copy_n(&e.msaPairedCell[(size_t)rows[k] * (size_t)n], n, &cell[k * (size_t)n]);
+    }
+  }
+  e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask);
+  e.msaPaired.swap(pr); e.msaPairedCell.swap(cell);
+  e.P = (int)rows.size();
+}
 
 namespace g {
 using real = float;
@@ -197,30 +220,52 @@ int main() {
     expectInvalidArg([&] { R.diffusionLoss(ex, e, lay, xp, 1.0, dx, -2, {}, L); }, "diffusionLoss nSamples=-2");
   }
 
-  // 4. msaStep negative dimensions and short buffers must throw std::invalid_argument.
+  // 4. msaStep negative dimensions and short source buffers must throw BEFORE keepMsaRows is entered.
   {
-    Example negP; negP.P = -1; negP.n = 2; negP.profW = 4;
-    expectInvalidArg([&] { R.msaStep(negP, gen); }, "msaStep negative P");
+    auto makeValid = [](int P, int n, int W, bool withCell = false) {
+      Example e;
+      e.P = P; e.n = n; e.profW = W;
+      e.msaPaired.assign((size_t)P, 0);
+      e.msaCode.assign((size_t)P * (size_t)n, 0);
+      e.msaDel.assign((size_t)P * (size_t)n, 1.f);
+      e.msaMask.assign((size_t)P * (size_t)n, 1.f);
+      if (withCell) e.msaPairedCell.assign((size_t)P * (size_t)n, 1);
+      e.profile.assign((size_t)n * (size_t)W, 0.f);
+      e.delMean.assign((size_t)n, 0.f);
+      return e;
+    };
+    auto expectBeforeGather = [&](Example e, const char* label) {
+      gKeepMsaRowsEntered = false;
+      expectInvalidArg([&] { R.msaStep(e, gen); }, label);
+      require(!gKeepMsaRowsEntered, label);
+    };
 
-    Example negN; negN.P = 1; negN.n = -2; negN.profW = 4;
-    expectInvalidArg([&] { R.msaStep(negN, gen); }, "msaStep negative n");
-
-    Example shortBuf;
-    shortBuf.P = 2; shortBuf.n = 3; shortBuf.profW = 4;
-    shortBuf.msaCode.assign(6, 0);
-    shortBuf.msaDel.assign(2, 0.f);
-    shortBuf.profile.assign(12, 0.f);
-    shortBuf.delMean.assign(3, 0.f);
-    expectInvalidArg([&] { R.msaStep(shortBuf, gen); }, "msaStep short msaDel");
-
-    Example valid;
-    valid.P = 2; valid.n = 2; valid.profW = 4;
-    valid.msaCode = {0, 1, 0, 2};
-    valid.msaDel = {0.f, 2.f, 2.f, 0.f};
-    valid.profile.assign(8, 0.f);
-    valid.delMean.assign(2, 0.f);
-    R.msaStep(valid, gen);
-    require(valid.P >= 1 && std::isfinite(valid.delMean[0]), "msaStep baseline");
+    { Example e = makeValid(2, 3, 4); e.P = -1; expectBeforeGather(e, "msaStep negative P"); }
+    { Example e = makeValid(2, 3, 4); e.n = -2; expectBeforeGather(e, "msaStep negative n"); }
+    { Example e = makeValid(2, 3, 4); e.profW = -1; expectBeforeGather(e, "msaStep negative profW"); }
+    { Example e = makeValid(4, 3, 4); e.msaPaired.resize(2); expectBeforeGather(e, "msaStep short msaPaired"); }
+    { Example e = makeValid(4, 3, 4); e.msaCode.resize(5); expectBeforeGather(e, "msaStep short msaCode"); }
+    { Example e = makeValid(4, 3, 4); e.msaDel.resize(5); expectBeforeGather(e, "msaStep short msaDel"); }
+    { Example e = makeValid(4, 3, 4); e.msaMask.resize(5); expectBeforeGather(e, "msaStep short msaMask"); }
+    { Example e = makeValid(4, 3, 4, true); e.msaPairedCell.resize(5); expectBeforeGather(e, "msaStep short msaPairedCell"); }
+    { Example e = makeValid(4, 3, 4); e.delMean.resize(2); expectBeforeGather(e, "msaStep short delMean"); }
+    { Example e = makeValid(4, 3, 4); e.profile.resize(10); expectBeforeGather(e, "msaStep short profile"); }
+    // n == 0: short msaPaired still rejected before keepMsaRows; valid msaPaired succeeds cleanly.
+    { Example e; e.P = 3; e.n = 0; e.profW = 4; e.msaPaired.resize(1); expectBeforeGather(e, "msaStep n=0 short msaPaired"); }
+    {
+      Example e; e.P = 3; e.n = 0; e.profW = 4; e.msaPaired.assign(3, 1);
+      gKeepMsaRowsEntered = false;
+      R.msaStep(e, gen);
+      require(gKeepMsaRowsEntered && e.P >= 1 && e.P <= 3, "msaStep n=0 baseline");
+    }
+    {
+      Example valid = makeValid(2, 2, 4, true);
+      valid.msaCode = {0, 1, 0, 2};
+      valid.msaDel = {0.f, 2.f, 2.f, 0.f};
+      gKeepMsaRowsEntered = false;
+      R.msaStep(valid, gen);
+      require(gKeepMsaRowsEntered && valid.P >= 1 && std::isfinite(valid.delMean[0]), "msaStep baseline");
+    }
   }
 
   // 5. optimizer confidence stage with short confSource/frozen must throw std::invalid_argument.
