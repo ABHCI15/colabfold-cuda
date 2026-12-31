@@ -4985,7 +4985,7 @@ inline int gridBiasStride(int n) {
 #if LF_GRID_QG_PACK
 inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
 #endif
-inline bool gridChainF8(int n) {
+inline bool gridChainF8(int n, bool allowGb10Gout = false) {
   if (!LF_GRID_CHAIN_F8 || !fp8Tensor()) return false;
   static LF_TLS int devCached = -1, from = INT_MAX, hiSm12Lines = 0;
   int dev = 0;
@@ -5002,6 +5002,13 @@ inline bool gridChainF8(int n) {
 #endif
     devCached = dev;
   }
+#if LF_GOUT_GIN8H_SM121 && LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+  // GB10 normally starts whole-grid requests at 900. Only an armed GOUT
+  // needs the earlier request, when the default row budget splits at 725.
+  if (allowGb10Gout && ccOf() == 121 && n >= 725) return true;
+#else
+  (void)allowGb10Gout;
+#endif
   const int thr = (hiSm12Lines && !gridFp8Approx(128, n)) ? 725 : from;
   return n >= thr;
 }
@@ -5656,11 +5663,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       // With FP8 grid attention (f8), keep a single chunk of n rows when memory allows, avoiding the 724->725
       // launch split and redundant pair reads/LN across extra chunks (bit-identical on bf16 pair; --define=LF_GRID_CHAIN_F8=0 disables).
+#if LF_GOUT_GIN8H_SM121 && LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      const bool wantGb10Gout = !tr && !fusedGin && goutgin8h12::FUSE.want && goutgin8h12::FUSE.n == n;
+#else
+      constexpr bool wantGb10Gout = false;
+#endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
-      if (gridChainF8(n) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantGb10Gout) && chain && !lean && !fusedRowGinG8 && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #else
-      if (gridChainF8(n) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
+      if (gridChainF8(n, wantGb10Gout) && chain && !lean && f8 && n <= chainMax && maxR < (size_t)n &&
           C == 128 && Wd == 128 && !mg::splitting(pair) && strcmp(MEM_PHASE, "diffusion") != 0) {
 #endif
         const size_t nk = ((size_t)n + 63) / 64 * 64;
