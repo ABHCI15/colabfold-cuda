@@ -309,9 +309,11 @@ inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::v
   if (dense < 0) throw std::invalid_argument("pxcrop::tokens: negative dense slot count");
   if (!asym || !uid) throw std::invalid_argument("pxcrop::tokens: null asym or uid pointer");
   if (centre.size() < (size_t)n) throw std::invalid_argument("pxcrop::tokens: centre shorter than n");
+  size_t totalSlots = 0;
   if (dense > 0) {
     if ((size_t)n > SIZE_MAX / (size_t)dense) throw std::invalid_argument("pxcrop::tokens: n * dense overflows size_t");
-    if (exists.size() < (size_t)n * (size_t)dense) throw std::invalid_argument("pxcrop::tokens: exists shorter than n * dense");
+    totalSlots = (size_t)n * (size_t)dense;
+    if (exists.size() < totalSlots) throw std::invalid_argument("pxcrop::tokens: exists shorter than n * dense");
   }
   std::vector<Token> out((size_t)n);
   detail::FlatIntMap chainOf;
@@ -346,7 +348,7 @@ inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::v
     Token k{ch, {0.f, 0.f, 0.f}, false, -1, 0};
     const int c = centre[(size_t)t];
     if (c >= 0) {
-      if ((size_t)c >= gm.size() || (size_t)c >= xt.size() / 3) {
+      if ((size_t)c >= totalSlots || (size_t)c >= gm.size() || (size_t)c >= xt.size() / 3) {
         throw std::out_of_range("pxcrop::tokens: centre atom index out of range");
       }
       const size_t c3 = (size_t)c * 3;
@@ -379,6 +381,7 @@ inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::v
 
 inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<int>& refChains, Draws& D,
                  const std::vector<double>& weights = {0.2, 0.4, 0.4}) {
+  if (cropSize < 0) throw std::invalid_argument("pxcrop::crop: negative cropSize");
   const int n = (int)tok.size();
   static const char* names[3] = {"ContiguousCropping", "SpatialCropping", "SpatialInterfaceCropping"};
   Crop out;
@@ -594,7 +597,9 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
       return r;
     };
 
-    auto qualify = [&](int size, int minSize, int added) { return size >= minSize && size + added <= cropSize; };
+    auto qualify = [&](int size, int minSize, int added) {
+      return size >= minSize && (int64_t)size + (int64_t)added <= (int64_t)cropSize;
+    };
     // _determine_start_end_point: a run's ends off the middle of a reference space (drop_last on)
     auto ends = [&](int s, int e, int minSize, int added) -> std::pair<int, int> {
       if (s == e) return {s, e};
@@ -614,7 +619,7 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
         if (lok) return {s, le};
         if (rok) return {s, re};
         int ep = le;
-        while (ep - s + added > cropSize) { if (ep > s) ep = getFirst(ep - 1); else break; }
+        while ((int64_t)(ep - s) + (int64_t)added > (int64_t)cropSize) { if (ep > s) ep = getFirst(ep - 1); else break; }
         return {s, ep};
       }
       const bool lok = qualify(e - ls, minSize, added), rok = qualify(e - rs, minSize, added);
@@ -625,6 +630,9 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     };
 
     const std::vector<int> order = D.randperm(nChains);
+    for (int i : order) {
+      if (i < 0 || i >= nChains) throw std::out_of_range("pxcrop::crop: randperm chain index out of range");
+    }
     int added = 0, remaining = n - metalCount;
     S.segs.clear();
     for (int i : order) {
@@ -632,9 +640,13 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
       if (S.chainMetal[(size_t)i]) continue;
       const int L = chainLenP[i];
       remaining -= L;
-      const int lo = std::min(L, std::max(0, cropSize - (added + remaining))), hi = std::min(cropSize - added, L);
+      const int64_t lo64 = std::min<int64_t>((int64_t)L, std::max<int64_t>(0, (int64_t)cropSize - ((int64_t)added + (int64_t)remaining)));
+      const int64_t hi64 = std::min<int64_t>((int64_t)cropSize - (int64_t)added, (int64_t)L);
+      const int lo = (int)lo64, hi = (int)hi64;
       const int size0 = D.randint(lo, hi + 1);
+      if (size0 < lo || size0 > hi) throw std::out_of_range("pxcrop::crop: contiguous size draw out of range");
       const int start0 = D.randint(0, L - size0 + 1);
+      if (start0 < 0 || start0 > L - size0) throw std::out_of_range("pxcrop::crop: contiguous start draw out of range");
       auto [s, e] = ends(offsetP[i] + start0, offsetP[i] + start0 + size0, lo, added);
       if (e < s) throw std::runtime_error("invalid crop indices");
       if (e > s) S.segs.push_back({s, e});
@@ -770,10 +782,16 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     return (float)std::sqrt(distanceSq(a, b));
   };
 
+  auto drawIndex = [&](int sz, const char* what) -> int {
+    if (sz <= 0) throw std::out_of_range(what);
+    const int idx = D.randint(0, sz);
+    if (idx < 0 || idx >= sz) throw std::out_of_range(what);
+    return idx;
+  };
   int a = -1;
   if (method == 1) {
     if (S.refRes.empty()) throw std::runtime_error("No resolved atoms in reference tokens!");
-    a = S.refRes[(size_t)D.randint(0, (int)S.refRes.size())];
+    a = S.refRes[(size_t)drawIndex((int)S.refRes.size(), "pxcrop::crop: spatial reference draw out of range")];
   } else {
     S.ifaceToks.clear();
     const int nRef = (int)S.refRes.size();
@@ -1078,10 +1096,10 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     }
     if (S.ifaceToks.empty() && refChains.size() == 1) {
       if (S.refRes.empty()) throw std::runtime_error("No resolved atoms in reference tokens!");
-      a = S.refRes[(size_t)D.randint(0, (int)S.refRes.size())];
+      a = S.refRes[(size_t)drawIndex((int)S.refRes.size(), "pxcrop::crop: interface fallback reference draw out of range")];
     } else {
       if (S.ifaceToks.empty()) throw std::runtime_error("No resolved atoms in reference tokens!");
-      a = S.ifaceToks[(size_t)D.randint(0, (int)S.ifaceToks.size())];
+      a = S.ifaceToks[(size_t)drawIndex((int)S.ifaceToks.size(), "pxcrop::crop: interface reference draw out of range")];
     }
   }
   out.reference = a;
