@@ -229,12 +229,32 @@ inline void swigluDense(const L& p, const float* x, float* out, size_t rows, int
   }
   fr(g); fr(v);
 }
+#ifndef LF_OFOLD_SWIGLU_L2_PAGE
+#define LF_OFOLD_SWIGLU_L2_PAGE 0
+#endif
+#if LF_OFOLD_SWIGLU_L2_PAGE < 0 || LF_OFOLD_SWIGLU_L2_PAGE > 1
+#error "LF_OFOLD_SWIGLU_L2_PAGE must be 0 or 1"
+#elif LF_OFOLD_SWIGLU_L2_PAGE == 1 && !LF_OFOLD_LIN80
+#warning "LF_OFOLD_SWIGLU_L2_PAGE requires LF_OFOLD_LIN80=1"
+#endif
 #if LF_OFOLD_LIN80
 inline void swigluDenseH(const L& p, const half* xH, float* out, size_t rows, int C, float beta) {
   const int Hd = p.dim("gate_projection/weight", 0);
   const Wp wG = p("gate_projection/weight"), wV = p("value_projection/weight"), wO = p("output_projection/weight");
   const half* wGV = lin80::getConcat2Half(wG.h, Hd, wV.h, Hd, C);
+#if LF_OFOLD_SWIGLU_L2_PAGE
+  // Hd=2048 gives 8192 rows, or 64 MiB of gvH and 16 MiB of sQ.
+  // Preserve original page boundaries and the minimum rows/work for MX8.
+  const size_t full = std::max<size_t>(1024, ((size_t)128 << 20) / Hd);
+  const size_t cap = std::max<size_t>(1024, ((size_t)16 << 20) / Hd);
+  const auto largeEnough = [=](size_t n) {
+    return n >= 256 && (double)C * (double)n * (double)Hd >= 1.0e9;
+  };
+  const bool split = wGV && cap < full && !(cap % 256) && !(full % cap) && largeEnough(cap / 2 - 127);
+  const size_t page = split ? cap : full;
+#else
   const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)128 << 20) / Hd));
+#endif
   if (wGV) {
     half* gvH = tmp<half>(std::min(rows, page) * (size_t)(2 * Hd));
 #if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
@@ -242,8 +262,19 @@ inline void swigluDenseH(const L& p, const half* xH, float* out, size_t rows, in
 #else
     half* sH = tmp<half>(std::min(rows, page) * (size_t)Hd);
 #endif
+#if LF_OFOLD_SWIGLU_L2_PAGE
+    for (size_t r0 = 0, n = 0; r0 < rows; r0 += n) {
+      const size_t left = rows - r0;
+      n = std::min(page, left);
+      // Rebalance just the last two pieces of the same original page. A
+      // short tail must not silently change MX8 to FP16 (e.g. 8193 rows).
+      // The first piece is at least as large so a lazy sH stays sufficient.
+      if (split && left > page && left < 2 * page && rows % full > page && !largeEnough(left - page))
+        n = ((left + 255) / 256) * 128;
+#else
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
+#endif
       lin80::gemmHalfOutRaw(xH + r0 * (size_t)C, wGV, gvH, n, C, 2 * Hd);
 #if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
       if (beta == 0.f && !EXACT && (Hd & 31) == 0 && (C & 15) == 0 && n >= 256 && n <= (size_t)INT_MAX &&
