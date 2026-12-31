@@ -3105,8 +3105,8 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
 //   goutgGin90K epilogues.
 // - PTRIM16: guarded t=3 half-up on magnitude (4 kept bf16 fraction bits; keeps nonfinites nonfinite and preserves signed zero)
 //   on bf16 triangle-mult a/b planes at tin90K P16 and toutgTin90K16_3WG (#734b; LN_c absorbs the common gain).
-// - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 400).
-inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 400; return v; }
+// - Both dispatched via template specializations (zero register/codegen overhead when off or below AF3_RND16_MIN, default 193; 400 until C393).
+inline int rnd16Min() { static const int v = getenv("AF3_RND16_MIN") ? atoi(getenv("AF3_RND16_MIN")) : 193; return v; }
 inline bool kvRnd16On(int n) {
   static const bool on = !(getenv("AF3_KVRND16") && !atoi(getenv("AF3_KVRND16")));
   static const bool pvOff = (getenv("AF3_FL_PV_HACC") && !atoi(getenv("AF3_FL_PV_HACC")));
