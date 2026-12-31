@@ -96,9 +96,76 @@ __global__ void maskRowsK(TY* y, const TX* x, const float* valid, size_t rows, i
   if (t >= rows * (size_t)C) return;
   y[t] = stf<TY>(valid[(t / C) % vRows] != 0.f ? ldf(x[t]) : 0.f);
 }
+#ifndef LF_OFOLD_MASK_LN_FUSE
+#define LF_OFOLD_MASK_LN_FUSE 0
+#endif
+#if LF_OFOLD_MASK_LN_FUSE < 0 || LF_OFOLD_MASK_LN_FUSE > 1
+#error "LF_OFOLD_MASK_LN_FUSE must be 0 or 1"
+#endif
+
+#if LF_OFOLD_MASK_LN_FUSE
+// Vectorized float4 maskRows (4x fewer threads, skips % when vRows == rows).
+__global__ void __launch_bounds__(256)
+maskRowsVec4K(float4* y, const float4* x, const float* __restrict__ valid,
+              size_t rows, int C4, size_t vRows) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = rows * (size_t)C4;
+  if (t >= total) return;
+  const size_t r = t / (size_t)C4;
+  const size_t vr = (vRows == rows) ? r : (r % vRows);
+  y[t] = (valid[vr] != 0.f) ? x[t] : make_float4(0.f, 0.f, 0.f, 0.f);
+}
+
+// Fused maskRows<float,float> + lnRegK<float,float,2> for C==64.
+// Uses explicit sequential accumulation (v = 0; v += d0*d0; v += d1*d1;) to match lnRegK FMA order (0-ULP).
+__global__ void __launch_bounds__(256)
+maskLnReg64K(const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ valid,
+             size_t rows, const float* __restrict__ w, const float* __restrict__ b, float eps) {
+  const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = (int)(threadIdx.x & 31);
+  if (r >= rows) return;
+  const bool ok = (valid[r] != 0.f);
+  const float* xr = x + r * 64u;
+  const float xv[2] = {ok ? xr[lane] : 0.f, ok ? xr[lane + 32] : 0.f};
+  float s = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) s += xv[k];
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mu = s / 64.f;
+  float v = 0.f;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const float d = xv[k] - mu;
+    v += d * d;
+  }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const float inv = rsqrtf(v / 64.f + eps);
+  float* yr = y + r * 64u;
+#pragma unroll
+  for (int k = 0; k < 2; ++k) {
+    const int c = lane + k * 32;
+    float t = (xv[k] - mu) * inv;
+    if (w) t *= w[c];
+    if (b) t += b[c];
+    yr[c] = t;
+  }
+}
+#endif
+
 template <class TY, class TX>
 inline void maskRows(TY* y, const TX* x, const float* valid, size_t rows, int C, size_t vRows = 0) {
-  if (rows) maskRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, valid, rows, C, vRows ? vRows : rows);
+  if (!rows) return;
+  const size_t vr = vRows ? vRows : rows;
+#if LF_OFOLD_MASK_LN_FUSE
+  if constexpr (std::is_same_v<TX, float> && std::is_same_v<TY, float>) {
+    if (C > 0 && (C & 3) == 0 && (((uintptr_t)x | (uintptr_t)y) & 15u) == 0) {
+      maskRowsVec4K<<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
+          reinterpret_cast<float4*>(y), reinterpret_cast<const float4*>(x), valid, rows, C >> 2, vr);
+      return;
+    }
+  }
+#endif
+  maskRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(y, x, valid, rows, C, vr);
 }
 // SwiGluFeedForward (dense): x += output(silu(gate x) * value x)
 // (rows a page at a time, its hidden ~0.5 GB: the confidence head's pair transition is 2048 wide, 10 GB at 1,100 tokens
@@ -184,8 +251,22 @@ inline void moeTransition(const L& p, TX* x, size_t rows, int C, const int* grou
       else { swigluDense(p.sub("feed_forward"), h, o, n, C, 0.f); add(xp, o, n * C); }
       continue;
     }
-    maskRows(h, xp, valid + r0, n, C);
-    ln(h, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+#if LF_OFOLD_MASK_LN_FUSE
+    if constexpr (std::is_same_v<TX, float>) {
+      if (C == 64 && n > 0) {
+        const int bs = n <= 512 ? 32 : (n <= 2048 ? 64 : 256);
+        maskLnReg64K<<<blocks(n * 32u, bs), bs, 0, STREAM>>>(
+            xp, h, valid + r0, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
+      } else {
+        maskRows(h, xp, valid + r0, n, C);
+        ln(h, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+      }
+    } else
+#endif
+    {
+      maskRows(h, xp, valid + r0, n, C);
+      ln(h, h, n, C, p("input_norm/weight"), p.opt("input_norm/bias"));
+    }
 #if LF_OFOLD_MOE80_FS_H16 && LF_OFOLD_MOE80_FS_H16_ADD
     if constexpr (std::is_same_v<TX, float>) {
       if (C == 64 && (((uintptr_t)xp) & 15u) == 0) {
