@@ -79,6 +79,14 @@
 #if LF_OFOLD_FLASH80_W6_BK32 && !LF_OFOLD_FLASH80_HACC
 #warning "LF_OFOLD_FLASH80_W6_BK32=1 requires LF_OFOLD_FLASH80_HACC=1; BK32 kernel disabled"
 #endif
+#ifndef LF_OFOLD_FLASH80_BK32_FAST_MASK
+#define LF_OFOLD_FLASH80_BK32_FAST_MASK 0
+#endif
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK < 0 || LF_OFOLD_FLASH80_BK32_FAST_MASK > 1
+#error "LF_OFOLD_FLASH80_BK32_FAST_MASK must be 0 or 1"
+#elif LF_OFOLD_FLASH80_BK32_FAST_MASK && !(LF_OFOLD_FLASH80_W6_BK32 && LF_OFOLD_FLASH80_HACC)
+#warning "LF_OFOLD_FLASH80_BK32_FAST_MASK=1 requires LF_OFOLD_FLASH80_W6_BK32=1 and LF_OFOLD_FLASH80_HACC=1; ignored"
+#endif
 #ifndef LF_OFOLD_FLASH80_W6_CERT
 #define LF_OFOLD_FLASH80_W6_CERT 0
 #endif
@@ -5680,7 +5688,12 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
   constexpr uint32_t STAGE    = KV_BYTES + B_BYTES;               // 16,384 B
   static_assert(ST * STAGE == 49152, "48 KB exact 3-stage SMEM");
   extern __shared__ __align__(16) unsigned char dynSmem[];
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  static constexpr int kMaxMaskTiles = 64;
+  __shared__ uint32_t maskBitsS[HAS_MASK ? RR : 1][HAS_MASK ? kMaxMaskTiles : 1];
+#else
   __shared__ uint32_t maskBitsS[ST][RR];
+#endif
 
   const int tid = (int)threadIdx.x;
   const int rg = tid >> 7;
@@ -5699,6 +5712,10 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
   const bool nTail = (numTiles > nFull);
 
   uint32_t bQMask, kvOff, bOff, mOff = 0u;
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  uint32_t missLocal = 0u;
+  const bool useProMask = HAS_MASK && (numTiles <= kMaxMaskTiles);
+#endif
   uint32_t qa[MT][2][4];
   {
     int rp, q0, h;
@@ -5739,12 +5756,21 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
                       ok ? (bBase + (long long)(it * 64) * p.bQ) : bBase, ok);
     }
     if constexpr (HAS_MASK) {
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+      if (!useProMask && tr < 32) {
+        const float* maskBatch = p.mask + mOff;
+        const bool ok = (tr < Lk) && (maskBatch[tr] != 0.f);
+        const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+        if (tr == 0) maskBitsS[rg][0] = bits;
+      }
+#else
       if (tr < 32) {
         const float* maskBatch = p.mask + mOff;
         const bool ok = (tr < Lk) && (maskBatch[tr] != 0.f);
         const uint32_t bits = __ballot_sync(0xffffffffu, ok);
         if (tr == 0) maskBitsS[0][rg] = bits;
       }
+#endif
     }
     v2CpAsyncCommit();
 
@@ -5776,6 +5802,22 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
       }
       *reinterpret_cast<uint4*>(Qs + offA32(r, kvC8)) = packed;
     }
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+    if constexpr (HAS_MASK) {
+      if (useProMask) {
+        const float* maskBatch = p.mask + mOff;
+        for (int t = warp; t < numTiles; t += 4) {
+          const int mj = t * 32 + lane;
+          const bool ok = (mj < Lk) && (__ldg(maskBatch + mj) != 0.f);
+          const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+          if (lane == 0) {
+            maskBitsS[rg][t] = bits;
+            if (t < numTiles - 1) missLocal |= ~bits;
+          }
+        }
+      }
+    }
+#endif
     __syncthreads();
 
     const uint32_t qSm = smBase + STAGE + (uint32_t)(rg * BQ * D * 2);
@@ -5826,6 +5868,15 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
       }
     }
     if constexpr (HAS_MASK) {
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+      if (!useProMask && trI < 32) {
+        const float* maskBatch = p.mask + mOff;
+        const int mj = j0 + trI;
+        const bool ok = (mj < Lk) && (maskBatch[mj] != 0.f);
+        const uint32_t bits = __ballot_sync(0xffffffffu, ok);
+        if (trI == 0) maskBitsS[rgI][st] = bits;
+      }
+#else
       if (trI < 32) {
         const float* maskBatch = p.mask + mOff;
         const int mj = j0 + trI;
@@ -5833,14 +5884,28 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
         const uint32_t bits = __ballot_sync(0xffffffffu, ok);
         if (trI == 0) maskBitsS[st][rgI] = bits;
       }
+#endif
     }
     v2CpAsyncCommit();
   };
 
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  bool allFull = false;
+  if (numTiles > 1) {
+    if constexpr (HAS_MASK) {
+      const int anyMiss = __syncthreads_or(missLocal != 0u);
+      allFull = useProMask && (anyMiss == 0);
+    } else {
+      __syncthreads();
+    }
+    issueStage(BK, 1, 2 * BK <= Lk);
+  }
+#else
   if (numTiles > 1) {
     __syncthreads();
     issueStage(BK, 1, 2 * BK <= Lk);
   }
+#endif
 
   uint32_t o[MT][4][2];
   __half2 lsH0[MT], lsH1[MT], mxh[MT];
@@ -5859,7 +5924,11 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
   const int vC = lane >> 4;
   const __half2 hRise = __float2half2_rn(2.f);
 
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  auto computeTileImpl = [&](int st, bool isFirst, bool isLast, int j0, bool doMask, bool skipAllOnes, int mIdx) {
+#else
   auto computeTile = [&](int st, bool isFirst, bool isLast, int j0) {
+#endif
     const uint32_t stBase = smBase + (uint32_t)st * STAGE;
     const uint32_t kBase = stBase + (uint32_t)(rg * 2 * BK * D * 2);
     const uint32_t vBase = kBase + (uint32_t)(BK * D * 2);
@@ -5892,6 +5961,25 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
     }
 
     if constexpr (HAS_MASK) {
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+      if (doMask) {
+        const uint32_t mb = maskBitsS[rg][mIdx];
+        if (!skipAllOnes || mb != 0xffffffffu) {
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) {
+            const int bit = nt * 8 + tig * 2;
+            const uint32_t keep = (((mb >> bit) & 1u) ? 0x0000ffffu : 0u) |
+                                  (((mb >> (bit + 1)) & 1u) ? 0xffff0000u : 0u);
+            const uint32_t ninf = (~keep) & 0xFC00FC00u;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+              sh[mt][nt][0] = (sh[mt][nt][0] & keep) | ninf;
+              sh[mt][nt][1] = (sh[mt][nt][1] & keep) | ninf;
+            }
+          }
+        }
+      }
+#else
       const uint32_t mb = maskBitsS[st][rg];
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
@@ -5905,6 +5993,7 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
           sh[mt][nt][1] = (sh[mt][nt][1] & keep) | ninf;
         }
       }
+#endif
     } else if (isLast) {
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
@@ -5994,6 +6083,51 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
     }
   };
 
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  if constexpr (HAS_MASK) {
+    if (allFull) {
+      for (int step = 0; step < numTiles - 1; ++step) {
+        const int st = step % ST;
+        const int pf = step + 2;
+        if (pf < numTiles) v2CpAsyncWait<1>();
+        else v2CpAsyncWait<0>();
+        __syncthreads();
+        if (pf < numTiles) issueStage(pf * BK, pf % ST, (pf + 1) * BK <= Lk);
+        computeTileImpl(st, step == 0, false, 0, false, false, 0);
+      }
+    } else if (useProMask) {
+      for (int step = 0; step < numTiles - 1; ++step) {
+        const int st = step % ST;
+        const int pf = step + 2;
+        if (pf < numTiles) v2CpAsyncWait<1>();
+        else v2CpAsyncWait<0>();
+        __syncthreads();
+        if (pf < numTiles) issueStage(pf * BK, pf % ST, (pf + 1) * BK <= Lk);
+        computeTileImpl(st, step == 0, false, 0, true, true, step);
+      }
+    } else {
+      for (int step = 0; step < numTiles - 1; ++step) {
+        const int st = step % ST;
+        const int pf = step + 2;
+        if (pf < numTiles) v2CpAsyncWait<1>();
+        else v2CpAsyncWait<0>();
+        __syncthreads();
+        if (pf < numTiles) issueStage(pf * BK, pf % ST, (pf + 1) * BK <= Lk);
+        computeTileImpl(st, step == 0, false, 0, true, false, st);
+      }
+    }
+  } else {
+    for (int step = 0; step < numTiles - 1; ++step) {
+      const int st = step % ST;
+      const int pf = step + 2;
+      if (pf < numTiles) v2CpAsyncWait<1>();
+      else v2CpAsyncWait<0>();
+      __syncthreads();
+      if (pf < numTiles) issueStage(pf * BK, pf % ST, (pf + 1) * BK <= Lk);
+      computeTileImpl(st, step == 0, false, 0, false, false, 0);
+    }
+  }
+#else
   for (int step = 0; step < numTiles - 1; ++step) {
     const int st = step % ST;
     const int pf = step + 2;
@@ -6003,6 +6137,7 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
     if (pf < numTiles) issueStage(pf * BK, pf % ST, (pf + 1) * BK <= Lk);
     computeTile(st, step == 0, false, 0);
   }
+#endif
 
   const int lastTile = numTiles - 1;
   const int lastSt = lastTile % ST;
@@ -6026,7 +6161,11 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
     }
     v2CpAsyncCommit();
   }
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  computeTileImpl(lastSt, numTiles == 1, nTail, lastTile * BK, HAS_MASK, useProMask, useProMask ? lastTile : lastSt);
+#else
   computeTile(lastSt, numTiles == 1, nTail, lastTile * BK);
+#endif
 
   if (hasG) v2CpAsyncWait<0>();
   __syncthreads();
@@ -7769,6 +7908,18 @@ inline bool readyW6RR2Bk32() {
   bool ok = cudaFuncGetAttributes(&a0, ofoldFlash80HaccRR2Bk32K<true>) == cudaSuccess &&
             cudaFuncGetAttributes(&a1, ofoldFlash80HaccRR2Bk32K<false>) == cudaSuccess &&
             a0.ptxVersion >= 80 && a1.ptxVersion >= 80 && a0.numRegs > 4 && a1.numRegs > 4;
+#if LF_OFOLD_FLASH80_BK32_FAST_MASK
+  if (ok) {
+    int resSm = 0;
+    const size_t staticSm = a0.sharedSizeBytes > a1.sharedSizeBytes ? a0.sharedSizeBytes : a1.sharedSizeBytes;
+    if (cudaDeviceGetAttribute(&resSm, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess || resSm < 0) {
+      cudaGetLastError();
+      ok = false;
+    } else if ((size_t)perSm < (size_t)2 * (49152u + staticSm + (size_t)resSm)) {
+      ok = false;
+    }
+  }
+#endif
   if (ok) {
     ok = cudaFuncSetAttribute(ofoldFlash80HaccRR2Bk32K<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess &&
          cudaFuncSetAttribute(ofoldFlash80HaccRR2Bk32K<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess;
