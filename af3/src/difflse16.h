@@ -19,6 +19,11 @@
 #include <cstddef>
 #include <cstdint>
 
+// Both switches below are sm_70 only: eligible() returns false unless ccOf() == 70, so on any other card
+// every fold takes the stock path and the two kernels never launch. Turning either on elsewhere is not an
+// error and prints nothing -- a build with LF_DIFFLSE16_V2=1 on sm_89 produces output byte-identical to
+// stock because prepBEff48K and selectDiffLse48K are never reached. Check the gate, not the output, when
+// deciding whether a card exercises this at all.
 #ifndef LF_DIFFLSE16
 #define LF_DIFFLSE16 0
 #endif
