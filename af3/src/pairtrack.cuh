@@ -4785,11 +4785,20 @@ inline LF_TLS GridJoinState GRID_JOIN;
 inline LF_TLS bool GRID90_STREAM_WHOLE_MODEL = false;
 #endif
 
+#ifndef LF_BIAS_STRIDE32_SM89
+#define LF_BIAS_STRIDE32_SM89 0
+#endif
+#if LF_BIAS_STRIDE32_SM89 < 0 || LF_BIAS_STRIDE32_SM89 > 1
+#error "LF_BIAS_STRIDE32_SM89 must be 0 or 1"
+#endif
 inline int gridBiasStride(int n) {
   static const int env = 0;
   static const bool hop = hopperKernels();
-  const int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
-              : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;
+  int a = (env == 8 || env == 16 || env == 32 || env == 64) ? env
+        : (!hop || n > 1400) ? 8 : (n % 64 >= 1 && n % 64 <= 16) ? 16 : 64;
+#if LF_BIAS_STRIDE32_SM89
+  if (!env && ccOf() == 89 && n <= 4096 && a < 32) a = 32;
+#endif
   return (n + a - 1) / a * a;
 }
 
