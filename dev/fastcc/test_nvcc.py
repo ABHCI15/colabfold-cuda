@@ -37,7 +37,7 @@ class FastccNvccTests(unittest.TestCase):
         self.src.write_text("#ifdef LF_USED\nint x = LF_USED;\n#endif\n", encoding="utf-8")
         self.real_nvcc = "/fake/cuda/bin/nvcc"
 
-    def _run_wrapper(self, argv, extra_env=None, fake_compile=None, cwd=None, realpath_side_effect=None):
+    def _run_wrapper(self, argv, extra_env=None, fake_compile=None, cwd=None, realpath_side_effect=None, fake_dryrun=None):
         """Execute dev/fastcc/nvcc in-process with fake nvcc/g++ and captured execv/exit."""
         env = {
             k: v
@@ -76,8 +76,12 @@ class FastccNvccTests(unittest.TestCase):
         def fake_subproc_run(cmd, *args, **kwargs):
             if cmd == [self.real_nvcc, "--version"]:
                 return subprocess.CompletedProcess(cmd, 0, b"Cuda compilation tools, release 12.8\n", b"")
-            if cmd == ["g++", "--version"]:
+            if cmd == ["g++", "--version"] or (len(cmd) == 2 and os.path.basename(cmd[0]) in ("g++", "gcc") and cmd[1] == "--version"):
                 return subprocess.CompletedProcess(cmd, 0, b"g++ (Ubuntu 13.3.0) 13.3.0\n", b"")
+            if len(cmd) >= 2 and cmd[0] == self.real_nvcc and "--dryrun" in cmd:
+                if fake_dryrun is not None:
+                    return fake_dryrun(cmd)
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
             calls.append(list(cmd))
             if fake_compile is not None:
                 return fake_compile(cmd)
@@ -604,6 +608,118 @@ class FastccNvccTests(unittest.TestCase):
             self.assertIn("fastcc reused", log4)
         finally:
             self.tree = old_tree
+
+    def test_host_cut_dirs_share_cache_across_temp_job_dirs(self):
+        # build.sh compiles kshards from $here/.jobs.XXXXXXXX/cut/... with .host-cut-files.json at cut root.
+        cut_a = self.tree / ".jobs.aaaa1111" / "cut"
+        cut_b = self.tree / ".jobs.bbbb2222" / "cut"
+        for cut in (cut_a, cut_b):
+            (cut / "af3" / "src").mkdir(parents=True)
+            (cut / ".host-cut-files.json").write_text('["af3/src/kshard1_tu.cu"]\n', encoding="utf-8")
+            (cut / "af3" / "src" / "hdr.cuh").write_text("int h = 1;\n", encoding="utf-8")
+            (cut / "af3" / "src" / "kshard1_tu.cu").write_text('#include "hdr.cuh"\nint k() { return h; }\n', encoding="utf-8")
+        out_a = self.tmp / "ka.o"
+        out_b = self.tmp / "kb.o"
+        k1, c1, log1, calls1 = self._run_wrapper(
+            ["-c", str(cut_a / "af3" / "src" / "kshard1_tu.cu"), "-DLF_KSHARD_EXPLICIT=1", "-o", str(out_a)],
+            cwd=self.tree / "af3",
+        )
+        self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log1)
+
+        k2, c2, log2, calls2 = self._run_wrapper(
+            ["-c", str(cut_b / "af3" / "src" / "kshard1_tu.cu"), "-DLF_KSHARD_EXPLICIT=1", "-o", str(out_b)],
+            cwd=self.tree / "af3",
+        )
+        self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 0))
+        self.assertIn("fastcc reused", log2)
+        self.assertEqual(out_b.read_bytes(), out_a.read_bytes())
+
+    def test_preprocessed_second_key_hits_on_unrelated_edit_and_misses_on_device_edit(self):
+        # Use real g++ as the preprocessor inside a fake nvcc --dryrun plan.
+        gxx = shutil.which("g++")
+        if not gxx:
+            self.skipTest("g++ not available")
+        hdr = self.tree / "af3" / "src" / "shared.cuh"
+        src = self.tree / "af3" / "src" / "part.cu"
+        hdr.write_text(
+            "#ifdef __CUDA_ARCH__\n"
+            "#if LF_PART == 1\nint dev_one() { return 11; }\n#endif\n"
+            "#if LF_PART == 2\nint dev_two() { return 22; }\n#endif\n"
+            "#endif\n"
+            "int host_fn() { return 7; }\n",
+            encoding="utf-8",
+        )
+        src.write_text('#include "shared.cuh"\n', encoding="utf-8")
+
+        def make_dryrun(cmd):
+            # Extract -D flags and source from dryrun command.
+            s = cmd[cmd.index("--compile") + 1]
+            defs = [a for a in cmd if a.startswith("-D")]
+            def_s = " ".join(f'"{d}"' for d in defs)
+            # Propagate debug flags into dryrun if present.
+            dbg = " -g" if any(a in ("-g", "-G", "-lineinfo", "--generate-line-info") for a in cmd) else ""
+            out = "\n".join([
+                "#$ TOP=/fake/cuda",
+                "#$ CICC_PATH=/fake/cuda/nvvm/bin",
+                f'#$ {gxx} -std=c++17 -E -x c++ {def_s}{dbg} "{s}" -o "/tmp/tmpxft_00000001_00000000-5_part.cpp4.ii"',
+                f'#$ cudafe++ --orig_src_file_name "{s}" "/tmp/tmpxft_00000001_00000000-5_part.cpp4.ii"',
+                f'#$ {gxx} -std=c++17 -D__CUDA_ARCH__=800 -E -x c++ {def_s}{dbg} "{s}" -o "/tmp/tmpxft_00000001_00000000-7_part.cpp1.ii"',
+                f'#$ "$CICC_PATH/cicc" -arch compute_80 "/tmp/tmpxft_00000001_00000000-7_part.cpp1.ii" -o "/tmp/tmpxft_00000001_00000000-6_part.ptx"',
+                f'#$ ptxas -arch=sm_80 "/tmp/tmpxft_00000001_00000000-6_part.ptx" -o "/tmp/tmpxft_00000001_00000000-8_part.cubin"',
+                f'#$ {gxx} -std=c++17 -c -x c++{dbg} "/tmp/tmpxft_00000001_00000000-6_part.cudafe1.cpp" -o "/dev/null"',
+            ]) + "\n"
+            return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
+
+        out1 = self.tmp / "p1.o"
+        out2 = self.tmp / "p2.o"
+        out3 = self.tmp / "p3.o"
+        out4 = self.tmp / "p4.o"
+        args = ["-O1", "-std=c++17", "-DLF_PART=1", "-c", str(src)]
+
+        # 1. Cold compile populates both raw and preprocessed cache entries.
+        k1, c1, log1, calls1 = self._run_wrapper([*args, "-o", str(out1)], fake_dryrun=make_dryrun)
+        self.assertEqual((k1, c1, len(calls1)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log1)
+
+        # 2. Edit kernel owned by LF_PART==2: raw key misses, preprocessed key HITS!
+        hdr.write_text(
+            "#ifdef __CUDA_ARCH__\n"
+            "#if LF_PART == 1\nint dev_one() { return 11; }\n#endif\n"
+            "#if LF_PART == 2\nint dev_two() { return 999; }\n#endif\n"
+            "#endif\n"
+            "int host_fn() { return 7; }\n",
+            encoding="utf-8",
+        )
+        k2, c2, log2, calls2 = self._run_wrapper([*args, "-o", str(out2)], fake_dryrun=make_dryrun)
+        self.assertEqual((k2, c2, len(calls2)), ("exit", 0, 0))
+        self.assertIn("fastcc reused (preprocessed)", log2)
+        self.assertEqual(out2.read_bytes(), out1.read_bytes())
+
+        # 3. Repeat without edits: now hits the instant raw-text cache!
+        k2b, c2b, log2b, calls2b = self._run_wrapper([*args, "-o", str(out2)], fake_dryrun=make_dryrun)
+        self.assertEqual((k2b, c2b, len(calls2b)), ("exit", 0, 0))
+        self.assertIn("fastcc reused ", log2b)
+
+        # 4. Edit kernel owned by LF_PART==1 (device-only pass!): MUST miss and recompile!
+        hdr.write_text(
+            "#ifdef __CUDA_ARCH__\n"
+            "#if LF_PART == 1\nint dev_one() { return 12; }\n#endif\n"
+            "#if LF_PART == 2\nint dev_two() { return 999; }\n#endif\n"
+            "#endif\n"
+            "int host_fn() { return 7; }\n",
+            encoding="utf-8",
+        )
+        k3, c3, log3, calls3 = self._run_wrapper([*args, "-o", str(out3)], fake_dryrun=make_dryrun)
+        self.assertEqual((k3, c3, len(calls3)), ("exit", 0, 1))
+        self.assertIn("fastcc compiled", log3)
+
+        # 5. With -lineinfo: preprocessed fallback MUST be skipped even on comment-only edits!
+        k4a, c4a, _, calls4a = self._run_wrapper(["-lineinfo", *args, "-o", str(out4)], fake_dryrun=make_dryrun)
+        self.assertEqual((k4a, c4a, len(calls4a)), ("exit", 0, 1))
+        hdr.write_text(hdr.read_text(encoding="utf-8") + "// comment only\n", encoding="utf-8")
+        k4b, c4b, _, calls4b = self._run_wrapper(["-lineinfo", *args, "-o", str(out4)], fake_dryrun=make_dryrun)
+        self.assertEqual((k4b, c4b, len(calls4b)), ("exit", 0, 1))
 
 
 if __name__ == "__main__":

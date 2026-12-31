@@ -61,10 +61,19 @@
 #include "matrixjson.cuh"
 #include "../../cpp/featurise/weights_dir.h"   // --weights=, and its old spellings rewritten
 
+#if defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT
+// Kernel parts (compiled from dev/host_cut.py with explicit instantiations only) export no host code using CK/CB;
+// fixing file/line here keeps line insertions in headers from perturbing every unrelated shard's preprocessed text.
+#define LF_CK_FILE ""
+#define LF_CK_LINE 0
+#else
+#define LF_CK_FILE __FILE__
+#define LF_CK_LINE __LINE__
+#endif
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
-  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); lfExit(1); } } while (0)
+  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
-  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, __FILE__, __LINE__); lfExit(1); } } while (0)
+  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, LF_CK_FILE, LF_CK_LINE); lfExit(1); } } while (0)
 
 using half = __half;
 inline LF_TLS cublasHandle_t H;

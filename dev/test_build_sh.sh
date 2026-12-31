@@ -939,4 +939,163 @@ for save in during between; do
   done
 done
 
+# 18. --incremental preprocessed-text second key (dev/fastcc/preproc_key.py):
+#     unrelated edits reuse the object and refresh the stamp (including newly added #includes),
+#     while real device/host changes, object tampering, --define, toolkit changes, debug/lineinfo,
+#     and before/after dependency races never produce a stale hit.
+GXX_REAL="$(command -v g++ || true)"
+REPO_DIR="$(cd "$(dirname "$BUILD_SH")" && pwd)"
+if [ -n "$GXX_REAL" ] && [ -f "$REPO_DIR/dev/fastcc/preproc_key.py" ]; then
+  SB6="$TMP/sb6"
+  unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
+  make_sandbox "$SB6"
+  mkdir -p "$SB6/dev/fastcc" "$SB6/af3/src" "$SB6/ef2/src" "$SB6/cpp/af3/src" "$SB6/cpp/bioemu2/src" "$SB6/plm"
+  cp "$REPO_DIR/dev/fastcc/preproc_key.py" "$SB6/dev/fastcc/preproc_key.py"
+  cat > "$SB6/af3/src/shared.cuh" <<'EOF'
+#ifdef __CUDA_ARCH__
+#if LF_PART == 1
+int dev_one() { return 11; }
+#endif
+#if LF_PART == 2
+int dev_two() { return 22; }
+#endif
+#endif
+int host_shared() { return 7; }
+EOF
+  printf '#define LF_PART 1\n#include "shared.cuh"\n' > "$SB6/af3/src/af3.cu"
+  printf '#define LF_PART 2\n#include "shared.cuh"\n' > "$SB6/af3/src/tu_two.cu"
+  touch "$SB6/af3/src/a.h" \
+        "$SB6/ef2/src"/trioutin16{.h,_tu.cu} \
+        "$SB6/ef2/src/a.inc" "$SB6/ef2/src/triin90.cuh" "$SB6/ef2/src/pair90.cuh" "$SB6/ef2/src/atomffn90.cuh" \
+        "$SB6/cpp/a.h" "$SB6/cpp/af3/src/a.cuh" "$SB6/cpp/bioemu2/src/a.h" "$SB6/plm/a.cuh"
+  cp "$SB1/bin/g++" "$SB6/bin/g++"
+  cat > "$SB6/bin/nvcc" <<EOF
+#!/usr/bin/env bash
+set -eu
+GXX="$GXX_REAL"
+if [ "\${1:-}" = "--version" ]; then echo "Cuda compilation tools, release \${STUB_NVCC_VER:-12.8}, V\${STUB_NVCC_VER:-12.8}.0"; exit 0; fi
+out="" src="" mf="" mt="" dep="" dry="" link="" defs=() dbg=""
+for a in "\$@" \${NVCC_PREPEND_FLAGS-} \${NVCC_APPEND_FLAGS-}; do
+  case "\$a" in
+    --dryrun|-dryrun) dry=1 ;;
+    -g|-G|-lineinfo|--generate-line-info|--debug|--device-debug) dbg=" -g" ;;
+  esac
+done
+if [ -n "\$dry" ]; then
+  while [ \$# -gt 0 ]; do
+    case "\$1" in
+      -D*) defs+=("\$1") ;;
+      --compile|-c) src="\$2"; shift ;;
+      -o) out="\$2"; shift ;;
+    esac
+    shift
+  done
+  def_s=""
+  for d in \${defs[@]+" "\${defs[@]}" "}; do :; done
+  for d in \${defs[@]+"\${defs[@]}"}; do def_s+=" \"\$d\""; done
+  if [ -n "\${STUB_RACE_ON_DRYRUN:-}" ] && [ "\${src##*/}" = af3.cu ]; then
+    echo "// race edit" >> "\$(dirname "\$src")/shared.cuh"
+  fi
+  echo "#\\\$ TOP=/fake/cuda"
+  echo "#\\\$ CICC_PATH=/fake/cuda/nvvm/bin"
+  echo "#\\\$ \$GXX -std=c++17 -E -x c++\$def_s\$dbg \"\$src\" -o \"/tmp/tmpxft_00000001_00000000-5_u.cpp4.ii\""
+  echo "#\\\$ cudafe++ --orig_src_file_name \"\$src\" \"/tmp/tmpxft_00000001_00000000-5_u.cpp4.ii\""
+  echo "#\\\$ \$GXX -std=c++17 -D__CUDA_ARCH__=800 -E -x c++\$def_s\$dbg \"\$src\" -o \"/tmp/tmpxft_00000001_00000000-7_u.cpp1.ii\""
+  echo "#\\\$ \"\\\$CICC_PATH/cicc\" -arch compute_80 \"/tmp/tmpxft_00000001_00000000-7_u.cpp1.ii\" -o \"/tmp/tmpxft_00000001_00000000-6_u.ptx\""
+  echo "#\\\$ ptxas -arch=sm_80 \"/tmp/tmpxft_00000001_00000000-6_u.ptx\" -o \"/tmp/tmpxft_00000001_00000000-8_u.cubin\""
+  echo "#\\\$ \$GXX -std=c++17 -c -x c++\$dbg \"/tmp/tmpxft_00000001_00000000-6_u.cudafe1.cpp\" -o \"\$out\""
+  exit 0
+fi
+echo "NVCC_ARGS: \$*" >> "\$(dirname "\$0")/nvcc.log"
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift ;;
+    -c) src="\$2"; shift ;;
+    -M) dep=1; src="\$2"; shift ;;
+    -MF) mf="\$2"; shift ;;
+    -MT) mt="\$2"; shift ;;
+    *cf-af3.o) link="\$1" ;;
+  esac
+  shift
+done
+if [ -n "\$link" ]; then printf '#!/bin/sh\n' > "\$out"; chmod +x "\$out"; exit 0; fi
+if [ -n "\$mf" ]; then
+  # Use real g++ -MM so nested #includes (including newly added ones) are tracked accurately.
+  "\$GXX" -std=c++17 -MM -x c++ -MT "\${mt:-\$out}" "\$src" > "\$mf"
+fi
+if [ -z "\$dep" ]; then
+  printf 'obj %s %s\n' "\$src" "\${STUB_NVCC_VER:-12.8}" > "\$out"
+fi
+EOF
+  chmod +x "$SB6/bin/nvcc"
+  run6() { : > "$SB6/bin/nvcc.log"; PATH="$SB6/bin:/usr/bin:/bin" bash "$SB6/build.sh" --archs=80 --incremental "$@" af3 >/dev/null 2>&1; }
+  ncomp6() { grep -oE -- "-c [^ ]*$1 " "$SB6/bin/nvcc.log" | wc -l | tr -d ' '; }
+  want6() {
+    local got="$(ncomp6 af3.cu)/$(ncomp6 tu_two.cu)"
+    [ "$got" = "$2/$3" ] || { echo "FAIL (Test 18): $1: compiled af3/tu_two = $got, wanted $2/$3" >&2; exit 1; }
+  }
+
+  # 18a. Cold incremental build populates dual-line stamps (raw + pp:).
+  run6 || { echo "FAIL (Test 18): cold incremental build failed" >&2; exit 1; }
+  want6 "cold build" 1 1
+  grep -q '^pp:' "$SB6/cf-af3.o.stamp" || { echo "FAIL (Test 18): missing pp: line in stamp" >&2; exit 1; }
+  grep -q '^pp:' "$SB6/cf-af3.tu_two.o.stamp" || { echo "FAIL (Test 18): missing pp: line in tu_two stamp" >&2; exit 1; }
+
+  # 18b. No-change rebuild hits raw fast path without compiling.
+  run6 || exit 1
+  want6 "no-change rebuild" 0 0
+
+  # 18c. Edit ONLY LF_PART==2 device kernel: af3.cu reuses via pp:, ONLY tu_two.cu recompiles!
+  sed -i 's/return 22;/return 222;/' "$SB6/af3/src/shared.cuh"
+  run6 || exit 1
+  want6 "edit only tu_two device kernel" 0 1
+  run6 || exit 1
+  want6 "repeat after refreshed stamp" 0 0
+
+  # 18d. Edit existing header to #include a brand-new header (initially comment-only):
+  #      preprocessed hit refreshes stamp to track the new header; then editing the new header
+  #      with real code MUST trigger recompilation!
+  printf '// brand new empty header\n' > "$SB6/af3/src/added.cuh"
+  printf '#include "added.cuh"\n' >> "$SB6/af3/src/shared.cuh"
+  run6 || exit 1
+  want6 "add comment-only #include to shared header" 0 0
+  printf 'int from_added() { return 55; }\n' > "$SB6/af3/src/added.cuh"
+  run6 || exit 1
+  want6 "edit newly included header with real code" 1 1
+
+  # 18e. Object tampering on disk must miss pp: stamp (object identity check).
+  printf 'tampered\n' > "$SB6/cf-af3.o"
+  printf '// force raw miss\n' >> "$SB6/af3/src/shared.cuh"
+  run6 || exit 1
+  want6 "tampered object must not reuse pp:" 1 0
+
+  # 18f. Changed --define and changed toolkit must miss even if preprocessed text is unchanged.
+  run6 --define=LF_EXTRA=1 || exit 1
+  want6 "changed --define" 1 1
+  STUB_NVCC_VER=13.2 run6 --define=LF_EXTRA=1 || exit 1
+  want6 "changed toolkit version" 1 1
+  run6 || exit 1
+  want6 "restored baseline" 1 1
+
+  # 18g. Debug/lineinfo flag skips preprocessed fallback even on comment-only edit.
+  NVCC_PREPEND_FLAGS=-lineinfo run6 || exit 1
+  want6 "cold with -lineinfo" 1 1
+  if grep -q '^pp:' "$SB6/cf-af3.o.stamp"; then
+    echo "FAIL (Test 18): -lineinfo must not publish pp: stamp" >&2; exit 1
+  fi
+  printf '// comment under lineinfo\n' >> "$SB6/af3/src/shared.cuh"
+  NVCC_PREPEND_FLAGS=-lineinfo run6 || exit 1
+  want6 "comment edit under -lineinfo must recompile" 1 1
+
+  # 18h. Before/after race during preprocessed check aborts build and does not publish refreshed stamp.
+  run6 || exit 1
+  want6 "warm before race" 1 1
+  old_stamp="$(cat "$SB6/cf-af3.o.stamp")"
+  printf '// trigger pp probe\n' >> "$SB6/af3/src/shared.cuh"
+  if STUB_RACE_ON_DRYRUN=1 run6; then
+    echo "FAIL (Test 18): build succeeded despite mid-check dependency race" >&2; exit 1
+  fi
+  [ "$(cat "$SB6/cf-af3.o.stamp")" = "$old_stamp" ] || { echo "FAIL (Test 18): published refreshed stamp after race" >&2; exit 1; }
+fi
+
 echo "PASS test_build_sh"

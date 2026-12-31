@@ -461,9 +461,14 @@ fi
 # Opt-in developer builds keep objects. The list of dependencies is an output of
 # the current compiler, not a cache. In particular, adding a header earlier on
 # CPATH can change the result while every file in the old list still matches.
+preproc_helper="" preproc_helper_id=""
 if [ -n "$incremental" ] && [ -n "$nvcc_bin" ]; then
   # Hash the script contents without including the spelling of its invocation path.
   self_id="$(sha256sum < "$0")" || { wait; exit 1; }
+  if [ -f "$here/dev/fastcc/preproc_key.py" ] && command -v python3 >/dev/null 2>&1; then
+    preproc_helper="$here/dev/fastcc/preproc_key.py"
+    preproc_helper_id="$(sha256sum < "$preproc_helper")" || { wait; exit 1; }
+  fi
 fi
 
 # nvcc omits options files from -M. Hash plain file lists from the port's
@@ -523,6 +528,22 @@ objstamp() {
   } | sha256sum | cut -d' ' -f1
 }
 
+objppstamp() {
+  local obj="$1" src="$2" ppkey="$3"
+  shift 3
+  {
+    printf '%s\0' "$self_id" "$preproc_helper_id" "$nvcc_bin" "$nvcc_id" "$nvcc_env_key" "$src" "$@" "$ppkey" &&
+    sha256sum -- "$obj"
+  } | sha256sum | cut -d' ' -f1
+}
+
+preproc_key() {
+  local src="$1"
+  shift
+  [ -n "$preproc_helper" ] || return 1
+  python3 "$preproc_helper" --src "$src" -- "$@" 2>/dev/null
+}
+
 # An options file can change after the port key was computed. Don't publish
 # a new object stamp or executable under the old key.
 check_nvcc_options() {
@@ -538,7 +559,7 @@ check_nvcc_options() {
 # Retry a compiler failure only. A dependency race or failed object publication must still stop the build.
 compile_source() { "$@" || { compiler_failed=1; return 1; }; }
 compile_obj() {
-  local obj="$1" src="$2" dep="$1.d.building" sig
+  local obj="$1" src="$2" dep="$1.d.building" sig old_sig old_pp ppkey ppsig pp_tried
   shift 2
   if [ -z "$incremental" ]; then
     # Never validate a default build's output with an old incremental stamp.
@@ -546,16 +567,47 @@ compile_obj() {
     return
   fi
   local before="$snapshots/${obj##*/}.sha" cache=""
+  ppkey="" pp_tried=""
   rm -f "$dep" "$obj.building" "$obj.stamp.building" || return 1
   # Reuse the hit probe on a miss. A cold object needs the same baseline.
   if [ "$nvcc_env_key" != uncached ] && "$@" -M "$src" -MT qb-unit -MF "$dep" &&
      dep_hashes "$src" "$dep" > "$before"; then
     cache=1
-    if [ -s "$obj.stamp" ] && [ -s "$obj" ] &&
-       sig="$(objstamp "$obj" "$src" "$before" "$@")" && [ "$sig" = "$(cat "$obj.stamp")" ]; then
-      rm -f "$dep" || return 1
-      echo "up to date: $obj"
-      return 0
+    if [ -s "$obj.stamp" ] && [ -s "$obj" ]; then
+      old_sig="" old_pp=""
+      { IFS= read -r old_sig || true; IFS= read -r old_pp || true; } < "$obj.stamp"
+      if sig="$(objstamp "$obj" "$src" "$before" "$@")" && [ "$sig" = "$old_sig" ]; then
+        rm -f "$dep" || return 1
+        echo "up to date: $obj"
+        return 0
+      fi
+      # Second key: compiler, arguments, and host+device preprocessed text from nvcc --dryrun.
+      if [[ "$old_pp" == pp:* ]]; then
+        pp_tried=1
+        ppkey="$(preproc_key "$src" "$@")" || ppkey=""
+      fi
+      if [ -n "$ppkey" ]; then
+        if ppsig="$(objppstamp "$obj" "$src" "$ppkey" "$@")" && [ "pp:$ppsig" = "$old_pp" ]; then
+          if ! check_nvcc_options; then
+            rm -f "$dep"
+            return 1
+          fi
+          if "$@" -M "$src" -MT qb-unit -MF "$dep" && dep_hashes "$src" "$dep" > "$before.after" &&
+             cmp -s "$before" "$before.after"; then
+            if sig="$(objstamp "$obj" "$src" "$before" "$@")"; then
+              printf '%s\npp:%s\n' "$sig" "$ppsig" > "$obj.stamp.building" &&
+                mv -f "$obj.stamp.building" "$obj.stamp" || return 1
+              rm -f "$dep" "$before.after" || return 1
+              echo "up to date (preprocessed): $obj"
+              return 0
+            fi
+          else
+            echo "Dependencies changed while checking $src, please rebuild" >&2
+            rm -f "$dep" "$before.after"
+            return 1
+          fi
+        fi
+      fi
     fi
   else
     rm -f "$before" || return 1
@@ -564,6 +616,9 @@ compile_obj() {
   if ! compile_source "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building" || ! check_nvcc_options; then
     rm -f "$obj.building" "$dep"
     return 1
+  fi
+  if [ -n "$cache" ] && [ -z "$pp_tried" ]; then
+    ppkey="$(preproc_key "$src" "$@")" || ppkey=""
   fi
   if [ -n "$cache" ] && dep_hashes "$src" "$dep" > "$before.after"; then
     if ! cmp -s "$before" "$before.after"; then
@@ -576,7 +631,11 @@ compile_obj() {
   fi
   mv -f "$obj.building" "$obj" || return 1
   if [ -n "$cache" ] && sig="$(objstamp "$obj" "$src" "$before" "$@")"; then
-    printf '%s\n' "$sig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
+    if [ -n "$ppkey" ] && ppsig="$(objppstamp "$obj" "$src" "$ppkey" "$@")"; then
+      printf '%s\npp:%s\n' "$sig" "$ppsig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
+    else
+      printf '%s\n' "$sig" > "$obj.stamp.building" && mv -f "$obj.stamp.building" "$obj.stamp" || return 1
+    fi
   else
     echo "Not caching $obj (no usable dependencies)"
   fi

@@ -97,7 +97,8 @@ case "$_fastcc_w" in
   /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
   *) _fastcc_w="$PWD/$_fastcc_w" ;;
 esac
-if ! mkdir -p -- "$_fastcc_w/bin" || ! install -m 755 -- "$_fastcc_src/nvcc" "$_fastcc_w/bin/nvcc"; then
+if ! mkdir -p -- "$_fastcc_w/bin" || ! install -m 755 -- "$_fastcc_src/nvcc" "$_fastcc_w/bin/nvcc" ||
+   { [ -f "$_fastcc_src/preproc_key.py" ] && ! install -m 644 -- "$_fastcc_src/preproc_key.py" "$_fastcc_w/bin/preproc_key.py"; }; then
   rm -rf -- "$_fastcc_w"
   unset _fastcc_cc _fastcc_src _fastcc_clean_path _fastcc_real _fastcc_dir _fastcc_r _fastcc_w
   return 1 2>/dev/null || exit 1

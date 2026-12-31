@@ -71,61 +71,77 @@ if any(a.startswith('-I=') or (a.startswith('-I') and ',' in a) for a in args): 
 src_abs = os.path.join(os.getcwd(), srcs[0])
 if not os.path.isfile(src_abs): through()
 src = os.path.realpath(src_abs)
-root = os.path.dirname(src)
-while not os.path.exists(os.path.join(root, 'build.sh')):
-    parent = os.path.dirname(root)
-    if parent == root: through()
-    root = parent
+# A dev/host_cut.py copy (e.g. build.sh's .jobs.XXXXXXXX/cut or .kcut/v1) carries .host-cut-files.json at its root.
+# Key files inside it relative to the cut root so per-build temporary cut dirs share cache entries.
+cut_root = None
+d = os.path.dirname(src)
+while True:
+    if cut_root is None and os.path.exists(os.path.join(d, '.host-cut-files.json')):
+        cut_root = d
+    if os.path.exists(os.path.join(d, 'build.sh')):
+        repo_root = d
+        break
+    parent = os.path.dirname(d)
+    if parent == d: through()
+    d = parent
+root = cut_root or repo_root
 dirs = [a[2:] for a in args if a.startswith('-I') and len(a) > 2]
 rel = lambda p: os.path.relpath(p, root) if p.startswith(root + os.sep) else p
 # A symlink can change the first match while leaving the set of reachable files unchanged.
-lookups = hashlib.sha256()
-seen = {}; visited = set(); todo = [(src_abs, src)]
-filter_lf = any(a.startswith('-DLF_') for a in args)
-lf_names = set()
-if filter_lf:
-    for a in args:
-        if '##' in a or '%:%:' in a:
-            filter_lf = False
-            break
-        lf_names.update(re.findall(rb'\bLF_\w+\b', a.partition('=')[2].encode()))
-while todo:
-    logical, f = todo.pop()
-    # Resolve directory symlinks before "..". Keep a symlinked file's own
-    # directory for quoted includes beside the link.
-    ldir = os.path.realpath(os.path.dirname(logical))
-    if (ldir, f) in visited: continue
-    visited.add((ldir, f))
-    with open(f, 'rb') as fp: text = fp.read()
-    if f not in seen: seen[f] = hashlib.sha256(text).hexdigest()
-    # The preprocessor skips a leading UTF-8 BOM before the first directive.
-    if text.startswith(b'\xef\xbb\xbf'): text = text[3:]
-    joined = re.sub(rb'\\\r?\n', b'', text)
+def _walk_includes(allow_through=True):
+    lookups = hashlib.sha256()
+    seen = {}; visited = set(); todo = [(src_abs, src)]
+    filter_lf = any(a.startswith('-DLF_') for a in args)
+    lf_names = set()
     if filter_lf:
-        if b'##' in joined or b'%:%:' in joined:   # a macro can assemble a name absent from the text
-            filter_lf = False
-        else:
-            lf_names.update(re.findall(rb'\bLF_\w+\b', joined))
-    if re.search(
-        rb'(?:\*/[ \t]*(?:#|%:)|^[ \t]*%:|^[ \t]*#[ \t]*/\*[\s\S]*?\*/)(?:[ \t]|/\*[\s\S]*?\*/)*include(?:_next)?\b',
-        joined, re.M):
-        through()
-    for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
-        q = re.match(rb'(["<])([^">]+)[">]', m[1])
-        if not q: through()
-        name = os.fsdecode(q[2])
-        if q[1] == b'"':
-            rdir = os.path.dirname(f)
-            where = ([ldir] + ([rdir] if rdir != ldir else [])) + dirs
-        else:
-            where = dirs
-        lookups.update(b'\0')
-        for d in where:                       # (every place it could come from, not only the first)
-            cand = os.path.join(d, name)
-            if os.path.isfile(cand):
-                p = os.path.realpath(cand)
-                lookups.update(rel(p).encode() + b'\0')
-                todo.append((cand, p))
+        for a in args:
+            if '##' in a or '%:%:' in a:
+                filter_lf = False
+                break
+            lf_names.update(re.findall(rb'\bLF_\w+\b', a.partition('=')[2].encode()))
+    while todo:
+        logical, f = todo.pop()
+        # Resolve directory symlinks before "..". Keep a symlinked file's own
+        # directory for quoted includes beside the link.
+        ldir = os.path.realpath(os.path.dirname(logical))
+        if (ldir, f) in visited: continue
+        visited.add((ldir, f))
+        with open(f, 'rb') as fp: text = fp.read()
+        if f not in seen: seen[f] = hashlib.sha256(text).hexdigest()
+        # The preprocessor skips a leading UTF-8 BOM before the first directive.
+        if text.startswith(b'\xef\xbb\xbf'): text = text[3:]
+        joined = re.sub(rb'\\\r?\n', b'', text)
+        if filter_lf:
+            if b'##' in joined or b'%:%:' in joined:   # a macro can assemble a name absent from the text
+                filter_lf = False
+            else:
+                lf_names.update(re.findall(rb'\bLF_\w+\b', joined))
+        if re.search(
+            rb'(?:\*/[ \t]*(?:#|%:)|^[ \t]*%:|^[ \t]*#[ \t]*/\*[\s\S]*?\*/)(?:[ \t]|/\*[\s\S]*?\*/)*include(?:_next)?\b',
+            joined, re.M):
+            if allow_through: through()
+            return None
+        for m in re.finditer(rb'^[ \t]*#[ \t]*include(?:_next)?\b[ \t]*(.*)$', joined, re.M):
+            q = re.match(rb'(["<])([^">]+)[">]', m[1])
+            if not q:
+                if allow_through: through()
+                return None
+            name = os.fsdecode(q[2])
+            if q[1] == b'"':
+                rdir = os.path.dirname(f)
+                where = ([ldir] + ([rdir] if rdir != ldir else [])) + dirs
+            else:
+                where = dirs
+            lookups.update(b'\0')
+            for d in where:                       # (every place it could come from, not only the first)
+                cand = os.path.join(d, name)
+                if os.path.isfile(cand):
+                    p = os.path.realpath(cand)
+                    lookups.update(rel(p).encode() + b'\0')
+                    todo.append((cand, p))
+    return seen, lookups.digest(), filter_lf, lf_names
+
+seen, lookups_digest, filter_lf, lf_names = _walk_includes(allow_through=True)
 # Only the tree's own LF_ switches can be elided. System headers can use
 # other names (e.g. NDEBUG). Keep -U, split arguments and unfamiliar forms.
 def counts(a):
@@ -134,7 +150,7 @@ def counts(a):
     m = re.fullmatch(r'-D(LF_[a-zA-Z0-9_]+)(?:=.*)?', a) if filter_lf else None
     return not m or m[1].encode() in lf_names
 # Older entries can omit a dependency reached through a directory symlink.
-h = hashlib.sha256(b'fastcc-v5\0')
+h = hashlib.sha256(b'fastcc-v6\0' + (b'cut\0' if cut_root else b'src\0'))
 for c in ([real, '--version'], ['g++', '--version']):
     try: vr = subprocess.run(c, capture_output=True)
     except OSError: through()
@@ -142,21 +158,94 @@ for c in ([real, '--version'], ['g++', '--version']):
     h.update(vr.stdout + b'\0')
 for k in sorted(os.environ):
     if k.startswith(('NVCC_', 'CPATH', 'CPLUS_INCLUDE', 'C_INCLUDE')): h.update(f'{k}={os.environ[k]}\0'.encode())
-root_re = re.compile(r'^-I' + re.escape(root) + r'(?=$|' + re.escape(os.sep) + r')')
-norm_arg = lambda a: root_re.sub('-I@', a) if a.startswith('-I') else a
-h.update('\0'.join([os.path.relpath(os.getcwd(), root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
-h.update(lookups.digest())
+root_re = re.compile(r'^-I' + re.escape(repo_root) + r'(?=$|' + re.escape(os.sep) + r')')
+cut_re = re.compile(r'^-I' + re.escape(cut_root) + r'(?=$|' + re.escape(os.sep) + r')') if cut_root else None
+def norm_arg(a):
+    if not a.startswith('-I'): return a
+    if cut_re is not None:
+        a2 = cut_re.sub('-I@cut', a)
+        if a2 != a: return a2
+    return root_re.sub('-I@', a)
+h.update('\0'.join([os.path.relpath(os.getcwd(), repo_root)] + [rel(os.path.realpath(a)) if a == srcs[0] else norm_arg(a) for a in args if counts(a)]).encode())
+h.update(lookups_digest)
 for f in sorted(seen, key=rel): h.update(f'\0{rel(f)} {seen[f]}'.encode())
 obj = os.path.join(cache, os.path.basename(src)[:-3] + '-' + h.hexdigest()[:32] + '.o')
 def note(w): print(f'fastcc {w} {os.path.basename(src)}', flush=True)
 if os.path.isfile(obj) and not os.environ.get('FASTCC_FRESH'):
     shutil.copyfile(obj, out); note('reused'); sys.exit(0)
+
+def _inputs_unchanged():
+    try:
+        res = _walk_includes(allow_through=False)
+        if res is None:
+            return False
+        seen2, lookups2, _, _ = res
+        return seen2 == seen and lookups2 == lookups_digest
+    except OSError:
+        return False
+
+def _store_cache(src_file, dst_file, hardlink_from=None):
+    t = f'{dst_file}.{socket.gethostname()}.{os.getpid()}'
+    try:
+        os.makedirs(cache, exist_ok=True)
+        if hardlink_from is not None:
+            try: os.link(hardlink_from, t)
+            except OSError: shutil.copyfile(src_file, t)
+        else:
+            shutil.copyfile(src_file, t)
+        os.replace(t, dst_file)
+        return True
+    except OSError:
+        try: os.unlink(t)
+        except OSError: pass
+        return False
+
+def _compute_pp():
+    if os.environ.get('FASTCC_NO_PREPROC'):
+        return None
+    helper_dir = os.path.dirname(os.path.realpath(__file__))
+    if not os.path.isfile(os.path.join(helper_dir, 'preproc_key.py')):
+        return None
+    if helper_dir not in sys.path:
+        sys.path.insert(0, helper_dir)
+    import preproc_key
+    roots = [(repo_root, '@')] + ([(cut_root, '@cut')] if cut_root else [])
+    extra = (b'cut\0' if cut_root else b'src\0') + os.path.relpath(os.getcwd(), repo_root).encode('utf-8', errors='surrogateescape')
+    return preproc_key.compute_preproc_key([real] + argv, srcs[0], cwd=os.getcwd(), extra_id=extra, normalize_roots=roots)
+
+pp_hex = None
+pp_obj = None
+pp_checked = False
+if not os.environ.get('FASTCC_FRESH'):
+    pp_checked = True
+    pp_hex = _compute_pp()
+    if pp_hex:
+        pp_obj = os.path.join(cache, os.path.basename(src)[:-3] + '-pp-' + pp_hex[:32] + '.o')
+        if os.path.isfile(pp_obj):
+            if _inputs_unchanged():
+                shutil.copyfile(pp_obj, out)
+                _store_cache(pp_obj, obj, hardlink_from=pp_obj)
+                note('reused (preprocessed)')
+                sys.exit(0)
+            pp_hex = None
+            pp_obj = None
+
 r = subprocess.run([real] + argv)
 if r.returncode == 0:
+    if not pp_checked:
+        pp_hex = _compute_pp()
+        if pp_hex:
+            pp_obj = os.path.join(cache, os.path.basename(src)[:-3] + '-pp-' + pp_hex[:32] + '.o')
+    if not _inputs_unchanged():
+        note('compiled, not kept (sources changed)')
+        sys.exit(0)
     t = f'{obj}.{socket.gethostname()}.{os.getpid()}'
     try:
         os.makedirs(cache, exist_ok=True)
-        shutil.copyfile(out, t); os.replace(t, obj); note('compiled')
+        shutil.copyfile(out, t); os.replace(t, obj)
+        if pp_obj:
+            _store_cache(out, pp_obj, hardlink_from=obj)
+        note('compiled')
     except OSError as e:
         try: os.unlink(t)
         except OSError: pass
