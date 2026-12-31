@@ -638,11 +638,14 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80_ANY
   if (haveWeights && fast) grid16_80::prepareModel();
 #endif
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) triin16_reg80::prepareModel();
+#endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
+#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8 || LF_TRIIN16_REG80
     constexpr bool countSlabs = true;
 #elif LF_TRANS_WIDE_ADA
     const bool countSlabs = trans_wide_ada::enabled() || diffdrv::hasModelSlabs();
@@ -718,6 +721,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GRIDIN16_80_ANY
     if (fast) grid16_80::prepareModel();
+#endif
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+    if (fast) triin16_reg80::prepareModel();
 #endif
     diffdrv::rewarmAfterForget(fast);
     startedAfresh = true;
@@ -824,6 +830,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_GRIDIN16_80_ANY
     grid16_80::prepareModel();
+#endif
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+    triin16_reg80::prepareModel();
 #endif
     diffdrv::preparePerInput(fast);
   }
