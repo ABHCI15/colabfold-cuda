@@ -3,7 +3,7 @@
 //
 // LF_TRANS_WIDE_ADA=0 disables the kernel. With FP8 and --approx on sm_89,
 // LF_TRANS_WIDE_ADA_MODELS selects Protenix-2 (1), OpenDDE (2), other named
-// models (4). Only Protenix-2 is enabled by default. Variants use their own names.
+// models (4), or Mol-1 alone (8). Only Protenix-2 is enabled by default. Variants use their own names.
 //
 // Eliminates all intermediate [rows, 2I] / [rows, I] HBM traffic and tr.gatedbf scratch VRAM, using exact FP32
 // per-row LN(x) scales, per-channel W1 scales, and exact FP32 block-32 dynamic scales on both SwiGLU h and W2.
@@ -14,6 +14,9 @@
 #endif
 #ifndef LF_TRANS_WIDE_ADA_MODELS
 #define LF_TRANS_WIDE_ADA_MODELS 1
+#endif
+#if LF_TRANS_WIDE_ADA_MODELS < 0 || LF_TRANS_WIDE_ADA_MODELS > 15
+#error "LF_TRANS_WIDE_ADA_MODELS must be in 0..15"
 #endif
 
 #if LF_TRANS_WIDE_ADA
