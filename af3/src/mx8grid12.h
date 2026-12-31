@@ -53,12 +53,22 @@
 #if LF_MOL1_F8L128_SM12 != 0 && LF_MOL1_F8L128_SM12 != 1
 #error "LF_MOL1_F8L128_SM12 must be 0 or 1"
 #endif
+#ifndef LF_MOL1_F8L128_VT8_SM12
+#define LF_MOL1_F8L128_VT8_SM12 0
+#endif
+#if LF_MOL1_F8L128_VT8_SM12 != 0 && LF_MOL1_F8L128_VT8_SM12 != 1
+#error "LF_MOL1_F8L128_VT8_SM12 must be 0 or 1"
+#endif
 namespace mx8g12 {
 #if LF_MOL1_F8L128_SM12
 struct F8Out {
   uint8_t* q8 = nullptr;
   uint8_t* k8 = nullptr;
   uint8_t* v8 = nullptr;
+#if LF_MOL1_F8L128_VT8_SM12
+  uint8_t* vt8 = nullptr;
+  int nk = 0;
+#endif
   half* g16 = nullptr;
   float qScale8 = 1.f;
 };

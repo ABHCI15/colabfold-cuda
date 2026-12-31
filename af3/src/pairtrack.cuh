@@ -7004,6 +7004,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             mol1F8.qScale8 = scale * LOG2E;
             mol1Vt8 = b + 3u * pSz + gSz;
             mol1NK = nk;
+#if LF_MOL1_F8L128_VT8_SM12
+            mol1F8.vt8 = mol1Vt8;
+            mol1F8.nk = mol1NK;
+#endif
             return true;
           };
 #endif
@@ -7399,9 +7403,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               const int sw8 = n >= 3500 ? 4 : FA2_SW_SMALL;
               unsigned* ovf8 = fl90::pvOvfSlot();
               if (!ovf8) ovf8 = capturingNow() ? nullptr : fl90::pvOvfDev();
+#if LF_MOL1_F8L128_VT8_SM12
+              if (!mol1F8.vt8) {
+                dim3 vpg((unsigned)((mol1NK + 63) / 64), (unsigned)rows);
+                fp8VtK<<<vpg, 256, (size_t)Wd * 65u, STREAM>>>(mol1F8.v8, mol1Vt8, n, mol1NK, Wd);
+                CK(cudaGetLastError());
+              }
+#else
               dim3 vpg((unsigned)((mol1NK + 63) / 64), (unsigned)rows);
               fp8VtK<<<vpg, 256, (size_t)Wd * 65u, STREAM>>>(mol1F8.v8, mol1Vt8, n, mol1NK, Wd);
               CK(cudaGetLastError());
+#endif
               if (!fg2rl2::launchBf16F8RR4(mol1F8.g16, mol1F8.q8, mol1F8.k8, mol1Vt8,
                                            bias, stride, g16, n, mol1NK, heads, rows, sw8, ors8, ops8, ovf8, STREAM)) {
                 CK(cudaGetLastError());
