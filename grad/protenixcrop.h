@@ -658,8 +658,14 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     };
 
     const std::vector<int> order = D.randperm(nChains);
+    if (order.size() != (size_t)nChains) {
+      throw std::out_of_range("pxcrop::crop: randperm length mismatch");
+    }
+    std::vector<uint8_t> seen((size_t)nChains, 0);
     for (int i : order) {
       if (i < 0 || i >= nChains) throw std::out_of_range("pxcrop::crop: randperm chain index out of range");
+      if (seen[(size_t)i]) throw std::out_of_range("pxcrop::crop: randperm duplicate chain index");
+      seen[(size_t)i] = 1;
     }
     int added = 0, remaining = n - metalCount;
     S.segs.clear();
