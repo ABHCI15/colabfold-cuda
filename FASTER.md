@@ -1672,6 +1672,15 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #671, on | Azuromalachite, CODEX | Feature construction | Use the remaining atom count when the caller supplies only an offset and check that the key table size fits an integer. Validate stereo and gather indices. |
 | colabfold-cpp #672, on | Azuromalachite | RFD4P | Check subset and component indices, frame alignment, ligand distances and refolding metrics. |
 | colabfold-cpp #673, on | Azuromalachite | AF3 exports | Check copy counts before distributing rows and validate coverage, numbered residues and guidance arrays. |
+| #1840, follow-up | rdk, CODEX | OFold triangle multiplication | Report allocation and execution failures. An unsupported MXFP8 algorithm can still fall back to INT8 or half precision. |
+| #1843 `LF_TRI_LIVE_PROD_SM80` 0, off | CubeJerry, CODEX | Triangle multiplication on `sm_80` | Skip unused planes of the product and clear the unused output once. Keep the bias and Ada choices separate. The author measured 2.48% less total time for Mol-1 at 1,000 with `--no-fp8`. |
+| #1844 `LF_CHAI_QKV_NOGATE_SM80` 0, off | CubeJerry, CODEX | Chai-1 on Ampere | Skip the zero gate in the denoiser. Use 1 for `sm_80`, 2 for `sm_86` and `sm_87`, or 3 for both. Reserve space for each missing pack and check the image before graph capture. At 400 on `sm_80` with `--fp8 --approx=2`, the author measured 2.20% less denoiser time and 0.44% less total time. |
+| #1847 `LF_FG2R_L2_SM80` 0, off | CubeJerry | Grid attention on `sm_80` | Add a three-stage pipeline for 32 channels per head. `LF_FG2R_L2_SM80_MIN_N` starts at 768. At 1,000 with `--fp8 --approx=2` the author measured 2.21% less total time for Mol-1 and 1.97% less for Protenix-2. |
+| #1848, on | CubeJerry | INT4 outer product mean on Ampere | Check both kernels, set the shared memory attribute and obtain the overflow slot before capturing the graph. |
+| #1849 `LF_MOL1_F8L128_VT8_SM12` 0, off | rdk | Mol-1 with #1792 on Blackwell RTX | Write the transposed FP8 values in the grid projection. Against #1792 at 1,000, the author measured 51 ms less total time on an RTX 5090. |
+| #1850, on | yoakiyama | Gradient benchmark helper | Find NCCL when a pip wheel installs it as a Python namespace package. |
+| #1851 `LF_OFOLD_MOE120_COMBINE_ADD_ONLY` 0, off | rdk | OFold on Blackwell RTX | Reuse the final expert combination for the residual add when no further projection or bias needs the intermediate. On an RTX 5090 the author measured 26.5 ms less trunk time for `8x5v` with one sample. |
+| #1852 `LF_BE2_PWA_BIAS_SMEM_EXT` 0, off | zhencao2006 | BioEmu-2, eight heads and at most 512 tokens | Stage the bias in shared memory. Bits 0 through 6 select `sm_80`, `sm_86`, `sm_87`, `sm_89`, `sm_100`, `sm_120` and `sm_121` respectively. Use the original path when the image or device lacks space. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
