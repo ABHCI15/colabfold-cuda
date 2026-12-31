@@ -108,11 +108,16 @@ int main(int argc, char** argv) {
   const int shapes[][3] = {
       {1, 1, 1}, {3, 5, 3}, {5, 9, 7}, {7, 15, 13}, {9, 17, 19},
       {16, 32, 32}, {19, 37, 29}, {64, 128, 64},
+      // Both wrappers choose AVX2 for these dimensions even with AVX-512F.
+      {4, 4, 4}, {5, 5, 5},
   };
 
   size_t totalDiffs = 0;
   for (int mi = 0; mi < 4; ++mi) {
-    std::fesetround(modes[mi]);
+    if (std::fesetround(modes[mi]) != 0 || std::fegetround() != modes[mi]) {
+      std::fprintf(stderr, "FAIL: cannot select rounding mode %s\n", modeNames[mi]);
+      return 2;
+    }
     size_t modeDiffs = 0;
     uint64_t seed = 0x12345678ULL + (uint64_t)mi * 997ULL;
     for (const auto& sh : shapes) {
@@ -120,13 +125,19 @@ int main(int argc, char** argv) {
       modeDiffs += verifyShape<float>(sh[0], sh[1], sh[2], seed++, true);
       modeDiffs += verifyShape<double>(sh[0], sh[1], sh[2], seed++, true);
     }
+    // Keep the existing per-shape seeds stable and cover dense double gradients too.
+    for (const auto& sh : shapes)
+      modeDiffs += verifyShape<double>(sh[0], sh[1], sh[2], seed++, false);
     if (modeDiffs != 0) {
       std::fprintf(stderr, "FAIL: mode %s had %zu bit diffs\n", modeNames[mi], modeDiffs);
       return 1;
     }
     totalDiffs += modeDiffs;
   }
-  std::fesetround(FE_TONEAREST);
+  if (std::fesetround(FE_TONEAREST) != 0) {
+    std::fprintf(stderr, "FAIL: cannot restore nearest rounding\n");
+    return 2;
+  }
   std::printf("PARITY DIFFS=%zu (all 4 rounding modes)\n", totalDiffs);
 
   if (doBench) {
