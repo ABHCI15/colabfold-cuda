@@ -404,7 +404,7 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     bool useChainMap = false;
     int lastCh = -1, lastCid = -1, maxCh = -1;
     int maxUid = -1, prevUid = -2;
-    bool chainsSorted = true;
+    bool chainsSorted = true, splitChain = false;
     bool uidContig = true;
 
     for (int t = 0; t < n; ++t) {
@@ -441,6 +441,9 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
         }
         bool ins = false;
         cid = chainMap.findOrInsert(c, (int)S.rawChain.size(), ins);
+        // Adjacent repeats took the lastCh path above. A hit here means
+        // this chain occupies more than one run in the original layout.
+        if (!ins) splitChain = true;
         if (ins) {
           if (!S.rawChain.empty() && c < S.rawChain.back()) chainsSorted = false;
           S.rawChain.push_back(c);
@@ -461,6 +464,31 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     }
 
     const int nChains = (int)S.rawChain.size();
+    // first + length describes a chain only if its tokens are contiguous.
+    // For A B A B, the raw ranges [0,2) and [1,3) overlap and omit token 3.
+    // Group only on this uncommon path, preserving order within each chain.
+    // The subsequent draws still use the same chain IDs and lengths.
+    std::vector<Token> grouped;
+    std::vector<int> original;
+    if (splitChain) {
+      grouped.resize((size_t)n);
+      original.resize((size_t)n);
+      int off = 0;
+      for (int i = 0; i < nChains; ++i) {
+        S.rawFirst[(size_t)i] = off;
+        off += S.rawLen[(size_t)i];
+      }
+      auto next = S.rawFirst;
+      for (int t = 0; t < n; ++t) {
+        const int cid = chainMap.find(tp[t].chain);
+        const int pos = next[(size_t)cid]++;
+        grouped[(size_t)pos] = tp[t];
+        original[(size_t)pos] = t;
+      }
+      tp = grouped.data();
+      // The UID run check above was performed in the original order.
+      uidContig = false;
+    }
     const int* chainLenP = S.rawLen.data();
     const int* offsetP = S.rawFirst.data();
     if (!chainsSorted) {
@@ -665,7 +693,10 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
     for (const auto& [s, e] : S.segs) {
       for (int t = s; t < e; ++t) kp[wpos++] = t;
     }
-    if (!disjoint) std::sort(keep.begin(), keep.end());
+    if (splitChain) {
+      for (int& t : keep) t = original[(size_t)t];
+    }
+    if (splitChain || !disjoint) std::sort(keep.begin(), keep.end());
     out.keep = std::move(keep);
     return out;
   }

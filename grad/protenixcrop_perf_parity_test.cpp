@@ -190,7 +190,8 @@ struct LoggedDraws {
 };
 
 static void assertCropParity(const char* label, const std::vector<pxcrop::Token>& tok, int cropSize,
-                             const std::vector<int>& refChains, uint64_t seed, int method) {
+                             const std::vector<int>& refChains, uint64_t seed, int method,
+                             const std::vector<int>& groupedOrder = {}) {
   LoggedDraws logRef(seed, method), logNew(seed, method);
   auto dRef = logRef.make();
   auto dNew = logNew.make();
@@ -199,7 +200,18 @@ static void assertCropParity(const char* label, const std::vector<pxcrop::Token>
   std::string errRef, errNew;
   pxcrop::Crop cRef, cNew;
   try {
-    cRef = ref_pxcrop::crop(tok, cropSize, refChains, dRef);
+    // The original contiguous algorithm assumes each chain is a single run.
+    // For interleaved fixtures supply that layout to the unchanged reference
+    // and map its result back. The implementation sees the original layout.
+    if (method == 0 && !groupedOrder.empty()) {
+      std::vector<pxcrop::Token> ordered;
+      for (int t : groupedOrder) ordered.push_back(tok.at((size_t)t));
+      cRef = ref_pxcrop::crop(ordered, cropSize, refChains, dRef);
+      for (int& t : cRef.keep) t = groupedOrder.at((size_t)t);
+      std::sort(cRef.keep.begin(), cRef.keep.end());
+    } else {
+      cRef = ref_pxcrop::crop(tok, cropSize, refChains, dRef);
+    }
   } catch (const std::exception& e) {
     threwRef = true;
     errRef = e.what();
@@ -311,6 +323,17 @@ static std::vector<pxcrop::Token> buildSyntheticEntry(uint64_t seed, int nChains
 
 int main(int argc, char** argv) {
   {
+    // No preferred chains. The old first+length calculation selected token
+    // 1 twice and skipped token 3 even when keeping the entire example.
+    const std::vector<pxcrop::Token> tok = {
+        {7, {}, true, 0, 2}, {2, {}, true, 1, 2},
+        {7, {}, true, 2, 2}, {2, {}, true, 3, 2}};
+    for (int k = 1; k <= 4; ++k) {
+      for (uint64_t seed = 0; seed < 12; ++seed)
+        assertCropParity("interleaved_chains", tok, k, {}, seed, 0, {0, 2, 1, 3});
+    }
+  }
+  {
     // Exercise tokens() as well as crop(). First-seen chain IDs must survive
     // growing the lookup table and revisiting earlier IDs out of order.
     constexpr int n = 134, dense = 2;
@@ -380,8 +403,8 @@ int main(int argc, char** argv) {
         {INT_MAX, {0.f, 0.f, 0.f}, false, -1, 0},
     };
     for (int m : {0, 1, 2}) {
-      assertCropParity("extreme_intmax_flt", tok, 2, {INT_MAX, 0}, 789, m);
-      assertCropParity("uncropped_k_eq_n", tok, 10, {INT_MAX, 0}, 790, m);
+      assertCropParity("extreme_intmax_flt", tok, 2, {INT_MAX, 0}, 789, m, {0, 2, 1});
+      assertCropParity("uncropped_k_eq_n", tok, 10, {INT_MAX, 0}, 790, m, {0, 2, 1});
     }
 
     // Negative chain IDs in spatial/interface modes (allowed there) and rejected in contiguous mode.

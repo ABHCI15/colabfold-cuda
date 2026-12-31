@@ -261,6 +261,8 @@ static void runParity() {
         std::vector<int> sorted = keep;
         std::sort(sorted.begin(), sorted.end());
         check(keep.size() == want, "cropTokens kept a different count than the budget");
+        check(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+              "cropTokens selected the same token twice");
         check(sorted.empty() || (sorted.front() >= 0 && sorted.back() < nTok),
               "cropTokens kept a token outside the fixture");
         check(strat == "ContiguousCropping" || strat == "SpatialCropping" ||
