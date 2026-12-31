@@ -29,13 +29,31 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <cfenv>
 #ifdef __linux__
 #include <sched.h>
 #endif
-#if (defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)) && !defined(__CUDACC__)
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__))
 #include <immintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
+#endif
+#if !defined(__CUDACC__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define PX_X86_RUNTIME_AVX2 1
+#else
+#define PX_X86_RUNTIME_AVX2 0
+#endif
+#if PX_X86_RUNTIME_AVX2 && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define PX_X86_RUNTIME_AVX512 1
+#else
+#define PX_X86_RUNTIME_AVX512 0
+#endif
+#if defined(__GLIBC__) || defined(__APPLE__)
+#define PX_ZIV_EXP_OK 1
+#else
+#define PX_ZIV_EXP_OK 0
 #endif
 #include "of3loss.h"
 
@@ -217,13 +235,42 @@ inline int availCpus() {
   return cached;
 }
 
+static inline bool isRoundNearest() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+static inline int hwSimdMode() noexcept {
+#if !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return 2;
+#elif PX_X86_RUNTIME_AVX512
+  static const int mode = __builtin_cpu_supports("avx512f") ? 2 :
+                          (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#elif defined(__AVX2__) && defined(__FMA__)
+  return 1;
+#elif PX_X86_RUNTIME_AVX2
+  static const int mode = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
 // 106-bit double-double tables for Ziv-certified 0-ULP SIMD exp(double).
 // Pre-rounding approximation error is < 8e-4 ULP (AVX-512 deg-8, N=16) and < 2e-5 ULP (AVX2/NEON deg-6, N=128);
 // any lane within the Ziv rounding margin (0.015 ULP on glibc <= 0.502 ULP; 0.04 ULP on Apple <= 0.515 ULP) or
 // outside [-708, 709] falls back directly to std::exp, guaranteeing 0-ULP identity with platform libm.
-#if (defined(__GLIBC__) || defined(__APPLE__)) && \
-    (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__))) && \
-    !defined(__CUDACC__)
+#if PX_ZIV_EXP_OK && !defined(__CUDACC__) && \
+    (PX_X86_RUNTIME_AVX512 || PX_X86_RUNTIME_AVX2 || defined(__AVX512F__) || \
+     (defined(__AVX2__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__)))
 template <int N>
 struct alignas(64) ZivExpTable {
   double hi[N];
@@ -272,25 +319,19 @@ struct alignas(64) ZivExpTable {
   }
 };
 
-#if defined(__AVX512F__)
+#if PX_X86_RUNTIME_AVX512 || defined(__AVX512F__)
 inline const ZivExpTable<16>& zivExpTable16() {
   static const ZivExpTable<16> tbl;
   return tbl;
 }
-static inline __m512d load8d(const float* p) noexcept { return _mm512_cvtps_pd(_mm256_loadu_ps(p)); }
-static inline __m512d load8d(const double* p) noexcept { return _mm512_loadu_pd(p); }
-#elif defined(__AVX2__) && defined(__FMA__)
+#endif
+#if PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__))
 inline const ZivExpTable<128>& zivExpTable128() {
   static const ZivExpTable<128> tbl;
   return tbl;
 }
-static inline __m256d load4d(const float* p) noexcept { return _mm256_cvtps_pd(_mm_loadu_ps(p)); }
-static inline __m256d load4d(const double* p) noexcept { return _mm256_loadu_pd(p); }
-#elif defined(__ARM_NEON) && defined(__aarch64__)
-inline const ZivExpTable<128>& zivExpTable128() {
-  static const ZivExpTable<128> tbl;
-  return tbl;
-}
+#endif
+#if defined(__ARM_NEON) && defined(__aarch64__)
 static inline void load4dNeon(const float* p, float64x2_t& v0, float64x2_t& v1) noexcept {
   const float32x4_t lf = vld1q_f32(p);
   v0 = vcvt_f64_f32(vget_low_f32(lf));
@@ -303,64 +344,93 @@ static inline void load4dNeon(const double* p, float64x2_t& v0, float64x2_t& v1)
 #endif
 #endif
 
+#if !defined(__CUDACC__) && (PX_X86_RUNTIME_AVX512 || defined(__AVX512F__))
 template <class R>
-static inline double maxRowFast(const R* __restrict__ lg, int K) noexcept {
-#if defined(__AVX512F__) && !defined(__CUDACC__)
+#if PX_X86_RUNTIME_AVX512
+__attribute__((target("avx512f")))
+#endif
+static inline double maxRowAvx512(const R* __restrict__ lg, int K) noexcept {
+  double mx = (double)lg[0];
+  int k = 0;
   if constexpr (std::is_same_v<R, float>) {
     if (K >= 16) {
-      __m512 vmax = _mm512_loadu_ps(lg);
-      __mmask16 nanM = _mm512_cmp_ps_mask(vmax, vmax, _CMP_UNORD_Q);
-      int k = 16;
-      for (; k + 16 <= K; k += 16) {
+      __m512 vm = _mm512_set1_ps(lg[0]);
+      for (; k + 15 < K; k += 16) {
         const __m512 v = _mm512_loadu_ps(lg + k);
-        nanM |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
-        vmax = _mm512_max_ps(vmax, v);
+        vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
       }
-      if (__builtin_expect(nanM == 0, 1)) {
-        double mx = (double)_mm512_reduce_max_ps(vmax);
-        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-        return mx;
-      }
+      alignas(64) float tmp[16];
+      _mm512_store_ps(tmp, vm);
+      float mf = tmp[0];
+      for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
+      mx = (double)mf;
     }
   } else if constexpr (std::is_same_v<R, double>) {
     if (K >= 8) {
-      __m512d vmax = _mm512_loadu_pd(lg);
-      __mmask8 nanM = _mm512_cmp_pd_mask(vmax, vmax, _CMP_UNORD_Q);
-      int k = 8;
-      for (; k + 8 <= K; k += 8) {
+      __m512d vm = _mm512_set1_pd(lg[0]);
+      for (; k + 7 < K; k += 8) {
         const __m512d v = _mm512_loadu_pd(lg + k);
-        nanM |= _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
-        vmax = _mm512_max_pd(vmax, v);
+        vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
       }
-      if (__builtin_expect(nanM == 0, 1)) {
-        double mx = _mm512_reduce_max_pd(vmax);
-        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-        return mx;
-      }
+      alignas(64) double tmp[8];
+      _mm512_store_pd(tmp, vm);
+      mx = tmp[0];
+      for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
     }
   }
-#elif defined(__AVX2__) && !defined(__CUDACC__)
+  for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  return mx;
+}
+#endif
+
+#if !defined(__CUDACC__) && (PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+template <class R>
+#if PX_X86_RUNTIME_AVX2
+__attribute__((target("avx2,fma")))
+#endif
+static inline double maxRowAvx2(const R* __restrict__ lg, int K) noexcept {
+  double mx = (double)lg[0];
+  int k = 0;
   if constexpr (std::is_same_v<R, float>) {
     if (K >= 8) {
-      __m256 vmax = _mm256_loadu_ps(lg);
-      __m256 nanV = _mm256_cmp_ps(vmax, vmax, _CMP_UNORD_Q);
-      int k = 8;
-      for (; k + 8 <= K; k += 8) {
+      __m256 vm = _mm256_set1_ps(lg[0]);
+      for (; k + 7 < K; k += 8) {
         const __m256 v = _mm256_loadu_ps(lg + k);
-        nanV = _mm256_or_ps(nanV, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
-        vmax = _mm256_max_ps(vmax, v);
+        vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
       }
-      if (__builtin_expect(_mm256_movemask_ps(nanV) == 0, 1)) {
-        const __m128 hi = _mm256_extractf128_ps(vmax, 1);
-        __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), hi);
-        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
-        double mx = (double)_mm_cvtss_f32(m);
-        for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-        return mx;
+      alignas(32) float tmp[8];
+      _mm256_store_ps(tmp, vm);
+      float mf = tmp[0];
+      for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
+      mx = (double)mf;
+    }
+  } else if constexpr (std::is_same_v<R, double>) {
+    if (K >= 4) {
+      __m256d vm = _mm256_set1_pd(lg[0]);
+      for (; k + 3 < K; k += 4) {
+        const __m256d v = _mm256_loadu_pd(lg + k);
+        vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
       }
+      alignas(32) double tmp[4];
+      _mm256_store_pd(tmp, vm);
+      mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
     }
   }
+  for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  return mx;
+}
+#endif
+
+template <class R>
+static inline double maxRowFast(const R* __restrict__ lg, int K) noexcept {
+#if !defined(__CUDACC__) && (PX_X86_RUNTIME_AVX512 || defined(__AVX512F__) || PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+  const int mode = hwSimdMode();
+#if PX_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+  if (mode == 2) return maxRowAvx512(lg, K);
+#endif
+#if PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+  if (mode >= 1) return maxRowAvx2(lg, K);
+#endif
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
   if constexpr (std::is_same_v<R, float>) {
     if (K >= 8) {
@@ -386,10 +456,12 @@ static inline double maxRowFast(const R* __restrict__ lg, int K) noexcept {
   return mx;
 }
 
+#if PX_ZIV_EXP_OK && !defined(__CUDACC__) && (PX_X86_RUNTIME_AVX512 || defined(__AVX512F__))
 template <class R>
-static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double* __restrict__ out) noexcept {
-#if (defined(__GLIBC__) || defined(__APPLE__)) && defined(__AVX512F__) && !defined(__CUDACC__)
-  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+#if PX_X86_RUNTIME_AVX512
+__attribute__((target("avx512f")))
+#endif
+static inline void expRowAvx512(const R* __restrict__ lg, int K, double mx, double* __restrict__ out) noexcept {
   const auto& tbl = zivExpTable16();
   const __m512d vmx = _mm512_set1_pd(mx);
   const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
@@ -418,8 +490,16 @@ static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double
     const int lim = std::min(K, blk + 64);
     uint64_t badMask = 0;
     for (k = blk; k + 8 <= lim; k += 8) {
-      const __m512d vx = _mm512_sub_pd(load8d(lg + k), vmx);
-      const __mmask8 okR = _mm512_cmp_pd_mask(vx, kLoRange, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vx, kHiRange, _CMP_LE_OQ);
+      __m512d raw;
+      if constexpr (std::is_same_v<R, float>) raw = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
+      else raw = _mm512_loadu_pd(lg + k);
+      const __m512d vx = _mm512_sub_pd(raw, vmx);
+      // Tiny nonzero shifts round exp(x) to one, but r^2 or r^4 can underflow.
+      const __m512i mag = _mm512_and_si512(_mm512_castpd_si512(vx), kAbsMask);
+      const __mmask8 safe = _mm512_cmpeq_epi64_mask(mag, _mm512_setzero_si512()) |
+                            _mm512_cmp_epu64_mask(mag, _mm512_castpd_si512(_mm512_set1_pd(0x1p-128)), _MM_CMPINT_GE);
+      const __mmask8 okR = safe & _mm512_cmp_pd_mask(vx, kLoRange, _CMP_GE_OQ) &
+                           _mm512_cmp_pd_mask(vx, kHiRange, _CMP_LE_OQ);
       const __m512d vxs = _mm512_mask_mov_pd(kZero, okR, vx);
       const __m512d kd = _mm512_roundscale_pd(_mm512_mul_pd(vxs, kInv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
       const __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kd));
@@ -460,10 +540,15 @@ static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double
     }
   }
   for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
-  return;
-  }
-#elif (defined(__GLIBC__) || defined(__APPLE__)) && defined(__AVX2__) && defined(__FMA__) && !defined(__CUDACC__)
-  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+}
+#endif
+
+#if PX_ZIV_EXP_OK && !defined(__CUDACC__) && (PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+template <class R>
+#if PX_X86_RUNTIME_AVX2
+__attribute__((target("avx2,fma")))
+#endif
+static inline void expRowAvx2(const R* __restrict__ lg, int K, double mx, double* __restrict__ out) noexcept {
   const auto& tbl = zivExpTable128();
   const __m256d vmx = _mm256_set1_pd(mx);
   const __m256d kLoRange = _mm256_set1_pd(-708.0), kHiRange = _mm256_set1_pd(709.0);
@@ -489,8 +574,15 @@ static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double
     const int lim = std::min(K, blk + 64);
     uint64_t badMask = 0;
     for (k = blk; k + 4 <= lim; k += 4) {
-      const __m256d vx = _mm256_sub_pd(load4d(lg + k), vmx);
-      const __m256d okR = _mm256_and_pd(_mm256_cmp_pd(vx, kLoRange, _CMP_GE_OQ), _mm256_cmp_pd(vx, kHiRange, _CMP_LE_OQ));
+      __m256d raw;
+      if constexpr (std::is_same_v<R, float>) raw = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
+      else raw = _mm256_loadu_pd(lg + k);
+      const __m256d vx = _mm256_sub_pd(raw, vmx);
+      const __m256d mag = _mm256_and_pd(vx, kAbsMask);
+      const __m256d safe = _mm256_or_pd(_mm256_cmp_pd(mag, _mm256_setzero_pd(), _CMP_EQ_OQ),
+                                        _mm256_cmp_pd(mag, _mm256_set1_pd(0x1p-128), _CMP_GE_OQ));
+      const __m256d okR = _mm256_and_pd(safe, _mm256_and_pd(_mm256_cmp_pd(vx, kLoRange, _CMP_GE_OQ),
+                                                           _mm256_cmp_pd(vx, kHiRange, _CMP_LE_OQ)));
       const __m256d vxs = _mm256_and_pd(vx, okR);
       const __m256d kdShift = _mm256_fmadd_pd(vxs, kInv, kShift);
       const __m256d kd = _mm256_sub_pd(kdShift, kShift);
@@ -529,90 +621,113 @@ static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double
     }
   }
   for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
-  return;
-  }
-#elif (defined(__GLIBC__) || defined(__APPLE__)) && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
-  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
-  const auto& tbl = zivExpTable128();
-  const float64x2_t vmx = vdupq_n_f64(mx);
-  const float64x2_t kLoRange = vdupq_n_f64(-708.0), kHiRange = vdupq_n_f64(709.0);
-  const float64x2_t kZero = vdupq_n_f64(0.0);
-  const float64x2_t kInv = vdupq_n_f64(0x1.71547652b82fep+7);
-  const float64x2_t kHi = vdupq_n_f64(0x1.62e42fef00000p-8), kLo = vdupq_n_f64(0x1.473de6af278edp-41);
-  const float64x2_t c2 = vdupq_n_f64(0.5);
-  const float64x2_t c3 = vdupq_n_f64(0.16666666666666666);
-  const float64x2_t c4 = vdupq_n_f64(0.041666666666666664);
-  const float64x2_t c5 = vdupq_n_f64(0.0083333333333333332);
-  const float64x2_t c6 = vdupq_n_f64(0.0013888888888888889);
-  const float64x2_t kOne = vdupq_n_f64(1.0);
-#ifdef __GLIBC__
-  const float64x2_t kTgt = vdupq_n_f64(0.97 * 0x1p-53), kTle = vdupq_n_f64(0.97 * 0x1p-54);
-#else
-  const float64x2_t kTgt = vdupq_n_f64(0.92 * 0x1p-53), kTle = vdupq_n_f64(0.92 * 0x1p-54);
+}
 #endif
-  int k = 0;
-  for (int blk = 0; blk < K; blk += 64) {
-    const int lim = std::min(K, blk + 64);
-    uint64_t badMask = 0;
-    for (k = blk; k + 4 <= lim; k += 4) {
-      float64x2_t raw0, raw1;
-      load4dNeon(lg + k, raw0, raw1);
-      const float64x2_t vx0 = vsubq_f64(raw0, vmx), vx1 = vsubq_f64(raw1, vmx);
-      const uint64x2_t fin0 = vceqq_f64(vx0, vx0), fin1 = vceqq_f64(vx1, vx1);
-      const float64x2_t vxn0 = vbslq_f64(fin0, vx0, kZero), vxn1 = vbslq_f64(fin1, vx1, kZero);
-      const uint64x2_t okR0 = vandq_u64(fin0, vandq_u64(vcgeq_f64(vxn0, kLoRange), vcleq_f64(vxn0, kHiRange)));
-      const uint64x2_t okR1 = vandq_u64(fin1, vandq_u64(vcgeq_f64(vxn1, kLoRange), vcleq_f64(vxn1, kHiRange)));
-      const float64x2_t vxs0 = vbslq_f64(okR0, vx0, kZero), vxs1 = vbslq_f64(okR1, vx1, kZero);
-      const float64x2_t kd0 = vrndnq_f64(vmulq_f64(vxs0, kInv)), kd1 = vrndnq_f64(vmulq_f64(vxs1, kInv));
-      const int64x2_t ki0 = vcvtq_s64_f64(kd0), ki1 = vcvtq_s64_f64(kd1);
-      const float64x2_t rhi0 = vfmsq_f64(vxs0, kd0, kHi), rhi1 = vfmsq_f64(vxs1, kd1, kHi);
-      const float64x2_t r0 = vfmsq_f64(rhi0, kd0, kLo), r1 = vfmsq_f64(rhi1, kd1, kLo);
-      const float64x2_t rlo0 = vfmsq_f64(vsubq_f64(rhi0, r0), kd0, kLo);
-      const float64x2_t rlo1 = vfmsq_f64(vsubq_f64(rhi1, r1), kd1, kLo);
-      const float64x2_t r20 = vmulq_f64(r0, r0), r21 = vmulq_f64(r1, r1);
-      const float64x2_t p456_0 = vfmaq_f64(c4, r0, vfmaq_f64(c5, r0, c6));
-      const float64x2_t p456_1 = vfmaq_f64(c4, r1, vfmaq_f64(c5, r1, c6));
-      const float64x2_t q0 = vfmaq_f64(rlo0, r20, vfmaq_f64(vfmaq_f64(c2, r0, c3), r20, p456_0));
-      const float64x2_t q1 = vfmaq_f64(rlo1, r21, vfmaq_f64(vfmaq_f64(c2, r1, c3), r21, p456_1));
-      const float64x2_t e0 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 0) & 127)]);
-      const float64x2_t e1 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 1) & 127)]);
-      const float64x2_t e2 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 0) & 127)]);
-      const float64x2_t e3 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 1) & 127)]);
-      const float64x2_t th0 = vuzp1q_f64(e0, e1), tl0 = vuzp2q_f64(e0, e1);
-      const float64x2_t th1 = vuzp1q_f64(e2, e3), tl1 = vuzp2q_f64(e2, e3);
-      const float64x2_t hr0 = vmulq_f64(th0, r0), hr1 = vmulq_f64(th1, r1);
-      const float64x2_t hre0 = vnegq_f64(vfmsq_f64(hr0, th0, r0)), hre1 = vnegq_f64(vfmsq_f64(hr1, th1, r1));
-      const float64x2_t dlo0 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl0, tl0, r0), hre0), th0, q0);
-      const float64x2_t dlo1 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl1, tl1, r1), hre1), th1, q1);
-      const float64x2_t s10 = vaddq_f64(th0, hr0), s11 = vaddq_f64(th1, hr1);
-      const float64x2_t e10 = vaddq_f64(vsubq_f64(th0, s10), hr0), e11 = vaddq_f64(vsubq_f64(th1, s11), hr1);
-      const float64x2_t tot0 = vaddq_f64(e10, dlo0), tot1 = vaddq_f64(e11, dlo1);
-      const float64x2_t res0 = vaddq_f64(s10, tot0), res1 = vaddq_f64(s11, tot1);
-      const float64x2_t err0 = vaddq_f64(vsubq_f64(s10, res0), tot0), err1 = vaddq_f64(vsubq_f64(s11, res1), tot1);
-      const float64x2_t thr0 = vbslq_f64(vcgtq_f64(res0, kOne), kTgt, kTle);
-      const float64x2_t thr1 = vbslq_f64(vcgtq_f64(res1, kOne), kTgt, kTle);
-      const uint64x2_t ok0 = vandq_u64(okR0, vcltq_f64(vabsq_f64(err0), thr0));
-      const uint64x2_t ok1 = vandq_u64(okR1, vcltq_f64(vabsq_f64(err1), thr1));
-      const float64x2_t sc0 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res0),
-          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki0, 7), 52))));
-      const float64x2_t sc1 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res1),
-          vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki1, 7), 52))));
-      vst1q_f64(out + k, sc0);
-      vst1q_f64(out + k + 2, sc1);
-      const uint64_t b0 = (~vgetq_lane_u64(ok0, 0)) & 1ull;
-      const uint64_t b1 = (~vgetq_lane_u64(ok0, 1)) & 2ull;
-      const uint64_t b2 = (~vgetq_lane_u64(ok1, 0)) & 4ull;
-      const uint64_t b3 = (~vgetq_lane_u64(ok1, 1)) & 8ull;
-      badMask |= (b0 | b1 | b2 | b3) << (k - blk);
+
+template <class R>
+static inline void expRowFast(const R* __restrict__ lg, int K, double mx, double* __restrict__ out) noexcept {
+#if PX_ZIV_EXP_OK && !defined(__CUDACC__)
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    if (isRoundNearest()) {
+#if PX_X86_RUNTIME_AVX512 || defined(__AVX512F__) || PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+      const int mode = hwSimdMode();
+#if PX_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+      if (mode == 2) {
+        expRowAvx512(lg, K, mx, out);
+        return;
+      }
+#endif
+#if PX_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+      if (mode >= 1) {
+        expRowAvx2(lg, K, mx, out);
+        return;
+      }
+#endif
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+      const auto& tbl = zivExpTable128();
+      const float64x2_t vmx = vdupq_n_f64(mx);
+      const float64x2_t kLoRange = vdupq_n_f64(-708.0), kHiRange = vdupq_n_f64(709.0);
+      const float64x2_t kZero = vdupq_n_f64(0.0);
+      const float64x2_t kInv = vdupq_n_f64(0x1.71547652b82fep+7);
+      const float64x2_t kHi = vdupq_n_f64(0x1.62e42fef00000p-8), kLo = vdupq_n_f64(0x1.473de6af278edp-41);
+      const float64x2_t c2 = vdupq_n_f64(0.5);
+      const float64x2_t c3 = vdupq_n_f64(0.16666666666666666);
+      const float64x2_t c4 = vdupq_n_f64(0.041666666666666664);
+      const float64x2_t c5 = vdupq_n_f64(0.0083333333333333332);
+      const float64x2_t c6 = vdupq_n_f64(0.0013888888888888889);
+      const float64x2_t kOne = vdupq_n_f64(1.0);
+#ifdef __GLIBC__
+      const float64x2_t kTgt = vdupq_n_f64(0.97 * 0x1p-53), kTle = vdupq_n_f64(0.97 * 0x1p-54);
+#else
+      const float64x2_t kTgt = vdupq_n_f64(0.92 * 0x1p-53), kTle = vdupq_n_f64(0.92 * 0x1p-54);
+#endif
+      int k = 0;
+      for (int blk = 0; blk < K; blk += 64) {
+        const int lim = std::min(K, blk + 64);
+        uint64_t badMask = 0;
+        for (k = blk; k + 4 <= lim; k += 4) {
+          float64x2_t raw0, raw1;
+          load4dNeon(lg + k, raw0, raw1);
+          const float64x2_t vx0 = vsubq_f64(raw0, vmx), vx1 = vsubq_f64(raw1, vmx);
+          const uint64x2_t fin0 = vceqq_f64(vx0, vx0), fin1 = vceqq_f64(vx1, vx1);
+          const float64x2_t vxn0 = vbslq_f64(fin0, vx0, kZero), vxn1 = vbslq_f64(fin1, vx1, kZero);
+          const uint64x2_t safe0 = vorrq_u64(vceqq_f64(vxn0, kZero), vcgeq_f64(vabsq_f64(vxn0), vdupq_n_f64(0x1p-128)));
+          const uint64x2_t okR0 = vandq_u64(safe0, vandq_u64(fin0, vandq_u64(vcgeq_f64(vxn0, kLoRange), vcleq_f64(vxn0, kHiRange))));
+          const uint64x2_t safe1 = vorrq_u64(vceqq_f64(vxn1, kZero), vcgeq_f64(vabsq_f64(vxn1), vdupq_n_f64(0x1p-128)));
+          const uint64x2_t okR1 = vandq_u64(safe1, vandq_u64(fin1, vandq_u64(vcgeq_f64(vxn1, kLoRange), vcleq_f64(vxn1, kHiRange))));
+          const float64x2_t vxs0 = vbslq_f64(okR0, vx0, kZero), vxs1 = vbslq_f64(okR1, vx1, kZero);
+          const float64x2_t kd0 = vrndnq_f64(vmulq_f64(vxs0, kInv)), kd1 = vrndnq_f64(vmulq_f64(vxs1, kInv));
+          const int64x2_t ki0 = vcvtq_s64_f64(kd0), ki1 = vcvtq_s64_f64(kd1);
+          const float64x2_t rhi0 = vfmsq_f64(vxs0, kd0, kHi), rhi1 = vfmsq_f64(vxs1, kd1, kHi);
+          const float64x2_t r0 = vfmsq_f64(rhi0, kd0, kLo), r1 = vfmsq_f64(rhi1, kd1, kLo);
+          const float64x2_t rlo0 = vfmsq_f64(vsubq_f64(rhi0, r0), kd0, kLo);
+          const float64x2_t rlo1 = vfmsq_f64(vsubq_f64(rhi1, r1), kd1, kLo);
+          const float64x2_t r20 = vmulq_f64(r0, r0), r21 = vmulq_f64(r1, r1);
+          const float64x2_t p456_0 = vfmaq_f64(c4, r0, vfmaq_f64(c5, r0, c6));
+          const float64x2_t p456_1 = vfmaq_f64(c4, r1, vfmaq_f64(c5, r1, c6));
+          const float64x2_t q0 = vfmaq_f64(rlo0, r20, vfmaq_f64(vfmaq_f64(c2, r0, c3), r20, p456_0));
+          const float64x2_t q1 = vfmaq_f64(rlo1, r21, vfmaq_f64(vfmaq_f64(c2, r1, c3), r21, p456_1));
+          const float64x2_t e0 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 0) & 127)]);
+          const float64x2_t e1 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki0, 1) & 127)]);
+          const float64x2_t e2 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 0) & 127)]);
+          const float64x2_t e3 = vld1q_f64(tbl.hl[(int)(vgetq_lane_s64(ki1, 1) & 127)]);
+          const float64x2_t th0 = vuzp1q_f64(e0, e1), tl0 = vuzp2q_f64(e0, e1);
+          const float64x2_t th1 = vuzp1q_f64(e2, e3), tl1 = vuzp2q_f64(e2, e3);
+          const float64x2_t hr0 = vmulq_f64(th0, r0), hr1 = vmulq_f64(th1, r1);
+          const float64x2_t hre0 = vnegq_f64(vfmsq_f64(hr0, th0, r0)), hre1 = vnegq_f64(vfmsq_f64(hr1, th1, r1));
+          const float64x2_t dlo0 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl0, tl0, r0), hre0), th0, q0);
+          const float64x2_t dlo1 = vfmaq_f64(vaddq_f64(vfmaq_f64(tl1, tl1, r1), hre1), th1, q1);
+          const float64x2_t s10 = vaddq_f64(th0, hr0), s11 = vaddq_f64(th1, hr1);
+          const float64x2_t e10 = vaddq_f64(vsubq_f64(th0, s10), hr0), e11 = vaddq_f64(vsubq_f64(th1, s11), hr1);
+          const float64x2_t tot0 = vaddq_f64(e10, dlo0), tot1 = vaddq_f64(e11, dlo1);
+          const float64x2_t res0 = vaddq_f64(s10, tot0), res1 = vaddq_f64(s11, tot1);
+          const float64x2_t err0 = vaddq_f64(vsubq_f64(s10, res0), tot0), err1 = vaddq_f64(vsubq_f64(s11, res1), tot1);
+          const float64x2_t thr0 = vbslq_f64(vcgtq_f64(res0, kOne), kTgt, kTle);
+          const float64x2_t thr1 = vbslq_f64(vcgtq_f64(res1, kOne), kTgt, kTle);
+          const uint64x2_t ok0 = vandq_u64(okR0, vcltq_f64(vabsq_f64(err0), thr0));
+          const uint64x2_t ok1 = vandq_u64(okR1, vcltq_f64(vabsq_f64(err1), thr1));
+          const float64x2_t sc0 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res0),
+              vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki0, 7), 52))));
+          const float64x2_t sc1 = vreinterpretq_f64_u64(vaddq_u64(vreinterpretq_u64_f64(res1),
+              vreinterpretq_u64_s64(vshlq_n_s64(vshrq_n_s64(ki1, 7), 52))));
+          vst1q_f64(out + k, sc0);
+          vst1q_f64(out + k + 2, sc1);
+          const uint64_t b0 = (~vgetq_lane_u64(ok0, 0)) & 1ull;
+          const uint64_t b1 = (~vgetq_lane_u64(ok0, 1)) & 2ull;
+          const uint64_t b2 = (~vgetq_lane_u64(ok1, 0)) & 4ull;
+          const uint64_t b3 = (~vgetq_lane_u64(ok1, 1)) & 8ull;
+          badMask |= (b0 | b1 | b2 | b3) << (k - blk);
+        }
+        while (badMask) {
+          const int idx = blk + __builtin_ctzll(badMask);
+          badMask &= badMask - 1;
+          out[idx] = std::exp((double)lg[idx] - mx);
+        }
+      }
+      for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
+      return;
+#endif
     }
-    while (badMask) {
-      const int idx = blk + __builtin_ctzll(badMask);
-      badMask &= badMask - 1;
-      out[idx] = std::exp((double)lg[idx] - mx);
-    }
-  }
-  for (; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
-  return;
   }
 #endif
   for (int k = 0; k < K; ++k) out[k] = std::exp((double)lg[k] - mx);
