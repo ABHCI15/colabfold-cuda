@@ -2699,12 +2699,13 @@ static int foldMain(int argc, char** argv) {
         std::vector<std::decay_t<decltype(*dev)>> staged(n * width);
         std::vector<float> row(n * width), block;
         for (size_t a = 0; a < chains.size(); ++a) {
-          std::vector<size_t> others; std::vector<std::string> paths; std::vector<FILE*> files;
+          std::vector<size_t> others; std::vector<std::string> paths;
+          std::vector<std::unique_ptr<FILE, int (*)(FILE*)>> files;      // (closed if a served job fails part-way: a later file's open, a copy)
           for (size_t b = bothOrders ? 0 : a + 1; b < chains.size(); ++b) {
             if (b == a) continue;
             others.push_back(b);
             paths.push_back(npyPath(base + "_" + name + "_" + chains[a].first + "-" + chains[b].first + ".npy"));
-            files.push_back(openNpy(paths.back(), { chains[a].second.size(), chains[b].second.size(), width }));
+            files.emplace_back(openNpy(paths.back(), { chains[a].second.size(), chains[b].second.size(), width }), &fclose);
           }
           if (files.empty()) continue;
           for (size_t i : chains[a].second) {
@@ -2715,10 +2716,10 @@ static int foldMain(int argc, char** argv) {
             for (size_t f = 0; f < files.size(); ++f) {
               block.clear();
               for (size_t j : chains[others[f]].second) block.insert(block.end(), row.begin() + j * width, row.begin() + (j + 1) * width);
-              fwrite(block.data(), sizeof(float), block.size(), files[f]);
+              fwrite(block.data(), sizeof(float), block.size(), files[f].get());
             }
           }
-          for (size_t f = 0; f < files.size(); ++f) closeNpy(files[f], paths[f]);
+          for (size_t f = 0; f < files.size(); ++f) closeNpy(files[f].release(), paths[f]);
         }
       };
       if (savePair) writeNpyFromDevice<float>(npyPath(base + "_single_embeddings.npy"), t.single, { n, (size_t)t.Cs });
