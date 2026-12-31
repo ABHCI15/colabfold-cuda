@@ -251,7 +251,13 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
       if (sum > 0.f) {
         const float bc = (cBlse * lseVal + cBmean * bMean + cBstd * bStd +
                           cBmax * bMax + cLogk * log2f((float)max(1, kCnt)) + cBias) * invCTau;
-        outCent = isfinite(bc) ? __float2half_rn(bc) : __float2half(-INFINITY);
+        const half bcH = __float2half_rn(bc);
+        if (!isfinite(bc) || !isfinite(__half2float(bcH))) {
+          outVal = NAN;
+          outCent = __float2half(-INFINITY);
+        } else {
+          outCent = bcH;
+        }
       }
 #endif
     }
@@ -797,7 +803,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   };
 
 #if LF_TRICENT16
-  const int nTotal = nTiles + ((nk16 + BK - 1) / BK);
+  const int nTotal = (nTiles < nk16) ? (nTiles + ((nk16 + BK - 1) / BK)) : nTiles;
 #else
   const int nTotal = nTiles;
 #endif
@@ -968,6 +974,7 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   // Stage 1: Bias 16x16 evolved summary (wLse*B_lse + wMean*B_mean + wStd*B_std) [+ bCent]
   dim3 gBias((unsigned)nk, (unsigned)nk, (unsigned)heads);
 #if LF_TRICENT16
+  static_assert(LF_TRICENT16_CTAU_MILLI > 0, "LF_TRICENT16_CTAU_MILLI must be > 0");
   const float cTau    = (float)LF_TRICENT16_CTAU_MILLI * 1e-3f;
   const float invCTau = 1.f / cTau;
   const float cBlse   = (float)LF_TRICENT16_CBLSE_MILLI * 1e-3f;
