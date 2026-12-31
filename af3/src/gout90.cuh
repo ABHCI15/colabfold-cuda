@@ -2924,9 +2924,8 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
             uint32_t w[16];
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-              const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-              asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                           : "=r"(w[4 * u + 0]), "=r"(w[4 * u + 1]), "=r"(w[4 * u + 2]), "=r"(w[4 * u + 3]) : "l"(ptr) : "memory");
+              const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+              w[4 * u + 0] = v.x; w[4 * u + 1] = v.y; w[4 * u + 2] = v.z; w[4 * u + 3] = v.w;
             }
             la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
@@ -2963,9 +2962,8 @@ __global__ void __launch_bounds__(LayT3W2Tin::NTHR, 1) goutTrans3TinE8K(const __
             uint32_t w[16];
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-              const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-              asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                           : "=r"(w[4 * u + 0]), "=r"(w[4 * u + 1]), "=r"(w[4 * u + 2]), "=r"(w[4 * u + 3]) : "l"(ptr) : "memory");
+              const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+              w[4 * u + 0] = v.x; w[4 * u + 1] = v.y; w[4 * u + 2] = v.z; w[4 * u + 3] = v.w;
             }
             la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
@@ -4051,9 +4049,9 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
         const int s1 = (int)(w & 3u), s2 = (int)((w + 1u) & 3u), s3 = (int)((w + 2u) & 3u);
         barWait(wFull + s1, (w >> 2) & 1u);
         if (cw || j > 0) asm volatile("barrier.cta.sync %0, 256;\n" :: "r"(4 + cw) : "memory");
+        if (cw != 2 || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 + nextCwI) : "memory");
         if (j > 0) { __syncwarp(); if (lane == 0) barArrive(wEmpty + ((w - 1u) & 3u)); }
         barWait(wFull + s2, ((w + 1u) >> 2) & 1u);
-        if (cw != 2 || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 + nextCwI) : "memory");
         __syncwarp();
         if (lane == 0) { barArrive(wEmpty + s1); barArrive(wEmpty + s2); }
         barWait(wFull + s3, ((w + 2u) >> 2) & 1u);
@@ -4393,6 +4391,7 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
         mmaRS128h0<0>(ab, af[0], l1, h1); mmaRS128h<32>(ab, af[1], l1, h1);
         mmaRS128h<64>(ab, af[2], l1, h1); mmaRS128h<96>(ab, af[3], l1, h1);
         wgCommit();
+        if (cw != 2 || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 + nextCw) : "memory");
         if constexpr (!IS_FIRST) {
           wgWait1();
           __syncwarp();
@@ -4405,7 +4404,6 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
         mmaRS128h<0>(ab, af[4], l2, h2);  mmaRS128h<32>(ab, af[5], l2, h2);
         mmaRS128h<64>(ab, af[6], l2, h2); mmaRS128h<96>(ab, af[7], l2, h2);
         wgCommit();
-        if (cw != 2 || j + 1 < NHC) asm volatile("barrier.cta.arrive %0, 256;\n" :: "r"(4 + nextCw) : "memory");
         wgWait1();
         __syncwarp();
         if (lane == 0) barArrive(wEmpty + s1);
@@ -4515,9 +4513,8 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3Tin16K(const __grid_
           uint32_t lw[16];
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
-            const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(lw[4 * u + 0]), "=r"(lw[4 * u + 1]), "=r"(lw[4 * u + 2]), "=r"(lw[4 * u + 3]) : "l"(ptr) : "memory");
+            const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+            lw[4 * u + 0] = v.x; lw[4 * u + 1] = v.y; lw[4 * u + 2] = v.z; lw[4 * u + 3] = v.w;
           }
           la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll

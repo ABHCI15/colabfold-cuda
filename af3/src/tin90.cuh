@@ -240,11 +240,8 @@ __global__ void __launch_bounds__(RR * 128, 1) tin90K(const __grid_constant__ P 
       for (int nb = 0; nb < 2; ++nb) {
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-          const uint4* ptr = p.lnhW + ((nb * 8 + g) * 4 + q) * 4 + u;
-          uint4 v;
-          asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr) : "memory");
-          wln[nb][u] = v;
+          const uint4* ptr = p.lnhW + (nb * 4 + u) * 32 + (g * 4 + q);
+          wln[nb][u] = __ldg(ptr);
         }
       }
     }
@@ -1308,7 +1305,8 @@ __global__ void lnhFoldK(const half* __restrict__ W, const float* __restrict__ g
   __syncthreads();
   const float delta = (4.f * (pB[0] + pB[1] + pB[2] + pB[3]) - (pA[0] + pA[1] + pA[2] + pA[3])) * (1.f / C);
   const int nb = n >> 3, gg = n & 7, ks = k >> 4, kk = k & 15, hf = kk >> 3, qq = (kk & 7) >> 1, e = kk & 1;
-  dst[(size_t)((((nb * 8 + gg) * 4 + qq) * 8 + ks) * 2 + hf) * 2 + e] = __float2half_rn(a + delta);
+  const int ln = gg * 4 + qq, u = ks >> 1, sub = ((ks & 1) * 2 + hf) * 2 + e;
+  dst[(size_t)(((nb * 4 + u) * 32 + ln) * 8 + sub)] = __float2half_rn(a + delta);
 }
 inline const uint4* lnhPacked(const half* W, const float* g, const float* b) {
   struct Key {

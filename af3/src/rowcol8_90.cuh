@@ -3084,9 +3084,8 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
           uint32_t w[16];
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
-            const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(w[4 * u + 0]), "=r"(w[4 * u + 1]), "=r"(w[4 * u + 2]), "=r"(w[4 * u + 3]) : "l"(ptr) : "memory");
+            const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+            w[4 * u + 0] = v.x; w[4 * u + 1] = v.y; w[4 * u + 2] = v.z; w[4 * u + 3] = v.w;
           }
           la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
@@ -3820,9 +3819,8 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBothOpt(const __grid_c
           uint32_t w[16];
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
-            const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(w[4 * u + 0]), "=r"(w[4 * u + 1]), "=r"(w[4 * u + 2]), "=r"(w[4 * u + 3]) : "l"(ptr) : "memory");
+            const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+            w[4 * u + 0] = v.x; w[4 * u + 1] = v.y; w[4 * u + 2] = v.z; w[4 * u + 3] = v.w;
           }
           la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
