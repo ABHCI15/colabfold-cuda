@@ -221,58 +221,162 @@ double medianMs(Fn fn, int warmup, int iters) {
   return samples[samples.size() / 2];
 }
 
+// Benchmark arms print a digest of what they computed.  A printed digest asserts nothing,
+// so every arm below additionally checks (a) that the digest is identical on every one of
+// the warmup+timed calls, and (b) an invariant that the arm's own generator guarantees.
+// Both are derived from the input, never from a measured or blessed baseline.
+int g_failures = 0;
+
+void checkImpl(bool ok, const char* what, int line) {
+  if (!ok) {
+    std::cout << "FAIL (line " << line << "): " << what << "\n";
+    ++g_failures;
+  }
+}
+#define CHECK(cond, what) checkImpl((cond), (what), __LINE__)
+
+// Tracks the digest across repeated calls of one timed lambda.
+struct DigestStability {
+  uint64_t first = 0;
+  bool seen = false;
+  const char* name;
+  explicit DigestStability(const char* n) : name(n) {}
+  void observe(uint64_t lh) {
+    if (!seen) {
+      first = lh;
+      seen = true;
+    } else {
+      checkImpl(lh == first, name, 0);
+    }
+  }
+};
+
+// residues() may only permute truth coordinates among the atoms of a group; it must never
+// invent, drop or leak a coordinate across group boundaries.  Holds for any group size.
+void checkTruthIsPermuted(const std::vector<std::vector<std::vector<int>>>& gs,
+                          const std::vector<double>& xtBefore, const std::vector<double>& xtAfter,
+                          const char* what) {
+  for (const auto& g : gs) {
+    std::vector<std::array<double, 3>> before, after;
+    before.reserve(g[0].size());
+    after.reserve(g[0].size());
+    for (int idx : g[0]) {
+      before.push_back({xtBefore[idx * 3 + 0], xtBefore[idx * 3 + 1], xtBefore[idx * 3 + 2]});
+      after.push_back({xtAfter[idx * 3 + 0], xtAfter[idx * 3 + 1], xtAfter[idx * 3 + 2]});
+    }
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    if (before != after) {
+      checkImpl(false, what, 0);
+      return;
+    }
+  }
+}
+
+// For disjoint 2-cycle groups the swapped truth ordering IS reachable by the one non-identity
+// row, so the optimum restores xt to x exactly -- the same invariant runParityTests() case 4
+// asserts, re-applied at benchmark scale.
+void checkTwoCycleRestored(const std::vector<std::vector<std::vector<int>>>& gs,
+                           const std::vector<double>& x, const std::vector<double>& xt,
+                           const char* what) {
+  for (const auto& g : gs)
+    for (int idx : g[0])
+      for (int q = 0; q < 3; ++q)
+        if (std::fabs(xt[idx * 3 + q] - x[idx * 3 + q]) >= 1e-12) {
+          checkImpl(false, what, 0);
+          return;
+        }
+}
+
 void runBench() {
   uint64_t sink = 0;
 
   // 1. subunits: 16 copies x 20 tokens x 8 dense slots.
   {
-    const of3::PermInput P = makeOligomer(16, 20, 8, true);
-    const of3::PermInput Porig = makeOligomer(16, 20, 8, false);
+    const int kCopies = 16;
+    const of3::PermInput P = makeOligomer(kCopies, 20, 8, true);
+    const of3::PermInput Porig = makeOligomer(kCopies, 20, 8, false);
     std::vector<int> keep(P.n);
     for (int i = 0; i < P.n; ++i) keep[i] = i;
     std::vector<double> xtOut(P.xt.size()), gmOut(P.gm.size());
     std::map<int, int> assigned;
     uint64_t h = 0;
+    DigestStability stab("subunits_16x20x8: digest differs between identical calls");
     const double ms = medianMs([&] {
       rf3sym::subunits(P, keep, Porig.xt, xtOut, gmOut, &assigned);
       uint64_t lh = hashVecD(1469598103934665603ULL, xtOut);
       lh = hashVecD(lh, gmOut);
       h = lh;
+      stab.observe(lh);
       sink ^= lh;
     }, 3, 11);
+    // makeOligomer(..., true) sources copy c from copy (c + 2) % kCopies, so subunits() must
+    // recover exactly that relabelling.  No measured baseline involved.
+    CHECK(assigned.size() == static_cast<size_t>(kCopies),
+          "subunits_16x20x8: every copy must be assigned");
+    for (int c = 0; c < kCopies; ++c)
+      CHECK(assigned[(c + 2) % kCopies] == c, "subunits_16x20x8: copy relabelling");
     std::cout << "subunits_16x20x8     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
   // 1b. Larger subunits: 24 copies x 60 tokens x 8 dense slots (11,520 slots).
   {
-    const of3::PermInput P = makeOligomer(24, 60, 8, true);
-    const of3::PermInput Porig = makeOligomer(24, 60, 8, false);
+    const int kCopies = 24;
+    const of3::PermInput P = makeOligomer(kCopies, 60, 8, true);
+    const of3::PermInput Porig = makeOligomer(kCopies, 60, 8, false);
     std::vector<int> keep(P.n);
     for (int i = 0; i < P.n; ++i) keep[i] = i;
     std::vector<double> xtOut(P.xt.size()), gmOut(P.gm.size());
     std::map<int, int> assigned;
     uint64_t h = 0;
+    DigestStability stab("subunits_24x60x8: digest differs between identical calls");
     const double ms = medianMs([&] {
       rf3sym::subunits(P, keep, Porig.xt, xtOut, gmOut, &assigned);
       uint64_t lh = hashVecD(1469598103934665603ULL, xtOut);
       lh = hashVecD(lh, gmOut);
       h = lh;
+      stab.observe(lh);
       sink ^= lh;
     }, 3, 11);
+    CHECK(assigned.size() == static_cast<size_t>(kCopies),
+          "subunits_24x60x8: every copy must be assigned");
+    for (int c = 0; c < kCopies; ++c)
+      CHECK(assigned[(c + 2) % kCopies] == c, "subunits_24x60x8: copy relabelling");
     std::cout << "subunits_24x60x8     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
   // 2. groups: 120 residues x 12 atoms x 6 permutations.
   {
-    const of3::PermInput P = makeGroupInput(120, 12, 6);
+    const int kRes = 120, kDense = 12, kM = 6;
+    const of3::PermInput P = makeGroupInput(kRes, kDense, kM);
     std::vector<int> keep(P.n);
     for (int i = 0; i < P.n; ++i) keep[i] = i;
     uint64_t h = 0;
+    DigestStability stab("groups_120x12xM6: digest differs between identical calls");
+    std::vector<std::vector<std::vector<int>>> lastGs;
     const double ms = medianMs([&] {
-      const auto gs = rf3sym::groups(P, keep);
-      h = hashGroups(gs);
-      sink ^= h;
+      auto gs = rf3sym::groups(P, keep);
+      const uint64_t lh = hashGroups(gs);
+      h = lh;
+      stab.observe(lh);
+      sink ^= lh;
+      lastGs = std::move(gs);
     }, 3, 11);
+    // makeGroupInput injects no duplicate names here, so every residue keeps all kM rows and
+    // every row is a bijection over its kDense slots.  Structural, not a blessed number.
+    CHECK(lastGs.size() == static_cast<size_t>(kRes), "groups_120x12xM6: one group per residue");
+    for (const auto& g : lastGs) {
+      CHECK(g.size() == static_cast<size_t>(kM), "groups_120x12xM6: all rows retained");
+      for (const auto& r : g) {
+        CHECK(r.size() == static_cast<size_t>(kDense), "groups_120x12xM6: row width");
+        std::vector<int> s = r;
+        std::sort(s.begin(), s.end());
+        bool bij = true;
+        for (size_t i = 1; i < s.size(); ++i)
+          if (s[i] == s[i - 1]) bij = false;
+        CHECK(bij, "groups_120x12xM6: row must be a bijection");
+      }
+    }
     std::cout << "groups_120x12xM6     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -297,12 +401,17 @@ void runBench() {
     }
     std::vector<double> xt, gm;
     uint64_t h = 0;
+    DigestStability stab("residues_120g_2cyc: digest differs between identical calls");
     const double ms = medianMs([&] {
       xt = xtBase; gm = gmBase;
       rf3sym::residues(gs, exists, x, xt, gm);
-      h = hashVecD(1469598103934665603ULL, xt);
-      sink ^= h;
+      const uint64_t lh = hashVecD(1469598103934665603ULL, xt);
+      h = lh;
+      stab.observe(lh);
+      sink ^= lh;
     }, 3, 11);
+    checkTruthIsPermuted(gs, xtBase, xt, "residues_120g_2cyc: truth must only be permuted in-group");
+    checkTwoCycleRestored(gs, x, xt, "residues_120g_2cyc: 2-cycle optimum must restore xt to x");
     std::cout << "residues_120g_2cyc   " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -330,12 +439,23 @@ void runBench() {
     }
     std::vector<double> xt, gm;
     uint64_t h = 0;
+    DigestStability stab("residues_32g_M4_512: digest differs between identical calls");
     const double ms = medianMs([&] {
       xt = xtBase; gm = gmBase;
       rf3sym::residues(gs, exists, x, xt, gm);
-      h = hashVecD(1469598103934665603ULL, xt);
-      sink ^= h;
+      const uint64_t lh = hashVecD(1469598103934665603ULL, xt);
+      h = lh;
+      stab.observe(lh);
+      sink ^= lh;
     }, 3, 11);
+    // Only the four cyclic rotations are offered here, and the injected b <-> b+2 transposition
+    // is not one of them, so xt is NOT expected to return to x.  The in-group permutation
+    // invariant still holds and is the strongest claim available without a measured baseline.
+    checkTruthIsPermuted(gs, xtBase, xt, "residues_32g_M4_512: truth must only be permuted in-group");
+    // NOTE: this arm's digest is still not pinned to anything.  Only the four cyclic rotations
+    // are offered and the injected b <-> b+2 transposition is not among them, so the optimum is
+    // not known by construction.  Pinning it would need either a blessed hash or a change to the
+    // injected permutation (which would change what the arm measures); neither is done here.
     std::cout << "residues_32g_M4_512  " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -360,12 +480,17 @@ void runBench() {
     }
     std::vector<double> xt, gm;
     uint64_t h = 0;
+    DigestStability stab("residues_200g_2k: digest differs between identical calls");
     const double ms = medianMs([&] {
       xt = xtBase; gm = gmBase;
       rf3sym::residues(gs, exists, x, xt, gm);
-      h = hashVecD(1469598103934665603ULL, xt);
-      sink ^= h;
+      const uint64_t lh = hashVecD(1469598103934665603ULL, xt);
+      h = lh;
+      stab.observe(lh);
+      sink ^= lh;
     }, 3, 11);
+    checkTruthIsPermuted(gs, xtBase, xt, "residues_200g_2k: truth must only be permuted in-group");
+    checkTwoCycleRestored(gs, x, xt, "residues_200g_2k: 2-cycle optimum must restore xt to x");
     std::cout << "residues_200g_2k     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -390,12 +515,17 @@ void runBench() {
     }
     std::vector<double> xt, gm;
     uint64_t h = 0;
+    DigestStability stab("residues_500g_4k: digest differs between identical calls");
     const double ms = medianMs([&] {
       xt = xtBase; gm = gmBase;
       rf3sym::residues(gs, exists, x, xt, gm);
-      h = hashVecD(1469598103934665603ULL, xt);
-      sink ^= h;
+      const uint64_t lh = hashVecD(1469598103934665603ULL, xt);
+      h = lh;
+      stab.observe(lh);
+      sink ^= lh;
     }, 3, 11);
+    checkTruthIsPermuted(gs, xtBase, xt, "residues_500g_4k: truth must only be permuted in-group");
+    checkTwoCycleRestored(gs, x, xt, "residues_500g_4k: 2-cycle optimum must restore xt to x");
     std::cout << "residues_500g_4k     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -408,6 +538,7 @@ void runBench() {
       fixed[i] = {moving[i][1] + 2.0, -moving[i][0] + 1.0, moving[i][2] - 0.5};
     }
     uint64_t h = 0;
+    DigestStability stab("rmsAlign_500x200: digest differs between identical calls");
     const double ms = medianMs([&] {
       uint64_t lh = 1469598103934665603ULL;
       double mm[3], R[3][3], mf[3];
@@ -416,8 +547,36 @@ void runBench() {
         for (int q = 0; q < 3; ++q) lh = hashDouble(lh, R[q][q]);
       }
       h = lh;
+      stab.observe(lh);
       sink ^= lh;
     }, 3, 11);
+    // `fixed` is an exact rigid image of `moving` (+90 deg about z, then a translation), so the
+    // recovered transform must reproduce it and R must be a proper rotation.  Same tolerance as
+    // runParityTests() case 1; both are properties of the construction, not blessed outputs.
+    {
+      double mm[3], R[3][3], mf[3];
+      rf3sym::rmsAlign(fixed, moving, mm, R, mf);
+      double worst = 0.0;
+      for (size_t i = 0; i < 500; ++i)
+        for (int q = 0; q < 3; ++q) {
+          double p = mf[q];
+          for (int c = 0; c < 3; ++c) p += (moving[i][c] - mm[c]) * R[c][q];
+          worst = std::max(worst, std::fabs(p - fixed[i][q]));
+        }
+      CHECK(worst < 1e-11, "rmsAlign_500x200: must reproduce the exact rigid transform");
+      double orth = 0.0;
+      for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b) {
+          double s = 0.0;
+          for (int c = 0; c < 3; ++c) s += R[a][c] * R[b][c];
+          orth = std::max(orth, std::fabs(s - (a == b ? 1.0 : 0.0)));
+        }
+      CHECK(orth < 1e-12, "rmsAlign_500x200: R must be orthonormal");
+      const double det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1])
+                       - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0])
+                       + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+      CHECK(std::fabs(det - 1.0) < 1e-12, "rmsAlign_500x200: R must be a proper rotation");
+    }
     std::cout << "rmsAlign_500x200     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -430,6 +589,11 @@ int main(int argc, char** argv) {
   runParityTests();
   if (argc > 1 && std::string(argv[1]) == "--bench") {
     runBench();
+    if (g_failures != 0) {
+      std::cout << "rf3sym_alloc_perf_test: " << g_failures << " BENCH CHECK FAILURE(S)\n";
+      return 1;
+    }
+    std::cout << "rf3sym_alloc_perf_test: bench checks ALL PASS\n";
   } else {
     std::cout << "rf3sym_perf_parity_test: ALL PASS\n";
   }
