@@ -29,7 +29,11 @@ template <bool F8, bool PAIR, bool SPARSE = false, bool QK32 = false> struct Lay
   static constexpr int NST = (F8 && QK32) ? 4 : (F8 ? 3 : 2), QS = F8 ? 2 : 1, EB = F8 ? 1 : 2;
   static constexpr int KROW = BK * ((F8 && QK32) ? 32 : 64) * EB, VROW = BK * 64 * EB;
   static constexpr int KV_B = 2 * KROW + 2 * VROW, ONES_B = F8 ? 1024 : 0;
-  static constexpr int KV0 = F8 ? 4 * BIAS_B + (PAIR ? ONES_B : 0) : (PAIR ? 6 : 4) * BIAS_B, KV1 = 2 * BIAS_B, STG = KV0 + KV_B + ONES_B;
+  static constexpr int KV0 = F8 ? 4 * BIAS_B + (PAIR ? ONES_B : 0) : (PAIR ? 6 : 4) * BIAS_B;
+  // A CTA can switch from four bias tiles to a paired tail. Its ones are written only once.
+  static constexpr int KV1 = (F8 && QK32) ? 4 * BIAS_B - KV_B : 2 * BIAS_B, STG = KV0 + KV_B + ONES_B;
+  static_assert(!F8 || !PAIR || (KV1 >= 2 * BIAS_B && KV1 + KV_B >= 4 * BIAS_B && KV1 + KV_B + ONES_B <= KV0),
+                "paired KV must clear two bias tiles and its ones must clear four");
   static constexpr int Q_TILE = 2 * BQ * ((F8 && QK32) ? 32 : 64) * EB, Q_SLOT = 4 * Q_TILE;
   static constexpr int O_ONES = NST * STG, O_Q = O_ONES + (F8 ? 0 : 2048), O_BARS = O_Q + QS * Q_SLOT;
   static constexpr int BYTES = O_BARS + 2 * (NST + QS) * 8 + (SPARSE ? QS * 4 : 0);
