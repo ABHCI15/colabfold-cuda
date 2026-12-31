@@ -10,6 +10,9 @@
 #if LF_OFOLD_TRIMULT80_MX8 < 0 || LF_OFOLD_TRIMULT80_MX8 > 1
 #error "LF_OFOLD_TRIMULT80_MX8 must be 0 or 1"
 #endif
+#if LF_OFOLD_TRIMULT80_MX8 && !LF_OFOLD_DENSE_MX8
+#warning "LF_OFOLD_TRIMULT80_MX8=1 has no effect without LF_OFOLD_DENSE_MX8=1"
+#endif
 
 namespace ofo {
 
@@ -544,7 +547,7 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
     half* x = tmp<half>(P * (size_t)C);
     ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
     half* ah = nullptr;
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
     const half* wLR4Mx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                                p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
     const int TpMx = (T + 31) & ~31;
@@ -556,29 +559,35 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
         dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF)) {
       const size_t qMat = (size_t)TpMx * (size_t)TpMx;
       const size_t sOne = dmx8::sfSize(TpMx, TpMx);
-      dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/true);
-      dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat, /*allowFail=*/true);
-      dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne, /*allowFail=*/true);
-      dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne, /*allowFail=*/true);
-      dmx8::TmpGuard<half> lr4((size_t)rowsPerPageMx * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/true);
-      if (aQ && bQ && aSc && bSc && lr4) {
-        CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
-        CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
-        for (int r0 = 0; r0 < T;) {
-          const int nr = std::min(rowsPerPageMx, T - r0);
-          const size_t rowOff = (size_t)r0 * (size_t)T;
-          lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Mx, lr4.get(), (size_t)nr * (size_t)T, C, 4 * Hm);
-          dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
-          r0 += nr;
-        }
-        lr4.reset();
-        dmx8::TmpGuard<__nv_bfloat16> ubMx(qMat * (size_t)Hm, /*allowFail=*/true);
-        if (ubMx && dmx8::runGemm(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
-          aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
-          ah = tmp<half>(P * (size_t)Hm);
-          dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
-              ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
-        }
+      dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/false);
+      dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat, /*allowFail=*/false);
+      dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne, /*allowFail=*/false);
+      dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne, /*allowFail=*/false);
+      dmx8::TmpGuard<half> lr4((size_t)rowsPerPageMx * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/false);
+      if (!aQ || !bQ || !aSc || !bSc || !lr4) lfFailJob("ofold: triMult mx8 buffer alloc failed");
+      CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+      for (int r0 = 0; r0 < T;) {
+        const int nr = std::min(rowsPerPageMx, T - r0);
+        const size_t rowOff = (size_t)r0 * (size_t)T;
+        lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Mx, lr4.get(), (size_t)nr * (size_t)T, C, 4 * Hm);
+        dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+        r0 += nr;
+      }
+      lr4.reset();
+      dmx8::TmpGuard<__nv_bfloat16> ubMx(qMat * (size_t)Hm, /*allowFail=*/false);
+      if (!ubMx) lfFailJob("ofold: triMult mx8 ubMx alloc failed");
+      const cublasStatus_t stMx =
+          dmx8::runGemmStatus(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF);
+      if (stMx == CUBLAS_STATUS_NOT_SUPPORTED) {
+        // Unsupported config falls through cleanly to I8/FP16 below.
+      } else if (stMx != CUBLAS_STATUS_SUCCESS) {
+        lfFailJob("ofold: dmx8 triBgemmBf16 failed");
+      } else {
+        aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+        ah = tmp<half>(P * (size_t)Hm);
+        dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
+            ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
       }
     }
     if (!ah) {
@@ -609,12 +618,12 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
       lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ub, ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
       fr(ub);
     }
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
 #else
     else
 #endif
 #endif
-#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_DENSE_MX8_TRI && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
     }
     if (!ah)
 #endif
