@@ -46,6 +46,9 @@
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
 #include "af2_sp80.h"      // (Ampere sm_80 --approx=2 --spatt: Block-Sparse Evoformer TriAttn + MSA RowAttn, LF_AF2_SP80=0)
 #endif
+#if LF_AF2_MSA16_SP_ON
+#include "af2_msa16_sp.h"  // (Hopper sm_90a --no-fp8 --approx=2 --spatt: 16-bit Main MSA RowAttn SeerAttention, LF_AF2_MSA16_SP=0)
+#endif
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -639,8 +642,14 @@ inline void af2Flash80Run(const half* qkvg, const half* bias, int stride, OT* ou
 // (flash2RWideKeysFor: unless 48-key tiles pad n meaningfully less). A100, 1,000 residues, 508 rows: the row attention 914 -> 862 ms, the column 524 -> 511 (64 keys
 // there 545: no bias tile for the wider tile to amortise)
 template <bool NB, class B16>
+#if LF_AF2_MSA16_SP_ON
+inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int n, int heads, size_t rows, float scale,
+                     size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0, float vScale = 1.f,
+                     bool spMsa = false) {
+#else
 inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int n, int heads, size_t rows, float scale,
                      size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0, float vScale = 1.f) {
+#endif
   if constexpr (std::is_same_v<B16, half>) {
     if (flashRegStaged()) {   // (a T4: the one-stage register-staged form, its tiles as flash2R1Strided's; MSA16_HALF is true there)
       flashGrid2RRun<32, 2, NB ? 48 : 32, 2, 2, NB, true, B16>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
@@ -650,7 +659,42 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
   if constexpr (!NB && std::is_same_v<B16, __nv_bfloat16>) {
     if (fl90::use(n, rows) && !rowStride && !outRowStride) {
       fl90::GATE_OUT = fl90::GateOut{}; fl90::GATE_OUT.vScale = vScale;
+#if LF_AF2_MSA16_SP_ON
+      int curDev = -1;
+      const bool devOk = spMsa && vScale != 1.f && (cudaGetDevice(&curDev) == cudaSuccess) && curDev >= 0;
+      const bool rowsInRange = (rows <= static_cast<size_t>(af2msa16sp::MAX_ROWS));
+      auto& mw = seer::metaDev16Wide();
+      const bool armSp = devOk && rowsInRange &&
+          af2msa16sp::canArmCall(curDev, n, static_cast<int>(rows), heads, mw.bMax != nullptr && mw.spBuf64 != nullptr);
+      struct Msa16SpScope {
+        bool armed;
+        bool prevSpPass;
+        bool prevRect;
+        int prevMinN;
+        ~Msa16SpScope() {
+          if (armed) {
+            fl90::SPARSE_PASS = prevSpPass;
+            auto& m = seer::metaDev16Wide();
+            m.rectRows = prevRect;
+            m.minNOverride = prevMinN;
+          }
+        }
+      } spScope{armSp, fl90::SPARSE_PASS, mw.rectRows, mw.minNOverride};
+      if (armSp) {
+        fl90::GATE_OUT.sparseOk = true;
+        fl90::GATE_OUT.row0 = 0;
+        fl90::SPARSE_PASS = true;
+        mw.rectRows = true;
+        mw.minNOverride = af2msa16sp::minN();
+        mw.lastLaunchUsed = false;
+      }
       fl90::run<B16, 32>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, (size_t)n * heads * 32, (size_t)heads * 32);
+      if (armSp) {
+        af2msa16sp::recordLaunch(mw.lastLaunchUsed, !lfOutsideCapture(STREAM));
+      }
+#else
+      fl90::run<B16, 32>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, (size_t)n * heads * 32, (size_t)heads * 32);
+#endif
       if (vScale != 1.f && !fl90::GATE_OUT.att) { fprintf(stderr, "af2 msa row attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
       fl90::GATE_OUT = fl90::GateOut{};
       return;
@@ -1128,7 +1172,16 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         fl90::PV_HACC_USED = true;
       } else
 #endif
+#if LF_AF2_MSA16_SP_ON
+      {
+        const bool spMsaRow = BF && !smallRows && t.msaOnes && fl90::use(L, rowsN) && af2msa16sp::isPassActive() &&
+            af2msa16sp::callShapeEligible(R.c_str(), blk, L, stride, w.H, (w.D == w.Dp) ? w.D : 0, C, rowsN,
+                                          !t.msaOnes, keep != nullptr);
+        msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D), 0, 0, 0, 0, vs, spMsaRow);
+      }
+#else
       msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D), 0, 0, 0, 0, vs);
+#endif
       if (emitLn) {
         // the output projection writes the column attention's LayerNorm'd rows as well (outln.cuh): no LN pass there
         half* xn2 = scratch<half>("fcol.xn", rows * C);

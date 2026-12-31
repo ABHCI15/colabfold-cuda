@@ -3603,6 +3603,9 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   p.gate8 = reinterpret_cast<const uint8_t*>(qkvg);
   p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
   p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
+#if LF_AF2_MSA16_SP_ON
+  seer::metaDev16Wide().lastLaunchUsed = false;
+#endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0
 #if LF_BILINEAR_QK_D16
   if (!GATE_OUT.qk16 && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
@@ -3614,6 +3617,9 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
                                      p.qBytes, p.qBytes ? 1.f : (scale * LOG2E), STREAM)) {
     p.spBuf = seer::metaDev16Wide().spBuf64;
     p.spPrebuilt = true;
+#if LF_AF2_MSA16_SP_ON
+    seer::metaDev16Wide().lastLaunchUsed = true;
+#endif
   }
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0

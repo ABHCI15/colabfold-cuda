@@ -73,7 +73,7 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
-#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP) && defined(LF_FL8_4X4_HOT)
+#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON || LF_AF2_SP || LF_AF2_MSA16_SP_ON) && defined(LF_FL8_4X4_HOT)
 namespace seer {
 #if LF_FL_SP_SEER_V3 != 0
 
@@ -2992,12 +2992,28 @@ __global__ void __launch_bounds__(JointCTA<MAX_T>::threads, JointCTA<MAX_T>::min
 #endif
 }
 #endif
+#if LF_AF2_MSA16_SP_ON
+#define LF_WIDE16_JOINT_DIAG (rectRows ? 0u : 2u)
+#define LF_WIDE16_MEAN_DIAG  (rectRows ? 1u : 2u)
+void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                int stride, int heads, int topK, uint64_t chainFloor,
+                                bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream,
+                                bool rectRows) {
+  if (!qkvg || !bias || !bMax || !spBuf || n < 1 || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > MAX_RG4_16 * 4 || heads <= 4 || heads > MAX_H) return;
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+#else
+#define LF_WIDE16_JOINT_DIAG 2u
+#define LF_WIDE16_MEAN_DIAG  2u
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream) {
   const int tiles = (n + 63) / 64;
   const int rg4 = (rows + 3) / 4;
   if (heads <= 4 || heads > MAX_H || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return;
+#endif
   if (chunkRow0 == 0) {
     biasMaxTile16K<false><<<dim3(tiles, tiles, heads), 128, 0, stream>>>(bias, n, stride, bMax);
   }
@@ -3014,25 +3030,25 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 #if LF_FL_SEER_JOINT_4W & 4
     if (tiles <= 16 && !needPair) {
       seerGated16JointMaskK<QB, jStride, 16, false><<<dim3((unsigned)rg4, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
-          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          qkvg, n, rows, chunkRow0, tiles, heads, LF_WIDE16_JOINT_DIAG, chainFloor, qScale,
           massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
     } else if (tiles <= 16) {
       seerGated16JointMaskK<QB, jStride, 16, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), JointCTA<16>::threads, 0, stream>>>(
-          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          qkvg, n, rows, chunkRow0, tiles, heads, LF_WIDE16_JOINT_DIAG, chainFloor, qScale,
           massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
     } else
 #endif
     if (tiles <= 32 && !needPair) {
       seerGated16JointMaskK<QB, jStride, 32, false><<<dim3((unsigned)rg4, (unsigned)heads), 256, 0, stream>>>(
-          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          qkvg, n, rows, chunkRow0, tiles, heads, LF_WIDE16_JOINT_DIAG, chainFloor, qScale,
           massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
     } else if (tiles <= 32) {
       seerGated16JointMaskK<QB, jStride, 32, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          qkvg, n, rows, chunkRow0, tiles, heads, LF_WIDE16_JOINT_DIAG, chainFloor, qScale,
           massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
     } else {
       seerGated16JointMaskK<QB, jStride, 64, true><<<dim3((unsigned)g8Cnt, (unsigned)heads), 256, 0, stream>>>(
-          qkvg, n, rows, chunkRow0, tiles, heads, 2u, chainFloor, qScale,
+          qkvg, n, rows, chunkRow0, tiles, heads, LF_WIDE16_JOINT_DIAG, chainFloor, qScale,
           massFloor, thr, LF_FL_SEER_WIDE_JOINT_MIN_K, LF_FL16_SEER_WIDE_JOINT_MAX_K, pinLast, bMax, spBuf);
     }
   };
@@ -3043,12 +3059,14 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
 #endif
   if (qBytes) {
     seerGated16MeanMaskK<true, jStride><<<dim3(rg4, heads), 256, 0, stream>>>(
-        qkvg, n, rows, chunkRow0, tiles, heads, topK, 2u, chainFloor, qScale, bMax, spBuf);
+        qkvg, n, rows, chunkRow0, tiles, heads, topK, LF_WIDE16_MEAN_DIAG, chainFloor, qScale, bMax, spBuf);
   } else {
     seerGated16MeanMaskK<false, jStride><<<dim3(rg4, heads), 256, 0, stream>>>(
-        qkvg, n, rows, chunkRow0, tiles, heads, topK, 2u, chainFloor, qScale, bMax, spBuf);
+        qkvg, n, rows, chunkRow0, tiles, heads, topK, LF_WIDE16_MEAN_DIAG, chainFloor, qScale, bMax, spBuf);
   }
 }
+#undef LF_WIDE16_JOINT_DIAG
+#undef LF_WIDE16_MEAN_DIAG
 #endif
 #if LF_FL64_SEER != 0
 // D64 16-bit mean selector only. 1 = paired loads and a packed finite
