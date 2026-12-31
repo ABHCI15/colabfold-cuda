@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "h90_api.h"
 
 namespace tc5atom {
 
@@ -42,9 +43,9 @@ struct FfnArgs {
   bool tr2, noRes, raw, roundOut;
 };
 
-bool prepare(Path path);
-void launchQkv(QkvArgs p, CUtensorMap q, CUtensorMap g, CUtensorMap k, CUtensorMap v, cudaStream_t stream);
-void launchFfn(FfnArgs p, CUtensorMap tr, CUtensorMap w1, CUtensorMap w2, bool up, cudaStream_t stream);
+LF_SM100_FALSE(bool prepare(Path path));
+LF_SM100_ACTION(void launchQkv(QkvArgs p, CUtensorMap q, CUtensorMap g, CUtensorMap k, CUtensorMap v, cudaStream_t stream));
+LF_SM100_ACTION(void launchFfn(FfnArgs p, CUtensorMap tr, CUtensorMap w1, CUtensorMap w2, bool up, cudaStream_t stream));
 
 #if defined(LF_AF3_MAIN_TU)
 // use* knows the shapes but not the weight pointers. Cache one map per physical

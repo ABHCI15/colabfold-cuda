@@ -33,3 +33,23 @@
 #define LF_SM120_ZERO(...) __VA_ARGS__
 #define LF_SM120_RET(val, ...) __VA_ARGS__
 #endif
+
+// Non-sm_100 builds omit the sm_100a tcgen05 translation units.
+// Questions and fallible try-launchers return false, error-returning launchers return
+// cudaErrorNotSupported, warmups are no-ops, and unreachable void actions stop loudly.
+#if defined(LF_BUILD_NO_SM100)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM100_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM100_FALSE(...) inline __VA_ARGS__ { return false; }
+#define LF_SM100_NOOP(...) inline __VA_ARGS__ {}
+#define LF_SM100_UNSUP(...) inline __VA_ARGS__ { return cudaErrorNotSupported; }
+#else
+#define LF_SM100_ACTION(...) __VA_ARGS__
+#define LF_SM100_FALSE(...) __VA_ARGS__
+#define LF_SM100_NOOP(...) __VA_ARGS__
+#define LF_SM100_UNSUP(...) __VA_ARGS__
+#endif

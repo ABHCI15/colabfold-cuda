@@ -3,6 +3,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace tc5diff16 {
 
@@ -16,8 +17,8 @@ struct Args {
   bool raw, act16, tanhGate, a2, drop;
 };
 
-bool configure();
-void pack(const half* w, half* dst, int K, cudaStream_t stream);
-void launch(const CUtensorMap& x, const CUtensorMap& w, int tile, Args a, cudaStream_t stream);
+LF_SM100_FALSE(bool configure());
+LF_SM100_ACTION(void pack(const half* w, half* dst, int K, cudaStream_t stream));
+LF_SM100_ACTION(void launch(const CUtensorMap& x, const CUtensorMap& w, int tile, Args a, cudaStream_t stream));
 
 }  // namespace tc5diff16

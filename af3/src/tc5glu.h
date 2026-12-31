@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 #ifndef LF_TC5_GLU_WIDE
 #define LF_TC5_GLU_WIDE 1
@@ -26,11 +27,11 @@ constexpr bool supportedC(int C) {
   return C == 256 || C == 320 || C == 384 || C == 448 || C == 512;
 }
 
-bool ready();
+LF_SM100_FALSE(bool ready());
 
-void packW1UpLaunch(const half* w1, half* out, int C, int I, cudaStream_t stream);
+LF_SM100_ACTION(void packW1UpLaunch(const half* w1, half* out, int C, int I, cudaStream_t stream));
 
-bool upLaunch(int C, const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtensorMap& mapOut,
-              const float* lnScale, const float* lnOffset, int rows, int I, int sms, cudaStream_t stream);
+LF_SM100_FALSE(bool upLaunch(int C, const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtensorMap& mapOut,
+              const float* lnScale, const float* lnOffset, int rows, int I, int sms, cudaStream_t stream));
 
 }  // namespace tc5glu

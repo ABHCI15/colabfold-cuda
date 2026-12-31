@@ -13,23 +13,24 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "h90_api.h"
 #if defined(LF_AF3_MAIN_TU)
 #include <map>
 #include <tuple>
 #endif
 
 namespace tc5msa {
-bool configure(int device, bool capture, size_t limit);
-void pack(const half* w, half* t, int K, int N, cudaStream_t stream);
+LF_SM100_FALSE(bool configure(int device, bool capture, size_t limit));
+LF_SM100_ACTION(void pack(const half* w, half* t, int K, int N, cudaStream_t stream));
 #if LF_TC5_MSA & 1
-void opm(bool p16, int C, const half* P, const CUtensorMap& w, const float* bias, const float* norm,
-         float* pair, float* keep, int i0, int bi, int n, float up, bool after, cudaStream_t stream);
+LF_SM100_ACTION(void opm(bool p16, int C, const half* P, const CUtensorMap& w, const float* bias, const float* norm,
+         float* pair, float* keep, int i0, int bi, int n, float up, bool after, cudaStream_t stream));
 #endif
 #if LF_TC5_MSA & 2
-void vg(const CUtensorMap& ln, const CUtensorMap& v, const CUtensorMap& g, half* vh, half* gate,
-        int sc, int n, int ldw, cudaStream_t stream);
-void out(const CUtensorMap& oh, const CUtensorMap& gate, const CUtensorMap& w, float* msa,
-         int sc, int n, cudaStream_t stream);
+LF_SM100_ACTION(void vg(const CUtensorMap& ln, const CUtensorMap& v, const CUtensorMap& g, half* vh, half* gate,
+        int sc, int n, int ldw, cudaStream_t stream));
+LF_SM100_ACTION(void out(const CUtensorMap& oh, const CUtensorMap& gate, const CUtensorMap& w, float* msa,
+         int sc, int n, cudaStream_t stream));
 #endif
 
 #if defined(LF_AF3_MAIN_TU)

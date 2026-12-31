@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 #ifndef LF_TC5_ATTN2
 #define LF_TC5_ATTN2 1
@@ -31,43 +32,43 @@
 
 namespace tc5attn2 {
 
-bool ready();
-void initSmemAttrs();
+LF_SM100_FALSE(bool ready());
+LF_SM100_NOOP(void initSmemAttrs());
 
-void launchD64F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
+LF_SM100_ACTION(void launchD64F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
-void launchD64F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
+LF_SM100_ACTION(void launchD64F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
 
-void launchPackKv8D64(const half* qkvg, uint8_t* k8, uint8_t* v8, size_t prs, int W,
-                      unsigned* pvOvf, cudaStream_t stream);
-void launchD64F8Half(const CUtensorMap& mb, const CUtensorMap& mk8, const CUtensorMap& mv8,
+LF_SM100_ACTION(void launchPackKv8D64(const half* qkvg, uint8_t* k8, uint8_t* v8, size_t prs, int W,
+                      unsigned* pvOvf, cudaStream_t stream));
+LF_SM100_ACTION(void launchD64F8Half(const CUtensorMap& mb, const CUtensorMap& mk8, const CUtensorMap& mv8,
                      const half* qkvg, half* out, int n, int heads, int rows, float scale,
                      const float* qBias, size_t outRowStride, size_t outPosStride,
-                     int sms, unsigned* pvOvf, cudaStream_t stream);
-void launchD64F8Bf16(const CUtensorMap& mb, const CUtensorMap& mk8, const CUtensorMap& mv8,
+                     int sms, unsigned* pvOvf, cudaStream_t stream));
+LF_SM100_ACTION(void launchD64F8Bf16(const CUtensorMap& mb, const CUtensorMap& mk8, const CUtensorMap& mv8,
                      const half* qkvg, __nv_bfloat16* out, int n, int heads, int rows, float scale,
                      const float* qBias, size_t outRowStride, size_t outPosStride,
-                     int sms, unsigned* pvOvf, cudaStream_t stream);
+                     int sms, unsigned* pvOvf, cudaStream_t stream));
 
-void launchD48F16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
+LF_SM100_ACTION(void launchD48F16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
                   int n, int heads, int rows, float scale, const float* qBias,
-                  int sms, cudaStream_t stream);
+                  int sms, cudaStream_t stream));
 
-void launchD16F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
+LF_SM100_ACTION(void launchD16F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
-void launchD16F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
+LF_SM100_ACTION(void launchD16F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
 
-void launchD32F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
+LF_SM100_ACTION(void launchD32F16Half(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
-void launchD32F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
+LF_SM100_ACTION(void launchD32F16Bf16(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, __nv_bfloat16* out,
                       int n, int heads, int rows, float scale, const float* qBias,
-                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream);
+                      size_t outRowStride, size_t outPosStride, int sms, cudaStream_t stream));
 
 }  // namespace tc5attn2

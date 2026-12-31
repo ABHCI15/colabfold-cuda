@@ -8,6 +8,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 #ifndef LF_TC5_FP8
 #define LF_TC5_FP8 1
@@ -15,18 +16,18 @@
 
 namespace tc5fp8 {
 
-bool ready();
+LF_SM100_FALSE(bool ready());
 
-void gridInTc1Vt8Launch(const CUtensorMap& mapP, const CUtensorMap& mapO, const CUtensorMap& mapK,
+LF_SM100_ACTION(void gridInTc1Vt8Launch(const CUtensorMap& mapP, const CUtensorMap& mapO, const CUtensorMap& mapK,
                         const float* lnScale, const float* lnOffset, const half* WqT, const half* WbT,
                         half* bias, uint8_t* vt8, int n, int NK, int a0, int A, int wa0, int wA,
                         bool tr, int heads, int stride, bool swap, const float* qb,
-                        int sms, cudaStream_t stream);
+                        int sms, cudaStream_t stream));
 
-void triInTc2F8Launch(const CUtensorMap& mapP, const CUtensorMap& mapT, const float* mask,
+LF_SM100_ACTION(void triInTc2F8Launch(const CUtensorMap& mapP, const CUtensorMap& mapT, const float* mask,
                       const float* lnScale, const float* lnOffset,
                       const half* WpT, const half* WgT, const half* WlT,
                       uint8_t* a8, uint8_t* b8, int n, int np, size_t cs, bool T,
-                      int sms, cudaStream_t stream);
+                      int sms, cudaStream_t stream));
 
 }  // namespace tc5fp8

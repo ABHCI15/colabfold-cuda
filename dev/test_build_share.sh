@@ -59,6 +59,7 @@ if [ -n "$src" ]; then
   echo "$port $(basename "$src" .cu)" >> "$dir/calls"
   if [[ $all == *" -DLF_BUILD_NO_H90_ATTN=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no120"; fi
+  if [[ $all == *" -DLF_BUILD_NO_SM100=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no100"; fi
   if [[ $all == *" -DLF_AF2_ONLY=1 "* ]]; then echo "$(basename "$src" .cu)" >> "$dir/only"; fi
   if [ -f "$dir/fail" ] && [ "$port $(basename "$src" .cu)" = "$(cat "$dir/fail")" ]; then exit 1; fi
 fi
@@ -107,7 +108,7 @@ targets() {
   r="$(sandbox targets)"
   for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
            gout90_{hot,bias,gin,gin_bias}_tu {ginw90,ginw90_many,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu \
-           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu; do
+           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
   local extra=' (gout90(_hot|_bias|_gin|_gin_bias)?|tout90(_hot)?|ginw90(_many)?|tinw90|toutw90|atom90|upswiglu90)_tu$'
@@ -152,6 +153,20 @@ targets() {
   NVCC_APPEND_FLAGS="-gencode arch=compute_120a,code=sm_120a" run "$r" af3
   [ ! -s "$r/bin/no120" ]
   want "sm120 appended" "$(grep -Ec ' (mpfa12_tu|mx8grid12_tu|mx8tri12_tu|mx8wide12_tu)$' "$r/bin/calls")" 4
+  : > "$r/bin/no100"
+  test_archs="80"
+  run "$r" af3
+  if grep -Eq ' (tc5attn2_tu|tc5f16_tu|tc5grid128_tu|tc5wide_tu)$' "$r/bin/calls"; then return 1; fi
+  want "sm80 no100 flag" "$(grep -c '^af3 af3$' "$r/bin/no100")" 1
+  : > "$r/bin/no100"
+  test_archs="80 100a"
+  run "$r" af3
+  [ ! -s "$r/bin/no100" ]
+  want "sm100 kept" "$(grep -Ec ' (tc5attn2_tu|tc5f16_tu|tc5grid128_tu|tc5wide_tu)$' "$r/bin/calls")" 4
+  test_archs=80
+  NVCC_APPEND_FLAGS="-gencode arch=compute_100a,code=sm_100a" run "$r" af3
+  [ ! -s "$r/bin/no100" ]
+  want "sm100 appended" "$(grep -Ec ' (tc5attn2_tu|tc5f16_tu|tc5grid128_tu|tc5wide_tu)$' "$r/bin/calls")" 4
 }
 shard_retry() {
   local r scenario expected links status

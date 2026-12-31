@@ -11,6 +11,7 @@
 #include <climits>
 #include <cstdint>
 #include <map>
+#include "h90_api.h"
 #if defined(LF_AF3_MAIN_TU)
 #include "tc5optional.cuh"
 #endif
@@ -19,10 +20,10 @@ namespace tc5diffup {
 constexpr int K = 768, Hidden = 1536, Pairs = 128, Groups = Hidden / Pairs;
 constexpr int TileM = 256, TileK = 64;
 
-bool configure();
-cudaError_t pack(const half* w, half* dst, cudaStream_t stream);
-cudaError_t launch(const CUtensorMap& x, const CUtensorMap& w, const CUtensorMap& y,
-                   int rows, cudaStream_t stream);
+LF_SM100_FALSE(bool configure());
+LF_SM100_UNSUP(cudaError_t pack(const half* w, half* dst, cudaStream_t stream));
+LF_SM100_UNSUP(cudaError_t launch(const CUtensorMap& x, const CUtensorMap& w, const CUtensorMap& y,
+                   int rows, cudaStream_t stream));
 
 #if defined(LF_AF3_MAIN_TU)
 inline bool validW1(const half* w, size_t elements);

@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include "h90_api.h"
 
 namespace tc5gridwide {
 
@@ -26,10 +27,10 @@ struct Args {
   bool tr, swap;
 };
 
-bool probe(int C);
-cudaError_t pack(const half* q, const half* k, const half* v, const half* g, const half* b,
-                 half* dst, int C, cudaStream_t stream);
-cudaError_t launch(int C, const Maps& maps, Args args, cudaStream_t stream);
+LF_SM100_FALSE(bool probe(int C));
+LF_SM100_UNSUP(cudaError_t pack(const half* q, const half* k, const half* v, const half* g, const half* b,
+                 half* dst, int C, cudaStream_t stream));
+LF_SM100_UNSUP(cudaError_t launch(int C, const Maps& maps, Args args, cudaStream_t stream));
 
 }  // namespace tc5gridwide
 #endif

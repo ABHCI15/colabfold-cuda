@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 #ifndef LF_TC5_WIDE
 #define LF_TC5_WIDE 1
@@ -19,21 +20,21 @@
 
 namespace tc5wide {
 
-bool ready();
+LF_SM100_FALSE(bool ready());
 
-void kMajorExactLaunch(const half* w, half* t, int K, int N, cudaStream_t stream);
+LF_SM100_ACTION(void kMajorExactLaunch(const half* w, half* t, int K, int N, cudaStream_t stream));
 
-void triOutWideLaunch(int C, bool useR64,
+LF_SM100_ACTION(void triOutWideLaunch(int C, bool useR64,
                       const CUtensorMap& mapProd, const CUtensorMap& mapW0, const CUtensorMap& mapW1,
                       const CUtensorMap& mapP, const CUtensorMap& mapT2,
                       const float* cnScale, const float* cnOffset, const float* ob,
-                      int L, int K, int sms, cudaStream_t stream);
+                      int L, int K, int sms, cudaStream_t stream));
 
-void triInWideLaunch(int C, bool outF8, bool useR64,
+LF_SM100_ACTION(void triInWideLaunch(int C, bool outF8, bool useR64,
                      const CUtensorMap& mapP, const CUtensorMap& mapWp, const CUtensorMap& mapWg,
                      const CUtensorMap& mapWl0, const CUtensorMap& mapWl1, const CUtensorMap& mapT2,
                      const float* mask, const float* lnScale, const float* lnOffset,
                      void* aOut, void* bOut, size_t cs, int n, int np, int K, bool T,
-                     int sms, cudaStream_t stream);
+                     int sms, cudaStream_t stream));
 
 }  // namespace tc5wide

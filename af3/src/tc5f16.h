@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 #ifndef LF_TC5_FP16
 #define LF_TC5_FP16 1
@@ -17,23 +18,23 @@
 
 namespace tc5f16 {
 
-bool ready();
+LF_SM100_FALSE(bool ready());
 
-void kMajorExactLaunch(const half* w, half* t, int K, int N, cudaStream_t stream);
+LF_SM100_ACTION(void kMajorExactLaunch(const half* w, half* t, int K, int N, cudaStream_t stream));
 
-void flashTc16Launch(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
-                     int n, int heads, int rows, float scale, const float* qBias, int sms, cudaStream_t stream);
+LF_SM100_ACTION(void flashTc16Launch(const CUtensorMap& mb, const CUtensorMap& mkv, const half* qkvg, half* out,
+                     int n, int heads, int rows, float scale, const float* qBias, int sms, cudaStream_t stream));
 
-void gridInTc16Launch(const CUtensorMap& mp, const CUtensorMap& mo,
+LF_SM100_ACTION(void gridInTc16Launch(const CUtensorMap& mp, const CUtensorMap& mo,
                       const float* lnScale, const float* lnOffset,
                       const half* WqT, const half* WbT, half* bias,
                       int n, int a0, int A, int wa0, bool tr, int heads, int stride, bool swap,
-                      const float* qb, int sms, cudaStream_t stream);
+                      const float* qb, int sms, cudaStream_t stream));
 
-void triInTc16Launch(const CUtensorMap& mp, const CUtensorMap& mt,
+LF_SM100_ACTION(void triInTc16Launch(const CUtensorMap& mp, const CUtensorMap& mt,
                      const float* mask, const float* lnScale, const float* lnOffset,
                      const half* WpT, const half* WgT, const half* WlT,
                      __nv_bfloat16* aOut, __nv_bfloat16* bOut,
-                     int n, int np, size_t cs, bool T, int sms, cudaStream_t stream);
+                     int n, int np, size_t cs, bool T, int sms, cudaStream_t stream));
 
 }  // namespace tc5f16
