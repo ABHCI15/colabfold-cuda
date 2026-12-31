@@ -35,9 +35,7 @@
 #ifndef LF_AF2_MULTI_VSMOOTH
 #define LF_AF2_MULTI_VSMOOTH 0 // opt-in V-Smooth (deferVBias + V8T=2) for AF2 Multimer dense --fp8 (8a0/8a2)
 #endif
-#ifndef LF_AF2_TIN_PROD8
-#define LF_AF2_TIN_PROD8 0     // (build.sh af2 --define=LF_AF2_TIN_PROD8=1: opt in to FP32-accum dynamic-QKV8 3-WG toutGin90K8 + pass-0 E4M3 incoming prod at L>528)
-#endif
+#include "../../af3/src/tout90_af2.h"
 #ifndef LF_AF2_SP
 #define LF_AF2_SP 0
 #endif

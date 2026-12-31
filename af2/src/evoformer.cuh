@@ -2,6 +2,7 @@
 // (alphafold3/af2/model/modules.py: EmbeddingsAndEvoformer, EvoformerIteration), float32.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include "../../af3/src/tout90_af2.h"
 // Hopper pair-stack fusion switches (af2.cu sets these to 1 when linking tout90_tu.cu/gout90_tu.cu;
 // standalone includers default them to 0 so expressions outside #if compile cleanly).
 #ifndef LF_AF2_PAIR_FUSE
@@ -3088,9 +3089,6 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #endif
 #if LF_AF2_TOUT_TIN8_E8 < 0 || LF_AF2_TOUT_TIN8_E8 > 2
 #error "LF_AF2_TOUT_TIN8_E8 must be 0, 1 or 2"
-#endif
-#ifndef LF_AF2_TIN_PROD8
-#define LF_AF2_TIN_PROD8 0
 #endif
 #if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
 namespace af2_prod8 {

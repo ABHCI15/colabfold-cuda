@@ -94,11 +94,18 @@ namespace tout90 {
 namespace tout90 {
 // A form of a kernel template named by a type: toutHotK<F<...>>() is its kernel. The forms folds launch by default are
 // instantiated in tout90_hot_tu.cu alone (tout90_hot.h); every other form stays here.
+// Also tag FTG. The hot-unit link uses toutHotK<FTG<...>>, not a direct ParamsTG parameter.
+#if LF_AF2_TIN_PROD8
+inline namespace incoming_prod8 {
+#endif
 template <bool K8, bool Q8, int LM = 0, bool K136 = false, int PACK_M = 0, bool HACC = false, bool GO_E8 = false, bool QKV_E8 = false, bool KV_RND = false, bool PROD_E8 = false, int R_ = 2, bool GO_H = false, bool RF3_TRIM = false, bool SEER = false>
 struct FTG {
   using T = void (*)(ParamsTG);
   static T k() { return toutGin90K<K8, Q8, LM, K136, PACK_M, HACC, GO_E8, QKV_E8, KV_RND, PROD_E8, R_, GO_H, RF3_TRIM, SEER>; }
 };
+#if LF_AF2_TIN_PROD8
+}  // namespace incoming_prod8
+#endif
 template <bool HACC = false, bool RF3_TRIM = false>
 struct FTT3 {
   using T = void (*)(ParamsTT16_3);

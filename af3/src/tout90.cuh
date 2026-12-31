@@ -23,7 +23,11 @@
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
-#ifndef LF_AF2_TIN_PROD8
+#if defined(LF_TOUT90_AF2)
+#include "tout90_af2.h"
+#else
+// A global --define in a joint build must not change the af3 parameter or shared-memory layout.
+#undef LF_AF2_TIN_PROD8
 #define LF_AF2_TIN_PROD8 0
 #endif
 #include "flash90_vscale.cuh"
@@ -787,6 +791,10 @@ struct LayTG136 {
 };
 static_assert(LayTG136::WK_O + 2 * LayTG136::WK_SL == LayTG::BAR_O, "toutGin90 K136 layout");
 
+// Tag the host-to-dispatch symbol by layout. An old or wrong-port object must fail to link.
+#if LF_AF2_TIN_PROD8
+inline namespace incoming_prod8 {
+#endif
 struct ParamsTG {
   CUtensorMap mprod, mprodE, mp, mpE, mwo, mwg, mwqkv, mwb, mo, moE, mo8, mo8E;
   const float *gc, *bc, *gi, *bi, *g_gin, *b_gin;
@@ -821,6 +829,9 @@ struct ParamsTG {
 #endif
 #endif
 };
+#if LF_AF2_TIN_PROD8
+}  // namespace incoming_prod8
+#endif
 
 #if !defined(LF_AF3_MAIN_TU) && !defined(LF_PAIR90_TU_SPLIT)
 #if LF_GIN90
