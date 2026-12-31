@@ -3280,6 +3280,214 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
 #endif
 }
 
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK && LF_OFOLD_PAIRFUSE80_V3
+// Split 2-stage ZERO-o direct-into-z MoE combine + DualLn (0-BYTE exact to combine80Mx8K + addBf16FloatDualLnTc512K):
+//   1. combineDirectZp512K: 0 B SMEM -> 64 warps/SM for TOPK=7 random YbQ gathers (__ldg, uint4), writes BF16 zp once.
+//   2. dualLnTc512NoOK: reads L2-hot BF16 zp (skips FP32 o read AND skips redundant zp write!), writes out2 + paBiasOut.
+__global__ void __launch_bounds__(128, 8)
+combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sharedO,
+                    const uint8_t* __restrict__ Yq, const uint8_t* __restrict__ Ysc,
+                    const int* __restrict__ posSlot, const float* __restrict__ wsel,
+                    const float* __restrict__ valid, size_t rows, size_t outRowOff) {
+  const int tid = (int)threadIdx.x, sl = tid & 31, lp = tid >> 5;
+  const size_t r = (size_t)blockIdx.x * 4u + (size_t)lp;
+  if (r >= rows || (valid && valid[r] == 0.f)) return;
+  const int sLane = (sl < TOPK) ? posSlot[r * (size_t)TOPK + (size_t)sl] : -1;
+  const float wLane = (sl < TOPK) ? wsel[r * (size_t)TOPK + (size_t)sl] : 0.f;
+  const uint4* y16 = reinterpret_cast<const uint4*>(Yq);
+  float a[16] = {};
+  const int kb = sl >> 1;
+#pragma unroll
+  for (int e = 0; e < TOPK; ++e) {
+    const int s = __shfl_sync(0xffffffffu, sLane, e);
+    const float we = __shfl_sync(0xffffffffu, wLane, e);
+    if (s >= 0) {
+      const float ws = we * moe120::ue8m0DecM((uint32_t)__ldg(Ysc + (size_t)s * 16u + (size_t)kb));
+      const uint4 raw = __ldg(y16 + (size_t)s * 32u + (size_t)sl);
+      const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint16_t lo = (uint16_t)w[i], hi = (uint16_t)(w[i] >> 16);
+        const float2 f0 = (float2)(*reinterpret_cast<const __nv_fp8x2_e4m3*>(&lo));
+        const float2 f1 = (float2)(*reinterpret_cast<const __nv_fp8x2_e4m3*>(&hi));
+        a[i * 4 + 0] += ws * f0.x; a[i * 4 + 1] += ws * f0.y;
+        a[i * 4 + 2] += ws * f1.x; a[i * 4 + 3] += ws * f1.y;
+      }
+    }
+  }
+  const float4* s4 = reinterpret_cast<const float4*>(sharedO + r * 512u);
+  uint4* z4 = reinterpret_cast<uint4*>(z + (outRowOff + r) * 512u);
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    float zv[8];
+    unpackBf16x8(z4[sl * 2 + j], zv);
+    const float4 o0 = s4[sl * 4 + j * 2 + 0], o1 = s4[sl * 4 + j * 2 + 1];
+    zv[0] += o0.x + a[j * 8 + 0]; zv[1] += o0.y + a[j * 8 + 1];
+    zv[2] += o0.z + a[j * 8 + 2]; zv[3] += o0.w + a[j * 8 + 3];
+    zv[4] += o1.x + a[j * 8 + 4]; zv[5] += o1.y + a[j * 8 + 5];
+    zv[6] += o1.z + a[j * 8 + 6]; zv[7] += o1.w + a[j * 8 + 7];
+    z4[sl * 2 + j] = packBf16x8(zv);
+  }
+}
+
+template <bool HAS_OUT2, bool OUT2_MX8>
+__global__ void __launch_bounds__(128, 4)
+dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows, size_t outRowOff,
+                const float* __restrict__ w1, const float* __restrict__ b1,
+                uint8_t* __restrict__ out2Q, uint8_t* __restrict__ out2Sc,
+                const float* __restrict__ w2, const float* __restrict__ b2,
+                float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ __align__(16) uint8_t sA[32][16 * 32];
+  __shared__ __align__(16) uint8_t sB[4][16 * 32];
+  __shared__ __align__(16) float sRed[4][16][16];
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const size_t m0 = (size_t)blockIdx.x * 16u;
+  for (int s = 0; s < 4; ++s) {
+    const int lr = warp + s * 4;
+    const size_t r = m0 + (size_t)lr;
+    if (r >= rows) {
+      if constexpr (HAS_OUT2 && OUT2_MX8) {
+#if PF80_HAS_MX8
+        if (r < padRows) pf80_zeroSc512Mx8(out2Sc, (int)(outRowOff + r), lane);
+#endif
+      }
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int c16 = k * 32 + lane;
+        *reinterpret_cast<uint4*>(sA[c16 >> 1] + pf80_sw32(lr, c16 & 1)) = make_uint4(0u, 0u, 0u, 0u);
+      }
+      continue;
+    }
+    const uint4* __restrict__ zr = reinterpret_cast<const uint4*>(z + (outRowOff + r) * 512u);
+    float v[16];
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      float* vs = v + k * 8;
+      unpackBf16x8(zr[k * 32 + lane], vs);
+      sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+    }
+    const float mu = warpSum32(sum) * (1.f / 512.f);
+    float var = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float d = v[i] - mu;
+      v[i] = d;
+      var += d * d;
+    }
+    const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+    if constexpr (HAS_OUT2 && OUT2_MX8) {
+#if PF80_HAS_MX8
+      float c[16];
+      applyLnAffine512(c, v, inv, w2, b2, lane);
+      pf80_quantReg512ToMx8(c, out2Q, out2Sc, (int)(outRowOff + r), lane);
+#endif
+    }
+    applyLnAffine512(v, v, inv, w1, b1, lane);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int c16 = k * 32 + lane;
+      *reinterpret_cast<uint4*>(sA[c16 >> 1] + pf80_sw32(lr, c16 & 1)) = packHalfx8(v + k * 8);
+    }
+  }
+  __syncthreads();
+  if (m0 < rows) {
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+    const int hRow = lane >> 1, wSub = lane & 1;
+    const uint32_t sBW = pf80_su32(sB[warp]);
+    const uint32_t wStoreOff = (uint32_t)pf80_sw32(hRow, wSub);
+    const uint32_t aSwOff = (uint32_t)pf80_sw32(lane & 15, lane >> 4);
+    const uint32_t bSwOff = (uint32_t)pf80_sw32((lane & 7) + ((lane >> 4) << 3), (lane >> 3) & 1);
+    const bool hValid = (hRow < paH);
+    const half* __restrict__ wRowPtr = hValid ? (paBiasW + (size_t)hRow * 512u) : nullptr;
+    const bool twoN = (paH > 8);
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      const int kTile = warp * 8 + kt;
+      const uint4 wU = hValid ? __ldg(reinterpret_cast<const uint4*>(wRowPtr + (size_t)(kTile * 16 + (wSub << 3))))
+                              : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(sB[warp] + wStoreOff) = wU;
+      __syncwarp();
+      uint32_t aF[4], bF[4];
+      pf80_ldsm4(aF, pf80_su32(sA[kTile]) + aSwOff);
+      pf80_ldsm4(bF, sBW + bSwOff);
+      pf80_mmaF16(acc0, aF, bF[0], bF[1]);
+      if (twoN) pf80_mmaF16(acc1, aF, bF[2], bF[3]);
+      __syncwarp();
+    }
+    const int gLane = lane >> 2, tig = lane & 3;
+    sRed[warp][gLane][tig * 2 + 0] = acc0[0];
+    sRed[warp][gLane][tig * 2 + 1] = acc0[1];
+    sRed[warp][gLane + 8][tig * 2 + 0] = acc0[2];
+    sRed[warp][gLane + 8][tig * 2 + 1] = acc0[3];
+    if (twoN) {
+      sRed[warp][gLane][8 + tig * 2 + 0] = acc1[0];
+      sRed[warp][gLane][8 + tig * 2 + 1] = acc1[1];
+      sRed[warp][gLane + 8][8 + tig * 2 + 0] = acc1[2];
+      sRed[warp][gLane + 8][8 + tig * 2 + 1] = acc1[3];
+    }
+  }
+  __syncthreads();
+  if (m0 < rows) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int idx = p * 128 + tid;
+      const int lr = idx >> 4, h = idx & 15;
+      const size_t r = m0 + (size_t)lr;
+      if (r < rows && h < paH) {
+        paBiasOut[(outRowOff + r) * (size_t)paH + (size_t)h] =
+            (sRed[0][lr][h] + sRed[1][lr][h]) + (sRed[2][lr][h] + sRed[3][lr][h]);
+      }
+    }
+  }
+#else
+  (void)z; (void)rows; (void)padRows; (void)outRowOff; (void)w1; (void)b1; (void)out2Q; (void)out2Sc;
+  (void)w2; (void)b2; (void)eps; (void)paBiasW; (void)paBiasOut; (void)paH; __trap();
+#endif
+}
+
+struct CombineDualLnCtx {
+  __nv_bfloat16* z;
+  size_t padN;
+  const float* paLnW;
+  const float* paLnB;
+  uint8_t* out2Q;
+  uint8_t* out2Sc;
+  const float* nextLnW;
+  const float* nextLnB;
+  const half* paBiasW;
+  float* paBiasOut;
+  int paH;
+  bool out2Mx8;
+};
+inline bool combineDualLnHookFn(void* vctx, size_t p0, size_t np, size_t totalP, const float* sharedO,
+                                const uint8_t* Yq, const uint8_t* Ysc, const int* posSlot,
+                                const float* wsel, const float* valid) {
+  const auto* c = static_cast<const CombineDualLnCtx*>(vctx);
+  if ((p0 & 127u) != 0 || (p0 + np != totalP && (np & 127u) != 0)) return false;
+  if ((((uintptr_t)c->z | (uintptr_t)sharedO | (uintptr_t)Yq) & 15u) != 0) return false;
+  const size_t padNp = (p0 + np == totalP && c->padN > totalP) ? (np + (c->padN - totalP)) : np;
+  combineDirectZp512K<<<blocks(np, 4), 128, 0, STREAM>>>(c->z, sharedO, Yq, Ysc, posSlot, wsel, valid, np, p0);
+  if (c->out2Mx8) {
+#if PF80_HAS_MX8
+    dualLnTc512NoOK<true, true><<<blocks(padNp, 16), 128, 0, STREAM>>>(
+        c->z, np, padNp, p0, c->paLnW, c->paLnB, c->out2Q, c->out2Sc, c->nextLnW, c->nextLnB, 1e-5f,
+        c->paBiasW, c->paBiasOut, c->paH);
+    return true;
+#else
+    return false;
+#endif
+  } else {
+    dualLnTc512NoOK<false, false><<<blocks(padNp, 16), 128, 0, STREAM>>>(
+        c->z, np, padNp, p0, c->paLnW, c->paLnB, nullptr, nullptr, nullptr, nullptr, 1e-5f,
+        c->paBiasW, c->paBiasOut, c->paH);
+    return true;
+  }
+}
+#endif
+
 #if LF_OFOLD_MOE_LP
 inline void applyCarveout89() {
   int dev = 0;
@@ -4142,6 +4350,31 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
       {
 #if defined(OFOLD_MOE120_TRI_ROUTE_OK) && OFOLD_MOE120_TRI_ROUTE_OK && LF_OFOLD_PAIRFUSE80_V3
         const float* validR = valid ? (valid + r0) : nullptr;
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
+        const size_t cdlPadN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
+#if PF80_HAS_MX8
+        const bool cdlMx8 = (nextIsMx8 && nextXI8 && paBiasL && fusePaBias && useTcPaBias &&
+                             ((((uintptr_t)zp | (uintptr_t)o | (uintptr_t)nextXI8) & 15u) == 0));
+#else
+        const bool cdlMx8 = false;
+#endif
+        const bool cdlNoOut = (!nextIsMx8 && !nextXI8 && !nextXOut && paBiasL && fusePaBias && useTcPaBias &&
+                               ((((uintptr_t)zp | (uintptr_t)o) & 15u) == 0));
+        CombineDualLnCtx cdlCtx{};
+        if (cdlMx8 || cdlNoOut) {
+          cdlCtx.z = zp; cdlCtx.padN = cdlPadN; cdlCtx.paLnW = paLnW; cdlCtx.paLnB = paLnB;
+#if PF80_HAS_MX8
+          if (cdlMx8) {
+            cdlCtx.out2Q = reinterpret_cast<uint8_t*>(nextXI8 + r0 * (size_t)C);
+            cdlCtx.out2Sc = reinterpret_cast<uint8_t*>(nextXSc) + dmx8::sfRowOff(r0, C);
+            cdlCtx.nextLnW = nextLnW; cdlCtx.nextLnB = nextLnB;
+          }
+#endif
+          cdlCtx.paBiasW = paBiasW.h; cdlCtx.paBiasOut = paBiasOut + r0 * (size_t)paH; cdlCtx.paH = paH;
+          cdlCtx.out2Mx8 = cdlMx8;
+        }
+        bool cdlConsumed = false;
+#endif
         if (triRouteBase && n >= triPr.page) {
           const size_t nSub = (n + triPr.page - 1u) / triPr.page;
           zero(triPr.counts, nSub * 64u * 4u);
@@ -4156,6 +4389,13 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
                 triPr.sel, triPr.wsel, triPr.counts, triPr.xQ, triPr.xSc,
                 r0, n, T, triPr.page, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
           }
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
+          if (cdlMx8 || cdlNoOut) {
+            moe120::ScopedCombineDualLn cdlG(combineDualLnHookFn, &cdlCtx);
+            moe120::moeSwigluPreRouted(p.sub("feed_forward"), triPr, o, n, C, groups + r0, validR);
+            cdlConsumed = (cdlG.rowsDone() == n);
+          } else
+#endif
           moe120::moeSwigluPreRouted(p.sub("feed_forward"), triPr, o, n, C, groups + r0, validR);
         } else {
           if (!h) {
@@ -4174,8 +4414,18 @@ inline void pairTransitionFused80(const L& p, __nv_bfloat16* z, size_t P, const 
             maskLnBf16ToFloat512K<<<blocks(n * 32u, 128), 128, 0, STREAM>>>(
                 zp, h, validR, n, p("input_norm/weight"), p.opt("input_norm/bias"), 1e-5f);
           }
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
+          if (cdlMx8 || cdlNoOut) {
+            moe120::ScopedCombineDualLn cdlG(combineDualLnHookFn, &cdlCtx);
+            moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, validR);
+            cdlConsumed = (cdlG.rowsDone() == n);
+          } else
+#endif
           moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, validR);
         }
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK
+        if (cdlConsumed) { r0 += n; continue; }
+#endif
 #else
 #if LF_OFOLD_PAIRFUSE80_V3
         if (useFusedOutEnd) {

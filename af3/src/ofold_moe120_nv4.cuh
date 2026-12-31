@@ -12,8 +12,38 @@
 #if LF_OFOLD_MOE120_NV4_MODE < 0 || LF_OFOLD_MOE120_NV4_MODE > 2
 #error "LF_OFOLD_MOE120_NV4_MODE must be 0, 1, or 2"
 #endif
+#ifndef LF_OFOLD_MOE120_COMBINE_DUALLN
+#define LF_OFOLD_MOE120_COMBINE_DUALLN 0
+#endif
+#if LF_OFOLD_MOE120_COMBINE_DUALLN < 0 || LF_OFOLD_MOE120_COMBINE_DUALLN > 1
+#error "LF_OFOLD_MOE120_COMBINE_DUALLN must be 0 or 1"
+#endif
+
+#if LF_OFOLD_MOE120_COMBINE_DUALLN
+struct CombineDualLnHook {
+  using Fn = bool (*)(void* ctx, size_t p0, size_t np, size_t totalP, const float* sharedO,
+                      const uint8_t* Yq, const uint8_t* Ysc, const int* posSlot, const float* wsel, const float* valid);
+  Fn fn = nullptr;
+  void* ctx = nullptr;
+  size_t rowsDone = 0;
+};
+inline CombineDualLnHook& cdlHook() { static LF_TLS CombineDualLnHook h; return h; }
+struct ScopedCombineDualLn {
+  CombineDualLnHook prev;
+  explicit ScopedCombineDualLn(CombineDualLnHook::Fn fn, void* ctx) : prev(cdlHook()) {
+    cdlHook() = {fn, ctx, 0u};
+  }
+  size_t rowsDone() const { return cdlHook().rowsDone; }
+  ~ScopedCombineDualLn() { cdlHook() = prev; }
+  ScopedCombineDualLn(const ScopedCombineDualLn&) = delete;
+  ScopedCombineDualLn& operator=(const ScopedCombineDualLn&) = delete;
+};
+#endif
 
 #if OFOLD_MOE120_ACTIVE && OFOLD_MOE120_PTX_OK && LF_OFOLD_MOE120_MX8_USE_MX8 && LF_OFOLD_MOE120_NV4_MODE > 0
+#if LF_OFOLD_MOE120_COMBINE_DUALLN
+#define OFOLD_MOE120_COMBINE_DUALLN_OK 1
+#endif
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
 // PTX cvt.rn.satfinite.e2m1x2.f32 d, hi, lo -> lo in bits [3:0], hi in bits [7:4].
@@ -918,7 +948,10 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
                       + (size_t)C + (size_t)(C >> 4)
                       + (size_t)TOPK * ((size_t)C + (size_t)(C >> 5) + (size_t)(Hd >> 1) + (size_t)(Hd >> 4));
   if (fixed >= cap || perRow > cap - fixed) return false;
-  const size_t calcPage = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+  size_t calcPage = std::max<size_t>(1, std::min<size_t>(P, std::min<size_t>(16384u, (cap - fixed) / perRow)));
+#if LF_OFOLD_MOE120_COMBINE_DUALLN
+  if (cdlHook().fn && calcPage >= 128u && calcPage < P) calcPage &= ~size_t(127u);
+#endif
 #if LF_OFOLD_TRI_ROUTE_FUSE
   const size_t page = pre ? pre->page : calcPage;
 #else
@@ -1016,6 +1049,16 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
     groupedUp120Nv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
 #endif
     groupedDown120Nv4Y8K<false, true, true><<<dim3((unsigned)(C / 128), tiles * 2u), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, slotPos, pw3->q, pw3->sc, wDnSt, wsDnSt, C, Hd, tileExpert, nTiles, 0, YbQ, YbSc);
+#if LF_OFOLD_MOE120_COMBINE_DUALLN
+    {
+      auto& ch = cdlHook();
+      if (ch.fn && C == 512 && ch.rowsDone == p0 &&
+          ch.fn(ch.ctx, p0, np, P, op, YbQ, YbSc, sel, wsel, vp)) {
+        ch.rowsDone += np;
+        continue;
+      }
+    }
+#endif
     combine80Mx8K<<<blocks(np, 4), 128, 0, STREAM>>>(op, YbQ, YbSc, sel, wsel, vp, np, C);
   }
   return true;
