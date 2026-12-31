@@ -148,7 +148,20 @@ constexpr float PF8_LOG2E = 1.4426950408889634074f;
 [[maybe_unused]] constexpr size_t SMEM_TOUT_TIN_I8   = 35840; // max(128*136*2 + 1024 = 35840, 2*8192 + 2*16*136*2 = 25088) = 35.0 KB
 [[maybe_unused]] constexpr size_t SMEM_TOUT_GIN_I8   = 35840; // max(128*136*2 + 1024 = 35840, 2*8192 = 16384) = 35.0 KB
 [[maybe_unused]] constexpr size_t SMEM_GOUT_GIN_I8   = 16384; // 2 * 8192 (0 Gs SMEM) = 16.0 KB
+// Build the M=64 transition with a 2-slot ring on sm_86. Each device image
+// sizes its own array in this build so an sm_80 image running on an sm_86 GPU
+// cannot receive a 32 KiB launch for a 42,240-byte ring layout.
+#ifndef LF_GT_2ST_SM86
+#define LF_GT_2ST_SM86 0
+#endif
+#if LF_GT_2ST_SM86 != 0 && LF_GT_2ST_SM86 != 1
+#error "LF_GT_2ST_SM86 must be 0 or 1"
+#endif
+#if LF_GT_2ST_SM86
+[[maybe_unused]] constexpr size_t SMEM_GOUT_TRANS_I8 = 0; // all static, no dynamic launch bytes
+#else
 [[maybe_unused]] constexpr size_t SMEM_GOUT_TRANS_I8 = 42240; // 16384 Zmid + 3 * 8448 ring + 512 invW2 = 41.25 KB (<= 48 KB)
+#endif
 [[maybe_unused]] constexpr size_t SMEM_GOUT_TRANS_I8_M128 = 46336; // 3 * 8448 ring + 512 invW2 + 16384 hSm + 4096 acc15 = 45.25 KB (<= 48 KB, 2 CTAs/SM on sm_80 & sm_86)
 
 constexpr uint32_t TR_STG_BYTES = 64u * 128u + 64u * 4u; // 8,448 B per transition stage
@@ -2362,11 +2375,20 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 {
 #if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || (LF_PAIRFUSE80_I8_SM89 && __CUDA_ARCH__ == 890))
   static_assert(NH == 0 || NH == 16, "goutTrans80I8K supports NH=0 or NH=16");
+#define LF_GT_2ST_ACTIVE (LF_GT_2ST_SM86 && __CUDA_ARCH__ == 860)
   constexpr int C = 128;
   constexpr uint32_t ST_OUT = 8192u;
   constexpr uint32_t RING_OFF = 16384u;
+#if !LF_GT_2ST_ACTIVE
   constexpr uint32_t INVW2_OFF = RING_OFF + 3u * TR_STG_BYTES; // 41,728 B
+#endif
+#if LF_GT_2ST_SM86
+  constexpr size_t ringBytes = LF_GT_2ST_ACTIVE ? 2u * ST_OUT : 3u * TR_STG_BYTES + 512u;
+  static_assert(RING_OFF + ringBytes <= 48u * 1024u, "static shared memory exceeds 48 KiB");
+  __shared__ __align__(16) unsigned char smem[RING_OFF + ringBytes];
+#else
   extern __shared__ __align__(16) unsigned char smem[];
+#endif
   const uint32_t sb = pf8_sm(smem);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const unsigned nu = (unsigned)n;
@@ -2392,11 +2414,13 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
 
   issueOut(0);
   issueOut(1);
+#if !LF_GT_2ST_ACTIVE
   if (tid < 32) {
     pf8_cp16(sb + INVW2_OFF + (uint32_t)tid * 16u,
              wTrPack + (size_t)(I >> 6) * 3u * TR_STG_BYTES + (size_t)tid * 16u, true);
   }
   pf8_cpCommit();
+#endif
 
   size_t gIdx[2], pIdx[2];
   bool live[2];
@@ -2544,6 +2568,25 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
   const int chunks = I >> 6;
   const int totalStgs = chunks * 3;
   const uint8_t* wTrCur = wTrPack + (size_t)tid * 16u;
+#if LF_GT_2ST_ACTIVE
+  auto issueNextTr = [&](int ringSlot) {
+    const uint32_t dst = sb + RING_OFF + (uint32_t)ringSlot * ST_OUT + (uint32_t)tid * 16u;
+    pf8_cp16(dst,         wTrCur,         true);
+    pf8_cp16(dst + 2048u, wTrCur + 2048u, true);
+    pf8_cp16(dst + 4096u, wTrCur + 4096u, true);
+    pf8_cp16(dst + 6144u, wTrCur + 6144u, true);
+    pf8_cpCommit();
+    wTrCur += TR_STG_BYTES;
+  };
+  if (totalStgs > 0) issueNextTr(0);
+  auto acquireStage = [&](int stgIdx) {
+    const int slot = stgIdx & 1;
+    pf8_cpWait<0>();
+    __syncthreads(); // Every warp has released the other slot before its refill.
+    if (stgIdx + 1 < totalStgs) issueNextTr(slot ^ 1);
+    return sb + RING_OFF + (uint32_t)slot * ST_OUT;
+  };
+#else
   auto issueNextTr = [&](int ringSlot) {
     const uint32_t dst = sb + RING_OFF + (uint32_t)ringSlot * TR_STG_BYTES + (uint32_t)tid * 16u;
     pf8_cp16(dst,         wTrCur,         true);
@@ -2556,20 +2599,26 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
   };
   issueNextTr(0);
   if (totalStgs > 1) issueNextTr(1);
+#endif
 
   float acc[16][4] = {};
   for (int mc = 0; mc < chunks; ++mc) {
     uint32_t h0A[4], h0B[4], h1A[4], h1B[4];
     uint32_t uMaxH0 = 0u, uMaxH1 = 0u;
 
-    // sub = 0 (ring slot 0)
+    // sub = 0
     {
       const int stgIdx = mc * 3;
+#if LF_GT_2ST_ACTIVE
+      const uint32_t base = acquireStage(stgIdx);
+      const float* invPtr = reinterpret_cast<const float*>(wTrPack + (size_t)stgIdx * TR_STG_BYTES + 8192u);
+#else
       pf8_cpWait<1>();
       __syncthreads();
       if (stgIdx + 2 < totalStgs) issueNextTr(2);
       const uint32_t base = sb + RING_OFF;
       const float* invPtr = reinterpret_cast<const float*>(smem + RING_OFF + 8192u);
+#endif
       const int bR = (lane & 7) + ((lane >> 4) << 3), bC = (lane >> 3) & 1;
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
@@ -2588,8 +2637,13 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
         pf8_mmaS8(hb, xa[2], f0[2], f0[3]);
         pf8_mmaS8(ha, xa[3], f1[0], f1[1]);
         pf8_mmaS8(hb, xa[3], f1[2], f1[3]);
+#if LF_GT_2ST_ACTIVE
+        const float2 sa = __ldg(reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2));
+        const float2 sb_ = __ldg(reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2));
+#else
         const float2 sa = *reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2);
         const float2 sb_ = *reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2);
+#endif
 #if LF_PAIRFUSE80_I8_TRANS_V2
         const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * (pf8_i2f(hb[0]) * sb_.x);
         const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * (pf8_i2f(hb[1]) * sb_.y);
@@ -2609,14 +2663,19 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
       }
     }
 
-    // sub = 1 (ring slot 1)
+    // sub = 1
     {
       const int stgIdx = mc * 3 + 1;
+#if LF_GT_2ST_ACTIVE
+      const uint32_t base = acquireStage(stgIdx);
+      const float* invPtr = reinterpret_cast<const float*>(wTrPack + (size_t)stgIdx * TR_STG_BYTES + 8192u);
+#else
       pf8_cpWait<1>();
       __syncthreads();
       if (stgIdx + 2 < totalStgs) issueNextTr(0);
       const uint32_t base = sb + RING_OFF + TR_STG_BYTES;
       const float* invPtr = reinterpret_cast<const float*>(smem + RING_OFF + TR_STG_BYTES + 8192u);
+#endif
       const int bR = (lane & 7) + ((lane >> 4) << 3), bC = (lane >> 3) & 1;
 #pragma unroll
       for (int nt = 0; nt < 4; ++nt) {
@@ -2635,8 +2694,13 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
         pf8_mmaS8(hb, xa[2], f0[2], f0[3]);
         pf8_mmaS8(ha, xa[3], f1[0], f1[1]);
         pf8_mmaS8(hb, xa[3], f1[2], f1[3]);
+#if LF_GT_2ST_ACTIVE
+        const float2 sa = __ldg(reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2));
+        const float2 sb_ = __ldg(reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2));
+#else
         const float2 sa = *reinterpret_cast<const float2*>(invPtr + nt * 16 + tig * 2);
         const float2 sb_ = *reinterpret_cast<const float2*>(invPtr + nt * 16 + 8 + tig * 2);
+#endif
 #if LF_PAIRFUSE80_I8_TRANS_V2
         const float a0 = pf8_siluHalf(pf8_i2f(ha[0]) * (xInv[0] * sa.x)) * (pf8_i2f(hb[0]) * sb_.x);
         const float a1 = pf8_siluHalf(pf8_i2f(ha[1]) * (xInv[0] * sa.y)) * (pf8_i2f(hb[1]) * sb_.y);
@@ -2686,13 +2750,17 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
     hh[1][2] = okH0 ? pf8_packS8x4(f12.x, f12.y, f13.x, f13.y, qsH0) : 0u;
     hh[1][3] = okH1 ? pf8_packS8x4(g12.x, g12.y, g13.x, g13.y, qsH1) : 0u;
 
-    // w2 (ring slot 2)
+    // w2
     {
       const int stgIdx = mc * 3 + 2;
+#if LF_GT_2ST_ACTIVE
+      const uint32_t base = acquireStage(stgIdx);
+#else
       if (stgIdx + 1 < totalStgs) pf8_cpWait<1>(); else pf8_cpWait<0>();
       __syncthreads();
       if (stgIdx + 2 < totalStgs) issueNextTr(1);
       const uint32_t base = sb + RING_OFF + 2u * TR_STG_BYTES;
+#endif
       const int bR = (lane & 7) + ((lane >> 4) << 3), bC = (lane >> 3) & 1;
       const uint32_t w2Sw0 = (uint32_t)pf8_sw64b(bR, bC);
       const uint32_t w2Sw1 = (uint32_t)pf8_sw64b(bR, 2 + bC);
@@ -2739,12 +2807,22 @@ goutTrans80I8K(const half* __restrict__ gathered, const uint8_t* __restrict__ wO
     pf8_cpCommit();
   }
 
+#if LF_GT_2ST_ACTIVE
+  const float* invW2 = reinterpret_cast<const float*>(wTrPack + (size_t)(I >> 6) * 3u * TR_STG_BYTES);
+#else
   const float* invW2 = reinterpret_cast<const float*>(smem + INVW2_OFF);
+#endif
 #pragma unroll
   for (int nC = 0; nC < 4; ++nC) {
     const int cBase = nC * 32 + eTig * 8;
+#if LF_GT_2ST_ACTIVE
+    const float4 ws0 = __ldg(reinterpret_cast<const float4*>(invW2 + cBase));
+    const float4 ws1 = __ldg(reinterpret_cast<const float4*>(invW2 + cBase + 4));
+#else
     const float4 ws0 = *reinterpret_cast<const float4*>(invW2 + cBase);
     const float4 ws1 = *reinterpret_cast<const float4*>(invW2 + cBase + 4);
+#endif
+#undef LF_GT_2ST_ACTIVE
     const float ws[8] = { ws0.x, ws0.y, ws0.z, ws0.w, ws1.x, ws1.y, ws1.z, ws1.w };
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
