@@ -825,10 +825,98 @@ __device__ __forceinline__ float relValue(const float* w, const int* bk, size_t 
   const float* wr = w + (size_t)c * 139;
   return wr[bk[q]] + wr[66 + bk[P + q]] + wr[133 + bk[3 * P + q]] + (bk[2 * P + q] ? wr[132] : 0.f);
 }
+#ifndef LF_OFOLD_RELEMB_TRANSPOSE
+#define LF_OFOLD_RELEMB_TRANSPOSE 0
+#endif
+#if LF_OFOLD_RELEMB_TRANSPOSE < 0 || LF_OFOLD_RELEMB_TRANSPOSE > 1
+#error "LF_OFOLD_RELEMB_TRANSPOSE must be 0 or 1"
+#endif
+
 __global__ void relEmbK(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * (size_t)C) z[t] = relValue(w, bk, P, t / C, (int)(t % C));
 }
+
+#if LF_OFOLD_RELEMB_TRANSPOSE
+__global__ void __launch_bounds__(256)
+transposeRelWK(float* __restrict__ wT, const float* __restrict__ w, int C) {
+  const int idx = (int)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= C * 139) return;
+  const int c = idx / 139, k = idx - c * 139;
+  wT[k * C + c] = w[idx];
+}
+
+// Coalesced float4 relEmb (one warp = 32 float4 = 128 floats; uniform bk[] broadcast per row).
+__global__ void __launch_bounds__(256)
+relEmbVec4K(float4* __restrict__ z, const float4* __restrict__ wT, const int* __restrict__ bk,
+            size_t P, int C4, size_t rows) {
+  const size_t q = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
+  if (q >= rows) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const int b0 = __ldg(&bk[q]);
+  const int b1 = 66 + __ldg(&bk[P + q]);
+  const int b2 = __ldg(&bk[2 * P + q]);
+  const int b3 = 133 + __ldg(&bk[3 * P + q]);
+  float4* dst = z + q * (size_t)C4;
+  for (int c4 = lane; c4 < C4; c4 += 32) {
+    const float4 v0 = __ldg(&wT[(size_t)b0 * (size_t)C4 + (size_t)c4]);
+    const float4 v1 = __ldg(&wT[(size_t)b1 * (size_t)C4 + (size_t)c4]);
+    const float4 v3 = __ldg(&wT[(size_t)b3 * (size_t)C4 + (size_t)c4]);
+    const float4 v2 = b2 ? __ldg(&wT[(size_t)132 * (size_t)C4 + (size_t)c4]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    dst[c4] = make_float4(((v0.x + v1.x) + v3.x) + v2.x, ((v0.y + v1.y) + v3.y) + v2.y,
+                          ((v0.z + v1.z) + v3.z) + v2.z, ((v0.w + v1.w) + v3.w) + v2.w);
+  }
+}
+
+// Fused relEmb + zInit + FP32->BF16 in one coalesced pass.
+__global__ void __launch_bounds__(256)
+zInitRelBf16Vec4K(__nv_bfloat16* __restrict__ z, const float4* __restrict__ wT, const int* __restrict__ bk,
+                  const float4* __restrict__ left, const float4* __restrict__ right,
+                  const float4* __restrict__ wb, const float* __restrict__ bonds,
+                  const float* __restrict__ mask2, int T, int C4) {
+  const size_t P = (size_t)T * (size_t)T;
+  const size_t q = (size_t)blockIdx.x * 8u + (size_t)(threadIdx.x >> 5);
+  if (q >= P) return;
+  const int lane = (int)(threadIdx.x & 31);
+  const int i = (int)(q / (size_t)T), j = (int)(q - (size_t)i * (size_t)T);
+  const int b0 = __ldg(&bk[q]);
+  const int b1 = 66 + __ldg(&bk[P + q]);
+  const int b2 = __ldg(&bk[2 * P + q]);
+  const int b3 = 133 + __ldg(&bk[3 * P + q]);
+  const float bnd = __ldg(&bonds[q]);
+  const float m = __ldg(&mask2[q]);
+  uint2* dst = reinterpret_cast<uint2*>(z + q * (size_t)(C4 * 4));
+  for (int c4 = lane; c4 < C4; c4 += 32) {
+    const float4 v0 = __ldg(&wT[(size_t)b0 * (size_t)C4 + (size_t)c4]);
+    const float4 v1 = __ldg(&wT[(size_t)b1 * (size_t)C4 + (size_t)c4]);
+    const float4 v3 = __ldg(&wT[(size_t)b3 * (size_t)C4 + (size_t)c4]);
+    const float4 v2 = b2 ? __ldg(&wT[(size_t)132 * (size_t)C4 + (size_t)c4]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 l = __ldg(&left[(size_t)i * (size_t)C4 + (size_t)c4]);
+    const float4 r = __ldg(&right[(size_t)j * (size_t)C4 + (size_t)c4]);
+    const float4 w = __ldg(&wb[c4]);
+    const float x0 = ((l.x + r.x) + (((v0.x + v1.x) + v3.x) + v2.x) + bnd * w.x) * m;
+    const float x1 = ((l.y + r.y) + (((v0.y + v1.y) + v3.y) + v2.y) + bnd * w.y) * m;
+    const float x2 = ((l.z + r.z) + (((v0.z + v1.z) + v3.z) + v2.z) + bnd * w.z) * m;
+    const float x3 = ((l.w + r.w) + (((v0.w + v1.w) + v3.w) + v2.w) + bnd * w.w) * m;
+    __nv_bfloat162 p0 = __float22bfloat162_rn(make_float2(x0, x1));
+    __nv_bfloat162 p1 = __float22bfloat162_rn(make_float2(x2, x3));
+    dst[c4] = make_uint2(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1));
+  }
+}
+
+inline void launchRelEmb(float* z, const float* w, const int* bk, size_t P, int C, size_t rows) {
+  if (!rows || C <= 0) return;
+  if ((C & 3) == 0 && (((uintptr_t)z | (uintptr_t)w) & 15u) == 0) {
+    float* wT = tmpf((size_t)C * 139u);
+    transposeRelWK<<<blocks((size_t)C * 139u), 256, 0, STREAM>>>(wT, w, C);
+    relEmbVec4K<<<blocks(rows, 8), 256, 0, STREAM>>>(
+        reinterpret_cast<float4*>(z), reinterpret_cast<const float4*>(wT), bk, P, C >> 2, rows);
+    fr(wT);
+    return;
+  }
+  relEmbK<<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(z, w, bk, P, C, rows);
+}
+#endif
 // z_init = (left s)[i] + (right s)[j] + rel + bonds * w_bond, masked by the pair mask
 template <class PT>
 __global__ void zInitK(PT* z, const float* left, const float* right, const float* wb, const float* bonds,
@@ -1036,11 +1124,30 @@ inline void trunkInit(const Ctx& c, Trunk& t) {
   if (factored) {
     t.zInit = l;
   } else {
-    relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, P);
-    zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz, nullptr, nullptr);
-    fr(l); fr(r);
-    if (t.z16) { t.zInit = odallocT<bf16>(P * t.Cz); cvt((bf16*)t.zInit, zi, P * t.Cz); fr(zi); }
-    else t.zInit = zi;
+#if LF_OFOLD_RELEMB_TRANSPOSE
+    const float* rw = P_("relative_position_embedder/output_projection/weight");
+    const float* wb = P_("token_bond_projection/weight");
+    if (t.z16 && P > 0 && t.Cz > 0 && (t.Cz & 3) == 0 &&
+        (((uintptr_t)rw | (uintptr_t)l | (uintptr_t)r | (uintptr_t)wb) & 15u) == 0) {
+      fr(zi);
+      bf16* zOut = odallocT<bf16>(P * t.Cz);
+      float* wT = tmpf((size_t)t.Cz * 139u);
+      transposeRelWK<<<blocks((size_t)t.Cz * 139u), 256, 0, STREAM>>>(wT, rw, t.Cz);
+      zInitRelBf16Vec4K<<<blocks(P, 8), 256, 0, STREAM>>>(
+          zOut, reinterpret_cast<const float4*>(wT), c.buckets,
+          reinterpret_cast<const float4*>(l), reinterpret_cast<const float4*>(r),
+          reinterpret_cast<const float4*>(wb), c.bonds, c.pairMask, c.T, t.Cz >> 2);
+      fr(wT); fr(l); fr(r);
+      t.zInit = zOut;
+    } else
+#endif
+    {
+      relEmbK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, P_("relative_position_embedder/output_projection/weight"), c.buckets, P, t.Cz, P);
+      zInitK<<<blocks(P * t.Cz), 256, 0, STREAM>>>(zi, l, r, P_("token_bond_projection/weight"), c.bonds, c.pairMask, c.T, t.Cz, nullptr, nullptr);
+      fr(l); fr(r);
+      if (t.z16) { t.zInit = odallocT<bf16>(P * t.Cz); cvt((bf16*)t.zInit, zi, P * t.Cz); fr(zi); }
+      else t.zInit = zi;
+    }
   }
   const size_t pb = t.z16 ? 2 : 4;
   t.s = odalloc((size_t)c.T * t.Cs); t.z = t.z16 ? (void*)odallocT<bf16>(P * t.Cz) : (void*)odalloc(P * t.Cz);

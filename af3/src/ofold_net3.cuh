@@ -344,7 +344,11 @@ inline DenoiseCtx denoiseContextT(const Ctx& c, const Trunk& t) {
     for (size_t r0 = 0; r0 < P; r0 += page) {
       const size_t n = std::min(page, P - r0);
       float* rel = tmpf(n * Cr);
+#if LF_OFOLD_RELEMB_TRANSPOSE
+      launchRelEmb(rel, rw, c.buckets + r0, P, Cr, n);
+#else
       relEmbK<<<blocks(n * Cr), 256, 0, STREAM>>>(rel, rw, c.buckets + r0, P, Cr, n);
+#endif
       const PT* z = t.Z<PT>() + r0 * t.Cz;
       if constexpr (std::is_same_v<PT, float>) concatCols(cat, z, t.Cz, rel, Cr, n);
       else concatColsK<<<blocks(n * (t.Cz + Cr)), 256, 0, STREAM>>>(cat, z, t.Cz, rel, Cr, n);
