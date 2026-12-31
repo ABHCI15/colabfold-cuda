@@ -3534,6 +3534,13 @@ What distinguishes them, cheapest first:
 Only once the code is known to run is a timing worth taking, and only then does an identical result
 mean the change is neutral.
 
+The input has to be able to show the difference, which is a separate question from whether the code
+runs. `--msa-draw=slot` and `--msa-draw=pass` produce the same bytes on a two-row alignment: there is
+nothing to draw differently. Verifying anything that touches the alignment draw on a bare `--sequence`
+therefore yields a null whatever the change does, and a FoldBench target with a real MSA (1,024 rows
+on 8jgg-assembly1) is the smallest instrument that can see it. The same holds generally: before
+trusting a null, check that the input exercises the thing under test, not only that the kernel ran.
+
 Two smaller instrument notes from the same day. A CIF carries `--out`'s basename in `data_` and
 `_entry.id`, so two folds written to different paths always differ: write both arms to one path, or
 normalise before hashing. And a package file's mtime is its build date, not its install date, which
