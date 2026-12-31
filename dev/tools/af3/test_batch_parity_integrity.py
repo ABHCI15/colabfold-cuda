@@ -144,6 +144,90 @@ class BatchIntegrityTests(unittest.TestCase):
                 finally:
                     self.meta[key] = saved
 
+    def test_read_bin_rejects_unaligned_size_and_malformed_idx_records(self):
+        # Trailing unaligned bytes in model.bin must raise ValueError.
+        d_unaligned = self.root / "bin_unaligned"
+        d_unaligned.mkdir()
+        (d_unaligned / "model.idx").write_text("t x 0 1\n", encoding="utf-8")
+        (d_unaligned / "model.bin").write_bytes(b"\x00" * 5)
+        with self.assertRaises(ValueError):
+            self.mod.read_bin(str(d_unaligned))
+
+        # Unknown record kinds and wrong field arity must raise ValueError.
+        bad_lines = (
+            ("unknown_kind", "x foo 0 1\n"),
+            ("meta_too_short", "m foo\n"),
+            ("meta_too_long", "m foo 1 2\n"),
+            ("tensor_too_short", "t foo 0\n"),
+            ("tensor_too_long", "t foo 0 1 extra\n"),
+            ("int_too_long", "i foo 0 1 extra\n"),
+        )
+        for label, line in bad_lines:
+            with self.subTest(case=label):
+                d = self.root / f"bin_{label}"
+                d.mkdir()
+                (d / "model.idx").write_text(line, encoding="utf-8")
+                (d / "model.bin").write_bytes(b"\x00" * 4)
+                with self.assertRaises(ValueError):
+                    self.mod.read_bin(str(d))
+
+        # Valid little-endian <f4 and <i4 decoding.
+        d_le = self.root / "bin_le"
+        d_le.mkdir()
+        (d_le / "model.idx").write_text("t f 0 1\ni n 1 1\n", encoding="utf-8")
+        (d_le / "model.bin").write_bytes(
+            np.array([1.5], dtype="<f4").tobytes() + np.array([-7], dtype="<i4").tobytes()
+        )
+        got = self.mod.read_bin(str(d_le))
+        self.assertEqual(got["f"].dtype, np.dtype("<f4"))
+        self.assertEqual(got["n"].dtype, np.dtype("<i4"))
+        self.assertEqual(got["f"].tolist(), [1.5])
+        self.assertEqual(got["n"].tolist(), [-7])
+
+    def test_missing_or_misshapen_msa_packed_reports_diff_cleanly(self):
+        del self.tensors["batch.msaPacked"]
+        self.expect_difference("DIFF msaPacked:")
+
+        self.tensors["batch.msaPacked"] = ("i", np.array([1, 2, 3], dtype=np.int32))
+        self.expect_difference("DIFF msaPacked:")
+
+    def test_zero_token_count_msa_reports_diff_cleanly(self):
+        self.meta["batch.tokens"] = 0
+        dense = int(self.meta["batch.dense"])
+        for k in ("aatype", "asym_id", "entity_id", "sym_id", "residue_index", "token_index",
+                  "seq_mask", "is_dna", "is_rna", "is_ligand", "deletion_mean"):
+            self.jax[k] = {"shape": [0], "data": []}
+        self.jax["profile"] = {"shape": [0, 31], "data": []}
+        for k in ("ref_mask", "ref_element", "ref_charge", "ref_space_uid", "pred_dense_atom_mask"):
+            self.jax[k] = {"shape": [0, dense], "data": []}
+        self.jax["ref_atom_name_chars"] = {"shape": [0, dense, 4], "data": []}
+        self.jax["ref_pos"] = {"shape": [0, dense, 3], "data": []}
+        for k in list(self.tensors):
+            if k.startswith("batch.") and k != "batch.msaPacked":
+                kind, arr = self.tensors[k]
+                self.tensors[k] = (kind, np.zeros(0, dtype=arr.dtype))
+        self.tensors["batch.msaPacked"] = ("i", np.zeros(0, dtype=np.int32))
+        self.expect_difference("DIFF msaPacked:")
+
+    def test_batch_sequences_must_be_finite_exact_integer_scalar(self):
+        # Tensor array stored under batch.sequences (1-element or multi-element).
+        for arr in (np.array([1], dtype=np.int32), np.array([1, 2], dtype=np.int32)):
+            with self.subTest(arr=arr.tolist()):
+                self.tensors["batch.sequences"] = ("i", arr)
+                try:
+                    self.expect_difference("DIFF batch.sequences:")
+                finally:
+                    del self.tensors["batch.sequences"]
+
+        # Non-integer, negative, and non-finite metadata values.
+        for bad in (1.5, -1.0, float("nan"), float("inf"), -float("inf")):
+            with self.subTest(bad=bad):
+                self.meta["batch.sequences"] = bad
+                try:
+                    self.expect_difference("DIFF batch.sequences:")
+                finally:
+                    del self.meta["batch.sequences"]
+
 
 if __name__ == "__main__":
     unittest.main()

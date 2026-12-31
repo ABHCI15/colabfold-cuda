@@ -13,12 +13,17 @@ LIVE flat query, key and token atom maps to (the two sides pad their subsets dif
 native port to its real atom count). Exit 1 on any difference.
 """
 import json
+import os
 import sys
 import numpy as np
 
 
 def read_bin(d):
-    raw = np.fromfile(f"{d}/model.bin", dtype="<u4")
+    bin_path = f"{d}/model.bin"
+    bin_size = os.path.getsize(bin_path)
+    if bin_size % 4 != 0:
+        raise ValueError(f"model.bin size {bin_size} is not a multiple of 4 bytes")
+    raw = np.fromfile(bin_path, dtype="<u4")
     out = {}
     with open(f"{d}/model.idx") as f:
         for line in f:
@@ -26,13 +31,19 @@ def read_bin(d):
             if not p:
                 continue
             if p[0] == "m":
+                if len(p) != 3:
+                    raise ValueError(f"invalid metadata record in model.idx: {line.strip()!r}")
                 out[p[1]] = float(p[2])
-            else:
+            elif p[0] in ("t", "i"):
+                if len(p) != 4:
+                    raise ValueError(f"invalid tensor record in model.idx: {line.strip()!r}")
                 off, n = int(p[2]), int(p[3])
                 if off < 0 or n < 0 or off + n > len(raw):
                     raise ValueError(f"{p[1]}: slice [{off}, {off + n}) exceeds model.bin length {len(raw)}")
                 a = raw[off:off + n]
-                out[p[1]] = a.view(np.float32) if p[0] == "t" else a.view(np.int32)
+                out[p[1]] = a.view("<f4") if p[0] == "t" else a.view("<i4")
+            else:
+                raise ValueError(f"unknown record kind {p[0]!r} in model.idx: {line.strip()!r}")
     return out
 
 
@@ -199,11 +210,25 @@ def main():
         if nonfinite_dist:
             fails.append("ref_pos_distances")
     # MSA
-    packed = np.asarray(N["batch.msaPacked"]).reshape(-1, T)
+    if "batch.msaPacked" not in N:
+        print("DIFF msaPacked: missing native batch.msaPacked")
+        sys.exit(1)
+    raw_msa = np.asarray(N["batch.msaPacked"])
+    if T <= 0 or raw_msa.ndim == 0 or raw_msa.dtype.kind not in "iu" or raw_msa.size % T != 0:
+        print(f"DIFF msaPacked: invalid native shape {raw_msa.shape} (size {raw_msa.size}) for token count {T}")
+        sys.exit(1)
+    packed = raw_msa.reshape(-1, T)
     # The trunk reads the pool depth from batch.sequences. batch.numMsa caps a draw.
-    if "batch.sequences" in N and N["batch.sequences"] != packed.shape[0]:
-        report.append(f"DIFF batch.sequences: {N['batch.sequences']:g} declared, {packed.shape[0]} packed rows")
-        fails.append("batch.sequences")
+    if "batch.sequences" in N:
+        seq_decl = N["batch.sequences"]
+        if (not np.isscalar(seq_decl) or isinstance(seq_decl, (bool, np.bool_))
+                or not isinstance(seq_decl, (int, float, np.integer, np.floating))
+                or not np.isfinite(seq_decl) or seq_decl < 0 or seq_decl % 1 != 0):
+            report.append(f"DIFF batch.sequences: must be a finite non-negative integer, got {seq_decl}")
+            fails.append("batch.sequences")
+        elif int(seq_decl) != packed.shape[0]:
+            report.append(f"DIFF batch.sequences: {int(seq_decl)} declared, {packed.shape[0]} packed rows")
+            fails.append("batch.sequences")
     nm = {"msa": packed & 0xff, "del": (packed >> 8) & 0xff, "mask": (packed >> 16) & 1}
     nm["msa"] = np.where(nm["msa"] > 127, nm["msa"] - 256, nm["msa"])
     jl = J["msa_mask"].any(-1)
