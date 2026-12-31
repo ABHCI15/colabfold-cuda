@@ -2,6 +2,11 @@
 // instantiation) and declared for gout90_tu.cu (extern template), so a fold loads their code without the rest of that
 // unit's 12.7 MB module. A form left out only stays in gout90_tu.cu.
 #pragma once
+#include "af2_only.h"
+#if LF_AF2_ONLY_ON
+#define GOUT90_HOT_BASE(X) \
+  X(FG90, 3, 5)
+#else
 #define GOUT90_HOT_BASE(X) \
   X(FGG, false, false, gout90::ParamsGG, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
   X(FGG, false, false, gout90::ParamsGGE, true, true, false, false, false, false, false, 2, false, false, false, false, false) \
@@ -16,8 +21,9 @@
   X(FT3, gout90::ParamsTE, true, true, true, true, false) \
   X(FT3, gout90::ParamsTE, true, true, true, true, true) \
   X(FG90, 3, 5)
+#endif
 
-#if LF_TRIM16_RF3
+#if LF_TRIM16_RF3 && !LF_AF2_ONLY_ON
 #define GOUT90_HOT_TRIM(X) \
   X(FGG, false, false, gout90::ParamsGG, true, true, false, true, true, true, false, 2, false, true, false, true, false) \
   X(FT3F, gout90::ParamsT, true, true, false, true) \
@@ -26,7 +32,7 @@
 #define GOUT90_HOT_TRIM(X)
 #endif
 
-#if LF_FL_SP_SEER != 0 && (!defined(LF_FL_SP_PASSES) || LF_FL_SP_PASSES != 0)
+#if LF_FL_SP_SEER != 0 && (!defined(LF_FL_SP_PASSES) || LF_FL_SP_PASSES != 0) && !LF_AF2_ONLY_ON
 #define GOUT90_HOT_SEER(X) \
   X(FGG, true, true, gout90::ParamsGG, true, true, false, false, true, true, true, 3, true, false, true, false, true)
 #else

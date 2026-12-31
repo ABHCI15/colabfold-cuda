@@ -1,3 +1,28 @@
+#include "af2_only.h"
+#if defined(FL8_4X4_LAST) && defined(FL8_4X4_E5) && FL8_4X4_E5 == 1 && defined(LF_FL8_PV8_E5) && LF_FL8_PV8_E5 == 0
+#include <cstdio>
+#include <cstdlib>
+#include <cuda_runtime.h>
+namespace fl90 {
+struct Params;
+static void noE5() { fprintf(stderr, "flash90_4x4: the e5m2 softmax forms are not in this binary (LF_FL8_PV8_E5=0)\n"); exit(1); }
+#if FL8_4X4_LAST == 16 && FL8_4X4_RH == 0
+void run8_4x4L16E1R0(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 32 && FL8_4X4_RH == 0
+void run8_4x4L32E1R0(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 32 && FL8_4X4_RH == 1
+void run8_4x4L32E1R1(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 48 && FL8_4X4_RH == 0
+void run8_4x4L48E1R0(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 48 && FL8_4X4_RH == 1
+void run8_4x4L48E1R1(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 64 && FL8_4X4_RH == 0
+void run8_4x4L64E1R0(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#elif FL8_4X4_LAST == 64 && FL8_4X4_RH == 1
+void run8_4x4L64E1R1(const Params&, int, bool, cudaStream_t, bool) { noE5(); }
+#endif
+}  // namespace fl90
+#else
 #ifndef LF_FL8_GSMEM
 #define LF_FL8_GSMEM 2
 #endif
@@ -52,7 +77,7 @@
 
 // The selector and its host entry point are defined once, in the hot unit (flash90_4x4_8_hot_tu.cu): its kernels launch
 // with the hot forms, and a fold then loads no 4x4 unit's whole module for them.
-#if LF_FL_SP_SEER != 0 && defined(LF_FL8_4X4_HOT)
+#if LF_FL_SP_SEER != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER_ON) && defined(LF_FL8_4X4_HOT)
 namespace seer {
 
 // v2 Selector Stage 1A: 1-pass coalesced half2 bias tile stats (grid = tiles x tiles x heads, 0 memsets, 0 atomics).
@@ -5711,7 +5736,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
         if (useV8tPack) {     // (the packed keys and e4m3 values: OpenBind-0's kernel body, its gates read as before)
           constexpr bool F1 = LF_FL8_4X4_OPT ? true : (LAST == 16 || LAST == 48);
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
-#if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_PASSES != 0 && !LF_AF2_ONLY_ON
           if (spRun && F1 && (usePair8 || !st.on)) {   // (split-tail launches stay dense)
             static thread_local bool s6 = false, s8 = false;
             if (usePair8) launchSp(std::false_type{}, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, F1, true, false, false, P8_M, true, true>>(), gridP8, SMEM8T_P8 + GLUT_B, s6);
@@ -5783,36 +5808,40 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
           if (usePair8) {
             auto launchP8 = [&](auto p8Tag) {
               constexpr int P8_M = decltype(p8Tag)::value;
-              if (gatherE8) {
-                if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
+              if constexpr (!LF_AF2_ONLY_ON) {
+                if (gatherE8) {
+                  if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
 #if LF_FL_SP_PASSES != 0
-                if (spRun) {
-                  static thread_local bool sReady = false;
-                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
-                  return;
-                }
-#endif
-#if LF_FL8_P8_TEN && !LF_FL8_EPILOGUE_OPT
-                // Ten Q tiles take four quads and one paired item per eight rows.
-                // Reserve PAIR8=2 (with the triple body) for the regular route.
-                if constexpr (LAST == 32 && RH && CAN_1F_QWG) {
-                  if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
-                    auto k10 = fl8HotK<F8x4<32, E5, true, true, false, 2, true, true, BT, true, 1>>();
-                    static thread_local bool ready10 = false;
-                    setSmemOnce4(k10, ready10, SMEM8T_P8);
-                    launchPdl4Bal(k10, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                  if (spRun) {
+                    static thread_local bool sReady = false;
+                    launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
                     return;
                   }
-                }
 #endif
-                auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
-                static thread_local bool ready = false;
-                setSmemOnce4(k, ready, SMEM8T_P8);
-                launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
-                return;
+#if LF_FL8_P8_TEN && !LF_FL8_EPILOGUE_OPT
+                  // Ten Q tiles take four quads and one paired item per eight rows.
+                  // Reserve PAIR8=2 (with the triple body) for the regular route.
+                  if constexpr (LAST == 32 && RH && CAN_1F_QWG) {
+                    if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
+                      auto k10 = fl8HotK<F8x4<32, E5, true, true, false, 2, true, true, BT, true, 1>>();
+                      static thread_local bool ready10 = false;
+                      setSmemOnce4(k10, ready10, SMEM8T_P8);
+                      launchPdl4Bal(k10, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                      return;
+                    }
+                  }
+#endif
+                  auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
+                  static thread_local bool ready = false;
+                  setSmemOnce4(k, ready, SMEM8T_P8);
+                  launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
+                  return;
+                }
+              } else {
+                if (gatherE8) { fprintf(stderr, "flash90_4x4: gatherE8 unavailable in LF_AF2_ONLY\n"); exit(1); }
               }
               if constexpr (CAN_1F_QWG && fl8_1f != 0) {
-#if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
                 if (spRun) {
                   static thread_local bool sReady = false;
                   launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
@@ -5845,36 +5874,40 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
             return;
           }
         }
-        if (gatherE8) {
-          if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
-          if (useQwg8) {
+        if constexpr (!LF_AF2_ONLY_ON) {
+          if (gatherE8) {
+            if (!fl8_1f) { fprintf(stderr, "flash90_4x4: gatherE8 requires AF3_FL8_1F!=0\n"); exit(1); }
+            if (useQwg8) {
 #if LF_FL_SP_PASSES != 0
-            if (spRun) {
-              static thread_local bool sReady = false;
-              launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
-              return;
-            }
+              if (spRun) {
+                static thread_local bool sReady = false;
+                launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
+                return;
+              }
 #endif
-            auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true>>();
-            static thread_local bool ready = false;
-            setSmemOnce4(k, ready, SM);
-            launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
-          } else {
-            if constexpr (CAN_NO_QWG) {
-              auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F, false, BT, true>>();
+              auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true>>();
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SM);
               launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
             } else {
-              fprintf(stderr, "flash90_4x4: unreachable !useQwg8 (n=%d)\n", p.n);
-              exit(1);
+              if constexpr (CAN_NO_QWG) {
+                auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F, false, BT, true>>();
+                static thread_local bool ready = false;
+                setSmemOnce4(k, ready, SM);
+                launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
+              } else {
+                fprintf(stderr, "flash90_4x4: unreachable !useQwg8 (n=%d)\n", p.n);
+                exit(1);
+              }
             }
+            return;
           }
-          return;
+        } else {
+          if (gatherE8) { fprintf(stderr, "flash90_4x4: gatherE8 unavailable in LF_AF2_ONLY\n"); exit(1); }
         }
         if (useQwg8) {
           if constexpr (CAN_1F_QWG && fl8_1f != 0) {
-#if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_PASSES != 0 && (!LF_AF2_ONLY_ON || LF_AF2_SEER8_ON)
             if (spRun) {
               static thread_local bool sReady = false;
               launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, false, 0, false, true>>(), grid, SM, sReady);
@@ -6120,3 +6153,4 @@ void launchStreamRows8_4x4TU(const Params& p, int sms, int last, bool rowHeads, 
 #endif
 
 }  // namespace fl90
+#endif

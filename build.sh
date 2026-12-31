@@ -646,6 +646,16 @@ for port in "${ports[@]}"; do
     af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/tout90{,_hot}_tu.cu "$here"/af3/src/gout90*_tu.cu)
     extra=("${af2_hopper[@]}" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
   fi
+  # Standalone cf-af2 prunes Hopper forms AF2 cannot reach (LF_AF2_ONLY=1); joint af3+af2 builds
+  # omit it so both ports share the same Hopper attention objects via share_pair.
+  af2_only=""; af2_only_flag=()
+  if [ "$port" = af2 ] && [ -z "$share_pair" ]; then
+    af2_only=1; has_af2_only=""
+    for d in ${defines[@]+"${defines[@]}"}; do
+      case "$d" in -DLF_AF2_ONLY=0|-ULF_AF2_ONLY) af2_only="" ;; -DLF_AF2_ONLY|-DLF_AF2_ONLY=*) has_af2_only=1 ;; esac
+    done
+    [ -z "$af2_only" ] || [ -n "$has_af2_only" ] || af2_only_flag=(-DLF_AF2_ONLY=1)
+  fi
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
   # and folds in one process)
@@ -670,6 +680,8 @@ for port in "${ports[@]}"; do
   stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ "${CFW_KERNELS:-0}" = 1 ] && [ -n "${CFW_KEYBASE:-}" ]; then stamp+=" cfw-kernels"; fi
+  # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
+  [ -z "$af2_only" ] || stamp+=" af2only"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
   [ -z "$incremental" ] || stamp="incremental $stamp"
@@ -732,7 +744,7 @@ for port in "${ports[@]}"; do
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+        ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
@@ -744,7 +756,7 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj

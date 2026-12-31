@@ -1,4 +1,5 @@
 // Separate translation unit for Hopper C=128 triangle-output kernels (tout90.cuh).
+#include "af2_only.h"
 #include "tu_common.cuh"
 #include "tr90_ptx.cuh"
 #define LF_GIN90 LF_TR90

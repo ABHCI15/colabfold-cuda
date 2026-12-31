@@ -8,6 +8,7 @@
 // f16 pairs - which ARE the A fragments of O += P V (m64n32k16, V N-major as TMA laid it, the instruction's transposed B) and of the
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
+#include "af2_only.h"
 #include "kshard.h"
 #include "seer16_adapt.h"
 #include <cuda.h>

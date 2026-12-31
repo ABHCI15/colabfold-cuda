@@ -3,6 +3,19 @@
 //   F8 (--fp8 --approx): keys e4m3 and values e4m3 written transposed by gin256K<8,true,true>, e4m3 attention weights: a stage is four
 //     bias tiles and one [2 rows][K8 | V8T] block, 48 KB for 8 unit tiles, 6 KB each; the two by two form with f16 values moves 10.
 //   f16: qkvg as gin256F16K writes it, queries at the attention's scale and values at 1/32: 64 KB for 8 unit tiles, 8 KB each against 12.
+#include "af2_only.h"
+#if LF_AF2_ONLY_ON
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+namespace fl90 {
+struct Params;
+void launchStream64x4x2TU(const Params&, bool, int, cudaStream_t, bool) {
+  fprintf(stderr, "fl90: D=64 4x2 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+}  // namespace fl90
+#else
 #include <cuda_fp16.h>
 #include <cstdint>
 static __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }
@@ -688,3 +701,4 @@ void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream
   else go(std::integral_constant<int, 64>{});
 }
 }  // namespace fl90
+#endif

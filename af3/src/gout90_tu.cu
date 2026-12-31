@@ -1,4 +1,19 @@
 // Separate translation unit for Hopper C=128 grid-out / goutTrans / goutgGin kernels (gout90.cuh + goutggin90.cuh).
+#include "af2_only.h"
+#if LF_AF2_ONLY_ON && defined(LF_GOUT90_SPLIT_GIN)
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+namespace gout90 {
+struct ParamsGG;
+struct ParamsGGE;
+void tu_launchGoutGin(bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool,
+                      const ParamsGG*, const ParamsGGE*, unsigned, cudaStream_t, bool, bool) {
+  fprintf(stderr, "gout90: unbiased goutgGin unavailable in LF_AF2_ONLY\n");
+  std::exit(1);
+}
+}  // namespace gout90
+#else
 #include "tu_common.cuh"
 #include "tr90_ptx.cuh"
 #define LF_GIN90 LF_TR90
@@ -118,58 +133,63 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       }
     }
 #endif
-    if (ab3) {
-      if (goE8) {
-        static constexpr int w2ResEnv = 1;
-        if constexpr (w2ResEnv != 0) {
-          if (w1h) {
-            if (gatherE8) {
-              static LF_TLS bool ahewx = false;
-              lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true, true, true>>()), ahewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R,XE8>");
-              lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
-              return;
+    if constexpr (LF_AF2_ONLY_ON) {
+      fprintf(stderr, "goutTrans3K: SwiGLU unavailable in LF_AF2_ONLY\n");
+      std::exit(1);
+    } else {
+      if (ab3) {
+        if (goE8) {
+          static constexpr int w2ResEnv = 1;
+          if constexpr (w2ResEnv != 0) {
+            if (w1h) {
+              if (gatherE8) {
+                static LF_TLS bool ahewx = false;
+                lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true, true, true>>()), ahewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R,XE8>");
+                lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+                return;
+              }
+              static LF_TLS bool ahew = false;
+              lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true, true>>()), ahew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R>");
+              lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+            } else {
+              if (gatherE8) {
+                static LF_TLS bool aewx = false;
+                lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true, true, true>>()), aewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R,XE8>");
+                lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+                return;
+              }
+              static LF_TLS bool aew = false;
+              lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true, true>>()), aew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R>");
+              lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
             }
-            static LF_TLS bool ahew = false;
-            lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true, true>>()), ahew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,W1H,E8,W2R>");
-            lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+          } else if (w1h) {
+            if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires w2Res\n"); std::exit(1); }
+            static LF_TLS bool ahe = false;
+            lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true>>()), ahe, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,W1H,E8>");
+            lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
           } else {
-            if (gatherE8) {
-              static LF_TLS bool aewx = false;
-              lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true, true, true>>()), aewx, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R,XE8>");
-              lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
-              return;
-            }
-            static LF_TLS bool aew = false;
-            lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true, true>>()), aew, (size_t)LayT3W2::SMEM, "gout90::goutTrans3K<AB,E8,W2R>");
-            lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, p);
+            if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires w2Res && w1h\n"); std::exit(1); }
+            static LF_TLS bool ae = false;
+            lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true>>()), ae, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,E8>");
+            lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
           }
         } else if (w1h) {
-          if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires w2Res\n"); std::exit(1); }
-          static LF_TLS bool ahe = false;
-          lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true, true>>()), ahe, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,W1H,E8>");
-          lf_tu::launchPdl((goutHotK<FT3<PT, true, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
+          if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires goE8\n"); std::exit(1); }
+          static LF_TLS bool ah = false;
+          lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true>>()), ah, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB,W1H>");
+          lf_tu::launchPdl((goutHotK<FT3<PT, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
         } else {
-          if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires w2Res && w1h\n"); std::exit(1); }
-          static LF_TLS bool ae = false;
-          lf_tu::setSmemOnce((goutHotK<FT3<PT, true, false, true>>()), ae, (size_t)LayT3E8::SMEM, "gout90::goutTrans3K<AB,E8>");
-          lf_tu::launchPdl((goutHotK<FT3<PT, true, false, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3E8::NTHR), (size_t)LayT3E8::SMEM, stream, usePdl, p);
+          if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires goE8\n"); std::exit(1); }
+          static LF_TLS bool a = false;
+          lf_tu::setSmemOnce((goutHotK<FT3<PT, true>>()), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB>");
+          lf_tu::launchPdl((goutHotK<FT3<PT, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
         }
-      } else if (w1h) {
-        if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires goE8\n"); std::exit(1); }
-        static LF_TLS bool ah = false;
-        lf_tu::setSmemOnce((goutHotK<FT3<PT, true, true>>()), ah, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB,W1H>");
-        lf_tu::launchPdl((goutHotK<FT3<PT, true, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
       } else {
-        if (gatherE8) { fprintf(stderr, "goutTrans3K: gatherE8 requires goE8\n"); std::exit(1); }
+        if (goE8 || gatherE8) { fprintf(stderr, "goutTrans3K: goE8/gatherE8 packed without AB\n"); std::exit(1); }
         static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((goutHotK<FT3<PT, true>>()), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K<AB>");
-        lf_tu::launchPdl((goutHotK<FT3<PT, true>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
+        lf_tu::setSmemOnce((goutHotK<FT3<PT, false>>()), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K");
+        lf_tu::launchPdl((goutHotK<FT3<PT, false>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
       }
-    } else {
-      if (goE8 || gatherE8) { fprintf(stderr, "goutTrans3K: goE8/gatherE8 packed without AB\n"); std::exit(1); }
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((goutHotK<FT3<PT, false>>()), a, (size_t)LayT3::SMEM, "gout90::goutTrans3K");
-      lf_tu::launchPdl((goutHotK<FT3<PT, false>>()), dim3((unsigned)std::min(p.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p);
     }
     return;
   }
@@ -184,6 +204,7 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
   static LF_TLS bool a0 = false, a1 = false, a1h = false, a2 = false, a3 = false, a4 = false, a5 = false, a6 = false;
   static const int gt3F16Env = -1;
   const bool useGt3F16 = (gt3F16Env > 0) || (gt3F16Env < 0 && (p.three || (sms > 114 ? p.tiles >= 3000 : p.tiles >= 4500)));
+#if !LF_AF2_ONLY_ON
 #if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
   if constexpr (gridbias90::biased<PT>) {
     if (kind == 3 && p.hacc && useGt3F16) {
@@ -220,15 +241,23 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       return;
     }
   }
+#else
+  (void)useGt3F16; (void)a0; (void)a1; (void)a1h; (void)a3; (void)a4; (void)a5; (void)a6;
+#endif
   if (gatherE8) { fprintf(stderr, "goutTrans90K: gatherE8 packed without use3/goutTrans3F16K\n"); std::exit(1); }
-  switch (kind) {
-    case 0: go(goutHotK<FT90<false, PT, true,  false, false, false>>(), a0); break;
-    case 1: if (w1h) go(goutHotK<FT90<false, PT, true, true, false, false, true>>(), a1h); else go(goutHotK<FT90<false, PT, true, true, false, false>>(), a1); break;
-    case 2: go(goutHotK<FT90<true,  PT, false, false, false, false>>(), a2); break;
-    case 3: go(goutHotK<FT90<false, PT, false, true,  true,  true >>(), a3); break;
-    case 4: go(goutHotK<FT90<false, PT, false, true,  true,  false>>(), a4); break;
-    case 5: go(goutHotK<FT90<false, PT, false, true,  false, false>>(), a5); break;
-    default: go(goutHotK<FT90<false, PT, false, false, false, false>>(), a6); break;
+  if constexpr (LF_AF2_ONLY_ON) {
+    if (kind == 2) { go(goutHotK<FT90<true, PT, false, false, false, false>>(), a2); }
+    else { fprintf(stderr, "goutTrans90K: non-ReLU kind %d unavailable in LF_AF2_ONLY\n", kind); std::exit(1); }
+  } else {
+    switch (kind) {
+      case 0: go(goutHotK<FT90<false, PT, true,  false, false, false>>(), a0); break;
+      case 1: if (w1h) go(goutHotK<FT90<false, PT, true, true, false, false, true>>(), a1h); else go(goutHotK<FT90<false, PT, true, true, false, false>>(), a1); break;
+      case 2: go(goutHotK<FT90<true,  PT, false, false, false, false>>(), a2); break;
+      case 3: go(goutHotK<FT90<false, PT, false, true,  true,  true >>(), a3); break;
+      case 4: go(goutHotK<FT90<false, PT, false, true,  true,  false>>(), a4); break;
+      case 5: go(goutHotK<FT90<false, PT, false, true,  false, false>>(), a5); break;
+      default: go(goutHotK<FT90<false, PT, false, false, false, false>>(), a6); break;
+    }
   }
 }
 
@@ -242,6 +271,10 @@ void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, 
 #if LF_GT3_TIN8
 void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, const ParamsTTin8E* pte,
                            int sms, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)useEdge; (void)gatherE8; (void)pt; (void)pte; (void)sms; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: goutTransTin unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
   if (useEdge) {
     if (gatherE8) {
       static LF_TLS bool a = false;
@@ -263,11 +296,16 @@ void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, c
       lf_tu::launchPdl((goutTrans3TinK<ParamsTTin8, false>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
     }
   }
+#endif
 }
 #endif
 #if LF_ROWCOL8
 void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
                             int sms, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)useEdge; (void)fuseTin; (void)pt; (void)pte; (void)sms; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: goutTransBoth unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
   if (useEdge) {
     if (fuseTin) {
       static LF_TLS bool a = false;
@@ -289,8 +327,13 @@ void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* p
       lf_tu::launchPdl((goutTrans3BothK<ParamsTTin8Both, false>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3W2::NTHR), (size_t)LayT3W2::SMEM, stream, usePdl, *pt);
     }
   }
+#endif
 }
 void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)pg; (void)grid; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: ginColOnly unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
 #if LF_FL_SP_SEER != 0
   if (pg->seerQ != nullptr) {
     static LF_TLS bool aS = false;
@@ -302,11 +345,16 @@ void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream,
   static LF_TLS bool a = false;
   lf_tu::setSmemOnce((ginColOnly90K<false>), a, (size_t)LayGC8::SMEM, "gout90::ginColOnly90K");
   lf_tu::launchPdl((ginColOnly90K<false>), dim3(grid), dim3(LayGC8::NTHR), (size_t)LayGC8::SMEM, stream, usePdl, *pg);
+#endif
 }
 #endif
 #if LF_ROWCOL16
 void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,
                                int sms, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)useEdge; (void)pt; (void)pte; (void)sms; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: goutTransF16Both unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
   trim16::dispatch([&](auto trimTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
     if (useEdge) {
@@ -319,8 +367,13 @@ void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const Par
       lf_tu::launchPdl((goutTrans3F16BothK<ParamsTF16Both, RF3>), dim3((unsigned)std::min(pt->pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, *pt);
     }
   });
+#endif
 }
 void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl) {
+#if LF_AF2_ONLY_ON
+  (void)pg; (void)grid; (void)stream; (void)usePdl;
+  fprintf(stderr, "gout90: ginColOnly16 unavailable in LF_AF2_ONLY\n"); std::exit(1);
+#else
   trim16::dispatch([&](auto trimTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
 #if LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
@@ -335,6 +388,7 @@ void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t strea
     lf_tu::setSmemOnce((ginColOnly16K<false, RF3>), a, (size_t)LayGC16::SMEM, "gout90::ginColOnly16K");
     lf_tu::launchPdl((ginColOnly16K<false, RF3>), dim3(grid), dim3(LayGC16::NTHR), (size_t)LayGC16::SMEM, stream, usePdl, *pg);
   });
+#endif
 }
 #endif
 #endif  // !LF_GOUT90_SPLIT_BIAS
@@ -525,21 +579,30 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         };
         constexpr size_t smE8X = gridbias90::biased<PG> ? LayGGE8R3::SMEM_B  : LayGGE8R3::SMEM;
         constexpr size_t smE8F = gridbias90::biased<PG> ? LayGGE8R3F::SMEM_B : LayGGE8R3F::SMEM;
-        if (gatherE8) {
-          if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
-          static LF_TLS bool ax = false;
-          go3q(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 3, true, false, true, false, SEER>>(), ax, smE8X, p);
-          return;
+        if constexpr (!LF_AF2_ONLY_ON) {
+          if (gatherE8) {
+            if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
+            static LF_TLS bool ax = false;
+            go3q(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 3, true, false, true, false, SEER>>(), ax, smE8X, p);
+            return;
+          }
+        } else {
+          (void)smE8X;
+          if (gatherE8) { fprintf(stderr, "tu_launchGoutGin: gatherE8 unavailable in LF_AF2_ONLY\n"); exit(1); }
         }
         if (pk) { static LF_TLS bool a = false; go3q(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 3, true, false, false, false, SEER>>(), a, smE8F, p); }
         else    { static LF_TLS bool a = false; go3q(goutHotK<FGG<true, true, PG, true, true, false, false, true, false, true, 3, true>>(), a, smE8F, p); }
         return;
 #else
         // Always use K136 mma136e8 for QKV_E8 (REG:197 vs REG:255, eliminates sWb bias dot on both 8d and 8a)
-        if (gatherE8) {
-          if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
-          static LF_TLS bool ax=false; go(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 2, true, false, true, false, SEER>>(), ax, LayGGE8::SMEM, p);
-          return;
+        if constexpr (!LF_AF2_ONLY_ON) {
+          if (gatherE8) {
+            if (!pk) { fprintf(stderr, "tu_launchGoutGin: gatherE8 requires pk\n"); exit(1); }
+            static LF_TLS bool ax=false; go(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 2, true, false, true, false, SEER>>(), ax, LayGGE8::SMEM, p);
+            return;
+          }
+        } else {
+          if (gatherE8) { fprintf(stderr, "tu_launchGoutGin: gatherE8 unavailable in LF_AF2_ONLY\n"); exit(1); }
         }
         if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, false, true, true, true, 2, true, false, false, false, SEER>>(), a, LayGGE8::SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, false, true, false, true, 2, true>>(), a, LayGGE8::SMEM, p); }
@@ -667,7 +730,7 @@ void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold
 
 #endif
 
-#if defined(LF_GOUT90_HOT)   // (the PAE heads launch in every fold: defined in the hot unit only)
+#if defined(LF_GOUT90_HOT) && !LF_AF2_ONLY_ON   // (the PAE heads launch in every fold: defined in the hot unit only)
 struct PaeFused90P {
   const __nv_bfloat16* pair;
   const half* wKm;           // [64][128] K-major f16 (ptc::kMajor(Wh(paeLogits), 128, 64))
@@ -1068,3 +1131,4 @@ void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, con
 
 #endif
 }  // namespace gout90
+#endif

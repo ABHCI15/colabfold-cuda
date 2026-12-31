@@ -5,6 +5,19 @@
 // K/V/B(k+1) concurrently with item k's writeOut epilogue), TMA-prefetched gate overlapped behind the final
 // two key tiles, and coalesced uint4 (16B) global stores. Same exact arithmetic as mixedStream64 (unscaled
 // FP16 V; FP32 O + ex2h2 for default, FP16 O + ex2h2Fold192s/foldBHacc for --approx).
+#include "af2_only.h"
+#if LF_AF2_ONLY_ON
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+namespace fl90 {
+struct Params;
+void launchStream64x2x2TU(const Params&, bool, bool, int, cudaStream_t, bool) {
+  fprintf(stderr, "fl90: D=64 2x2 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+}
+}  // namespace fl90
+#else
 #include <cuda_fp16.h>
 #include <cstdint>
 __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }
@@ -746,3 +759,4 @@ void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStr
 }
 
 }  // namespace fl90
+#endif

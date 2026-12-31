@@ -9,6 +9,7 @@
 //   - v2 Selector  : biasTileK<BIAS_T> + biasMaskK + seerRg4MaskK (defined in flash90_4x4_8_tu.cu),
 //                    with per-rg4 uncertain-row dense fallback (LF_FL_SP_SEER_FB_TAU=12 log2 units).
 #pragma once
+#include "af2_only.h"
 #include "seer16_adapt.h"
 #include "bilinear_qk32.h"
 

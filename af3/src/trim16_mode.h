@@ -1,6 +1,7 @@
 // RF3's seven Hopper trims were scored together. The original build settings
 // still apply to every other input and to builds with LF_TRIM16_RF3=0.
 #pragma once
+#include "af2_only.h"
 #include <type_traits>
 #ifndef LF_TRIM16_RF3
 #define LF_TRIM16_RF3 1

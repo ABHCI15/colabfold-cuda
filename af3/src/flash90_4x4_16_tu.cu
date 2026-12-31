@@ -89,7 +89,7 @@ struct Fl16SmemCfg {
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_Q = O_ONES + 2048;
   static constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
-  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + ((LF_FL16_SP_SEER || LF_FL16_SEER_WIDE) ? 16 : 0);
+  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + ((LF_FL16_SP_SEER || LF_FL16_SEER_WIDE || LF_AF2_ONLY_ON) ? 16 : 0);
   // The transposed SW64 B operand of m64n40k16 holds 32 V columns, then
   // 8 columns of 1/outSc at O_ONES. The latter use 16 rows of 64 bytes.
   // Every K step advances V but reduces the leading offset by the same

@@ -1,6 +1,7 @@
 // Separate translation unit for Hopper D=16 and D=64 grid attention kernels (flash90.cuh).
 #define LF_FLASH90_TU 1
 #define LF_D16_PVOVF 1
+#include "af2_only.h"
 #include "tu_common.cuh"
 
 static __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<const __half2*>(&u); }
@@ -57,21 +58,35 @@ void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void
 
 void tu_run64(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf) {
+#if LF_AF2_ONLY_ON
+  (void)bf16Out; (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows; (void)scale;
+  (void)qBias; (void)ors; (void)ops; (void)stream; (void)usePdl3; (void)approx; (void)pvOvf;
+  fprintf(stderr, "fl90: D=64 attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+#else
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
   gPvOvf = pvOvf;
   if (bf16Out) runImpl<__nv_bfloat16, 64>(qkvg, bias, stride, static_cast<__nv_bfloat16*>(out), n, heads, rows, scale, qBias, ors, ops);
   else runImpl<half, 64>(qkvg, bias, stride, static_cast<half*>(out), n, heads, rows, scale, qBias, ors, ops);
+#endif
 }
 
 void tu_runGated8_64(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                      size_t ors, size_t ops, float outSc, cudaStream_t stream, bool usePdl3, bool approx, unsigned* pvOvf) {
+#if LF_AF2_ONLY_ON
+  (void)qkvg; (void)bias; (void)stride; (void)out; (void)n; (void)heads; (void)rows; (void)scale;
+  (void)ors; (void)ops; (void)outSc; (void)stream; (void)usePdl3; (void)approx; (void)pvOvf;
+  fprintf(stderr, "fl90: D=64 gated attention unavailable in LF_AF2_ONLY\n");
+  exit(1);
+#else
   gStream = stream;
   gPdl3 = usePdl3;
   gApprox = approx;
   gPvOvf = pvOvf;
   runGated8Impl<64>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
+#endif
 }
 
 }  // namespace fl90
