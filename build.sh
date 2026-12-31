@@ -713,7 +713,8 @@ for port in "${ports[@]}"; do
   # Queue each port independently but account for all compilers, including the C++ jobs, together.
   # (MiB: the peaks of sm_89 and sm_90 builds with CUDA 12.8, rounded up)
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do
-    # The driver's shards (af3/src/kshard.h) link last: they repeat its host code unoptimised, only for their kernels.
+    # The driver's shards (af3/src/kshard.h) link last: what they repeat of its host code is the driver's to give. (At -O1 like the rest: g++
+    # then drops the host functions nothing in a shard calls. At -O0 it compiled them all, 56 s for 21 and 48 MB for 10.)
     case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
@@ -741,7 +742,7 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj

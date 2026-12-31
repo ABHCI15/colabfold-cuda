@@ -93,7 +93,9 @@ worker can call the omitted code at runtime and that it supplies no device defin
 | Hopper attention | AF3 and AF2 link the `af3/src/flash90*.cu` objects. | AF2 checks whether it can reuse a matching AF3 object with its `LF_TLS=thread_local` setting. |
 
 [`build.sh`](../build.sh) queues the workers early so the long compilations overlap.
-The driver uses host `-O1`, the workers `-O0`. Worker objects go last at link time so the optimized
+The driver and the workers use host `-O1`. There g++ drops the host functions that nothing in a
+worker calls, which `-O0` compiles: 21 s for 56 in one AF3 worker, and an object of 10 MB for 48.
+Worker objects go last at link time so the optimized
 objects can supply shared weak host functions. CUDA 13 defaults to local template launch stubs.
 The driver and its workers use `--static-global-template-stub=false` so a launch can resolve
 across objects. See [the NVCC documentation](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html#static-global-template-stub).
