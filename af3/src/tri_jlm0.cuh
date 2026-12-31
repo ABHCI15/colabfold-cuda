@@ -6,7 +6,8 @@
 // Runs BEFORE quantOut/quantIn on BOTH INT4 (trimul_mx_rhad64_i4) and INT8 (trimul_mx_rhad64):
 //   - Dead channels skip quantOut + quantIn + triMx (only fast zero-store on P[c]).
 //   - Safe because CenterNorm normalizes across all C=128 channels.
-//   - Any non-finite input forces all dead[c] = 0 (exact fallback).
+//   - Non-finite checking covers sampled rows/columns only; unsampled non-finites
+//     in a pruned channel are not scanned by this strided sketch.
 // Formal Bean specs: af3/src/bean/tri_jlm0_step1.bean, af3/src/bean/tri_jlm0_step2.bean.
 #pragma once
 #ifndef LF_TRI_JLM0
@@ -35,7 +36,12 @@ namespace tri_jlm0 {
 constexpr int STRIDE = 8;
 
 __device__ __forceinline__ float radSign(int k, int r) {
-  const uint32_t h = (uint32_t)k * 2654435761u ^ (uint32_t)r * 2246822519u ^ (uint32_t)(r + 1) * 1597334677u;
+  // Mix k and r jointly before a 32-bit avalanche so the (ms x 8) sign matrix
+  // has full column rank 8 instead of factoring into row(k) * col(r).
+  uint32_t h = (uint32_t)k * 0x9e3779b1u + (uint32_t)r * 0x85ebca77u;
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  h = (h ^ (h >> 15)) * 0x846ca68bu;
+  h ^= (h >> 16);
   return (h & 0x80000000u) ? -0.35355339f : 0.35355339f; // +-1/sqrt(8)
 }
 
@@ -48,11 +54,11 @@ inline size_t scratchBytes(int np, int C) {
          256u; // dDead[C] padded to 256 B
 }
 
-// Step 1: u[c, r, j] = sum_{ks} B[c, ks*8, j] * radSign(ks, r)
-// 100% coalesced along j for BOTH outgoing and incoming (B_m[c,j,k] = B[c,k,j]).
+// Step 1 (outgoing): u[c, r, j] = sum_{ks} B[c, ks*8, j] * radSign(ks, r)
+// 100% coalesced along j for A @ B^T.
 __global__ void __launch_bounds__(256)
-jlM0Step1K(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
-           uint8_t* __restrict__ nfOut, int np, int ms)
+jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
+              uint8_t* __restrict__ nfOut, int np, int ms)
 #if LF_OWN(0)
 {
   const int c = (int)blockIdx.y;
@@ -72,6 +78,47 @@ jlM0Step1K(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
   #pragma unroll
   for (int r = 0; r < 8; ++r) uOut[uBase + (size_t)r * np] = acc[r];
   if (nf) nfOut[c] = 1u;
+}
+#else
+;
+#endif
+
+// Step 1 (incoming): u[c, r, j] = sum_{ks} A[c, j, ks*8] * radSign(ks, r)
+// Samples the column axis of A to match B^T @ A. One warp per row j for
+// stride-16B coalesced reads across consecutive ks.
+__global__ void __launch_bounds__(256)
+jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
+             uint8_t* __restrict__ nfOut, int np, int ms)
+#if LF_OWN(0)
+{
+  const int c = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int j = (int)blockIdx.x * 8 + warp;
+  if (j >= np) return;
+  const size_t cs = (size_t)np * (size_t)np;
+  const __nv_bfloat16* row = A + (size_t)c * cs + (size_t)j * np;
+  float acc[8] = {};
+  int nf = 0;
+  for (int ks = lane; ks < ms; ks += 32) {
+    const float av = __bfloat162float(row[ks * STRIDE]);
+    if (!isfinite(av)) nf = 1;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = fmaf(av, radSign(ks, r), acc[r]);
+  }
+  #pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    float v = acc[r];
+    #pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    acc[r] = v;
+  }
+  nf = __any_sync(0xffffffffu, nf);
+  if (lane == 0) {
+    const size_t uBase = ((size_t)c * 8u) * (size_t)np + j;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) uOut[uBase + (size_t)r * np] = acc[r];
+    if (nf) nfOut[c] = 1u;
+  }
 }
 #else
 ;
@@ -245,11 +292,13 @@ inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
   const __nv_bfloat16* srcB = outgoing ? b : a;
   const float eps = (float)LF_TRI_JLM0_EPS_MILLI * 0.001f;
   cudaMemsetAsync(dNF, 0, (size_t)C, stream);
-  jlM0Step1K<<<dim3((unsigned)((np + 255) / 256), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
-  if (outgoing)
+  if (outgoing) {
+    jlM0Step1OutK<<<dim3((unsigned)((np + 255) / 256), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
     jlM0Step2OutK<<<(unsigned)C, 256, 0, stream>>>(srcA, dU, dE, dNF, np, ms);
-  else
+  } else {
+    jlM0Step1InK<<<dim3((unsigned)((np + 7) / 8), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
     jlM0Step2InK<<<(unsigned)C, 256, 0, stream>>>(srcA, dU, dE, dNF, np, ms);
+  }
   jlM0MarkCumK<<<1, 128, 0, stream>>>(dE, dNF, dDead, C, eps * eps);
   return dDead;
 }
