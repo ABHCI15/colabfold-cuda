@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #ifdef __linux__
@@ -55,6 +56,10 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   int len = 0;
   for (int q = 0; q < 4; ++q) {
     const int ch = names4[q];
+    if (ch < 0 || ch > 95) {
+      lenOut = -1;
+      return 0u;
+    }
     if (ch > 0) {
       u |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
       ++len;
@@ -681,8 +686,17 @@ static inline bool packQuerySpan4(const char* s, size_t n, uint32_t& out, int& l
 template <class F, class I>
 inline Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri,
                      Bonds* permutation = nullptr) {
+  if (n < 0 || dense < 0) {
+    throw std::invalid_argument("px::resolve: requires n >= 0 and dense >= 0");
+  }
+  if (dense > 0 && (size_t)n > SIZE_MAX / (size_t)dense) {
+    throw std::invalid_argument("px::resolve: n * dense overflows size_t");
+  }
+  const size_t totalSlots = (size_t)n * (size_t)dense;
+  if (totalSlots > 0 && (!exists || !names || !asym || !ri)) {
+    throw std::invalid_argument("px::resolve: null input pointer with non-empty layout");
+  }
   size_t liveEst = 0;
-  const size_t totalSlots = (n > 0 && dense > 0) ? (size_t)n * (size_t)dense : 0u;
   for (size_t i = 0; i < totalSlots; ++i) if (exists[i] > 0) ++liveEst;
   size_t hcap = 32;
   while (hcap < liveEst * 2u + 16u) hcap <<= 1;
@@ -697,13 +711,20 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
         if (!(exists[i] > 0)) continue;
         uint32_t packed = 0;
         int len = 0;
+        bool validName = true;
         for (int q = 0; q < 4; ++q) {
-          const int ch = (int)names[i * 4 + (size_t)q];
+          const auto rawCh = names[i * 4 + (size_t)q];
+          if constexpr (std::is_signed_v<I>) {
+            if (rawCh < 0) { validName = false; break; }
+          }
+          if (rawCh > 95) { validName = false; break; }
+          const int ch = (int)rawCh;
           if (ch > 0) {
             packed |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
             ++len;
           }
         }
+        if (!validName) continue;
         size_t pos = (size_t)detail::hashAtomKey(ca, cr, packed, len) & hmask;
         while (true) {
           auto& e = table[pos];
@@ -934,9 +955,11 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
   };
   {
     int atomizedCnt = 0;
+    bool hasNonAtomized = false;
     for (int t = 0; t < n; ++t) {
       if (!L.atomized[t]) {
         if ((size_t)t >= L.protein.size()) throw std::invalid_argument("px::frames: Layout protein vector shorter than n");
+        hasNonAtomized = true;
         continue;
       }
       if ((size_t)t >= L.start.size()) throw std::invalid_argument("px::frames: Layout start vector shorter than n");
@@ -945,6 +968,9 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         if ((size_t)b >= A) throw std::out_of_range("px::frames: Layout start index out of range");
         ++atomizedCnt;
       }
+    }
+    if (hasNonAtomized && !names) {
+      throw std::invalid_argument("px::frames: null names pointer for non-atomized token");
     }
     if (atomizedCnt > 0) {
       if (!uid || !refPos || !refMask) throw std::invalid_argument("px::frames: null ref pointer for atomized token");
@@ -1031,7 +1057,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
         if (!L.exists[i]) continue;
         int len = 0;
         const uint32_t u = detail::packSlotName4(names + i * 4, len);
-        if (len == 4) continue;
+        if (len <= 0 || len == 4) continue;
         if (s0 < 0 && u == w0) s0 = (int)i;
         if (s1 < 0 && u == w1) s1 = (int)i;
         if (s2 < 0 && u == w2) s2 = (int)i;
