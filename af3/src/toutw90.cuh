@@ -59,9 +59,7 @@ inline bool willUseFp8T2E8() {
     if (!hopperKernels()) return 0;
     return fp8TriHopper() ? 1 : 2;
   }();
-  static const int v2Env = -1;
-  const int v2 = (v2Env >= 0) ? v2Env : 0;
-  return t2E8 && mode == 1 && v2 == 0;
+  return t2E8 && mode == 1;
 }
 // (t2bytes16.h: run<320, 384, 448>'s 16-bit forms with 16-bit sums)
 inline bool willUseBytes16() {
@@ -3805,7 +3803,9 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
     }
   }
 #endif
-  if (variant == 3) {
+  // The aligned narrow widths use R3 for 384, R2 for 320 and 448.
+  // C=512 uses the B128 form above or the common unaligned fallback.
+  if constexpr (C == 384) if (variant == 3) {
     constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
     constexpr int sm = (C / 64) * 8192 + W_RING * BN * 64 * 2 + 128;
     if (hacc) {
@@ -3825,7 +3825,7 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
     }
     return;
   }
-  if (variant == 2) {
+  if constexpr (C == 320 || C == 448) if (variant == 2) {
     constexpr int BN = C / 2, W_RING = (C <= 320 ? 3 : 2);
     constexpr int pa = 16384 + 2 * C * 4, pc = W_RING * BN * 64 * 2;
     constexpr int sm = (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
@@ -3846,15 +3846,6 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
     }
     return;
   }
-  if (variant == 1) {
-    constexpr int BN = C / 2;
-    constexpr int pa = 32768 + 2 * C * 4, pc = 3 * BN * 64 * 2;
-    constexpr int sm = 2 * (C / 64) * 8192 + (pa > pc ? pa : pc) + 128;
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((toutW90F16V2K<C>), a, (size_t)sm, "toutw90::toutW90F16V2K");
-    toutW90F16V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
-    return;
-  }
   if (variant != 0) {
     fprintf(stderr, "toutw90::launchF16Impl: unsupported variant %d for C=%d (LF_TOUTW90_B128_512=%d)\n",
             variant, C, LF_TOUTW90_B128_512);
@@ -3868,25 +3859,10 @@ static void launchF16Impl(int variant, bool hacc, const Params& p, cudaStream_t 
 
 template <int C>
 static void launchFp8Impl(int variant, bool t2E8, const Params& p, cudaStream_t stream) {
-  if (variant == 2) {
-    constexpr int BN = C / 2, W_RING = (C <= 384 ? 3 : 2);
-    constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
-    constexpr int phaseC = ((C + 127) / 128) * 8192 + W_RING * BN * 128;
-    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((toutW90Fp8R2K<C>), a, (size_t)sm, "toutw90::toutW90Fp8R2K");
-    toutW90Fp8R2K<C><<<(unsigned)p.tiles, 128, sm, stream>>>(p);
-    return;
-  }
-  if (variant == 1) {
-    constexpr int BN = C / 2;
-    constexpr int phaseA = 2 * (C / 64) * 8192 + 32768 + 2 * C * 4;
-    constexpr int phaseC = (C / 64) * 8192 + ((C + 127) / 128) * 8192 + 3 * BN * 128;
-    constexpr int sm = (phaseA > phaseC ? phaseA : phaseC) + 128;
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((toutW90Fp8V2K<C>), a, (size_t)sm, "toutw90::toutW90Fp8V2K");
-    toutW90Fp8V2K<C><<<(unsigned)((p.tiles + 1) / 2), 256, sm, stream>>>(p);
-    return;
+  // Both run() and the deferred GIN8 launch use variant zero.
+  if (variant != 0) {
+    fprintf(stderr, "toutw90::launchFp8Impl: unsupported variant %d for C=%d\n", variant, C);
+    exit(1);
   }
   constexpr bool TMA_OPT = (LF_TOUT8_TMA != 0);
   constexpr int phaseA = (C / 64) * 8192 + 16384 + 2 * C * 4;
@@ -3936,7 +3912,8 @@ TW90_API void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaSt
   if (C == 320) launchFp8Impl<320>(variant, t2E8, p, stream);
   else if (C == 384) launchFp8Impl<384>(variant, t2E8, p, stream);
   else if (C == 448) launchFp8Impl<448>(variant, t2E8, p, stream);
-  else launchFp8Impl<512>(variant, t2E8, p, stream);
+  else if (C == 512) launchFp8Impl<512>(variant, t2E8, p, stream);
+  else { fprintf(stderr, "toutw90::launchFp8TU: unsupported width %d\n", C); exit(1); }
 }
 #if LF_TOUTW90_TIN8
 template <int C>
@@ -4054,8 +4031,7 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
                        { (uint64_t)C, (uint64_t)L, (uint64_t)L },
                        { (uint64_t)C * 2, (uint64_t)L * C * 2 },
                        { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
-  static const int v2Env = -1;
-  const int v2 = (v2Env >= 0) ? v2Env : (mode == 2 ? (C == 384 ? 3 : 2) : 0);
+  const int v2 = mode == 2 ? (C == 384 ? 3 : 2) : 0;
   const bool ptrAligned = (((uintptr_t)t2 & 15) == 0) && (((uintptr_t)pair & 15) == 0);
   p.gamma = sc; p.beta = of;
   p.t2Ptr = t2; p.pPtr = reinterpret_cast<__nv_bfloat16*>(pair);
@@ -4095,12 +4071,6 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
       p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
       launchF16TU(C, 2, hacc, p, STREAM);
       CK(cudaGetLastError());
-      return true;
-    }
-    if (v2 == 1 && ptrAligned) {
-      constexpr int BN = C / 2;
-      p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, BN);
-      launchF16TU(C, 1, hacc, p, STREAM);
       return true;
     }
     p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, ptc::kMajor(Wout, C, C), C, C, (size_t)C * 2, 64, 128);
@@ -4171,18 +4141,6 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
     }
   }
 #endif
-  if (v2 >= 2 && ptrAligned && C <= 448) {
-    constexpr int BN = C / 2;
-    p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, BN);
-    launchFp8TU(C, 2, t2E8, p, STREAM);
-    return true;
-  }
-  if (v2 == 1 && ptrAligned) {
-    constexpr int BN = C / 2;
-    p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, BN);
-    launchFp8TU(C, 1, t2E8, p, STREAM);
-    return true;
-  }
   p.mw = makeMap2D(CU_TENSOR_MAP_DATA_TYPE_UINT8, w8.first, C, C, (size_t)C, 128, 128);
 #if LF_TOUTW90_GIN8
   if constexpr (C == 320) {
