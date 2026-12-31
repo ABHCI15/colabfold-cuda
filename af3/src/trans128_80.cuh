@@ -1,4 +1,4 @@
-// Ampere (sm_80..sm_88) single-kernel fused C=128 SwiGLU pair transition using INT8 IMMA (--fp8 only).
+// Single-kernel fused C=128 SwiGLU pair transition using INT8 IMMA.
 // Computes x += SwiGLU(LN(x) W1) W2 in-place with zero extra HBM passes and zero intermediate SMEM spill:
 //   1. Vectorized LayerNorm -> dynamic per-row int8 directly into warp-local SMEM -> ldmatrix into xa[4][4].
 //   2. W1a/W1b (128 -> 2*I) via mma.sync.aligned.m16n8k32.s8 in NC=64 macro-chunks (2x32-col interleaved
@@ -11,7 +11,7 @@
 //      via offline kperm32 on W2 -> W2 IMMA (64 -> 128) -> FP32 accumulation -> direct 16 B vectorized
 //      residual epilogue via offline nperm32 on W2 output columns (zero Os SMEM staging).
 //
-// Opt-out: -DLF_TRANS128_I8_SM80=0 restores the 16-bit fusedTransitionK<128> path bit-for-bit.
+// LF_TRANS128_I8_SM80 enables Ampere with --fp8. LF_TRANS128_I8_EXT adds targets in their FP8 mode.
 #pragma once
 #include "kshard.h"
 #include <cuda_bf16.h>
@@ -27,6 +27,48 @@ typedef unsigned long long size_t;
 
 #ifndef LF_TRANS128_I8_SM80
 #define LF_TRANS128_I8_SM80 0      // (off: see grid128_80.cuh)
+#endif
+
+// With LF_TRANS128_I8_SM80, add 1 for Ada, 2 for SM120 and 4 for SM121.
+#ifndef LF_TRANS128_I8_EXT
+#define LF_TRANS128_I8_EXT 0
+#endif
+// Only a single digit expands to a second argument. An arithmetic range test accepts expressions.
+#define LF_T128_MASK_0_ , 1
+#define LF_T128_MASK_1_ , 1
+#define LF_T128_MASK_2_ , 1
+#define LF_T128_MASK_3_ , 1
+#define LF_T128_MASK_4_ , 1
+#define LF_T128_MASK_5_ , 1
+#define LF_T128_MASK_6_ , 1
+#define LF_T128_MASK_7_ , 1
+#define LF_T128_SECOND(a, b, ...) b
+#define LF_T128_CHECK(...) LF_T128_SECOND(__VA_ARGS__, 0, 0)
+#define LF_T128_TOKEN(n) LF_T128_CHECK(LF_T128_MASK_##n##_)
+#define LF_T128_VALID(n) LF_T128_TOKEN(n)
+#if !LF_T128_VALID(LF_TRANS128_I8_EXT)
+#error "LF_TRANS128_I8_EXT must be one decimal digit from 0 through 7"
+#endif
+#undef LF_T128_VALID
+#undef LF_T128_TOKEN
+#undef LF_T128_CHECK
+#undef LF_T128_SECOND
+#undef LF_T128_MASK_7_
+#undef LF_T128_MASK_6_
+#undef LF_T128_MASK_5_
+#undef LF_T128_MASK_4_
+#undef LF_T128_MASK_3_
+#undef LF_T128_MASK_2_
+#undef LF_T128_MASK_1_
+#undef LF_T128_MASK_0_
+
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || \
+    (LF_TRANS128_I8_SM80 && ((__CUDA_ARCH__ == 890 && (LF_TRANS128_I8_EXT & 1)) || \
+                             (__CUDA_ARCH__ == 1200 && (LF_TRANS128_I8_EXT & 2)) || \
+                             (__CUDA_ARCH__ == 1210 && (LF_TRANS128_I8_EXT & 4)))))
+#define LF_TRANS128_I8_DEV 1
+#else
+#define LF_TRANS128_I8_DEV 0
 #endif
 
 namespace trans128_80 {
@@ -195,7 +237,7 @@ template <> __device__ __forceinline__ float4 t128_ld4<float>(const float* p, si
 __global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__ out, int I)
 #if LF_OWN(0)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if LF_TRANS128_I8_DEV
   const int gCol = (int)blockIdx.x;
   const int k = (int)threadIdx.x;
   const bool isB = (gCol >= I);
@@ -236,7 +278,7 @@ __global__ void packW1K(const half* __restrict__ W1, unsigned char* __restrict__
 __global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__ out, int I)
 #if LF_OWN(0)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if LF_TRANS128_I8_DEV
   const int cPhys = (int)blockIdx.x;
   const int cLog = t128_nperm32(cPhys);
   const int t = (int)threadIdx.x;
@@ -277,7 +319,7 @@ __global__ void packW2K(const half* __restrict__ W2, unsigned char* __restrict__
 #endif
 
 // ============================================================================
-// Fused C=128 Pair Transition Kernel (Ampere sm_80..sm_88 INT8 IMMA, 0 spills)
+// Fused C=128 Pair Transition Kernel (INT8 IMMA)
 // ============================================================================
 template <class PT>
 __global__ void __launch_bounds__(256, 2)
@@ -285,7 +327,7 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
             const unsigned char* __restrict__ Wq, size_t rows, int I)
 #if LF_OWN(0)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if LF_TRANS128_I8_DEV
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = (uint32_t)__cvta_generic_to_shared(smem);
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -385,7 +427,13 @@ trans128I8K(PT* __restrict__ x, const float* __restrict__ lnScale, const float* 
     auto runSub = [&](uint32_t stBase, const float* invW, auto subIC) {
       constexpr int SUB = subIC.value;
       uint32_t prev0 = 0u, prev1 = 0u;
+#if __CUDA_ARCH__ >= 1200
+      // Limit W1 address and accumulator live ranges on SM12 at 128 registers.
+      constexpr int ntUnroll = IsSame<PT, __nv_bfloat16>::value ? 4 : 2;
+#pragma unroll ntUnroll
+#else
 #pragma unroll
+#endif
       for (int nt = 0; nt < 4; ++nt) {
         int ha[4], hb[4];
         const uint32_t ntBase = stBase + w1Base + (uint32_t)nt * 2048u;
@@ -617,15 +665,22 @@ struct WeightKey {
   const half* w1;
   const half* w2;
   int I;
+  int device;
   bool operator<(const WeightKey& o) const {
     if (w1 != o.w1) return w1 < o.w1;
     if (w2 != o.w2) return w2 < o.w2;
-    return I < o.I;
+    if (I != o.I) return I < o.I;
+    return device < o.device;
   }
 };
 
-inline const unsigned char* packedWeights(const half* W1, const half* W2, int I) {
+inline const unsigned char* packedWeights(const half* W1, const half* W2, int I, int device = -1) {
   static LF_TLS std::map<WeightKey, unsigned char*> cache;
+  const WeightKey key{W1, W2, I, device};
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  // Extended builds only pack eagerly. A cold capture must not allocate or wait on a side stream.
+  if (device >= 0 && !lfOutsideCapture(STREAM)) return nullptr;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
@@ -634,14 +689,15 @@ inline const unsigned char* packedWeights(const half* W1, const half* W2, int I)
     });
     hooked = true;
   }
-  const WeightKey key{W1, W2, I};
-  auto it = cache.find(key);
-  if (it != cache.end()) return it->second;
   const size_t bytes = packedBytes(I);
   if (!roomFor(bytes)) return nullptr;
   PackCaptureScope scope;
   unsigned char* d = nullptr;
-  if (keptMalloc(&d, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+  const cudaError_t e = keptMalloc(&d, bytes);
+  if (e != cudaSuccess) {
+    if (device < 0 || (e == cudaErrorMemoryAllocation && cudaPeekAtLastError() == e)) (void)cudaGetLastError();
+    return nullptr;
+  }
   packW1K<<<(unsigned)(2 * I), 128u, 0, scope.execStream>>>(W1, d, I);
   CK(cudaGetLastError());
   packW2K<<<128u, 128u, 0, scope.execStream>>>(W2, d, I);
@@ -689,18 +745,84 @@ inline bool ensureReadyAndAttr(bool pair16) {
   }
 }
 
+#if LF_TRANS128_I8_SM80 && LF_TRANS128_I8_EXT
+template <class PT>
+inline bool ensureReadyAndAttrExt(int& device) {
+  const int cc = ccOf();
+  if (!((cc == 89 && (LF_TRANS128_I8_EXT & 1)) || (cc == 120 && (LF_TRANS128_I8_EXT & 2)) ||
+        (cc == 121 && (LF_TRANS128_I8_EXT & 4)))) return false;
+  if (INT8_HELD || MEM_PHASE[0] == 'c' || !fp8Tensor()) return false;
+#if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
+  if (pairh16_sm86_host::CONF_GUARD) return false;
+#endif
+  if (!bf16Kernels() || !fitsSmem(SMEM_BYTES) || !smHolds(2, SMEM_BYTES)) return false;
+  if (cudaPeekAtLastError() != cudaSuccess || cudaGetDevice(&device) != cudaSuccess ||
+      device < 0 || device >= 64) return false;
+  static std::atomic<int> state[64]{};  // 0 unknown, -1 unavailable, otherwise the verified CC
+  const int cached = state[device].load(std::memory_order_acquire);
+  if (cached < 0 || (!cached && !lfOutsideCapture(STREAM))) return false;
+  if (cached) return cached == cc;
+
+  // ccOf() is process-wide. Verify the current device before admitting its loaded image.
+  int major = 0, minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+      major * 10 + minor != cc) return false;
+  bool retry = false;
+  auto valid = [&](auto kernel) {
+    cudaFuncAttributes a{};
+    const cudaError_t e = cudaFuncGetAttributes(&a, kernel);
+    if (e != cudaSuccess) {
+      if (e == cudaErrorInvalidDeviceFunction || e == cudaErrorNoKernelImageForDevice) {
+        if (cudaPeekAtLastError() == e) (void)cudaGetLastError();
+      } else {
+        retry = true;
+      }
+      return false;
+    }
+    return a.binaryVersion == cc && a.ptxVersion >= cc && a.numRegs > 4 && a.maxThreadsPerBlock >= NTH;
+  };
+  const bool ok = valid(packW1K) && valid(packW2K) && valid(trans128I8K<PT>);
+  if (retry || cudaPeekAtLastError() != cudaSuccess) return false;
+  if (ok) smemAttr(trans128I8K<PT>, SMEM_BYTES);
+  state[device].store(ok ? cc : -1, std::memory_order_release);
+  return ok;
+}
+#endif
+
 inline bool run(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
                 const half* W1, const half* W2) {
 #if LF_TRANS128_I8_SM80
   if (C != C_DIM || I <= 0 || (I % NC_MC) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2)
     return false;
+#if LF_TRANS128_I8_EXT
+  const int cc = ccOf();
+  const bool ampere = cc >= 80 && cc < 89;
+  if (ampere) {
+    if (!PAIR16 || !bf16Kernels() || !int8Asked()) return false;
+    if (!fitsSmem(SMEM_BYTES) || !smHolds(2, SMEM_BYTES)) return false;
+  } else {
+    // Both the W1 stride and the packer grid use 2 * I as a signed int.
+    if (!PAIR16 || I > 0x7fffffff / 2 || (((uintptr_t)W1 | (uintptr_t)W2) & 1)) return false;
+  }
+#else
   if (!PAIR16 || !bf16Kernels() || ccOf() < 80 || ccOf() >= 89 || !int8Asked()) return false;
   if (!fitsSmem(SMEM_BYTES) || !smHolds(2, SMEM_BYTES)) return false;
+#endif
   if ((((uintptr_t)x | (uintptr_t)lnScale | (uintptr_t)lnOffset) & 15) != 0) return false;
   const size_t grid = (rows + (size_t)R_CTA - 1u) / (size_t)R_CTA;
   if (grid == 0 || grid > 0x7fffffffULL) return false;
+  int device = -1;
+#if LF_TRANS128_I8_EXT
+  if (ampere) {
+    if (!ensureReadyAndAttr(PAIR16)) return false;
+  } else {
+    if (!ensureReadyAndAttrExt<P16>(device)) return false;
+  }
+#else
   if (!ensureReadyAndAttr(PAIR16)) return false;
-  const unsigned char* Wq = packedWeights(W1, W2, I);
+#endif
+  const unsigned char* Wq = packedWeights(W1, W2, I, device);
   if (!Wq) return false;
   if (PAIR16) {
 #if LF_PAIR_FP16
@@ -724,3 +846,5 @@ inline bool run(float* x, size_t rows, int C, int I, const float* lnScale, const
 #endif  // LF_TRANS128_80_STANDALONE
 
 }  // namespace trans128_80
+
+#undef LF_TRANS128_I8_DEV
