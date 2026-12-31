@@ -594,11 +594,26 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       Lp = lp16;
 #endif
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
+#if LF_EF2_LD_PAD32_SM89
+      const bool useLdPad32 = tpW && f8t::form() == f8t::TILES4 && PAIR16 &&
+                              lp16 >= ef2triprod8h::MIN_NP && lp16 <= 32768 && !(lp16 & 15);
+      const int ld89 = tpW ? ef2triprod8h::triPadLp(L) : Lp;
+      if (tpW && !useLdPad32) Lp = ld89;
+      else if (useLdPad32) Lp = lp16;
+      const int ldAB = useLdPad32 ? ld89 : Lp;
+#else
       if (tpW) Lp = ef2triprod8h::triPadLp(L);
+      const int ldAB = Lp;
 #endif
+      plane = (size_t)Lp * Lp;
+      const size_t planeA = (size_t)Lp * ldAB;
+      F8* a = scratch<F8>("ftri.a8", planeA * C);
+      F8* b = scratch<F8>("ftri.b8", planeA * C);
+#else
       plane = (size_t)Lp * Lp;
       F8* a = scratch<F8>("ftri.a8", plane * C);
       F8* b = scratch<F8>("ftri.b8", plane * C);
+#endif
       RectMap rm; rm.T = !outgoing;
       // ...and the output gate t2 e4m3 as well (an approximation: the sigmoid's argument to 3 mantissa bits; half the
       // bytes of the [rows, C] gate the input kernel writes and the output kernel reads)
@@ -606,7 +621,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       TP* prod = scratch<TP>("ftri.prod", plane * C);
 #if LF_EF2_TRIPROD8H_SM89 && LF_EF2_TRANS12 && defined(LF_EF2_MAIN_TU)
       const bool useTp8h = tpW && Lp >= ef2triprod8h::MIN_NP && Lp <= 32768 &&
-                           !(Lp & 15) && !(plane & 15) &&
+                           !(Lp & 15) && !(ldAB & 15) && ldAB >= Lp && !(plane & 15) && !(planeA & 15) &&
                            !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)prod) & 15);
       if (useTp8h) {
         f8t::Rect r;
@@ -617,8 +632,15 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
 #endif
         CK(f8t::launchTriIn8_256(f8t::form(), PAIR16, ovfTriIn, pair, mask,
                                  F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"),
-                                 tpW->wt, tpW->inv, a, b, t2q, L, Lp, plane, r, STREAM));
+                                 tpW->wt, tpW->inv, a, b, t2q, L, Lp, planeA, r, STREAM
+#if LF_EF2_LD_PAD32_SM89
+                                 , ldAB
+#endif
+                                 ));
       } else {
+#if LF_EF2_LD_PAD32_SM89
+        if (ldAB != Lp) { fprintf(stderr, "ef2: split ldAB refused outside useTp8h\n"); lfExit(1); }
+#endif
 #endif
       // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
@@ -695,7 +717,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
           if (!useBf16Cal) {
             uint8_t* prod8 = reinterpret_cast<uint8_t*>(prod);
             if (!ef2triprod8h::launchProd8(outgoing ? a : b, outgoing ? b : a, prod8,
-                                           Lp, Lp, plane, Lp, plane, C, sc, tpW->epi, tpOvf, STREAM)) {
+                                           Lp, ldAB, planeA, Lp, plane, C, sc, tpW->epi, tpOvf, STREAM)) {
               fprintf(stderr, "ef2: triProd8hSm89K<true> refused a lockstep pair\n"); lfExit(1);
             }
             ef2tr12::OVF_USED = true;
@@ -704,7 +726,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
             return false;
           }
           if (!ef2triprod8h::launchProd(outgoing ? a : b, outgoing ? b : a, prod,
-                                        Lp, Lp, plane, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM)) {
+                                        Lp, ldAB, planeA, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM)) {
             fprintf(stderr, "ef2: triProd8hSm89K refused a lockstep pair\n"); lfExit(1);
           }
           ef2tr12::OVF_USED = true;
@@ -715,7 +737,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
         }
 #endif
         triProd8hDone = ef2triprod8h::launchProd(outgoing ? a : b, outgoing ? b : a, prod,
-                                                 Lp, Lp, plane, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM);
+                                                 Lp, ldAB, planeA, Lp, plane, C, 1.f, tpW->epi, tpOvf, STREAM);
         if (!triProd8hDone) { fprintf(stderr, "ef2: triProd8hSm89K refused a lockstep pair\n"); lfExit(1); }
         ef2tr12::OVF_USED = true;
         CK(cudaGetLastError());

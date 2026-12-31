@@ -18,6 +18,9 @@
 #if LF_EF2_TRIPROD8H_PROD8_SM89 && !LF_EF2_TRIPROD8H_SM89
 #warning "LF_EF2_TRIPROD8H_PROD8_SM89=1 requires LF_EF2_TRIPROD8H_SM89=1; ignoring"
 #endif
+#if defined(LF_EF2_LD_PAD32_SM89) && LF_EF2_LD_PAD32_SM89 && !LF_EF2_TRIPROD8H_SM89
+#warning "LF_EF2_LD_PAD32_SM89=1 requires LF_EF2_TRIPROD8H_SM89=1; ignoring"
+#endif
 #if LF_EF2_TRIPROD8H_SM89
 #include <cstddef>
 #include <cstdint>
