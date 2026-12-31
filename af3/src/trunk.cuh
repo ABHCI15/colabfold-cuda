@@ -3720,10 +3720,11 @@ inline bool pwaWeightedSum(const half* vh, const half* wT, half* oh, int sd, int
     if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
     CB(cublasLtMatmulPreferenceDestroy(pref));
     for (int i = 0; i < got && !pl.ok; ++i) {
+      if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
       int tile = 0, splitk = 1; size_t sz;
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-      cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
-      if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
+      if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS) continue;
+      if (splitk <= 1 && tile == CUBLASLT_MATMUL_TILE_256x64) { pl.algo = res[i].algo; pl.ok = true; }
     }
     it = plans.emplace(std::make_tuple(sd, n, ldw, heads), pl).first;
   }

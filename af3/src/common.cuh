@@ -4224,10 +4224,11 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, i
     if (!first) gemm16Order(m, n, wants);
     for (int want : wants)
       for (int i = 0; i < got && !pl.ok; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
         int tile = 0, splitk = 0; size_t sz;
-        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
-        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
-        if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk == 1 && tile == want) { pl.algo = res[i].algo; pl.ok = true; }
+        if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS) continue;
+        if (splitk == 1 && tile == want) { pl.algo = res[i].algo; pl.ok = true; }
       }
     if (pl.ok) {
       const cublasLtMatmulAlgoCapAttributes_t cap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
