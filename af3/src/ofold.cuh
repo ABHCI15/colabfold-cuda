@@ -3,6 +3,7 @@
 // OFold feature dict (ofold.* in model.idx). Held to colabfold-jax's network/ofold.py and genuine OFold: an input with
 // an oracle (--oracle=<dir>, dev/tools/af3/ofold_oracle/) is checked seam by seam.
 #pragma once
+#include "sample_batches.h"
 #include "ofold_net3.cuh"
 #include "../../cpp/featurise/json.h"      // (lf::parseJson: the confidence template's check, below and in ofold_graph80.cuh)
 #include "../../cpp/featurise/ptm.h"
@@ -925,15 +926,21 @@ inline int foldOne(const Opts& o) {
   for (int a = 0; a < c.A; ++a) mask[a] = h.atomMask[a] ? 1.f : 0.f;
   std::vector<uint64_t> seeds;
   for (int k = 0; k < o.samples; ++k) seeds.push_back(sampleSeed(o.seed, k));
-  float* den = odalloc((size_t)o.samples * c.AP * 3);
+  const size_t width = o.diff.maxParallelSamples > 0 ?
+      std::min(seeds.size(), (size_t)o.diff.maxParallelSamples) : seeds.size();
+  float* den = odalloc(width * c.AP * 3);
+  std::vector<float> x = sampleBatches(seeds, o.diff.maxParallelSamples, (size_t)c.AP * 3,
+      [&](const std::vector<uint64_t>& batchSeeds, size_t) {
 #if LF_OFOLD_GRAPH_V2
-  std::vector<float> x = graph80::sampleOfoldV2(c, d, den, o.steps, seeds, mask, o.diff, allowGraphV2);
+    return graph80::sampleOfoldV2(c, d, den, o.steps, batchSeeds, mask, o.diff, allowGraphV2);
 #else
-  std::vector<float> x = runSampler(o.steps, seeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
-    denoise(c, d, noisy, tHat, den, o.samples);
-    return den;
-  }, 0.8, 1.0, 1.003, 1.5, {}, o.diff);
+    return runSampler(o.steps, batchSeeds, mask, [&](const float* noisy, float tHat, const float*) -> const float* {
+      denoise(c, d, noisy, tHat, den, (int)batchSeeds.size());
+      return den;
+    }, 0.8, 1.0, 1.003, 1.5, {}, o.diff);
 #endif
+  });
+  if (x.empty()) return 1;
   CK(cudaStreamSynchronize(STREAM));
 #if LF_OFOLD_GRAPH_V2
   graph80::state().destroyDiffGraphs();
