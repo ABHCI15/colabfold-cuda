@@ -131,6 +131,13 @@ template <class TH> inline const TH* halfMirror(const float* w, size_t n) {
   else toBf16K<<<blocks(nt), 256, 0, STREAM>>>(w, h, n);
   return m[w] = h;
 }
+// Rule-1 NaN-safe helpers: IEEE-754 fmaxf/fminf return the finite operand on NaN.
+__device__ __forceinline__ float clampHalf(float a) {
+  return a < -65504.f ? -65504.f : (a > 65504.f ? 65504.f : a);
+}
+__device__ __forceinline__ float reluNan(float a) {
+  return a <= 0.f ? 0.f : a;
+}
 template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH* __restrict__ y, size_t rows, int in, int ldx)
 #if LF_OWN(0)
 {
@@ -157,9 +164,8 @@ template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH*
     float4 v = __ldg(reinterpret_cast<const float4*>(x) + r * ldx4 + c4);
     uint2 out;
     if constexpr (std::is_same_v<TH, half>) {
-      auto cl = [](float a) { return fminf(fmaxf(a, -65504.f), 65504.f); };
-      __half2 h0 = __floats2half2_rn(cl(v.x), cl(v.y));
-      __half2 h1 = __floats2half2_rn(cl(v.z), cl(v.w));
+      __half2 h0 = __floats2half2_rn(clampHalf(v.x), clampHalf(v.y));
+      __half2 h1 = __floats2half2_rn(clampHalf(v.z), clampHalf(v.w));
       out.x = *reinterpret_cast<const unsigned*>(&h0);
       out.y = *reinterpret_cast<const unsigned*>(&h1);
     } else {
@@ -174,7 +180,7 @@ template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH*
   if (t >= rows * in) return;
   const float v = x[(t / in) * ldx + t % in];
   // (saturated: a padding atom's state, which nothing reads, grows past f16 and would be inf)
-  if constexpr (std::is_same_v<TH, half>) y[t] = __float2half(fminf(fmaxf(v, -65504.f), 65504.f)); else y[t] = __float2bfloat16(v);
+  if constexpr (std::is_same_v<TH, half>) y[t] = __float2half(clampHalf(v)); else y[t] = __float2bfloat16(v);
 }
 #else
 ;
@@ -293,16 +299,15 @@ template <class TH> inline const TH* stackedMirror(const float* w1, const float*
   return stackedMirror2<TH>(w1, n, w2, n);
 }
 template <class TH> __device__ __forceinline__ TH toH(float v) {
-  if constexpr (std::is_same_v<TH, half>) return __float2half(fminf(fmaxf(v, -65504.f), 65504.f));
+  if constexpr (std::is_same_v<TH, half>) return __float2half(clampHalf(v));
   else return __float2bfloat16(v);
 }
 template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, size_t c4, float o0, float o1, float o2, float o3) {
   if constexpr (std::is_same_v<TY, float>) {
     reinterpret_cast<float4*>(dst)[c4] = make_float4(o0, o1, o2, o3);
   } else if constexpr (std::is_same_v<TY, half>) {
-    auto cl = [](float a) { return fminf(fmaxf(a, -65504.f), 65504.f); };
-    __half2 h0 = __floats2half2_rn(cl(o0), cl(o1));
-    __half2 h1 = __floats2half2_rn(cl(o2), cl(o3));
+    __half2 h0 = __floats2half2_rn(clampHalf(o0), clampHalf(o1));
+    __half2 h1 = __floats2half2_rn(clampHalf(o2), clampHalf(o3));
     uint2 u;
     u.x = *reinterpret_cast<const unsigned*>(&h0);
     u.y = *reinterpret_cast<const unsigned*>(&h1);
@@ -756,11 +761,11 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
     size_t n4 = n >> 2;
     if (t < n4) {
       float4 v = reinterpret_cast<const float4*>(x)[t];
-      reinterpret_cast<float4*>(y)[t] = make_float4(fmaxf(v.x, 0.f), fmaxf(v.y, 0.f), fmaxf(v.z, 0.f), fmaxf(v.w, 0.f));
+      reinterpret_cast<float4*>(y)[t] = make_float4(reluNan(v.x), reluNan(v.y), reluNan(v.z), reluNan(v.w));
     }
     return;
   }
-  if (t < n) y[t] = fmaxf(x[t], 0.f);
+  if (t < n) y[t] = reluNan(x[t]);
 }
 #else
 ;

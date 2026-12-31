@@ -67,7 +67,7 @@ __global__ void meanAtomsReluK(const float* __restrict__ x, const int* __restric
   int i = (int)(t / C), c = (int)(t % C);
   float s = 0; int a0 = start[i], a1 = start[i + 1], n = a1 - a0;
   if (n <= 0) { out[(size_t)i * ldo + c] = 0.f; return; }
-  for (int a = a0; a < a1; ++a) s += fmaxf(__ldg(x + (size_t)a * C + c), 0.f);
+  for (int a = a0; a < a1; ++a) s += reluNan(__ldg(x + (size_t)a * C + c));
   out[(size_t)i * ldo + c] = s / ((float)n + 1e-6f);
 }
 #else
