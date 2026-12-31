@@ -1,5 +1,19 @@
 // seer_sm89.h - Opt-in Ada (sm_89) Seer-Mean64 block-sparse pair attention (--fp8 --approx=2, 900..4096t).
 // Separate translation unit (seer_sm89_tu.cu); compiles to nothing when LF_SEER_SM89 == 0.
+// The dispatch in af3.cu wants more than the switch and the token range: the default precision path
+// (--fast is retired and ignored; the internal fast is set outside --f32), --spatt, approx level 2,
+// at least one recycle, a 128-wide pair with fp8Attn() -- still required even in a build that
+// includes LF_SEER_SM89_WIDE, whose alternative needs width 256 or 320 with a 32-wide head -- an
+// unsharded job carrying batch.asymId, and early stopping disabled.
+// That last one is quiet and costs a measurement rather than a fold, and it is not a Seer footnote:
+// recycleTolerance <= 0 appears at fifteen sites in af3.cu, one of them the early-stopping decision
+// itself and the rest dispatch predicates across the fast sparse paths. Time anything here with
+// --recycle-tolerance set and the gates close, the fallback runs, and the arms agree to the byte --
+// which reads as "the option does nothing on this card" and means "the option was never on". The
+// fold completes, the output is valid and the error bars are tight, so nothing announces it.
+// Check a profile for the kernel before timing: seer_sm89::flash8hSeerSm89K for Seer, and on a
+// 128-SM RTX 4090 LF_SEER_SM89_FUSE_GIN swaps emb12::queryK for seer_sm89::gridInP16SeerSm89K, so
+// the launch set also says which of the two is running.
 #pragma once
 #ifndef LF_SEER_SM89
 #define LF_SEER_SM89 0
