@@ -19,6 +19,11 @@ int placeFor(int row, int channel) {
   return places[(channel + channel / 8 + row) % 8];
 }
 
+// A head-specific power of two preserves the FP16 and BF16 key tags.
+int valueScale(int channel) {
+  return 1 << (channel / sg::D_HEAD);
+}
+
 // Each full period of this digit sums to zero. Only the -1 and +1 runs
 // in its final partial period contribute to the sum over [0, end).
 int digitSumBefore(int end, int place) {
@@ -56,8 +61,10 @@ template<class T> void test(int n, bool transpose) {
   std::fill_n(input, 4 * words, half(0.f));
   for (int r = 0; r < rows; ++r)
     for (int k = 0; k < n; ++k)
-      for (int c = 0; c < width; ++c)
-        input[((size_t(r) * n + k) * 4 + 2) * width + c] = half(float(k / placeFor(r, c) % 3 - 1));
+      for (int c = 0; c < width; ++c) {
+        const int digit = k / placeFor(r, c) % 3 - 1;
+        input[((size_t(r) * n + k) * 4 + 2) * width + c] = half(float(valueScale(c) * digit));
+      }
 
   // Exactly one budget of whole blocks wins. Its physical address changes
   // by query tile and head. All selected logits are zero and sigmoid(0) = 1/2.
@@ -92,7 +99,7 @@ template<class T> void test(int n, bool transpose) {
         const int start = firstKey(n, keep, c / sg::D_HEAD, q);
         const int place = placeFor(r, c);
         const int sum = digitSumBefore(start + keep, place) - digitSumBefore(start, place);
-        const float want = float(T(0.5f * sum / keep));
+        const float want = float(T(0.5f * valueScale(c) * sum / keep));
         const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
         const float got = float(out[pos * width + c]);
         if (got != want) {
