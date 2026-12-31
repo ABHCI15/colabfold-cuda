@@ -280,6 +280,7 @@ upSwiglu80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __res
   constexpr int LDO = 40;  // 4 warps * 16 rows * 40 * 2 B = 5,120 B << SMEM
   static_assert(4 * 16 * LDO * 2 <= ST * (BM + BN) * BK * 2, "upSwiglu80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (active()/sm80SlabOk())
   extern __shared__ __align__(16) uint8_t smem[];
   constexpr int MI = BM / 32;
   float acc[MI][8][4] = {};

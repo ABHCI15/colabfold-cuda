@@ -185,6 +185,7 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
                 const unsigned char* __restrict__ W1q, TG* __restrict__ gated, size_t rows, int I)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (pairtrack.cuh: int8Asked())
   using G = Geo<CW, WARPS, NC>;
   constexpr int C = CW, R = G::R, XR = G::XR, ROUNDS = G::ROUNDS, LDX = G::LDX, LDW = G::LDW;
   constexpr size_t STAGE = G::STAGE, CHUNK = G::CHUNK, WBYTES = G::WBYTES;

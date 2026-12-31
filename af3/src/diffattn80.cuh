@@ -279,6 +279,7 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (tryRun()/qkvOnlySelect())
 #if !LF_CHAI_QKV_NOGATE_SM80
   constexpr bool QKV_ONLY = false;
 #endif

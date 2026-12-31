@@ -188,6 +188,7 @@ atomQkvLn80K(float* __restrict__ act, const half* __restrict__ prevY, const floa
              int A, int q1)
 #if LF_OWN(2)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (useQkvLn(): onThisCard())
   extern __shared__ __align__(16) uint8_t smem[];
   half* sXq = reinterpret_cast<half*>(smem);
   half* sXk = sXq + 64 * 128;

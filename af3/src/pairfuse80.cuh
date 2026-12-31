@@ -113,6 +113,7 @@ toutTin80K(const __nv_bfloat16* __restrict__ prod,
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
   constexpr int C = 128, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, LDT = R + 8;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;  // 8 KB
   constexpr size_t ST_IN  = (size_t)2 * C * 16 * 2; // 8 KB
@@ -405,6 +406,7 @@ toutGin80K(const __nv_bfloat16* __restrict__ prod,
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
   constexpr int C = 128, NQ = 512, WARPS = 4, R = 64, NTH = 128, LDP = R + 8, KS = 8, NC_G = 64;
   constexpr size_t ST_OUT = (size_t)C * 32 * 2;   // 8 KB
   constexpr size_t ST_G   = (size_t)C * NC_G * 2; // 16 KB (2 stages = 32 KB)
@@ -733,6 +735,7 @@ goutGin80K(const half* __restrict__ gatheredRow, const half* __restrict__ WoutRo
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
   constexpr int C = 128, NQ = 512, KS = 8, NC_G = 64;
   constexpr size_t ST_G = (size_t)C * NC_G * 2; // 16 KB (2 stages = 32 KB)
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1034,6 +1037,7 @@ goutTrans80K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
 #if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onAmpere())
   static_assert(NH == 0 || NH == 16, "goutTrans80K supports NH=0 or NH=16");
   constexpr int C = 128, NC = 16, KS = 8, NT = 16;
   constexpr size_t STAGE = (size_t)3 * C * NC * 2; // 12 KB

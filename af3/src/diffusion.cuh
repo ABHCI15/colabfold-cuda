@@ -3576,6 +3576,7 @@ gatedAddAdaLnSamples80K(float* __restrict__ act, const half* y, const half* gate
                       const half* scale2, const half* shift2, half* out2, const half* y2, const half* gate2)
 #if LF_OWN_DIFF
 {
+  if constexpr (LF_NEVER_CC8) LF_TRAP      // (gatedAddAdaLn(): ccMajor() == 8)
   // (this step's rows of the conditioning precomputed for every level, as gatedAddAdaLnVecK takes them)
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
@@ -4038,6 +4039,7 @@ gatedAddAdaLnSamples80I8K(float* __restrict__ act, const half* y, const half* ga
 #if LF_OWN_DIFF
 {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_CC8) LF_TRAP      // (gatedAddAdaLn(): ccMajor() == 8)
   { const unsigned long long oN = LF_DT_OFF[0], oR = LF_DT_OFF[1];
     scale += oN; shift += oN; gate += oR;
     if constexpr (Dual) { scale2 += oN; shift2 += oN; gate2 += oR; } }

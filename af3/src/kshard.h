@@ -63,6 +63,11 @@
 #else
 #define LF_ON_SM90A 0
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define LF_NEVER_CC8 1              // ccMajor() == 8 (sm_80..sm_89 alone; __CUDA_ARCH__ >= 900 only runs on ccMajor() >= 9)
+#else
+#define LF_NEVER_CC8 0
+#endif
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
 #elif defined(LF_KSHARD)

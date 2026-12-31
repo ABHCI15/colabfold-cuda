@@ -4089,6 +4089,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 #if LF_OWN(2)
 {   // q8: the queries are e4m3 already (GRID_Q8)
 #if LF_FP8_DEVICE
+  if constexpr (LF_NEVER_FP8_TENSOR) LF_TRAP      // (fp8Attn(): fp8Tensor() && ptxVersion >= 89)
   auto at = [&](int rg, int& h, unsigned& qt, size_t& rl) {
     const size_t perHead = (rows + RR - 1) / RR;
     // sw > 0: flashGrid2R's block order - one head's blocks walk sw row groups across each query tile, so the resident

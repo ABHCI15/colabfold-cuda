@@ -169,6 +169,7 @@ transUpI8K(const float* __restrict__ xF, const float* __restrict__ lnScale, cons
 #if LF_OWN(5)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (canRunTransUp(): int8Asked() && ampere80())
   using G = TransGeo<C>;
   constexpr int R = G::R, LDW = G::LDW, KS = G::KS, KC = G::KC;
   constexpr size_t WBYTES = G::WBYTES, STAGE = G::STAGE, CHUNK = G::CHUNK;
