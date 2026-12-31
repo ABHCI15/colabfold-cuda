@@ -183,8 +183,8 @@ inline void moeTransition(const L& p, TX* x, size_t rows, int C, const int* grou
       if (C == 64 && (((uintptr_t)xp) & 15u) == 0) {
         moe80::ScopedCombineAddDst cad(xp);
         moeSwiglu(p.sub("feed_forward"), h, o, n, C, groups + r0, valid + r0);
-        if (cad.rowsDone() == n) continue;
-        add(xp, o, n * C);
+        const size_t d = cad.rowsDone();
+        if (d < n) add(xp + d * (size_t)C, o + d * (size_t)C, (n - d) * (size_t)C);
         continue;
       }
     }
