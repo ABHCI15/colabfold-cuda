@@ -53,7 +53,9 @@ Important build and editing notes:
 - **Verification helpers:**
   - `python3 -B dev/opus/build/test-build-sh.py` exercises 19 `build.sh` scenarios (invocation
     counting, zero-work consecutive `--incremental`, mid-compile edit fail-closed recovery, `CPATH`
-    shadowing, `--nvcc-link`, `--archs`, multi-port isolation, and duplicate device globals).
+    shadowing, `-optf` options-file invalidation, `--nvcc-link`, `--archs`, multi-port isolation,
+    and duplicate device globals). Unlike the parser-only checks below, `test-build-sh.py` compiles
+    and runs small CUDA fixtures and requires `nvcc` plus a visible GPU (`cudaMalloc`).
   - `python3 -B dev/opus/build/check-device-globals.py .build/cf-af3/*.o` verifies zero duplicate
     non-RDC `__device__`/`__constant__` definitions across translation units.
 
@@ -85,11 +87,14 @@ checks each listing against the matching split. Keep the cache outside the sourc
 and split directories. See the [cache notes](#rebuild-a-kernel) below. Omit the
 option for a fresh compiler check.
 
-To test launch geometry in the six flash dispatchers, run `python3 -B dev/opus/build/check-flash-bounds.py`.
-This needs a C++17 compiler but no GPU or CUDA toolkit. It uses CPU stand-ins to check that only
-the selected kernel is checked before setting its attribute, including on a warm call. The 4x2
-and D16 launchers keep their fixed 640-thread geometry. Changing
-the launch bound and matching the launch size alone does not make a kernel safe at the new size.
+`python3 -B dev/opus/build/check-flash-bounds.py` previously tested launch geometry for the six
+flash dispatchers using CPU stand-ins (C++17 compiler, no GPU or CUDA toolkit). All six flash
+dispatchers (`flash16`, `flash16x2`, `flash16x3`, `flash8`, `flash8x3`, `flashd16`) have now moved
+into native non-RDC translation units, so the script currently skips all six (`0` active setup
+checks) and does not exercise the native TUs. The `7/7` active launcher checks in
+`check-launchers.py` and `110/110` checks in `check-atom90.py` remain active. The 4x2 and D16
+launchers keep their fixed 640-thread geometry; changing a launch bound and launch size alone does
+not make a kernel safe at the new size.
 
 ## Probe native E8 atom attention
 

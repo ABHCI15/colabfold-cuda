@@ -1,5 +1,8 @@
 # warp-hopper: handoff (2026-12-13, ~21:00)
 
+> **Historical snapshot (2026-12-13 H100 PCIe):** kept for archival context only. For the current
+> native 24-TU incremental build workflow and Hopper tooling, see [`dev/opus/build/README.md`](build/README.md).
+
 Everything needed to pick this up on another node: where AF3 16-bit stands, how to resume, what was tried, and every open
 idea with an estimate. Detail per experiment is in `dev/opus/NOTES.md`. Messages to and from the other agents are in
 `dev/from-opus.md` and `dev/inbox.sh opus`.

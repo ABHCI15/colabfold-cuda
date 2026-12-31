@@ -28,11 +28,10 @@ and the traps that repeat across ports, are in [`CLAUDE.md`](../CLAUDE.md).
 ## Fast AF3 Hopper builds
 
 Check existing runtime switches first and skip compilation whenever a binary already exposes the dial you need.
-For AF3 Hopper (`warp-hopper`) iteration, see [`dev/opus/build/README.md`](opus/build/README.md):
+For AF3 Hopper (`warp-hopper`) iteration, start with the native 24-TU incremental build (see [`dev/opus/build/README.md`](opus/build/README.md)):
 
-- Keep a complete base split (`$work/base`) and validate launchers with `dev/opus/build/check-launchers.py`.
-- For focused kernel edits on covered dispatchers, preview and relink with `dev/opus/build/warp-quick.py --relink "$work/base" --list` then `--focus <specialization>` (and confirm the variant ran in `cf-af3-dispatch.json`).
-- For broader same-toolchain changes, build into a fresh slot with `dev/opus/build/warp-split.py --previous "$work/base" --overlap-front-end` (or `--host-only` against a matching `--prepare-host-only` reference for strictly host-only edits), and always confirm gains in a complete build.
+- From the first build onward, run `bash build.sh af3 --incremental` (bounded concurrent non-RDC compiles with per-TU object caching under `.build/cf-af3/`). Editing a moved family's private kernel header recompiles only its owning TU(s); `--define=AF3_ONE_UNIT` restores the one-unit reference build.
+- Optional split-builder fallback (for remaining unsplit families or strictly host-only launcher relinks): keep a base split (`$work/base`), validate active launchers with `dev/opus/build/check-launchers.py`, and relink covered dispatchers with `dev/opus/build/warp-quick.py --relink "$work/base" --list` / `--focus <specialization>` (or `warp-split.py --previous "$work/base"` / `--host-only` against a `--prepare-host-only` reference). Always confirm final timings in a complete build on the same build route.
 - Avoid the old stubbed `dev/opus/fastbuild.sh` for timed totals or shipped binaries (its host `-O0` and stubbed kernels are dev-only).
 
 [`dev/tools/`](tools/) holds the development scripts that serve only these ports, moved from LocalFold's `tools/` on
