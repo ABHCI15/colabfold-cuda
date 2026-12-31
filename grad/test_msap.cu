@@ -8,9 +8,11 @@
 //   grad/test-msap [--weights=msap/weights] [--layer=0] [--S=9] [--L=31]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-msap-f64 grad/test_msap.cu -lcublas -lcurand
 #ifndef GRAD_F64
+#define LF_MSAP_EMBEDDED 1
 #define main msap_main_
 #include "../msap/src/msap.cu"
 #undef main
+#undef LF_MSAP_EMBEDDED
 #endif
 #include "gradcheck.cuh"
 #include "msap.cuh"

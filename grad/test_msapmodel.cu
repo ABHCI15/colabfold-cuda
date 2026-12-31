@@ -8,9 +8,11 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-msapmodel grad/test_msapmodel.cu -lcublas -lcublasLt -ldl -lcurand
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-msapmodel-f64 grad/test_msapmodel.cu -lcublas -lcurand
 #ifndef GRAD_F64
+#define LF_MSAP_EMBEDDED 1
 #define main msap_main_
 #include "../msap/src/msap.cu"
 #undef main
+#undef LF_MSAP_EMBEDDED
 #endif
 #include "gradcheck.cuh"
 #include "msapmodel.cuh"

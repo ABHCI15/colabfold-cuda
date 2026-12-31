@@ -1,10 +1,14 @@
-#ifndef LF_KSHARD
+// The two gradient checks include this file and call its forward pass.
+// In that single unit leave LF_KSHARD unset so LF_OWN emits every body.
+#if !defined(LF_KSHARD) && !defined(LF_MSAP_EMBEDDED)
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
-#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+#if defined(__CUDA_ARCH__) && defined(LF_KSHARD) && LF_KSHARD == 0
 // The driver launches kernels from the parts. Its device pass has no definitions to emit.
 #else
+#ifdef LF_KSHARD
 #define LF_ZERO_PART 6         // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
+#endif
 // MSA Pairformer (Akiyama et al., Cell 2026; yoakiyama/MSA_Pairformer) in CUDA: an alignment in, residue contacts
 // (Cb and ConFind), the query's language-model logits and the embeddings out. 22 layers of
 //
@@ -957,7 +961,7 @@ static const char* USAGE =
   "DEVELOPMENT\n"
   "  cf-msap --oracle=<dump dir> [--check]   dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
-#if LF_KSHARD == 0
+#if !defined(LF_KSHARD) || LF_KSHARD == 0
 int main(int argc, char** argv)
 #else
 static int partMain(int argc, char** argv)      // (never called: it names the kernels this part compiles)
