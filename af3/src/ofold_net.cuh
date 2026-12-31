@@ -124,10 +124,35 @@ inline void swigluDenseH(const L& p, const half* xH, float* out, size_t rows, in
   const size_t page = std::max<size_t>(1024, std::min<size_t>(rows, ((size_t)128 << 20) / Hd));
   if (wGV) {
     half* gvH = tmp<half>(std::min(rows, page) * (size_t)(2 * Hd));
+#if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    half* sH = nullptr;
+#else
     half* sH = tmp<half>(std::min(rows, page) * (size_t)Hd);
+#endif
     for (size_t r0 = 0; r0 < rows; r0 += page) {
       const size_t n = std::min(page, rows - r0);
       lin80::gemmHalfOutRaw(xH + r0 * (size_t)C, wGV, gvH, n, C, 2 * Hd);
+#if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      if (beta == 0.f && !EXACT && (Hd & 31) == 0 && (C & 15) == 0 && n >= 256 && n <= (size_t)INT_MAX &&
+          (double)C * (double)n * (double)Hd >= 1.0e9 &&
+          (((uintptr_t)gvH | (uintptr_t)wO.h | (uintptr_t)(out + r0 * (size_t)C)) & 15u) == 0 &&
+          !dmx8::userNoFp8()) {
+        if (const auto* wp = dmx8::preparePreQuantX(wO.h, out + r0 * (size_t)C, n, Hd, C, CUDA_R_32F)) {
+          dmx8::TmpGuard<uint8_t> sQ(n * (size_t)Hd);
+          dmx8::TmpGuard<uint8_t> sSc(dmx8::sfSize((int)n, Hd));
+          if (sQ && sSc) {
+            dmx8::launchSwigluHalfSplitToMx8(gvH, sQ.get(), sSc.get(), n, Hd);
+            const cublasStatus_t st = dmx8::gemmPreQuantXStatus(
+                sQ.get(), sSc.get(), wp, out + r0 * (size_t)C, n, Hd, C, CUDA_R_32F, 0.f);
+            if (st == CUBLAS_STATUS_SUCCESS) continue;
+            if (st != CUBLAS_STATUS_NOT_SUPPORTED) lfFailJob("ofold: swiglu mx8 gemm failed");
+          }
+        }
+      }
+      // All later pages have at most n rows. Allocate only after the
+      // optimized path has released both optional scratch allocations.
+      if (!sH) sH = tmp<half>(n * (size_t)Hd);
+#endif
       lin80::swigluHalfSplit(gvH, sH, n, Hd);
       lin(sH, wO, out + r0 * (size_t)C, n, Hd, C, nullptr, beta);
     }
