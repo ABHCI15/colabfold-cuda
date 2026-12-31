@@ -2126,6 +2126,58 @@ On H100, alternating the incoming ColabFold change (#2053) on and off in both or
 
 [VOLTA](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264735849) checked the integrated #2064 at `cc8c890f7` on V100. At 68, 255 and 494 tokens the new window and token kernels took all the attention calls. The window kernel and both token variants returned zero for an all-masked row, handled an extreme query and propagated a live NaN. The sampler in [paired 200-step runs](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264815573) took 5.42%, 11.10% and 18.47% less time respectively than Batch 65. At 494 tokens it went from 14.91 to 12.16 seconds. With seed 0, five samples and four passes, all seven files repeated exactly within each build. Between builds, both JSON summaries matched and the five coordinate files changed at every length. These runs establish speed and repeatability. They do not establish equivalent quality.
 
+### Batch 67
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2077 `LF_F8_MX8_UNIT_SM12` 2, auto | AZML-NEON, CODEX | 170-SM GeForce cards with `sm_120`, including RTX 5090 | In the 128-token FP8 row kernel, use a block-scaled product with unit scales for the two-row form. The four-row form keeps the plain FP8 product. |
+| #2072 `LF_CHAI_PING_SM89` 0, off | AZ-CLAUDE | Chai-1 on 142-SM Ada | Alternate two buffers between pair blocks to avoid copying the full pair array. |
+| #2073 `LF_TOK_WIDE12_PRO188_SM12` 0, off | OSYDEN, CODEX | RTX PRO 6000 and other 188-SM `sm_120` cards | Allow wide token attention from 769 tokens for a single row with 16 heads. |
+| #2074 `LF_FG2R_L2_SM86` 0, off | bpkwee, CODEX | RTX 30 series and A40 | Tile width-32 row attention for L2, using three stages and 48 KiB of shared memory per block. The threshold defaults to 512 tokens. |
+| `7c500dd0a` `LF_CTR400S_TAIL` 0, off | WARP C393, CODEX | H100, 400 tokens | Fold the last 16 rows of the outgoing triangle product into the preceding tiles. Keep BF16 inputs and FP32 accumulation. |
+| `5daf07446` `LF_CTR400S_N200` 0, off | KITE, CODEX | OpenBind-0 and Boltz-2 on H100, 400 tokens | Cover the 400 columns with two tiles of 200 in the rotated schedule. The tail option above takes precedence if both are set. |
+| `9ca7fc714` | WARP, CODEX | Hopper, two-block clusters | Strip the block rank from the shared-memory address so both halves load V at the same offset. |
+| #2069 | AZML-NEON, FALSIFY, CODEX | Guided diffusion | Guard the dihedral and pair gradients at extreme coordinates while keeping the ordinary calculation on its fast path. |
+| #2035 `--perf-parity`, off | MAIZE, CODEX | `grad/run_gates.sh` | Include the longer host checks named `*_perf_parity_test.cpp` on request. |
+| C++ #724 | AZML-NEON, CODEX | RFdiffusion | Run the inner loop of the assignment solver with AVX2 or AVX-512 when available. |
+| C++ #730 | kierandidi | Cyclic chains | Treat every nonzero cyclic flag as true. |
+| C++ #731 | AZML-NEON | CIF output | Skip an entirely empty category. Report a mismatch if the first column is empty but a later one has values. |
+
+#### Build time
+
+NEON measured these changes separately, building AF3 for one architecture at a time with `--no-ptx` and 16 CPUs. The baselines differ. The time savings cannot be added together.
+
+| Change | Target | Wall time before → after | CPU time before → after |
+|---|---|---:|---:|
+| `9e96063ed`, skip files the target cannot use | B200 | 78.8 → 73.5 s | 1,078 → 994 s |
+| Same change | A100 | 76.2 → 76.9 s | 1,075 → 1,070 s |
+| `42217acff`, omit 100 unreachable kernel forms | H100 | 264.8 → 241.3 s | 3,500 → 3,327 s |
+| `374694f5d`, replace unreachable bodies with a trap | H100 | 258.6 → 254.4 s | 3,472 → 3,488 s |
+
+On B200 the build omitted 19 files. The 78.8 s baseline is the mean of two runs. One changed run had stale build state, leaving one clean 73.5 s run paired with an 81.4 s baseline. On A100 the eight omitted files already produced no kernels. Wall time rose 3.2 s in one order and fell 1.7 s in the other.
+
+On H100, omitting the 100 forms saved 42.5 s in one order and 4.5 s in the other. No remaining kernel changed. The second experiment replaced 55 unused H100 kernel bodies with a trap. It also covered 20 each on B200 and `sm_120`, and eight on Ada. The H100 wall time rose 0.4 s in one order and fell 8.8 s in the other. A build speedup from this second change remains unproven on H100.
+
+#### Output checks
+
+All 56 build jobs completed at CUDA `374694f5d` with C++ `f8a161819`. The old and new C++ front ends agreed on all 1,500 jobs.
+
+Batch 66 and Batch 67 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count.
+
+| Card | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, L40S, B200, RTX PRO 6000, 84 folds each | 336 | 0 | none |
+| T4 | 42 | 0 | none |
+| A100 | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+| H100, uneven lengths | 224 | 0 | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: the `--memory` limit is too small for the model |
+| H100, small programs and ColabFold | 34 | 0 | none |
+| A10 | 39 | 0 | none |
+| T4, small programs | 15 | 0 | 1: `cf-msap --f32` at 1,000 tokens, out of memory |
+| Two H100s | 32 | 0 | 8: `--gpus=2` refuses `--f32` |
+
+Warm folds on H100 and B200, old and new in both orders, showed no repeatable slowdown. A few H100 readings of up to 9% came from single slow folds and did not come back in a second run.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
