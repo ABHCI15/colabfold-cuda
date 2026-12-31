@@ -88,6 +88,80 @@ Also compare the compiled kernel inventory and check device symbols. For example
 `cudaGetSymbolAddress` helpers together in worker 6. The driver calls the helpers to get
 live pointers. Neither source check establishes that a pointer belongs to the right object.
 
+## How a worker gets its template arguments
+
+For a worker such as [AF3 part 1](../af3/src/kshard1_tu.cu), the include at the
+bottom supplies [explicit instantiations](../af3/src/kshard_forms/1.inc).
+The ownership guards still select the definitions. The list tells the compiler
+which template arguments to use. Ordinary kernels need no list entry.
+
+[The build](../build.sh) makes one temporary source tree with
+[host_cut.py](host_cut.py). In that copy, a host function such as
+`inline void f(int x) { work(x); }` can become `inline void f(int x);`.
+Line numbers stay the same. Device functions, kernel bodies and definitions
+needed for compile-time evaluation stay in the copy. The driver and standalone
+implementation files still compile from the checkout. Incremental builds retain
+the copy under `.kcut/` so unchanged files can keep their dependency paths.
+
+### When adding a kernel or changing its arguments
+
+1. Edit the original header and its callers. Keep the existing ownership rules.
+2. Build the full version of the worker with the same architecture and feature
+   flags used to reproduce the change. Use `--incremental` to keep the object.
+3. Check the list against that **full** object. Checking only an object built
+   from the list itself can miss exactly the forms you just added.
+4. Regenerate the affected list, inspect the diff and compare the normal
+   build with the full build. Put the list change in the same PR.
+
+For AF3 worker 2 on an A100, the commands from the repository root are
+
+```sh
+bash build.sh af3 --archs=80 --incremental --define=LF_KSHARD_EXPLICIT=0
+python3 dev/gen_kshard_forms.py --check af3 2 cf-af3.kshard2_tu.o
+```
+
+A difference gives exit status 1. To update the list and check the new build,
+keep a copy of the full object before compiling again.
+
+```sh
+tmp=$(mktemp -d)
+cp cf-af3.kshard2_tu.o "$tmp/full.o"
+python3 dev/gen_kshard_forms.py af3 2 "$tmp/full.o"
+git diff -- af3/src/kshard_forms/2.inc
+bash build.sh af3 --archs=80 --incremental
+python3 dev/fastcc/kernels.py --by-cubin "$tmp/full.o" cf-af3.kshard2_tu.o
+```
+
+[The generator](gen_kshard_forms.py) uses `cuobjdump` and `c++filt`, then reads
+source declarations to recover `__grid_constant__`. Check any compiler retry in
+the build log before interpreting an equal comparison. Both objects could
+otherwise be full builds. A changed model path also needs a runtime check.
+
+### How a contributor can keep building
+
+A failed short compile retries that worker from the original sources with
+`LF_KSHARD_EXPLICIT=0`. An unresolved template at link time can identify
+one or more workers by name. A new template family can require a full pass
+over the remaining short workers. The build retries the link once. A failed
+full build still reports an error. Use `--define=LF_KSHARD_EXPLICIT=0` to
+select the full path directly. The full path also covers a missing Python
+interpreter and builds that include an `sm_7x` target.
+
+### First AF3 measurements
+
+The initial `sm_80` comparison ran three or four compiler jobs concurrently on
+one machine. All 1,742 kernel entries matched in machine code. These are
+elapsed seconds per worker, with overlap between workers.
+
+| AF3 worker | Kernel entries | Full (s) | List and host cut (s) |
+| ---: | ---: | ---: | ---: |
+| 1 | 238 | 141 | 101 |
+| 2 | 113 | 104 | 63 |
+| 3 | 176 | 122 | 82 |
+| 4 | 176 | 146 | about 100 |
+| 5 | 268 | 117 | 77 |
+| 6 | 771 | 135 | 96 |
+
 ## Leave host-only code out of kernel workers
 
 The [ESMFold2 driver](../ef2/src/ef2.cu) reads model weights using [walks.inc](../ef2/src/walks.inc)
@@ -149,24 +223,25 @@ that instantiate them. In programs that leave `LF_DIFF_OWNER` undefined,
 
 ### Cold builds with 16 CPUs
 
-The first build with the separate AF3 diffusion driver and the smaller ESMFold2
-workers gave these wall times. Both columns are in seconds.
+Cold builds without the object cache on 16 CPUs, batch 58 against batch 59, each pair in one container. Wall time, and the compilers' CPU time for the `.cu` files.
 
-| Program | Target | Before | With these changes |
-|---|---|---:|---:|
-| AF3 | `sm_90a` | 522 | 539 |
-| AF3 | `sm_89` | 277 | 273 |
-| ESMFold2 | `sm_90a` | 260 | 244 |
-| ESMFold2 | `sm_89` | 167 | 176 |
+| Program | Card | Batch 58 | Batch 59 | Wall time | CPU time |
+|---|---|---|---|---|---|
+| ColabFold | `sm_80` | 121 s | 80 s | −34% | 641 to 515 s |
+| ColabFold | `sm_90a` | 220 s | 173 s | −21% | 2,816 to 1,982 s |
+| AF3 | `sm_120` | 143 s | 116 s | −19% | 2,279 to 1,858 s |
+| AF3 | `sm_80` | 137 s | 123 s | −10% | 1,540 to 1,286 s |
+| AF3 | `sm_89` | 147 s | 132 s | −10% | 1,737 to 1,485 s |
+| AF3 | `sm_90a` | 385 s | 293 s | −24% | 5,870 to 4,330 s |
+| ESMFold2 | `sm_90a` | 143 s | 130 s | −9% | 1,579 to 1,507 s |
+| BioEmu-2 | `sm_90a` | 133 s | 82 s | −38% | 724 to 598 s |
+| MSA Pairformer | `sm_90a` | 141 s | 127 s | −10% | 940 to 852 s |
+| Language models | `sm_90a` | 93 s | 86 s | −8% | 441 to 399 s |
+| RFD4-Proteina | `sm_80` | 109 s | 75 s | −31% | 432 to 419 s |
+| RFD4-Proteina | `sm_90a` | 167 s | 155 s | −7% | 1,163 to 1,063 s |
 
-The machines varied by up to about 13%, so these measurements show no clear
-change in wall time. AF3 on `sm_90a` used 8,532 CPU seconds. Even with perfect
-scheduling, 16 CPUs would need about 533 seconds. Reducing the number of
-template instantiations can lower that floor.
-
-These timings precede the removal of unused Hopper attention variants and the
-move of the 44 `gridInK` variants in [fusedtriangle.cuh](../af3/src/fusedtriangle.cuh)
-from the AF3 driver to worker 2.
+Containers differ by up to half in CPU time, so compare within a row only. What remains in the
+kernel parts is the compilation of kernels that are used.
 
 ### When AF2 can reuse an AF3 object
 
