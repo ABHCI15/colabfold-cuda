@@ -14,6 +14,15 @@
 #if LF_OFOLD_MOE80_FS_H16 < 0 || LF_OFOLD_MOE80_FS_H16 > 1
 #error "LF_OFOLD_MOE80_FS_H16 must be 0 or 1"
 #endif
+#ifndef LF_OFOLD_MOE80_FS_H16_ADD
+#define LF_OFOLD_MOE80_FS_H16_ADD 0
+#endif
+#if LF_OFOLD_MOE80_FS_H16_ADD < 0 || LF_OFOLD_MOE80_FS_H16_ADD > 1
+#error "LF_OFOLD_MOE80_FS_H16_ADD must be 0 or 1"
+#endif
+#if LF_OFOLD_MOE80_FS_H16_ADD && !LF_OFOLD_MOE80_FS_H16
+#warning "LF_OFOLD_MOE80_FS_H16_ADD=1 has no effect without LF_OFOLD_MOE80_FS_H16=1"
+#endif
 #include "ofold_ops.cuh"
 #include <atomic>
 #include <mma.h>
@@ -1236,16 +1245,39 @@ groupedFusedSmall80H16K(const half* __restrict__ A, const int* __restrict__ slot
 #endif
 }
 
+#if LF_OFOLD_MOE80_FS_H16_ADD
+struct CombineAddDstHook {
+  float* dst = nullptr;
+  size_t rowsDone = 0;
+};
+inline CombineAddDstHook& cadHook() { static LF_TLS CombineAddDstHook h; return h; }
+struct ScopedCombineAddDst {
+  CombineAddDstHook prev;
+  explicit ScopedCombineAddDst(float* dst) : prev(cadHook()) {
+    cadHook() = CombineAddDstHook{dst, 0};
+  }
+  size_t rowsDone() const { return cadHook().rowsDone; }
+  ~ScopedCombineAddDst() { cadHook() = prev; }
+};
+#endif
+
 // Fast C=64 FP16->FP32 residual combine (uint4 = 8 halves/lane via __ldg, 8 positions/CTA).
 __global__ void __launch_bounds__(128)
 combine80FsH16K(float* __restrict__ out, const half* __restrict__ Yh,
                 const int* __restrict__ posSlot, const float* __restrict__ wsel,
-                const float* __restrict__ valid, size_t P) {
+                const float* __restrict__ valid, size_t P
+#if LF_OFOLD_MOE80_FS_H16_ADD
+                , float* __restrict__ addDst = nullptr
+#endif
+                ) {
   const int tid = (int)threadIdx.x, sl = tid & 15, lp = tid >> 4;
   const size_t p = (size_t)blockIdx.x * 8u + (size_t)lp;
   if (p >= P) return;
   float4* dst = reinterpret_cast<float4*>(out + p * 64u);
   if (valid && valid[p] == 0.f) {
+#if LF_OFOLD_MOE80_FS_H16_ADD
+    if (addDst) return;
+#endif
     if (sl < 8) {
       dst[sl * 2] = make_float4(0.f, 0.f, 0.f, 0.f);
       dst[sl * 2 + 1] = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1272,8 +1304,19 @@ combine80FsH16K(float* __restrict__ out, const half* __restrict__ Yh,
   }
   if (sl < 8) {
     const float4 o0 = dst[sl * 2], o1 = dst[sl * 2 + 1];
-    dst[sl * 2]     = make_float4(o0.x + a0.x, o0.y + a0.y, o0.z + a0.z, o0.w + a0.w);
-    dst[sl * 2 + 1] = make_float4(o1.x + a1.x, o1.y + a1.y, o1.z + a1.z, o1.w + a1.w);
+    const float4 s0 = make_float4(o0.x + a0.x, o0.y + a0.y, o0.z + a0.z, o0.w + a0.w);
+    const float4 s1 = make_float4(o1.x + a1.x, o1.y + a1.y, o1.z + a1.z, o1.w + a1.w);
+#if LF_OFOLD_MOE80_FS_H16_ADD
+    if (addDst) {
+      float4* ad = reinterpret_cast<float4*>(addDst + p * 64u);
+      const float4 d0 = ad[sl * 2], d1 = ad[sl * 2 + 1];
+      ad[sl * 2]     = make_float4(d0.x + s0.x, d0.y + s0.y, d0.z + s0.z, d0.w + s0.w);
+      ad[sl * 2 + 1] = make_float4(d1.x + s1.x, d1.y + s1.y, d1.z + s1.z, d1.w + s1.w);
+      return;
+    }
+#endif
+    dst[sl * 2]     = s0;
+    dst[sl * 2 + 1] = s1;
   }
 }
 #endif  // LF_OFOLD_MOE80_FS_H16
@@ -6345,7 +6388,16 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
         if (bm == 16) groupedFusedSmall80H16K<16, 32><<<tiles, 32, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, YbH);
         else          groupedFusedSmall80H16K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, YbH);
       }
+#if LF_OFOLD_MOE80_FS_H16_ADD
+      float* addDstP = nullptr;
+      if (cadHook().dst && cadHook().rowsDone == p0 && (((uintptr_t)cadHook().dst) & 15u) == 0) {
+        addDstP = cadHook().dst + p0 * (size_t)C;
+        cadHook().rowsDone += np;
+      }
+      combine80FsH16K<<<blocks(np, 8), 128, 0, STREAM>>>(op, YbH, sel, wsel, vp, np, addDstP);
+#else
       combine80FsH16K<<<blocks(np, 8), 128, 0, STREAM>>>(op, YbH, sel, wsel, vp, np);
+#endif
       continue;
     }
 #endif
