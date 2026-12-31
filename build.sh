@@ -626,14 +626,14 @@ retry_shards() {
         fi
       done
       [ -n "$found" ] || unknown=1
-    elif [[ "$symbol" == *"_Z"* ]]; then
-      unknown=1
+    else
+      unknown=1      # (a host function that only a part defines)
     fi
   done < "$retry_dir/missing"
   for f in "${saved[@]}"; do
     part="${f##*/}"
     if [ -n "$unknown" ]; then
-      why="unlisted kernel family"
+      why="a symbol no list names"
     elif [ -n "${count[$part]-}" ]; then
       why="1 missing form"
       [ "${count[$part]}" = 1 ] || why="${count[$part]} missing forms"

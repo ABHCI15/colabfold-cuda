@@ -22,6 +22,10 @@ class CutTests(unittest.TestCase):
         self.assertEqual([l for l in got.split('\n') if l.strip()],
                          ['#if A', 'inline void f(int* p, int n) ;', '#else', 'inline void f(int* p) ;', '#endif', 'int after;'])
 
+    def test_only_definition_stays(self):
+        src = '#if LF_KSHARD == 6\nconst float* table() { return symbol(T); }\n#else\nconst float* table();\n#endif\n'
+        self.assertEqual(self.cut(src), src)
+
     def test_device_aliases_across_headers(self):
         header = ('#define ATTR DEV\n#define DEV __device__\n'
                   '#define GL(x) __global__ \\\n __launch_bounds__(x)\n'
@@ -100,13 +104,13 @@ class CutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'test.cuh'
             dst = Path(tmp) / 'out/test.cuh'
-            src.write_text('void host() { int x = 1; }\n')
+            src.write_text('inline void host() { int x = 1; }\n')
             job = (str(src), str(dst), {'__global__', '__device__'})
             host_cut.one(job)
             before = dst.stat()
-            src.write_text('void host() { int x = 2; }\n')
+            src.write_text('inline void host() { int x = 2; }\n')
             host_cut.one(job)
-            self.assertEqual(dst.read_text(), 'void host() ;\n')
+            self.assertEqual(dst.read_text(), 'inline void host() ;\n')
             self.assertEqual((before.st_ino, before.st_mtime_ns),
                              (dst.stat().st_ino, dst.stat().st_mtime_ns))
             src.write_text('__global__ void kernel() { int x = 2; }\n')

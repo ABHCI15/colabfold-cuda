@@ -5,7 +5,7 @@ A part (<port>/src/kshard<N>_tu.cu) exists for its kernels, which src/kshard_for
 of the driver's headers is compiled in the driver's own units; in a part it costs 20-50 s of parsing and instantiating and
 is thrown away at the link. `inline void f(int a) { ... }` becomes `inline void f(int a);` here, on the same lines, so
 messages keep their line numbers. Left whole: kernels and device functions, constexpr functions, structs, members defined
-outside their class, macros, and host templates under 40 lines (a struct's own code may use them).
+outside their class, functions that are not inline, static or a template (one part alone defines them for the program), macros, and host templates under 40 lines (a struct's own code may use them).
 
     dev/host_cut.py <repository> <copy>      start with a new or empty output directory
 """
@@ -109,7 +109,7 @@ def bare(pattern, s):
 def host_function(head, device):
     """Whether a brace after `head` opens the body of a host function that can stand as a declaration."""
     p, words = head.find('('), set(re.findall(r'\w+', head))
-    if p <= 0 or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return', 'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
+    if p <= 0 or not words & {'inline', 'static', 'template'} or words & {'for', 'if', 'while', 'switch', 'else', 'do', 'catch', 'return', 'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
         return False
     flat = bare(r'\([^()]*\)', head)           # without argument lists
     plain = bare(r'<[^<>]*>', flat)            # ... and template lists
