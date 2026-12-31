@@ -73,6 +73,55 @@ class ScoreKabschScaleTests(unittest.TestCase):
                 self.assertTrue(math.isfinite(v), f"non-finite centered coord: {v}")
                 self.assertEqual(v, 0.0)
 
+    def test_large_constant_translation_2_pow_53_six_rows(self):
+        shift = float(2**53)
+        p = [[shift, float(i), 0.0] for i in range(6)]
+        q = [[0.0, float(i), 0.0] for i in range(6)]
+        q_rot = _apply_rot(q, _rotation_matrix())
+        for use_np in (False, True):
+            if use_np and score.np is None:
+                continue
+            with self.subTest(numpy=use_np):
+                centered_p = (
+                    score._centre_np(score.np.asarray(p, dtype=float)).tolist()
+                    if use_np
+                    else score._centre(p)
+                )
+                for row in centered_p:
+                    self.assertEqual(row[0], 0.0)
+                rmsd_exact = self._run_with_backend(use_np, lambda: score.kabsch_rmsd(p, q))
+                self.assertEqual(rmsd_exact, 0.0)
+                rmsd_rot = self._run_with_backend(use_np, lambda: score.kabsch_rmsd(p, q_rot))
+                self.assertTrue(math.isfinite(rmsd_rot), rmsd_rot)
+                self.assertLessEqual(rmsd_rot, 1e-12)
+
+    def test_centre_mixed_opposite_sign_extreme_and_large_translation(self):
+        # x has opposite-sign extremes (1e308 - (-1e308) overflows -> scaled fallback),
+        # while y has a 2**53 constant translation (reference subtraction stays exact).
+        shift = float(2**53)
+        pts = [
+            [1e308, shift, 0.0],
+            [-1e308, shift, 0.0],
+            [1e308, shift, 0.0],
+            [-1e308, shift, 0.0],
+            [1e308, shift, 0.0],
+            [-1e308, shift, 0.0],
+        ]
+        for use_np in (False, True):
+            if use_np and score.np is None:
+                continue
+            with self.subTest(numpy=use_np):
+                centered = (
+                    score._centre_np(score.np.asarray(pts, dtype=float)).tolist()
+                    if use_np
+                    else score._centre(pts)
+                )
+                for i, row in enumerate(centered):
+                    self.assertTrue(all(math.isfinite(v) for v in row), row)
+                    self.assertEqual(row[0], 1e308 if i % 2 == 0 else -1e308)
+                    self.assertEqual(row[1], 0.0)
+                    self.assertEqual(row[2], 0.0)
+
     def test_chiral_mirror_tetrahedron_underflow_1e_110(self):
         scale = 1e-110
         expected = scale / math.sqrt(2.0)

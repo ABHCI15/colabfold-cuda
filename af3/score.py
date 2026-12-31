@@ -27,8 +27,36 @@ except ModuleNotFoundError:
 
 def _centre(v):
     n = len(v)
-    c = [sum(r[k] / n for r in v) for k in range(3)]
-    return [[r[k] - c[k] for k in range(3)] for r in v]
+    if n == 0:
+        return []
+    cols = []
+    for k in range(3):
+        ref = v[0][k]
+        shifted = [r[k] - ref for r in v]
+        if all(math.isfinite(x) for x in shifted):
+            s = sum(shifted)
+            mean_shift = s / n if math.isfinite(s) else sum(x / n for x in shifted)
+            cols.append([x - mean_shift for x in shifted])
+        else:
+            c = sum(r[k] / n for r in v)
+            cols.append([r[k] - c for r in v])
+    return [[cols[0][i], cols[1][i], cols[2][i]] for i in range(n)]
+
+
+def _centre_np(arr):
+    n = len(arr)
+    out = np.empty_like(arr, dtype=float)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for k in range(3):
+            col = arr[:, k]
+            shifted = col - col[0]
+            if np.isfinite(shifted).all():
+                s = float(shifted.sum())
+                mean_shift = s / n if math.isfinite(s) else float((shifted / n).sum())
+                out[:, k] = shifted - mean_shift
+            else:
+                out[:, k] = col - float((col / n).sum())
+    return out
 
 
 def _singular_values(h):
@@ -195,8 +223,8 @@ def kabsch_rmsd(p, q):
         q = np.asarray(q, dtype=float)
         if not (np.isfinite(p).all() and np.isfinite(q).all()):
             raise ValueError("non-finite coordinates")
-        p = p - (p / len(p)).sum(0)
-        q = q - (q / len(q)).sum(0)
+        p = _centre_np(p)
+        q = _centre_np(q)
         if not (np.isfinite(p).all() and np.isfinite(q).all()):
             raise ValueError("non-finite RMSD")
         scale = float(max(np.abs(p).max(), np.abs(q).max()))
