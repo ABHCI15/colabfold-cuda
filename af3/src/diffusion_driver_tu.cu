@@ -1,6 +1,6 @@
 // Separate driver unit for AF3's diffusion and sampler host code plus their owner-0 kernels
 // (including LF_DT_OFF, its writers and every kernel that reads it directly).
-// Also included by kshard1..5_tu.cu (with LF_KSHARD=1..5, LF_DIFF_OWNER=0) so the shards keep
+// Also included by kshard1..6_tu.cu (with LF_KSHARD=1..6, LF_DIFF_OWNER=0) so the shards keep
 // reading all headers and instantiating any non-zero-owner diffusion kernels (e.g. LF_OWN(1)).
 #ifndef LF_KSHARD
 #define LF_KSHARD -1
@@ -291,7 +291,7 @@ void preload() {
   if (cudaFuncGetAttributes(&a, diffDriverTouchK) != cudaSuccess) (void)cudaGetLastError();
 }
 #else
-// Included by kshard1..5_tu.cu so the shards instantiate any LF_OWN(1..5) diffusion/sampler templates.
+// Included by kshard1..6_tu.cu so the shards instantiate any LF_OWN(1..5) diffusion/sampler templates.
 [[maybe_unused]] static void lfDiffShardInst(DiffusionFold& df, const float* p, int n, DiffLow16 low16,
                                              const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                              const DiffusionOptions& opt) {

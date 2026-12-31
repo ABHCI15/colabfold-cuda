@@ -4,6 +4,7 @@
 #ifndef LF_DIFF_OWNER
 #define LF_DIFF_OWNER 0       // (diffusion_driver_tu.cu owns diffusion/sampler owner-0 kernels and LF_DT_OFF)
 #endif
+#define LF_ZERO_PART 6         // (kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 #define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
 #define LF_FLASH90_LINKED 1    // (flash90's units linked in: flash90.cuh launches theirs)
 #define LF_DIFFUSION_TU_SPLIT 1

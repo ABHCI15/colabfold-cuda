@@ -2,9 +2,15 @@
 // The heavy kernels of the five large drivers (AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina) compile in several source
 // files at once (kshardN_tu.cu). Each file reads the same headers; a kernel's body stands in one of them and the others
 // only declare it. LF_KSHARD is 0 in the driver and N in kshardN_tu.cu. Where it is not defined (other programs, other
-// units) every body stands. A kernel that reads a variable on the card set by the driver (LF_DT_OFF) stays in part 0.
+// units) every body stands. A kernel that reads a variable on the card set by the driver (LF_DT_OFF) stays there: LF_OWN_DIFF.
+// LF_ZERO_PART (af3.cu, ef2.cu): part 0's kernels in a file of their own as well, kshard6_tu.cu, and none in the driver, whose host code
+// alone takes the compiler a minute and a half. (AF3's readers of LF_DT_OFF are LF_OWN_DIFF, in diffusion_driver_tu.cu.)
 #ifdef LF_KSHARD
+#ifdef LF_ZERO_PART
+#define LF_OWN(n) (LF_KSHARD == ((n) == 0 ? LF_ZERO_PART : (n)))
+#else
 #define LF_OWN(n) (LF_KSHARD == (n))
+#endif
 #else
 #define LF_OWN(n) 1
 #endif
@@ -27,8 +33,10 @@
 #endif
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
+#elif defined(LF_KSHARD)
+#define LF_OWN_DIFF (LF_KSHARD == 0)      // (the readers of LF_DT_OFF: always in the driver)
 #else
-#define LF_OWN_DIFF LF_OWN(0)
+#define LF_OWN_DIFF 1
 #endif
 #if LF_OWN(0)
 #define LF_PROBE {}   // (an empty kernel's body)
@@ -44,7 +52,15 @@
 template <int N> void lfShardLoad();
 template <> void lfShardLoad<1>(); template <> void lfShardLoad<2>(); template <> void lfShardLoad<3>();
 template <> void lfShardLoad<4>(); template <> void lfShardLoad<5>();
-inline void lfShardLoadAll() { lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>(); }
+#ifdef LF_ZERO_PART
+template <> void lfShardLoad<LF_ZERO_PART>();
+#endif
+inline void lfShardLoadAll() {
+#ifdef LF_ZERO_PART
+  lfShardLoad<LF_ZERO_PART>();
+#endif
+  lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>();
+}
 #if LF_KSHARD > 0
 static __global__ void kshardTouchK() {}
 template <> void lfShardLoad<LF_KSHARD>() {

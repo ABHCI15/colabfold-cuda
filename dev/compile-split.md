@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions among five extra compiler jobs. Each program still produces one executable.
+definitions among five or six extra compiler jobs. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -12,16 +12,17 @@ illustrate why ownership is per definition. `fusedTransitionK` belongs to worker
 `fusedTransitionSK` to worker 1. The callers still use the same names and template arguments.
 
 ```text
-af3.cu                         LF_KSHARD=0    main, host dispatch, remaining kernels
+af3.cu                         LF_KSHARD=0    main and host dispatch, no kernels
 kshard1_tu.cu  includes af3.cu LF_KSHARD=1    fusedTransitionSK and other kernels
 kshard2_tu.cu  includes af3.cu LF_KSHARD=2    fusedTransitionK and other kernels
 kshard3_tu.cu  includes af3.cu LF_KSHARD=3    bodies guarded by LF_OWN(3)
 kshard4_tu.cu  includes af3.cu LF_KSHARD=4    bodies guarded by LF_OWN(4)
 kshard5_tu.cu  includes af3.cu LF_KSHARD=5    bodies guarded by LF_OWN(5)
+kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
 ```
 
 [Worker 2](../af3/src/kshard2_tu.cu) sets its number before including the driver.
-[`kshard.h`](../af3/src/kshard.h) makes `LF_OWN(2)` true there. The other five compilations
+[`kshard.h`](../af3/src/kshard.h) makes `LF_OWN(2)` true there. The other six compilations
 see the same signature followed by a semicolon. A consumer that leaves `LF_KSHARD` undefined
 gets every guarded body, so it can still include the header on its own.
 
@@ -38,8 +39,10 @@ __global__ void example(float* output)
 ```
 
 AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina, [PLM](../plm/src/plm.cu) and
-[MSAP](../msap/src/msap.cu) each build six objects for the driver and its five workers,
-plus their separate implementation files. A shared header uses the same assignment
+[MSAP](../msap/src/msap.cu) each build one object for the driver and one for each of its workers,
+plus their separate implementation files. AF3 and ESMFold2 define `LF_ZERO_PART` as 6. The
+kernels of `LF_OWN(0)` then compile in a sixth worker, and the driver holds host code alone.
+The other five programs keep those kernels in the driver. A shared header uses the same assignment
 across all seven programs.
 For example, the AF2 workers include `af2.cu` and inherit the driver's thread-local settings.
 A kernel may emit different versions, or none, in a particular program. In PLM and MSAP,
@@ -102,7 +105,7 @@ NEON moved the sampler and diffusion code out of `af3.cu`. When compiled on its 
 `LF_OWN_DIFF` true for the unit that writes `LF_DT_OFF` and compiles the kernels
 that read it. It also supplies the `rigidAlignK` instantiation used by the sampler.
 
-The AF3 driver and its five numbered workers set `LF_DIFF_OWNER=0`. Each worker
+The AF3 driver and its six numbered workers set `LF_DIFF_OWNER=0`. Each worker
 includes both drivers so that its existing `LF_OWN(n)` kernels still see the calls
 that instantiate them. In programs that leave `LF_DIFF_OWNER` undefined,
 `LF_OWN_DIFF` follows `LF_OWN(0)`. Check both kinds of ownership when moving a kernel.
@@ -165,9 +168,9 @@ have left obsolete part objects beside `standalone.o`.
 
 A single CPU and memory budget covers all the compilation jobs in one build. The automatic
 limit accounts for available RAM and cgroups. `--jobs=N` overrides both limits with a fixed
-number of jobs. AF3 also tries to load code for the five workers while reading weights.
+number of jobs. AF3 also tries to load code for the workers while reading weights.
 Use `--define=LF_KSHARD_PRELOAD=0` for a comparison with loading on first use. Keep the
-loader declarations visible in all six parts. In a comparison of nine fresh processes per
+loader declarations visible in all parts. In a comparison of nine fresh processes per
 arm on H100 at 400 tokens, early loading showed no clear wall-time gain. OpenBind-0
 took 1,348 ms with it and 1,278 ms without. Protenix-2 took 1,589 and 1,569 ms.
 Time fresh and repeated processes separately.
@@ -194,7 +197,7 @@ selector, where zero explicitly selects the driver.
 
 1. **Choose the boundary.** Use measured compile time and the expanded kernel list for each
    target. A private implementation behind a small header can also reduce rebuilds.
-   Every worker includes its driver, so editing a common header can still rebuild all six.
+   Every worker includes its driver, so editing a common header can still rebuild all of them.
 2. **Preserve the declaration.** Keep qualifiers, default arguments and alternative signatures
    visible in every compilation. Move a macro used outside a guarded body to a shared location.
    Give exported host helpers one owner. For example, the other attention units call
