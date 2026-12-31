@@ -98,6 +98,9 @@ struct ParamsTGB16_3 {
   float qhs, vs_row, vs_col;
   bool qPk, swapColBias;
   unsigned* pvOvf;
+  const unsigned* orbitRowLive;   // null => dense; else [L4] 64-key bitmasks per (row-group, head)
+  const unsigned* orbitColLive;   // null => dense; else [L4] 64-key bitmasks per (col-group, head)
+  CUtensorMap orbitRowKv;         // single-head 4D Blk32K view of mk8t_row ({32, 64, 1, 1})
 };
 
 template <int P8>
@@ -117,7 +120,7 @@ struct LayTGB16_3 {
 };
 static_assert(LayTGB16_3<0>::SMEM <= 232448, "LayTGB16_3<0> SMEM");
 static_assert(LayTGB16_3<2>::SMEM <= 232448, "LayTGB16_3<2> SMEM");
-template <int P8, bool KVRND, bool SH = false>
+template <int P8, bool KVRND, bool SH = false, bool SEL = false>
 __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_constant__ ParamsTGB16_3 p);
 struct E8W { const uint8_t* w = nullptr; float inv = 0.f; };
 

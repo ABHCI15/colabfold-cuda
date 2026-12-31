@@ -1561,7 +1561,8 @@ static int foldMain(int argc, char** argv) {
       // alias padded pair/triangle scratch planes whose tail zeroing happens host-side on geomEnter/zeroedGt).
       const bool ttCanGraph = !TRUNK_TOMA_PLAN.staggerReady || (TRUNK_TOMA_PLAN.ph[0].nm == TRUNK_TOMA_PLAN.ph[1].nm);
       const bool useReuseGraph = !useTTGraph && wantSpReuse && !wantSpSel;
-      const bool orbitReuse = useReuseGraph && fl90::splist::orbit::enabled() && fp8TriHopper();
+      const bool orbitReuse = useReuseGraph && ((fl90::splist::orbit::enabled() && fp8TriHopper()) ||
+                                                (fl90::splist::orbit::enabled16() && !fp8TriHopper()));
       if (orbitReuse && fl90::splist::DIRTY) fl90::splist::orbit::st.stale = true;
       if (useReuseGraph) fl90::splist::plan(); else if (wantSpReuse) fl90::splist::DIRTY = true;     // (AF3_FL_SP_LIST: the masks are known, the stream is not captured yet)
       cudaGraphExec_t& activeGraph = useTTGraph ? ttGraph[ttSlot] : (useReuseGraph ? trunkGraphSpReuse : trunkGraph);
@@ -1616,7 +1617,7 @@ static int foldMain(int argc, char** argv) {
         usedCapSplit = capSplit;
         cudaGraph_t g;
         CAP_SPLIT_AT = shardGraph ? -1 : capSplit; CAP_SPLIT_CNT = 0; CAP_SPLIT_A = nullptr; CAP_SPLIT_FAIL = false;
-        if (orbitReuse) fl90::splist::orbit::begin(t.n);
+        if (orbitReuse) fl90::splist::orbit::begin(t.n, !fp8TriHopper());
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));

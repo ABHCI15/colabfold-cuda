@@ -1041,7 +1041,7 @@ __device__ __forceinline__ void chainRS128h_tgb(uint32_t (&acc)[32], const uint3
 
 // (claude #1237, SH = the short forms: 400 / 600 and every length whose readers take K / V from the plain f16 slots, 1,024 B a pair
 //  [Q | K | V | -], and the e4m3 Q from the slot's first 128 B. mk8t_row then holds that plane's 3-D map, col_q8 the column plane.)
-template <int P8, bool KVRND, bool SH>
+template <int P8, bool KVRND, bool SH, bool SEL>
 __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_constant__ ParamsTGB16_3 p) {
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using namespace tr90;
@@ -1466,8 +1466,31 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
-        rowKv(1, j0, i);
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        if constexpr (SEL && !SH) {
+          if (p.orbitRowLive) {
+            const uint4 rLive = reinterpret_cast<const uint4*>(p.orbitRowLive)[i >> 2];
+            const unsigned rTile = 1u << (j0 >> 6);
+            const unsigned rh = unsigned(!!(rLive.x & rTile)) | (unsigned(!!(rLive.y & rTile)) << 1)
+                              | (unsigned(!!(rLive.z & rTile)) << 2) | (unsigned(!!(rLive.w & rTile)) << 3);
+            if (rh == 15u) {
+              rowKv(1, j0, i);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            } else if (rh != 0u) {
+              const int zc = 8 * (j0 / 64) + 2 * (i & 3);
+#pragma unroll
+              for (int h = 0; h < 4; ++h) if (rh & (1u << h))
+                asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                             :: "l"(&p.orbitRowKv), "r"(sBu + 4096u * h), "r"(0), "r"(0), "r"(zc), "r"((i & ~3) + h) : "memory");
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          } else {
+            rowKv(1, j0, i);
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+        } else {
+          rowKv(1, j0, i);
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
       }
     }
 
@@ -1497,8 +1520,31 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
       if (issuer) {
-        rowKv(2, j0, i);
-        asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        if constexpr (SEL && !SH) {
+          if (p.orbitRowLive) {
+            const uint4 rLive = reinterpret_cast<const uint4*>(p.orbitRowLive)[i >> 2];
+            const unsigned rTile = 1u << (j0 >> 6);
+            const unsigned rh = unsigned(!!(rLive.x & rTile)) | (unsigned(!!(rLive.y & rTile)) << 1)
+                              | (unsigned(!!(rLive.z & rTile)) << 2) | (unsigned(!!(rLive.w & rTile)) << 3);
+            if (rh == 15u) {
+              rowKv(2, j0, i);
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            } else if (rh != 0u) {
+              const int zc = 8 * (j0 / 64) + 2 * (i & 3) + 1;
+#pragma unroll
+              for (int h = 0; h < 4; ++h) if (rh & (1u << h))
+                asm volatile("cp.async.bulk.tensor.4d.global.shared::cta.bulk_group [%0, {%2, %3, %4, %5}], [%1];\n"
+                             :: "l"(&p.orbitRowKv), "r"(sBu + 4096u * h), "r"(0), "r"(0), "r"(zc), "r"((i & ~3) + h) : "memory");
+              asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+            }
+          } else {
+            rowKv(2, j0, i);
+            asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+          }
+        } else {
+          rowKv(2, j0, i);
+          asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+        }
       }
     }
 
@@ -1557,7 +1603,13 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
     __syncthreads();
     loadRing(1, &p.mwqkv_col, 256);
     barWait(wBarR + 0, rPh[0]); rPh[0] ^= 1;
+    unsigned colBallot = ~0u;
     if (active) {
+      if constexpr (SEL && !SH) {
+        const int u = j0 + 4 * (wiw >> 1) + 8 * (lane >> 2) + (lane & 3);
+        const int ktB = i >> 6;
+        colBallot = __ballot_sync(0xffffffffu, u < p.L && ((p.orbitColLive[u] >> ktB) & 1u));
+      }
       wgFence(); chainRS128h_tgb(acc, ax, wrLo[0], dhi); wgCommit(); wgWait0(); tgb_fenceR32(acc);
       const uint32_t sRow = (uint32_t)(16 * wiw + (lane & 15));
       const uint32_t sSw = (sRow >> 1) & 3u, sHi = (uint32_t)(lane >> 4), sRb = sBu + sRow * 64u;
@@ -1580,7 +1632,7 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
         const int rIdx = rBase + 8 * s, j = j0 + rIdx;
-        if (j < p.L) {
+        if (j < p.L && (!SEL || ((colBallot >> (4 * s + h)) & 1u))) {
           const uint32_t rSw = (uint32_t)((rIdx >> 1) & 3);
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
@@ -1625,7 +1677,7 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
         const int rIdx = rBase + 8 * s, j = j0 + rIdx;
-        if (j < p.L) {
+        if (j < p.L && (!SEL || ((colBallot >> (4 * s + h)) & 1u))) {
           const uint32_t rSw = (uint32_t)((rIdx >> 1) & 3);
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;

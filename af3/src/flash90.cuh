@@ -2259,13 +2259,21 @@ inline bool enabled() {
   static const bool v = !(getenv("AF3_ORBIT_SELECTIVE") && atoi(getenv("AF3_ORBIT_SELECTIVE")) == 0);
   return v;
 }
+inline bool enabled16() {
+  static const bool v = !(getenv("AF3_ORBIT_SELECTIVE16") && atoi(getenv("AF3_ORBIT_SELECTIVE16")) == 0);
+  return v;
+}
+inline bool rowSkip16() {
+  static const bool v = !(getenv("AF3_ORBIT16_ROW") && atoi(getenv("AF3_ORBIT16_ROW")) == 0);
+  return v;
+}
 inline bool audit() {
   static const bool v = getenv("AF3_ORBIT_AUDIT") && atoi(getenv("AF3_ORBIT_AUDIT")) == 1;
   return v;
 }
 struct State {
-  bool recording = false, stale = true, mismatch = false;
-  int row = -1, pending = -1, n = 0;
+  bool recording = false, stale = true, mismatch = false, is16 = false;
+  int row = -1, pending = -1, pendingRow = -1, pendingCol = -1, n = 0;
   int config[SP_SLOTS] = {};
   bool matched[SP_SLOTS] = {};
 };
@@ -2275,12 +2283,13 @@ struct Selection { unsigned char use[SP_SLOTS]; };
 
 // One CTA per direction/slot. Every output bit is rewritten, including
 // inactive slots, when a new generation of sparse lists is selected.
-static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection use, int n) {
+static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection use, int n, bool is16) {
   const int id = blockIdx.x, lane = threadIdx.x;
   const auto* slot = slots + (size_t)id * SP_SLOT_WORDS;
   auto* out = live + id * pitch;
   const int tiles = (n+63)/64;
-  if (!use.use[id] || slot[0] != 2 || slot[1] != 2 || slot[2] != (unsigned)tiles ||
+  const bool flagOk = is16 ? ((slot[1] & ~96u) == 2u) : (slot[1] == 2u);
+  if (!use.use[id] || slot[0] != 2 || !flagOk || slot[2] != (unsigned)tiles ||
       slot[3] != 4 || slot[6]) {
     for (int i = lane; i < n; i += blockDim.x) out[i] = ~0u;
     return;
@@ -2293,9 +2302,10 @@ static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection u
     const auto* job = slot + SP_LIST_AT + (j >> 6)*128 + (j & 63);
     const unsigned d = job[0];
     if (!d) continue;
-    const int w = d >> 16, off = (d & 65535u) - 16, task = off >> 5;
+    const int w = d >> 16, off = (d & 65535u) - 16, task = off >> 5, qt0 = off & 31;
     const unsigned b = job[64];
-    if (off < 0 || task >= n || w < 2 || w > 4 || (off & 31)+w > tiles ||
+    const bool qtBad = is16 ? (qt0 >= tiles || qt0 + w > tiles + (w == 2 ? 1 : 0)) : (qt0 + w > tiles);
+    if (off < 0 || task >= n || w < 2 || w > 4 || qtBad ||
         (w == 2 && ((task & 4) || task+4 >= n)) || !b || (b >> tiles)) {
       atomicExch(&bad, 1u);
       continue;
@@ -2308,24 +2318,25 @@ static __global__ void unionK(const uint32_t* slots, uint32_t* live, Selection u
   __syncthreads();
   for (int i = lane; i < n; i += blockDim.x) out[i] = bad ? ~0u : bits[i];
 }
-inline bool ready(int slot, int n) {
+inline bool ready(int slot, int n, bool is16 = false) {
   if (!CFGS || SP_LIST_RESET || !SPARSE_PASS || SPARSE_SELECT_PASS || SP_PROBE_PASS ||
-      !spReuse() || !(spListEnv() & 1) || PV_HACC_OFF || PV_HACC_HOLD || CONF_LAST_BLOCK ||
+      !spReuse() || !(spListEnv() & (is16 ? 2 : 1)) || PV_HACC_OFF || PV_HACC_HOLD || CONF_LAST_BLOCK ||
       TRI_KEY_PASS || slot < 0 || slot >= SP_SLOTS || (slot >= SP_CONF_SLOT_BASE && slot < 112) ||
       (slot >= 112 && (spWhereEnv() & 10) == 10) || !SP_CHOSEN[slot] ||
       !PLANNED[slot] || !SLOT_CFG[slot]) return false;
   const auto& k = (*CFGS)[SLOT_CFG[slot]-1].key;
   return k.n == n && k.rows == n && k.heads == 4 && k.grid == workers && !k.nk;
 }
-inline void begin(int n) {
+inline void begin(int n, bool is16 = false) {
   st = State{};
-  if (n < 600 || n > pitch || (n & 7) || !spReuse() || !(spListEnv() & 1)) return;
+  if (n < 600 || n > pitch || (n & 7) || !spReuse() || !(spListEnv() & (is16 ? 2 : 1))) return;
   if (!masks) {
     const cudaError_t err = cudaMalloc(&masks, SP_SLOTS*pitch*sizeof(uint32_t));
     if (err == cudaErrorMemoryAllocation) { cudaGetLastError(); masks = nullptr; return; }
     CK(err);
   }
   st.recording = true;
+  st.is16 = is16;
   st.n = n;
 }
 inline void armRow(const char* pre) {
@@ -2334,24 +2345,51 @@ inline void armRow(const char* pre) {
   st.row = pairformerSparseEligible(pre, &blk) ? 2*blk : -1;
 }
 inline const unsigned* bind(int n, bool col) {
-  if (!st.recording || n != st.n) return nullptr;
+  if (!st.recording || st.is16 || n != st.n) return nullptr;
   const int id = col ? GATE_OUT.spKey : st.row;
-  if (id < 0 || (id & 1) != int(col) || !ready(id,n) || !ready(id^1,n)) return nullptr;
+  if (id < 0 || (id & 1) != int(col) || !ready(id,n,false) || !ready(id^1,n,false)) return nullptr;
   if (st.pending >= 0 || st.config[id]) { st.mismatch = true; return nullptr; }
   st.config[id] = SLOT_CFG[id];
   st.pending = id;
   return masks + pitch*id;
 }
+inline void bindBoth16(int n, const unsigned*& rowMask, const unsigned*& colMask) {
+  rowMask = nullptr; colMask = nullptr;
+  if (!st.recording || !st.is16 || n != st.n) return;
+  const int id = st.row;
+  if (id < 0 || (id & 1) != 0 || !ready(id,n,true) || !ready(id^1,n,true)) return;
+  if (st.pendingRow >= 0 || st.pendingCol >= 0 || st.config[id] || st.config[id^1]) { st.mismatch = true; return; }
+  st.config[id] = SLOT_CFG[id];
+  st.config[id^1] = SLOT_CFG[id^1];
+  st.pendingRow = id;
+  st.pendingCol = id^1;
+  rowMask = masks + pitch*id;
+  colMask = masks + pitch*(id^1);
+}
 // Only called once the existing 8-bit list dispatch has passed its full key
 // comparison. No work in a graph runs before this handshake has completed.
 inline void confirm(int id) {
-  if (!st.recording || st.pending < 0) return;
+  if (!st.recording || st.is16 || st.pending < 0) return;
   if (id != st.pending || st.config[id] != SLOT_CFG[id]) st.mismatch = true;
   else st.matched[id] = true;
   st.pending = -1;
 }
+inline void confirm16(int id) {
+  if (!st.recording || !st.is16 || (st.pendingRow < 0 && st.pendingCol < 0)) return;
+  if (id == st.pendingRow) {
+    if (st.config[id] != SLOT_CFG[id]) st.mismatch = true;
+    else st.matched[id] = true;
+    st.pendingRow = -1;
+  } else if (id == st.pendingCol) {
+    if (st.config[id] != SLOT_CFG[id]) st.mismatch = true;
+    else st.matched[id] = true;
+    st.pendingCol = -1;
+  } else {
+    st.mismatch = true;
+  }
+}
 inline void finish() {
-  if (st.pending >= 0) st.mismatch = true;
+  if (st.pending >= 0 || st.pendingRow >= 0 || st.pendingCol >= 0) st.mismatch = true;
   st.recording = false;
   st.row = -1;
 }
@@ -2363,14 +2401,14 @@ inline void publish(int n, int pass) {
     int count = 0;
     if (!full && !st.mismatch && n == st.n) {
       for (int s = 0; s < SP_SLOTS; s += 2) {
-        if (st.matched[s] && st.matched[s+1] && ready(s,n) && ready(s+1,n) &&
+        if (st.matched[s] && st.matched[s+1] && ready(s,n,st.is16) && ready(s+1,n,st.is16) &&
             st.config[s] == SLOT_CFG[s] && st.config[s+1] == SLOT_CFG[s+1]) {
           use.use[s] = use.use[s+1] = 1;
           ++count;
         }
       }
     }
-    unionK<<<SP_SLOTS, 256, 0, STREAM>>>(spSlotBase(), masks, use, st.n);
+    unionK<<<SP_SLOTS, 256, 0, STREAM>>>(spSlotBase(), masks, use, st.n, st.is16);
     CK(cudaGetLastError());
     st.stale = false;
     if (audit()) {
@@ -2413,6 +2451,7 @@ template <int LAST, bool RHV, int EXPF, bool SPLIT, bool BTV, bool HPV, bool QPV
     if (SPARSE_SELECT_PASS) { record(ps, f, grid); return false; }
     Kern lk = choose(ps, f, grid);
     if (!lk) return false;
+    orbit::confirm16(SP_SLOT);
     static LF_TLS bool ready = false;
     if (!ready) { CK(cudaFuncSetAttribute(lk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(smem + 512))); ready = true; }
 #if LF_FL_SP_DYN

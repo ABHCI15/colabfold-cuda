@@ -69,11 +69,19 @@ inline LF_TLS FuseGinCol FUSE_GIN_COL;
 
 template <int P8, bool KVRND, bool SH = false>
 inline void launchTgb16One(const ParamsTGB16_3& p, int sms, const char* name) {
-  static LF_TLS bool attr = false;
   constexpr size_t SM = (size_t)LayTGB16_3<P8>::SMEM;
-  if (!attr) { smemAttrNamed((toutGinBoth90K_16_3WG<P8, KVRND, SH>), SM, name); attr = true; }
   const unsigned grid = (unsigned)std::min((p.tiles + 2) / 3, sms);
-  trunkPdlLaunch<1>((toutGinBoth90K_16_3WG<P8, KVRND, SH>), dim3(grid), dim3(384), SM, p);
+  if constexpr (!SH) {
+    if (p.orbitColLive != nullptr) {
+      static LF_TLS bool attrSel = false;
+      if (!attrSel) { smemAttrNamed((toutGinBoth90K_16_3WG<P8, KVRND, false, true>), SM, name); attrSel = true; }
+      trunkPdlLaunch<1>((toutGinBoth90K_16_3WG<P8, KVRND, false, true>), dim3(grid), dim3(384), SM, p);
+      return;
+    }
+  }
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttrNamed((toutGinBoth90K_16_3WG<P8, KVRND, SH, false>), SM, name); attr = true; }
+  trunkPdlLaunch<1>((toutGinBoth90K_16_3WG<P8, KVRND, SH, false>), dim3(grid), dim3(384), SM, p);
 }
 // (claude, E8 - above toutg90K: the caller's 8-bit triangle sets E8_WANT around runGated; --approx only, AF3_TOUT_E8=0/1 overrides)
 inline LF_TLS bool E8_WANT = false;
@@ -853,6 +861,20 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
       pb.swapColBias = FUSE_GIN_COL.swapBias && !colBiasT16;
       if (pb.swapColBias) CK(cudaMemsetAsync(pb.bias_col, 0, (size_t)4 * L * p.stride * 2, STREAM));
       pb.pvOvf = p.pvOvf;
+      if (!sh && sms == 132 && !p.lmKvDst && !useEdge && (L & 7) == 0 && fl90::BLK32K_BUF) {
+        const unsigned* rM = nullptr; const unsigned* cM = nullptr;
+        fl90::splist::orbit::bindBoth16(L, rM, cM);
+        if (cM) {
+          pb.orbitColLive = cM;
+          if (fl90::splist::orbit::rowSkip16()) {
+            pb.orbitRowLive = rM;
+            pb.orbitRowKv = tc5a::map4(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, fl90::BLK32K_BUF,
+                                       { 32, 64, (uint64_t)8 * Tcol, (uint64_t)(fl90::blk32kPadOn(L) ? fl90::blk32kRows(L) : L) },
+                                       { 64, 4096, (uint64_t)32768 * Tcol },
+                                       { 32, 64, 1, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
+          }
+        }
+      }
       const bool kvr = kvRnd16On(L);
       if (PROD_P8.mode == 2) {
         if (kvr) { if (sh) launchTgb16One<2, true, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG short<P8,KV>"); else launchTgb16One<2, true>(pb, sms, "tout90::toutGinBoth90K_16_3WG<P8,KV>"); }
