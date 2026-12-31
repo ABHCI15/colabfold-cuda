@@ -26,6 +26,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1004,6 +1005,1491 @@ inline double distSq3(double e0, double e1, double e2) {
   return d2;
 }
 
+namespace detail {
+
+// Detect once whether dist()/distSq3() in this TU contracted into FMA.
+// Pair 1 separates FMA vs non-FMA in FE_TONEAREST and FE_UPWARD; pair 2 separates in FE_TONEAREST, FE_DOWNWARD, FE_TOWARDZERO.
+static inline bool probeDistSq3UsesFma() noexcept {
+  volatile double va1 = 0x1p-27;
+  volatile double vb1 = 1.0 + 0x1p-27 + 0x1p-52;
+  const double a1 = va1, b1 = vb1;
+  volatile double va2 = 3.0 * 0x1p-28;
+  volatile double vb2 = 1.0 + 3.0 * 0x1p-28;
+  const double a2 = va2, b2 = vb2;
+  const bool fma1 = (distSq3(a1, b1, 0.0) == std::fma(b1, b1, a1 * a1));
+  const bool fma2 = (distSq3(a2, b2, 0.0) == std::fma(b2, b2, a2 * a2));
+  return fma1 && fma2;
+}
+
+static inline bool distSq3UsesFma() noexcept {
+  static const bool uses = probeDistSq3UsesFma();
+  return uses;
+}
+
+static inline int hwSimdGridMode() noexcept {
+#if !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return 2;
+#elif OF3_X86_RUNTIME_AVX512
+  static const int mode = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) ? 2 :
+                          (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) ? 1 : 0;
+  return mode;
+#elif defined(__AVX2__)
+  return 1;
+#elif OF3_X86_RUNTIME_AVX2
+  static const int mode = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) ? 1 : 0;
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
+static inline uint32_t popcnt32(uint32_t x) noexcept {
+#if defined(_MSC_VER)
+  return (uint32_t)__popcnt(x);
+#else
+  return (uint32_t)__builtin_popcount(x);
+#endif
+}
+
+// Slab-backed bump buffer avoiding std::vector realloc/memcpy/munmap storms across worker threads.
+template <class T>
+struct PagedBuf {
+  // Keep slabs <= 64 KB (below glibc's 128 KB mmap threshold) so per-thread arenas reuse pages without mmap/munmap lock contention.
+  static constexpr size_t kSlab = 8192;
+  struct Slab {
+    std::unique_ptr<T[]> data;
+    size_t used = 0;
+    size_t cap = 0;
+  };
+  std::vector<Slab> slabs;
+  size_t total = 0;
+
+  T* alloc(size_t n) {
+    if (n == 0) return nullptr;
+    if (slabs.empty() || slabs.back().cap - slabs.back().used < n) {
+      const size_t cap = n > kSlab ? n : kSlab;
+      slabs.push_back({std::unique_ptr<T[]>(new T[cap]), 0, cap});
+    }
+    Slab& s = slabs.back();
+    T* ptr = s.data.get() + s.used;
+    s.used += n;
+    total += n;
+    return ptr;
+  }
+};
+
+struct LddtVox { int64_t cx, cy, cz; int start, count; };
+struct DiffVox { int64_t cx, cy, cz; int start, count, minNucTok; };
+struct AtomGradSlice { const uint32_t* b = nullptr; const double* g = nullptr; uint32_t count = 0; };
+
+// Exact ascending sort of (b, dg) pairs by b using insertion sort for small n and 8-bit LSD radix sort for larger n.
+static inline void sortHitsByB(uint32_t* b, double* dg, size_t n, uint32_t maxB,
+                               std::vector<uint32_t>& tmpB, std::vector<double>& tmpDg) {
+  if (n <= 1) return;
+  if (n < 64) {
+    for (size_t i = 1; i < n; ++i) {
+      const uint32_t kb = b[i];
+      const double kd = dg[i];
+      size_t j = i;
+      while (j > 0 && b[j - 1] > kb) {
+        b[j] = b[j - 1];
+        dg[j] = dg[j - 1];
+        --j;
+      }
+      b[j] = kb;
+      dg[j] = kd;
+    }
+    return;
+  }
+  const int passes = (maxB <= 0xFFu) ? 1 : (maxB <= 0xFFFFu) ? 2 : (maxB <= 0xFFFFFFu) ? 3 : 4;
+  if (tmpB.size() < n) tmpB.resize(n);
+  if (tmpDg.size() < n) tmpDg.resize(n);
+  uint32_t* srcB = b;
+  double* srcD = dg;
+  uint32_t* dstB = tmpB.data();
+  double* dstD = tmpDg.data();
+  uint32_t cnt[256];
+  for (int pass = 0; pass < passes; ++pass) {
+    const unsigned shift = (unsigned)(pass * 8);
+    for (int i = 0; i < 256; ++i) cnt[i] = 0u;
+    for (size_t i = 0; i < n; ++i) ++cnt[(srcB[i] >> shift) & 255u];
+    uint32_t sum = 0u;
+    for (int i = 0; i < 256; ++i) {
+      const uint32_t c = cnt[i];
+      cnt[i] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t idx = cnt[(srcB[i] >> shift) & 255u]++;
+      dstB[idx] = srcB[i];
+      dstD[idx] = srcD[i];
+    }
+    std::swap(srcB, dstB);
+    std::swap(srcD, dstD);
+  }
+  if (srcB != b) {
+    std::copy(srcB, srcB + n, b);
+    std::copy(srcD, srcD + n, dg);
+  }
+}
+
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+template <bool DgMinusDp, bool PerAtom, bool UseFma>
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f,popcnt")))
+#else
+__attribute__((target("avx512f,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void queryLddtRangeAvx512(size_t a0, size_t a1, const size_t* __restrict__ live,
+                                        const double* __restrict__ x, const double* __restrict__ xt,
+                                        const uint32_t* __restrict__ htab, size_t hmask,
+                                        const LddtVox* __restrict__ buckets,
+                                        double invCell, double cut, double cutSq,
+                                        const double* __restrict__ tx, const double* __restrict__ ty, const double* __restrict__ tz,
+                                        const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                        const uint64_t* __restrict__ idx,
+                                        uint64_t* __restrict__ q4Out, uint64_t* __restrict__ cntOut) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vEps = _mm512_set1_pd(EPS);
+  const __m512d vCutSq = _mm512_set1_pd(cutSq), vCut = _mm512_set1_pd(cut);
+  const __m512d v05 = _mm512_set1_pd(0.5), v10 = _mm512_set1_pd(1.0);
+  const __m512d v20 = _mm512_set1_pd(2.0), v40 = _mm512_set1_pd(4.0);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  uint64_t totQ4 = PerAtom ? 0ull : *q4Out;
+  uint64_t totCnt = PerAtom ? 0ull : *cntOut;
+
+  for (size_t a = a0; a < a1; ++a) {
+    const size_t l = live[a];
+    const double lx = xt[l * 3 + 0], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
+    const double plx = x[l * 3 + 0], ply = x[l * 3 + 1], plz = x[l * 3 + 2];
+    const int64_t cx = (int64_t)std::floor(lx * invCell);
+    const int64_t cy = (int64_t)std::floor(ly * invCell);
+    const int64_t cz = (int64_t)std::floor(lz * invCell);
+    const __m512d vlx = _mm512_set1_pd(lx), vly = _mm512_set1_pd(ly), vlz = _mm512_set1_pd(lz);
+    const __m512d vplx = _mm512_set1_pd(plx), vply = _mm512_set1_pd(ply), vplz = _mm512_set1_pd(plz);
+    const __m512i vl = _mm512_set1_epi64((long long)l);
+    uint64_t q4 = PerAtom ? q4Out[a - a0] : totQ4;
+    uint64_t cnt = PerAtom ? cntOut[a - a0] : totCnt;
+
+    for (int64_t dxi = -1; dxi <= 1; ++dxi) {
+      for (int64_t dyi = -1; dyi <= 1; ++dyi) {
+        for (int64_t dzi = -1; dzi <= 1; ++dzi) {
+          const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+          size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+          while (true) {
+            const uint32_t slot = htab[pos];
+            if (slot == 0u) break;
+            const LddtVox& bk = buckets[(size_t)(slot - 1u)];
+            if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+              int p = bk.start;
+              const int end = bk.start + bk.count;
+              for (; p + 8 <= end; p += 8) {
+                const __m512d dx = _mm512_sub_pd(vlx, _mm512_loadu_pd(tx + p));
+                const __m512d dy = _mm512_sub_pd(vly, _mm512_loadu_pd(ty + p));
+                const __m512d dz = _mm512_sub_pd(vlz, _mm512_loadu_pd(tz + p));
+                __m512d d2;
+                if constexpr (UseFma) {
+                  d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+                } else {
+                  d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+                }
+                const __m512d g2 = _mm512_add_pd(vEps, d2);
+                __mmask8 mCut2 = _mm512_cmp_pd_mask(g2, vCutSq, _CMP_LT_OQ);
+                if (mCut2 == 0) continue;
+                const __m512i vidx = _mm512_loadu_si512(static_cast<const void*>(idx + p));
+                mCut2 &= _mm512_cmpneq_epi64_mask(vidx, vl);
+                if (mCut2 == 0) continue;
+                const __m512d dg = _mm512_sqrt_pd(g2);
+                const __mmask8 active = _mm512_mask_cmp_pd_mask(mCut2, dg, vCut, _CMP_LT_OQ);
+                if (active == 0) continue;
+                const __m512d pdx = _mm512_sub_pd(vplx, _mm512_loadu_pd(px + p));
+                const __m512d pdy = _mm512_sub_pd(vply, _mm512_loadu_pd(py + p));
+                const __m512d pdz = _mm512_sub_pd(vplz, _mm512_loadu_pd(pz + p));
+                __m512d pd2;
+                if constexpr (UseFma) {
+                  pd2 = _mm512_fmadd_pd(pdz, pdz, _mm512_fmadd_pd(pdy, pdy, _mm512_mul_pd(pdx, pdx)));
+                } else {
+                  pd2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(pdx, pdx), _mm512_mul_pd(pdy, pdy)), _mm512_mul_pd(pdz, pdz));
+                }
+                const __m512d dp = _mm512_sqrt_pd(_mm512_add_pd(vEps, pd2));
+                const __m512d diff = DgMinusDp ? _mm512_sub_pd(dg, dp) : _mm512_sub_pd(dp, dg);
+                const __m512d d = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(diff), kAbsMask));
+                const __mmask8 m05 = _mm512_mask_cmp_pd_mask(active, d, v05, _CMP_LT_OQ);
+                const __mmask8 m10 = _mm512_mask_cmp_pd_mask(active, d, v10, _CMP_LT_OQ);
+                const __mmask8 m20 = _mm512_mask_cmp_pd_mask(active, d, v20, _CMP_LT_OQ);
+                const __mmask8 m40 = _mm512_mask_cmp_pd_mask(active, d, v40, _CMP_LT_OQ);
+                const uint32_t packed = (uint32_t)m05 | ((uint32_t)m10 << 8) | ((uint32_t)m20 << 16) | ((uint32_t)m40 << 24);
+                q4 += (uint64_t)popcnt32(packed);
+                cnt += (uint64_t)popcnt32((uint32_t)active);
+              }
+              if (p < end) {
+                const __mmask8 kTail = (__mmask8)((1u << (end - p)) - 1u);
+                const __m512d dx = _mm512_sub_pd(vlx, _mm512_loadu_pd(tx + p));
+                const __m512d dy = _mm512_sub_pd(vly, _mm512_loadu_pd(ty + p));
+                const __m512d dz = _mm512_sub_pd(vlz, _mm512_loadu_pd(tz + p));
+                __m512d d2;
+                if constexpr (UseFma) {
+                  d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+                } else {
+                  d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+                }
+                const __m512d g2 = _mm512_add_pd(vEps, d2);
+                __mmask8 mCut2 = _mm512_mask_cmp_pd_mask(kTail, g2, vCutSq, _CMP_LT_OQ);
+                if (mCut2 != 0) {
+                  const __m512i vidx = _mm512_loadu_si512(static_cast<const void*>(idx + p));
+                  mCut2 &= _mm512_cmpneq_epi64_mask(vidx, vl);
+                  if (mCut2 != 0) {
+                    const __m512d dg = _mm512_sqrt_pd(g2);
+                    const __mmask8 active = _mm512_mask_cmp_pd_mask(mCut2, dg, vCut, _CMP_LT_OQ);
+                    if (active != 0) {
+                      const __m512d pdx = _mm512_sub_pd(vplx, _mm512_loadu_pd(px + p));
+                      const __m512d pdy = _mm512_sub_pd(vply, _mm512_loadu_pd(py + p));
+                      const __m512d pdz = _mm512_sub_pd(vplz, _mm512_loadu_pd(pz + p));
+                      __m512d pd2;
+                      if constexpr (UseFma) {
+                        pd2 = _mm512_fmadd_pd(pdz, pdz, _mm512_fmadd_pd(pdy, pdy, _mm512_mul_pd(pdx, pdx)));
+                      } else {
+                        pd2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(pdx, pdx), _mm512_mul_pd(pdy, pdy)), _mm512_mul_pd(pdz, pdz));
+                      }
+                      const __m512d dp = _mm512_sqrt_pd(_mm512_add_pd(vEps, pd2));
+                      const __m512d diff = DgMinusDp ? _mm512_sub_pd(dg, dp) : _mm512_sub_pd(dp, dg);
+                      const __m512d d = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(diff), kAbsMask));
+                      const __mmask8 m05 = _mm512_mask_cmp_pd_mask(active, d, v05, _CMP_LT_OQ);
+                      const __mmask8 m10 = _mm512_mask_cmp_pd_mask(active, d, v10, _CMP_LT_OQ);
+                      const __mmask8 m20 = _mm512_mask_cmp_pd_mask(active, d, v20, _CMP_LT_OQ);
+                      const __mmask8 m40 = _mm512_mask_cmp_pd_mask(active, d, v40, _CMP_LT_OQ);
+                      const uint32_t packed = (uint32_t)m05 | ((uint32_t)m10 << 8) | ((uint32_t)m20 << 16) | ((uint32_t)m40 << 24);
+                      q4 += (uint64_t)popcnt32(packed);
+                      cnt += (uint64_t)popcnt32((uint32_t)active);
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            pos = (pos + 1) & hmask;
+          }
+        }
+      }
+    }
+    if constexpr (PerAtom) {
+      q4Out[a - a0] = q4;
+      cntOut[a - a0] = cnt;
+    } else {
+      totQ4 = q4;
+      totCnt = cnt;
+    }
+  }
+  if constexpr (!PerAtom) {
+    *q4Out = totQ4;
+    *cntOut = totCnt;
+  }
+}
+
+template <bool UseFma>
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f,popcnt")))
+#else
+__attribute__((target("avx512f,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline size_t scanDiffAtomAvx512(uint32_t a, int tl, bool rf3, bool nucA, bool can30,
+                                        double ax, double ay, double az,
+                                        int64_t cx, int64_t cy, int64_t cz,
+                                        const uint32_t* __restrict__ htab, size_t hmask,
+                                        const DiffVox* __restrict__ buckets,
+                                        const double* __restrict__ tx, const double* __restrict__ ty, const double* __restrict__ tz,
+                                        const uint32_t* __restrict__ cellB, const int* __restrict__ cellTok,
+                                        const uint8_t* __restrict__ cellNuc,
+                                        uint32_t* __restrict__ outB, double* __restrict__ outDg) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vax = _mm512_set1_pd(ax), vay = _mm512_set1_pd(ay), vaz = _mm512_set1_pd(az);
+  const __m512d vEps = _mm512_set1_pd(EPS);
+  const __m256i va = _mm256_set1_epi32((int)a);
+  const __m256i vtl = _mm256_set1_epi32(tl);
+  const int64_t rad = can30 ? 2 : 1;
+  const bool uniformCut = !rf3 || !can30;
+  size_t nH = 0;
+
+  if (uniformCut) {
+    const double uCut = nucA ? 30.0 : 15.0;
+    const __m512d vCut = _mm512_set1_pd(uCut), vCutSq = _mm512_set1_pd(uCut * uCut);
+    for (int64_t dxi = -rad; dxi <= rad; ++dxi) {
+      for (int64_t dyi = -rad; dyi <= rad; ++dyi) {
+        for (int64_t dzi = -rad; dzi <= rad; ++dzi) {
+          const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+          size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+          while (true) {
+            const uint32_t slot = htab[pos];
+            if (slot == 0u) break;
+            const DiffVox& bk = buckets[(size_t)(slot - 1u)];
+            if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+              int p = bk.start;
+              const int end = bk.start + bk.count;
+              for (; p + 8 <= end; p += 8) {
+                const __m512d dx = _mm512_sub_pd(vax, _mm512_loadu_pd(tx + p));
+                const __m512d dy = _mm512_sub_pd(vay, _mm512_loadu_pd(ty + p));
+                const __m512d dz = _mm512_sub_pd(vaz, _mm512_loadu_pd(tz + p));
+                __m512d d2;
+                if constexpr (UseFma) {
+                  d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+                } else {
+                  d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+                }
+                const __m512d g2 = _mm512_add_pd(vEps, d2);
+                __mmask8 mCut2 = _mm512_cmp_pd_mask(g2, vCutSq, _CMP_LT_OQ);
+                if (mCut2 == 0) continue;
+                const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellB + p));
+                const unsigned eqA = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vb, va)));
+                mCut2 &= (__mmask8)(~eqA);
+                if (rf3) {
+                  const __m256i vtok = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellTok + p));
+                  const unsigned eqT = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vtok, vtl)));
+                  mCut2 &= (__mmask8)(~eqT);
+                }
+                if (mCut2 == 0) continue;
+                const __m512d dg = _mm512_sqrt_pd(g2);
+                uint32_t active = (uint32_t)_mm512_mask_cmp_pd_mask(mCut2, dg, vCut, _CMP_LT_OQ);
+                if (active == 0u) continue;
+                alignas(64) double dgBuf[8];
+                _mm512_store_pd(dgBuf, dg);
+                while (active) {
+                  const int lane = ctz64((uint64_t)active);
+                  active &= active - 1u;
+                  outB[nH] = cellB[p + lane];
+                  outDg[nH] = dgBuf[lane];
+                  ++nH;
+                }
+              }
+              if (p < end) {
+                const __mmask8 kTail = (__mmask8)((1u << (end - p)) - 1u);
+                const __m512d dx = _mm512_sub_pd(vax, _mm512_loadu_pd(tx + p));
+                const __m512d dy = _mm512_sub_pd(vay, _mm512_loadu_pd(ty + p));
+                const __m512d dz = _mm512_sub_pd(vaz, _mm512_loadu_pd(tz + p));
+                __m512d d2;
+                if constexpr (UseFma) {
+                  d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+                } else {
+                  d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+                }
+                const __m512d g2 = _mm512_add_pd(vEps, d2);
+                __mmask8 mCut2 = _mm512_mask_cmp_pd_mask(kTail, g2, vCutSq, _CMP_LT_OQ);
+                if (mCut2 != 0) {
+                  const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellB + p));
+                  const unsigned eqA = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vb, va)));
+                  mCut2 &= (__mmask8)(~eqA);
+                  if (rf3) {
+                    const __m256i vtok = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellTok + p));
+                    const unsigned eqT = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vtok, vtl)));
+                    mCut2 &= (__mmask8)(~eqT);
+                  }
+                  if (mCut2 != 0) {
+                    const __m512d dg = _mm512_sqrt_pd(g2);
+                    uint32_t active = (uint32_t)_mm512_mask_cmp_pd_mask(mCut2, dg, vCut, _CMP_LT_OQ);
+                    if (active != 0u) {
+                      alignas(64) double dgBuf[8];
+                      _mm512_store_pd(dgBuf, dg);
+                      while (active) {
+                        const int lane = ctz64((uint64_t)active);
+                        active &= active - 1u;
+                        outB[nH] = cellB[p + lane];
+                        outDg[nH] = dgBuf[lane];
+                        ++nH;
+                      }
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            pos = (pos + 1) & hmask;
+          }
+        }
+      }
+    }
+    return nH;
+  }
+
+  const __m512d vCutSqMax = _mm512_set1_pd(900.0);
+  for (int64_t dxi = -2; dxi <= 2; ++dxi) {
+    const bool ox = (dxi == -2 || dxi == 2);
+    for (int64_t dyi = -2; dyi <= 2; ++dyi) {
+      const bool oxy = ox || (dyi == -2 || dyi == 2);
+      for (int64_t dzi = -2; dzi <= 2; ++dzi) {
+        const bool outerShell = oxy || (dzi == -2 || dzi == 2);
+        const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+        size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+        while (true) {
+          const uint32_t slot = htab[pos];
+          if (slot == 0u) break;
+          const DiffVox& bk = buckets[(size_t)(slot - 1u)];
+          if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+            if (!nucA && outerShell && bk.minNucTok >= tl) break;
+            const int end = bk.start + bk.count;
+            for (int p = bk.start; p < end; p += 8) {
+              const int rem = end - p;
+              const __mmask8 kTail = rem >= 8 ? (__mmask8)0xFFu : (__mmask8)((1u << rem) - 1u);
+              const __m512d dx = _mm512_sub_pd(vax, _mm512_loadu_pd(tx + p));
+              const __m512d dy = _mm512_sub_pd(vay, _mm512_loadu_pd(ty + p));
+              const __m512d dz = _mm512_sub_pd(vaz, _mm512_loadu_pd(tz + p));
+              __m512d d2;
+              if constexpr (UseFma) {
+                d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+              } else {
+                d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+              }
+              const __m512d g2 = _mm512_add_pd(vEps, d2);
+              __mmask8 mMax = _mm512_mask_cmp_pd_mask(kTail, g2, vCutSqMax, _CMP_LT_OQ);
+              if (mMax == 0) continue;
+              const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellB + p));
+              const unsigned eqA = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vb, va)));
+              const __m256i vtok = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cellTok + p));
+              const unsigned eqT = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vtok, vtl)));
+              uint32_t cand = (uint32_t)(mMax & (__mmask8)(~(eqA | eqT)));
+              if (cand == 0u) continue;
+              alignas(64) double g2Buf[8];
+              _mm512_store_pd(g2Buf, g2);
+              uint32_t pass2 = 0u;
+              alignas(64) double cutBuf[8] = {15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0};
+              uint32_t tmpC = cand;
+              while (tmpC) {
+                const int lane = ctz64((uint64_t)tmpC);
+                tmpC &= tmpC - 1u;
+                const int ctok = cellTok[p + lane];
+                const bool is30 = (ctok < tl) ? (cellNuc[p + lane] != 0) : nucA;
+                const double c = is30 ? 30.0 : 15.0;
+                if (g2Buf[lane] < c * c) {
+                  cutBuf[lane] = c;
+                  pass2 |= (1u << lane);
+                }
+              }
+              if (pass2 == 0u) continue;
+              const __m512d dg = _mm512_sqrt_pd(g2);
+              uint32_t active = (uint32_t)_mm512_mask_cmp_pd_mask((__mmask8)pass2, dg, _mm512_load_pd(cutBuf), _CMP_LT_OQ);
+              if (active == 0u) continue;
+              alignas(64) double dgBuf[8];
+              _mm512_store_pd(dgBuf, dg);
+              while (active) {
+                const int lane = ctz64((uint64_t)active);
+                active &= active - 1u;
+                outB[nH] = cellB[p + lane];
+                outDg[nH] = dgBuf[lane];
+                ++nH;
+              }
+            }
+            break;
+          }
+          pos = (pos + 1) & hmask;
+        }
+      }
+    }
+  }
+  return nH;
+}
+
+template <bool UseFma>
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void computeDiffDpAvx512(double px0, double px1, double px2, double sh, bool wantGrad,
+                                       const uint32_t* __restrict__ hitB, const double* __restrict__ hitDg, size_t nH,
+                                       const double* __restrict__ xpL, const double* __restrict__ ypL, const double* __restrict__ zpL,
+                                       double* __restrict__ hitDel, double* __restrict__ hitDp, double* __restrict__ hitDiff) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vp0 = _mm512_set1_pd(px0), vp1 = _mm512_set1_pd(px1), vp2 = _mm512_set1_pd(px2);
+  const __m512d vEps = _mm512_set1_pd(EPS), vSh = _mm512_set1_pd(sh);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  size_t h = 0;
+  for (; h + 8 <= nH; h += 8) {
+    const uint32_t b0 = hitB[h + 0], b1 = hitB[h + 1], b2 = hitB[h + 2], b3 = hitB[h + 3];
+    const uint32_t b4 = hitB[h + 4], b5 = hitB[h + 5], b6 = hitB[h + 6], b7 = hitB[h + 7];
+    const __m512d bx = _mm512_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3], xpL[b4], xpL[b5], xpL[b6], xpL[b7]);
+    const __m512d by = _mm512_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3], ypL[b4], ypL[b5], ypL[b6], ypL[b7]);
+    const __m512d bz = _mm512_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3], zpL[b4], zpL[b5], zpL[b6], zpL[b7]);
+    const __m512d dx = _mm512_sub_pd(vp0, bx);
+    const __m512d dy = _mm512_sub_pd(vp1, by);
+    const __m512d dz = _mm512_sub_pd(vp2, bz);
+    __m512d d2;
+    if constexpr (UseFma) {
+      d2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+    } else {
+      d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+    }
+    const __m512d dp = _mm512_sqrt_pd(_mm512_add_pd(vEps, d2));
+    const __m512d dg = _mm512_loadu_pd(hitDg + h);
+    const __m512d diff = _mm512_add_pd(_mm512_sub_pd(dp, dg), vSh);
+    const __m512d del = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(diff), kAbsMask));
+    _mm512_storeu_pd(hitDel + h, del);
+    if (wantGrad) {
+      _mm512_storeu_pd(hitDp + h, dp);
+      _mm512_storeu_pd(hitDiff + h, diff);
+    }
+  }
+  for (; h < nH; ++h) {
+    const uint32_t b = hitB[h];
+    const double dx = px0 - xpL[b], dy = px1 - ypL[b], dz = px2 - zpL[b];
+    double d2;
+    if constexpr (UseFma) {
+      d2 = std::fma(dz, dz, std::fma(dy, dy, dx * dx));
+    } else {
+      d2 = ((dx * dx) + (dy * dy)) + (dz * dz);
+    }
+    const double dp = std::sqrt(EPS + d2);
+    const double diff = dp - hitDg[h] + sh;
+    hitDel[h] = std::fabs(diff);
+    if (wantGrad) {
+      hitDp[h] = dp;
+      hitDiff[h] = diff;
+    }
+  }
+}
+
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void computeDiffGradGAvx512(const double* __restrict__ hitDe, const double* __restrict__ hitDiff,
+                                          const double* __restrict__ hitDp, double* __restrict__ gradG, size_t nH) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vZero = _mm512_setzero_pd();
+  const __m512d vPos1 = _mm512_set1_pd(1.0);
+  const __m512d vNeg1 = _mm512_set1_pd(-1.0);
+  size_t h = 0;
+  for (; h + 8 <= nH; h += 8) {
+    const __m512d de = _mm512_loadu_pd(hitDe + h);
+    const __m512d diff = _mm512_loadu_pd(hitDiff + h);
+    const __m512d dp = _mm512_loadu_pd(hitDp + h);
+    const __mmask8 pos = _mm512_cmp_pd_mask(diff, vZero, _CMP_GT_OQ);
+    const __m512d sgn = _mm512_mask_blend_pd(pos, vNeg1, vPos1);
+    _mm512_storeu_pd(gradG + h, _mm512_div_pd(_mm512_mul_pd(de, sgn), dp));
+  }
+  for (; h < nH; ++h) {
+    gradG[h] = hitDe[h] * (hitDiff[h] > 0 ? 1 : -1) / hitDp[h];
+  }
+}
+
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void scatterDiffPartitionAvx512(size_t M, size_t k0, size_t k1, double negScaleW, double denEps,
+                                              const AtomGradSlice* __restrict__ atomSlices,
+                                              const size_t* __restrict__ live,
+                                              const double* __restrict__ xpL, const double* __restrict__ ypL, const double* __restrict__ zpL,
+                                              double* __restrict__ dxPtr) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vNegScaleW = _mm512_set1_pd(negScaleW);
+  const __m512d vDenEps = _mm512_set1_pd(denEps);
+  alignas(64) double gxBuf[8], gyBuf[8], gzBuf[8];
+  for (size_t a = 0; a < M; ++a) {
+    const AtomGradSlice& sl = atomSlices[a];
+    const size_t nH = sl.count;
+    if (nH == 0) continue;
+    const uint32_t* sb = sl.b;
+    const double* sg = sl.g;
+    if (a >= k0 && a < k1) {
+      const double ax = xpL[a], ay = ypL[a], az = zpL[a];
+      const __m512d vax = _mm512_set1_pd(ax), vay = _mm512_set1_pd(ay), vaz = _mm512_set1_pd(az);
+      const size_t ll = live[a] * 3;
+      double dx0 = dxPtr[ll + 0], dx1 = dxPtr[ll + 1], dx2 = dxPtr[ll + 2];
+      size_t h = 0;
+      for (; h + 8 <= nH; h += 8) {
+        const uint32_t b0 = sb[h + 0], b1 = sb[h + 1], b2 = sb[h + 2], b3 = sb[h + 3];
+        const uint32_t b4 = sb[h + 4], b5 = sb[h + 5], b6 = sb[h + 6], b7 = sb[h + 7];
+        const __m512d bx = _mm512_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3], xpL[b4], xpL[b5], xpL[b6], xpL[b7]);
+        const __m512d by = _mm512_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3], ypL[b4], ypL[b5], ypL[b6], ypL[b7]);
+        const __m512d bz = _mm512_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3], zpL[b4], zpL[b5], zpL[b6], zpL[b7]);
+        const __m512d c = _mm512_mul_pd(vNegScaleW, _mm512_loadu_pd(sg + h));
+        _mm512_store_pd(gxBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vax, bx)), vDenEps));
+        _mm512_store_pd(gyBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vay, by)), vDenEps));
+        _mm512_store_pd(gzBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vaz, bz)), vDenEps));
+        for (int j = 0; j < 8; ++j) {
+          dx0 += gxBuf[j];
+          dx1 += gyBuf[j];
+          dx2 += gzBuf[j];
+          const uint32_t b = sb[h + (size_t)j];
+          if ((size_t)b >= k0 && (size_t)b < k1) {
+            const size_t mm = live[b] * 3;
+            dxPtr[mm + 0] -= gxBuf[j];
+            dxPtr[mm + 1] -= gyBuf[j];
+            dxPtr[mm + 2] -= gzBuf[j];
+          }
+        }
+      }
+      for (; h < nH; ++h) {
+        const uint32_t b = sb[h];
+        const double c = negScaleW * sg[h];
+        const double gx = c * (ax - xpL[b]) / denEps;
+        const double gy = c * (ay - ypL[b]) / denEps;
+        const double gz = c * (az - zpL[b]) / denEps;
+        dx0 += gx;
+        dx1 += gy;
+        dx2 += gz;
+        if ((size_t)b >= k0 && (size_t)b < k1) {
+          const size_t mm = live[b] * 3;
+          dxPtr[mm + 0] -= gx;
+          dxPtr[mm + 1] -= gy;
+          dxPtr[mm + 2] -= gz;
+        }
+      }
+      dxPtr[ll + 0] = dx0;
+      dxPtr[ll + 1] = dx1;
+      dxPtr[ll + 2] = dx2;
+    } else {
+      if ((size_t)sb[nH - 1] < k0 || (size_t)sb[0] >= k1) continue;
+      size_t lo = 0, hi = nH;
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if ((size_t)sb[mid] < k0) lo = mid + 1;
+        else hi = mid;
+      }
+      const size_t hLo = lo;
+      hi = nH;
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if ((size_t)sb[mid] < k1) lo = mid + 1;
+        else hi = mid;
+      }
+      const size_t hHi = lo;
+      if (hLo >= hHi) continue;
+      const double ax = xpL[a], ay = ypL[a], az = zpL[a];
+      const __m512d vax = _mm512_set1_pd(ax), vay = _mm512_set1_pd(ay), vaz = _mm512_set1_pd(az);
+      size_t h = hLo;
+      for (; h + 8 <= hHi; h += 8) {
+        const uint32_t b0 = sb[h + 0], b1 = sb[h + 1], b2 = sb[h + 2], b3 = sb[h + 3];
+        const uint32_t b4 = sb[h + 4], b5 = sb[h + 5], b6 = sb[h + 6], b7 = sb[h + 7];
+        const __m512d bx = _mm512_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3], xpL[b4], xpL[b5], xpL[b6], xpL[b7]);
+        const __m512d by = _mm512_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3], ypL[b4], ypL[b5], ypL[b6], ypL[b7]);
+        const __m512d bz = _mm512_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3], zpL[b4], zpL[b5], zpL[b6], zpL[b7]);
+        const __m512d c = _mm512_mul_pd(vNegScaleW, _mm512_loadu_pd(sg + h));
+        _mm512_store_pd(gxBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vax, bx)), vDenEps));
+        _mm512_store_pd(gyBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vay, by)), vDenEps));
+        _mm512_store_pd(gzBuf, _mm512_div_pd(_mm512_mul_pd(c, _mm512_sub_pd(vaz, bz)), vDenEps));
+        for (int j = 0; j < 8; ++j) {
+          const size_t mm = live[sb[h + (size_t)j]] * 3;
+          dxPtr[mm + 0] -= gxBuf[j];
+          dxPtr[mm + 1] -= gyBuf[j];
+          dxPtr[mm + 2] -= gzBuf[j];
+        }
+      }
+      for (; h < hHi; ++h) {
+        const uint32_t b = sb[h];
+        const double c = negScaleW * sg[h];
+        const size_t mm = live[b] * 3;
+        dxPtr[mm + 0] -= c * (ax - xpL[b]) / denEps;
+        dxPtr[mm + 1] -= c * (ay - ypL[b]) / denEps;
+        dxPtr[mm + 2] -= c * (az - zpL[b]) / denEps;
+      }
+    }
+  }
+}
+#endif  // AVX512
+
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+template <bool DgMinusDp, bool PerAtom, bool UseFma>
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__FMA__)
+#if defined(__clang__)
+__attribute__((target("avx2,fma,popcnt")))
+#else
+__attribute__((target("avx2,fma,popcnt"), optimize("fp-contract=off")))
+#endif
+#else
+#if defined(__clang__)
+__attribute__((target("avx2,popcnt")))
+#else
+__attribute__((target("avx2,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+#endif
+static inline void queryLddtRangeAvx2(size_t a0, size_t a1, const size_t* __restrict__ live,
+                                      const double* __restrict__ x, const double* __restrict__ xt,
+                                      const uint32_t* __restrict__ htab, size_t hmask,
+                                      const LddtVox* __restrict__ buckets,
+                                      double invCell, double cut, double cutSq,
+                                      const double* __restrict__ tx, const double* __restrict__ ty, const double* __restrict__ tz,
+                                      const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+                                      const uint64_t* __restrict__ idx,
+                                      uint64_t* __restrict__ q4Out, uint64_t* __restrict__ cntOut) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vEps = _mm256_set1_pd(EPS);
+  const __m256d vCutSq = _mm256_set1_pd(cutSq), vCut = _mm256_set1_pd(cut);
+  const __m256d v05 = _mm256_set1_pd(0.5), v10 = _mm256_set1_pd(1.0);
+  const __m256d v20 = _mm256_set1_pd(2.0), v40 = _mm256_set1_pd(4.0);
+  const __m256d vSign = _mm256_set1_pd(-0.0);
+  uint64_t totQ4 = PerAtom ? 0ull : *q4Out;
+  uint64_t totCnt = PerAtom ? 0ull : *cntOut;
+
+  for (size_t a = a0; a < a1; ++a) {
+    const size_t l = live[a];
+    const double lx = xt[l * 3 + 0], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
+    const double plx = x[l * 3 + 0], ply = x[l * 3 + 1], plz = x[l * 3 + 2];
+    const int64_t cx = (int64_t)std::floor(lx * invCell);
+    const int64_t cy = (int64_t)std::floor(ly * invCell);
+    const int64_t cz = (int64_t)std::floor(lz * invCell);
+    const __m256d vlx = _mm256_set1_pd(lx), vly = _mm256_set1_pd(ly), vlz = _mm256_set1_pd(lz);
+    const __m256d vplx = _mm256_set1_pd(plx), vply = _mm256_set1_pd(ply), vplz = _mm256_set1_pd(plz);
+    const __m256i vl = _mm256_set1_epi64x((long long)l);
+    uint64_t q4 = PerAtom ? q4Out[a - a0] : totQ4;
+    uint64_t cnt = PerAtom ? cntOut[a - a0] : totCnt;
+
+    for (int64_t dxi = -1; dxi <= 1; ++dxi) {
+      for (int64_t dyi = -1; dyi <= 1; ++dyi) {
+        for (int64_t dzi = -1; dzi <= 1; ++dzi) {
+          const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+          size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+          while (true) {
+            const uint32_t slot = htab[pos];
+            if (slot == 0u) break;
+            const LddtVox& bk = buckets[(size_t)(slot - 1u)];
+            if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+              int p = bk.start;
+              const int end = bk.start + bk.count;
+              for (; p + 4 <= end; p += 4) {
+                const __m256d dx = _mm256_sub_pd(vlx, _mm256_loadu_pd(tx + p));
+                const __m256d dy = _mm256_sub_pd(vly, _mm256_loadu_pd(ty + p));
+                const __m256d dz = _mm256_sub_pd(vlz, _mm256_loadu_pd(tz + p));
+                __m256d d2;
+                if constexpr (UseFma) {
+#if defined(__FMA__)
+                  d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+                } else {
+                  d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+                }
+                const __m256d g2 = _mm256_add_pd(vEps, d2);
+                uint32_t mCut2 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(g2, vCutSq, _CMP_LT_OQ));
+                if (mCut2 == 0u) continue;
+                const __m256i vidx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx + p));
+                const uint32_t eqL = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(vidx, vl)));
+                mCut2 &= (~eqL) & 15u;
+                if (mCut2 == 0u) continue;
+                const __m256d dg = _mm256_sqrt_pd(g2);
+                const uint32_t active = mCut2 & (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(dg, vCut, _CMP_LT_OQ));
+                if (active == 0u) continue;
+                const __m256d pdx = _mm256_sub_pd(vplx, _mm256_loadu_pd(px + p));
+                const __m256d pdy = _mm256_sub_pd(vply, _mm256_loadu_pd(py + p));
+                const __m256d pdz = _mm256_sub_pd(vplz, _mm256_loadu_pd(pz + p));
+                __m256d pd2;
+                if constexpr (UseFma) {
+#if defined(__FMA__)
+                  pd2 = _mm256_fmadd_pd(pdz, pdz, _mm256_fmadd_pd(pdy, pdy, _mm256_mul_pd(pdx, pdx)));
+#endif
+                } else {
+                  pd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(pdx, pdx), _mm256_mul_pd(pdy, pdy)), _mm256_mul_pd(pdz, pdz));
+                }
+                const __m256d dp = _mm256_sqrt_pd(_mm256_add_pd(vEps, pd2));
+                const __m256d diff = DgMinusDp ? _mm256_sub_pd(dg, dp) : _mm256_sub_pd(dp, dg);
+                const __m256d d = _mm256_andnot_pd(vSign, diff);
+                const uint32_t m05 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v05, _CMP_LT_OQ)) & active;
+                const uint32_t m10 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v10, _CMP_LT_OQ)) & active;
+                const uint32_t m20 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v20, _CMP_LT_OQ)) & active;
+                const uint32_t m40 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v40, _CMP_LT_OQ)) & active;
+                const uint32_t packed = m05 | (m10 << 4) | (m20 << 8) | (m40 << 12);
+                q4 += (uint64_t)popcnt32(packed);
+                cnt += (uint64_t)popcnt32(active);
+              }
+              if (p < end) {
+                const uint32_t kTail = (1u << (end - p)) - 1u;
+                const __m256d dx = _mm256_sub_pd(vlx, _mm256_loadu_pd(tx + p));
+                const __m256d dy = _mm256_sub_pd(vly, _mm256_loadu_pd(ty + p));
+                const __m256d dz = _mm256_sub_pd(vlz, _mm256_loadu_pd(tz + p));
+                __m256d d2;
+                if constexpr (UseFma) {
+#if defined(__FMA__)
+                  d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+                } else {
+                  d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+                }
+                const __m256d g2 = _mm256_add_pd(vEps, d2);
+                uint32_t mCut2 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(g2, vCutSq, _CMP_LT_OQ)) & kTail;
+                if (mCut2 != 0u) {
+                  const __m256i vidx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx + p));
+                  const uint32_t eqL = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(vidx, vl)));
+                  mCut2 &= (~eqL) & 15u;
+                  if (mCut2 != 0u) {
+                    const __m256d dg = _mm256_sqrt_pd(g2);
+                    const uint32_t active = mCut2 & (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(dg, vCut, _CMP_LT_OQ));
+                    if (active != 0u) {
+                      const __m256d pdx = _mm256_sub_pd(vplx, _mm256_loadu_pd(px + p));
+                      const __m256d pdy = _mm256_sub_pd(vply, _mm256_loadu_pd(py + p));
+                      const __m256d pdz = _mm256_sub_pd(vplz, _mm256_loadu_pd(pz + p));
+                      __m256d pd2;
+                      if constexpr (UseFma) {
+#if defined(__FMA__)
+                        pd2 = _mm256_fmadd_pd(pdz, pdz, _mm256_fmadd_pd(pdy, pdy, _mm256_mul_pd(pdx, pdx)));
+#endif
+                      } else {
+                        pd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(pdx, pdx), _mm256_mul_pd(pdy, pdy)), _mm256_mul_pd(pdz, pdz));
+                      }
+                      const __m256d dp = _mm256_sqrt_pd(_mm256_add_pd(vEps, pd2));
+                      const __m256d diff = DgMinusDp ? _mm256_sub_pd(dg, dp) : _mm256_sub_pd(dp, dg);
+                      const __m256d d = _mm256_andnot_pd(vSign, diff);
+                      const uint32_t m05 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v05, _CMP_LT_OQ)) & active;
+                      const uint32_t m10 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v10, _CMP_LT_OQ)) & active;
+                      const uint32_t m20 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v20, _CMP_LT_OQ)) & active;
+                      const uint32_t m40 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d, v40, _CMP_LT_OQ)) & active;
+                      const uint32_t packed = m05 | (m10 << 4) | (m20 << 8) | (m40 << 12);
+                      q4 += (uint64_t)popcnt32(packed);
+                      cnt += (uint64_t)popcnt32(active);
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            pos = (pos + 1) & hmask;
+          }
+        }
+      }
+    }
+    if constexpr (PerAtom) {
+      q4Out[a - a0] = q4;
+      cntOut[a - a0] = cnt;
+    } else {
+      totQ4 = q4;
+      totCnt = cnt;
+    }
+  }
+  if constexpr (!PerAtom) {
+    *q4Out = totQ4;
+    *cntOut = totCnt;
+  }
+}
+
+template <bool UseFma>
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__FMA__)
+#if defined(__clang__)
+__attribute__((target("avx2,fma,popcnt")))
+#else
+__attribute__((target("avx2,fma,popcnt"), optimize("fp-contract=off")))
+#endif
+#else
+#if defined(__clang__)
+__attribute__((target("avx2,popcnt")))
+#else
+__attribute__((target("avx2,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+#endif
+static inline size_t scanDiffAtomAvx2(uint32_t a, int tl, bool rf3, bool nucA, bool can30,
+                                      double ax, double ay, double az,
+                                      int64_t cx, int64_t cy, int64_t cz,
+                                      const uint32_t* __restrict__ htab, size_t hmask,
+                                      const DiffVox* __restrict__ buckets,
+                                      const double* __restrict__ tx, const double* __restrict__ ty, const double* __restrict__ tz,
+                                      const uint32_t* __restrict__ cellB, const int* __restrict__ cellTok,
+                                      const uint8_t* __restrict__ cellNuc,
+                                      uint32_t* __restrict__ outB, double* __restrict__ outDg) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vax = _mm256_set1_pd(ax), vay = _mm256_set1_pd(ay), vaz = _mm256_set1_pd(az);
+  const __m256d vEps = _mm256_set1_pd(EPS);
+  const __m128i va = _mm_set1_epi32((int)a);
+  const __m128i vtl = _mm_set1_epi32(tl);
+  const int64_t rad = can30 ? 2 : 1;
+  const bool uniformCut = !rf3 || !can30;
+  size_t nH = 0;
+
+  if (uniformCut) {
+    const double uCut = nucA ? 30.0 : 15.0;
+    const __m256d vCut = _mm256_set1_pd(uCut), vCutSq = _mm256_set1_pd(uCut * uCut);
+    for (int64_t dxi = -rad; dxi <= rad; ++dxi) {
+      for (int64_t dyi = -rad; dyi <= rad; ++dyi) {
+        for (int64_t dzi = -rad; dzi <= rad; ++dzi) {
+          const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+          size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+          while (true) {
+            const uint32_t slot = htab[pos];
+            if (slot == 0u) break;
+            const DiffVox& bk = buckets[(size_t)(slot - 1u)];
+            if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+              int p = bk.start;
+              const int end = bk.start + bk.count;
+              for (; p + 4 <= end; p += 4) {
+                const __m256d dx = _mm256_sub_pd(vax, _mm256_loadu_pd(tx + p));
+                const __m256d dy = _mm256_sub_pd(vay, _mm256_loadu_pd(ty + p));
+                const __m256d dz = _mm256_sub_pd(vaz, _mm256_loadu_pd(tz + p));
+                __m256d d2;
+                if constexpr (UseFma) {
+#if defined(__FMA__)
+                  d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+                } else {
+                  d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+                }
+                const __m256d g2 = _mm256_add_pd(vEps, d2);
+                uint32_t mCut2 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(g2, vCutSq, _CMP_LT_OQ));
+                if (mCut2 == 0u) continue;
+                const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellB + p));
+                const uint32_t eqA = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vb, va)));
+                mCut2 &= (~eqA) & 15u;
+                if (rf3) {
+                  const __m128i vtok = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellTok + p));
+                  const uint32_t eqT = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vtok, vtl)));
+                  mCut2 &= (~eqT) & 15u;
+                }
+                if (mCut2 == 0u) continue;
+                const __m256d dg = _mm256_sqrt_pd(g2);
+                uint32_t active = mCut2 & (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(dg, vCut, _CMP_LT_OQ));
+                if (active == 0u) continue;
+                alignas(32) double dgBuf[4];
+                _mm256_store_pd(dgBuf, dg);
+                while (active) {
+                  const int lane = ctz64((uint64_t)active);
+                  active &= active - 1u;
+                  outB[nH] = cellB[p + lane];
+                  outDg[nH] = dgBuf[lane];
+                  ++nH;
+                }
+              }
+              if (p < end) {
+                const uint32_t kTail = (1u << (end - p)) - 1u;
+                const __m256d dx = _mm256_sub_pd(vax, _mm256_loadu_pd(tx + p));
+                const __m256d dy = _mm256_sub_pd(vay, _mm256_loadu_pd(ty + p));
+                const __m256d dz = _mm256_sub_pd(vaz, _mm256_loadu_pd(tz + p));
+                __m256d d2;
+                if constexpr (UseFma) {
+#if defined(__FMA__)
+                  d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+                } else {
+                  d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+                }
+                const __m256d g2 = _mm256_add_pd(vEps, d2);
+                uint32_t mCut2 = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(g2, vCutSq, _CMP_LT_OQ)) & kTail;
+                if (mCut2 != 0u) {
+                  const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellB + p));
+                  const uint32_t eqA = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vb, va)));
+                  mCut2 &= (~eqA) & 15u;
+                  if (rf3) {
+                    const __m128i vtok = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellTok + p));
+                    const uint32_t eqT = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vtok, vtl)));
+                    mCut2 &= (~eqT) & 15u;
+                  }
+                  if (mCut2 != 0u) {
+                    const __m256d dg = _mm256_sqrt_pd(g2);
+                    uint32_t active = mCut2 & (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(dg, vCut, _CMP_LT_OQ));
+                    if (active != 0u) {
+                      alignas(32) double dgBuf[4];
+                      _mm256_store_pd(dgBuf, dg);
+                      while (active) {
+                        const int lane = ctz64((uint64_t)active);
+                        active &= active - 1u;
+                        outB[nH] = cellB[p + lane];
+                        outDg[nH] = dgBuf[lane];
+                        ++nH;
+                      }
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            pos = (pos + 1) & hmask;
+          }
+        }
+      }
+    }
+    return nH;
+  }
+
+  const __m256d vCutSqMax = _mm256_set1_pd(900.0);
+  for (int64_t dxi = -2; dxi <= 2; ++dxi) {
+    const bool ox = (dxi == -2 || dxi == 2);
+    for (int64_t dyi = -2; dyi <= 2; ++dyi) {
+      const bool oxy = ox || (dyi == -2 || dyi == 2);
+      for (int64_t dzi = -2; dzi <= 2; ++dzi) {
+        const bool outerShell = oxy || (dzi == -2 || dzi == 2);
+        const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+        size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+        while (true) {
+          const uint32_t slot = htab[pos];
+          if (slot == 0u) break;
+          const DiffVox& bk = buckets[(size_t)(slot - 1u)];
+          if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+            if (!nucA && outerShell && bk.minNucTok >= tl) break;
+            const int end = bk.start + bk.count;
+            for (int p = bk.start; p < end; p += 4) {
+              const int rem = end - p;
+              const uint32_t kTail = rem >= 4 ? 15u : ((1u << rem) - 1u);
+              const __m256d dx = _mm256_sub_pd(vax, _mm256_loadu_pd(tx + p));
+              const __m256d dy = _mm256_sub_pd(vay, _mm256_loadu_pd(ty + p));
+              const __m256d dz = _mm256_sub_pd(vaz, _mm256_loadu_pd(tz + p));
+              __m256d d2;
+              if constexpr (UseFma) {
+#if defined(__FMA__)
+                d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+              } else {
+                d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+              }
+              const __m256d g2 = _mm256_add_pd(vEps, d2);
+              uint32_t mMax = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(g2, vCutSqMax, _CMP_LT_OQ)) & kTail;
+              if (mMax == 0u) continue;
+              const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellB + p));
+              const uint32_t eqA = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vb, va)));
+              const __m128i vtok = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cellTok + p));
+              const uint32_t eqT = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vtok, vtl)));
+              uint32_t cand = mMax & (~(eqA | eqT)) & 15u;
+              if (cand == 0u) continue;
+              alignas(32) double g2Buf[4];
+              _mm256_store_pd(g2Buf, g2);
+              uint32_t pass2 = 0u;
+              alignas(32) double cutBuf[4] = {15.0, 15.0, 15.0, 15.0};
+              uint32_t tmpC = cand;
+              while (tmpC) {
+                const int lane = ctz64((uint64_t)tmpC);
+                tmpC &= tmpC - 1u;
+                const int ctok = cellTok[p + lane];
+                const bool is30 = (ctok < tl) ? (cellNuc[p + lane] != 0) : nucA;
+                const double c = is30 ? 30.0 : 15.0;
+                if (g2Buf[lane] < c * c) {
+                  cutBuf[lane] = c;
+                  pass2 |= (1u << lane);
+                }
+              }
+              if (pass2 == 0u) continue;
+              const __m256d dg = _mm256_sqrt_pd(g2);
+              uint32_t active = pass2 & (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(dg, _mm256_load_pd(cutBuf), _CMP_LT_OQ));
+              if (active == 0u) continue;
+              alignas(32) double dgBuf[4];
+              _mm256_store_pd(dgBuf, dg);
+              while (active) {
+                const int lane = ctz64((uint64_t)active);
+                active &= active - 1u;
+                outB[nH] = cellB[p + lane];
+                outDg[nH] = dgBuf[lane];
+                ++nH;
+              }
+            }
+            break;
+          }
+          pos = (pos + 1) & hmask;
+        }
+      }
+    }
+  }
+  return nH;
+}
+
+template <bool UseFma>
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__FMA__)
+#if defined(__clang__)
+__attribute__((target("avx2,fma")))
+#else
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#endif
+#else
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+#endif
+static inline void computeDiffDpAvx2(double px0, double px1, double px2, double sh, bool wantGrad,
+                                     const uint32_t* __restrict__ hitB, const double* __restrict__ hitDg, size_t nH,
+                                     const double* __restrict__ xpL, const double* __restrict__ ypL, const double* __restrict__ zpL,
+                                     double* __restrict__ hitDel, double* __restrict__ hitDp, double* __restrict__ hitDiff) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vp0 = _mm256_set1_pd(px0), vp1 = _mm256_set1_pd(px1), vp2 = _mm256_set1_pd(px2);
+  const __m256d vEps = _mm256_set1_pd(EPS), vSh = _mm256_set1_pd(sh);
+  const __m256d vSign = _mm256_set1_pd(-0.0);
+  size_t h = 0;
+  for (; h + 4 <= nH; h += 4) {
+    const uint32_t b0 = hitB[h + 0], b1 = hitB[h + 1], b2 = hitB[h + 2], b3 = hitB[h + 3];
+    const __m256d bx = _mm256_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3]);
+    const __m256d by = _mm256_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3]);
+    const __m256d bz = _mm256_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3]);
+    const __m256d dx = _mm256_sub_pd(vp0, bx);
+    const __m256d dy = _mm256_sub_pd(vp1, by);
+    const __m256d dz = _mm256_sub_pd(vp2, bz);
+    __m256d d2;
+    if constexpr (UseFma) {
+#if defined(__FMA__)
+      d2 = _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)));
+#endif
+    } else {
+      d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+    }
+    const __m256d dp = _mm256_sqrt_pd(_mm256_add_pd(vEps, d2));
+    const __m256d dg = _mm256_loadu_pd(hitDg + h);
+    const __m256d diff = _mm256_add_pd(_mm256_sub_pd(dp, dg), vSh);
+    const __m256d del = _mm256_andnot_pd(vSign, diff);
+    _mm256_storeu_pd(hitDel + h, del);
+    if (wantGrad) {
+      _mm256_storeu_pd(hitDp + h, dp);
+      _mm256_storeu_pd(hitDiff + h, diff);
+    }
+  }
+  for (; h < nH; ++h) {
+    const uint32_t b = hitB[h];
+    const double dx = px0 - xpL[b], dy = px1 - ypL[b], dz = px2 - zpL[b];
+    double d2;
+    if constexpr (UseFma) {
+      d2 = std::fma(dz, dz, std::fma(dy, dy, dx * dx));
+    } else {
+      d2 = ((dx * dx) + (dy * dy)) + (dz * dz);
+    }
+    const double dp = std::sqrt(EPS + d2);
+    const double diff = dp - hitDg[h] + sh;
+    hitDel[h] = std::fabs(diff);
+    if (wantGrad) {
+      hitDp[h] = dp;
+      hitDiff[h] = diff;
+    }
+  }
+}
+
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void computeDiffGradGAvx2(const double* __restrict__ hitDe, const double* __restrict__ hitDiff,
+                                        const double* __restrict__ hitDp, double* __restrict__ gradG, size_t nH) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vZero = _mm256_setzero_pd();
+  const __m256d vPos1 = _mm256_set1_pd(1.0);
+  const __m256d vNeg1 = _mm256_set1_pd(-1.0);
+  size_t h = 0;
+  for (; h + 4 <= nH; h += 4) {
+    const __m256d de = _mm256_loadu_pd(hitDe + h);
+    const __m256d diff = _mm256_loadu_pd(hitDiff + h);
+    const __m256d dp = _mm256_loadu_pd(hitDp + h);
+    const __m256d sgn = _mm256_blendv_pd(vNeg1, vPos1, _mm256_cmp_pd(diff, vZero, _CMP_GT_OQ));
+    _mm256_storeu_pd(gradG + h, _mm256_div_pd(_mm256_mul_pd(de, sgn), dp));
+  }
+  for (; h < nH; ++h) {
+    gradG[h] = hitDe[h] * (hitDiff[h] > 0 ? 1 : -1) / hitDp[h];
+  }
+}
+
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void scatterDiffPartitionAvx2(size_t M, size_t k0, size_t k1, double negScaleW, double denEps,
+                                            const AtomGradSlice* __restrict__ atomSlices,
+                                            const size_t* __restrict__ live,
+                                            const double* __restrict__ xpL, const double* __restrict__ ypL, const double* __restrict__ zpL,
+                                            double* __restrict__ dxPtr) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vNegScaleW = _mm256_set1_pd(negScaleW);
+  const __m256d vDenEps = _mm256_set1_pd(denEps);
+  alignas(32) double gxBuf[4], gyBuf[4], gzBuf[4];
+  for (size_t a = 0; a < M; ++a) {
+    const AtomGradSlice& sl = atomSlices[a];
+    const size_t nH = sl.count;
+    if (nH == 0) continue;
+    const uint32_t* sb = sl.b;
+    const double* sg = sl.g;
+    if (a >= k0 && a < k1) {
+      const double ax = xpL[a], ay = ypL[a], az = zpL[a];
+      const __m256d vax = _mm256_set1_pd(ax), vay = _mm256_set1_pd(ay), vaz = _mm256_set1_pd(az);
+      const size_t ll = live[a] * 3;
+      double dx0 = dxPtr[ll + 0], dx1 = dxPtr[ll + 1], dx2 = dxPtr[ll + 2];
+      size_t h = 0;
+      for (; h + 4 <= nH; h += 4) {
+        const uint32_t b0 = sb[h + 0], b1 = sb[h + 1], b2 = sb[h + 2], b3 = sb[h + 3];
+        const __m256d bx = _mm256_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3]);
+        const __m256d by = _mm256_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3]);
+        const __m256d bz = _mm256_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3]);
+        const __m256d c = _mm256_mul_pd(vNegScaleW, _mm256_loadu_pd(sg + h));
+        _mm256_store_pd(gxBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vax, bx)), vDenEps));
+        _mm256_store_pd(gyBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vay, by)), vDenEps));
+        _mm256_store_pd(gzBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vaz, bz)), vDenEps));
+        for (int j = 0; j < 4; ++j) {
+          dx0 += gxBuf[j];
+          dx1 += gyBuf[j];
+          dx2 += gzBuf[j];
+          const uint32_t b = sb[h + (size_t)j];
+          if ((size_t)b >= k0 && (size_t)b < k1) {
+            const size_t mm = live[b] * 3;
+            dxPtr[mm + 0] -= gxBuf[j];
+            dxPtr[mm + 1] -= gyBuf[j];
+            dxPtr[mm + 2] -= gzBuf[j];
+          }
+        }
+      }
+      for (; h < nH; ++h) {
+        const uint32_t b = sb[h];
+        const double c = negScaleW * sg[h];
+        const double gx = c * (ax - xpL[b]) / denEps;
+        const double gy = c * (ay - ypL[b]) / denEps;
+        const double gz = c * (az - zpL[b]) / denEps;
+        dx0 += gx;
+        dx1 += gy;
+        dx2 += gz;
+        if ((size_t)b >= k0 && (size_t)b < k1) {
+          const size_t mm = live[b] * 3;
+          dxPtr[mm + 0] -= gx;
+          dxPtr[mm + 1] -= gy;
+          dxPtr[mm + 2] -= gz;
+        }
+      }
+      dxPtr[ll + 0] = dx0;
+      dxPtr[ll + 1] = dx1;
+      dxPtr[ll + 2] = dx2;
+    } else {
+      if ((size_t)sb[nH - 1] < k0 || (size_t)sb[0] >= k1) continue;
+      size_t lo = 0, hi = nH;
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if ((size_t)sb[mid] < k0) lo = mid + 1;
+        else hi = mid;
+      }
+      const size_t hLo = lo;
+      hi = nH;
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if ((size_t)sb[mid] < k1) lo = mid + 1;
+        else hi = mid;
+      }
+      const size_t hHi = lo;
+      if (hLo >= hHi) continue;
+      const double ax = xpL[a], ay = ypL[a], az = zpL[a];
+      const __m256d vax = _mm256_set1_pd(ax), vay = _mm256_set1_pd(ay), vaz = _mm256_set1_pd(az);
+      size_t h = hLo;
+      for (; h + 4 <= hHi; h += 4) {
+        const uint32_t b0 = sb[h + 0], b1 = sb[h + 1], b2 = sb[h + 2], b3 = sb[h + 3];
+        const __m256d bx = _mm256_setr_pd(xpL[b0], xpL[b1], xpL[b2], xpL[b3]);
+        const __m256d by = _mm256_setr_pd(ypL[b0], ypL[b1], ypL[b2], ypL[b3]);
+        const __m256d bz = _mm256_setr_pd(zpL[b0], zpL[b1], zpL[b2], zpL[b3]);
+        const __m256d c = _mm256_mul_pd(vNegScaleW, _mm256_loadu_pd(sg + h));
+        _mm256_store_pd(gxBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vax, bx)), vDenEps));
+        _mm256_store_pd(gyBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vay, by)), vDenEps));
+        _mm256_store_pd(gzBuf, _mm256_div_pd(_mm256_mul_pd(c, _mm256_sub_pd(vaz, bz)), vDenEps));
+        for (int j = 0; j < 4; ++j) {
+          const size_t mm = live[sb[h + (size_t)j]] * 3;
+          dxPtr[mm + 0] -= gxBuf[j];
+          dxPtr[mm + 1] -= gyBuf[j];
+          dxPtr[mm + 2] -= gzBuf[j];
+        }
+      }
+      for (; h < hHi; ++h) {
+        const uint32_t b = sb[h];
+        const double c = negScaleW * sg[h];
+        const size_t mm = live[b] * 3;
+        dxPtr[mm + 0] -= c * (ax - xpL[b]) / denEps;
+        dxPtr[mm + 1] -= c * (ay - ypL[b]) / denEps;
+        dxPtr[mm + 2] -= c * (az - zpL[b]) / denEps;
+      }
+    }
+  }
+}
+#endif  // AVX2
+
+// Shared SoA 3D voxel grid for lddt() and plddtLoss() with per-thread hoisted AVX2/AVX-512F cutoff & 4-threshold kernels.
+template <bool DgMinusDp>
+struct LddtSubGrid {
+  double invCell = 1.0, cut = 15.0, cutSq = 225.0;
+  size_t hmask = 0;
+  std::vector<uint32_t> htab;
+  std::vector<LddtVox> buckets;
+  std::vector<double> tx, ty, tz, px, py, pz;
+  std::vector<uint64_t> idx;
+
+  void build(const std::vector<size_t>& src, const std::vector<double>& x, const std::vector<double>& xt,
+             double invC, double cutVal) {
+    invCell = invC;
+    cut = cutVal;
+    cutSq = cutVal * cutVal;
+    const size_t N = src.size();
+    if (N == 0) return;
+    size_t hcap = 64;
+    while (hcap < N * 2u + 16u) hcap <<= 1;
+    hmask = hcap - 1;
+    htab.assign(hcap, 0u);
+    buckets.clear();
+    buckets.reserve(N / 3 + 16);
+    std::vector<int> bid(N, -1);
+    for (size_t i = 0; i < N; ++i) {
+      const size_t m = src[i];
+      const int64_t cx = (int64_t)std::floor(xt[m * 3] * invCell);
+      const int64_t cy = (int64_t)std::floor(xt[m * 3 + 1] * invCell);
+      const int64_t cz = (int64_t)std::floor(xt[m * 3 + 2] * invCell);
+      size_t pos = (size_t)hashVoxel(cx, cy, cz) & hmask;
+      while (true) {
+        const uint32_t slot = htab[pos];
+        if (slot == 0u) {
+          const int id = (int)buckets.size();
+          htab[pos] = (uint32_t)(id + 1);
+          buckets.push_back({cx, cy, cz, 0, 1});
+          bid[i] = id;
+          break;
+        }
+        auto& bk = buckets[(size_t)(slot - 1u)];
+        if (bk.cx == cx && bk.cy == cy && bk.cz == cz) { ++bk.count; bid[i] = (int)(slot - 1u); break; }
+        pos = (pos + 1) & hmask;
+      }
+    }
+    int tot = 0;
+    for (auto& bk : buckets) { bk.start = tot; tot += bk.count; bk.count = 0; }
+    // Pad by 8 zeroed elements so masked SIMD tail loads stay strictly within bounds under sanitizers.
+    const size_t allocN = (size_t)tot + 8u;
+    tx.assign(allocN, 0.0); ty.assign(allocN, 0.0); tz.assign(allocN, 0.0);
+    px.assign(allocN, 0.0); py.assign(allocN, 0.0); pz.assign(allocN, 0.0);
+    idx.assign(allocN, 0ull);
+    for (size_t i = 0; i < N; ++i) {
+      const size_t m = src[i];
+      auto& bk = buckets[(size_t)bid[i]];
+      const size_t pos = (size_t)(bk.start + bk.count++);
+      tx[pos] = xt[m * 3 + 0]; ty[pos] = xt[m * 3 + 1]; tz[pos] = xt[m * 3 + 2];
+      px[pos] = x[m * 3 + 0];  py[pos] = x[m * 3 + 1];  pz[pos] = x[m * 3 + 2];
+      idx[pos] = (uint64_t)m;
+    }
+  }
+
+  template <bool PerAtom>
+  inline void queryRange(size_t a0, size_t a1, const size_t* live,
+                         const double* x, const double* xt,
+                         uint64_t* q4Out, uint64_t* cntOut, int gridSimd, bool useFma) const noexcept {
+    if (buckets.empty() || a0 >= a1) return;
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+    if (gridSimd == 2) {
+#if defined(__FMA__)
+      if (useFma) {
+        queryLddtRangeAvx512<DgMinusDp, PerAtom, true>(a0, a1, live, x, xt, htab.data(), hmask, buckets.data(),
+                                                       invCell, cut, cutSq, tx.data(), ty.data(), tz.data(),
+                                                       px.data(), py.data(), pz.data(), idx.data(), q4Out, cntOut);
+        return;
+      }
+#endif
+      queryLddtRangeAvx512<DgMinusDp, PerAtom, false>(a0, a1, live, x, xt, htab.data(), hmask, buckets.data(),
+                                                      invCell, cut, cutSq, tx.data(), ty.data(), tz.data(),
+                                                      px.data(), py.data(), pz.data(), idx.data(), q4Out, cntOut);
+      return;
+    }
+#endif
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+    if (gridSimd >= 1) {
+#if defined(__FMA__)
+      if (useFma) {
+        queryLddtRangeAvx2<DgMinusDp, PerAtom, true>(a0, a1, live, x, xt, htab.data(), hmask, buckets.data(),
+                                                     invCell, cut, cutSq, tx.data(), ty.data(), tz.data(),
+                                                     px.data(), py.data(), pz.data(), idx.data(), q4Out, cntOut);
+        return;
+      }
+#endif
+      queryLddtRangeAvx2<DgMinusDp, PerAtom, false>(a0, a1, live, x, xt, htab.data(), hmask, buckets.data(),
+                                                    invCell, cut, cutSq, tx.data(), ty.data(), tz.data(),
+                                                    px.data(), py.data(), pz.data(), idx.data(), q4Out, cntOut);
+      return;
+    }
+#endif
+    (void)gridSimd;
+    (void)useFma;
+    const double* txP = tx.data();
+    const double* tyP = ty.data();
+    const double* tzP = tz.data();
+    const double* pxP = px.data();
+    const double* pyP = py.data();
+    const double* pzP = pz.data();
+    const uint64_t* idxP = idx.data();
+    uint64_t totQ4 = PerAtom ? 0ull : *q4Out;
+    uint64_t totCnt = PerAtom ? 0ull : *cntOut;
+    for (size_t a = a0; a < a1; ++a) {
+      const size_t l = live[a];
+      const double lx = xt[l * 3], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
+      const double plx = x[l * 3], ply = x[l * 3 + 1], plz = x[l * 3 + 2];
+      const int64_t cx = (int64_t)std::floor(lx * invCell);
+      const int64_t cy = (int64_t)std::floor(ly * invCell);
+      const int64_t cz = (int64_t)std::floor(lz * invCell);
+      uint64_t q4 = PerAtom ? q4Out[a - a0] : totQ4;
+      uint64_t cnt = PerAtom ? cntOut[a - a0] : totCnt;
+      for (int64_t dxi = -1; dxi <= 1; ++dxi) {
+        for (int64_t dyi = -1; dyi <= 1; ++dyi) {
+          for (int64_t dzi = -1; dzi <= 1; ++dzi) {
+            const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+            size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+            while (true) {
+              const uint32_t slot = htab[pos];
+              if (slot == 0u) break;
+              const LddtVox& bk = buckets[(size_t)(slot - 1u)];
+              if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+                const int end = bk.start + bk.count;
+                for (int p = bk.start; p < end; ++p) {
+                  if (idxP[p] == (uint64_t)l) continue;
+                  const double d2 = distSq3(lx - txP[p], ly - tyP[p], lz - tzP[p]);
+                  const double g2 = EPS + d2;
+                  if (!(g2 < cutSq)) continue;
+                  const double dg = std::sqrt(g2);
+                  if (!(dg < cut)) continue;
+                  const double dp = std::sqrt(EPS + distSq3(plx - pxP[p], ply - pyP[p], plz - pzP[p]));
+                  const double d = std::fabs(DgMinusDp ? (dg - dp) : (dp - dg));
+                  q4 += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
+                  ++cnt;
+                }
+                break;
+              }
+              pos = (pos + 1) & hmask;
+            }
+          }
+        }
+      }
+      if constexpr (PerAtom) {
+        q4Out[a - a0] = q4;
+        cntOut[a - a0] = cnt;
+      } else {
+        totQ4 = q4;
+        totCnt = cnt;
+      }
+    }
+    if constexpr (!PerAtom) {
+      *q4Out = totQ4;
+      *cntOut = totCnt;
+    }
+  }
+};
+
+}  // namespace detail
+
 // Algorithm 28: the rotation R and translation t that map `a` onto `b` (weights w), by Horn's quaternion method
 inline void weightedAlign(const std::vector<double>& a, const std::vector<double>& b, const std::vector<double>& w,
                           double R[3][3], double t[3]) {
@@ -1185,6 +2671,373 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
 struct Diffusion { double mse = 0, bond = 0, lddt = 0, total = 0; };
 struct DiffusionWeights { double mse = 4, bond = 0, lddt = 4, dna = 5, rna = 5, ligand = 10, sigmaData = 16; bool rf3Lddt = false; };   // (rf3Lddt: smooth LDDT's pairs as RF3 takes them, of3dev::lddtPair)
 
+namespace detail {
+
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((noinline))
+#endif
+static inline double diffusionSmoothLddtGrid(const std::vector<double>& x, const std::vector<double>& xt,
+                                             const std::vector<size_t>& live, const std::vector<int>& tok,
+                                             const std::vector<uint8_t>& isNuc, int firstNucTok,
+                                             const DiffusionWeights& W, double scale, double sh,
+                                             std::vector<double>* dx) {
+  const size_t M = live.size();
+  // Exact 15.0625 A (241/16) CSR 3D voxel grid: +-1 cells cover 15.0 A and +-2 cells cover 30.125 > 30.0 A.
+  constexpr double invCell = 16.0 / 241.0;
+  size_t hcap = 64;
+  while (hcap < M * 2u + 16u) hcap <<= 1;
+  const size_t hmask = hcap - 1;
+  std::vector<uint32_t> htab(hcap, 0u);
+  std::vector<DiffVox> buckets;
+  buckets.reserve(M / 4 + 16);
+  std::vector<int> atomBid(M, -1);
+
+  std::vector<double> xtL(M), ytL(M), ztL(M), xpL(M), ypL(M), zpL(M);
+  for (size_t b = 0; b < M; ++b) {
+    const size_t sl = live[b];
+    const double bx = xt[sl * 3], by = xt[sl * 3 + 1], bz = xt[sl * 3 + 2];
+    xtL[b] = bx; ytL[b] = by; ztL[b] = bz;
+    xpL[b] = x[sl * 3]; ypL[b] = x[sl * 3 + 1]; zpL[b] = x[sl * 3 + 2];
+    const int64_t cx = (int64_t)std::floor(bx * invCell);
+    const int64_t cy = (int64_t)std::floor(by * invCell);
+    const int64_t cz = (int64_t)std::floor(bz * invCell);
+    size_t pos = (size_t)hashVoxel(cx, cy, cz) & hmask;
+    while (true) {
+      const uint32_t slot = htab[pos];
+      if (slot == 0u) {
+        const int bid = (int)buckets.size();
+        htab[pos] = (uint32_t)(bid + 1);
+        buckets.push_back({cx, cy, cz, 0, 1, isNuc[b] ? tok[b] : std::numeric_limits<int>::max()});
+        atomBid[b] = bid;
+        break;
+      }
+      auto& bk = buckets[(size_t)(slot - 1u)];
+      if (bk.cx == cx && bk.cy == cy && bk.cz == cz) {
+        ++bk.count;
+        if (isNuc[b] && tok[b] < bk.minNucTok) bk.minNucTok = tok[b];
+        atomBid[b] = (int)(slot - 1u);
+        break;
+      }
+      pos = (pos + 1) & hmask;
+    }
+  }
+  int totalAtoms = 0;
+  for (auto& bk : buckets) { bk.start = totalAtoms; totalAtoms += bk.count; bk.count = 0; }
+  const size_t allocN = (size_t)totalAtoms + 8u;
+  std::vector<double> cellTx(allocN, 0.0), cellTy(allocN, 0.0), cellTz(allocN, 0.0);
+  std::vector<uint32_t> cellB(allocN, 0u);
+  std::vector<int> cellTok(allocN, 0);
+  std::vector<uint8_t> cellNuc(allocN, 0u);
+  for (size_t b = 0; b < M; ++b) {
+    auto& bk = buckets[(size_t)atomBid[b]];
+    const size_t pos = (size_t)(bk.start + bk.count++);
+    cellTx[pos] = xtL[b];
+    cellTy[pos] = ytL[b];
+    cellTz[pos] = ztL[b];
+    cellB[pos] = (uint32_t)b;
+    cellTok[pos] = tok[b];
+    cellNuc[pos] = isNuc[b];
+  }
+
+  // Store compact per-atom gradient slices (when dx != nullptr) and per-pair e in slab buffers
+  // so num sums and dx accumulates in exact baseline order without vector realloc/munmap overhead.
+  std::vector<PagedBuf<double>> chunkEs((size_t)LOSS_THREADS);
+  std::vector<PagedBuf<uint32_t>> chunkGradB((size_t)LOSS_THREADS);
+  std::vector<PagedBuf<double>> chunkGradG((size_t)LOSS_THREADS);
+  const bool wantGrad = (dx != nullptr);
+  std::vector<AtomGradSlice> atomSlices(wantGrad ? M : 0u);
+  int usedT = 0;
+  const int simdMode = hwSimdExpMode();
+  const int gridSimd = hwSimdGridMode();
+  const bool useFma = distSq3UsesFma();
+  (void)gridSimd;
+  (void)useFma;
+  const uint32_t maxB = (uint32_t)(M - 1);
+  const uint32_t* htabP = htab.data();
+  const DiffVox* bucketsP = buckets.data();
+  const double* cellTxP = cellTx.data();
+  const double* cellTyP = cellTy.data();
+  const double* cellTzP = cellTz.data();
+  const uint32_t* cellBP = cellB.data();
+  const int* cellTokP = cellTok.data();
+  const uint8_t* cellNucP = cellNuc.data();
+  const double* xpLP = xpL.data();
+  const double* ypLP = ypL.data();
+  const double* zpLP = zpL.data();
+  parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
+    auto& es = chunkEs[(size_t)tid];
+    auto& gB = chunkGradB[(size_t)tid];
+    auto& gG = chunkGradG[(size_t)tid];
+    std::vector<uint32_t> hitB(M), tmpB;
+    std::vector<double> hitDg(M), tmpDg, hitDel, hitDp, hitDiff, hitDe;
+    hitDel.reserve(512);
+    hitDe.reserve(512);
+    if (wantGrad) {
+      hitDp.reserve(512);
+      hitDiff.reserve(512);
+    }
+    uint32_t* hitBP = hitB.data();
+    double* hitDgP = hitDg.data();
+    for (size_t a = a0; a < a1; ++a) {
+      const int tl = tok[a];
+      const double ax = xtL[a], ay = ytL[a], az = ztL[a];
+      const bool nucA = isNuc[a] != 0;
+      const bool can30 = nucA || (W.rf3Lddt && firstNucTok < tl);
+      const int64_t cx = bucketsP[(size_t)atomBid[a]].cx;
+      const int64_t cy = bucketsP[(size_t)atomBid[a]].cy;
+      const int64_t cz = bucketsP[(size_t)atomBid[a]].cz;
+      size_t nH = 0;
+      bool scanSimdDone = false;
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+      if (gridSimd == 2) {
+#if defined(__FMA__)
+        if (useFma) {
+          nH = scanDiffAtomAvx512<true>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                        htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                        cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+        } else {
+          nH = scanDiffAtomAvx512<false>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                         htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                         cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+        }
+#else
+        nH = scanDiffAtomAvx512<false>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                       htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                       cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+#endif
+        scanSimdDone = true;
+      }
+#endif
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+      if (!scanSimdDone && gridSimd >= 1) {
+#if defined(__FMA__)
+        if (useFma) {
+          nH = scanDiffAtomAvx2<true>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                      htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                      cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+        } else {
+          nH = scanDiffAtomAvx2<false>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                       htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                       cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+        }
+#else
+        nH = scanDiffAtomAvx2<false>((uint32_t)a, tl, W.rf3Lddt, nucA, can30, ax, ay, az, cx, cy, cz,
+                                     htabP, hmask, bucketsP, cellTxP, cellTyP, cellTzP,
+                                     cellBP, cellTokP, cellNucP, hitBP, hitDgP);
+#endif
+        scanSimdDone = true;
+      }
+#endif
+      if (!scanSimdDone) {
+        const int64_t rad = can30 ? 2 : 1;
+        for (int64_t dxi = -rad; dxi <= rad; ++dxi) {
+          for (int64_t dyi = -rad; dyi <= rad; ++dyi) {
+            for (int64_t dzi = -rad; dzi <= rad; ++dzi) {
+              const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
+              size_t pos = (size_t)hashVoxel(qx, qy, qz) & hmask;
+              while (true) {
+                const uint32_t slot = htabP[pos];
+                if (slot == 0u) break;
+                const auto& bk = bucketsP[(size_t)(slot - 1u)];
+                if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
+                  const int end = bk.start + bk.count;
+                  for (int p = bk.start; p < end; ++p) {
+                    const uint32_t cb = cellBP[p];
+                    if (cb == (uint32_t)a) continue;
+                    const int ctok = cellTokP[p];
+                    if (W.rf3Lddt && tl == ctok) continue;
+                    const double cut = (W.rf3Lddt ? (ctok < tl ? (cellNucP[p] != 0) : nucA) : nucA) ? 30.0 : 15.0;
+                    const double d2 = distSq3(ax - cellTxP[p], ay - cellTyP[p], az - cellTzP[p]);
+                    const double g2 = EPS + d2;
+                    if (!(g2 < cut * cut)) continue;
+                    const double dg = std::sqrt(g2);
+                    if (dg < cut) {
+                      hitBP[nH] = cb;
+                      hitDgP[nH] = dg;
+                      ++nH;
+                    }
+                  }
+                  break;
+                }
+                pos = (pos + 1) & hmask;
+              }
+            }
+          }
+        }
+      }
+      if (nH == 0) continue;
+      sortHitsByB(hitBP, hitDgP, nH, maxB, tmpB, tmpDg);
+      double* esPtr = es.alloc(nH);
+      hitDel.resize(nH);
+      hitDe.resize(nH);
+      if (wantGrad) {
+        hitDp.resize(nH);
+        hitDiff.resize(nH);
+      }
+      const double px0 = xpLP[a], px1 = ypLP[a], px2 = zpLP[a];
+      bool dpSimdDone = false;
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+      if (gridSimd == 2) {
+#if defined(__FMA__)
+        if (useFma) {
+          computeDiffDpAvx512<true>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                    xpLP, ypLP, zpLP, hitDel.data(),
+                                    wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+        } else {
+          computeDiffDpAvx512<false>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                     xpLP, ypLP, zpLP, hitDel.data(),
+                                     wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+        }
+#else
+        computeDiffDpAvx512<false>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                   xpLP, ypLP, zpLP, hitDel.data(),
+                                   wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+#endif
+        dpSimdDone = true;
+      }
+#endif
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+      if (!dpSimdDone && gridSimd >= 1) {
+#if defined(__FMA__)
+        if (useFma) {
+          computeDiffDpAvx2<true>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                  xpLP, ypLP, zpLP, hitDel.data(),
+                                  wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+        } else {
+          computeDiffDpAvx2<false>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                   xpLP, ypLP, zpLP, hitDel.data(),
+                                   wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+        }
+#else
+        computeDiffDpAvx2<false>(px0, px1, px2, sh, wantGrad, hitBP, hitDgP, nH,
+                                 xpLP, ypLP, zpLP, hitDel.data(),
+                                 wantGrad ? hitDp.data() : nullptr, wantGrad ? hitDiff.data() : nullptr);
+#endif
+        dpSimdDone = true;
+      }
+#endif
+      if (!dpSimdDone) {
+        for (size_t h = 0; h < nH; ++h) {
+          const uint32_t b = hitBP[h];
+          const double dp = std::sqrt(EPS + distSq3(px0 - xpLP[b], px1 - ypLP[b], px2 - zpLP[b]));
+          const double diff = dp - hitDgP[h] + sh;
+          hitDel[h] = std::fabs(diff);
+          if (wantGrad) {
+            hitDp[h] = dp;
+            hitDiff[h] = diff;
+          }
+        }
+      }
+      evalLddt4Batch(hitDel.data(), nH, esPtr, hitDe.data(), simdMode);
+      if (wantGrad) {
+        uint32_t* outB = gB.alloc(nH);
+        double* outG = gG.alloc(nH);
+        std::copy(hitBP, hitBP + nH, outB);
+        bool gSimdDone = false;
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+        if (gridSimd == 2) {
+          computeDiffGradGAvx512(hitDe.data(), hitDiff.data(), hitDp.data(), outG, nH);
+          gSimdDone = true;
+        }
+#endif
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+        if (!gSimdDone && gridSimd >= 1) {
+          computeDiffGradGAvx2(hitDe.data(), hitDiff.data(), hitDp.data(), outG, nH);
+          gSimdDone = true;
+        }
+#endif
+        if (!gSimdDone) {
+          for (size_t h = 0; h < nH; ++h) {
+            outG[h] = hitDe[h] * (hitDiff[h] > 0 ? 1 : -1) / hitDp[h];
+          }
+        }
+        atomSlices[a] = {outB, outG, (uint32_t)nH};
+      }
+    }
+  });
+
+  double num = 0;
+  uint64_t denCnt = 0;
+  for (int tid = 0; tid < usedT; ++tid) {
+    for (const auto& sl : chunkEs[(size_t)tid].slabs) {
+      const double* p = sl.data.get();
+      const size_t n = sl.used;
+      for (size_t i = 0; i < n; ++i) num += p[i];
+    }
+    denCnt += chunkEs[(size_t)tid].total;
+  }
+  const double den = (double)denCnt;
+  const double denEps = den + EPS;
+  const double lddtLossVal = 1 - num / denEps;
+  if (dx && denCnt > 0) {
+    const double negScaleW = (-scale) * W.lddt;
+    double* dxPtr = dx->data();
+    const size_t* liveP = live.data();
+    const AtomGradSlice* slicesP = atomSlices.data();
+    int scatterT = 0;
+    parallelChunks(M, scatterT, [&](int /*tid*/, size_t k0, size_t k1) {
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+      if (gridSimd == 2) {
+        scatterDiffPartitionAvx512(M, k0, k1, negScaleW, denEps, slicesP, liveP, xpLP, ypLP, zpLP, dxPtr);
+        return;
+      }
+#endif
+#if !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+      if (gridSimd >= 1) {
+        scatterDiffPartitionAvx2(M, k0, k1, negScaleW, denEps, slicesP, liveP, xpLP, ypLP, zpLP, dxPtr);
+        return;
+      }
+#endif
+      for (size_t a = 0; a < M; ++a) {
+        const auto& sl = slicesP[a];
+        const size_t nH = sl.count;
+        if (nH == 0) continue;
+        const uint32_t* sb = sl.b;
+        const double* sg = sl.g;
+        const double ax = xpLP[a], ay = ypLP[a], az = zpLP[a];
+        if (a >= k0 && a < k1) {
+          const size_t ll = liveP[a] * 3;
+          double dx0 = dxPtr[ll + 0], dx1 = dxPtr[ll + 1], dx2 = dxPtr[ll + 2];
+          for (size_t h = 0; h < nH; ++h) {
+            const uint32_t b = sb[h];
+            const double c = negScaleW * sg[h];
+            const double gx = c * (ax - xpLP[b]) / denEps;
+            const double gy = c * (ay - ypLP[b]) / denEps;
+            const double gz = c * (az - zpLP[b]) / denEps;
+            dx0 += gx;
+            dx1 += gy;
+            dx2 += gz;
+            if ((size_t)b >= k0 && (size_t)b < k1) {
+              const size_t mm = liveP[b] * 3;
+              dxPtr[mm + 0] -= gx;
+              dxPtr[mm + 1] -= gy;
+              dxPtr[mm + 2] -= gz;
+            }
+          }
+          dxPtr[ll + 0] = dx0;
+          dxPtr[ll + 1] = dx1;
+          dxPtr[ll + 2] = dx2;
+        } else {
+          if ((size_t)sb[nH - 1] < k0 || (size_t)sb[0] >= k1) continue;
+          const size_t hLo = (size_t)(std::lower_bound(sb, sb + nH, (uint32_t)k0) - sb);
+          const size_t hHi = (size_t)(std::lower_bound(sb + hLo, sb + nH, (uint32_t)k1) - sb);
+          for (size_t h = hLo; h < hHi; ++h) {
+            const uint32_t b = sb[h];
+            const double c = negScaleW * sg[h];
+            const size_t mm = liveP[b] * 3;
+            dxPtr[mm + 0] -= c * (ax - xpLP[b]) / denEps;
+            dxPtr[mm + 1] -= c * (ay - ypLP[b]) / denEps;
+            dxPtr[mm + 2] -= c * (az - zpLP[b]) / denEps;
+          }
+        }
+      }
+    });
+  }
+  return lddtLossVal;
+}
+
+}  // namespace detail
+
 // one diffusion sample: x the denoised positions, xt/gm the truth and its resolved mask; dx += d total / d x * scale
 // `smoothLddt` (null: the host's below) computes 1 - lddt and adds its scaled gradient - of3dev::SmoothLddt on the device
 inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
@@ -1318,162 +3171,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           (*dx)[T_.l * 3 + p] += g; (*dx)[T_.m * 3 + p] -= g;
         }
     } else {
-      // Exact 15.0625 A (241/16) CSR 3D voxel grid: +-1 cells cover 15.0 A and +-2 cells cover 30.125 > 30.0 A.
-      constexpr double invCell = 16.0 / 241.0;
-      struct Vox { int64_t cx, cy, cz; int start, count; };
-      struct CellAtom { double x, y, z; uint32_t b; int tok; };
-      size_t hcap = 64;
-      while (hcap < M * 2u + 16u) hcap <<= 1;
-      const size_t hmask = hcap - 1;
-      std::vector<uint32_t> htab(hcap, 0u);
-      std::vector<Vox> buckets;
-      buckets.reserve(M / 4 + 16);
-      std::vector<int> atomBid(M, -1);
-
-      std::vector<double> xtL(M), ytL(M), ztL(M);
-      for (size_t b = 0; b < M; ++b) {
-        const size_t sl = live[b];
-        const double bx = xt[sl * 3], by = xt[sl * 3 + 1], bz = xt[sl * 3 + 2];
-        xtL[b] = bx; ytL[b] = by; ztL[b] = bz;
-        const int64_t cx = (int64_t)std::floor(bx * invCell);
-        const int64_t cy = (int64_t)std::floor(by * invCell);
-        const int64_t cz = (int64_t)std::floor(bz * invCell);
-        size_t pos = (size_t)detail::hashVoxel(cx, cy, cz) & hmask;
-        while (true) {
-          const uint32_t slot = htab[pos];
-          if (slot == 0u) {
-            const int bid = (int)buckets.size();
-            htab[pos] = (uint32_t)(bid + 1);
-            buckets.push_back({cx, cy, cz, 0, 1});
-            atomBid[b] = bid;
-            break;
-          }
-          auto& bk = buckets[(size_t)(slot - 1u)];
-          if (bk.cx == cx && bk.cy == cy && bk.cz == cz) {
-            ++bk.count;
-            atomBid[b] = (int)(slot - 1u);
-            break;
-          }
-          pos = (pos + 1) & hmask;
-        }
-      }
-      int totalAtoms = 0;
-      for (auto& bk : buckets) { bk.start = totalAtoms; totalAtoms += bk.count; bk.count = 0; }
-      std::vector<CellAtom> cellAtoms((size_t)totalAtoms);
-      for (size_t b = 0; b < M; ++b) {
-        auto& bk = buckets[(size_t)atomBid[b]];
-        cellAtoms[(size_t)(bk.start + bk.count++)] = {xtL[b], ytL[b], ztL[b], (uint32_t)b, tok[b]};
-      }
-
-      // Store compact grad records only when dx is requested and per-pair e so num sums in exact baseline order.
-      struct LddtGrad { uint32_t a, b; double g; };
-      std::vector<std::vector<double>> chunkEs((size_t)LOSS_THREADS);
-      std::vector<std::vector<LddtGrad>> chunkGrads((size_t)LOSS_THREADS);
-      int usedT = 0;
-      const bool wantGrad = (dx != nullptr);
-      const int simdMode = detail::hwSimdExpMode();
-      detail::parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
-        auto& es = chunkEs[(size_t)tid];
-        auto& out = chunkGrads[(size_t)tid];
-        es.reserve((a1 - a0) * 48);
-        if (wantGrad) out.reserve((a1 - a0) * 48);
-        std::vector<std::pair<uint32_t, double>> hits;
-        hits.reserve(256);
-        std::vector<double> hitDel, hitDp, hitDiff, hitDe;
-        hitDel.reserve(256);
-        hitDp.reserve(256);
-        hitDiff.reserve(256);
-        hitDe.reserve(256);
-        for (size_t a = a0; a < a1; ++a) {
-          const size_t l = live[a];
-          const int tl = tok[a];
-          const double ax = xtL[a], ay = ytL[a], az = ztL[a];
-          const bool nucA = isNuc[a] != 0;
-          const bool can30 = nucA || (W.rf3Lddt && firstNucTok < tl);
-          const int64_t rad = can30 ? 2 : 1;
-          const int64_t cx = buckets[(size_t)atomBid[a]].cx;
-          const int64_t cy = buckets[(size_t)atomBid[a]].cy;
-          const int64_t cz = buckets[(size_t)atomBid[a]].cz;
-          hits.clear();
-          for (int64_t dxi = -rad; dxi <= rad; ++dxi) {
-            for (int64_t dyi = -rad; dyi <= rad; ++dyi) {
-              for (int64_t dzi = -rad; dzi <= rad; ++dzi) {
-                const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
-                size_t pos = (size_t)detail::hashVoxel(qx, qy, qz) & hmask;
-                while (true) {
-                  const uint32_t slot = htab[pos];
-                  if (slot == 0u) break;
-                  const auto& bk = buckets[(size_t)(slot - 1u)];
-                  if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
-                    const int end = bk.start + bk.count;
-                    for (int p = bk.start; p < end; ++p) {
-                      const CellAtom& ca = cellAtoms[(size_t)p];
-                      if (ca.b == (uint32_t)a) continue;
-                      if (W.rf3Lddt && tl == ca.tok) continue;
-                      const double cut = (W.rf3Lddt ? L.nucleotide(std::min(tl, ca.tok)) : nucA) ? 30.0 : 15.0;
-                      const double d2 = distSq3(ax - ca.x, ay - ca.y, az - ca.z);
-                      const double g2 = EPS + d2;
-                      if (!(g2 < cut * cut)) continue;
-                      const double dg = std::sqrt(g2);
-                      if (dg < cut) hits.push_back({ca.b, dg});
-                    }
-                    break;
-                  }
-                  pos = (pos + 1) & hmask;
-                }
-              }
-            }
-          }
-          if (hits.empty()) continue;
-          std::sort(hits.begin(), hits.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
-          const size_t nH = hits.size();
-          const size_t base = es.size();
-          es.resize(base + nH);
-          hitDel.resize(nH);
-          hitDe.resize(nH);
-          if (wantGrad) {
-            hitDp.resize(nH);
-            hitDiff.resize(nH);
-            out.resize(base + nH);
-          }
-          const double px0 = x[l * 3], px1 = x[l * 3 + 1], px2 = x[l * 3 + 2];
-          for (size_t h = 0; h < nH; ++h) {
-            const size_t mm = live[hits[h].first];
-            const double dp = std::sqrt(EPS + distSq3(px0 - x[mm * 3], px1 - x[mm * 3 + 1], px2 - x[mm * 3 + 2]));
-            const double diff = dp - hits[h].second + sh;
-            hitDel[h] = std::fabs(diff);
-            if (wantGrad) {
-              hitDp[h] = dp;
-              hitDiff[h] = diff;
-            }
-          }
-          detail::evalLddt4Batch(hitDel.data(), nH, es.data() + base, hitDe.data(), simdMode);
-          if (wantGrad) {
-            for (size_t h = 0; h < nH; ++h) {
-              out[base + h] = {(uint32_t)a, hits[h].first, hitDe[h] * (hitDiff[h] > 0 ? 1 : -1) / hitDp[h]};
-            }
-          }
-        }
-      });
-
-      double num = 0, den = 0;
-      for (int tid = 0; tid < usedT; ++tid) {
-        for (double e : chunkEs[(size_t)tid]) { num += e; den += 1; }
-      }
-      const double denEps = den + EPS;
-      D.lddt = 1 - num / denEps;
-      if (dx) {
-        for (int tid = 0; tid < usedT; ++tid) {
-          for (const auto& lt : chunkGrads[(size_t)tid]) {
-            const size_t ll = live[lt.a] * 3, mm = live[lt.b] * 3;
-            for (int p = 0; p < 3; ++p) {
-              const double g = -scale * W.lddt * lt.g * (x[ll + (size_t)p] - x[mm + (size_t)p]) / denEps;
-              (*dx)[ll + (size_t)p] += g;
-              (*dx)[mm + (size_t)p] -= g;
-            }
-          }
-        }
-      }
+      D.lddt = detail::diffusionSmoothLddtGrid(x, xt, live, tok, isNuc, firstNucTok, W, scale, sh, dx);
     }
   }
   D.total = wt * (W.mse * D.mse + W.bond * D.bond) + W.lddt * D.lddt;
@@ -1511,100 +3209,8 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
   }
 
   // Exact quarter-integer counts (k * 0.25) have zero rounding error in IEEE-754 double up to 2^51 pairs.
-  // Separate 27-cell (+-1) CSR grids for 15 A non-nucleotide targets (15.0625 A = 241/16) and 30 A nucleotide targets
+  // Separate 27-cell (+-1) SoA CSR grids for 15 A non-nucleotide targets (15.0625 A = 241/16) and 30 A nucleotide targets
   // (30.125 A = 241/8) avoid scanning 125 (+-2) cells when mixed protein/nucleotide complexes are evaluated.
-  struct SubGrid {
-    double invCell = 1.0, cut = 15.0, cutSq = 225.0;
-    size_t hmask = 0;
-    struct Vox { int64_t cx, cy, cz; int start, count; };
-    struct CellPt { double x, y, z; size_t idx; };
-    std::vector<uint32_t> htab;
-    std::vector<Vox> buckets;
-    std::vector<CellPt> cellAtoms;
-
-    void build(const std::vector<size_t>& src, const std::vector<double>& xt, double invC, double cutVal) {
-      invCell = invC;
-      cut = cutVal;
-      cutSq = cutVal * cutVal;
-      const size_t N = src.size();
-      if (N == 0) return;
-      size_t hcap = 64;
-      while (hcap < N * 2u + 16u) hcap <<= 1;
-      hmask = hcap - 1;
-      htab.assign(hcap, 0u);
-      buckets.clear();
-      buckets.reserve(N / 3 + 16);
-      std::vector<int> bid(N, -1);
-      for (size_t i = 0; i < N; ++i) {
-        const size_t m = src[i];
-        const int64_t cx = (int64_t)std::floor(xt[m * 3] * invCell);
-        const int64_t cy = (int64_t)std::floor(xt[m * 3 + 1] * invCell);
-        const int64_t cz = (int64_t)std::floor(xt[m * 3 + 2] * invCell);
-        size_t pos = (size_t)detail::hashVoxel(cx, cy, cz) & hmask;
-        while (true) {
-          const uint32_t slot = htab[pos];
-          if (slot == 0u) {
-            const int id = (int)buckets.size();
-            htab[pos] = (uint32_t)(id + 1);
-            buckets.push_back({cx, cy, cz, 0, 1});
-            bid[i] = id;
-            break;
-          }
-          auto& bk = buckets[(size_t)(slot - 1u)];
-          if (bk.cx == cx && bk.cy == cy && bk.cz == cz) { ++bk.count; bid[i] = (int)(slot - 1u); break; }
-          pos = (pos + 1) & hmask;
-        }
-      }
-      int tot = 0;
-      for (auto& bk : buckets) { bk.start = tot; tot += bk.count; bk.count = 0; }
-      cellAtoms.resize((size_t)tot);
-      for (size_t i = 0; i < N; ++i) {
-        const size_t m = src[i];
-        auto& bk = buckets[(size_t)bid[i]];
-        cellAtoms[(size_t)(bk.start + bk.count++)] = {xt[m * 3], xt[m * 3 + 1], xt[m * 3 + 2], m};
-      }
-    }
-
-    inline void query(size_t l, const std::vector<double>& x, const std::vector<double>& xt,
-                      uint64_t& q4, uint64_t& cnt) const noexcept {
-      if (cellAtoms.empty()) return;
-      const double lx = xt[l * 3], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
-      const int64_t cx = (int64_t)std::floor(lx * invCell);
-      const int64_t cy = (int64_t)std::floor(ly * invCell);
-      const int64_t cz = (int64_t)std::floor(lz * invCell);
-      for (int64_t dxi = -1; dxi <= 1; ++dxi) {
-        for (int64_t dyi = -1; dyi <= 1; ++dyi) {
-          for (int64_t dzi = -1; dzi <= 1; ++dzi) {
-            const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
-            size_t pos = (size_t)detail::hashVoxel(qx, qy, qz) & hmask;
-            while (true) {
-              const uint32_t slot = htab[pos];
-              if (slot == 0u) break;
-              const auto& bk = buckets[(size_t)(slot - 1u)];
-              if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
-                const int end = bk.start + bk.count;
-                for (int p = bk.start; p < end; ++p) {
-                  const CellPt& cp = cellAtoms[(size_t)p];
-                  if (cp.idx == l) continue;
-                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
-                  const double g2 = EPS + d2;
-                  if (!(g2 < cutSq)) continue;
-                  const double dg = std::sqrt(g2);
-                  if (!(dg < cut)) continue;
-                  const double d = std::fabs(dist(x, l, cp.idx) - dg);
-                  q4 += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
-                  ++cnt;
-                }
-                break;
-              }
-              pos = (pos + 1) & hmask;
-            }
-          }
-        }
-      }
-    }
-  };
-
   std::vector<size_t> live15, live30;
   live15.reserve(M);
   if (anyNuc) live30.reserve(M);
@@ -1612,20 +3218,22 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
     if (L.nucleotide((int)(m / (size_t)L.dense))) live30.push_back(m);
     else live15.push_back(m);
   }
-  SubGrid g15, g30;
-  g15.build(live15, xt, 16.0 / 241.0, 15.0);
-  g30.build(live30, xt, 8.0 / 241.0, 30.0);
+  detail::LddtSubGrid<false> g15, g30;
+  g15.build(live15, x, xt, 16.0 / 241.0, 15.0);
+  g30.build(live30, x, xt, 8.0 / 241.0, 30.0);
 
   uint64_t chunkQ4[LOSS_THREADS] = {};
   uint64_t chunkDen[LOSS_THREADS] = {};
   int usedT = 0;
+  const int gridSimd = detail::hwSimdGridMode();
+  const bool useFma = detail::distSq3UsesFma();
+  const size_t* liveP = live.data();
+  const double* xP = x.data();
+  const double* xtP = xt.data();
   detail::parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
     uint64_t q4 = 0, cnt = 0;
-    for (size_t a = a0; a < a1; ++a) {
-      const size_t l = live[a];
-      g15.query(l, x, xt, q4, cnt);
-      g30.query(l, x, xt, q4, cnt);
-    }
+    g15.queryRange<false>(a0, a1, liveP, xP, xtP, &q4, &cnt, gridSimd, useFma);
+    g30.queryRange<false>(a0, a1, liveP, xP, xtP, &q4, &cnt, gridSimd, useFma);
     chunkQ4[tid] = q4;
     chunkDen[tid] = cnt;
   });
@@ -1829,98 +3437,6 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
     return sum / denLive;
   }
 
-  struct RefSubGrid {
-    double invCell = 1.0, cut = 15.0, cutSq = 225.0;
-    size_t hmask = 0;
-    struct Vox { int64_t cx, cy, cz; int start, count; };
-    struct CellPt { double x, y, z; size_t idx; };
-    std::vector<uint32_t> htab;
-    std::vector<Vox> buckets;
-    std::vector<CellPt> cellRefs;
-
-    void build(const std::vector<size_t>& src, const std::vector<double>& xt, double invC, double cutVal) {
-      invCell = invC;
-      cut = cutVal;
-      cutSq = cutVal * cutVal;
-      const size_t N = src.size();
-      if (N == 0) return;
-      size_t hcap = 64;
-      while (hcap < N * 2u + 16u) hcap <<= 1;
-      hmask = hcap - 1;
-      htab.assign(hcap, 0u);
-      buckets.clear();
-      buckets.reserve(N / 2 + 16);
-      std::vector<int> bid(N, -1);
-      for (size_t i = 0; i < N; ++i) {
-        const size_t mm = src[i];
-        const int64_t cx = (int64_t)std::floor(xt[mm * 3] * invCell);
-        const int64_t cy = (int64_t)std::floor(xt[mm * 3 + 1] * invCell);
-        const int64_t cz = (int64_t)std::floor(xt[mm * 3 + 2] * invCell);
-        size_t pos = (size_t)detail::hashVoxel(cx, cy, cz) & hmask;
-        while (true) {
-          const uint32_t slot = htab[pos];
-          if (slot == 0u) {
-            const int id = (int)buckets.size();
-            htab[pos] = (uint32_t)(id + 1);
-            buckets.push_back({cx, cy, cz, 0, 1});
-            bid[i] = id;
-            break;
-          }
-          auto& bk = buckets[(size_t)(slot - 1u)];
-          if (bk.cx == cx && bk.cy == cy && bk.cz == cz) { ++bk.count; bid[i] = (int)(slot - 1u); break; }
-          pos = (pos + 1) & hmask;
-        }
-      }
-      int tot = 0;
-      for (auto& bk : buckets) { bk.start = tot; tot += bk.count; bk.count = 0; }
-      cellRefs.resize((size_t)tot);
-      for (size_t i = 0; i < N; ++i) {
-        const size_t mm = src[i];
-        auto& bk = buckets[(size_t)bid[i]];
-        cellRefs[(size_t)(bk.start + bk.count++)] = {xt[mm * 3], xt[mm * 3 + 1], xt[mm * 3 + 2], mm};
-      }
-    }
-
-    inline void query(size_t l, const std::vector<double>& x, const std::vector<double>& xt,
-                      uint64_t& q4, uint64_t& cnt) const noexcept {
-      if (cellRefs.empty()) return;
-      const double lx = xt[l * 3], ly = xt[l * 3 + 1], lz = xt[l * 3 + 2];
-      const int64_t cx = (int64_t)std::floor(lx * invCell);
-      const int64_t cy = (int64_t)std::floor(ly * invCell);
-      const int64_t cz = (int64_t)std::floor(lz * invCell);
-      for (int64_t dxi = -1; dxi <= 1; ++dxi) {
-        for (int64_t dyi = -1; dyi <= 1; ++dyi) {
-          for (int64_t dzi = -1; dzi <= 1; ++dzi) {
-            const int64_t qx = cx + dxi, qy = cy + dyi, qz = cz + dzi;
-            size_t pos = (size_t)detail::hashVoxel(qx, qy, qz) & hmask;
-            while (true) {
-              const uint32_t slot = htab[pos];
-              if (slot == 0u) break;
-              const auto& bk = buckets[(size_t)(slot - 1u)];
-              if (bk.cx == qx && bk.cy == qy && bk.cz == qz) {
-                const int end = bk.start + bk.count;
-                for (int p = bk.start; p < end; ++p) {
-                  const CellPt& cp = cellRefs[(size_t)p];
-                  if (cp.idx == l) continue;
-                  const double d2 = distSq3(lx - cp.x, ly - cp.y, lz - cp.z);
-                  const double g2 = EPS + d2;
-                  if (!(g2 < cutSq)) continue;
-                  const double dg = std::sqrt(g2);
-                  if (!(dg < cut)) continue;
-                  const double d = std::fabs(dg - dist(x, l, cp.idx));
-                  q4 += (uint64_t)((d < 0.5) + (d < 1.0) + (d < 2.0) + (d < 4.0));
-                  ++cnt;
-                }
-                break;
-              }
-              pos = (pos + 1) & hmask;
-            }
-          }
-        }
-      }
-    }
-  };
-
   std::vector<size_t> protRefs, nucRefs;
   protRefs.reserve(refs.size());
   if (anyNuc) nucRefs.reserve(refs.size());
@@ -1928,18 +3444,24 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
     if (nuc) nucRefs.push_back(mm);
     else protRefs.push_back(mm);
   }
-  RefSubGrid g15, g30;
-  g15.build(protRefs, xt, 16.0 / 241.0, 15.0);
-  g30.build(nucRefs, xt, 8.0 / 241.0, 30.0);
+  detail::LddtSubGrid<true> g15, g30;
+  g15.build(protRefs, x, xt, 16.0 / 241.0, 15.0);
+  g30.build(nucRefs, x, xt, 8.0 / 241.0, 30.0);
 
+  const int gridSimd = detail::hwSimdGridMode();
+  const bool useFma = detail::distSq3UsesFma();
+  const size_t* liveP = live.data();
+  const double* xP = x.data();
+  const double* xtP = xt.data();
   const double sum = rowsInParallel(live.size(), [&](size_t k0, size_t k1) {
+    const size_t nChunk = k1 - k0;
+    std::vector<uint64_t> q4Arr(nChunk, 0ull), cntArr(nChunk, 0ull);
+    g15.queryRange<true>(k0, k1, liveP, xP, xtP, q4Arr.data(), cntArr.data(), gridSimd, useFma);
+    g30.queryRange<true>(k0, k1, liveP, xP, xtP, q4Arr.data(), cntArr.data(), gridSimd, useFma);
     double part = 0;
-    for (size_t k = k0; k < k1; ++k) {
-      const size_t l = live[k];
-      uint64_t q4 = 0, cntI = 0;
-      g15.query(l, x, xt, q4, cntI);
-      g30.query(l, x, xt, q4, cntI);
-      const double lddtVal = (0.25 * (double)q4) / den32((double)cntI);
+    for (size_t i = 0; i < nChunk; ++i) {
+      const size_t l = liveP[k0 + i];
+      const double lddtVal = (0.25 * (double)q4Arr[i]) / den32((double)cntArr[i]);
       const int bin = nearestBin(lddtVal, 0, 1, K);
       if (bin < 0) continue;
       part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
