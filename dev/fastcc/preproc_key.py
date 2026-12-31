@@ -179,6 +179,26 @@ def _expand_dry_vars(text, defined_vars):
     return VAR_REF_RE.sub(repl, text)
 
 
+def _is_single_quoted(s):
+    """Return True iff s is a single outer-quoted literal with no unescaped closing quote before the end."""
+    if len(s) < 2 or s[0] != s[-1] or s[0] not in ('"', "'"):
+        return False
+    quote = s[0]
+    i = 1
+    end = len(s) - 1
+    while i < end:
+        c = s[i]
+        if quote == '"' and c == '\\':
+            if i + 1 >= end:
+                return False
+            i += 2
+            continue
+        if c == quote:
+            return False
+        i += 1
+    return True
+
+
 def parse_dryrun(output, base_env):
     """Parse nvcc --dryrun stderr into (dry_env, env_assignments, commands)."""
     dry_env = dict(base_env)
@@ -195,7 +215,7 @@ def parse_dryrun(output, base_env):
         if m:
             var, rhs = m.group(1), m.group(2).strip()
             rhs = _expand_dry_vars(rhs, defined_vars)
-            if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ('"', "'"):
+            if _is_single_quoted(rhs):
                 rhs = rhs[1:-1]
             dry_env[var] = rhs
             defined_vars[var] = rhs
