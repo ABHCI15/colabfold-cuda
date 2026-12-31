@@ -7,6 +7,7 @@
 //   - Single-pass softmax over all 128 keys with ex2.approx.f16x2, followed by dense 8x m64n64k16 PV (no wgmma.sp clock droop!).
 //   - Reuses dead sK for overlapped cp.async gate staging and coalesced STG.128 (uint4) output writes.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 
 #include <cuda.h>
@@ -713,17 +714,17 @@ __global__ void __launch_bounds__(128, 6) atomAttWin6K(const __grid_constant__ W
 #endif
 #endif
 
-void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvAtomAll,
+LF_H90_LAUNCH(void tu_launchAtomAtt2HDense(const half* qg, const float* qBias, const half* kvAtomAll,
                              const int* q2kIdx, const float* q2kMask, const int* consecBase,
                              size_t q1, const half* pairLogitsH, half* out,
                              int subsets, int heads, int ns, float scale, float outScale,
-                             int ord, cudaStream_t stream, bool usePdl, bool hacc = false);
-void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
-                       int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl);
+                             int ord, cudaStream_t stream, bool usePdl, bool hacc = false));
+LF_H90_LAUNCH(void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1, const half* pairLogitsH, half* out,
+                       int subsets, int ns, float scale, float outScale, const Windows& w, unsigned* ovf, cudaStream_t stream, bool usePdl));
 #if LF_ATOM_ATT_E8
-void tu_launchAtomE8(const half* qg, const half* kv, size_t q1, const half* pl, half* out,
+LF_H90_LAUNCH(void tu_launchAtomE8(const half* qg, const half* kv, size_t q1, const half* pl, half* out,
                      int subsets, int ns, float scale, const Windows& w, const ByteOut& bytes,
-                     cudaStream_t stream, bool usePdl);
+                     cudaStream_t stream, bool usePdl));
 #endif
 
 }  // namespace atomatt90

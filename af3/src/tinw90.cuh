@@ -6,6 +6,7 @@
 // accumulators hold a projection column and its gate (columns c and c + 32), so a = proj sigmoid(gate) mask is formed in
 // registers, staged channel-major and stored 16 bytes a piece; the gating linear's tiles are stored f16 where they lie.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #ifndef LF_MOL1_TMA_LIVE
 #define LF_MOL1_TMA_LIVE 2
@@ -3129,21 +3130,21 @@ TINW90_API void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, b
 }
 #undef TINW90_API
 #else
-bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream);
-void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream);
+LF_H90_TRY(bool tu_readyFp8C512(bool gate8, bool pack32, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_packW8(const half* wTiles, uint8_t* w8, unsigned* mx, int C, int NT, bool vecGate, cudaStream_t stream));
 #if LF_TINW90_W40K_STM
-void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, int C, int NT, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, int C, int NT, cudaStream_t stream));
 #endif
-void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
-                   const Params& p, const PlaneParams* dp, cudaStream_t stream);
-void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
-              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, unsigned* pvOvf, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
+                   const Params& p, const PlaneParams* dp, cudaStream_t stream));
+LF_H90_LAUNCH(void tu_run16(int C, const half* x, const half* w, const float* mask, void* a, void* b, half* t2, int n, int np, bool tr,
+              const __nv_bfloat16* pairBf, const float* lnSc, const float* lnOf, int live, bool t2b, unsigned* pvOvf, cudaStream_t stream));
 #if LF_TOUTW16_TIN16
-void tu_runToutTin16(int C, const __nv_bfloat16* prod, const float* gammaOut, const float* betaOut,
+LF_H90_LAUNCH(void tu_runToutTin16(int C, const __nv_bfloat16* prod, const float* gammaOut, const float* betaOut,
                      const half* wOutKMajor, __nv_bfloat16* pair,
                      const half* wIn, const float* lnScIn, const float* lnOfIn, const float* mask,
                      __nv_bfloat16* aIn, __nv_bfloat16* bIn, half* t2,
-                     int n, int np, int Kout, int productsOut, int liveIn, unsigned* pvOvf, cudaStream_t stream);
+                     int n, int np, int Kout, int productsOut, int liveIn, unsigned* pvOvf, cudaStream_t stream));
 #endif
 inline bool enabled16() {
   static const bool on = hopperKernels() && !fp8Asked90();

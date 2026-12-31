@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include "h90_api.h"
 #include "toutw16_384.h"
 #include "kshard.h"
 #ifndef LF_MOL1_SHORT320
@@ -2420,34 +2421,34 @@ GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, c
 }
 #undef GW90_API
 #else
-void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream);
-void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream);
+LF_H90_LAUNCH(void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream));
+LF_H90_LAUNCH(void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream));
 #if LF_GINW90_W40K
-void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, cudaStream_t stream);
+LF_H90_LAUNCH(void launchPackW40KTU(const uint8_t* w8, uint8_t* w40k, int C, int NQ, cudaStream_t stream));
 #endif
 #if LF_GINW90_COL_WRES && LF_GOUTW_LN90
-void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t stream);
+LF_H90_LAUNCH(void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t stream));
 #endif
-void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
-void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
-cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
+LF_H90_LAUNCH(void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream));
+LF_H90_LAUNCH(void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream));      // (ginw90pp.cuh)
+LF_H90_LAUNCH(cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream)); // (ginw90pp.cuh)
 #if LF_GOUT16_GIN_WIDE
-void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t stream);
-cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream);
+LF_H90_LAUNCH(void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t stream));
+LF_H90_LAUNCH(cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream));
 #endif
-void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
+LF_H90_LAUNCH(void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream));          // (ginw90many.cuh)
 #if LF_GOUTW_LN90
-void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
+LF_H90_LAUNCH(void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream));
 #endif
 #if LF_GOUTW_GIN90
-void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream);
+LF_H90_LAUNCH(void launchE4_RowTU(int C, unsigned grid, const Params& p, cudaStream_t stream));
 #endif
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
-void launchE4_ToutGinTU(int C, unsigned grid, const ParamsToutGin& ptg, cudaStream_t stream);
+LF_H90_LAUNCH(void launchE4_ToutGinTU(int C, unsigned grid, const ParamsToutGin& ptg, cudaStream_t stream));
 #endif
-void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream);
-void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream);
-void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream);
+LF_H90_LAUNCH(void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream));
+LF_H90_LAUNCH(void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream));
+LF_H90_LAUNCH(void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream));
 #endif
 
 #if LF_MOL1_SHORT320
@@ -2456,8 +2457,8 @@ struct Short320 {
   float scale = 0;
   bool trOut = false, done = false;
 };
-bool launchShort320TU(Params p, unsigned grid, const half* w16, half* x,
-                      const Short320& to, cudaStream_t stream, bool capturing);
+LF_H90_TRY(bool launchShort320TU(Params p, unsigned grid, const half* w16, half* x,
+                      const Short320& to, cudaStream_t stream, bool capturing));
 #endif
 
 #if !defined(LF_GINW90_TU)

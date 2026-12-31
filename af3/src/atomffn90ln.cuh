@@ -6,6 +6,7 @@
 //      + ffnUp + SwiGLU (+ optional UP gate) + ffnDown + either deferred f16 out OR in-place (act += out*tg)*postMask
 //      (384 threads, 0 spills; collapses all 6 encoder/decoder atom blocks into 3 kernels: atomQkv90LnK -> atomAttentionMMA -> atomFfn90LnK).
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include "bf16x2.cuh"
 #include "../../ef2/src/atomffn90.cuh"
@@ -724,14 +725,14 @@ inline int atomsTileN(size_t A, bool strictRows = false) {
   if (r96 < bestR || (!strictRows && r96 == bestR && w96 < bestW)) { bestN = 96; bestR = r96; bestW = w96; }
   return bestN;
 }
-void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl);
-void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchQkvLn(const QkvLnParams& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchFfnLn(const LnParams& p, int A, int q1, bool up, bool hasTr2, bool noResidual, bool attOutNonNull, bool fresh, cudaStream_t stream, bool usePdl));
 #endif
 
 #include "atomffn90e8.cuh"
 #if defined(LF_AF3_MAIN_TU)
-void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl);
-void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchQkvLnE8(const e8::QkvLnE8Params& p, int A, int q1, bool preNormed, bool fresh, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchFfnLnE8(const e8::LnE8Params& p, int A, int q1, bool hasTr2, bool fresh, cudaStream_t stream, bool usePdl));
 #endif
 
 #if !defined(LF_ATOM90_TU)

@@ -6,6 +6,7 @@
 // products against the resident weight, the gate and the residual formed in the pair tile and stored by TMA.
 // (The form is ESMFold2's triOut90K, ef2/src/pair90.cuh, at this model's width and with the gate read rather than recomputed.)
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
@@ -187,7 +188,7 @@ __global__ void __launch_bounds__(R * 128, 1) tout90K(const __grid_constant__ Pa
 ;
 #endif
 #else
-void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream));
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -659,7 +660,7 @@ __global__ void __launch_bounds__(R * 128, 1) toutg90K(const __grid_constant__ P
 ;
 #endif
 #else
-void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl));
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -2447,7 +2448,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 ;
 #endif
 #else
-void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
+LF_H90_LAUNCH(void tu_launchToutGin(bool k8q8, bool tgHacc, int lm, bool k136, bool goE8, bool qkvE8, const ParamsTG& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false));
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -3588,8 +3589,8 @@ __global__ void __launch_bounds__(256, 1) toutgTin90K16(const __grid_constant__ 
 ;
 #endif
 #else
-void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false);
-void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& p, unsigned grid, cudaStream_t stream, bool usePdl, bool out8 = false));
+LF_H90_LAUNCH(void tu_launchToutTin16_3(const ParamsTT16_3& p, bool hacc, unsigned grid, cudaStream_t stream, bool usePdl));
 #endif
 
 #if !defined(LF_TOUT90_TU)
@@ -4635,8 +4636,8 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
 ;
 #endif
 #else
-void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false);
-void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchToutTin8(bool useEdge, bool goE8, const ParamsTT8& p, unsigned grid, cudaStream_t stream, bool usePdl, bool prodE8 = false));
+LF_H90_LAUNCH(void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms, cudaStream_t stream, bool usePdl));
 #endif
 
 #if !defined(LF_TOUT90_TU)

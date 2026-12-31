@@ -8,6 +8,7 @@
 // between blocks is bf16, the conditioning f16 scales and bf16 shifts interleaved [q1][32] uint4; every product sums in f32.
 // Ported from opus-55-opt-h100 (5d1834fc, 28dfdfa2, 5635fa68; #774's rendezvous is Zhen Cao's, after Stanislav Moroz's audit).
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include <map>
 
@@ -89,9 +90,9 @@ inline bool takes(size_t A, size_t q1) {
   return LF_ATOM_FQ_LONG && tri90::smCount() == 132 && (A + 79) / 80 > 2 * 132;
 }
 #endif
-void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl);
-void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl);
-void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl));
+LF_H90_LAUNCH(void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl));
 
 #if defined(LF_ATOM90_TU)
 // #306 Atom BF16/FP16 helpers (deferred unpacking past PDL_WAIT preserves LDG/WGMMA overlap)

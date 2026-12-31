@@ -99,11 +99,15 @@ options() {     # same preprocessed source, different code generation in each po
 targets() {
   local r test_archs
   r="$(sandbox targets)"
-  for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu; do
+  for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
+           gout90_{hot,bias,gin,gin_bias}_tu {ginw90,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
-  test_archs="80 120"
+  local extra=' (gout90(_hot|_bias|_gin|_gin_bias)?|tout90(_hot)?|ginw90|tinw90|toutw90|atom90|upswiglu90)_tu$'
+  test_archs="80 89 120"
   run "$r" af3 af2
+  if grep -E "$extra" "$r/bin/calls"; then return 1; fi
+  want "Ada still linked" "$(grep -Ec ' ada384_(attn|pair|trans)_tu$' "$r/bin/calls")" 3
   # The root holds the dispatcher. Blackwell's selector itself lives in the hot unit.
   want "8-bit dispatcher" "$(grep -c ' flash90_4x4_8_tu$' "$r/bin/calls")" 1
   want "Blackwell selector" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
@@ -115,12 +119,18 @@ targets() {
   test_archs="80 90a 120"
   run "$r" af3 af2
   [ ! -s "$r/bin/no90" ]
+  want "mixed Hopper units" "$(grep -E "$extra" "$r/bin/calls" | awk '{print $2}' | sort -u | wc -l)" 12
   want "mixed hot unit" "$(grep -c ' flash90_4x4_8_hot_tu$' "$r/bin/calls")" 1
   want mixed "$(grep -Ec ' (flash90_4x4_16_hot_tu|flash90_long|flash90_d32_tu|tok90_tu)$' "$r/bin/calls")" 4
   test_archs=89
   NVCC_APPEND_FLAGS="-gencode arch=compute_90a,code=sm_90a" run "$r" af3
   [ ! -s "$r/bin/no90" ]
   want appended "$(grep -c ' tok90_tu$' "$r/bin/calls")" 1
+  want "external Hopper target" "$(grep -Ec "$extra" "$r/bin/calls")" 12
+  test_archs=80
+  run "$r" af2
+  if grep -E "$extra" "$r/bin/calls"; then return 1; fi
+  want "standalone AF2 stubs" "$(grep -c '^af2 af2$' "$r/bin/no90")" 1
 }
 shard_retry() {
   local r scenario expected links status

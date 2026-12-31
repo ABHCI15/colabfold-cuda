@@ -9,6 +9,7 @@
 // Hits 75-86% of H100 PCIe's 1,940 GB/s HBM2e SOL (138 us C=384 / 191 us C=512 at L=261), 0 C751x warnings.
 // AF3_TOUTW90=0 disables (triangleOutK); =1 FP8 e4m3 (default); =2 exact FP16.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #ifndef LF_TOUT_PR   // (8-bit output: the product slabs in a ring as deep as the bytes phase C will later use allow; 0 = two, the control)
 #define LF_TOUT_PR 1
@@ -3938,11 +3939,11 @@ TW90_API void launchFp8FuseTU(int C, const ParamsFuse& p, int sms, cudaStream_t 
 #endif
 #undef TW90_API
 #else
-void launchPackW8TU(const half* Wout, uint8_t* w8, unsigned* mx, int C, cudaStream_t stream);
-void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaStream_t stream);
-void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t stream);
+LF_H90_LAUNCH(void launchPackW8TU(const half* Wout, uint8_t* w8, unsigned* mx, int C, cudaStream_t stream));
+LF_H90_LAUNCH(void launchF16TU(int C, int variant, bool hacc, const Params& p, cudaStream_t stream));
+LF_H90_LAUNCH(void launchFp8TU(int C, int variant, bool t2E8, const Params& p, cudaStream_t stream));
 #if LF_TOUTW90_TIN8
-void launchFp8FuseTU(int C, const ParamsFuse& p, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void launchFp8FuseTU(int C, const ParamsFuse& p, int sms, cudaStream_t stream));
 #endif
 #endif
 

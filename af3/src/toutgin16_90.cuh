@@ -6,6 +6,7 @@
 // during Phase 1C. Eliminates the full L*L*C BF16 pair HBM read of pairAttention1 + 1 launch/block.
 // Requires LF_TOUTW16_GIN16=1 (default 0).
 #pragma once
+#include "h90_api.h"
 #include "toutw16_384.h"
 #include "kshard.h"
 
@@ -52,7 +53,7 @@ struct DeferTout16 {
   void (*flush)(cudaStream_t) = nullptr;
 };
 inline LF_TLS DeferTout16 DEFER_GIN16{};
-cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& p, cudaStream_t stream);
+LF_H90_LAUNCH(cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& p, cudaStream_t stream));
 #endif
 
 #if defined(LF_GINW90_TU)

@@ -1,6 +1,7 @@
 // The confidence head: pLDDT, PAE, PDE. Transcribed from cpu/af3/confidence/confidence.js.
 // f32 throughout - the WebGPU head pins f32 too, for accuracy, and it is four blocks.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include "trunk.cuh"
 #include "atom.cuh"
@@ -33,16 +34,16 @@ inline bool confidenceGpuTm(int n) { return LF_CONF_TM_GPU && n > 0 && n <= 1638
 inline bool confidenceDeferChai(int n) { return LF_CHAI1_CONF_DEFER && confidenceGpuTm(n); }
 
 namespace gout90 {
-void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
+LF_H90_LAUNCH(void tu_launchPaeFused90(const void* pair, const half* wKm, const float* gm, const float* bt, const float* mask,
                          const float* centres, const float* perBin, const int* chainOf, const float* tables,
-                         float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms, cudaStream_t stream);
+                         float* paeOut, float* tmOut, float* tmChainOut, size_t pairs, int n, int nc, int sms, cudaStream_t stream));
 #if LF_PAE_INTER90
-bool tu_paeInter90Ready();
-void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
+LF_H90_TRY(bool tu_paeInter90Ready());
+LF_H90_LAUNCH(void tu_launchPaeInterFused90(const void* pair, const __nv_bfloat16* wIntra, const __nv_bfloat16* wInter,
                               const float* mask, const float* centres, const float* perBin,
                               const int* asymOf, const int* chainOf, const float* tables,
                               float* paeOut, float* tmOut, float* tmChainOut,
-                              size_t pairs, int n, int nc, int sms, cudaStream_t stream);
+                              size_t pairs, int n, int nc, int sms, cudaStream_t stream));
 #endif
 }
 

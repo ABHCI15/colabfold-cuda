@@ -5,6 +5,7 @@
 // direction's 64 pair rows come and go as one box), the weight resident (K-major, 32 KB), one m64n128 product a tile, the residual
 // formed in the pair tile in shared memory and stored by TMA.
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #include "tu_common.cuh"
 #include "trim16.h"
@@ -172,7 +173,7 @@ __global__ void __launch_bounds__(NTHR, 1) gout90K(const __grid_constant__ Param
 #endif
 #endif  // (LF_GOUT90_HOT)
 #else
-void tu_launchGout(const Params& p, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchGout(const Params& p, int sms, cudaStream_t stream));
 #endif
 
 // The gated form (fl90::GATE_OUT): `gathered` comes UNGATED and the gate is made here, gate = sigmoid(LN(pair) Wg + qb) at the very
@@ -348,7 +349,7 @@ __global__ void __launch_bounds__(RG * 128, 1) goutg90K(const __grid_constant__ 
 ;
 #endif
 #else
-void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream);
+LF_H90_LAUNCH(void tu_launchGoutGate(const ParamsG& p, int sms, cudaStream_t stream));
 #endif
 #if !defined(LF_GOUT90_TU)
 template <int RG, int NS>
@@ -7092,23 +7093,23 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16BothK(const __gri
 #endif
 #endif
 #else
-void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
-                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+LF_H90_LAUNCH(void tu_launchGoutTrans(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
+                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false));
 #if LF_GT3_TIN8
-void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, const ParamsTTin8E* pte,
-                           int sms, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchGoutTransTin(bool useEdge, bool gatherE8, const ParamsTTin8* pt, const ParamsTTin8E* pte,
+                           int sms, cudaStream_t stream, bool usePdl));
 #endif
 #if LF_ROWCOL8
-void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
-                            int sms, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchGoutTransBoth(bool useEdge, bool fuseTin, const ParamsTTin8Both* pt, const ParamsTTin8BothE* pte,
+                            int sms, cudaStream_t stream, bool usePdl));
 #endif
 #if LF_ROWCOL16
-void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,
-                               int sms, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchGoutTransF16Both(bool useEdge, const ParamsTF16Both* pt, const ParamsTF16BothE* pte,
+                               int sms, cudaStream_t stream, bool usePdl));
 #endif
 #if LF_RF3_FUSE
-void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
-                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+LF_H90_LAUNCH(void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool goE8, int kind, const ParamsT* pt, const ParamsTE* pte,
+                        int sms, cudaStream_t stream, bool usePdl, bool gatherE8 = false));
 #endif
 #endif
 

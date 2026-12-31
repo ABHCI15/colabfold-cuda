@@ -835,7 +835,9 @@ for port in "${ports[@]}"; do
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
       # Keep the 8-bit dispatcher and the hot unit with Blackwell selectors,
-      # and keep new files until their host and device callers are checked.
+      # and all three ada384 units (real sm_89 kernels, optionally sm_12x).
+      # Match individual filenames. A new split must first cover any extra
+      # host references in the driver, as in af3/src/h90_api.h.
       case "$port:${x##*/}" in
         af[23]:flash90_4x4_8_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu) ;;      # (the hot unit holds the Blackwell selector itself)
         af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e0_tu.cu|\
@@ -845,6 +847,9 @@ for port in "${ports[@]}"; do
         af[23]:flash90_long.cu|af[23]:flash90_long_4x2_16_tu.cu|af[23]:flash90_long_4x2_8_tu.cu|af[23]:flash90_long_4x3_tu.cu|\
         af[23]:flash90_med_gated_tu.cu|af[23]:flash90_med_gated_hacc_tu.cu|af[23]:flash90_med_nogate_tu.cu|\
         af[23]:flash90_short_gated_tu.cu|af[23]:flash90_short_gated_hacc_tu.cu|af[23]:flash90_short_nogate_tu.cu|\
+        af[23]:gout90_tu.cu|af[23]:gout90_hot_tu.cu|af[23]:gout90_bias_tu.cu|af[23]:gout90_gin_tu.cu|af[23]:gout90_gin_bias_tu.cu|\
+        af[23]:tout90_tu.cu|af[23]:tout90_hot_tu.cu|\
+        af3:ginw90_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
       esac

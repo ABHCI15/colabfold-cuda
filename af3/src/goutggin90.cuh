@@ -8,6 +8,7 @@
 //   - EDGE mode (1 <= n % 64 <= 16, e.g. 261 tail=5, 522 tail=10): packs 4 consecutive rows of the short tail into one 64-row tile
 //     ({64, 16, 4} loads/pair store, 4x {128, 1, 16}/{64, 1, 16} transposed qkvgOut stores), cutting 261-tok tiles 1305 -> 1110 (-15%).
 #pragma once
+#include "h90_api.h"
 #include "kshard.h"
 #ifndef LF_QK_BALANCE
 #define LF_QK_BALANCE 0
@@ -2819,18 +2820,18 @@ __global__ void __launch_bounds__(LayGC16::NTHR, 1) ginColOnly16K(const __grid_c
 #endif
 #endif
 #else
-void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
-                      bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8 = false);
+LF_H90_LAUNCH(void tu_launchGoutGin(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
+                      bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid, cudaStream_t stream, bool usePdl, bool gatherE8 = false));
 #if LF_ROWCOL8
-void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchGinColOnly(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl));
 #endif
 #if LF_ROWCOL16
-void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl);
+LF_H90_LAUNCH(void tu_launchGinColOnly16(const ParamsGG* pg, unsigned grid, cudaStream_t stream, bool usePdl));
 #endif
 #if LF_RF3_FUSE
-void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
+LF_H90_LAUNCH(void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
                           bool goE8, bool gg3wg, bool qkvE8, const ParamsGG* pg, const ParamsGGE* pge, unsigned grid,
-                          cudaStream_t stream, bool usePdl, bool gatherE8, const float* gateBias, const float* outBias);
+                          cudaStream_t stream, bool usePdl, bool gatherE8, const float* gateBias, const float* outBias));
 #endif
 #endif
 
