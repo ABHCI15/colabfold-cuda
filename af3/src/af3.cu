@@ -995,6 +995,9 @@ static int foldMain(int argc, char** argv) {
     // on an A100, a B200, an L40S or an RTX PRO 6000.
     // --define=LF_IF2_HACC=1: tried first, as in the other models)
     DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
+#if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
+    diff_rht64::MODEL_ON = diff_rht64::modelAllowed(m);
+#endif
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif

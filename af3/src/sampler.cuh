@@ -1035,6 +1035,9 @@ inline bool diffLow16Candidate() {
   if (diff16::w8Active() || diff16::gaW8Active()) return true;
 #endif
   if (!fp8Tensor()) return false;
+#if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
+  if (ccOf() == 89 && diff_rht64::active(LF_DIFF_I8_RHT64)) return true;
+#endif
 #if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   if (ccOf() == 89) return diff_ada_fp8::active();
 #endif

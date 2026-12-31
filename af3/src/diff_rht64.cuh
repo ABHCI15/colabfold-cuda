@@ -5,6 +5,10 @@
 //   1 : enabled when fp8Tensor() && !--no-fp8 && --approx=1
 //   2 : enabled when fp8Tensor() && !--no-fp8 (any --approx)
 //
+// Models (compile-time LF_DIFF_I8_RHT64_MODELS):
+//   1 Boltz-2, 2 Protenix-2, 4 OpenBind-0, 8 Mol-1, 16 RosettaFold3, 32 the others.
+//   Default 63 enables all non-Chai-1 models when LF_DIFF_I8_RHT64 > 0.
+//
 // Scale mode (compile-time LF_DIFF_I8_RHT64_KFULL):
 //   1 (default) : K_GRP=K (768 for QKVg/Out/UpSw, 1536 for Down) with 128x128 ST=3 8-warp IMMA
 //                 and fused AdaLN -> RHT64 (K=768).
@@ -19,6 +23,15 @@
 
 #ifndef LF_DIFF_I8_RHT64
 #define LF_DIFF_I8_RHT64 0
+#endif
+#if LF_DIFF_I8_RHT64 < 0 || LF_DIFF_I8_RHT64 > 2
+#error "LF_DIFF_I8_RHT64 must be 0, 1, or 2"
+#endif
+#ifndef LF_DIFF_I8_RHT64_MODELS
+#define LF_DIFF_I8_RHT64_MODELS 63
+#endif
+#if LF_DIFF_I8_RHT64_MODELS < 0 || LF_DIFF_I8_RHT64_MODELS > 63
+#error "LF_DIFF_I8_RHT64_MODELS must be in 0..63"
 #endif
 
 namespace diff_rht64 {

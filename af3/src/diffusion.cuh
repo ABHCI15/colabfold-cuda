@@ -4371,6 +4371,14 @@ inline bool adaTokGrid(bool a16) {
 #ifndef LF_DIFF_LOW16_MODELS
 #define LF_DIFF_LOW16_MODELS 63
 #endif
+// Opt-in (default OFF) per-model low-noise 16-bit denoiser tail on Ada (sm_89),
+// applying diffLow16ModelLevel(m) (gated by LF_DIFF_LOW16_MODELS) when LF_DIFF_LOW16_LEVEL < 0.
+#ifndef LF_DIFF_LOW16_SM89
+#define LF_DIFF_LOW16_SM89 0
+#endif
+#if LF_DIFF_LOW16_SM89 != 0 && LF_DIFF_LOW16_SM89 != 1
+#error "LF_DIFF_LOW16_SM89 must be 0 or 1"
+#endif
 inline LF_TLS float DIFF_LOW16_MODEL = 0.f;
 inline float diffLow16Level() { return LF_DIFF_LOW16_LEVEL < 0 ? DIFF_LOW16_MODEL : (float)LF_DIFF_LOW16_LEVEL; }
 // The lowest of 0.1, 1 and 4 A at which nine complexes (45 samples, H100, --fp8 --approx=2) had their backbone C-N bonds
@@ -4392,6 +4400,9 @@ inline float diffLow16ModelLevel(const std::string& m) {
 inline float diffLow16AutoLevel(const std::string& m, int cc, bool bf16Ok = true) {
   if (LF_DIFF_LOW16_LEVEL >= 0) return 0.f;
   if (cc == 90) return diffLow16ModelLevel(m);
+#if LF_DIFF_LOW16_SM89
+  if (cc == 89) return diffLow16ModelLevel(m);
+#endif
   if (LF_DIFF_I8_SM80 && (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) &&
       bf16Ok && cc >= 80 && cc < 89 && m == "rosettafold3")
     return diffLow16ModelLevel(m);
@@ -7056,11 +7067,22 @@ inline std::map<std::tuple<int, const half*, int, int, int>, PackedW>& weightCac
   }
   return c;
 }
+inline LF_TLS bool MODEL_ON = (LF_DIFF_I8_RHT64_MODELS == 63);
+inline bool modelAllowed(const std::string& m) {
+  const int on = LF_DIFF_I8_RHT64_MODELS;
+  if (m == "chai1") return false;
+  if (m == "boltz2") return (on & 1) != 0;
+  if (m == "protenix2") return (on & 2) != 0;
+  if (m == "openbind0") return (on & 4) != 0;
+  if (m == "mol1") return (on & 8) != 0;
+  if (m == "rosettafold3") return (on & 16) != 0;
+  return (on & 32) != 0;
+}
 inline bool active(int modeReq) {
 #if defined(LF_FL90)
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
 #endif
-  if (ccOf() != 89 || !fp8Tensor() || proc().noFp8 || proc().f32 || DENOISER16 || SCRATCH_DIRECT) return false;
+  if (!MODEL_ON || ccOf() != 89 || !fp8Tensor() || proc().noFp8 || proc().f32 || DENOISER16 || SCRATCH_DIRECT) return false;
   // Mode 1 requires --approx; mode 2 is an explicit compile-time A/B knob that runs without --approx.
   if (modeReq == 1 && !lfmath::allowApprox()) return false;
   if (modeReq < 1) return false;
