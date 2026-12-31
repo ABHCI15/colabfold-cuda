@@ -57,6 +57,40 @@
 #define LF_TRILSE16_ALL_MODELS 0
 #endif
 
+// TriCent16 (opt-in exact-token + true-Q tile-centroid hybrid softmax inside TriLSE16).
+// Default OFF (LF_TRICENT16=0 -> 0-byte exact parity with TriLSE16 #1591/#1707).
+// Evolved defaults when LF_TRICENT16=1 are pure-linear ID=53 (M1/Q64).
+#ifndef LF_TRICENT16
+#define LF_TRICENT16 0
+#endif
+#ifndef LF_TRICENT16_CKM_MILLI
+#define LF_TRICENT16_CKM_MILLI 306
+#endif
+#ifndef LF_TRICENT16_CKMID_MILLI
+#define LF_TRICENT16_CKMID_MILLI 972
+#endif
+#ifndef LF_TRICENT16_CBLSE_MILLI
+#define LF_TRICENT16_CBLSE_MILLI 1061
+#endif
+#ifndef LF_TRICENT16_CBMEAN_MILLI
+#define LF_TRICENT16_CBMEAN_MILLI 257
+#endif
+#ifndef LF_TRICENT16_CBSTD_MILLI
+#define LF_TRICENT16_CBSTD_MILLI -91
+#endif
+#ifndef LF_TRICENT16_CBMAX_MILLI
+#define LF_TRICENT16_CBMAX_MILLI 63
+#endif
+#ifndef LF_TRICENT16_CLOGK_MILLI
+#define LF_TRICENT16_CLOGK_MILLI 775
+#endif
+#ifndef LF_TRICENT16_CBIAS_MILLI
+#define LF_TRICENT16_CBIAS_MILLI 600
+#endif
+#ifndef LF_TRICENT16_CTAU_MILLI
+#define LF_TRICENT16_CTAU_MILLI 1356
+#endif
+
 #if LF_TRILSE16
 
 #include <cuda_fp16.h>
@@ -124,6 +158,11 @@ struct WorkLayout {
   size_t offKHalf;
   size_t offRowBad;
   size_t offMask;
+#if LF_TRICENT16
+  size_t offBCent;
+  size_t offKCent;
+  size_t offVMean;
+#endif
   size_t totalBytes;
 };
 
@@ -140,6 +179,11 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   w.offKHalf  = cur; cur = align16(cur + qkBytes);
   w.offRowBad = cur; cur = align16(cur + rows * sizeof(unsigned));
   w.offMask   = cur; cur = align16(cur + rp * (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t));
+#if LF_TRICENT16
+  w.offBCent  = cur; cur = align16(cur + (size_t)heads * nk16 * nk16 * sizeof(half));
+  w.offKCent  = cur; cur = align16(cur + qkBytes);
+  w.offVMean  = cur; cur = align16(cur + qkBytes);
+#endif
   w.totalBytes = cur;
   return w;
 }
@@ -150,13 +194,22 @@ inline size_t workspaceBytes(int n, int heads, size_t rows) {
 
 inline size_t fixedBytes(int n, int heads) {
   const size_t nk16 = (size_t)(n + BK - 1) / BK;
-  return align16((size_t)heads * nk16 * nk16 * sizeof(float));
+  size_t b = align16((size_t)heads * nk16 * nk16 * sizeof(float));
+#if LF_TRICENT16
+  b += align16((size_t)heads * nk16 * nk16 * sizeof(half));
+#endif
+  return b;
 }
 
 inline size_t bytesPerRow(int n, int heads) {
   const size_t nk16 = (size_t)(n + BK - 1) / BK;
   const size_t nq64 = (size_t)(n + QB - 1) / QB;
-  return 3u * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) +
+#if LF_TRICENT16
+  const size_t qkMult = 5u;
+#else
+  const size_t qkMult = 3u;
+#endif
+  return qkMult * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) +
          (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t) + 64u;
 }
 
