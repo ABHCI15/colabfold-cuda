@@ -7422,9 +7422,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   float*  rhtXSc = useRht64 ? scratch<float>("dt.rht.xsc", rhtScales(rhtXWidth)) : nullptr;
   int8_t* rhtT8  = (useRht64 && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * rhtTWidth) : rhtX8;
   float*  rhtTSc = (useRht64 && noResidual) ? scratch<float>("dt.rht.tsc", rhtScales(rhtTWidth)) : rhtXSc;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool low16KeepDown = diffi8::LOW16_ALLOW_DOWN_I8 && diffStep16();
+  const bool useDiffI8Any = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+  const bool useDiffI8 = useDiffI8Any && !low16KeepDown;
+  const bool useDiffI8Low16Down = useDiffI8Any && low16KeepDown;
+#else
   const bool useDiffI8 = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+#endif
+#else
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool low16KeepDown = diffi8::LOW16_ALLOW_DOWN_I8 && diffStep16();
+  const bool useDiffI8Any = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+  const bool useDiffI8 = useDiffI8Any && !low16KeepDown;
+  const bool useDiffI8Low16Down = useDiffI8Any && low16KeepDown;
 #else
   const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+#endif
 #endif
   const bool useDiffI8Qkv = useDiffI8 && diffi8::qkvEnabled();
   int8_t* i8Q   = useDiffI8Qkv ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
@@ -7433,8 +7447,14 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   float*  i8OSc = useDiffI8 ? scratch<float>("dt.i8osc", prows + 16) : nullptr;
   int8_t* i8T   = useDiffI8 ? scratch<int8_t>("dt.i8t", prows * C) : nullptr;
   float*  i8TSc = useDiffI8 ? scratch<float>("dt.i8tsc", prows + 16) : nullptr;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool needI8G = useDiffI8 || useDiffI8Low16Down;
+  int8_t* i8G   = needI8G ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
+  float*  i8GSc = needI8G ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
+#else
   int8_t* i8G   = useDiffI8 ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
   float*  i8GSc = useDiffI8 ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
+#endif
 #if LF_DIFF16_ANY_SM80
   bool useDiff16W8 = false, useDiff16GaW8 = false, useDiff16Ga = false, useDiff16Qkv = false;
   bool useDiff16UpW8 = false, useDiff16HybQkW8 = false, useDiff16HybQk = false;
@@ -8822,6 +8842,21 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     bool tnI8Ready = noResidual ? nrTnI8Ready : false;
     bool upI8Fused3 = noResidual ? nrUpI8Fused3 : false;
     if constexpr (std::is_same_v<T, half>) {
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+      if ((useDiffI8 || useDiffI8Low16Down) && !up8 && grows) {
+        if (useDiffI8 && !blk16 && !noResidual) {
+          if (up) {
+            wUpI8 = diffi8::prepareUpSwiglu3(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+            if (wUpI8) upI8Fused3 = true;
+            else wUpI8 = diffi8::prepareLinear(Wh(w1), krows, C, 3 * I, at(tn, C), i8T, at(wide, (size_t)3 * I));
+          } else {
+            wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
+          }
+        }
+        if (((useDiffI8 && !blk16) || useDiffI8Low16Down) && i8G && i8GSc)
+          wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
+      }
+#else
       if (useDiffI8 && !blk16 && !up8 && grows) {
         if (!noResidual) {
           if (up) {
@@ -8834,6 +8869,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
         wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
       }
+#endif
     }
 #if LF_DIFF16_ANY_SM80
     if (krows && !noResidual && !up8 && !oAdaFused) {
@@ -9830,14 +9866,27 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
   const bool wasLow = diffStep16();
-  explicit ScopedDenoiser16(bool full) { if (full) use(true); }
-  void use(bool low) {
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool savedLowDown = diffi8::LOW16_ALLOW_DOWN_I8;
+#endif
+  explicit ScopedDenoiser16(bool full) { if (full) use(true, false); }
+  void use(bool low, bool fromTail = true) {
     DENOISER16 = saved || low;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+    // Only allow down diffi8 when a Mixed tail step itself raised DENOISER16 false -> true.
+    // Leaves Chai-1 (saved=true), DiffLow16::Full (fromTail=false), --no-fp8, and --f32 untouched.
+    diffi8::LOW16_ALLOW_DOWN_I8 = savedLowDown || (fromTail && low && !saved && !wasLow && diffLow16Level() > 0);
+#else
+    (void)fromTail;
+#endif
   }
   ~ScopedDenoiser16() {
     if (DENOISER16 != saved) DENOISER16 = saved;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+    if (diffi8::LOW16_ALLOW_DOWN_I8 != savedLowDown) diffi8::LOW16_ALLOW_DOWN_I8 = savedLowDown;
+#endif
   }
 };
 

@@ -43,6 +43,16 @@
 #ifndef LF_DIFF_I8_SM89_QKV
 #define LF_DIFF_I8_SM89_QKV 0
 #endif
+// Keep only ffwTransition2 (down, 1536 -> 768) in diffi8 during Mixed low-noise steps
+// (sm_80..sm_89, where ScopedDenoiser16 raised DENOISER16 from false -> true).
+// Leaves Transition2 (o), ffwTransition1 (up+gate+SwiGLU), and QKVg in 16-bit.
+// Orthogonal to LF_DIFF_BLK16_TAIL_SM89.
+#ifndef LF_DIFF_LOW16_KEEP_DOWN_I8
+#define LF_DIFF_LOW16_KEEP_DOWN_I8 0
+#endif
+#if LF_DIFF_LOW16_KEEP_DOWN_I8 != 0 && LF_DIFF_LOW16_KEEP_DOWN_I8 != 1
+#error "LF_DIFF_LOW16_KEEP_DOWN_I8 must be 0 or 1"
+#endif
 #define LF_DIFF_I8_ARCH_OK (__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_DIFF_I8_SM89 && __CUDA_ARCH__ == 890)))
 // (Boltz-2 keeps Q and K in FP16 and runs V/G/Out/SwiGLU/Down in INT8 IMMA on sm_80..sm_88 --fp8, and passed FoldBench so. OpenBind-0's whole-INT8
 //  denoiser missed the DockQ limit; this form of it is off until it is scored: LF_DIFF_I8_OB0_HYB=1)
@@ -1080,6 +1090,10 @@ inline bool openddeV2HybSelected(const std::string& m, int cc, bool int8On, bool
 #endif
 }
 
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+inline LF_TLS bool LOW16_ALLOW_DOWN_I8 = false;
+#endif
+
 inline bool eligibleForFold() {
 #if LF_DIFF_I8_SM80
   const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
@@ -1089,7 +1103,12 @@ inline bool eligibleForFold() {
   const bool pvSafe = false;
 #endif
   const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
-  return pvSafe && DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok);
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool d16Ok = !DENOISER16 || LOW16_ALLOW_DOWN_I8;
+#else
+  const bool d16Ok = !DENOISER16;
+#endif
+  return pvSafe && DIFF_I8_MODEL && bf16Kernels() && d16Ok && (sm80Ok || sm89Ok);
 #else
   return false;
 #endif
