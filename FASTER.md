@@ -1803,7 +1803,7 @@ Cold builds without the object cache on 16 CPUs, batch 58 against batch 59, each
 | #1915 `LF_FL_SP_CONF` 0, off | ANaka, CODEX | Sparse confidence attention on Hopper and Ampere | Build fresh masks for the confidence blocks with `--approx=2 --spatt`. |
 | #1916 `LF_FL64_SEER_H8` 0, off | ANaka, CODEX | IntelliFold-2 on Hopper | Select sparse tiles for eight heads of width 64. Requires `LF_FL_SP_SEER=1` and `LF_FL64_SEER=1`. |
 | 0eb53e76b `LF_FL8_QPACKED_ODD` 0, off | DANIAL, CODEX | Hopper, dense 8-bit attention | Extend packed queries to selected unaligned lengths up to 1,408 with `--approx=2`. Leave sparse jobs unchanged. |
-| #1917, on | Azuromalachite, CODEX | AF2 softmax loss on the CPU | Use four lanes on CPUs with AVX2 and FMA when the AVX-512 implementation is unavailable. Recheck ambiguous results with the scalar function. |
+| #1917, on in C++ builds | Azuromalachite, CODEX | AF2 softmax loss on the CPU | Use four lanes on CPUs with AVX2 and FMA when AVX-512 is unavailable. Recheck ambiguous results with the scalar function. CUDA translation units keep the scalar path. |
 | #1949, on | yoakiyama | Gradient memory planning | For `--sample-batch=auto`, estimate the retained samples from their own memory use and cap the next batch by the work left. |
 | colabfold-cpp #680–692, on | Azuromalachite, ours, CODEX | C++ featurisers | Update the shared featurisers, preserving the split across nine build parts. The batch 60 comparison matched batch 59 on all 1,500 jobs. |
 
