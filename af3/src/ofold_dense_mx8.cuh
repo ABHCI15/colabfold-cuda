@@ -31,6 +31,14 @@
 #if LF_OFOLD_DENSE_MX8_DIFF_MODE < 0 || LF_OFOLD_DENSE_MX8_DIFF_MODE > 2
 #error "LF_OFOLD_DENSE_MX8_DIFF_MODE must be 0, 1, or 2"
 #endif
+#ifndef LF_OFOLD_SWIGLU_MX8_FUSE
+#define LF_OFOLD_SWIGLU_MX8_FUSE 0
+#endif
+#if LF_OFOLD_SWIGLU_MX8_FUSE < 0 || LF_OFOLD_SWIGLU_MX8_FUSE > 1
+#error "LF_OFOLD_SWIGLU_MX8_FUSE must be 0 or 1"
+#elif LF_OFOLD_SWIGLU_MX8_FUSE == 1 && !(LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800)
+#warning "LF_OFOLD_SWIGLU_MX8_FUSE requires LF_OFOLD_DENSE_MX8=1 and CUDA >= 12.8"
+#endif
 
 namespace ofo {
 namespace dmx8 {
@@ -158,6 +166,84 @@ inline void launchQuantRowHalf(const half* X, uint8_t* Q, uint8_t* Sc, size_t ro
   const int n = (int)rows;
   quantRowHalfVec8ToMx8K<<<((n + 127) & ~127) / 8, 256, 0, STREAM>>>(X, Q, Sc, n, K, K >> 5);
 }
+
+#if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+// Fast-sigmoid fusion (sigmFastDmx) of swigluHalfSplitVec4K + quantRowHalfVec8ToMx8K (skips intermediate sH HBM write+read).
+// GV layout: [rows, 2*K] half (g = [0..K), v = [K..2K)). K must be multiple of 32.
+__global__ void __launch_bounds__(256)
+swigluHalfSplitToMx8K(const half* __restrict__ GV, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
+                      int n, int K, int nKb) {
+  const int tid = (int)threadIdx.x;
+  const int row = (int)blockIdx.x * 8 + (tid >> 5);
+  const int lane = tid & 31;
+  const int kPad = (nKb + 3) & ~3;
+  if (row >= n) {
+    if ((lane & 3) == 0) {
+      const int g = lane >> 2;
+      for (int kb0 = 0; kb0 < kPad; kb0 += 8) {
+        const int kb = kb0 + g;
+        if (kb < kPad) Sc[sfOff128x4(row, kb, nKb)] = 0u;
+      }
+    }
+    return;
+  }
+  const int g = lane >> 2;
+  const int sub = lane & 3;
+  const uint4* gRow = reinterpret_cast<const uint4*>(GV + (size_t)row * (size_t)(2 * K));
+  const uint4* vRow = gRow + (size_t)(K >> 3);
+  uint2* qRow = reinterpret_cast<uint2*>(Q + (size_t)row * (size_t)K);
+  for (int kb0 = 0; kb0 < nKb; kb0 += 8) {
+    const int kb = kb0 + g;
+    if (kb < nKb) {
+      const int idx = kb * 4 + sub;
+      const uint4 gRaw = gRow[idx];
+      const uint4 vRaw = vRow[idx];
+      const __half2* gp = reinterpret_cast<const __half2*>(&gRaw);
+      const __half2* vp = reinterpret_cast<const __half2*>(&vRaw);
+      float2 ff[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float2 gf = __half22float2(gp[q]);
+        const float2 vf = __half22float2(vp[q]);
+        const float r0 = (gf.x * sigmFastDmx(gf.x)) * vf.x;
+        const float r1 = (gf.y * sigmFastDmx(gf.y)) * vf.y;
+        const half2 h2 = __float22half2_rn(make_float2(r0, r1));
+        ff[q] = __half22float2(h2);
+      }
+      float m = fmaxf(fmaxf(fmaxf(fabsf(ff[0].x), fabsf(ff[0].y)), fmaxf(fabsf(ff[1].x), fabsf(ff[1].y))),
+                      fmaxf(fmaxf(fabsf(ff[2].x), fabsf(ff[2].y)), fmaxf(fabsf(ff[3].x), fabsf(ff[3].y))));
+      if (!isfinite(ff[0].x + ff[0].y + ff[1].x + ff[1].y + ff[2].x + ff[2].y + ff[3].x + ff[3].y)) {
+        m = __int_as_float(0x7f800000);
+      }
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+      const uint32_t code = ue8m0Of(m);
+      const float inv = ue8m0Inv(code);
+      uint2 qo;
+      if (code >= 1u && code <= 253u) {
+        __nv_fp8x2_e4m3 p0(make_float2(ff[0].x * inv, ff[0].y * inv));
+        __nv_fp8x2_e4m3 p1(make_float2(ff[1].x * inv, ff[1].y * inv));
+        __nv_fp8x2_e4m3 p2(make_float2(ff[2].x * inv, ff[2].y * inv));
+        __nv_fp8x2_e4m3 p3(make_float2(ff[3].x * inv, ff[3].y * inv));
+        qo.x = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
+        qo.y = (uint32_t)(*reinterpret_cast<uint16_t*>(&p2)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p3)) << 16);
+      } else {
+        qo.x = qo.y = (code == 0xFFu) ? 0x7f7f7f7fu : 0u;
+      }
+      qRow[idx] = qo;
+      if (sub == 0) Sc[sfOff128x4(row, kb, nKb)] = (uint8_t)code;
+    } else if (sub == 0 && kb < kPad) {
+      Sc[sfOff128x4(row, kb, nKb)] = 0u;
+    }
+  }
+}
+
+inline void launchSwigluHalfSplitToMx8(const half* gvH, uint8_t* Q, uint8_t* Sc, size_t rows, int K) {
+  if (!rows || K <= 0) return;
+  const int n = (int)rows;
+  swigluHalfSplitToMx8K<<<((n + 127) & ~127) / 8, 256, 0, STREAM>>>(gvH, Q, Sc, n, K, K >> 5);
+}
+#endif
 
 // Fused triGatePerm + MXFP8 E4M3 + 128x4 ue8m0 (self-contained so LF_OFOLD_DENSE_MX8 works w/ or w/o #1533).
 __global__ void __launch_bounds__(256)
@@ -539,6 +625,23 @@ inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH,
   if (!wp) return false;
   return runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut, beta);
 }
+
+#if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+inline const State::WPack* preparePreQuantX(const half* wH, void* Y, size_t rows, int in, int out, cudaDataType dtOut) {
+  if (EXACT || skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return nullptr;
+  if ((((uintptr_t)wH | (uintptr_t)Y) & 15u) != 0 || !wH || !Y) return nullptr;
+  if ((double)out * (double)rows * (double)in < 1.0e9) return nullptr;
+  const int n = (int)rows;
+  if (!st().ready() || !st().ensurePlan(out, n, in, 1, dtOut)) return nullptr;
+  return st().getWeight(wH, out, in);
+}
+
+inline cublasStatus_t gemmPreQuantXStatus(const uint8_t* xQ, const uint8_t* xSc, const State::WPack* wp, void* Y,
+                                          size_t rows, int in, int out, cudaDataType dtOut, float beta = 0.f) {
+  if (!xQ || !xSc || !wp || !Y) return CUBLAS_STATUS_NOT_SUPPORTED;
+  return runGemmStatus(out, (int)rows, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut, beta);
+}
+#endif
 
 inline bool gemmHalf(const half* X, const half* wH, void* Y, size_t rows, int in, int out,
                      cudaDataType dtOut, float beta = 0.f, int ldx = 0, int ldy = 0, int ldw = 0) {
