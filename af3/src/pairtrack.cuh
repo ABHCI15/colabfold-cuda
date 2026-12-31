@@ -3092,21 +3092,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           constexpr bool skipTinW8 = false;
 #endif
           bool needInput = !skipTinW8 && !tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda;
-#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 256 || CC == 320 || CC == 448) {
-            if (needInput && C == CC && PAIR16 && t2 && !outG8 && !rm.J && adaInt8Eligible(pre) && tri8_sm89::prepared() &&
-                (K == C || (K > 0 && K < C && K % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
-              const auto* wq = tri8_sm89::lookup(pre, C);
-              if (wq) {
-                RectMap rm8 = rm;
-                if (K < C) rm8.ab1 = K / 8;
-                tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
-                                       wq, a8, b8, t2, n, np8, cs8, rm8, nullptr, K);
-                needInput = false;
-              }
-            }
-          }
-#endif
 #if LF_TRI_LIVE_PROD_SM89
           int inPlanes89 = inputPlanes;
           if constexpr (CC == 320 || CC == 384 || CC == 448 || CC == 512) {
@@ -3117,6 +3102,28 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                 )
               inPlanes89 = (prodLim + 31) & ~31;
           }
+#endif
+#if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 256 || CC == 320 || CC == 448) {
+#if LF_TRI_LIVE_PROD_SM89
+            const int k89 = inPlanes89 ? inPlanes89 : K;
+#else
+            const int k89 = K;
+#endif
+            if (needInput && C == CC && PAIR16 && t2 && !outG8 && !rm.J && adaInt8Eligible(pre) && tri8_sm89::prepared() &&
+                (k89 == C || (k89 > 0 && k89 < C && k89 % 32 == 0)) && smHolds(CC <= 320 ? 2 : 1, tri8::smem<CC>())) {
+              const auto* wq = tri8_sm89::lookup(pre, C);
+              if (wq) {
+                RectMap rm8 = rm;
+                if (k89 < C) rm8.ab1 = k89 / 8;
+                tri8::run<P16, F8, CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                       wq, a8, b8, t2, n, np8, cs8, rm8, nullptr, k89);
+                needInput = false;
+              }
+            }
+          }
+#endif
+#if LF_TRI_LIVE_PROD_SM89
           if (needInput && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                              pre, a8, b8, t2, n, np8, cs8, !outgoing, inPlanes89)) {
 #else
