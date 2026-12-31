@@ -1,10 +1,11 @@
-// fg2rl2.h - Ada (sm_89, n >= 512), GeForce Blackwell (sm_120, at least 256 CTAs), and opt-in Ampere (sm_80, n >= 768) L2-tiled 32-wide FP16-accum grid attention.
-// Separate translation unit (fg2rl2_tu.cu); LF_FG2R_L2_SM12=0, LF_FG2R_L2_SM89=0, and LF_FG2R_L2_SM80=0 must all be set to compile it out.
+// fg2rl2.h - Ada (sm_89, n >= 512), GeForce Blackwell (sm_120, at least 256 CTAs), and opt-in Ampere (sm_80 n >= 768, sm_86 n >= 512) L2-tiled 32-wide FP16-accum grid attention.
+// Separate translation unit (fg2rl2_tu.cu); LF_FG2R_L2_SM12=0, LF_FG2R_L2_SM89=0, LF_FG2R_L2_SM80=0, and LF_FG2R_L2_SM86=0 must all be set to compile it out.
 // Uses standard sm_80+ mma.sync.f16.f16 + cp.async + ldmatrix (no sm_120a PTX required).
 // Not launched on sm_121 (on a GB10 only mode 2 was timed, and it gained nothing).
 //
 // Scope control:
-//   -DLF_FG2R_L2_SM12=0 -DLF_FG2R_L2_SM89=0 : compiled out
+//   Set all four LF_FG2R_L2_SMxx switches to zero to compile out the TU.
+//   LF_FG2R_L2_SM86 uses the three-stage layout only. SM12 mode 2 keeps the previous sm_86 path.
 //   -DLF_FG2R_L2_SM12=1 : 128x2 BK=32 swizzled Bias, 2 CTAs/SM (32 KB SMEM, 8wx2=16w/SM, 0 spills, -23.6% @ L=1400 / -17.6% @ L=400)
 //   -DLF_FG2R_L2_SM12=2 : 192x2 BK=48, 1 CTA/SM (66 KB SMEM, 12w, 0 spills, -13.1% @ L=1400 / -2.9% @ L=400, 0-ulp SHA-256 bit-exact!)
 #pragma once
@@ -50,13 +51,26 @@
 #if LF_FG2R_L2_SM80_MIN_N < 0
 #error "LF_FG2R_L2_SM80_MIN_N must be >= 0"
 #endif
+// Opt-in Ampere sm_86 3-stage 48 KB L2-tiled D=32 grid attention (0=off default, 1=sm_86).
+#ifndef LF_FG2R_L2_SM86
+#define LF_FG2R_L2_SM86 0
+#endif
+#if LF_FG2R_L2_SM86 != 0 && LF_FG2R_L2_SM86 != 1
+#error "LF_FG2R_L2_SM86 must be 0 or 1"
+#endif
+#ifndef LF_FG2R_L2_SM86_MIN_N
+#define LF_FG2R_L2_SM86_MIN_N 512
+#endif
+#if LF_FG2R_L2_SM86_MIN_N < 0
+#error "LF_FG2R_L2_SM86_MIN_N must be >= 0"
+#endif
 #ifndef LF_SEER_SM89
 #define LF_SEER_SM89 0
 #endif
 #ifndef LF_SEER_SM89_WIDE
 #define LF_SEER_SM89_WIDE 0
 #endif
-#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80
+#if LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -77,9 +91,10 @@ constexpr size_t STAGE = (size_t)RR * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;
 constexpr bool ST3_SM12 = (LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_ST3_SM12);
 constexpr bool ST3_SM89 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_ST3_SM89);
 constexpr bool ST3_SM80 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM80 != 0);
-constexpr size_t SMEM = (ST3_SM12 || ST3_SM89 || ST3_SM80) ? (3 * STAGE) : (2 * STAGE);
+constexpr bool ST3_SM86 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM86 != 0);
+constexpr size_t SMEM = (ST3_SM12 || ST3_SM89 || ST3_SM80 || ST3_SM86) ? (3 * STAGE) : (2 * STAGE);
 
-// Returns true iff native device code is present (ptxVersion == 80 && binaryVersion == 80 on sm_80, ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
+// Returns true iff native device code is present (ptxVersion == 80 && binaryVersion == 80 on sm_80, ptxVersion == 86 && binaryVersion == 86 on sm_86, ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
 // for all 3 instantiations (<half, false>, <half, true>, <__nv_bfloat16, false>). Called once outside capture.
 bool ready(int cc);
 
