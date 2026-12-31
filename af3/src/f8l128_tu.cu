@@ -4,14 +4,18 @@
 #include "f8l128.h"
 #if LF_F8L128_SM12 || LF_F8L128_SM89
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 #include <type_traits>
 #ifndef LF_F8_MX8_UNIT_SM12
-#define LF_F8_MX8_UNIT_SM12 0
+#define LF_F8_MX8_UNIT_SM12 2  // 0: plain FP8 MMA, 1: force unit-MX8 in RR2+RR4, 2: auto unit-MX8 in RR2 on 170-SM GeForce sm_120
 #endif
-#if LF_F8_MX8_UNIT_SM12 != 0 && LF_F8_MX8_UNIT_SM12 != 1
-#error "LF_F8_MX8_UNIT_SM12 must be 0 or 1"
+#if LF_F8_MX8_UNIT_SM12 != 0 && LF_F8_MX8_UNIT_SM12 != 1 && LF_F8_MX8_UNIT_SM12 != 2
+#error "LF_F8_MX8_UNIT_SM12 must be 0, 1, or 2"
 #endif
+#define F8L128_AUTO_UNIT_MX8 (LF_F8L128_SM12 && LF_F8_MX8_UNIT_SM12 == 2)
 
 namespace f8l128 {
 static_assert(SMEM <= 101376 && 2 * (SMEM + 1024) <= 101376, "fits sm_12x 99 KB max dynamic SMEM at 2 CTAs/SM");
@@ -50,26 +54,40 @@ __device__ __forceinline__ void mma8h(uint32_t* c, const uint32_t* a, uint32_t b
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
     : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+template <bool UNIT_MX8 = (LF_F8_MX8_UNIT_SM12 == 1)>
 __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if LF_F8_MX8_UNIT_SM12 && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-  const uint32_t s = 0x7F7Fu;
-  asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
-               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %10, {0,0};"
-               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+  if constexpr (UNIT_MX8) {
+    const uint32_t s = 0x7F7Fu;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %10, {0,0};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+  } else {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
 #else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+template <bool UNIT_MX8 = (LF_F8_MX8_UNIT_SM12 == 1)>
 __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t* a, uint32_t b0, uint32_t b1) {
   float d1, d3;
-#if LF_F8_MX8_UNIT_SM12 && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-  const uint32_t s = 0x7F7Fu;
-  asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
-               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000}, %10, {0,0}, %10, {0,0};"
-               : "+f"(d0), "=f"(d1), "+f"(d2), "=f"(d3)
-               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+  if constexpr (UNIT_MX8) {
+    const uint32_t s = 0x7F7Fu;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000}, %10, {0,0}, %10, {0,0};"
+                 : "+f"(d0), "=f"(d1), "+f"(d2), "=f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+  } else {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000};"
+                 : "+f"(d0), "=f"(d1), "+f"(d2), "=f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
 #else
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000};"
@@ -91,12 +109,12 @@ __device__ __forceinline__ int vOff(int r, int c) { return r * BK + ((c ^ ((r >>
 __device__ __forceinline__ int bSwz64(int r, int c8) { return r * LDB + ((c8 ^ (r & 7)) * 8); }
 #endif
 
-template <bool SPEC, bool LINES, bool NOGATE>
-__global__ void __launch_bounds__(WARPS * RR * 32, 2)
-flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
-                const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
-                int heads, size_t rows, int sw, bool qgPack) {
 #if F8L128_DEV
+template <bool SPEC, bool LINES, bool NOGATE, bool UNIT_MX8>
+__device__ __forceinline__ void
+flash8L128Sm12Body(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
+                   const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
+                   int heads, size_t rows, int sw, bool qgPack) {
   extern __shared__ __align__(16) unsigned char smem[];
   const uint32_t sb = su(smem);
   const int tid = (int)threadIdx.x;
@@ -372,13 +390,13 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
           ldsm4u(v1, Vbase + (uint32_t)(et * 8 * BK));
 #pragma unroll
           for (int mt = 0; mt < MT; ++mt) {
-            mma8f(o[mt][et],     pa[mt], v1[0], v1[1]);
-            mma8f(o[mt][et + 1], pa[mt], v1[2], v1[3]);
+            mma8f<UNIT_MX8>(o[mt][et],     pa[mt], v1[0], v1[1]);
+            mma8f<UNIT_MX8>(o[mt][et + 1], pa[mt], v1[2], v1[3]);
           }
         }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt)
-          mma8f_lsum(lsum[mt][0], lsum[mt][1], pa[mt], 0x38383838u, 0x38383838u);
+          mma8f_lsum<UNIT_MX8>(lsum[mt][0], lsum[mt][1], pa[mt], 0x38383838u, 0x38383838u);
       }
     }
   };
@@ -443,15 +461,42 @@ flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, c
     }
     __syncwarp();
   }
+}
+#endif
+
+template <bool SPEC, bool LINES, bool NOGATE>
+__global__ void __launch_bounds__(WARPS * RR * 32, 2)
+flash8L128Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
+                const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
+                int heads, size_t rows, int sw, bool qgPack) {
+#if F8L128_DEV
+  flash8L128Sm12Body<SPEC, LINES, NOGATE, (LF_F8_MX8_UNIT_SM12 == 1)>(
+      qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
 #else
   (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
   (void)n; (void)NK; (void)heads; (void)rows; (void)sw; (void)qgPack;
 #endif
 }
 
+#if F8L128_AUTO_UNIT_MX8
+template <bool SPEC, bool LINES, bool NOGATE>
+__global__ void __launch_bounds__(WARPS * RR * 32, 2)
+flash8L128UnitMx8Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, const uint8_t* __restrict__ Vt8,
+                       const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
+                       int heads, size_t rows, int sw, bool qgPack) {
+#if F8L128_DEV && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  flash8L128Sm12Body<SPEC, LINES, NOGATE, true>(
+      qkvg, K8, Vt8, bias, biasStride, out, n, NK, heads, rows, sw, qgPack);
+#else
+  (void)qkvg; (void)K8; (void)Vt8; (void)bias; (void)biasStride; (void)out;
+  (void)n; (void)NK; (void)heads; (void)rows; (void)sw; (void)qgPack;
+#endif
+}
+#endif
+
 static bool prepKernel(const void* fn) {
   cudaFuncAttributes a{};
-  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.ptxVersion < 120) {
+  if (cudaFuncGetAttributes(&a, fn) != cudaSuccess || a.ptxVersion < 120 || a.numRegs <= 4) {
     (void)cudaGetLastError();
     return false;
   }
@@ -462,7 +507,7 @@ static bool prepKernel(const void* fn) {
   return true;
 }
 
-bool ready() {
+static bool prepPlainForms() {
   return prepKernel((const void*)flash8L128Sm12K<false, true,  true>) &&
          prepKernel((const void*)flash8L128Sm12K<true,  true,  true>) &&
          prepKernel((const void*)flash8L128Sm12K<false, false, true>) &&
@@ -486,7 +531,7 @@ static bool prepKernelSm89(const void* fn) {
   return true;
 }
 
-bool readySm89() {
+static bool prepSm89Forms() {
   return prepKernelSm89((const void*)flash8L128Sm12K<false, true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<true,  true,  true>) &&
          prepKernelSm89((const void*)flash8L128Sm12K<false, false, true>) &&
@@ -495,8 +540,123 @@ bool readySm89() {
          prepKernelSm89((const void*)flash8L128Sm12K<true,  false, false>);
 }
 #else
-bool readySm89() { return false; }
+static bool prepSm89Forms() { return false; }
 #endif
+#endif
+
+#if F8L128_AUTO_UNIT_MX8
+static bool prepUnitForms() {
+  return prepKernel((const void*)flash8L128UnitMx8Sm12K<false, true,  true>) &&
+         prepKernel((const void*)flash8L128UnitMx8Sm12K<true,  true,  true>) &&
+         prepKernel((const void*)flash8L128UnitMx8Sm12K<false, false, true>) &&
+         prepKernel((const void*)flash8L128UnitMx8Sm12K<true,  false, true>) &&
+         prepKernel((const void*)flash8L128UnitMx8Sm12K<false, false, false>) &&
+         prepKernel((const void*)flash8L128UnitMx8Sm12K<true,  false, false>);
+}
+
+struct DevUnitState {
+  static constexpr int MAX_DEV = 64;
+  // 0: uninit, 1: sm_12x plain ready, 2: sm_120a 170-SM GeForce unit-MX8 ready, 3: sm_89 plain ready
+  std::atomic<uint8_t> state[MAX_DEV]{};
+  std::mutex mu;
+};
+
+static DevUnitState sDevUnit{};
+
+// Single-atomic fast path + serialized cold per-device-ordinal probe/prep (capture-safe).
+// Returns 2 (unit-MX8), 1 (sm_12x plain), 3 (sm_89 plain, when !wantSm12), or 0 (unready/failed).
+template <class ProbeFn, class PrepPlain12Fn, class PrepUnit12Fn, class PrepSm89Fn>
+static uint8_t selectDevForm(DevUnitState& st, int dev, bool capturing, bool wantSm12,
+                             ProbeFn&& probeGeForce170, PrepPlain12Fn&& prepPlain12,
+                             PrepUnit12Fn&& prepUnit12, PrepSm89Fn&& prepPlain89) {
+  if (dev < 0) return 0u;
+  if (dev >= DevUnitState::MAX_DEV) {
+    if (capturing) return 0u;
+    if (probeGeForce170(dev) && prepUnit12()) return 2u;
+    if (prepPlain12()) return 1u;
+    if (!wantSm12 && prepPlain89()) return 3u;
+    return 0u;
+  }
+  uint8_t s = st.state[dev].load(std::memory_order_acquire);
+  if (s != 0u) return (wantSm12 && s == 3u) ? 0u : s;
+  if (capturing) return 0u;
+  std::lock_guard<std::mutex> lk(st.mu);
+  s = st.state[dev].load(std::memory_order_acquire);
+  if (s != 0u) return (wantSm12 && s == 3u) ? 0u : s;
+  if (probeGeForce170(dev) && prepUnit12()) {
+    st.state[dev].store(2u, std::memory_order_release);
+    return 2u;
+  }
+  if (prepPlain12()) {
+    st.state[dev].store(1u, std::memory_order_release);
+    return 1u;
+  }
+  if (!wantSm12 && prepPlain89()) {
+    st.state[dev].store(3u, std::memory_order_release);
+    return 3u;
+  }
+  return 0u;
+}
+
+static bool probeGeForce170(int dev) {
+  cudaDeviceProp p{};
+  if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  return p.major == 12 && p.minor == 0 && p.multiProcessorCount == 170 &&
+         p.name[0] != '\0' && std::strstr(p.name, "GeForce") != nullptr;
+}
+
+static bool prepSm89Helper() {
+#if LF_F8L128_SM89
+  return prepSm89Forms();
+#else
+  return false;
+#endif
+}
+
+static uint8_t resolveCurrentDevice(bool capturing, bool wantSm12) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0u; }
+  return selectDevForm(sDevUnit, dev, capturing, wantSm12,
+                       probeGeForce170, prepPlainForms, prepUnitForms, prepSm89Helper);
+}
+
+static bool selectUnitForLaunch(cudaStream_t stream) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  const cudaError_t cerr = cudaStreamIsCapturing(stream, &cap);
+  bool capturing = (cap != cudaStreamCaptureStatusNone);
+  if (cerr != cudaSuccess) {
+    (void)cudaGetLastError();
+    capturing = true;
+  }
+  return resolveCurrentDevice(capturing, false) == 2u;
+}
+#endif
+
+bool ready() {
+#if F8L128_AUTO_UNIT_MX8
+  const uint8_t s = resolveCurrentDevice(false, true);
+  return s == 1u || s == 2u;
+#else
+  return prepPlainForms();
+#endif
+}
+
+#if LF_F8L128_SM89
+bool readySm89() {
+  if (!prepSm89Forms()) return false;
+#if F8L128_AUTO_UNIT_MX8
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < DevUnitState::MAX_DEV) {
+    std::lock_guard<std::mutex> lk(sDevUnit.mu);
+    if (sDevUnit.state[dev].load(std::memory_order_acquire) == 0u) {
+      sDevUnit.state[dev].store(3u, std::memory_order_release);
+    }
+  } else {
+    (void)cudaGetLastError();
+  }
+#endif
+  return true;
+}
 #endif
 
 template <bool SPEC, bool LINES, bool NOGATE>
@@ -505,6 +665,9 @@ static void launchImpl(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
                        bool qgPack, cudaStream_t stream) {
   const int W = heads * 32;
   const size_t per = (size_t)(65535 / heads) * RR;
+#if F8L128_AUTO_UNIT_MX8
+  const bool useUnit = selectUnitForLaunch(stream);
+#endif
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR - 1) / RR * heads));
@@ -514,6 +677,13 @@ static void launchImpl(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
     const uint8_t* kAt = LINES ? (K8 + at * (size_t)W * (size_t)NK) : (K8 + at * (size_t)n * (size_t)W);
     const uint8_t* vAt = Vt8 + at * (size_t)W * (size_t)NK;
     half* oAt = out + at * (size_t)n * (size_t)W;
+#if F8L128_AUTO_UNIT_MX8
+    if (useUnit) {
+      flash8L128UnitMx8Sm12K<SPEC, LINES, NOGATE><<<grid, 32 * WARPS * RR, SMEM, stream>>>(
+          qAt, kAt, vAt, bias, biasStride, oAt, n, NK, heads, r, sw, qgPack);
+      continue;
+    }
+#endif
     flash8L128Sm12K<SPEC, LINES, NOGATE><<<grid, 32 * WARPS * RR, SMEM, stream>>>(
         qAt, kAt, vAt, bias, biasStride, oAt, n, NK, heads, r, sw, qgPack);
   }
