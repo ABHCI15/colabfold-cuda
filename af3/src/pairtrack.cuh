@@ -21,6 +21,7 @@
 #if LF_FL_SP_CONF != 0
 #include "sp_conf.h"
 #endif
+#include "deadqk_host.cuh"
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mpfa12 {
 inline LF_TLS bool IN_CONF_HEAD = false;
@@ -7317,6 +7318,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
   GridWideBias gridWideBias;
 #endif
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+  bool deadPComputed = false, deadPUnavailable = false;
+#endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::STATE.row0 = (int)r0;
@@ -8248,7 +8252,55 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               directDone = true;
             } else
 #endif
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+            {
+              {
+                const int deadLiveH = deadqk::liveHeadsOf(pre, heads);
+                const int nDead = heads - deadLiveH;
+                const int allocDead = std::max(nDead, deadqk::MAX_DEAD_HEADS);
+                const bool useDeadQk = (nDead > 0 && !deadPUnavailable && D == 32 && bias && !m &&
+                                        !flashRegStaged() && !FLASH_QHI && !fl90::PV_HACC_OFF &&
+                                        !fl90::PV_HACC_HOLD && !fl90::use(n, rows) && ccOf() != 100 &&
+                                        deadqk::ready16(ccOf()) && (stride & 7) == 0 &&
+                                        !(((uintptr_t)qkvgOut | (uintptr_t)bias | (uintptr_t)g16) & 15));
+                half* deadP = nullptr;
+                if (useDeadQk) {
+                  const bool capturing = capturingNow();
+                  if (!capturing || fl90::pvOvfSlot())
+                    deadP = deadqk::probabilityBuffer<half>("deadqk.P16", (size_t)allocDead * n * stride, capturing);
+                  deadPUnavailable = !deadP;
+                }
+                if (deadP) {
+                  bool needPv = (deadLiveH == 0);
+                  if (deadLiveH > 0) {
+                    deadqk::LiveHeadsScope dqkScope(deadLiveH);
+                    directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+                    needPv = directDone && dqkScope.honored();
+                  } else {
+                    directDone = true;
+                  }
+                  if (directDone && needPv) {
+                    if (!deadPComputed) {
+                      deadqk::launchSoftmax16(bias, deadP, deadLiveH, nDead, n, stride, STREAM);
+                      deadPComputed = true;
+                    }
+                    const size_t W_dqk = (size_t)heads * D;
+                    const size_t rs_dqk = (size_t)n * 4 * W_dqk, ps_dqk = 4 * W_dqk;
+                    const size_t ors_dqk = trOut ? W_dqk : (size_t)n * W_dqk;
+                    const size_t ops_dqk = trOut ? (LF_GRID_DIRECT ? rows * W_dqk : (size_t)n * W_dqk) : W_dqk;
+                    unsigned* ovfDqk = fl90::pvOvfDev();  // capture hit was checked before live work
+                    fl90::PV_HACC_USED = true;
+                    deadqk::launchPv16<P16>(qkvgOut, deadP, stride, g16, deadLiveH, nDead,
+                                            n, heads, rows, rs_dqk, ps_dqk, ors_dqk, ops_dqk, ovfDqk, STREAM);
+                  }
+                }
+              }
+              if (!directDone)
+                directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+            }
+#else
             directDone = flashGrid2RDirect<P16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut);
+#endif
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
             seer_sm89::clearFused();
 #endif

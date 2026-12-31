@@ -428,11 +428,17 @@ inline bool run32(const half* qkvg, const half* bias, int stride, OT* out, int n
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 24576;
   if (!ready32<OT>(BYTES)) return false;
-  const int sw = FA2_SW_SMALL;
-  const size_t per = (size_t)(65535 / heads) * 2;
+  const int runHeads =
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+      deadqk::activeHeads(heads);
+#else
+      heads;
+#endif
+  const int sw = (runHeads < heads && FA2_SW_SMALL < 0) ? 0 : FA2_SW_SMALL;
+  const size_t per = (size_t)(65535 / runHeads) * 2;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
-    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * heads));
+    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * runHeads));
     if constexpr (std::is_same_v<OT, half>) {
       flashGrid80_64x2K<half><<<grid, 128, BYTES, STREAM>>>(
           qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,

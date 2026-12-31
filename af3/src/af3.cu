@@ -562,6 +562,10 @@ static int foldMain(int argc, char** argv) {
   std::function<bool(const std::string&)> skipWarmHalf;
   if (haveWeights) {
     M.upload(0); live::compactTransitions(0, !fast); live::orderPlanes(0, !fast);
+#if LF_DEAD_QK_HEADS
+    deadqk::orderHeads(0, !fast);
+    if (!deadqk::HEAD_INFO.empty()) (void)fl90::pvOvfDev();
+#endif
 #if LF_BILINEAR_QK_D32_ANY
     // --batch and --serve check each job against the process precision and
     // approximation level (jobPrecisionFlag). Factor the resident weights once,
@@ -827,6 +831,9 @@ static int foldMain(int argc, char** argv) {
   trans_wide_ada::setModel(ownModelName());
 #endif
   foldsAlone();
+#if LF_DEAD_QK_HEADS
+  deadqk::orderHeads((int)M.segs.size() - 1, !fast);
+#endif
   scanZeroWeights((int)M.segs.size() - 1);     // (an input directory carrying weights of its own: common.cuh, DEAD MODULES)
   if (fast) {
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)

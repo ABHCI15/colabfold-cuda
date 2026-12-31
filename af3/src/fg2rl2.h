@@ -62,6 +62,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "deadqk.h"
 
 namespace fg2rl2 {
 constexpr int WARPS = (LF_FG2R_L2_SM12 == 2) ? 6 : 4;
@@ -93,6 +94,17 @@ void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat1
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                 int sw, unsigned* pvOvf, cudaStream_t stream);
+#if LF_DEAD_QK_HEADS
+void launchHalfLive(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                    int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                    int sw, unsigned* pvOvf, cudaStream_t stream);
+
+void launchBf16Live(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                    int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                    int sw, unsigned* pvOvf, cudaStream_t stream);
+#endif
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
 constexpr int RR4 = 4;
 constexpr size_t STAGE_RR4 = (size_t)RR4 * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;  // 24,576 B
@@ -111,6 +123,17 @@ void launchBf16RR4(const half* qkvg, const half* bias, int biasStride, __nv_bflo
                    int n, int heads, float scale, const float* qBias, size_t rows,
                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                    int sw, unsigned* pvOvf, cudaStream_t stream);
+#if LF_DEAD_QK_HEADS
+void launchHalfRR4Live(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                       int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, unsigned* pvOvf, cudaStream_t stream);
+
+void launchBf16RR4Live(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                       int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, unsigned* pvOvf, cudaStream_t stream);
+#endif
 #if LF_MOL1_F8L128_SM12 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
 bool readyF8RR4(cudaStream_t stream);
 bool launchBf16F8RR4(const half* g16, const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8,
