@@ -78,6 +78,7 @@ inline std::vector<int> cropTokens(const Example&, const of3::Layout&, int, cons
 namespace {
 
 static uint64_t gFails = 0;
+static std::string gRefDigest;
 
 static void check(bool ok, const char* msg) {
   if (!ok) {
@@ -195,6 +196,7 @@ static void runParity() {
     check(r3.crop == 768 && r3.paeOn && r3.trunkEval, "finetune3 fields");
   }
 
+  Hasher HAll;
   // cycleRows & templateDraw parity
   {
     Hasher H;
@@ -211,6 +213,7 @@ static void runParity() {
     }
     H.pod((uint64_t)gen());
     std::printf("DIG draws=%016llx\n", (unsigned long long)H.h);
+    HAll.pod(H.h);
   }
 
   // cropTokens parity across empty/1/2/3..8/>8 preferred, contiguous & interleaved, odd asym IDs,
@@ -247,12 +250,42 @@ static void runParity() {
       std::string strat;
       auto keep = R.cropTokens(fx.e, fx.L, c.budget, gen, strat);
       H.vec(keep);
+      // Only compare the digest when a same-toolchain reference is supplied:
+      // cropTokens draws through std::shuffle and the distributions, whose
+      // generator consumption is implementation-defined, so every DIG line
+      // differs between libstdc++ and libc++. These invariants are portable,
+      // and they are what makes gFails reachable from this block at all.
+      {
+        const int nTok = c.nChains * c.tpc;
+        const size_t want = (size_t)std::min(c.budget, nTok);
+        std::vector<int> sorted = keep;
+        std::sort(sorted.begin(), sorted.end());
+        check(keep.size() == want, "cropTokens kept a different count than the budget");
+        check(sorted.empty() || (sorted.front() >= 0 && sorted.back() < nTok),
+              "cropTokens kept a token outside the fixture");
+        check(strat == "ContiguousCropping" || strat == "SpatialCropping" ||
+                  strat == "SpatialInterfaceCropping",
+              "cropTokens reported an unknown strategy");
+        check(R.lastSpatial == (strat != "ContiguousCropping"),
+              "lastSpatial disagrees with the reported strategy");
+      }
       H.str(strat);
       H.pod(R.lastSpatial);
       H.pod((uint64_t)gen());
     }
     std::printf("DIG %-20s=%016llx\n", c.name, (unsigned long long)H.h);
+    HAll.pod(H.h);
     std::fflush(stdout);
+  }
+
+  if (!gRefDigest.empty()) {
+    char hexBuf[32];
+    std::snprintf(hexBuf, sizeof hexBuf, "%016llx", (unsigned long long)HAll.h);
+    if (gRefDigest != hexBuf)
+      std::fprintf(stderr, "REF DIGEST MISMATCH: got=%s expected=%s\n", hexBuf, gRefDigest.c_str());
+    check(gRefDigest == hexBuf, "combined parity digest does not match --ref-digest");
+  } else {
+    std::printf("DIG combined=%016llx\n", (unsigned long long)HAll.h);
   }
 
   if (gFails != 0) {
@@ -329,6 +362,18 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench-only") == 0) benchOnly = true;
     else if (std::strcmp(argv[i], "--parity-only") == 0) parityOnly = true;
+    else if (std::strcmp(argv[i], "--ref-digest") == 0) {
+      if (!gRefDigest.empty() || i + 1 >= argc || std::strlen(argv[i + 1]) != 16 ||
+          std::strspn(argv[i + 1], "0123456789abcdef") != 16) {
+        std::fprintf(stderr, "supply --ref-digest once with the 16 lowercase hex digits from DIG combined\n");
+        return 2;
+      }
+      gRefDigest = argv[++i];
+    }
+  }
+  if (benchOnly && (parityOnly || !gRefDigest.empty())) {
+    std::fprintf(stderr, "--bench-only skips parity checks and cannot be combined with parity options\n");
+    return 2;
   }
   if (!benchOnly) runParity();
   if (!parityOnly) runBench();
