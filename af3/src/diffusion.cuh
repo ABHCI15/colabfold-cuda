@@ -4442,6 +4442,14 @@ inline bool adaTokGrid(bool a16) {
 #if LF_DIFF_LOW16_SM89 != 0 && LF_DIFF_LOW16_SM89 != 1
 #error "LF_DIFF_LOW16_SM89 must be 0 or 1"
 #endif
+// Opt-in (default OFF) per-model low-noise 16-bit denoiser tail on Blackwell (sm_120),
+// applying diffLow16ModelLevel(m) (gated by LF_DIFF_LOW16_MODELS) when LF_DIFF_LOW16_LEVEL < 0.
+#ifndef LF_DIFF_LOW16_SM12
+#define LF_DIFF_LOW16_SM12 0
+#endif
+#if LF_DIFF_LOW16_SM12 != 0 && LF_DIFF_LOW16_SM12 != 1
+#error "LF_DIFF_LOW16_SM12 must be 0 or 1"
+#endif
 inline float diffLow16Level() { return LF_DIFF_LOW16_LEVEL < 0 ? DIFF_LOW16_MODEL : (float)LF_DIFF_LOW16_LEVEL; }
 // The lowest of 0.1, 1 and 4 A at which nine complexes (45 samples, H100, --fp8 --approx=2) had their backbone C-N bonds
 // within 0.005 A of --no-fp8 in the mean and within 1.1 times its spread. Models not measured take 4.
@@ -4464,6 +4472,9 @@ inline float diffLow16AutoLevel(const std::string& m, int cc, bool bf16Ok = true
   if (cc == 90) return diffLow16ModelLevel(m);
 #if LF_DIFF_LOW16_SM89
   if (cc == 89) return diffLow16ModelLevel(m);
+#endif
+#if LF_DIFF_LOW16_SM12
+  if (cc == 120) return diffLow16ModelLevel(m);
 #endif
   if (LF_DIFF_I8_SM80 && (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) &&
       bf16Ok && cc >= 80 && cc < 89 && m == "rosettafold3")
