@@ -27,8 +27,8 @@ def main():
         host = excerpt(kernel, "  const int perRowP8 = p8Rem1 ?", "    bal.kvFirst = kvfSaved;\n  }\n#endif")
         geometry = excerpt(kernel, "  const bool p8Rem1 = (PAIR8 == 2)", "totalItemsP8 = rg8 * heads * perSgP8;\n#endif")
         fast_div = excerpt(kernel, "  auto bDiv =", "\n  };")
-        decoder = excerpt(kernel, "  auto itemAt =", "    } else if constexpr (SPLIT) {")
-        decoder = decoder.removesuffix(" else if constexpr (SPLIT) {") + "\n    return false;\n  };"
+        decoder = excerpt(kernel, "  auto itemAt =", "    } else if (st.on) {")
+        decoder = decoder.removesuffix(" else if (st.on) {") + "\n    return false;\n  };"
         # The production scalar fallback uses ordinary division for both the balanced
         # launch permutation and the mapping of each item to its head and row group.
         scalar = decoder.replace("auto itemAt =", "auto scalarAt =")

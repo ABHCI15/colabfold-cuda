@@ -140,7 +140,7 @@ static void launchPdl4Split16(K kernel, dim3 grid, dim3 block, size_t smem, cons
   }
 }
 #endif
-template <int LAST, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false, bool SPARSE = false>
+template <int LAST, bool APPROX, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false, bool SPARSE = false, int SP_MODE = -1>
 #if LF_FL16_SP_DYN
 __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constant__ Params p, const __grid_constant__ SplitTail st, uint32_t* dynTicket) {
 #else
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #endif
   constexpr bool IS_P8 = (PAIR8 > 0);
   constexpr bool rotateQuads = SPARSE && (LF_FL16_SEER_ROT4 == 1 || (GATED && LF_FL16_SEER_ROT4 == 2));
-  static_assert(!IS_P8 || (!SPLIT && ((QWG && BS3) || (!APPROX && !QWG))), "PAIR8 requires (!SPLIT && (QWG+BS3 or !APPROX))");
+  static_assert(!IS_P8 || ((QWG && BS3) || (!APPROX && !QWG)), "PAIR8 requires (QWG+BS3 or !APPROX)");
   using Sm = Fl16SmemCfg<IS_P8, APPROX, GATED>;
   constexpr int D = Sm::D, NST = Sm::NST, QSLOTS = Sm::QSLOTS;
   constexpr int KV_ROW = Sm::KV_ROW, KV0_OFF = Sm::KV0_OFF, KV1_OFF = Sm::KV1_OFF, STG = Sm::STG;
@@ -204,9 +204,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   PDL_WAIT();
   PDL_TRIGGER();
   const int G = (int)gridDim.x;
-#if LF_FL_FASTDIV
-  const int rotMode = IS_P8 ? 0 : st.rotMode;
-#else
+#if !LF_FL_FASTDIV
   auto gcdInt = [](int a, int b) { while (b) { int t = a % b; a = b; b = t; } return a; };
   const bool pairedPeriod = LF_FL16_SEER_HP2 && SPARSE && p.rowHeads && heads == 4 && st.headPair;
   const int period = pairedPeriod ? 2 * qtp : qtp;
@@ -311,7 +309,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         isPair = true; isTrip = false; row0 = (sg << 3); q0 = (qt1 - 2) * BQ;
       }
       return true;
-    } else if constexpr (SPLIT) {
+    } else {
+      if (SP_MODE == 1 || (SP_MODE < 0 && st.on)) {
+      if constexpr (SP_MODE != 0) {
       isPair = false;
       const int c = (int)blockIdx.x;
       int grp, qTile0;
@@ -389,10 +389,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       }
       q0 = qTile0 * BQ;
       return true;
-    } else {
+      }
+      }
+      if constexpr (SP_MODE != 1) {
       isPair = false;
 #if LF_FL_FASTDIV
-      const int b = (rotMode == 0) ? (int)blockIdx.x : st.fdG.rem((int)blockIdx.x + k * rotMode, G);
+      const int b = (st.rotMode == 0) ? (int)blockIdx.x : st.fdG.rem((int)blockIdx.x + k * st.rotMode, G);
 #else
       const int b = (rotMode == 0) ? (int)blockIdx.x : (((int)blockIdx.x + k * rotMode) % G);
 #endif
@@ -447,6 +449,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       isTrip = (qi >= nQuad);
       q0 = (isTrip ? (nQuad * 4 + (qi - nQuad) * 3) : (qi * 4)) * BQ;
       return true;
+      }
+      return false;
     }
   };
   auto getItemMask = [&](int q0, int row0, int h, bool isTrip, bool isPair) -> uint64_t {
@@ -1146,7 +1150,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       int curS = (int)(u & 1u); uint32_t curPh = (u >> 1) & 1u;
       barWait(full + curS, curPh);
       constexpr bool USE_PAIR_OV = !USE_4P && (LF_FL16_4X4_OPT ? true : ((PAIR8 == 1) && (LAST == 64)));
-      constexpr bool USE_PAIR_G2 = !USE_4P && ((!SPLIT && PAIR8 == 0 && (LAST == 48 || LAST == 32)) || (PAIR8 == 2));
+      constexpr bool USE_PAIR_G2 = !USE_4P && ((PAIR8 == 0 && (LAST == 48 || LAST == 32)) || (PAIR8 == 2));
       uint32_t hold[USE_4P ? 12 : 1];
       if constexpr (USE_4P) {
         loadBiasMaskXor4x4<64, false, STG, BIAS_T>(0, bSlot, curS, n, tig, bBase0, carry);
@@ -1460,14 +1464,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 
 // A form of streamRows16_4x4K named by a type: fl16HotK<F16x4<...>>() is its kernel. The forms folds launch by default are
 // instantiated in flash90_4x4_16_hot_tu.cu alone (flash90_4x4_16_hot.h); every other form stays in the unit that reaches it.
-template <int LAST, bool APPROX, bool SPLIT, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false>
+template <int LAST, bool APPROX, bool QWG = false, bool BS3 = false, bool BIAS_T = false, int PAIR8 = 0, bool GATED = false, bool RF3_TRIM = false, int SP_MODE = -1>
 struct F16x4 {
 #if LF_FL16_SP_DYN
   using T = void (*)(Params, SplitTail, uint32_t*);
 #else
   using T = void (*)(Params, SplitTail);
 #endif
-  static T k() { return streamRows16_4x4K<LAST, APPROX, SPLIT, QWG, BS3, BIAS_T, PAIR8, GATED, RF3_TRIM>; }
+  static T k() { return streamRows16_4x4K<LAST, APPROX, QWG, BS3, BIAS_T, PAIR8, GATED, RF3_TRIM, false, SP_MODE>; }
 };
 template <class F> typename F::T fl16HotK() { return F::k(); }
 #include "flash90_4x4_16_hot.h"
@@ -1594,15 +1598,14 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
   if (LF_FL16_HEADMAJOR_22 && p.rowHeads && usePair8 && qt1 == 22 && p.heads == 4 && p.approx) {
     p.rowHeads = false;
   }
-  auto go = [&](auto apTag, auto trimTag, auto spTag, auto btTag) {
-    constexpr bool SP = decltype(spTag)::value;
+  auto go = [&](auto apTag, auto trimTag, auto btTag) {
     constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
     constexpr bool BT = decltype(btTag)::value;
     constexpr size_t SMEM = Fl16SmemCfg<false, AP, GATED>::SMEM_B;
     constexpr size_t SMEM_P8 = Fl16SmemCfg<true, AP, GATED>::SMEM_B;
 #if LF_FL16_DENSE_SWAP3 == 2
-    if (usePair8 && !SP && st.S) {
+    if (usePair8 && !st.on && st.S) {
       static thread_local bool logged = false;
       if (!logged) {
         fprintf(stderr, "flash90_4x4: dense swap3 n=%d rows=%d heads=%d last=%d rh=%d approx=%d gated=%d P=%d G=%d\n",
@@ -1640,33 +1643,31 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
 #endif
             };
             // Change only the sparse item order. Keep all tensor maps and the dense control fixed.
-            if constexpr (!decltype(spTag)::value) {
-              if (usePair8) {
-                if constexpr (LAST == 32) {
-                  if (p8Rem1) {
-                    auto k = streamRows16_4x4K<LAST, true, false, true, true, BT, 2, GATED, RF3, true>;
-                    static thread_local bool ready = false;
-                    launchSp(k, gridP8, SMEM_P8, ready);
-                    return;
-                  }
-                }
-                // With LF_FL16_SEER_NOPAIR!=0, maskNoPair disables p8Rem2 (PAIR8=1) unconditionally
-                // for GATED and whenever p.spJoint is set (all default AF3 16b Seer models under SEER_JOINT).
-                constexpr bool CAN_SP_P8_1 = (LF_FL16_SEER_NOPAIR == 0) ||
-                    (!GATED && ((LF_AF2_SEER16 != 0) || (LF_AF2_SP != 0) || (LF_FL_SP_128TILE != 0) || (LF_FL_SEER_JOINT == 0) || ((LF_FL_SEER16_MODELS & ~LF_FL_SEER_JOINT_MODELS) != 0)));
-                if constexpr (CAN_SP_P8_1) {
-                  auto k = streamRows16_4x4K<LAST, true, false, true, true, BT, 1, GATED, RF3, true>;
+            if (!st.on && usePair8) {
+              if constexpr (LAST == 32) {
+                if (p8Rem1) {
+                  auto k = streamRows16_4x4K<LAST, true, true, true, BT, 2, GATED, RF3, true>;
                   static thread_local bool ready = false;
                   launchSp(k, gridP8, SMEM_P8, ready);
-                } else {
-                  fprintf(stderr, "flash90_4x4: unreachable 16b sparse PAIR8=1 (n=%d, gated=%d, spJoint=%d)\n",
-                          p.n, (int)GATED, (int)p.spJoint);
-                  exit(1);
+                  return;
                 }
-                return;
               }
+              // With LF_FL16_SEER_NOPAIR!=0, maskNoPair disables p8Rem2 (PAIR8=1) unconditionally
+              // for GATED and whenever p.spJoint is set (all default AF3 16b Seer models under SEER_JOINT).
+              constexpr bool CAN_SP_P8_1 = (LF_FL16_SEER_NOPAIR == 0) ||
+                  (!GATED && ((LF_AF2_SEER16 != 0) || (LF_AF2_SP != 0) || (LF_FL_SP_128TILE != 0) || (LF_FL_SEER_JOINT == 0) || ((LF_FL_SEER16_MODELS & ~LF_FL_SEER_JOINT_MODELS) != 0)));
+              if constexpr (CAN_SP_P8_1) {
+                auto k = streamRows16_4x4K<LAST, true, true, true, BT, 1, GATED, RF3, true>;
+                static thread_local bool ready = false;
+                launchSp(k, gridP8, SMEM_P8, ready);
+              } else {
+                fprintf(stderr, "flash90_4x4: unreachable 16b sparse PAIR8=1 (n=%d, gated=%d, spJoint=%d)\n",
+                        p.n, (int)GATED, (int)p.spJoint);
+                exit(1);
+              }
+              return;
             }
-            auto k = streamRows16_4x4K<LAST, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3, true>;
+            auto k = streamRows16_4x4K<LAST, true, true, true, BT, 0, GATED, RF3, true>;
             static thread_local bool ready = false;
             const bool pairedPeriod = !GATED && LF_FL16_SEER_HP2 && pSp.rowHeads && p.heads == 4 && st.headPair;
             launchSp(k, grid, SMEM, ready, pairedPeriod);
@@ -1674,45 +1675,58 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           }
         }
 #endif
-        if constexpr (!decltype(spTag)::value) {
-          if (usePair8) {
+        if (!st.on && usePair8) {
 #if LF_FL16_4X4_OPT
-            if constexpr (LAST == 32 || extraR1) {
-              if (p8Rem1) {
-                auto k = fl16HotK<F16x4<LAST, true, false, true, true, BT, 2, GATED, RF3>>();
-                static thread_local bool ready = false;
-                setSmemOnce4(k, ready, SMEM_P8);
-                launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
-                return;
-              }
+          if constexpr (LAST == 32 || extraR1) {
+            if (p8Rem1) {
+              auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 2, GATED, RF3>>();
+              static thread_local bool ready = false;
+              setSmemOnce4(k, ready, SMEM_P8);
+              launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+              return;
             }
-            auto k = fl16HotK<F16x4<LAST, true, false, true, true, BT, 1, GATED, RF3>>();
-            static thread_local bool ready = false;
-            setSmemOnce4(k, ready, SMEM_P8);
-            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
-            return;
-#else
-            constexpr int P8_M = (LAST == 32) ? 2 : 1;
-            auto k = fl16HotK<F16x4<LAST, true, false, true, true, BT, P8_M, GATED, RF3>>();
-            static thread_local bool ready = false;
-            setSmemOnce4(k, ready, SMEM_P8);
-            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
-            return;
-#endif
           }
+          auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 1, GATED, RF3>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM_P8);
+          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+          return;
+#else
+          constexpr int P8_M = (LAST == 32) ? 2 : 1;
+          auto k = fl16HotK<F16x4<LAST, true, true, true, BT, P8_M, GATED, RF3>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM_P8);
+          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+          return;
+#endif
         }
-        auto k = fl16HotK<F16x4<LAST, true, decltype(spTag)::value, true, true, BT, 0, GATED, RF3>>();
-        static thread_local bool ready = false;
-        setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
-        return;
+        if constexpr (GATED && LAST != 64) {
+          if (st.on) {
+            auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 0, true, RF3, 1>>();
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SMEM);
+            launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+            return;
+          }
+          auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 0, true, RF3, 0>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          return;
+        } else {
+          auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 0, GATED, RF3>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          return;
+        }
       }
       if constexpr (!BT) {
         // With BS3 enabled, useQwg implies useBs3 and that branch already
         // returned. Avoid instantiating the unreachable QWG-only kernels.
         if constexpr (!fl16Bs3) {
           if (useQwg) {
-            auto k = fl16HotK<F16x4<LAST, true, decltype(spTag)::value, true, false, false, 0, GATED, RF3>>();
+            auto k = fl16HotK<F16x4<LAST, true, true, false, false, 0, GATED, RF3>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM);
             launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1720,9 +1734,10 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           }
         }
         // computeSplitTail (qt1>=16 => n>=961) guarantees p.n >= fl16QwgMinN (577),
-        // so useQwg and useBs3 are always true when SP.
-        if constexpr (!SP || fl16Qwg == 0 || !fl16Bs3 || fl16QwgMinN > 961) {
-          auto k = fl16HotK<F16x4<LAST, true, SP, false, false, false, 0, GATED, RF3>>();
+        // so useQwg and useBs3 are always true when st.on.
+        constexpr bool NEVER_SPLIT_NOBS3 = (fl16Qwg != 0) && (fl16Bs3 != 0) && (fl16QwgMinN <= 961);
+        if (!st.on || !NEVER_SPLIT_NOBS3) {
+          auto k = fl16HotK<F16x4<LAST, true, false, false, false, 0, GATED, RF3, NEVER_SPLIT_NOBS3 ? 0 : -1>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
           launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1732,26 +1747,26 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
         exit(1);
       }
     } else {
-      if constexpr (!decltype(spTag)::value && (LF_FL16_4X4_OPT || LAST == 64 || LAST == 32)) {
-        if (use16dQwgP8) {
+      if constexpr (LF_FL16_4X4_OPT || LAST == 64 || LAST == 32) {
+        if (!st.on && use16dQwgP8) {
 #if LF_FL16_4X4_OPT
           if constexpr (LAST == 32) {
             if (p8Rem1) {
-              auto k = fl16HotK<F16x4<LAST, false, false, true, true, BT, 2, GATED>>();
+              auto k = fl16HotK<F16x4<LAST, false, true, true, BT, 2, GATED>>();
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM_P8);
               launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
               return;
             }
           }
-          auto k = fl16HotK<F16x4<LAST, false, false, true, true, BT, 1, GATED>>();
+          auto k = fl16HotK<F16x4<LAST, false, true, true, BT, 1, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
           return;
 #else
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
-          auto k = fl16HotK<F16x4<LAST, false, false, true, true, BT, P8_M, GATED>>();
+          auto k = fl16HotK<F16x4<LAST, false, true, true, BT, P8_M, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
@@ -1759,9 +1774,9 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
 #endif
         }
       }
-      if constexpr (LF_FL16_4X4_OPT || (!decltype(spTag)::value && (LAST == 48 || LAST == 32))) {
+      if constexpr (LF_FL16_4X4_OPT || LAST == 48 || LAST == 32) {
         if (use16dQwgG2) {
-          auto k = fl16HotK<F16x4<LAST, false, decltype(spTag)::value, true, true, BT, 0, GATED>>();
+          auto k = fl16HotK<F16x4<LAST, false, true, true, BT, 0, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM);
           launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
@@ -1769,41 +1784,39 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
         }
       }
       // (with LF_FL16_4X4_OPT use16dQwgP8 is usePair8 here, and that branch has returned)
-      if constexpr (!decltype(spTag)::value && !(LF_FL16_4X4_OPT && fl16Qwg16 > 0 && fl16Bs3 != 0)) {
-        if (usePair8) {
-          auto k = fl16HotK<F16x4<LAST, false, false, false, false, BT, 1, GATED>>();
+      if constexpr (!(LF_FL16_4X4_OPT && fl16Qwg16 > 0 && fl16Bs3 != 0)) {
+        if (!st.on && usePair8) {
+          auto k = fl16HotK<F16x4<LAST, false, false, false, BT, 1, GATED>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SMEM_P8);
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
           return;
         }
       }
-      // With LF_FL16_4X4_OPT, use16dQwgG2 catches all p.n >= fl16QwgMinN (577): SP (n>=961),
+      // With LF_FL16_4X4_OPT, use16dQwgG2 catches all p.n >= fl16QwgMinN (577): st.on (n>=961),
       // and any BT=true (kv16Pack requires n >= LF_STREAM_PACK_MIN = 577) have already returned above.
       constexpr bool ALWAYS_G2 = LF_FL16_4X4_OPT && fl16Qwg16G2 > 0 && fl16Bs3 != 0 && fl16QwgMinN <= 961;
-      if constexpr ((!ALWAYS_G2 || !SP) &&
-                    (!BT || !(LF_FL16_4X4_OPT && fl16Qwg16G2 > 0 && fl16Bs3 != 0 && LF_STREAM_PACK_MIN >= fl16QwgMinN))) {
-        auto k = fl16HotK<F16x4<LAST, false, SP, false, false, BT, 0, GATED>>();
-        static thread_local bool ready = false;
-        setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
-      } else {
-        fprintf(stderr, "flash90_4x4: unreachable 16d plain fallback (n=%d, bt=%d)\n", p.n, (int)BT);
-        exit(1);
+      if constexpr (!BT || !(LF_FL16_4X4_OPT && fl16Qwg16G2 > 0 && fl16Bs3 != 0 && LF_STREAM_PACK_MIN >= fl16QwgMinN)) {
+        if (!ALWAYS_G2 || !st.on) {
+          auto k = fl16HotK<F16x4<LAST, false, false, false, BT, 0, GATED, false, ALWAYS_G2 ? 0 : -1>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          return;
+        }
       }
+      fprintf(stderr, "flash90_4x4: unreachable 16d plain fallback (n=%d, bt=%d)\n", p.n, (int)BT);
+      exit(1);
     }
   };
   auto goSp = [&](auto apTag, auto trimTag) {
-    constexpr bool AP = decltype(apTag)::value;
-    const bool bt = p.biasT && (!AP || useBs3);
     if constexpr (GATED) {        // (its writer lays the bias one way)
-      if (st.on) go(apTag, trimTag, std::true_type{}, std::false_type{}); else go(apTag, trimTag, std::false_type{}, std::false_type{});
-    } else if (st.on) {
-      if (bt) go(apTag, trimTag, std::true_type{}, std::true_type{});
-      else    go(apTag, trimTag, std::true_type{}, std::false_type{});
+      go(apTag, trimTag, std::false_type{});
     } else {
-      if (bt) go(apTag, trimTag, std::false_type{}, std::true_type{});
-      else    go(apTag, trimTag, std::false_type{}, std::false_type{});
+      constexpr bool AP = decltype(apTag)::value;
+      const bool bt = p.biasT && (!AP || useBs3);
+      if (bt) go(apTag, trimTag, std::true_type{});
+      else    go(apTag, trimTag, std::false_type{});
     }
   };
   if (useApprox) {
