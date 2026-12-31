@@ -836,8 +836,8 @@ for port in "${ports[@]}"; do
       # and keep new files until their host and device callers are checked.
       case "$port:${x##*/}" in
         af[23]:flash90_4x4_8_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu) ;;      # (the hot unit holds the Blackwell selector itself)
-        af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e[01]_r[01]_tu.cu|\
-        af[23]:flash90_4x4_16_tu.cu|af[23]:flash90_4x4_16_rh_tu.cu|af[23]:flash90_4x4_16_hot_tu.cu|\
+        af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e0_tu.cu|\
+        af[23]:flash90_4x4_16_tu.cu|af[23]:flash90_4x4_16_hot_tu.cu|\
         af[23]:flash90_4x4_16_l[0-9]*_tu.cu|af[23]:flash90_4x2_16_tu.cu|af[23]:flash90_keepkv_tu.cu|\
         af[23]:flash90_d32_tu.cu|af[23]:flash90_d1664_tu.cu|af[23]:flash90_d64_2x2_tu.cu|af[23]:flash90_d64v8_tu.cu|\
         af[23]:flash90_long.cu|af[23]:flash90_long_4x2_16_tu.cu|af[23]:flash90_long_4x2_8_tu.cu|af[23]:flash90_long_4x3_tu.cu|\

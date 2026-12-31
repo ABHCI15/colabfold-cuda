@@ -12,7 +12,7 @@ constexpr int BQ = 64;
 #define __device__
 #define __forceinline__ inline
 uint32_t __umulhi(uint32_t x, uint32_t y) { return (uint64_t(x) * y) >> 32; }
-struct Params { int n, rows, heads; };
+struct Params { int n, rows, heads; bool rowHeads = false; };
 #include "schedule_common.inc"
 
 struct Launch { BalSched bal; SplitTail st; int grid, items; };
@@ -31,6 +31,7 @@ int cases = 0, balanced = 0, permutedPrefixes = 0;
 long long cells = 0;
 template<bool ROW_HEADS>
 void check(Params p, int sms) {
+  p.rowHeads = ROW_HEADS;
   const Launch launch = setup(p, sms);
   const auto& bal = launch.bal;
   const auto& st = launch.st;
