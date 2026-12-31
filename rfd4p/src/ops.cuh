@@ -17,6 +17,58 @@
 #define LF_RFD4P_PAIR_BIAS_TILE 1
 #endif
 
+// Optional pair-bias tile targets by compute capability. Bits 1, 2, 4 and 8 select
+// 8.0/8.6/8.7, 8.9, 10.0 and 12.0/12.1 respectively. With the master switch
+// enabled, 9.0 always uses the tile, including the plain compute_90 PTX pass.
+#ifndef LF_RFD4P_PAIR_BIAS_TILE_EXT
+#define LF_RFD4P_PAIR_BIAS_TILE_EXT 0
+#endif
+
+// Only a single listed token expands to a comma followed by 1.
+#define LF_RFD4P_PBT_0_OK , 1
+#define LF_RFD4P_PBT_1_OK , 1
+#define LF_RFD4P_PBT_2_OK , 1
+#define LF_RFD4P_PBT_3_OK , 1
+#define LF_RFD4P_PBT_4_OK , 1
+#define LF_RFD4P_PBT_5_OK , 1
+#define LF_RFD4P_PBT_6_OK , 1
+#define LF_RFD4P_PBT_7_OK , 1
+#define LF_RFD4P_PBT_8_OK , 1
+#define LF_RFD4P_PBT_9_OK , 1
+#define LF_RFD4P_PBT_10_OK , 1
+#define LF_RFD4P_PBT_11_OK , 1
+#define LF_RFD4P_PBT_12_OK , 1
+#define LF_RFD4P_PBT_13_OK , 1
+#define LF_RFD4P_PBT_14_OK , 1
+#define LF_RFD4P_PBT_15_OK , 1
+#define LF_RFD4P_PBT_SECOND(a, b, ...) b
+#define LF_RFD4P_PBT_CHECK(...) LF_RFD4P_PBT_SECOND(__VA_ARGS__, 0, 0)
+#define LF_RFD4P_PBT_VALID_(n) LF_RFD4P_PBT_CHECK(LF_RFD4P_PBT_##n##_OK)
+#define LF_RFD4P_PBT_VALID(n) LF_RFD4P_PBT_VALID_(n)
+#if !LF_RFD4P_PBT_VALID(LF_RFD4P_PAIR_BIAS_TILE_EXT)
+#error "LF_RFD4P_PAIR_BIAS_TILE_EXT must be a single decimal value from 0 to 15"
+#endif
+#undef LF_RFD4P_PBT_VALID
+#undef LF_RFD4P_PBT_VALID_
+#undef LF_RFD4P_PBT_CHECK
+#undef LF_RFD4P_PBT_SECOND
+#undef LF_RFD4P_PBT_0_OK
+#undef LF_RFD4P_PBT_1_OK
+#undef LF_RFD4P_PBT_2_OK
+#undef LF_RFD4P_PBT_3_OK
+#undef LF_RFD4P_PBT_4_OK
+#undef LF_RFD4P_PBT_5_OK
+#undef LF_RFD4P_PBT_6_OK
+#undef LF_RFD4P_PBT_7_OK
+#undef LF_RFD4P_PBT_8_OK
+#undef LF_RFD4P_PBT_9_OK
+#undef LF_RFD4P_PBT_10_OK
+#undef LF_RFD4P_PBT_11_OK
+#undef LF_RFD4P_PBT_12_OK
+#undef LF_RFD4P_PBT_13_OK
+#undef LF_RFD4P_PBT_14_OK
+#undef LF_RFD4P_PBT_15_OK
+
 #ifndef LF_RFD4P_GRAPH80
 #define LF_RFD4P_GRAPH80 1
 #endif
@@ -1023,7 +1075,18 @@ inline void gateAddThenLn(const TA* a, const TG* gate, const float* pairMask, TZ
 }
 
 // ---------------------------------------------------------------- the attention's pair bias
-//
+// The tail policy and both producer loops must agree with the CTA barrier and drain.
+#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && \
+    (__CUDA_ARCH__ == 900 || \
+     ((LF_RFD4P_PAIR_BIAS_TILE_EXT & 1) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870)) || \
+     ((LF_RFD4P_PAIR_BIAS_TILE_EXT & 2) && __CUDA_ARCH__ == 890) || \
+     ((LF_RFD4P_PAIR_BIAS_TILE_EXT & 4) && __CUDA_ARCH__ == 1000) || \
+     ((LF_RFD4P_PAIR_BIAS_TILE_EXT & 8) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
+#define LF_RFD4P_PAIR_BIAS_TILE_ON 1
+#else
+#define LF_RFD4P_PAIR_BIAS_TILE_ON 0
+#endif
+
 // RMSNorm the pair row, project it to `heads` numbers, and write them in flash's bias layout - one
 // kernel, eight lanes a pair (four pairs a warp), where it used to be a norm over [pairs, 384], a GEMM whose output is
 // twelve columns wide, and a layout pass. The normed pair tensor was materialised (15 MB written and
@@ -1051,7 +1114,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   const int group = lane / LANES, gl = lane % LANES;
   constexpr unsigned laneMask = LANES == 32 ? ~0u : ((1u << (LANES & 31)) - 1u);
   const unsigned groupMask = laneMask << (group * LANES);
-#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_RFD4P_PAIR_BIAS_TILE_ON
   static_assert(LANES == 8, "pair bias tile uses eight lanes per pair");
   // Keep the entire CTA (and every shuffle lane) alive through the tile barrier.
   // Tail groups read pair zero; their results are never written to global memory.
@@ -1118,7 +1181,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   for (int h = 0; h < HEADS; ++h) {
     if (h % LANES != gl) continue;
     const float out = dead ? -1e4f : dot[h] * scale;
-#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_RFD4P_PAIR_BIAS_TILE_ON
     tile[h][threadIdx.x / LANES] = out;
 #else
     bias[(size_t)h * n * stride + (size_t)i * stride + j] =
@@ -1129,7 +1192,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   #pragma unroll
   for (int h = gl; h < HEADS; h += LANES) {
     const float out = dead ? -1e4f : dot[h] * scale;
-#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_RFD4P_PAIR_BIAS_TILE_ON
     tile[h][threadIdx.x / LANES] = out;
 #else
     bias[(size_t)h * n * stride + (size_t)i * stride + j] =
@@ -1137,7 +1200,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
 #endif
   }
 #endif
-#if LF_RFD4P_PAIR_BIAS_TILE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_RFD4P_PAIR_BIAS_TILE_ON
   __syncthreads();
   const size_t dstPair = (size_t)blockIdx.x * (blockDim.x / LANES) + lane;
   if (lane < blockDim.x / LANES && dstPair < (size_t)n * n) {
@@ -1153,6 +1216,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
 #else
 ;
 #endif
+#undef LF_RFD4P_PAIR_BIAS_TILE_ON
 
 // Zero the padding columns flash reads past the chain's end whenever stride > n.
 template <class T>
