@@ -59,6 +59,7 @@ def forms(obj):
     found = sorted({n[len('.text.'):] for n, sm, h in kernels.kernels(obj)[0] if n.startswith('.text.')})
     out = set()
     for x in subprocess.run(['c++filt'], input='\n'.join(found), capture_output=True, text=True, check=True).stdout.splitlines():
+        x = re.sub(r'\b(?:CUB|THRUST)_\d+(?:_\d+)*(?:_\w+?)?_NS::', '', x)      # (an inline namespace named after the target card)
         m = re.match(r'^void ((?:\w+::)*(\w+))<', x)
         if not m:
             continue                           # not a template: its definition is enough

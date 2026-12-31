@@ -1,7 +1,7 @@
 // The kernels of kshard4_tu.cu. Written by dev/gen_kshard_forms.py.
-template __global__ void cub::CUB_200700_800_NS::DeviceSegmentedRadixSortKernel<cub::CUB_200700_800_NS::DeviceRadixSortPolicy<float, int, int>::Policy900, false, true, float, int, int*, int*, int, cub::CUB_200700_800_NS::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::CUB_200700_800_NS::detail::identity_decomposer_t);
-template __global__ void cub::CUB_200700_800_NS::DeviceSegmentedRadixSortKernel<cub::CUB_200700_800_NS::DeviceRadixSortPolicy<float, int, int>::Policy900, true, true, float, int, int*, int*, int, cub::CUB_200700_800_NS::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::CUB_200700_800_NS::detail::identity_decomposer_t);
-template __global__ void cub::CUB_200700_800_NS::EmptyKernel<void>();
+template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, false, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
+template __global__ void cub::DeviceSegmentedRadixSortKernel<cub::DeviceRadixSortPolicy<float, int, int>::Policy900, true, true, float, int, int*, int*, int, cub::detail::identity_decomposer_t>(float const*, float*, int const*, int*, int*, int*, int, int, int, cub::detail::identity_decomposer_t);
+template __global__ void cub::EmptyKernel<void>();
 template __global__ void fl90::streamRows16_D16_4x4K<16, 0>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<16, 17>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<16, 19>(const __grid_constant__ fl90::Params);
