@@ -200,8 +200,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || exit 1
 case "$src" in
-  ef2.cu) mib=10240 ;;
-  af3.cu|kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
+  af3.cu|ef2.cu|kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
   flash90_4x4*) mib=2048 ;;
   *) mib=1024 ;;
 esac

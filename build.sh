@@ -580,6 +580,34 @@ nvcc_env_base=""
 if [ -n "${NVCC_CCBIN+x}" ] || [ -n "${NVCC_PREPEND_FLAGS-}" ] || [ -n "${NVCC_APPEND_FLAGS-}" ]; then
   nvcc_env_base="$(printf '%s\0' "${NVCC_CCBIN+1}" "${NVCC_CCBIN-}" "${NVCC_PREPEND_FLAGS-}" "${NVCC_APPEND_FLAGS-}" | sha256sum | cut -d' ' -f1)" || { wait; exit 1; }
 fi
+# One build of af3 and af2 compiles an attention unit both link (af3/src/flash90*.cu) once, where its text is the same
+# under both programs' flags: af3 goes first and keeps the object, af2 takes it, and compiles its own if none comes.
+share_key="" share_pid="" share_dir="$job_dir/shared"
+if [ -z "$incremental" ] && [[ " ${ports[*]} " == *" af3 "* && " ${ports[*]} " == *" af2 "* ]]; then
+  first=(af3); for port in "${ports[@]}"; do [ "$port" = af3 ] || first+=("$port"); done; ports=("${first[@]}")
+fi
+hold_object() { ln -f "$1" "$2" 2>/dev/null || { cp "$1" "$2.building" && mv -f "$2.building" "$2"; }; }
+# (as compile_obj: the object, the source, the command)
+compile_kept() {
+  compile_obj "$@" || return 1
+  hold_object "$1" "$share_dir/${2##*/}.o" || echo "not shared: $2"      # (af2 then compiles it)
+}
+same_text() {     # <source> <af2's own flags> -- <command>
+  local src="$1" own=() a b; shift
+  while [ "$1" != -- ]; do own+=("$1"); shift; done
+  shift
+  a="$(set -o pipefail; "$@" -E "$src" | sha256sum)" && b="$(set -o pipefail; "$@" "${own[@]}" -E "$src" | sha256sum)" && [ "$a" = "$b" ]
+}
+take_or_compile() {     # <MiB> <object> <source> <af2's own flags> -- <command>
+  local mib="$1" obj="$2" src="$3" own=() kept="$share_dir/${3##*/}.o"; shift 3
+  while [ "$1" != -- ]; do own+=("$1"); shift; done
+  shift
+  if run_build_job 256 same_text "$src" "${own[@]}" -- "$@" 2>/dev/null; then
+    until [ -f "$kept" ] || ! kill -0 "$share_pid" 2>/dev/null; do sleep 0.5; done
+    if [ -f "$kept" ] && hold_object "$kept" "$obj"; then echo "af3's object: $obj"; return 0; fi
+  fi
+  run_build_job "$mib" compile_obj "$obj" "$src" "$@" "${own[@]}"
+}
 building=(); ready=()
 for port in "${ports[@]}"; do
   case "$port" in featurise) continue ;; af3|af2) fast=--use_fast_math ;; plm|ef2|msap|mfold|bioemu2|rfd4p) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
@@ -686,13 +714,15 @@ for port in "${ports[@]}"; do
     case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
+  unit_key="$archflags ${ptxsplit[*]+${ptxsplit[*]}} $fast"
+  if [ "$port" = af3 ] && [[ " ${ports[*]} " == *" af2 "* ]] && [ -z "$incremental" ] && mkdir "$share_dir"; then share_key="$unit_key"; fi
   ( cd "$here/$port" && {
       if [ -n "$incremental" ]; then
         snapshots="$(mktemp -d "$here/.deps.XXXXXXXX")" || exit 1
         trap 'rm -rf -- "$snapshots"' EXIT
       fi
       subpids=()
-      driver_mib=4608; [ "$port" != ef2 ] || driver_mib=10240
+      driver_mib=4608
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
       start_build_job "$driver_mib" compile_obj "$out.o" "src/$port.cu" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
@@ -709,9 +739,17 @@ for port in "${ports[@]}"; do
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
-        start_build_job "$unit_mib" compile_obj "$out.$(basename "$x" .cu).o" "$x" $prio nvcc $opt -std=c++17 $archflags \
-          ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast \
-          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"} ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+        cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
+          ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
+        obj="$out.$(basename "$x" .cu).o"; how=compile_obj
+        if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then
+          case "$port" in
+            af3) how=compile_kept ;;
+            af2) take_or_compile "$unit_mib" "$obj" "$x" "${inc[@]}" -- "${cmd[@]}" >> "$log" 2>&1 &
+                 subpids+=("$!"); continue ;;
+          esac
+        fi
+        start_build_job "$unit_mib" "$how" "$obj" "$x" "${cmd[@]}" ${inc[@]+"${inc[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
         subpids+=("$build_pid")
       done
       subok=0; for sp in "${subpids[@]}"; do wait "$sp" || subok=1; done; [ $subok = 0 ]
@@ -745,6 +783,7 @@ for port in "${ports[@]}"; do
     && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
+  [ "$port" != af3 ] || share_pid="$!"
 done
 [ ${#building[@]} = 0 ] || echo "compiling ${building[*]} for $arch - a few minutes (log: $log)"
 status=0

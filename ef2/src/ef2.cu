@@ -28,8 +28,16 @@
 #include "run_policy.h"
 #include "../../plm/export.cuh"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
+#if LF_KSHARD == 0
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "small_walk.cuh"
+#else                       // (a kernel part has no main and never reads weights: names to compile against, as in rescore.cuh)
+#include <map>
+#include <string>
+#include <vector>
+static bool is_known_esmfold2_base(const std::string&) { return false; }
+static std::vector<std::string> walk_esmfold2_for_base(const std::string&, const std::map<std::string, std::vector<long long>>&) { return {}; }
+#endif
 #include "trunk.cuh"
 #ifndef LF_EF2_ATOM_FUSED
 #define LF_EF2_ATOM_FUSED 1  // (Hopper: an atom block in three kernels where it was nine; --define=LF_EF2_ATOM_FUSED=0 for the nine)

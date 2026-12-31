@@ -1,5 +1,22 @@
 // Score a list of single-model mmCIFs against one featurised EF2 target.
 #pragma once
+#if defined(LF_KSHARD) && LF_KSHARD > 0
+// A kernel part (af3/src/kshard.h) compiles foldInput for the kernels it names and never runs it. The readers below are
+// 40% of what such a part costs before its first kernel, so it gets names to compile against, its own to this file.
+#include <string>
+#include <vector>
+namespace rescore { namespace {
+struct Pose { std::string path; std::vector<float> xyz; };
+struct Output {
+  std::string stem;
+  explicit Output(const std::string&) {}
+  std::string pose(int) const { return {}; }
+  void add(int, const std::string&, double, const Confidence&, bool) {}
+  void publish() {}
+};
+std::vector<Pose> read(const std::string&, const std::string&, const OutputFeatures&, int) { return {}; }
+} }  // namespace rescore
+#else
 #include "../../cpp/featurise/ccd.h"
 #include "../../cpp/featurise/input_files.h"
 #include <tuple>
@@ -179,3 +196,4 @@ struct Output {
   }
 };
 }  // namespace rescore
+#endif
