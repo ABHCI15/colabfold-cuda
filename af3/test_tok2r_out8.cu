@@ -24,7 +24,13 @@ int main() {
     CK(cudaMalloc(&q, nq * 2)); CK(cudaMalloc(&b, nb * 2)); CK(cudaMalloc(&qb, W * 4));
     CK(cudaMalloc(&oh, out * 2)); CK(cudaMalloc(&o8, out + PAD)); CK(cudaMalloc(&od, out + PAD));
     CK(cudaMemcpy(q, hq.data(), nq * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(b, hb.data(), nb * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(qb, hqb.data(), W * 4, cudaMemcpyHostToDevice)); CK(cudaMemset(o8, CAN, out + PAD)); CK(cudaMemset(od, CAN, out + PAD));
+    CK(cudaMemcpy(qb, hqb.data(), W * 4, cudaMemcpyHostToDevice));
+    // A skipped store leaves a NaN in each live output. Keep the padding canary separate.
+    CK(cudaMemset(oh, 0xff, out * sizeof(*oh)));
+    for (auto* bytes : {o8, od}) {
+      CK(cudaMemset(bytes, 0x7f, out));
+      CK(cudaMemset(bytes + out, CAN, PAD));
+    }
     flashGrid2RRun<48, 4, 48, 2, 1, false, false, half, true>(q, b, stride, oh, n, heads, rows, scale, qb);
     flashGrid2RRun<48, 4, 48, 2, 1, false, false, uint8_t, true>(q, b, stride, o8, n, heads, rows, scale, qb);
     const bool disp = flashGrid2ROut8For(n, rows); if (disp) flashGridHalfOut8(q, b, stride, od, n, heads, rows, scale, qb);
