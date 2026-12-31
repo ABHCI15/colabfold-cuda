@@ -890,8 +890,13 @@ inline std::vector<int> crop(const Entry& E,
   const int64_t nSizes64 = ((int64_t)maxNeighbourhood - (int64_t)minNeighbourhood) / 2 + 1;
   if (nSizes64 > (int64_t)INT32_MAX) throw std::invalid_argument("Neighbourhood size range overflows int32");
   const int nSizes = (int)nSizes64;
-  const int drawIdx = draw(nSizes);
-  if (drawIdx < 0 || drawIdx >= nSizes) throw std::out_of_range("Neighbourhood draw out of range");
+  auto checkedDraw = [&](int limit) -> int {
+    if (limit <= 0) throw std::out_of_range("Crop draw out of range");
+    const int idx = draw(limit);
+    if (idx < 0 || idx >= limit) throw std::out_of_range("Crop draw out of range");
+    return idx;
+  };
+  const int drawIdx = checkedDraw(nSizes);
   const int neighbourhood = (int)((int64_t)minNeighbourhood + 2LL * (int64_t)drawIdx);
 
   const int n = (int)tok.size();
@@ -944,7 +949,7 @@ inline std::vector<int> crop(const Entry& E,
   }
   if (valid.empty()) throw std::runtime_error("No valid tokens in structure");
 
-  auto pickFrom = [&](const std::vector<int>& from) { return from[(size_t)draw((int)from.size())]; };
+  auto pickFrom = [&](const std::vector<int>& from) { return from[(size_t)checkedDraw((int)from.size())]; };
   auto ofChain = [&](int c) {
     std::vector<int> o;
     if (contiguousChains) {
@@ -1227,8 +1232,8 @@ inline std::vector<int> crop(const Entry& E,
   int query;
   if (chain >= 0) query = pickChain(chain);
   else if (iface.first >= 0) query = pickInterface(iface);
-  else if (!ifaces.empty()) query = pickInterface(ifaces[(size_t)draw((int)ifaces.size())]);
-  else if (!chains.empty()) query = pickChain(chains[(size_t)draw((int)chains.size())]);
+  else if (!ifaces.empty()) query = pickInterface(ifaces[(size_t)checkedDraw((int)ifaces.size())]);
+  else if (!chains.empty()) query = pickChain(chains[(size_t)checkedDraw((int)chains.size())]);
   else query = pickFrom(valid);
 
   // Resolved tokens ordered by distance from query (exact IEEE-754 SIMD sqrt on fast range, scalar fallback otherwise).
