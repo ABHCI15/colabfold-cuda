@@ -1513,6 +1513,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         ? roomFor(bufLay.totalBytes) : false;
     if (devOk && af2msa16sp::allocPreconditionOk(!outsideCap, curDev, mw.bMax != nullptr,
                                                  msa16SpRows, af2msa16sp::HEADS, hasRoom)) {
+      bool ownsFloor = true;
+#if LF_AF2_SEER_ON
+      ownsFloor = !seerAf2Job;
+#endif
+      const uint64_t localChainFloor = ownsFloor
+          ? af2msa16sp::computeChainFloorMask(M.i("asym_id"), L)
+          : 0ull;
       float* b = nullptr;
       ++MEM_GEN;
       const cudaError_t err = lfMalloc(&b, bufLay.totalBytes);
@@ -1521,25 +1528,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       } else {
         CK(err);
         if (b) {
-          mw = {};
-          mw.bMax = b;
-          mw.spBuf64 = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + bufLay.spBufOffset);
-          mw.maxRg4 = bufLay.rg4;
-          mw.maxH = bufLay.heads;
-          bool ownsFloor = false;
-#if LF_AF2_SEER_ON
-          if (!seerAf2Job) {
-            seer::FL16_CHAIN_FLOOR_MASK = af2msa16sp::computeChainFloorMask(M.i("asym_id"), L);
-            ownsFloor = true;
-          }
-#else
-          seer::FL16_CHAIN_FLOOR_MASK = af2msa16sp::computeChainFloorMask(M.i("asym_id"), L);
-          ownsFloor = true;
-#endif
           msa16SpFoldActive = af2msa16sp::foldBegin(msa16SpPol, true, curDev, bufLay.rg4, bufLay.heads, true, ownsFloor);
-          if (!msa16SpFoldActive) {
-            if (ownsFloor) seer::FL16_CHAIN_FLOOR_MASK = 0;
+          if (msa16SpFoldActive) {
             mw = {};
+            mw.bMax = b;
+            mw.spBuf64 = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(b) + bufLay.spBufOffset);
+            mw.maxRg4 = bufLay.rg4;
+            mw.maxH = bufLay.heads;
+            if (ownsFloor) seer::FL16_CHAIN_FLOOR_MASK = localChainFloor;
+          } else {
             const cudaError_t fe = lfFree(b);
             ++MEM_GEN;
             CK(fe);
