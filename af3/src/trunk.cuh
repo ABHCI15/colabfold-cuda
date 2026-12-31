@@ -4236,7 +4236,7 @@ __global__ void __launch_bounds__(256, MAX_K <= 4 ? 8 : MAX_K <= 8 ? 6 : 4)
 singleSoftmaxWarpK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                    const float* __restrict__ seqMask, T* __restrict__ P,
                    size_t totalRows, int n, float scale, int ld = 0, size_t plStride = 0)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   if (!ld) ld = n;
   size_t rowId = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -4280,7 +4280,7 @@ __global__ void __launch_bounds__(128, 16)
 singleSoftmaxK(const float* __restrict__ logits, const float* __restrict__ pairLogits,
                const float* __restrict__ seqMask, T* __restrict__ P,
                int n, float scale, int ld = 0, size_t plStride = 0)
-#if LF_OWN(0)
+#if LF_OWN(3)
 {
   // ld: the logits' and P's row stride (0: n), P's columns from n to ld written zero
   if (!ld) ld = n;
