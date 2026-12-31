@@ -1585,8 +1585,6 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
-          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
-            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
       }
       }
@@ -1632,8 +1630,6 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
           const uint4 v = *reinterpret_cast<const uint4*>(sBuf + (uint32_t)h * 4096u + (uint32_t)rIdx * 64u + (((uint32_t)off16 ^ rSw) << 4));
           const size_t dstOff = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u + baseKtKin;
           stGlobalWbV4_tgb(p.col_blk32k + dstOff, v);
-          if (i == p.L - 1)     // the tile's keys past the last token: zeros, or the reader's 0 x (what an earlier job left there) can be a NaN
-            for (int e = kin + 1; e < 64; ++e) stGlobalWbV4_tgb(p.col_blk32k + dstOff + (size_t)(e - kin) * 64u, make_uint4(0u, 0u, 0u, 0u));
         }
       }
       }
@@ -1649,6 +1645,26 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       }
     }
     __syncthreads();
+  }
+  // Hoisted column Blk32K key-tail zero-fill (keys [L%64..63] in the last tile kt = (L-1)>>6):
+  // zeros prevent 0 * stale_NaN in downstream attention while keeping the hot Col K/V STG loops branch-free.
+  if constexpr (!SH) {
+    const int tailK = p.L & 63;
+    if (tailK != 0 && p.L > 0) {
+      const int kt = (p.L - 1) >> 6;
+      const size_t strideRgh = (size_t)(8 * p.T) * 4096u;
+      const int totalSlabs = 8 * p.L;
+      const int warpStep = G * 12;
+      const int off16 = lane & 3, eOff = lane >> 2;
+      const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+      for (int task = b * 12 + (tid >> 5); task < totalSlabs; task += warpStep) {
+        const int kv = task & 1, h = (task >> 1) & 3, j = task >> 3;
+        const size_t slabBase = (size_t)((j & ~3) + h) * strideRgh + (size_t)(2 * (j & 3)) * 4096u
+                              + (size_t)(8 * kt + kv) * 4096u + (size_t)off16 * 16u;
+        for (int e = tailK + eOff; e < 64; e += 8)
+          stGlobalWbV4_tgb(p.col_blk32k + slabBase + (size_t)e * 64u, z4);
+      }
+    }
   }
   if constexpr (P8 == 1) amaxFlushBf16(amaxB, p.dAmax, lane);
 #endif
