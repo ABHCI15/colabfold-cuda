@@ -251,6 +251,18 @@ struct DigestStability {
   }
 };
 
+// Every copy moved by the same even number of places around the ring.
+bool ringShift(const std::map<int, int>& assigned, int copies) {
+  if (assigned.size() != static_cast<size_t>(copies) || !assigned.count(0)) return false;
+  const int shift = assigned.at(0);
+  if (shift < 0 || shift >= copies || shift % 2) return false;
+  for (int c = 0; c < copies; ++c) {
+    const auto it = assigned.find(c);
+    if (it == assigned.end() || it->second != (c + shift) % copies) return false;
+  }
+  return true;
+}
+
 // Each of the disjoint groups in the M=4 benchmark can choose one offered row.
 // The remaining slots and all masks must stay in place.
 bool offeredRowsOnly(const std::vector<std::vector<std::vector<int>>>& gs,
@@ -295,14 +307,11 @@ void runBench() {
       stab.observe(lh);
       sink ^= lh;
     }, 3, 11);
-    // makeOligomer(..., true) sources copy c from copy (c + 2) % kCopies, so subunits() must
-    // recover exactly that relabelling.  No measured baseline involved.
+    // The ring looks the same after a turn by any even number of copies (their heights alternate), and subunits()
+    // compares after superposition: every even shift fits exactly, and rounding picks one. Mixed shifts do not fit.
     CHECK(assigned.size() == static_cast<size_t>(kCopies),
           "subunits_16x20x8: every copy must be assigned");
-    for (int c = 0; c < kCopies; ++c) {
-      const auto it = assigned.find((c + 2) % kCopies);
-      CHECK(it != assigned.end() && it->second == c, "subunits_16x20x8: copy relabelling");
-    }
+    CHECK(ringShift(assigned, kCopies), "subunits_16x20x8: copy relabelling");
     std::cout << "subunits_16x20x8     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
@@ -327,10 +336,7 @@ void runBench() {
     }, 3, 11);
     CHECK(assigned.size() == static_cast<size_t>(kCopies),
           "subunits_24x60x8: every copy must be assigned");
-    for (int c = 0; c < kCopies; ++c) {
-      const auto it = assigned.find((c + 2) % kCopies);
-      CHECK(it != assigned.end() && it->second == c, "subunits_24x60x8: copy relabelling");
-    }
+    CHECK(ringShift(assigned, kCopies), "subunits_24x60x8: copy relabelling");
     std::cout << "subunits_24x60x8     " << ms << " ms hash=" << std::hex << h << std::dec << "\n";
   }
 
