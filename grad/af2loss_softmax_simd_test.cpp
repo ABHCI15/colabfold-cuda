@@ -39,6 +39,8 @@ static double refSoftmax(const double* logits, int K, int label, double scale, d
   return (mx - logits[label]) + logZ;
 }
 
+static double initialGrad(int k) { return k % 2 ? -0.0 : 0.25; }
+
 static bool bitEq(double a, double b) {
   if (std::isnan(a) && std::isnan(b)) return true;
   uint64_t ua, ub;
@@ -57,6 +59,7 @@ int main() {
 
   const int Ks[] = {1, 3, 4, 7, 8, 15, 16, 23, 31, 32, 50, 63, 64, 65, 128, 131};
   uint64_t diffs = 0, checks = 0;
+  unsigned long long refFused = 0, candFused = 0, gradDiffs = 0, shortDiffs = 0;
   for (int mi = 0; mi < 4; ++mi) {
     if (std::fesetround(modes[mi]) != 0) {
       std::fprintf(stderr, "fesetround failed for %s\n", mnames[mi]);
@@ -79,7 +82,7 @@ int main() {
         const int lbl = (int)(rng() % (uint64_t)K);
         const double sc = (trial % 7 == 0) ? 0.0 : ((trial % 7 == 1) ? -0.0 : ((trial % 7 == 2) ? -0.125 : 0.375));
         for (bool ov : {true, false}) {
-          for (int k = 0; k < K; ++k) gRef[k] = gCand[k] = (k % 2 ? -0.0 : 0.25);
+          for (int k = 0; k < K; ++k) gRef[k] = gCand[k] = initialGrad(k);
           double rRef = refSoftmax(lg.data(), K, lbl, sc, gRef.data(), ov);
           double rCand = ov ? softmaxXentCore<true>(lg.data(), K, lbl, sc, gCand.data())
                             : softmaxXentCore<false>(lg.data(), K, lbl, sc, gCand.data());
@@ -91,7 +94,24 @@ int main() {
           for (int k = 0; k < K; ++k) {
             ++checks;
             if (!bitEq(gRef[k], gCand[k])) {
-              if (diffs < 10) std::fprintf(stderr, "GRAD DIFF mode=%s K=%d trial=%d ov=%d k=%d\n", mnames[mi], K, trial, (int)ov, k);
+              ++gradDiffs;
+              if (K < 16) ++shortDiffs;
+              // Diagnose only after a bit mismatch, without relaxing the comparison.
+              // A scalar row can also differ when just one loop contracts a multiply-add.
+              if (!ov && std::isfinite(gRef[k]) && std::isfinite(gCand[k])) {
+                std::vector<double> unit(K);
+                refSoftmax(lg.data(), K, lbl, 1.0, unit.data(), true);
+                const volatile double product = sc * unit[k];
+                const double split = initialGrad(k) + product;
+                const double fused = std::fma(sc, unit[k], initialGrad(k));
+                if (!bitEq(split, fused)) {
+                  if (bitEq(gRef[k], fused) && bitEq(gCand[k], split)) ++refFused;
+                  if (bitEq(gCand[k], fused) && bitEq(gRef[k], split)) ++candFused;
+                }
+              }
+              if (diffs < 10)
+                std::fprintf(stderr, "GRAD DIFF mode=%s K=%d trial=%d ov=%d k=%d ref=%a cand=%a\n",
+                             mnames[mi], K, trial, (int)ov, k, gRef[k], gCand[k]);
               ++diffs;
             }
           }
@@ -108,6 +128,7 @@ int main() {
 
   // Exercise the AVX2 candidate directly even on machines that normally
   // choose AVX-512. Cover the bit-63 fallback and the second 64-wide block.
+  const uint64_t rowDiffs = diffs;
   bool checkedAvx2 = false;
 #if AF2LOSS_ZIV_AVX2
   if (cpuHasZivAvx2()) {
@@ -136,7 +157,10 @@ int main() {
   }
 #endif
   if (diffs != 0) {
-    std::fprintf(stderr, "FAIL af2loss_softmax_simd_test: %llu diffs\n", (unsigned long long)diffs);
+    std::fprintf(stderr, "FAIL af2loss_softmax_simd_test: %llu diffs, grad=%llu (K<16=%llu), "
+                         "matches fma only on ref=%llu or cand=%llu, directAvx2=%d directDiffs=%llu\n",
+                 (unsigned long long)diffs, gradDiffs, shortDiffs, refFused, candFused, (int)checkedAvx2,
+                 (unsigned long long)(diffs - rowDiffs));
     return 1;
   }
   std::printf("af2loss_softmax_simd_test: ok (directAvx2=%d, 0 diffs across %llu checks)\n", (int)checkedAvx2, (unsigned long long)checks);
