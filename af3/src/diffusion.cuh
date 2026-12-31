@@ -2425,6 +2425,21 @@ gatedAddAdaLnW32K(float* __restrict__ act, const half* y, const half* gate, int 
 ;
 #endif
 
+// Bryan Briney (#676): five samples share one token's conditioning on Ada.
+// 0 keeps normal dispatch, 1 uses W8K as a control, 2 also shares the two sigmoid
+// results and the shift. Compare 1 and 2 on the same sm_89 build target.
+#ifndef LF_ADALN_5S_SM89
+#define LF_ADALN_5S_SM89 0
+#endif
+#if LF_ADALN_5S_SM89 < 0 || LF_ADALN_5S_SM89 > 2
+#error LF_ADALN_5S_SM89 must be 0, 1 or 2
+#endif
+#if LF_ADALN_5S_SM89 == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#define LF_GAA5_STAGE 1
+#else
+#define LF_GAA5_STAGE 0
+#endif
+
 // gatedAddAdaLnVecK's bytes (the gate by sigm) with a token's five samples in one block, a warp each (the shape of WARP's gatedAddAdaLnW32K V8 on
 // opus-55-opt-h100): a lane has eight neighbouring channels of three groups, and everything an earlier kernel wrote is read before
 // the wait, so only the projection's output is left to load after it. MODE 0: f16 out. 1: e4m3 at e8. 2: e4m3 at a scale a row.
@@ -2447,14 +2462,44 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
   const size_t token = blockIdx.x;
   const unsigned c0 = (unsigned)(lane * 8), row = (unsigned)warp * (unsigned)period + (unsigned)token, base = row * 768u + c0;
   uint4 aRaw[3], gC[3], scC[3], shC[3], upd[3];
+#if LF_GAA5_STAGE
+  // Three warps load eight channels per lane. All five then read the same
+  // vectors, indexed as 32 lanes in each of three groups. Keep float precision.
+  constexpr bool stage5 = MODE == 1 && GH;
+  __shared__ float4 gate5[2][96], scale5[2][96];
+  __shared__ uint4 shift5[96];
+  if constexpr (stage5) {
+    if (threadIdx.x < 96) {
+      const unsigned t = threadIdx.x;
+      const uint4 g = __ldca(reinterpret_cast<const uint4*>(gate + token * ldg + t * 8));
+      const uint4 sc = __ldca(reinterpret_cast<const uint4*>(scale + token * lds + t * 8));
+      shift5[t] = __ldca(reinterpret_cast<const uint4*>(shift + token * lds + t * 8));
+      auto sigmoid4 = [](const half* p) {
+        return make_float4(sigmH(__half2float(p[0])), sigmH(__half2float(p[1])),
+                           sigmH(__half2float(p[2])), sigmH(__half2float(p[3])));
+      };
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        gate5[k][t] = sigmoid4(reinterpret_cast<const half*>(&g) + k * 4);
+        scale5[k][t] = sigmoid4(reinterpret_cast<const half*>(&sc) + k * 4);
+      }
+    }
+  }
+#endif
 #pragma unroll
   for (int h = 0; h < 3; ++h) {
     const uint4* ap = reinterpret_cast<const uint4*>(act + base + h * 256);
     asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(aRaw[h].x), "=r"(aRaw[h].y), "=r"(aRaw[h].z), "=r"(aRaw[h].w) : "l"(ap) : "memory");
+#if LF_GAA5_STAGE
+    if constexpr (stage5) continue;
+#endif
     gC[h]  = __ldca(reinterpret_cast<const uint4*>(gate + token * (unsigned)ldg + c0 + h * 256));
     scC[h] = __ldca(reinterpret_cast<const uint4*>(scale + token * (unsigned)lds + c0 + h * 256));
     shC[h] = __ldca(reinterpret_cast<const uint4*>(shift + token * (unsigned)lds + c0 + h * 256));
   }
+#if LF_GAA5_STAGE
+  if constexpr (stage5) __syncthreads();
+#endif
   PDL_WAIT();
   PDL_TRIGGER();
 #pragma unroll
@@ -2466,7 +2511,11 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       v[h][j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&aRaw[h])[j]);
-      const float sgv = GH ? sigmH(hf(gC[h], j)) : sigm(hf(gC[h], j));
+      const float sgv =
+#if LF_GAA5_STAGE
+          stage5 ? reinterpret_cast<const float*>(&gate5[j / 4][h * 32 + lane])[j % 4] :
+#endif
+          GH ? sigmH(hf(gC[h], j)) : sigm(hf(gC[h], j));
       v[h][j] += hf(upd[h], j) * sgv;
     }
     uint4 st;
@@ -2495,7 +2544,13 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
   for (int h = 0; h < 3; ++h) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float norm = (v[h][j] - mean) * inv, scv = sigmH(hf(scC[h], j)), sh = hf(shC[h], j);
+      const float norm = (v[h][j] - mean) * inv;
+#if LF_GAA5_STAGE
+      const float scv = stage5 ? reinterpret_cast<const float*>(&scale5[j / 4][h * 32 + lane])[j % 4] : sigmH(hf(scC[h], j));
+      const float sh = stage5 ? hf(shift5[h * 32 + lane], j) : hf(shC[h], j);
+#else
+      const float scv = sigmH(hf(scC[h], j)), sh = hf(shC[h], j);
+#endif
       if constexpr (MODE == 1) v[h][j] = (scv * norm + sh) * e8;
       else                     v[h][j] = scv * norm + sh;
       if constexpr (MODE == 2 && !HAD) mxU = max(mxU, __float_as_uint(v[h][j]) & 0x7fffffffu);
@@ -2589,6 +2644,7 @@ gatedAddAdaLnW8K(__nv_bfloat16* __restrict__ act, const half* y, const half* gat
 #else
 ;
 #endif
+#undef LF_GAA5_STAGE
 
 #ifndef LF_QKV_PACK_MOMENTS
 #define LF_QKV_PACK_MOMENTS 0
@@ -4679,7 +4735,13 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               return;
             }
           if constexpr (A16 && !R)
-            if (LF_ADALN_W8 && ccOf() >= LF_ADALN_W8_CC && y && gate && !noRes && !out2 && !y2 && (period <= 194 || (period <= LF_ADALN_W8_MAX && period <= 65535 && adaTokGrid(A16) && tri90::smCount() >= 114)) && rows == 5 * period &&
+            if (LF_ADALN_W8 && y && gate && !noRes && !out2 && !y2 &&
+                ((ccOf() >= LF_ADALN_W8_CC &&
+                  (period <= 194 || (period <= LF_ADALN_W8_MAX && period <= 65535 && adaTokGrid(A16) && tri90::smCount() >= 114)))
+#if LF_ADALN_5S_SM89
+                 || (ccOf() == 89 && period >= 195 && period <= 65535 && out && ADALN_E8 > 0.f && !ADALN_DUAL8)
+#endif
+                ) && rows == 5 * period &&
                 !(ADALN_E8B > 0.f) && ((ldg | lds) & 7) == 0 &&
                 ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(scale) |
                   reinterpret_cast<uintptr_t>(shift) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
