@@ -167,13 +167,14 @@ def main():
                                 '--seed=42', '--max-msa=1024', *flags, '--out='+str(output)])
                 validate(output, 5)
                 check_batches(log, 5, cap)
-                if cap is None:
-                    for index in range(5):
-                        assert atoms(sample(output, index)) == atoms(sample(default, index))
+                # Each cold reference has the same batch sizes as the resident job.
+                reference = default if cap is None else tail
+                for index in range(5):
+                    assert atoms(sample(output, index)) == atoms(sample(reference, index)), (tag, index)
         finally:
             server.terminate()
             server.wait(timeout=30)
-    report['gpu']['served_cap_reset'] = True
+    report['gpu'].update(served_cap_matches_cold=True, served_cap_reset=True)
     report['status'] = 'passed'
     save()
     print('SAMPLE BATCHING GATE PASSED', flush=True)
