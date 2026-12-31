@@ -265,6 +265,52 @@ If a later `--profile` table looks surprising, repeat that input in a fresh proc
 that rebuilt conditional graphs, the table sometimes showed kernel names from earlier calls even when
 the total launch count was correct.
 
+### Diffusion sample batches
+
+`--max-parallel-samples=N` limits the diffusion batch for a large ensemble while
+retaining the trunk and prepared denoiser. Without it, automatic batching and the
+direct sampling path remain unchanged. A cap above the batch size uses that same
+direct path.
+
+```
+./cf-af3 --model=boltz2 --sequence=YOUR_PROTEIN_SEQUENCE --samples=17 \
+         --max-parallel-samples=5 --out=ensemble.pdb
+```
+
+On one GPU this runs diffusion batches of 5, 5, 5 and 2 samples, then scores and
+writes every requested sample. Coordinates are retained in host memory until all
+diffusion batches finish. The per-sample seeds, step count and noise schedule are
+unchanged; smaller batches can reduce throughput. The cap does not bound trunk,
+confidence-head or total host memory. OFold uses the same slicing helper, with its
+denoiser buffer and denoiser width limited to the current slice. Existing multi-GPU restrictions still
+apply. It is independent of the model and its conditioning.
+
+Each `--batch` line or resident request may set its own cap. The next request
+starts from the server's original setting rather than inheriting the last job's
+override. `--frames` continues to record the first sample only.
+
+The regression gate checks CLI refusals without a GPU, or compares uncapped,
+capped and resident folds against an upstream binary on one GPU. Every one of the
+17 samples is compared to its indexed upstream reference (0.05 A coordinate RMSD
+tolerance); a five-sample cap-of-two case exercises the 2/2/1 tail. The same gate
+runs for OFold with `--family=ofold --weights=/path/to/ofold`:
+
+```sh
+python af3/test_batching.py --binary=./cf-af3 --out=/tmp/batching-cli --cpu-only
+python af3/test_batching.py --binary=./cf-af3 --baseline=/path/to/upstream/cf-af3 \
+       --weights=/path/to/boltz2-weights --out=/tmp/batching-gate
+```
+
+The shared slicing helper and the reference comparator have independent CPU checks:
+
+```sh
+c++ -std=c++17 -O2 af3/test_sample_batches.cpp -o /tmp/test_sample_batches
+/tmp/test_sample_batches
+c++ -std=c++17 -O2 af3/test_sample_batch_flag.cpp -o /tmp/test_sample_batch_flag
+/tmp/test_sample_batch_flag
+python af3/test_batching_gate.py
+```
+
 ### Many folds
 
 `--batch`, `--serve` and `--server` work as for every port ([Many folds](../README.md#many-folds)).
