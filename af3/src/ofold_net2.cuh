@@ -134,8 +134,85 @@ __global__ void opmRearrangeK(float* out, const float* O, int ci, int T, int K, 
 #if LF_OFOLD_OPM_MX8_BETA < 0 || LF_OFOLD_OPM_MX8_BETA > 1
 #error "LF_OFOLD_OPM_MX8_BETA must be 0 or 1"
 #endif
+#ifndef LF_OFOLD_OPM_BF16_OUT
+#define LF_OFOLD_OPM_BF16_OUT 0
+#endif
+#if LF_OFOLD_OPM_BF16_OUT < 0 || LF_OFOLD_OPM_BF16_OUT > 1
+#error "LF_OFOLD_OPM_BF16_OUT must be 0 or 1"
+#endif
+#if LF_OFOLD_OPM_BF16_OUT && !(LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT)
+#warning "LF_OFOLD_OPM_BF16_OUT=1 has no effect without LF_OFOLD_OPM_MX8_FUSE=1, LF_OFOLD_DENSE_MX8=1, and LF_OFOLD_MX8_LT=1"
+#endif
 
 #if LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if LF_OFOLD_OPM_BF16_OUT
+// Half-bandwidth BF16 input variant of opmRearrange32ToMx8K (1 uint4 = 8 BF16s per load).
+__global__ void __launch_bounds__(128)
+opmRearrangeBf16ToMx8K(uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
+                       const uint4* __restrict__ O, int nPairs, int T,
+                       const float* __restrict__ count, float eps) {
+  const int pair = (int)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  if (pair >= nPairs) {
+    if (tid < 32) Sc[dmx8::sfOff128x4(pair, tid, 32)] = 0u;
+    return;
+  }
+  const int i = pair / T, j = pair - i * T;
+  const int h = tid >> 2;
+  const int sub = tid & 3;
+  const float d = count[pair] + eps;
+  const size_t baseO = ((size_t)(i * 32 + h) * (size_t)T + (size_t)j) * 4u + (size_t)sub;
+  const uint4 u = O[baseO];
+  const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&u);
+  half2 hp[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float2 f = __bfloat1622float2(bp[q]);
+    hp[q] = __float22half2_rn(make_float2(f.x / d, f.y / d));
+  }
+  uint32_t m16 = 0u;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(&hp[q]);
+    m16 = max(m16, max(w & 0x7fffu, (w >> 16) & 0x7fffu));
+  }
+  m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 1));
+  m16 = max(m16, __shfl_xor_sync(0xffffffffu, m16, 2));
+  const uint32_t code = (m16 >= 0x7c00u) ? 0xFFu : dmx8::ue8m0Of(__half2float(*reinterpret_cast<const __half*>(&m16)));
+  const float inv = dmx8::ue8m0Inv(code);
+  uint2 qo;
+  if (code >= 1u && code <= 253u) {
+    uint32_t ww[2];
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const float2 f0 = __half22float2(hp[2 * q]), f1 = __half22float2(hp[2 * q + 1]);
+      __nv_fp8x2_e4m3 p0(make_float2(f0.x * inv, f0.y * inv));
+      __nv_fp8x2_e4m3 p1(make_float2(f1.x * inv, f1.y * inv));
+      ww[q] = (uint32_t)(*reinterpret_cast<uint16_t*>(&p0)) | ((uint32_t)(*reinterpret_cast<uint16_t*>(&p1)) << 16);
+    }
+    qo = make_uint2(ww[0], ww[1]);
+  } else {
+    qo.x = qo.y = (code == 0xFFu) ? 0x7f7f7f7fu : 0u;
+  }
+  reinterpret_cast<uint2*>(Q + (size_t)pair * 1024u)[tid] = qo;
+  if (sub == 0) Sc[dmx8::sfOff128x4(pair, h, 32)] = (uint8_t)code;
+}
+
+__global__ void __launch_bounds__(256)
+opmRearrangeBf16ToHalfK(half* __restrict__ outerH, const __nv_bfloat16* __restrict__ O,
+                        int n, int T, const float* __restrict__ count, float eps) {
+  const size_t total = (size_t)n * (size_t)T * 1024u;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int pair = (int)(idx >> 10);
+  const int kk = (int)(idx & 1023u);
+  const int i = pair / T, j = pair - i * T;
+  const int h = kk >> 5, k = kk & 31;
+  const float d = count[pair] + eps;
+  const float v = __bfloat162float(O[((size_t)(i * 32 + h) * (size_t)T + (size_t)j) * 32u + (size_t)k]);
+  outerH[idx] = __float2half_rn(v / d);
+}
+#endif
 // Bit-exact match to opmRearrange32K + dmx8::quantRowHalfVec8ToMx8K (K=32, K*K=1024, nKb=32, 128x4 ue8m0).
 // One CTA (128 threads = 4 warps) processes one (i, j) pair (32 h-rows x 32 k-cols = 32 MX8 blocks).
 __global__ void __launch_bounds__(128)
@@ -316,6 +393,43 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
 #endif
       const size_t rowBytes = (size_t)K * (size_t)T * (size_t)K * 4;
       const int ci = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / rowBytes));
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      bool useOpmMx8 = !EXACT && !mx8lt::userNoFp8() && S >= 32 && mx8lt::st().ready() && (((T * K) & 15) == 0);
+      const int Sp = useOpmMx8 ? ((S + 31) & ~31) : 0;
+      bool useOpmBf16 = useOpmMx8 && K == 32 && count && !dmx8::skip() && dmx8::st().ready() && (Cz & 15) == 0;
+      if (useOpmBf16) {
+        for (int i0 = 0; i0 < T; i0 += ci) {
+          const int nn = std::min(ci, T - i0);
+          if (!mx8lt::st().ensurePlan(T * K, nn * K, Sp, 1, CUDA_R_16BF)) { useOpmBf16 = false; break; }
+        }
+      }
+      if (useOpmMx8 && !useOpmBf16) {
+        for (int i0 = 0; i0 < T; i0 += ci) {
+          const int nn = std::min(ci, T - i0);
+          if (!mx8lt::st().ensurePlan(T * K, nn * K, Sp, 1, CUDA_R_32F)) { useOpmMx8 = false; break; }
+        }
+      }
+      __nv_bfloat16* oBf16 = useOpmBf16 ? tmp<__nv_bfloat16>((size_t)ci * (size_t)K * (size_t)T * (size_t)K) : nullptr;
+      float* O = useOpmBf16 ? nullptr : tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
+      if (useOpmBf16 && (((uintptr_t)oBf16) & 15u) != 0) {
+        fr(oBf16); oBf16 = nullptr; useOpmBf16 = false;
+        O = tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
+        for (int i0 = 0; i0 < T; i0 += ci) {
+          const int nn = std::min(ci, T - i0);
+          if (!mx8lt::st().ensurePlan(T * K, nn * K, Sp, 1, CUDA_R_32F)) { useOpmMx8 = false; break; }
+        }
+      }
+      half* outerH = tmp<half>((size_t)ci * (size_t)T * (size_t)K * (size_t)K);
+      float* y = tmpf((size_t)ci * (size_t)T * (size_t)Cz);
+      const size_t srBytes = useOpmMx8 ? mx8lt::sfSize(T * K, Sp) : 0;
+      mx8lt::TmpGuard<uint8_t> rQ(useOpmMx8 ? (size_t)(T * K) * (size_t)Sp : 0);
+      mx8lt::TmpGuard<uint8_t> rSc(srBytes);
+      if (useOpmMx8) {
+        CK(cudaMemsetAsync(rSc.get(), 0, srBytes, STREAM));
+        mx8lt::quantSbyNToMx8128x4K<<<dim3((T * K + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(
+            rH, rQ.get(), rSc.get(), S, T * K, Sp, T * K, 0);
+      }
+#else
       float* O = tmpf((size_t)ci * (size_t)K * (size_t)T * (size_t)K);
       half* outerH = tmp<half>((size_t)ci * (size_t)T * (size_t)K * (size_t)K);
       float* y = tmpf((size_t)ci * (size_t)T * (size_t)Cz);
@@ -337,23 +451,52 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
             rH, rQ.get(), rSc.get(), S, T * K, Sp, T * K, 0);
       }
 #endif
+#endif
       for (int i0 = 0; i0 < T; i0 += ci) {
         const int n = std::min(ci, T - i0);
-#if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
-        if (!(useOpmMx8 && mx8lt::opmGemmTN(lH, O, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp)))
-#endif
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        bool didOpmBf16 = false;
+        if (useOpmBf16) {
+          const cublasStatus_t stOpm = mx8lt::opmGemmTNStatus(
+              lH, oBf16, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp, CUDA_R_16BF);
+          if (stOpm != CUBLAS_STATUS_SUCCESS) lfFailJob("ofold: opmGemmTN BF16 failed");
+          didOpmBf16 = true;
+        } else if (!(useOpmMx8 && mx8lt::opmGemmTN(lH, O, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp))) {
           lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
+        }
+#elif LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+        if (!(useOpmMx8 && mx8lt::opmGemmTN(lH, O, n * K, T * K, S, T * K, i0 * K, rQ.get(), rSc.get(), Sp)))
+          lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
+#else
+        lin80::gemmTN16(lH + (size_t)i0 * (size_t)K, rH, O, n * K, T * K, S, T * K, T * K, T * K);
+#endif
 #if LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
         bool didOpmFuse = false;
         const size_t nPairs = (size_t)n * (size_t)T;
         if (K == 32 && nPairs >= 256u && nPairs <= (size_t)INT_MAX && (Cz & 15) == 0 &&
             (double)Cz * (double)nPairs * 1024.0 >= 1.0e9 &&
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+            (((uintptr_t)(O ? (const void*)O : (const void*)oBf16) | (uintptr_t)wO.h | (uintptr_t)y) & 15u) == 0 &&
+#else
             (((uintptr_t)O | (uintptr_t)wO.h | (uintptr_t)y) & 15u) == 0 &&
+#endif
             count && !dmx8::skip() && dmx8::st().ready()) {
           const size_t padPairs = (nPairs + 127u) & ~size_t(127u);
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_MX8_LT
+          dmx8::TmpGuard<uint8_t> oQ(padPairs * 1024u, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> oSc(dmx8::sfSize((int)nPairs, 1024), /*allowFail=*/false);
+          if (!oQ || !oSc) lfFailJob("ofold: opm mx8 buffer alloc failed");
+#else
           dmx8::TmpGuard<uint8_t> oQ(padPairs * 1024u);
           dmx8::TmpGuard<uint8_t> oSc(dmx8::sfSize((int)nPairs, 1024));
+#endif
           if (oQ && oSc) {
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_MX8_LT
+            if (didOpmBf16) {
+              opmRearrangeBf16ToMx8K<<<(unsigned)padPairs, 128, 0, STREAM>>>(
+                  oQ.get(), oSc.get(), reinterpret_cast<const uint4*>(oBf16), (int)nPairs, T, count + (size_t)i0 * (size_t)T, 1e-3f);
+            } else
+#endif
             opmRearrange32ToMx8K<<<(unsigned)padPairs, 128, 0, STREAM>>>(
                 oQ.get(), oSc.get(), reinterpret_cast<const float4*>(O), (int)nPairs, T, count + (size_t)i0 * (size_t)T, 1e-3f);
 #if LF_OFOLD_OPM_MX8_BETA
@@ -374,6 +517,12 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
         if (!didOpmFuse)
 #endif
         {
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+          if (didOpmBf16) {
+            opmRearrangeBf16ToHalfK<<<blocks((size_t)n * (size_t)T * 1024u, 256), 256, 0, STREAM>>>(
+                outerH, oBf16, n, T, count + (size_t)i0 * (size_t)T, 1e-3f);
+          } else
+#endif
           lin80::opmRearrangeToHalf(outerH, O, n, T, K, count + (size_t)i0 * (size_t)T, 1e-3f);
           lin(outerH, wO, y, (size_t)n * (size_t)T, K * K, Cz);
         }
@@ -394,7 +543,11 @@ inline void opm(const L& p, const float* m, const float* mm, const float* count,
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
       rSc.reset(); rQ.reset();
 #endif
+#if LF_OFOLD_OPM_BF16_OUT && LF_OFOLD_OPM_MX8_FUSE && LF_OFOLD_DENSE_MX8 && LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      fr(lH); fr(rH); fr(oBf16); fr(O); fr(outerH); fr(y);
+#else
       fr(lH); fr(rH); fr(O); fr(outerH); fr(y);
+#endif
       return;
     }
   }

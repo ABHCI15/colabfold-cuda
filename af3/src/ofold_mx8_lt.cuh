@@ -416,31 +416,43 @@ inline size_t sfSize(int rows, int kp) {
   return ((size_t)(rows + 127) / 128 * 128) * ((size_t)(kb + 3) / 4 * 4);
 }
 
+inline cublasStatus_t runGemmStatus(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
+                                    const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
+  auto& s = st();
+  if (!s.ready() || !sA || !sB) return CUBLAS_STATUS_NOT_SUPPORTED;
+  Plan* pl = s.getPlan(m, n, kp, batch, dt, sA, sB);
+  if (!pl) return CUBLAS_STATUS_NOT_SUPPORTED;
+  const float one = 1.f, zero = 0.f;
+  cublasStatus_t stAttr = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sA, sizeof(sA));
+  if (stAttr != CUBLAS_STATUS_SUCCESS) return stAttr;
+  stAttr = cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sB, sizeof(sB));
+  if (stAttr != CUBLAS_STATUS_SUCCESS) return stAttr;
+  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &zero, C, pl->lc, C, pl->lc,
+                        &pl->algo, nullptr, 0, STREAM);
+}
+
 inline bool runGemm(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
                     const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt) {
-  auto& s = st();
-  if (!s.ready() || !sA || !sB) return false;
-  Plan* pl = s.getPlan(m, n, kp, batch, dt, sA, sB);
-  if (!pl) return false;
-  const float one = 1.f, zero = 0.f;
-  if (cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sA, sizeof(sA)) != CUBLAS_STATUS_SUCCESS ||
-      cublasLtMatmulDescSetAttribute(pl->op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sB, sizeof(sB)) != CUBLAS_STATUS_SUCCESS) {
-    return false;
-  }
-  return cublasLtMatmul(s.lt, pl->op, &one, A, pl->la, B, pl->lb, &zero, C, pl->lc, C, pl->lc,
-                        &pl->algo, nullptr, 0, STREAM) == CUBLAS_STATUS_SUCCESS;
+  return runGemmStatus(m, n, kp, batch, A, sA, B, sB, C, dt) == CUBLAS_STATUS_SUCCESS;
+}
+
+inline cublasStatus_t opmGemmTNStatus(const half* lH, void* O, int mRows, int nCols, int S, int ldn, int i0K,
+                                      const uint8_t* rQ, const uint8_t* rSc, int Sp,
+                                      cudaDataType dtOut = CUDA_R_32F) {
+  if (!st().ready() || (mRows & 15) != 0 || (nCols & 15) != 0 || !rQ || !rSc) return CUBLAS_STATUS_NOT_SUPPORTED;
+  if (!st().ensurePlan(nCols, mRows, Sp, 1, dtOut)) return CUBLAS_STATUS_NOT_SUPPORTED;
+  const size_t slBytes = sfSize(mRows, Sp);
+  TmpGuard<uint8_t> lQ((size_t)mRows * (size_t)Sp);
+  TmpGuard<uint8_t> lSc(slBytes);
+  if (!lQ.p || !lSc.p) return CUBLAS_STATUS_ALLOC_FAILED;
+  CK(cudaMemsetAsync(lSc.get(), 0, slBytes, STREAM));
+  quantSbyNToMx8128x4K<<<dim3((mRows + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(lH, lQ.get(), lSc.get(), S, mRows, Sp, ldn, i0K);
+  return runGemmStatus(nCols, mRows, Sp, 1, rQ, rSc, lQ.get(), lSc.get(), O, dtOut);
 }
 
 inline bool opmGemmTN(const half* lH, float* O, int mRows, int nCols, int S, int ldn, int i0K,
                       const uint8_t* rQ, const uint8_t* rSc, int Sp) {
-  if (!st().ready() || (mRows & 15) != 0 || (nCols & 15) != 0 || !rQ || !rSc) return false;
-  if (!st().ensurePlan(nCols, mRows, Sp, 1, CUDA_R_32F)) return false;
-  const size_t slBytes = sfSize(mRows, Sp);
-  TmpGuard<uint8_t> lQ((size_t)mRows * (size_t)Sp);
-  TmpGuard<uint8_t> lSc(slBytes);
-  CK(cudaMemsetAsync(lSc.get(), 0, slBytes, STREAM));
-  quantSbyNToMx8128x4K<<<dim3((mRows + 31) / 32, (S + 31) / 32), 256, 0, STREAM>>>(lH, lQ.get(), lSc.get(), S, mRows, Sp, ldn, i0K);
-  return runGemm(nCols, mRows, Sp, 1, rQ, rSc, lQ.get(), lSc.get(), O, CUDA_R_32F);
+  return opmGemmTNStatus(lH, O, mRows, nCols, S, ldn, i0K, rQ, rSc, Sp, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS;
 }
 
 #endif  // LF_OFOLD_MX8_LT && CUBLAS_VERSION >= 120800
