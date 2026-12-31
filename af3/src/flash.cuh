@@ -3519,7 +3519,10 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_HEADC
 #define LF_F8_HEADC 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HEADC
+#ifndef LF_F8_HEADC_SM121
+#define LF_F8_HEADC_SM121 0
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8_HEADC_SM121 && __CUDA_ARCH__ == 1210)) && LF_F8_HEADC
 #define F8_HEADC 1
 #else
 #define F8_HEADC 0
