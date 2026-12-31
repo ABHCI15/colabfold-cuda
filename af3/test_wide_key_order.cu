@@ -9,7 +9,7 @@
 
 namespace {
 namespace sg = sparsegrid80;
-constexpr int heads = 4, rows = 3, width = heads * sg::D_HEAD, guard = 16;
+constexpr int guard = 16;
 static_assert(sg::BK == 8);
 
 void check(cudaError_t result) {
@@ -37,11 +37,19 @@ int biasShift(int key, int q, int h) {
   const int group = ((q >> 3) ^ (q >> 6) ^ (q >> 9)) & 7;
   if (offset == 0) return 0;
   const bool descending = ((q >> 3) & 7) > ((q >> 6) & 7);
-  const auto& pair = descending ? alternate[group] : quarter[group];
+  // Heads eight apart have the same peak. Give them different quarter weights.
+  const auto& pair = (descending != (h >= 8)) ? alternate[group] : quarter[group];
   return offset == pair[0] || offset == pair[1] ? 2 : 1;
 }
 
-template<class T> void test(int n, bool transpose) {
+template<class T> void test(int n, bool transpose, int heads = 4, int rows = 3) {
+  const int width = heads * sg::D_HEAD;
+  // Exactly representable in either output type. Keep the original four-head cases unchanged.
+  const auto tag = [heads](int c) {
+    const int h = c / sg::D_HEAD;
+    if (heads == 4) return 1.f;
+    return (h >= 8 ? -1.f : 1.f) * (1.f + (h & 7) * 0.125f);
+  };
   const size_t words = size_t(rows) * n * width;
   half* input = allocate<half>(4 * words);
   half* bias = allocate<half>(size_t(heads) * n * n);
@@ -54,7 +62,7 @@ template<class T> void test(int n, bool transpose) {
   for (int r = 0; r < rows; ++r)
     for (int k = 0; k < n; ++k)
       for (int c = 0; c < width; ++c)
-        input[((size_t(r) * n + k) * 4 + 2) * width + c] = half(float((c & 7) == ((k + r) & 7)));
+        input[((size_t(r) * n + k) * 4 + 2) * width + c] = half((c & 7) == ((k + r) & 7) ? tag(c) : 0.f);
 
   // Rotate one high weight through all eight key positions. Every full block
   // has the same pattern, so its physical index and the selector tie order cancel.
@@ -88,12 +96,12 @@ template<class T> void test(int n, bool transpose) {
     for (int q = 0; q < n; ++q)
       for (int c = 0; c < width; ++c) {
         const int shift = biasShift(c - r, q, c / sg::D_HEAD);
-        const float want = 0.125f / float(1 << shift);
+        const float want = tag(c) * 0.125f / float(1 << shift);
         const size_t pos = transpose ? size_t(q) * rows + r : size_t(r) * n + q;
         const float got = float(out[pos * width + c]);
         if (!(std::abs(got - want) <= 1.f / 1024.f)) {
-          std::fprintf(stderr, "N=%d tr=%d r=%d q=%d c=%d got=%g expected=%g\n",
-                       n, int(transpose), r, q, c, got, want);
+          std::fprintf(stderr, "N=%d H=%d rows=%d tr=%d r=%d q=%d c=%d got=%g expected=%g\n",
+                       n, heads, rows, int(transpose), r, q, c, got, want);
           std::exit(1);
         }
       }
@@ -114,5 +122,11 @@ int main() {
     test<half>(n, false);
     test<__nv_bfloat16>(n, true);
   }
+  // The fixed kernel decodes grid.y as heads * ceil(rows/2). Exercise the
+  // last possible head, a non-power-of-two divisor with and without a tail,
+  // and one row per head. Run with LF_SPARSE_GRID80_WIDE_HEAD_VOTE both ways.
+  test<half>(608, false, 16, 6);
+  test<__nv_bfloat16>(608, true, 7, 5);
+  test<__nv_bfloat16>(1544, true, 16, 1);
   std::puts("fixed WIDE within-block key order passed");
 }
