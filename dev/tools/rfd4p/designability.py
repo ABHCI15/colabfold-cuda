@@ -12,7 +12,7 @@ whatever else the card takes in FP8). Bundles, each a flag: --weights= (~/.cache
 blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
 """
-import argparse, os, shutil, subprocess, sys, time
+import argparse, math, os, shutil, subprocess, sys, time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -23,12 +23,39 @@ THREE = dict(ALA="A", ARG="R", ASN="N", ASP="D", CYS="C", GLN="Q", GLU="E", GLY=
 
 def cas(path):
     seq, xyz, bf = [], [], []
+    seen = set()
+    seen_model = False
     with open(path) as f:
-        for l in f:
-            if l.startswith("ATOM") and l[12:16].strip() == "CA":
-                seq.append(THREE.get(l[17:20], "X")); xyz.append([float(l[30:38]), float(l[38:46]), float(l[46:54])])
-                bf.append(float(l[60:66]))
-    return "".join(seq), np.array(xyz), np.array(bf)
+        for lineno, l in enumerate(f, 1):
+            raw = l.rstrip("\r\n")
+            if raw.startswith("ENDMDL"):
+                break
+            if raw.startswith("MODEL") and (len(raw) == 5 or raw[5].isspace()):
+                if seen_model:
+                    break
+                seen_model = True
+                continue
+            if not (raw.startswith("ATOM") and raw[12:16].strip() == "CA"):
+                continue
+            if len(raw) < 66:
+                raise ValueError(f"truncated ATOM CA record on line {lineno} of {path}: got {len(raw)} columns, need 66")
+            res_key = raw[21:27]
+            if res_key in seen:
+                continue
+            seen.add(res_key)
+            try:
+                x, y, z = float(raw[30:38]), float(raw[38:46]), float(raw[46:54])
+                b = float(raw[60:66])
+            except ValueError as exc:
+                raise ValueError(f"invalid CA numeric field on line {lineno} of {path}") from exc
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                raise ValueError(f"non-finite CA coordinates on line {lineno} of {path}")
+            if not math.isfinite(b):
+                raise ValueError(f"non-finite CA B-factor on line {lineno} of {path}")
+            seq.append(THREE.get(raw[17:20], "X"))
+            xyz.append([x, y, z])
+            bf.append(b)
+    return "".join(seq), np.array(xyz, dtype=float), np.array(bf, dtype=float)
 
 
 def rmsd(a, b):
@@ -125,8 +152,18 @@ def refold_designs(server_cmd, root, jobs, designs, cwd=REPO, startup_timeout=30
                         with open(job + ".log") as jf:
                             said = jf.read().strip()[-400:]
                     raise RuntimeError(f"refold job {i:04d} failed (exit {code}, out exists={os.path.exists(out)}): {said}")
-                _, d, _ = cas(f); _, r, b = cas(out)
-                rows.append((arm, L, rmsd(d, r), float(b.mean())))
+                try:
+                    _, d, _ = cas(f)
+                    _, r, b = cas(out)
+                    sc = rmsd(d, r)
+                    if b.size == 0 or not np.isfinite(b).all():
+                        raise ValueError(f"missing or non-finite B-factors in {out}")
+                    mean_b = float(b.mean())
+                    if not math.isfinite(mean_b):
+                        raise ValueError(f"non-finite mean B-factor in {out}")
+                except ValueError as exc:
+                    raise RuntimeError(f"refold job {i:04d} produced invalid PDB: {exc}") from exc
+                rows.append((arm, L, sc, mean_b))
             return rows
         finally:
             if proc.poll() is None:
