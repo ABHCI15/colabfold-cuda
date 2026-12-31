@@ -262,7 +262,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   ef2tr89pc::resetJobOvf();
   ef2tr89pc::OVF_OFF = check;
 #endif
-#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+#if LF_EF2_TRIOUT89
+  ef2triout89::resetJobOvf();
+  ef2triout89::OVF_OFF = check;
+#endif
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
   // Drain every path before deciding. A retry can reach a lower-priority
   // projection for the first time, with no further overflow check to catch it.
   auto retryProjections = [](bool acrossRanks) {
@@ -273,6 +277,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 #if LF_EF2_TRANS89_PC
     any |= ef2tr89pc::overflowed();
 #endif
+#if LF_EF2_TRIOUT89
+    any |= ef2triout89::overflowed();
+#endif
     if (acrossRanks && mg::WORLD > 1) any = mg::minOverRanks(any ? 0 : 1) == 0;
     if (!any) return false;
 #if LF_EF2_TRANS12
@@ -280,6 +287,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 #endif
 #if LF_EF2_TRANS89_PC
     ef2tr89pc::OVF_OFF = true;
+#endif
+#if LF_EF2_TRIOUT89
+    ef2triout89::OVF_OFF = true;
 #endif
     return true;
   };
@@ -558,7 +568,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto st = std::make_shared<msa16::Passes>();
       auto pass16 = [=](float*, int pass) { msa16::encodePass(*st, base, enc, sInputs, T, C, Si, seed, pass, depth, opts.msaMask); };
       pass16(nullptr, 0);
-#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
       if (retryProjections(false)) {
         fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
         pass16(nullptr, 0);
@@ -577,7 +587,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       auto m0 = std::chrono::steady_clock::now();
       const int depth = opts.msaDepth;
       msaEncode(zi, sInputs, T, C, Si, seed, check, 0, depth, opts.msaMask);     // (an oracle check: every row, no column mask - oracle_full.py's)
-#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
       if (retryProjections(false)) {
         fprintf(stderr, "warning: EF2 projection overflowed in msa encoder, retrying with float sums\n");
         zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
@@ -632,7 +642,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
-#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC
+#if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
   {
     if (retryProjections(split)) {
       if (mg::RANK == 0) fprintf(stderr, "warning: EF2 projection overflowed, folding trunk again with float sums\n");
