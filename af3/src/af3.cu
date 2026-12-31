@@ -1196,7 +1196,14 @@ static int foldMain(int argc, char** argv) {
     // This route pairs FP32 accumulators in the input QKV projection with FP32 PV.
     ada::F32_READY = LF_TRIATTN_ADA_FP16IN && m == "protenix2" && ccOf() == 89 && gemm16Sms() == 142 && ada_f32::ready();
 #endif
-    if (ccOf() == 89) (void)fl90::pvOvfDev();      // (for OpenDDE too: its first ask allocates, and may otherwise fall inside a capture)
+    if (ccOf() == 89) {
+      (void)fl90::pvOvfDev();      // (for OpenDDE too: its first ask allocates, and may otherwise fall inside a capture)
+#if LF_F16_C16_SM89
+      fl90::gemm16C16Ok = [] { return haccAllowed() && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD; };
+      fl90::gemm16OvfDev = [] { return capturingNow() ? fl90::pvOvfSlot() : fl90::pvOvfDev(); };
+      fl90::gemm16MarkUsed = [] { fl90::PV_HACC_USED = true; };
+#endif
+    }
 #endif
     // (said once a process: up to batch 48 --approx=2 took the sparse forms by itself)
     static const bool denseSaid = [] {

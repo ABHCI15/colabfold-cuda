@@ -303,6 +303,14 @@ inline uint8_t* v8tScratch(size_t need) {
   }
   return need <= cap ? buf : nullptr;
 }
+#ifndef LF_F16_C16_SM89
+#define LF_F16_C16_SM89 0    // 1: allow CUBLAS_COMPUTE_16F in gemm16Lt on sm_89 with gemm16NonFiniteH16K overflow scan + PV_HACC_OFF retry (keeps diffI8K active)
+#endif
+#if LF_F16_C16_SM89
+inline LF_TLS bool (*gemm16C16Ok)() = nullptr;
+inline LF_TLS unsigned* (*gemm16OvfDev)() = nullptr;
+inline LF_TLS void (*gemm16MarkUsed)() = nullptr;
+#endif
 }
 #ifndef LF_HOPPER_FP8_DEFAULT
 #define LF_HOPPER_FP8_DEFAULT 1    // 0: a Hopper card folds in 16-bit unless --fp8, as before
@@ -4196,19 +4204,58 @@ inline int f16Wide89(size_t rows, int in, int out) {
   if (!LF_F16_WIDE89 || out != 4 * in || rows < 40000 || rows > INT_MAX || ccOf() != 89 || gemm16Sms() < 140) return 0;
   return in == 320 ? 20 : (in == 384 || in == 512) && rows >= 369664 ? 24 : 0;
 }
+#if LF_F16_C16_SM89
+__global__ void __launch_bounds__(256) gemm16NonFiniteH16K(const half* y, size_t n, unsigned* flag)
+#if LF_OWN(0) && !defined(LF_COMMON_KERNEL_DECLS)
+{
+  const size_t t = (size_t)blockIdx.x * 256 + threadIdx.x, stride = (size_t)gridDim.x * 256;
+  bool bad = false;
+  if ((reinterpret_cast<uintptr_t>(y) & 15) == 0 && (n & 7) == 0) {
+    const uint4* v = reinterpret_cast<const uint4*>(y);
+    for (size_t i = t; i < n / 8; i += stride) {
+      const uint4 u = v[i];
+      bad |= __vcmpeq2(u.x & 0x7C007C00u, 0x7C007C00u) != 0 || __vcmpeq2(u.y & 0x7C007C00u, 0x7C007C00u) != 0 ||
+             __vcmpeq2(u.z & 0x7C007C00u, 0x7C007C00u) != 0 || __vcmpeq2(u.w & 0x7C007C00u, 0x7C007C00u) != 0;
+    }
+  } else {
+    const unsigned short* v = reinterpret_cast<const unsigned short*>(y);
+    for (size_t i = t; i < n; i += stride) bad |= (v[i] & 0x7C00u) == 0x7C00u;
+  }
+  if (__any_sync(0xffffffffu, bad) && (threadIdx.x & 31) == 0) atomicExch(flag, 1u);
+}
+#else
+;
+#endif
+#endif
 inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, int lda, const void* B, int ldb, void* Cm, int ldc,
                      int first, cudaDataType ty = CUDA_R_16F, float beta = 0.f) {
   if (!LF_F16_LT || !(ccMajor() == 12 || f16LtAda() || (!tb && first && f16Wide89(n, k, m) == first))) return false;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
+#if LF_F16_C16_SM89
+  static LF_TLS std::map<std::tuple<bool, bool, int, int, int, int, int, int, int, int>, Plan> plans;
+  unsigned* ovf = nullptr;
+  bool useC16 = ccOf() == 89 && ty == CUDA_R_16F && ldc == m && m > 0 && n > 0 &&
+                fl90::gemm16C16Ok && fl90::gemm16C16Ok() && fl90::gemm16OvfDev;
+  if (useC16) {
+    ovf = fl90::gemm16OvfDev();
+    if (!ovf) useC16 = false;
+  }
+  const auto key = std::make_tuple(tb, useC16, m, n, k, lda, ldb, ldc, first, (int)ty);
+#else
   static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int, int>, Plan> plans;
   const auto key = std::make_tuple(tb, m, n, k, lda, ldb, ldc, first, (int)ty);
+#endif
   auto it = plans.find(key);
   if (ccOf() == 89 && it == plans.end() && capturingNow()) return false;      // (no new handle or plan inside a capture)
   if (!lt) CB(cublasLtCreate(&lt));
   if (it == plans.end()) {
     Plan pl{};
+#if LF_F16_C16_SM89
+    CB(cublasLtMatmulDescCreate(&pl.op, useC16 ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F, useC16 ? CUDA_R_16F : CUDA_R_32F));
+#else
     CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+#endif
     const cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
     CB(cublasLtMatrixLayoutCreate(&pl.a, ty, m, k, lda));
@@ -4246,7 +4293,19 @@ inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const void* A, i
   // (a plan is one shape's and its pointers move: the outer product's second chunk of rows starts 64 bytes off a 256-byte line, KITE)
   const auto off = [](const void* p, uint32_t a) { return a > 1 && (uintptr_t)p % a != 0; };
   if (off(A, pl.al[0]) || off(B, pl.al[1]) || off(Cm, pl.al[2]) || off(Cm, pl.al[3])) return false;
+#if LF_F16_C16_SM89
+  if (useC16) {
+    const __half ah = __float2half(alpha), bh = __float2half(beta);
+    CB(cublasLtMatmul(lt, pl.op, &ah, A, pl.a, B, pl.b, &bh, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+    const size_t nel = (size_t)m * (size_t)n;
+    gemm16NonFiniteH16K<<<(unsigned)std::min<size_t>((nel + 2047) / 2048, 1024), 256, 0, STREAM>>>((const half*)Cm, nel, ovf);
+    if (fl90::gemm16MarkUsed) fl90::gemm16MarkUsed();
+  } else {
+    CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &beta, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+  }
+#else
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &beta, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+#endif
   return true;
 }
 // The wide tracks' square bf16 projections (the pair attention's output) on a large RTX 50 or RTX PRO card, from 170,000 pairs: tile 24
