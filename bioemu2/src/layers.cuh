@@ -131,7 +131,7 @@ __global__ void pairTailK(float* __restrict__ pr, const float* __restrict__ cq, 
     float4 in4[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      in4[k] = make_float4(fmaxf(h4[k].x, 0.f), fmaxf(h4[k].y, 0.f), fmaxf(h4[k].z, 0.f), fmaxf(h4[k].w, 0.f));
+      in4[k] = make_float4(reluNan(h4[k].x), reluNan(h4[k].y), reluNan(h4[k].z), reluNan(h4[k].w));
     }
     float out[CP];
     #pragma unroll

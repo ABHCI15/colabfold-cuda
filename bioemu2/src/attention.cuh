@@ -121,7 +121,7 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
       mx = nm;
     }
     if (part == 0) {
-      float inv = sum > 0.f ? 1.f / sum : 0.f;
+      float inv = !(sum <= 0.f) ? 1.f / sum : 0.f;
       const float4* gp4 = reinterpret_cast<const float4*>(qkvg + qa * 4 * D + 3 * D + h * 32);
       TY* outRow = out + qa * D + h * 32;
       #pragma unroll
@@ -175,7 +175,7 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
       mx = nm;
     }
     if (part == 0) {
-      float inv = sum > 0.f ? 1.f / sum : 0.f;
+      float inv = !(sum <= 0.f) ? 1.f / sum : 0.f;
       for (int d = 0; d < HD; ++d) {
         float v = (acc[d] * inv) * sigm(qkvg[qa * 4 * D + 3 * D + h * HD + d]);
         if constexpr (std::is_same_v<TY, float>) out[qa * D + h * HD + d] = v;
@@ -255,7 +255,7 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
   const unsigned NW = (unsigned)(N / WQ), smp = (unsigned)wg / NW, w = (unsigned)wg - smp * NW;
   const size_t base = (size_t)smp * N;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
-  auto cl = [](float v) { return fminf(fmaxf(v, -65504.f), 65504.f); };
+  auto cl = [](float v) { return clampHalf(v); };
   auto packCl2 = [&](float a, float b) -> uint32_t { return pack2(cl(a), cl(b)); };
   const int kaBase = (int)w * WQ - CTX;
   #pragma unroll
@@ -409,7 +409,7 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     mma16816(o[2], pa, vb1[cur][0], vb1[cur][1]);
     mma16816(o[3], pa, vb1[cur][2], vb1[cur][3]);
   }
-  float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
+  float inv0 = !(l0 <= 0.f) ? 1.f / l0 : 0.f, inv1 = !(l1 <= 0.f) ? 1.f / l1 : 0.f;
   #pragma unroll
   for (int et = 0; et < 4; ++et) {
     int e = et * 8 + tig * 2;
@@ -448,7 +448,7 @@ tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qB
   const int q0 = blockIdx.x * BQ + warp * 16, r0 = q0 + g, r1 = r0 + 8;
   const int h = blockIdx.y, smp = blockIdx.z, D = heads * HD;
   const float qs = (1.f / sqrtf(48.f)) * LOG2E;
-  auto cl = [](float v) { return fminf(fmaxf(v, -65504.f), 65504.f); };
+  auto cl = [](float v) { return clampHalf(v); };
   auto packCl2 = [&](float a, float b) -> uint32_t { return pack2(cl(a), cl(b)); };
   uint32_t qa[3][4];
   #pragma unroll
@@ -577,7 +577,7 @@ tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qB
     }
     __syncthreads();
   }
-  float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
+  float inv0 = !(l0 <= 0.f) ? 1.f / l0 : 0.f, inv1 = !(l1 <= 0.f) ? 1.f / l1 : 0.f;
   if (r0 < T) {
     const half* gp0 = qkvg + ((size_t)(smp * T + r0) * 4 * D + 3 * D + h * HD);
     half* out0 = out + ((size_t)(smp * T + r0) * D + h * HD);
@@ -724,7 +724,7 @@ tokenAttention48K(const float* __restrict__ qkvg, const float* __restrict__ qBia
     __syncthreads();
   }
   if (qi < T) {
-    float inv = sum > 0.f ? 1.f / sum : 0.f;
+    float inv = !(sum <= 0.f) ? 1.f / sum : 0.f;
     const float4* gp4 = reinterpret_cast<const float4*>(qkvg + ((size_t)(smp * T + qi) * 4 * D + 3 * D + h * HD)) + part * 3;
     TY* outPart = out + ((size_t)(smp * T + qi) * D + h * HD) + part * 12;
     #pragma unroll
@@ -756,7 +756,7 @@ __global__ void softmaxBiasK(float* logits, const float* bias, const int* keyMas
   float s = 0;
   for (int j = lane; j < T; j += 32) { float e = (l[j] == -INFINITY) ? 0.f : expf(l[j] - mx); l[j] = e; s += e; }
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float inv = s > 0.f ? 1.f / s : 0.f;
+  float inv = !(s <= 0.f) ? 1.f / s : 0.f;
   for (int j = lane; j < T; j += 32) l[j] *= inv;
 }
 #else

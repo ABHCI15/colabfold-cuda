@@ -405,7 +405,7 @@ __global__ void attnFwdK(AttnShape a, const float* qkv, const float* qBias, floa
   float sum = 0;
   for (int s = lane; s < a.K; s += 32) { float e = p[s] == -INFINITY ? 0.f : expf(p[s] - mx); p[s] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-  const float inv = sum > 0.f ? 1.f / sum : 0.f;
+  const float inv = !(sum <= 0.f) ? 1.f / sum : 0.f;
   for (int s = lane; s < a.K; s += 32) p[s] *= inv;
   __syncwarp();
   for (int e = lane; e < a.HD; e += 32) {
