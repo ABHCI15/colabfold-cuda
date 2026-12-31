@@ -8,6 +8,7 @@
 //                    the product read channel-major (the contraction's layout) and Wout streamed
 //                    through shared memory 32 output columns at a time
 #pragma once
+#include <type_traits>
 #include "kshard.h"
 #include "fusedtriangle.cuh"
 #include "liveplanes.cuh"
@@ -26,6 +27,27 @@
 #ifndef LF_AF3_UP2
 #define LF_AF3_UP2 1
 #endif
+// Additional transitionUpK targets under LF_AF3_UP2, independent of LF_WIDEGEMM80.
+// Bit 0: sm_100 (B200). Bit 1: sm_87 (Orin).
+#ifndef LF_AF3_UP2_EXT
+#define LF_AF3_UP2_EXT 0
+#endif
+#if (LF_AF3_UP2_EXT) < 0 || (LF_AF3_UP2_EXT) > 3
+#error "LF_AF3_UP2_EXT must be a mask in 0..3"
+#endif
+// Check the value seen by the preprocessor, which treats unknown names as zero.
+static_assert(
+    !std::is_same_v<std::remove_cv_t<decltype((LF_AF3_UP2_EXT))>, bool> &&
+    (LF_AF3_UP2_EXT) >= 0 && (LF_AF3_UP2_EXT) <= 3 &&
+    (LF_AF3_UP2_EXT) == (
+#if (LF_AF3_UP2_EXT) & 1
+      1 +
+#endif
+#if (LF_AF3_UP2_EXT) & 2
+      2 +
+#endif
+      0),
+    "LF_AF3_UP2_EXT must be a mask in 0..3");
 #ifndef LF_WIDEGEMM80
 #define LF_WIDEGEMM80 1
 #endif
@@ -76,6 +98,14 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ W1t, TG* __restrict__ gated, size_t rows, int I)
 #if LF_OWN(1)
 {
+#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && \
+    (__CUDA_ARCH__ == 800 || (LF_WIDEGEMM80 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || \
+                                                __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)) || \
+     (__CUDA_ARCH__ == 1000 && ((LF_AF3_UP2_EXT) & 1)) || (__CUDA_ARCH__ == 870 && ((LF_AF3_UP2_EXT) & 2)))
+#define LF_AF3_UP2_DEVICE 1
+#else
+#define LF_AF3_UP2_DEVICE 0
+#endif
   if constexpr ((MT == 2 && LF_NEVER_ONLY_80) ||              // (pairtrack.cuh LF_AF3_UP2: ccOf() == 80 && bf16Kernels())
                 (XROUNDS > 1 && LF_ON_SM90A)) LF_TRAP         // (pairtrack.cuh oneBlock/fitsSmem(8,32,1), ef2 !fused256Big()/mid: sm_90a has 227 KB/SM)
   constexpr int RW = 16 * MT, R = RW * WARPS, NTH = 32 * WARPS, LDX = C + 8, KS = C / 16;
@@ -151,7 +181,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #endif
     const half *a = Wa(st), *b = Wb(st);
     float ha[MT][NC / 8][4] = {}, hb[MT][NC / 8][4] = {};
-#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_WIDEGEMM80 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
+#if LF_AF3_UP2_DEVICE
     constexpr int N2 = NC / 16, STEPS = KS * N2;
     uint32_t fa[4], fb[4];
     {
@@ -197,7 +227,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
       size_t r0 = row0 + warp * RW + m * 16 + g, r1 = r0 + 8;
-#if LF_AF3_UP2 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_WIDEGEMM80 && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
+#if LF_AF3_UP2_DEVICE
       if constexpr (NC == 32 && (std::is_same_v<TG, __nv_bfloat16> || std::is_same_v<TG, P16>)) {
         if ((I & 7) == 0) {
           uint32_t w0[4], w1[4];
@@ -239,6 +269,7 @@ transitionUpK(const float* __restrict__ x, const float* __restrict__ lnScale,
     __syncthreads();
 #endif
   }
+#undef LF_AF3_UP2_DEVICE
 }
 #else
 ;
