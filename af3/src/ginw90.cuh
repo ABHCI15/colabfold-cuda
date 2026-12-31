@@ -62,6 +62,17 @@ static_assert(LF_GINW90_BIAS_RES > 0 && LF_GINW90_BIAS_RES <= 3, "LF_GINW90_BIAS
 #ifndef LF_GINW90_COL_WRES
 #define LF_GINW90_COL_WRES 1
 #endif
+// Opt in to the compact two-consumer C320 row join. ROW3 has its
+// own three-consumer implementation for the same dispatch conditions.
+#ifndef LF_GINW90_ROW2_COMPACT
+#define LF_GINW90_ROW2_COMPACT 0
+#endif
+#if LF_GINW90_ROW2_COMPACT && LF_GINW90_ROW3
+#error "Choose either LF_GINW90_ROW2_COMPACT or LF_GINW90_ROW3"
+#endif
+#if LF_GINW90_ROW2_COMPACT && !(LF_GINW90_W40K && LF_GINW90_W40K_ROW && LF_GINW90_COL_WRES && LF_GOUTW_LN90 && LF_GOUTW_GIN90)
+#error "Compact two-group row projection requires the 320-channel row and column packing paths"
+#endif
 #ifndef LF_TOUTW90_GIN8
 #define LF_TOUTW90_GIN8 1
 #endif
@@ -2848,7 +2859,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_GINW90_W40K && LF_GINW90_W40K_ROW
         if (C == 320 && kvPack) {
           useW40K();
-#if LF_GINW90_ROW3 && LF_GINW90_COL_WRES && LF_GOUTW_LN90
+#if (LF_GINW90_ROW3 || LF_GINW90_ROW2_COMPACT) && LF_GINW90_COL_WRES && LF_GOUTW_LN90
           if (p.w40k && n >= 600) {
             p.colWres = getColWres320(fromRow->w);
             if (p.colWres) {
