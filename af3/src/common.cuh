@@ -579,6 +579,12 @@ inline size_t unifiedAvailable() {
   fclose(m);
   return (size_t)kb * 1024;
 }
+// Both reclaimable host memory and idle device pages count toward the same
+// budgeted total. Credit idle pages only up to the room that remains.
+inline constexpr size_t freeWithIdle(size_t driverFree, size_t available, size_t idle, size_t total) {
+  const size_t free = std::min(total, std::max(driverFree, available));
+  return free + std::min(idle, total - free);
+}
 inline void deviceMemInfo(size_t* f, size_t* t) {
   static LF_TLS size_t lastF = 0, lastT = 0;
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
@@ -591,9 +597,8 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
-  if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
-  if (MEM_BALLAST) *t -= MEM_BALLAST;     // (a --memory budget: the card is the size it leaves, memBudget)
-  *f += idle;
+  *t -= std::min(*t, MEM_BALLAST);
+  *f = freeWithIdle(*f, unifiedAvailable(), idle, *t);
   lastF = *f; lastT = *t; lastGen = MEM_GEN;
 }
 // 🔴 A BUDGET IS A SMALLER CARD, NOT A SMALLER ANSWER TO "HOW MUCH IS FREE". It was that answer: free memory capped at
