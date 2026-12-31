@@ -18,6 +18,7 @@
 // Compile-time kill switch: -DLF_DIFF_ATTN80=0 restores the verbatim flashGridHalf<48> / flashGrid2R<48> path.
 #pragma once
 #include "kshard.h"
+#include "chai_qkv_nogate.h"
 
 #ifndef LF_DIFF_ATTN80
 #define LF_DIFF_ATTN80 1
@@ -267,13 +268,20 @@ __host__ __device__ constexpr size_t smem48(int MT, bool KV2B1) {
 //   <MT=2, KV2B1=true>  (30.0 KB): 100 KB sm_86 primary    (3 CTAs/SM, 2 BAR/tile)
 //   <MT=1, KV2B1=false> (30.0 KB): small-N & low-grid S=1  (4 CTAs/SM sm_80/87, 3 CTAs/SM sm_86)
 // ============================================================================
+#if LF_CHAI_QKV_NOGATE_SM80
+template <int MT, bool KV2B1, int LAST = 48, bool QKV_ONLY = false>
+#else
 template <int MT, bool KV2B1, int LAST = 48>
+#endif
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48(MT, KV2B1)))
 diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if !LF_CHAI_QKV_NOGATE_SM80
+  constexpr bool QKV_ONLY = false;
+#endif
   constexpr int D = 48, BK = 48, BQ = 64 * MT;
   constexpr uint32_t KV_BYTES = 9216u;
   constexpr uint32_t BA_BYTES = (uint32_t)(BQ * 64);
@@ -289,7 +297,7 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
   const int hqt = (int)blockIdx.y;
   const int h = hqt / nq, qt = hqt - h * nq, q0 = qt * BQ;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
-  const int Wd = heads * D, W4 = 4 * Wd;
+  const int Wd = heads * D, W4 = (QKV_ONLY ? 3 : 4) * Wd;
   const half* base = qkvg + (size_t)rl * (size_t)n * W4 + h * D;
   const half* biasHead = bias + (size_t)h * (size_t)n * biasStride;
 
@@ -519,7 +527,7 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
       if (warpLive) loadBias(sb + OFF_B_FIXED, sh, LAST);
       __syncthreads();
     }
-    issueGate(st ^ 1);
+    if constexpr (!QKV_ONLY) issueGate(st ^ 1);
     if (warpLive) {
       if constexpr (!KV2B1) loadBias(stBase + KV_BYTES, sh, LAST);
       // Keep the mask for partial groups, including a single live key in the last lane pair.
@@ -538,7 +546,8 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
     }
   }
 
-  cpWait<0>(); __syncthreads();
+  if constexpr (!QKV_ONLY) cpWait<0>();
+  __syncthreads();
   if (!warpLive) return;
   half* G = (half*)(smem + (KV2B1 ? OFF_B_FIXED : ((tiles & 1) ? ST : 0u))) + (size_t)warp * 16 * MT * 48;
 #pragma unroll
@@ -549,10 +558,19 @@ diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int bi
 #pragma unroll
     for (int et = 0; et < 6; ++et) {
       const int e = et * 8 + tig * 2;
-      const float2 a  = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g) * 48 + e));
-      const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o[mt][et][0] * inv0 * sigm(a.x),  o[mt][et][1] * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o[mt][et][2] * inv1 * sigm(b2.x), o[mt][et][3] * inv1 * sigm(b2.y));
+      if constexpr (QKV_ONLY) {
+        auto halfGate = [](float v) {
+          asm volatile("" : "+f"(v));
+          return v * 0.5f;
+        };
+        *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(halfGate(o[mt][et][0] * inv0), halfGate(o[mt][et][1] * inv0));
+        *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(halfGate(o[mt][et][2] * inv1), halfGate(o[mt][et][3] * inv1));
+      } else {
+        const float2 a  = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g) * 48 + e));
+        const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (mt * 16 + g + 8) * 48 + e));
+        *reinterpret_cast<half2*>(G + (mt * 16 + g) * 48 + e)     = __floats2half2_rn(o[mt][et][0] * inv0 * sigm(a.x),  o[mt][et][1] * inv0 * sigm(a.y));
+        *reinterpret_cast<half2*>(G + (mt * 16 + g + 8) * 48 + e) = __floats2half2_rn(o[mt][et][2] * inv1 * sigm(b2.x), o[mt][et][3] * inv1 * sigm(b2.y));
+      }
     }
   }
   __syncwarp();
@@ -2669,6 +2687,134 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   // 100 KB SMEM GPUs (sm_86, sm_89): KV[2]+B[1] BK=48 (30.0 KB, 2 BAR/tile) seats 3 CTAs/SM (12 warps/SM).
   return runFull<2, true>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
 }
+
+#if LF_CHAI_QKV_NOGATE_SM80
+template <int MT, int LAST, bool KV2B1>
+inline bool probeQkvOnly48() {
+  constexpr int bytes = (int)smem48(MT, KV2B1);
+  if (!fitsSmem(bytes)) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] != 0) return state[dev] > 0;
+  CaptureRelaxed scope;
+  const int cc = ccOf();
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, diffAttn48K<MT, KV2B1, LAST, true>) != cudaSuccess ||
+      a.numRegs <= 4 || a.ptxVersion < 80 || a.ptxVersion > a.binaryVersion || a.binaryVersion > cc) {
+    (void)cudaGetLastError();
+    state[dev] = -1;
+    return false;
+  }
+  static std::mutex mu;
+  std::lock_guard<std::mutex> hold(mu);
+  if (cudaFuncGetAttributes(&a, diffAttn48K<MT, KV2B1, LAST, true>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    state[dev] = -1;
+    return false;
+  }
+  if (a.maxDynamicSharedSizeBytes < bytes) {
+    if (cudaFuncSetAttribute(diffAttn48K<MT, KV2B1, LAST, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+      (void)cudaGetLastError();
+      state[dev] = -1;
+      return false;
+    }
+  }
+  state[dev] = 1;
+  return true;
+}
+
+inline int qkvOnlyLastBucket(int n, bool kv2b1) {
+#if LF_DIFF_TAIL80
+  if (!kv2b1 && ccOf() == 80) {
+    const int live = (n - 1) % 48 + 1;
+    if (live <= 16) return 16;
+    if (live <= 32) return 32;
+  }
+#else
+  (void)n; (void)kv2b1;
+#endif
+  return 48;
+}
+
+inline bool qkvOnlySelect(const half* qkv, const half* bias, int stride, const half* out,
+                          int n, int heads, size_t rows, const float* qBias,
+                          bool& useMt1, bool& useKv2b1, int& lastBucket, int& nqOut) {
+  const int cc = ccOf();
+  const bool ccOk = ((LF_CHAI_QKV_NOGATE_SM80 & 1) && cc == 80) ||
+                    ((LF_CHAI_QKV_NOGATE_SM80 & 2) && (cc == 86 || cc == 87));
+  if (!bf16Kernels() || !ccOk || !qkv || !bias || !out || n <= 0 || heads <= 0 || rows == 0 || rows > 65535u)
+    return false;
+  if (stride < n || (stride & 7) != 0) return false;
+  if ((((uintptr_t)qkv | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) return false;
+  if (qBias && (((uintptr_t)qBias & 3u) != 0)) return false;
+
+  int dev = 0, smSmem = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&smSmem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const size_t sms = (size_t)gemm16Sms();
+  const int nq64 = (n + 63) / 64;
+  const int nq128 = (n + 127) / 128;
+  const size_t blks128 = (size_t)nq128 * (size_t)heads * rows;
+  useMt1 = (n <= 384) || (blks128 < 2 * sms);
+  nqOut = useMt1 ? nq64 : nq128;
+  if ((size_t)nqOut * (size_t)heads > 65535u) return false;
+  useKv2b1 = !useMt1 && (3u * (smem48(2, false) + 1024u) > (size_t)smSmem);
+  lastBucket = qkvOnlyLastBucket(n, useKv2b1);
+  return true;
+}
+
+inline bool canRunQkvOnly(const half* qkv, const half* bias, int stride, const half* out,
+                          int n, int heads, size_t rows, const float* qBias) {
+  bool useMt1 = false, useKv2b1 = false;
+  int lastBucket = 48, nq = 0;
+  if (!qkvOnlySelect(qkv, bias, stride, out, n, heads, rows, qBias, useMt1, useKv2b1, lastBucket, nq))
+    return false;
+  if (useMt1) {
+    if (lastBucket == 16) return probeQkvOnly48<1, 16, false>();
+    if (lastBucket == 32) return probeQkvOnly48<1, 32, false>();
+    return probeQkvOnly48<1, 48, false>();
+  }
+  if (useKv2b1) return probeQkvOnly48<2, 48, true>();
+  if (lastBucket == 16) return probeQkvOnly48<2, 16, false>();
+  if (lastBucket == 32) return probeQkvOnly48<2, 32, false>();
+  return probeQkvOnly48<2, 48, false>();
+}
+
+template <int MT, int LAST, bool KV2B1>
+inline bool launchQkvOnly48(const half* qkv, const half* bias, int stride, half* out,
+                            int n, int heads, int nq, size_t rows, float scale, const float* qBias) {
+  if (!probeQkvOnly48<MT, LAST, KV2B1>()) return false;
+  constexpr int bytes = (int)smem48(MT, KV2B1);
+  diffAttn48K<MT, KV2B1, LAST, true><<<dim3((unsigned)rows, (unsigned)(nq * heads)), 128, bytes, STREAM>>>(
+      qkv, bias, stride, out, n, heads, nq, scale, qBias);
+  return true;
+}
+
+inline bool tryRunQkvOnly(const half* qkv, const half* bias, int stride, half* out,
+                          int n, int heads, size_t rows, float scale, const float* qBias) {
+  bool useMt1 = false, useKv2b1 = false;
+  int lastBucket = 48, nq = 0;
+  if (!qkvOnlySelect(qkv, bias, stride, out, n, heads, rows, qBias, useMt1, useKv2b1, lastBucket, nq))
+    return false;
+  if (useMt1) {
+    if (lastBucket == 16) return launchQkvOnly48<1, 16, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+    if (lastBucket == 32) return launchQkvOnly48<1, 32, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+    return launchQkvOnly48<1, 48, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  }
+  if (useKv2b1) return launchQkvOnly48<2, 48, true>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  if (lastBucket == 16) return launchQkvOnly48<2, 16, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  if (lastBucket == 32) return launchQkvOnly48<2, 32, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+  return launchQkvOnly48<2, 48, false>(qkv, bias, stride, out, n, heads, nq, rows, scale, qBias);
+}
+#endif
 
 }  // namespace diffattn80
 #endif
