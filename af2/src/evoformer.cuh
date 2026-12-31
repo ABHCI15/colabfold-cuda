@@ -834,7 +834,12 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           const msa90::W8Hacc& wq8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/qkvg4", w.qkvg, C, 4 * Wp);
           const msa90::W8Hacc& wo8 = msa90::weightHacc(R + "#" + std::to_string(blk) + "/out4", w.out, Wp, C);
           uint8_t* o8 = scratch<uint8_t>("fatt.o16", rows * Wp);
-          const bool useRowPack = (LF_AF2_ROWPACK != 0) && L >= 385 && L <= 2047 && fl90::pv8ApproxOn();
+#if defined(LF_FLASH90_LINKED)
+          const bool useRowPack = (LF_AF2_ROWPACK != 0) && vs != 1.f && vs <= 0.0625f &&
+                                  L >= 385 && L <= 2047 && fl90::pv8ApproxOn() && fl90::approxExpAllowed();
+#else
+          const bool useRowPack = false;
+#endif
           if (useRowPack) {
             const size_t rg4 = (size_t)(rowsN + 3) / 4, KT = (size_t)(L + 63) / 64;
             const size_t qgBytes = ((rows * 512u) + 127u) & ~(size_t)127u, kvBytes = rg4 * KT * 8u * 16384u;

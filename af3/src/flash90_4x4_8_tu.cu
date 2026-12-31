@@ -4849,6 +4849,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool useRh, bool gatherE8, cu
   const bool useApprox = p.approx && fl192s && p.outSc >= 16.f;
   const bool useV8t = (useApprox || (p.vCorr != nullptr && fl192s && p.outSc >= 16.f)) && p.pv8t;
   const bool useV8tPack = useV8t && p.pv8tPack;
+  if (p.pv8tPack && !useV8tPack) { fprintf(stderr, "flash90_4x4: packed KV requires useV8tPack\n"); exit(1); }
   if (gatherE8 && !useV8tPack) { fprintf(stderr, "flash90_4x4: gatherE8 requires V8T_M == 2\n"); exit(1); }
   const int grid = std::min(p.items, sms);
   const bool balOn = (flBal == 1) || (flBal == 2 && (!useApprox || p.n <= 448));

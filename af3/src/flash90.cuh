@@ -3449,6 +3449,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
       }
 #endif
 #endif
+      if (GATE_OUT.kvPack) { fprintf(stderr, "flash90: packed keys and values reached the unscaled gated kernels (n=%d)\n", n); lfExit(1); }
       static const bool mixedGOn8 = true;
       if (mixedGOn8 && rb && sms >= 114 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
         const bool ok = (qt1 == 5) ? mixedQueriesGated<true, uint8_t, 5>(p, sms)
