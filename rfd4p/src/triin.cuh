@@ -16,6 +16,7 @@
 #define RFD4P_HOPPER_TRI 1
 #endif
 #include <climits>
+#include <set>
 #include "../../af3/src/triingemm.cuh"
 #include "tc5triin.h"
 
@@ -242,12 +243,14 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
   // when the native path succeeds and a later capture may decline a map.
   const TriInW w = triInWeights(pre, C, H, stats != nullptr, false);
   if (!w.w) return false;
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
   if (stats) {
-    static bool attr = false;
-    if (!attr) { smemAttr((triInK<384, 256, true>), (int)smem); attr = true; }
+    static thread_local std::set<int> attrDevs;
+    if (!attrDevs.count(dev)) { smemAttr((triInK<384, 256, true>), (int)smem); attrDevs.insert(dev); }
   } else {
-    static bool attr = false;
-    if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
+    static thread_local std::set<int> attrDevs;
+    if (!attrDevs.count(dev)) { smemAttr((triInK<384, 256, false>), (int)smem); attrDevs.insert(dev); }
   }
   const tc5triin::Input in{X, mask, a, b, t2, pairs, cs, stats, gn, gnp};
   if (ccOf() == 100 && tc5triin::ready(in, STREAM)) {
@@ -271,13 +274,15 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;
   const dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
   if (stats) {
-    static bool attr = false;
-    if (!attr) { smemAttr((triInK<384, 256, true>), (int)smem); attr = true; }
+    static thread_local std::set<int> attrDevs;
+    if (!attrDevs.count(dev)) { smemAttr((triInK<384, 256, true>), (int)smem); attrDevs.insert(dev); }
     triInK<384, 256, true><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, stats, w.uv, gn, gnp);
   } else {
-    static bool attr = false;
-    if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
+    static thread_local std::set<int> attrDevs;
+    if (!attrDevs.count(dev)) { smemAttr((triInK<384, 256, false>), (int)smem); attrDevs.insert(dev); }
     triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr, gn, gnp);
   }
 #endif
