@@ -4137,15 +4137,17 @@ UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int
       p3.out = out; p3.T = T; p3.Hd = Hd; p3.K = K; p3.scIn = 1.f; p3.scOut = 1.f;
       p3.mTiles = (T + BM3 - 1) / BM3; p3.nTiles = Hd / HALF3; p3.numTiles = p3.mTiles * p3.nTiles;
       const unsigned grid3 = (unsigned)std::min(p3.numTiles, sms);
-      if (LF_UPSW3_192_F16_HACC && upHacc) {
-        static LF_TLS bool attrH = false;
-        if (!attrH) { CK(cudaFuncSetAttribute(upSwigluF16_3_192x192WsPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); attrH = true; }
-        pdlLaunch(upSwigluF16_3_192x192WsPersistK<768, true>, dim3(grid3), dim3(384), smem3, p3);
-      } else {
-        static LF_TLS bool attrF = false;
-        if (!attrF) { CK(cudaFuncSetAttribute(upSwigluF16_3_192x192WsPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); attrF = true; }
-        pdlLaunch(upSwigluF16_3_192x192WsPersistK<768, false>, dim3(grid3), dim3(384), smem3, p3);
+      if constexpr (LF_UPSW3_192_F16_HACC != 0) {
+        if (upHacc) {
+          static LF_TLS bool attrH = false;
+          if (!attrH) { CK(cudaFuncSetAttribute(upSwigluF16_3_192x192WsPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); attrH = true; }
+          pdlLaunch(upSwigluF16_3_192x192WsPersistK<768, true>, dim3(grid3), dim3(384), smem3, p3);
+          return;
+        }
       }
+      static LF_TLS bool attrF = false;
+      if (!attrF) { CK(cudaFuncSetAttribute(upSwigluF16_3_192x192WsPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem3)); attrF = true; }
+      pdlLaunch(upSwigluF16_3_192x192WsPersistK<768, false>, dim3(grid3), dim3(384), smem3, p3);
       return;
     }
   }
@@ -4173,22 +4175,16 @@ UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t*
   constexpr int BM = 64, BK = 64, BN = 128, ST = 4, HALF = 64;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 2 * ST * 8 + 1024;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  static const int spL2 = 1;
   PParams p{};
   makeMap2D128F16(&p.tmX, x, T, K, BM, BK);
   makeMap2D128F16(&p.tmW, w, 2 * Hd, K, BN, BK);
   p.out = outComp; p.outMeta = outMeta; p.T = T; p.Hd = Hd; p.K = K; p.scIn = 1.f; p.scOut = 1.f;
   p.mTiles = (T + BM - 1) / BM; p.nTiles = Hd / HALF; p.numTiles = p.mTiles * p.nTiles;
   const unsigned grid = (unsigned)std::min(p.numTiles, sms * 2);
-  auto go = [&](auto spTag) {
-    constexpr int SP = decltype(spTag)::value;
-    static LF_TLS bool attrSet = false;
-    if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluF16Pers1K<128, 4, true, SP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
-    if (T <= 1536 && Hd <= 1536) pdlLaunch(upSwigluF16Pers1K<128, 4, true, SP>, dim3(grid), dim3(256), smem, p);
-    else upSwigluF16Pers1K<128, 4, true, SP><<<grid, 256, smem, STREAM>>>(p);
-  };
-  if (spL2) go(std::integral_constant<int, 1>{});
-  else      go(std::integral_constant<int, 2>{});
+  static LF_TLS bool attrSet = false;
+  if (!attrSet) { CK(cudaFuncSetAttribute(upSwigluF16Pers1K<128, 4, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSet = true; }
+  if (T <= 1536 && Hd <= 1536) pdlLaunch(upSwigluF16Pers1K<128, 4, true, 1>, dim3(grid), dim3(256), smem, p);
+  else upSwigluF16Pers1K<128, 4, true, 1><<<grid, 256, smem, STREAM>>>(p);
 }
 UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   constexpr int BM = 192, BN = 256, BK = 64, ST = 4, HALF = 128;
@@ -4993,18 +4989,10 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
       constexpr bool H = decltype(haccTag)::value;
       if (persOn && tiles > sms) {
         if (K == 768) {
-          static const bool up16Pp = true;
-          if (up16Pp) {
-            static LF_TLS bool attrP768Pp = false;
-            if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
-            if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true, H>, dim3(pGrid), dim3(512), smem, p);
-            else upSwigluF16ZeroYPersistK<768, true, H><<<pGrid, 512, smem, STREAM>>>(p);
-          } else {
-            static LF_TLS bool attrP768 = false;
-            if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, false, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-            if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, false, H>, dim3(pGrid), dim3(512), smem, p);
-            else upSwigluF16ZeroYPersistK<768, false, H><<<pGrid, 512, smem, STREAM>>>(p);
-          }
+          static LF_TLS bool attrP768Pp = false;
+          if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+          if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true, H>, dim3(pGrid), dim3(512), smem, p);
+          else upSwigluF16ZeroYPersistK<768, true, H><<<pGrid, 512, smem, STREAM>>>(p);
         } else {
           static LF_TLS bool attrP0 = false;
           if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<0, false, H>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
@@ -5058,9 +5046,8 @@ UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_
   makeMap2D128F16(&p.tmW, w, 2 * Hd, K, 192, 64);
   makeMap2D128F16(&p.tmX, x, T, K, 192, 64);
   static const int upPreW = 1;
-  static const int spL2 = 1;
   p.out = outComp; p.outMeta = outMeta; p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = 1.f; p.scOut = 1.f;
-  p.spL2 = spL2;
+  p.spL2 = 1;
   const int tiles = p.mTiles * (Hd / 96);
   const int rW = sms / 16, gridW = rW * 16;
   const bool useRot = persOn && tiles > sms && (Hd / 96 == 16) && sms >= 112
@@ -5068,37 +5055,23 @@ UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_
   p.preW = (tiles <= sms) ? upPreW : (useRot ? 1 : 0);
   const unsigned pGrid = (unsigned)(useRot ? gridW : sms);
   static const bool upHacc = haccAllowed();
-  auto launchSp = [&](auto haccTag, auto spTag) {
+  auto launchSp = [&](auto haccTag) {
     constexpr bool H = decltype(haccTag)::value;
-    constexpr int SP = decltype(spTag)::value;
     if (persOn && tiles > sms) {
-      static const bool up16Pp = true;
-      if (up16Pp) {
-        static LF_TLS bool attr = false;
-        if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true, H, SP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-        if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true, H, SP>, dim3(pGrid), dim3(512), smem, p);
-        else upSwigluF16ZeroYPersistK<768, true, H, SP><<<pGrid, 512, smem, STREAM>>>(p);
-      } else {
-        static LF_TLS bool attr = false;
-        if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, false, H, SP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-        if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, false, H, SP>, dim3(pGrid), dim3(512), smem, p);
-        else upSwigluF16ZeroYPersistK<768, false, H, SP><<<pGrid, 512, smem, STREAM>>>(p);
-      }
+      static LF_TLS bool attr = false;
+      if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYPersistK<768, true, H, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+      if (usePdl) pdlLaunch(upSwigluF16ZeroYPersistK<768, true, H, 1>, dim3(pGrid), dim3(512), smem, p);
+      else upSwigluF16ZeroYPersistK<768, true, H, 1><<<pGrid, 512, smem, STREAM>>>(p);
       return;
     }
     const dim3 gr((unsigned)p.mTiles, (unsigned)(Hd / 96));
     static LF_TLS bool attr = false;
-    if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768, true, H, SP>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-    if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768, true, H, SP>, gr, dim3(384), smem, p);
-    else upSwigluF16ZeroYK<768, true, H, SP><<<gr, 384, smem, STREAM>>>(p);
+    if (!attr) { CK(cudaFuncSetAttribute(upSwigluF16ZeroYK<768, true, H, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+    if (usePdl) pdlLaunch(upSwigluF16ZeroYK<768, true, H, 1>, gr, dim3(384), smem, p);
+    else upSwigluF16ZeroYK<768, true, H, 1><<<gr, 384, smem, STREAM>>>(p);
   };
-  if (upHacc) {
-    if (spL2) launchSp(std::true_type{}, std::integral_constant<int, 1>{});
-    else      launchSp(std::true_type{}, std::integral_constant<int, 2>{});
-  } else {
-    if (spL2) launchSp(std::false_type{}, std::integral_constant<int, 1>{});
-    else      launchSp(std::false_type{}, std::integral_constant<int, 2>{});
-  }
+  if (upHacc) launchSp(std::true_type{});
+  else        launchSp(std::false_type{});
 }
 UPSW_IMPL void runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128;
@@ -5178,18 +5151,10 @@ UPSW_IMPL void runE8_192x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t
   }
   p.rot9 = useRot9 ? rot9Env : ((rmEnv > 0 && p.nTiles == 12) ? 3 : 0);
   const unsigned grid = (unsigned)(useRot9 ? 108 : std::min(p.numTiles, sms));
-  static const bool upPp = true;
-  if (upPp) {
-    static LF_TLS bool attr = false;
-    if (!attr) { CK(cudaFuncSetAttribute(upSwigluE8_192x256WsPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-    if (usePdl) pdlLaunch(upSwigluE8_192x256WsPersistK<768, true>, dim3(grid), dim3(384), smem, p);
-    else        upSwigluE8_192x256WsPersistK<768, true><<<grid, 384, smem, STREAM>>>(p);
-  } else {
-    static LF_TLS bool attr = false;
-    if (!attr) { CK(cudaFuncSetAttribute(upSwigluE8_192x256WsPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
-    if (usePdl) pdlLaunch(upSwigluE8_192x256WsPersistK<768, false>, dim3(grid), dim3(384), smem, p);
-    else        upSwigluE8_192x256WsPersistK<768, false><<<grid, 384, smem, STREAM>>>(p);
-  }
+  static LF_TLS bool attr = false;
+  if (!attr) { CK(cudaFuncSetAttribute(upSwigluE8_192x256WsPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attr = true; }
+  if (usePdl) pdlLaunch(upSwigluE8_192x256WsPersistK<768, true>, dim3(grid), dim3(384), smem, p);
+  else        upSwigluE8_192x256WsPersistK<768, true><<<grid, 384, smem, STREAM>>>(p);
 }
 UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 128 + 256;
@@ -5198,7 +5163,7 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   static const int ctPdl = 1;
   const bool usePdl = allowPdl && (ctPdl == 1 || (ctPdl == 2 && T <= 1536));
   if (ctE8ZyOn() && (((uintptr_t)out8 & 15) == 0)) {
-    static LF_TLS bool attrZy0 = false, attrZy768 = false, attrP0 = false, attrP768 = false;
+    static LF_TLS bool attrZy0 = false, attrZy768 = false, attrP0 = false;
     CtParams p{};
     makeMap2D128(&p.tmW, w8, 2 * Hd, K, 192, 128);
     p.out = reinterpret_cast<half*>(out8); p.T = T; p.Hd = Hd; p.K = K; p.mTiles = (T + 191) / 192; p.scIn = scIn; p.scOut = scOut;
@@ -5242,17 +5207,10 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
     const unsigned pGrid = (unsigned)(useRot ? gridW : sms);
     if (persOn && tiles > sms) {
       if (K == 768) {
-        static const bool upPp = true;
-        if (upPp) {
-          static LF_TLS bool attrP768Pp = false;
-          if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
-          if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3(pGrid), dim3(512), smem, p);
-          else upSwigluE8ZeroYPersistK<768, true><<<pGrid, 512, smem, STREAM>>>(p);
-        } else {
-          if (!attrP768) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768 = true; }
-          if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768, false>, dim3(pGrid), dim3(512), smem, p);
-          else upSwigluE8ZeroYPersistK<768, false><<<pGrid, 512, smem, STREAM>>>(p);
-        }
+        static LF_TLS bool attrP768Pp = false;
+        if (!attrP768Pp) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<768, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP768Pp = true; }
+        if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<768, true>, dim3(pGrid), dim3(512), smem, p);
+        else upSwigluE8ZeroYPersistK<768, true><<<pGrid, 512, smem, STREAM>>>(p);
       } else {
         if (!attrP0) { CK(cudaFuncSetAttribute(upSwigluE8ZeroYPersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrP0 = true; }
         if (usePdl) pdlLaunch(upSwigluE8ZeroYPersistK<0>, dim3(pGrid), dim3(512), smem, p);

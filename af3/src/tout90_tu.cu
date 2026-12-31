@@ -147,6 +147,12 @@ void tu_launchTout(int R, int NST, const Params& p, int sms, cudaStream_t stream
 void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaStream_t stream, bool usePdl) {
   (void)R; (void)NST;
   using LY = LayG<2, 2>;
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+  if (!fold) { fprintf(stderr, "tout90::tu_launchToutG: fold=false requires AF3_TOUTG_FAST=0\n"); std::exit(1); }
+  static LF_TLS bool a1 = false;
+  lf_tu::setSmemOnce((toutg90K<2, 2, true>), a1, (size_t)LY::SMEM, "tout90::toutg90K<F>");
+  lf_tu::launchPdl((toutg90K<2, 2, true>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
+#else
   static LF_TLS bool a0 = false, a1 = false;
   if (fold) {
     lf_tu::setSmemOnce((toutg90K<2, 2, true>), a1, (size_t)LY::SMEM, "tout90::toutg90K<F>");
@@ -155,6 +161,7 @@ void tu_launchToutG(int R, int NST, bool fold, const ParamsG& p, int sms, cudaSt
     lf_tu::setSmemOnce((toutg90K<2, 2, false>), a0, (size_t)LY::SMEM, "tout90::toutg90K");
     lf_tu::launchPdl((toutg90K<2, 2, false>), dim3((unsigned)std::min(p.tiles, sms)), dim3(LY::NTHR), (size_t)LY::SMEM, stream, usePdl, p);
   }
+#endif
 }
 
 #ifndef LF_TOUT_R3
@@ -323,9 +330,14 @@ void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& 
       lf_tu::setSmemOnce((toutHotK<FTT16<true, true>>()), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E,F>");
       lf_tu::launchPdl((toutHotK<FTT16<true, true>>()), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
     } else {
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+      fprintf(stderr, "tout90::tu_launchToutTin16: fold=false requires AF3_TOUTG_FAST=0\n");
+      std::exit(1);
+#else
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutHotK<FTT16<true, false>>()), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<E>");
       lf_tu::launchPdl((toutHotK<FTT16<true, false>>()), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+#endif
     }
   } else {
     if (fold && ttHacc) {
@@ -337,9 +349,14 @@ void tu_launchToutTin16(bool useEdge, bool fold, bool ttHacc, const ParamsTT16& 
       lf_tu::setSmemOnce((toutHotK<FTT16<false, true>>()), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16<F>");
       lf_tu::launchPdl((toutHotK<FTT16<false, true>>()), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
     } else {
+#if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
+      fprintf(stderr, "tout90::tu_launchToutTin16: fold=false requires AF3_TOUTG_FAST=0\n");
+      std::exit(1);
+#else
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((toutHotK<FTT16<false, false>>()), a, (size_t)LayTT16::SMEM, "tout90::toutgTin90K16");
       lf_tu::launchPdl((toutHotK<FTT16<false, false>>()), dim3(grid), dim3(LayTT16::NTHR), (size_t)LayTT16::SMEM, stream, usePdl, p);
+#endif
     }
   }
 }

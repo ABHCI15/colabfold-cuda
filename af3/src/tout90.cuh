@@ -3922,7 +3922,7 @@ inline bool runGatedTin16(const __nv_bfloat16* prodT, const float* gc, const flo
   p.mpE    = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { slow, fast },
                         { 64, 16, 4 }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
-  static const bool fold = true;
+  constexpr bool fold = true;
 #else
   constexpr bool fold = false;
 #endif
@@ -5008,7 +5008,7 @@ LF_H90_LAUNCH(void tu_launchToutTin8H(int prodMode, const ParamsTT8H& p, int sms
 inline bool canFuseTin8(int L, int Lp) {
   static const bool hopper = hopperKernels();
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
-  static const bool fold = true;
+  constexpr bool fold = true;
 #else
   constexpr bool fold = false;
 #endif
@@ -5199,7 +5199,7 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp * 2, plane * 2 }, { 64, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_128B);
   p.mp = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, (uint64_t)L, (uint64_t)L }, { (uint64_t)C * 2, (uint64_t)L * C * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
 #if !defined(AF3_TOUTG_FAST) || AF3_TOUTG_FAST
-  static const bool fold = true;
+  constexpr bool fold = true;
 #else
   constexpr bool fold = false;
 #endif

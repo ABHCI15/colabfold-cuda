@@ -4013,7 +4013,6 @@ inline bool useFp8Down(int M, int K, int N) {
   return fp8Denoiser() && (stageMask() & 2) && K == 1536 && N == 768 && M >= 192 && (M <= lim || dgemmLongOn(M));
 }
 DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha) {
-  static const bool pdlCt8 = true;
   const int e1w = fp8Exact1wMask();
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (M <= 512)       launchFp8Tile<1, 64, 12, 1>(x8, w8, out, M, 768, 1536, alpha);
@@ -4023,11 +4022,9 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
     else if ((e1w & 1) && M <= 1008) launchFp8Ct<112, 9, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
     else                        launchFp8Ct<128, 8, false>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M <= 1368 && fp8Exact114()) {
-    if (pdlCt8) launchFp8Ct<152, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
-    else        launchFp8Ct<152, 6, false, 1536>(x8, w8, out, M, 768, 1536, alpha);
+    launchFp8Ct<152, 6, true, 1536>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M <= 1536) {
-    if (pdlCt8) launchFp8Ct<192, 6, true>(x8, w8, out, M, 768, 1536, alpha);
-    else        launchFp8Ct<192, 6, false>(x8, w8, out, M, 768, 1536, alpha);
+    launchFp8Ct<192, 6, true>(x8, w8, out, M, 768, 1536, alpha);
   } else if (M > 2736 && dgemmLongOn(M)) {
     launchFp8ZeroY192(x8, w8, out, M, 768, 1536, alpha);
   } else if (M > 2160 && M <= 2736 && fp8Exact144()) {

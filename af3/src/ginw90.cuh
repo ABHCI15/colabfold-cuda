@@ -11,11 +11,17 @@
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
+#ifndef LF_GINW16_RS             // (here, above the LF_GINW90_TU guard: ginw90_tu.cu and the main unit must agree)
+#define LF_GINW16_RS 1             // 384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256
+#endif
 #ifndef LF_GINW16_RS320          // (here, above the LF_GINW90_TU guard: ginw90pp.cuh reads it in ginw90_tu.cu as well as in the main unit)
 #define LF_GINW16_RS320 1          // 320 channels (Mol-1) in 16 bits without --approx: ginw90pp.cuh's input projection; 0: ginw90F16TurnK
 #endif
 #ifndef LF_GINW16_RS320_HACC
 #define LF_GINW16_RS320_HACC 1     // 320 channels (Mol-1) in 16 bits with --approx (HACC): RS-WGMMA + CL2 multicast; 0: ginw90F16K256
+#endif
+#ifndef LF_GINW90_KEEP_F16_NOHACC
+#define LF_GINW90_KEEP_F16_NOHACC 0 // 1 for standalone af3/test_ginw90pp.cu; af3 sends !hacc to launchF16TurnTU/RS128
 #endif
 #ifndef LF_GOUT16_GIN_WIDE
 #define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
@@ -2352,13 +2358,26 @@ GW90_API void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, 
     constexpr int CC = decltype(cTag)::value;
     constexpr int sm = smemBytes16_256<CC>();
     if (hacc) {
-      static LF_TLS bool ah = false;
-      lf_tu::setSmemOnce((ginw90F16K256<CC, true>), ah, (size_t)sm, "ginw90::ginw90F16K256<C,H>");
-      ginw90F16K256<CC, true><<<grid, NTHR, sm, stream>>>(p);
+      constexpr bool keepHacc = (CC == 448 || CC == 512) ||
+                                (CC == 384 && (LF_GINW16_RS == 0)) ||
+                                (CC == 320 && (LF_GINW16_RS == 0 || LF_GINW16_RS320 == 0 || LF_GINW16_RS320_HACC == 0));
+      if constexpr (keepHacc) {
+        static LF_TLS bool ah = false;
+        lf_tu::setSmemOnce((ginw90F16K256<CC, true>), ah, (size_t)sm, "ginw90::ginw90F16K256<C,H>");
+        ginw90F16K256<CC, true><<<grid, NTHR, sm, stream>>>(p);
+      } else {
+        fprintf(stderr, "ginw90::launchF16_256TU: C=%d hacc=1 handled by RS128\n", CC);
+        exit(1);
+      }
     } else {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((ginw90F16K256<CC, false>), a, (size_t)sm, "ginw90::ginw90F16K256<C>");
-      ginw90F16K256<CC, false><<<grid, NTHR, sm, stream>>>(p);
+      if constexpr (LF_GINW90_KEEP_F16_NOHACC != 0) {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((ginw90F16K256<CC, false>), a, (size_t)sm, "ginw90::ginw90F16K256<C>");
+        ginw90F16K256<CC, false><<<grid, NTHR, sm, stream>>>(p);
+      } else {
+        fprintf(stderr, "ginw90::launchF16_256TU: hacc=0 disabled (handled by Turn/RS128)\n");
+        exit(1);
+      }
     }
   };
   if (C == 320) go(std::integral_constant<int, 320>{});
@@ -2368,17 +2387,9 @@ GW90_API void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, 
 }
 
 GW90_API void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_t stream) {
-  auto go = [&](auto cTag) {
-    constexpr int CC = decltype(cTag)::value;
-    constexpr int sm = smemBytes16<CC>();
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((ginw90F16K<CC>), a, (size_t)sm, "ginw90::ginw90F16K<C>");
-    ginw90F16K<CC><<<grid, NTHR, sm, stream>>>(p);
-  };
-  if (C == 320) go(std::integral_constant<int, 320>{});
-  else if (C == 384) go(std::integral_constant<int, 384>{});
-  else if (C == 448) go(std::integral_constant<int, 448>{});
-  else go(std::integral_constant<int, 512>{});
+  (void)C; (void)grid; (void)p; (void)stream;
+  fprintf(stderr, "ginw90::launchF16_128TU: disabled (mode16==1 removed)\n");
+  exit(1);
 }
 
 GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream) {
@@ -2393,15 +2404,13 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
         ginw90K256<CC, true, true, true, VBIAS><<<grid, NTHR, sm, stream>>>(p);
       });
     } else if (k8q8) {
-      if (pp) {
-        static LF_TLS bool ap = false;
-        lf_tu::setSmemOnce((ginw90K256<CC, true, true>), ap, (size_t)sm, "ginw90::ginw90K256<C,1,PP>");
-        ginw90K256<CC, true, true><<<grid, NTHR, sm, stream>>>(p);
-      } else {
-        static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((ginw90K256<CC, true, false>), a, (size_t)sm, "ginw90::ginw90K256<C,1>");
-        ginw90K256<CC, true, false><<<grid, NTHR, sm, stream>>>(p);
+      if (!pp) {
+        fprintf(stderr, "ginw90::launchE4_256TU: pp=false disabled\n");
+        exit(1);
       }
+      static LF_TLS bool ap = false;
+      lf_tu::setSmemOnce((ginw90K256<CC, true, true>), ap, (size_t)sm, "ginw90::ginw90K256<C,1,PP>");
+      ginw90K256<CC, true, true><<<grid, NTHR, sm, stream>>>(p);
     } else {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((ginw90K256<CC, false, false>), a, (size_t)sm, "ginw90::ginw90K256<C,0>");
@@ -2416,23 +2425,9 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
 }
 
 GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, cudaStream_t stream) {
-  auto go = [&](auto cTag) {
-    constexpr int CC = decltype(cTag)::value;
-    constexpr int sm = smemBytes<CC>();
-    if (k8q8) {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((ginw90K<CC, true>), a, (size_t)sm, "ginw90::ginw90K<C,1>");
-      ginw90K<CC, true><<<grid, NTHR, sm, stream>>>(p);
-    } else {
-      static LF_TLS bool a = false;
-      lf_tu::setSmemOnce((ginw90K<CC, false>), a, (size_t)sm, "ginw90::ginw90K<C,0>");
-      ginw90K<CC, false><<<grid, NTHR, sm, stream>>>(p);
-    }
-  };
-  if (C == 320) go(std::integral_constant<int, 320>{});
-  else if (C == 384) go(std::integral_constant<int, 384>{});
-  else if (C == 448) go(std::integral_constant<int, 448>{});
-  else go(std::integral_constant<int, 512>{});
+  (void)C; (void)grid; (void)k8q8; (void)p; (void)stream;
+  fprintf(stderr, "ginw90::launchE4_128TU: disabled (mode8==1 removed)\n");
+  exit(1);
 }
 #undef GW90_API
 #endif  // !defined(LF_GINW90_MANY_TU)
@@ -2502,9 +2497,6 @@ inline const uint8_t* getColWres320(const uint8_t* w8) {
 #if !defined(LF_GINW3_384_WAVE)
 #define LF_GINW3_384_WAVE 1              // (384-ch wave-parity gate below 400*400; 0: keep 400*400 cutoff)
 #endif
-#if !defined(LF_GINW16_RS)
-#define LF_GINW16_RS 1                   // (384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256)
-#endif
 struct PackedW {
   uint8_t* w8 = nullptr;
   unsigned* mx = nullptr; // [0] = mxQ, [1] = mxB
@@ -2528,8 +2520,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
   const bool on8 = fp8TriHopper();        // (asked each call: Chai-1's confidence head is in 16-bit under --fp8, and run() takes no 16-bit C = 256)
   const int m16 = mode16();
   const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
-  const bool ok16 = (m16 >= 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||
-                    (m16 == 1 && (C == 320 || C == 448 || (C == 384 && rows <= 100000)));
+  const bool ok16 = !on8 && m16 == 2 && (C == 320 || C == 384 || C == 448 || C == 512);
   return (ok8 || ok16) && PAIR16 && (NQ == 4 * C || (LF_BILINEAR_QK_D16 && !on8 && m16 >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) &&
          rows >= (size_t)h90Min() * h90Min() && heads > 0 && heads <= MAX_HEADS && !(rows >> 32);
 }
@@ -2594,17 +2585,14 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     flushTout16();
   };
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
-  const int CP = (C + 127) & ~127;
-  const int NQp = 4 * CP;
   const size_t wRows = whi < rows ? whi : rows;
   if (vs != 1.f && (fp8TriHopper() ? !(qScaleLog2e > 0.f) : mode16() < 2)) { fprintf(stderr, "ginw90: scaled V asked of a writer without it\n"); lfExit(1); }
   if (!fp8TriHopper()) {
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
     if (fromTout && fromTout->flush) fromTout->flush(STREAM);
 #endif
-    const bool use256 = (mode16() >= 2);
-    if (use256) {
-      static LF_TLS std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
+    if (mode16() != 2) { flushTout16(); return false; }
+    static LF_TLS std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
       static LF_TLS const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
       (void)hook256;
 #if LF_BILINEAR_QK_D16
@@ -2748,37 +2736,9 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
       launchF16_256TU(C, grid, hacc, p, STREAM);
       return true;
-    }
-    flushTout16();
-    static LF_TLS std::map<std::pair<const half*, const half*>, half*> packed16;
-    static LF_TLS const bool hook16 = (FORGET_HOOKS.push_back([] { packed16.clear(); }), true);
-    (void)hook16;
-    half*& w16 = packed16[{Wq, Wb}];
-    if (!w16) {
-      const size_t eQp = (size_t)NQp * C;
-      w16 = wpool<half>(eQp + (size_t)128 * C);
-      CK(cudaMemsetAsync(w16 + eQp, 0, (size_t)128 * C * sizeof(half), STREAM));
-      launchPackF16TU(Wq, Wb, w16, C, NQ, heads, CP, eQp, STREAM);
-    }
-    Params p{};
-    p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)(NQp + 128), 1},
-                        {(uint64_t)C * 2, (uint64_t)(NQp + 128) * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1},
-                        {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-    p.pair = reinterpret_cast<const __nv_bfloat16*>(pair);
-    p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
-    p.q0 = q0; p.rows = rows; p.wRows = wRows;
-    p.n = n; p.heads = heads; p.stride = stride;
-    p.tiles = (int)((rows + BM - 1) / BM);
-    p.tr = tr; p.swap = swap;
-    const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-    launchF16_128TU(C, grid, p, STREAM);
-    return true;
   }
-  static const int mode8 = 2;
-  if (mode8 >= 2) {
-    flushTout16();                     // (fromTout: the kernel below that takes it writes the triangle itself)
-    static LF_TLS std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
+  flushTout16();                     // (fromTout: the kernel below that takes it writes the triangle itself)
+  static LF_TLS std::map<std::pair<const half*, const half*>, PackedW> packed256[2];
     static LF_TLS const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
     (void)hook256;
     const bool k8q8 = qScaleLog2e > 0.f;
@@ -2825,7 +2785,6 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     }
     const int sms = tri90::smCount();
     const unsigned grid = (unsigned)std::min(p.tiles, sms);
-    static const bool pp = true;
 #if LF_GINW3 && defined(LF_AF3_MAIN_TU)
     // three consumer warpgroups where they were as fast or faster on an H100 SXM: at every length to 320 channels, from
     // 400 tokens at 384 (plus shorter sizes where 3-WG uses no more 64-row slabs per SM than 2-WG: 3*w3 <= 2*w2), from
@@ -2928,46 +2887,8 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
     }
 #endif
     flushTout();
-    launchE4_256TU(C, grid, k8q8, pp, p, STREAM);
+    launchE4_256TU(C, grid, k8q8, true, p, STREAM);
     return true;
-  }
-  flushTout();
-  static LF_TLS std::map<std::pair<const half*, const half*>, PackedW> packed[2];
-  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed[0].clear(); packed[1].clear(); }), true);
-  (void)hook;
-  const bool k8q8 = qScaleLog2e > 0.f;
-  auto& pw = packed[k8q8][{Wq, Wb}];
-  if (!pw.w8) {
-    const size_t eQ = (size_t)NQ * C, eQp = (size_t)NQp * C;
-    pw.w8 = wpool<uint8_t>(eQp + (size_t)128 * C);
-    pw.mx = wpool<unsigned>(2);
-    CK(cudaMemsetAsync(pw.mx, 0, 2 * sizeof(unsigned), STREAM));
-    CK(cudaMemsetAsync(pw.w8 + eQp, 0, (size_t)128 * C, STREAM));
-    launchPackE4TU(Wq, Wb, pw.w8, pw.mx, C, NQ, heads, CP, eQ, eQp, k8q8, STREAM);
-  }
-  Params p{};
-  p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, pw.w8, {(uint64_t)C, (uint64_t)(NQp + 128), 1},
-                      {(uint64_t)C, (uint64_t)(NQp + 128) * C}, {128, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1},
-                      {(uint64_t)NQ * 2, wRows * NQ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  if (k8q8) {
-    p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, out, {(uint64_t)(2 * NQ), wRows, 1},
-                         {(uint64_t)(2 * NQ), wRows * 2 * NQ}, {128, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  }
-  p.pair = reinterpret_cast<const __nv_bfloat16*>(pair);
-  p.gamma = lnScale; p.beta = lnOffset; p.qb = gateBias; p.bias = bias;
-#if LF_GINW90_BIAS_RES
-  p.biasRes = bias && BIAS_RES_MODEL && biasResShape(C, heads);
-#endif
-  p.mxQBits = pw.mx; p.mxBBits = pw.mx + 1; p.qScaleLog2e = qScaleLog2e;
-  p.q0 = q0; p.rows = rows; p.wRows = wRows;
-  p.n = n; p.heads = heads; p.stride = stride;
-  p.tiles = (int)((rows + BM - 1) / BM);
-  p.tr = tr; p.swap = swap;
-
-  const unsigned grid = (unsigned)std::min(p.tiles, tri90::smCount());
-  launchE4_128TU(C, grid, k8q8, p, STREAM);
-  return true;
 }
 #endif
 

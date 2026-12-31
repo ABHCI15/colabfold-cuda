@@ -1,6 +1,7 @@
 // ginw90pp.cuh's writer against ginw90F16K256's: the same bytes at every width, rows and columns, and their times interleaved.
 //   nvcc -std=c++17 -arch=sm_90a -O2 --default-stream per-thread af3/test_ginw90pp.cu -o test-ginw90pp -ldl ; ./test-ginw90pp [n ...]
 #include <vector>
+#define LF_GINW90_KEEP_F16_NOHACC 1
 #include "src/ginw90_tu.cu"
 #include "src/ginw90pp.cuh"  // The standalone test needs both writers in this translation unit.
 

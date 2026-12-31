@@ -1357,46 +1357,37 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
 #ifndef LF_TINW_PP_MOL1
 #define LF_TINW_PP_MOL1 1
 #endif
-    static const int ppEnv = -1;
     const bool hacc = pvOvf != nullptr;
-    static const int cl2Mode = 2;
     constexpr bool pp448 = (LF_TINW16_PP448 != 0) && (C == 448);
-#if LF_TINW90_F16_C512
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || C == 512 || pp448);
-    const bool useCl2 = (C == 384 || C == 512 || pp448);
-#else
-    const bool usePP = ppEnv >= 0 ? (ppEnv != 0) : ((LF_TINW_PP_MOL1 ? (C == 320 || C == 384) : (C == 384)) || pp448);
-    const bool useCl2 = (C == 384 || pp448);
-#endif
+    constexpr bool pp512 = (LF_TINW90_F16_C512 != 0) && (C == 512);
+    constexpr bool usePP = ((LF_TINW_PP_MOL1 != 0) ? (C == 320 || C == 384) : (C == 384)) || pp512 || pp448;
+    constexpr bool useCl2 = (C == 384) || pp512 || pp448;
     auto cl2OkFn = []() {
       static LF_TLS int ok = -1;
       if (ok < 0) { int dev = 0, cl = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev)); ok = cl ? 1 : 0; }
       return ok == 1;
     };
-    if (usePP) {
+    if constexpr (usePP) {
       using LP = Lay16PP<C>;
-      if (useCl2 && hacc && cl2Mode >= 1 && cl2OkFn()) {
-        const int clTiles = (d.rowTiles + 1) / 2;
-        const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384);
-        cfg.dynamicSmemBytes = LP::SMEM; cfg.stream = STREAM;
-        cudaLaunchAttribute attr[1]{};
-        attr[0].id = cudaLaunchAttributeClusterDimension;
-        attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
-        cfg.attrs = attr; cfg.numAttrs = 1;
-        if (cl2Mode == 1) {
-          static LF_TLS bool a1 = false;
-          if (!a1) { smemAttrNamed((tinw90F16PPK<C, true, true, true>), LP::SMEM, "tinw90F16PPK_H_CL2_ORD"); a1 = true; }
-          CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, true>), d));
-        } else {
+      if constexpr (useCl2) {
+        if (hacc && cl2OkFn()) {
+          const int clTiles = (d.rowTiles + 1) / 2;
+          const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
+          cudaLaunchConfig_t cfg{};
+          cfg.gridDim = dim3(grid); cfg.blockDim = dim3(384);
+          cfg.dynamicSmemBytes = LP::SMEM; cfg.stream = STREAM;
+          cudaLaunchAttribute attr[1]{};
+          attr[0].id = cudaLaunchAttributeClusterDimension;
+          attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+          cfg.attrs = attr; cfg.numAttrs = 1;
           static LF_TLS bool a2 = false;
           if (!a2) { smemAttrNamed((tinw90F16PPK<C, true, true, false>), LP::SMEM, "tinw90F16PPK_H_CL2"); a2 = true; }
           CK(cudaLaunchKernelEx(&cfg, (tinw90F16PPK<C, true, true, false>), d));
+          return;
         }
-#if LF_TINW90_F16_C512 || LF_TINW16_PP448
-      } else if constexpr ((LF_TINW90_F16_C512 && C == 512) || pp448) {
-        if (!hacc && cl2Mode >= 1 && cl2OkFn()) {
+      }
+      if constexpr (pp512 || pp448) {
+        if (!hacc && cl2OkFn()) {
           const int clTiles = (d.rowTiles + 1) / 2;
           const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
           cudaLaunchConfig_t cfg{};
@@ -1418,7 +1409,6 @@ inline void run16(const half* x, const half* w, const float* mask, void* a, void
           if (!attrPP) { smemAttrNamed((tinw90F16PPK<C, false, false, true>), LP::SMEM, "tinw90F16PPK"); attrPP = true; }
           tinw90F16PPK<C, false, false, true><<<std::min(d.rowTiles, sms), 384, LP::SMEM, STREAM>>>(d);
         }
-#endif
       } else if (hacc) {
         static LF_TLS bool attrPPH = false;
         if (!attrPPH) { smemAttrNamed((tinw90F16PPK<C, true, false, true>), LP::SMEM, "tinw90F16PPK_H"); attrPPH = true; }
@@ -3027,46 +3017,38 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
         return;
       } }
 #endif
-      if (usePP) {
+      if (!usePP) {
+        fprintf(stderr, "tinw90::tu_launchRun8: usePP=false disabled\n");
+        exit(1);
+      }
 #if LF_MOL1_TMA_LIVE >= 2
 #if LF_TINW90_FP8_C512
-        if constexpr (C == 320 || C == 448 || C == 512) {
+      if constexpr (C == 320 || C == 448 || C == 512) {
 #else
-        if constexpr (C == 320 || C == 448) {
+      if constexpr (C == 320 || C == 448) {
 #endif
-          if (p.idle & 1) {
-            if (t2E8) {
-              static LF_TLS bool a = false;
-              lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<e8,pack32>");
-              tinw90Fp8K256PP<C, true, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-            } else {
-              static LF_TLS bool a = false;
-              lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<half,pack32>");
-              tinw90Fp8K256PP<C, false, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-            }
-            return;
+        if (p.idle & 1) {
+          if (t2E8) {
+            static LF_TLS bool a = false;
+            lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<e8,pack32>");
+            tinw90Fp8K256PP<C, true, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
+          } else {
+            static LF_TLS bool a = false;
+            lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false, true>), a, (size_t)L2::SMEM, "tinw90Fp8K256PP<half,pack32>");
+            tinw90Fp8K256PP<C, false, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
           }
+          return;
         }
+      }
 #endif
-        if (t2E8) {
-          static LF_TLS bool a = false;
-          lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>");
-          tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-        } else {
-          static LF_TLS bool a = false;
-          lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP");
-          tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-        }
+      if (t2E8) {
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90Fp8K256PP<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP<t2e8>");
+        tinw90Fp8K256PP<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
       } else {
-        if (t2E8) {
-          static LF_TLS bool a = false;
-          lf_tu::setSmemOnce((tinw90Fp8K256<C, true>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256<t2e8>");
-          tinw90Fp8K256<C, true><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-        } else {
-          static LF_TLS bool a = false;
-          lf_tu::setSmemOnce((tinw90Fp8K256<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256");
-          tinw90Fp8K256<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
-        }
+        static LF_TLS bool a = false;
+        lf_tu::setSmemOnce((tinw90Fp8K256PP<C, false>), a, (size_t)L2::SMEM, "tinw90::tinw90Fp8K256PP");
+        tinw90Fp8K256PP<C, false><<<(unsigned)std::min(rt128, sms), 384, L2::SMEM, stream>>>(p);
       }
       return;
     }
@@ -3110,15 +3092,9 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
     }
     return;
   }
-  if (e8) {
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((tinw90K<C, true>), a, (size_t)LY::SMEM, "tinw90::tinw90K<e4m3>");
-    tinw90K<C, true><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, stream>>>(p);
-  } else {
-    static LF_TLS bool a = false;
-    lf_tu::setSmemOnce((tinw90K<C>), a, (size_t)LY::SMEM, "tinw90::tinw90K");
-    tinw90K<C><<<(unsigned)(G * LY::NT), NTHR, LY::SMEM, stream>>>(p);
-  }
+  (void)G;
+  fprintf(stderr, "tinw90::tu_launchRun8: mode=%d disabled\n", mode);
+  exit(1);
 }
 
 TINW90_API void tu_launchRun8(int C, int mode, bool t2E8, bool e8, bool usePP, bool pairBf, int G, int sms,
@@ -3230,17 +3206,14 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
   const size_t pp = (size_t)np * np, rowTiles = (pp + 63) / 64, ppAlloc = rowTiles * 64;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int G = std::max(1, sms / LY::NT);
-  // (AF3_TINW_FORM=1: the first form - a weight tile resident, the plane streamed)
-  static const int form = 2;
-  static const bool fp8_256 = true;
 #if LF_TINW90_FP8_C512
-  const bool use256 = fp8_256 && form == 2 && e8 && (pairBf != nullptr) &&
+  const bool use256 = e8 && (pairBf != nullptr) &&
       (C == 320 || C == 384 || C == 448 ||
        (C == 512 && (((uintptr_t)a | (uintptr_t)b | (uintptr_t)t2 | (uintptr_t)pairBf | (uintptr_t)lnSc | (uintptr_t)lnOf) & 15) == 0));
 #else
-  const bool use256 = fp8_256 && form == 2 && e8 && (pairBf != nullptr) && (C == 320 || C == 384 || C == 448);
+  const bool use256 = e8 && (pairBf != nullptr) && (C == 320 || C == 384 || C == 448);
 #endif
-  const bool direct = sms == 114 && form == 2 && !e8 && pp == cs && pp % 64 == 0;
+  const bool direct = sms == 114 && !e8 && pp == cs && pp % 64 == 0;
   const bool vecGate = direct || use256;
   Params p{};
   if (x8) p.mx = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, x8, { (uint64_t)C, (uint64_t)ppAlloc, 1 }, { (uint64_t)C, (uint64_t)ppAlloc * C }, { 128, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -3292,7 +3265,6 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
 #else
     if constexpr (C == 320 || C == 384 || C == 448) {
 #endif
-      static const bool usePP = true;
 #if LF_TINW90_FP8_C512
       const bool t2E8 = C == 512 ? gateBytes512(n, np) :
           toutw90::willUseFp8T2E8() && n >= h90TriMin() && (np % 8) == 0;
@@ -3301,7 +3273,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
 #endif
 #if LF_TINW90_W40K_STM
       if constexpr (C == 320 || C == 448 || (LF_W40K_384 && C == 384)) {
-        if (usePP && t2E8) {
+        if (t2E8) {
           const auto w = getPackedW40K<C>(wTiles, key);
           p.w40k = w.first;
           p.mxBits = w.second;
@@ -3314,7 +3286,7 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
       }
 #endif
       if (!p.mxBits) mapW8();
-      tu_launchRun8(C, 3, t2E8, e8, usePP, pairBf != nullptr, G, sms, p, nullptr, STREAM);
+      tu_launchRun8(C, 3, t2E8, e8, true, pairBf != nullptr, G, sms, p, nullptr, STREAM);
 #if LF_TINW90_FP8_C512
       if constexpr (C == 512) CK(cudaGetLastError());
 #endif
@@ -3324,22 +3296,18 @@ inline bool run(uint8_t* x8, const half* wTiles, const std::string& key, const f
     }
   }
   mapW8();
-  if (form == 2) {
-    if (direct) {
-      PlaneParams d{};
-      static_cast<Params&>(d) = p;
-      auto planeMap = [&](void* dst) {
-        return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {cs, (uint64_t)C, 1},
-                          {cs * 2, cs * C * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-      };
-      d.ma = planeMap(a); d.mb = planeMap(b);
-      tu_launchRun8(C, 2, false, false, false, pairBf != nullptr, G, sms, p, &d, STREAM);
-      return finish();
-    }
-    tu_launchRun8(C, 2, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
+  if (direct) {
+    PlaneParams d{};
+    static_cast<Params&>(d) = p;
+    auto planeMap = [&](void* dst) {
+      return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, dst, {cs, (uint64_t)C, 1},
+                        {cs * 2, cs * C * 2}, {64, 32, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+    };
+    d.ma = planeMap(a); d.mb = planeMap(b);
+    tu_launchRun8(C, 2, false, false, false, pairBf != nullptr, G, sms, p, &d, STREAM);
     return finish();
   }
-  tu_launchRun8(C, 1, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
+  tu_launchRun8(C, 2, false, e8, false, pairBf != nullptr, G, sms, p, nullptr, STREAM);
   return finish();
 }
 #endif

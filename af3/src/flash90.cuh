@@ -896,63 +896,54 @@ inline void mixedQueries(const Params& p) {
   static_assert(Layout::BYTES <= 232448, "flash90 mixedQueries smem");
   auto kernel = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, false>;
   if constexpr (stages == 4) {
-    static const bool cl2Env = true;
-    static const bool peaksEnv = true;
-    static const bool peaks5Env = true;
-    static const int expFmaEnv = 2;
-    const int expFmaRun = approxExpAllowed() ? expFmaEnv : 0;
-    if (cl2Env) {
-      auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
-        constexpr bool usePeaks = decltype(peaksTag)::value;
-        constexpr int expFma = decltype(expTag)::value;
-        auto kCl2 = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePeaks, expFma>;
-        static LF_TLS int cl2Ok = -1;
-        if (cl2Ok < 0) {
-          int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
-          CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
-          cl2Ok = 0;
-          if (clSup) {
-            CK(cudaFuncSetAttribute(kCl2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
-            cudaLaunchConfig_t ocfg{};
-            ocfg.gridDim = dim3(112u); ocfg.blockDim = dim3(Layout::THREADS);
-            ocfg.dynamicSmemBytes = Layout::BYTES; ocfg.stream = STREAM;
-            cudaLaunchAttribute oa[1]{};
-            oa[0].id = cudaLaunchAttributeClusterDimension;
-            oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
-            ocfg.attrs = oa; ocfg.numAttrs = 1;
-            int active = 0;
-            if (cudaOccupancyMaxActiveClusters(&active, kCl2, &ocfg) == cudaSuccess && active >= 56)
-              cl2Ok = 1;
-          }
+    const int expFmaRun = approxExpAllowed() ? 2 : 0;
+    auto launchCl2 = [&](auto peaksTag, auto expTag) -> bool {
+      constexpr bool usePeaks = decltype(peaksTag)::value;
+      constexpr int expFma = decltype(expTag)::value;
+      auto kCl2 = flash90K<4, stages, half, 1, 32, E8, false, E8, true, false, false, LAST < BK, 2 * TILES, false, 0, LAST, !E8, false, false, true, true, usePeaks, expFma>;
+      static LF_TLS int cl2Ok = -1;
+      if (cl2Ok < 0) {
+        int dev = 0, clSup = 0; CK(cudaGetDevice(&dev));
+        CK(cudaDeviceGetAttribute(&clSup, cudaDevAttrClusterLaunch, dev));
+        cl2Ok = 0;
+        if (clSup) {
+          CK(cudaFuncSetAttribute(kCl2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES));
+          cudaLaunchConfig_t ocfg{};
+          ocfg.gridDim = dim3(112u); ocfg.blockDim = dim3(Layout::THREADS);
+          ocfg.dynamicSmemBytes = Layout::BYTES; ocfg.stream = STREAM;
+          cudaLaunchAttribute oa[1]{};
+          oa[0].id = cudaLaunchAttributeClusterDimension;
+          oa[0].val.clusterDim.x = 2; oa[0].val.clusterDim.y = 1; oa[0].val.clusterDim.z = 1;
+          ocfg.attrs = oa; ocfg.numAttrs = 1;
+          int active = 0;
+          if (cudaOccupancyMaxActiveClusters(&active, kCl2, &ocfg) == cudaSuccess && active >= 56)
+            cl2Ok = 1;
         }
-        if (cl2Ok != 1) return false;
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3(112u); cfg.blockDim = dim3(Layout::THREADS);
-        cfg.dynamicSmemBytes = Layout::BYTES; cfg.stream = STREAM;
-        cudaLaunchAttribute at[2]{};
-        at[0].id = cudaLaunchAttributeClusterDimension;
-        at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
-        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        at[1].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = at;
-        cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
-        CK(cudaLaunchKernelEx(&cfg, kCl2, p));
-        return true;
-      };
-      auto dispatchExp = [&](auto peaksTag) -> bool {
-        if constexpr (decltype(peaksTag)::value) {
-          if (expFmaRun >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
-          if (expFmaRun == 1) return launchCl2(peaksTag, std::integral_constant<int, 1>{});
-        }
-        return launchCl2(peaksTag, std::integral_constant<int, 0>{});
-      };
-      if constexpr (TILES >= 7 && LAST == 16) {
-        if (peaksEnv ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
-      } else if constexpr (TILES == 5 && LAST == 16) {
-        if ((peaksEnv && peaks5Env) ? dispatchExp(std::true_type{}) : launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
-      } else {
-        if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
       }
+      if (cl2Ok != 1) return false;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3(112u); cfg.blockDim = dim3(Layout::THREADS);
+      cfg.dynamicSmemBytes = Layout::BYTES; cfg.stream = STREAM;
+      cudaLaunchAttribute at[2]{};
+      at[0].id = cudaLaunchAttributeClusterDimension;
+      at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+      at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      at[1].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = at;
+      cfg.numAttrs = (trunkPdlMask() & (1 << 3)) ? 2 : 1;
+      CK(cudaLaunchKernelEx(&cfg, kCl2, p));
+      return true;
+    };
+    auto dispatchExp = [&](auto peaksTag) -> bool {
+      if constexpr (decltype(peaksTag)::value) {
+        if (expFmaRun >= 2) return launchCl2(peaksTag, std::integral_constant<int, 2>{});
+      }
+      return launchCl2(peaksTag, std::integral_constant<int, 0>{});
+    };
+    if constexpr ((TILES >= 7 || TILES == 5) && LAST == 16) {
+      if (dispatchExp(std::true_type{})) return;
+    } else {
+      if (launchCl2(std::false_type{}, std::integral_constant<int, 0>{})) return;
     }
   }
   static LF_TLS bool ready = false;
@@ -1789,10 +1780,8 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
 #elif !defined(LF_FLASH90_TU)
   if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
-  static const int d16EfEnv = -1;
-  static const bool d16EfShort = false;
-  const bool allowD16Approx = p2.approx && (p2.n >= 577 || d16EfShort);
-  const int d16Ef = allowD16Approx ? (d16EfEnv >= 0 ? d16EfEnv : (p2.pvOvf ? 19 : 17)) : 0;
+  const bool allowD16Approx = p2.approx && (p2.n >= 577);
+  const int d16Ef = allowD16Approx ? (p2.pvOvf ? 19 : 17) : 0;
   constexpr size_t SMEM = 198752;
   auto go = [&](auto efTag) {
     auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
@@ -1802,8 +1791,6 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
   };
   if (d16Ef == 19 && p2.pvOvf) go(std::integral_constant<int, 19>{});
   else if (d16Ef == 17 || d16Ef == 19) go(std::integral_constant<int, 17>{});
-  else if (d16Ef == 16) go(std::integral_constant<int, 16>{});
-  else if (d16Ef == 14) go(std::integral_constant<int, 14>{});
   else                  go(std::integral_constant<int, 0>{});
 }
 // At ten query tiles, keep the 110-block grid and its original
