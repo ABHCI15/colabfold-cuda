@@ -2647,16 +2647,20 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 }
               } else {
 #pragma unroll
-                for (int nb = 0; nb < 16; ++nb) {
-                  const float sA = (nb < 4) ? sA0 : (nb < 8) ? sA1 : (nb < 12) ? sA2 : sA3;
-                  const float sB = (nb < 4) ? sB0 : (nb < 8) ? sB1 : (nb < 12) ? sB2 : sB3;
-                  const uint32_t off = ((uint32_t)(nb >> 2) * 2048u + ((uint32_t)(nb & 3) << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
+                for (int grp = 0; grp < 4; ++grp) if (orbitHeads & (1u << grp)) {   // (heads no query tile reads: not converted, not stored)
+                  const float sA = (grp == 0) ? sA0 : (grp == 1) ? sA1 : (grp == 2) ? sA2 : sA3;
+                  const float sB = (grp == 0) ? sB0 : (grp == 1) ? sB1 : (grp == 2) ? sB2 : sB3;
+#pragma unroll
+                  for (int ii = 0; ii < 4; ++ii) {
+                  const int nb = 4 * grp + ii;
+                  const uint32_t off = ((uint32_t)grp * 2048u + ((uint32_t)ii << 3) + 2u * q) ^ (((uint32_t)(rl >> 2) & 1u) << 4);
                   uint16_t e0, e1;
                   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e0) : "f"((float)acc[4 * nb] * sA),     "f"((float)acc[4 * nb + 1] * sA));
                   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(e1) : "f"((float)acc[4 * nb + 2] * sB), "f"((float)acc[4 * nb + 3] * sB));
                   e0 &= krMask; e1 &= krMask;
                   *reinterpret_cast<uint16_t*>(Ys + rl * 32 + off)       = e0;
                   *reinterpret_cast<uint16_t*>(Ys + (rl + 8) * 32 + off) = e1;
+                  }
                 }
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
                 barSync(1 + wg);
@@ -2766,7 +2770,7 @@ __global__ void __launch_bounds__(RW * 128, 1) toutGin90K(const __grid_constant_
                 barSync(1 + wg);
               } else {
 #pragma unroll
-                for (int grp = 0; grp < 4; ++grp) {
+                for (int grp = 0; grp < 4; ++grp) if (orbitHeads & (1u << grp)) {
                   const float sA = invA * (sQkvSc[8 + grp] * vSc);
                   const float sB = invB * (sQkvSc[8 + grp] * vSc);
                   uint32_t rg[4];

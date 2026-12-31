@@ -847,6 +847,11 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
       barWait(pFull + wg * 2 + st, (uint32_t)((k >> 1) & 1));
       uint32_t ax8[4][4];
       float invA, invB;
+      unsigned orbitHd = 15u;   // (heads any query tile reads: the others are neither converted nor stored)
+      if constexpr (SEL) {
+        const uint4 lv = reinterpret_cast<const uint4*>(p.orbitLive)[ar >> 2];
+        orbitHd = ((lv.x >> bT) & 1u) | (((lv.y >> bT) & 1u) << 1) | (((lv.z >> bT) & 1u) << 2) | (((lv.w >> bT) & 1u) << 3);
+      }
       {
         uint32_t p0[16], p1[16];
         ldTile128(p0, p1, sPu, wiw, lane);
@@ -967,7 +972,7 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
         const uint16_t krMaskK = (uint16_t)sMask[1];
         const uint32_t swK = ((rl >> 2) & 1u) << 4;
   #pragma unroll
-        for (int grp = 0; grp < 4; ++grp) {
+        for (int grp = 0; grp < 4; ++grp) if (!SEL || (orbitHd & (1u << grp))) {
           const float sA = invA * sSc[4 + grp], sB = invB * sSc[4 + grp];
   #pragma unroll
           for (int ii = 0; ii < 4; ++ii) {
@@ -1018,7 +1023,7 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
       {
         const uint32_t vMask = sMask[2];
   #pragma unroll
-        for (int grp = 0; grp < 4; ++grp) {
+        for (int grp = 0; grp < 4; ++grp) if (!SEL || (orbitHd & (1u << grp))) {
           const float sA = invA * sSc[8 + grp];
           const float sB = invB * sSc[8 + grp];
           uint32_t rg[4];

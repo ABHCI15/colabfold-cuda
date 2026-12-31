@@ -1463,7 +1463,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return (__shfl_sync(~0u, rdSpMeta(qs), 0) & 1u) ? (tiles - 1) : 0;
     };
     auto applyLmMask = [&](uint32_t (&S)[16], auto nb0Tag, auto nb1Tag) __attribute__((always_inline)) {
-      if constexpr (SPARSE) {
+      if constexpr (SPARSE && !LIST) {   // (LIST=3xx only launches under spReuse(), which requires spLm64Env() <= 0)
         const uint32_t lmMask = __shfl_sync(~0u, rdSpMeta(4 + qs), 0);
         constexpr int NB0 = decltype(nb0Tag)::value;
         constexpr int NB1 = decltype(nb1Tag)::value;
