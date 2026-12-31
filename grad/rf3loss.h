@@ -122,6 +122,15 @@ static inline uint32_t packSlotName4(const int* names4) noexcept {
   return u;
 }
 
+static inline double safeNorm3(double x, double y, double z) noexcept {
+  const double s2 = x * x + y * y + z * z;
+  if (std::isfinite(s2)) return std::sqrt(s2);
+  const double m = std::max(std::fabs(x), std::max(std::fabs(y), std::fabs(z)));
+  if (!(m > 0.0) || !std::isfinite(m)) return std::sqrt(s2);
+  const double sx = x / m, sy = y / m, sz = z / m;
+  return m * std::sqrt(sx * sx + sy * sy + sz * sz);
+}
+
 // Precomputed O(1) bucketize tables matching binOf / binOfF for every IEEE-754 value (including NaN -> 0).
 struct BinTableD {
   int n = 0;
@@ -1657,10 +1666,10 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
       for (size_t v = 0; v < M; ++v) {
         const double ex = txi - ptX[v], ey = tyi - ptY[v], ez = tzi - ptZ[v];
         const double fx = pxi - ppX[v], fy = pyi - ppY[v], fz = pzi - ppZ[v];
-        const double g2 = ex * ex + ey * ey + ez * ez;
-        const double p2 = fx * fx + fy * fy + fz * fz;
+        const double gd = detail::safeNorm3(ex, ey, ez);
+        const double pd = detail::safeNorm3(fx, fy, fz);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        const double ce = detail::crossEntropyFast<R, 64>(logits + ij * 64, 64, binTab(std::fabs(std::sqrt(g2) - std::sqrt(p2))),
+        const double ce = detail::crossEntropyFast<R, 64>(logits + ij * 64, 64, binTab(std::fabs(gd - pd)),
                                                           sc, g ? g + ij * 64 : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
@@ -1669,10 +1678,10 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
       for (size_t v = 0; v < M; ++v) {
         const double ex = txi - ptX[v], ey = tyi - ptY[v], ez = tzi - ptZ[v];
         const double fx = pxi - ppX[v], fy = pyi - ppY[v], fz = pzi - ppZ[v];
-        const double g2 = ex * ex + ey * ey + ez * ez;
-        const double p2 = fx * fx + fy * fy + fz * fz;
+        const double gd = detail::safeNorm3(ex, ey, ez);
+        const double pd = detail::safeNorm3(fx, fy, fz);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        const double ce = detail::crossEntropyFast(logits + ij * K, K, binTab(std::fabs(std::sqrt(g2) - std::sqrt(p2))),
+        const double ce = detail::crossEntropyFast(logits + ij * K, K, binTab(std::fabs(gd - pd)),
                                                    sc, g ? g + ij * K : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
@@ -1701,15 +1710,45 @@ inline void rigidFrom3(const double* N, const double* Ca, const double* C, doubl
   const double eps = 1e-4;
   double v1[3], v2[3], n1 = 0, n2 = 0;
   for (int q = 0; q < 3; ++q) { v1[q] = C[q] - Ca[q]; v2[q] = N[q] - Ca[q]; n1 += v1[q] * v1[q]; n2 += v2[q] * v2[q]; }
-  n1 = std::sqrt(n1); n2 = std::sqrt(n2);
   double e1[3], u2[3], e2[3], e3[3], d = 0, nu = 0;
-  for (int q = 0; q < 3; ++q) e1[q] = v1[q] / (n1 + eps);
-  for (int q = 0; q < 3; ++q) d += e1[q] * v2[q];
-  for (int q = 0; q < 3; ++q) { u2[q] = v2[q] - d * e1[q]; nu += u2[q] * u2[q]; }
-  nu = std::sqrt(nu);
-  for (int q = 0; q < 3; ++q) e2[q] = u2[q] / (nu + eps);
+  if (!std::isfinite(n1)) {
+    const double m1 = std::max(std::fabs(v1[0]), std::max(std::fabs(v1[1]), std::fabs(v1[2])));
+    if (m1 > 0.0 && std::isfinite(m1)) {
+      const double s0 = v1[0] / m1, s1 = v1[1] / m1, s2 = v1[2] / m1;
+      const double sn = std::sqrt(s0 * s0 + s1 * s1 + s2 * s2);
+      e1[0] = s0 / sn; e1[1] = s1 / sn; e1[2] = s2 / sn;
+    } else {
+      n1 = std::sqrt(n1);
+      for (int q = 0; q < 3; ++q) e1[q] = v1[q] / (n1 + eps);
+    }
+  } else {
+    n1 = std::sqrt(n1);
+    for (int q = 0; q < 3; ++q) e1[q] = v1[q] / (n1 + eps);
+  }
+  double v2s[3] = {v2[0], v2[1], v2[2]};
+  double s2m = 1.0;
+  if (!std::isfinite(n2)) {
+    const double m2 = std::max(std::fabs(v2[0]), std::max(std::fabs(v2[1]), std::fabs(v2[2])));
+    if (m2 > 0.0 && std::isfinite(m2)) {
+      s2m = m2;
+      for (int q = 0; q < 3; ++q) v2s[q] = v2[q] / m2;
+      n2 = std::sqrt(v2s[0] * v2s[0] + v2s[1] * v2s[1] + v2s[2] * v2s[2]);
+    } else {
+      n2 = std::sqrt(n2);
+    }
+  } else {
+    n2 = std::sqrt(n2);
+  }
+  for (int q = 0; q < 3; ++q) d += e1[q] * v2s[q];
+  for (int q = 0; q < 3; ++q) { u2[q] = v2s[q] - d * e1[q]; nu += u2[q] * u2[q]; }
+  // Scaling the second vector can leave a perfectly ordinary orthogonal
+  // component smaller than sqrt(DBL_MIN). Keep its norm in the scaled units.
+  nu = s2m != 1.0 && nu < std::numeric_limits<double>::min()
+         ? std::hypot(std::hypot(u2[0], u2[1]), u2[2]) : std::sqrt(nu);
+  const double eps2 = (s2m == 1.0) ? eps : (eps / s2m);
+  for (int q = 0; q < 3; ++q) e2[q] = u2[q] / (nu + eps2);
   e3[0] = e1[1] * e2[2] - e1[2] * e2[1]; e3[1] = e1[2] * e2[0] - e1[0] * e2[2]; e3[2] = e1[0] * e2[1] - e1[1] * e2[0];
-  double cosref = 0; for (int q = 0; q < 3; ++q) cosref += e1[q] * v2[q] / (n2 + eps);
+  double cosref = 0; for (int q = 0; q < 3; ++q) cosref += e1[q] * v2s[q] / (n2 + eps2);
   const double costgt = -0.3616;
   const double cos2del = std::min(1.0, std::max(-1.0, cosref * costgt + std::sqrt((1 - cosref * cosref) * (1 - costgt * costgt) + eps)));
   const double cosdel = std::sqrt(0.5 * (1 + cos2del) + eps);
@@ -1783,7 +1822,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
       const double a1 = rp01 * dx0 + rp11 * dx1 + rp21 * dx2, b1 = rt01 * dt0 + rt11 * dt1 + rt21 * dt2;
       const double a2 = rp02 * dx0 + rp12 * dx1 + rp22 * dx2, b2 = rt02 * dt0 + rt12 * dt1 + rt22 * dt2;
       const double d0 = a0 - b0, d1 = a1 - b1, d2 = a2 - b2;
-      return std::sqrt(d0 * d0 + d1 * d1 + d2 * d2 + 1e-4);
+      const double sq = d0 * d0 + d1 * d1 + d2 * d2 + 1e-4;
+      return std::isfinite(sq) ? std::sqrt(sq) : detail::safeNorm3(d0, d1, d2);
     };
     if (K == 64) {
       for (size_t v = 0; v < Mj; ++v) {
