@@ -1087,9 +1087,21 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
   }
   __syncthreads();
 
-  const int stride  = (int)gridDim.x * 3;
-  const int first   = (int)blockIdx.x + wg * (int)gridDim.x;
-  const int ctaIter = (p.tiles - (int)blockIdx.x + stride - 1) / stride;
+  const int G          = (int)gridDim.x;
+  const int b          = (int)blockIdx.x;
+  const int stride     = G * 3;
+  const int fullRounds = p.tiles / stride;
+  const int rem        = p.tiles - fullRounds * stride;
+  const int remBase    = rem / G;
+  const int remExtra   = rem - remBase * G;
+  const int lastCount  = remBase + (b < remExtra ? 1 : 0);
+  const int lastT0     = fullRounds * stride + b * remBase + min(b, remExtra);
+  const int ctaIter    = fullRounds + (lastCount > 0 ? 1 : 0);
+  auto tileAt = [&](int it, bool& ok) __attribute__((always_inline)) -> int {
+    if (it < fullRounds) { ok = true; return it * stride + b * 3 + wg; }
+    if (it == fullRounds && wg < lastCount) { ok = true; return lastT0 + wg; }
+    ok = false; return 0;
+  };
   uint8_t* sBuf     = smem + LY::P_O + wg * 16384;
   uint8_t* sProdBuf = smem + LY::PROD_O + wg * LY::PROD_STRIDE;
   const uint32_t sBu = su(sBuf), sPu = su(sProdBuf);
@@ -1144,13 +1156,17 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
   PDL_TRIGGER();
   const float epsScaled = (P8 == 2 && p.dEpsScaled) ? *p.dEpsScaled : 1e-5f;
 
-  if (issuer && first < p.tiles) {
-    const int j0 = (first / p.L) * 64, i = first % p.L;
-    barExpect(fullP + wg, 16384);
-    tgb_tma3(sBu,         &p.mp, fullP + wg,  0, j0, i);
-    tgb_tma3(sBu + 8192u, &p.mp, fullP + wg, 64, j0, i);
-    barExpect(fullProd + wg, LY::PROD_STRIDE);
-    tgb_tma3(sPu, &p.mprod, fullProd + wg, j0, i, 0);
+  {
+    bool ok0;
+    const int t0 = tileAt(0, ok0);
+    if (issuer && ok0) {
+      const int j0 = (t0 / p.L) * 64, i = t0 % p.L;
+      barExpect(fullP + wg, 16384);
+      tgb_tma3(sBu,         &p.mp, fullP + wg,  0, j0, i);
+      tgb_tma3(sBu + 8192u, &p.mp, fullP + wg, 64, j0, i);
+      barExpect(fullProd + wg, LY::PROD_STRIDE);
+      tgb_tma3(sPu, &p.mprod, fullProd + wg, j0, i, 0);
+    }
   }
 
   int rPh[2] = {0, 0};
@@ -1164,8 +1180,8 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
   };
 
   for (int k = 0; k < ctaIter; ++k) {
-    const int t = first + k * stride;
-    const bool active = (t < p.tiles);
+    bool active;
+    const int t = tileAt(k, active);
     const int j0 = active ? ((t / p.L) * 64) : 0;
     const int i  = active ? (t % p.L) : 0;
 
@@ -1230,8 +1246,9 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
         }
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // (generic reads of a TMA-fed tile end before its next load: proxy-fence-before-release)
         barSync(1 + wg);
-        const int tNxt = first + (k + 1) * stride;
-        if (issuer && tNxt < p.tiles) {
+        bool okN;
+        const int tNxt = tileAt(k + 1, okN);
+        if (issuer && okN) {
           const int jN = (tNxt / p.L) * 64, iN = tNxt % p.L;
           barExpect(fullProd + wg, LY::PROD_STRIDE);
           tgb_tma3(sPu, &p.mprod, fullProd + wg, jN, iN, 0);
@@ -1622,8 +1639,9 @@ __global__ void __launch_bounds__(384, 1) toutGinBoth90K_16_3WG(const __grid_con
       }
       asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       barSync(1 + wg);
-      const int tNxt = first + (k + 1) * stride;
-      if (issuer && tNxt < p.tiles) {
+      bool okN;
+      const int tNxt = tileAt(k + 1, okN);
+      if (issuer && okN) {
         const int jN = (tNxt / p.L) * 64, iN = tNxt % p.L;
         barExpect(fullP + wg, 16384);
         tgb_tma3(sBu,         &p.mp, fullP + wg,  0, jN, iN);
