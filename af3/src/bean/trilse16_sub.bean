@@ -1,0 +1,41 @@
+// trilse16_sub.bean - Formal CuBeans Specification of TriLSE16-Sub (Level-2 Exact-Key Sub-Tile Masking)
+//
+// Motivation (from 15,000-eval PTEMCSurrogateOptimizer + mask-granularity ablation on 16 unseen p2/p3 TriAttn dumps):
+//   - Extra selector features (V_logn, multi-temp B_lse, Q_half, Jensen, max-OR) did NOT beat TriLSE16 v2 ID=10 (#1707).
+//   - However, OR-packing 4 x qw=16 query sub-tiles x RR=2 rows (Q64/R2) inflated v2 ID=10 kept tiles from
+//     21.85% (Q16/R1, valL2=0.1012, maxL2=0.1367) -> 43.15% (Q64/R2, 1.98x bloat!).
+//
+// TriLSE16-Sub (LF_TRILSE16_SUB=1, default 0 -> 0-byte diff; 100% level 2 exact keys, zero centroids):
+//   - Keeps QB=64/RR=2, 128 threads/CTA (optimal 128-thread coalesced bias load on Volta sm_70).
+//   - Stores 8 independent 16-row x 1-row bitmasks per (rp, h, qb64): race-free, ZERO atomicOr in selectTriLse16TCK.
+//   - Inside triLse16AttnK, skips inactive row K/V HBM loads, inactive 16-row bias strips, and inactive m8n8k4 TC work.
+//   - Adds only +256 B static SMEM (13,058 B vs 12,802 B), -1 register in selector, 0 B stack / 0 B spills.
+
+bean trilse16_sub_gate(
+    sub_mask: f32[N_UNION, R, Q],  // R=2 rows, Q=4 qw16 strips: 1.0 iff (row, qsub) keeps key tile kb
+    bias_chk: f32[N_UNION, R, Q]   // identical mask for bias-strip reduction
+) -> (
+    need_kv:  f32[N_UNION, R],     // load K/V for row r iff any qsub in 0..Q-1 is active
+    need_b:   f32[N_UNION, Q],     // load bias strip q iff any row in 0..R-1 is active
+    need_tc:  f32[N_UNION, R, Q]   // execute m8n8k4 QK + softmax + PV iff (r, q) is active
+) {
+  par u in 0..N_UNION {
+    par r in 0..R {
+      let kv = tile_fold q in 0..Q using Max {
+        sub_mask[u, r, q]
+      }
+      need_kv[u, r] := kv
+    }
+    par q in 0..Q {
+      let b = tile_fold r in 0..R using Max {
+        bias_chk[u, r, q]
+      }
+      need_b[u, q] := b
+    }
+    par r in 0..R {
+      par q in 0..Q {
+        need_tc[u, r, q] := sub_mask[u, r, q]
+      }
+    }
+  }
+}

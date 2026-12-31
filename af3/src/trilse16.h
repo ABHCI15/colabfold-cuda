@@ -56,6 +56,14 @@
 #ifndef LF_TRILSE16_ALL_MODELS
 #define LF_TRILSE16_ALL_MODELS 0
 #endif
+// Keep separate masks for four 16-query strips in each row of a pair.
+// The centroid variant keeps its original mask.
+#ifndef LF_TRILSE16_SUB
+#define LF_TRILSE16_SUB 0
+#endif
+#if LF_TRILSE16_SUB != 0 && LF_TRILSE16_SUB != 1
+#error "LF_TRILSE16_SUB must be 0 or 1"
+#endif
 
 // TriCent16 (opt-in exact-token + true-Q tile-centroid hybrid softmax inside TriLSE16).
 // Default OFF (LF_TRICENT16=0 -> 0-byte exact parity with TriLSE16 #1591/#1707).
@@ -166,10 +174,18 @@ struct WorkLayout {
   size_t totalBytes;
 };
 
+inline size_t maskPairBytes(int n, int heads) {
+  const size_t nq64 = (size_t)(n + QB - 1) / QB;
+  constexpr size_t masks = LF_TRILSE16_SUB && !LF_TRICENT16 ? 8u : 1u;
+  return (size_t)heads * nq64 * masks * MASK_WORDS * sizeof(uint64_t);
+}
+
+inline size_t maskBytes(int n, int heads, size_t rows) {
+  return ((rows + 1u) / 2u) * maskPairBytes(n, heads);
+}
+
 inline WorkLayout layout(int n, int heads, size_t rows) {
   const size_t nk16 = (size_t)(n + BK - 1) / BK;
-  const size_t nq64 = (size_t)(n + QB - 1) / QB;
-  const size_t rp   = (rows + 1u) / 2u;
   const size_t qkBytes = rows * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half);
   WorkLayout w{};
   size_t cur = 0;
@@ -178,7 +194,7 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   w.offKMid   = cur; cur = align16(cur + qkBytes);
   w.offKHalf  = cur; cur = align16(cur + qkBytes);
   w.offRowBad = cur; cur = align16(cur + rows * sizeof(unsigned));
-  w.offMask   = cur; cur = align16(cur + rp * (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t));
+  w.offMask   = cur; cur = align16(cur + maskBytes(n, heads, rows));
 #if LF_TRICENT16
   w.offBCent  = cur; cur = align16(cur + (size_t)heads * nk16 * nk16 * sizeof(half));
   w.offKCent  = cur; cur = align16(cur + qkBytes);
@@ -198,19 +214,26 @@ inline size_t fixedBytes(int n, int heads) {
 #if LF_TRICENT16
   b += align16((size_t)heads * nk16 * nk16 * sizeof(half));
 #endif
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  // One extra half pair covers an odd final row. Each pair uses a multiple
+  // of 32 bytes, so the split cannot lose any alignment bytes.
+  b += maskPairBytes(n, heads) / 2;
+#endif
   return b;
 }
 
 inline size_t bytesPerRow(int n, int heads) {
   const size_t nk16 = (size_t)(n + BK - 1) / BK;
-  const size_t nq64 = (size_t)(n + QB - 1) / QB;
+  size_t mask = maskPairBytes(n, heads);
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  mask /= 2;
+#endif
 #if LF_TRICENT16
   const size_t qkMult = 5u;
 #else
   const size_t qkMult = 3u;
 #endif
-  return qkMult * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) +
-         (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t) + 64u;
+  return qkMult * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) + mask + 64u;
 }
 
 // Launch 4-stage TriLSE16 exact-key sparse attention on contiguous [rows, n, 4*heads*32] qkvg
