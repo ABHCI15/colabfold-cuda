@@ -22,7 +22,7 @@ static __device__ __forceinline__ half2 asH2(uint32_t v) { half2 h; memcpy(&h, &
 static __device__ __forceinline__ uint32_t pack2(float a, float b) {
   half2 h = __floats2half2_rn(a, b); uint32_t u; memcpy(&u, &h, 4); return u;
 }
-static __device__ __forceinline__ float2 p2f(__nv_bfloat162 v) { return __bfloat1622float2(v); }
+static __device__ __forceinline__ float2 bf2f(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 static __device__ __forceinline__ uint32_t packBf2(float a, float b) {
   __nv_bfloat162 h = __floats2bfloat162_rn(a, b); uint32_t u; memcpy(&u, &h, 4); return u;
 }
@@ -286,8 +286,8 @@ goutGin8h12K(const half* __restrict__ gathered, const half* __restrict__ Wout, c
         for (int e = 0; e < 4; ++e) {
           const int et = b32 * 4 + e, c = cBase + e * 8 + tig * 2;
           const float2 bv = obRow ? __ldg(reinterpret_cast<const float2*>(obRow + c)) : make_float2(0.f, 0.f);
-          const float2 vA = p2f(*reinterpret_cast<const __nv_bfloat162*>(&pvA[e]));
-          const float2 vB = p2f(*reinterpret_cast<const __nv_bfloat162*>(&pvB[e]));
+          const float2 vA = bf2f(*reinterpret_cast<const __nv_bfloat162*>(&pvA[e]));
+          const float2 vB = bf2f(*reinterpret_cast<const __nv_bfloat162*>(&pvB[e]));
           pvA[e] = packBf2(vA.x + (acc[et][0] + bv.x), vA.y + (acc[et][1] + bv.y));
           pvB[e] = packBf2(vB.x + (acc[et][2] + bv.x), vB.y + (acc[et][3] + bv.y));
         }
