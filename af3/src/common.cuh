@@ -2555,7 +2555,18 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
   CK(cudaMemcpyAsync(dev, PARK_HOST, bytes, cudaMemcpyHostToDevice, STREAM));
 }
 #include <cuda_fp8.h>
-static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
+// The kernels below hold no code: the host reads their attributes. One of each per file, or one for a driver whose files share it (kshard.h).
+#if defined(LF_ZERO_PART) && LF_KSHARD == LF_ZERO_PART
+#define LF_PROBE_FN __global__
+#define LF_PROBE_BODY {}
+#elif defined(LF_ZERO_PART)
+#define LF_PROBE_FN __global__
+#define LF_PROBE_BODY ;
+#else
+#define LF_PROBE_FN static __global__
+#define LF_PROBE_BODY {}
+#endif
+LF_PROBE_FN void m8ProbeK() LF_PROBE_BODY     // (its attributes name the architecture this card's code was compiled for)
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
 inline int ccOf() {
   static const int cc = [] {
@@ -2602,7 +2613,7 @@ inline int ccMajor() {
   static const int v = loadedArch() < 80 ? std::min(ccOf() / 10, 7) : ccOf() / 10;
   return v;
 }
-static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
+LF_PROBE_FN void fp8ProbeK() LF_PROBE_BODY     // (its attributes name the architecture this card's code was compiled for)
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
 // in every port asks this (af2's emulated one asks proc().noFp8 and proc().f32 too)
@@ -2625,9 +2636,9 @@ inline bool fp8Tensor() {
 // A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
 // (The probe's launch bound tells the host which build it is, without a launch)
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
-static __global__ void __launch_bounds__(32) hopperProbeK() {}
+LF_PROBE_FN void __launch_bounds__(32) hopperProbeK() LF_PROBE_BODY
 #else
-static __global__ void hopperProbeK() {}
+LF_PROBE_FN void hopperProbeK() LF_PROBE_BODY
 #endif
 inline bool hopperKernels() {
   // Like ccOf(), the image and device are fixed per process. Each rank selects its GPU after fork.
@@ -2746,7 +2757,7 @@ inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem,
 }
 // --fp8 on an Ampere card (compute capability 8.0 to 8.8): its INT8 tensor instructions (mma.sync m16n8k32 s8, twice the f16 rate) where a
 // kernel has that form. Asked for alone: the default stays 16-bit there
-static __global__ void int8ProbeK() {}
+LF_PROBE_FN void int8ProbeK() LF_PROBE_BODY
 inline bool INT8_HELD = false;      // (a model kept in 16-bit under --fp8: the full ESMFold2, whose row-split trunk takes the shared kernels)
 inline bool int8Asked() {
   if (INT8_HELD) return false;
@@ -2850,13 +2861,13 @@ inline bool bf16Kernels() {
 // in that image, including the distinction needed by LF_GRID_Q8H_SM89.
 // Empty probes have no useful register count. The launch bound is the tag.
 #if LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 890
-static __global__ void __launch_bounds__(32) gridQ8ProbeK() {}
+LF_PROBE_FN void __launch_bounds__(32) gridQ8ProbeK() LF_PROBE_BODY
 #elif LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1210
-static __global__ void __launch_bounds__(96) gridQ8ProbeK() {}
+LF_PROBE_FN void __launch_bounds__(96) gridQ8ProbeK() LF_PROBE_BODY
 #elif LF_GRID_Q8_DEVICE
-static __global__ void __launch_bounds__(64) gridQ8ProbeK() {}
+LF_PROBE_FN void __launch_bounds__(64) gridQ8ProbeK() LF_PROBE_BODY
 #else
-static __global__ void __launch_bounds__(128) gridQ8ProbeK() {}
+LF_PROBE_FN void __launch_bounds__(128) gridQ8ProbeK() LF_PROBE_BODY
 #endif
 inline int gridQ8Image() {
   static LF_TLS const int tag = [] {

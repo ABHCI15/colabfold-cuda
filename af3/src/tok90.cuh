@@ -681,7 +681,7 @@ inline CUtensorMapL2promotion tokBL2p(int n) {
 // (E8: the output e4m3 at p.e8 - a template parameter: tested at run time it cost every launch)
 template <int R, int NST, int MB, bool E8 = false, bool QKV = false, bool PIPE = false, bool SHORT_K = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(R * 128 + 32, MB) tok90K(const __grid_constant__ Params p)
-#if LF_OWN(5)
+#if LF_OWN2(5, 1)
 {
 #if LF_FL90
   constexpr bool SINGLE = MB >= 3;
@@ -4133,7 +4133,7 @@ static_assert(Lay5Wg::BYTES <= 232448, "tok90_5wgK shared memory");
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool APPROX = false, bool BIAS_E8 = false>
 __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_constant__ Params p)
-#if LF_OWN(3)
+#if LF_OWN2(3, 1)
 {
 #if LF_FL90
   using L = Lay5Wg;
@@ -4498,7 +4498,7 @@ FL90_DEVI void tma4(uint32_t dst, const CUtensorMap* m, uint64_t* b, int c0, int
 
 template <bool E8, int LAST_W, bool PV_HACC = false, bool PIPE = false, bool APPROX = false>
 __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_constant__ SixWgRectP p)
-#if LF_OWN(5)
+#if LF_OWN2(5, 1)
 {
 #if LF_FL90
   using L = Lay6Wg;

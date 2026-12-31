@@ -1079,7 +1079,7 @@ static_assert(smemBytes8_256<320>() <= 232448 && smemBytes8_256<384>() <= 232448
 // 16 KB blocks, [row / 4][key tile][head]: four rows' e4m3 keys x4, then their e4m3 values / 16, transposed. Queries and gates: [pair][2 C] e4m3.
 template <int C, bool K8Q8, bool PP = false, bool PACK = false, bool VBIAS = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90K256(const __grid_constant__ Params p)
-#if LF_OWN2(2, 7)
+#if LF_OWN2(2, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr bool V_STM = PACK && LF_GINW90_V_STMATRIX;
@@ -1696,7 +1696,7 @@ __global__ void __launch_bounds__(NTHR, STAGE_X ? 2 : 1) ginw90F16K256(const __g
 template <int C, bool HACC = false>
 __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__ Params p)
 #endif
-#if LF_OWN(4)
+#if LF_OWN2(4, 1)
 {
 #if !LF_MOL1_SHORT320
   [[maybe_unused]] constexpr bool STAGE_X = false;

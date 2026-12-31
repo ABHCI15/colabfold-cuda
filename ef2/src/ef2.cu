@@ -1,6 +1,9 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
+#else
 // ESMFold2 (esmfold2-fast-600m) in CUDA: ESM-C, the shim, the inputs embedder, the 24-block pair
 // trunk (AF3's pair track, minus its grid attention and single track), the distogram and the
 // diffusion sampler - each stage held to biohub's own forward on the same input (oracle.py).
@@ -1437,3 +1440,4 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (the device pass of the driver)

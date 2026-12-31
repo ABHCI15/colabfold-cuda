@@ -4453,7 +4453,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     , const float* __restrict__ extraBias = nullptr
 #endif
     )
-#if LF_OWN(4)
+#if LF_OWN2(4, 1)
 {
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];

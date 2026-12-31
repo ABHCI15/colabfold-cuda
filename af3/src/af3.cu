@@ -1,6 +1,9 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
+#else
 #ifndef LF_DIFF_OWNER
 #define LF_DIFF_OWNER 0       // (diffusion_driver_tu.cu owns diffusion/sampler owner-0 kernels and LF_DT_OFF)
 #endif
@@ -37,6 +40,9 @@
 // global loads (long-scoreboard 1.2 -> 3.4 a warp-issue) and cost the same trunk 5% (RTX PRO 6000: 2,750 -> 2,896 ms)
 #define LN_VEC_MIN_K (LF_SM_SMEM >= (164 << 10) ? 2 : 8)
 #include "trunk.cuh"
+#if LF_KSHARD == 0
+#include "trunk_driver.h"      // (the trunk's host code compiles in trunk_driver_tu.cu)
+#endif
 #include "trim16_mode.h"
 #include "atom.cuh"
 #include "diffusion_driver.h"
@@ -4100,3 +4106,4 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (the device pass of the driver)
