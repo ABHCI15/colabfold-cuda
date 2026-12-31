@@ -7016,6 +7016,15 @@ inline LF_TLS bool DT_FORK_PLAN = false;      // (the captured steps of this fol
 #ifndef LF_DIFF_BLK16_SM89
 #define LF_DIFF_BLK16_SM89 0
 #endif
+// -DLF_DIFF_BLK16_TAIL_SM89=1 restricts sm_89 CUBLAS_COMPUTE_16F to diffStep16() low-noise steps,
+// keeping diffi8::diffI8K active on high-noise steps and preserving per-call nonFiniteH16K overflow scans.
+// A mixed schedule requires -DLF_DIFF_LOW16_SM89=1 or -DLF_DIFF_LOW16_LEVEL > 0 on Ada.
+#ifndef LF_DIFF_BLK16_TAIL_SM89
+#define LF_DIFF_BLK16_TAIL_SM89 0
+#endif
+#if LF_DIFF_BLK16_TAIL_SM89 != 0 && LF_DIFF_BLK16_TAIL_SM89 != 1
+#error "LF_DIFF_BLK16_TAIL_SM89 must be 0 or 1"
+#endif
 #include "dtf16_12.h"
 #if LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "dtf16_12host.cuh"
@@ -7052,15 +7061,29 @@ inline bool diffOriginalAf3() {
 #if LF_MX8_GLU3_SM12 && LF_MXFP8_DIFF2_SM12 && (LF_MXFP8_DIFF_SM12 & 1) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 #include "mx8glu3_12host.cuh"
 #endif
-inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
-#if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+#if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
+// Small cards and --memory can force 16 bits throughout. In that case
+// diffStep16() is true even at high noise. Keep the usual sums there.
+inline LF_TLS bool DIFF_BLK16_MIXED_SM89 = false;
+#endif
+inline bool diffBlk16Eligible() {     // (not cached: PV_HACC_OFF is set by the redo)
+#if (LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89 || LF_DIFF_BLK16_TAIL_SM89) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
   const int cc = ccOf();
-  return haccAllowed() && lfmath::allowApprox() && ((LF_DIFF_BLK16_SM12 && cc == 120) || (LF_DIFF_BLK16_SM89 && cc == 89)) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  return haccAllowed() && lfmath::allowApprox() &&
+         ((LF_DIFF_BLK16_SM12 && cc == 120) || ((LF_DIFF_BLK16_SM89 || LF_DIFF_BLK16_TAIL_SM89) && cc == 89)) &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
   return false;
 #endif
 }
-#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89
+inline bool diffBlk16Active() {     // (not cached: PV_HACC_OFF is set by the redo)
+#if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89 && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+  return diffBlk16Eligible() && (ccOf() != 89 || (DIFF_BLK16_MIXED_SM89 && diffStep16()));
+#else
+  return diffBlk16Eligible();
+#endif
+}
+#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89 || LF_DIFF_BLK16_TAIL_SM89
 // one flag a launch: any f16 in y[0, n) with an all-ones exponent (Inf, NaN) sets *flag
 __global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, unsigned* flag)
 #if LF_OWN_DIFF
@@ -7089,7 +7112,7 @@ __global__ void __launch_bounds__(256) nonFiniteH16K(const half* y, size_t n, un
 template <class T>
 inline void diffLinear16F(bool on, const T* X, T* Y, size_t rows, int in, int out, const std::string& w,
                           bool transposed = false, float beta = 0.f, float alpha = 1.f) {
-#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89
+#if LF_DIFF_BLK16_SM12 || LF_DIFF_BLK16_SM89 || LF_DIFF_BLK16_TAIL_SM89
   if constexpr (std::is_same_v<T, half>) {
     static LF_TLS unsigned* ovf = nullptr;
     if (on && rows && beta == 0.f && lenW(w) == (size_t)in * out && !(!ovf && capturingNow())) {
@@ -9830,12 +9853,23 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
   const bool wasLow = diffStep16();
-  explicit ScopedDenoiser16(bool full) { if (full) use(true); }
+#if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
+  const bool savedMixed = DIFF_BLK16_MIXED_SM89;
+#endif
+  explicit ScopedDenoiser16(DiffLow16 mode) {
+#if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
+    DIFF_BLK16_MIXED_SM89 = mode == DiffLow16::Mixed;
+#endif
+    if (mode == DiffLow16::Full) use(true);
+  }
   void use(bool low) {
     DENOISER16 = saved || low;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
   }
   ~ScopedDenoiser16() {
+#if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
+    DIFF_BLK16_MIXED_SM89 = savedMixed;
+#endif
     if (DENOISER16 != saved) DENOISER16 = saved;
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow;
   }
@@ -9913,7 +9947,7 @@ inline size_t diffusionBiasBytes(size_t n, bool keepBias16 = false) {
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
                                       const float* seqMask, int n, bool pair16 = TRUNK_PAIR16,
                                       DiffLow16 low16 = DiffLow16::Off) {
-  ScopedDenoiser16 precision(low16 == DiffLow16::Full);
+  ScopedDenoiser16 precision(low16);
   const bool keepBias16 = low16 != DiffLow16::Off;
   DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
@@ -10304,7 +10338,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
 #endif
   // ...and every level's token-transformer conditioning products (LF_DT_OFF): one batch of the schedule's rows, in chunks of
   // levels so each GEMM stays a few thousand rows wide
-  if (diffBlk16Active() && !capturingNow()) (void)fl90::pvOvfDev();     // (its first call allocates: not inside a graph's capture)
+  if (diffBlk16Eligible() && !capturingNow()) (void)fl90::pvOvfDev();     // (its first call allocates: not inside a graph's capture)
   f.preG = false; f.preWin = 0; DT_PRE_GN = DT_PRE_GR = nullptr;
   // (On an H100 the table costs the first fold of a length 100 to 140 ms and gives a later one 0 to 10 back up to 1,000 tokens, 30 at 1,400)
 #ifndef LF_PREG_SM90_MIN

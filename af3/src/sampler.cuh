@@ -1106,7 +1106,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   const auto levels = samplerLevels(steps, opt, tHats, gamma0, gammaMin, noiseScale, stepScale);
   steps = (int)tHats.size();
   const auto low16 = dfOpt ? dfOpt->low16 : DiffLow16::Off;
-  ScopedDenoiser16 precision(low16 == DiffLow16::Full);
+  ScopedDenoiser16 precision(low16);
   const bool mixed16 = low16 == DiffLow16::Mixed;
   auto step16 = [&](int step) { return mixed16 && tHats[step - 1] < diffLow16Level(); };
   std::vector<float> rot((size_t)steps * ns * 12);
