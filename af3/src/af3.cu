@@ -1886,6 +1886,12 @@ static int foldMain(int argc, char** argv) {
         GRAPHS && !STAGES && !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 &&
         hopperKernels() && !family.empty() && lf::weights::dialectNamed(family).t->name == std::string("mol1"))
       narrowGraph = &molGraph;
+    // Protenix-2 the same way: its MSA draw and MC dropout stay eager, its pairformer blocks replay as one graph
+    // (H100, --fp8 --approx=2, same bytes: 400 tokens 1391.1 -> 1379.8 ms, 1000 tokens 7065.3 -> 7054.3 ms)
+    else if (fast && t.p16 && (t.native || t.mcOn) && lastPass >= 3 && !trunkOracle && GRAPHS && !STAGES &&
+             !SCRATCH_DIRECT && !sparseAllowed() && mg::WORLD == 1 && hopperKernels() && !family.empty() &&
+             lf::weights::dialectNamed(family).t->name == std::string("protenix2"))
+      narrowGraph = &molGraph;
 #endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
 #if LF_FL_SP_PASSES != 0
