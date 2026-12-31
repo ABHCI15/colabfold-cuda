@@ -15,6 +15,12 @@
 #include "o16bprobe.h"
 #endif
 #include "common.cuh"
+#ifndef LF_FL_SP_CONF
+#define LF_FL_SP_CONF 0
+#endif
+#if LF_FL_SP_CONF != 0
+#include "sp_conf.h"
+#endif
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mpfa12 {
 inline LF_TLS bool IN_CONF_HEAD = false;
@@ -5553,14 +5559,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
 #endif
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
+#if LF_FL_SP_CONF != 0
+      const char* const sp80Pre = sp_conf::amperePre(pre.c_str(), C, heads, D);
+#else
+      const char* const sp80Pre = pre.c_str();
+#endif
       const bool spWide128 = LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) &&
                              !mg::splitting(pair) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                             sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, pre.c_str());
+                             sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, sp80Pre);
       if (spWide128) {
         perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
       } else if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) &&
                  !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
-                 sparsegrid80::eligible(ccOf(), n, heads, D, n, pre.c_str())) {
+                 sparsegrid80::eligible(ccOf(), n, heads, D, n, sp80Pre)) {
         perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
       }
 #endif
@@ -5692,7 +5703,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const size_t spGroupRows = spWide128 ? sparsegrid80::WIDE_RB : sparsegrid80::RB;
       if (lfmath::allowApprox() && !f8 && (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && R < (size_t)n && R > spGroupRows &&
           !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
-          (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, pre.c_str()))) R -= R % spGroupRows;
+          (spWide128 || sparsegrid80::eligible(ccOf(), n, heads, D, R, sp80Pre))) R -= R % spGroupRows;
 #endif
 #if (LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100) && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && defined(LF_AF3_MAIN_TU)
       // Keep selector groups of four intact. tcgen05 also groups three rows
@@ -5796,12 +5807,24 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_FL_SP_PASSES != 0
 #if LF_FL16_SEER_ADAPT != 0
         int spBlk = -1;
+#if LF_FL_SP_CONF != 0
+        fl90::GATE_OUT.sparseOk = (fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32, &spBlk) ||
+                                   (C == 128 && D == 32 && sp_conf::hopperBlockEligible(pre.c_str()))) &&
+                                  lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#else
         fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32, &spBlk) && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
         fl90::GATE_OUT.spBlk = spBlk;
+#else
+#if LF_FL_SP_CONF != 0
+        fl90::GATE_OUT.sparseOk = (fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32) ||
+                                   (C == 128 && D == 32 && sp_conf::hopperBlockEligible(pre.c_str()))) &&
+                                  lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #else
         fl90::GATE_OUT.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), C == 128 && D == 32) && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
 #endif
         fl90::GATE_OUT.row0 = (int)r0;
 #endif
@@ -6274,7 +6297,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
                  && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
                  r0 % sparsegrid80::WIDE_RB == 0 && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
-                 sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+                 sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, sp80Pre)) {
           if (gridWideBias.launch(qkvgOut, bias, stride, gathered, n, heads, R, r0, rows, scale, false)) {
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
@@ -6287,7 +6310,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
                  && !(LF_SPARSE_GRID80_QB16 && (spWide128 || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD))
                  && (!LF_SPARSE_GRID80_QB16 || (rows % sparsegrid80::RB == 0 || r0 + rows == (size_t)ghi))
-                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, pre.c_str())) {
+                 && !mg::splitting(pair) && r0 % sparsegrid80::RB == 0 && sparsegrid80::eligible(ccOf(), n, heads, D, rows, sp80Pre)) {
           char* spMeta = scratch<char>("grid.sp.meta", sparsegrid80::metaBytes(n, rows));
           const size_t spBiasElems = sparsegrid80::biasSelElements(n, rows);
           half* spBias = spBiasElems ? scratch<half>("grid.sp.pbsel", spBiasElems) : nullptr;
@@ -7014,11 +7037,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   size_t perRow = (LF_GRID_DIRECT && directOut) ? perRowDirect : perRowFull;
   size_t spWidePerRow = 0, spWideFixed = 0;
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
+#if LF_FL_SP_CONF != 0
+  const char* const sp80WidePre = sp_conf::amperePre(pre.c_str(), C, heads, D);
+#else
+  const char* const sp80WidePre = pre.c_str();
+#endif
   const bool spWide = std::is_same_v<T, half> && lfmath::allowApprox() && !wide8 && PAIR16 && !outBias &&
                       (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT) &&
                       MASK_ALL_ONES && !GRID_JOIN.want && !mg::splitting(pair) &&
                       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-                      sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, pre.c_str());
+                      sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, sp80WidePre);
   if (spWide) {
     spWidePerRow = sparsegrid80::bytesPerRowWide(n, heads);
     perRow += spWidePerRow;
@@ -8105,7 +8133,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && LF_SPARSE_GRID80_WIDE_SM80 && defined(LF_AF3_MAIN_TU)
         if (spWide && !m && (R >= (size_t)n || R % sparsegrid80::WIDE_RB == 0) &&
             (r0 % sparsegrid80::WIDE_RB == 0) && (rows % sparsegrid80::WIDE_RB == 0 || r0 + rows == (size_t)ghi) &&
-            sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, pre.c_str())) {
+            sparsegrid80::eligibleWide(ccOf(), n, heads, D, rows, sp80WidePre)) {
           if (gridWideBias.launch(qkvgOut, bias, stride, g16, n, heads, R, r0, rows, scale, trOut)) {
             fl90::PV_HACC_USED = true;
             CK(cudaGetLastError());
@@ -8827,7 +8855,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           tout90::FUSE_GIN = { true, false, k8, q8, false, W(gPre + ".actNormScale"), W(gPre + ".actNormOffset"),
                                Wh(qkvg), Wh(wb), tgQkvg, tgBias, heads, stride, qs };
 #if LF_FL_SP_SEER != 0
+#if LF_FL_SP_CONF != 0
+          tout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true) ||
+                                      sp_conf::hopperBlockEligible(pre.c_str());
+#else
           tout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true);
+#endif
 #endif
           // Only Q/K/V are produced here. The gate bias is handed to gout90 by
           // gridAttention; it must not be added to these projections.
@@ -8847,13 +8880,18 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         size_t perRow = (size_t)n * (5 * Wd * 2), spFixed = 0;
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
         // (the row attention this arms runs every row at once: its sparse form's two buffers are in the plan too - CODEX's finding)
+#if LF_FL_SP_CONF != 0
+        const char* const sp80RowPre = sp_conf::amperePre(gPre.c_str(), C, heads, D);
+#else
+        const char* const sp80RowPre = gPre.c_str();
+#endif
         if (LF_SPARSE_GRID80_WIDE_SM80 && lfmath::allowApprox() && (MASK_ALL_ONES || !mask) &&
             !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-            sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, gPre.c_str())) {
+            sparsegrid80::eligibleWide(ccOf(), n, heads, D, n, sp80RowPre)) {
           perRow += sparsegrid80::bytesPerRowWide(n, heads); spFixed = sparsegrid80::fixedBytesWide(n, heads);
         } else if (lfmath::allowApprox() && (MASK_ALL_ONES || !mask) &&
                    !(LF_SPARSE_GRID80_QB16 && (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD)) &&
-                   sparsegrid80::eligible(ccOf(), n, heads, D, n, gPre.c_str())) {
+                   sparsegrid80::eligible(ccOf(), n, heads, D, n, sp80RowPre)) {
           perRow += sparsegrid80::bytesPerRow(n); spFixed = sparsegrid80::fixedBytes(n);
         }
 #endif
@@ -9179,7 +9217,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.WbCol = Wh(colWb);
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
 #if LF_FL_SP_SEER != 0
+#if LF_FL_SP_CONF != 0
+        gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true) ||
+                                    sp_conf::hopperBlockEligible(pre.c_str());
+#else
         gout90::FUSE_GIN.sparseOk = fl90::pairformerSparseEligible(pre.c_str(), true);
+#endif
         gout90::FUSE_GIN.heads = heads;
 #endif
 #if LF_ROWCOL8
