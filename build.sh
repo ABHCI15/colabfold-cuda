@@ -790,6 +790,11 @@ for port in "${ports[@]}"; do
     inc_files+=("$here/dev/host_cut.py")
     use_cut=1
   fi
+  optin_filter=""
+  if [ "$port" = af3 ] && [ -f "$here/dev/optin_units.py" ]; then
+    optin_filter="$here/dev/optin_units.py"
+    inc_files+=("$optin_filter")
+  fi
   # (and the featuriser object the port links, by its stamp)
   objstamp=""; [ ${#link[@]} = 0 ] || objstamp="$linkwant"
   saved=""
@@ -834,8 +839,15 @@ for port in "${ports[@]}"; do
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
   # Start a driver's shards first, then OFold and the heavy Hopper units, so they overlap with the driver.
   if [ ${#others[@]} -gt 1 ]; then
+    # Some opt-in units contain neither device code nor a host fallback until
+    # their flag is set. Compile as usual for extra nvcc options or unknown layouts.
+    dormant=""
+    if [ -n "$optin_filter" ] && [ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ] && command -v python3 >/dev/null; then
+      dormant="$(python3 "$optin_filter" "$here/$port/src" ${defines[@]+"${defines[@]}"} 2>>"$log")" || dormant=""
+    fi
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
+      case " $dormant " in *" ${x##*/} "*) continue ;; esac
       # The optional D16 unit is empty by default. Keep it with the other
       # shared Hopper objects only in builds requesting the switch.
       if [ "${x##*/}" = flash90_4x4_16_qk16_tu.cu ]; then
