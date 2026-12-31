@@ -40,6 +40,15 @@
 #warning "LF_OFOLD_SWIGLU_MX8_FUSE requires LF_OFOLD_DENSE_MX8=1 and CUDA >= 12.8"
 #endif
 
+#ifndef LF_OFOLD_LININTO_BF16
+#define LF_OFOLD_LININTO_BF16 0
+#endif
+#if LF_OFOLD_LININTO_BF16 < 0 || LF_OFOLD_LININTO_BF16 > 1
+#error "LF_OFOLD_LININTO_BF16 must be 0 or 1"
+#elif LF_OFOLD_LININTO_BF16 == 1 && !(LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800)
+#warning "LF_OFOLD_LININTO_BF16 requires LF_OFOLD_DENSE_MX8=1 and CUDA >= 12.8"
+#endif
+
 namespace ofo {
 namespace dmx8 {
 
@@ -627,7 +636,7 @@ inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH,
   return runGemm(out, n, in, 1, wp->q, wp->sc, xQ, xSc, Y, dtOut, beta);
 }
 
-#if LF_OFOLD_SWIGLU_MX8_FUSE && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#if (LF_OFOLD_SWIGLU_MX8_FUSE || LF_OFOLD_LININTO_BF16) && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
 inline const State::WPack* preparePreQuantX(const half* wH, void* Y, size_t rows, int in, int out, cudaDataType dtOut) {
   if (EXACT || skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return nullptr;
   if ((((uintptr_t)wH | (uintptr_t)Y) & 15u) != 0 || !wH || !Y) return nullptr;
@@ -663,6 +672,20 @@ inline bool gemmHalf(const half* X, const half* wH, void* Y, size_t rows, int in
   launchQuantRowHalf(X, xQ.get(), xSc.get(), rows, in);
   return runGemm(out, n, in, 1, wp->q, wp->sc, xQ.get(), xSc.get(), Y, dtOut);
 }
+
+#if LF_OFOLD_LININTO_BF16 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+// Beta-aware hardened MXFP8 GEMM from half activations (allows in-place beta=1.0f into initialized BF16 Y).
+inline cublasStatus_t gemmHalfBetaStatus(const half* X, const State::WPack* wp, void* Y,
+                                         size_t rows, int in, int out, cudaDataType dtOut, float beta) {
+  if (!X || !wp || !Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+  const int n = (int)rows;
+  TmpGuard<uint8_t> xQ((size_t)n * (size_t)in);
+  TmpGuard<uint8_t> xSc(sfSize(n, in));
+  if (!xQ || !xSc) return CUBLAS_STATUS_NOT_SUPPORTED;
+  launchQuantRowHalf(X, xQ.get(), xSc.get(), rows, in);
+  return gemmPreQuantXStatus(xQ.get(), xSc.get(), wp, Y, rows, in, out, dtOut, beta);
+}
+#endif
 
 inline bool gemmHalfOut(const half* X, const half* wH, half* Y, size_t rows, int in, int out,
                         int ldx = 0, int ldy = 0, int ldw = 0) {
