@@ -3,7 +3,7 @@
 The compiler used to finish most of the small files and then spend minutes on one driver.
 A single kernel definition in an included header can expand into hundreds of compiled versions.
 We separated a few components behind small interfaces and divided the remaining expensive
-definitions among five or six extra compiler jobs. Each program still produces one executable.
+definitions across five to eight extra compiler jobs. Each program still produces one executable.
 
 ## Follow a kernel from source to object
 
@@ -22,7 +22,7 @@ kshard6_tu.cu  includes af3.cu LF_KSHARD=6    bodies guarded by LF_OWN(0)
 ```
 
 [Worker 2](../af3/src/kshard2_tu.cu) sets its number before including the driver.
-[`kshard.h`](../af3/src/kshard.h) makes `LF_OWN(2)` true there. The other six compilations
+[`kshard.h`](../af3/src/kshard.h) makes `LF_OWN(2)` true there. The other workers and the driver
 see the same signature followed by a semicolon. A consumer that leaves `LF_KSHARD` undefined
 gets every guarded body, so it can still include the header on its own.
 
@@ -38,12 +38,23 @@ __global__ void example(float* output)
 #endif
 ```
 
-AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina, [PLM](../plm/src/plm.cu) and
-[MSAP](../msap/src/msap.cu) each build one object for the driver and one for each of its workers,
-plus their separate implementation files. AF3 and ESMFold2 define `LF_ZERO_PART` as 6. The
-kernels of `LF_OWN(0)` then compile in a sixth worker, and the driver holds host code alone.
-The other five programs keep those kernels in the driver. A shared header uses the same assignment
-across all seven programs.
+Each program has a driver, numbered workers and separate implementation files.
+Count only the numbered `kshardN_tu.cu` files in the middle column.
+
+| Driver | Workers | Where `LF_OWN(0)` compiles |
+| --- | ---: | --- |
+| [AF3](../af3/src/af3.cu), [AF2](../af2/src/af2.cu), [MSAP](../msap/src/msap.cu) | 6 | Worker 6 |
+| [BioEmu-2](../bioemu2/src/bioemu2.cu), [RFD4-Proteina](../rfd4p/src/rfd4p.cu) | 6 | Worker 6 |
+| [ESMFold2](../ef2/src/ef2.cu) | 8 | Worker 6 |
+| [PLM](../plm/src/plm.cu) | 5 | Driver |
+
+The six drivers that define `LF_ZERO_PART` as 6 leave an empty file for the device compiler.
+Their host passes still launch kernels. ESMFold2 also defines `LF_MORE_PARTS`, so
+`LF_OWN2(n, m)` selects worker `m` (currently 1, 6, 7 or 8) there and owner `n` elsewhere.
+The driver still has `LF_KSHARD == 0` when its host code compiles. A raw test of that
+number misses the remapping. For example, RFD4-Proteina translates the numbers around
+the include of `cpp/rfd4p/src/generate.cuh`, which still uses the original numbering.
+
 For example, the AF2 workers include `af2.cu` and inherit the driver's thread-local settings.
 A kernel may emit different versions, or none, in a particular program. In PLM and MSAP,
 only the driver defines `main`. Workers see the same calls inside a file-local `partMain`.
@@ -53,21 +64,29 @@ To see the current assignments from the repository root, read the signature abov
 
 ```sh
 git grep -n -E -B 6 '^#if LF_OWN\([1-5]\)' -- af3/src/fusedtransition.cuh
-git grep -n -E '^#if LF_OWN\([1-5]\)' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
+git grep -n -E '^#if LF_OWN(2?\(|_DIFF)' -- af3/src af2/src ef2/src bioemu2/src rfd4p/src plm/src msap/src
 ```
 
 **Give each new kernel in a shared header an owner.** Preserve the signature and template
-arguments on both sides of the guard. Keep a kernel with the code that writes its device state. Use `LF_OWN(0)` for
-state written by the main driver, and `LF_OWN_DIFF` for AF3 diffusion state. Keep the definition and declaration of an empty probe consistent with `LF_PROBE`.
-Run the [ownership check](check_kshard.py) from the root before submitting the change.
+arguments on both sides of the guard. Keep a kernel with the code that writes its device state.
+Use `LF_OWN_DIFF` for AF3 diffusion state. Keep the definition and declaration of an empty
+probe consistent with `LF_PROBE`. Run both source checks from the root.
 
 ```sh
 python3 dev/check_kshard.py
+python3 dev/check_host_drivers.py
 ```
 
-The checker follows local includes from all seven drivers. It reports source locations that
-appear to lack an owner. Check the compiled symbols too, since includes and template
-instantiations depend on the build configuration.
+The [ownership check](check_kshard.py) follows local includes from all seven drivers
+and reports source locations that appear to lack an owner. The [host check](check_host_drivers.py)
+uses a C++ preprocessor and CUDA headers to look for kernel bodies in files with empty
+device passes. A host stub can link even when the device code is absent. This happened
+when ESMFold2 kept `rigidAlignPolarK` in its driver. A successful link alone cannot catch it.
+
+Also compare the compiled kernel inventory and check device symbols. For example,
+[AF2's template code](../af2/src/templates.cuh) keeps the `CHI_*` constants and all three
+`cudaGetSymbolAddress` helpers together in worker 6. The driver calls the helpers to get
+live pointers. Neither source check establishes that a pointer belongs to the right object.
 
 ## Leave host-only code out of kernel workers
 
@@ -89,6 +108,7 @@ worker can call the omitted code at runtime and that it supplies no device defin
 | OFold | [`ofold_driver_tu.cu`](../af3/src/ofold_driver_tu.cu) includes the model and owns its precision setup. | AF3's diffusion unit owns the sampler and its callbacks. [`ofold_driver.h`](../af3/src/ofold_driver.h) connects them. |
 | Sampler support | [`sampler_options.h`](../af3/src/sampler_options.h), [`sampler_shared.cuh`](../af3/src/sampler_shared.cuh) and [`sampler_pdb.cuh`](../af3/src/sampler_pdb.cuh) give both units the helpers they need. | AF3 parses the process flags. OFold saves the explicit `--no-fp8` choice before deriving its effective precision. |
 | ESMFold2 projections | [`ef2gemm90_tu.cu`](../ef2/src/ef2gemm90_tu.cu) compiles the projection launches. [`tma_encoder.cuh`](../af3/src/tma_encoder.cuh) supplies tensor-map support. | [`diffusion.cuh`](../ef2/src/diffusion.cuh) uses the small [interface](../ef2/src/ef2gemm90.h) when linked and the implementation for standalone consumers. |
+| AF3 trunk | [`trunk_driver_tu.cu`](../af3/src/trunk_driver_tu.cu) instantiates six host functions for `half` and `float`. Its device pass is empty. | [`trunk_driver.h`](../af3/src/trunk_driver.h) supplies `extern template` declarations to callers. Kernel ownership stays with the workers. |
 | AF3 diffusion | [`diffusion_driver_tu.cu`](../af3/src/diffusion_driver_tu.cu) owns the diffusion and sampler implementations. | [`diffusion_driver.h`](../af3/src/diffusion_driver.h) exposes the calls to AF3. The driver still uses [`sampler_io.cuh`](../af3/src/sampler_io.cuh) for input and output. |
 | Hopper attention | AF3 and AF2 link the `af3/src/flash90*.cu` objects. | AF2 checks whether it can reuse a matching AF3 object with its `LF_TLS=thread_local` setting. |
 
@@ -101,6 +121,19 @@ Worker objects go last at link time so the optimized
 objects can supply shared weak host functions. CUDA 13 defaults to local template launch stubs.
 The driver and its workers use `--static-global-template-stub=false` so a launch can resolve
 across objects. See [the NVCC documentation](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html#static-global-template-stub).
+
+### When a target can skip Hopper attention
+
+With no `sm_90` or `compute_90` in the requested images, `build.sh` can omit Hopper-only
+attention files. It keeps all of them if `NVCC_PREPEND_FLAGS` or `NVCC_APPEND_FLAGS`
+could add an image. Both [the dispatcher](../af3/src/flash90_4x4_8_tu.cu) and
+[the hot unit](../af3/src/flash90_4x4_8_hot_tu.cu) must still build. The second file defines
+a selector used on Blackwell. [The build test](test_build_share.sh) checks the file lists
+and defines. A real link and a device comparison cover the implementations.
+
+Standalone AF2 and joint AF3 + AF2 builds differ. The default standalone build defines
+`LF_AF2_ONLY=1` for the driver and every numbered worker. Check both configurations
+after a guard change.
 
 ### Follow the AF3 sampler offsets
 

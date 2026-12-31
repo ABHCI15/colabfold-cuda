@@ -2948,6 +2948,10 @@ TINW90_API void tu_packW40KStm(const half* wTiles, uint8_t* w40k, unsigned* mx, 
 #endif
 
 #if LF_TINW90_FP8_C512
+#ifndef LF_PROBE_FN      // (tinw90_tu.cu has no common.cuh: the probe is that file's own)
+#define LF_PROBE_FN static __global__
+#define LF_PROBE_BODY {}
+#endif
 #if LF_GIN90
 LF_PROBE_FN void __launch_bounds__(32) fp8C512ProbeK() LF_PROBE_BODY
 #else
