@@ -1621,6 +1621,17 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1792 `LF_MOL1_F8L128_SM12` 0, off | rdk | Mol-1 on `sm_120a` with `--fp8 --approx=2` | Use 128-key FP8 grid attention with packed inputs. RTX 5090 at 1,000 tokens, elapsed time −7.18% and −7.47% on two seeds. Outputs differ. |
 | #1793 fixed WIDE test | ANaka | `cf-af3` | Tag the query bits separately so that a wrong bias row changes the expected value. |
 | #1603 `LF_CHAI_HN8_RHT` 1, on | sacdallago, 0x00b1 and DANIAL, from [ZUGO’s list](https://github.com/sokrypton/colabfold-agents/issues/54#issuecomment-8192348120) | Chai-1 on Hopper, dense `--fp8 --approx=2` | Run the high-noise denoiser in 8 bits. On two H100s, elapsed time −2.5%, −1.5%, −0.6% and −0.6% at 400, 600, 1,000 and 1,400 tokens. R18 on H100, 150 targets and six paired seeds, DockQ ×100 −0.50 [−1.06, +0.02], ligand success −1.6 points for the top prediction and −0.2 across all five, C–N SD ratio 0.993. |
+| #1807 `batch_parity.py` | Azuromalachite | Host | Reject a partial last word, malformed index records and a packed MSA whose rows disagree with the job’s sequence count. |
+| #1808 `check_if_constexpr.py` | Azuromalachite | Host | Skip directive lines before a control statement’s opening parenthesis. A condition in `#if defined(...)` could hide an unbraced loop. |
+| #1809 OFold `npz2idx.py` | Azuromalachite | Host | Use the expected rank to distinguish the batch axis from a single token, template or MSA row. |
+| #1810 `of3loss.h` | Azuromalachite | Host | Check atom names, layout dimensions, head rows and gradient storage. Skip the diffusion term for invalid noise scales and handle missing logits. |
+| #1811 `protenixperm.h` | Azuromalachite | Host | A negative chain identifier can be valid. Use a missing copy index to signal a failed match. Check the inputs to the permutation, bond graph and alignment. |
+| #1812 `pxloss.h` | Azuromalachite | Host | Skip invalid atom names before packing them and check the inputs used to resolve bonds and construct frames. |
+| #1813 `rf3loss.h` | Azuromalachite | Host | Handle zero error bins, an empty starting layout and missing coordinates or representatives when capping the atom count. |
+| #1815 `LF_OFOLD_MOE120_SHARED_BF16` 0, off | rdk | OFold on `sm_120a` | With #1747 enabled, send the shared expert’s output to the combine kernel in BF16. RTX 5090, `8x5v`, one sample, warm trunk −193.2 ms and total −171.4 ms. This adds a rounding step. |
+| #1816 `LF_OFOLD_OPM_MX8_BETA` 0, off | rdk | OFold with fused MXFP8 outer product mean | Accumulate the projection into the BF16 pair array and add the scaled bias once. RTX 5090, `8x5v`, one sample, warm trunk −30.0 ms and total −12.5 ms. This changes the rounding order. |
+| #1803 `LF_TRICENT16` 0, off | ChocoParrot (CUBEANS2) | V100, TriLSE16 | A centroid represents a dropped tile of keys and values. This groups tokens, so it may run only under `--approx=3`. The current command line accepts levels 0 through 2. The V100 measurements in the PR combine this with a different selector and other switches. |
+| #1729 `LF_EF2_LD_PAD32_SM89` 0, off | rdk | ESMFold2 on Ada with `LF_EF2_TRIPROD8H_SM89` | Pad the input row stride to 32 and keep the product padded to 16. On RTX 4090, Fast at 1,000 residues and level 2, trunk 9,798.7 to 9,752.6 ms with matching bytes in [the paired run](https://github.com/sokrypton/colabfold-cuda/pull/1729#issuecomment-8236367274). |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
