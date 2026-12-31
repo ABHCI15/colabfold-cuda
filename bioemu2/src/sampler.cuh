@@ -390,6 +390,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   SamplerCondCache& cached = SAMPLER_COND;
   const bool sameCond = (steps > 0 && cached.sc0 == d.sc0 && cached.T == d.T &&
                          cached.layers == d.layers && cached.dynGate == d.dynGate && cached.tEmb == hTEmb);
+  if (!sameCond) cached.forget();
   float* cndAll = sameCond ? scratch<float>("be2.sc.cndAll", (size_t)steps * (d.T + 1) * 768)
                            : precomputeAllSingleCond(d, hTEmb);
   const int Ca = 128, Dt = 768, Dc = Dt + Ca;
@@ -411,10 +412,13 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   int curCondBase = reuseAllCond ? 0 : -1;
   int curCondB = reuseAllCond ? steps : 0;
   if (steps > 0 && !reuseAllCond) {
+    // Invalidate before overwriting shared cond buffers so a partial batch (e.g. 4 -> 2 -> 4
+    // in a propagation chain) or mid-computation OOM can never leave a stale full-batch key.
+    cached.forget();
     curCondBase = 0;
     curCondB = std::min(condBatch, steps);
     computeStepCondBatch(d, cndAll, curCondB, condAAll, condTAll, cqcAll, cscAll);
-    if (condBatch == steps) {
+    if (curCondB == steps) {
       cached.sc0 = d.sc0;
       cached.T = d.T;
       cached.layers = d.layers;
@@ -556,6 +560,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       const double gamma = next > s.gammaMin ? s.gamma0 : 0;
       const double t = sigma * (1 + gamma);
       if (i < curCondBase || i >= curCondBase + curCondB) {
+        cached.forget();
         curCondBase = i;
         curCondB = std::min(condBatch, steps - i);
         computeStepCondBatch(d, cndAll + (size_t)i * (d.T + 1) * Dt, curCondB,
@@ -675,6 +680,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     const double gamma = next > s.gammaMin ? s.gamma0 : 0;
     const double t = sigma * (1 + gamma);
     if (i < curCondBase || i >= curCondBase + curCondB) {
+      cached.forget();
       curCondBase = i;
       curCondB = std::min(condBatch, steps - i);
       computeStepCondBatch(d, cndAll + (size_t)i * (d.T + 1) * Dt, curCondB,
