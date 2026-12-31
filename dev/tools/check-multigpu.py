@@ -59,6 +59,18 @@ def chains(pdb):
 _GPU_TOKEN = re.compile(r"[0-9]+|(?:GPU|MIG)-[A-Za-z0-9-]+(?:/[0-9]+/[0-9]+)?")
 
 
+# The memory thread joins on every fold exit, including a fold timeout.
+# Allow a slow management query to lose one sample without blocking the report.
+_SMI_TIMEOUT_S = 5
+
+
+def _smi(*args):
+    try:
+        return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=_SMI_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def gpu_count():
     v = os.environ.get("CUDA_VISIBLE_DEVICES")
     if v is not None:
@@ -68,7 +80,9 @@ def gpu_count():
                 break
             n += 1
         return n
-    r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
+    r = _smi("-L")
+    if r is None:
+        return None
     if r.returncode != 0:
         return 0
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
@@ -93,8 +107,9 @@ def rank_uuids(gpus):
 
 
 def memory_used(ids):
-    r = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"],
-                       capture_output=True, text=True)
+    r = _smi("--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits")
+    if r is None:
+        return {}
     sample = {}
     for line in r.stdout.splitlines():
         try:
@@ -249,12 +264,15 @@ def main():
     if any(c < 1 for c in sizes):
         ap.error("--sizes entries must be positive integers")
     most = args.gpus or gpu_count()
+    if most is None:
+        ap.error("nvidia-smi -L timed out during GPU discovery (set --gpus explicitly)")
     if most < 1:
         ap.error("no visible GPUs (set --gpus>=1 or check CUDA_VISIBLE_DEVICES)")
     out = (ROOT / args.out); out.mkdir(parents=True, exist_ok=True)
     if not args.skip_build:
         subprocess.run(["bash", "build.sh", "af3"], cwd=ROOT, check=True)
-    report = {"gpus": most, "nvidia_smi": subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip(),
+    listing = _smi("-L")
+    report = {"gpus": most, "nvidia_smi": listing.stdout.strip() if listing is not None else "nvidia-smi -L timed out",
               "correctness": [], "scaling": []}
     counts = [1] + [g for g in (2, 4, 8, 16) if g <= most]
     if most not in counts: counts.append(most)

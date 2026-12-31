@@ -73,6 +73,16 @@ class CheckMultiGpuTest(unittest.TestCase):
             self.assertEqual(cm.memory_used({"GPU-missing"}), {})
             self.assertEqual(cm.memory_used({"GPU-b", "GPU-missing"}), {})
 
+    def test_smi_timeout_skips_sample_and_bounds_discovery(self):
+        timeout = cm.subprocess.TimeoutExpired(["nvidia-smi"], cm._SMI_TIMEOUT_S)
+        with mock.patch.dict(os.environ), mock.patch.object(cm.subprocess, "run", side_effect=timeout) as smi:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            self.assertIsNone(cm.gpu_count())
+            self.assertEqual(cm.memory_used({"GPU-a"}), {})
+            self.assertEqual(smi.call_count, 2)
+            for _, kwargs in smi.call_args_list:
+                self.assertEqual(kwargs["timeout"], cm._SMI_TIMEOUT_S)
+
     def test_wall_excludes_monitor_shutdown(self):
         now = 0.0
 
