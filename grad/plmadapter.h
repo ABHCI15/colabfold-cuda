@@ -4,6 +4,8 @@
 #ifndef GRAD_PLM_ADAPTER_HOST_TEST
 #include "plmio.h"
 #endif
+#include <cfloat>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -60,8 +62,9 @@ struct Adapter {
     std::istringstream spec(settings.substr(at + 6));
     int n, r;
     float a, p;
-    string tags;
-    require(bool(spec >> n >> r >> a >> p >> tags) && n > 0 && r > 0 && a > 0 && p >= 0 && p < 1,
+    string tags, extra;
+    require(bool(spec >> n >> r >> a >> p >> tags) && !(spec >> extra) &&
+            n > 0 && r > 0 && std::isfinite(a) && a > 0 && std::isfinite(p) && p >= 0 && p < 1,
             "invalid LoRA restart settings");
     if (layers < 0) layers = n;
     if (rank < 0) rank = r;
@@ -90,13 +93,18 @@ struct Adapter {
     auto& r = field("r");
     require(r.isNumber() && r.n >= 1 && r.n <= c.C && std::floor(r.n) == r.n, "invalid adapter rank");
     rank = (int)r.n;
-    require(field("lora_alpha").isNumber(), "invalid adapter alpha");
-    alpha = field("lora_alpha").n;
-    require(alpha > 0, "invalid adapter alpha");
+    const auto& a = field("lora_alpha");
+    require(a.isNumber() && std::isfinite(a.n) && a.n > 0.0 && a.n <= (double)FLT_MAX,
+            "invalid adapter alpha");
+    float av = (float)a.n;
+    require(std::isfinite(av) && av > 0, "invalid adapter alpha");
+    alpha = av;
     if (auto* p = cfg.get("lora_dropout"); !lf::Json::absent(p)) {
-      require(p->isNumber(), "invalid adapter dropout");
-      dropout = p->n;
-      require(dropout >= 0 && dropout < 1, "invalid adapter dropout");
+      require(p->isNumber() && std::isfinite(p->n) && p->n >= 0.0 && p->n < 1.0,
+              "invalid adapter dropout");
+      float pv = (float)p->n;
+      require(pv >= 0 && pv < 1, "invalid adapter dropout");
+      dropout = pv;
     }
     const auto& mods = field("target_modules");
     require(mods.isArray() && !mods.a.empty(), "expected a list of LoRA target modules");
