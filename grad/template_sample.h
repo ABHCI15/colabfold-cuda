@@ -1,8 +1,11 @@
 #pragma once
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -14,26 +17,72 @@
 // Kept in a standalone host header (like sb_plan.h) so pure-CPU tests exercise the exact code that runs in train_core.cuh.
 using TemplateDraw = std::function<std::vector<int>(int, int, std::mt19937_64&)>;
 
+inline int checkedRepeatCount(double r) {
+  if (!std::isfinite(r) || r < 0.0 || r > (double)INT_MAX) {
+    throw std::invalid_argument("sampleTemplates: invalid slot repeat count");
+  }
+  const long long rounded = std::llround(r);
+  if (rounded < 0 || rounded > INT_MAX) {
+    throw std::invalid_argument("sampleTemplates: slot repeat count out of range");
+  }
+  return (int)rounded;
+}
+
 template <class ExampleT>
 inline void sampleTemplates(ExampleT& e, std::mt19937_64& rng, const TemplateDraw& draw) {
   using Slot = typename ExampleT::Slot;
-  const int n = e.n; const size_t nn = (size_t)n * n;
+  const int n = e.n;
+  if (n < 0) throw std::invalid_argument("sampleTemplates: negative token count");
+  const size_t un = (size_t)n;
+  if (un > 0 && un > std::numeric_limits<size_t>::max() / un) {
+    throw std::invalid_argument("sampleTemplates: token count squared overflows size_t");
+  }
+  const size_t nn = un * un;
+  if (nn > std::numeric_limits<size_t>::max() / 3) {
+    throw std::invalid_argument("sampleTemplates: template pair buffer size overflows size_t");
+  }
   if (e.featureWidth) {
     // fused features (boltz2, protenix2): a pair's columns carry both residues' restypes and masks together, so a slot
     // cannot be re-assembled a chain at a time from the rows alone - the draw over the l real slots, the chosen kept
     // whole, the rest weighed zero (the padding these families give an empty slot) and out of the divisor
+    for (const auto& s : e.slots) (void)checkedRepeatCount(s.repeat);
     std::vector<int> real; for (size_t k = 0; k < e.slots.size(); ++k) if (e.slots[k].geo) real.push_back((int)k);
     if (real.empty()) return;
     const std::vector<int> pick = draw((int)real.size(), n, rng);
-    std::vector<char> kept(real.size(), 0); for (int i : pick) kept[i] = 1;
+    std::vector<char> kept(real.size(), 0);
+    for (int i : pick) {
+      if (i < 0 || (size_t)i >= real.size()) {
+        throw std::invalid_argument("sampleTemplates: draw() returned out-of-range slot index");
+      }
+      kept[(size_t)i] = 1;
+    }
     for (size_t j = 0; j < real.size(); ++j) if (!kept[j]) e.slots[real[j]].repeat = 0;
-    e.templates = 0; for (const auto& s : e.slots) e.templates += (int)std::lround(s.repeat);   // (with the padding that weighs)
+    long long tmplTotal = 0;
+    for (const auto& s : e.slots) {
+      tmplTotal += checkedRepeatCount(s.repeat);   // (with the padding that weighs)
+      if (tmplTotal > INT_MAX) throw std::invalid_argument("sampleTemplates: total templates overflow int");
+    }
+    e.templates = (int)tmplTotal;
     return;
   }
   std::vector<int> concrete;                 // each of the e.templates slots -> its pass
-  for (size_t k = 0; k < e.slots.size(); ++k) for (int r = 0; r < (int)std::lround(e.slots[k].repeat); ++r) concrete.push_back((int)k);
+  for (size_t k = 0; k < e.slots.size(); ++k) {
+    const int rep = checkedRepeatCount(e.slots[k].repeat);
+    if (rep > 0 && e.slots[k].geo) {
+      const auto& sl = e.slots[k];
+      if (sl.aatype.size() < un || sl.bin.size() < nn || sl.pb.size() < nn ||
+          sl.bb.size() < nn || sl.uv.size() < nn * 3) {
+        throw std::invalid_argument("sampleTemplates: geometry slot buffers shorter than required for e.n");
+      }
+    }
+    if ((size_t)rep > (size_t)INT_MAX - concrete.size()) {
+      throw std::invalid_argument("sampleTemplates: concrete slot count overflows int");
+    }
+    for (int r = 0; r < rep; ++r) concrete.push_back((int)k);
+  }
   const int total = (int)concrete.size();
   if (total == 0) return;
+  if (e.asym.size() < un) throw std::invalid_argument("sampleTemplates: asym shorter than e.n");
   // Group tokens by chain in first-seen order in O(n).
   std::vector<int> chains;
   std::vector<std::vector<int>> chainToks;
@@ -67,7 +116,12 @@ inline void sampleTemplates(ExampleT& e, std::mt19937_64& rng, const TemplateDra
     std::vector<int> chosen;
     const std::vector<int> picked = draw(l, tokens, rng);
     chosen.reserve(picked.size());
-    for (int i : picked) chosen.push_back(avail[i]);
+    for (int i : picked) {
+      if (i < 0 || (size_t)i >= avail.size()) {
+        throw std::invalid_argument("sampleTemplates: draw() returned out-of-range chain slot index");
+      }
+      chosen.push_back(avail[(size_t)i]);
+    }
     if ((int)chosen.size() > total) chosen.resize(total);
     drawn[ci] = std::move(chosen);
     any |= l > 0;
