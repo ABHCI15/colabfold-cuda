@@ -390,6 +390,212 @@ inline void perm4(float* dst, const float* src, long long d0, long long d1, long
   size_t n = (size_t)(d0 * d1 * d2 * d3);
   if (n) perm4K<<<blocks(n), 256, 0, STREAM>>>(dst, src, d1, d2, d3, s0, s1, s2, s3, n);
 }
+#ifndef LF_OFOLD_PWA_MODE
+#define LF_OFOLD_PWA_MODE 0
+#endif
+#if LF_OFOLD_PWA_MODE < 0 || LF_OFOLD_PWA_MODE > 2
+#error "LF_OFOLD_PWA_MODE must be 0, 1, or 2"
+#endif
+
+#if LF_OFOLD_PWA_MODE == 1 && LF_OFOLD_LIN80
+// Pad [H, T, T] -> [H, Tp, Tp] (zero out padded tail) for align8 s16816 Tensor Core bgemm16.
+__global__ void __launch_bounds__(256)
+padHalfBatchSqK(half* __restrict__ dst, const half* __restrict__ src, int H, int T, int Tp) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)H * (size_t)Tp * (size_t)Tp;
+  if (idx >= tot) return;
+  const int j = (int)(idx % (size_t)Tp);
+  const size_t r = idx / (size_t)Tp;
+  const int i = (int)(r % (size_t)Tp);
+  const int h = (int)(r / (size_t)Tp);
+  dst[idx] = (i < T && j < T) ? src[((size_t)h * (size_t)T + (size_t)i) * (size_t)T + (size_t)j] : __float2half_rn(0.f);
+}
+
+// [S, T, H, D] -> [H, Tp, S, D] padded in T (zero rows i >= T), groups of 4 channels.
+template <bool Gate>
+__global__ void __launch_bounds__(256)
+pairHead4PadK(half* __restrict__ dst, const float* __restrict__ src, const float* __restrict__ g,
+              unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned inner4, unsigned d4) {
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const unsigned row = t / inner4, col = t - row * inner4;
+  const unsigned s = row / T, i = row - s * T;
+  const unsigned h = col / d4, d = col - h * d4;
+  const size_t u = (((size_t)h * (size_t)Tp + (size_t)i) * (size_t)S + (size_t)s) * (size_t)d4 + (size_t)d;
+  float4 v = reinterpret_cast<const float4*>(src)[Gate ? u : t];
+  if constexpr (Gate) {
+    const float4 gate = reinterpret_cast<const float4*>(g)[t];
+    v.x = lin80::sigmF(gate.x) * v.x; v.y = lin80::sigmF(gate.y) * v.y;
+    v.z = lin80::sigmF(gate.z) * v.z; v.w = lin80::sigmF(gate.w) * v.w;
+  }
+  reinterpret_cast<uint2*>(dst)[Gate ? t : u] = make_uint2(lin80::packH2(v.x, v.y), lin80::packH2(v.z, v.w));
+}
+
+// Zero padded rows T..Tp-1 in [H, Tp, S*d4] uint2 layout (only if Tp > T).
+__global__ void __launch_bounds__(256)
+zeroPadRowsU2K(uint2* __restrict__ dst, unsigned H, unsigned T, unsigned Tp, unsigned rowU2) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned padR = Tp - T;
+  const size_t tot = (size_t)H * (size_t)padR * (size_t)rowU2;
+  if (idx >= tot) return;
+  const unsigned c = (unsigned)(idx % (size_t)rowU2);
+  const size_t r = idx / (size_t)rowU2;
+  const unsigned dr = (unsigned)(r % (size_t)padR);
+  const unsigned h = (unsigned)(r / (size_t)padR);
+  dst[((size_t)h * (size_t)Tp + (size_t)(T + dr)) * (size_t)rowU2 + (size_t)c] = make_uint2(0u, 0u);
+}
+
+// Fused return trip when bgemm16 writes half [H, Tp, S*D] (saves 50% DRAM on oh!): read half2/uint2, apply sigmoid(g), write half.
+__global__ void __launch_bounds__(256)
+pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const float* __restrict__ g,
+                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) {
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const unsigned row = t / inner4, col = t - row * inner4;
+  const unsigned s = row / T, i = row - s * T;
+  const unsigned h = col / d4, d = col - h * d4;
+  const size_t u = ((size_t)h * (size_t)Tp + (size_t)i) * (size_t)Np4 + (size_t)s * (size_t)d4 + (size_t)d;
+  const uint2 hu = reinterpret_cast<const uint2*>(src)[u];
+  const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&hu.x));
+  const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&hu.y));
+  const float4 gate = reinterpret_cast<const float4*>(g)[t];
+  reinterpret_cast<uint2*>(dst)[t] = make_uint2(
+      lin80::packH2(lin80::sigmF(gate.x) * v0.x, lin80::sigmF(gate.y) * v0.y),
+      lin80::packH2(lin80::sigmF(gate.z) * v1.x, lin80::sigmF(gate.w) * v1.y));
+}
+
+// Pad [H, Tp, Tp] half rows/cols & launch bgemm16 -> half [H, Tp, S*hs] (align8 s16816 Tensor Core!)
+inline void bgemm16HalfOut(const half* A, const half* B, half* C, int m, int n, int k, int batch,
+                           long long sA, long long sB, long long sC, int lda, int ldb, int ldc) {
+  const float one = 1.f, zero = 0.f;
+  CB(cublasGemmStridedBatchedEx(
+      H, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &one, B, CUDA_R_16F, ldb, sB,
+      A, CUDA_R_16F, lda, sA, &zero, C, CUDA_R_16F, ldc, sC, batch,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+#elif LF_OFOLD_PWA_MODE == 2 && LF_OFOLD_LIN80 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+// Quantize wH [H, T, T] -> wQ [H, Tp, Tp] + 128x4 ue8m0 wSc (1 warp per 32-col K-block? 1 warp per row).
+__global__ void __launch_bounds__(256)
+quantPwaWToMx8K(const half* __restrict__ wH, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
+                int H, int T, int Tp) {
+  const int row = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  const int h = (int)blockIdx.y;
+  const int nKb = Tp >> 5, mPad = (Tp + 127) & ~127, kPad = (nKb + 3) & ~3;
+  uint8_t* qb = Q + (size_t)h * (size_t)Tp * (size_t)Tp;
+  uint8_t* sb = Sc + (size_t)h * (size_t)mPad * (size_t)kPad;
+  if (row >= T) {
+    if (row < Tp) {
+      for (int c = lane; c < Tp; c += 32) qb[(size_t)row * (size_t)Tp + (size_t)c] = 0u;
+    }
+    if (row < mPad) {
+      for (int kb = lane; kb < kPad; kb += 32) sb[dmx8::sfOff128x4(row, kb, nKb)] = 0u;
+    }
+    return;
+  }
+  const int g = lane >> 2, sub = lane & 3;
+  const half* sr = wH + ((size_t)h * (size_t)T + (size_t)row) * (size_t)T;
+  uint8_t* qr = qb + (size_t)row * (size_t)Tp;
+  for (int kb0 = 0; kb0 < nKb; kb0 += 8) {
+    const int kb = kb0 + g;
+    if (kb < nKb) {
+      const int c0 = kb * 32 + sub * 8;
+      float fv[8]; float m = 0.f;
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const float val = (c0 + q < T) ? __half2float(sr[c0 + q]) : 0.f;
+        fv[q] = val;
+        m = isfinite(val) ? fmaxf(m, fabsf(val)) : __int_as_float(0x7f800000);
+      }
+      const unsigned smask = 0xfu << (g * 4);
+      m = fmaxf(m, __shfl_xor_sync(smask, m, 1));
+      m = fmaxf(m, __shfl_xor_sync(smask, m, 2));
+      const uint32_t code = dmx8::ue8m0Of(m);
+      const float inv = dmx8::ue8m0Inv(code);
+      alignas(8) uint8_t outb[8];
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        __nv_fp8_e4m3 p((code >= 1u && code <= 253u) ? (fv[q] * inv) : 0.f);
+        outb[q] = (code == 0xFFu) ? 0x7fu : *reinterpret_cast<uint8_t*>(&p);
+      }
+      *reinterpret_cast<uint2*>(qr + c0) = *reinterpret_cast<const uint2*>(outb);
+      if (sub == 0) sb[dmx8::sfOff128x4(row, kb, nKb)] = (uint8_t)code;
+    } else if (sub == 0 && kb < kPad) {
+      sb[dmx8::sfOff128x4(row, kb, nKb)] = 0u;
+    }
+  }
+}
+
+// Transpose + quantize v [S, T, H, D] (float) -> vhQ [H, Np, Tp] + 128x4 ue8m0 vhSc (Np = S*D rounded to 32).
+// Tile: 32 j-rows (K) x 32 d-cols (N) per block, dim3(Tp/32, (S*D+31)/32, H).
+// Wait: N = S*D -> d varies fastest in v[s, j, h, d] -> 100% coalesced load along d, SMEM transpose, 100% coalesced MX8 store along j!
+__global__ void __launch_bounds__(256)
+perm4VToMx8K(const float* __restrict__ v, uint8_t* __restrict__ Q, uint8_t* __restrict__ Sc,
+             int S, int T, int Tp, int H, int hs, int Np) {
+  __shared__ float sm[32][33];
+  const int kb = (int)blockIdx.x, j0 = kb * 32;
+  const int nb = (int)blockIdx.y, n0 = nb * 32;
+  const int h = (int)blockIdx.z;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int inner = H * hs;
+  const int N = S * hs;
+  const int nKb = Tp >> 5, mPad = (Np + 127) & ~127, kPad = (nKb + 3) & ~3;
+  // Load 32 j x 32 n (n = s*hs + d)
+  for (int dj = warp; dj < 32; dj += 8) {
+    const int j = j0 + dj;
+    const int n = n0 + lane;
+    float val = 0.f;
+    if (j < T && n < N) {
+      const int s = n / hs, d = n - s * hs;
+      val = v[((size_t)s * (size_t)T + (size_t)j) * (size_t)inner + (size_t)(h * hs + d)];
+    }
+    sm[lane][dj] = val;  // transposed: row=dn, col=dj!
+  }
+  __syncthreads();
+  uint8_t* qb = Q + (size_t)h * (size_t)Np * (size_t)Tp;
+  uint8_t* sb = Sc + (size_t)h * (size_t)mPad * (size_t)kPad;
+  for (int dn = warp; dn < 32; dn += 8) {
+    const int n = n0 + dn;
+    if (n >= Np) continue;
+    const float val = sm[dn][lane];
+    float m = isfinite(val) ? fabsf(val) : __int_as_float(0x7f800000);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const uint32_t code = (n < N) ? dmx8::ue8m0Of(m) : 0u;
+    uint8_t qv = 0u;
+    if (n < N) {
+      if (code >= 1u && code <= 253u) { __nv_fp8_e4m3 p(val * dmx8::ue8m0Inv(code)); qv = *reinterpret_cast<uint8_t*>(&p); }
+      else if (code == 0xFFu) qv = 0x7fu;
+    }
+    qb[(size_t)n * (size_t)Tp + (size_t)(j0 + lane)] = qv;
+    if (lane == 0) {
+      sb[dmx8::sfOff128x4(n, kb, nKb)] = (uint8_t)code;
+      if (kb == nKb - 1) {
+        for (int kp = nKb; kp < kPad; ++kp) sb[dmx8::sfOff128x4(n, kp, nKb)] = 0u;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+pairHead4HalfInPadK(half* __restrict__ dst, const half* __restrict__ src, const float* __restrict__ g,
+                    unsigned n4, unsigned S, unsigned T, unsigned Tp, unsigned Np4, unsigned inner4, unsigned d4) {
+  const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n4) return;
+  const unsigned row = t / inner4, col = t - row * inner4;
+  const unsigned s = row / T, i = row - s * T;
+  const unsigned h = col / d4, d = col - h * d4;
+  const size_t u = ((size_t)h * (size_t)Tp + (size_t)i) * (size_t)Np4 + (size_t)s * (size_t)d4 + (size_t)d;
+  const uint2 hu = reinterpret_cast<const uint2*>(src)[u];
+  const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&hu.x));
+  const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&hu.y));
+  const float4 gate = reinterpret_cast<const float4*>(g)[t];
+  reinterpret_cast<uint2*>(dst)[t] = make_uint2(
+      lin80::packH2(lin80::sigmF(gate.x) * v0.x, lin80::sigmF(gate.y) * v0.y),
+      lin80::packH2(lin80::sigmF(gate.z) * v1.x, lin80::sigmF(gate.w) * v1.y));
+}
+#endif
+
 // MsaPairWeightedAveraging: m += out(gate(x) * sum_j softmax_j(pair logits[h,i,j]) v[s,j,h])
 template <class PT>
 inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* mask2, int S, int T, int Cm, int Cz) {
@@ -425,6 +631,78 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
       float* v = tmpf(Rn * (size_t)inner);
       ln(ms, xH, Rn, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
       lin(xH, wV, v, Rn, Cm, inner);
+#if LF_OFOLD_PWA_MODE == 1 && LF_OFOLD_LIN80
+      {
+        const int Tp = (T + 7) & ~7;
+        const size_t n4 = Rn * (size_t)inner / 4;
+        const int N = ns * hs;
+        const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && !(N & 7) && n4 > 0 && n4 <= 0xffffffffu &&
+                         (((uintptr_t)v | (uintptr_t)wH) & 15u) == 0;
+        if (vec && T >= 64) {
+          half* wPad = (Tp == T) ? wH : tmp<half>((size_t)H * (size_t)Tp * (size_t)Tp);
+          if (Tp != T) padHalfBatchSqK<<<blocks((size_t)H * (size_t)Tp * (size_t)Tp), 256, 0, STREAM>>>(wPad, wH, H, T, Tp);
+          half* vhH = tmp<half>((size_t)H * (size_t)Tp * (size_t)N);
+          pairHead4PadK<false><<<blocks(n4), 256, 0, STREAM>>>(vhH, v, nullptr, (unsigned)n4, ns, T, Tp, inner / 4, hs / 4);
+          if (Tp > T) {
+            zeroPadRowsU2K<<<blocks((size_t)H * (size_t)(Tp - T) * (size_t)(N / 4)), 256, 0, STREAM>>>(
+                reinterpret_cast<uint2*>(vhH), H, T, Tp, (unsigned)(N / 4));
+          }
+          fr(v);
+          half* ohH = tmp<half>((size_t)H * (size_t)Tp * (size_t)N);
+          bgemm16HalfOut(wPad, vhH, ohH, Tp, N, Tp, H, (long long)Tp * Tp, (long long)Tp * N, (long long)Tp * N, Tp, N, N);
+          if (Tp != T) fr(wPad);
+          if (s0 + ns >= S) { fr(wH); wFreed = true; }
+          fr(vhH);
+          float* g = tmpf(Rn * (size_t)inner);
+          lin(xH, wG, g, Rn, Cm, inner);
+          fr(xH);
+          half* vH = tmp<half>(Rn * (size_t)inner);
+          pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH, g, (unsigned)n4, ns, T, Tp, (unsigned)(N / 4), inner / 4, hs / 4);
+          fr(ohH); fr(g);
+          lin(vH, wO, ms, Rn, inner, Cm, nullptr, 1.f);
+          fr(vH);
+          continue;
+        }
+      }
+#elif LF_OFOLD_PWA_MODE == 2 && LF_OFOLD_LIN80 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      {
+        const int Tp = (T + 31) & ~31;
+        const int N = ns * hs;
+        const int Np = (N + 31) & ~31;
+        const size_t n4 = Rn * (size_t)inner / 4;
+        const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && !(Np & 31) && n4 > 0 && n4 <= 0xffffffffu &&
+                         (((uintptr_t)v | (uintptr_t)wH) & 15u) == 0;
+        if (vec && T >= 64 && !dmx8::userNoFp8() && !dmx8::skip() && dmx8::st().ready() &&
+            dmx8::st().ensurePlan(Np, Tp, Tp, H, CUDA_R_16F)) {
+          const size_t sWs = (size_t)H * dmx8::sfSize(Tp, Tp);
+          const size_t sVs = (size_t)H * dmx8::sfSize(Np, Tp);
+          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp);
+          dmx8::TmpGuard<uint8_t> wSc(sWs);
+          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp);
+          dmx8::TmpGuard<uint8_t> vSc(sVs);
+          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np);
+          if (wQ && wSc && vQ && vSc && ohH) {
+            quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
+            CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
+            perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), ns, T, Tp, H, hs, Np);
+            if (dmx8::runGemm(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F)) {
+              fr(v);
+              wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
+              if (s0 + ns >= S) { fr(wH); wFreed = true; }
+              float* g = tmpf(Rn * (size_t)inner);
+              lin(xH, wG, g, Rn, Cm, inner);
+              fr(xH);
+              half* vH = tmp<half>(Rn * (size_t)inner);
+              pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, ns, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
+              ohH.reset(); fr(g);
+              lin(vH, wO, ms, Rn, inner, Cm, nullptr, 1.f);
+              fr(vH);
+              continue;
+            }
+          }
+        }
+      }
+#endif
       half* vhH = tmp<half>(Rn * (size_t)inner);
 #if LF_OFOLD_LIN80_PWA4
       // All operands are arena or cudaMalloc temporaries, aligned to 256 bytes.
@@ -469,6 +747,78 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
     float* v = tmpf(R * (size_t)inner);
     ln(m, xH, R, Cm, p("msa_norm/weight"), p("msa_norm/bias"));
     lin(xH, wV, v, R, Cm, inner);
+#if LF_OFOLD_PWA_MODE == 1 && LF_OFOLD_LIN80
+      {
+        const int Tp = (T + 7) & ~7;
+        const size_t n4 = R * (size_t)inner / 4;
+        const int N = S * hs;
+        const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && !(N & 7) && n4 > 0 && n4 <= 0xffffffffu &&
+                         (((uintptr_t)v | (uintptr_t)wH) & 15u) == 0;
+        if (vec && T >= 64) {
+          half* wPad = (Tp == T) ? wH : tmp<half>((size_t)H * (size_t)Tp * (size_t)Tp);
+          if (Tp != T) padHalfBatchSqK<<<blocks((size_t)H * (size_t)Tp * (size_t)Tp), 256, 0, STREAM>>>(wPad, wH, H, T, Tp);
+          half* vhH = tmp<half>((size_t)H * (size_t)Tp * (size_t)N);
+          pairHead4PadK<false><<<blocks(n4), 256, 0, STREAM>>>(vhH, v, nullptr, (unsigned)n4, S, T, Tp, inner / 4, hs / 4);
+          if (Tp > T) {
+            zeroPadRowsU2K<<<blocks((size_t)H * (size_t)(Tp - T) * (size_t)(N / 4)), 256, 0, STREAM>>>(
+                reinterpret_cast<uint2*>(vhH), H, T, Tp, (unsigned)(N / 4));
+          }
+          fr(v);
+          half* ohH = tmp<half>((size_t)H * (size_t)Tp * (size_t)N);
+          bgemm16HalfOut(wPad, vhH, ohH, Tp, N, Tp, H, (long long)Tp * Tp, (long long)Tp * N, (long long)Tp * N, Tp, N, N);
+          if (Tp != T) fr(wPad);
+          fr(wH);
+          fr(vhH);
+          float* g = tmpf(R * (size_t)inner);
+          lin(xH, wG, g, R, Cm, inner);
+          fr(xH);
+          half* vH = tmp<half>(R * (size_t)inner);
+          pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH, g, (unsigned)n4, S, T, Tp, (unsigned)(N / 4), inner / 4, hs / 4);
+          fr(ohH); fr(g);
+          lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
+          fr(vH);
+          return;
+        }
+      }
+#elif LF_OFOLD_PWA_MODE == 2 && LF_OFOLD_LIN80 && LF_OFOLD_DENSE_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+      {
+        const int Tp = (T + 31) & ~31;
+        const int N = S * hs;
+        const int Np = (N + 31) & ~31;
+        const size_t n4 = R * (size_t)inner / 4;
+        const bool vec = hs > 0 && hs * H == inner && !(hs & 3) && !(Np & 31) && n4 > 0 && n4 <= 0xffffffffu &&
+                         (((uintptr_t)v | (uintptr_t)wH) & 15u) == 0;
+        if (vec && T >= 64 && !dmx8::userNoFp8() && !dmx8::skip() && dmx8::st().ready() &&
+            dmx8::st().ensurePlan(Np, Tp, Tp, H, CUDA_R_16F)) {
+          const size_t sWs = (size_t)H * dmx8::sfSize(Tp, Tp);
+          const size_t sVs = (size_t)H * dmx8::sfSize(Np, Tp);
+          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp);
+          dmx8::TmpGuard<uint8_t> wSc(sWs);
+          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp);
+          dmx8::TmpGuard<uint8_t> vSc(sVs);
+          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np);
+          if (wQ && wSc && vQ && vSc && ohH) {
+            quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
+            CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
+            perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), S, T, Tp, H, hs, Np);
+            if (dmx8::runGemm(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F)) {
+              fr(v);
+              wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
+              fr(wH);
+              float* g = tmpf(R * (size_t)inner);
+              lin(xH, wG, g, R, Cm, inner);
+              fr(xH);
+              half* vH = tmp<half>(R * (size_t)inner);
+              pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, S, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
+              ohH.reset(); fr(g);
+              lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
+              fr(vH);
+              return;
+            }
+          }
+        }
+      }
+#endif
     half* vhH = tmp<half>(R * (size_t)inner);
 #if LF_OFOLD_LIN80_PWA4
     // All operands are arena or cudaMalloc temporaries, aligned to 256 bytes.
