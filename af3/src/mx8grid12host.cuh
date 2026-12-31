@@ -230,7 +230,11 @@ inline bool canPairIn(const std::string& pre, const float* pair, int n, int C, i
 inline bool runGridInPair(const std::string& pre, const float* pair,
                           const float* lnScale, const float* lnOffset,
                           const half* Wqkvg, const float* gateBias, half* qkvgOut,
-                          int n, size_t r0, size_t rows, int C, int Wd, bool tr) {
+                          int n, size_t r0, size_t rows, int C, int Wd, bool tr
+#if LF_MOL1_F8L128_SM12
+                          , const F8Out* f8Opt = nullptr
+#endif
+                          ) {
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -261,6 +265,15 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
 #endif
     CK(cudaGetLastError());
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
+    if (f8Opt && C == 448 && launchGridInPair1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                                     *f8Opt,
+                                                     n, r0, rows, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+    if (f8Opt) return false;
+#endif
     if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
@@ -286,6 +299,9 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if ((((uintptr_t)x8) & 15u) != 0) return false;
 
+#if LF_MOL1_F8L128_SM12
+  if (f8Opt) return false;
+#endif
   const bool ok = launchGridInPair(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                    x8, sfX, n, r0, rows, N, Wd, rChunk, ovf, STREAM);
   if (ok) fl90::PV_HACC_USED = true;
@@ -410,7 +426,11 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
                               const float* lnScale, const float* lnOffset,
                               const half* Wqkvg, const float* gateBias, half* qkvgOut,
                               const half* Wb, half* biasOut, int heads, int biasStride, bool biasSwap, float biasScale,
-                              int n, size_t rows, int C, int Wd, bool tr) {
+                              int n, size_t rows, int C, int Wd, bool tr
+#if LF_MOL1_F8L128_SM12
+                              , const F8Out* f8Opt = nullptr
+#endif
+                              ) {
   const size_t prs = rows * (size_t)n;
   if (!PAIR16 || !MXFP8_WIDE_MODEL || !fp8Tensor() || (ccOf() != 120 && ccOf() != 121)) return false;
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || isConfPrefix(pre)) return false;
@@ -452,6 +472,16 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
 #endif
     CK(cudaGetLastError());
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_BIAS_SM12
+    if (f8Opt && C == 320 && launchGridInPairBias1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                                         *f8Opt,
+                                                         pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
+                                                         n, N, Wd, ovf, STREAM)) {
+      fl90::PV_HACC_USED = true;
+      return true;
+    }
+    if (f8Opt) return false;
+#endif
     if (launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
@@ -479,6 +509,9 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if ((((uintptr_t)x8) & 15u) != 0) return false;
 
+#if LF_MOL1_F8L128_SM12
+  if (f8Opt) return false;
+#endif
   const bool ok = launchGridInPairBias(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                        pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                        x8, sfX, n, N, Wd, rChunk, ovf, STREAM);
