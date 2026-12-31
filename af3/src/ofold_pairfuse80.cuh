@@ -53,6 +53,14 @@
 #if LF_OFOLD_PAIRFUSE80_MX8 && !PF80_HAS_MX8
 #warning "LF_OFOLD_PAIRFUSE80_MX8=1 requires LF_OFOLD_PAIRFUSE80_V3=1, LF_OFOLD_FLASH80_V2=1, LF_OFOLD_DENSE_MX8=1, LF_OFOLD_DENSE_MX8_TRI=1, LF_OFOLD_LIN80=1, and CUDA >= 12.8; MX8 pair path disabled"
 #endif
+#ifndef LF_OFOLD_PWA_LN_BIAS_TC
+#define LF_OFOLD_PWA_LN_BIAS_TC 0
+#endif
+#if LF_OFOLD_PWA_LN_BIAS_TC < 0 || LF_OFOLD_PWA_LN_BIAS_TC > 1
+#error "LF_OFOLD_PWA_LN_BIAS_TC must be 0 or 1"
+#elif LF_OFOLD_PWA_LN_BIAS_TC == 1 && !LF_OFOLD_PAIRFUSE80_V3
+#warning "LF_OFOLD_PWA_LN_BIAS_TC requires LF_OFOLD_PAIRFUSE80_V3=1"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -3344,6 +3352,9 @@ combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sha
   }
 }
 
+#endif  // OFOLD_MOE120_COMBINE_DUALLN_OK (combineDirectZp512K)
+
+#if (defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK || LF_OFOLD_PWA_LN_BIAS_TC) && LF_OFOLD_PAIRFUSE80_V3
 template <bool HAS_OUT2, bool OUT2_MX8>
 __global__ void __launch_bounds__(128, 4)
 dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows, size_t outRowOff,
@@ -3461,7 +3472,9 @@ dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows
   (void)w2; (void)b2; (void)eps; (void)paBiasW; (void)paBiasOut; (void)paH; __trap();
 #endif
 }
+#endif  // dualLnTc512NoOK
 
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK && LF_OFOLD_PAIRFUSE80_V3
 struct CombineDualLnCtx {
   __nv_bfloat16* z;
   size_t padN;
@@ -3570,6 +3583,22 @@ inline bool ready80() {
 }
 
 #endif  // LF_OFOLD_PAIRFUSE80_V3
+
+#if LF_OFOLD_PWA_LN_BIAS_TC && LF_OFOLD_PAIRFUSE80_V3
+// Single-pass WRITE_X=0 LN(z BF16 [rows, 512]) + proj(H<=16) -> float biasOut [rows, H] using dualLnTc512NoOK<false, false>.
+inline bool tryLnBf16ToBias512(const __nv_bfloat16* z, float* out, size_t rows, int C,
+                               const float* lnW, const float* lnB,
+                               const half* projH, const float* projF, int H, float eps = 1e-5f) {
+  if (EXACT || !ready80() || C != 512 || H <= 0 || H > 16 || !rows ||
+      !z || !out || (!projH && !projF) || (((uintptr_t)z) & 15u) != 0) return false;
+  if (projH && (((uintptr_t)projH) & 15u) == 0) {
+    dualLnTc512NoOK<false, false><<<blocks(rows, 16), 128, 0, STREAM>>>(
+        z, rows, rows, 0, lnW, lnB, nullptr, nullptr, nullptr, nullptr, eps, projH, out, H);
+    return true;
+  }
+  return false;
+}
+#endif
 
 // ---------------------------------------------------------------- host launch wrappers
 inline void launchLnBf16ToHalf512(const __nv_bfloat16* x, half* y, size_t rows,
