@@ -257,11 +257,11 @@ __global__ void tmplOutLnAddK(const real* __restrict__ x, const real* __restrict
 }
 __global__ void tmplReluScaleK(const real* x, real* y, real s, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] = fmax((real)0, x[t] * s);
+  if (t < n) y[t] = reluNan(x[t] * s);
 }
-__global__ void tmplReluScaleBwdHK(const real* h, real* d, real s, size_t n) {   // h = fmax(0, x * s) > 0 iff x * s > 0
+__global__ void tmplReluScaleBwdHK(const real* h, real* d, real s, size_t n) {   // h = relu(x * s) <= 0 iff x * s <= 0
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) d[t] = h[t] > 0 ? d[t] * s : (real)0;
+  if (t < n) d[t] = h[t] <= (real)0 ? (real)0 : d[t] * s;
 }
 __global__ void tmplScaleMaskK(real* __restrict__ dy, const real* __restrict__ dsum, const real* __restrict__ cov,
                                real repeat, size_t pairs, int C) {
@@ -273,7 +273,7 @@ __global__ void tmplReluScaleBfMaskK(const float* __restrict__ x, bf* __restrict
                                      float s, size_t n) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const float v = t < n ? x[t] * s : 0.f;
-  const bool pos = v > 0.f;
+  const bool pos = !(v <= 0.f);
   if (t < n) y[t] = __float2bfloat16(pos ? v : 0.f);
   const unsigned m = __ballot_sync(~0u, pos);
   if ((threadIdx.x & 31) == 0 && (t >> 5) < ((n + 31) >> 5)) mask[t >> 5] = m;

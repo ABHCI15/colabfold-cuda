@@ -39,8 +39,8 @@ __global__ void siluBK(real* g, const real* d, const real* x, size_t n) {
 }
 __global__ void sigK(const real* x, real* y, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n) y[t] = 1 / (1 + exp(-x[t])); }
 __global__ void sigBK(real* g, const real* d, const real* y, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n) g[t] += d[t] * y[t] * (1 - y[t]); }
-__global__ void reluK2(const real* x, real* y, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n) y[t] = x[t] > 0 ? x[t] : 0; }
-__global__ void reluBK(real* g, const real* d, const real* x, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n && x[t] > 0) g[t] += d[t]; }
+__global__ void reluK2(const real* x, real* y, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n) y[t] = reluNan(x[t]); }
+__global__ void reluBK(real* g, const real* d, const real* x, size_t n) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < n && !(x[t] <= (real)0)) g[t] += d[t]; }
 __global__ void maskRowsK2(const real* x, real* y, const int* m, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < rows * C) y[t] = m[t / C] ? x[t] : 0;
 }

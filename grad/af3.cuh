@@ -1254,7 +1254,7 @@ __global__ void pwaWeightsBwdBfK(const float* __restrict__ dw, const bf* __restr
   float s = 0.f, sp = 0.f;
   for (int j = lane; j < n; j += 32) { const float pj = __bfloat162float(p[j]); s += d[j] * pj; sp += pj; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); sp += __shfl_xor_sync(~0u, sp, o); }
-  const float inv = sp > 0.f ? 1.f / sp : 0.f;
+  const float inv = !(sp <= 0.f) ? 1.f / sp : 0.f;
   s *= inv;
   bf* df = dflat + (size_t)i * n * H + h;
   for (int j = lane; j < n; j += 32) df[(size_t)j * H] = __float2bfloat16(__bfloat162float(p[j]) * inv * (d[j] - s));
