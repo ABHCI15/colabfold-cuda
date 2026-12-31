@@ -1086,15 +1086,28 @@ for port in "${ports[@]}"; do
   # Keep the link order above. On Hopper these long compiles were starting
   # after most of the other heavy objects, leaving a mostly idle last wave.
   if [ -z "$omit_h90_attn" ] && { [ "$port" = af3 ] || [ "$port" = af2 ]; }; then
-    first=(); long_h90=(); remaining=()
+    first=(); long_h90=(); med_h90=(); remaining=()
     for x in "${others[@]}"; do
       case "$port:${x##*/}" in
-        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu|*:pair_driver_tu.cu) first+=("$x") ;;
-        af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:flash90_d1664_tu.cu|af2:flash90_d32_tu.cu) long_h90+=("$x") ;;
+        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:flash90_d1664_tu.cu)
+          first+=("$x") ;;
+        *:flash90_4x4_8_l*_e1_tu.cu|\
+        af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_vt8_tu.cu|*:tout90_tu.cu|*:tout90_hot_tu.cu|\
+        *:gout90_gin_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_hot_tu.cu|af3:denoisegemm90_b_tu.cu|\
+        *:flash90_d64v8_tu.cu|*:flash90_d64_2x2_tu.cu|*:flash90_med_gated_tu.cu|*:flash90_med_nogate_tu.cu|\
+        *:flash90_long_4x2_8_tu.cu|*:flash90_long_4x3_tu.cu|*:flash90_4x4_8_tu.cu|*:flash90_4x4_16_hot_tu.cu|\
+        *:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu|\
+        af3:toutw90_tu.cu|af3:upswiglu90_tu.cu|af3:tokw8_tu.cu)
+          med_h90+=("$x") ;;
+        *:flash90_d32_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_tu.cu|*:gout90_gin_bias_tu.cu|*:flash90_4x4_8_hot_tu.cu|\
+        af3:atom90_tu.cu|af3:tinw90_tu.cu|af3:tin90_tu.cu|af3:denoisegemm90_tu.cu|af3:ginw90_many_tu.cu|af3:ginw90_tu.cu|\
+        *:flash90_4x4_8_l[0-9]*_tu.cu|*:flash90_4x4_8_e0_tu.cu|*:flash90_4x4_16_tu.cu|*:flash90_4x4_16_l[0-9]*_tu.cu|\
+        *:flash90_long.cu|*:flash90_long_4x2_16_tu.cu)
+          long_h90+=("$x") ;;
         *) remaining+=("$x") ;;
       esac
     done
-    others=(${first[@]+"${first[@]}"} ${long_h90[@]+"${long_h90[@]}"} ${remaining[@]+"${remaining[@]}"})
+    others=(${first[@]+"${first[@]}"} ${long_h90[@]+"${long_h90[@]}"} ${med_h90[@]+"${med_h90[@]}"} ${remaining[@]+"${remaining[@]}"})
   fi
   unit_key="$archflags ${ptxsplit[*]+${ptxsplit[*]}} $fast"
   if [ "$port" = af3 ] && [ -n "$share_pair" ] && mkdir "$share_dir"; then share_key="$unit_key"; fi
