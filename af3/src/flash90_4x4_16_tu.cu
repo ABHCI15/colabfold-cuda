@@ -2,6 +2,7 @@
 #define LF_FL16_4X4_TU 1
 #include "flash90_4x4_common.cuh"
 #include "trim16_mode.h"
+#include "flash90_sp_128.h"
 
 // 16-bit sparse attention: 1 reads an item's key-tile mask before the wait for its query slot, 2 also sends its first key tile
 #ifndef LF_FL16_SEER_EARLY
@@ -89,7 +90,11 @@ struct Fl16SmemCfg {
   static constexpr int O_ONES = NST * STG;
   static constexpr int O_Q = O_ONES + 2048;
   static constexpr int O_BARS = O_Q + QSLOTS * Q_QUAD;
+#if LF_FL_SP_128TILE != 0
+  static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + 16;
+#else
   static constexpr int TOTAL_B = O_BARS + (2 * NST + 2 * QSLOTS) * 8 + ((LF_FL16_SP_SEER || LF_FL16_SEER_WIDE) ? 16 : 0);
+#endif
   // The transposed SW64 B operand of m64n40k16 holds 32 V columns, then
   // 8 columns of 1/outSc at O_ONES. The latter use 16 rows of 64 bytes.
   // Every K step advances V but reduces the leading offset by the same
@@ -531,6 +536,18 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
     return m;
   };
+#if LF_FL_SP_128TILE != 0
+  auto getItemMask128 = [&](int q0, int row0, int h, bool isTrip, bool isPair) -> sp128::Mask128 {
+    if constexpr (!SPARSE) { return sp128::Mask128{~0ull, ~0ull}; }
+    const uint32_t* buf = p.spBuf;
+    const int qt0 = q0 >> 6;
+    if (tiles >= sp128::MIN_TILES && tiles <= sp128::MAX_TILES) {
+      const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
+      return sp128::readConsumerMask(buf, n, p.rows, heads, tiles, qt0, qt1, nq, row0, h, PAIR8 && isPair);
+    }
+    return sp128::Mask128{getItemMask(q0, row0, h, isTrip, isPair), 0ull};
+  };
+#endif
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
     const int pTid = tid & 127;
@@ -564,10 +581,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             ++u;
           };
           if constexpr (SPARSE) {
+#if LF_FL_SP_128TILE != 0
+            sp128::Mask128 spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+#pragma unroll 1
+            while (spRem.lo) { const int t = __ffsll((long long)spRem.lo) - 1; spRem.lo &= spRem.lo - 1ull; issueB(t); }
+#pragma unroll 1
+            while (spRem.hi) { const int t = 64 + (__ffsll((long long)spRem.hi) - 1); spRem.hi &= spRem.hi - 1ull; issueB(t); }
+#else
             uint64_t spRem = getItemMask(q0, row0, h, isTrip, isPair);
             if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
 #pragma unroll 1
             while (spRem) { const int t = __ffsll((long long)spRem) - 1; spRem &= spRem - 1ull; issueB(t); }
+#endif
           } else {
 #pragma unroll 1
             for (int t = 0; t < tiles; ++t) { issueB(t); }
@@ -602,10 +628,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             ++u;
           };
           if constexpr (SPARSE) {
+#if LF_FL_SP_128TILE != 0
+            sp128::Mask128 spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+#pragma unroll 1
+            while (spRem.lo) { const int t = __ffsll((long long)spRem.lo) - 1; spRem.lo &= spRem.lo - 1ull; issueK(t); }
+#pragma unroll 1
+            while (spRem.hi) { const int t = 64 + (__ffsll((long long)spRem.hi) - 1); spRem.hi &= spRem.hi - 1ull; issueK(t); }
+#else
             uint64_t spRem = getItemMask(q0, row0, h, isTrip, isPair);
             if ((p.n & 63) != 0) { spRem |= (1ull << (tiles - 1)); }
 #pragma unroll 1
             while (spRem) { const int t = __ffsll((long long)spRem) - 1; spRem &= spRem - 1ull; issueK(t); }
+#endif
           } else {
 #pragma unroll 1
             for (int t = 0; t < tiles; ++t) { issueK(t); }
@@ -618,6 +653,22 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const uint32_t qDst = su(smem) + O_Q + (qb ? (uint32_t)(Q_TILE / 2) : 0u);
         for (int k = 0; itemAt(k, q0, row0, h, isTrip, isPair); ++k) {
           // (the mask read from memory before the wait for the free query slot, its count stored after it: WARP)
+#if LF_FL_SP_128TILE != 0
+          sp128::Mask128 spRem{};
+          if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
+            spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+          }
+          if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+          if constexpr (SPARSE) {
+            if constexpr (LF_FL16_SEER_EARLY == 0) {
+              spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+              if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+            }
+            *reinterpret_cast<volatile uint32_t*>(spMeta) = (uint32_t)(__popcll(spRem.lo) + __popcll(spRem.hi));
+            __threadfence_block();
+          }
+#else
           uint64_t spRem = 0ull;
           if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
             spRem = getItemMask(q0, row0, h, isTrip, isPair);
@@ -632,6 +683,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             *reinterpret_cast<volatile uint32_t*>(spMeta) = (uint32_t)__popcll(spRem);
             __threadfence_block();
           }
+#endif
           const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
           barExpect(qFull, isTrip ? (3u * qB) : (4u * qB));
           tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
@@ -709,6 +761,36 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const int tStart = (!SPARSE && k > 0 && st.kvFirst) ? 1 : 0;
         for (int t = 0; t < tStart; ++t) issueKV(t);
         // (as above; at 2 the item's first key tile also goes out before the wait, as in the dense form)
+#if LF_FL_SP_128TILE != 0
+        sp128::Mask128 spRem{};
+        uint32_t spCount = 0;
+        if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
+          spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+          if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+          spCount = (uint32_t)(__popcll(spRem.lo) + __popcll(spRem.hi));
+          if constexpr (LF_FL16_SEER_EARLY >= 2) {
+            if (k > 0 && st.kvFirst) {
+              if (spRem.lo) { const int t = __ffsll((long long)spRem.lo) - 1; spRem.lo &= spRem.lo - 1ull; issueKV(t); }
+              else if (spRem.hi) { const int t = 64 + (__ffsll((long long)spRem.hi) - 1); spRem.hi &= spRem.hi - 1ull; issueKV(t); }
+            }
+          }
+        }
+        if (k > 0) barWait(qEmpty, (uint32_t)((k - 1) & 1));
+        if constexpr (SPARSE) {
+          if constexpr (LF_FL16_SEER_EARLY == 0) {
+            spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+            if ((p.n & 63) != 0) { sp128::setTileBit(spRem, tiles - 1); }
+            spCount = (uint32_t)(__popcll(spRem.lo) + __popcll(spRem.hi));
+          }
+          *reinterpret_cast<volatile uint32_t*>(spMeta) = spCount;
+#if LF_FL16_SP_DYN
+          if constexpr (DYN_T) {
+            if (dynOn) { *reinterpret_cast<volatile uint32_t*>(spMeta + 1) = (uint32_t)dynItem; }
+          }
+#endif
+          __threadfence_block();
+        }
+#else
         uint64_t spRem = 0ull;
         uint32_t spCount = 0;
         if constexpr (SPARSE && LF_FL16_SEER_EARLY != 0) {
@@ -734,6 +816,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
 #endif
           __threadfence_block();
         }
+#endif
         const int qC0 = p.qHp ? 0 : (h * D), qR0 = row0 + h * p.qHp;
         barExpect(qFull, isTrip ? (3u * qB) : (4u * qB));
         tma3(qDst,              &p.mq8, qFull, qC0, q0,          qR0);
@@ -751,6 +834,39 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if (!isTrip) tma3(qDst + 3 * Q_TILE, &p.mq8, qFull, qC0, q0 + 3 * BQ, qR0);
         }
         if constexpr (SPARSE) {
+#if LF_FL_SP_128TILE != 0
+          if constexpr (LF_FL16_SEER_WORD_CURSOR && !GATED && PAIR8 == 0) {
+            const uint32_t words[4] = {
+              (uint32_t)spRem.lo, (uint32_t)(spRem.lo >> 32),
+              (uint32_t)spRem.hi, (uint32_t)(spRem.hi >> 32)
+            };
+            const int lastWord = words[3] ? 3 : (words[2] ? 2 : (words[1] ? 1 : 0));
+#pragma unroll 1
+            for (int word = 0; word <= lastWord; ++word) {
+              const int base = word * 32;
+              uint32_t rem = words[word];
+#pragma unroll 1
+              while (rem) {
+                const int t = base + __ffs((int)rem) - 1;
+                rem &= rem - 1u;
+                issueKV(t);
+              }
+            }
+          } else {
+#pragma unroll 1
+            while (spRem.lo) {
+              const int t = __ffsll((long long)spRem.lo) - 1;
+              spRem.lo &= spRem.lo - 1ull;
+              issueKV(t);
+            }
+#pragma unroll 1
+            while (spRem.hi) {
+              const int t = 64 + (__ffsll((long long)spRem.hi) - 1);
+              spRem.hi &= spRem.hi - 1ull;
+              issueKV(t);
+            }
+          }
+#else
           if constexpr (LF_FL16_SEER_WORD_CURSOR && !GATED && PAIR8 == 0) {
             const uint32_t high = (uint32_t)(spRem >> 32);
             const int lastWord = (high != 0u);
@@ -773,6 +889,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               issueKV(t);
             }
           }
+#endif
         } else {
 #pragma unroll 1
           for (int t = tStart; t < tiles; ++t) {
@@ -1573,10 +1690,15 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
     constexpr size_t SMEM_P8 = Fl16SmemCfg<true, AP, GATED>::SMEM_B;
     if constexpr (AP) {
       if (useBs3) {
-#if LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0)
+#if (LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0)) || (LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0)
         // #1140 supplies a final SPARSE=true parameter. These opt-in kernels
         // stay in the matching LAST unit. F16x4 keeps the dense default.
+#if LF_FL_SP_128TILE != 0
+        if constexpr ((!GATED && (LF_FL16_SP_SEER != 0 || LF_FL_SP_PASSES != 0)) ||
+                      (GATED && !RF3 && (LF_FL16_SEER_WIDE != 0 || LF_FL_SP_PASSES != 0))) {
+#else
         if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
+#endif
           if (p.spBuf) {
             auto launchSp = [&](auto k, int g, size_t sm, bool& ready, bool pairedPeriod = false) {
               setSmemOnce4(k, ready, sm);

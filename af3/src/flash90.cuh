@@ -4,6 +4,7 @@
 #include "vsmooth_b2_rf3.h"
 #include "flash90_kern.cuh"
 #include "seer_meta.cuh"
+#include "flash90_sp_128.h"
 #include "q16bytes.h"
 #include "hacc.h"
 #include "flash90_long.h"
@@ -18,6 +19,9 @@ inline LF_TLS bool PV_HACC_HOLD = false;
 inline bool trunkHacc16() { return haccAllowed() && !PV_HACC_OFF && !PV_HACC_HOLD; }
 inline LF_TLS bool PV_HACC_USED = false;
 inline LF_TLS bool PV8_APPROX = false;
+#if LF_FL_SP_128TILE != 0
+inline LF_TLS bool SP128_ALLOWED = false;
+#endif
 // The pair attention's values stored as e4m3 (PV8T, --fp8 --approx, from 577 tokens) refused for a whole program: cf-af2 sets it.
 inline LF_TLS bool PV8T_REFUSED = false;
 inline LF_TLS bool SEER_JOINT_MODEL = false;  // Set for each model: LF_FL_SEER_JOINT_MODELS. (Not in flash90_kern.cuh: LF_TLS differs in the kernel units.)
@@ -173,6 +177,51 @@ inline bool prepareSeerD64(int n) {
 }
 #endif
 #endif
+#if LF_FL_SP_128TILE != 0 && defined(LF_AF3_MAIN_TU)
+inline void releaseSp128() noexcept {
+  auto& m = sp128::meta();
+  if (float* p = m.bMean) {
+    m.clearBufPtrs();
+    const cudaError_t err = lfFree(p);
+    if (err != cudaSuccess && cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    ++MEM_GEN;
+  }
+  m.resetJobFlags();
+}
+// Deterministic pre-capture allocation for sp128 selector scratch (~17-33 MiB at N=8192, H=4..8).
+// Never checks free VRAM or swallows OOM to silently flip a lossy sparse run back to dense.
+// On OOM or any allocation failure, clears the matching sticky error, reports OOM via
+// scratchReportOOM("fl90.sp128", bytes), and fails ONLY the current job via lfFailJob() (--serve safe).
+inline void prepareSp128(int n, int maxH) {
+  static LF_TLS bool sp128Hooked = false;
+  if (!sp128Hooked) {
+    FORGET_HOOKS.push_back([] { releaseSp128(); });
+    sp128Hooked = true;
+  }
+  auto& m = sp128::meta();
+  (void)sp128::prepareSp128Impl<cudaError_t>(
+      m, n, maxH, capturingNow(), cudaSuccess, cudaErrorMemoryAllocation,
+      [](float** p, size_t bytes) -> cudaError_t {
+        ++MEM_GEN;
+        return lfMalloc(p, bytes);
+      },
+      [](void* p) -> cudaError_t {
+        ++MEM_GEN;
+        return lfFree(p);
+      },
+      [](cudaError_t err) {
+        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+      },
+      [](size_t bytes) {
+        scratchReportOOM("fl90.sp128", bytes);
+        lfFailJob("flash90 sp128: out of device memory allocating selector buffers");
+      },
+      [](cudaError_t err, const char* msg) {
+        if (err == cudaSuccess) lfFailJob(msg);
+        lfFailJob(std::string(msg) + ": " + cudaGetErrorString(err));
+      });
+}
+#endif
 #endif
 #if !defined(LF_FLASH90_TU)
 inline bool pvOverflowed() {
@@ -226,6 +275,10 @@ inline void resetJobPvHacc() {
 #if LF_BILINEAR_QK_D32_ANY
   QK32_ATTN = false;
 #endif
+#if LF_FL_SP_128TILE != 0
+  SP128_ALLOWED = false;
+  sp128::meta().resetJobFlags();
+#endif
 }
 #endif
 // Internal linkage: approxExpAllowed()/pv8ApproxOn() read TU-local gApprox under LF_FLASH90_TU and lfmath::allow*Approx() in main TUs.
@@ -254,6 +307,19 @@ static inline bool pv8ApproxOn() {
   return lfmath::allowApprox();
 #endif
 }
+#if LF_FL_SP_128TILE != 0
+static inline bool sp128Allowed() {
+#if LF_FL_SP_PASSES == 0
+  return false;
+#elif defined(LF_FLASH90_TU)
+  return SP128_ALLOWED && pv8ApproxOn() && sp128::sp128Enabled();
+#elif defined(LF_AF3_MAIN_TU)
+  return sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() && sp128::sp128Enabled();
+#else
+  return false;
+#endif
+}
+#endif
 #ifndef LF_FL_LONG_VSCALE
 #define LF_FL_LONG_VSCALE 1
 #endif
@@ -271,6 +337,11 @@ static inline int pvHaccVScaleK(int n = 0, int heads = 4, bool fp8Qk = false) {
     // Plain Q8/K8 keeps V in half. The producer and output inverse share this plan.
     k = k < 7 ? 7 : k;
   }
+#if LF_FL_SP_128TILE != 0
+  if (LF_FL_LONG_VSCALE && k > 0 && n >= sp128::MIN_N && n <= sp128::MAX_N && sp128Allowed()) {
+    k = k < 7 ? 7 : k;
+  }
+#endif
   return k;
 }
 // Hopper, --fp8 --approx, 2049..4096. Try the full grid independently
@@ -510,6 +581,12 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #define LF_GATED_4X4_LONG 1
 #endif
   if (LF_GATED_4X4_LONG && n >= 2048 && n <= 4096 && pvHaccVScaleK(std::max(n, 2049), heads) == 6) return ldexpf(1.f, -6);
+#if LF_FL_SP_128TILE != 0
+  if (LF_GATED_4X4_LONG && n >= sp128::MIN_N && n <= sp128::MAX_N && sp128Allowed()) {
+    const int vk = pvHaccVScaleK(n, heads);
+    if (vk >= 6) return ldexpf(1.f, -vk);
+  }
+#endif
   if (n > 2047 || pvHaccVScaleK(n, heads) != 5) return 1.f;
   return ldexpf(1.f, -5);
 }
@@ -653,6 +730,25 @@ static inline bool shortTail(int sms) {
 }
 #else
 [[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads);
+#endif
+#endif
+#if LF_FL_SP_128TILE != 0
+#if defined(LF_FLASH90_TU)
+[[noreturn]] void failSp128Launch(cudaError_t err, const char* stage);
+#elif defined(LF_FLASH90_LINKED)
+#if LF_OWN(0)
+[[noreturn]] void failSp128Launch(cudaError_t err, const char* stage) {
+  if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+  lfFailJob(std::string("flash90 sp128: ") + (stage ? stage : "launch") + " failed: " + cudaGetErrorString(err));
+}
+#else
+[[noreturn]] void failSp128Launch(cudaError_t err, const char* stage);
+#endif
+#else
+[[noreturn]] inline void failSp128Launch(cudaError_t err, const char* stage) {
+  if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+  lfFailJob(std::string("flash90 sp128: ") + (stage ? stage : "launch") + " failed: " + cudaGetErrorString(err));
+}
 #endif
 #endif
 
@@ -2210,11 +2306,25 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                                  { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(0));
                 }
-#if LF_FL16_4X2_BS
-                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
 #endif
-#else
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
+                if (!p.spBuf && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+                    !PV_HACC_OFF && !PV_HACC_HOLD && !qBias && !p.gate8 && !p.pv8tPack &&
+                    posS == 4 * W && rowS == (size_t)n * 4 * W &&
+                    p.n >= sp128::MIN_N && p.n <= sp128::MAX_N && p.heads == 4 && sp128Allowed()) {
+                  if (GATE_OUT.row0 == 0 && at == 0) { sp128::meta().resetBias(); }
+                  if (sp128::launchSelector(qkvg + at * rowS, nullptr, bias, p.biasT, p.n, (int)r,
+                                            GATE_OUT.row0 + (int)at, stride, p.heads, sp128::IN_F16,
+                                            0, scale * LOG2E, STREAM, failSp128Launch)) {
+                    p.spBuf = sp128::meta().spBuf;
+                    p.spPrebuilt = true;
+                  }
+                }
+#endif
 #if LF_FL16_4X2_BS
+#if LF_FL_SP_PASSES != 0 && ((LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0) || LF_FL_SP_128TILE != 0)
+                if (p.spBuf || !launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
+#else
                 if (!launchStreamRows16_4x2BsTU(p, sms, last, rowHeads, STREAM, usePdl3))
 #endif
 #endif
@@ -2531,6 +2641,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                       p.rows == p.n && p.n >= LF_FL_SP_MIN_N && p.heads <= 16 &&
                       ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= 32) {
                     p.spBuf = spBufDev();
+                  }
+#endif
+#if LF_FL_SP_128TILE != 0
+                  if (!p.spBuf && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && !p.pv8t && !p.pv8tPack &&
+                      p.outSc >= 16.f && !PV_HACC_OFF && !PV_HACC_HOLD && !qBias && !p.gate8 && !irs &&
+                      p.n >= sp128::MIN_N && p.n <= sp128::MAX_N && p.heads == 4 && sp128Allowed()) {
+                    if (GATE_OUT.row0 == 0 && at == 0) { sp128::meta().resetBias(); }
+                    if (sp128::launchSelector(qkvg + at * n * 4 * W, nullptr, bias, p.biasT, p.n, (int)r,
+                                              GATE_OUT.row0 + (int)at, stride, p.heads, sp128::IN_K8Q8,
+                                              0, sp128::QK_LOGIT_CORR, STREAM, failSp128Launch)) {
+                      p.spBuf = sp128::meta().spBuf;
+                      p.spPrebuilt = true;
+                    }
                   }
 #endif
 #endif
@@ -3287,6 +3410,19 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
     p.spPrebuilt = true;
   }
 #endif
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
+  if (!p.spBuf && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+      !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= sp128::MAX_H &&
+      p.n >= sp128::MIN_N && p.n <= sp128::MAX_N && sp128Allowed()) {
+    if (GATE_OUT.row0 == 0) { sp128::meta().resetBias(); }
+    const int lay16 = p.qBytes ? sp128::IN_Q8_F16 : sp128::IN_F16;
+    if (sp128::launchSelector(qkvg, nullptr, bias, p.biasT, p.n, (int)rows, GATE_OUT.row0,
+                              stride, p.heads, lay16, 0, p.qBytes ? 1.f : (scale * LOG2E), STREAM, failSp128Launch)) {
+      p.spBuf = sp128::meta().spBuf;
+      p.spPrebuilt = true;
+    }
+  }
+#endif
   const bool rowDefault = (sms >= 132 && n <= 1400) || n <= 1280;
   int mode = 0;
 #if LF_FL16_SEER_MAP22 && LF_FL_SP_PASSES && LF_FL_SP_SEER && LF_FL16_SEER_WIDE
@@ -3426,6 +3562,22 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         {
           p.spBuf = (sparse && n >= LF_FL_SP_MIN_N && heads <= 16 && qt1 <= 32) ? spBufDev() : nullptr;
         }
+#if LF_FL_SP_128TILE != 0
+        if (!p.spBuf && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+            !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= sp128::MAX_H &&
+            p.n >= sp128::MIN_N && p.n <= sp128::MAX_N && sp128Allowed() &&
+            (!p.pv8tPack || GATE_OUT.kvPack)) {
+          if (GATE_OUT.row0 == 0 && at == 0) { sp128::meta().resetBias(); }
+          const int lay8 = p.pv8tPack ? sp128::IN_K8Q8_PACK : sp128::IN_K8Q8;
+          if (sp128::launchSelector(reinterpret_cast<const half*>(p.gate8),
+                                    p.pv8tPack ? GATE_OUT.kvPack : nullptr, bias, p.biasT,
+                                    p.n, (int)r, GATE_OUT.row0 + (int)at, stride, p.heads, lay8,
+                                    0, sp128::QK_LOGIT_CORR, STREAM, failSp128Launch)) {
+            p.spBuf = sp128::meta().spBuf;
+            p.spPrebuilt = true;
+          }
+        }
+#endif
 #endif
         if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)
           p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
@@ -3739,6 +3891,9 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
 #else
   PV8_APPROX = ((!GATE_OUT.k8 && n >= 288 && n < STREAM_MIN16) || (LF_FLASH90_GATED_HACC && n >= 129 && n <= 512)) ? lfmath::allowApprox() : ap;
 #endif
+#if LF_FL_SP_128TILE != 0
+  SP128_ALLOWED = sp128Allowed();
+#endif
   if constexpr (D == 32) {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf && ((LF_FLASH90_NOGATE_SHORT && n >= 129 && n <= 192) || (n >= 193 && n <= 256) || (LF_FLASH90_NOGATE_MED && n >= 257 && n <= 320) || (LF_FLASH90_GATED_HACC && lfmath::allowApprox() && n >= 129 && n <= 512))) PV_HACC_USED = true;
@@ -3765,6 +3920,9 @@ void runStrided(const half* qkvg, const half* bias, int stride, OT* out, int n, 
 #else
   PV8_APPROX = ap;
 #endif
+#if LF_FL_SP_128TILE != 0
+  SP128_ALLOWED = sp128Allowed();
+#endif
   tu_run32(std::is_same_v<OT, __nv_bfloat16>, qkvg, bias, stride, out, n, heads, rows, scale, nullptr, ors, ops, STREAM,
            ((trunkPdlMask() & (1 << 3)) != 0) && pdlUse(), ap, irs, ips);
 }
@@ -3777,6 +3935,9 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
   PV8_APPROX = lfmath::allowApprox();
 #else
   PV8_APPROX = (LF_FLASH90_GATED_HACC && n >= 129 && n <= 512) ? lfmath::allowApprox() : ap;
+#endif
+#if LF_FL_SP_128TILE != 0
+  SP128_ALLOWED = sp128Allowed();
 #endif
   if constexpr (D == 32) {
     unsigned* ovf = (LF_FLASH90_GATED_HACC && ap && lfmath::allowApprox() && !PV_HACC_OFF && !PV_HACC_HOLD && n >= 129 && n <= 512) ? pvOvfDev() : nullptr;

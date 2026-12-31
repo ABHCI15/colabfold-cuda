@@ -5462,6 +5462,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (bwAlign && R < (size_t)n) R -= R % bwAlign;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0 && defined(LF_AF3_MAIN_TU)
+      // Keep 4-row sp128 selector groups aligned across chunks without ever raising low-VRAM R < 64.
+      fl90::sp128::BlockScope sp128BlockScope1(true);
+      if (fl90::SPARSE_PASS && fl90::sp128Allowed() && !f8 && PAIR16 && C == 128 && Wd == 128 && D == 32 &&
+          MASK_ALL_ONES && hopperKernels() && !mg::splitting(pair) &&
+          n >= fl90::sp128::MIN_N && n <= fl90::sp128::MAX_N &&
+          fl90::pairformerSparseEligible(pre.c_str(), true)) {
+        if (!fl90::sp128::alignChunkRows4OrSkip(n, R, glo)) {
+          fl90::sp128::meta().blockOk = false;
+        }
+      }
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
       // Pick one Q/K width for the full grid, including a last chunk below MIN_BLOCKS.
       const bool useMla8 = f8 && pair_mla::active8(n) && !gateBias && !fusedGin && !lean && glo == 0 && ghi == n &&
@@ -6890,6 +6902,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // directOut already requires MASK_ALL_ONES.
   const bool adaWide = LF_GRID_EVEN_CHUNKS && std::is_same_v<T, half> && D == 32 && C >= 256 && gridTotal > R && evenR >= 16 &&
                        !GRID_JOIN.want && PAIR16 && directOut && ccOf() == 89;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0 && defined(LF_AF3_MAIN_TU)
+  // evenChunks already advances in 16-row (4-group) steps; align the fallback chunk step without ever raising R < 64.
+  fl90::sp128::BlockScope sp128BlockScope2(true);
+  if (fl90::SPARSE_PASS && fl90::sp128Allowed() &&
+      PAIR16 && D == 32 && MASK_ALL_ONES && hopperKernels() && !mg::splitting(pair) && !GRID_JOIN.want &&
+      n >= fl90::sp128::MIN_N && n <= fl90::sp128::MAX_N &&
+      heads >= fl90::sp128::MIN_H && heads <= fl90::sp128::MAX_H &&
+      fl90::pairformerSparseEligible(pre.c_str())) {
+    if (evenChunks) {
+      if ((glo & 3) != 0) fl90::sp128::meta().blockOk = false;
+    } else if (!keep64 && !adaWide && !ada64) {
+      if (!fl90::sp128::alignChunkRows4OrSkip(n, R, glo)) {
+        fl90::sp128::meta().blockOk = false;
+      }
+    }
+  }
+#endif
   const size_t pairR = R / 2 * 2;
   const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {

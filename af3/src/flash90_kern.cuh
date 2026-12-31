@@ -264,8 +264,11 @@ struct Params {
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
   uint32_t* spBuf = nullptr; // (block-sparse 8-bit pair attention tile mask / score scratch buffer)
   const float* vCorr = nullptr; // (V-Smooth: [heads*32] slice-invariant static b_V - vShift restored in writeOut4x4)
-#if LF_FL_SP_SEER != 0
-  bool spPrebuilt = false;   // (true when seer::launchSelector already populated spBuf with buf[0]==2)
+#ifndef LF_FL_SP_128TILE
+#define LF_FL_SP_128TILE 0
+#endif
+#if LF_FL_SP_SEER != 0 || LF_FL_SP_128TILE != 0
+  bool spPrebuilt = false;   // (true when seer::launchSelector or sp128::launchSelector already populated spBuf)
 #endif
 #if LF_FL_SP_QK
   const uint8_t* spQ = nullptr;  // full 8-bit pass, [head][row][position][32] or [row][position][128]
