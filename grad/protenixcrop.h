@@ -134,7 +134,23 @@ struct FlatIntMap {
     (void)findOrInsert(key, 0, ins);
   }
 };
+}  // namespace detail
 
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_PX_CROP_HOST) && LF_GRAD_PX_CROP_HOST && !defined(LF_GRAD_PX_CROP_HOST_IMPL)
+std::vector<Token> tokens(int n, int dense, const int* asym, const std::vector<int>& centre, const std::vector<char>& exists,
+                          const int* uid, const std::vector<double>& xt, const std::vector<double>& gm);
+Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<int>& refChains, Draws& D,
+          const std::vector<double>& weights = {0.2, 0.4, 0.4});
+#else
+#ifdef LF_GRAD_PX_CROP_HOST_IMPL
+#define PXCROP_API
+#else
+#define PXCROP_API inline
+#endif
+
+namespace detail {
 struct UidSpan {
   int first = -1;
   int last = -1;
@@ -1909,8 +1925,8 @@ static inline void interfaceSparseAvx512(const Token* __restrict__ tp, int n, Cr
 // the tokens from the trainer's layout: [n] chains (any labels: numbered from 0 here in order of appearance), each
 // token's centre slot (CA, C1', an atomised token's atom; -1 none), its existing slots, the reference spaces and the
 // truth by slot
-inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::vector<int>& centre, const std::vector<char>& exists,
-                                 const int* uid, const std::vector<double>& xt, const std::vector<double>& gm) {
+PXCROP_API std::vector<Token> tokens(int n, int dense, const int* asym, const std::vector<int>& centre, const std::vector<char>& exists,
+                                     const int* uid, const std::vector<double>& xt, const std::vector<double>& gm) {
   if (n <= 0) return {};
   if (dense < 0) throw std::invalid_argument("pxcrop::tokens: negative dense slot count");
   if (!asym || !uid) throw std::invalid_argument("pxcrop::tokens: null asym or uid pointer");
@@ -1985,8 +2001,8 @@ inline std::vector<Token> tokens(int n, int dense, const int* asym, const std::v
   return out;
 }
 
-inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<int>& refChains, Draws& D,
-                 const std::vector<double>& weights = {0.2, 0.4, 0.4}) {
+PXCROP_API Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<int>& refChains, Draws& D,
+                     const std::vector<double>& weights = {0.2, 0.4, 0.4}) {
   if (cropSize < 0) throw std::invalid_argument("pxcrop::crop: negative cropSize");
   const int n = (int)tok.size();
   static const char* names[3] = {"ContiguousCropping", "SpatialCropping", "SpatialInterfaceCropping"};
@@ -2876,5 +2892,8 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
   out.keep = std::move(keep);
   return out;
 }
+
+#undef PXCROP_API
+#endif
 
 }  // namespace pxcrop

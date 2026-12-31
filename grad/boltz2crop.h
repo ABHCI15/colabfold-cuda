@@ -66,6 +66,25 @@ namespace b2crop {
 
 struct Token { int asym, res; std::array<double, 3> c; bool resolved; int atoms; };
 
+// an entry's tokens and interfaces from the trainer's layout: [n] chains and residue indices, each token's centre slot
+// (b2::Layout's, -1 for none) and its existing slots, the truth and its resolved mask by slot
+struct Entry { std::vector<Token> tok; std::vector<int> chains; std::vector<std::pair<int, int>> ifaces; };
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_B2_CROP_HOST) && LF_GRAD_B2_CROP_HOST && !defined(LF_GRAD_B2_CROP_HOST_IMPL)
+Entry entry(int n, int dense, const int* asym, const int* res, const std::vector<int>& center, const std::vector<char>& exists,
+            const std::vector<double>& xt, const std::vector<double>& gm);
+std::vector<int> crop(const Entry& E,
+                      int maxTokens, int maxAtoms, const std::function<int(int)>& draw, int chain = -1,
+                      std::pair<int, int> iface = {-1, -1}, int minNeighbourhood = 0, int maxNeighbourhood = 40);
+#else
+#ifdef LF_GRAD_B2_CROP_HOST_IMPL
+#define B2CROP_API
+#else
+#define B2CROP_API inline
+#endif
+
 namespace detail {
 // Keep ordinary squared distances unchanged. At either end of the range, shift by a
 // power of two before squaring, leaving room to sum three squared components.
@@ -2053,11 +2072,8 @@ inline std::vector<std::pair<int, int>> interfaces(const std::vector<std::array<
   return detail::interfacesCore(px.data(), py.data(), pz.data(), pcid.data(), px.size(), rawChain, cutoff, e, r2);
 }
 
-// an entry's tokens and interfaces from the trainer's layout: [n] chains and residue indices, each token's centre slot
-// (b2::Layout's, -1 for none) and its existing slots, the truth and its resolved mask by slot
-struct Entry { std::vector<Token> tok; std::vector<int> chains; std::vector<std::pair<int, int>> ifaces; };
-inline Entry entry(int n, int dense, const int* asym, const int* res, const std::vector<int>& center, const std::vector<char>& exists,
-                   const std::vector<double>& xt, const std::vector<double>& gm) {
+B2CROP_API Entry entry(int n, int dense, const int* asym, const int* res, const std::vector<int>& center, const std::vector<char>& exists,
+                       const std::vector<double>& xt, const std::vector<double>& gm) {
   Entry E;
   if (n <= 0) return E;
   if (dense < 0) throw std::invalid_argument("b2crop::entry: negative dense slot count");
@@ -2194,9 +2210,9 @@ inline double dist(const std::array<double, 3>& p, const std::array<double, 3>& 
 // the crop: the kept tokens' indices, ascending. `draw(n)` is a uniform draw in [0, n) - numpy's randint(n), and
 // choice(list) as list[randint(len)]; `chain` / `iface` the sampler's chain or interface (-1 / {-1, -1}: none).
 // Throws where Boltz raises.
-inline std::vector<int> crop(const Entry& E,
-                             int maxTokens, int maxAtoms, const std::function<int(int)>& draw, int chain = -1,
-                             std::pair<int, int> iface = {-1, -1}, int minNeighbourhood = 0, int maxNeighbourhood = 40) {
+B2CROP_API std::vector<int> crop(const Entry& E,
+                                 int maxTokens, int maxAtoms, const std::function<int(int)>& draw, int chain = -1,
+                                 std::pair<int, int> iface = {-1, -1}, int minNeighbourhood = 0, int maxNeighbourhood = 40) {
   const auto& tok = E.tok;
   const auto& chains = E.chains;
   const auto& ifaces = E.ifaces;
@@ -3002,5 +3018,8 @@ inline std::vector<int> crop(const Entry& E,
   std::sort(result.begin(), result.end());
   return result;
 }
+
+#undef B2CROP_API
+#endif
 
 }  // namespace b2crop
