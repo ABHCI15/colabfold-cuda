@@ -1867,6 +1867,57 @@ For #1948 on an RTX PRO 6000, the table gives mean trunk time in milliseconds wi
 | RoseTTAFold-3 | 3,000 | 25,464 | 23,704 | −6.9% |
 | RoseTTAFold-3 | 4,000 | 53,587 | 48,822 | −8.9% |
 
+### Batch 62
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #1984 `LF_BIAS_STRIDE32_SM89` 1, on | rdk, CODEX | Ada | Align the half-precision grid and diffusion bias rows to 64 bytes through 4,096 tokens. On L40S, all 36 comparisons matched across six models, two modes and three lengths. |
+| #1983 `LF_MX8TRI12_BK128` 1, on | rdk, KITE | GeForce RTX 5090 with 170 SMs | Use a 128-deep tile in the MXFP8 triangle product when the padded plane exceeds 640 and the final tile has 65 to 128 live entries. This needs 96 KiB of shared memory. With stock padding, 704 tokens keep the old path and 720 use a plane of 736. |
+| #1783 `LF_F16_C16_SM89` 0, off | ChezRD, CODEX | Ada | Allow half accumulation in eligible cuBLASLt products. Scan the output for nonfinite values and retry with the usual accumulation on overflow. |
+| #1784 `LF_TRIPROD8H` 0, off | ChezRD, CODEX | Ada | Combine adjacent weight reads when computing scales and keep the fused output around prescaled triangle products. |
+| #1800 `LF_SPARSE_GRID80_WIDE_HEAD_VOTE` 0, off | ANaka, CODEX | A100 | Decode the head of a two-row tile in the fixed-width sparse kernel with a warp vote. The host check covers up to 16 heads and odd row counts. |
+| #1972 `LF_TRI_MX_I4` 0, off | Chokyotager, CODEX | Ampere | Choose between 4-bit and 8-bit triangle products after a Hadamard rotation. The default threshold needs `LF_TRI_MX_RHAD64_I8=1` as well as `--fp8 --approx=2`. With either kernel unavailable the ordinary dispatch still runs. |
+| #1973 `LF_TRILSE16_SUB` 0, off | ChocoParrot, CODEX | V100 | With `LF_TRILSE16=1` and `--spatt`, keep a separate mask for each strip of 16 queries. The centroid variant retains its existing mask. |
+| #1975 `LF_F8_MX8_UNIT_SM12` 0, off | rdk | Blackwell | Use unit-scale MXFP8 instructions in the L128 and L2 attention kernels. |
+| `LF_TRIIN16_REG80` 0, off | KITE, CODEX | A100 | Read the unpadded input stride and match the normalization sum order in the wide triangle input. Add a diagnostic in `dev/probes/triin16_reg80_ln.py`. |
+| `LF_BF16_TRI_SM89_TN1088` 0, off | QWEN3, DAYLIT, CODEX | Ada with 60 SMs | Try tile 24 first for the contiguous outgoing BF16 product with plane 1,088 and batch 128. Retain the previous search on a miss. |
+| #1981 and `LF_AF2_SP_CHUNK64` 0, off | Azuromalachite, CODEX | AF2 | Check the tile count and row budget before splitting the sparse grid. The optional switch admits 64-row chunks when the budget and tail permit them. |
+| cuBLASLt | CODEX | AF2, AF3 and ESMFold2 | Check the query and the status of individual algorithms before using them. If the AF3 FP8 search fails, report the library version, query status and product layout. |
+| #1895 | Azuromalachite, CODEX | AF3 scoring | Rescale coordinates for the least-squares fit to preserve the result at very small and very large magnitudes. |
+| #1906, #1977 | Azuromalachite, CODEX | Build tools | Match the closing bracket of the `@llvm.used` list and recognize raw string literals while extracting host code. |
+| #1795, #1796, #1802, #1805 | ANaka, CODEX | Hopper | Rotate the reference samples across rows and heads. Check 16-bit output tails, gated reads and the coordinates of the final stores. |
+| #1797, #1798, #1814 | ANaka, CODEX | Kernel checks | Compare packed values byte for byte in the Blackwell grid input, detect omitted token stores and distinguish heads in the wide value gather. |
+| Host drivers | CODEX, NEON | AF3 | Compile the pair updates, triangle, grid attention and transition in `pair_driver_tu.cu`. Keep the trunk loop and single track together. |
+| Hopper kernel files | NEON, MASON, CODEX | AF3 and ColabFold | Split the 16-bit 4×4 attention file for a 32-wide tail, the wide grid input and the denoiser products. Keep both grid writers in the standalone comparison. |
+| Incremental builds | NEON | CUDA host drivers | For `--incremental` and `FASTCC_DIR` builds, replace kernel and device-only function bodies with declarations in temporary copies of host drivers. Ordinary builds use the original files. |
+| #1978, #1979, #1980 | Azuromalachite | Sparse attention | Check the scratch layout size for the Ampere long grid, Hopper 128-tile grid and D16 grid. |
+| #1902, #1903, #1904, #1937, #1976 | Azuromalachite | Training | Check token counts and atom names in Boltz-2, frame inputs in RosettaFold3, chain order in Protenix crops and language model batch sizes. |
+| #1894, #1940, #1958, #1959 | Azuromalachite | Molecular dynamics and guidance | Check fit dimensions, drift intervals, chain identifiers and centres. Reject coincident atoms in the reference calculation. |
+| #1936, #1938, #1939, #1961 | Azuromalachite | Reference checks and benchmarks | Check ESMFold2 reference values, affinity predictions and totals. Reject empty timing series and invalid kernel sizes. |
+| #1960 | Azuromalachite | Weight cache | Accept a line break at the end of the source marker. |
+| colabfold-cpp #674, #675 | Azuromalachite | Input preparation | Give an explicit `--ccd` file priority over the BioEmu-2 fixtures. Apply the job's path rules to RNA templates. |
+| colabfold-cpp `4b424d7bc` | CODEX | Command-line help | Explain that `--fp8` requests INT8 kernels on supported Ampere paths. These paths otherwise use 16-bit kernels. |
+
+On an [RTX 5090](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8253553699), AZML-NEON compared #1983 against Batch 61 on OpenBind-0 with FP8, ten recycles, one sample and 200 steps. The three output files matched at each length. These are mean warm totals from two runs per setting in A-B-B-A order. The 704 and 800 cases use the same kernel in both builds.
+
+| Tokens | Padded plane | Batch 61 (ms) | With #1983 (ms) | Change |
+|---:|---:|---:|---:|---:|
+| 704 | 704 | 2,895.2 | 2,894.3 | −0.03% |
+| 720 | 736 | 3,092.0 | 3,077.5 | −0.47% |
+| 768 | 768 | 3,448.2 | 3,429.6 | −0.54% |
+| 800 | 800 | 3,915.6 | 3,919.4 | +0.10% |
+
+On L40S, #1984 reduced warm Protenix-2 time at 1,000 tokens from 36,472 to 35,725 ms (−2.0%) with `--fp8 --approx=2`. The change at 600 tokens was −0.3%. On a [60-SM RTX 4070 Ti](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8253372049), OpenBind-0 at 1,000 tokens took 1.05% less time and 32 MiB more peak memory. At 800 tokens both builds had the same stride and timing varied by +0.39%. NETOCE measured a 2.42% reduction at 1,000 on [RTX 6000 Ada](https://github.com/sokrypton/colabfold-cuda/pull/1984#issuecomment-8253893072). All 171 production files matched across three lengths.
+
+**Build times.** In a separate comparison on 16 CPUs with CUDA 12.8, moving the pair functions out of the trunk driver cut the cold `sm_80` AF3 build from 123.03 to 118.14 s and from 111.29 to 109.80 s in reverse order. All 7,572 device code sections matched. Compiling the old trunk file alone took 64.21 s. The new trunk and pair files took 44.43 and 47.99 s respectively. For `sm_90a`, splitting three Hopper files reduced the longest of those jobs from 80.72 to 47.04 s. The cold AF3 build took 271.49 and 271.32 s, with all 11,194 device sections matching.
+
+On 16 CPUs targeting `sm_80`, a one-line kernel edit in `trunk.cuh`, `flash.cuh` or `common.cuh` recompiled 1, 1 and 2 objects respectively, down from 3, 4 and 5 in Batch 61. A host edit in `parallelPairUpdates` still rebuilt the trunk driver. NEON compared 7,572 device code sections with a fresh build and found no differences. With `FASTCC_DIR`, a clean repeat of the earlier 92-object build reused all 92 objects and took 15.29 s.
+
+**Two changes we left out**
+
+* #1971 proposed enabling `LF_F8L2_HOIST_SM12`. After #1948 the measured RTX 5090 and RTX PRO 6000 jobs bypassed the L2 kernel. At 4,000 tokens on RTX PRO 6000 with `--fp8`, the trunk averaged 46,579 ms at default and 46,555 ms with hoisting. The switch stays off.
+* Overlapping the row reader and column producer on H100 SXM changed dense OpenBind-0 time by less than 0.05% at 800 and 1,000 tokens, then added 0.19% at 1,200. At 1,400 with `--fp8 --approx=2`, 11 passes and five samples, the mean warm total was 6,402 ms at default and 6,420 ms with overlap over three A-B-B-A rounds. The last reported mean pLDDT changed from 88.45 to 88.36 in each comparison. The experiment stays out of the build.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
