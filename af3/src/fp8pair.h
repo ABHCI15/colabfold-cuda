@@ -28,6 +28,12 @@ constexpr size_t triIn8Smem() {
 #ifndef LF_TRIOUT_G8_SM89
 #define LF_TRIOUT_G8_SM89 1
 #endif
+#ifndef LF_TRIOUT_G8_SM121
+#define LF_TRIOUT_G8_SM121 0
+#endif
+#ifndef LF_TOUT_TIN_G8_SM121
+#define LF_TOUT_TIN_G8_SM121 0
+#endif
 #ifndef LF_TRIOUT_G8_HI_SM12
 #define LF_TRIOUT_G8_HI_SM12 1  // 1: enable triOutG8 on high-SM sm_120 (sms >= 170) once triangle working set exceeds L2
 #endif

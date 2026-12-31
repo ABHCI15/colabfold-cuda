@@ -156,6 +156,7 @@ inline size_t deviceL2Bytes() {
 inline bool triOutG8CardOk() {
   const int cc = ccOf();
   return (cc == 120 && (gemm16Sms() < 114 || (LF_TRIOUT_G8_HI_SM12 && gemm16Sms() >= 170))) ||
+         (LF_TRIOUT_G8_SM121 && cc == 121) ||
          (LF_TRIOUT_G8_SM89 && cc == 89);
 }
 inline bool triOutG8SizeOk(int np) {
@@ -218,7 +219,8 @@ inline bool toutTinG8SizeOk(int n) {
   return (size_t)n * (size_t)n * 512 > deviceL2Bytes();
 }
 inline bool toutTinG8Ready() {
-  if (ccOf() != 89 || !fitsSmem(toutTinG8Smem())) return false;      // (level on the RTX PRO 6000)
+  const int cc = ccOf();
+  if (!(cc == 89 || (LF_TOUT_TIN_G8_SM121 && cc == 121)) || !fitsSmem(toutTinG8Smem())) return false;      // (level on the RTX PRO 6000)
   static LF_TLS int ready = -1;
   if (ready < 0) {
     if (capturingNow()) return false;
