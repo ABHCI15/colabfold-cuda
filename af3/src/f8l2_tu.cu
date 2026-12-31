@@ -7,6 +7,12 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#ifndef LF_F8_MX8_UNIT_SM12
+#define LF_F8_MX8_UNIT_SM12 0
+#endif
+#if LF_F8_MX8_UNIT_SM12 != 0 && LF_F8_MX8_UNIT_SM12 != 1
+#error "LF_F8_MX8_UNIT_SM12 must be 0 or 1"
+#endif
 
 namespace f8l2 {
 static_assert(SMEM == 49152 && (size_t)MINB * (SMEM + 1024) <= 101376, "2 CTAs/SM fit sm_120/sm_121 99 KB max dynamic SMEM");
@@ -50,7 +56,13 @@ __device__ __forceinline__ void mma8h(uint32_t* d, const uint32_t* a, uint32_t b
 #define LF_SM12_MX8_UNIT_MMA 0
 #endif
 __device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#if LF_F8_MX8_UNIT_SM12 && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+  const uint32_t s = 0x7F7Fu;
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %10, {0,0};\n"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+#elif LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   asm("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
       "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, s, {0,0}, s, {0,0};\n}\n"
@@ -63,7 +75,13 @@ __device__ __forceinline__ void mma8f(float* d, const uint32_t* a, uint32_t b0, 
 }
 __device__ __forceinline__ void mma8f_lsum(float& d0, float& d2, const uint32_t* a, uint32_t b0, uint32_t b1) {
   float d[2];
-#if LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#if LF_F8_MX8_UNIT_SM12 && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+  const uint32_t s = 0x7F7Fu;
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+               "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000}, %10, {0,0}, %10, {0,0};\n"
+               : "+f"(d0), "=f"(d[0]), "+f"(d2), "=f"(d[1])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(s));
+#elif LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
   asm("{\n .reg .b32 s;\n mov.b32 s, 0x7F7F;\n "
       "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,0f00000000,%2,0f00000000}, s, {0,0}, s, {0,0};\n}\n"
@@ -95,7 +113,7 @@ flash8L2Sm12K(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8, con
               const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK, int heads,
               size_t rows, float scale, const float* __restrict__ qBias, int sw) {
 #if F8L2_DEV
-#if LF_F8L2_HOIST_SM12 && !(LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)))
+#if LF_F8L2_HOIST_SM12 && (!(LF_SM12_MX8_UNIT_MMA && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))) || LF_F8_MX8_UNIT_SM12)
   constexpr int D = 32, NTR = WARPS * 32;
   constexpr int KROW = D, VROW = BK, KT = BK * KROW, VT = D * VROW;
   constexpr int ES = D * 4 + 32, EW = 16 * ES;                       // exact stock flash8 float staging for NOGATE=false
