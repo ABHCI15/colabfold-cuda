@@ -779,6 +779,7 @@ TR90_DEVI void mma128e8hz(uint32_t (&d)[32], const uint32_t (&a)[4], uint32_t lo
       "=r"(d[24]), "=r"(d[25]), "=r"(d[26]), "=r"(d[27]), "=r"(d[28]), "=r"(d[29]), "=r"(d[30]), "=r"(d[31])
     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "n"(OFF >> 4));
 }
+TR90_DEVI float reluNan(float v) { return !(v <= 0.f) ? v : 0.f; }
 TR90_DEVI uint32_t e8x2(float lo, float hi) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(r) : "f"(lo), "f"(hi)); return (uint32_t)r; }
 TR90_DEVI uint32_t e8x2h(uint32_t h2) { uint16_t r; asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(r) : "r"(h2)); return (uint32_t)r; }
 // A nonfinite W1 gate or up sum stays nonfinite through the half SwiGLU.
@@ -1892,10 +1893,10 @@ __global__ void __launch_bounds__(LayT::NTHR, 1) goutTrans90K(const __grid_const
           const int c0 = 2 * s, c1 = 2 * s + 1;
           const float2 u0 = __ldg(reinterpret_cast<const float2*>(p.b1 + tr90::BH * j + 8 * c0 + 2 * q));
           const float2 u1 = __ldg(reinterpret_cast<const float2*>(p.b1 + tr90::BH * j + 8 * c1 + 2 * q));
-          hf[s][0] = packH(fmaxf(a[4 * c0 + 0] + u0.x, 0.f), fmaxf(a[4 * c0 + 1] + u0.y, 0.f));
-          hf[s][1] = packH(fmaxf(a[4 * c0 + 2] + u0.x, 0.f), fmaxf(a[4 * c0 + 3] + u0.y, 0.f));
-          hf[s][2] = packH(fmaxf(a[4 * c1 + 0] + u1.x, 0.f), fmaxf(a[4 * c1 + 1] + u1.y, 0.f));
-          hf[s][3] = packH(fmaxf(a[4 * c1 + 2] + u1.x, 0.f), fmaxf(a[4 * c1 + 3] + u1.y, 0.f));
+          hf[s][0] = packH(reluNan(a[4 * c0 + 0] + u0.x), reluNan(a[4 * c0 + 1] + u0.y));
+          hf[s][1] = packH(reluNan(a[4 * c0 + 2] + u0.x), reluNan(a[4 * c0 + 3] + u0.y));
+          hf[s][2] = packH(reluNan(a[4 * c1 + 0] + u1.x), reluNan(a[4 * c1 + 1] + u1.y));
+          hf[s][3] = packH(reluNan(a[4 * c1 + 2] + u1.x), reluNan(a[4 * c1 + 3] + u1.y));
         }
         barWait(wFull + s2, ((w + 1) / L::NSLOT) & 1);
         wgFence();
@@ -5016,10 +5017,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluE8K(const __grid
               const int b1 = j * 128 + H * 64 + 8 * c1 + 2 * q;
               const float2 bb0 = p.b1 ? __ldg(reinterpret_cast<const float2*>(p.b1 + b0)) : make_float2(0.f, 0.f);
               const float2 bb1 = p.b1 ? __ldg(reinterpret_cast<const float2*>(p.b1 + b1)) : make_float2(0.f, 0.f);
-              hf8[sl][2 * hh]     = e8x2(fmaxf(fmaf(a2[4 * c0 + 0], inv1, bb0.x), 0.f) * MID_SC, fmaxf(fmaf(a2[4 * c0 + 1], inv1, bb0.y), 0.f) * MID_SC) |
-                                   (e8x2(fmaxf(fmaf(a2[4 * c1 + 0], inv1, bb1.x), 0.f) * MID_SC, fmaxf(fmaf(a2[4 * c1 + 1], inv1, bb1.y), 0.f) * MID_SC) << 16);
-              hf8[sl][2 * hh + 1] = e8x2(fmaxf(fmaf(a2[4 * c0 + 2], inv1, bb0.x), 0.f) * MID_SC, fmaxf(fmaf(a2[4 * c0 + 3], inv1, bb0.y), 0.f) * MID_SC) |
-                                   (e8x2(fmaxf(fmaf(a2[4 * c1 + 2], inv1, bb1.x), 0.f) * MID_SC, fmaxf(fmaf(a2[4 * c1 + 3], inv1, bb1.y), 0.f) * MID_SC) << 16);
+              hf8[sl][2 * hh]     = e8x2(reluNan(fmaf(a2[4 * c0 + 0], inv1, bb0.x)) * MID_SC, reluNan(fmaf(a2[4 * c0 + 1], inv1, bb0.y)) * MID_SC) |
+                                   (e8x2(reluNan(fmaf(a2[4 * c1 + 0], inv1, bb1.x)) * MID_SC, reluNan(fmaf(a2[4 * c1 + 1], inv1, bb1.y)) * MID_SC) << 16);
+              hf8[sl][2 * hh + 1] = e8x2(reluNan(fmaf(a2[4 * c0 + 2], inv1, bb0.x)) * MID_SC, reluNan(fmaf(a2[4 * c0 + 3], inv1, bb0.y)) * MID_SC) |
+                                   (e8x2(reluNan(fmaf(a2[4 * c1 + 2], inv1, bb1.x)) * MID_SC, reluNan(fmaf(a2[4 * c1 + 3], inv1, bb1.y)) * MID_SC) << 16);
             }
           }
           fenceR4(hf8[0]); fenceR4(hf8[1]);
@@ -5431,10 +5432,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16K(const __gri
         const int c0 = 2 * s, c1 = 2 * s + 1;
         const float2 u0 = p.b1 ? __ldg(reinterpret_cast<const float2*>(p.b1 + tr90::BH * j + 8 * c0 + 2 * q2)) : make_float2(0.f, 0.f);
         const float2 u1 = p.b1 ? __ldg(reinterpret_cast<const float2*>(p.b1 + tr90::BH * j + 8 * c1 + 2 * q2)) : make_float2(0.f, 0.f);
-        hf[s][0] = packH(fmaxf(a[4 * c0 + 0] + u0.x, 0.f), fmaxf(a[4 * c0 + 1] + u0.y, 0.f));
-        hf[s][1] = packH(fmaxf(a[4 * c0 + 2] + u0.x, 0.f), fmaxf(a[4 * c0 + 3] + u0.y, 0.f));
-        hf[s][2] = packH(fmaxf(a[4 * c1 + 0] + u1.x, 0.f), fmaxf(a[4 * c1 + 1] + u1.y, 0.f));
-        hf[s][3] = packH(fmaxf(a[4 * c1 + 2] + u1.x, 0.f), fmaxf(a[4 * c1 + 3] + u1.y, 0.f));
+        hf[s][0] = packH(reluNan(a[4 * c0 + 0] + u0.x), reluNan(a[4 * c0 + 1] + u0.y));
+        hf[s][1] = packH(reluNan(a[4 * c0 + 2] + u0.x), reluNan(a[4 * c0 + 3] + u0.y));
+        hf[s][2] = packH(reluNan(a[4 * c1 + 0] + u1.x), reluNan(a[4 * c1 + 1] + u1.y));
+        hf[s][3] = packH(reluNan(a[4 * c1 + 2] + u1.x), reluNan(a[4 * c1 + 3] + u1.y));
       }
 #pragma unroll
       for (int s = 0; s < 4; ++s) fenceR4(hf[s]);
@@ -5867,10 +5868,10 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3ReluF16HaccK(const _
         const float2 u1 = p.b1 ? __ldg(reinterpret_cast<const float2*>(p.b1 + tr90::BH * j + 8 * c1 + 2 * q2)) : make_float2(0.f, 0.f);
         const __half2 b0 = __float22half2_rn(u0);
         const __half2 b1 = __float22half2_rn(u1);
-        const __half2 r0 = __hmax2(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c0 + 0]), b0), hz);
-        const __half2 r1 = __hmax2(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c0 + 1]), b0), hz);
-        const __half2 r2 = __hmax2(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c1 + 0]), b1), hz);
-        const __half2 r3 = __hmax2(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c1 + 1]), b1), hz);
+        const __half2 r0 = __hmax2_nan(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c0 + 0]), b0), hz);
+        const __half2 r1 = __hmax2_nan(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c0 + 1]), b0), hz);
+        const __half2 r2 = __hmax2_nan(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c1 + 0]), b1), hz);
+        const __half2 r3 = __hmax2_nan(__hadd2(*reinterpret_cast<const __half2*>(&ah[2 * c1 + 1]), b1), hz);
         hf[s][0] = *reinterpret_cast<const uint32_t*>(&r0);
         hf[s][1] = *reinterpret_cast<const uint32_t*>(&r1);
         hf[s][2] = *reinterpret_cast<const uint32_t*>(&r2);

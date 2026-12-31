@@ -2429,10 +2429,10 @@ void launchPackColWres320TU(const uint8_t* w8, uint8_t* wOut, cudaStream_t strea
 #endif
 void launchF16_256TU(int C, unsigned grid, bool hacc, const Params& p, cudaStream_t stream);
 void launchF16TurnTU(int C, unsigned grid, const Params& p, cudaStream_t stream);      // (ginw90pp.cuh)
-void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
+cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream); // (ginw90pp.cuh)
 #if LF_GOUT16_GIN_WIDE
 void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t stream);
-void launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream);
+cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream);
 #endif
 void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream);          // (ginw90many.cuh)
 #if LF_GOUTW_LN90
@@ -2636,7 +2636,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         pr.g16 = fromRow16->g16;
         pr.pairDst = fromRow16->pairDst;
         pr.pvOvf = pvOvf;
-        launchF16RS128RowTU(C, tri90::smCount(), pr, STREAM);
+        CK(launchF16RS128RowTU(C, tri90::smCount(), pr, STREAM));
         return true;
       }
 #endif
@@ -2675,7 +2675,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
           pt.slabsOut = fromTout16->Kout / 64;
           pt.tilesRow = (n + 63) / 64;
           pt.totalTiles = n * pt.tilesRow;
-          launchF16ToutGinTU(C, tri90::smCount(), pt, STREAM);
+          CK(launchF16ToutGinTU(C, tri90::smCount(), pt, STREAM));
           return true;
         }
       }
@@ -2692,7 +2692,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       if (C == 384 || (LF_GINW16_RS320 && C == 320 && (!hacc || LF_GINW16_RS320_HACC))) {
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
                             {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-        launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM);
+        CK(launchF16RS128TU(C, hacc, tri90::smCount(), p, STREAM));
         return true;
       }
 #endif

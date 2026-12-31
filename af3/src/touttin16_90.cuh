@@ -77,6 +77,14 @@ template <int C> struct LayTT16 {
 };
 
 #if LF_GIN90
+template <int... I, typename Fn>
+__device__ __forceinline__ void ttForSlabs_(Fn&& fn, std::integer_sequence<int, I...>) {
+  (fn(std::integral_constant<int, I>{}), ...);
+}
+template <int N, typename Fn>
+__device__ __forceinline__ void ttForSlabs(Fn&& fn) {
+  ttForSlabs_(fn, std::make_integer_sequence<int, N>{});
+}
 __device__ __forceinline__ void ttLdsmX4T(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
@@ -430,21 +438,19 @@ __global__ void __launch_bounds__(384, 1) toutTinW90F16K(const __grid_constant__
 
     // Load normalized a_out into a[K16][4] registers (compile-time slab unroll -> 0 spills!), freeing O_A!
     uint32_t a[K16][4];
-    auto loadAout = [&]<int... SL>(std::integer_sequence<int, SL...>) {
-      ([&] {
-        if (SL < p.slabsOut) {
+    ttForSlabs<KS>([&](auto slTag) {
+      constexpr int SL = decltype(slTag)::value;
+      if (SL < p.slabsOut) {
 #pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const uint32_t chunk = (uint32_t)(2 * k + (lane >> 4));
-            const uint32_t addr = smU + (uint32_t)(SL * 16384) + (uint32_t)rowLocal * 128u + ((chunk ^ ((uint32_t)rowLocal & 7u)) << 4);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(a[SL * 4 + k][0]), "=r"(a[SL * 4 + k][1]),
-                           "=r"(a[SL * 4 + k][2]), "=r"(a[SL * 4 + k][3]) : "r"(addr) : "memory");
-          }
+        for (int k = 0; k < 4; ++k) {
+          const uint32_t chunk = (uint32_t)(2 * k + (lane >> 4));
+          const uint32_t addr = smU + (uint32_t)(SL * 16384) + (uint32_t)rowLocal * 128u + ((chunk ^ ((uint32_t)rowLocal & 7u)) << 4);
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(a[SL * 4 + k][0]), "=r"(a[SL * 4 + k][1]),
+                         "=r"(a[SL * 4 + k][2]), "=r"(a[SL * 4 + k][3]) : "r"(addr) : "memory");
         }
-      }(), ...);
-    };
-    loadAout(std::make_integer_sequence<int, KS>{});
+      }
+    });
     barSync(1 + wg);
 
     // ---- Phase 1B: Pipelined 5/6-slot 16 KB W_out RS-WGMMA -> stmatrix directly into O_A ----
@@ -458,28 +464,26 @@ __global__ void __launch_bounds__(384, 1) toutTinW90F16K(const __grid_constant__
     for (int nb = 0; nb < NBLK; ++nb) {
       uint32_t accH[32];
       int prevS = -1;
-      auto runWoutSlabs = [&]<int... SL>(std::integer_sequence<int, SL...>) {
-        ([&] {
-          if (SL < p.slabsOut) {
-            const int s = wi % NWOUT;
-            barWait(wOutFull + s, (int)((wOutPhMask >> s) & 1u));
-            wOutPhMask ^= (1u << s);
-            ++wi;
+      ttForSlabs<KS>([&](auto slTag) {
+        constexpr int SL = decltype(slTag)::value;
+        if (SL < p.slabsOut) {
+          const int s = wi % NWOUT;
+          barWait(wOutFull + s, (int)((wOutPhMask >> s) & 1u));
+          wOutPhMask ^= (1u << s);
+          ++wi;
 #pragma unroll
-            for (int k = 0; k < 4; ++k) fenceR4(a[SL * 4 + k]);
-            wgFence();
-            product16H<(SL == 0 ? 0 : 1), SL * 4, K16>(accH, a, desc(smU + (uint32_t)(L::O_WOUT + s * 16384)),
-                                                       std::make_integer_sequence<int, 4>{});
-            wgCommit();
-            if (prevS >= 0) {
-              asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-              arriveCluster(wOutEmpty + prevS);
-            }
-            prevS = s;
+          for (int k = 0; k < 4; ++k) fenceR4(a[SL * 4 + k]);
+          wgFence();
+          product16H<(SL == 0 ? 0 : 1), SL * 4, K16>(accH, a, desc(smU + (uint32_t)(L::O_WOUT + s * 16384)),
+                                                     std::make_integer_sequence<int, 4>{});
+          wgCommit();
+          if (prevS >= 0) {
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            arriveCluster(wOutEmpty + prevS);
           }
-        }(), ...);
-      };
-      runWoutSlabs(std::make_integer_sequence<int, KS>{});
+          prevS = s;
+        }
+      });
       wgWait0();
       fenceH32(accH);
 #pragma unroll

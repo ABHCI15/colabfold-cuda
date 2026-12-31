@@ -51,7 +51,7 @@ struct DeferTout16 {
   void (*flush)(cudaStream_t) = nullptr;
 };
 inline LF_TLS DeferTout16 DEFER_GIN16{};
-void launchF16ToutGinTU(int C, int sms, const ParamsTout16& p, cudaStream_t stream);
+cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& p, cudaStream_t stream);
 #endif
 
 #if defined(LF_GINW90_TU)
@@ -72,6 +72,14 @@ template <int C> struct LayTG16 {
 };
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int... I, typename Fn>
+GW90_DEVI void tgForSlabs_(Fn&& fn, std::integer_sequence<int, I...>) {
+  (fn(std::integral_constant<int, I>{}), ...);
+}
+template <int N, typename Fn>
+GW90_DEVI void tgForSlabs(Fn&& fn) {
+  tgForSlabs_(fn, std::make_integer_sequence<int, N>{});
+}
 GW90_DEVI void tgLdsmX4T(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
@@ -341,21 +349,19 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
     named_bar_sync(bar, 128);
 
     uint32_t a[K16][4];
-    auto loadAout = [&]<int... SL>(std::integer_sequence<int, SL...>) {
-      ([&] {
-        if (SL < pt.slabsOut) {
+    tgForSlabs<KS>([&](auto slTag) {
+      constexpr int SL = decltype(slTag)::value;
+      if (SL < pt.slabsOut) {
 #pragma unroll
-          for (int k = 0; k < 4; ++k) {
-            const uint32_t chunk = (uint32_t)(2 * k + (lane >> 4));
-            const uint32_t addr = smU + (uint32_t)(SL * 16384) + (uint32_t)rowLocal * 128u + ((chunk ^ ((uint32_t)rowLocal & 7u)) << 4);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(a[SL * 4 + k][0]), "=r"(a[SL * 4 + k][1]),
-                           "=r"(a[SL * 4 + k][2]), "=r"(a[SL * 4 + k][3]) : "r"(addr) : "memory");
-          }
+        for (int k = 0; k < 4; ++k) {
+          const uint32_t chunk = (uint32_t)(2 * k + (lane >> 4));
+          const uint32_t addr = smU + (uint32_t)(SL * 16384) + (uint32_t)rowLocal * 128u + ((chunk ^ ((uint32_t)rowLocal & 7u)) << 4);
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(a[SL * 4 + k][0]), "=r"(a[SL * 4 + k][1]),
+                         "=r"(a[SL * 4 + k][2]), "=r"(a[SL * 4 + k][3]) : "r"(addr) : "memory");
         }
-      }(), ...);
-    };
-    loadAout(std::make_integer_sequence<int, KS>{});
+      }
+    });
     named_bar_sync(bar, 128);
 
     // ---- Phase 1B: Pipelined 5/6-slot 16 KB W_out RS-WGMMA -> stmatrix into O_A ----
@@ -368,32 +374,30 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
     for (int nb = 0; nb < NBLK; ++nb) {
       uint32_t accH[32];
       int prevS = -1;
-      auto runWoutSlabs = [&]<int... SL>(std::integer_sequence<int, SL...>) {
-        ([&] {
-          if (SL < pt.slabsOut) {
-            const int s = wi % NWOUT;
-            mbar_wait(wOutFull + s, (wOutPhMask >> s) & 1u);
-            wOutPhMask ^= (1u << s);
-            ++wi;
-            const uint64_t db = smem_desc128(smU + (uint32_t)(L::O_WOUT + s * 16384));
-            const uint32_t dlo = (uint32_t)db, dhi = (uint32_t)(db >> 32);
+      tgForSlabs<KS>([&](auto slTag) {
+        constexpr int SL = decltype(slTag)::value;
+        if (SL < pt.slabsOut) {
+          const int s = wi % NWOUT;
+          mbar_wait(wOutFull + s, (wOutPhMask >> s) & 1u);
+          wOutPhMask ^= (1u << s);
+          ++wi;
+          const uint64_t db = smem_desc128(smU + (uint32_t)(L::O_WOUT + s * 16384));
+          const uint32_t dlo = (uint32_t)db, dhi = (uint32_t)(db >> 32);
 #pragma unroll
-            for (int k = 0; k < 4; ++k) rsFence4(a[SL * 4 + k]);
-            wgmma_fence();
-            rsMma128f16h<0,  (SL == 0 ? 0 : 1)>(accH, a[SL * 4 + 0], dlo, dhi);
-            rsMma128f16h<32, 1>(accH, a[SL * 4 + 1], dlo, dhi);
-            rsMma128f16h<64, 1>(accH, a[SL * 4 + 2], dlo, dhi);
-            rsMma128f16h<96, 1>(accH, a[SL * 4 + 3], dlo, dhi);
-            wgmma_commit();
-            if (prevS >= 0) {
-              asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-              arriveCluster(wOutEmpty + prevS);
-            }
-            prevS = s;
+          for (int k = 0; k < 4; ++k) rsFence4(a[SL * 4 + k]);
+          wgmma_fence();
+          rsMma128f16h<0,  (SL == 0 ? 0 : 1)>(accH, a[SL * 4 + 0], dlo, dhi);
+          rsMma128f16h<32, 1>(accH, a[SL * 4 + 1], dlo, dhi);
+          rsMma128f16h<64, 1>(accH, a[SL * 4 + 2], dlo, dhi);
+          rsMma128f16h<96, 1>(accH, a[SL * 4 + 3], dlo, dhi);
+          wgmma_commit();
+          if (prevS >= 0) {
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            arriveCluster(wOutEmpty + prevS);
           }
-        }(), ...);
-      };
-      runWoutSlabs(std::make_integer_sequence<int, KS>{});
+          prevS = s;
+        }
+      });
       wgmma_wait0();
       rsFence32(accH);
 #pragma unroll
@@ -695,12 +699,16 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
 #endif
 
 template <int CC, bool CL2>
-static void launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_t stream) {
+static cudaError_t launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayTG16<CC>::SMEM;
   const int pairTiles = (pt.totalTiles + 1) / 2;
   if constexpr (CL2) {
     static LF_TLS bool readyCl = false;
-    lf_tu::setSmemOnce((ginw90F16ToutRowK<CC, true>), readyCl, sm, "ginw90::ginw90F16ToutRowK<C,CL2>");
+    if (!readyCl) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      readyCl = true;
+    }
     const int clTiles = (pairTiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
     cudaLaunchConfig_t cfg{};
@@ -710,31 +718,31 @@ static void launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_t strea
     attr[0].id = cudaLaunchAttributeClusterDimension;
     attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, (ginw90F16ToutRowK<CC, true>), pt);
-    if (e != cudaSuccess) { fprintf(stderr, "ginw90F16ToutRowK<%d,CL2> launch failed: %s\n", CC, cudaGetErrorString(e)); exit(1); }
+    return cudaLaunchKernelEx(&cfg, (ginw90F16ToutRowK<CC, true>), pt);
   } else {
     static LF_TLS bool ready = false;
-    lf_tu::setSmemOnce((ginw90F16ToutRowK<CC, false>), ready, sm, "ginw90::ginw90F16ToutRowK<C>");
+    if (!ready) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      ready = true;
+    }
     const unsigned grid = (unsigned)std::min(pairTiles, sms);
     ginw90F16ToutRowK<CC, false><<<grid, NTHR, sm, stream>>>(pt);
+    return cudaGetLastError();
   }
 }
 
-void launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStream_t stream) {
-  static const bool clOk = [] {
-    int dev = 0, cl = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
-    return cl != 0;
-  }();
+cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStream_t stream) {
+  bool clOk = false;
+  cudaError_t e = clusterLaunchOk(clOk);
+  if (e != cudaSuccess) return e;
   const int pairTiles = (pt.totalTiles + 1) / 2;
   const bool useCl2 = clOk && pairTiles >= 2;
   if (C == 320) {
-    useCl2 ? launchToutRowOne<320, true>(sms, pt, stream) : launchToutRowOne<320, false>(sms, pt, stream);
-  } else {
-    fprintf(stderr, "ginw90::launchF16ToutGinTU: unsupported width C=%d\n", C);
-    exit(1);
+    return useCl2 ? launchToutRowOne<320, true>(sms, pt, stream) : launchToutRowOne<320, false>(sms, pt, stream);
   }
+  fprintf(stderr, "ginw90::launchF16ToutGinTU: unsupported width C=%d\n", C);
+  return cudaErrorInvalidValue;
 }
 
 #endif  // LF_GINW90_TU
