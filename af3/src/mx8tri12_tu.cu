@@ -68,7 +68,7 @@ __device__ __forceinline__ uint32_t swBK(int r, int c16) {
     return sw64(r, c16);
   } else {
     static_assert(BK == 128, "swBK supports 64 or 128");
-    return (uint32_t)(r * 128 + ((c16 & 4) << 4) + (((c16 & 3) ^ ((r >> 1) & 3)) << 4));
+    return (uint32_t)(r * 128 + ((c16 ^ (r & 7)) << 4));
   }
 }
 #endif
@@ -310,6 +310,10 @@ mx8Tri12K(const uint8_t* __restrict__ A, const uint8_t* __restrict__ B, __nv_bfl
 static std::atomic<int8_t> sGeForceCache[64]{};
 static std::atomic<int> sMaskCache[64]{};
 
+#if LF_MX8TRI12_BK128
+inline bool bk128Eligible(int np) { return np > 640 && ((np & 127) == 0 || (np & 127) > 64); }
+#endif
+
 bool geforce12() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
@@ -408,7 +412,7 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
   if (((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) return false;
 #if LF_MX8TRI_LIVE_SM12
 #if LF_MX8TRI12_BK128
-  if (C == 0) return (np > 640 && (mask & (READY_96K | READY_72K))) || (mask & READY_48K);
+  if (C == 0) return (np > 640 && ((bk128Eligible(np) && (mask & READY_96K)) || (mask & READY_72K))) || (mask & READY_48K);
 #else
   if (C == 0) return (np > 640 && (mask & READY_72K)) || (mask & READY_48K);
 #endif
@@ -424,7 +428,7 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
 
   const int tilesA = ((np + 127) / 128) * ((np + 127) / 128) * C;
 #if LF_MX8TRI12_BK128
-  if (np > 640 && (mask & READY_96K)) {
+  if (bk128Eligible(np) && (mask & READY_96K)) {
     const int gridX = ((np + 127) / 128) * ((np + 255) / 256);
     mx8Tri12K<128, 256, 2, 4, 2, 1, 8, 128><<<dim3((unsigned)gridX, 1, (unsigned)C), 256, SMEM_96K, stream>>>(
         A, B, p, np, ldA, ldC, csA, csC, alpha, unit);
