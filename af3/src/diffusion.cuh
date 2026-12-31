@@ -5902,7 +5902,7 @@ inline int diffusionBiasStrideE8(int n) { return ((n + 63) / 64) * 64; }
 
 // H100A 8775d0ed: align cached diffusion bias rows to 64 bytes (32 halfs) so TMA 64-half rows never split 32B sectors.
 #ifndef LF_BIAS_STRIDE32_SM89
-#define LF_BIAS_STRIDE32_SM89 0
+#define LF_BIAS_STRIDE32_SM89 1
 #endif
 #if LF_BIAS_STRIDE32_SM89 < 0 || LF_BIAS_STRIDE32_SM89 > 1
 #error "LF_BIAS_STRIDE32_SM89 must be 0 or 1"
