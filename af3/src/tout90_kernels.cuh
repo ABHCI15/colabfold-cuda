@@ -5019,8 +5019,12 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
   PDL_WAIT();
   PDL_TRIGGER();
 
-  const int stride = (int)gridDim.x * R, first0 = (int)blockIdx.x, first = first0 + wg * (int)gridDim.x;
-  const int maxIter = first0 < p.tiles ? (p.tiles - first0 + stride - 1) / stride : 0;
+  const int G = (int)gridDim.x, b = (int)blockIdx.x, stride = G * R;
+  const int qTiles = p.tiles / G, remExtra = p.tiles - qTiles * G;
+  const int fullRounds = qTiles / R, remBase = qTiles - R * fullRounds;
+  const int lastCount = remBase + (b < remExtra ? 1 : 0);
+  const int lastT0 = fullRounds * stride + b * remBase + min(b, remExtra);
+  const int maxIter = fullRounds + (lastCount > 0 ? 1 : 0);
   if (wg == R) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     if (wiw == 0 && lane == 0) {
@@ -5035,19 +5039,26 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
-  const int nIter   = first  < p.tiles ? (p.tiles - first  + stride - 1) / stride : 0;
+  const int nIter   = fullRounds + (wg < lastCount ? 1 : 0);
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t uP  = su(smem + SP_O  + wg * 16384);
   const uint32_t uXY = su(smem + SXY_O + wg * 16384);
+  const uint8_t ptB = PTRIM ? (uint8_t)(p.ptrimBits & 7u) : (uint8_t)0u;
+  const uint32_t ptFx = PTRIM ? pTrim16FxC(p.ptrimBits) : 0u;   // (#1181)
+  const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
+  const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
+  auto tileAt = [&](int k) __attribute__((always_inline)) -> int {
+    return (k < fullRounds) ? (k * stride + b * R + wg) : (lastT0 + wg);
+  };
 
   auto issueP = [&](int k) {
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = tileAt(k), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     barExpect(fullP + wg, 16384);
     load3(uP,        &p.mp, fullP + wg, 0,  i, j0);
     load3(uP + 8192, &p.mp, fullP + wg, 64, i, j0);
   };
   auto issueProd = [&](int k) {
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = tileAt(k), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     barExpect(fullProd + wg, 16384);
     load3(uXY, &p.mprod, fullProd + wg, j0, i, 0);
   };
@@ -5062,7 +5073,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 
   for (int k = 0; k < maxIter; ++k) {
     const bool active = k < nIter;
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = active ? tileAt(k) : 0, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     const int wBase = 8 * k;
     if (active) {
       uint32_t pOrig[KS][4];
@@ -5230,8 +5241,6 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
                 asm("add.rn.f16x2 %0, %1, %2;\n" : "=r"(u1) : "r"(a16[2 * nbL + 1]), "r"(boH));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d0) : "r"(u0), "r"(g16[2 * nb]));
                 asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(d1) : "r"(u1), "r"(g16[2 * nb + 1]));
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d0));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1));
                 uint32_t b0 = zs::fromH2(d0), b1 = zs::fromH2(d1);
                 asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(y[2 * h]) : "r"(b0), "r"(pr[2 * h]));
                 asm("add.rn." ZS_X2 " %0, %1, %2;\n" : "=r"(y[2 * h + 1]) : "r"(b1), "r"(pr[2 * h + 1]));
@@ -5317,6 +5326,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
       float mA = (i < p.L && jA < p.L) ? (p.mask ? p.mask[(size_t)jA * p.L + i] : 1.f) : 0.f;
       float mB = (i < p.L && jB < p.L) ? (p.mask ? p.mask[(size_t)jB * p.L + i] : 1.f) : 0.f;
       if (p.multSqrt) { if (jA < p.L) mA *= __ldg(p.multSqrt + jA); if (jB < p.L) mB *= __ldg(p.multSqrt + jB); }
+      const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
 
       auto planes64H = [&](auto pcTag, uint32_t (&hacc)[16]) {
         constexpr int pc = decltype(pcTag)::value, Gp = pc >> 1, n4 = (pc & 1) * 4, blk = pc >> 2;
@@ -5326,11 +5336,6 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
           barSync(1 + wg);
         }
         const uint32_t mrow = lane & 7, mch = mrow >> 1;
-        const uint8_t ptB = PTRIM ? (uint8_t)(p.ptrimBits & 7u) : (uint8_t)0u;
-        const uint32_t ptFx = PTRIM ? pTrim16FxC(p.ptrimBits) : 0u;   // (#1181)
-        const float ptSc = (ptB == 6u) ? 1.1815f : (ptB == 5u) ? 1.0904f : (ptB == 4u) ? 1.045f : (ptB == 3u) ? 1.022f : 1.f;
-        const uint32_t ptMask = (ptB == 6u) ? 0xffc0ffc0u : (ptB == 5u) ? 0xffe0ffe0u : (ptB == 4u) ? 0xfff0fff0u : 0xfff8fff8u;
-        const uint32_t hmA = packH(0.5f * ptSc * mA, 0.5f * ptSc * mA), hmB = packH(0.5f * ptSc * mB, 0.5f * ptSc * mB);
         uint32_t pA[4], pB[4];
         auto gate2H = [](uint32_t p2, uint32_t g2, uint32_t hm, uint32_t fx) {
           uint32_t tv, r;
