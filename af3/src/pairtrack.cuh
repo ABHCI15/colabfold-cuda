@@ -5867,7 +5867,16 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (!tr && !whole) gout90::ROWCOL16 = {};
 #endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
-        if (GRID_Q8.qs == 0.f && whole && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
+#ifndef LF_GRID_LINES_CHUNK_SM12
+#define LF_GRID_LINES_CHUNK_SM12 0  // Allow the high-SM sm_120 LINES layout on single-device chunks.
+#endif
+#if LF_GRID_LINES_CHUNK_SM12 != 0 && LF_GRID_LINES_CHUNK_SM12 != 1
+#error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
+#endif
+        // Keep the original whole-grid route on every device. Only relax
+        // the row count for the single-device layout checked by gp12::run.
+        const bool linesShape = whole || (LF_GRID_LINES_CHUNK_SM12 && mg::WORLD == 1 && C == 128 && Wd == 128);
+        if (GRID_Q8.qs == 0.f && linesShape && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
             !tc5a::ready() && !approxGrid && gridQ8Built() &&
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
             !useMla8 &&
