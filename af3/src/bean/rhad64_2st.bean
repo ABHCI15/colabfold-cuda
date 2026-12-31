@@ -1,0 +1,39 @@
+// rhad64_2st.bean - Formal CuBeans Specification for
+// Round 3 Evolved 2-Stage Sign + WHT64 Orthogonal Transform (LF_TRI_MX_RHAD_2ST=1).
+//
+// Discovered via 250,000-eval unshackled Bitter Lesson evolution (evolve_marathon3_bl.py)
+// trained solely on 2e7z and validated zero-shot on unseen 1sx3 (k=0, k=257) and 5lc8:
+//   - INT8 BK=128: single Rademacher sign mask 0x5d20746cb8cf79ceULL (bit-exact equivalent
+//     of perm_xor(44) -> sign(0xfc8bec9702d5c647ULL) -> wht64; 0 extra ops/regs/SMEM):
+//       1sx3 mean 0.00394 -> 0.00315 (-20.1%), worst 0.01200 -> 0.00964 (-19.7%), p99 -26.1%
+//       5lc8 mean 0.00371 -> 0.00293 (-21.0%), worst 0.01173 -> 0.00907 (-22.7%), p99 -17.7%
+//   - INT4 BK=256: 2-stage sign1(0x404a3975723d7f16ULL) -> wht8 -> bf(8,16)
+//     -> sign2(0x38cbd221856a5253ULL) -> bf(32) (exact Q@Q^T=I_64, +0..1 reg, 0 B spills):
+//       1sx3 mean 0.07178 -> 0.06433 (-10.4%), worst 0.22600 -> 0.20513 (-9.2%), p99 -14.7%
+//       5lc8 mean 0.06908 -> 0.06219 (-10.0%), worst 0.23629 -> 0.21396 (-9.5%), p99 -8.7%
+//
+// Factorized action: Y = ((X * diag(S1)) @ H1 * diag(S2)) @ H2,
+// with Q = diag(S1) * H1 * diag(S2) * H2 satisfying Q @ Q^T = I_64.
+// Single-stage application of one factorized stage (sign + WHT64 butterfly group) is below;
+// INT8 runs 1 stage (S1=0x5d20746cb8cf79ceULL, H=WHT64), INT4 runs stage1 (bf 1..16) then stage2 (bf 32).
+//
+// Verify with: python3 external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/r2st_bean af3/src/bean/rhad64_2st.bean
+
+bean rhad64_2st(
+    X: f32[R, G, D64],
+    S: f32[D64],
+    H: f32[D64, D64]
+) -> (
+    Y: f32[R, G, D64]
+) {
+  par r in 0..R {
+    par g in 0..G {
+      par o in 0..D64 {
+        let acc = tile_fold i in 0..D64 using Sum {
+          (X[r, g, i] * S[i]) * H[i, o]
+        }
+        Y[r, g, o] := acc
+      }
+    }
+  }
+}

@@ -38,9 +38,24 @@
 #define LF_TRI_MX_M0_THR 50
 #endif
 
+// Opt-in Bitter Lesson Round 3 evolved Rademacher-Had64 sign mask (0 off, 1 on):
+// replaces RHAD64_SIGN with 0x5d20746cb8cf79ceULL (zero extra instructions/regs/SMEM).
+#ifndef LF_TRI_MX_RHAD_2ST
+#define LF_TRI_MX_RHAD_2ST 0
+#endif
+#if LF_TRI_MX_RHAD_2ST != 0 && LF_TRI_MX_RHAD_2ST != 1
+#error "LF_TRI_MX_RHAD_2ST must be 0 or 1"
+#endif
+
 namespace trimul_mx_rhad64 {
 
+#if LF_TRI_MX_RHAD_2ST
+// Bit-exact equivalent of perm_xor(44) -> sign(0xfc8bec9702d5c647) -> wht64
+// (P_44 commutes with Hadamard up to output column signs that cancel in abs/quant).
+static constexpr uint64_t RHAD64_SIGN = 0x5d20746cb8cf79ceULL;
+#else
 static constexpr uint64_t RHAD64_SIGN = 0x965a3c69a5c3695aULL;
+#endif
 static constexpr uint32_t STAGE_BYTES = 17408u; // 8192 A + 8192 B + 512 sA (f32) + 512 sB (f32)
 static constexpr uint32_t OFF_B       = 8192u;
 static constexpr uint32_t OFF_SA      = 16384u;

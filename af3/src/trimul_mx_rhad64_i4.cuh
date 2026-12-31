@@ -45,6 +45,15 @@
 #include <cstddef>
 #include <cstdint>
 
+// Opt-in Bitter Lesson Round 3 2-stage sign+WHT64 transform (0 off, 1 on):
+// applies sign1 -> wht8 -> bf(8,16) -> sign2 -> bf(32) (exact orthogonal Q@Q^T=I_64).
+#ifndef LF_TRI_MX_RHAD_2ST
+#define LF_TRI_MX_RHAD_2ST 0
+#endif
+#if LF_TRI_MX_RHAD_2ST != 0 && LF_TRI_MX_RHAD_2ST != 1
+#error "LF_TRI_MX_RHAD_2ST must be 0 or 1"
+#endif
+
 namespace trimul_mx_rhad64_i4 {
 
 constexpr int BM = 128;
@@ -57,7 +66,12 @@ constexpr int S_STG = (BM + BN) * (int)sizeof(float); // 1,024 B
 constexpr int STG_BYTES = A_STG + B_STG + S_STG;   // 33,792 B
 constexpr size_t SMEM_BYTES = 2u * (size_t)STG_BYTES; // 67,584 B (<= 100 KB sm_86, 0 B spills)
 
-static constexpr uint64_t RHAD64_SIGN = 0xD3B56A91C72E48F5ull;
+#if LF_TRI_MX_RHAD_2ST
+static constexpr uint64_t RHAD64_SIGN  = 0x404a3975723d7f16ull;
+static constexpr uint64_t RHAD64_SIGN2 = 0x38cbd221856a5253ull;
+#else
+static constexpr uint64_t RHAD64_SIGN  = 0xD3B56A91C72E48F5ull;
+#endif
 
 __device__ __forceinline__ uint32_t smAddr(const void* p) {
   return (uint32_t)__cvta_generic_to_shared(p);
@@ -237,6 +251,9 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
   const int sub   = tid & 7;
   const int kCol  = sub << 3;
   const uint32_t s8 = (uint32_t)((RHAD64_SIGN >> (sub * 8)) & 0xffu);
+#if LF_TRI_MX_RHAD_2ST
+  const uint32_t s8_2 = (uint32_t)((RHAD64_SIGN2 >> (sub * 8)) & 0xffu);
+#endif
   const __nv_bfloat16* xHead = X + (size_t)c * (size_t)N * (size_t)strideN;
 
   float v[4][8];
@@ -276,6 +293,31 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
       }
     }
     wht8_r(v[blk]);
+#if LF_TRI_MX_RHAD_2ST
+#pragma unroll
+    for (int m = 1; m <= 2; m <<= 1) {
+      const bool hi = (sub & m) != 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float o = __shfl_xor_sync(0xffffffffu, v[blk][i], m, 8);
+        v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if ((s8_2 >> i) & 1u) {
+        v[blk][i] = -v[blk][i];
+      }
+    }
+    {
+      const bool hi = (sub & 4) != 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float o = __shfl_xor_sync(0xffffffffu, v[blk][i], 4, 8);
+        v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
+      }
+    }
+#else
 #pragma unroll
     for (int m = 1; m <= 4; m <<= 1) {
       const bool hi = (sub & m) != 0;
@@ -285,6 +327,7 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
         v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
       }
     }
+#endif
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       v[blk][i] *= 0.125f;
@@ -418,6 +461,32 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
         }
       }
       wht8_r(v[blk]);
+#if LF_TRI_MX_RHAD_2ST
+      {
+        const uint32_t s8_2 = (uint32_t)((RHAD64_SIGN2 >> (sub * 8)) & 0xffu);
+#pragma unroll
+        for (int m = 1; m <= 2; m <<= 1) {
+          const bool hi = (sub & m) != 0;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[blk][i], m, 8);
+            v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if ((s8_2 >> i) & 1u) {
+            v[blk][i] = -v[blk][i];
+          }
+        }
+        const bool hi = (sub & 4) != 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float o = __shfl_xor_sync(0xffffffffu, v[blk][i], 4, 8);
+          v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
+        }
+      }
+#else
 #pragma unroll
       for (int m = 1; m <= 4; m <<= 1) {
         const bool hi = (sub & m) != 0;
@@ -427,6 +496,7 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
           v[blk][i] = hi ? (o - v[blk][i]) : (v[blk][i] + o);
         }
       }
+#endif
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         v[blk][i] *= 0.125f;
