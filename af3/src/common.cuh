@@ -591,9 +591,14 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
-  if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
+  // The budget comes off the total FIRST: on a unified GPU the line below raises free to what the host says is
+  // available, and its ceiling has to be the budgeted card, not the physical one. Subtracting afterwards left free
+  // above total under --memory there - the budget then limited nothing, which is the failure the note below
+  // describes and the ballast was meant to end.
   if (MEM_BALLAST) *t -= MEM_BALLAST;     // (a --memory budget: the card is the size it leaves, memBudget)
+  if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
   *f += idle;
+  if (*f > *t) *f = *t;                   // free never exceeds the card: every short-of-room rule reads both
   lastF = *f; lastT = *t; lastGen = MEM_GEN;
 }
 // 🔴 A BUDGET IS A SMALLER CARD, NOT A SMALLER ANSWER TO "HOW MUCH IS FREE". It was that answer: free memory capped at
