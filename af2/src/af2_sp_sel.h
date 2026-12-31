@@ -139,6 +139,7 @@ struct FoldEligibilityInput {
 };
 
 inline bool computeFoldActive(const FoldEligibilityInput& in) {
+  if (in.L <= 0 || in.L > MAX_SP_N) { return false; }
   const int tiles = (in.L + 63) / 64;
   return in.spEnabled &&
          in.fast && in.af2P16 && !in.af2Tight && !in.dropoutEnabled &&
@@ -172,8 +173,11 @@ inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 inline WorkspaceLayout computeWorkspaceLayout(int L, int msaRows, int maxH) {
   WorkspaceLayout lay{};
+  if (L <= 0 || L > MAX_SP_N || maxH < 1 || maxH > 16) {
+    return lay;
+  }
   const int tiles = (L + 63) / 64;
-  if (L <= 0 || L > MAX_SP_N || tiles < MIN_SP_TILES || tiles > 64 || maxH < 1 || maxH > 16) {
+  if (tiles < MIN_SP_TILES || tiles > 64) {
     return lay;
   }
   const int clampedMsa = (msaRows > 0 && msaRows <= MAX_SP_N) ? msaRows : 0;
@@ -225,13 +229,13 @@ inline size_t alignChunkSize(size_t L, size_t rawR) {
 }
 
 inline size_t nextChunkRows(size_t remaining, size_t R) {
-  if (remaining <= R) { return remaining; }
+  if (R == 0u || remaining <= R) { return remaining; }
   const size_t last = CHUNK_MIN_ROWS + (remaining % CHUNK_ALIGN);
-  if (remaining <= last) { return remaining; }
+  if (remaining < last + CHUNK_MIN_ROWS) { return remaining; }
   const size_t body = remaining - last;
-  const size_t k = (body + R - 1u) / R;
+  const size_t k = (body - 1u) / R + 1u;
   if (k <= 1u) { return body; }
-  const size_t reserve = CHUNK_MIN_ROWS * (k - 1u);
+  const size_t reserve = (k - 1u > body / CHUNK_MIN_ROWS) ? body : CHUNK_MIN_ROWS * (k - 1u);
   const size_t maxTake = (body > reserve) ? (body - reserve) : CHUNK_MIN_ROWS;
   return (maxTake < R) ? maxTake : R;
 }
