@@ -11,6 +11,14 @@
 #define LF_OPM8_3WG 0
 #endif
 
+// Opt-in resident-P column-blocked opmFused90 for wide C in {320, 448} on sm_90a (0: off, 1: on).
+#ifndef LF_OPM_FUSED90_WIDE
+#define LF_OPM_FUSED90_WIDE 0
+#endif
+#if LF_OPM_FUSED90_WIDE != 0 && LF_OPM_FUSED90_WIDE != 1
+#error "LF_OPM_FUSED90_WIDE must be 0 or 1"
+#endif
+
 namespace opmFused90 {
 
 void tu_runIn(const float* msa, const half* lnIn, const float* lnS, const float* lnO,
@@ -45,8 +53,30 @@ void tu_runFused8P8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMa
                     cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep = nullptr,
                     bool use3Wg = false);
 
+#if LF_OPM_FUSED90_WIDE
+void tu_runFusedWide(const half* Lt16, const half* Rt16, const half* wKMajor,
+                     const float* bias, const float* norm, float* pair,
+                     int n, int Sp, int C, float down, float up, bool after,
+                     cudaStream_t stream, bool usePdl, float* keep = nullptr);
+
+void tu_runFused8Wide(const uint8_t* Lt8, const uint8_t* Rt8, const half* wKMajor,
+                      const float* bias, const float* norm, float* pair,
+                      int n, int Sp, int C, float down, float up, bool after,
+                      cudaStream_t stream, bool usePdl, float* keep = nullptr);
+
+void tu_runFused8P8Wide(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
+                        const float* bias, const float* norm, float* pair,
+                        int n, int Sp, int C, float down, float up, bool after,
+                        cudaStream_t stream, bool usePdl, unsigned* pvOvf, float* keep = nullptr);
+#endif
+
 inline bool canRunShape(bool pair16, int n, int S, int Cm, int O, int C, bool hasBias, bool sharded) {
-  return pair16 && !sharded && !hasBias && O == 32 && C == 128 &&
+#if LF_OPM_FUSED90_WIDE
+  const bool cOk = (C == 128 || C == 320 || C == 448);
+#else
+  const bool cOk = (C == 128);
+#endif
+  return pair16 && !sharded && !hasBias && O == 32 && cOk &&
          (Cm == 64 || Cm == 128 || Cm == 192) && n >= 192 && S > 128;
 }
 
