@@ -52,7 +52,11 @@ __device__ __forceinline__ int vtOff48(int d, int k) {
 __global__ void __launch_bounds__(256, 4) prepBEff48K(
     const half* __restrict__ bias, int stride, float* __restrict__ bEff,
     int n, int heads, int nk,
-    float wLse, float wMean, float wStd, float wQmax, float wKmax) {
+    float wLse, float wMean, float wStd, float wQmax, float wKmax
+#if LF_DIFFLSE16_V2
+    , float wLse2
+#endif
+) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   const int kb = blockIdx.x, qw = blockIdx.y, h = blockIdx.z;
   if (kb >= nk || qw >= nk || h >= heads) return;
@@ -65,6 +69,9 @@ __global__ void __launch_bounds__(256, 4) prepBEff48K(
 
   __shared__ float sMax[8];
   __shared__ float sSum[8];
+#if LF_DIFFLSE16_V2
+  __shared__ float sSum2[8];
+#endif
   __shared__ float sMean[8];
   __shared__ float sVar[8];
   __shared__ float sQ[16];
@@ -89,6 +96,9 @@ __global__ void __launch_bounds__(256, 4) prepBEff48K(
 
   const bool fin = ok && isfinite(v);
   float ex = (fin && bMax > -1e30f) ? exp2f(fmaxf(v - bMax, -80.f)) : 0.f;
+#if LF_DIFFLSE16_V2
+  float ex2 = (fin && bMax > -1e30f) ? exp2f(fmaxf((v - bMax) * 0.5f, -60.f)) : 0.f;
+#endif
   float sv = fin ? v : 0.f;
   float qm = sv;
 #pragma unroll
@@ -97,10 +107,16 @@ __global__ void __launch_bounds__(256, 4) prepBEff48K(
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     ex += __shfl_xor_sync(0xffffffffu, ex, off);
+#if LF_DIFFLSE16_V2
+    ex2 += __shfl_xor_sync(0xffffffffu, ex2, off);
+#endif
     sv += __shfl_xor_sync(0xffffffffu, sv, off);
   }
   if ((tid & 31) == 0) {
     sSum[tid >> 5] = ex;
+#if LF_DIFFLSE16_V2
+    sSum2[tid >> 5] = ex2;
+#endif
     sMean[tid >> 5] = sv;
   }
   __syncthreads();
@@ -136,8 +152,17 @@ __global__ void __launch_bounds__(256, 4) prepBEff48K(
       outVal = NAN;
     } else {
       float eSum = 0.f, vSum = 0.f;
+#if LF_DIFFLSE16_V2
+      float eSum2 = 0.f;
+#endif
 #pragma unroll
-      for (int i = 0; i < 8; ++i) { eSum += sSum[i]; vSum += sVar[i]; }
+      for (int i = 0; i < 8; ++i) {
+        eSum += sSum[i];
+#if LF_DIFFLSE16_V2
+        eSum2 += sSum2[i];
+#endif
+        vSum += sVar[i];
+      }
       if (eSum <= 0.f) {
         outVal = -1e9f;
       } else {
@@ -147,7 +172,12 @@ __global__ void __launch_bounds__(256, 4) prepBEff48K(
         const float invK = 1.f / (float)max(1, kCnt);
         for (int r = 0; r < qCnt; ++r) bQmax = fmaxf(bQmax, sQ[r] * invK);
         for (int c = 0; c < kCnt; ++c) bKmax = fmaxf(bKmax, sK[c]);
+#if LF_DIFFLSE16_V2
+        const float bLse2 = bMax + 2.f * log2f(fmaxf(eSum2, 1e-12f) / cnt);
+        outVal = wLse * bLse + wLse2 * bLse2 + wMean * mean + wStd * bStd + wQmax * bQmax + wKmax * bKmax;
+#else
         outVal = wLse * bLse + wMean * mean + wStd * bStd + wQmax * bQmax + wKmax * bKmax;
+#endif
         if (!isfinite(outVal)) outVal = NAN;
       }
     }
@@ -225,7 +255,11 @@ __global__ void __launch_bounds__(128, 3) selectDiffLse48K(
     uint64_t* __restrict__ tileMask,
     int n, int heads, int ns, int nk, int nq64,
     float invTau, float tau, float delta,
-    uint64_t cf0, uint64_t cf1, uint64_t cf2, uint64_t cf3) {
+    uint64_t cf0, uint64_t cf1, uint64_t cf2, uint64_t cf3
+#if LF_DIFFLSE16_V2
+    , float cEnt
+#endif
+) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   const int sh   = blockIdx.x;
   const int qt64 = blockIdx.y;
@@ -357,8 +391,15 @@ __global__ void __launch_bounds__(128, 3) selectDiffLse48K(
   badG |= __shfl_xor_sync(0xffffffffu, badG, 2);
   badG |= __shfl_xor_sync(0xffffffffu, badG, 8);
   const bool forceDense = (badG != 0u);
+#if LF_DIFFLSE16_V2
+  const float lseOff0 = tau * log2f(fmaxf(sum0, 1e-12f));
+  const float lseOff2 = tau * log2f(fmaxf(sum2, 1e-12f));
+  const float thr0 = forceDense ? -INFINITY : (mx0 + lseOff0 - (delta + cEnt * lseOff0));
+  const float thr2 = forceDense ? -INFINITY : (mx2 + lseOff2 - (delta + cEnt * lseOff2));
+#else
   const float thr0 = forceDense ? -INFINITY : (mx0 + tau * log2f(fmaxf(sum0, 1e-12f)) - delta);
   const float thr2 = forceDense ? -INFINITY : (mx2 + tau * log2f(fmaxf(sum2, 1e-12f)) - delta);
+#endif
 
   const int myQb  = (qwBase >> 2) + (pr0 >> 2);
   const bool qbOk = (myQb < nq64);
@@ -696,7 +737,12 @@ bool prepStaticBias(const half* bias, int stride, float* bEff,
   const float wQmax = (float)LF_DIFFLSE16_BQMAX_MILLI * 1e-3f;
   const float wKmax = (float)LF_DIFFLSE16_BKMAX_MILLI * 1e-3f;
   dim3 gBias((unsigned)nk, (unsigned)nk, (unsigned)heads);
+#if LF_DIFFLSE16_V2
+  const float wLse2 = (float)LF_DIFFLSE16_BLSE2_MILLI * 1e-3f;
+  prepBEff48K<<<gBias, 256, 0, stream>>>(bias, stride, bEff, n, heads, nk, wLse, wMean, wStd, wQmax, wKmax, wLse2);
+#else
   prepBEff48K<<<gBias, 256, 0, stream>>>(bias, stride, bEff, n, heads, nk, wLse, wMean, wStd, wQmax, wKmax);
+#endif
   return true;
 }
 
@@ -731,6 +777,9 @@ bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEf
   }
 
   const float scale2 = scale * LOG2E_D;
+#if LF_DIFFLSE16_V2
+  static_assert(LF_DIFFLSE16_TAU_MILLI > 0, "LF_DIFFLSE16_TAU_MILLI must be positive");
+#endif
   const float tau    = (float)LF_DIFFLSE16_TAU_MILLI * 1e-3f;
   const float invTau = 1.f / tau;
   const float delta  = (float)LF_DIFFLSE16_DELTA_MILLI * 1e-3f;
@@ -747,9 +796,16 @@ bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEf
   prepQKBox48K<<<gQK, 256, 0, stream>>>(qkvg, qBias, qMean, kMid, kHalf, rowBad, n, heads, ns, nk, scale2, wMid, wHalf);
 
   dim3 gSel((unsigned)(ns * heads), (unsigned)((nk + 63) / 64));
+#if LF_DIFFLSE16_V2
+  const float cEnt = (float)LF_DIFFLSE16_CENT_MILLI * 1e-3f;
+  selectDiffLse48K<<<gSel, 128, 0, stream>>>(
+      qMean, kMid, kHalf, bEff, rowBad, tileMask,
+      n, heads, ns, nk, nq64, invTau, tau, delta, cf0, cf1, cf2, cf3, cEnt);
+#else
   selectDiffLse48K<<<gSel, 128, 0, stream>>>(
       qMean, kMid, kHalf, bEff, rowBad, tileMask,
       n, heads, ns, nk, nq64, invTau, tau, delta, cf0, cf1, cf2, cf3);
+#endif
 
   dim3 gAttn((unsigned)nq64, (unsigned)(ns * heads));
   diffLse16AttnK<<<gAttn, 128, 0, stream>>>(qkvg, bias, stride, qBias, tileMask, out, n, heads, nq64, scale);

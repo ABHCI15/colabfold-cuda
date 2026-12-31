@@ -1,0 +1,87 @@
+// difflse16v2.bean - CuBeans threshold reference for DiffLSE16 v2
+// (Entropy-Adaptive 6-Term Static-Bias Sparse Diffusion Attention, D=48, H=16, QB=64, BK=16)
+//
+// Discovered by 15,000-eval unshackled PTEMCSurrogateOptimizer (Chokyotager/CuBeans)
+// on real OpenBind-0 diffusion dumps (train: 8 early-step st020/st080 dumps;
+// held-out val: 12 unseen st050/st140/st185 dumps + 5x single-token ligand/metal spikes).
+// Pure exact-key (BG=0, zero centroids, zero merged/skipped tokens, approxAllowed(2) --spatt).
+//
+// Ablation confirmed ID43_ns_pure (s_step=0, d_bstd=0, b_var=0):
+//   ZERO new workspace bytes, ZERO new kernels, ZERO CUDA-Graph step scalars!
+//   The four kernels also compute a second static bias LSE (tau=2)
+//   and the adaptive margin (delta + c_ent * lse_off).
+//
+// Unseen 12-dump held-out validation vs PR #1661 (d=16.5):
+//   PR #1661 d=16.5:   60.0% keys, valL2=0.0149, p999=0.1842, ligL2=0.0288, 5xLig=0.0300
+//   ID43_ns_pure:      61.6% keys, valL2=0.0074, p999=0.0965, ligL2=0.0111, 5xLig=0.0480
+//   ID43_ns_pure d=14: 51.3% keys, valL2=0.0152, p999=0.2167, ligL2=0.0294, 5xLig=0.0725
+//   PR #1661 d=20.5:   69.4% keys, valL2=0.0082, p999=0.0801, ligL2=0.0097, 5xLig=0.0198
+//   ID54_ns_pure:      71.2% keys, valL2=0.0036, p999=0.0479, ligL2=0.0048, 5xLig=0.0259
+//
+// ID43_ns_pure parameters (LF_DIFFLSE16_V2=0 default keeps PR #1661 0-byte identical):
+//   B_qmax = max_q(mean_k(B)), B_kmax = max_k(mean_q(B)) (matching PR #1661 prepBEff48K)
+//   w_lse1=1.032, w_lse2=0.832, w_mean=0.599, w_std=-1.269, w_qmax=-0.052, w_kmax=-0.114,
+//   w_mid=1.210, w_half=0.761, tau=2.375, delta=14.000 (default; 15.000/16.855 optional), c_ent=0.394
+//
+// 4-seed (710-713, 80 samples/arm, 400 total, 0/400 clashes) B58 OpenBind-0 --no-fp8 --approx=2 --spatt:
+//   8aui (  896t): OFF 9.77s, v1 9.08s (-0.69s), v2d14 8.94s (-0.83s, +0.0027 pTM, +0.0040 ipTM, +0.0035 rank)
+//   8w8l (1,290t): OFF 15.47s, v1 13.45s (-2.03s), v2d14 13.14s (-2.33s, +0.0007 pTM, +0.0014 ipTM, +0.0025 rank)
+//   8jgg (1,384t): OFF 17.55s, v1 14.78s (-2.77s), v2d14 14.42s (-3.12s, +0.0026 pTM, +0.0031 ipTM, +0.0022 rank)
+//   8rzk (1,490t): OFF 19.43s, v1 16.34s (-3.09s), v2d14 15.91s (-3.52s, +0.0013 pTM, +0.0022 ipTM, +0.0019 rank)
+
+// Threshold for one query group, in the CUDA selector's base-2 score units.
+// Supply inv_tau = 1/tau. The VM uses natural exp and log. Convert on
+// both sides of the reduction. The CUDA kernel also merges group masks
+// and adds mandatory tiles, which are outside this scalar reference.
+bean difflse16v2_select(
+    B_lse1:  f32[H, NB, NB],
+    B_lse2:  f32[H, NB, NB],
+    B_mean:  f32[H, NB, NB],
+    B_std:   f32[H, NB, NB],
+    B_qmax:  f32[H, NB, NB],
+    B_kmax:  f32[H, NB, NB],
+    S_qk:    f32[H, NB, NB],   // w_mid*(Q_mean . K_mid)*scale2 + w_half*(|Q_mean| . K_half)*scale2
+    w_lse1:  f32,
+    w_lse2:  f32,
+    w_mean:  f32,
+    w_std:   f32,
+    w_qmax:  f32,
+    w_kmax:  f32,
+    inv_tau: f32,
+    tau:     f32,
+    delta:   f32,
+    c_ent:   f32
+) -> (
+    keep: f32[H, NB, NB]
+) {
+  par h in 0..H {
+    par qw in 0..NB {
+      let mx = tile_fold kb in 0..NB using Max {
+        w_lse1 * B_lse1[h, qw, kb] + w_lse2 * B_lse2[h, qw, kb]
+          + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + w_qmax * B_qmax[h, qw, kb] + w_kmax * B_kmax[h, qw, kb]
+          + S_qk[h, qw, kb]
+      }
+      let lse_sum = tile_fold kb in 0..NB using Sum {
+        let s = w_lse1 * B_lse1[h, qw, kb] + w_lse2 * B_lse2[h, qw, kb]
+          + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + w_qmax * B_qmax[h, qw, kb] + w_kmax * B_kmax[h, qw, kb]
+          + S_qk[h, qw, kb]
+        exp(max((s - mx) * inv_tau, -60.0) * 0.6931471805599453)
+      }
+      let lse_off = tau * (log(max(lse_sum, 1.0e-12)) * 1.4426950408889634)
+      let thr = mx + lse_off - (delta + c_ent * lse_off)
+      par kb in 0..NB {
+        let s = w_lse1 * B_lse1[h, qw, kb] + w_lse2 * B_lse2[h, qw, kb]
+          + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
+          + w_qmax * B_qmax[h, qw, kb] + w_kmax * B_kmax[h, qw, kb]
+          + S_qk[h, qw, kb]
+        if s >= thr {
+          keep[h, qw, kb] := 1.0
+        } else {
+          keep[h, qw, kb] := 0.0
+        }
+      }
+    }
+  }
+}

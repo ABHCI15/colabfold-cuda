@@ -23,11 +23,56 @@
 #define LF_DIFFLSE16 0
 #endif
 
+// Opt-in DiffLSE16 v2 (ID43_ns_pure: 6-term static bias with B_lse2 + entropy-adaptive margin).
+// Zero new workspace bytes, zero new kernels, zero CUDA-Graph step scalars.
+// Default 0 -> exact 0-byte parity with PR #1661 DiffLSE16.
+#ifndef LF_DIFFLSE16_V2
+#define LF_DIFFLSE16_V2 0
+#endif
+#if LF_DIFFLSE16_V2 != 0 && LF_DIFFLSE16_V2 != 1
+#error "LF_DIFFLSE16_V2 must be 0 or 1"
+#endif
+
 #ifndef LF_DIFFLSE16_MIN_N
 #define LF_DIFFLSE16_MIN_N 769
 #endif
 
-// Compile-time evolved parameters (default: id=171 / id=201 Pareto sweet spot)
+// Compile-time evolved parameters (v2 default: ID43_ns_pure; v1 default: PR #1661 id=171/201)
+#if LF_DIFFLSE16_V2
+#ifndef LF_DIFFLSE16_TAU_MILLI
+#define LF_DIFFLSE16_TAU_MILLI 2375
+#endif
+#ifndef LF_DIFFLSE16_DELTA_MILLI
+#define LF_DIFFLSE16_DELTA_MILLI 14000
+#endif
+#ifndef LF_DIFFLSE16_WMID_MILLI
+#define LF_DIFFLSE16_WMID_MILLI 1210
+#endif
+#ifndef LF_DIFFLSE16_WHALF_MILLI
+#define LF_DIFFLSE16_WHALF_MILLI 761
+#endif
+#ifndef LF_DIFFLSE16_BLSE_MILLI
+#define LF_DIFFLSE16_BLSE_MILLI 1032
+#endif
+#ifndef LF_DIFFLSE16_BLSE2_MILLI
+#define LF_DIFFLSE16_BLSE2_MILLI 832
+#endif
+#ifndef LF_DIFFLSE16_BMEAN_MILLI
+#define LF_DIFFLSE16_BMEAN_MILLI 599
+#endif
+#ifndef LF_DIFFLSE16_BSTD_MILLI
+#define LF_DIFFLSE16_BSTD_MILLI -1269
+#endif
+#ifndef LF_DIFFLSE16_BQMAX_MILLI
+#define LF_DIFFLSE16_BQMAX_MILLI -52
+#endif
+#ifndef LF_DIFFLSE16_BKMAX_MILLI
+#define LF_DIFFLSE16_BKMAX_MILLI -114
+#endif
+#ifndef LF_DIFFLSE16_CENT_MILLI
+#define LF_DIFFLSE16_CENT_MILLI 394
+#endif
+#else
 #ifndef LF_DIFFLSE16_TAU_MILLI
 #define LF_DIFFLSE16_TAU_MILLI 2155
 #endif
@@ -44,6 +89,9 @@
 #ifndef LF_DIFFLSE16_BLSE_MILLI
 #define LF_DIFFLSE16_BLSE_MILLI 998
 #endif
+#ifndef LF_DIFFLSE16_BLSE2_MILLI
+#define LF_DIFFLSE16_BLSE2_MILLI 0
+#endif
 #ifndef LF_DIFFLSE16_BMEAN_MILLI
 #define LF_DIFFLSE16_BMEAN_MILLI 1577
 #endif
@@ -55,6 +103,10 @@
 #endif
 #ifndef LF_DIFFLSE16_BKMAX_MILLI
 #define LF_DIFFLSE16_BKMAX_MILLI -367
+#endif
+#ifndef LF_DIFFLSE16_CENT_MILLI
+#define LF_DIFFLSE16_CENT_MILLI 0
+#endif
 #endif
 
 #if LF_DIFFLSE16
