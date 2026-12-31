@@ -380,7 +380,7 @@ D16_DEV void mainloop4wW8(const half* __restrict__ X, const uint8_t* __restrict_
 template <int BN_T>
 __global__ void __launch_bounds__(256)
 packF16SliceK(const half* __restrict__ W, int K, int ldW, int colOff, int N, half* __restrict__ out)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   const size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t tot = (size_t)K * (size_t)N;
@@ -406,7 +406,7 @@ template <int BN_T, bool SWIGLU2>
 __global__ void __launch_bounds__(256)
 packW8SliceK(const half* __restrict__ W, uint8_t* __restrict__ out, float* __restrict__ wSc,
              int K, int ldW, int colOff, int N, int I)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   const int n = blockIdx.x;
@@ -605,7 +605,7 @@ __global__ void __launch_bounds__(NTHR, MINB)
 linearGatedAdd80K(const half* __restrict__ X, const half* __restrict__ Wp,
                   void* __restrict__ actPtr, const half* __restrict__ gate, int ldg,
                   int rows, int K, int period, float alpha)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   static_assert(4 * 16 * (BN_T / 2 + 8) * 4 <= ST * (BM + BN_T) * BK * 2, "linearGatedAdd80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -649,7 +649,7 @@ template <bool RAW, bool ACT16, bool L2KEEP>
 __global__ void __launch_bounds__(96)
 adaLnOnly80K(const void* __restrict__ actPtr, const half* __restrict__ scale, const half* __restrict__ shift,
              int lds, half* __restrict__ out, int period, unsigned* ovf)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
   {
@@ -767,7 +767,7 @@ template <int BM, int BN_T, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearQkv80K(const half* __restrict__ X, const half* __restrict__ Wp, half* __restrict__ out,
              int rows, int K, int N, int ldOut)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   constexpr int WN_COLS = BN_T / 2;
   constexpr int LDO = WN_COLS + 8;
@@ -833,7 +833,7 @@ __global__ void __launch_bounds__(NTHR, MINB)
 linearGatedAddW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
                      void* __restrict__ actPtr, const half* __restrict__ gate, int ldg,
                      int rows, int K, int period, float alpha)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   static_assert(4 * 16 * (BN_T / 2 + 8) * 4 <= ST * (BM * BK * 2 + BN_T * BK), "linearGatedAddW8_80K epilogue fits in SMEM");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
@@ -867,7 +867,7 @@ template <int BM, int BN_T, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 linearQkvW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
                 half* __restrict__ out, int rows, int K, int N, int ldOut, unsigned* ovf)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   constexpr int WN_COLS = BN_T / 2;
   constexpr int LDO = WN_COLS + 8;
@@ -934,7 +934,7 @@ template <int BM, int ST, int MINB>
 __global__ void __launch_bounds__(NTHR, MINB)
 upSwigluW8_80K(const half* __restrict__ X, const uint8_t* __restrict__ Wp, const float* __restrict__ wSc,
                half* __restrict__ out, int rows, int C, int I, unsigned* ovf)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
   constexpr int LDO = 40;
   static_assert(4 * 16 * LDO * 2 <= ST * (BM * BK * 2 + 128 * BK), "upSwigluW8_80K epilogue fits in SMEM");

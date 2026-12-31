@@ -1339,21 +1339,6 @@ inline void linearIntoPair(const T* X, float* pair, bool p16, size_t r0, size_t 
     pairAddK<P16, float><<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(reinterpret_cast<float*>(base + a * C), tmp, elems);
   }
 }
-// pair rows as f32, into a chunk (a reader with no bf16 form: the distogram)
-template <class X>
-__global__ void pairRowsF32K(const X* pair, float* out, size_t n)
-#if LF_OWN(0)
-{
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((n & 3) == 0) {
-    if (i < (n >> 2)) reinterpret_cast<float4*>(out)[i] = pairLd4<X>(reinterpret_cast<const float*>(pair), i << 2);
-    return;
-  }
-  if (i < n) out[i] = toF(pair[i]);
-}
-#else
-;
-#endif
 
 // The embedder up to and including the template term. `onSeam` sees the pair after each.
 template <class T>

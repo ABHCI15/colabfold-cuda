@@ -700,7 +700,7 @@ for port in "${ports[@]}"; do
     for x in "${others[@]}"; do
       case "$(basename "$x")" in
         kshard*_tu.cu) shards+=("$x") ;;
-        ofold_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        ofold_driver_tu.cu|diffusion_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         flash90_4x4_8_hot_tu.cu|flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         flash90_4x4_8*_tu.cu|flash90_4x4_16*_tu.cu|flash90_long.cu|flash90_long_*_tu.cu) heavy+=("$x") ;;
         denoisegemm90_tu.cu|tok90_tu.cu|tok90_e8_tu.cu|tok90_hot_tu.cu|tok90_vt8_tu.cu|tok90_hot_vt8_tu.cu|gout90_tu.cu|gout90_bias_tu.cu|gout90_gin_tu.cu|gout90_gin_bias_tu.cu|tout90_tu.cu|flash90_keepkv_tu.cu|flash90_4x2_16_tu.cu|opmfused90_tu.cu|ofold_flash80_tu.cu)
@@ -741,7 +741,7 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local) ;; *:*/kshard*_tu.cu) opt=-O0; inc=(${gstub[@]+"${gstub[@]}"}) ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj

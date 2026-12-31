@@ -49,7 +49,7 @@ template <int MODE, int ADROP = 0, bool HAD = (LF_QKV_HAD256 == 1)>
 __global__ void __launch_bounds__(160, 8)
 gatedAddAdaLnF16K(half* __restrict__ act, const half* y, const half* gate, int ldg, const half* scale, const half* shift, int lds,
                   half* out, int period, float e8, uint64_t aProp, uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #ifdef LF_ADAF16_ON
   uint64_t aPol;
@@ -188,7 +188,7 @@ __global__ void __launch_bounds__(160, 5)
 gatedAddAdaLnA2WarpK(__nv_bfloat16* __restrict__ act, const half* y, const half* gate, int ldg,
                      const half* scale, const half* shift, int lds, int period, uint64_t aProp,
                      uint8_t* __restrict__ dual8, float* __restrict__ dualSc)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #ifdef LF_ADAF16_ON
   uint64_t aPol;

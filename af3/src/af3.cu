@@ -1,8 +1,12 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#ifndef LF_DIFF_OWNER
+#define LF_DIFF_OWNER 0       // (diffusion_driver_tu.cu owns diffusion/sampler owner-0 kernels and LF_DT_OFF)
+#endif
 #define LF_AF3_MAIN_TU 1       // (the Hopper kernels of the *_tu.cu units declared here, not compiled again)
 #define LF_FLASH90_LINKED 1    // (flash90's units linked in: flash90.cuh launches theirs)
+#define LF_DIFFUSION_TU_SPLIT 1
 #ifndef LF_PV_PHASE_TRACE
 #define LF_PV_PHASE_TRACE 0
 #endif
@@ -34,8 +38,12 @@
 #include "trunk.cuh"
 #include "trim16_mode.h"
 #include "atom.cuh"
-#include "diffusion.cuh"
-#include "sampler.cuh"
+#include "diffusion_driver.h"
+#include "difflse16.h"
+#include "frames.cuh"
+#include "matrixjson.cuh"
+#include "sampler_shared.cuh"
+#include "sampler_io.cuh"
 #include "../../cpp/af3/src/scores.cuh"
 #include "scoresfast.cuh"
 #include "confidence.cuh"
@@ -48,19 +56,6 @@
 #if LF_KSHARD == 0
 namespace ofo {
 bool graphsEnabled() { return GRAPHS; }
-bool guidanceActive() {
-#if (defined(LF_BOLTZ2_FORCE) && LF_BOLTZ2_FORCE) || (defined(LF_PHYS_GUIDE) && LF_PHYS_GUIDE)
-  return lf::force::active() || lf::force::connActive();
-#else
-  return false;
-#endif
-}
-std::vector<float> runSampler(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
-                              const std::function<const float*(const float*, float, const float*)>& denoiseFn,
-                              double gamma0, double gammaMin, double noiseScale, double stepScale,
-                              const std::function<void(const std::vector<float>&)>& onLevels, const DiffusionOptions& opt) {
-  return ::sample(steps, seeds, mask, denoiseFn, gamma0, gammaMin, noiseScale, stepScale, onLevels, opt);
-}
 }  // namespace ofo
 #endif
 
@@ -502,6 +497,7 @@ static int foldMain(int argc, char** argv) {
   cublasWarm.t[3] = std::thread([] {
     if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));
     lfShardLoadAll();
+    diffdrv::preload();
   });
 #endif
   auto af3CondMatF32 = [](const std::string& name) {
@@ -582,7 +578,7 @@ static int foldMain(int argc, char** argv) {
     if (fast) {
       if (canCompact) {
         setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));
-        const bool condFolded = foldTransformerCondHalf();
+        const bool condFolded = diffdrv::foldTransformerCondHalf();
         if (condFolded) skipWarmHalf = af3CondMatF32;
         warmSegmentHalf(0, skipWarmHalf);
         const bool singleTransF32 = M.flag("trunk.dialect.singleTransitionF32");
@@ -628,40 +624,20 @@ static int foldMain(int argc, char** argv) {
 #endif
   if (!esmBundle.empty()) M.upload(esmSeg);
   cublasWarm.join();
-  {
-    const std::string m = ownModelName();
-    DIFF_I8_ADA_MODEL = m == "openbind0" || m == "boltz2" || m == "opendde" || (LF_DIFF_I8_MOL1_ADA && m == "mol1");
-    DIFF_E8_ADA_MODEL = m == "protenix2" || m == "rosettafold3";
-    DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
-    DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
-#if LF_QKV_HAD256_SM89
-    QKV_HAD256_SM89_MODEL = LF_QKV_HAD256_SM89 == 1 || m == "openbind0";
-    DIFF_E8LT_ADA_OFF = false;      // 🔴 (the switch's purpose: OpenBind-0's e4m3 forms back on sm_89, its rows turned. FoldBench, L40, six seeds: ligand success -0.5 [-5.9, +4.3] points against --no-fp8)
-    if (m == "openbind0") DIFF_I8_ADA_APPROX = false;      // 🔴 (...and in place of #1139's INT8 sums behind 16-bit rows, as LF_DIFF_E8_OB0_SM89=1 has it: diffi8::active() would take the outputs and transitions)
-#endif
-#if LF_DIFFGLU80_SLAB_SM80
-    diffglu80::setSlabModel(m);
-#endif
-  }
-#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-  if (haveWeights && fast) diff_ada_fp8::prepareModel();
-#endif
+  diffdrv::setupModel(ownModelName(), haveWeights, fast);
 #if LF_GRIDIN16_80_ANY
   if (haveWeights && fast) grid16_80::prepareModel();
-#endif
-#if LF_DIFFGLU80_SLAB_SM80
-  if (haveWeights && fast) diffglu80::prepareModel();
 #endif
   // Boltz-2's affinity pass (--affinity): the first fold's best sample, the pass's best-ipTM sample, and the head's answer
   bool affinityPass = false, affinityDone = false; std::vector<float> affinityFirstX, affinityX; double affinityIptm = 0;
   AffinityResult affinityResult;
   auto heldBytes = [] {
-#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || LF_DIFF16_BOLTZ_UP_SM80 || LF_DIFF16_OPENDDE_SM80 || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8 || LF_DIFF_I8_RHT64
+#if LF_TRI_WIDE_ADA || LF_TRI8_WIDE_SM89 || LF_TI8F_SM89 || LF_GRIDIN16_80_ANY || (LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16) || LF_PAIRFUSE80_I8_V2_ANY || LF_TRIIN128_I8
     constexpr bool countSlabs = true;
 #elif LF_TRANS_WIDE_ADA
-    const bool countSlabs = trans_wide_ada::enabled();
+    const bool countSlabs = trans_wide_ada::enabled() || diffdrv::hasModelSlabs();
 #else
-    constexpr bool countSlabs = false;
+    const bool countSlabs = diffdrv::hasModelSlabs();
 #endif
     if (countSlabs) CK(cudaStreamSynchronize(STREAM));
     uint64_t used = 0;
@@ -730,15 +706,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     if (fast) gridwa::prepareModel();
 #endif
-#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    if (fast) diff_ada_fp8::prepareModel();
-#endif
 #if LF_GRIDIN16_80_ANY
     if (fast) grid16_80::prepareModel();
 #endif
-#if LF_DIFFGLU80_SLAB_SM80
-    if (fast) diffglu80::prepareModel();
-#endif
+    diffdrv::rewarmAfterForget(fast);
     startedAfresh = true;
   };
   auto runInput = [&](size_t which) -> int {
@@ -753,7 +724,7 @@ static int foldMain(int argc, char** argv) {
     SHORT_PAIR_KEEP = 0;
     LEVERS.clear();
     ROOM_ANSWERED.clear();
-    diffi8::resetFold();
+    diffdrv::resetInputFold();
 #if LF_TRI_PURE32_I8
     trimul_pure32_i8::foldOn = false;
 #endif
@@ -779,12 +750,7 @@ static int foldMain(int argc, char** argv) {
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
 #endif
-#if LF_DIFF_BG80
-    TCACHE.diffBg80Used = false; TCACHE.diffBg80MinRows = 0;
-#endif
-#if LF_DIFF_BG80_V4
-    TCACHE.diffBg80V4Used = false; TCACHE.diffBg80V4MinRows = 0;
-#endif
+    diffdrv::resetInputBg80();
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
     std::string failed = inputs[which] + "/model.failed";     // the wrapper's word that the export died
@@ -839,9 +805,7 @@ static int foldMain(int argc, char** argv) {
 #if LF_GRIDIN16_80_ANY
     grid16_80::prepareModel();
 #endif
-#if LF_DIFFGLU80_SLAB_SM80
-    diffglu80::prepareModel();
-#endif
+    diffdrv::preparePerInput(fast);
   }
   // Between inputs the held pool contains the weight caches, before this input's recycled pair and MSA.
   const uint64_t held = heldBytes();
@@ -1015,41 +979,10 @@ static int foldMain(int argc, char** argv) {
     // (IntelliFold-2: 30 folds of 30 of FoldBench's overflowed them on an H100, in 8 and in 16 bits, and ran again with f32 sums; none of 10 did
     // on an A100, a B200, an L40S or an RTX PRO 6000.
     // --define=LF_IF2_HACC=1: tried first, as in the other models)
-    DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
 #ifndef LF_IF2_HACC
 #define LF_IF2_HACC 0
 #endif
     tk90::TOK90_LONG_MAX = m == "rosettafold3" ? LF_TOK_RF3_HACC_MAX : 4096;
-    tokw8::MODEL_ON = m == "protenix2" || ((LF_MOL1_DIFF & 2) && m == "mol1") || (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
-#if LF_CHAI_HN8_RHT
-    CHAI_HN8_RHT_ON = (m == "chai1") && !INPUT_BRINGS_WEIGHTS && fp8TriHopper() && approxAllowed(2);
-#endif
-#if LF_QKV_HAD256 == 2
-    QKV_HAD256_MOL1 = (LF_MOL1_DIFF & 1) && m == "mol1" && lfmath::allowApprox();
-#if LF_CHAI_HN8_RHT
-    QKV_HAD256_MODEL = m == "openbind0" || QKV_HAD256_MOL1 || CHAI_HN8_RHT_ON;
-#else
-    QKV_HAD256_MODEL = m == "openbind0" || QKV_HAD256_MOL1;
-#endif
-#endif
-#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
-    diffqk::ob0Tokw8 = LF_TOKW8 && LF_QKV_ALLE8 && !LF_QKV_X16 && CUDART_VERSION >= 12040 &&
-                       ((LF_TOKW8_OB0_B78 && m == "openbind0") || ((LF_MOL1_DIFF & 6) == 6 && m == "mol1"));
-    tokw8::MODEL_ON = tokw8::MODEL_ON || diffqk::ob0Tokw8;
-    diffqk::model = diffqk::ob0Tokw8 ||
-                    ((LF_DIFF_QK16_WIN & 1) && m == "protenix2") ||
-                    ((LF_DIFF_QK16_WIN & 2) && m == "openbind0" && lfmath::allowApprox()) ||
-                    ((LF_MOL1_DIFF & 6) == 4 && m == "mol1" && lfmath::allowApprox());
-    diffqk::blkLo = (m == "openbind0" || diffqk::ob0Tokw8) ? 7 : 6;
-    diffqk::blkHi = (m == "openbind0" || diffqk::ob0Tokw8) ? 9 : 12;
-#endif
-#if LF_CHAI_HN8_RHT
-    if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) ||
-        (fp8Denoiser() && lfmath::allowApprox()) || CHAI_HN8_RHT_ON)
-#else
-    if ((tokw8::MODEL_ON && LF_TOKW8 && hopperKernels()) || (fp8Denoiser() && lfmath::allowApprox()))
-#endif
-      (void)fl90::pvOvfDev();      // (token W8 and atom E8: first allocation before graph capture)
 #if LF_TRANS256_HACC
     // The first 256-channel transition may be recorded in a graph.
     tri90::TRANS256_MODEL = m == "protenix2";
@@ -1259,56 +1192,10 @@ static int foldMain(int argc, char** argv) {
                    trilse16::ready();
     trilse16::clearChainFloor();
 #endif
-    const bool i8Base = m == "protenix2" || m == "opendde" || (LF_DIFF_I8_BOLTZ2 && m == "boltz2");
-    const bool i8Ob0Hyb = LF_DIFF_I8_OB0_HYB && m == "openbind0";
-    const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
-    const bool i8Mol1Ada = LF_DIFF_I8_MOL1_ADA && m == "mol1" && ccOf() == 89;
-    const bool i8Mol1 = ((LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1") || i8Mol1Ada;
-    const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
-    const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
-    DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
-#if LF_DIFF16_ANY_SM80
-    diff16::SOL_MODEL_ON = (LF_DIFF16_SOL_SM80_ALL != 0) || (LF_DIFF16_SOL_SM80 >= 2) ||
-                           (ccOf() == 80 && (m == "openbind0" || m == "boltz2") && int8Asked());
-#endif
-#if LF_DIFF_I8_SM80
-    if (DIFF_I8_MODEL && (int8Asked() || (LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89)))
-      (void)fl90::pvOvfDev();  // the first ask allocates, before the INT8 denoiser can be captured
-#endif
-#if LF_DIFF16_W8A16_SM80 || LF_DIFF16_GA_W8_SM80 || LF_DIFF16_HYBQK_W8_SM80
-    if (diff16::sm80AmpereOk() && lfmath::allowApprox())
-      (void)fl90::pvOvfDev();  // allocate before the first W8 graph capture
-#endif
-    DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
-                     (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
-                     (LF_DIFF_I8_MOL1_HYB && m == "mol1") || i8Mol1Ada ||
-                     (LF_DIFF_I8_OPENDDE_V2_HYB && m == "opendde_v2") ||
-                     (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
-#if LF_MXFP8_DIFF2_SM12
-#if LF_BZ2_MX8DF2_SM12
-    mx8df2::BZ2_ON = m == "boltz2";
-#endif
-    mx8df2::MODEL_ON = m == "openbind0" || m == "rosettafold3" || m == "opendde" ||
-                       m == "mol1" || m == "protenix2" || m == "intellifold2" || mx8df2::BZ2_ON;
-    mx8df2::FORKS = m == "rosettafold3";
-#if LF_MX8DF2_APPROX_SM12 && ((LF_MXFP8_DIFF2_SM12 & 7) == 7) && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    mx8df2::APPROX_READY = ((LF_MX8DF2_APPROX_ALL_SM12 && m != "boltz2") || m == "openbind0") && mx8df2::warmApprox();
-#endif
-#endif
-#if LF_DIFF_NVFP4_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-    nv4df12::MODEL_ON = (m == "openbind0" || m == "rosettafold3" || m == "boltz2" ||
-                         m == "opendde" || m == "mol1" || m == "protenix2" || m == "intellifold2") &&
-                        m != "chai1" && m != "helixfold3";
-    nv4df12::FORKS = m == "rosettafold3";
-    nv4df12::READY_CACHED = nv4df12::warm();
-    if (LF_DIFF_LOW16_LEVEL < 0 && nv4df12::READY_CACHED && mg::WORLD == 1 && framesDir.empty() && !embeddingsOnly)
-      DIFF_LOW16_MODEL = (m == "mol1") ? 0.1f : diffLow16ModelLevel(m);
-#endif
+    diffdrv::configureForModel(m, framesDir.empty(), embeddingsOnly);
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
-#if LF_DIFF_ADA_FP8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-  if (fast) diff_ada_fp8::ensurePrepared();
-#endif
+  diffdrv::ensurePreparedAdaFp8(fast);
   // (the arithmetic it runs in and the --approx level: a kept log says which mode it timed, MAIZE)
   const bool eight = fp8Tensor() || fp8Asked90() || int8Asked();
   const std::string level = lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : "";
@@ -1339,11 +1226,11 @@ static int foldMain(int argc, char** argv) {
     float* seqm = upload(M.f(O + "inputs.seq_mask"), n);
     float noise = (float)M.meta(O + "noise");
     auto s0 = std::chrono::steady_clock::now();
-    float* out = denoise(single, pair, sIn, seqm, pos, noise);
+    float* out = diffdrv::denoiseOnce(single, pair, sIn, seqm, pos, noise);
     CK(cudaDeviceSynchronize());
     printf("denoise (sigma %.3f) %.1f ms\n", noise, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
     check(which, out, M.len(O + "output"), O + "output");
-    DCACHE.ready = false;
+    diffdrv::clearCache();
   }
 
   // The confidence head on AF3's own inputs, against AF3's own outputs.
@@ -1790,7 +1677,7 @@ static int foldMain(int argc, char** argv) {
   prof::Window trace;
   bool pvRedo = false; int pvRedone = 0;
   // Decide once for all seed groups, sample batches and possible overflow retries.
-  const auto low16 = embeddingsOnly ? DiffLow16::Off : planDiffLow16(steps, diffusion);
+  const auto low16 = embeddingsOnly ? DiffLow16::Off : diffdrv::planDiffLow16(steps, diffusion);
   const bool keepBias16 = low16 != DiffLow16::Off;
 #if LF_PV_STAGE_RETRY
   int pvStageRedone = 0;
@@ -1937,7 +1824,7 @@ static int foldMain(int argc, char** argv) {
       SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
       LEVER_FLOOR = (!loadEmbeddings && SCRATCH_DIRECT) ? blockedTriBFloor(t.n, t.C, fast) : 0;
       ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
-      diffi8::resetFold();
+      diffdrv::resetInputFold();
 #if LF_TRI_PURE32_I8
       {
         // One decision per fold, from length and total card memory alone (never live free memory):
@@ -2910,13 +2797,7 @@ static int foldMain(int argc, char** argv) {
         !noConfidence && !t.drawn && !mcPossible && M.flag("trunk.dialect.chaiMsaFeatures");
     const size_t groupRows = oneSeedBatch ? (size_t)samples : seedGroups[gi].size() * (size_t)samples;
     DIFF_BIAS_E8_ROWS5 = (groupRows == 5);
-#if LF_DIFF_BG80
-    // NS is set after preparation. diff.batchAll can only increase the first batch.
-    TCACHE.diffBg80MinRows = std::min(batchRuns, groupRows);
-#endif
-#if LF_DIFF_BG80_V4
-    TCACHE.diffBg80V4MinRows = std::min(batchRuns, groupRows);
-#endif
+    diffdrv::setBg80MinRows(std::min(batchRuns, groupRows));
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -2924,10 +2805,10 @@ static int foldMain(int argc, char** argv) {
     // parked for them: the biases are worth more (8,192 tokens on the GH200: diffusion 82.4 -> 42.9 s with the pair
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
     const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4);
-    const size_t prepB = diffusionPrepBytes(pairs, t.n, true, keepBias16), biasB = diffusionBiasBytes(nD, keepBias16);
+    const size_t prepB = diffdrv::prepBytes(pairs, t.n, true, keepBias16), biasB = diffdrv::biasBytes(nD, keepBias16);
     // ...the same preparation with every super block held instead of one made a step at a time: the held set is
     // biasB below, so the lazy one is not there to be asked for as well
-    const size_t prepHeldB = diffusionPrepBytes(pairs, t.n, false, keepBias16);
+    const size_t prepHeldB = diffdrv::prepBytes(pairs, t.n, false, keepBias16);
     // (the probe keeps prepB: until it answers, the biases are the lazy set, and lowering it here would make the
     // ask below jump from the pair alone to the whole held set on a card that was keeping the pair - two flip
     // windows in opposite directions, KITE)
@@ -2942,7 +2823,7 @@ static int foldMain(int argc, char** argv) {
       if (structural) { fprintf(stderr, "a sharded pair: not OpenDDE\n"); return 1; }
       sh::DLO = t.shardLo; sh::DROWS = t.shardRows; dP = pairBase(t);
       GRAPHS = true;   // (the steps' graphs: their fences count generations on the device)
-      if (DIFF_HALF && oneSample && !M.flag("diffusion.transformer.noResidual")) diffusionSharedBuffers(nD);
+      if (DIFF_HALF && oneSample && !M.flag("diffusion.transformer.noResidual")) diffdrv::sharedBuffers(nD);
       // ...and short of room, this rank's share of the trunk pair waits in host memory from here: the streamed
       // preparation reads it a chunk of rows at a time from there and the sampler not at all (the one-GPU park's twin;
       // 9 GB a rank at 11,856 tokens on 4) - back for the contacts and the confidence head
@@ -2953,15 +2834,16 @@ static int foldMain(int argc, char** argv) {
     // the diffusion's preparation and what it gives back after - made again for every batch after the first, since the
     // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
     // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
-    DiffusionFold df;
-    AtExit dfGuard{ [&df] { if (df.graph) { cudaDeviceSynchronize(); cudaGraphExecDestroy(df.graph); df.graph = nullptr; } } };
+    diffdrv::FoldPtr dfPtr = diffdrv::makeFold();
+    DiffusionFold& df = *dfPtr;
+    AtExit dfGuard{ [&df] { diffdrv::destroyGraph(df, true); } };
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
-    df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16, low16);
+    diffdrv::prepare(df, dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16, low16);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
-    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); freeEither(t.pair); t.pair = nullptr; df.trunkPair = nullptr; }
+    if (keptLo >= 0) { CK(cudaStreamSynchronize(STREAM)); freeEither(t.pair); t.pair = nullptr; diffdrv::clearTrunkPair(df); }
     // ...and the pair-sized tensors only the preparation reads, given back before the steps: the
     // transformer's and the encoder's pair LayerNorms and the per-super-block logits (1.4 GB at 1048
     // tokens, held through every step). Not the conditioning's chunk buffers (dc.f2*, pt.*): they are
@@ -2974,13 +2856,13 @@ static int foldMain(int argc, char** argv) {
     // single conditioning, the prepared encoder and the cached logits, never the pair (DCACHE stays
     // ready - its single base is what a later batch's precompute reads)
     if (shortPair((size_t)nD * nD, (int)M.meta("diffusion.conditioning.pairChannels"))) {
-      releaseScratch({ "dc.pair" }); DCACHE.pair = nullptr;
+      releaseScratch({ "dc.pair" }); diffdrv::dropCondPair();
       // ...the preparation's chunk buffers (a fixed cost that matters only here), and the trunk's pair: the
       // sampler never reads it, so on a card short of room it waits in host memory for the confidence head
       releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj", "pt." });
       // (OpenDDE's too: its diffusion reads the structural pair, and its confidence head unparks the residue one)
       if (!sharded(t) && keptLo < 0 && t.pair && parkWorthIt("diff.pairOnCardAfter", pairs * t.C * (TRUNK_PAIR16 ? 2 : 4))) {
-        parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4)); df.trunkPair = nullptr;
+        parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4)); diffdrv::clearTrunkPair(df);
       }
     }
     };
@@ -3012,17 +2894,12 @@ static int foldMain(int argc, char** argv) {
     if (c0 > 0) {
       MEM_PHASE = "diffusion";
       LEVER_FLOOR = 0;
-      if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
+      diffdrv::destroyGraph(df, false);
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
       }
-#if LF_DIFF_BG80
-      TCACHE.diffBg80MinRows = cn;
-#endif
-#if LF_DIFF_BG80_V4
-      TCACHE.diffBg80V4MinRows = cn;
-#endif
+      diffdrv::setBg80MinRows(cn);
       prepare();
     }
     auto s0 = clock();
@@ -3074,9 +2951,7 @@ static int foldMain(int argc, char** argv) {
                    (size_t)t.n * dense);
     }
     auto runSampler = [&] {
-      return NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
-        return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-      }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt, &df) : std::vector<float>();
+      return NS ? diffdrv::runAf3Sampler(steps, mySeeds, mask, df, dopt) : std::vector<float>();
     };
     std::vector<float> xs = runSampler();
     if (NS && xs.empty()) return 1;
@@ -3127,7 +3002,7 @@ static int foldMain(int argc, char** argv) {
       WideRetry wide;
       // Overflow may come from preparation itself. Drop the narrow graph
       // before its scratch, then rebuild the same batch from the trunk.
-      if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
+      diffdrv::destroyGraph(df, false);
       releaseConcatCopies();
       releaseScratch();
       CHIRALITY = Chirality{};
@@ -3162,9 +3037,9 @@ static int foldMain(int argc, char** argv) {
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
-    if (df.preSingle) {
+    if (diffdrv::hasPre(df)) {
       releaseScratch({ "pre." });
-      df.preSingle = df.preSnProj = nullptr;
+      diffdrv::clearPre(df);
     }
     if (SHARE_PARKED) { releaseScratch(); unparkShare(t); }     // (the share home, for the heads)
     FRAME_HOOK = nullptr;      // (the writer finishes the last frames while the confidence head runs)
@@ -3227,7 +3102,7 @@ static int foldMain(int argc, char** argv) {
     // (a confidence head with no sharded form: the pair onto rank 0, which runs the one-GPU head - where it fits)
     if (sharded(t) && confOnRank0) {
       GRAPHS = false;
-      df.trunkPair = nullptr;
+      diffdrv::clearTrunkPair(df);
       pairOntoRank0(t);
       // (then the one-GPU rule for the pair's width: boltz2's and rf3's heads read it f32)
       TRUNK_PAIR16 = t.p16 && pairStays16(t.n, t.C, fast, keep16);
@@ -3258,7 +3133,7 @@ static int foldMain(int argc, char** argv) {
       enterConfidencePhase();
       GRAPHS = false;
       releaseScratch();                // (the sampler's: the heads allocate theirs beside the slab)
-      df.trunkPair = nullptr;
+      diffdrv::clearTrunkPair(df);
       std::vector<int> pbI(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
       std::vector<float> pbM(M.f("batch.tokenAtomsToPseudoBeta.mask"), M.f("batch.tokenAtomsToPseudoBeta.mask") + nD);
       auto sc0 = clock();
@@ -3743,8 +3618,8 @@ static int foldMain(int argc, char** argv) {
     e8SatReport();      // (a --define=LF_E8_SAT=1 build alone)
     if (profiling) trace.stop(40);
     }
-    if (df.graph) { CK(cudaGraphExecDestroy(df.graph)); df.graph = nullptr; }
-    df.preSingle = df.preSnProj = nullptr;
+    diffdrv::destroyGraph(df, false);
+    diffdrv::clearPre(df);
     DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;
     if (pvOverflow) --gi;      // (the same group again)
@@ -3955,9 +3830,8 @@ static int foldMain(int argc, char** argv) {
         PAIR16 = TIGHT_STACK = RESIDUAL_UNTRANSPOSED = false;
         RESIDUAL_INTO = nullptr;
         F32_TF32 = savedTf32; LEVER_FLOOR = 0; DEEP_MSA_FLOOR = 0;
-        PAIR_CHUNK_SINK = nullptr; PAIR_MEGA_SKIP = false;
         ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
-        PN16_GIVEN = nullptr; ATOM_S0 = ATOM_S1 = 0;
+        ATOM_S0 = ATOM_S1 = 0;
 #if LF_ATOM_ATT_E8 && defined(LF_AF3_MAIN_TU)
         ATOM_BYTE_OVF = nullptr; ATOM_BYTE_QUERIES = 0;
 #endif
@@ -3966,8 +3840,6 @@ static int foldMain(int argc, char** argv) {
 #endif
         HF3_CONF_POSITIONS = nullptr; HF3_CONF_AUGMENT = nullptr;
         resetTokenCyclicPeriod();
-        DIFF_EXTRA_BIAS = nullptr;
-        DIFF_BIAS_E8_ROWS5 = false;
         SWIGLU_E8 = 0.f;
         MSA_OT_PRE.clear(); MSA_OT_DONE = false;
         CONF_DEFER = nullptr; CONF_PLDDT_DEV = nullptr; CONF_REUSE = false; CONF_HELD = false;
@@ -3996,40 +3868,7 @@ static int foldMain(int argc, char** argv) {
         tk90::TOK90_BIASPRE = false; tk90::TOK90_E8 = 0.f; tk90::TOK90_RAN = false;
         tk90::TOK90_V512 = false; tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
         tk90::TOK90_VT8_RAN = false; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
-        DT_PHASE = 0; DT_FORK = false; DT_FORK_PLAN = false;
-        DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false; DEC_FUSE_LN = {};
-        DT_PRE_ON = false; DT_PRE_GN = nullptr; DT_PRE_GR = nullptr;
-        DT_DEFER_LAST = false; DT_LAST_RES = {};
-        ADALN_E8 = 0.f; ADALN_E8B = 0.f;
-        ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
-        ADALN_MX = {}; ADALN_ACT_F16 = false; ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
-#if LF_ADA_MX2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
-        adamx2_12::ADALN_MX2 = {};
-#endif
-        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr;
-        ADALN_I8_DONE = false; ADALN_I8_DUAL_OUT = false;
-#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
-        DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
-#endif
-#if LF_DIFF_OPTA12
-        TCACHE.optA12On = false;
-        TCACHE.optA12Persist = nullptr;
-#endif
-#if LF_DIFF_BG80
-        TCACHE.diffBg80On = false; TCACHE.diffBg80Used = false;
-        TCACHE.diffBg80Persist = nullptr; TCACHE.diffBg80Step = nullptr;
-        TCACHE.diffBg80Ovf = nullptr; TCACHE.diffBg80MaxRows = 0; TCACHE.diffBg80MinRows = 0;
-#endif
-#if LF_DIFF_BG80_V4
-        TCACHE.diffBg80V4On = false; TCACHE.diffBg80V4Used = false;
-        TCACHE.diffBg80V4Persist = nullptr; TCACHE.diffBg80V4Step = nullptr;
-        TCACHE.diffBg80V4Ovf = nullptr; TCACHE.diffBg80V4MaxRows = 0; TCACHE.diffBg80V4MinRows = 0;
-#endif
-#if LF_DIFFLSE16
-        TCACHE.diffLse16On = false;
-        TCACHE.diffLse16BEff = nullptr; TCACHE.diffLse16Step = nullptr;
-        TCACHE.diffLse16MaxRows = 0;
-#endif
+        diffdrv::resetServedJob();
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         pair_mla::endBlock();  // Templates and MSA can run before the next beginBlock.
 #endif

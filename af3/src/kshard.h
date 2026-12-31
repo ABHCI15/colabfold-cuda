@@ -8,6 +8,11 @@
 #else
 #define LF_OWN(n) 1
 #endif
+#ifdef LF_DIFF_OWNER
+#define LF_OWN_DIFF (LF_DIFF_OWNER)
+#else
+#define LF_OWN_DIFF LF_OWN(0)
+#endif
 #if LF_OWN(0)
 #define LF_PROBE {}   // (an empty kernel's body)
 #else

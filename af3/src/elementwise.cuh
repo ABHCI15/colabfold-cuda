@@ -661,3 +661,25 @@ __global__ void opmAddK(float* pair, const float* x, const float* bias, const fl
 #else
 ;
 #endif
+
+__global__ void concatK(const float* a, int wa, const float* b, int wb, float* out, int rows)
+#if LF_OWN(0)
+{
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  int w = wa + wb;
+  if (t >= (size_t)rows * w) return;
+  int r = (int)(t / w), c = (int)(t % w);
+  out[t] = c < wa ? a[(size_t)r * wa + c] : b[(size_t)r * wb + (c - wa)];
+}
+#else
+;
+#endif
+
+__global__ void addVectorK(float* x, const float* v, size_t rows, int C)
+#if LF_OWN(0)
+{
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < rows * C) x[t] += v[t % C];
+}
+#else
+;
+#endif

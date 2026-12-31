@@ -92,7 +92,7 @@ gatedAddAdaLnW32MxK(float* __restrict__ act, const half* __restrict__ y, const h
                     const half* __restrict__ scale, const half* __restrict__ shift, int lds,
                     half* __restrict__ out, uint8_t* __restrict__ q8, uint32_t* __restrict__ sf,
                     unsigned* __restrict__ ovf, int period, uint64_t aProp)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   auto ldActF4 = [&](size_t off) -> float4 {
@@ -205,7 +205,7 @@ gatedAddAdaLnTokMxK(float* __restrict__ act, const half* __restrict__ y, const h
                     const half* __restrict__ scale, const half* __restrict__ shift, int lds,
                     half* __restrict__ out, uint8_t* __restrict__ q8, uint32_t* __restrict__ sf,
                     unsigned* __restrict__ ovf, int period, uint64_t aProp)
-#if LF_OWN(0)
+#if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
   constexpr int NS = 5;

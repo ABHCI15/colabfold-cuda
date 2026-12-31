@@ -9277,3 +9277,19 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   tin90::lnhFlushDeferred();
   if (releaseBetween) releaseScratch({ "tr." });
 }
+
+// pair rows as f32, into a chunk (shared by trunk distogram and diffusion pair conditioning)
+template <class X>
+__global__ void pairRowsF32K(const X* pair, float* out, size_t n)
+#if LF_OWN(0)
+{
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((n & 3) == 0) {
+    if (i < (n >> 2)) reinterpret_cast<float4*>(out)[i] = pairLd4<X>(reinterpret_cast<const float*>(pair), i << 2);
+    return;
+  }
+  if (i < n) out[i] = toF(pair[i]);
+}
+#else
+;
+#endif
