@@ -938,7 +938,7 @@ for port in "${ports[@]}"; do
       case "$port:$(basename "$x")" in
         af3:kshard[789]_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
-        *:trunk_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        *:trunk_driver_tu.cu|*:pair_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         *:ofold_driver_tu.cu|*:diffusion_driver_tu.cu) heavy+=("$x") ;;
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
@@ -976,7 +976,7 @@ for port in "${ports[@]}"; do
     first=(); long_h90=(); remaining=()
     for x in "${others[@]}"; do
       case "$port:${x##*/}" in
-        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu) first+=("$x") ;;
+        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu|*:pair_driver_tu.cu) first+=("$x") ;;
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:flash90_d1664_tu.cu|af2:flash90_d32_tu.cu) long_h90+=("$x") ;;
         *) remaining+=("$x") ;;
       esac
@@ -1004,7 +1004,7 @@ for port in "${ports[@]}"; do
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
-          diffusion_driver_tu.cu|trunk_driver_tu.cu) unit_mib=2048 ;;
+          diffusion_driver_tu.cu|trunk_driver_tu.cu|pair_driver_tu.cu) unit_mib=2048 ;;
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
@@ -1014,7 +1014,7 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${target_defs[@]+"${target_defs[@]}"} ${defines[@]+"${defines[@]}"})
         if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
