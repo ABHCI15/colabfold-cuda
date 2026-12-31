@@ -5838,10 +5838,17 @@ inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, O
     unsigned* const ovf = fl90::pvOvfDev();      // (allocated at the model's load: af3.cu)
     if (!ovf) return false;
     fl90::PV_HACC_USED = true;
+#if LF_FG2R_PVSKIP
+    if constexpr (std::is_same_v<OT, half>)
+      fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM, sparseAllowed());
+    else
+      fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM, sparseAllowed());
+#else
     if constexpr (std::is_same_v<OT, half>)
       fg2r86::launchHalf(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
     else
       fg2r86::launchBf16(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+#endif
     CK(cudaGetLastError());
     return true;
   }

@@ -22,6 +22,13 @@
 #define LF_FG2R_SM86 1
 #endif
 
+#ifndef LF_FG2R_PVSKIP
+#define LF_FG2R_PVSKIP 0
+#endif
+#if LF_FG2R_PVSKIP != 0 && LF_FG2R_PVSKIP != 1
+#error "LF_FG2R_PVSKIP must be 0 or 1"
+#endif
+
 #if LF_FG2R_SM86
 #include <cstddef>
 #include <cstdint>
@@ -48,14 +55,20 @@ LF_SM86_NOOP(void warm());
 // If unprimed and capturing==true, returns false cleanly without issuing CUDA driver attribute calls.
 LF_SM86_FALSE(bool ready(bool capturing));
 
+#if LF_FG2R_PVSKIP
+#define LF_FG2R86_PV_ARG , bool pvSkip = false
+#else
+#define LF_FG2R86_PV_ARG
+#endif
 LF_SM86_ACTION(void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream));
+                int sw, unsigned* ovf, cudaStream_t stream LF_FG2R86_PV_ARG));
 
 LF_SM86_ACTION(void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream));
+                int sw, unsigned* ovf, cudaStream_t stream LF_FG2R86_PV_ARG));
+#undef LF_FG2R86_PV_ARG
 }  // namespace fg2r86
 #endif

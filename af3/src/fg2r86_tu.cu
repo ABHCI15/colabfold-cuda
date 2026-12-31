@@ -10,6 +10,12 @@
 #ifndef LF_SPEC_RISE16
 #define LF_SPEC_RISE16 4.f
 #endif
+#ifndef LF_FG2R_PVSKIP_TAU_MILLI
+#define LF_FG2R_PVSKIP_TAU_MILLI 5000
+#endif
+#if LF_FG2R_PVSKIP_TAU_MILLI < 0
+#error "LF_FG2R_PVSKIP_TAU_MILLI must be >= 0"
+#endif
 
 namespace fg2r86 {
 static_assert(SMEM == 24576, "2-stage SMEM is exact 24 KB");
@@ -77,7 +83,11 @@ __device__ __forceinline__ uint32_t b32Off(int row, int c8) {
 //   24 KB SMEM (2 x 12 KB), 128 threads, 4 CTAs/SM = 16 warps/SM on 100 KB sm_86,
 //   <= 128 regs, 0 B stack/spills, 1 barrier.
 // =========================================================================
+#if LF_FG2R_PVSKIP
+template <class OT, bool HAS_QBIAS, bool PVSKIP = false>
+#else
 template <class OT, bool HAS_QBIAS>
+#endif
 __global__ void __launch_bounds__(128, FG2R86_MINB)
 flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
                  OT* __restrict__ out, int n, int heads, float scale, const float* __restrict__ qBias,
@@ -171,8 +181,43 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
   };
 
   const int tiles = (n + BK - 1) / BK;
+#if LF_FG2R_PVSKIP
+  const int startTile = min((int)qt * (BQ / BK), tiles - 1);
+  auto pickTile = [&](int idx) -> int {
+    const int t = startTile + idx;
+    return (t < tiles) ? t : (t - tiles);
+  };
+  auto issueTileIdx = [&](int tIdx, int st) {
+    const int j0 = tIdx * BK;
+    const bool fast = (j0 + BK <= n);
+    const uint32_t stOff = st ? (uint32_t)STAGE : 0u;
+    const half* kvP = base + (size_t)(j0 + kvRow0) * posStride + Wd + kvCol0;
+    const half* bP  = biasHead + (size_t)(q0 + bQi0 < n ? q0 + bQi0 : 0) * biasStride + j0 + bC8_0 * 8;
+#pragma unroll
+    for (int k = 0; k < KV_PER; ++k) {
+      const bool ok = fast || (j0 + kvRow0 + k * KV_ROW_STEP < n);
+      const half* src = ok ? (kvP + (size_t)k * kvStepK) : base;
+      const uint32_t dst = kvSm0 + stOff + (uint32_t)(k * KV_ROW_STEP * 32 * 2);
+      cp16u(dst, src, ok);
+      cp16u(dst + (uint32_t)(BK * LDK * 2), src + Wd, ok);
+    }
+#pragma unroll
+    for (int k = 0; k < B_PER; ++k) {
+      const bool ok = ((q0 + bQi0 + k * B_ROW_STEP) < n) && (fast || (j0 + bC8_0 * 8 < n));
+      cp16u(bSm0 + stOff + (uint32_t)(k * B_ROW_STEP * 64), ok ? (bP + (size_t)k * bStepK) : biasHead, ok);
+    }
+    cpCommit();
+  };
+  if constexpr (PVSKIP) {
+    issueTileIdx(pickTile(0), 0);
+  } else {
+    if (n >= BK) issueFast(0);
+    else issueLast(0, 0);
+  }
+#else
   if (n >= BK) issueFast(0);
   else issueLast(0, 0);
+#endif
 
   const bool warpLive = q0 + warp * 32 < n;
   uint32_t qa[MT][2][4];
@@ -227,6 +272,10 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     hm0[mt] = hm1[mt] = 0xFBFFFBFFu;
   }
   const __half2 h4 = __float2half2_rn(LF_SPEC_RISE16), h8 = __float2half2_rn(8.f);
+#if LF_FG2R_PVSKIP
+  const __half2 hNegTau = __float2half2_rn(-(float)LF_FG2R_PVSKIP_TAU_MILLI * 0.001f);
+  (void)hNegTau;
+#endif
 
   auto computeTile = [&](int st, bool isFirst, bool isLast, int j0) {
     const uint32_t stBase = smBase + (st ? (uint32_t)STAGE : 0u);
@@ -274,9 +323,18 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
         }
     }
     uint32_t vb[2][4];
+#if LF_FG2R_PVSKIP
+    if constexpr (!PVSKIP) {
+      ldsm4tu(vb[0], V + (uint32_t)(fa2Kv32(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
+    }
+#else
     ldsm4tu(vb[0], V + (uint32_t)(fa2Kv32(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
+#endif
 
     uint32_t bm[MT], overBits = 0u;
+#if LF_FG2R_PVSKIP
+    uint32_t keepBits = 0u;
+#endif
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
@@ -288,7 +346,20 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       bm[mt] = asU32(__hmax2_nan(asH2(__byte_perm(asU32(x0), asU32(x1), 0x5410u)),
                                  asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       overBits |= asU32(__hgtu2(__hsub2(asH2(bm[mt]), mxh[mt]), h4));
+#if LF_FG2R_PVSKIP
+      if constexpr (PVSKIP) {
+        // __hgeu2 returns true on NaN/unordered, so NaN/Inf tiles are never skipped and
+        // still reach the epilogue's exact FP32 fallback check.
+        keepBits |= asU32(__hgeu2(__hsub2(asH2(bm[mt]), mxh[mt]), hNegTau));
+      }
+#endif
     }
+#if LF_FG2R_PVSKIP
+    if constexpr (PVSKIP) {
+      if (!isFirst && !__any_sync(0xffffffffu, keepBits != 0u)) return;
+      ldsm4tu(vb[0], V + (uint32_t)(fa2Kv32(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
+    }
+#endif
     if (isFirst || __any_sync(~0u, overBits != 0u)) {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -357,6 +428,43 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     }
   };
 
+#if LF_FG2R_PVSKIP
+  if constexpr (PVSKIP) {
+    for (int tile = 0; tile < tiles - 1; ++tile) {
+      const int st = tile & 1;
+      const int tCur = pickTile(tile);
+      const int tNxt = pickTile(tile + 1);
+      cpWait<0>();
+      __syncthreads();
+      issueTileIdx(tNxt, st ^ 1);
+      if (warpLive) computeTile(st, tile == 0, (tCur * BK + BK > n), tCur * BK);
+    }
+    {
+      const int last = tiles - 1, st = last & 1;
+      const int tCur = pickTile(last);
+      cpWait<0>();
+      __syncthreads();
+      issueGate(st ^ 1);
+      if (warpLive) computeTile(st, last == 0, (tCur * BK + BK > n), tCur * BK);
+    }
+  } else {
+    for (int tile = 0; tile < tiles - 1; ++tile) {
+      const int st = tile & 1;
+      cpWait<0>();
+      __syncthreads();
+      if (tile + 2 < tiles) issueFast(tile + 1);
+      else issueLast(tile + 1, st ^ 1);
+      if (warpLive) computeTile(st, tile == 0, false, tile * BK);
+    }
+    {
+      const int last = tiles - 1, st = last & 1;
+      cpWait<0>();
+      __syncthreads();
+      issueGate(st ^ 1);
+      if (warpLive) computeTile(st, last == 0, (tiles * BK > n), last * BK);
+    }
+  }
+#else
   for (int tile = 0; tile < tiles - 1; ++tile) {
     const int st = tile & 1;
     cpWait<0>();
@@ -372,6 +480,7 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     issueGate(st ^ 1);
     if (warpLive) computeTile(st, last == 0, (tiles * BK > n), last * BK);
   }
+#endif
 
   cpWait<0>();
   __syncthreads();
@@ -445,7 +554,14 @@ static bool probeAndConfigure(int dev) {
       cudaFuncGetAttributes(&a0, flashGrid2RSm86K<half, false>) == cudaSuccess && a0.binaryVersion == 86 && a0.ptxVersion >= 86 && a0.numRegs > 4 &&
       cudaFuncGetAttributes(&a1, flashGrid2RSm86K<half, true>) == cudaSuccess && a1.binaryVersion == 86 && a1.ptxVersion >= 86 && a1.numRegs > 4 &&
       cudaFuncGetAttributes(&a2, flashGrid2RSm86K<__nv_bfloat16, false>) == cudaSuccess && a2.binaryVersion == 86 && a2.ptxVersion >= 86 && a2.numRegs > 4 &&
-      cudaFuncGetAttributes(&a3, flashGrid2RSm86K<__nv_bfloat16, true>) == cudaSuccess && a3.binaryVersion == 86 && a3.ptxVersion >= 86 && a3.numRegs > 4;
+      cudaFuncGetAttributes(&a3, flashGrid2RSm86K<__nv_bfloat16, true>) == cudaSuccess && a3.binaryVersion == 86 && a3.ptxVersion >= 86 && a3.numRegs > 4
+#if LF_FG2R_PVSKIP
+      && cudaFuncGetAttributes(&a0, flashGrid2RSm86K<half, false, true>) == cudaSuccess && a0.binaryVersion == 86 && a0.ptxVersion >= 86 && a0.numRegs > 4 &&
+      cudaFuncGetAttributes(&a1, flashGrid2RSm86K<half, true, true>) == cudaSuccess && a1.binaryVersion == 86 && a1.ptxVersion >= 86 && a1.numRegs > 4 &&
+      cudaFuncGetAttributes(&a2, flashGrid2RSm86K<__nv_bfloat16, false, true>) == cudaSuccess && a2.binaryVersion == 86 && a2.ptxVersion >= 86 && a2.numRegs > 4 &&
+      cudaFuncGetAttributes(&a3, flashGrid2RSm86K<__nv_bfloat16, true, true>) == cudaSuccess && a3.binaryVersion == 86 && a3.ptxVersion >= 86 && a3.numRegs > 4
+#endif
+      ;
   if (!ok) {
     (void)cudaGetLastError();
     return false;
@@ -454,7 +570,14 @@ static bool probeAndConfigure(int dev) {
       cudaFuncSetAttribute(flashGrid2RSm86K<half, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
       cudaFuncSetAttribute(flashGrid2RSm86K<half, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
       cudaFuncSetAttribute(flashGrid2RSm86K<__nv_bfloat16, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
-      cudaFuncSetAttribute(flashGrid2RSm86K<__nv_bfloat16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess;
+      cudaFuncSetAttribute(flashGrid2RSm86K<__nv_bfloat16, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess
+#if LF_FG2R_PVSKIP
+      && cudaFuncSetAttribute(flashGrid2RSm86K<half, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
+      cudaFuncSetAttribute(flashGrid2RSm86K<half, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
+      cudaFuncSetAttribute(flashGrid2RSm86K<__nv_bfloat16, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess &&
+      cudaFuncSetAttribute(flashGrid2RSm86K<__nv_bfloat16, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) == cudaSuccess
+#endif
+      ;
   if (!setOk) {
     (void)cudaGetLastError();
     return false;
@@ -482,11 +605,29 @@ template <class OT>
 static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* out,
                        int n, int heads, float scale, const float* qBias, size_t rows,
                        size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                       int sw, unsigned* ovf, cudaStream_t stream) {
+                       int sw, unsigned* ovf, cudaStream_t stream
+#if LF_FG2R_PVSKIP
+                       , bool pvSkip
+#endif
+                       ) {
   const size_t per = (size_t)(65535 / heads) * RR;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
     dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR - 1) / RR * heads));
+#if LF_FG2R_PVSKIP
+    if (pvSkip) {
+      if (qBias) {
+        flashGrid2RSm86K<OT, true, true><<<grid, 128, SMEM, stream>>>(
+            qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
+            rowStride, posStride, outRowStride, outPosStride, sw, ovf);
+      } else {
+        flashGrid2RSm86K<OT, false, true><<<grid, 128, SMEM, stream>>>(
+            qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, nullptr, r,
+            rowStride, posStride, outRowStride, outPosStride, sw, ovf);
+      }
+      continue;
+    }
+#endif
     if (qBias) {
       flashGrid2RSm86K<OT, true><<<grid, 128, SMEM, stream>>>(
           qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
@@ -502,17 +643,35 @@ static void launchImpl(const half* qkvg, const half* bias, int biasStride, OT* o
 void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream) {
+                int sw, unsigned* ovf, cudaStream_t stream
+#if LF_FG2R_PVSKIP
+                , bool pvSkip
+#endif
+                ) {
+#if LF_FG2R_PVSKIP
+  launchImpl<half>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
+                   rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream, pvSkip);
+#else
   launchImpl<half>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
                    rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
+#endif
 }
 
 void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream) {
+                int sw, unsigned* ovf, cudaStream_t stream
+#if LF_FG2R_PVSKIP
+                , bool pvSkip
+#endif
+                ) {
+#if LF_FG2R_PVSKIP
+  launchImpl<__nv_bfloat16>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
+                            rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream, pvSkip);
+#else
   launchImpl<__nv_bfloat16>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows,
                             rowStride, posStride, outRowStride, outPosStride, sw, ovf, stream);
+#endif
 }
 }  // namespace fg2r86
 #endif

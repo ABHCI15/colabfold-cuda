@@ -1,0 +1,22 @@
+// fg2r_pvskip.bean - Zero-prepass diagonal-first warp PV-skip predicate for fg2r86 (--approx=2 --spatt).
+// For each query row q and BK=32 key tile b (visited starting from the diagonal tile),
+// computes tile row-max m_tile[q] and marks keep = 1 if (m_tile[q] - m_run[q]) >= -tau (log2 units).
+// If no row in the 32-row warp meets the threshold, exp2 + ldmatrix(V) + PV MMA are skipped.
+// Exact K/V retained for every selected tile; zero grouped/landmark keys; zero scratch memory.
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/pvskip_bean fg2r_pvskip.bean
+
+bean fg2r_pvskip_pred(
+    S:     f32[Q, BK],
+    m_run: f32[Q],
+    tau:   f32
+) -> (
+    keep:  f32[Q]
+) {
+  par q in 0..Q {
+    let m_tile = tile_fold k in 0..BK using Max {
+      S[q, k]
+    }
+    let diff = m_tile - m_run[q]
+    keep[q] := mask(diff >= -tau, 1.0, 0.0)
+  }
+}
