@@ -115,8 +115,10 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     o.termW0Sigma = v; o.given = true; return 1;
   }
   if (!strncmp(f, "--gamma-min=", 12)) {
+    const char* s = f + 12;
+    if (!strcmp(s, "-1")) { o.gammaMinOverride = -1.0; o.given = true; return 1; }
     double v = 0.0;
-    if (!lf::doubleFlag("--gamma-min", f + 12, v, 0)) return -1;
+    if (!lf::doubleFlag("--gamma-min", s, v, 0)) return -1;
     if (!std::isfinite(v)) { fprintf(stderr, "--gamma-min must be finite\n"); return -1; }
     o.gammaMinOverride = v; o.given = true; return 1;
   }
