@@ -2,23 +2,25 @@
 # Every grad gate, built and run. Float32: the training forward against each port; float64 (-DGRAD_F64): the
 # backward against central differences of the same forward. Reads family bundles from the repository or the local cache and needs the AF2
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
-#   bash grad/run_gates.sh [--sm=80] [--jobs=16] [--define=NAME[=VAL]]...  (from the repository root)
+#   bash grad/run_gates.sh [--sm=80] [--jobs=16] [--perf-parity] [--define=NAME[=VAL]]...  (from the repository root)
 #     --sm=<cc>            the card the tests are compiled for (sm_80 by default: an A100)
 #     --jobs=<n>           builds at a time (below)
+#     --perf-parity        also run the longer host parity suites, including their large cases
 #     --define=NAME[=VAL]  extra -D macro passed to nvcc (repeatable)
 set -u
-SM=80; J=16; DEFS=()
+SM=80; J=16; DEFS=(); perf_parity=0
 for a in "$@"; do
   case "$a" in
     --sm=[0-9]*) SM="${a#--sm=}" ;;
     --jobs=[1-9]*) J="${a#--jobs=}" ;;
+    --perf-parity) perf_parity=1 ;;
     --define=*)
       d="${a#--define=}"
       case "$d" in
         ''|*[!A-Za-z0-9_=.-]*) echo "invalid --define= value: $d" >&2; exit 1 ;;
       esac
       DEFS+=("-D$d") ;;
-    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>, --define=NAME[=VAL])" >&2; exit 1 ;;
+    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>, --perf-parity, --define=NAME[=VAL])" >&2; exit 1 ;;
   esac
 done
 case "$SM/$J" in *[!0-9a]*/*|*/*[!0-9]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
@@ -702,13 +704,19 @@ host_tests=()
 seen_host=" "
 for f in grad/*_test.cpp grad/test_*.cpp; do
   [[ -f $f ]] || continue
-  [[ $f == *_perf_parity_test.cpp ]] && continue
+  host_flags=(-O2)
+  if [[ $f == *_perf_parity_test.cpp ]]; then
+    (( perf_parity )) || continue
+    # Run the full parity cases, including the parallel path in rf3sym.
+    # Match the reference arithmetic and leave asserts enabled.
+    host_flags+=(-ffp-contract=off)
+  fi
   b=$(basename "$f" .cpp)
   case "$seen_host" in *" $b "*) continue ;; esac   # (a name both globs match is built once)
   seen_host="$seen_host$b "
   host_tests+=("$b")
   wait_for_build_slot
-  ( g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
+  ( g++ -std=c++17 -pthread "${host_flags[@]}" -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
 done
 wait
 # Report in source order and run each gate on its own, as before.
