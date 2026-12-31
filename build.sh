@@ -16,6 +16,7 @@
 # For a binary that runs on other cards (no GPU needed to build):
 #   --archs="75 80 86 89 90"                   compile for each of these, plus PTX of the last for newer cards
 #                                              (100 and 120, Blackwell, need CUDA 12.8 or newer)
+#   --no-ptx                                   with --archs=: emit only SASS for the named cards (no PTX fallback)
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
 #   --cuda-home=<toolkit dir>                  where to look for CUPTI headers and the static runtime (default: nvcc on PATH)
 # A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
@@ -35,10 +36,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
 # git ls-files --recurse-submodules) has it empty
 [ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
-archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""; jobs_override=""
+archs=""; no_ptx=""; rpath_dir=""; cuda_home=""; ports=(); defines=(); incremental=""; uncompressed=""; jobs_override=""
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
+    --no-ptx) no_ptx=1 ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
     --define=?*) defines+=("-D${a#--define=}") ;;
@@ -47,7 +49,7 @@ for a in "$@"; do
       [[ $jobs_override =~ ^[1-9][0-9]{0,8}$ ]] || { echo "--jobs=N needs a positive integer" >&2; exit 1; } ;;
     --incremental) incremental=1 ;;
     --uncompressed) uncompressed=1 ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed, --jobs=N)" >&2; exit 1 ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --no-ptx, --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], --incremental, --uncompressed, --jobs=N)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -61,6 +63,8 @@ if [ -n "$archs" ]; then
   for a in "${arch_list[@]}"; do
     case "${a%a}" in *[!0-9]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
   done
+elif [ -n "$no_ptx" ]; then
+  echo "--no-ptx requires --archs=\"<cc> ...\"" >&2; exit 1
 fi
 want_rf=""
 [ ${#ports[@]} -gt 0 ] || { ports=(af3 af2 ef2); want_rf=1; }
@@ -124,14 +128,17 @@ if [ ${#arch_list[@]} -gt 0 ]; then           # every listed card's SASS, and th
   # never launched from)
   # (--threads 0 compiles the architectures in parallel; the LINK goes without it, because CUDA 13.0's parallel device
   # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
-  archflags="--threads 0"; arch_names=()
+  archflags=""; [ ${#arch_list[@]} -eq 1 ] && [ -n "$no_ptx" ] || archflags="--threads 0"
+  arch_names=()
   for a in "${arch_list[@]}"; do
     t=$a; [ "$a" = 90 ] && t=90a; [ "$a" = 100 ] && t=100a; [ "$a" = 120 ] && t=120a; [ "$a" = 121 ] && t=121a
-    archflags+=" -gencode arch=compute_$t,code=sm_$t"
+    archflags+="${archflags:+ }-gencode arch=compute_$t,code=sm_$t"
     arch_names+=("sm_$a")
   done
-  last_ptx="${arch_list[${#arch_list[@]}-1]%a}"
-  archflags+=" -gencode arch=compute_${last_ptx},code=compute_${last_ptx}"
+  if [ -z "$no_ptx" ]; then
+    last_ptx="${arch_list[${#arch_list[@]}-1]%a}"
+    archflags+=" -gencode arch=compute_${last_ptx},code=compute_${last_ptx}"
+  fi
   arch="$(IFS=,; echo "${arch_names[*]}")"; cc="multi"
 fi
 # Native sm_90a emits only sm_90a SASS (skipping duplicate compute_90 PTX pass; use --archs=... for portable PTX).

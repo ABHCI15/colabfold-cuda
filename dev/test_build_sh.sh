@@ -287,6 +287,33 @@ if grep -q "code=compute_90a" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90,
   exit 1
 fi
 
+# --no-ptx requires --archs= and omits the portable PTX fallback while keeping exact SASS gencodes.
+if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --no-ptx af3 >/dev/null 2>&1; then
+  echo "FAIL: accepted --no-ptx without --archs=" >&2
+  exit 1
+fi
+: > "$SB3/bin/nvcc.log"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="90a" --no-ptx af3 >/dev/null 2>&1
+if grep -q "code=compute_" "$SB3/bin/nvcc.log" || grep -q -- "-arch=sm_" "$SB3/bin/nvcc.log" ||
+   grep -q -- "--threads 0" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90a,code=sm_90a" "$SB3/bin/nvcc.log"; then
+  echo "FAIL: --archs=90a --no-ptx emitted unexpected gencode: $(cat "$SB3/bin/nvcc.log")" >&2
+  exit 1
+fi
+: > "$SB3/bin/nvcc.log"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="80 90a" --no-ptx af3 >/dev/null 2>&1
+if grep -q "code=compute_" "$SB3/bin/nvcc.log" || ! grep -q -- "--threads 0" "$SB3/bin/nvcc.log" ||
+   ! grep -q "arch=compute_80,code=sm_80" "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_90a,code=sm_90a" "$SB3/bin/nvcc.log"; then
+  echo "FAIL: --archs=80 90a --no-ptx emitted unexpected gencode: $(cat "$SB3/bin/nvcc.log")" >&2
+  exit 1
+fi
+# Switching --no-ptx off -> on -> off must invalidate the ready stamp and recompile.
+: > "$SB3/bin/nvcc.log"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="90a" af3 >/dev/null 2>&1
+grep -q "arch=compute_90,code=compute_90" "$SB3/bin/nvcc.log" || { echo "FAIL: toggling --no-ptx off reused stale binary" >&2; exit 1; }
+: > "$SB3/bin/nvcc.log"
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="90a" --no-ptx af3 >/dev/null 2>&1
+grep -q "arch=compute_90a,code=sm_90a" "$SB3/bin/nvcc.log" || { echo "FAIL: toggling --no-ptx on reused stale binary" >&2; exit 1; }
+
 # A newline separates targets just like a space. Later lines must also be validated.
 : > "$SB3/bin/nvcc.log"
 PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs=$'75\n80' af3 >/dev/null 2>&1
