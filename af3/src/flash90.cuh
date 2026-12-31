@@ -3847,7 +3847,7 @@ struct Rc8Fork {
   static int split(const Params& p, int sms, int last, int stride) {
     const int n = p.n, t = (n + 63) / 64;
     static const bool custom = getenv("AF3_FL_P8T") || getenv("AF3_KVF") || getenv("AF3_B_HINT");
-    if (sms != 132 || n < 385 || n > 1280 || n % 8 || p.rows != n || p.heads != 4 ||
+    if (sms != 132 || n < 385 || n > 1408 || n % 8 || p.rows != n || p.heads != 4 ||
         custom || !p.out8 || !p.pv8t || !p.kv8p || !p.k8t || p.nk || p.qBias || p.biasT ||
         !p.use195 || p.outSc != 1.f || p.pv8Th != 12.5f || stride < n ||
         !flQ8Slots2(n, last) || !flFrozen8(p, last) || (trunkPdlMask(true, n) & 24)) return 0;
