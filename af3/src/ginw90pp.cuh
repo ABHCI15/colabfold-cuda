@@ -5,11 +5,18 @@
 // cores wait for the stores. Here both read all 128 normalised rows, and take 128-column blocks alternately: one's products run
 // while the other stores. (Not at 256 channels, Chai-1's and Protenix-2's: gin256F16W128K in turns is 2-5% faster alone, and no fold was.)
 #pragma once
+// Separate Q/K/V from gate tiles in the 384-wide, single-CTA half-accumulation form.
+#ifndef LF_GINW16_RS_OPT
+#define LF_GINW16_RS_OPT 0
+#endif
+#if LF_GINW16_RS_OPT != 0 && LF_GINW16_RS_OPT != 1
+#error "LF_GINW16_RS_OPT must be 0 or 1"
+#endif
 #if LF_GOUT16_GIN_WIDE
 #include "wide_hacc90.cuh"
 #endif
 #include "bilin_qk16_flags.h"
-#if LF_BILINEAR_QK_D16
+#if LF_BILINEAR_QK_D16 || LF_GINW16_RS_OPT
 #include <type_traits>
 #endif
 namespace ginw90 {
@@ -560,12 +567,35 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     named_bar_sync(bar, 128);
     arriveEmpty(s0First);
 
+#if LF_GINW16_RS_OPT
+    // Phase -1 keeps the ordinary column tests, 0 handles Q/K/V and 1 the gate.
+    auto epilogue128H = [&](const uint32_t (&accH)[32], int b, auto phase) {
+#else
     auto epilogue128H = [&](const uint32_t (&accH)[32], int b) {
+#endif
       if (!writeW) return;
       const int mtx = lane >> 3, srow = 16 * wiw + (lane & 7) + 8 * (mtx & 1);
       const uint32_t sw = (uint32_t)(srow & 7);
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
+#if LF_GINW16_RS_OPT
+      constexpr int part = decltype(phase)::value;
+#if LF_BILINEAR_QK_D16
+      constexpr int gateCol = G0_COL, valueCol = V0_COL;
+      [[maybe_unused]] constexpr bool bytes = !QK16;
+#else
+      constexpr int gateCol = 3 * C, valueCol = 2 * C;
+      [[maybe_unused]] constexpr bool bytes = true;
+#endif
+      const bool inGate = part < 0 ? colB >= gateCol : part == 1;
+      const bool gateB = p.qb != nullptr && inGate;
+      const uint32_t vsHB = (!inGate && colB >= valueCol && p.vs != 1.f) ? pack_h2(p.vs, p.vs) : 0u;
+#if LF_Q16_BYTES
+      const bool asE4B = bytes && p.q8s != 0.f && (inGate || colB < C);
+#else
+      const bool asE4B = false;
+#endif
+#else
 #if LF_BILINEAR_QK_D16
       const bool gateB = (p.qb != nullptr) && (colB >= G0_COL);
       const uint32_t vsHB = (p.vs != 1.f && colB >= V0_COL && colB < G0_COL) ? pack_h2(p.vs, p.vs) : 0u;
@@ -581,6 +611,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const bool asE4B = (p.q8s != 0.f) && (colB < C || colB >= 3 * C);
 #else
       const bool asE4B = false;
+#endif
 #endif
 #endif
 #pragma unroll
@@ -633,7 +664,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         };
 #if LF_Q16_BYTES
         if (asE4) {
+#if LF_GINW16_RS_OPT
+          const float s8 = (part < 0 ? col0 < C : part == 0) ? p.q8s : 16.f;
+          const uint32_t qs = pack_h2(s8, s8), sw64 = (uint32_t)((srow >> 1) & 3);
+#else
           const float s8 = col0 < C ? p.q8s : 16.f; const uint32_t qs = pack_h2(s8, s8), sw64 = (uint32_t)((srow >> 1) & 3);
+#endif
           auto e4 = [&](uint32_t x0, uint32_t x1) -> uint32_t {
             uint16_t u, v;
             asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(x0) : "r"(qs)); asm("mul.rn.f16x2 %0, %0, %1;\n" : "+r"(x1) : "r"(qs));
@@ -680,7 +716,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
           if (e1) { tma_store_3d(&p.tm_vt, sb1, c1 < C ? c1 : (c1 + 3 * C), (int)wg0, 0); }
           else    { tma_store_3d(&p.tm_o,  sb1, c1,                         (int)wg0, 0); }
         } else if (asE4B) {
+#if LF_GINW16_RS_OPT
+          const int c0 = (part < 0 ? colB < C : part == 0) ? colB : (colB + 3 * C);
+#else
           const int c0 = colB < C ? colB : (colB + 3 * C);
+#endif
           tma_store_3d(&p.tm_vt, sb0, c0,      (int)wg0, 0);
           tma_store_3d(&p.tm_vt, sb1, c0 + 64, (int)wg0, 0);
         } else
@@ -775,8 +815,12 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
     };
 
     if (needW) {
+#if LF_GINW16_RS_OPT
+      auto runBlock = [&](int b, auto phase) __attribute__((always_inline)) {
+#else
 #pragma unroll 1
       for (int b = 0; b < NB; ++b) {
+#endif
         const int s = (int)(seq & 1u); const uint32_t cyc = seq >> 1; ++seq;
         mbar_wait(full + s, cyc & 1u);
         if constexpr (HACC) {
@@ -792,7 +836,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #pragma unroll
           for (int k = 0; k < K16; ++k) rsFence4(a[k]);
           arriveEmpty(s);
+#if LF_GINW16_RS_OPT
+          epilogue128H(accH, b, phase);
+#else
           epilogue128H(accH, b);
+#endif
         } else {
           float acc[64];
 #pragma unroll
@@ -808,7 +856,28 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
           arriveEmpty(s);
           epilogue128F(acc, b);
         }
+#if LF_GINW16_RS_OPT
+      };
+      // The producer, both consumers and the optional bias share one sequence.
+      // Split on a complete 128-column tile so the ring index never restarts.
+#if LF_BILINEAR_QK_D16
+      constexpr bool split = C == 384 && HACC && !CL2 && !QK16;
+#else
+      constexpr bool split = C == 384 && HACC && !CL2;
+#endif
+      if constexpr (split) {
+        constexpr int firstGate = 3 * C / 128;
+#pragma unroll 1
+        for (int b = 0; b < firstGate; ++b) runBlock(b, std::integral_constant<int, 0>{});
+#pragma unroll 1
+        for (int b = firstGate; b < NB; ++b) runBlock(b, std::integral_constant<int, 1>{});
+      } else {
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) runBlock(b, std::integral_constant<int, -1>{});
       }
+#else
+      }
+#endif
     }
 
     if (p.bias) {
