@@ -29,6 +29,9 @@
 #ifndef LF_AF2_TOUT_TIN8
 #define LF_AF2_TOUT_TIN8 1     // (build.sh af2 --define=LF_AF2_TOUT_TIN8=0: 2-WG tin90 + unfused --fp8 outgoing tout/incoming tin)
 #endif
+#ifndef LF_AF2_TOUT_TIN8_E8
+#define LF_AF2_TOUT_TIN8_E8 0  // (build.sh af2 --define=LF_AF2_TOUT_TIN8_E8=1: FP32-accum 3-WG toutgTin90K8 + pass-0 E4M3 outgoing prod at L>528 !edge; =2: expand fusion to L>=193, retain product threshold)
+#endif
 #ifndef LF_AF2_MULTI_VSMOOTH
 #define LF_AF2_MULTI_VSMOOTH 0 // opt-in V-Smooth (deferVBias + V8T=2) for AF2 Multimer dense --fp8 (8a0/8a2)
 #endif
@@ -912,6 +915,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed msa", t.msa, (size_t)t.N * L * 256, "o/embed/msa");
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
+#if LF_AF2_TOUT_TIN8_E8
+    const bool allowProd8 = LF_AF2_TOUT_TIN8 && !warm && !check && !dropout.enabled && hopperKernels() && fp8TriHopper() &&
+                            approxAllowed(2) && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            !AF2_TIGHT && AF2_P16;
+    af2_prod8::STATE.beginPass(pass, allowProd8, L);
+#endif
     // (with --approx alone: held in bf16 the default fold's output changes, and its time does not)
     extra90::EXTRA16 = extra16Base(check, AF2_TIGHT, AF2_P16) && !t.extraZeros && t.extraOnes;
     if (extra90::EXTRA16) {
@@ -964,6 +973,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       MSA16 = false; t.msa16 = nullptr;
     }
     // a bf16 pair converted once into the recycled pair, which every reader after the stacks takes
+#if LF_AF2_TOUT_TIN8_E8
+    af2_prod8::STATE.end();
+#endif
     if (AF2_P16) pairBf16ToF32K<<<blocks((pairs * 128 + 3) / 4), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), prevPair, pairs * 128);
     const float* pairOut = AF2_P16 ? prevPair : t.pair;
     linearB(t.msa, "evoformer/single_activations", -1, single, L, 256, 384);
@@ -1936,6 +1948,10 @@ static int foldMain(int argc, char** argv) {
         gout90::FUSE_TRANS = {};
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
         tout90::FUSE_TIN16 = {};
+#endif
+#if LF_AF2_TOUT_TIN8_E8
+        tout90::FUSE_TIN8 = {};
+        af2_prod8::STATE.end();
 #endif
 #if LF_AF2_PAIRFUSE80
         af2pf80::FUSE_TIN = {};

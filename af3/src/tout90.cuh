@@ -17,6 +17,9 @@
 #ifndef LF_AF2_TT16_HACC
 #define LF_AF2_TT16_HACC 0
 #endif
+#ifndef LF_AF2_TOUT_TIN8_E8
+#define LF_AF2_TOUT_TIN8_E8 0
+#endif
 #include "tu_common.cuh"
 #include "trim16.h"
 #include "q16bytes.h"
@@ -3811,6 +3814,10 @@ struct FuseTin8 {
   uint8_t *a8 = nullptr, *b8 = nullptr;
   int L = 0, Lp = 0;
   const uint8_t* win8 = nullptr;      // (tinE8Weight's, where toutgTin90K8H runs)
+#if LF_AF2_TOUT_TIN8_E8
+  const half* wpg = nullptr;
+  const float* inBias = nullptr;
+#endif
 };
 inline LF_TLS FuseTin8 FUSE_TIN8;
 
@@ -3865,6 +3872,9 @@ struct ParamsTT8 {
   int L, Lp, bodyCols, bodyTiles, edgeTiles, tiles;
   float e8hg = 0.f, e8io = 0.f;
   float* scalePtr = nullptr;
+#if LF_AF2_TOUT_TIN8_E8
+  const float4* inBias = nullptr;
+#endif
 };
 
 // toutgTin90K8 with f16 sums, under --approx (touttin90h.cuh): three warpgroups, each with its own 16 KB of pair, 16 of product and 8 of planes
@@ -3956,6 +3966,70 @@ inline Win8 packedWin8(const half* Wp, const half* Wgate) {
   }
   return made[key] = Win8{ buf, reinterpret_cast<const float4*>(scalesF) };
 }
+#if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+__global__ void packWin8ColBiasedK(const half* __restrict__ wpg, const float* __restrict__ inBias,
+                                   uint8_t* __restrict__ out, float* __restrict__ scalesF, float* __restrict__ biasF)
+#if LF_OWN(3)
+{
+  const int row = blockIdx.x, k = threadIdx.x;
+  const int piece = row >> 7, r128 = row & 127;
+  const bool isGate = r128 >= 64;
+  const int r64 = r128 & 63, col = piece * 64 + r64;
+  const int ch = (k & ~15) + 8 * ((k & 3) >> 1) + 2 * ((k >> 2) & 3) + (k & 1);
+  const float v = __half2float(wpg[(size_t)ch * 512 + (isGate ? 256 : 0) + col]);
+  float mx = fabsf(v);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  __shared__ float pm[4];
+  if ((k & 31) == 0) pm[k >> 5] = mx;
+  __syncthreads();
+  const float colMax = fmaxf(fmaxf(pm[0], pm[1]), fmaxf(pm[2], pm[3]));
+  const float sc = colMax > 0.f ? (448.f / colMax) : 1.f;
+  const __nv_fp8_e4m3 e(v * sc);
+  out[(size_t)row * 128 + k] = *reinterpret_cast<const uint8_t*>(&e);
+  if (k == 0) {
+    const int nbRaw = r64 >> 3, qVal = (r64 & 7) >> 1, isOdd = r64 & 1;
+    const int nbSlot = isOdd ? (nbRaw ^ 1) : nbRaw;
+    const int idx = (piece * 8 + nbSlot) * 4 + qVal;
+    const int slot = idx * 4 + (isOdd ? 2 : 0) + (isGate ? 1 : 0);
+    scalesF[slot] = isGate ? (0.5f / sc) : (1.f / sc);
+    const float b = inBias ? inBias[(isGate ? 256 : 0) + col] : 0.f;
+    biasF[slot] = isGate ? (0.5f * b) : b;
+  }
+}
+#else
+;
+#endif
+struct Win8Biased { uint8_t* w = nullptr; const float4* scales = nullptr; const float4* bias = nullptr; };
+inline Win8Biased packedWin8Biased(const half* wpg, const float* inBias) {
+  static LF_TLS std::map<std::pair<const half*, const float*>, Win8Biased> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (auto& e : made) { if (e.second.w) CK(cudaFreeAsync(e.second.w, STREAM)); } made.clear(); });
+    hooked = true;
+  }
+  const auto key = std::make_pair(wpg, inBias);
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  uint8_t* buf = nullptr;
+  CK(keptMalloc(&buf, (size_t)512 * C + (size_t)1024 * sizeof(float)));
+  float* scalesF = reinterpret_cast<float*>(buf + (size_t)512 * C);
+  float* biasF = scalesF + 512;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(STREAM, &cap));
+  if (cap == cudaStreamCaptureStatusNone) {
+    packWin8ColBiasedK<<<512, C, 0, STREAM>>>(wpg, inBias, buf, scalesF, biasF);
+    pdlMarkPack();
+  } else {
+    CaptureRelaxed scope;
+    static LF_TLS cudaStream_t side = nullptr;
+    if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    packWin8ColBiasedK<<<512, C, 0, side>>>(wpg, inBias, buf, scalesF, biasF);
+    CK(cudaStreamSynchronize(side));
+  }
+  return made[key] = Win8Biased{ buf, reinterpret_cast<const float4*>(scalesF), reinterpret_cast<const float4*>(biasF) };
+}
+#endif
 // The incoming weight for touttin90h.cuh: packed4iFolded64<true>'s [512][128] f16 in e4m3 at scale 1, its K in packE8K's order. The kernel's
 // operand is z + 1/4 with z a normed row (mean 0, |z|^2 near 128), so a row's rounding errors d add z.d + sum(d) / 4, and the second
 // term is the same at every position. So from round-to-nearest each row steps to the neighbouring code that most lowers
@@ -4592,6 +4666,20 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
         for (int m = 0; m < 4; ++m) {
           const int nb = n4 + m, nbb = nb ^ 1;
           const float4 sc4 = __ldg(p.scales + (piece * 8 + nb) * 4 + q);
+#if LF_AF2_TOUT_TIN8_E8
+          const float4 bi4 = p.inBias ? __ldg(p.inBias + (piece * 8 + nb) * 4 + q) : make_float4(0.f, 0.f, 0.f, 0.f);
+          auto gateE8 = [&](float p0, float p1, float g0, float g1, float ip, float hig, float bp, float hbg) -> uint16_t {
+            uint32_t tt, r;
+            asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tt) : "r"(packH(fmaf(g0, invA * hig, hbg), fmaf(g1, invB * hig, hbg))));
+            asm("fma.rn.f16x2 %0, %1, %2, %2;\n" : "=r"(tt) : "r"(tt), "r"(hmAB));
+            asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(r) : "r"(packH(fmaf(p0, invA * ip, bp), fmaf(p1, invB * ip, bp))), "r"(tt));
+            uint16_t e;
+            asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(e) : "r"(r));
+            return e;
+          };
+          const uint16_t ea = gateE8(acc[4 * nb],      acc[4 * nb + 2],      gates[4 * nb],      gates[4 * nb + 2],      sc4.x, sc4.y, bi4.x, bi4.y);
+          const uint16_t eb = gateE8(acc[4 * nbb + 1], acc[4 * nbb + 3],     gates[4 * nbb + 1], gates[4 * nbb + 3],     sc4.z, sc4.w, bi4.z, bi4.w);
+#else
           auto gateE8 = [&](float p0, float p1, float g0, float g1, float ip, float hig) -> uint16_t {
             uint32_t tt, r;
             asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(tt) : "r"(packH(g0 * (invA * hig), g1 * (invB * hig))));
@@ -4603,6 +4691,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutgTin90K8(const __grid_constan
           };
           const uint16_t ea = gateE8(acc[4 * nb],      acc[4 * nb + 2],      gates[4 * nb],      gates[4 * nb + 2],      sc4.x, sc4.y);
           const uint16_t eb = gateE8(acc[4 * nbb + 1], acc[4 * nbb + 3],     gates[4 * nbb + 1], gates[4 * nbb + 3],     sc4.z, sc4.w);
+#endif
           pk[m] = ((uint32_t)ea | ((uint32_t)eb << 16)) & keep32;
         }
         const uint32_t ch = (4u * (uint32_t)(lane >> 3) + mch) ^ (4u * (mrow & 1));
@@ -4702,7 +4791,11 @@ inline bool canConsumeProdE8(int L, int Lp, bool outgoing) {
 }
 
 inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const float* bc, const float* gi, const float* bi,
-                         const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr) {
+                         const half* Wout, const half* Wg, float* pair, int L, int Lp, bool prodE8 = false, float* prodScalePtr = nullptr
+#if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+                         , const float* ob = nullptr, const float* gb = nullptr
+#endif
+) {
   if (!canFuseTin8(L, Lp) || !FUSE_TIN8.a8 || !FUSE_TIN8.b8) return false;
   const uint64_t plane = (uint64_t)Lp * Lp;
   if (L < Lp) {
@@ -4715,8 +4808,14 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
     }
   }
   const bool useEdge = !FUSE_TIN8.win8 && (L % 64) >= 1 && (L % 64) <= 16;   // (toutgTin90K8H has no edge kernel: the last column a whole tile)
+#if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+  const Folded fo = foldLn(Wout, gc, bc, ob), fg = foldLn(Wg, gi, bi, gb);
+  const Win8Biased wb = FUSE_TIN8.wpg ? packedWin8Biased(FUSE_TIN8.wpg, FUSE_TIN8.inBias) : Win8Biased{};
+  const Win8 w8 = FUSE_TIN8.wpg ? Win8{ wb.w, wb.scales } : packedWin8(FUSE_TIN8.Wp, FUSE_TIN8.Wgate);
+#else
   const Folded fo = foldLn(Wout, gc, bc, nullptr), fg = foldLn(Wg, gi, bi, nullptr);
   const Win8 w8 = packedWin8(FUSE_TIN8.Wp, FUSE_TIN8.Wgate);
+#endif
   ParamsTT8 p{};
   if (prodE8) {
     p.mprod = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, prodT, { (uint64_t)L, (uint64_t)L, (uint64_t)C }, { (uint64_t)Lp, plane },
@@ -4766,6 +4865,9 @@ inline bool runGatedTin8(const __nv_bfloat16* prodT, const float* gc, const floa
                         { 16, 4, 64 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   p.ob = fo.bias; p.gb = fg.bias; p.g_in = FUSE_TIN8.g_in; p.b_in = FUSE_TIN8.b_in; p.mask = FUSE_TIN8.mask;
   p.scales = w8.scales;
+#if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+  p.inBias = wb.bias;
+#endif
   p.a = FUSE_TIN8.a8; p.b = FUSE_TIN8.b8;
   p.L = L; p.Lp = Lp;
   static const bool tt8Lcols = true;
@@ -4826,7 +4928,11 @@ inline bool runGated(bool pair16, const __nv_bfloat16* prod, const float* gc, co
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
   if (FUSE_TIN16.want && runGatedTin16(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, ob, gb)) return true;
+#if LF_AF2_TOUT_TIN8_E8 && !defined(LF_AF3_MAIN_TU)
+  if (FUSE_TIN8.want && (FUSE_TIN8.wpg != nullptr || (!ob && !gb)) && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr, ob, gb)) return true;
+#else
   if (FUSE_TIN8.want && !ob && !gb && runGatedTin8(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr)) return true;
+#endif
   if (FUSE_GIN.want && runGatedGin(prod, gc, bc, gi, bi, Wout, Wg, pair, L, Lp, prodE8, prodScalePtr, ob, gb)) return true;
   if (prodE8) { fprintf(stderr, "tout90::runGated: prodE8 fell through to BF16 toutg90K\n"); lfExit(1); }
   using LY = LayG<R, NST>;

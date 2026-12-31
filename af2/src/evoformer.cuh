@@ -3083,6 +3083,67 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #include "af2_pair_ada_host.cuh"
 #endif
 #include "tc5af2tri.h"
+#ifndef LF_AF2_TOUT_TIN8_E8
+#define LF_AF2_TOUT_TIN8_E8 0
+#endif
+#if LF_AF2_TOUT_TIN8_E8 < 0 || LF_AF2_TOUT_TIN8_E8 > 2
+#error "LF_AF2_TOUT_TIN8_E8 must be 0, 1 or 2"
+#endif
+#if LF_AF2_TOUT_TIN8_E8
+namespace af2_prod8 {
+inline bool prod8Tokens(int n) { return n > 528; }
+inline bool fuseTokens(int n) {
+  return LF_AF2_TOUT_TIN8_E8 == 2 ? n >= 193 : prod8Tokens(n) && !(n % 64 >= 1 && n % 64 <= 16);
+}
+struct State {
+  static constexpr int MAX_SITES = 256;
+  float* dScales = nullptr;
+  std::unordered_map<std::string, int> siteMap;
+  int pass = 0;
+  bool enabled = false;
+  void beginPass(int p, bool allow, int n);
+  float* lookupOrAdd(const std::string& key, bool& useE8) {
+    useE8 = false;
+    if (!enabled || !dScales) return nullptr;
+    if (pass == 0) {
+      auto it = siteMap.find(key);
+      if (it != siteMap.end()) return dScales + it->second;
+      if ((int)siteMap.size() >= MAX_SITES) return nullptr;
+      const int idx = (int)siteMap.size();
+      siteMap.emplace(key, idx);
+      return dScales + idx;
+    }
+    auto it = siteMap.find(key);
+    if (it == siteMap.end()) return nullptr;
+    useE8 = true;
+    return dScales + it->second;
+  }
+  void end() { enabled = false; }
+};
+inline LF_TLS State STATE;
+inline void State::beginPass(int p, bool allow, int n) {
+  enabled = allow && fuseTokens(n);
+  pass = p;
+  // Pass zero owns the calibration, including after disabled or warm jobs.
+  if (pass == 0) siteMap.clear();
+  if (!enabled || !prod8Tokens(n)) return;
+  if (pass == 0) {
+    if (!dScales) {
+      CK(keptMalloc(&dScales, MAX_SITES * sizeof(float)));
+      static LF_TLS bool hooked = false;
+      if (!hooked) {
+        FORGET_HOOKS.push_back([] {
+          if (STATE.dScales) { CK(cudaFree(STATE.dScales)); STATE.dScales = nullptr; }
+          STATE.siteMap.clear();
+        });
+        hooked = true;
+      }
+    }
+    CK(cudaMemsetAsync(dScales, 0x7f, MAX_SITES * sizeof(float), STREAM));
+  }
+}
+}  // namespace af2_prod8
+#endif
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
                                    bool outgoing, bool pairOnes, float* dst) {
   size_t pairs = (size_t)L * L;
@@ -3122,10 +3183,19 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       void* pa = e8 ? (void*)scratch<uint8_t>("ftri.a8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.abf", cs8 * C);
       void* pb = e8 ? (void*)scratch<uint8_t>("ftri.b8", cs8 * C) : (void*)scratch<__nv_bfloat16>("ftri.bbf", cs8 * C);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
+#if LF_AF2_TOUT_TIN8_E8
+      const bool skipTin8 = !outgoing && e8 && tout90::FUSE_TIN8.done &&
+                            tout90::FUSE_TIN8.a8 == (uint8_t*)pa && tout90::FUSE_TIN8.b8 == (uint8_t*)pb;
+      const bool skipTin = skipTin8 || (!outgoing && tout90::FUSE_TIN16.done &&
+                           (e8 ? (LF_AF2_TOUT_TIN8 && tout90::FUSE_TIN16.out8 && tout90::FUSE_TIN16.a8 == (uint8_t*)pa && tout90::FUSE_TIN16.b8 == (uint8_t*)pb)
+                               : (LF_AF2_TOUT_TIN && !tout90::FUSE_TIN16.out8 && tout90::FUSE_TIN16.a16 == (__nv_bfloat16*)pa && tout90::FUSE_TIN16.b16 == (__nv_bfloat16*)pb)));
+      if (skipTin) { tout90::FUSE_TIN16 = {}; tout90::FUSE_TIN8 = {}; }
+#else
       const bool skipTin = !outgoing && tout90::FUSE_TIN16.done &&
                            (e8 ? (LF_AF2_TOUT_TIN8 && tout90::FUSE_TIN16.out8 && tout90::FUSE_TIN16.a8 == (uint8_t*)pa && tout90::FUSE_TIN16.b8 == (uint8_t*)pb)
                                : (LF_AF2_TOUT_TIN && !tout90::FUSE_TIN16.out8 && tout90::FUSE_TIN16.a16 == (__nv_bfloat16*)pa && tout90::FUSE_TIN16.b16 == (__nv_bfloat16*)pb));
       if (skipTin) tout90::FUSE_TIN16 = {};
+#endif
 #else
       const bool skipTin = false;
 #endif
@@ -3138,28 +3208,76 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       if (ran) {
         __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
+#if LF_AF2_TOUT_TIN8_E8
+        const bool fuseTin8 = outgoing && e8 && tout90::FUSE_TIN8.wpg != nullptr && tout90::canFuseTin8(L, np8);
+        const bool fuseTin = fuseTin8 || (outgoing && tout90::canFuseTin16(L, np8) &&
+                             (e8 ? (LF_AF2_TOUT_TIN8 && tout90::FUSE_TIN16.out8)
+                                 : (LF_AF2_TOUT_TIN && !tout90::FUSE_TIN16.out8)));
+#else
         const bool fuseTin = outgoing && tout90::canFuseTin16(L, np8) &&
                              (e8 ? (LF_AF2_TOUT_TIN8 && tout90::FUSE_TIN16.out8)
                                  : (LF_AF2_TOUT_TIN && !tout90::FUSE_TIN16.out8));
+#endif
 #else
+#if LF_AF2_TOUT_TIN8_E8
+        const bool fuseTin8 = false;
+#endif
         const bool fuseTin = false;
 #endif
+#if LF_AF2_TOUT_TIN8_E8
+        const void* lhs = (outgoing && !fuseTin) ? pa : pb;
+        const void* rhs = (outgoing && !fuseTin) ? pb : pa;
+        bool useProdE8 = false;
+        float* prodScPtr = nullptr;
+        if (fuseTin8 && af2_prod8::STATE.enabled && af2_prod8::prod8Tokens(L) &&
+            tout90::canConsumeProdE8(L, np8, true)) {
+          prodScPtr = af2_prod8::STATE.lookupOrAdd(T + "#" + std::to_string(blk), useProdE8);
+        }
+        if (useProdE8) triContractTN8(m, np8, cs8, C, 1.f, lhs, rhs, reinterpret_cast<uint8_t*>(prod), CUDA_R_8F_E4M3, prodScPtr);
+        else triContractTN(m, np8, cs8, np8, cs8, C, 1.f, lhs, rhs, prod, e8, L);
+#else
         triContractTN(m, np8, cs8, np8, cs8, C, 1.f, (outgoing && !fuseTin) ? pa : pb, (outgoing && !fuseTin) ? pb : pa, prod, e8, L);
+#endif
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
+#if LF_AF2_TOUT_TIN8_E8
+        if (fuseTin8) {
+          tout90::FUSE_TIN8.a8 = (uint8_t*)pa;
+          tout90::FUSE_TIN8.b8 = (uint8_t*)pb;
+        } else if (fuseTin) {
+          if (e8) { tout90::FUSE_TIN16.a8 = (uint8_t*)pa; tout90::FUSE_TIN16.b8 = (uint8_t*)pb; }
+          else { tout90::FUSE_TIN16.a16 = (__nv_bfloat16*)pa; tout90::FUSE_TIN16.b16 = (__nv_bfloat16*)pb; }
+        }
+#else
         if (fuseTin) {
           if (e8) { tout90::FUSE_TIN16.a8 = (uint8_t*)pa; tout90::FUSE_TIN16.b8 = (uint8_t*)pb; }
           else { tout90::FUSE_TIN16.a16 = (__nv_bfloat16*)pa; tout90::FUSE_TIN16.b16 = (__nv_bfloat16*)pb; }
         }
 #endif
+#endif
+#if LF_AF2_TOUT_TIN8_E8
+        if (!tout90::runGated(true, prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk), ls, lo,
+                              PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk), pair, L, np8,
+                              P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), useProdE8, prodScPtr)) {
+#else
         if (!tout90::runGated(true, prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk), ls, lo,
                               PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk), pair, L, np8,
                               P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk))) {
+#endif
           fprintf(stderr, "af2: tin90 ran and tout90::runGated did not\n"); lfExit(1);
         }
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
+#if LF_AF2_TOUT_TIN8_E8
+        if (fuseTin8 && !tout90::FUSE_TIN8.done) {
+          fprintf(stderr, "af2: tout90::FUSE_TIN8 armed with transposed contraction but did not run\n"); lfExit(1);
+        }
+        if (fuseTin && !fuseTin8 && !tout90::FUSE_TIN16.done) {
+          fprintf(stderr, "af2: tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
+        }
+#else
         if (fuseTin && !tout90::FUSE_TIN16.done) {
           fprintf(stderr, "af2: tout90::FUSE_TIN16 armed with transposed contraction but did not run\n"); lfExit(1);
         }
+#endif
 #endif
         return;
       }
@@ -4426,8 +4544,33 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
       const std::string Tin = S + "triangle_multiplication_incoming";
       TriFused winW = triFusedWeights(Tin, blk, 128);
       const float *ins = P(Tin + "/left_norm_input/scale", blk), *ino = P(Tin + "/left_norm_input/offset", blk);
+#if LF_AF2_TOUT_TIN8_E8
+      bool armed8 = false;
+      // Mode 2 expands the length domain only. Both modes obey the same
+      // warmup, oracle, dropout, memory and accuracy exclusions.
+      const bool want8 = e8 && af2_prod8::STATE.enabled && af2_prod8::fuseTokens(L) &&
+                         approxAllowed(2) && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+      if (want8) {
+        tout90::FUSE_TIN8 = {};
+        tout90::FUSE_TIN8.want = true;
+        tout90::FUSE_TIN8.g_in = ins;
+        tout90::FUSE_TIN8.b_in = ino;
+        tout90::FUSE_TIN8.mask = ones ? nullptr : mask;
+        tout90::FUSE_TIN8.L = L;
+        tout90::FUSE_TIN8.Lp = np8;
+        tout90::FUSE_TIN8.wpg = winW.wpg;
+        tout90::FUSE_TIN8.inBias = winW.bias;
+        tout90::FUSE_TIN16 = {};
+        armed8 = true;
+      }
+      if (!armed8) {
+        const half* win = tin90::packed4iFoldedBiased(winW.wpg, ins, ino, winW.bias);
+        tout90::FUSE_TIN16 = { true, false, ins, ino, ones ? nullptr : mask, win, nullptr, nullptr, L, np8, e8, nullptr, nullptr };
+      }
+#else
       const half* win = tin90::packed4iFoldedBiased(winW.wpg, ins, ino, winW.bias);
       tout90::FUSE_TIN16 = { true, false, ins, ino, ones ? nullptr : mask, win, nullptr, nullptr, L, np8, e8, nullptr, nullptr };
+#endif
     }
   }
 #endif
@@ -4457,6 +4600,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
   update(af2drop::Outgoing);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
+#if LF_AF2_TOUT_TIN8_E8
+  if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
+#endif
 #endif
 #if LF_AF2_PAIRFUSE80
   if (!af2pf80::FUSE_TIN.done) af2pf80::FUSE_TIN = {};
@@ -4521,6 +4667,9 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
   update(af2drop::Incoming);
 #if LF_AF2_TOUT_TIN || LF_AF2_TOUT_TIN8
   tout90::FUSE_TIN16 = {};
+#if LF_AF2_TOUT_TIN8_E8
+  tout90::FUSE_TIN8 = {};
+#endif
 #endif
 #if LF_AF2_PAIRFUSE80
   af2pf80::FUSE_TIN = {};
