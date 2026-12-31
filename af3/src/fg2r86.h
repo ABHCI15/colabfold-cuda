@@ -50,11 +50,19 @@ bool ready(bool capturing);
 void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream);
+                int sw, unsigned* ovf, cudaStream_t stream
+#if LF_FG2R_PVSKIP
+                , bool pvSkip = false
+#endif
+                );
 
 void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream);
+                int sw, unsigned* ovf, cudaStream_t stream
+#if LF_FG2R_PVSKIP
+                , bool pvSkip = false
+#endif
+                );
 }  // namespace fg2r86
 #endif
