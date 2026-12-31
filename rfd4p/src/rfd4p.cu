@@ -1,6 +1,10 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// The driver launches kernels from the parts. Its device pass has no definitions to emit.
+#else
+#define LF_ZERO_PART 6         // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 // The native CUDA port of RFD4-Proteina.
 //
 //   cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
@@ -25,7 +29,23 @@
 #include "encoder.cuh"
 #include "chirality.cuh"
 #include "partial.cuh"
+// generate.cuh guards writeStateK, pairDistBinsK and maskEmitK with LF_KSHARD == 0.
+// Its CUDA dependencies are already included. Give only this header the old numbering.
+#if LF_KSHARD == LF_ZERO_PART
+#undef LF_KSHARD
+#define LF_KSHARD 0
 #include "../../cpp/rfd4p/src/generate.cuh"
+#undef LF_KSHARD
+#define LF_KSHARD LF_ZERO_PART
+#elif LF_KSHARD == 0
+#undef LF_KSHARD
+#define LF_KSHARD -1
+#include "../../cpp/rfd4p/src/generate.cuh"
+#undef LF_KSHARD
+#define LF_KSHARD 0
+#else
+#include "../../cpp/rfd4p/src/generate.cuh"
+#endif
 #include "../../cpp/rfd4p/src/metrics.h"
 #include "../../cpp/rfd4p/src/oracle.h"
 #include "../../cpp/featurise/fetch.h"
@@ -1792,3 +1812,4 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (the device pass of the driver)
