@@ -1622,7 +1622,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1696 `LF_MPWA_STREAM_WS` 0, off | sacdallago | Dense MSA pair weighted averaging on Hopper | Separate warps load and consume the tiles. H200, Boltz-2 in 16 bits at level 2, trunk −20.6 ms at 1,400 and −105.2 ms at 2,000 tokens with identical bytes. |
 | #1804 `LF_GOUT_GIN8H_SM12` and `LF_TOUT_GIN8H_SM12`, both off | Azuromalachite | `sm_120` | After #1692 consumes the row input, permit #1639 to prepare the column input. On RTX 5090 with `--spatt`, RoseTTAFold3 at 1,000 tokens ran both fused kernels 520 times each. |
 | #1772 `LF_OFOLD_MOE120_NV4_BM32` 0, off | rdk | OFold on `sm_120a` | Run the token encoder’s experts with 32-row NVFP4 tiles. RTX 5090, `8x5v` with one sample, diffusion −5.0% in the combined build. Output values changed. |
-| #1768 `LF_AF2_ROWPACK` 0, off | azam-huss | ColabFold on Hopper, `--fp8 --approx=2` | Pack keys and values for main MSA row attention. Keep the shared AF3 shape check for other layouts. H100, 21-pass Multimer, elapsed time −1.03%, −2.03%, −2.31% and −2.34% at 400, 600, 800 and 1,000 residues in the PR. |
+| #1768 and #1913 `LF_AF2_ROWPACK` 1, on | azam-huss | ColabFold on Hopper, `--fp8 --approx=2` | Pack keys and values for main MSA row attention. Keep the shared AF3 shape check for other layouts. H100, 21-pass Multimer, elapsed time −1.03%, −2.03%, −2.31% and −2.34% at 400, 600, 800 and 1,000 residues in the PR. |
 | #1764 `LF_PARK_ESM2` 0, off | aseeber | Chai-1 on cards short of memory | Release ESM2 weights after embedding when the trunk needs the space, then reload them for the next job that needs them. RTX 4080 SUPER, the resident weights took 2.83 GB. |
 | #1770 `LF_EF2_TRANS89_PC` 0, off | melsehna | ESMFold2 on Ada | One FP8 pair transition pass with per-column weights. On RTX 4090, HOMIE’s Batch 52 Fast 600M trunk took 2.22% less time at 394 residues. At 933 the timing was inconclusive and [confidence shifted across eight paired seeds](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8239710874). Accuracy is open. |
 | #1769 `LF_EF2_TRIOUT89` 0, off | melsehna | ESMFold2 on Ada | One FP8 triangle output pass with FP32 accumulation. On RTX 4090, HOMIE’s Batch 52 Fast 600M trunk took 0.80% and 1.11% less time at 394 and 933 residues. The single overflow retry disables all three FP8 options together. |
@@ -1723,6 +1723,69 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | b95ea8959, 30473edd0, 7433a81be, 168b2f999, 09bc292aa, on | ours, NEON, CODEX | Every program except PLM and MiniFold | The driver holds no kernel and has no device pass, and AF3's trunk has a file of its own. The driver itself compiles in about half the time, a whole build gains 0 to 7 s. `dev/check_host_drivers.py` fails if a kernel body is left in such a file. |
 | 267059edd and 50df3aa25, on | CODEX | Builds without a Hopper card | Leave out 45 files of Hopper attention. AF3 has 970 kernels fewer and ColabFold 389, all of that family. |
 | 53fed6155, on | NEON | 4x4 Hopper attention | 173 forms that no switch at its default reaches are not compiled. A request for one stops with its name. |
+| 6f05ed618, d8f632e5c, 6d85c9393, 9a2412413 and 128cba957, on | ours, NEON, CODEX | Builds of all seven drivers with kernel parts | Each part instantiates the kernels listed in `src/kshard_forms`. `dev/host_cut.py` removes unneeded host function bodies from a build copy, preserving definitions owned by a single part. The build reserves memory by part, logs any retry and falls back to the full sources on a compile or link failure. `--define=LF_KSHARD_EXPLICIT=0` selects the full build. |
+| ebe647e36 and ad4e332c6, on | ours | AF3 builds | Include the live-plane triangle input and the rank-32 grid input in the kernel lists for parts 4 and 5. |
+| 741edb5c1, fa57d338a and c4eac389f, on | CODEX | Hopper builds | Compile only the token attention, wide triangle output and grid output variants the launchers can select. |
+| b93f4e310, on | CODEX | Builds without Hopper | Leave out twelve more Hopper files for AF3 and seven for ColabFold. Keep the three files also used on Ada. |
+| 6808d7384, 048ac40dd and 44399acc1, on | NEON | Hopper 4×4 attention | Pass the row order of heads (`ROW_HEADS`) and the split last tile (`SPLIT`) at run time. Do the same for the 8-bit gather (`GATHER_E8`) except in the three hottest forms, which keep their specialisations. |
+| 4ca52a574, on | ours | Language model builds | The kernel lists leave out CUB's namespace, which carries the target card's number. Lists written from an A100 build fitted no other card, so all five parts were compiled twice there. |
+| c9906ae8a, on | Danialgharaie found it | Builds with CUDA 13.2 | nvcc 13.2.86 stops with an internal error at `extern template decltype(f<T>) f<T>;`. The trunk's six declarations are written out. |
+| ba90db93f and colabfold-cpp 7df8e20, on | ours | RFD4-Proteina builds | Give the command-line tool its own `main` and link the same featuriser object into the tool and the CUDA program. |
+| 9a2412413, 128cba957 and colabfold-cpp be19ef7, on | CODEX, ours | Shared C++ featuriser | Spread the work over nine parts and reserve memory for each part separately. |
+| be0e1a11f, 92f20a482 and 5bf059064, on | ours, CODEX | Gradient builds | Build a port's kernel files once into an archive for the checks that need them. Keep the MSA Pairformer kernels in the tests that include the driver. Restore the AF2 structure module test link and CUDA 12.8 builds of `train-plm`. |
+| #1888 and #1890, on | yoakiyama, daylight-00 | Training memory reports | Report the arena's lifetime peak, mapped bytes and device use separately. Print `N/A` when the sampler received no readings. |
+| #1891, on | Azuromalachite | RoseTTAFold3 training | Check the lengths of the frozen and prediction masks before using them for training or confidence targets. |
+| #1892, on | Azuromalachite | Diffusion options | Keep the previous settings when rejecting an option. |
+| #1893, on | Azuromalachite | Deep MSA planning | Check finite costs, divisors and count limits before sizing the work. |
+| #1896, on | Azuromalachite | OFold batch comparison | Check the model index, alignment, tolerance and expected shapes and compare scalar outputs too. |
+| #1549, #1823, #1824 and #1871, on | Azuromalachite, CODEX | CPU training losses and Boltz-2 contact guidance | Select vector code at run time for supported x86 CPUs. Keep scalar paths for other CPUs and for values that need the original arithmetic. |
+| #1551, optional | g-rexceltech, CODEX | FoldBench pooling | `--coverage-floors` checks ranking, interface and target coverage on both sides of each comparison. Omitting it keeps the existing scoring rule. |
+| #1281, optional | Danialgharaie | Language model training | `train-plm` trains or fine-tunes ESM-C and ESM2 from FASTA, including LoRA. |
+| #1945, on | daylight-00 | Profiler | Mark a kernel summary when the list was truncated. |
+| #1269, on | an0308x, CODEX | AF2 structure module gradients | Keep the queries and keys and recompute the attention probabilities for the backward pass. `--save-attention` in `test-af2sm` retains the probabilities for comparison. |
+| #1324, on | an0308x, CODEX | Confidence head gradients | Reduce the scratch space needed by the BF16 path. |
+| #1425, on | ANaka, CODEX | Sparse grid attention | Keep each WIDE bias summary in the row loop that uses it. |
+| #1806, on | ANaka, CODEX | Resident models | Refresh the free-memory estimate after unloading input buffers. |
+| #1933 and a711f4bfd, on | yoakiyama, CODEX | Training with `--sample-batch=auto` | Grow a chunk to at most twice the widest one that ran. If `--diffusion-saves=keep` is forced and the measured cost of one kept sample exceeds the budget, try one sample. Leave fixed widths alone. |
+| colabfold-cpp #678, test | andorfc | OFold inputs | Cover rejection of unknown fields alongside the dropped fields. |
+| colabfold-cpp #679, on | kierandidi | SMILES standardisation | Check actual ring membership in the amide tautomer rules. |
+| colabfold-cpp #677, on | Azuromalachite, CODEX | Interface score on the CPU | Select AVX2 or AVX-512 at run time where supported and keep the scalar calculation for other machines. |
+| colabfold-cpp #527, on | an0308x, CODEX | BioEmu-2 inputs | Read the potentials YAML in C++ with a parser for that format. |
+| #676 `LF_ADALN_5S_SM89` 0, off | briney, CODEX | Ada, 8-bit diffusion | Share the conditioning values across the five samples in a token's adaptive layer normalisation. |
+| #1399 `LF_FL8_SEER_OB_CAP6` 0, off | gelnesr, CODEX | OpenBind-0 on Hopper, 8-bit | Limit the joint selector to six extra picks at 1,000 to 1,400 tokens. |
+| #1884 `LF_DIFF_I8_OPENDDE_V2_HYB` 0, off | CubeJerry | OpenDDE-v2 diffusion | Setting 1 selects FP16 queries and keys with INT8 values and gates for plain `--fp8` on `sm_80`. Setting 2 admits the wider Ampere range and approximate modes. |
+| #1126 `LF_FL_SP_SEER_V3` 0, off | bio-rat, CODEX | OpenBind-0 on Hopper, 8-bit box selector | Try SeerAttention v3 at 1,153 to 2,048 tokens. `LF_FL_SP_SEER_V3_DEFER=0` runs the box reductions separately. Leave the joint selector and the 16-bit path alone. |
+| #1827 `LF_AF2_SP` 0, off | ANaka, CODEX | ColabFold on Hopper | Sparse triangle and main MSA row attention. Compiles when switched on since 1a85a7606, not run. |
+| #1874 `LF_FL_SP_128TILE` 0, off | ANaka, CODEX | AF3 on Hopper, `--approx=2 --spatt` | Represent up to 128 key tiles in two words for 4,097 to 8,192 tokens. Budget that mask separately. |
+| #1865 `LF_MPWA_OUT_TRANS64` 0, off | sacdallago, CODEX | Hopper, 64-channel MSA | Combine the pair-weighted average output projection with the MSA transition. Keep the separate calls if the layout or workspace requires them. |
+| #1889 `LF_P2_PV8_E5` 0, off | sacdallago, CODEX | Protenix-2 on Hopper | Try E5M2 with dense `--fp8 --approx=2` in the gated attention path with packed values. Leave Mol-1 and sparse calls alone. |
+| #1881 `LF_OFOLD_SWIGLU_MX8_FUSE` 0, off | rdk, CODEX | OFold dense MXFP8 | Combine SwiGLU with input packing. Round through FP16 before quantisation and allocate the intermediate page only for the fallback. |
+| #1882 `LF_OFOLD_RELEMB_TRANSPOSE` 0, off | rdk, CODEX | OFold pair initialisation | Transpose the relative-position weights for adjacent loads. Write the BF16 result directly where possible, avoiding a full FP32 pair buffer. |
+| #1883 `LF_OFOLD_LININTO_BF16` 0, off | rdk, CODEX | OFold dense MXFP8 | Add the projection into the BF16 residual in the matrix multiply. Fall back to the FP32 page if the plan or scratch is unavailable. |
+| #1885 `LF_OFOLD_TOKBIAS_ALL24` 0, off | rdk, CODEX | OFold token attention | Share one normalisation across the bias projections for all blocks. Fold the scale into FP16 weights and retain the paged path. |
+| #1887 `LF_OFOLD_PWA_LN_BIAS_TC` 0, off | rdk, CODEX | OFold MSA | Compute the pair normalisation and projection together for 512 channels and up to 16 heads with FP16 weights. |
+| #1950 `LF_BIAS_STRIDE32_SM89` 0, off | rdk | Ada | Round eligible grid and diffusion bias rows to a multiple of 32 half values. Count the padding in both memory estimates. |
+| #1880 `LF_BE2_ATTN_SM80` 0, off | CubeJerry | BioEmu-2, `sm_80` | Try the 16-bit denoiser attention kernel on supported shapes. Keep the existing path on other cards. |
+| #1877 `LF_TRIB8_HOPPER` 0 and `LF_CONF_VIA_HOST` 0, both off | gabo515 | Long inputs | `LF_TRIB8_HOPPER` stores the second operand of blocked Hopper triangle multiplication in E4M3. `LF_CONF_VIA_HOST` lets confidence reuse a parked host copy between samples, avoiding two simultaneous device pairs. |
+
+The new options marked off in batch 59 have no batch 59 speed or accuracy results yet.
+
+Cold builds without the object cache on 16 CPUs, batch 58 against batch 59, each pair in one container. Wall time, and the compilers' CPU time for the `.cu` files.
+
+| Program | Card | Batch 58 | Batch 59 | Wall time | CPU time |
+|---|---|---|---|---|---|
+| ColabFold | `sm_80` | 121 s | 80 s | −34% | 641 to 515 s |
+| ColabFold | `sm_90a` | 220 s | 173 s | −21% | 2,816 to 1,982 s |
+| AF3 | `sm_120` | 143 s | 116 s | −19% | 2,279 to 1,858 s |
+| AF3 | `sm_80` | 137 s | 123 s | −10% | 1,540 to 1,286 s |
+| AF3 | `sm_89` | 147 s | 132 s | −10% | 1,737 to 1,485 s |
+| AF3 | `sm_90a` | 385 s | 293 s | −24% | 5,870 to 4,330 s |
+| ESMFold2 | `sm_90a` | 143 s | 130 s | −9% | 1,579 to 1,507 s |
+| BioEmu-2 | `sm_90a` | 133 s | 82 s | −38% | 724 to 598 s |
+| MSA Pairformer | `sm_90a` | 141 s | 127 s | −10% | 940 to 852 s |
+| Language models | `sm_90a` | 93 s | 86 s | −8% | 441 to 399 s |
+| RFD4-Proteina | `sm_80` | 109 s | 75 s | −31% | 432 to 419 s |
+| RFD4-Proteina | `sm_90a` | 167 s | 155 s | −7% | 1,163 to 1,063 s |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
