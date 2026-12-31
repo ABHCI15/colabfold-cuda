@@ -16,6 +16,24 @@ SPEC.loader.exec_module(cm)
 
 
 class CheckMultiGpuTest(unittest.TestCase):
+    def test_fold_timeout_rejects_partial_output_and_stops_ranks(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(cm, "BIN", sys.executable), \
+             mock.patch.object(cm, "Peak") as peak:
+            peak.return_value.__enter__.return_value.peak = {0: 123}
+            out = Path(td) / "out.pdb"
+            # The worker inherits the output pipes. Killing only the launcher
+            # leaves it able to overwrite the partial file after the deadline.
+            worker = f"import time; time.sleep(3); open({str(out)!r}, 'w').write('late')"
+            launcher = (f"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', {worker!r}]); "
+                        f"open({str(out)!r}, 'w').write('partial'); p.wait()")
+            args = types.SimpleNamespace(model="", fold_timeout=1)
+            result = cm.fold(args, 2, ["-c", launcher], out)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["timeout_s"], 1)
+            self.assertEqual(result["peak_mib"], {0: 123})
+            self.assertGreaterEqual(result["wall_s"], 1)
+            self.assertEqual(out.read_text(), "partial")
+
     def test_empty_cuda_visible_devices_returns_zero(self):
         for val, expected in (
             ("", 0),

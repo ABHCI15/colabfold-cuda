@@ -16,7 +16,7 @@ an angstrom, 0.003-0.009 A measured with ranks sharing one A100 while --gpu-map 
 (--steps=25 --recycles=0 unless --full), the fold's own stage times and peak memory on participating GPUs (nvidia-smi, polled).
 Writes multigpu-report.md (and .json) under --out.
 """
-import argparse, ctypes, json, math, os, re, subprocess, sys, threading, time, uuid
+import argparse, ctypes, json, math, os, re, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]   # the colabfold-cuda checkout
@@ -146,6 +146,25 @@ def _parse_finite_nonneg(tok):
     return v if math.isfinite(v) and v >= 0.0 else None
 
 
+def run_fold(cmd, timeout):
+    if timeout is None:
+        return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+    # Ranks inherit the pipes. Stop the whole group before draining them,
+    # including when the launcher has already exited.
+    with subprocess.Popen(cmd, cwd=ROOT, start_new_session=True, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def fold(args, gpus, flags, out):
     out_path = Path(out)
     out_path.unlink(missing_ok=True)
@@ -153,8 +172,15 @@ def fold(args, gpus, flags, out):
           ([f"--model={args.model}"] if args.model else []) + ["--accept-model-terms=alphafold3"]
     with Peak(gpus) as pk:
         t0 = time.monotonic()
-        r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+        try:
+            r = run_fold(cmd, getattr(args, "fold_timeout", None))
+        except subprocess.TimeoutExpired:
+            r = None
         wall = time.monotonic() - t0
+    if r is None:
+        return {"gpus": gpus, "ok": False, "timeout_s": args.fold_timeout,
+                "wall_s": round(wall, 1), "peak_mib": dict(sorted(pk.peak.items())),
+                "error": [f"fold timed out after {args.fold_timeout:g} seconds"]}
     log = r.stdout + r.stderr
     m = re.search(r"fold 1: trunk (\S+) ms.*?diffusion (\S+) ms.*?confidence (\S+) ms, total (\S+) ms", log)
     p = re.search(r"mean pLDDT (\S+)\s+pTM (\S+)", log)
@@ -195,6 +221,8 @@ def main():
     ap.add_argument("--sizes", default="4,12,24", help="scaling complexes, in copies of 1TIM's 247-residue chain")
     ap.add_argument("--big", type=int, default=0, help="also one fold of this many copies on every GPU, 100 steps")
     ap.add_argument("--full", action="store_true", help="scaling folds at 100 steps and 3 recycles, not 25 and 0")
+    ap.add_argument("--fold-timeout", type=float, metavar="SECONDS",
+                    help="stop each fold and its ranks after this many seconds and report failure (default: unlimited)")
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--sim", action="store_true", help=argparse.SUPPRESS)   # (removed: refused below)
     ap.add_argument("--times", action="store_true", help=argparse.SUPPRESS)
@@ -208,6 +236,8 @@ def main():
         if gone:
             ap.error(f"{name} is gone: colabfold-cuda removed the hook it drove (its 6809482); "
                      "run on a machine with the GPUs, every GPU a rank (--gpus=N)")
+    if args.fold_timeout is not None and not (0 < args.fold_timeout < math.inf):
+        ap.error("--fold-timeout must be finite and positive")
     if args.gpus < 0:
         ap.error("--gpus must be non-negative")
     if args.big < 0:
