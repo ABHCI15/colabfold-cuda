@@ -2032,6 +2032,8 @@ On `sm_80`, all 5,827 existing kernel sections matched. Six new empty kernels le
 
 #### Output and timing checks
 
+Against Batch 64, all 520 short output comparisons matched. We ran 42 on T4, 39 on A10, 86 on A100 and 84 each on L40S, H100, B200 and RTX PRO 6000. The remaining 17 checked ColabFold with alignments on H100 from 385 to 2,048 tokens. These comparisons use short digests.
+
 On an [RTX 5090](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8254207325), AZML-NEON compared #1983 alone with #1983 and #1963 together on Batch 61. OpenBind-0 used FP8, ten recycles, one sample and 200 steps. Warm folds took 0.26–1.47% less time at the five lengths that switched kernels (784, 800, 832, 1,040 and 1,296 tokens). The four controls stayed within 0.04%. All nine outputs matched.
 
 On H100 at 1,000 tokens with dense `--approx=2`, the new table layout reduced the time for 191 calls to the 8-bit `goutTrans3BothK` from 152.8 to 150.1 ms. The 16-bit kernel time held steady. We saw no measurable change in warm whole-fold times for OpenBind-0, Boltz-2 or RosettaFold3. All 84 output comparisons matched.
