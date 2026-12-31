@@ -569,7 +569,7 @@ struct BondGraph {
       const int ng = nodeOf(matchedTruth[i]);
       if (na >= 0) {
         if (ng < 0) return false;
-        if (mFrom[ng] != -1) return false;
+        if (mTo[na] != -1 || mFrom[ng] != -1) return false;
         mTo[na] = ng;
         mFrom[ng] = na;
         todo.push_back(na);
@@ -589,35 +589,77 @@ struct BondGraph {
         if (b != -1 && (b < 0 || linkBetween(na, b) != lid)) return false;
       }
     }
-    for (size_t i = 0; i < todo.size(); ++i) {
-      const int na = todo[i], ng = mTo[na];
-      for (const auto& [nb, lid] : nbrs[na]) {
-        if (mTo[nb] != -1) continue;
-        int picked = -1;
-        for (const auto& [nh, otherLid] : nbrs[ng]) {
-          if (mFrom[nh] != -1 || lid != otherLid) continue;
-          if (sigId[nb] != sigId[nh] || selfLink[nb] != selfLink[nh]) continue;
-          bool ok = true;
-          for (const auto& [nb2, lid2] : nbrs[nb]) {
-            const int h2 = mTo[nb2];
-            if (h2 != -1 && (h2 < 0 || linkBetween(nh, h2) != lid2)) { ok = false; break; }
-          }
-          if (!ok) continue;
-          for (const auto& [nh2, lid2] : nbrs[nh]) {
-            const int b2 = mFrom[nh2];
-            if (b2 != -1 && (b2 < 0 || linkBetween(nb, b2) != lid2)) { ok = false; break; }
-          }
-          if (!ok) continue;
-          picked = nh;
-          break;
+    auto dfs = [&](auto& self, size_t pos) -> bool {
+      const size_t baseTodo = todo.size();
+      auto rollback = [&]() {
+        while (todo.size() > baseTodo) {
+          const int u = todo.back();
+          todo.pop_back();
+          const int v = mTo[u];
+          mTo[u] = -1;
+          mFrom[v] = -1;
         }
-        if (picked < 0) return false;
-        mTo[nb] = picked;
-        mFrom[picked] = nb;
-        todo.push_back(nb);
+      };
+      while (pos < todo.size()) {
+        const int na = todo[pos], ng = mTo[na];
+        int bestNb = -1, bestLid = 0, bestFirstCand = -1;
+        int bestCount = std::numeric_limits<int>::max();
+        for (const auto& [nb, lid] : nbrs[na]) {
+          if (mTo[nb] != -1) continue;
+          bool hasUnmappedNbr = false;
+          for (const auto& [nb2, _] : nbrs[nb]) {
+            if (nb2 != nb && mTo[nb2] == -1) { hasUnmappedNbr = true; break; }
+          }
+          int firstCand = -1, candCount = 0;
+          for (const auto& [nh, otherLid] : nbrs[ng]) {
+            if (mFrom[nh] != -1 || lid != otherLid) continue;
+            if (!compatibleNodes(nb, nh, mTo.data(), mFrom.data())) continue;
+            if (candCount == 0) firstCand = nh;
+            ++candCount;
+            // All non-self neighbors of nb (and hence of every compatible nh) are already mapped,
+            // so any compatible candidates are strict graph automorphisms (interchangeable twins).
+            if (!hasUnmappedNbr) break;
+            if (candCount >= bestCount) break;
+          }
+          if (candCount == 0) {
+            rollback();
+            return false;
+          }
+          if (candCount < bestCount) {
+            bestNb = nb;
+            bestLid = lid;
+            bestFirstCand = firstCand;
+            bestCount = candCount;
+            if (bestCount == 1) break;
+          }
+        }
+        if (bestNb < 0) {
+          ++pos;
+          continue;
+        }
+        if (bestCount == 1) {
+          mTo[bestNb] = bestFirstCand;
+          mFrom[bestFirstCand] = bestNb;
+          todo.push_back(bestNb);
+          continue;
+        }
+        for (const auto& [nh, otherLid] : nbrs[ng]) {
+          if (mFrom[nh] != -1 || bestLid != otherLid) continue;
+          if (!compatibleNodes(bestNb, nh, mTo.data(), mFrom.data())) continue;
+          mTo[bestNb] = nh;
+          mFrom[nh] = bestNb;
+          todo.push_back(bestNb);
+          if (self(self, pos)) return true;
+          todo.pop_back();
+          mTo[bestNb] = -1;
+          mFrom[nh] = -1;
+        }
+        rollback();
+        return false;
       }
-    }
-    return true;
+      return true;
+    };
+    return dfs(dfs, 0);
   }
 };
 
