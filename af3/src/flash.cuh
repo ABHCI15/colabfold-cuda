@@ -3483,7 +3483,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #endif
 // flash8's one barrier per tile and staged 16-byte epilogue are standard on sm_120.
 // Keep the L40S on its original epilogue (the staged one slowed the trunk by 0.5-1%).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210))
 #define F8_STAGED 1
 #else
 #define F8_STAGED 0
@@ -3496,7 +3496,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_LAST
 #define LF_F8_LAST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_LAST
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210)) && LF_F8_LAST
 #define F8_LAST 1
 #else
 #define F8_LAST 0
@@ -3533,7 +3533,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_HOIST
 #define LF_F8_HOIST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HOIST && F8_LAST && F8_STAGED && LF_FLASH8_NOSPILL
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210)) && LF_F8_HOIST && F8_LAST && F8_STAGED && LF_FLASH8_NOSPILL
 #define F8_HOIST 1
 #else
 #define F8_HOIST 0
@@ -3551,7 +3551,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #undef LF_GRID_LINES
 #define LF_GRID_LINES 0
 #endif
-#if LF_GRID_LINES && LF_FP8_DEVICE && LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1200 && F8_HOIST
+#if LF_GRID_LINES && LF_FP8_DEVICE && LF_GRID_Q8_DEVICE && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM121 && __CUDA_ARCH__ == 1210)) && F8_HOIST
 #define F8_LINES_DEVICE 1
 #else
 #define F8_LINES_DEVICE 0
