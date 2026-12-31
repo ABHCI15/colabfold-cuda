@@ -6256,7 +6256,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #if LF_MOL1_NARROW_GRAPH
   // (Protenix-2: the drawn MSA and MC dropout keep its full pass out of a graph, but every pairformer block has
   // fixed shapes, so the 48 blocks replay as one graph, as Mol-1's narrow blocks do above)
-  auto pfBlocks = [&] {
+  auto pfBlocks = [&, first = k] {
+  // If instantiation fails, the same body must start over for the eager pass.
+  int k = first;
 #endif
 #if LF_ADA384_ON
   ada384::loopStart();
