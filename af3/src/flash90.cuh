@@ -2057,37 +2057,43 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           else shortBias200<false, BK>(p, blocks);
           continue;
         }
-        static const bool s600_4x2 = true;
-        static const bool sOddSolo = true;
-        static const bool medQq = true;
-        if (!s600_4x2 && medQq && rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 577 && n <= 640 && r >= 16 &&
-            (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
-          const int last = (n - 1) % BK + 1;
-          kv4(p.mk8, BK, 2, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-          if (last <= 16) medBias2Q<false, 16>(p, sms);
-          else if (last <= 32) medBias2Q<false, 32>(p, sms);
-          else if (last <= 48) medBias2Q<false, 48>(p, sms);
-          else medBias2Q<false, BK>(p, sms);
-          continue;
+        static constexpr bool s600_4x2 = true;
+        static constexpr bool sOddSolo = true;
+        static constexpr bool medQq = true;
+        if constexpr (!s600_4x2 && medQq) {
+          if (rb && sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && n >= 577 && n <= 640 && r >= 16 &&
+              (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
+            const int last = (n - 1) % BK + 1;
+            kv4(p.mk8, BK, 2, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+            if (last <= 16) medBias2Q<false, 16>(p, sms);
+            else if (last <= 32) medBias2Q<false, 32>(p, sms);
+            else if (last <= 48) medBias2Q<false, 48>(p, sms);
+            else medBias2Q<false, BK>(p, sms);
+            continue;
+          }
         }
-        if (!s600_4x2 && rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
-            n >= 593 && n <= 624 && !GATE_OUT.k8) {
-          if (n <= 608) tenTiles<false, 32>(p, sms);
-          else tenTiles<false, 48>(p, sms);
-          continue;
+        if constexpr (!s600_4x2) {
+          if (rb && sms == 114 && p.noGate && heads == 4 && r == (size_t)n &&
+              n >= 593 && n <= 624 && !GATE_OUT.k8) {
+            if (n <= 608) tenTiles<false, 32>(p, sms);
+            else tenTiles<false, 48>(p, sms);
+            continue;
+          }
         }
         if (sms >= 114 && p.noGate && !GATE_OUT.k8 && heads == 4 && stream16(n)) {
           const int last = (n - 1) % BK + 1;
-          static const bool lbOn = false;
-          if (lbOn && n >= 769 && n <= 832) {
+          static constexpr bool lbOn = false;
+          if constexpr (lbOn) {
+            if (n >= 769 && n <= 832) {
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
-            static const int lbL2p = 1;
-            kv4(p.mk8, BK, 4, lbL2p == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B : CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-            launchBalancedQueriesTU(p, sms, false, STREAM, usePdl3);
+              static constexpr int lbL2p = 1;
+              kv4(p.mk8, BK, 4, lbL2p == 1 ? CU_TENSOR_MAP_L2_PROMOTION_L2_64B : CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+              launchBalancedQueriesTU(p, sms, false, STREAM, usePdl3);
 #else
-            balancedQueries<false>(p, sms);
+              balancedQueries<false>(p, sms);
 #endif
-            continue;
+              continue;
+            }
           }
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
           // OPUS f2c31a65 / fdfea515 / fa6d67a1: 4x2 SS-WGMMA (AF3_FL_S16_4X2) vs rolled 0-spill 2Q, ROW_HEADS (n<=1280), L2_64B/NONE.
@@ -2349,17 +2355,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
               }
             }
             // OPUS f2c31a65 / ca76ec26: 8-bit 2Q medBias (577..640, BT=10, NST=4, EF14).
-            static const bool med8On = true;
-            if (!s600_4x2 && med8On && rb && sms >= 114 && heads == 4 && n >= 577 && n <= 640 && r >= 16 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
+            static constexpr bool med8On = true;
+            if constexpr (!s600_4x2 && med8On) {
+              if (rb && sms >= 114 && heads == 4 && n >= 577 && n <= 640 && r >= 16 && (sms % 20 != 0 || rg2 % (sms / 20) == 0)) {
 #if LF_ROWCOL8
-              failE8Buf("medBias2Q_8");
+                failE8Buf("medBias2Q_8");
 #endif
-              const int last = (n - 1) % BK + 1;
-              if (last <= 16) medBias2Q<true, 16>(p, sms);
-              else if (last <= 32) medBias2Q<true, 32>(p, sms);
-              else if (last <= 48) medBias2Q<true, 48>(p, sms);
-              else medBias2Q<true, BK>(p, sms);
-              continue;
+                const int last = (n - 1) % BK + 1;
+                if (last <= 16) medBias2Q<true, 16>(p, sms);
+                else if (last <= 32) medBias2Q<true, 32>(p, sms);
+                else if (last <= 48) medBias2Q<true, 48>(p, sms);
+                else medBias2Q<true, BK>(p, sms);
+                continue;
+              }
             }
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
             // OPUS 5b41766c / ca76ec26 / 85fa174e: 8-bit R=4 x TQ=2 (5.0 KiB/unit, NST=4, single k32 SS-WGMMA, EF14, ODD_SOLO) for 577..640 & 769..1400.

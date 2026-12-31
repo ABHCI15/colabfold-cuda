@@ -2242,7 +2242,7 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
     pt.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokKvL2p(n));
     pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
                           { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
-    static const bool r3n3 = true;
+    static constexpr bool r3n3 = true;
     if constexpr (NTILES == 7) if (LF_TOK_R400 && TOK90_V512) {
       if (!p.approx || !p.pvOvf || n <= 384 || n > 400 || heads != 16 || rows != 5) { fprintf(stderr, "tok90: V at 1/512 at %d tokens\n", n); lfExit(1); }
       pt.mq48  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
@@ -2275,8 +2275,8 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
       if (p.e8 > 0.f) goT(std::true_type{}, std::true_type{});
       else            goT(std::false_type{}, std::true_type{});
     } else {
-      if (p.e8 > 0.f) { if (r3n3) goT(std::true_type{}, std::true_type{}); else goT(std::true_type{}, std::false_type{}); }
-      else            { if (r3n3) goT(std::false_type{}, std::true_type{}); else goT(std::false_type{}, std::false_type{}); }
+      if (p.e8 > 0.f) { if constexpr (r3n3) { goT(std::true_type{}, std::true_type{}); } else { goT(std::true_type{}, std::false_type{}); } }
+      else            { if constexpr (r3n3) { goT(std::false_type{}, std::true_type{}); } else { goT(std::false_type{}, std::false_type{}); } }
     }
     return;
   }
@@ -3430,8 +3430,8 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
     auto go = [&](auto tail) {
       constexpr bool SK = decltype(tail)::value;
       if constexpr (NST == 2 && !SWZ && SK) {
-        static const bool r2t = true;
-        if (r2t) {
+        static constexpr bool r2t = true;
+        if constexpr (r2t) {
           using LT = LayR2S<2, true>;
           static_assert(LT::BYTES * 2 <= 167936 - 2048, "tok90R2SingleK TAIL_SLOT fits 2 CTAs in 164 KiB");
           R2TailParams pt{};
@@ -3447,10 +3447,12 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
           return;
         }
       }
-      auto kernel = tok90R2SingleK<NST, E8, SK, SWZ, Params, AP>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
-      pdlLaunch(kernel, grid, dim3(L::THREADS), (size_t)L::BYTES, p);
+      if constexpr (!(NST == 2 && !SWZ && SK)) {
+        auto kernel = tok90R2SingleK<NST, E8, SK, SWZ, Params, AP>;
+        static LF_TLS bool ready = false;
+        if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
+        pdlLaunch(kernel, grid, dim3(L::THREADS), (size_t)L::BYTES, p);
+      }
     };
     if (n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
     else go(std::false_type{});
@@ -10236,7 +10238,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   static const bool tok2x2_bpre = true;
   p.splitRel = tok2x2_3w;
   p.biasPre = tok2x2_bpre && TOK90_BIASPRE;
-  static const int tok2x2Pipe = 1; // 0=off, 1=pipe, 2=pipe+erel
+  static constexpr int tok2x2Pipe = 1; // 0=off, 1=pipe, 2=pipe+erel
   auto launch = [&](auto e8Tag) {
     constexpr bool E8 = decltype(e8Tag)::value;
     auto go = [&](auto lwTag, auto pipeTag, auto erelTag, auto haccTag, auto apTag) {
@@ -10256,11 +10258,13 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       goBe8(std::false_type{});
     };
     auto goPipe = [&](auto lwTag) {
-      if (usePvHacc && tok2x2Pipe >= 1 && p.approx && TOK90_V512) go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::true_type{});
-      else if (usePvHacc && tok2x2Pipe >= 1) go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::false_type{});
-      else if (tok2x2Pipe >= 2) go(lwTag, std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
-      else if (tok2x2Pipe == 1) go(lwTag, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
-      else go(lwTag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+      if constexpr (tok2x2Pipe >= 1) {
+        if (usePvHacc && p.approx && TOK90_V512) { go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::true_type{}); return; }
+        if (usePvHacc) { go(lwTag, std::true_type{}, std::true_type{}, std::true_type{}, std::false_type{}); return; }
+      }
+      if constexpr (tok2x2Pipe >= 2) { go(lwTag, std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{}); }
+      else if constexpr (tok2x2Pipe == 1) { go(lwTag, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
+      else { go(lwTag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
     };
     if (last <= 16)      goPipe(std::integral_constant<int, 16>{});
     else if (last <= 32) goPipe(std::integral_constant<int, 32>{});

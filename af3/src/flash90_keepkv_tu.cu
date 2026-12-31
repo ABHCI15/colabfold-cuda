@@ -901,11 +901,11 @@ static void runKeepKVHaccCfg(const Params& p, int sms, cudaStream_t stream, bool
   const size_t smem = (size_t)2 * tiles * KV_B + (size_t)4 * 2 * BIAS_B + 2048 + 4 * Q_B + 12 * 8;
   const int rowGroups = (p.rows + 1) >> 1;
   const int totalItems = rowGroups * p.heads;
-  static const int splitTail = 1;
-  static const int splitApprox = 1;
-  static const bool fl192s = true;
+  static constexpr int splitTail = 1;
+  static constexpr int splitApprox = 1;
+  static constexpr bool fl192s = true;
   if (p.approx && fl192s && p.outSc >= 16.f) {
-    if (splitApprox) {
+    if constexpr (splitApprox != 0) {
       auto k = keepKVHaccSplitK<E8, LAST, true>;
       static thread_local size_t maxSet = 0;
       if (smem > maxSet) { bool ready = false; setSmemOnceKV(k, ready, smem); maxSet = smem; }

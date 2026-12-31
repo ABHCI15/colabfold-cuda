@@ -4526,8 +4526,8 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persO
     p.preW = useRot ? 2 : 0;
     const unsigned pGrid = (unsigned)(useRot ? gridW : sms);
     if (K == 768) {
-      static const bool f16Pp = true;
-      if (f16Pp) {
+      static constexpr bool f16Pp = true;
+      if constexpr (f16Pp) {
         static LF_TLS bool a = false;
         if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, true, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
         pdlLaunch(f16ZeroY192PersistK<768, true, true, false, HACC>, dim3(pGrid), dim3(512), smem, p);

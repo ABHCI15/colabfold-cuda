@@ -134,42 +134,10 @@ static void launchPdl(K kernel, dim3 grid, dim3 block, size_t smem, const Params
 #endif
 
 #if FL90_LONG_PART == 0
-template <int NST, bool QQ, bool RH, int LAST, int EF = 0>
-static void runS16(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
-  using Layout = RBLay<4, NST, 32, false, QQ, false, false, false, 8, 0, true>;
-  static_assert(Layout::BYTES <= 232448, "flash90_long streamRows16 smem");
-  auto kernel = flash90K<4, NST, half, 1, 32, false, QQ, false, false, false, false, LAST < BK, 8, RH, 0, LAST, true, false, false, false, false, true, EF>;
-  static thread_local bool ready = false;
-  setSmemOnce(kernel, ready, Layout::BYTES);
-  launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), Layout::BYTES, p, stream, usePdl);
-}
-
-void launchStreamRows16TU(const Params& p, int sms, int last, bool useQq, bool rowHeads, int nst,
-                          cudaStream_t stream, bool usePdl) {
-  static const int s16Ef = 6;
-  auto goLast = [&](auto nstTag, auto qqTag, auto rhTag, auto efTag) {
-    constexpr int NST = decltype(nstTag)::value, EF = decltype(efTag)::value;
-    constexpr bool QQ = decltype(qqTag)::value, RH = decltype(rhTag)::value;
-    if (last <= 16)      runS16<NST, QQ, RH, 16, EF>(p, sms, stream, usePdl);
-    else if (last <= 32) runS16<NST, QQ, RH, 32, EF>(p, sms, stream, usePdl);
-    else if (last <= 48) runS16<NST, QQ, RH, 48, EF>(p, sms, stream, usePdl);
-    else                 runS16<NST, QQ, RH, BK, EF>(p, sms, stream, usePdl);
-  };
-  auto goEf = [&](auto nstTag, auto qqTag, auto rhTag) {
-    if (s16Ef == 6) goLast(nstTag, qqTag, rhTag, std::integral_constant<int, 6>{});
-    else            goLast(nstTag, qqTag, rhTag, std::integral_constant<int, 0>{});
-  };
-  auto goRh = [&](auto nstTag, auto qqTag) {
-    if (rowHeads) goEf(nstTag, qqTag, std::true_type{});
-    else          goEf(nstTag, qqTag, std::false_type{});
-  };
-  if (useQq) {
-    if (nst == 3) goRh(std::integral_constant<int, 3>{}, std::true_type{});
-    else          goRh(std::integral_constant<int, 4>{}, std::true_type{});
-  } else {
-    if (nst == 3) goRh(std::integral_constant<int, 3>{}, std::false_type{});
-    else          goRh(std::integral_constant<int, 4>{}, std::false_type{});
-  }
+void launchStreamRows16TU(const Params& p, int, int, bool, bool, int, cudaStream_t, bool) {
+  // Unreachable: flash90.cuh fixes s16_4x2Env = 1 and stream16(n) requires n >= 288 (qt1 >= 5 >= 4), so use4x2 is always true.
+  fprintf(stderr, "flash90_long: unreachable launchStreamRows16TU (n=%d)\n", p.n);
+  exit(1);
 }
 #endif  // FL90_LONG_PART == 0
 
@@ -712,9 +680,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x2K(const __grid_constan
 
 bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                               int haccMode, cudaStream_t stream, bool usePdl) {
-  static const int s16EfEnv = -1;
+  static constexpr int s16EfEnv = -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s16Ef = p.approx ? (flHacc ? 18 : (s16EfEnv >= 0 ? s16EfEnv : 14)) : 0;
   constexpr size_t SMEM = 215120;
 #if LF_FLASH90_LONG_RCP
   const int qt1 = (p.n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2;
@@ -737,33 +704,27 @@ bool launchStreamRows16_4x2TU(const Params& p, int sms, int last, bool rowHeads,
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
 #endif
   };
-  auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
-    constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 18) {
-      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-    } else if constexpr (EF == 16) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
-    } else if constexpr (EF == 14) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
-    } else if constexpr (EF == 0) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+  // s16EfEnv == -1 fixes the only reachable (EF, HA) pairs: (18,true), (0,true), (14,false), (0,false).
+  // Moreover pvHaccPlan returns !use4x3 && mode!=0 only for qt1 < STREAM_4X4_QT (n <= 448 <= 1280), where rowHeads is true.
+  constexpr int EF_NOHACC = (s16EfEnv >= 0) ? s16EfEnv : 14;
+  auto goMode = [&](auto lastTag, auto rhTag, auto soloTag) {
+    constexpr bool RH = decltype(rhTag)::value;
+    if (flHacc) {
+      if constexpr (RH) {
+        if (p.approx) go(lastTag, rhTag, std::integral_constant<int, 18>{}, soloTag, std::true_type{});
+        else          go(lastTag, rhTag, std::integral_constant<int, 0>{},  soloTag, std::true_type{});
+      } else {
+        fprintf(stderr, "flash90_long: unreachable 16b 4x2 hacc with rowHeads=false (n=%d)\n", p.n);
+        exit(1);
+      }
     } else {
-      go(lastTag, rhTag, efTag, soloTag, std::false_type{});
+      if (p.approx) go(lastTag, rhTag, std::integral_constant<int, EF_NOHACC>{}, soloTag, std::false_type{});
+      else          go(lastTag, rhTag, std::integral_constant<int, 0>{},         soloTag, std::false_type{});
     }
   };
-  auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s16Ef == 18)      goHa(lastTag, rhTag, std::integral_constant<int, 18>{}, soloTag);
-    else if (s16Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
-    else if (s16Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
-    else if (s16Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
-    else                  goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
-  };
   auto goRh = [&](auto lastTag, auto soloTag) {
-    if (rowHeads) goEf(lastTag, std::true_type{}, soloTag);
-    else          goEf(lastTag, std::false_type{}, soloTag);
+    if (rowHeads) goMode(lastTag, std::true_type{}, soloTag);
+    else          goMode(lastTag, std::false_type{}, soloTag);
   };
   auto goSolo = [&](auto lastTag) {
     if (oddSolo) goRh(lastTag, std::true_type{});
@@ -1284,9 +1245,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x2K(const __grid_constant
 
 bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,
                              int haccMode, cudaStream_t stream, bool usePdl) {
-  static const int s8EfEnv = -1;
+  static constexpr int s8EfEnv = -1;
   const bool flHacc = (haccMode == 1 || haccMode == 2);
-  const int s8Ef = p.approx ? (flHacc ? 18 : (s8EfEnv >= 0 ? s8EfEnv : 14)) : 0;
+  // stream8(n) requires n >= 449 (qt1 >= 8 == STREAM_4X4_QT), so pvHaccPlan always sets use4x3=true
+  // unless PV_HACC_OFF/HOLD (mode==0). Thus 8-bit 4x2 is only ever reached with haccMode == 0.
+  if (flHacc) { fprintf(stderr, "flash90_long: unreachable 8b 4x2 with haccMode=%d (n=%d)\n", haccMode, p.n); exit(1); }
   constexpr size_t SMEM = 198752;
 #if LF_FLASH90_LONG_RCP
   const int qt1 = (p.n + BQ - 1) / BQ, qtp = (qt1 + 1) / 2;
@@ -1297,10 +1260,10 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
   ItemDiv4x div{};
   if (!buildItemDiv4x(p, sms, qtp, sm, false, div)) return false;
 #endif
-  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag, auto haccTag) {
+  auto go = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
     constexpr int L = decltype(lastTag)::value, EF = decltype(efTag)::value;
-    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value, HA = decltype(haccTag)::value;
-    auto kernel = streamRows8_4x2K<L, RH, EF, SOLO, HA>;
+    constexpr bool RH = decltype(rhTag)::value, SOLO = decltype(soloTag)::value;
+    auto kernel = streamRows8_4x2K<L, RH, EF, SOLO, false>;
     static thread_local bool ready = false;
     setSmemOnce(kernel, ready, SMEM);
 #if LF_FLASH90_LONG_RCP
@@ -1309,29 +1272,10 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
     launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(640), SMEM, p, stream, usePdl);
 #endif
   };
-  auto goHa = [&](auto lastTag, auto rhTag, auto efTag, auto soloTag) {
-    constexpr int EF = decltype(efTag)::value;
-    if constexpr (EF == 18) {
-      go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-    } else if constexpr (EF == 16) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag, std::false_type{});
-    } else if constexpr (EF == 14) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
-    } else if constexpr (EF == 0) {
-      if (flHacc) go(lastTag, rhTag, efTag, soloTag, std::true_type{});
-      else        go(lastTag, rhTag, efTag, soloTag, std::false_type{});
-    } else {
-      go(lastTag, rhTag, efTag, soloTag, std::false_type{});
-    }
-  };
+  constexpr int EF_NOHACC = (s8EfEnv >= 0) ? s8EfEnv : 14;
   auto goEf = [&](auto lastTag, auto rhTag, auto soloTag) {
-    if (s8Ef == 18)      goHa(lastTag, rhTag, std::integral_constant<int, 18>{}, soloTag);
-    else if (s8Ef == 16) goHa(lastTag, rhTag, std::integral_constant<int, 16>{}, soloTag);
-    else if (s8Ef == 14) goHa(lastTag, rhTag, std::integral_constant<int, 14>{}, soloTag);
-    else if (s8Ef == 6)  goHa(lastTag, rhTag, std::integral_constant<int, 6>{}, soloTag);
-    else                 goHa(lastTag, rhTag, std::integral_constant<int, 0>{}, soloTag);
+    if (p.approx) go(lastTag, rhTag, std::integral_constant<int, EF_NOHACC>{}, soloTag);
+    else          go(lastTag, rhTag, std::integral_constant<int, 0>{},         soloTag);
   };
   auto goRh = [&](auto lastTag, auto soloTag) {
     if (rowHeads) goEf(lastTag, std::true_type{}, soloTag);
@@ -1350,40 +1294,10 @@ bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, 
 #endif  // FL90_LONG_PART == 2
 
 #if FL90_LONG_PART == 0
-template <int PREFIX, bool QQ, bool RH, int LAST>
-static void runS8(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
-  constexpr int stages = PREFIX ? 6 : 5;
-  constexpr int cap = PREFIX ? PREFIX : 8;
-  using Layout = RBLay<4, stages, 32, true, QQ, true, false, false, cap, 0, false, false, false, false, 2, LAST>;
-  static_assert(Layout::BYTES <= 232448, "flash90_long streamRows8 smem");
-  constexpr bool usePeaks = QQ || (LAST == 32 || LAST == 48);
-  auto kernel = flash90K<4, stages, half, 1, 32, true, QQ, true, false, false, false, LAST < BK, cap, RH, 0, LAST, false, false, false, false, false, usePeaks, 0>;
-  static thread_local bool ready = false;
-  setSmemOnce(kernel, ready, Layout::BYTES);
-  launchPdl(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), Layout::BYTES, p, stream, usePdl);
-}
-
-void launchStreamRows8TU(const Params& p, int sms, int last, int prefix, bool useQq, bool rowHeads,
-                         cudaStream_t stream, bool usePdl) {
-  auto goLast = [&](auto pTag, auto qqTag, auto rhTag) {
-    constexpr int PF = decltype(pTag)::value;
-    constexpr bool QQ = decltype(qqTag)::value, RH = decltype(rhTag)::value;
-    if (last <= 16)      runS8<PF, QQ, RH, 16>(p, sms, stream, usePdl);
-    else if (last <= 32) runS8<PF, QQ, RH, 32>(p, sms, stream, usePdl);
-    else if (last <= 48) runS8<PF, QQ, RH, 48>(p, sms, stream, usePdl);
-    else                 runS8<PF, QQ, RH, BK>(p, sms, stream, usePdl);
-  };
-  auto goRh = [&](auto pTag, auto qqTag) {
-    if (rowHeads) goLast(pTag, qqTag, std::true_type{});
-    else          goLast(pTag, qqTag, std::false_type{});
-  };
-  auto goQq = [&](auto pTag) {
-    if (useQq) goRh(pTag, std::true_type{});
-    else       goRh(pTag, std::false_type{});
-  };
-  if (prefix == 16)      goQq(std::integral_constant<int, 16>{});
-  else if (prefix == 20) goQq(std::integral_constant<int, 20>{});
-  else                   goQq(std::integral_constant<int, 0>{});
+void launchStreamRows8TU(const Params& p, int, int, int, bool, bool, cudaStream_t, bool) {
+  // Unreachable: flash90.cuh fixes s8_4x2Env = true and stream8(n) catches all sms >= 114, heads == 4, n >= 449 above it.
+  fprintf(stderr, "flash90_long: unreachable launchStreamRows8TU (n=%d)\n", p.n);
+  exit(1);
 }
 
 template <bool E8, int LAST, int TILES>
@@ -1391,7 +1305,7 @@ static void runLongBias(const Params& p, int sms, cudaStream_t stream, bool useP
   using Layout = RBLay<4, 3, 32, E8, false, E8, true, false, TILES, 0, !E8, false, true, false, 2, LAST>;
   static_assert(Layout::BYTES <= 232448, "flash90_long longBias smem");
   constexpr bool usePeaks = (TILES == 13);
-  static const int expFmaEnv = 2;
+  static constexpr int expFmaEnv = 2;
   auto goExp = [&](auto expTag) {
     constexpr int expFma = decltype(expTag)::value;
     auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, true, true, false, LAST < BK, TILES, false, 0, LAST, !E8, false, true, false, false, usePeaks, expFma>;
@@ -1400,8 +1314,8 @@ static void runLongBias(const Params& p, int sms, cudaStream_t stream, bool useP
     launchPdl(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), Layout::BYTES, p, stream, usePdl);
   };
   if constexpr (usePeaks && LAST == 16) {
-    if (expFmaEnv >= 2) goExp(std::integral_constant<int, 2>{});
-    else if (expFmaEnv == 1) goExp(std::integral_constant<int, 1>{});
+    if constexpr (expFmaEnv >= 2) goExp(std::integral_constant<int, 2>{});
+    else if constexpr (expFmaEnv == 1) goExp(std::integral_constant<int, 1>{});
     else goExp(std::integral_constant<int, 0>{});
   } else {
     goExp(std::integral_constant<int, 0>{});
@@ -1409,54 +1323,31 @@ static void runLongBias(const Params& p, int sms, cudaStream_t stream, bool useP
 }
 
 void launchBalancedQueriesTU(const Params& p, int sms, bool e8, cudaStream_t stream, bool usePdl) {
+  // Only reachable caller in flash90.cuh is long13Half (e8 == false, sms == 114, 769 <= n <= 784 => last <= 16);
+  // the lbOn (false) and e8 (n > 512 after stream8 continue) sites are unreachable.
   const int last = (p.n - 1) % BK + 1;
-  if (e8) {
-    if (p.n >= 769 && p.n <= 13 * BK) {
-      if (last <= 16)      runLongBias<true, 16, 13>(p, sms, stream, usePdl);
-      else if (last <= 32) runLongBias<true, 32, 13>(p, sms, stream, usePdl);
-      else if (last <= 48) runLongBias<true, 48, 13>(p, sms, stream, usePdl);
-      else                 runLongBias<true, BK, 13>(p, sms, stream, usePdl);
-    } else {
-      if (last <= 16)      runLongBias<true, 16, 14>(p, sms, stream, usePdl);
-      else if (last <= 32) runLongBias<true, 32, 14>(p, sms, stream, usePdl);
-      else if (last <= 48) runLongBias<true, 48, 14>(p, sms, stream, usePdl);
-      else                 runLongBias<true, BK, 14>(p, sms, stream, usePdl);
-    }
-  } else {
-    if (last <= 16)      runLongBias<false, 16, 13>(p, sms, stream, usePdl);
-    else if (last <= 32) runLongBias<false, 32, 13>(p, sms, stream, usePdl);
-    else if (last <= 48) runLongBias<false, 48, 13>(p, sms, stream, usePdl);
-    else                 runLongBias<false, BK, 13>(p, sms, stream, usePdl);
+  if (!e8 && last <= 16) {
+    runLongBias<false, 16, 13>(p, sms, stream, usePdl);
+    return;
   }
+  fprintf(stderr, "flash90_long: unreachable launchBalancedQueriesTU (e8=%d, n=%d)\n", (int)e8, p.n);
+  exit(1);
 }
 
-template <bool E8, int LAST>
-static void runKeepKV(const Params& p, cudaStream_t stream, bool usePdl) {
-  constexpr int tiles = E8 ? 16 : 12;
-  using Layout = RBLay<4, 3, 32, E8, false, E8, false, false, tiles, 0, !E8, true>;
-  static_assert(Layout::BYTES <= 232448, "flash90_long keepKV smem");
-  auto kernel = flash90K<4, 3, half, 1, 32, E8, false, E8, false, false, false, LAST < BK, tiles, false, 0, LAST, !E8, true>;
-  static thread_local bool ready = false;
-  setSmemOnce(kernel, ready, Layout::BYTES);
-  launchPdl(kernel, dim3((unsigned)(4 * p.rows)), dim3(Layout::THREADS), Layout::BYTES, p, stream, usePdl);
-}
-
-void launchKeepKVTU(const Params& p, bool e8, int last, cudaStream_t stream, bool usePdl) {
-  if (e8) {
-    if (last <= 16)      runKeepKV<true, 16>(p, stream, usePdl);
-    else if (last <= 32) runKeepKV<true, 32>(p, stream, usePdl);
-    else if (last <= 48) runKeepKV<true, 48>(p, stream, usePdl);
-    else                 runKeepKV<true, BK>(p, stream, usePdl);
-  } else {
-    if (last <= 16)      runKeepKV<false, 16>(p, stream, usePdl);
-    else if (last <= 32) runKeepKV<false, 32>(p, stream, usePdl);
-    else if (last <= 48) runKeepKV<false, 48>(p, stream, usePdl);
-    else                 runKeepKV<false, BK>(p, stream, usePdl);
-  }
+void launchKeepKVTU(const Params& p, bool e8, int, cudaStream_t, bool) {
+  // Unreachable: e8=false has no caller, and e8=true (n=961..1024) sits after stream8(n) continue in flash90.cuh.
+  fprintf(stderr, "flash90_long: unreachable launchKeepKVTU (e8=%d, n=%d)\n", (int)e8, p.n);
+  exit(1);
 }
 #endif  // FL90_LONG_PART == 0
 
 #if FL90_LONG_PART == 3
+#if LF_PV_VSCALE_K > 0
+// Unreachable when LF_PV_VSCALE_K > 0: pvHaccPlan fixes fl4x4Env=1, fl4x3Env=-1, mode4x3=2, long4x3On=true,
+// and vScaleK >= 1, so use4x3 always implies use4x4 && mode == 2 && pShift == 0 (routed to 4x4, never 4x3).
+bool launchStreamRows16_4x3TU(const Params&, int, int, bool, int, int, cudaStream_t, bool) { return false; }
+bool launchStreamRows8_4x3TU(const Params&, int, int, bool, int, int, cudaStream_t, bool) { return false; }
+#else
 FL90_DEVI uint32_t expCarry2(uint32_t h2) { return (h2 & 0x7c007c00u) + 0x04000400u; }
 
 struct PVAcc4x3 {
@@ -2265,5 +2156,6 @@ bool launchStreamRows8_4x3TU(const Params& p, int sms, int last, bool rowHeads, 
   else if (last <= 48) return run8_4x3<48>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
   else                 return run8_4x3<BK>(p, sms, rowHeads, mode, peakShift, stream, usePdl);
 }
+#endif  // LF_PV_VSCALE_K > 0
 #endif  // FL90_LONG_PART == 3
 }  // namespace fl90

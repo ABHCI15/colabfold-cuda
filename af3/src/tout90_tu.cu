@@ -240,9 +240,9 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
   } else {
     if (goE8) { fprintf(stderr, "toutGin90K: goE8 packed for 16b\n"); std::exit(1); }
     if (k136 && lm == 3) {
-      static const bool kvRnd = true;
+      static constexpr bool kvRnd = true;
       if (tgHacc) {
-        if (kvRnd) {
+        if constexpr (kvRnd) {
           trim16::dispatch([&](auto trimTag) {
             constexpr bool RF3 = decltype(trimTag)::value;
 #if LF_FL16_SP_SEER != 0

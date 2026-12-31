@@ -1512,13 +1512,13 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
   const int grid = std::min(p.items, sms);
   SplitTail st = flSplit16 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
   st.kvFirst = (fl16_3w >= 2 || (fl16_3w == 1 && useApprox)) ? 3 : fl16KvFirst;
-  static const int fl16Qwg = -1;
-  static const int fl16Qwg16 = 1;
-  static const int fl16Qwg16G2 = 1;
-  static const int fl16QwgMinN = 577;
-  static const int fl16Bs3 = 1;
-  static const int fl16Pair8 = 1;
-  static const int fl4x4Pdl = -1;
+  constexpr int fl16Qwg = -1;
+  constexpr int fl16Qwg16 = 1;
+  constexpr int fl16Qwg16G2 = 1;
+  constexpr int fl16QwgMinN = 577;
+  constexpr int fl16Bs3 = 1;
+  constexpr int fl16Pair8 = 1;
+  constexpr int fl4x4Pdl = -1;
   const bool pdlUse = usePdl && (fl4x4Pdl >= 0 ? (fl4x4Pdl != 0) : (p.n < 385));
   const bool useQwg = useApprox && (fl16Qwg >= 0 ? (fl16Qwg != 0) : (p.n >= fl16QwgMinN));
   const bool useBs3 = useQwg && (fl16Bs3 != 0);
@@ -1565,6 +1565,7 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
     }
   }
   auto go = [&](auto rhTag, auto apTag, auto trimTag, auto spTag, auto btTag) {
+    constexpr bool RH = decltype(rhTag)::value, SP = decltype(spTag)::value;
     constexpr bool RF3 = decltype(trimTag)::value;
     constexpr bool AP = decltype(apTag)::value;
     constexpr bool BT = decltype(btTag)::value;
@@ -1667,11 +1668,17 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
             return;
           }
         }
-        auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, true, decltype(spTag)::value, false, false, false, 0, GATED, RF3>>();
-        static thread_local bool ready = false;
-        setSmemOnce4(k, ready, SMEM);
-        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
-        return;
+        // Both computeSplitTail (qt1>=16 => n>=961) and head-major callers (n>=961) guarantee p.n >= fl16QwgMinN (577),
+        // so useQwg and useBs3 are always true when SP or !RH.
+        if constexpr ((!SP && RH) || fl16Qwg == 0 || !fl16Bs3 || fl16QwgMinN > 961) {
+          auto k = fl16HotK<F16x4<LAST, RH, true, SP, false, false, false, 0, GATED, RF3>>();
+          static thread_local bool ready = false;
+          setSmemOnce4(k, ready, SMEM);
+          launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+          return;
+        }
+        fprintf(stderr, "flash90_4x4: unreachable 16b !useBs3 (n=%d)\n", p.n);
+        exit(1);
       }
     } else {
       if constexpr (!decltype(spTag)::value && (LF_FL16_4X4_OPT || LAST == 64 || LAST == 32)) {
@@ -1720,10 +1727,19 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
           return;
         }
       }
-      auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, decltype(spTag)::value, false, false, BT, 0, GATED>>();
-      static thread_local bool ready = false;
-      setSmemOnce4(k, ready, SMEM);
-      launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+      // With LF_FL16_4X4_OPT, use16dQwgG2 catches all p.n >= fl16QwgMinN (577): SP (n>=961), !RH (n>=961),
+      // and any BT=true (kv16Pack requires n >= LF_STREAM_PACK_MIN = 577) have already returned above.
+      constexpr bool ALWAYS_G2 = LF_FL16_4X4_OPT && fl16Qwg16G2 > 0 && fl16Bs3 != 0 && fl16QwgMinN <= 961;
+      if constexpr ((!ALWAYS_G2 || (!SP && RH)) &&
+                    (!BT || !(LF_FL16_4X4_OPT && fl16Qwg16G2 > 0 && fl16Bs3 != 0 && LF_STREAM_PACK_MIN >= fl16QwgMinN))) {
+        auto k = fl16HotK<F16x4<LAST, RH, false, SP, false, false, BT, 0, GATED>>();
+        static thread_local bool ready = false;
+        setSmemOnce4(k, ready, SMEM);
+        launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
+      } else {
+        fprintf(stderr, "flash90_4x4: unreachable 16d plain fallback (n=%d, bt=%d)\n", p.n, (int)BT);
+        exit(1);
+      }
     }
   };
   auto goSp = [&](auto rhTag, auto apTag, auto trimTag) {
@@ -1741,9 +1757,14 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
   };
   constexpr std::integral_constant<bool, ROW_HEADS> rhTag{};
   if (useApprox) {
-    trim16::dispatch([&](auto trimTag) {
-      goSp(rhTag, std::true_type{}, trimTag);
-    });
+    // trim16::rf3 is only set for 4-head ungated models (rosettafold3, openbind0), never gated (>4 heads).
+    if constexpr (!GATED) {
+      trim16::dispatch([&](auto trimTag) {
+        goSp(rhTag, std::true_type{}, trimTag);
+      });
+    } else {
+      goSp(rhTag, std::true_type{}, std::false_type{});
+    }
   } else {
     goSp(rhTag, std::false_type{}, std::false_type{});
   }

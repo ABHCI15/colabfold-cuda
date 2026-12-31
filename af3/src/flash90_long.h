@@ -32,6 +32,15 @@
 #ifndef LF_FL16_4X2_BS
 #define LF_FL16_4X2_BS 1
 #endif
+#ifndef LF_PV_VSCALE_K
+#define LF_PV_VSCALE_K 5
+#endif
+#ifndef LF_STREAM_PACK_MIN
+#define LF_STREAM_PACK_MIN 577
+#endif
+#ifndef LF_MOL1_PV8_E5
+#define LF_MOL1_PV8_E5 0
+#endif
 
 namespace fl90 {
 struct Params;

@@ -120,8 +120,8 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
 #endif
     if (ab3) {
       if (goE8) {
-        static const int w2ResEnv = 1;
-        if (w2ResEnv != 0) {
+        static constexpr int w2ResEnv = 1;
+        if constexpr (w2ResEnv != 0) {
           if (w1h) {
             if (gatherE8) {
               static LF_TLS bool ahewx = false;
@@ -602,8 +602,8 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
     if (goE8 || gatherE8) { fprintf(stderr, "tu_launchGoutGin: goE8/gatherE8 requires ggFold && ggHacc\n"); exit(1); }
     if (ggFold && ggHacc) {
       if (ggK136) {
-        static const bool kvRnd = true;
-        if (kvRnd) {
+        static constexpr bool kvRnd = true;
+        if constexpr (kvRnd) {
           trim16::dispatch([&](auto trimTag) {
             constexpr bool RF3 = decltype(trimTag)::value;
 #if LF_FL16_SP_SEER != 0
