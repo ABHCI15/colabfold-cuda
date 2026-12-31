@@ -3490,3 +3490,39 @@ passed on Boltz-2 and RoseTTAFold3. See #1153 in FASTER.md for the intervals. Op
 even at this scale and stays on bf16. Both output kernels report nonfinite row sums before normalization. On
 overflow the driver discards the failed attempt and repeats the seed group once with wide accumulators. Later
 groups in the same fold stay wide. A new job resets the flag. Jobs that cannot retry keep the wide path.
+
+## Seer on a 128-SM Ada: the saving is linear in tokens, and the accuracy question is open (2026-12-31)
+
+`LF_SEER_SM89` is not a small-Ada option. It reaches a 128-SM RTX 4090 -- its gate asks for
+`ccOf() == 89`, `--fast`, `--spatt`, `approxAllowed(2)`, 900..4096 tokens and a 128-wide pair, and
+no SM count -- and there it is worth considerably more than the single figure usually quoted.
+
+Stock `32f55d8e4` against the same commit with `LF_SEER_SM89=1`, OpenBind-0, `--fast --approx=2
+--spatt`, mirrored ABBA, two reps a point, three FoldBench targets with real alignments:
+
+| target | tokens | mean | stock trunk |
+|---|---:|---:|---:|
+| `8iqa-assembly1` | 976 | -5.851% | 8,513 ms |
+| `8jgg-assembly1` | 1,384 | -9.651% | 18,847 ms |
+| `8wt6-assembly1` | 1,838 | -13.921% | 38,158 ms |
+
+The interval slopes are -0.931 and -0.941 points per 100 tokens, and a straight line through the
+three leaves residuals of -0.007, +0.013 and -0.006. **So a figure for Seer means nothing without a
+token count attached**: it is -5.9% and -13.9% on the same silicon. The positive intercept is an
+artefact of the range, not a claim about short inputs, and nothing here extrapolates past the gate's
+4,096-token ceiling.
+
+`LF_SEER_SM89_FUSE_GIN` behaves differently: about -1.2% at both 933 and 1,384, flat where Seer
+scales, and it swaps `emb12::queryK` for `seer_sm89::gridInP16SeerSm89K` while leaving the output
+digest and the confidence numbers untouched. It is a fusion; Seer is an approximation.
+
+Which is the part to carry: **Seer changes the output, so the timing cannot be read alone.** On
+`8jgg-assembly1`, five samples, one seed, mean pLDDT held at 79.20 against 79.19, and pTM fell from
+0.6055 to 0.5761. One target and one draw is not a regression -- pTM moves across seeds -- but it is
+not nothing either, and a -13.9% saving at 1,838 tokens is a reason to measure accuracy properly
+rather than to assume it. That wants a registered round with paired seeds across many targets, the
+shape R12 used, not more single folds.
+
+`LF_FLASH8_ADA_BFW_LT128`, often quoted alongside these two, cannot run here at all: its predicate is
+`sms >= 58 && sms < 128`, so a 4090 is outside it by one and the 142-SM parts by fourteen. Any
+combined figure that includes it belongs to 58..127 SM rather than to Ada.
