@@ -3832,6 +3832,9 @@ __global__ void triKeyPoolTailBlk32K(const half* __restrict__ irregSrc, half* __
 // ginColOnly's output occupy disjoint halves of the existing tg.qkvg slab.
 struct Rc8Fork;
 inline LF_TLS Rc8Fork* RC8_FORK8 = nullptr;
+// (AF3_RC8_TOMA, default 1 = enable Rc8Fork on non-merged 8-bit --toma trunk passes; 0 = rollback)
+inline bool rc8TomaEnv() { static const bool v = !(getenv("AF3_RC8_TOMA") && !atoi(getenv("AF3_RC8_TOMA"))); return v; }
+
 struct Rc8Fork {
   struct Lane { cudaStream_t row = nullptr; cudaEvent_t ready = nullptr, done = nullptr; };
   Lane* lane = nullptr;

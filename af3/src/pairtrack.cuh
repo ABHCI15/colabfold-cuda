@@ -14,6 +14,9 @@ inline float* into(float* x) { return RESIDUAL_INTO ? RESIDUAL_INTO : x; }
 // ...and chai's ending-node attention adds its difference TRANSPOSED (AF3's at (j, i) is chai's at (i, j)), which
 // is the column pass's own residual without its transpose
 inline LF_TLS bool RESIDUAL_UNTRANSPOSED = false;
+// Set by trunk.cuh while inside a merged --toma trunk pass (AF3_TRUNK_TOMA_PASSES > 0), so pairUpdates knows
+// when Rc8Fork can safely overlap on regular non-merged --toma trunk passes.
+inline LF_TLS bool TRUNK_TOMA_PASS = false;
 
 // ---------------------------------------------------------------- elementwise kernels
 // LayerNorm over the last axis with AF3's fast variance E[x^2] - E[x]^2. One warp a row.
@@ -3154,7 +3157,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
           if (rc8CanK2 && rc8CanColOnly && !rc8K2Only && fl90::Rc8Fork::enabled() &&
-              !lfmath::allowSpatt() && !lfmath::allowToma() && !lfmath::allowReducedWork() &&
+              !lfmath::allowSpatt() && (!lfmath::allowToma() || (fl90::rc8TomaEnv() && !TRUNK_TOMA_PASS)) &&
+              !TOMA_MULT_LOG2 && !lfmath::allowReducedWork() &&
               !fl90::SPARSE_PASS && !releaseBetween && !TIGHT_STACK && mg::WORLD == 1 &&
               pre.rfind("confidence.", 0) != 0)
             fork8 = &forkState;

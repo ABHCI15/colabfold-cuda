@@ -5836,7 +5836,7 @@ struct TrunkTomaPlan {
   std::string reason = "off";
 };
 inline LF_TLS TrunkTomaPlan TRUNK_TOMA_PLAN;
-inline LF_TLS bool TRUNK_TOMA_PASS = false;
+// TRUNK_TOMA_PASS lives in pairtrack.cuh so pairUpdates can read it before trunk.cuh.
 inline LF_TLS int TRUNK_TOMA_PHASE = 0;
 
 inline int trunkTomaPassesEnv() {
