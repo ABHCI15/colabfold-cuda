@@ -354,6 +354,16 @@ FL90_DEVI uint64_t desc64_2048(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fff
 // ...and of 32 bytes (a 16-wide head's), the 32B swizzle
 FL90_DEVI uint64_t desc32(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62); }
 FL90_DEVI uint64_t desc128(uint32_t a) { return (uint64_t)((a >> 4) & 0x3fffu) | ((uint64_t)(16 >> 4) << 16) | ((uint64_t)(1024 >> 4) << 32) | ((uint64_t)1 << 62); }
+
+// Joined P[V | 1] descriptor. On cluster rank 1 a shared pointer can have
+// bit 24 set. Its contribution to (v >> 4) would add 256 B to the leading
+// offset. The difference is local to one CTA, so the rank cancels there.
+// See PTX "Matrix Descriptor Format" and WARP/Gemini, agents #106 (8264437855).
+template <bool CL2>
+FL90_DEVI uint32_t pvJoinedStart(uint32_t v, uint32_t ones) {
+  const uint32_t start = CL2 ? ((v & 0x3ffffu) >> 4) : (v >> 4);
+  return start + ((ones - v) << 12);
+}
 // S[64 x 64, f16] += A[64 x 32 e4m3, registers] B[32 x 64 e4m3, K-major rows of 32 bytes] (K8)
 FL90_DEVI void mmaS8(uint32_t (&d)[16], const uint32_t* a, uint64_t b) {
   asm volatile("wgmma.mma_async.sync.aligned.m64n64k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, {%16,%17,%18,%19}, %20, 1, 1, 1;\n"
@@ -1381,7 +1391,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
                                : BROAD_KV ? __shfl_sync(~0u, (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW), 0)
                                           : (uint32_t)(((MS > 0) ? (wg % CRR) : (paired ? wg % 2 : wg % RR)) * KV_ROW);
   const uint32_t v0Fixed = fixed ? (su(smem) + kvOff + K_B) : 0u;
-  const uint32_t startBaseFixed = fixed ? ((v0Fixed >> 4) + ((su(smem + L::O_ONES) - v0Fixed) << 12)) : 0u;
+  const uint32_t startBaseFixed = fixed ? pvJoinedStart<CL2>(v0Fixed, su(smem + L::O_ONES)) : 0u;
   uint32_t u = 0, k = 0;
   uint32_t bPhase = 0; (void)bPhase;
   int curCmb = -1; (void)curCmb;
@@ -1773,7 +1783,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       // For 16-bit D<=32 (!K8 && D<=32, R=4 96-reg budget), batch ex2h2 before mmaOL so ptxas stays at 0 spills.
       const uint32_t start = (fixed && !(compactKV && N == 16))
           ? (startBaseFixed + (uint32_t)s * ((2u * KV_ROW >> 4) - (2u * KV_ROW << 12)))
-          : ((vS >> 4) + ((su(smem + L::O_ONES) - vS) << 12));
+          : pvJoinedStart<CL2>(vS, su(smem + L::O_ONES));
       auto issueOL = [&](int kk) {
         if constexpr (D == 64) {
           const uint64_t vd = (1ull << 62) | (64ull << 32) | (start + (uint32_t)kk * (128u - (128u << 16)));
@@ -1862,7 +1872,7 @@ __global__ void __launch_bounds__(R * 128 + ((R == 5 || (R == 4 && D == 64) || (
       constexpr int LAST_W = SHORT_K ? TAIL_K : BK;
       const uint32_t k0Stage = su(smem) + kvOff;
       const uint32_t v0Stage = k0Stage + (uint32_t)K_B;
-      const uint32_t startBaseS = (v0Stage >> 4) + ((su(smem + L::O_ONES) - v0Stage) << 12);
+      const uint32_t startBaseS = pvJoinedStart<CL2>(v0Stage, su(smem + L::O_ONES));
       constexpr uint32_t startStepS = ((uint32_t)STG >> 4) - ((uint32_t)STG << 12);
       const uint32_t biasBase = su(smem) + (uint32_t)(biasOffset + wq * biasPlaneBytes);
       const uint32_t fullPh = k & 1u;

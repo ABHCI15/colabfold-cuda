@@ -2232,7 +2232,7 @@ __global__ void __launch_bounds__(640, 1) flash90K_q6Fold(const __grid_constant_
   const uint32_t k0Stage = __shfl_sync(~0u, su(smem) + kvOff, 0);
   const uint32_t v0Stage = k0Stage + K_B;
   const uint32_t kd0Lo = E8 ? (uint32_t)desc32(k0Stage) : (uint32_t)desc64(k0Stage);
-  const uint32_t startBaseS = __shfl_sync(~0u, (v0Stage >> 4) + ((su(smem + L::O_ONES) - v0Stage) << 12), 0);
+  const uint32_t startBaseS = __shfl_sync(~0u, pvJoinedStart<true>(v0Stage, su(smem + L::O_ONES)), 0);
   const uint32_t startStepS = ((uint32_t)STAGE_BYTES >> 4) - ((uint32_t)STAGE_BYTES << 12);
 
 #if LF_Q6FOLD_C275
