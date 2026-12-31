@@ -16,10 +16,20 @@ ONE_4PI_EPS0 = 138.93545764438198   # kJ mol^-1 nm e^-2, OpenMM's
 def load(path):
     with open(path, 'rb') as f:
         b = f.read()
+    if len(b) < 52:
+        raise ValueError(f'truncated nonbonded header: {len(b)} bytes (expected at least 52)')
     o = 0
     magic, N, E = struct.unpack_from('<3i', b, o); o += 12
-    assert magic == 0x4f4d4d31
+    if magic != 0x4f4d4d31:
+        raise ValueError(f'invalid nonbonded magic: 0x{magic & 0xffffffff:08x}')
+    if N < 0 or E < 0:
+        raise ValueError(f'negative nonbonded counts: N={N}, E={E}')
+    expected = 60 + 72 * N + 32 * E
+    if len(b) != expected:
+        raise ValueError(f'nonbonded file size mismatch: got {len(b)} bytes, expected {expected} for N={N}, E={E}')
     box0, box1, box2, rc, tol = struct.unpack_from('<5d', b, o); o += 40
+    if not np.isfinite(rc) or rc <= 0:
+        raise ValueError(f'invalid cutoff rc={rc}')
     def arr(n, dt, shape=None):
         nonlocal o
         x = np.frombuffer(b, dt, n, o); o += x.nbytes
@@ -54,7 +64,10 @@ def short_range(d, esp, x):
     lo = np.minimum(d['ei'], d['ej']).astype(np.int64); hi = np.maximum(d['ei'], d['ej']).astype(np.int64)
     keep = ~np.isin(np.minimum(i, j).astype(np.int64)*N + np.maximum(i, j), lo*N + hi)
     i, j = i[keep], j[keep]
-    dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1)); s = r/rc
+    dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1))
+    if not np.all(np.isfinite(r)) or np.any(r <= 0):
+        raise ValueError('coincident or non-finite atom pair in short_range')
+    s = r/rc
     g = esp.split.g(s); chi = esp.split.chi(s); qq = ONE_4PI_EPS0*d['q'][i]*d['q'][j]
     Ec = (qq*(1 - g)/r).sum(); fc = qq*((1 - g)/r**2 + 2*chi/(rc*r))
     El, fl = lj(r, 0.5*(d['sig'][i] + d['sig'][j]), np.sqrt(d['eps'][i]*d['eps'][j]))
@@ -66,8 +79,12 @@ def exceptions(d, esp, x):
     """each exception: its own Coulomb and LJ at full range, minus the mesh's g(r/rc)/r for the pair"""
     N, L, rc = d['N'], _cubic_box(d), d['rc']
     i, j = d['ei'], d['ej']
-    dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1)); s = r/rc
-    assert (s < 1).all(), 'an exception pair past the cutoff: g(s) = 1 there, the formula below still holds but check'
+    dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1))
+    if not np.all(np.isfinite(r)) or np.any(r <= 0):
+        raise ValueError('coincident or non-finite atom pair in exceptions')
+    s = r/rc
+    if not np.all(s < 1):
+        raise ValueError('an exception pair past the cutoff: g(s) = 1 there, the formula below still holds but check')
     qmesh = ONE_4PI_EPS0*d['q'][i]*d['q'][j]
     g = esp.split.g(s); chi = esp.split.chi(s)
     E = (ONE_4PI_EPS0*d['eqq']/r).sum() - (qmesh*g/r).sum()
