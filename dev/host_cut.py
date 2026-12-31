@@ -5,7 +5,8 @@ A part (<port>/src/kshard<N>_tu.cu) exists for its kernels, which src/kshard_for
 of the driver's headers is compiled in the driver's own units; in a part it costs 20-50 s of parsing and instantiating and
 is thrown away at the link. `inline void f(int a) { ... }` becomes `inline void f(int a);` here, on the same lines, so
 messages keep their line numbers. Left whole: kernels and device functions, constexpr functions, structs, members defined
-outside their class, functions that are not inline, static or a template (one part alone defines them for the program), macros, and host templates under 40 lines (a struct's own code may use them).
+outside their class, functions that are not inline, static or a template (one part alone defines them for the program), macros,
+one-line bodies that call nothing, and host templates under 40 lines (what stays whole may use these two).
 
     dev/host_cut.py <repository> <copy>      start with a new or empty output directory
 """
@@ -190,7 +191,9 @@ def cut(t, device):
         if e < 0:
             raise ValueError(f'no end for the brace on line {t.count(chr(10), 0, i) + 1}')
         body = t[i:e + 1]
-        if host_function(head, device) and not (re.match(r'(static\s+)?template\b', head) and body.count('\n') < SHORT):
+        small = (body.count('\n') < SHORT and re.match(r'(static\s+)?template\b', head)
+                 or '\n' not in body and '(' not in body)
+        if host_function(head, device) and not small:
             d = declaration(body)
             if d is not None:
                 out += [t[last:i], d]
