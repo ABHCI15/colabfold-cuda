@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include "cli.h"
 #include "boltz2loss.h"
+#include "boltz2_bfactor_head.h"
 #include "boltz2sym.h"
 #include "boltz2crop.h"
 #include "boltz2contact.h"
@@ -364,36 +365,7 @@ struct Boltz2Recipe {
     const auto sH = g::host(single, (size_t)n * Cs);
     const auto wH = g::host(os->bm.params[bfW].w, os->bm.params[bfW].n), bH = g::host(os->bm.params[bfB].w, bfBins);
     std::vector<double> lg((size_t)n * bfBins), gl(lg.size(), 0);
-    const g::real* sData = sH.data();
-    const g::real* wData = wH.data();
-    const g::real* bData = bH.data();
-    double* lgData = lg.data();
-    for (int t = 0; t < n; ++t) {
-      const g::real* sRow = sData + (size_t)t * Cs;
-      double* lgRow = lgData + (size_t)t * bfBins;
-      int k = 0;
-      for (; k + 3 < bfBins; k += 4) {
-        const g::real* w0 = wData + (size_t)(k + 0) * Cs;
-        const g::real* w1 = wData + (size_t)(k + 1) * Cs;
-        const g::real* w2 = wData + (size_t)(k + 2) * Cs;
-        const g::real* w3 = wData + (size_t)(k + 3) * Cs;
-        double v0 = bData[k + 0], v1 = bData[k + 1], v2 = bData[k + 2], v3 = bData[k + 3];
-        for (int q = 0; q < Cs; ++q) {
-          const double sq = (double)sRow[q];
-          v0 += sq * w0[q];
-          v1 += sq * w1[q];
-          v2 += sq * w2[q];
-          v3 += sq * w3[q];
-        }
-        lgRow[k + 0] = v0; lgRow[k + 1] = v1; lgRow[k + 2] = v2; lgRow[k + 3] = v3;
-      }
-      for (; k < bfBins; ++k) {
-        const g::real* wRow = wData + (size_t)k * Cs;
-        double v = bData[k];
-        for (int q = 0; q < Cs; ++q) v += (double)sRow[q] * wRow[q];
-        lgRow[k] = v;
-      }
-    }
+    b2::bfactorLinearForward(n, Cs, bfBins, sH.data(), wH.data(), bH.data(), lg.data());
     // (the AFDB set's B-factors zeroed - featurizerv2_train.py's override_bfactor, bfactor * 0.0 - so its loss masks
     // every token: an AFDB model's B-factor column is its pLDDT, not a B-factor; and so every predicted set's, whose
     // column make_of3_example.py keeps for RF3's pLDDT mask)
@@ -403,63 +375,7 @@ struct Boltz2Recipe {
     if (!train) return nullptr;
     bfGradW.assign(wH.size(), 0); bfGradB.assign(bfBins, 0);
     std::vector<double> ds((size_t)n * Cs, 0);
-    const double* glData = gl.data();
-    double* dsData = ds.data();
-    double* gWData = bfGradW.data();
-    double* gBData = bfGradB.data();
-    for (int t = 0; t < n; ++t) {
-      const g::real* sRow = sData + (size_t)t * Cs;
-      const double* glRow = glData + (size_t)t * bfBins;
-      double* dsRow = dsData + (size_t)t * Cs;
-      int k = 0;
-      for (; k + 3 < bfBins; k += 4) {
-        const double g0 = glRow[k + 0], g1 = glRow[k + 1], g2 = glRow[k + 2], g3 = glRow[k + 3];
-        if (g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0) continue;
-        if (g0 != 0 && g1 != 0 && g2 != 0 && g3 != 0) {
-          gBData[k + 0] += g0; gBData[k + 1] += g1; gBData[k + 2] += g2; gBData[k + 3] += g3;
-          const g::real* w0 = wData + (size_t)(k + 0) * Cs;
-          const g::real* w1 = wData + (size_t)(k + 1) * Cs;
-          const g::real* w2 = wData + (size_t)(k + 2) * Cs;
-          const g::real* w3 = wData + (size_t)(k + 3) * Cs;
-          double* gw0 = gWData + (size_t)(k + 0) * Cs;
-          double* gw1 = gWData + (size_t)(k + 1) * Cs;
-          double* gw2 = gWData + (size_t)(k + 2) * Cs;
-          double* gw3 = gWData + (size_t)(k + 3) * Cs;
-          for (int q = 0; q < Cs; ++q) {
-            const double sq = (double)sRow[q];
-            double dq = dsRow[q];
-            dq += g0 * w0[q]; gw0[q] += g0 * sq;
-            dq += g1 * w1[q]; gw1[q] += g1 * sq;
-            dq += g2 * w2[q]; gw2[q] += g2 * sq;
-            dq += g3 * w3[q]; gw3[q] += g3 * sq;
-            dsRow[q] = dq;
-          }
-        } else {
-          for (int j = 0; j < 4; ++j) {
-            const double gk = glRow[k + j];
-            if (gk == 0) continue;
-            gBData[k + j] += gk;
-            const g::real* wRow = wData + (size_t)(k + j) * Cs;
-            double* gWRow = gWData + (size_t)(k + j) * Cs;
-            for (int q = 0; q < Cs; ++q) {
-              dsRow[q] += gk * wRow[q];
-              gWRow[q] += gk * sRow[q];
-            }
-          }
-        }
-      }
-      for (; k < bfBins; ++k) {
-        const double gk = glRow[k];
-        if (gk == 0) continue;
-        gBData[k] += gk;
-        const g::real* wRow = wData + (size_t)k * Cs;
-        double* gWRow = gWData + (size_t)k * Cs;
-        for (int q = 0; q < Cs; ++q) {
-          dsRow[q] += gk * wRow[q];
-          gWRow[q] += gk * sRow[q];
-        }
-      }
-    }
+    b2::bfactorLinearBackward(n, Cs, bfBins, sH.data(), wH.data(), gl.data(), ds.data(), bfGradW.data(), bfGradB.data());
     std::vector<g::real> dr(ds.begin(), ds.end());
     g::real* bfDs = d.zeros(dr.size());
     GK(cudaMemcpyAsync(bfDs, dr.data(), dr.size() * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));
