@@ -851,7 +851,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             fl90::GATE_OUT = fl90::GateOut{};
             fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
             fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
-            fl90::GATE_OUT.kvPack = kvPack;
+            fl90::GATE_OUT.kvPack = kvPack; fl90::GATE_OUT.kvPackRows = true;
             fl90::runGated8<32>(reinterpret_cast<const half*>(qg8), bias, stride, o8, L, w.H, rowsN,
                                 scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
             fl90::GATE_OUT = fl90::GateOut{};

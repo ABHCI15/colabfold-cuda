@@ -78,6 +78,7 @@ struct GateOut {
   bool k8 = false;           // (gin90 wrote the keys e4m3 at x4, bytes at the head of their quarter; flash90 must take them so)
   float vScale = 1.f;        // (V written as vScale x V for PV_HACC headroom, undone in flash90 PV_HACC write-out; 1 whenever unscaled)
   const uint8_t* kvPack = nullptr;   // (ginw90 wrote keys and values as the gated 4 x 4 kernel's blocks, queries and gates [pair][2 W])
+  bool kvPackRows = false;           // (AF2 packed MSA row attention: allows non-square r == rows != n under p.approx)
   const half* Wq = nullptr; const float* gamma = nullptr; const float* beta = nullptr; const float* qb = nullptr;
 };
 inline LF_TLS GateOut GATE_OUT;
