@@ -3364,7 +3364,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           int products = K;
 #if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
           if constexpr (CC == 320 || CC == 448) {
-            if (C == CC && approxAllowed(1) && (K == 64 || K == 128) && PAIR16 && (ccOf() == 80 || (LF_TRIOUT80_COMPACT_SM86 && (ccOf() == 86 || ccOf() == 87))) && bf16Kernels() && n >= 160 &&
+            if (C == CC && approxAllowed(1) && (K == 64 || K == 128) && PAIR16 && (ccOf() == 80 || (LF_TRIOUT80_COMPACT_SM86 && ccOf() == 86)) && bf16Kernels() && n >= 160 &&
                 !(np & 7) && !(((uintptr_t)t2 | (uintptr_t)into(pair)) & 15))
               products = std::max(1, live::products(pre, C));
           }
