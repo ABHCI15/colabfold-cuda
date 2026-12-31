@@ -46,7 +46,7 @@ def main():
         producer = producer_body(kernel)
         tiles = excerpt(common, "constexpr int BQ =", ";")
         bias_bytes = excerpt(common, "constexpr int BIAS_B =", ";")
-        layout = excerpt(kernel, "template <bool IS_P8, bool APPROX, bool GATED>\nstruct Fl16SmemCfg", "\n};")
+        layout = "template <bool IS_P8, bool APPROX, bool GATED>\n" + excerpt(kernel, "struct Fl16SmemCfg {", "\n};")
         compiler = compiler_command()
     except (OSError, ValueError) as error:
         parser.error(str(error))
