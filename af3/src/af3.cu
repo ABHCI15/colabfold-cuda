@@ -1188,6 +1188,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRILSE16
     trilse16::ON = sparseAllowed() && !proc().f32 &&
+#if LF_TRICENT16
+                   approxAllowed(3) &&  // Each dropped tile contributes a centroid. Grouping is reserved for level 3.
+#endif
                    (LF_TRILSE16_ALL_MODELS || m == "openbind0" || m == "boltz2" || m == "rosettafold3") &&
                    trilse16::ready();
     trilse16::clearChainFloor();
