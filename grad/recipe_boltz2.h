@@ -147,6 +147,8 @@ struct Boltz2Recipe {
     if (!o.hasResolved) { fprintf(stderr, "%s: Boltz-2's confidence loss reads the resolved head, which this bundle lacks\n", prog); return false; }
     printf("Boltz-2's losses (boltz2loss.h): weight decay 0.003 on %d of %zu tensors, the B-factor head %d bins\n", decayed, o.ps.all.size(), bfBins);
     if (confidence) {
+      if (o.confSource.size() < o.ps.all.size() || o.opt.frozen.size() < o.ps.all.size())
+        throw std::invalid_argument("Boltz2Recipe::optimizer: confSource/frozen shorter than ps.all");
       int held = 0;
       for (size_t i = 0; i < o.ps.all.size(); ++i) if (!o.confSource[i]) { o.opt.frozen[i] = 1; ++held; }
       printf("Boltz-2's confidence stage: %d of %zu tensors held, the confidence head's %zu trained\n", held, o.ps.all.size(), o.ps.all.size() - held);
@@ -183,6 +185,8 @@ struct Boltz2Recipe {
   int valCycles = 4;   // (validation_args recycling_steps 3)
   int msaRows(const Example& e) const { return std::min(8193, e.P); }
   void msaStep(Example& e, std::mt19937_64& gen) const {
+    if (e.P < 0 || e.n < 0 || e.profW < 0)
+      throw std::invalid_argument("Boltz2Recipe::msaStep: negative Example dimension");
     std::uniform_real_distribution<double> U(0, 1);
     const int depth = U(gen) > 0.05 ? std::uniform_int_distribution<int>(1, 8193)(gen) : 1;
     std::vector<int> rows;
@@ -205,6 +209,13 @@ struct Boltz2Recipe {
     std::fill(e.profile.begin(), e.profile.end(), 0.f);
     std::fill(e.delMean.begin(), e.delMean.end(), 0.f);
     if (P <= 0 || n <= 0) return;
+    if ((size_t)P > std::numeric_limits<size_t>::max() / (size_t)n ||
+        (W > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)W))
+      throw std::invalid_argument("Boltz2Recipe::msaStep: dimension overflow");
+    const size_t cells = (size_t)P * (size_t)n;
+    if (e.msaCode.size() < cells || e.msaDel.size() < cells ||
+        e.delMean.size() < (size_t)n || e.profile.size() < (size_t)n * (size_t)W)
+      throw std::invalid_argument("Boltz2Recipe::msaStep: Example MSA/profile buffers shorter than P*n or n*profW");
     const float fP = (float)P;
     const double invP = 1.0 / (double)P;
     const int* codeData = e.msaCode.data();
@@ -225,7 +236,9 @@ struct Boltz2Recipe {
     }
   }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64&, int S) const {
-    std::vector<int> r(std::min(S, e.P)); for (size_t i = 0; i < r.size(); ++i) r[i] = (int)i; return r;
+    const int k = std::min(S, e.P);
+    if (k <= 0) return {};
+    std::vector<int> r((size_t)k); for (size_t i = 0; i < r.size(); ++i) r[i] = (int)i; return r;
   }
 
   // the templates (trainingv2.py load_templates): structurev2.yaml trains with none (use_templates false); --templates
@@ -234,7 +247,7 @@ struct Boltz2Recipe {
   bool useTemplates = false;
   std::vector<int> templateDraw(int l, int, std::mt19937_64& gen) const {
     const int m = std::min(4, l);
-    if (!useTemplates || m == 0 || std::uniform_real_distribution<double>(0, 1)(gen) < 0.6) return {};
+    if (!useTemplates || m <= 0 || std::uniform_real_distribution<double>(0, 1)(gen) < 0.6) return {};
     const int k = std::uniform_int_distribution<int>(1, m)(gen);
     std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
     std::shuffle(p.begin(), p.end(), gen); p.resize(k); return p;
@@ -476,6 +489,7 @@ struct Boltz2Recipe {
   void diffusionLoss(const Ex& x, const Example& e, const of3::Layout&, const std::vector<double>& xp, double sigma,
                      std::vector<double>& dx, int nSamples, const std::function<double(double, std::vector<double>*)>& smooth,
                      Losses& L) const {
+    if (nSamples <= 0) throw std::invalid_argument("Boltz2Recipe::diffusionLoss: nSamples must be positive");
     auto D = b2::diffusionLoss(x.B, xp, e.xt, e.gm, sigma, W, &dx, 4.0 / nSamples, smooth);
     L.mse += D.mse / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += 4 * D.total / nSamples;
   }
