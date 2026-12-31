@@ -702,13 +702,15 @@ host_tests=()
 seen_host=" "
 for f in grad/*_test.cpp grad/test_*.cpp; do
   [[ -f $f ]] || continue
-  [[ $f == *_perf_parity_test.cpp ]] && continue
   b=$(basename "$f" .cpp)
   case "$seen_host" in *" $b "*) continue ;; esac   # (a name both globs match is built once)
   seen_host="$seen_host$b "
   host_tests+=("$b")
   wait_for_build_slot
-  ( g++ -std=c++17 -pthread -O2 -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
+  # -ffp-contract=off: four of the parity tests name it in their own compile lines, and
+  # without it g++ contracts to FMA (the C++ default is -ffp-contract=fast even under
+  # -std=c++17), which makes some of them differ by 1 ULP where FMA is in the baseline ISA.
+  ( g++ -std=c++17 -pthread -O2 -ffp-contract=off -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
 done
 wait
 # Report in source order and run each gate on its own, as before.
