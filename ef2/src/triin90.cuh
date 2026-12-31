@@ -988,7 +988,8 @@ constexpr int smemW8() {
 }
 static_assert(smemW8() <= 232448, "triIn90W8K shared memory over sm_90's 227 KB");
 
-template <bool HAS_MASK, class P = Params, bool SPLIT = false, bool FAST_LN = false>
+// CUT: only p.liveK planes are made. (A form of its own: a run-time count of weight blocks costs the kernel a quarter where all planes live)
+template <bool HAS_MASK, class P = Params, bool SPLIT = false, bool FAST_LN = false, bool CUT = false>
 __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P p)
 #if LF_OWN(4)
 {
@@ -998,8 +999,8 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
   constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_SLOTS = 4, STG_WG = STG_SLOTS * 4096;
   // (block b makes plane channels 128 b .. +127, a's below CZ and b's above: the live ones are a's first ka blocks and b's first ka;
   // a block's second 64 are dead when liveK ends inside it)
-  const int ka = (p.liveK + 127) / 128, NBL = 2 * ka;
-  auto blockOf = [&](int i) { return i < ka ? i : NB / 2 + (i - ka); };
+  const int ka = CUT ? (p.liveK + 127) / 128 : NB / 2, NBL = CUT ? 2 * ka : NB;
+  auto blockOf = [&](int i) { return !CUT || i < ka ? i : NB / 2 + (i - ka); };
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sA = smem;
   uint8_t* sW = sA + SMEM_A;
@@ -1041,7 +1042,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
         const int s = w & 1; const uint32_t u = w >> 1;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
         mbar_expect(wFull + s, SLOT);
-        const int b = blockOf((int)(w % (uint32_t)NBL));
+        const int b = CUT ? blockOf((int)(w % (uint32_t)NBL)) : (int)(w & (NB - 1));
         tma_load_3d(sW + s * SLOT,          &p.tm_w, wFull + s, 0,   BN * b, 0);
         tma_load_3d(sW + s * SLOT + KCHUNK, &p.tm_w, wFull + s, 128, BN * b, 0);
       }
@@ -1099,7 +1100,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
 #pragma unroll 1
     for (int bi = 0; bi < NBL; ++bi, ++w) {
       const int b = blockOf(bi);
-      const bool h1 = ((128 * b + 64) & (CZ - 1)) < p.liveK;
+      const bool h1 = !CUT || ((128 * b + 64) & (CZ - 1)) < p.liveK;
       const int s0 = w & 1; mbar_wait(wFull + s0, (w >> 1) & 1);
 #pragma unroll
       for (int h = 0; h < (SPLIT ? 2 : 1); ++h) {
@@ -1454,13 +1455,13 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
         if (attrs.insert((const void*)k).second) smemAttrNamed(k, smemW8(), "tri90::triIn90W8K<edge>");
         k<<<sms, NTHR, smemW8(), STREAM>>>(e);
       };
-      if (n >= 300) {
-        if constexpr (fastLn) launchEdge(triIn90W8K<false, InEdgeParams, true, true>);
-        else                  launchEdge(triIn90W8K<false, InEdgeParams, true, false>);
-      } else {
-        if constexpr (fastLn) launchEdge(triIn90W8K<false, InEdgeParams, false, true>);
-        else                  launchEdge(triIn90W8K<false, InEdgeParams, false, false>);
+#ifndef LF_EF2_BUILD       // (ESMFold2 reads all its planes)
+      if (p.liveK < CZ) {
+        if (n >= 300) launchEdge(triIn90W8K<false, InEdgeParams, true, fastLn, true>); else launchEdge(triIn90W8K<false, InEdgeParams, false, fastLn, true>);
+        return;
       }
+#endif
+      if (n >= 300) launchEdge(triIn90W8K<false, InEdgeParams, true, fastLn>); else launchEdge(triIn90W8K<false, InEdgeParams, false, fastLn>);
       return;
     }
   }
@@ -1476,12 +1477,19 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
 #ifndef LF_TRIIN90_SPLIT_132
 #define LF_TRIIN90_SPLIT_132 1
 #endif
-  if (f8 && !mask && (LF_TRIIN90_SPLIT_132 ? sms >= 114 : sms == 114) && n >= 300) {
-    if constexpr (fastLn) launch(triIn90W8K<false, Params, true, true>, smemW8());
-    else                  launch(triIn90W8K<false, Params, true, false>, smemW8());
-  } else if (f8) {
-    if (mask) { if constexpr (fastLn) launch(triIn90W8K<true, Params, false, true>, smemW8()); else launch(triIn90W8K<true, Params, false, false>, smemW8()); }
-    else      { if constexpr (fastLn) launch(triIn90W8K<false, Params, false, true>, smemW8()); else launch(triIn90W8K<false, Params, false, false>, smemW8()); }
+  const bool split = f8 && !mask && (LF_TRIIN90_SPLIT_132 ? sms >= 114 : sms == 114) && n >= 300;
+#ifndef LF_EF2_BUILD
+  if (f8 && p.liveK < CZ) {
+    if (split)     launch(triIn90W8K<false, Params, true, fastLn, true>, smemW8());
+    else if (mask) launch(triIn90W8K<true, Params, false, fastLn, true>, smemW8());
+    else           launch(triIn90W8K<false, Params, false, fastLn, true>, smemW8());
+    return;
+  }
+#endif
+  if (f8) {
+    if (split)     launch(triIn90W8K<false, Params, true, fastLn>, smemW8());
+    else if (mask) launch(triIn90W8K<true, Params, false, fastLn>, smemW8());
+    else           launch(triIn90W8K<false, Params, false, fastLn>, smemW8());
   }
   else if (z16) {
     if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
