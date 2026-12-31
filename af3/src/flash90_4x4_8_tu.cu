@@ -5004,6 +5004,8 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
     return;
   }
   auto go = [&](auto rhTag, auto apTag, auto spTag, auto v8tTag) {
+    // (named here, not in the inner lambdas: g++ 11 stops with an internal error where a nested generic lambda reads an outer tag under `if constexpr`)
+    constexpr bool RH = decltype(rhTag)::value, AP = decltype(apTag)::value, SP = decltype(spTag)::value;
     constexpr int V8T_M = decltype(v8tTag)::value;
     constexpr size_t SM = (V8T_M > 0) ? SMEM8T : SMEM;
     constexpr bool CAN_1F = (V8T_M > 0) && (LAST == 16 || LAST == 48);
@@ -5011,7 +5013,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
     if constexpr (V8T_M == 2) {
       auto goBt = [&](auto btTag) {
         constexpr bool BT = decltype(btTag)::value;
-        if constexpr (!decltype(spTag)::value) {
+        if constexpr (!SP) {
           if (usePair8) {
             auto launchP8 = [&](auto p8Tag) {
               constexpr int P8_M = decltype(p8Tag)::value;
@@ -5020,14 +5022,14 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #if LF_FL_SP_PASSES != 0
                 if (spRun) {
                   static thread_local bool sReady = false;
-                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
                   return;
                 }
 #endif
 #if LF_FL8_P8_TEN && !LF_FL8_EPILOGUE_OPT
                 // Ten Q tiles take four quads and one paired item per eight rows.
                 // Reserve PAIR8=2 (with the triple body) for the regular route.
-                if constexpr (LAST == 32 && decltype(rhTag)::value && CAN_1F_QWG) {
+                if constexpr (LAST == 32 && RH && CAN_1F_QWG) {
                   if (qt1 == 10 && !p.qHp && !p.qHint && bal.kvFirst == 0) {
                     auto k10 = fl8HotK<F8x4<32, E5, true, true, false, 2, true, true, BT, true, 1>>();
                     static thread_local bool ready10 = false;
@@ -5037,7 +5039,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
                   }
                 }
 #endif
-                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
+                auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, true, P8_M>>();
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM8T_P8);
                 launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
@@ -5047,16 +5049,16 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #if LF_FL_SP_PASSES != 0
                 if (spRun) {
                   static thread_local bool sReady = false;
-                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
+                  launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M, false, true>>(), gridP8, SMEM8T_P8, sReady);
                   return;
                 }
 #endif
-                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>>();
+                auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, CAN_1F_QWG, true, BT, false, P8_M>>();
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM8T_P8);
                 launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
               } else {
-                auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, false, 2, false, true, BT, false, P8_M>>();
+                auto k = fl8HotK<F8x4<LAST, E5, RH, true, false, 2, false, true, BT, false, P8_M>>();
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM8T_P8);
                 launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
@@ -5083,16 +5085,16 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #if LF_FL_SP_PASSES != 0
             if (spRun) {
               static thread_local bool sReady = false;
-              launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
+              launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true, 0, false, true>>(), grid, SM, sReady);
               return;
             }
 #endif
-            auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT, true>>();
+            auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, true>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
             launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
           } else {
-            auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT, true>>();
+            auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F, false, BT, true>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
             launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
@@ -5104,16 +5106,16 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #if LF_FL_SP_PASSES != 0
             if (spRun) {
               static thread_local bool sReady = false;
-              launchSp(btTag, fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT, false, 0, false, true>>(), grid, SM, sReady);
+              launchSp(btTag, fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT, false, 0, false, true>>(), grid, SM, sReady);
               return;
             }
 #endif
-            auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F_QWG, true, BT>>();
+            auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F_QWG, true, BT>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
             launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
           } else {
-            auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, false, true, BT>>();
+            auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, false, true, BT>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SM);
             launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
@@ -5121,12 +5123,12 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
           return;
         }
         if constexpr (CAN_1F && fl8_1f != 0) {
-          auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT>>();
+          auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, CAN_1F, false, BT>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
           launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
         } else {
-          auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, false, false, BT>>();
+          auto k = fl8HotK<F8x4<LAST, E5, RH, true, SP, 2, false, false, BT>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
           launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
@@ -5136,24 +5138,24 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       else         goBt(std::false_type{});
       return;
     }
-    if constexpr (V8T_M == 0 && !decltype(apTag)::value) {
+    if constexpr (V8T_M == 0 && !AP) {
       static const int fl8dQwg = 1;
       static const int fl8dQwgG2 = 1;
       auto goBt0 = [&](auto btTag) {
         constexpr bool BT = decltype(btTag)::value;
-        if constexpr (!decltype(spTag)::value) {
+        if constexpr (!SP) {
           if (usePair8_8d) {
             if constexpr (LAST == 64 || LAST == 32) {
               if (fl8dQwg > 0) {
                 constexpr int P8_M = (LAST == 32) ? 2 : 1;
-                auto k = fl8HotK<F8x4<LAST, false, decltype(rhTag)::value, false, false, 0, false, true, BT, false, P8_M>>();
+                auto k = fl8HotK<F8x4<LAST, false, RH, false, false, 0, false, true, BT, false, P8_M>>();
                 static thread_local bool ready = false;
                 setSmemOnce4(k, ready, SMEM8D_P8);
                 launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
                 return;
               }
             }
-            auto k = fl8HotK<F8x4<LAST, false, decltype(rhTag)::value, false, false, 0, false, false, BT, false, 1>>();
+            auto k = fl8HotK<F8x4<LAST, false, RH, false, false, 0, false, false, BT, false, 1>>();
             static thread_local bool ready = false;
             setSmemOnce4(k, ready, SMEM8D_P8);
             launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8D_P8, p, bal, st, stream, pdlUse);
@@ -5161,7 +5163,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
           }
           if constexpr (LAST == 48 || LAST == 16) {
             if (fl8dQwgG2 > 0 && p.n >= (LAST == 48 ? 577 : 385)) {
-              auto k = fl8HotK<F8x4<LAST, false, decltype(rhTag)::value, false, false, 0, false, true, BT, false, 0>>();
+              auto k = fl8HotK<F8x4<LAST, false, RH, false, false, 0, false, true, BT, false, 0>>();
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SM);
               launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
@@ -5169,7 +5171,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
             }
           }
         }
-        auto k = fl8HotK<F8x4<LAST, false, decltype(rhTag)::value, false, decltype(spTag)::value, 0, false, false, BT>>();
+        auto k = fl8HotK<F8x4<LAST, false, RH, false, SP, 0, false, false, BT>>();
         static thread_local bool ready = false;
         setSmemOnce4(k, ready, SM);
         launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
@@ -5179,12 +5181,12 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       return;
     }
     if constexpr (CAN_1F && fl8_1f != 0) {
-      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F, false>>();
+      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, CAN_1F, false>>();
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
       launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
     } else {
-      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, false, false>>();
+      auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), RH, AP, SP, V8T_M, false, false>>();
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
       launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
