@@ -31,6 +31,9 @@
 #define PDL_TRIGGER() do {} while (0)
 #endif
 #endif
+#ifndef LF_AF2_ROWPACK
+#define LF_AF2_ROWPACK 1
+#endif
 
 namespace fl90 {
 #ifndef LF_FL8_LONG_DIAG
