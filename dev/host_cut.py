@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""A copy of the CUDA sources with the bodies of their host functions taken out, for the kernel parts of a build.
+
+A part (<port>/src/kshard<N>_tu.cu) exists for its kernels, which src/kshard_forms/<N>.inc names one by one. The host code
+of the driver's headers is compiled in the driver's own units; in a part it costs 20-50 s of parsing and instantiating and
+is thrown away at the link. `inline void f(int a) { ... }` becomes `inline void f(int a);` here, on the same lines, so
+messages keep their line numbers. Left whole: kernels and device functions, constexpr functions, structs, members defined
+outside their class, macros, and host templates under 40 lines (a struct's own code may use them).
+
+    dev/host_cut.py <repository> <copy>      only files whose text changed are written
+"""
+import glob, os, re, sys
+from multiprocessing import Pool
+
+PORTS = ('af3', 'ef2', 'af2', 'bioemu2', 'rfd4p', 'plm', 'msap', 'mfold')
+SHORT = 40
+
+
+def device_macros(texts):
+    """The macros that stand for __device__ or __global__ (FL90_DEVI and the like)."""
+    names = {'__device__', '__global__'}
+    define = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+(.*)$', re.M)
+    # Aliases can have no underscores, e.g. #define ATTR DEV. Follow
+    # all reverse edges, including cross-header chains, only once.
+    users = {}
+    for text in texts:
+        for name, body in define.findall(text.replace('\\\n', ' ')):
+            for token in re.findall(r'\w+', body):
+                users.setdefault(token, set()).add(name)
+    todo = list(names)
+    while todo:
+        for name in users.get(todo.pop(), ()):
+            if name not in names:
+                names.add(name)
+                todo.append(name)
+    return names
+
+
+def skip(t, i):
+    """The end of the comment, string, character or directive that starts at i, or 0."""
+    c = t[i]
+    if c == '/':
+        if t.startswith('//', i):
+            j = t.find('\n', i)
+            return len(t) if j < 0 else j
+        return t.index('*/', i + 2) + 2 if t.startswith('/*', i) else 0
+    if c == '"' and i and t[i - 1] == 'R':
+        tag = re.compile(r'"([^(]*)\(').match(t, i)[1]
+        return t.index(')' + tag + '"', i) + len(tag) + 2
+    if c == '"' or c == "'":
+        if c == "'" and i and t[i - 1].isalnum() and t[i + 1].isalnum() and t[i + 2] != "'":
+            return i + 1                       # 1'000'000
+        j = i + 1
+        while t[j] != c:
+            j += 2 if t[j] == '\\' else 1
+        return j + 1
+    if c == '#' and not t[t.rfind('\n', 0, i) + 1:i].strip():
+        j = i
+        while True:
+            j = t.find('\n', j)
+            if j < 0:
+                return len(t)
+            if t[j - 1] != '\\':
+                return j
+            j += 1
+    return 0
+
+
+def closing(t, i):
+    """The brace that closes the one at i. The branches of an #if close the same braces: each starts at the depth of the #if."""
+    depth, open_ifs = 0, []
+    while i < len(t):
+        j = skip(t, i)
+        if j:
+            if t[i] == '#':
+                w = re.match(r'#[ \t]*(\w*)', t[i:j])[1]
+                if w in ('if', 'ifdef', 'ifndef'):
+                    open_ifs.append(depth)
+                elif w in ('else', 'elif'):
+                    depth = open_ifs[-1] if open_ifs else 0
+                elif w == 'endif' and open_ifs:
+                    open_ifs.pop()
+            i = j
+            continue
+        if t[i] == '{':
+            depth += 1
+        elif t[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def bare(pattern, s):
+    while True:
+        r = re.sub(pattern, '', s)
+        if r == s:
+            return s
+        s = r
+
+
+def host_function(head, device):
+    """Whether a brace after `head` opens the body of a host function that can stand as a declaration."""
+    p, words = head.find('('), set(re.findall(r'\w+', head))
+    if p <= 0 or words & {'constexpr', 'enum', 'union', 'operator', 'using', '__attribute__'} or words & device:
+        return False
+    flat = bare(r'\([^()]*\)', head)           # without argument lists
+    plain = bare(r'<[^<>]*>', flat)            # ... and template lists
+    name = bare(r'<[^<>]*>', head[:p])
+    return ('=' not in plain and re.search(r'\)\s*(const|noexcept)?\s*$', head) is not None
+            and not re.match(r'^(static\s+|template\s*)*(struct|class)\s+\w+\s*(:|$|final)', plain)
+            and not re.search(r'\bauto\b', head[:p]) and not re.search(r'\bclass\b', name)
+            and not re.search(r'::\s*~?\w+\s*$', head[:p]))
+
+
+def declaration(body):
+    """What stands for a body: `;` on as many lines, with the macros it defines (code after it may read them)."""
+    # A header included inside a body may define a macro for later
+    # kernels. Leave the whole function alone instead of moving the include.
+    if re.search(r'^[ \t]*#[ \t]*include\b', body, re.M):
+        return None
+    lines = body.split('\n')
+    two = re.match(r'\{[ \t]*(//[^\n]*)?\n([ \t]*#[ \t]*else[^\n]*\n)([^{}]*)\{([ \t]*(//[^\n]*)?\n[ \t]*#[ \t]*endif[^\n]*\n)', body)
+    if two:                                    # one body under the two heads of an #if
+        if re.search(r'^[ \t]*#[ \t]*(?:define|undef)\b', body, re.M):
+            return None
+        r = ';\n' + two[2] + two[3] + ';' + two[4]
+        return r + '\n' * (len(lines) - 1 - r.count('\n'))
+    depth, whole = 0, True
+    for m in re.finditer(r'^[ \t]*#[ \t]*(\w+)', body, re.M):
+        depth += m[1].startswith('if') - (m[1] == 'endif')
+        if depth < 0:
+            return None
+        whole = whole and m[1] not in ('define', 'undef')
+    if depth:
+        return None
+    if whole:
+        return ';' + '\n' * (len(lines) - 1)
+    kept, more = [';'], False
+    for l in lines[1:]:
+        directive = more or re.match(r'[ \t]*#(?![ \t]*include)', l) is not None
+        more = directive and l.endswith('\\')
+        kept.append(l if directive else '')
+    return '\n'.join(kept)
+
+
+def cut(t, device):
+    i = last = start = 0
+    out = []
+    while i < len(t):
+        j = skip(t, i)
+        if j:
+            if t[i] == '#':
+                start = j
+            i = j
+            continue
+        c = t[i]
+        if c == '(':                           # an argument list, with the braces of its defaults
+            depth = 0
+            while i < len(t):
+                j = skip(t, i)
+                if j:
+                    i = j
+                    continue
+                depth += (t[i] == '(') - (t[i] == ')')
+                i += 1
+                if depth == 0:
+                    break
+            continue
+        if c in ';}':
+            start = i + 1
+        if c != '{':
+            i += 1
+            continue
+        head = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S).strip()
+        if re.match(r'^(inline\s+)?namespace\b|^extern\s+"C"$', head):
+            i += 1
+            start = i
+            continue
+        e = closing(t, i)
+        if e < 0:
+            raise ValueError(f'no end for the brace on line {t.count(chr(10), 0, i) + 1}')
+        body = t[i:e + 1]
+        if host_function(head, device) and not (re.match(r'(static\s+)?template\b', head) and body.count('\n') < SHORT):
+            d = declaration(body)
+            if d is not None:
+                out += [t[last:i], d]
+                last = e + 1
+        i = start = e + 1
+    return ''.join(out) + t[last:]
+
+
+def one(job):
+    src, dst, device = job
+    with open(src, encoding='utf-8', errors='surrogateescape') as f:
+        t = f.read()
+    if device is not None:
+        t = cut(t, device)
+    try:
+        with open(dst, encoding='utf-8', errors='surrogateescape') as f:
+            if f.read() == t:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = f'{dst}.{os.getpid()}'
+    with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
+        f.write(t)
+    os.replace(tmp, dst)
+
+
+def main(root, copy):
+    jobs = {}
+    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/relax', 'cpp', '.'):
+        for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
+            for f in glob.glob(os.path.join(root, top, d, '*')):
+                if f.endswith(('.cuh', '.h', '.hpp', '.cu', '.inc')) and os.path.isfile(f):
+                    jobs[os.path.normpath(os.path.relpath(f, root))] = None
+    texts = []
+    for f in jobs:
+        with open(os.path.join(root, f), encoding='utf-8', errors='surrogateescape') as h:
+            texts.append(h.read())
+    device = device_macros(texts)
+    cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/'))
+    work = [(os.path.join(root, f), os.path.join(copy, f), device if f.startswith(cutting) and f.endswith(('.cuh', '.cu')) else None)
+            for f in jobs]
+    work.sort(key=lambda w: -os.path.getsize(w[0]))
+    with Pool(min(16, os.cpu_count() or 1)) as pool:
+        for _ in pool.imap_unordered(one, work):
+            pass
+    for d, _, names in os.walk(copy):          # a header taken out of the repository
+        for n in names:
+            if os.path.normpath(os.path.relpath(os.path.join(d, n), copy)) not in jobs:
+                os.remove(os.path.join(d, n))
+    print(f'{len(work)} files, {len(device) - 2} device macros')
+
+
+if __name__ == '__main__':
+    main(sys.argv[1], sys.argv[2])

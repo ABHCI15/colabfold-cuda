@@ -205,6 +205,7 @@ fi
 # written by the next, and two checkouts building at once shared one log)
 marker="$here/build.pid" log="$here/build.log"
 job_dir="$(mktemp -d "$here/.jobs.XXXXXXXX")" || exit 1
+kcut="" kcut_done=""      # (the copy of the sources the kernel parts are compiled from)
 echo $$ > "$marker"
 # (LocalFold's Colab worker still waits on the old name; best effort, and another user's file there is left alone)
 oldmarker=/tmp/localfold-cuda-build
@@ -530,12 +531,14 @@ check_nvcc_options() {
   }
 }
 
+# Retry a compiler failure only. A dependency race or failed object publication must still stop the build.
+compile_source() { "$@" || { compiler_failed=1; return 1; }; }
 compile_obj() {
   local obj="$1" src="$2" dep="$1.d.building" sig
   shift 2
   if [ -z "$incremental" ]; then
     # Never validate a default build's output with an old incremental stamp.
-    rm -f "$obj.stamp" && "$@" -c "$src" -o "$obj"
+    rm -f "$obj.stamp" && compile_source "$@" -c "$src" -o "$obj"
     return
   fi
   local before="$snapshots/${obj##*/}.sha" cache=""
@@ -554,7 +557,7 @@ compile_obj() {
     rm -f "$before" || return 1
   fi
   rm -f "$obj.stamp" "$dep" || return 1
-  if ! "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building" || ! check_nvcc_options; then
+  if ! compile_source "$@" -MD -MT qb-unit -MF "$dep" -c "$src" -o "$obj.building" || ! check_nvcc_options; then
     rm -f "$obj.building" "$dep"
     return 1
   fi
@@ -576,6 +579,103 @@ compile_obj() {
   rm -f "$dep"
 }
 
+
+# A generated list can miss a new template argument or a helper hidden by a guard.
+# Save only successful short commands, with their argument boundaries, per port and invocation.
+# Retry with the original headers in the same slot on compile failure, or a new slot after linking.
+full_shard() {
+  local why="$1" name="${3##*/}" arg
+  shift
+  local -a args=()
+  for arg in "$@"; do
+    case "$arg" in -DLF_KSHARD_EXPLICIT|-DLF_KSHARD_EXPLICIT=*) ;; *) args+=("$arg") ;; esac
+  done
+  compile_obj "${args[@]}" -DLF_KSHARD_EXPLICIT=0 || return 1
+  echo "$port ${name%_tu.cu}: $why, compiled the full way (dev/gen_kshard_forms.py updates the list)" | tee -a "$log" >&8
+}
+# (the short form is compiled from the copy without host bodies, dev/host_cut.py; the full form from the sources themselves)
+listed_shard() {
+  local compiler_failed="" part="${2##*/kshard}"
+  if compile_obj "$1" "$kcut/${2#"$here"/}" "${@:3}" -DLF_KSHARD_EXPLICIT=1; then
+    printf '%s\0' "$unit_mib" "$@" > "$retry_dir/${part%_tu.cu}"
+  elif [ -n "$compiler_failed" ]; then
+    full_shard "short compile failed" "$@"
+  else
+    return 1
+  fi
+}
+
+# GNU ld, gold and lld print the demangled kernel or its mangled symbol. Match the
+# unqualified template name, counting distinct signatures. For a new family that
+# appears in no list, allow one full pass over the remaining short shards.
+retry_shards() {
+  local f symbol name found part why arg unknown="" sp bad=0
+  local -a args pids=()
+  local -A count=()
+  { if command -v c++filt >/dev/null; then c++filt; else cat; fi; } < "$retry_dir/link" |
+    sed -nE 's/^.*(undefined reference to |undefined symbol: *)//p' | LC_ALL=C sort -u > "$retry_dir/missing" || return 1
+  while IFS= read -r symbol; do
+    if [[ "$symbol" =~ ([a-zA-Z_][a-zA-Z_0-9]*)[[:space:]]*"<" ]]; then
+      name="${BASH_REMATCH[1]}"; found=""
+      for f in "${saved[@]}"; do
+        part="${f##*/}"
+        if grep -Eq "(^|[^[:alnum:]_])$name[[:space:]]*<" "src/kshard_forms/$part.inc" 2>/dev/null; then
+          count[$part]=$((${count[$part]:-0} + 1)); found=1
+        fi
+      done
+      [ -n "$found" ] || unknown=1
+    elif [[ "$symbol" == *"_Z"* ]]; then
+      unknown=1
+    fi
+  done < "$retry_dir/missing"
+  for f in "${saved[@]}"; do
+    part="${f##*/}"
+    if [ -n "$unknown" ]; then
+      why="unlisted kernel family"
+    elif [ -n "${count[$part]-}" ]; then
+      why="1 missing form"
+      [ "${count[$part]}" = 1 ] || why="${count[$part]} missing forms"
+    else
+      continue
+    fi
+    args=()
+    while IFS= read -r -d '' arg; do args+=("$arg"); done < "$f"
+    [ ${#args[@]} -ge 4 ] || { bad=1; break; }
+    start_build_job "${args[0]}" full_shard "$why" "${args[@]:1}" || { bad=1; break; }
+    pids+=("$build_pid")
+  done
+  [ ${#pids[@]} -gt 0 ] || return 1
+  for sp in "${pids[@]}"; do wait "$sp" || bad=1; done
+  [ "$bad" = 0 ]
+}
+
+link_once() {
+  local -a checks
+  if [ -n "$incremental" ]; then
+    # A shared header can change between units, even after a hit. Recheck
+    # each distinct checksum/path pair against disk before each link.
+    checks=("$snapshots"/*.sha)
+    if [ -f "${checks[0]-}" ]; then
+      LC_ALL=C sort -u "${checks[@]}" | sha256sum --quiet --check >> "$log" 2>&1 ||
+        { echo "Dependencies changed before linking $port, please rebuild" >> "$log"; return 1; }
+    fi
+  fi
+  if [ ${#cuda_link_libs[@]} -gt 0 ]; then
+    run_build_job 1024 g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
+      "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
+      ${rpath[@]+"${rpath[@]}"} -o "$out.building"
+  else
+    run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building"
+  fi
+}
+link_port() {
+  # Every port has its own diagnostics. Keep both attempts in the build log.
+  local -a saved=("$retry_dir"/[0-9]*)
+  if [ ! -f "${saved[0]-}" ]; then link_once; return; fi
+  if LC_ALL=C link_once > "$retry_dir/link" 2>&1; then cat "$retry_dir/link"; return; fi
+  cat "$retry_dir/link"
+  retry_shards && link_once
+}
 
 # Preserve argument boundaries. One quoted definition can contain spaces and -D.
 define_key=""
@@ -689,7 +789,7 @@ for port in "${ports[@]}"; do
   fi
   # (the compiler's own target flags too: an H100's own build and --archs=90a share a name, sm_90a, and only the second
   # carries PTX for a newer card; and the toolkit whose runtime is linked in, or another --cuda-home would find the old program ready)
-  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
+  stamp="$arch $archflags ${ptxsplit[*]+${ptxsplit[*]}} $objstamp splitdefault $rpath_dir ${cupti[*]+${cupti[*]}} ${cuda_link_libs[*]+${cuda_link_libs[*]}} $define_key $nvcc_env_key $(cat "$here/$port"/src/*.cu* ${extra[@]+"${extra[@]}"} "$here"/ef2/src/*.inc "$here/$port"/src/kshard_forms/*.inc "$here"/dev/host_cut.py "$here"/af3/src/*.cuh "$here"/af3/src/*.h "$here"/cpp/*.h "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "${feat_src[@]}" \
     ${inc_files[@]+"${inc_files[@]}"} | sha256sum | cut -c1-16)"
   if [ "${CFW_KERNELS:-0}" = 1 ] && [ -n "${CFW_KEYBASE:-}" ]; then stamp+=" cfw-kernels"; fi
   # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
@@ -749,6 +849,16 @@ for port in "${ports[@]}"; do
     done
     others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${med[@]+"${med[@]}"} ${rest[@]+"${rest[@]}"})
   fi
+  # The parts of a driver (af3/src/kshard.h) name their kernels in src/kshard_forms, so they need none of the host code of their headers:
+  # one copy of the sources without it for all ports. Without python3, and before sm_80 (whose device pass skips launches the host pass
+  # compiles), a part is compiled the full way.
+  if [ -z "$kcut_done" ]; then
+    kcut_done=1
+    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) ;; *)
+      kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut"      # (its paths stand in the kept objects' lists of dependencies)
+      python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut=""; } ;;
+    esac
+  fi
   # Queue each port independently but account for all compilers, including the C++ jobs, together.
   # (MiB: the peaks of sm_89 and sm_90 builds with CUDA 12.8, rounded up)
   objs=(); shard_objs=(); for x in ${others[@]+"${others[@]}"}; do
@@ -766,6 +876,9 @@ for port in "${ports[@]}"; do
         snapshots="$(mktemp -d "$here/.deps.XXXXXXXX")" || exit 1
         trap 'rm -rf -- "$snapshots"' EXIT
       fi
+      exec 8>&2
+      retry_dir="$job_dir/$port"
+      mkdir -p "$retry_dir" || exit 1
       subpids=()
       driver_mib=4608
       stub=(); case "$port" in af3|af2|ef2|bioemu2|rfd4p|plm|msap) stub=(${gstub[@]+"${gstub[@]}"}) ;; esac
@@ -790,6 +903,7 @@ for port in "${ports[@]}"; do
           cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj
+        if [ -n "$kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x"; then how=listed_shard; fi
         if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then
           case "$port" in
             af3) how=compile_kept ;;
@@ -810,22 +924,7 @@ for port in "${ports[@]}"; do
            echo "FAILED $port: no featuriser object" >> "$log"; exit 1
          fi
          sleep 1; done \
-    && if [ -n "$incremental" ]; then
-         # A shared header can change between units, even after a hit. Recheck
-         # each distinct checksum/path pair against disk before the first link.
-         checks=("$snapshots"/*.sha)
-         if [ -f "${checks[0]-}" ]; then
-           LC_ALL=C sort -u "${checks[@]}" | sha256sum --quiet --check >> "$log" 2>&1 ||
-             { echo "Dependencies changed before linking $port, please rebuild" >> "$log"; exit 1; }
-         fi
-       fi \
-    && if [ ${#cuda_link_libs[@]} -gt 0 ]; then
-         run_build_job 1024 g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
-           "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
-           ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
-       else
-         run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building" >> "$log" 2>&1
-       fi \
+    && link_port >> "$log" 2>&1 \
     && { check_nvcc_options 2>> "$log" || { rm -f "$out.building"; exit 1; }; } \
     && { [ -n "$incremental" ] || rm -f "$out.o" "$out".*.o "$out.o.stamp" "$out".*.o.stamp; } \
     && rm -f "$out.arch" && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \

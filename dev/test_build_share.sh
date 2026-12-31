@@ -19,9 +19,41 @@ out=""; while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift
 E
   cat > "$r/bin/nvcc" <<'E'
 #!/usr/bin/env bash
-dir="$(dirname "$0")"; all=" $* "; src=""; out=""
-while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; *.cu) src="$1" ;; esac; shift; done
+dir="$(dirname "$0")"; all=" $* "; src=""; out=""; dep=""; quoted=""
+for arg in "$@"; do [ "$arg" != "-DNAME=two words" ] || quoted=1; done
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; -MF) dep="$2"; shift ;; *.cu) src="$1" ;; esac; shift; done
 if [[ $all == *" -E "* ]]; then cat "$src"; ! grep -q LF_TLS "$src" || [[ $all != *LF_TLS* ]] || echo differs; exit 0; fi
+if [ -n "$dep" ]; then
+  echo "qb-unit : $src" > "$dep"; [[ $all != *" -M "* ]] || exit 0
+fi
+if [ -e "$dir/retry" ]; then
+  scenario="$(cat "$dir/retry")"
+  if [[ "$src" == */kshard*_tu.cu ]]; then
+    part="${src##*/kshard}"; part="${part%_tu.cu}"
+    mode=short; [[ "$all" != *" -DLF_KSHARD_EXPLICIT=0 "* ]] || mode=full
+    echo "$part $mode" >> "$dir/shards"
+    # (the short form comes from the copy without host bodies, the full form from the sources)
+    case "$mode:$src" in short:*cut/af3/src/*|full:"${dir%/bin}"/af3/src/*) ;; *) echo "$mode part from $src" >&2; exit 1 ;; esac
+    [ -n "$quoted" ] || exit 1
+    if [[ "$part" == 1 && ( "$scenario" == broken || ( "$scenario" == compile && "$mode" == short ) ) ]]; then exit 1; fi
+    echo "$mode" > "$out"; exit 0
+  elif [[ "$out" == */cf-af3.building ]]; then
+    echo link >> "$dir/links"
+    if [[ "$scenario" == unrelated ]]; then echo 'no space left' >&2; exit 1; fi
+    if [[ "$scenario" == missing || "$scenario" == permanent ]]; then
+      if [[ "$scenario" == permanent || "$(cat "${out%.building}.kshard2_tu.o")" != full ]]; then
+        echo "undefined reference to 'void aa::two<2>(int)'" >&2
+        echo "undefined reference to 'void aa::two<2>(int)'" >&2
+        echo "undefined reference to 'void aa::two<3>(int)'" >&2
+        exit 1
+      fi
+    elif [[ "$scenario" == new ]]; then
+      for f in "${out%.building}".kshard*_tu.o; do
+        [[ "$(cat "$f")" == full ]] || { echo 'ld.lld: error: undefined symbol: aa::brandNew<1>()' >&2; exit 1; }
+      done
+    fi
+  fi
+fi
 if [ -n "$src" ]; then
   port=af3; [[ $all != *LF_TLS* && $out != *cf-af2* ]] || port=af2; [[ $out != *cf-ef2* ]] || port=ef2
   echo "$port $(basename "$src" .cu)" >> "$dir/calls"
@@ -89,5 +121,35 @@ targets() {
   [ ! -s "$r/bin/no90" ]
   want appended "$(grep -c ' tok90_tu$' "$r/bin/calls")" 1
 }
-pids=(); for t in both alone failing options targets; do $t & pids+=($!); done
+shard_retry() {
+  local r scenario expected links status
+  for scenario in compile missing new broken permanent unrelated disabled; do
+    r="$(sandbox "$scenario")"; echo "$scenario" > "$r/bin/retry"
+    mkdir "$r/dev"; cp "$here/dev/host_cut.py" "$r/dev/"
+    mkdir "$r/af3/src/kshard_forms"
+    for n in 1 2; do
+      printf '#if LF_KSHARD_EXPLICIT\n#include "kshard_forms/%s.inc"\n#endif\n' "$n" > "$r/af3/src/kshard${n}_tu.cu"
+    done
+    echo 'template __global__ void aa::one<1>();' > "$r/af3/src/kshard_forms/1.inc"
+    echo 'template __global__ void two<1>(int);' > "$r/af3/src/kshard_forms/2.inc"
+    args=(af3 "--define=NAME=two words"); status=0; links=1
+    case "$scenario" in
+      compile) expected="1 full;1 short;2 short" ;;
+      missing) expected="1 short;2 full;2 short"; links=2; args+=(--incremental) ;;
+      new) expected="1 full;1 short;2 full;2 short"; links=2 ;;
+      broken) expected="1 full;1 short;2 short"; status=1; links=0 ;;
+      permanent) expected="1 short;2 full;2 short"; status=1; links=2 ;;
+      unrelated) expected="1 short;2 short"; status=1 ;;
+      disabled) args+=(--define=LF_KSHARD_EXPLICIT=0); expected="1 full;2 full" ;;
+    esac
+    : > "$r/bin/links"
+    actual=0; NVCC_CCBIN=g++ run "$r" "${args[@]}" || actual=$?
+    want "$scenario status" "$actual" "$status"
+    want "$scenario compiles" "$(sort "$r/bin/shards" | paste -sd';')" "$expected"
+    want "$scenario links" "$(wc -l < "$r/bin/links")" "$links"
+    if [ "$status" = 0 ]; then [ -x "$r/cf-af3" ]; else [ ! -e "$r/cf-af3" ] && [ ! -e "$r/cf-af3.arch" ]; fi
+    if [ "$scenario" = missing ]; then grep -q 'kshard2: 2 missing forms' "$r/out"; fi
+  done
+}
+pids=(); for t in both alone failing options targets shard_retry; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"
