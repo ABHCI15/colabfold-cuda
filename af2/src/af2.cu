@@ -1,6 +1,10 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
+#else
+#define LF_ZERO_PART 6        // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
 // checkpoints, as the reference runs them), from cpp/featurise/af2-featurise's features and
 // dev/tools/af2/export_weights.py's weights.
@@ -1914,3 +1918,4 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (the device pass of the driver)
