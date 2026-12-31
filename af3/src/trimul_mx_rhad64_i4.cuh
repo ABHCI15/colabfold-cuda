@@ -575,6 +575,8 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
   const int g = lane >> 2;
   const int tig = lane & 3;
   __nv_bfloat16* yHead = Y + (size_t)c * (size_t)N * (size_t)strideY;
+  // Both epilogues write pairs at even columns. Odd strides can put the next row between aligned pairs.
+  const bool vecAligned = (((uintptr_t)yHead & 3u) == 0u) && ((strideY & 1) == 0);
 
 #if LF_TRI_MX_I4_M0
   if (deadCh && deadCh[c]) {
@@ -585,14 +587,14 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
 #pragma unroll
       for (int n = 0; n < 8; ++n) {
         const int gc = bn + wn * 64 + n * 8 + tig * 2;
-        if (gr0 < N && gc + 1 < N) {
+        if (vecAligned && gr0 < N && gc + 1 < N) {
           *reinterpret_cast<__nv_bfloat162*>(yHead + (size_t)gr0 * (size_t)strideY + (size_t)gc) =
               __floats2bfloat162_rn(0.f, 0.f);
         } else {
           if (gr0 < N && gc < N) { yHead[(size_t)gr0 * (size_t)strideY + (size_t)gc] = __float2bfloat16(0.f); }
           if (gr0 < N && gc + 1 < N) { yHead[(size_t)gr0 * (size_t)strideY + (size_t)(gc + 1)] = __float2bfloat16(0.f); }
         }
-        if (gr1 < N && gc + 1 < N) {
+        if (vecAligned && gr1 < N && gc + 1 < N) {
           *reinterpret_cast<__nv_bfloat162*>(yHead + (size_t)gr1 * (size_t)strideY + (size_t)gc) =
               __floats2bfloat162_rn(0.f, 0.f);
         } else {
@@ -702,7 +704,6 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
   }
   cpWait<0>();
   bool bad = false;
-  const bool vecAligned = (((uintptr_t)yHead & 3u) == 0u) && ((strideY & 1) == 0);
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
     const int gr0 = bm + wm * 32 + m * 16 + g;
