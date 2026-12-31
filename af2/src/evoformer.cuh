@@ -3089,7 +3089,10 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #if LF_AF2_TOUT_TIN8_E8 < 0 || LF_AF2_TOUT_TIN8_E8 > 2
 #error "LF_AF2_TOUT_TIN8_E8 must be 0, 1 or 2"
 #endif
-#if LF_AF2_TOUT_TIN8_E8
+#ifndef LF_AF2_TIN_PROD8
+#define LF_AF2_TIN_PROD8 0
+#endif
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
 namespace af2_prod8 {
 inline bool prod8Tokens(int n) { return n > 528; }
 inline bool fuseTokens(int n) {
@@ -3122,7 +3125,9 @@ struct State {
 };
 inline LF_TLS State STATE;
 inline void State::beginPass(int p, bool allow, int n) {
-  enabled = allow && fuseTokens(n);
+  const bool wantOut = (LF_AF2_TOUT_TIN8_E8 != 0) && fuseTokens(n);
+  const bool wantIn  = (LF_AF2_TIN_PROD8 != 0) && prod8Tokens(n);
+  enabled = allow && (wantOut || wantIn);
   pass = p;
   // Pass zero owns the calibration, including after disabled or warm jobs.
   if (pass == 0) siteMap.clear();
@@ -3224,15 +3229,23 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
 #endif
         const bool fuseTin = false;
 #endif
-#if LF_AF2_TOUT_TIN8_E8
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
         const void* lhs = (outgoing && !fuseTin) ? pa : pb;
         const void* rhs = (outgoing && !fuseTin) ? pb : pa;
         bool useProdE8 = false;
         float* prodScPtr = nullptr;
+#if LF_AF2_TOUT_TIN8_E8
         if (fuseTin8 && af2_prod8::STATE.enabled && af2_prod8::prod8Tokens(L) &&
             tout90::canConsumeProdE8(L, np8, true)) {
           prodScPtr = af2_prod8::STATE.lookupOrAdd(T + "#" + std::to_string(blk), useProdE8);
         }
+#endif
+#if LF_AF2_TIN_PROD8
+        if (!outgoing && e8 && tout90::FUSE_GIN.want && af2_prod8::STATE.enabled &&
+            af2_prod8::prod8Tokens(L) && tout90::canConsumeProdE8(L, np8, false)) {
+          prodScPtr = af2_prod8::STATE.lookupOrAdd(T + "#" + std::to_string(blk), useProdE8);
+        }
+#endif
         if (useProdE8) triContractTN8(m, np8, cs8, C, 1.f, lhs, rhs, reinterpret_cast<uint8_t*>(prod), CUDA_R_8F_E4M3, prodScPtr);
         else triContractTN(m, np8, cs8, np8, cs8, C, 1.f, lhs, rhs, prod, e8, L);
 #else
@@ -3254,7 +3267,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
         }
 #endif
 #endif
-#if LF_AF2_TOUT_TIN8_E8
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
         if (!tout90::runGated(true, prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk), ls, lo,
                               PH(T + "/output_projection/weights", blk), PH(T + "/gating_linear/weights", blk), pair, L, np8,
                               P(T + "/output_projection/bias", blk), P(T + "/gating_linear/bias", blk), useProdE8, prodScPtr)) {
