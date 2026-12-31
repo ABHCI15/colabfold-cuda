@@ -310,17 +310,41 @@ __global__ void msaEmbedK(float* m, const int* msa, const int* hasDel, const flo
 #ifndef LF_BE2_PWA_BIAS_SMEM
 #define LF_BE2_PWA_BIAS_SMEM 1
 #endif
-inline size_t pwaSoftmaxSmem(int T, int H) {
-#if LF_BE2_PWA_BIAS_SMEM
-  if (ccMajor() == 9 && H == 8 && T > 0 && T <= 512) return 8 * (512 + 4) * sizeof(float);
+// Additional targets, in __CUDA_ARCH__ units. Use the same mask in both passes.
+#ifndef LF_BE2_PWA_BIAS_SMEM_EXT
+#define LF_BE2_PWA_BIAS_SMEM_EXT 0
 #endif
-  return 0;
-}
+#if (LF_BE2_PWA_BIAS_SMEM_EXT) < 0 || (LF_BE2_PWA_BIAS_SMEM_EXT) > 127
+#error "LF_BE2_PWA_BIAS_SMEM_EXT must be a mask in 0..127"
+#elif (LF_BE2_PWA_BIAS_SMEM_EXT) == 0
+// Require a literal 0 for off. Unknown identifiers also evaluate to zero in #if.
+#define LF_BE2_PWA_ZERO_0U 1
+#define LF_BE2_PWA_ZERO_I(x) LF_BE2_PWA_ZERO_##x##U
+#define LF_BE2_PWA_ZERO(x) LF_BE2_PWA_ZERO_I(x)
+#if !(LF_BE2_PWA_ZERO(LF_BE2_PWA_BIAS_SMEM_EXT))
+#error "LF_BE2_PWA_BIAS_SMEM_EXT must be a mask in 0..127"
+#endif
+#undef LF_BE2_PWA_ZERO
+#undef LF_BE2_PWA_ZERO_I
+#undef LF_BE2_PWA_ZERO_0U
+#endif
+// Resolve names even in a nonzero expression such as 1 | UNKNOWN_BIT.
+static_assert((LF_BE2_PWA_BIAS_SMEM_EXT) >= 0 && (LF_BE2_PWA_BIAS_SMEM_EXT) <= 127,
+              "LF_BE2_PWA_BIAS_SMEM_EXT must be a mask in 0..127");
+#define LF_BE2_PWA_EXT_BIT(arch) \
+  ((arch) == 800 ? 1 : (arch) == 860 ? 2 : (arch) == 870 ? 4 : (arch) == 890 ? 8 : \
+   (arch) == 1000 ? 16 : (arch) == 1200 ? 32 : (arch) == 1210 ? 64 : 0)
+#if LF_BE2_PWA_BIAS_SMEM && defined(__CUDA_ARCH__) && \
+    (__CUDA_ARCH__ == 900 || ((LF_BE2_PWA_BIAS_SMEM_EXT) & LF_BE2_PWA_EXT_BIT(__CUDA_ARCH__)))
+#define LF_BE2_PWA_STAGE_BIAS 1
+#else
+#define LF_BE2_PWA_STAGE_BIAS 0
+#endif
 template <class W>
 __device__ __forceinline__ void pwaSoftmaxRows(const float* __restrict__ b, W* __restrict__ w, int T, int H, bool useSmem) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;   // (h, i)
   int lane = threadIdx.x & 31;
-#if LF_BE2_PWA_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_BE2_PWA_STAGE_BIAS
   // One CTA per query, one warp per head. Load [T, 8] contiguously, then give each
   // warp the SAME j = k*32 + lane values as before. Pitch 516 makes both the
   // eight-head scatter and each warp's consecutive-key read bank-conflict free.
@@ -358,7 +382,7 @@ __device__ __forceinline__ void pwaSoftmaxRows(const float* __restrict__ b, W* _
     for (int k = 0; k < 16; ++k) {
       int j = k * 32 + lane;
       if (j < T) {
-#if LF_BE2_PWA_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_BE2_PWA_STAGE_BIAS
         float v = staged ? sb[h * (512 + 4) + j] : __ldg(b + ((size_t)i * T + j) * H + h);
 #else
         float v = __ldg(b + ((size_t)i * T + j) * H + h);
@@ -392,6 +416,7 @@ __device__ __forceinline__ void pwaSoftmaxRows(const float* __restrict__ b, W* _
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   for (int j = lane; j < T; j += 32) store(j, expf(b[((size_t)i * T + j) * H + h] - mx) / s);
 }
+#undef LF_BE2_PWA_STAGE_BIAS
 __global__ void pwaSoftmaxK(const float* __restrict__ b, float* __restrict__ w, int T, int H, bool useSmem = false)
 #if LF_OWN(0)
 {
@@ -410,6 +435,44 @@ __global__ void pwaSoftmaxHalfPadK(const float* __restrict__ b, half* __restrict
 ;
 #endif
 #endif
+#if LF_BE2_PWA_BIAS_SMEM && (LF_BE2_PWA_BIAS_SMEM_EXT)
+inline bool pwaSoftmaxExtReady() {
+  // Reuse cached results across threads during capture. Only cold probes need capture status.
+  static std::atomic<int> state[64]{};   // 0 unknown, 1 ready, -1 unsupported
+  int d;
+  if (cudaPeekAtLastError() != cudaSuccess || cudaGetDevice(&d) != cudaSuccess || (unsigned)d >= 64) return false;
+  const int known = state[d].load(std::memory_order_acquire);
+  if (known) return known > 0;
+  if (!lfOutsideCapture(STREAM)) return false;
+  int major, minor;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) return false;
+  const int cc = major * 10 + minor;
+  bool ready = (LF_BE2_PWA_BIAS_SMEM_EXT) & LF_BE2_PWA_EXT_BIT(cc * 10);
+  if (ready) {
+    // A lower virtual architecture can JIT to this device without the staged branch.
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, pwaSoftmaxK) != cudaSuccess) return false;
+    ready = a.binaryVersion == cc && a.ptxVersion >= cc;
+#if LF_BE2_PWA_PAD_DIRECT
+    if (cudaFuncGetAttributes(&a, pwaSoftmaxHalfPadK) != cudaSuccess) return false;
+    ready = ready && a.binaryVersion == cc && a.ptxVersion >= cc;
+#endif
+  }
+  state[d].store(ready ? 1 : -1, std::memory_order_release);
+  return ready;
+}
+#endif
+#undef LF_BE2_PWA_EXT_BIT
+inline size_t pwaSoftmaxSmem(int T, int H) {
+#if LF_BE2_PWA_BIAS_SMEM
+  if (ccMajor() == 9 && H == 8 && T > 0 && T <= 512) return 8 * (512 + 4) * sizeof(float);
+#if (LF_BE2_PWA_BIAS_SMEM_EXT)
+  if (H == 8 && T > 0 && T <= 512 && pwaSoftmaxExtReady()) return 8 * (512 + 4) * sizeof(float);
+#endif
+#endif
+  return 0;
+}
 // Fused LayerNorm(z, 256) + proj_z [8, 256] -> b [Pn, 8], a warp per pair row.
 // Eliminates materializing zn [Pn, 256] (500 MB read+write per MSA layer at T=494, 8 GB per fold).
 __global__ void __launch_bounds__(256, 4)
