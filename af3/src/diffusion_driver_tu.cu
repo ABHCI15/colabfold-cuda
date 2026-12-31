@@ -160,7 +160,8 @@ void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOn
   const bool i8Rf3 = (LF_DIFF_I8_RF3 || LF_DIFF_I8_RF3_HYB) && m == "rosettafold3";
   const bool i8Mol1Ada = LF_DIFF_I8_MOL1_ADA && m == "mol1" && ccOf() == 89;
   const bool i8Mol1 = ((LF_DIFF_I8_MOL1 || LF_DIFF_I8_MOL1_HYB) && m == "mol1") || i8Mol1Ada;
-  const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 || LF_DIFF_I8_OPENDDE_V2_HYB) && m == "opendde_v2";
+  const bool i8DdeV2Hyb = diffi8::openddeV2HybSelected(m, ccOf(), int8Asked(), lfmath::allowApprox());
+  const bool i8DdeV2 = (LF_DIFF_I8_OPENDDE_V2 && m == "opendde_v2") || i8DdeV2Hyb;
   const bool i8Extra = LF_DIFF_I8_ALL && !m.empty() && m != "chai1";
   DIFF_I8_MODEL = i8Base || i8Ob0Hyb || i8Rf3 || i8Mol1 || i8DdeV2 || i8Extra;
 #if LF_DIFF16_ANY_SM80
@@ -178,7 +179,7 @@ void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOn
   DIFF_I8_HYB_QK = (LF_DIFF_I8_BOLTZ2 && m == "boltz2") || i8Ob0Hyb ||
                    (LF_DIFF_I8_RF3_HYB && m == "rosettafold3") ||
                    (LF_DIFF_I8_MOL1_HYB && m == "mol1") || i8Mol1Ada ||
-                   (LF_DIFF_I8_OPENDDE_V2_HYB && m == "opendde_v2") ||
+                   i8DdeV2Hyb ||
                    (LF_DIFF_I8_ALL >= 2 && !i8Base && i8Extra);
 #if LF_MXFP8_DIFF2_SM12
 #if LF_BZ2_MX8DF2_SM12
