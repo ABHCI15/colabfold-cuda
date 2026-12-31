@@ -1301,6 +1301,133 @@ inline bool cpuHasZivAvx512() noexcept {
 #endif
 #endif
 
+// Four-lane fallback for hosts without a compiled and usable AVX-512 path.
+// Never dispatch an FMA function from the AVX2 feature bit alone.
+#if !defined(__CUDACC__) && defined(__x86_64__) && defined(__SSE2__) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 10)) && \
+    defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27)) && \
+    !defined(__FAST_MATH__) && !(defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#define AF2LOSS_ZIV_AVX2 1
+inline bool cpuHasZivAvx2() noexcept {
+  static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return ok;
+}
+
+namespace ziv4 {
+static constexpr double EXP16_INV_LN2 = 2.30831206542234142e+01;
+static constexpr double EXP16_LN2_HI  = 4.33216987848936697e-02;
+static constexpr double EXP16_LN2_LO  = 1.02912184893106764e-13;
+static constexpr double EXP_ZIV_DELTA = 0.006 * 2.22044604925031308e-16;
+alignas(64) static constexpr double EXP16_T_HI[16] = {
+  1.00000000000000000e+00, 1.04427378242741375e+00, 1.09050773266525769e+00, 1.13878863475669156e+00,
+  1.18920711500272103e+00, 1.24185781207348400e+00, 1.29683955465100964e+00, 1.35425554693689265e+00,
+  1.41421356237309515e+00, 1.47682614593949935e+00, 1.54221082540794074e+00, 1.61049033194925428e+00,
+  1.68179283050742900e+00, 1.75625216037329945e+00, 1.83400808640934243e+00, 1.91520656139714740e+00,
+};
+alignas(64) static constexpr double EXP16_T_LO[16] = {
+  0.00000000000000000e+00, 8.55188970553796489e-17, -3.04678207981247115e-17, 8.91281267602540778e-17,
+  3.98201523146564611e-17, 4.65802759183693679e-17, 2.53825027948883150e-17, 7.70094837980298946e-17,
+  -9.66729331345291345e-17, -3.48399455689279580e-17, 7.94983480969762086e-17, 2.47071925697978879e-17,
+  8.19901002058149652e-17, 2.96014069544887331e-17, 3.28310722424562720e-17, -1.06199460561959626e-16,
+};
+
+// At most 64 lanes per call, one bit for each uncertain lane.
+template <bool SaveDiff>
+__attribute__((target("avx2,fma")))
+static inline void fillSubExp64Avx2Fma(const double* __restrict__ src, int n, double sub,
+                                       double* __restrict__ diffOut, double* __restrict__ ex) noexcept {
+  const __m256d vsub = _mm256_set1_pd(sub);
+  const __m256d inv_ln2 = _mm256_set1_pd(EXP16_INV_LN2);
+  const __m256d c1 = _mm256_set1_pd(EXP16_LN2_HI);
+  const __m256d c2 = _mm256_set1_pd(EXP16_LN2_LO);
+  const __m256d lo_lim = _mm256_set1_pd(-708.0);
+  const __m256d hi_lim = _mm256_set1_pd(709.0);
+  const __m256d k8 = _mm256_set1_pd(1.0 / 40320.0);
+  const __m256d k7 = _mm256_set1_pd(1.0 / 5040.0);
+  const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+  const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+  const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+  const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+  const __m256d k2 = _mm256_set1_pd(0.5);
+  const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+  const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  const __m128i mask15 = _mm_set1_epi32(15);
+
+  uint64_t bad = 0;
+  int k = 0;
+  for (; k + 3 < n; k += 4) {
+    __m256d x = _mm256_sub_pd(_mm256_loadu_pd(src + k), vsub);
+    if constexpr (SaveDiff) _mm256_storeu_pd(diffOut + k, x);
+    __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+    __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+    // A tiny nonzero shift must go to libm without a polynomial underflow.
+    rng = _mm256_and_pd(rng, _mm256_or_pd(bigX, _mm256_cmp_pd(x, _mm256_setzero_pd(), _CMP_EQ_OQ)));
+    __m256d xs = _mm256_and_pd(x, rng);
+    __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m128i ki = _mm256_cvtpd_epi32(kf);
+    __m128i ji = _mm_and_si128(ki, mask15);
+    __m128i mi = _mm_srai_epi32(ki, 4);
+
+    __m256d rhi = _mm256_fnmadd_pd(kf, c1, xs);
+    __m256d rlo = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), kf), c2);
+    __m256d r = _mm256_add_pd(rhi, rlo);
+    __m256d bigR = _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ);
+    r = _mm256_and_pd(r, bigR);
+    rhi = _mm256_and_pd(rhi, bigR);
+    rlo = _mm256_and_pd(rlo, bigR);
+    __m256d r2 = _mm256_mul_pd(r, r);
+    __m256d r4 = _mm256_mul_pd(r2, r2);
+    __m256d p0 = _mm256_fmadd_pd(r, k3, k2);
+    __m256d p1 = _mm256_fmadd_pd(r, k5, k4);
+    __m256d p2 = _mm256_fmadd_pd(r, k7, k6);
+    __m256d p3 = _mm256_fmadd_pd(r2, k8, p2);
+    __m256d polyHi = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r4, p3, _mm256_fmadd_pd(r2, p1, p0)), rlo);
+
+    __m256d thi = _mm256_mask_i32gather_pd(_mm256_setzero_pd(), EXP16_T_HI, ji, _mm256_castsi256_pd(_mm256_set1_epi64x(-1)), 8);
+    __m256d tlo = _mm256_mask_i32gather_pd(_mm256_setzero_pd(), EXP16_T_LO, ji, _mm256_castsi256_pd(_mm256_set1_epi64x(-1)), 8);
+    __m256d p_hi = _mm256_mul_pd(thi, rhi);
+    __m256d p_lo = _mm256_fmadd_pd(tlo, rhi, _mm256_fmsub_pd(thi, rhi, p_hi));
+    __m256d rem = _mm256_fmadd_pd(thi, polyHi, _mm256_add_pd(tlo, p_lo));
+    __m256d s_hi = _mm256_add_pd(thi, p_hi);
+    __m256d s_lo = _mm256_sub_pd(p_hi, _mm256_sub_pd(s_hi, thi));
+    __m256d tail = _mm256_add_pd(s_lo, rem);
+    __m256d delta = _mm256_mul_pd(thi, cdelta);
+    __m256d up = _mm256_add_pd(s_hi, _mm256_add_pd(tail, delta));
+    __m256d dn = _mm256_add_pd(s_hi, _mm256_sub_pd(tail, delta));
+
+    __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+    __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+    __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+    _mm256_storeu_pd(ex + k, res);
+    bad |= ((uint64_t)((~_mm256_movemask_pd(ok)) & 15) << k);
+  }
+  for (; k < n; ++k) {
+    const double d = src[k] - sub;
+    if constexpr (SaveDiff) diffOut[k] = d;
+    ex[k] = std::exp(d);
+  }
+  while (bad) {
+    const int idx = __builtin_ctzll(bad);
+    bad &= bad - 1;
+    ex[idx] = std::exp(SaveDiff ? diffOut[idx] : (src[idx] - sub));
+  }
+}
+}  // namespace ziv4
+
+template <bool SaveShifted>
+static inline void expShiftRowAvx2(const double* src, int K, double shift,
+                                   double* outShifted, double* outExp) noexcept {
+  for (int base = 0; base < K; base += 64) {
+    const int chunk = std::min(64, K - base);
+    ziv4::fillSubExp64Avx2Fma<SaveShifted>(src + base, chunk, shift,
+                                           SaveShifted ? outShifted + base : nullptr, outExp + base);
+  }
+}
+#else
+#define AF2LOSS_ZIV_AVX2 0
+#endif
+
 static inline bool isRoundNearest() noexcept {
 #if defined(__SSE2__) && !defined(__CUDACC__)
   return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
@@ -1320,12 +1447,16 @@ static inline bool useZivExpFastPath(int K) noexcept {
 #if defined(__AVX512F__)
   return true;
 #elif defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__)
-  return cpuHasZivAvx512();
+  if (cpuHasZivAvx512()) return true;
 #elif defined(__ARM_NEON) && defined(__aarch64__)
   return true;
 #endif
 #endif
+#if AF2LOSS_ZIV_AVX2
+  return cpuHasZivAvx2();
+#else
   return false;
+#endif
 #endif
 }
 
@@ -1337,12 +1468,20 @@ static inline void expShiftRowFast(const double* __restrict__ src, int K, double
   expShiftRowAvx512<SaveShifted>(src, K, shift, outShifted, outExp);
   return;
 #elif defined(__GNUC__) && defined(__x86_64__) && !defined(__AVX2__)
-  expShiftRowAvx512<SaveShifted>(src, K, shift, outShifted, outExp);
-  return;
+  if (cpuHasZivAvx512()) {
+    expShiftRowAvx512<SaveShifted>(src, K, shift, outShifted, outExp);
+    return;
+  }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
   expShiftRowNeon<SaveShifted>(src, K, shift, outShifted, outExp);
   return;
 #endif
+#endif
+#if AF2LOSS_ZIV_AVX2
+  if (cpuHasZivAvx2()) {
+    expShiftRowAvx2<SaveShifted>(src, K, shift, outShifted, outExp);
+    return;
+  }
 #endif
   for (int k = 0; k < K; ++k) {
     const double d = src[k] - shift;
