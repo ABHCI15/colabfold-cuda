@@ -143,9 +143,21 @@ def main(argv=None):
 
     completed = {t for t in run_meta["targets"] if folded_ok(t)}
 
+    # score.py also reads ranked samples from archives without a top CIF.
+    # Protect their identity, but still retry a requested target missing its CIF.
+    def ranked_archive(t):
+        folder = os.path.join(args.run, "pred", t)
+        top = os.path.join(folder, f"{t}.cif")
+        # With a status row, score.py excludes failures and empty top files.
+        if t in status and (status[t]["exit"] != "0" or (os.path.exists(top) and not has_output(top))):
+            return False
+        return has_output(os.path.join(folder, f"{t}_ranking_scores.csv"))
+
+    has_folds = bool(completed) or any(ranked_archive(t) for t in run_meta["targets"])
+
     def require_same(keys):
         changed = [k for k in keys if old.get(k) != run_meta[k]]
-        if completed and changed:
+        if has_folds and changed:
             sys.exit(f"{args.run} already contains folds with different {', '.join(changed)}. Use another --run folder.")
 
     # score.py uses run.json to identify single-sample outputs that have no ranking table.
@@ -155,7 +167,7 @@ def main(argv=None):
         print(f"{len(targets)} of {len(targets)} targets folded")
         sys.exit(0)
 
-    if completed and not all(old.get(k) for k in ("binary_sha256", "env_sha256")):
+    if has_folds and not all(old.get(k) for k in ("binary_sha256", "env_sha256")):
         sys.exit(f"{args.run} has completed folds without build digests. Use another --run folder.")
 
     # Hash once per invocation. Check for a rebuild before and after each target.
