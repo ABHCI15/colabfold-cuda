@@ -3084,7 +3084,7 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
 #endif
 #include "tc5af2tri.h"
 #ifndef LF_AF2_TOUT_TIN8_E8
-#define LF_AF2_TOUT_TIN8_E8 1
+#define LF_AF2_TOUT_TIN8_E8 0
 #endif
 #if LF_AF2_TOUT_TIN8_E8 < 0 || LF_AF2_TOUT_TIN8_E8 > 2
 #error "LF_AF2_TOUT_TIN8_E8 must be 0, 1 or 2"

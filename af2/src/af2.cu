@@ -30,7 +30,7 @@
 #define LF_AF2_TOUT_TIN8 1     // (build.sh af2 --define=LF_AF2_TOUT_TIN8=0: 2-WG tin90 + unfused --fp8 outgoing tout/incoming tin)
 #endif
 #ifndef LF_AF2_TOUT_TIN8_E8
-#define LF_AF2_TOUT_TIN8_E8 1  // (build.sh af2 --define=LF_AF2_TOUT_TIN8_E8=0: opt out of FP32-accum 3-WG toutgTin90K8 + pass-0 E4M3 outgoing prod at L>528 !edge; =2: expand fusion to L>=193, retain product threshold)
+#define LF_AF2_TOUT_TIN8_E8 0  // (build.sh af2 --define=LF_AF2_TOUT_TIN8_E8=1: opt in to FP32-accum 3-WG toutgTin90K8 + pass-0 E4M3 outgoing prod at L>528 !edge; =2: expand fusion to L>=193, retain product threshold)
 #endif
 #ifndef LF_AF2_MULTI_VSMOOTH
 #define LF_AF2_MULTI_VSMOOTH 0 // opt-in V-Smooth (deferVBias + V8T=2) for AF2 Multimer dense --fp8 (8a0/8a2)

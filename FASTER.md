@@ -1837,7 +1837,7 @@ Both orders were faster on `sm_80` and `sm_120`. The direction changed with buil
 | #1941 `LF_OFOLD_FLASH80_BK32_FAST_MASK` 0, off | rdk, CODEX | OFold | Scan the mask before attention over 32-key tiles. |
 | #1943 `LF_OI16_OPT` 0, off | sacdallago, CODEX | ESMFold2 on Hopper | Use 64-row tiles in the first phase of the fused triangle output and input with float accumulation. |
 | #1947 `LF_ST_FORK_LONG_SM89` 0, off | rdk, CODEX | Ada | Overlap the single track with the pair track at longer lengths through 4,096 tokens. Limit logits storage to one sixteenth of card memory. |
-| #1952 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss, CODEX | ColabFold on Hopper | Calibrate the 8-bit triangle product in the first pass. |
+| #1952, #1995 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss, CODEX | ColabFold on Hopper, 8-bit, above 528 tokens | Calibrate the 8-bit triangle product in the first pass. The first version was 1.1 to 1.3% faster at 600 to 1,400 tokens but lost 0.22 DockQ points on eight seeds [-0.55, -0.01]. The second version keeps the input norm in the packed weights and waits for fresh seeds. |
 | #1953 `LF_OFOLD_OPM_NV4` 0, off | rdk, CODEX | OFold on Blackwell | Compute the outer product mean in NVFP4. |
 | #1954 `LF_AF2_OUTLN90_FAST` 0, off | sacdallago, CODEX | ColabFold on Hopper | Advance indices through the output normalization loop. |
 | #1956 `LF_DIFFLSE16_V2` 0, off | ChocoParrot, CODEX | 16-bit sparse denoiser | Select attention tiles with an entropy-dependent margin under `--spatt`. The scalar reference accounts for the base-2 scores. |

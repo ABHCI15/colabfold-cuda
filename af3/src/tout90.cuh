@@ -18,7 +18,7 @@
 #define LF_AF2_TT16_HACC 0
 #endif
 #ifndef LF_AF2_TOUT_TIN8_E8
-#define LF_AF2_TOUT_TIN8_E8 1
+#define LF_AF2_TOUT_TIN8_E8 0
 #endif
 #include "tu_common.cuh"
 #include "trim16.h"
