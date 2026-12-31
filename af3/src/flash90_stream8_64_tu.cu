@@ -144,5 +144,16 @@ template __global__ void streamRows8_4x4K<64, true, 26, false, true, true, true,
 template __global__ void streamRows8_4x4K<64, true, 26, false, true, true, true, 1, true>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<64, true, 26, false, true, true, true, 2, false>(const __grid_constant__ Params p);
 template __global__ void streamRows8_4x4K<64, true, 26, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+#if LF_FL_SP_DYN
+// (#1907: the ticket instance of every sparse 2xx kernel above)
+template __global__ void streamRows8_4x4K<64, false, 524, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, false, 524, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, false, 526, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, false, 526, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, true, 524, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, true, 524, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, true, 526, false, true, true, false, 2, true>(const __grid_constant__ Params p);
+template __global__ void streamRows8_4x4K<64, true, 526, false, true, true, true, 2, true>(const __grid_constant__ Params p);
+#endif
 }
 #endif  // AF3_ONE_UNIT
