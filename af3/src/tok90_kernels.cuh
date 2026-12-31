@@ -3712,9 +3712,17 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   constexpr bool S192 = (AP_MODE >= 2);
   constexpr bool ONES = (AP_MODE >= 2);
   constexpr bool PV_HACC = S192;
+  // (#1608, idea @sacdallago; the 16-bit instance: #1291, idea @azam-huss: at 193..208 tokens the pair bias is the one operand
+  //  of this kernel that both level-2 modes already read as e4m3 bytes at 385 tokens and above (TOK90_BIAS8; storage only, the
+  //  products stay f16). AP_MODE 3 is the level-2 path with that plane: a bias
+  //  tile is 4,096 B instead of 8,192 B through TMA and is decoded to f16 in registers (tokLoadBiasB8), where it seeds the
+  //  same f16 logit accumulators. Q, K and V stay f16. Built for the one-box 80-key form only.)
+  constexpr bool B8 = (AP_MODE == 3);
 #if LF_FL90
-  static_assert(!W128 || AP_MODE == 0 || AP_MODE == 2, "tok90R4_128ctaK: the one-box K / V form is built for the plain and the S192 + ONES paths");
-  using L = LayR4_128T<W128, FT>;
+  static_assert(!W128 || AP_MODE == 0 || AP_MODE >= 2, "tok90R4_128ctaK: the one-box K / V form is built for the plain and the S192 + ONES paths");
+  static_assert(AP_MODE >= 0 && AP_MODE <= 3 && (!B8 || (W128 && T80)), "tok90R4_128ctaK: the 8-bit bias form is the one-box 80-key level-2 kernel");
+  using L = LayR4_128T<W128, FT, B8>;
+  constexpr int BB = L::BIAS_S;   // bytes of a 64 x 64 bias tile in shared memory
   constexpr int Wd = 16 * D;
   extern __shared__ __align__(1024) uint8_t smem[];
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BARS);
@@ -3735,11 +3743,12 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   constexpr bool M80 = T80;
   static_assert(!T80 || (W128 && S192 && ONES), "tok90R4_128ctaK T80 is built for the S192 + ONES one-box form");
   constexpr int K80 = 80 * 128;
-  auto b80T = [&](int i) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BIAS_B + i * L::BIAS_T : BIAS_B)); };
-  auto k80 = [&](int s) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BIAS_B + 3 * L::BIAS_T : BIAS_B + L::BIAS_T + s * 2 * K80)); };
-  static_assert(!M80 || ((2 * L::STAGE + 3 * BIAS_B + 3 * L::BIAS_T) % 1024 == 0 && (2 * L::STAGE + BIAS_B + L::BIAS_T) % 1024 == 0 && K80 % 1024 == 0),
+  auto b80T = [&](int i) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BB + i * L::BIAS_T : BB)); };
+  auto k80 = [&](int s) -> uint32_t { return (uint32_t)(2 * L::STAGE + (shareKV ? 3 * BB + 3 * L::BIAS_T : BB + L::BIAS_T + s * 2 * K80)); };
+  static_assert(!M80 || ((2 * L::STAGE + 3 * BB + 3 * L::BIAS_T) % 1024 == 0 && (2 * L::STAGE + BB + L::BIAS_T) % 1024 == 0 && K80 % 1024 == 0),
                 "tok90R4_128ctaK #780: 80-row K / V bases must be 1,024-B aligned");
-  static_assert(!M80 || (3 * BIAS_B + 3 * L::BIAS_T + 2 * K80 == L::STAGE + L::TAIL && BIAS_B + L::BIAS_T + 4 * K80 == L::STAGE + L::TAIL),
+  static_assert(!M80 || ((B8 ? 3 * BB + 3 * L::BIAS_T + 2 * K80 <= L::STAGE + L::TAIL : 3 * BB + 3 * L::BIAS_T + 2 * K80 == L::STAGE + L::TAIL) &&
+                         BB + L::BIAS_T + 4 * K80 == L::STAGE + L::TAIL),
                 "tok90R4_128ctaK #780: the merged stage must fit the two stages' bytes");
   if constexpr (ONES) {
     if constexpr (!W128) {
@@ -3757,7 +3766,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
           base = k80(sv) + (uint32_t)K80;
         } else if (rr < (FT ? 256 : 192)) {
           rowV = rr & 63;
-          base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BIAS_B : BIAS_B + sv * 2 * L::KVP) + L::KVP);
+          base = (uint32_t)((rr >> 6) * L::STAGE + (shareKV ? 3 * BB : BB + sv * 2 * L::KVP) + L::KVP);
         } else {
           rowV = rr - 192;
           base = (uint32_t)(L::OFF_T3 + (shareKV ? 3 * L::BIAS_T : L::BIAS_T + sv * 2 * L::KVP_T) + L::KVP_T);
@@ -3773,7 +3782,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   for (int i = 0; i < 6; ++i)
     qbb[i] = p.qBias ? __ldg(reinterpret_cast<const float2*>(p.qBias + h * D + tig * 2) + i * 4) : make_float2(0.f, 0.f);
 
-  const uint32_t fullStageBytes = shareKV ? (uint32_t)(3 * BIAS_B + 2 * KV_B) : (uint32_t)(BIAS_B + nAct * 2 * KV_B);
+  const uint32_t fullStageBytes = shareKV ? (uint32_t)(3 * BB + 2 * KV_B) : (uint32_t)(BB + nAct * 2 * KV_B);
   const uint32_t tailStageBytes = shareKV ? (uint32_t)(3 * L::BIAS_T + 2 * L::KV_T) : (uint32_t)(L::BIAS_T + nAct * 2 * L::KV_T);
 
   auto issueFullKV = [&](int t, bool needBias) {
@@ -3781,15 +3790,15 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     if (needBias) {
       barExpect(full + t, fullStageBytes);
       if (shareKV) {
-        tma3(st + 0 * BIAS_B, &p.mb, full + t, t * BK, 0 * BQ, h);
-        tma3(st + 1 * BIAS_B, &p.mb, full + t, t * BK, 1 * BQ, h);
-        tma3(st + 2 * BIAS_B, &p.mb, full + t, t * BK, 3 * BQ, h);
+        tma3(st + 0 * BB, &p.mb, full + t, t * BK, 0 * BQ, h);
+        tma3(st + 1 * BB, &p.mb, full + t, t * BK, 1 * BQ, h);
+        tma3(st + 2 * BB, &p.mb, full + t, t * BK, 3 * BQ, h);
       } else {
         tma3(st, &p.mb, full + t, t * BK, 2 * BQ, h);
       }
     }
     if (shareKV) {
-      const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(0) : st + 3 * BIAS_B;
+      const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(0) : st + 3 * BB;
       if constexpr (W128) {
         tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, blk);
         tma3(kv + (uint32_t)((M80 && t == 2) ? K80 : L::KVP), &p.mq32, full + t, 2 * Wd + h * D, t * BK, blk);
@@ -3801,7 +3810,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       }
     } else {
       for (int s = 0; s < nAct; ++s) {
-        const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(s) : st + BIAS_B + (uint32_t)(s * 2 * L::KVP);
+        const uint32_t kv = (M80 && t == 2) ? su(smem) + k80(s) : st + BB + (uint32_t)(s * 2 * L::KVP);
         if constexpr (W128) {
           tma3(kv,          &p.mq32, full + t, Wd + h * D,     t * BK, sBase + s);
           tma3(kv + (uint32_t)((M80 && t == 2) ? K80 : L::KVP), &p.mq32, full + t, 2 * Wd + h * D, t * BK, sBase + s);
@@ -3880,9 +3889,9 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
         const uint32_t st = su(smem) + (uint32_t)(t * L::STAGE);
         barExpect(full + t, fullStageBytes);
         if (shareKV) {
-          tma3(st + 0 * BIAS_B, &p.mb, full + t, t * BK, 0 * BQ, h);
-          tma3(st + 1 * BIAS_B, &p.mb, full + t, t * BK, 1 * BQ, h);
-          tma3(st + 2 * BIAS_B, &p.mb, full + t, t * BK, 3 * BQ, h);
+          tma3(st + 0 * BB, &p.mb, full + t, t * BK, 0 * BQ, h);
+          tma3(st + 1 * BB, &p.mb, full + t, t * BK, 1 * BQ, h);
+          tma3(st + 2 * BB, &p.mb, full + t, t * BK, 3 * BQ, h);
         } else {
           tma3(st, &p.mb, full + t, t * BK, 2 * BQ, h);
         }
@@ -3976,14 +3985,18 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   auto loadAndQK = [&](auto& S, uint32_t st, int t) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
-    constexpr int B_SZ = compactT ? L::BIAS_T : BIAS_B;
+    constexpr int B_SZ = compactT ? L::BIAS_T : BB;
     constexpr int KV_SZ = compactT ? L::KVP_T : L::KVP;
     const uint32_t bS = shareKV ? (st + (uint32_t)(wg * B_SZ)) : st;
     const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * 2 * KV_SZ));
     if constexpr (compactT) {
+      static_assert(!(B8 && compactT), "tok90R4_128ctaK: the 8-bit bias form has no separate 16-key stage");
       uint32_t r4[4];
       ldsm4x(r4, bS + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
       S[0] = r4[0]; S[1] = r4[1]; S[2] = r4[2]; S[3] = r4[3];
+    } else if constexpr (B8) {
+      static_assert(keys == 64, "tok90R4_128ctaK: 8-bit bias tiles are 64 keys wide");
+      tokLoadBiasB8<64>(bS, brow, bkb, S);
     } else {
 #pragma unroll
       for (int nb = 0; nb < keys / 8; nb += 2) {
@@ -4055,7 +4068,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   auto issuePVAndSumL = [&](auto& S, uint32_t st) {
     constexpr int keys = sizeof(S) / sizeof(uint32_t) * 4;
     constexpr bool compactT = (keys == 16);
-    constexpr int B_SZ = compactT ? L::BIAS_T : BIAS_B;
+    constexpr int B_SZ = compactT ? L::BIAS_T : BB;
     constexpr int KV_SZ = compactT ? L::KVP_T : L::KVP;
     const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * 2 * KV_SZ));
     const uint32_t vS = kS + (uint32_t)KV_SZ;
@@ -4092,7 +4105,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       constexpr int keys = decltype(keysTag)::value;
       constexpr int FIRST_M = decltype(firstTag)::value;
       constexpr bool compactT = (keys == 16);
-      constexpr int B_SZ = compactT ? L::BIAS_T : BIAS_B;
+      constexpr int B_SZ = compactT ? L::BIAS_T : BB;
       constexpr int KV_SZ = compactT ? L::KVP_T : L::KVP;
       fenceR(S);
       const uint32_t kS = shareKV ? (st + (uint32_t)(3 * B_SZ)) : (st + (uint32_t)(B_SZ + wg * 2 * KV_SZ));
@@ -4150,9 +4163,22 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
     barWait(full + 2, 0);
     barWait(full + 3, 0);
     uint32_t S8[20];
-    const uint32_t bS = st2 + (shareKV ? (uint32_t)(wg * BIAS_B) : 0u);
+    const uint32_t bS = st2 + (shareKV ? (uint32_t)(wg * BB) : 0u);
     const uint32_t bT = su(smem) + b80T(shareKV ? wg : 0);
     const uint32_t kS = su(smem) + k80(shareKV ? 0 : wg);
+    if constexpr (B8) {
+      // keys 128..191: a 64-byte row a query, as every 8-bit bias tile; keys 192..207: a 16-byte row a query, no swizzle.
+      // The plane holds a row's 16 keys as [0 1 8 9 | 2 3 10 11 | 4 5 12 13 | 6 7 14 15] (encodeAllBias8), so the four bytes a
+      // thread takes from a row are its two accumulator columns of both 8-key halves.
+      uint32_t Sb[16];
+      tokLoadBiasB8<64>(bS, brow, bkb, Sb);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) { S8[i] = Sb[i]; }
+      uint32_t r4[4];
+      ldsm4x(r4, bT + brow * 16);          // lanes 0..15 name the 16 rows; lanes 16..31 repeat them (matrices 2, 3 unused)
+      tokDecB8Pair(r4[0], S8[16], S8[18]);   // query rows g:     keys 192 + 2 tig (+1) and 200 + 2 tig (+1)
+      tokDecB8Pair(r4[1], S8[17], S8[19]);   // query rows g + 8
+    } else {
 #pragma unroll
     for (int nb = 0; nb < 8; nb += 2) {
       uint32_t r4[4];
@@ -4163,6 +4189,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
       uint32_t r4[4];
       ldsm4x(r4, bT + brow * 32 + (((bkb ^ ((brow >> 2) & 1))) << 4));
       S8[16] = r4[0]; S8[17] = r4[1]; S8[18] = r4[2]; S8[19] = r4[3];
+    }
     }
 #pragma unroll
     for (int nb = 0; nb < 2; ++nb) {

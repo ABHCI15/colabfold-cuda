@@ -275,15 +275,18 @@ __global__ void __launch_bounds__(512, 1) tok90R4OneWaveK(const __grid_constant_
 //  reserved a row, 16-B chunk c of row r at chunk c ^ (r & 7), the two spare chunks untouched (patches/fable-tma96.cu), which is
 //  the layout an SW128 descriptor reads: QK takes the three K slices at +0 / +2 / +4, and PV is ONE m64n48 wgmma instead of
 //  n32 + n16. A tile then holds 8,192 B (tail 2,048 B) of shared memory for 6,144 (1,536) B of data.)
-template <bool W = false, bool FT = false> struct LayR4_128T {   // (fable #824, FT: stage 3 is a full 64-key stage)
-  static constexpr int BIAS_T = BQ * 16 * 2;                     // 2,048 B
+// (#1608, B8: the pair bias arrives as e4m3 bytes, a 64 x 64 tile in 4,096 B and the 64 x 16 tail in 1,024 B. A stage then
+//  holds one bias tile and four K / V tiles (the two-sample blocks) or three bias tiles and two K / V tiles: 36,864 B.)
+template <bool W = false, bool FT = false, bool B8 = false> struct LayR4_128T {   // (fable #824, FT: stage 3 is a full 64-key stage)
+  static constexpr int BIAS_S = B8 ? BQ * BK : BIAS_B;           // a 64 x 64 bias tile: 8,192 B of f16; B8: 4,096 B
+  static constexpr int BIAS_T = B8 ? BQ * 16 : BQ * 16 * 2;      // 2,048 B; B8: 1,024 B
   static constexpr int PL32_T = 16 * 32 * 2;                     // 1,024 B
   static constexpr int PL16_T = 16 * 16 * 2;                     //   512 B
   static constexpr int KV_T   = PL32_T + PL16_T;                 // 1,536 B of data in a tail K or V tile
   static constexpr int KVP    = W ? 64 * 128 : KV_B;             // shared memory a K or V tile holds: 8,192 / 6,144 B
   static constexpr int KVP_T  = W ? 16 * 128 : KV_T;             //                       the tail's: 2,048 / 1,536 B
-  static constexpr int STAGE  = 3 * BIAS_B + 2 * KVP;            // 36,864 B (>= BIAS_B + 4*KV_B = 32,768 B); W: 40,960 B
-  static constexpr int TAIL   = FT ? STAGE : 3 * BIAS_T + 2 * KVP_T;   //  9,216 B (>= BIAS_T + 4*KV_T =  8,192 B); W: 10,240 B; FT: a full stage
+  static constexpr int STAGE  = B8 ? BIAS_S + 4 * KVP : 3 * BIAS_B + 2 * KVP;   // 36,864 B (>= BIAS_B + 4*KV_B = 32,768 B); W: 40,960 B; W + B8: 36,864 B
+  static constexpr int TAIL   = FT ? STAGE : (B8 ? BIAS_T + 4 * KVP_T : 3 * BIAS_T + 2 * KVP_T);   //  9,216 B (>= BIAS_T + 4*KV_T =  8,192 B); W: 10,240 B; W + B8: 9,216 B; FT: a full stage
   static constexpr int OFF_T3 = 3 * STAGE;                       // 110,592 B
   static constexpr int QGS    = OFF_T3 + TAIL;                   // 119,808 B
   static constexpr int GGS    = QGS + 3 * KV_B;                  // 138,240 B
@@ -298,6 +301,12 @@ static_assert(LayR4_128T<false, true>::BYTES <= 232448 && LayR4_128T<true, true>
 static_assert(LayR4_128T<true, true>::QGS % 1024 == 0, "tok90R4_128ctaK full-tail: stage 3 ends on a 1,024-B boundary");
 static_assert(LayR4_128T<true>::STAGE % 1024 == 0 && LayR4_128T<true>::OFF_T3 % 1024 == 0 && (3 * LayR4_128T<true>::BIAS_T) % 1024 == 0,
               "tok90R4_128ctaK: SW128 K / V tiles need 1,024-B aligned bases");
+static_assert(LayR4_128T<true, false, true>::BYTES <= LayR4_128T<true>::BYTES && LayR4_128T<true, false, true>::STAGE % 1024 == 0 &&
+              LayR4_128T<true, false, true>::OFF_T3 % 1024 == 0 && LayR4_128T<true, false, true>::BIAS_S % 1024 == 0 &&
+              LayR4_128T<true, false, true>::BIAS_T % 1024 == 0 &&
+              LayR4_128T<true, false, true>::STAGE >= 3 * LayR4_128T<true, false, true>::BIAS_S + 2 * LayR4_128T<true, false, true>::KVP,
+              "tok90R4_128ctaK 8-bit bias form: stage layout");
+// (AP_MODE: 0 plain softmax, 1 short exponent, 2 the level-2 path (S192 + ONES), 3 = 2 with the pair bias as e4m3 bytes (#1608))
 template <bool E8, int AP_MODE = 0, bool W128 = false, bool T80 = false, bool FT = false>
 __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const __grid_constant__ R2TailParams p);
 template <bool B8, bool G8 = false>
