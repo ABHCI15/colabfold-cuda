@@ -20,6 +20,7 @@
 #include "kshard.h"
 #include <cstdint>
 #include <map>
+#include <string>
 #include <tuple>
 #include <algorithm>
 #include "common.cuh"
@@ -56,8 +57,10 @@
 //   LF_DIFF_I8_RF3_HYB=1        : enable RosettaFold3 with Hybrid FP16 Q/K + INT8 V/G (auto-enables 0.1 A low16 on sm_80..sm_88 when LF_DIFF_LOW16_LEVEL < 0)
 //   LF_DIFF_I8_MOL1=1           : enable Mol-1 (full INT8 QKVg unless LF_DIFF_I8_MOL1_HYB=1)
 //   LF_DIFF_I8_MOL1_HYB=1       : enable Mol-1 with Hybrid FP16 Q/K + INT8 V/G
-//   LF_DIFF_I8_OPENDDE_V2=1     : enable OpenDDE-v2 (full INT8 QKVg unless LF_DIFF_I8_OPENDDE_V2_HYB=1)
-//   LF_DIFF_I8_OPENDDE_V2_HYB=1 : enable OpenDDE-v2 with Hybrid FP16 Q/K + INT8 V/G
+//   LF_DIFF_I8_OPENDDE_V2=1         : enable OpenDDE-v2 (full INT8 QKVg unless LF_DIFF_I8_OPENDDE_V2_HYB applies)
+//   LF_DIFF_I8_OPENDDE_V2_HYB=0|1|2 : default 0 (off); 1 = sm_80 (A100/A30) OpenDDE-v2 plain --fp8 only
+//                                     (Hybrid FP16 Q/K + INT8 V/G; excludes --approx and sm_86/sm_87/sm_89);
+//                                     2 = explicit wider Ampere (sm_80..sm_88) OpenDDE-v2 --fp8 (incl. sm_86/sm_87 & --approx)
 //   LF_DIFF_I8_ALL=1|2          : enable all non-Chai-1 models (1 = full INT8 except Boltz-2/OB0; 2 = Hybrid FP16 Q/K on newly enabled)
 #ifndef LF_DIFF_I8_RF3
 #define LF_DIFF_I8_RF3 0
@@ -76,6 +79,9 @@
 #endif
 #ifndef LF_DIFF_I8_OPENDDE_V2_HYB
 #define LF_DIFF_I8_OPENDDE_V2_HYB 0
+#endif
+#if LF_DIFF_I8_OPENDDE_V2_HYB < 0 || LF_DIFF_I8_OPENDDE_V2_HYB > 2
+#error "LF_DIFF_I8_OPENDDE_V2_HYB must be 0 (off), 1 (sm_80 plain --fp8), or 2 (wider Ampere --fp8)"
 #endif
 #ifndef LF_DIFF_I8_ALL
 #define LF_DIFF_I8_ALL 0
@@ -1056,6 +1062,23 @@ enum class AdaRoom { Unset, No, Yes };
 inline LF_TLS AdaRoom ADA_ROOM = AdaRoom::Unset;
 inline void resetFold() { ADA_ROOM = AdaRoom::Unset; }
 inline bool prepareAda(const AdaShape& shape);
+
+// Single selection predicate shared by DIFF_I8_MODEL and DIFF_I8_HYB_QK in diffusion_driver_tu.cu
+// so the model enable flag and the hybrid Q/K decision always agree:
+//   0 (default) : off
+//   1           : sm_80 (A100/A30) OpenDDE-v2 plain --fp8 only (excludes --approx and sm_86/sm_87/sm_89)
+//   2           : explicit wider Ampere (sm_80..sm_88) OpenDDE-v2 --fp8 (incl. sm_86/sm_87 and --approx)
+inline bool openddeV2HybSelected(const std::string& m, int cc, bool int8On, bool approx) {
+#if !LF_DIFF_I8_SM80 || LF_DIFF_I8_OPENDDE_V2_HYB == 0
+  (void)m; (void)cc; (void)int8On; (void)approx;
+  return false;
+#elif LF_DIFF_I8_OPENDDE_V2_HYB == 1
+  return m == "opendde_v2" && cc == 80 && int8On && !approx;
+#else
+  (void)approx;
+  return m == "opendde_v2" && cc >= 80 && cc < 89 && int8On;
+#endif
+}
 
 inline bool eligibleForFold() {
 #if LF_DIFF_I8_SM80
