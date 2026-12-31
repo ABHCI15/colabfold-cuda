@@ -25,6 +25,7 @@ test-atom-f64
 test-*
 bench-*
 train-of3
+train-of3-gemm80
 train-of3-f64
 train-boltz2
 train-protenix

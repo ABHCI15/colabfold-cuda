@@ -319,6 +319,9 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     ex=grad/data/of3-6mrr
     write_6mrr_example "$ex" "$in" || true
     run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
+    # ...and the same step with the sm_80 fused-epilogue GEMM (LF_GRAD_GEMM80=1), the arm grad/train-of3-gemm80 was
+    # built for and never run (test-bf16-gemm80 beside test-bf16 is the same pairing)
+    run grad/train-of3-gemm80 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
     run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
