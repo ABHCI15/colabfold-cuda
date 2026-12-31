@@ -1632,6 +1632,23 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1816 `LF_OFOLD_OPM_MX8_BETA` 0, off | rdk | OFold with fused MXFP8 outer product mean | Accumulate the projection into the BF16 pair array and add the scaled bias once. RTX 5090, `8x5v`, one sample, warm trunk −30.0 ms and total −12.5 ms. This changes the rounding order. |
 | #1803 `LF_TRICENT16` 0, off | ChocoParrot (CUBEANS2) | V100, TriLSE16 | A centroid represents a dropped tile of keys and values. This groups tokens, so it may run only under `--approx=3`. The current command line accepts levels 0 through 2. The V100 measurements in the PR combine this with a different selector and other switches. |
 | #1729 `LF_EF2_LD_PAD32_SM89` 0, off | rdk | ESMFold2 on Ada with `LF_EF2_TRIPROD8H_SM89` | Pad the input row stride to 32 and keep the product padded to 16. On RTX 4090, Fast at 1,000 residues and level 2, trunk 9,798.7 to 9,752.6 ms with matching bytes in [the paired run](https://github.com/sokrypton/colabfold-cuda/pull/1729#issuecomment-8236367274). |
+| #1463, on | inventcures, ChocoParrot, CODEX | Hopper atom kernels | Select the SM count and shared memory settings for the current device. Cache the settings separately for each device. |
+| #1653 `LF_FL_SEER_VARISO` 0, off | sacdallago | AF3 on Hopper with `--approx=2 --spatt` | Account for variance when selecting sparse attention tiles. The author's warm 16-bit H200 runs on OpenBind-0 took 4.71% less time at 1,000 tokens and 2.04% less at 1,400 than the existing sparse path. Accuracy pending. |
+| #1819, on | Azuromalachite | Multi-GPU checks | Reject malformed or nonfinite metrics. Check the exit status of `nvidia-smi` and handle PDB chain read errors. |
+| #1820, on | CubeJerry | Developer tools | Add regression coverage for the compiler cache and parameter layout checker. Fix the Helico contact test import. |
+| #1821, on | Azuromalachite | RFD4P designability checks | Read each Cα once from the first model. Skip duplicate alternate locations and reject truncated or nonfinite coordinates. |
+| #1822, on | Azuromalachite | AF3 `bonds.py` | Preserve plain and semicolon-delimited mmCIF values that follow a tag on the next line outside a loop. |
+| #1826 `LF_BE2_WINDOW_BIAS_SMEM_EXT` 0, off | zhencao2006, DAYLIT | BioEmu-2 window attention on non-Hopper GPUs | Stage bias and the live mask in shared memory. [Two RTX 4070 Ti checks](https://github.com/sokrypton/colabfold-cuda/pull/1826#issuecomment-8240227317) matched all 126,222,336 FP16 outputs across 56 synthetic cases. Timings varied by shape and toolkit. |
+| #1828, on | CubeJerry, CODEX | Hopper kernels and ESMFold2 | Preserve NaNs through ReLU and nonfinite BF16 maxima during calibration. Use C++17 slab helpers, clear workspace on the capture stream, check launch errors and scope shared memory settings to the device. |
+| colabfold-cpp #631, #656, on | NAEV95, Azuromalachite | InChI | Check stereo indices, proton counts and signed sums during restoration. Reject malformed `/b`, `/t` and `/h` fields. |
+| colabfold-cpp #635, #638, on | andorfc | OFold input | Report unsupported `proteinContext`, `residueNumbering`, `modelResidueNumbering` and `_bondsAreTopology` fields explicitly. |
+| colabfold-cpp #642, on | Azuromalachite | Folding output | Check for missing JSON fields and defer removal of the full output in `summaryOnly` mode until the summary has been prepared. |
+| colabfold-cpp #655, #662, #664, on | Azuromalachite | RFD4P structures | Validate slices, backfill optional columns and check bonds during concatenation. Assign IDs across the assembled array when the input has none. Bound the CIF loop reserve by the remaining input. |
+| colabfold-cpp #657, on | Azuromalachite | PDB | Apply the atom reader's record and alternate location rules to links. Handle the minimum signed chain index on output. |
+| colabfold-cpp #658, #663, on | Azuromalachite | MSA sampling and Boltz affinity | Check slot counts and occupancy and avoid overflow in the pass count. Validate crop dimensions and buffer sizes. |
+| colabfold-cpp #659, #666, on | Azuromalachite | RFD4P metrics | Check bond and clash array bounds. Handle empty spatial grids, nonfinite queries and out-of-range cell indices. |
+| colabfold-cpp #660, #661, #665, on | Azuromalachite | RFD4P symmetry and chirality | Validate heavy atom counts and view columns. Handle repeated edges and self-loops. Avoid overflow in double bond classification. |
+| colabfold-cpp #667, on | Azuromalachite | Relaxation | Check the range of coordinates before converting from double to float. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
