@@ -1239,19 +1239,23 @@ struct GResidualParams : GParams {
 };
 
 #if LF_TRI90
-T90_DEVI void accumBf16AbsMax(const uint32_t (&fa)[KS][4], float& mx) {
+T90_DEVI void accumBf16AbsMax(const uint32_t (&fa)[KS][4], uint32_t& mx) {
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
-      mx = fmaxf(mx, fmaxf(fabsf(bflo(fa[ks][m])), fabsf(bfhi(fa[ks][m]))));
+      const uint32_t a = fa[ks][m] & 0x7fff7fffu;
+      mx = max(mx, max(a & 0xffffu, a >> 16));
     }
   }
 }
-T90_DEVI void reduceAmaxWarp(float mx, float* dst) {
+T90_DEVI void reduceAmaxWarp(uint32_t mx, float* dst) {
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  if ((threadIdx.x & 31) == 0 && mx > 0.f) atomicMax(reinterpret_cast<int*>(dst), __float_as_int(mx));
+  for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  if ((threadIdx.x & 31) == 0 && mx) {
+    const uint32_t bits = mx > 0x7f80u ? 0x7fc00000u : (mx << 16);
+    atomicMax(reinterpret_cast<unsigned*>(dst), bits);
+  }
 }
 #endif
 template <int E8M = 0, class GP = GParams, int SLOTS = 2, bool P8 = false>   // (bit 0: gate e4m3, bit 1: proj e4m3; P8: prod e4m3)
@@ -1359,7 +1363,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
   const int rho0 = 64 * cw + 16 * wiw, rowA = rho0 + g, rowB = rowA + 8;
   uint8_t* ob0 = sO + (warp - 4) * (O_SLOTS * G_OUT);
   uint32_t w = 0;
-  float amax = 0.f;
+  uint32_t amax = 0u;
   for (int t = 0; t < nIter; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     int i0, j0;
@@ -3590,7 +3594,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   uint32_t p1c = 0, w1c = 0, w2c = 0;
   const bool idle = cw && p.half0 && nIter && (int)blockIdx.x + (nIter - 1) * (int)gridDim.x >= p.half0;      // (a last tile that is warpgroup 0's alone)
   const int mine = nIter - (idle ? 1 : 0);
-  float amax = 0.f;
+  uint32_t amax = 0u;
   for (int t = 0; t < mine; ++t) {
     const int tile = (int)blockIdx.x + t * (int)gridDim.x;
     bool isTail = false, isEdge = false;

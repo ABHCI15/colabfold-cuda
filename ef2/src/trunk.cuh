@@ -436,7 +436,7 @@ struct Tri8 {
 __global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float* __restrict__ out)
 #if LF_OWN(0)
 {
-  float mx = 0.f;
+  uint32_t umx = 0u;
   const size_t n8 = n >> 3;
   const uint4* p4 = reinterpret_cast<const uint4*>(p);
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t)gridDim.x * blockDim.x) {
@@ -444,18 +444,25 @@ __global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float
     uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
-      mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
+      const uint32_t a = w[k] & 0x7fff7fffu;
+      umx = max(umx, max(a & 0xffffu, a >> 16));
     }
   }
-  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-  __shared__ float sm[8];
-  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = mx;
+  for (size_t i = (n8 << 3) + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const uint32_t u = (uint32_t)reinterpret_cast<const uint16_t*>(p)[i] & 0x7fffu;
+    umx = max(umx, u);
+  }
+  for (int o = 16; o > 0; o >>= 1) umx = max(umx, __shfl_xor_sync(0xffffffffu, umx, o));
+  __shared__ uint32_t sm[8];
+  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = umx;
   __syncthreads();
   if (threadIdx.x < 8) {
-    float v = sm[threadIdx.x];
-    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
-    if (threadIdx.x == 0 && v > 0.f) atomicMax(reinterpret_cast<int*>(out), __float_as_int(v));
+    uint32_t v = sm[threadIdx.x];
+    for (int o = 4; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffu, v, o));
+    if (threadIdx.x == 0 && v) {
+      const uint32_t bits = v > 0x7f80u ? 0x7fc00000u : (v << 16);
+      atomicMax(reinterpret_cast<unsigned*>(out), bits);
+    }
   }
 }
 #else
@@ -468,22 +475,39 @@ __global__ void bf16AbsMaxK(const __nv_bfloat16* __restrict__ p, size_t n, float
 struct ProdCalState {
   static constexpr int MAX_T = 512;
   float* dAmax = nullptr;
+  bool hooked = false;
   std::map<std::string, int> idx;
   std::vector<float> scale;
   int resolvedN = 0;
   void reset() { idx.clear(); scale.clear(); resolvedN = 0; }
-  void ensureBuf() { if (!dAmax) CK(keptMalloc(&dAmax, MAX_T * sizeof(float))); }
+  void ensureBuf() {
+    if (!hooked) {
+      FORGET_HOOKS.push_back([this] {
+        if (dAmax) { CK(lfFree(dAmax)); dAmax = nullptr; }
+        reset();
+      });
+      hooked = true;
+    }
+    if (!dAmax) CK(keptMalloc(&dAmax, MAX_T * sizeof(float)));
+  }
   bool needsCal(const std::string& key) const {
     return tri90::fullProdCal() && idx.find(key) == idx.end();
   }
   void resolvePending() {
     int n = (int)scale.size();
     if (n <= resolvedN) return;
-    std::vector<float> h(n - resolvedN, 0.f);
-    CK(cudaMemcpyAsync(h.data(), dAmax + resolvedN, (n - resolvedN) * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+    std::vector<uint32_t> h(n - resolvedN, 0u);
+    CK(cudaMemcpyAsync(h.data(), dAmax + resolvedN, (n - resolvedN) * sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
     CK(cudaStreamSynchronize(STREAM));
     for (int i = resolvedN; i < n; ++i) {
-      float amax = fmaxf(h[i - resolvedN], 1e-3f);
+      const uint32_t bits = h[i - resolvedN];
+      if (bits >= 0x7f800000u) {
+        scale[i] = std::numeric_limits<float>::quiet_NaN();
+        continue;
+      }
+      float raw = 0.f;
+      memcpy(&raw, &bits, sizeof(float));
+      float amax = fmaxf(raw, 1e-3f);
       float sc = exp2f(floorf(log2f(224.f / amax)));
       scale[i] = fminf(fmaxf(sc, exp2f(-20.f)), exp2f(20.f));
     }

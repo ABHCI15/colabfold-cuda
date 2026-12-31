@@ -778,12 +778,33 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
 }
 
+static cudaError_t clusterLaunchOk(bool& ok) {
+  static LF_TLS int cached = -1;
+  static LF_TLS int cachedDev = -1;
+  int dev = 0;
+  cudaError_t e = cudaGetDevice(&dev);
+  if (e != cudaSuccess) return e;
+  if (cached < 0 || cachedDev != dev) {
+    int cl = 0;
+    e = cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
+    if (e != cudaSuccess) return e;
+    cached = cl ? 1 : 0;
+    cachedDev = dev;
+  }
+  ok = (cached == 1);
+  return cudaSuccess;
+}
+
 template <int CC, bool HACC, bool CL2>
-static void launchRS128One(int sms, const Params& p, cudaStream_t stream) {
+static cudaError_t launchRS128One(int sms, const Params& p, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
   if constexpr (CL2) {
     static LF_TLS bool readyCl = false;
-    lf_tu::setSmemOnce((ginw90F16RS128K<CC, HACC, true>), readyCl, sm, "ginw90::ginw90F16RS128K<C,CL2>");
+    if (!readyCl) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128K<CC, HACC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      readyCl = true;
+    }
     const int clTiles = (p.tiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
     cudaLaunchConfig_t cfg{};
@@ -793,53 +814,48 @@ static void launchRS128One(int sms, const Params& p, cudaStream_t stream) {
     attr[0].id = cudaLaunchAttributeClusterDimension;
     attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, (ginw90F16RS128K<CC, HACC, true>), p);
-    if (e != cudaSuccess) { fprintf(stderr, "ginw90F16RS128K<%d,CL2> launch failed: %s\n", CC, cudaGetErrorString(e)); exit(1); }
+    return cudaLaunchKernelEx(&cfg, (ginw90F16RS128K<CC, HACC, true>), p);
   } else {
     static LF_TLS bool ready = false;
-    lf_tu::setSmemOnce((ginw90F16RS128K<CC, HACC, false>), ready, sm, "ginw90::ginw90F16RS128K<C>");
+    if (!ready) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128K<CC, HACC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      ready = true;
+    }
     const unsigned grid = (unsigned)std::min(p.tiles, sms);
     ginw90F16RS128K<CC, HACC, false><<<grid, NTHR, sm, stream>>>(p);
+    return cudaGetLastError();
   }
 }
 
-void launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
+cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
 #if LF_GINW16_RS320
   if (C == 320 && (!hacc || LF_GINW16_RS320_HACC)) {
-    static const bool clOk320 = [] {
-      int dev = 0, cl = 0;
-      cudaGetDevice(&dev);
-      cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
-      return cl != 0;
-    }();
+    bool clOk320 = false;
+    cudaError_t e = clusterLaunchOk(clOk320);
+    if (e != cudaSuccess) return e;
     if (!hacc) {
-      if (clOk320 && p.tiles >= 2) { launchRS128One<320, false, true>(sms, p, stream); }
-      else                         { launchRS128One<320, false, false>(sms, p, stream); }
-      return;
+      return (clOk320 && p.tiles >= 2) ? launchRS128One<320, false, true>(sms, p, stream)
+                                       : launchRS128One<320, false, false>(sms, p, stream);
     }
 #if LF_GINW16_RS320_HACC
-    if (clOk320 && p.tiles >= 2) { launchRS128One<320, true, true>(sms, p, stream); }
-    else                         { launchRS128One<320, true, false>(sms, p, stream); }
-    return;
+    return (clOk320 && p.tiles >= 2) ? launchRS128One<320, true, true>(sms, p, stream)
+                                     : launchRS128One<320, true, false>(sms, p, stream);
 #endif
   }
 #endif
   if (C != 384) {
     fprintf(stderr, "ginw90::launchF16RS128TU: unsupported width C=%d (hacc=%d)\n", C, (int)hacc);
-    exit(1);
+    return cudaErrorInvalidValue;
   }
   if (hacc) {
-    launchRS128One<384, true, false>(sms, p, stream);
-    return;
+    return launchRS128One<384, true, false>(sms, p, stream);
   }
-  static const bool clOk = [] {
-    int dev = 0, cl = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
-    return cl != 0;
-  }();
-  if (clOk && p.tiles >= 2) launchRS128One<384, false, true>(sms, p, stream);
-  else                      launchRS128One<384, false, false>(sms, p, stream);
+  bool clOk = false;
+  cudaError_t e = clusterLaunchOk(clOk);
+  if (e != cudaSuccess) return e;
+  return (clOk && p.tiles >= 2) ? launchRS128One<384, false, true>(sms, p, stream)
+                                : launchRS128One<384, false, false>(sms, p, stream);
 }
 
 #if LF_GOUT16_GIN_WIDE
@@ -852,6 +868,14 @@ __global__ void packWoutRow16K(const half* __restrict__ Wout, half* __restrict__
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+template <int... I, typename Fn>
+GW90_DEVI void ppForSlabs_(Fn&& fn, std::integer_sequence<int, I...>) {
+  (fn(std::integral_constant<int, I>{}), ...);
+}
+template <int N, typename Fn>
+GW90_DEVI void ppForSlabs(Fn&& fn) {
+  ppForSlabs_(fn, std::make_integer_sequence<int, N>{});
+}
 GW90_DEVI uint32_t r16PackBf16(float lo, float hi) {
   uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r;
 }
@@ -1109,25 +1133,24 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128RowK(const __grid_const
       auto runSlab128 = [&](uint32_t (&out)[32], auto isFirstObTag) {
         constexpr bool FIRST_OB = decltype(isFirstObTag)::value;
         const uint32_t cycPh = wCyc & 1u;
-        [&]<int... SL>(std::integer_sequence<int, SL...>) {
-          ([&] {
-            waitBarU(smU + O_WFULL + (uint32_t)(SL * 8), cycPh);
-            const uint64_t da = smem_desc128(s0U + (uint32_t)(SL * 16384 + cw * 64 * 128));
-            const uint64_t db = smem_desc128(s1U + (uint32_t)(SL * 16384));
-            const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-            wgmma_fence();
-            ssMma128h<0, 0, (SL == 0 ? 0 : 1)>(out, alo, ahi, blo, bhi);
-            ssMma128h<32, 32, 1>(out, alo, ahi, blo, bhi);
-            ssMma128h<64, 64, 1>(out, alo, ahi, blo, bhi);
-            ssMma128h<96, 96, 1>(out, alo, ahi, blo, bhi);
-            wgmma_commit();
-            if constexpr (!FIRST_OB || SL > 0) {
-              constexpr int prev = (SL == 0) ? (KC - 1) : (SL - 1);
-              asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-              arriveWEmptyU(smU + O_WEMPTY + (uint32_t)(prev * 8));
-            }
-          }(), ...);
-        }(std::make_integer_sequence<int, KC>{});
+        ppForSlabs<KC>([&](auto slTag) {
+          constexpr int SL = decltype(slTag)::value;
+          waitBarU(smU + O_WFULL + (uint32_t)(SL * 8), cycPh);
+          const uint64_t da = smem_desc128(s0U + (uint32_t)(SL * 16384 + cw * 64 * 128));
+          const uint64_t db = smem_desc128(s1U + (uint32_t)(SL * 16384));
+          const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          wgmma_fence();
+          ssMma128h<0, 0, (SL == 0 ? 0 : 1)>(out, alo, ahi, blo, bhi);
+          ssMma128h<32, 32, 1>(out, alo, ahi, blo, bhi);
+          ssMma128h<64, 64, 1>(out, alo, ahi, blo, bhi);
+          ssMma128h<96, 96, 1>(out, alo, ahi, blo, bhi);
+          wgmma_commit();
+          if constexpr (!FIRST_OB || SL > 0) {
+            constexpr int prev = (SL == 0) ? (KC - 1) : (SL - 1);
+            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+            arriveWEmptyU(smU + O_WEMPTY + (uint32_t)(prev * 8));
+          }
+        });
         ++wCyc;
       };
       runSlab128(out0, std::true_type{});
@@ -1136,23 +1159,22 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128RowK(const __grid_const
         runSlab128(out2, std::false_type{});
       } else {
         const uint32_t cycPh = wCyc & 1u;
-        [&]<int... SL>(std::integer_sequence<int, SL...>) {
-          ([&] {
-            waitBarU(smU + O_WFULL + (uint32_t)(SL * 8), cycPh);
-            const uint64_t da = smem_desc128(s0U + (uint32_t)(SL * 16384 + cw * 64 * 128));
-            const uint64_t db = smem_desc128(s1U + (uint32_t)(SL * 16384));
-            const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
-            wgmma_fence();
-            ssMma64h<0, 0, (SL == 0 ? 0 : 1)>(out2, alo, ahi, blo, bhi);
-            ssMma64h<32, 32, 1>(out2, alo, ahi, blo, bhi);
-            ssMma64h<64, 64, 1>(out2, alo, ahi, blo, bhi);
-            ssMma64h<96, 96, 1>(out2, alo, ahi, blo, bhi);
-            wgmma_commit();
-            constexpr int prev = (SL == 0) ? (KC - 1) : (SL - 1);
-            asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
-            arriveWEmptyU(smU + O_WEMPTY + (uint32_t)(prev * 8));
-          }(), ...);
-        }(std::make_integer_sequence<int, KC>{});
+        ppForSlabs<KC>([&](auto slTag) {
+          constexpr int SL = decltype(slTag)::value;
+          waitBarU(smU + O_WFULL + (uint32_t)(SL * 8), cycPh);
+          const uint64_t da = smem_desc128(s0U + (uint32_t)(SL * 16384 + cw * 64 * 128));
+          const uint64_t db = smem_desc128(s1U + (uint32_t)(SL * 16384));
+          const uint32_t alo = (uint32_t)da, ahi = (uint32_t)(da >> 32), blo = (uint32_t)db, bhi = (uint32_t)(db >> 32);
+          wgmma_fence();
+          ssMma64h<0, 0, (SL == 0 ? 0 : 1)>(out2, alo, ahi, blo, bhi);
+          ssMma64h<32, 32, 1>(out2, alo, ahi, blo, bhi);
+          ssMma64h<64, 64, 1>(out2, alo, ahi, blo, bhi);
+          ssMma64h<96, 96, 1>(out2, alo, ahi, blo, bhi);
+          wgmma_commit();
+          constexpr int prev = (SL == 0) ? (KC - 1) : (SL - 1);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          arriveWEmptyU(smU + O_WEMPTY + (uint32_t)(prev * 8));
+        });
         ++wCyc;
       }
       wgmma_wait0();
@@ -1460,11 +1482,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128RowK(const __grid_const
 }
 
 template <int CC, bool CL2>
-static void launchRS128RowOne(int sms, const ParamsRow16& p, cudaStream_t stream) {
+static cudaError_t launchRS128RowOne(int sms, const ParamsRow16& p, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
   if constexpr (CL2) {
     static LF_TLS bool readyCl = false;
-    lf_tu::setSmemOnce((ginw90F16RS128RowK<CC, true>), readyCl, sm, "ginw90::ginw90F16RS128RowK<C,CL2>");
+    if (!readyCl) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128RowK<CC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      readyCl = true;
+    }
     const int clTiles = (p.g.tiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
     cudaLaunchConfig_t cfg{};
@@ -1474,13 +1500,17 @@ static void launchRS128RowOne(int sms, const ParamsRow16& p, cudaStream_t stream
     attr[0].id = cudaLaunchAttributeClusterDimension;
     attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    cudaError_t e = cudaLaunchKernelEx(&cfg, (ginw90F16RS128RowK<CC, true>), p);
-    if (e != cudaSuccess) { fprintf(stderr, "ginw90F16RS128RowK<%d,CL2> launch failed: %s\n", CC, cudaGetErrorString(e)); exit(1); }
+    return cudaLaunchKernelEx(&cfg, (ginw90F16RS128RowK<CC, true>), p);
   } else {
     static LF_TLS bool ready = false;
-    lf_tu::setSmemOnce((ginw90F16RS128RowK<CC, false>), ready, sm, "ginw90::ginw90F16RS128RowK<C>");
+    if (!ready) {
+      cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128RowK<CC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+      if (e != cudaSuccess) return e;
+      ready = true;
+    }
     const unsigned grid = (unsigned)std::min(p.g.tiles, sms);
     ginw90F16RS128RowK<CC, false><<<grid, NTHR, sm, stream>>>(p);
+    return cudaGetLastError();
   }
 }
 
@@ -1490,19 +1520,19 @@ void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t 
   packWoutRow16K<<<(unsigned)((tot + 255) / 256), 256, 0, stream>>>(Wout, outWout, C, nPad);
 }
 
-void launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream) {
-  static const bool clOk = [] {
-    int dev = 0, cl = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&cl, cudaDevAttrClusterLaunch, dev);
-    return cl != 0;
-  }();
+cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream) {
+  bool clOk = false;
+  cudaError_t e = clusterLaunchOk(clOk);
+  if (e != cudaSuccess) return e;
   const bool useCl2 = clOk && p.g.tiles >= 2;
   if (C == 320) {
-    useCl2 ? launchRS128RowOne<320, true>(sms, p, stream) : launchRS128RowOne<320, false>(sms, p, stream);
-  } else {
-    useCl2 ? launchRS128RowOne<384, true>(sms, p, stream) : launchRS128RowOne<384, false>(sms, p, stream);
+    return useCl2 ? launchRS128RowOne<320, true>(sms, p, stream) : launchRS128RowOne<320, false>(sms, p, stream);
   }
+  if (C == 384) {
+    return useCl2 ? launchRS128RowOne<384, true>(sms, p, stream) : launchRS128RowOne<384, false>(sms, p, stream);
+  }
+  fprintf(stderr, "ginw90::launchF16RS128RowTU: unsupported width C=%d\n", C);
+  return cudaErrorInvalidValue;
 }
 #endif
 }  // namespace ginw90
