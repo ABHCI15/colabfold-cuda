@@ -1,6 +1,7 @@
 #pragma once
 // Host-only parsing and validation shared with OFold and the stand-alone options check.
 #include "../../cpp/featurise/run_flags.h"
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +21,7 @@ struct DiffusionOptions {
   double stepScale = 0;        // --step-scale=S: the step's scale (0: the model's own - AF3's 1.5, chai-1's 2)
   bool scheduleGiven = false;  // --schedule= said (chai-1's default schedule is its own, not the geometric one)
   bool given = false;          // a flag set one
+  int maxParallelSamples = 0;  // optional per-GPU diffusion cap, independent of sampler settings
   // 🔴 MOTIF INPAINTING ON THE ANSWER (--motif=<file>, 2026-10-30): each step's denoised estimate has the listed atoms
   // replaced by their target coordinates, the target rigidly fitted onto the estimate's own atoms first (so the motif
   // keeps its internal geometry and the fold chooses where it sits); the noisy walk then steps toward that. Lines of
@@ -31,6 +33,16 @@ struct DiffusionOptions {
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
+  if (!strncmp(f, "--max-parallel-samples=", 23)) {
+    const char* end = f + strlen(f);
+    int count = 0;
+    const auto parsed = std::from_chars(f + 23, end, count);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || count <= 0) {
+      fprintf(stderr, "--max-parallel-samples requires a positive integer\n"); return -1;
+    }
+    o.maxParallelSamples = count;
+    return 1;
+  }
   bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
     const size_t n = strlen(name);

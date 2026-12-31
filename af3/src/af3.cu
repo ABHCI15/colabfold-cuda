@@ -53,6 +53,7 @@
 #include "frames.cuh"
 #include "matrixjson.cuh"
 #include "sampler_shared.cuh"
+#include "sample_batches.h"
 #include "sampler_io.cuh"
 #include "../../cpp/af3/src/scores.cuh"
 #include "scoresfast.cuh"
@@ -3245,8 +3246,16 @@ static int foldMain(int argc, char** argv) {
       frames.start(framesDir, mask.size() * 3, steps, structural ? M.i("structural.residueAtomGather") : nullptr,
                    (size_t)t.n * dense);
     }
+    const auto firstFrameHook = FRAME_HOOK;
     auto runSampler = [&] {
-      return NS ? diffdrv::runAf3Sampler(steps, mySeeds, mask, df, dopt) : std::vector<float>();
+      auto xs = sampleBatches(mySeeds, diffusion.maxParallelSamples, mask.size() * 3,
+          [&](const std::vector<uint64_t>& seeds, size_t offset) {
+        NS = (int)seeds.size();
+        FRAME_HOOK = offset ? nullptr : firstFrameHook;
+        return diffdrv::runAf3Sampler(steps, seeds, mask, df, dopt);
+      });
+      NS = (int)mySeeds.size();
+      return xs;
     };
     std::vector<float> xs = runSampler();
     if (NS && xs.empty()) return 1;
@@ -4470,6 +4479,7 @@ int main(int argc, char** argv) {
     mg::launch(world);
   }
   lf::standalone::WIDE_TOKENS = true;
+  lf::standalone::AF3_SAMPLE_CAP = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
     lf::standalone::CONFIDENCE_OUTPUT = true;
     return lf::standalone::main("af3", argc, argv, foldMain);
