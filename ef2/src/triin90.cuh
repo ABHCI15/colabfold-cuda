@@ -1308,8 +1308,8 @@ inline int narrowBf16(int n, int np, int sms = 114, int rows = 0) {
 // outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
 // f8: the planes e4m3 (`ab` bytes; a bf16 pair and no t2), and a transposed read then on the square grid whatever n is
 inline half* getTriInW16(const std::string& Tn) {
-  static std::map<std::string, half*> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static LF_TLS std::map<std::string, half*> packed;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   half*& wp = packed[Tn];
   if (!wp) {
@@ -1320,8 +1320,8 @@ inline half* getTriInW16(const std::string& Tn) {
   return wp;
 }
 inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
-  static std::map<std::string, std::pair<uint8_t*, float>> packed8;
-  static const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
+  static LF_TLS std::map<std::string, std::pair<uint8_t*, float>> packed8;
+  static LF_TLS const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
   (void)hook8;
   auto& w8 = packed8[Tn];
   if (!w8.first) {
@@ -1335,8 +1335,8 @@ inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   return w8;
 }
 inline std::set<std::tuple<const void*, int, int, int>>& zeroedPlanes() {
-  static std::set<std::tuple<const void*, int, int, int>> zeroed;
-  static const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
+  static LF_TLS std::set<std::tuple<const void*, int, int, int>> zeroed;
+  static LF_TLS const bool hookZ = (FORGET_HOOKS.push_back([] { zeroed.clear(); }), true);
   (void)hookZ;
   return zeroed;
 }
@@ -1385,7 +1385,14 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     zeroPlaneOnce(ab, n, np, (int)pld);
     p.num_tiles = (int)((gd.nr + BI - 1) / BI) * p.tiles_j;
   }
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  static thread_local int lastDev = -1;
+  static thread_local int sms = 0;
+  if (lastDev != dev) {
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    lastDev = dev;
+  }
   // H100 PCIe: a 16-column right edge saves a wave at 193–207 and 257–268; everywhere else
   // on BF16 ungated unmasked pairs we still use the 3-slot 128-col wide kernel with body-only tiles.
   if (!f8 && z16 && !mask && !t2) {
@@ -1413,10 +1420,10 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
              {(uint32_t)(128 / eh), (uint32_t)eh / 2, 64}, CU_TENSOR_MAP_SWIZZLE_NONE)
       : e.tm_ab;
     e.num_tiles = halveLast(e.num_tiles, sms, e.half0);
-    static bool attr = false;
-    if (!attr) {
+    static thread_local std::set<int> attrDevs;
+    if (!attrDevs.count(dev)) {
       smemAttrNamed((triIn90K<false, false, false, InEdgeParams>), smemOf<false>(), "tri90::triIn90K<edge>");
-      attr = true;
+      attrDevs.insert(dev);
     }
     triIn90K<false, false, false, InEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, smemOf<false>(), STREAM>>>(e);
     return;
@@ -1451,8 +1458,12 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
       e.tm_edge = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, ab, {pld, gd.pr, 2 * CZ}, {pld, pld * gd.pr},
                        {(uint32_t)(128 / eh), (uint32_t)eh / 2, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
       auto launchEdge = [&](auto k) {
-        static std::set<const void*> attrs;
-        if (attrs.insert((const void*)k).second) smemAttrNamed(k, smemW8(), "tri90::triIn90W8K<edge>");
+        static thread_local std::set<std::pair<int, const void*>> attrs;
+        const auto key = std::make_pair(dev, (const void*)k);
+        if (!attrs.count(key)) {
+          smemAttrNamed(k, smemW8(), "tri90::triIn90W8K<edge>");
+          attrs.insert(key);
+        }
         k<<<sms, NTHR, smemW8(), STREAM>>>(e);
       };
 #ifndef LF_EF2_BUILD       // (ESMFold2 reads all its planes)
@@ -1468,8 +1479,12 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   if (f8) p.num_tiles = halveLast(p.num_tiles, sms, p.half0);
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
   auto launch = [&](auto kernel, int smem) {
-    static std::set<const void*> attrs;
-    if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)smem, "tri90::triIn90K");
+    static thread_local std::set<std::pair<int, const void*>> attrs;
+    const auto key = std::make_pair(dev, (const void*)kernel);
+    if (!attrs.count(key)) {
+      smemAttrNamed(kernel, (size_t)smem, "tri90::triIn90K");
+      attrs.insert(key);
+    }
     kernel<<<grid, NTHR, smem, STREAM>>>(p);
   };
   const bool gate = t2 != nullptr;
