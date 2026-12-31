@@ -303,10 +303,15 @@ def top(run, listed=None, wanted=None, ranked=None):
             reader = csv.DictReader(fp)
             check_raw_header(p, reader.fieldnames)
             for r in selected(reader, wanted):
+                # DictReader pads short rows with None. Only an explicit blank
+                # DockQ field represents an unscored interface.
+                for field in RAW_HEADER:
+                    if r[field] is None:
+                        raise ValueError(f"{p}:{reader.line_num}: missing {field} field")
                 k = (r["pdb_id"], r["interface_chain_id_1"], r["interface_chain_id_2"])
                 seen.add(k)
                 if k[0] not in best or sample_id(r) != best[k[0]]: continue
-                raw = (r["dockq_score"] or "").strip()
+                raw = r["dockq_score"].strip()
                 if raw:
                     try:
                         v = float(raw)
