@@ -17,17 +17,49 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #if !defined(__CUDACC__)
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#endif
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8) ||      \
+     (defined(__clang__) && __clang_major__ >= 10))
+#define B2CROP_X86_RUNTIME_SIMD 1
+#else
+#define B2CROP_X86_RUNTIME_SIMD 0
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define B2CROP_NO_CONTRACT_ATTR , optimize("fp-contract=off")
+#define B2CROP_CLANG_FP_CONTRACT_OFF
+#elif defined(__clang__)
+#define B2CROP_NO_CONTRACT_ATTR
+#define B2CROP_CLANG_FP_CONTRACT_OFF _Pragma("clang fp contract(off)")
+#else
+#define B2CROP_NO_CONTRACT_ATTR
+#define B2CROP_CLANG_FP_CONTRACT_OFF
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+#define B2CROP_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define B2CROP_HAS_ASAN 1
+#else
+#define B2CROP_HAS_ASAN 0
+#endif
+#else
+#define B2CROP_HAS_ASAN 0
 #endif
 
 namespace b2crop {
@@ -45,10 +77,16 @@ inline int distanceExponent(double length) {
   return e;
 }
 inline double squaredDistance(const std::array<double, 3>& p, const std::array<double, 3>& q, int e) {
+  if (e == 0) {
+    const double dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2];
+    double d2 = dx * dx;
+    d2 += dy * dy;
+    d2 += dz * dz;
+    return d2;
+  }
   double d2 = 0;
   for (int k = 0; k < 3; ++k) {
-    double d = p[k] - q[k];
-    if (e) d = std::ldexp(d, -e);
+    const double d = std::ldexp(p[k] - q[k], -e);
     d2 += d * d;
   }
   return d2;
@@ -134,10 +172,1109 @@ struct IfaceVoxel {
   bool multiChain = false;
 };
 
+struct DenseVoxel {
+  uint32_t gPos;
+  int start;
+  int count;
+  int firstCid;
+  int runStart;  // -1 = single-chain, -2 = multi-chain (pending runs), >= 0 = multi-chain runStart
+  int runEnd;
+  uint64_t chainMask;
+};
+
+struct DistTok {
+  double d;
+  int t;
+};
+
 struct ResTok {
   int res;
   int tokIdx;
 };
+
+struct PickVoxel {
+  int64_t cx, cy, cz;
+  int start, count;
+};
+
+#if B2CROP_X86_RUNTIME_SIMD
+inline bool hasAvx512F() noexcept {
+#if defined(B2CROP_DISABLE_AVX512)
+  return false;
+#else
+  static const bool yes = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx512f") != 0;
+  }();
+  return yes;
+#endif
+}
+
+inline bool hasAvx2() noexcept {
+#if defined(B2CROP_DISABLE_AVX2)
+  return false;
+#else
+  static const bool yes = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+#endif
+}
+
+inline bool hasFma() noexcept {
+  static const bool yes = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("fma") != 0;
+  }();
+  return yes;
+}
+
+// Detect whether the current translation unit contracts a*a + c into FMA.
+// Exact across all 4 IEEE-754 rounding modes: (1 + 2^-52)^2 - (1 + 2^-51) is
+// 2^-104 with FMA and 0.0 (RN/RD/RZ) or 2^-52 (RU) without FMA.
+inline bool tuContractsFma() noexcept {
+#if defined(__FMA__) || defined(__AVX512F__)
+  static const bool yes = []() noexcept {
+    volatile double a = 0x1.0000000000001p+0;
+    volatile double c = -(1.0 + 0x1p-51);
+    const double av = a, cv = c;
+    const double r = av * av + cv;
+    return r == 0x1p-104;
+  }();
+  return yes;
+#else
+  return false;
+#endif
+}
+
+// Cached runtime dispatch level:
+//   0 = scalar, 1 = AVX2 (non-FMA), 2 = AVX-512F (non-FMA),
+//   3 = AVX2 + FMA, 4 = AVX-512F + FMA.
+inline int simdDispatchMode() noexcept {
+  static const int mode = []() noexcept {
+    const bool contract = tuContractsFma();
+    if (hasAvx512F()) return contract ? 4 : 2;
+    if (hasAvx2()) return (contract && hasFma()) ? 3 : 1;
+    return 0;
+  }();
+  return mode;
+}
+
+#define B2CROP_D2_512_NOFMA(dx, dy, dz) \
+  _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz))
+#define B2CROP_D2_512_FMA(dx, dy, dz) \
+  _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)))
+#define B2CROP_D2_256_NOFMA(dx, dy, dz) \
+  _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz))
+#define B2CROP_D2_256_FMA(dx, dy, dz) \
+  _mm256_fmadd_pd(dz, dz, _mm256_fmadd_pd(dy, dy, _mm256_mul_pd(dx, dx)))
+
+// Define AVX-512F and AVX2 variants of hasContactSoA (standalone fallback),
+// scanVoxelsDense64 (whole-pass inlined voxel contact loop), pickInterfaceScanDense
+// (whole-pass inlined 15/20 A interface scan), checkBucket (hash-grid fallback),
+// and cropDistRun (crop() distance + sqrt pass) without code duplication.
+#define B2CROP_DEFINE_AVX512_KERNELS(SUFFIX, ATTR, PROLOG, D2_EXPR)                                             \
+  ATTR __attribute__((noinline)) inline bool hasContactSoAAvx512##SUFFIX(                                       \
+      const double* __restrict__ cx, const double* __restrict__ cy, const double* __restrict__ cz,              \
+      int s1, int e1, const double* __restrict__ bx, const double* __restrict__ by,                             \
+      const double* __restrict__ bz, int n2, double r2) noexcept {                                              \
+    PROLOG                                                                                                      \
+    const __m512d vr2 = _mm512_set1_pd(r2);                                                                     \
+    for (int i = s1; i < e1; ++i) {                                                                             \
+      const double px = cx[i], py = cy[i], pz = cz[i];                                                          \
+      const __m512d vx = _mm512_set1_pd(px), vy = _mm512_set1_pd(py), vz = _mm512_set1_pd(pz);                  \
+      int j = 0;                                                                                                \
+      for (; j + 8 <= n2; j += 8) {                                                                             \
+        const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(bx + j));                                          \
+        const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(by + j));                                          \
+        const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(bz + j));                                          \
+        const __m512d d2 = D2_EXPR(dx, dy, dz);                                                                 \
+        if (_mm512_cmp_pd_mask(d2, vr2, _CMP_LE_OQ) != 0) return true;                                          \
+      }                                                                                                         \
+      for (; j < n2; ++j) {                                                                                     \
+        const double dx = px - bx[j], dy = py - by[j], dz = pz - bz[j];                                         \
+        double d2 = dx * dx;                                                                                    \
+        d2 += dy * dy;                                                                                          \
+        d2 += dz * dz;                                                                                          \
+        if (d2 <= r2) return true;                                                                              \
+      }                                                                                                         \
+    }                                                                                                           \
+    return false;                                                                                               \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR static inline bool hasContactPaddedAvx512##SUFFIX(                                                       \
+      const double* __restrict__ cx, const double* __restrict__ cy, const double* __restrict__ cz,              \
+      int s1, int e1, int s2, int e2, double r2) noexcept {                                                     \
+    PROLOG                                                                                                      \
+    if ((e1 - s1) > (e2 - s2)) {                                                                                \
+      std::swap(s1, s2);                                                                                        \
+      std::swap(e1, e2);                                                                                        \
+    }                                                                                                           \
+    const int n2 = e2 - s2;                                                                                     \
+    if (n2 <= 0) return false;                                                                                  \
+    const double* bx = cx + s2;                                                                                 \
+    const double* by = cy + s2;                                                                                 \
+    const double* bz = cz + s2;                                                                                 \
+    if (n2 == 1) {                                                                                              \
+      const double dx = cx[s1] - bx[0], dy = cy[s1] - by[0], dz = cz[s1] - bz[0];                               \
+      double d2 = dx * dx;                                                                                      \
+      d2 += dy * dy;                                                                                            \
+      d2 += dz * dz;                                                                                            \
+      return d2 <= r2;                                                                                          \
+    }                                                                                                           \
+    const __m512d vr2 = _mm512_set1_pd(r2);                                                                     \
+    for (int i = s1; i < e1; ++i) {                                                                             \
+      const __m512d vx = _mm512_set1_pd(cx[i]), vy = _mm512_set1_pd(cy[i]), vz = _mm512_set1_pd(cz[i]);         \
+      for (int j = 0; j < n2; j += 8) {                                                                         \
+        const int rem = n2 - j;                                                                                 \
+        const __mmask8 km = (rem >= 8) ? (__mmask8)0xffu : (__mmask8)((1u << rem) - 1u);                        \
+        const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(bx + j));                                          \
+        const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(by + j));                                          \
+        const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(bz + j));                                          \
+        const __m512d d2 = D2_EXPR(dx, dy, dz);                                                                 \
+        if (_mm512_mask_cmp_pd_mask(km, d2, vr2, _CMP_LE_OQ) != 0) return true;                                 \
+      }                                                                                                         \
+    }                                                                                                           \
+    return false;                                                                                               \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void scanVoxelsDense64Avx512##SUFFIX(                                   \
+      const DenseVoxel* __restrict__ buckets, size_t nBuckets, const ChainRun* __restrict__ voxelRuns,          \
+      const int* __restrict__ denseGrid, const int64_t* __restrict__ denseOffs,                                 \
+      const double* __restrict__ cxPtr, const double* __restrict__ cyPtr, const double* __restrict__ czPtr,     \
+      uint64_t* __restrict__ needMask, const int* __restrict__ rawChain, double r2,                             \
+      int& remainingPotentialPairs, std::pair<int, int>* __restrict__ outPairs, int& nFound) noexcept {         \
+    PROLOG                                                                                                      \
+    /* Pass 1: intra-voxel multi-chain contacts first to prune needMask before 13-neighbor lookups. */          \
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {                                                            \
+      if (remainingPotentialPairs == 0) return;                                                                 \
+      const auto& bk = buckets[bIdx];                                                                           \
+      if (bk.runStart < 0) continue;                                                                            \
+      for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) {                                                        \
+        const auto& run1 = voxelRuns[(size_t)r1];                                                               \
+        if ((needMask[(size_t)run1.cid] & bk.chainMask) == 0ull) continue;                                      \
+        for (int r2Idx = r1 + 1; r2Idx < bk.runEnd; ++r2Idx) {                                                  \
+          const auto& run2 = voxelRuns[(size_t)r2Idx];                                                          \
+          if (((needMask[(size_t)run1.cid] >> run2.cid) & 1ull) == 0ull) continue;                              \
+          if (hasContactPaddedAvx512##SUFFIX(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start, run2.end,   \
+                                             r2)) {                                                             \
+            needMask[(size_t)run1.cid] &= ~(1ull << run2.cid);                                                  \
+            needMask[(size_t)run2.cid] &= ~(1ull << run1.cid);                                                  \
+            if (remainingPotentialPairs > 0) --remainingPotentialPairs;                                         \
+            const int ch1 = rawChain[(size_t)run1.cid], ch2 = rawChain[(size_t)run2.cid];                       \
+            outPairs[nFound++] = {std::min(ch1, ch2), std::max(ch1, ch2)};                                      \
+            if (remainingPotentialPairs == 0) return;                                                           \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+    /* Pass 2: 13 positive half-space neighbors with upfront needMask pruning. */                               \
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {                                                            \
+      if (remainingPotentialPairs == 0) return;                                                                 \
+      const auto& bk = buckets[bIdx];                                                                           \
+      const ChainRun bkSingle{bk.firstCid, bk.start, bk.start + bk.count};                                      \
+      const ChainRun* r1Ptr = (bk.runStart >= 0) ? (voxelRuns + bk.runStart) : &bkSingle;                       \
+      const int r1Cnt = (bk.runStart >= 0) ? (bk.runEnd - bk.runStart) : 1;                                     \
+      uint64_t bkNeed = 0ull;                                                                                   \
+      for (int i = 0; i < r1Cnt; ++i) bkNeed |= needMask[(size_t)r1Ptr[i].cid];                                 \
+      if (bkNeed == 0ull) continue;                                                                             \
+      const int64_t bkKey = (int64_t)bk.gPos;                                                                   \
+      for (int d = 0; d < 13; ++d) {                                                                            \
+        const int nbIdx = denseGrid[(size_t)(bkKey + denseOffs[d])];                                            \
+        if (nbIdx < 0) continue;                                                                                \
+        const auto& nb = buckets[(size_t)nbIdx];                                                                \
+        if ((bkNeed & nb.chainMask) == 0ull) continue;                                                          \
+        const ChainRun nbSingle{nb.firstCid, nb.start, nb.start + nb.count};                                    \
+        const ChainRun* r2Ptr = (nb.runStart >= 0) ? (voxelRuns + nb.runStart) : &nbSingle;                     \
+        const int r2Cnt = (nb.runStart >= 0) ? (nb.runEnd - nb.runStart) : 1;                                   \
+        for (int i = 0; i < r1Cnt; ++i) {                                                                       \
+          const auto& run1 = r1Ptr[i];                                                                          \
+          if ((needMask[(size_t)run1.cid] & nb.chainMask) == 0ull) continue;                                    \
+          for (int j = 0; j < r2Cnt; ++j) {                                                                     \
+            const auto& run2 = r2Ptr[j];                                                                        \
+            if (run1.cid == run2.cid || ((needMask[(size_t)run1.cid] >> run2.cid) & 1ull) == 0ull) continue;    \
+            if (hasContactPaddedAvx512##SUFFIX(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start,           \
+                                               run2.end, r2)) {                                                 \
+              needMask[(size_t)run1.cid] &= ~(1ull << run2.cid);                                                \
+              needMask[(size_t)run2.cid] &= ~(1ull << run1.cid);                                                \
+              if (remainingPotentialPairs > 0) --remainingPotentialPairs;                                       \
+              const int ch1 = rawChain[(size_t)run1.cid], ch2 = rawChain[(size_t)run2.cid];                     \
+              outPairs[nFound++] = {std::min(ch1, ch2), std::max(ch1, ch2)};                                    \
+              if (remainingPotentialPairs == 0) return;                                                         \
+            }                                                                                                   \
+          }                                                                                                     \
+        }                                                                                                       \
+        bkNeed = 0ull;                                                                                          \
+        for (int i = 0; i < r1Cnt; ++i) bkNeed |= needMask[(size_t)r1Ptr[i].cid];                               \
+        if (bkNeed == 0ull) break;                                                                              \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void checkBucketPaddedAvx512##SUFFIX(                                   \
+      size_t ia, double px, double py, double pz, int start, int end, const size_t* __restrict__ cellB,         \
+      const double* __restrict__ bx, const double* __restrict__ by, const double* __restrict__ bz,              \
+      uint8_t* __restrict__ hit15A, uint8_t* __restrict__ hit15B, uint8_t* __restrict__ hit20A,                 \
+      uint8_t* __restrict__ hit20B, bool& any15, bool& any20, int& rem) noexcept {                              \
+    PROLOG                                                                                                      \
+    if (hit15A[ia] && rem == 0) return;                                                                         \
+    const __m512d vpx = _mm512_set1_pd(px), vpy = _mm512_set1_pd(py), vpz = _mm512_set1_pd(pz);                 \
+    const __m512d vSure15 = _mm512_set1_pd(224.999999999999), vLim15 = _mm512_set1_pd(225.0);                   \
+    const __m512d vSure20 = _mm512_set1_pd(399.999999999999), vLim20 = _mm512_set1_pd(400.0);                   \
+    for (int p = start; p < end; p += 8) {                                                                      \
+      const int remLan = end - p;                                                                               \
+      const __mmask8 km = (remLan >= 8) ? (__mmask8)0xffu : (__mmask8)((1u << remLan) - 1u);                    \
+      const __m512d dx = _mm512_sub_pd(vpx, _mm512_loadu_pd(bx + p));                                           \
+      const __m512d dy = _mm512_sub_pd(vpy, _mm512_loadu_pd(by + p));                                           \
+      const __m512d dz = _mm512_sub_pd(vpz, _mm512_loadu_pd(bz + p));                                           \
+      const __m512d d2 = D2_EXPR(dx, dy, dz);                                                                   \
+      const unsigned mLe15 = (unsigned)_mm512_mask_cmp_pd_mask(km, d2, vLim15, _CMP_LE_OQ);                     \
+      unsigned mHit15 = 0u;                                                                                     \
+      if (mLe15) {                                                                                              \
+        mHit15 = (unsigned)_mm512_mask_cmp_pd_mask(km, d2, vSure15, _CMP_LT_OQ);                                \
+        unsigned mStrip = mLe15 & ~mHit15;                                                                      \
+        if (mStrip) {                                                                                           \
+          alignas(64) double d2s[8];                                                                            \
+          _mm512_store_pd(d2s, d2);                                                                             \
+          while (mStrip) {                                                                                      \
+            const int k = __builtin_ctz(mStrip);                                                                \
+            mStrip &= mStrip - 1u;                                                                              \
+            if (_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2s[k]))) < 15.0) mHit15 |= (1u << k);   \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+      if (mHit15) {                                                                                             \
+        hit15A[ia] = 1;                                                                                         \
+        any15 = true;                                                                                           \
+        while (mHit15) {                                                                                        \
+          const int k = __builtin_ctz(mHit15);                                                                  \
+          mHit15 &= mHit15 - 1u;                                                                                \
+          const size_t jb = cellB[(size_t)(p + k)];                                                             \
+          if (!hit15B[jb]) {                                                                                    \
+            hit15B[jb] = 1;                                                                                     \
+            --rem;                                                                                              \
+          }                                                                                                     \
+        }                                                                                                       \
+        if (rem == 0) return;                                                                                   \
+      } else if (!any15) {                                                                                      \
+        const unsigned mLe20 = (unsigned)_mm512_mask_cmp_pd_mask(km, d2, vLim20, _CMP_LE_OQ);                   \
+        if (mLe20) {                                                                                            \
+          unsigned mHit20 = (unsigned)_mm512_mask_cmp_pd_mask(km, d2, vSure20, _CMP_LT_OQ);                     \
+          unsigned mStrip = mLe20 & ~mHit20;                                                                    \
+          if (mStrip) {                                                                                         \
+            alignas(64) double d2s[8];                                                                          \
+            _mm512_store_pd(d2s, d2);                                                                           \
+            while (mStrip) {                                                                                    \
+              const int k = __builtin_ctz(mStrip);                                                              \
+              mStrip &= mStrip - 1u;                                                                            \
+              if (_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2s[k]))) < 20.0) mHit20 |= (1u << k); \
+            }                                                                                                   \
+          }                                                                                                     \
+          if (mHit20) {                                                                                         \
+            hit20A[ia] = 1;                                                                                     \
+            any20 = true;                                                                                       \
+            while (mHit20) {                                                                                    \
+              const int k = __builtin_ctz(mHit20);                                                              \
+              mHit20 &= mHit20 - 1u;                                                                            \
+              hit20B[cellB[(size_t)(p + k)]] = 1;                                                               \
+            }                                                                                                   \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void pickInterfaceScanDenseAvx512##SUFFIX(                              \
+      const Token* __restrict__ tok, const int* __restrict__ a, size_t na,                                      \
+      double bMinX, double bMaxX, double bMinY, double bMaxY, double bMinZ, double bMaxZ,                       \
+      int64_t cMinX, int64_t cMinY, int64_t cMinZ, int64_t nx, int64_t ny, int64_t nz,                          \
+      int64_t sx, int64_t sy, const int* __restrict__ denseB, const PickVoxel* __restrict__ buckets,            \
+      int* __restrict__ bkRem15, const size_t* __restrict__ cellB,                                              \
+      const double* __restrict__ bx, const double* __restrict__ by, const double* __restrict__ bz,              \
+      uint8_t* __restrict__ hit15A, uint8_t* __restrict__ hit15B, uint8_t* __restrict__ hit20A,                 \
+      uint8_t* __restrict__ hit20B, bool& any15, bool& any20) noexcept {                                        \
+    PROLOG                                                                                                      \
+    constexpr double INV_CELL = 16.0 / 321.0;                                                                   \
+    const double loX = bMinX - 20.0625, hiX = bMaxX + 20.0625;                                                  \
+    const double loY = bMinY - 20.0625, hiY = bMaxY + 20.0625;                                                  \
+    const double loZ = bMinZ - 20.0625, hiZ = bMaxZ + 20.0625;                                                  \
+    for (size_t ia = 0; ia < na; ++ia) {                                                                        \
+      const auto& pa = tok[(size_t)a[ia]].c;                                                                    \
+      if (pa[0] < loX || pa[0] > hiX || pa[1] < loY || pa[1] > hiY || pa[2] < loZ || pa[2] > hiZ) continue;     \
+      const int64_t cx = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[0] * INV_CELL)));  \
+      const int64_t cy = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[1] * INV_CELL)));  \
+      const int64_t cz = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[2] * INV_CELL)));  \
+      const int64_t cx0 = cx - cMinX + 1, cy0 = cy - cMinY + 1, cz0 = cz - cMinZ + 1;                            \
+      int centerBid = -1;                                                                                       \
+      if (cx0 >= 0 && cx0 < nx && cy0 >= 0 && cy0 < ny && cz0 >= 0 && cz0 < nz) {                               \
+        centerBid = denseB[(size_t)(cx0 * sx + cy0 * sy + cz0)];                                                \
+        if (centerBid >= 0 && !(hit15A[ia] && bkRem15[(size_t)centerBid] == 0)) {                               \
+          const auto& bk = buckets[(size_t)centerBid];                                                          \
+          checkBucketPaddedAvx512##SUFFIX(ia, pa[0], pa[1], pa[2], bk.start, bk.start + bk.count, cellB, bx,    \
+                                          by, bz, hit15A, hit15B, hit20A, hit20B, any15, any20,                 \
+                                          bkRem15[(size_t)centerBid]);                                          \
+        }                                                                                                       \
+      }                                                                                                         \
+      const int64_t ox0 = std::max<int64_t>(0, cx - cMinX), ox1 = std::min<int64_t>(nx - 1, cx - cMinX + 2);    \
+      const int64_t oy0 = std::max<int64_t>(0, cy - cMinY), oy1 = std::min<int64_t>(ny - 1, cy - cMinY + 2);    \
+      const int64_t oz0 = std::max<int64_t>(0, cz - cMinZ), oz1 = std::min<int64_t>(nz - 1, cz - cMinZ + 2);    \
+      for (int64_t ox = ox0; ox <= ox1; ++ox) {                                                                 \
+        const int64_t xBase = ox * sx;                                                                          \
+        for (int64_t oy = oy0; oy <= oy1; ++oy) {                                                               \
+          const int64_t xyBase = xBase + oy * sy;                                                               \
+          for (int64_t oz = oz0; oz <= oz1; ++oz) {                                                             \
+            const int bid = denseB[(size_t)(xyBase + oz)];                                                      \
+            if (bid < 0 || bid == centerBid) continue;                                                          \
+            if (hit15A[ia] && bkRem15[(size_t)bid] == 0) continue;                                              \
+            const auto& bk = buckets[(size_t)bid];                                                              \
+            checkBucketPaddedAvx512##SUFFIX(ia, pa[0], pa[1], pa[2], bk.start, bk.start + bk.count, cellB, bx,  \
+                                            by, bz, hit15A, hit15B, hit20A, hit20B, any15, any20,               \
+                                            bkRem15[(size_t)bid]);                                              \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline size_t cropDistRunAvx512##SUFFIX(                                       \
+      const Token* __restrict__ tPtr, const int* __restrict__ vPtr, size_t vi, size_t nValid,                   \
+      double qx, double qy, double qz, DistTok* __restrict__ order) noexcept {                                  \
+    PROLOG                                                                                                      \
+    const __m512d vqx = _mm512_set1_pd(qx), vqy = _mm512_set1_pd(qy), vqz = _mm512_set1_pd(qz);                 \
+    const __m512d vLo = _mm512_set1_pd(0x1p-511), vHi = _mm512_set1_pd(0x1p510), vZero = _mm512_setzero_pd();   \
+    const __m512i vAbsMask = _mm512_set1_epi64(0x7fffffffffffffffll);                                           \
+    for (; vi + 8 <= nValid; vi += 8) {                                                                         \
+      const int t0 = vPtr[vi], t1 = vPtr[vi + 1], t2 = vPtr[vi + 2], t3 = vPtr[vi + 3];                         \
+      const int t4 = vPtr[vi + 4], t5 = vPtr[vi + 5], t6 = vPtr[vi + 6], t7 = vPtr[vi + 7];                     \
+      const __m512d vx = _mm512_set_pd(tPtr[t7].c[0], tPtr[t6].c[0], tPtr[t5].c[0], tPtr[t4].c[0],              \
+                                       tPtr[t3].c[0], tPtr[t2].c[0], tPtr[t1].c[0], tPtr[t0].c[0]);             \
+      const __m512d vy = _mm512_set_pd(tPtr[t7].c[1], tPtr[t6].c[1], tPtr[t5].c[1], tPtr[t4].c[1],              \
+                                       tPtr[t3].c[1], tPtr[t2].c[1], tPtr[t1].c[1], tPtr[t0].c[1]);             \
+      const __m512d vz = _mm512_set_pd(tPtr[t7].c[2], tPtr[t6].c[2], tPtr[t5].c[2], tPtr[t4].c[2],              \
+                                       tPtr[t3].c[2], tPtr[t2].c[2], tPtr[t1].c[2], tPtr[t0].c[2]);             \
+      const __m512d dx = _mm512_sub_pd(vx, vqx), dy = _mm512_sub_pd(vy, vqy), dz = _mm512_sub_pd(vz, vqz);      \
+      const __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dx), vAbsMask));              \
+      const __m512d ay = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dy), vAbsMask));              \
+      const __m512d az = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dz), vAbsMask));              \
+      const __m512d lg = _mm512_max_pd(ax, _mm512_max_pd(ay, az));                                              \
+      const __mmask8 okZero = _mm512_cmp_pd_mask(lg, vZero, _CMP_EQ_OQ);                                        \
+      const __mmask8 okRange = _mm512_cmp_pd_mask(lg, vLo, _CMP_GE_OQ) & _mm512_cmp_pd_mask(lg, vHi, _CMP_LE_OQ); \
+      const __mmask8 nanM = _mm512_cmp_pd_mask(dx, dx, _CMP_UNORD_Q) | _mm512_cmp_pd_mask(dy, dy, _CMP_UNORD_Q) | \
+                            _mm512_cmp_pd_mask(dz, dz, _CMP_UNORD_Q);                                           \
+      if (((okZero | okRange) & ~nanM) != 0xff) return vi;                                                      \
+      const __m512d vd = _mm512_sqrt_pd(D2_EXPR(dx, dy, dz));                                                   \
+      alignas(64) double ds[8];                                                                                 \
+      _mm512_store_pd(ds, vd);                                                                                  \
+      order[vi + 0] = {ds[0], t0}; order[vi + 1] = {ds[1], t1};                                                 \
+      order[vi + 2] = {ds[2], t2}; order[vi + 3] = {ds[3], t3};                                                 \
+      order[vi + 4] = {ds[4], t4}; order[vi + 5] = {ds[5], t5};                                                 \
+      order[vi + 6] = {ds[6], t6}; order[vi + 7] = {ds[7], t7};                                                 \
+    }                                                                                                           \
+    return vi;                                                                                                  \
+  }
+
+#define B2CROP_DEFINE_AVX2_KERNELS(SUFFIX, ATTR, PROLOG, D2_EXPR)                                               \
+  ATTR __attribute__((noinline)) inline bool hasContactSoAAvx2##SUFFIX(                                         \
+      const double* __restrict__ cx, const double* __restrict__ cy, const double* __restrict__ cz,              \
+      int s1, int e1, const double* __restrict__ bx, const double* __restrict__ by,                             \
+      const double* __restrict__ bz, int n2, double r2) noexcept {                                              \
+    PROLOG                                                                                                      \
+    const __m256d vr2 = _mm256_set1_pd(r2);                                                                     \
+    for (int i = s1; i < e1; ++i) {                                                                             \
+      const double px = cx[i], py = cy[i], pz = cz[i];                                                          \
+      const __m256d vx = _mm256_set1_pd(px), vy = _mm256_set1_pd(py), vz = _mm256_set1_pd(pz);                  \
+      int j = 0;                                                                                                \
+      for (; j + 4 <= n2; j += 4) {                                                                             \
+        const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + j));                                          \
+        const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(by + j));                                          \
+        const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + j));                                          \
+        const __m256d d2 = D2_EXPR(dx, dy, dz);                                                                 \
+        if (_mm256_movemask_pd(_mm256_cmp_pd(d2, vr2, _CMP_LE_OQ)) != 0) return true;                           \
+      }                                                                                                         \
+      for (; j < n2; ++j) {                                                                                     \
+        const double dx = px - bx[j], dy = py - by[j], dz = pz - bz[j];                                         \
+        double d2 = dx * dx;                                                                                    \
+        d2 += dy * dy;                                                                                          \
+        d2 += dz * dz;                                                                                          \
+        if (d2 <= r2) return true;                                                                              \
+      }                                                                                                         \
+    }                                                                                                           \
+    return false;                                                                                               \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR static inline bool hasContactPaddedAvx2##SUFFIX(                                                         \
+      const double* __restrict__ cx, const double* __restrict__ cy, const double* __restrict__ cz,              \
+      int s1, int e1, int s2, int e2, double r2) noexcept {                                                     \
+    PROLOG                                                                                                      \
+    if ((e1 - s1) > (e2 - s2)) {                                                                                \
+      std::swap(s1, s2);                                                                                        \
+      std::swap(e1, e2);                                                                                        \
+    }                                                                                                           \
+    const int n2 = e2 - s2;                                                                                     \
+    if (n2 <= 0) return false;                                                                                  \
+    const double* bx = cx + s2;                                                                                 \
+    const double* by = cy + s2;                                                                                 \
+    const double* bz = cz + s2;                                                                                 \
+    if (n2 < 4) {                                                                                               \
+      for (int i = s1; i < e1; ++i) {                                                                           \
+        const double px = cx[i], py = cy[i], pz = cz[i];                                                        \
+        for (int j = 0; j < n2; ++j) {                                                                          \
+          const double dx = px - bx[j], dy = py - by[j], dz = pz - bz[j];                                       \
+          double d2 = dx * dx;                                                                                  \
+          d2 += dy * dy;                                                                                        \
+          d2 += dz * dz;                                                                                        \
+          if (d2 <= r2) return true;                                                                            \
+        }                                                                                                       \
+      }                                                                                                         \
+      return false;                                                                                             \
+    }                                                                                                           \
+    return hasContactSoAAvx2##SUFFIX(cx, cy, cz, s1, e1, bx, by, bz, n2, r2);                                   \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void scanVoxelsDense64Avx2##SUFFIX(                                     \
+      const DenseVoxel* __restrict__ buckets, size_t nBuckets, const ChainRun* __restrict__ voxelRuns,          \
+      const int* __restrict__ denseGrid, const int64_t* __restrict__ denseOffs,                                 \
+      const double* __restrict__ cxPtr, const double* __restrict__ cyPtr, const double* __restrict__ czPtr,     \
+      uint64_t* __restrict__ needMask, const int* __restrict__ rawChain, double r2,                             \
+      int& remainingPotentialPairs, std::pair<int, int>* __restrict__ outPairs, int& nFound) noexcept {         \
+    PROLOG                                                                                                      \
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {                                                            \
+      if (remainingPotentialPairs == 0) return;                                                                 \
+      const auto& bk = buckets[bIdx];                                                                           \
+      if (bk.runStart < 0) continue;                                                                            \
+      for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) {                                                        \
+        const auto& run1 = voxelRuns[(size_t)r1];                                                               \
+        if ((needMask[(size_t)run1.cid] & bk.chainMask) == 0ull) continue;                                      \
+        for (int r2Idx = r1 + 1; r2Idx < bk.runEnd; ++r2Idx) {                                                  \
+          const auto& run2 = voxelRuns[(size_t)r2Idx];                                                          \
+          if (((needMask[(size_t)run1.cid] >> run2.cid) & 1ull) == 0ull) continue;                              \
+          if (hasContactPaddedAvx2##SUFFIX(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start, run2.end,     \
+                                           r2)) {                                                               \
+            needMask[(size_t)run1.cid] &= ~(1ull << run2.cid);                                                  \
+            needMask[(size_t)run2.cid] &= ~(1ull << run1.cid);                                                  \
+            if (remainingPotentialPairs > 0) --remainingPotentialPairs;                                         \
+            const int ch1 = rawChain[(size_t)run1.cid], ch2 = rawChain[(size_t)run2.cid];                       \
+            outPairs[nFound++] = {std::min(ch1, ch2), std::max(ch1, ch2)};                                      \
+            if (remainingPotentialPairs == 0) return;                                                           \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {                                                            \
+      if (remainingPotentialPairs == 0) return;                                                                 \
+      const auto& bk = buckets[bIdx];                                                                           \
+      const ChainRun bkSingle{bk.firstCid, bk.start, bk.start + bk.count};                                      \
+      const ChainRun* r1Ptr = (bk.runStart >= 0) ? (voxelRuns + bk.runStart) : &bkSingle;                       \
+      const int r1Cnt = (bk.runStart >= 0) ? (bk.runEnd - bk.runStart) : 1;                                     \
+      uint64_t bkNeed = 0ull;                                                                                   \
+      for (int i = 0; i < r1Cnt; ++i) bkNeed |= needMask[(size_t)r1Ptr[i].cid];                                 \
+      if (bkNeed == 0ull) continue;                                                                             \
+      const int64_t bkKey = (int64_t)bk.gPos;                                                                   \
+      for (int d = 0; d < 13; ++d) {                                                                            \
+        const int nbIdx = denseGrid[(size_t)(bkKey + denseOffs[d])];                                            \
+        if (nbIdx < 0) continue;                                                                                \
+        const auto& nb = buckets[(size_t)nbIdx];                                                                \
+        if ((bkNeed & nb.chainMask) == 0ull) continue;                                                          \
+        const ChainRun nbSingle{nb.firstCid, nb.start, nb.start + nb.count};                                    \
+        const ChainRun* r2Ptr = (nb.runStart >= 0) ? (voxelRuns + nb.runStart) : &nbSingle;                     \
+        const int r2Cnt = (nb.runStart >= 0) ? (nb.runEnd - nb.runStart) : 1;                                   \
+        for (int i = 0; i < r1Cnt; ++i) {                                                                       \
+          const auto& run1 = r1Ptr[i];                                                                          \
+          if ((needMask[(size_t)run1.cid] & nb.chainMask) == 0ull) continue;                                    \
+          for (int j = 0; j < r2Cnt; ++j) {                                                                     \
+            const auto& run2 = r2Ptr[j];                                                                        \
+            if (run1.cid == run2.cid || ((needMask[(size_t)run1.cid] >> run2.cid) & 1ull) == 0ull) continue;    \
+            if (hasContactPaddedAvx2##SUFFIX(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start,             \
+                                             run2.end, r2)) {                                                   \
+              needMask[(size_t)run1.cid] &= ~(1ull << run2.cid);                                                \
+              needMask[(size_t)run2.cid] &= ~(1ull << run1.cid);                                                \
+              if (remainingPotentialPairs > 0) --remainingPotentialPairs;                                       \
+              const int ch1 = rawChain[(size_t)run1.cid], ch2 = rawChain[(size_t)run2.cid];                     \
+              outPairs[nFound++] = {std::min(ch1, ch2), std::max(ch1, ch2)};                                    \
+              if (remainingPotentialPairs == 0) return;                                                         \
+            }                                                                                                   \
+          }                                                                                                     \
+        }                                                                                                       \
+        bkNeed = 0ull;                                                                                          \
+        for (int i = 0; i < r1Cnt; ++i) bkNeed |= needMask[(size_t)r1Ptr[i].cid];                               \
+        if (bkNeed == 0ull) break;                                                                              \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void checkBucketPaddedAvx2##SUFFIX(                                     \
+      size_t ia, double px, double py, double pz, int start, int end, const size_t* __restrict__ cellB,         \
+      const double* __restrict__ bx, const double* __restrict__ by, const double* __restrict__ bz,              \
+      uint8_t* __restrict__ hit15A, uint8_t* __restrict__ hit15B, uint8_t* __restrict__ hit20A,                 \
+      uint8_t* __restrict__ hit20B, bool& any15, bool& any20, int& rem) noexcept {                              \
+    PROLOG                                                                                                      \
+    if (hit15A[ia] && rem == 0) return;                                                                         \
+    const __m256d vpx = _mm256_set1_pd(px), vpy = _mm256_set1_pd(py), vpz = _mm256_set1_pd(pz);                 \
+    const __m256d vSure15 = _mm256_set1_pd(224.999999999999), vLim15 = _mm256_set1_pd(225.0);                   \
+    const __m256d vSure20 = _mm256_set1_pd(399.999999999999), vLim20 = _mm256_set1_pd(400.0);                   \
+    int p = start;                                                                                              \
+    for (; p + 4 <= end; p += 4) {                                                                              \
+      const __m256d dx = _mm256_sub_pd(vpx, _mm256_loadu_pd(bx + p));                                           \
+      const __m256d dy = _mm256_sub_pd(vpy, _mm256_loadu_pd(by + p));                                           \
+      const __m256d dz = _mm256_sub_pd(vpz, _mm256_loadu_pd(bz + p));                                           \
+      const __m256d d2 = D2_EXPR(dx, dy, dz);                                                                   \
+      const unsigned mLe15 = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, vLim15, _CMP_LE_OQ));               \
+      unsigned mHit15 = 0u;                                                                                     \
+      if (mLe15) {                                                                                              \
+        mHit15 = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, vSure15, _CMP_LT_OQ));                          \
+        unsigned mStrip = mLe15 & ~mHit15;                                                                      \
+        if (mStrip) {                                                                                           \
+          alignas(32) double d2s[4];                                                                            \
+          _mm256_store_pd(d2s, d2);                                                                             \
+          while (mStrip) {                                                                                      \
+            const int k = __builtin_ctz(mStrip);                                                                \
+            mStrip &= mStrip - 1u;                                                                              \
+            if (_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2s[k]))) < 15.0) mHit15 |= (1u << k);   \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+      if (mHit15) {                                                                                             \
+        hit15A[ia] = 1;                                                                                         \
+        any15 = true;                                                                                           \
+        while (mHit15) {                                                                                        \
+          const int k = __builtin_ctz(mHit15);                                                                  \
+          mHit15 &= mHit15 - 1u;                                                                                \
+          const size_t jb = cellB[(size_t)(p + k)];                                                             \
+          if (!hit15B[jb]) {                                                                                    \
+            hit15B[jb] = 1;                                                                                     \
+            --rem;                                                                                              \
+          }                                                                                                     \
+        }                                                                                                       \
+        if (rem == 0) return;                                                                                   \
+      } else if (!any15) {                                                                                      \
+        const unsigned mLe20 = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, vLim20, _CMP_LE_OQ));             \
+        if (mLe20) {                                                                                            \
+          unsigned mHit20 = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, vSure20, _CMP_LT_OQ));               \
+          unsigned mStrip = mLe20 & ~mHit20;                                                                    \
+          if (mStrip) {                                                                                         \
+            alignas(32) double d2s[4];                                                                          \
+            _mm256_store_pd(d2s, d2);                                                                           \
+            while (mStrip) {                                                                                    \
+              const int k = __builtin_ctz(mStrip);                                                              \
+              mStrip &= mStrip - 1u;                                                                            \
+              if (_mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2s[k]))) < 20.0) mHit20 |= (1u << k); \
+            }                                                                                                   \
+          }                                                                                                     \
+          if (mHit20) {                                                                                         \
+            hit20A[ia] = 1;                                                                                     \
+            any20 = true;                                                                                       \
+            while (mHit20) {                                                                                    \
+              const int k = __builtin_ctz(mHit20);                                                              \
+              mHit20 &= mHit20 - 1u;                                                                            \
+              hit20B[cellB[(size_t)(p + k)]] = 1;                                                               \
+            }                                                                                                   \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+    for (; p < end; ++p) {                                                                                      \
+      const size_t jb = cellB[(size_t)p];                                                                       \
+      if (hit15A[ia] && hit15B[jb]) continue;                                                                   \
+      const double dx = px - bx[(size_t)p], dy = py - by[(size_t)p], dz = pz - bz[(size_t)p];                   \
+      double d2 = dx * dx;                                                                                      \
+      d2 += dy * dy;                                                                                            \
+      d2 += dz * dz;                                                                                            \
+      if (d2 < 224.999999999999 ||                                                                              \
+          (d2 <= 225.0 && _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2))) < 15.0)) {               \
+        hit15A[ia] = 1;                                                                                         \
+        any15 = true;                                                                                           \
+        if (!hit15B[jb]) { hit15B[jb] = 1; --rem; }                                                             \
+        if (rem == 0) return;                                                                                   \
+      } else if (!any15 &&                                                                                      \
+                 (d2 < 399.999999999999 ||                                                                      \
+                  (d2 <= 400.0 && _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(d2))) < 20.0))) {      \
+        hit20A[ia] = 1;                                                                                         \
+        hit20B[jb] = 1;                                                                                         \
+        any20 = true;                                                                                           \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline void pickInterfaceScanDenseAvx2##SUFFIX(                                \
+      const Token* __restrict__ tok, const int* __restrict__ a, size_t na,                                      \
+      double bMinX, double bMaxX, double bMinY, double bMaxY, double bMinZ, double bMaxZ,                       \
+      int64_t cMinX, int64_t cMinY, int64_t cMinZ, int64_t nx, int64_t ny, int64_t nz,                          \
+      int64_t sx, int64_t sy, const int* __restrict__ denseB, const PickVoxel* __restrict__ buckets,            \
+      int* __restrict__ bkRem15, const size_t* __restrict__ cellB,                                              \
+      const double* __restrict__ bx, const double* __restrict__ by, const double* __restrict__ bz,              \
+      uint8_t* __restrict__ hit15A, uint8_t* __restrict__ hit15B, uint8_t* __restrict__ hit20A,                 \
+      uint8_t* __restrict__ hit20B, bool& any15, bool& any20) noexcept {                                        \
+    PROLOG                                                                                                      \
+    constexpr double INV_CELL = 16.0 / 321.0;                                                                   \
+    const double loX = bMinX - 20.0625, hiX = bMaxX + 20.0625;                                                  \
+    const double loY = bMinY - 20.0625, hiY = bMaxY + 20.0625;                                                  \
+    const double loZ = bMinZ - 20.0625, hiZ = bMaxZ + 20.0625;                                                  \
+    for (size_t ia = 0; ia < na; ++ia) {                                                                        \
+      const auto& pa = tok[(size_t)a[ia]].c;                                                                    \
+      if (pa[0] < loX || pa[0] > hiX || pa[1] < loY || pa[1] > hiY || pa[2] < loZ || pa[2] > hiZ) continue;     \
+      const int64_t cx = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[0] * INV_CELL)));  \
+      const int64_t cy = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[1] * INV_CELL)));  \
+      const int64_t cz = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(pa[2] * INV_CELL)));  \
+      const int64_t cx0 = cx - cMinX + 1, cy0 = cy - cMinY + 1, cz0 = cz - cMinZ + 1;                            \
+      int centerBid = -1;                                                                                       \
+      if (cx0 >= 0 && cx0 < nx && cy0 >= 0 && cy0 < ny && cz0 >= 0 && cz0 < nz) {                               \
+        centerBid = denseB[(size_t)(cx0 * sx + cy0 * sy + cz0)];                                                \
+        if (centerBid >= 0 && !(hit15A[ia] && bkRem15[(size_t)centerBid] == 0)) {                               \
+          const auto& bk = buckets[(size_t)centerBid];                                                          \
+          checkBucketPaddedAvx2##SUFFIX(ia, pa[0], pa[1], pa[2], bk.start, bk.start + bk.count, cellB, bx,      \
+                                        by, bz, hit15A, hit15B, hit20A, hit20B, any15, any20,                   \
+                                        bkRem15[(size_t)centerBid]);                                            \
+        }                                                                                                       \
+      }                                                                                                         \
+      const int64_t ox0 = std::max<int64_t>(0, cx - cMinX), ox1 = std::min<int64_t>(nx - 1, cx - cMinX + 2);    \
+      const int64_t oy0 = std::max<int64_t>(0, cy - cMinY), oy1 = std::min<int64_t>(ny - 1, cy - cMinY + 2);    \
+      const int64_t oz0 = std::max<int64_t>(0, cz - cMinZ), oz1 = std::min<int64_t>(nz - 1, cz - cMinZ + 2);    \
+      for (int64_t ox = ox0; ox <= ox1; ++ox) {                                                                 \
+        const int64_t xBase = ox * sx;                                                                          \
+        for (int64_t oy = oy0; oy <= oy1; ++oy) {                                                               \
+          const int64_t xyBase = xBase + oy * sy;                                                               \
+          for (int64_t oz = oz0; oz <= oz1; ++oz) {                                                             \
+            const int bid = denseB[(size_t)(xyBase + oz)];                                                      \
+            if (bid < 0 || bid == centerBid) continue;                                                          \
+            if (hit15A[ia] && bkRem15[(size_t)bid] == 0) continue;                                              \
+            const auto& bk = buckets[(size_t)bid];                                                              \
+            checkBucketPaddedAvx2##SUFFIX(ia, pa[0], pa[1], pa[2], bk.start, bk.start + bk.count, cellB, bx,    \
+                                          by, bz, hit15A, hit15B, hit20A, hit20B, any15, any20,                 \
+                                          bkRem15[(size_t)bid]);                                                \
+          }                                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+  }                                                                                                             \
+                                                                                                                \
+  ATTR __attribute__((noinline)) inline size_t cropDistRunAvx2##SUFFIX(                                         \
+      const Token* __restrict__ tPtr, const int* __restrict__ vPtr, size_t vi, size_t nValid,                   \
+      double qx, double qy, double qz, DistTok* __restrict__ order) noexcept {                                  \
+    PROLOG                                                                                                      \
+    const __m256d vqx = _mm256_set1_pd(qx), vqy = _mm256_set1_pd(qy), vqz = _mm256_set1_pd(qz);                 \
+    const __m256d vLo = _mm256_set1_pd(0x1p-511), vHi = _mm256_set1_pd(0x1p510), vZero = _mm256_setzero_pd();   \
+    const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffll));                     \
+    for (; vi + 4 <= nValid; vi += 4) {                                                                         \
+      const int t0 = vPtr[vi], t1 = vPtr[vi + 1], t2 = vPtr[vi + 2], t3 = vPtr[vi + 3];                         \
+      const __m256d vx = _mm256_set_pd(tPtr[t3].c[0], tPtr[t2].c[0], tPtr[t1].c[0], tPtr[t0].c[0]);             \
+      const __m256d vy = _mm256_set_pd(tPtr[t3].c[1], tPtr[t2].c[1], tPtr[t1].c[1], tPtr[t0].c[1]);             \
+      const __m256d vz = _mm256_set_pd(tPtr[t3].c[2], tPtr[t2].c[2], tPtr[t1].c[2], tPtr[t0].c[2]);             \
+      const __m256d dx = _mm256_sub_pd(vx, vqx), dy = _mm256_sub_pd(vy, vqy), dz = _mm256_sub_pd(vz, vqz);      \
+      const __m256d ax = _mm256_and_pd(dx, vAbsMask), ay = _mm256_and_pd(dy, vAbsMask),                         \
+                    az = _mm256_and_pd(dz, vAbsMask);                                                           \
+      const __m256d lg = _mm256_max_pd(ax, _mm256_max_pd(ay, az));                                              \
+      const int okZero = _mm256_movemask_pd(_mm256_cmp_pd(lg, vZero, _CMP_EQ_OQ));                              \
+      const int okRange = _mm256_movemask_pd(                                                                   \
+          _mm256_and_pd(_mm256_cmp_pd(lg, vLo, _CMP_GE_OQ), _mm256_cmp_pd(lg, vHi, _CMP_LE_OQ)));               \
+      const int nanM = _mm256_movemask_pd(_mm256_cmp_pd(dx, dx, _CMP_UNORD_Q)) |                                \
+                       _mm256_movemask_pd(_mm256_cmp_pd(dy, dy, _CMP_UNORD_Q)) |                                \
+                       _mm256_movemask_pd(_mm256_cmp_pd(dz, dz, _CMP_UNORD_Q));                                 \
+      if (((okZero | okRange) & ~nanM) != 0xf) return vi;                                                       \
+      const __m256d vd = _mm256_sqrt_pd(D2_EXPR(dx, dy, dz));                                                   \
+      alignas(32) double ds[4];                                                                                 \
+      _mm256_store_pd(ds, vd);                                                                                  \
+      order[vi + 0] = {ds[0], t0}; order[vi + 1] = {ds[1], t1};                                                 \
+      order[vi + 2] = {ds[2], t2}; order[vi + 3] = {ds[3], t3};                                                 \
+    }                                                                                                           \
+    return vi;                                                                                                  \
+  }
+
+B2CROP_DEFINE_AVX512_KERNELS(NoFma, __attribute__((target("avx512f") B2CROP_NO_CONTRACT_ATTR)),
+                             B2CROP_CLANG_FP_CONTRACT_OFF, B2CROP_D2_512_NOFMA)
+B2CROP_DEFINE_AVX2_KERNELS(NoFma, __attribute__((target("avx2") B2CROP_NO_CONTRACT_ATTR)),
+                           B2CROP_CLANG_FP_CONTRACT_OFF, B2CROP_D2_256_NOFMA)
+#if defined(__FMA__) || defined(__AVX512F__)
+B2CROP_DEFINE_AVX512_KERNELS(Fma, __attribute__((target("avx512f"))), , B2CROP_D2_512_FMA)
+B2CROP_DEFINE_AVX2_KERNELS(Fma, __attribute__((target("avx2,fma"))), , B2CROP_D2_256_FMA)
+#endif
+
+#undef B2CROP_DEFINE_AVX512_KERNELS
+#undef B2CROP_DEFINE_AVX2_KERNELS
+#undef B2CROP_D2_512_NOFMA
+#undef B2CROP_D2_512_FMA
+#undef B2CROP_D2_256_NOFMA
+#undef B2CROP_D2_256_FMA
+
+__attribute__((target("avx512f"), noinline))
+inline void updateMinMaxAllAvx512(
+    const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+    const int* __restrict__ pcid, size_t nFin,
+    double* __restrict__ minX, double* __restrict__ maxX,
+    double* __restrict__ minY, double* __restrict__ maxY,
+    double* __restrict__ minZ, double* __restrict__ maxZ) noexcept {
+  for (size_t i = 0; i < nFin;) {
+    const int c = pcid[i];
+    size_t j = i + 1;
+    while (j < nFin && pcid[j] == c) ++j;
+    double lx = minX[(size_t)c], hx = maxX[(size_t)c];
+    double ly = minY[(size_t)c], hy = maxY[(size_t)c];
+    double lz = minZ[(size_t)c], hz = maxZ[(size_t)c];
+    size_t k = i;
+    if (j - i >= 8) {
+      __m512d vMinX = _mm512_set1_pd(lx), vMaxX = _mm512_set1_pd(hx);
+      __m512d vMinY = _mm512_set1_pd(ly), vMaxY = _mm512_set1_pd(hy);
+      __m512d vMinZ = _mm512_set1_pd(lz), vMaxZ = _mm512_set1_pd(hz);
+      for (; k + 8 <= j; k += 8) {
+        const __m512d vx = _mm512_loadu_pd(px + k);
+        const __m512d vy = _mm512_loadu_pd(py + k);
+        const __m512d vz = _mm512_loadu_pd(pz + k);
+        vMinX = _mm512_min_pd(vMinX, vx); vMaxX = _mm512_max_pd(vMaxX, vx);
+        vMinY = _mm512_min_pd(vMinY, vy); vMaxY = _mm512_max_pd(vMaxY, vy);
+        vMinZ = _mm512_min_pd(vMinZ, vz); vMaxZ = _mm512_max_pd(vMaxZ, vz);
+      }
+      lx = _mm512_reduce_min_pd(vMinX); hx = _mm512_reduce_max_pd(vMaxX);
+      ly = _mm512_reduce_min_pd(vMinY); hy = _mm512_reduce_max_pd(vMaxY);
+      lz = _mm512_reduce_min_pd(vMinZ); hz = _mm512_reduce_max_pd(vMaxZ);
+    }
+    for (; k < j; ++k) {
+      const double x = px[k], y = py[k], z = pz[k];
+      if (x < lx) lx = x;
+      if (x > hx) hx = x;
+      if (y < ly) ly = y;
+      if (y > hy) hy = y;
+      if (z < lz) lz = z;
+      if (z > hz) hz = z;
+    }
+    minX[(size_t)c] = lx; maxX[(size_t)c] = hx;
+    minY[(size_t)c] = ly; maxY[(size_t)c] = hy;
+    minZ[(size_t)c] = lz; maxZ[(size_t)c] = hz;
+    i = j;
+  }
+}
+
+__attribute__((target("avx2"), noinline))
+inline void updateMinMaxAllAvx2(
+    const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+    const int* __restrict__ pcid, size_t nFin,
+    double* __restrict__ minX, double* __restrict__ maxX,
+    double* __restrict__ minY, double* __restrict__ maxY,
+    double* __restrict__ minZ, double* __restrict__ maxZ) noexcept {
+  for (size_t i = 0; i < nFin;) {
+    const int c = pcid[i];
+    size_t j = i + 1;
+    while (j < nFin && pcid[j] == c) ++j;
+    double lx = minX[(size_t)c], hx = maxX[(size_t)c];
+    double ly = minY[(size_t)c], hy = maxY[(size_t)c];
+    double lz = minZ[(size_t)c], hz = maxZ[(size_t)c];
+    size_t k = i;
+    if (j - i >= 4) {
+      __m256d vMinX = _mm256_set1_pd(lx), vMaxX = _mm256_set1_pd(hx);
+      __m256d vMinY = _mm256_set1_pd(ly), vMaxY = _mm256_set1_pd(hy);
+      __m256d vMinZ = _mm256_set1_pd(lz), vMaxZ = _mm256_set1_pd(hz);
+      for (; k + 4 <= j; k += 4) {
+        const __m256d vx = _mm256_loadu_pd(px + k);
+        const __m256d vy = _mm256_loadu_pd(py + k);
+        const __m256d vz = _mm256_loadu_pd(pz + k);
+        vMinX = _mm256_min_pd(vMinX, vx); vMaxX = _mm256_max_pd(vMaxX, vx);
+        vMinY = _mm256_min_pd(vMinY, vy); vMaxY = _mm256_max_pd(vMaxY, vy);
+        vMinZ = _mm256_min_pd(vMinZ, vz); vMaxZ = _mm256_max_pd(vMaxZ, vz);
+      }
+      alignas(32) double tmp[24];
+      _mm256_store_pd(tmp + 0, vMinX); _mm256_store_pd(tmp + 4, vMaxX);
+      _mm256_store_pd(tmp + 8, vMinY); _mm256_store_pd(tmp + 12, vMaxY);
+      _mm256_store_pd(tmp + 16, vMinZ); _mm256_store_pd(tmp + 20, vMaxZ);
+      for (int m = 0; m < 4; ++m) {
+        if (tmp[0 + m] < lx) lx = tmp[0 + m];
+        if (tmp[4 + m] > hx) hx = tmp[4 + m];
+        if (tmp[8 + m] < ly) ly = tmp[8 + m];
+        if (tmp[12 + m] > hy) hy = tmp[12 + m];
+        if (tmp[16 + m] < lz) lz = tmp[16 + m];
+        if (tmp[20 + m] > hz) hz = tmp[20 + m];
+      }
+    }
+    for (; k < j; ++k) {
+      const double x = px[k], y = py[k], z = pz[k];
+      if (x < lx) lx = x;
+      if (x > hx) hx = x;
+      if (y < ly) ly = y;
+      if (y > hy) hy = y;
+      if (z < lz) lz = z;
+      if (z > hz) hz = z;
+    }
+    minX[(size_t)c] = lx; maxX[(size_t)c] = hx;
+    minY[(size_t)c] = ly; maxY[(size_t)c] = hy;
+    minZ[(size_t)c] = lz; maxZ[(size_t)c] = hz;
+    i = j;
+  }
+}
+
+__attribute__((target("avx512f"), noinline))
+inline void insertDenseGridAvx512(
+    const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+    const int* __restrict__ pcid, size_t nFin, bool useAabb, bool useMask64,
+    const uint8_t* __restrict__ chainActive,
+    const double* __restrict__ ovMinX, const double* __restrict__ ovMaxX,
+    const double* __restrict__ ovMinY, const double* __restrict__ ovMaxY,
+    const double* __restrict__ ovMinZ, const double* __restrict__ ovMaxZ,
+    double invCell, int64_t minA, int64_t minB, int64_t minC, int64_t strideX, int64_t strideY,
+    int* __restrict__ denseGrid, DenseVoxel* __restrict__ bucketsBuf, size_t& nBuckets,
+    uint32_t* __restrict__ candIdx, int* __restrict__ candBucket, size_t& nCand) noexcept {
+  const __m512d vInv = _mm512_set1_pd(invCell);
+  size_t nb = 0, nc = 0;
+  for (size_t i = 0; i < nFin;) {
+    const int c = pcid[i];
+    size_t j = i + 1;
+    while (j < nFin && pcid[j] == c) ++j;
+    if (useAabb && !chainActive[(size_t)c]) { i = j; continue; }
+    const uint64_t cBit = useMask64 ? (1ull << c) : 0ull;
+    const double oMinX = useAabb ? ovMinX[(size_t)c] : 0.0;
+    const double oMaxX = useAabb ? ovMaxX[(size_t)c] : 0.0;
+    const double oMinY = useAabb ? ovMinY[(size_t)c] : 0.0;
+    const double oMaxY = useAabb ? ovMaxY[(size_t)c] : 0.0;
+    const double oMinZ = useAabb ? ovMinZ[(size_t)c] : 0.0;
+    const double oMaxZ = useAabb ? ovMaxZ[(size_t)c] : 0.0;
+    const __m512d vLoX = _mm512_set1_pd(oMinX), vHiX = _mm512_set1_pd(oMaxX);
+    const __m512d vLoY = _mm512_set1_pd(oMinY), vHiY = _mm512_set1_pd(oMaxY);
+    const __m512d vLoZ = _mm512_set1_pd(oMinZ), vHiZ = _mm512_set1_pd(oMaxZ);
+    size_t p = i;
+    for (; p + 8 <= j; p += 8) {
+      const __m512d vx = _mm512_loadu_pd(px + p);
+      const __m512d vy = _mm512_loadu_pd(py + p);
+      const __m512d vz = _mm512_loadu_pd(pz + p);
+      unsigned m = 0xffu;
+      if (useAabb) {
+        const __mmask8 mx = _mm512_cmp_pd_mask(vx, vLoX, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vx, vHiX, _CMP_LE_OQ);
+        const __mmask8 my = _mm512_cmp_pd_mask(vy, vLoY, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vy, vHiY, _CMP_LE_OQ);
+        const __mmask8 mz = _mm512_cmp_pd_mask(vz, vLoZ, _CMP_GE_OQ) & _mm512_cmp_pd_mask(vz, vHiZ, _CMP_LE_OQ);
+        m = (unsigned)(mx & my & mz);
+        if (!m) continue;
+      }
+      alignas(32) int32_t ca[8], cb[8], cc[8];
+      _mm256_store_si256((__m256i*)ca, _mm512_cvttpd_epi32(_mm512_floor_pd(_mm512_mul_pd(vx, vInv))));
+      _mm256_store_si256((__m256i*)cb, _mm512_cvttpd_epi32(_mm512_floor_pd(_mm512_mul_pd(vy, vInv))));
+      _mm256_store_si256((__m256i*)cc, _mm512_cvttpd_epi32(_mm512_floor_pd(_mm512_mul_pd(vz, vInv))));
+      while (m) {
+        const int k = __builtin_ctz(m);
+        m &= m - 1u;
+        const size_t gPos = (size_t)(((int64_t)ca[k] - minA + 1) * strideX +
+                                     ((int64_t)cb[k] - minB + 1) * strideY +
+                                     ((int64_t)cc[k] - minC + 1));
+        int bid = denseGrid[gPos];
+        if (bid < 0) {
+          bid = (int)nb++;
+          denseGrid[gPos] = bid;
+          DenseVoxel& bk = bucketsBuf[(size_t)bid];
+          bk.gPos = (uint32_t)gPos;
+          bk.start = 0; bk.count = 1; bk.firstCid = c;
+          bk.runStart = -1; bk.runEnd = 0;
+          bk.chainMask = cBit;
+        } else {
+          DenseVoxel& bk = bucketsBuf[(size_t)bid];
+          ++bk.count;
+          if (bk.firstCid != c) bk.runStart = -2;
+          if (useMask64) bk.chainMask |= cBit;
+        }
+        candIdx[nc] = (uint32_t)(p + (size_t)k);
+        candBucket[nc] = bid;
+        ++nc;
+      }
+    }
+    for (; p < j; ++p) {
+      const double x = px[p], y = py[p], z = pz[p];
+      if (useAabb && (x < oMinX || x > oMaxX || y < oMinY || y > oMaxY || z < oMinZ || z > oMaxZ)) continue;
+      const int64_t a = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(x * invCell)));
+      const int64_t b = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(y * invCell)));
+      const int64_t d = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(z * invCell)));
+      const size_t gPos = (size_t)((a - minA + 1) * strideX + (b - minB + 1) * strideY + (d - minC + 1));
+      int bid = denseGrid[gPos];
+      if (bid < 0) {
+        bid = (int)nb++;
+        denseGrid[gPos] = bid;
+        DenseVoxel& bk = bucketsBuf[(size_t)bid];
+        bk.gPos = (uint32_t)gPos;
+        bk.start = 0; bk.count = 1; bk.firstCid = c;
+        bk.runStart = -1; bk.runEnd = 0;
+        bk.chainMask = cBit;
+      } else {
+        DenseVoxel& bk = bucketsBuf[(size_t)bid];
+        ++bk.count;
+        if (bk.firstCid != c) bk.runStart = -2;
+        if (useMask64) bk.chainMask |= cBit;
+      }
+      candIdx[nc] = (uint32_t)p;
+      candBucket[nc] = bid;
+      ++nc;
+    }
+    i = j;
+  }
+  nBuckets = nb;
+  nCand = nc;
+}
+
+__attribute__((target("avx2"), noinline))
+inline void insertDenseGridAvx2(
+    const double* __restrict__ px, const double* __restrict__ py, const double* __restrict__ pz,
+    const int* __restrict__ pcid, size_t nFin, bool useAabb, bool useMask64,
+    const uint8_t* __restrict__ chainActive,
+    const double* __restrict__ ovMinX, const double* __restrict__ ovMaxX,
+    const double* __restrict__ ovMinY, const double* __restrict__ ovMaxY,
+    const double* __restrict__ ovMinZ, const double* __restrict__ ovMaxZ,
+    double invCell, int64_t minA, int64_t minB, int64_t minC, int64_t strideX, int64_t strideY,
+    int* __restrict__ denseGrid, DenseVoxel* __restrict__ bucketsBuf, size_t& nBuckets,
+    uint32_t* __restrict__ candIdx, int* __restrict__ candBucket, size_t& nCand) noexcept {
+  const __m256d vInv = _mm256_set1_pd(invCell);
+  size_t nb = 0, nc = 0;
+  for (size_t i = 0; i < nFin;) {
+    const int c = pcid[i];
+    size_t j = i + 1;
+    while (j < nFin && pcid[j] == c) ++j;
+    if (useAabb && !chainActive[(size_t)c]) { i = j; continue; }
+    const uint64_t cBit = useMask64 ? (1ull << c) : 0ull;
+    const double oMinX = useAabb ? ovMinX[(size_t)c] : 0.0;
+    const double oMaxX = useAabb ? ovMaxX[(size_t)c] : 0.0;
+    const double oMinY = useAabb ? ovMinY[(size_t)c] : 0.0;
+    const double oMaxY = useAabb ? ovMaxY[(size_t)c] : 0.0;
+    const double oMinZ = useAabb ? ovMinZ[(size_t)c] : 0.0;
+    const double oMaxZ = useAabb ? ovMaxZ[(size_t)c] : 0.0;
+    const __m256d vLoX = _mm256_set1_pd(oMinX), vHiX = _mm256_set1_pd(oMaxX);
+    const __m256d vLoY = _mm256_set1_pd(oMinY), vHiY = _mm256_set1_pd(oMaxY);
+    const __m256d vLoZ = _mm256_set1_pd(oMinZ), vHiZ = _mm256_set1_pd(oMaxZ);
+    size_t p = i;
+    for (; p + 4 <= j; p += 4) {
+      const __m256d vx = _mm256_loadu_pd(px + p);
+      const __m256d vy = _mm256_loadu_pd(py + p);
+      const __m256d vz = _mm256_loadu_pd(pz + p);
+      unsigned m = 0xfu;
+      if (useAabb) {
+        const __m256d mx = _mm256_and_pd(_mm256_cmp_pd(vx, vLoX, _CMP_GE_OQ), _mm256_cmp_pd(vx, vHiX, _CMP_LE_OQ));
+        const __m256d my = _mm256_and_pd(_mm256_cmp_pd(vy, vLoY, _CMP_GE_OQ), _mm256_cmp_pd(vy, vHiY, _CMP_LE_OQ));
+        const __m256d mz = _mm256_and_pd(_mm256_cmp_pd(vz, vLoZ, _CMP_GE_OQ), _mm256_cmp_pd(vz, vHiZ, _CMP_LE_OQ));
+        m = (unsigned)_mm256_movemask_pd(_mm256_and_pd(mx, _mm256_and_pd(my, mz)));
+        if (!m) continue;
+      }
+      alignas(16) int32_t ca[4], cb[4], cc[4];
+      _mm_store_si128((__m128i*)ca, _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_mul_pd(vx, vInv))));
+      _mm_store_si128((__m128i*)cb, _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_mul_pd(vy, vInv))));
+      _mm_store_si128((__m128i*)cc, _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_mul_pd(vz, vInv))));
+      while (m) {
+        const int k = __builtin_ctz(m);
+        m &= m - 1u;
+        const size_t gPos = (size_t)(((int64_t)ca[k] - minA + 1) * strideX +
+                                     ((int64_t)cb[k] - minB + 1) * strideY +
+                                     ((int64_t)cc[k] - minC + 1));
+        int bid = denseGrid[gPos];
+        if (bid < 0) {
+          bid = (int)nb++;
+          denseGrid[gPos] = bid;
+          DenseVoxel& bk = bucketsBuf[(size_t)bid];
+          bk.gPos = (uint32_t)gPos;
+          bk.start = 0; bk.count = 1; bk.firstCid = c;
+          bk.runStart = -1; bk.runEnd = 0;
+          bk.chainMask = cBit;
+        } else {
+          DenseVoxel& bk = bucketsBuf[(size_t)bid];
+          ++bk.count;
+          if (bk.firstCid != c) bk.runStart = -2;
+          if (useMask64) bk.chainMask |= cBit;
+        }
+        candIdx[nc] = (uint32_t)(p + (size_t)k);
+        candBucket[nc] = bid;
+        ++nc;
+      }
+    }
+    for (; p < j; ++p) {
+      const double x = px[p], y = py[p], z = pz[p];
+      if (useAabb && (x < oMinX || x > oMaxX || y < oMinY || y > oMaxY || z < oMinZ || z > oMaxZ)) continue;
+      const int64_t a = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(x * invCell)));
+      const int64_t b = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(y * invCell)));
+      const int64_t d = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(z * invCell)));
+      const size_t gPos = (size_t)((a - minA + 1) * strideX + (b - minB + 1) * strideY + (d - minC + 1));
+      int bid = denseGrid[gPos];
+      if (bid < 0) {
+        bid = (int)nb++;
+        denseGrid[gPos] = bid;
+        DenseVoxel& bk = bucketsBuf[(size_t)bid];
+        bk.gPos = (uint32_t)gPos;
+        bk.start = 0; bk.count = 1; bk.firstCid = c;
+        bk.runStart = -1; bk.runEnd = 0;
+        bk.chainMask = cBit;
+      } else {
+        DenseVoxel& bk = bucketsBuf[(size_t)bid];
+        ++bk.count;
+        if (bk.firstCid != c) bk.runStart = -2;
+        if (useMask64) bk.chainMask |= cBit;
+      }
+      candIdx[nc] = (uint32_t)p;
+      candBucket[nc] = bid;
+      ++nc;
+    }
+    i = j;
+  }
+  nBuckets = nb;
+  nCand = nc;
+}
+
+__attribute__((target("avx512f"), noinline))
+inline void floorMulTokensAvx512(const Token* __restrict__ tok, const int* __restrict__ idx,
+                                        size_t n, double scale,
+                                        int64_t* __restrict__ cx, int64_t* __restrict__ cy,
+                                        int64_t* __restrict__ cz) noexcept {
+  const __m512d vSc = _mm512_set1_pd(scale);
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const int t0 = idx[i], t1 = idx[i + 1], t2 = idx[i + 2], t3 = idx[i + 3];
+    const int t4 = idx[i + 4], t5 = idx[i + 5], t6 = idx[i + 6], t7 = idx[i + 7];
+    const __m512d vx = _mm512_set_pd(tok[t7].c[0], tok[t6].c[0], tok[t5].c[0], tok[t4].c[0],
+                                     tok[t3].c[0], tok[t2].c[0], tok[t1].c[0], tok[t0].c[0]);
+    const __m512d vy = _mm512_set_pd(tok[t7].c[1], tok[t6].c[1], tok[t5].c[1], tok[t4].c[1],
+                                     tok[t3].c[1], tok[t2].c[1], tok[t1].c[1], tok[t0].c[1]);
+    const __m512d vz = _mm512_set_pd(tok[t7].c[2], tok[t6].c[2], tok[t5].c[2], tok[t4].c[2],
+                                     tok[t3].c[2], tok[t2].c[2], tok[t1].c[2], tok[t0].c[2]);
+    alignas(64) double fx[8], fy[8], fz[8];
+    _mm512_store_pd(fx, _mm512_floor_pd(_mm512_mul_pd(vx, vSc)));
+    _mm512_store_pd(fy, _mm512_floor_pd(_mm512_mul_pd(vy, vSc)));
+    _mm512_store_pd(fz, _mm512_floor_pd(_mm512_mul_pd(vz, vSc)));
+    for (int k = 0; k < 8; ++k) {
+      cx[i + (size_t)k] = (int64_t)fx[k];
+      cy[i + (size_t)k] = (int64_t)fy[k];
+      cz[i + (size_t)k] = (int64_t)fz[k];
+    }
+  }
+  for (; i < n; ++i) {
+    const auto& p = tok[(size_t)idx[i]].c;
+    cx[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[0] * scale)));
+    cy[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[1] * scale)));
+    cz[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[2] * scale)));
+  }
+}
+
+__attribute__((target("avx2"), noinline))
+inline void floorMulTokensAvx2(const Token* __restrict__ tok, const int* __restrict__ idx,
+                                      size_t n, double scale,
+                                      int64_t* __restrict__ cx, int64_t* __restrict__ cy,
+                                      int64_t* __restrict__ cz) noexcept {
+  const __m256d vSc = _mm256_set1_pd(scale);
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const int t0 = idx[i], t1 = idx[i + 1], t2 = idx[i + 2], t3 = idx[i + 3];
+    const __m256d vx = _mm256_set_pd(tok[t3].c[0], tok[t2].c[0], tok[t1].c[0], tok[t0].c[0]);
+    const __m256d vy = _mm256_set_pd(tok[t3].c[1], tok[t2].c[1], tok[t1].c[1], tok[t0].c[1]);
+    const __m256d vz = _mm256_set_pd(tok[t3].c[2], tok[t2].c[2], tok[t1].c[2], tok[t0].c[2]);
+    alignas(32) double fx[4], fy[4], fz[4];
+    _mm256_store_pd(fx, _mm256_floor_pd(_mm256_mul_pd(vx, vSc)));
+    _mm256_store_pd(fy, _mm256_floor_pd(_mm256_mul_pd(vy, vSc)));
+    _mm256_store_pd(fz, _mm256_floor_pd(_mm256_mul_pd(vz, vSc)));
+    for (int k = 0; k < 4; ++k) {
+      cx[i + (size_t)k] = (int64_t)fx[k];
+      cy[i + (size_t)k] = (int64_t)fy[k];
+      cz[i + (size_t)k] = (int64_t)fz[k];
+    }
+  }
+  for (; i < n; ++i) {
+    const auto& p = tok[(size_t)idx[i]].c;
+    cx[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[0] * scale)));
+    cy[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[1] * scale)));
+    cz[i] = (int64_t)_mm_cvtsd_f64(_mm_floor_sd(_mm_setzero_pd(), _mm_set_sd(p[2] * scale)));
+  }
+}
+#endif
 
 // Exact SIMD contact test between two contiguous SoA atom ranges [s1, e1) and [s2, e2):
 // returns true iff exists (i, j) with squared distance <= r2 (bit-identical to squaredDistance with e == 0
@@ -150,52 +1287,27 @@ inline bool hasContactSoA(const double* cx, const double* cy, const double* cz,
       std::swap(s1, s2);
       std::swap(e1, e2);
     }
+    const int n1 = e1 - s1;
+    const int n2 = e2 - s2;
+    if (n1 <= 0 || n2 <= 0) return false;
     const double* bx = cx + s2;
     const double* by = cy + s2;
     const double* bz = cz + s2;
-    const int n2 = e2 - s2;
+#if B2CROP_X86_RUNTIME_SIMD
+    if (n2 >= 4) {
+      const int mode = simdDispatchMode();
+      if (mode == 2 && n2 >= 8) return hasContactSoAAvx512NoFma(cx, cy, cz, s1, e1, bx, by, bz, n2, r2);
+      if (mode == 1 || mode == 2) return hasContactSoAAvx2NoFma(cx, cy, cz, s1, e1, bx, by, bz, n2, r2);
+#if defined(__FMA__) || defined(__AVX512F__)
+      if (mode == 4 && n2 >= 8) return hasContactSoAAvx512Fma(cx, cy, cz, s1, e1, bx, by, bz, n2, r2);
+      if (mode == 3 || mode == 4) return hasContactSoAAvx2Fma(cx, cy, cz, s1, e1, bx, by, bz, n2, r2);
+#endif
+    }
+#endif
     for (int i = s1; i < e1; ++i) {
       const double px = cx[i], py = cy[i], pz = cz[i];
       int j = 0;
-#if !defined(__CUDACC__) && defined(__AVX512F__)
-      const __m512d vx = _mm512_set1_pd(px), vy = _mm512_set1_pd(py), vz = _mm512_set1_pd(pz);
-      const __m512d vr2 = _mm512_set1_pd(r2);
-      for (; j + 8 <= n2; j += 8) {
-        const __m512d dx = _mm512_sub_pd(vx, _mm512_loadu_pd(bx + j));
-        const __m512d dy = _mm512_sub_pd(vy, _mm512_loadu_pd(by + j));
-        const __m512d dz = _mm512_sub_pd(vz, _mm512_loadu_pd(bz + j));
-#if defined(__GNUC__) || defined(__clang__)
-        using v8d = double __attribute__((vector_size(64)));
-        v8d vd2 = (v8d)dx * (v8d)dx;
-        vd2 += (v8d)dy * (v8d)dy;
-        vd2 += (v8d)dz * (v8d)dz;
-        const __m512d d2 = (__m512d)vd2;
-#else
-        const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
-                                         _mm512_mul_pd(dz, dz));
-#endif
-        if (_mm512_cmp_pd_mask(d2, vr2, _CMP_LE_OQ) != 0) return true;
-      }
-#elif !defined(__CUDACC__) && defined(__AVX2__)
-      const __m256d vx = _mm256_set1_pd(px), vy = _mm256_set1_pd(py), vz = _mm256_set1_pd(pz);
-      const __m256d vr2 = _mm256_set1_pd(r2);
-      for (; j + 4 <= n2; j += 4) {
-        const __m256d dx = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + j));
-        const __m256d dy = _mm256_sub_pd(vy, _mm256_loadu_pd(by + j));
-        const __m256d dz = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + j));
-#if defined(__GNUC__) || defined(__clang__)
-        using v4d = double __attribute__((vector_size(32)));
-        v4d vd2 = (v4d)dx * (v4d)dx;
-        vd2 += (v4d)dy * (v4d)dy;
-        vd2 += (v4d)dz * (v4d)dz;
-        const __m256d d2 = (__m256d)vd2;
-#else
-        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
-                                         _mm256_mul_pd(dz, dz));
-#endif
-        if (_mm256_movemask_pd(_mm256_cmp_pd(d2, vr2, _CMP_LE_OQ)) != 0) return true;
-      }
-#elif !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
+#if !defined(__CUDACC__) && defined(__ARM_NEON) && defined(__aarch64__)
       const float64x2_t vx = vdupq_n_f64(px), vy = vdupq_n_f64(py), vz = vdupq_n_f64(pz);
       const float64x2_t vr2 = vdupq_n_f64(r2);
       for (; j + 2 <= n2; j += 2) {
@@ -249,11 +1361,11 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
   std::vector<uint8_t> chainActive;
   int remainingPotentialPairs = -1;
 
-  const bool densePairs = (C <= 2048);
+  const bool densePairs = (!useMask64 && C <= 2048);
   std::vector<uint8_t> pairMat(densePairs ? C * C : 0u, 0u);
   std::vector<uint64_t> pairHash;
   size_t pairHashMask = 0;
-  if (!densePairs) {
+  if (!useMask64 && !densePairs) {
     size_t pcap = 1024;
     while (pcap < C * 8u) pcap <<= 1;
     pairHash.assign(pcap, 0ull);
@@ -264,15 +1376,27 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
   if (useAabb) {
     constexpr double INF = std::numeric_limits<double>::infinity();
     std::vector<double> minX(C, INF), maxX(C, -INF), minY(C, INF), maxY(C, -INF), minZ(C, INF), maxZ(C, -INF);
-    for (size_t i = 0; i < nFin; ++i) {
-      const int c = pcid[i];
-      const double x = px[i], y = py[i], z = pz[i];
-      if (x < minX[(size_t)c]) minX[(size_t)c] = x;
-      if (x > maxX[(size_t)c]) maxX[(size_t)c] = x;
-      if (y < minY[(size_t)c]) minY[(size_t)c] = y;
-      if (y > maxY[(size_t)c]) maxY[(size_t)c] = y;
-      if (z < minZ[(size_t)c]) minZ[(size_t)c] = z;
-      if (z > maxZ[(size_t)c]) maxZ[(size_t)c] = z;
+#if B2CROP_X86_RUNTIME_SIMD
+    const int aabbMode = simdDispatchMode();
+    if (aabbMode == 2 || aabbMode == 4) {
+      updateMinMaxAllAvx512(px, py, pz, pcid, nFin, minX.data(), maxX.data(), minY.data(), maxY.data(), minZ.data(),
+                            maxZ.data());
+    } else if (aabbMode == 1 || aabbMode == 3) {
+      updateMinMaxAllAvx2(px, py, pz, pcid, nFin, minX.data(), maxX.data(), minY.data(), maxY.data(), minZ.data(),
+                          maxZ.data());
+    } else
+#endif
+    {
+      for (size_t i = 0; i < nFin; ++i) {
+        const int c = pcid[i];
+        const double x = px[i], y = py[i], z = pz[i];
+        if (x < minX[(size_t)c]) minX[(size_t)c] = x;
+        if (x > maxX[(size_t)c]) maxX[(size_t)c] = x;
+        if (y < minY[(size_t)c]) minY[(size_t)c] = y;
+        if (y > maxY[(size_t)c]) maxY[(size_t)c] = y;
+        if (z < minZ[(size_t)c]) minZ[(size_t)c] = z;
+        if (z > maxZ[(size_t)c]) maxZ[(size_t)c] = z;
+      }
     }
     for (size_t c = 0; c < C; ++c) {
       if (minX[c] <= maxX[c]) {
@@ -391,12 +1515,14 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
   const bool useDenseGrid = (dxSpan > 0 && dySpan > 0 && dzSpan > 0 &&
                              dxSpan * dySpan <= 262144 && dxSpan * dySpan * dzSpan <= 262144);
 
+  const size_t maxDenseBuckets =
+      useDenseGrid ? std::min<size_t>(nFin, (size_t)(dxSpan * dySpan * dzSpan)) : 0u;
   std::vector<IfaceVoxel> buckets;
-  buckets.reserve(std::min<size_t>(nFin, 4096));
-  std::vector<uint32_t> candIdx;
-  candIdx.reserve(nFin);
-  std::vector<int> candBucket;
-  candBucket.reserve(nFin);
+  std::unique_ptr<DenseVoxel[]> denseBucketsBuf;
+  size_t nBuckets = 0;
+  std::unique_ptr<uint32_t[]> candIdx(new uint32_t[nFin]);
+  std::unique_ptr<int[]> candBucket(new int[nFin]);
+  size_t nCand = 0;
 
   std::vector<int> denseGrid;
   std::vector<uint32_t> htab;
@@ -407,43 +1533,66 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
     strideY = dzSpan;
     strideX = dySpan * dzSpan;
     denseGrid.assign((size_t)(dxSpan * dySpan * dzSpan), -1);
-    auto insertDense = [&](size_t i, int cid, double x, double y, double z) {
-      const int64_t ca = cellOf(x), cb = cellOf(y), cc = cellOf(z);
-      const size_t gPos = (size_t)((ca - minA + 1) * strideX + (cb - minB + 1) * strideY + (cc - minC + 1));
-      int bid = denseGrid[gPos];
-      if (bid < 0) {
-        bid = (int)buckets.size();
-        denseGrid[gPos] = bid;
-        IfaceVoxel bk;
-        bk.key = (int64_t)gPos;
-        bk.a = ca; bk.b = cb; bk.c = cc;
-        bk.count = 1;
-        bk.firstCid = cid;
-        bk.chainMask = useMask64 ? (1ull << cid) : 0ull;
-        buckets.push_back(bk);
+    denseBucketsBuf.reset(new DenseVoxel[maxDenseBuckets]);
+#if B2CROP_X86_RUNTIME_SIMD
+    const int gridMode = useInvMul ? simdDispatchMode() : 0;
+    if (gridMode == 2 || gridMode == 4) {
+      insertDenseGridAvx512(px, py, pz, pcid, nFin, useAabb, useMask64,
+                            useAabb ? chainActive.data() : nullptr,
+                            useAabb ? ovMinX.data() : nullptr, useAabb ? ovMaxX.data() : nullptr,
+                            useAabb ? ovMinY.data() : nullptr, useAabb ? ovMaxY.data() : nullptr,
+                            useAabb ? ovMinZ.data() : nullptr, useAabb ? ovMaxZ.data() : nullptr,
+                            invCell, minA, minB, minC, strideX, strideY, denseGrid.data(), denseBucketsBuf.get(),
+                            nBuckets, candIdx.get(), candBucket.get(), nCand);
+    } else if (gridMode == 1 || gridMode == 3) {
+      insertDenseGridAvx2(px, py, pz, pcid, nFin, useAabb, useMask64,
+                          useAabb ? chainActive.data() : nullptr,
+                          useAabb ? ovMinX.data() : nullptr, useAabb ? ovMaxX.data() : nullptr,
+                          useAabb ? ovMinY.data() : nullptr, useAabb ? ovMaxY.data() : nullptr,
+                          useAabb ? ovMinZ.data() : nullptr, useAabb ? ovMaxZ.data() : nullptr,
+                          invCell, minA, minB, minC, strideX, strideY, denseGrid.data(), denseBucketsBuf.get(),
+                          nBuckets, candIdx.get(), candBucket.get(), nCand);
+    } else
+#endif
+    {
+      auto insertDense = [&](size_t i, int cid, double x, double y, double z) {
+        const int64_t ca = cellOf(x), cb = cellOf(y), cc = cellOf(z);
+        const size_t gPos = (size_t)((ca - minA + 1) * strideX + (cb - minB + 1) * strideY + (cc - minC + 1));
+        int bid = denseGrid[gPos];
+        if (bid < 0) {
+          bid = (int)nBuckets++;
+          denseGrid[gPos] = bid;
+          DenseVoxel& bk = denseBucketsBuf[(size_t)bid];
+          bk.gPos = (uint32_t)gPos;
+          bk.start = 0; bk.count = 1; bk.firstCid = cid;
+          bk.runStart = -1; bk.runEnd = 0;
+          bk.chainMask = useMask64 ? (1ull << cid) : 0ull;
+        } else {
+          DenseVoxel& bk = denseBucketsBuf[(size_t)bid];
+          ++bk.count;
+          if (bk.firstCid != cid) bk.runStart = -2;
+          if (useMask64) bk.chainMask |= (1ull << cid);
+        }
+        candIdx[nCand] = (uint32_t)i;
+        candBucket[nCand] = bid;
+        ++nCand;
+      };
+      if (useAabb) {
+        for (size_t i = 0; i < nFin; ++i) {
+          const int c = pcid[i];
+          if (!chainActive[(size_t)c]) continue;
+          const double x = px[i], y = py[i], z = pz[i];
+          if (x < ovMinX[(size_t)c] || x > ovMaxX[(size_t)c] ||
+              y < ovMinY[(size_t)c] || y > ovMaxY[(size_t)c] ||
+              z < ovMinZ[(size_t)c] || z > ovMaxZ[(size_t)c]) continue;
+          insertDense(i, c, x, y, z);
+        }
       } else {
-        auto& bk = buckets[(size_t)bid];
-        ++bk.count;
-        if (bk.firstCid != cid) bk.multiChain = true;
-        if (useMask64) bk.chainMask |= (1ull << cid);
+        for (size_t i = 0; i < nFin; ++i) insertDense(i, pcid[i], px[i], py[i], pz[i]);
       }
-      candIdx.push_back((uint32_t)i);
-      candBucket.push_back(bid);
-    };
-    if (useAabb) {
-      for (size_t i = 0; i < nFin; ++i) {
-        const int c = pcid[i];
-        if (!chainActive[(size_t)c]) continue;
-        const double x = px[i], y = py[i], z = pz[i];
-        if (x < ovMinX[(size_t)c] || x > ovMaxX[(size_t)c] ||
-            y < ovMinY[(size_t)c] || y > ovMaxY[(size_t)c] ||
-            z < ovMinZ[(size_t)c] || z > ovMaxZ[(size_t)c]) continue;
-        insertDense(i, c, x, y, z);
-      }
-    } else {
-      for (size_t i = 0; i < nFin; ++i) insertDense(i, pcid[i], px[i], py[i], pz[i]);
     }
   } else {
+    buckets.reserve(std::min<size_t>(nFin, 8192u));
     size_t hcap = 32;
     while (hcap < nFin * 2u + 16u) hcap <<= 1;
     hmask = hcap - 1;
@@ -477,8 +1626,9 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
         }
         pos = (pos + 1) & hmask;
       }
-      candIdx.push_back((uint32_t)i);
-      candBucket.push_back(bid);
+      candIdx[nCand] = (uint32_t)i;
+      candBucket[nCand] = bid;
+      ++nCand;
     };
     if (useAabb) {
       for (size_t i = 0; i < nFin; ++i) {
@@ -493,44 +1643,29 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
     } else {
       for (size_t i = 0; i < nFin; ++i) insertHash(i, pcid[i], px[i], py[i], pz[i]);
     }
+    nBuckets = buckets.size();
   }
-  const size_t nCand = candIdx.size();
   if (nCand < 2) return {};
 
   // Scatter into contiguous SoA voxel storage (cellX, cellY, cellZ, cellCid) and build per-chain runs for multi-chain voxels.
-  int off = 0;
-  for (auto& bk : buckets) {
-    bk.start = off;
-    off += bk.count;
-    bk.count = 0;
+  std::unique_ptr<double[]> cellX(new double[nCand + 8]), cellY(new double[nCand + 8]), cellZ(new double[nCand + 8]);
+  std::unique_ptr<int[]> cellCid(new int[nCand]);
+  for (size_t p = 0; p < 8; ++p) {
+    cellX[nCand + p] = 0.0; cellY[nCand + p] = 0.0; cellZ[nCand + p] = 0.0;
   }
-  std::vector<double> cellX(nCand), cellY(nCand), cellZ(nCand);
-  std::vector<int> cellCid(nCand);
-  for (size_t k = 0; k < nCand; ++k) {
-    auto& bk = buckets[(size_t)candBucket[k]];
-    const int dst = bk.start + bk.count++;
-    const uint32_t idx = candIdx[k];
-    cellX[(size_t)dst] = px[idx];
-    cellY[(size_t)dst] = py[idx];
-    cellZ[(size_t)dst] = pz[idx];
-    cellCid[(size_t)dst] = pcid[idx];
-  }
-
-  // Group multi-chain voxels by cid so each voxel-pair checks O(chains_in_v1 * chains_in_v2) instead of O(atoms1 * atoms2).
   std::vector<ChainRun> voxelRuns;
-  voxelRuns.reserve(buckets.size() * 2);
+  voxelRuns.reserve(nBuckets * 2);
   std::vector<int> tmpOrder;
   std::vector<double> tmpX, tmpY, tmpZ;
   std::vector<int> tmpC;
-  for (auto& bk : buckets) {
-    if (!bk.multiChain) continue;
-    const int s = bk.start, end = bk.start + bk.count;
+
+  auto sortAndBuildRuns = [&](int s, int cnt, int& runStartOut, int& runEndOut) {
+    const int end = s + cnt;
     bool sortedByCid = true;
     for (int p = s + 1; p < end; ++p) {
       if (cellCid[(size_t)p] < cellCid[(size_t)(p - 1)]) { sortedByCid = false; break; }
     }
     if (!sortedByCid) {
-      const int cnt = bk.count;
       tmpOrder.resize((size_t)cnt);
       for (int i = 0; i < cnt; ++i) tmpOrder[(size_t)i] = s + i;
       std::sort(tmpOrder.begin(), tmpOrder.end(), [&](int u, int v) { return cellCid[(size_t)u] < cellCid[(size_t)v]; });
@@ -549,7 +1684,7 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
         cellCid[(size_t)(s + i)] = tmpC[(size_t)i];
       }
     }
-    bk.runStart = (int)voxelRuns.size();
+    runStartOut = (int)voxelRuns.size();
     for (int p = s; p < end;) {
       const int c0 = cellCid[(size_t)p];
       int q = p + 1;
@@ -557,11 +1692,100 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
       voxelRuns.push_back({c0, p, q});
       p = q;
     }
-    bk.runEnd = (int)voxelRuns.size();
+    runEndOut = (int)voxelRuns.size();
+  };
+
+  if (useDenseGrid) {
+    DenseVoxel* db = denseBucketsBuf.get();
+    int off = 0;
+    for (size_t b = 0; b < nBuckets; ++b) {
+      db[b].start = off;
+      off += db[b].count;
+      db[b].count = 0;
+    }
+    for (size_t k = 0; k < nCand; ++k) {
+      DenseVoxel& bk = db[(size_t)candBucket[k]];
+      const int dst = bk.start + bk.count++;
+      const uint32_t idx = candIdx[k];
+      cellX[(size_t)dst] = px[idx];
+      cellY[(size_t)dst] = py[idx];
+      cellZ[(size_t)dst] = pz[idx];
+      cellCid[(size_t)dst] = pcid[idx];
+    }
+    for (size_t b = 0; b < nBuckets; ++b) {
+      DenseVoxel& bk = db[b];
+      if (bk.runStart != -2) continue;
+      sortAndBuildRuns(bk.start, bk.count, bk.runStart, bk.runEnd);
+    }
+  } else {
+    int off = 0;
+    for (size_t b = 0; b < nBuckets; ++b) {
+      buckets[b].start = off;
+      off += buckets[b].count;
+      buckets[b].count = 0;
+    }
+    for (size_t k = 0; k < nCand; ++k) {
+      auto& bk = buckets[(size_t)candBucket[k]];
+      const int dst = bk.start + bk.count++;
+      const uint32_t idx = candIdx[k];
+      cellX[(size_t)dst] = px[idx];
+      cellY[(size_t)dst] = py[idx];
+      cellZ[(size_t)dst] = pz[idx];
+      cellCid[(size_t)dst] = pcid[idx];
+    }
+    for (size_t b = 0; b < nBuckets; ++b) {
+      auto& bk = buckets[b];
+      if (!bk.multiChain) continue;
+      sortAndBuildRuns(bk.start, bk.count, bk.runStart, bk.runEnd);
+    }
   }
 
   std::vector<std::pair<int, int>> out;
   out.reserve(std::min<size_t>(C * 4u, 256u));
+
+  static constexpr int64_t HALF_OFFS[13][3] = {
+      {0, 0, 1},  {0, 1, -1}, {0, 1, 0},  {0, 1, 1},
+      {1, -1, -1},{1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0},
+      {1, 0, 1},  {1, 1, -1}, {1, 1, 0},  {1, 1, 1},
+  };
+  int64_t denseOffs[13];
+  if (useDenseGrid) {
+    for (int d = 0; d < 13; ++d) {
+      denseOffs[d] = HALF_OFFS[d][0] * strideX + HALF_OFFS[d][1] * strideY + HALF_OFFS[d][2];
+    }
+  }
+
+  const double *cxPtr = cellX.get(), *cyPtr = cellY.get(), *czPtr = cellZ.get();
+
+#if B2CROP_X86_RUNTIME_SIMD
+  if (useDenseGrid && useMask64 && e == 0) {
+    const int scanMode = simdDispatchMode();
+    if (scanMode != 0) {
+      std::pair<int, int> foundBuf[2016];
+      int nFound = 0;
+      const DenseVoxel* db = denseBucketsBuf.get();
+      if (scanMode == 2) {
+        scanVoxelsDense64Avx512NoFma(db, nBuckets, voxelRuns.data(), denseGrid.data(), denseOffs, cxPtr, cyPtr, czPtr,
+                                     needMask.data(), rawChain.data(), r2, remainingPotentialPairs, foundBuf, nFound);
+      } else if (scanMode == 1) {
+        scanVoxelsDense64Avx2NoFma(db, nBuckets, voxelRuns.data(), denseGrid.data(), denseOffs, cxPtr, cyPtr, czPtr,
+                                   needMask.data(), rawChain.data(), r2, remainingPotentialPairs, foundBuf, nFound);
+      }
+#if defined(__FMA__) || defined(__AVX512F__)
+      else if (scanMode == 4) {
+        scanVoxelsDense64Avx512Fma(db, nBuckets, voxelRuns.data(), denseGrid.data(), denseOffs, cxPtr, cyPtr, czPtr,
+                                   needMask.data(), rawChain.data(), r2, remainingPotentialPairs, foundBuf, nFound);
+      } else if (scanMode == 3) {
+        scanVoxelsDense64Avx2Fma(db, nBuckets, voxelRuns.data(), denseGrid.data(), denseOffs, cxPtr, cyPtr, czPtr,
+                                 needMask.data(), rawChain.data(), r2, remainingPotentialPairs, foundBuf, nFound);
+      }
+#endif
+      out.assign(foundBuf, foundBuf + nFound);
+      std::sort(out.begin(), out.end());
+      return out;
+    }
+  }
+#endif
 
   auto hasPair = [&](int c1, int c2) noexcept -> bool {
     if (useMask64) return ((needMask[(size_t)c1] >> c2) & 1ull) == 0ull;
@@ -585,8 +1809,7 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
     if (useMask64) {
       needMask[(size_t)c1] &= ~(1ull << c2);
       needMask[(size_t)c2] &= ~(1ull << c1);
-    }
-    if (densePairs) {
+    } else if (densePairs) {
       pairMat[(size_t)c1 * C + (size_t)c2] = 1;
       pairMat[(size_t)c2 * C + (size_t)c1] = 1;
     } else {
@@ -606,20 +1829,84 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
     out.push_back({std::min(ch1, ch2), std::max(ch1, ch2)});
   };
 
-  static constexpr int64_t HALF_OFFS[13][3] = {
-      {0, 0, 1},  {0, 1, -1}, {0, 1, 0},  {0, 1, 1},
-      {1, -1, -1},{1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0},
-      {1, 0, 1},  {1, 1, -1}, {1, 1, 0},  {1, 1, 1},
-  };
-  int64_t denseOffs[13];
   if (useDenseGrid) {
-    for (int d = 0; d < 13; ++d) {
-      denseOffs[d] = HALF_OFFS[d][0] * strideX + HALF_OFFS[d][1] * strideY + HALF_OFFS[d][2];
+    const DenseVoxel* db = denseBucketsBuf.get();
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {
+      if (remainingPotentialPairs == 0) break;
+      const auto& bk = db[bIdx];
+      if (bk.runStart < 0) continue;
+      for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) {
+        const auto& run1 = voxelRuns[(size_t)r1];
+        if (useMask64 && (needMask[(size_t)run1.cid] & bk.chainMask) == 0ull) continue;
+        for (int r2Idx = r1 + 1; r2Idx < bk.runEnd; ++r2Idx) {
+          const auto& run2 = voxelRuns[(size_t)r2Idx];
+          if (hasPair(run1.cid, run2.cid)) continue;
+          if (hasContactSoA(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start, run2.end, r2, e)) {
+            recordPair(run1.cid, run2.cid);
+          }
+        }
+      }
     }
+    for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {
+      if (remainingPotentialPairs == 0) break;
+      const auto& bk = db[bIdx];
+      const bool bkMulti = (bk.runStart >= 0);
+      if (useMask64) {
+        uint64_t bkNeed = 0ull;
+        if (!bkMulti) bkNeed = needMask[(size_t)bk.firstCid];
+        else for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) bkNeed |= needMask[(size_t)voxelRuns[(size_t)r1].cid];
+        if (bkNeed == 0ull) continue;
+      }
+      const int64_t bkKey = (int64_t)bk.gPos;
+      for (int d = 0; d < 13; ++d) {
+        const int nbIdx = denseGrid[(size_t)(bkKey + denseOffs[d])];
+        if (nbIdx < 0) continue;
+        const auto& nb = db[(size_t)nbIdx];
+        const bool nbMulti = (nb.runStart >= 0);
+        if (!bkMulti && !nbMulti) {
+          const int c1 = bk.firstCid, c2 = nb.firstCid;
+          if (c1 == c2 || hasPair(c1, c2)) continue;
+          if (hasContactSoA(cxPtr, cyPtr, czPtr, bk.start, bk.start + bk.count, nb.start, nb.start + nb.count, r2, e)) {
+            recordPair(c1, c2);
+          }
+        } else if (!bkMulti) {
+          const int c1 = bk.firstCid;
+          if (useMask64 && (needMask[(size_t)c1] & nb.chainMask) == 0ull) continue;
+          for (int r2Idx = nb.runStart; r2Idx < nb.runEnd; ++r2Idx) {
+            const auto& run2 = voxelRuns[(size_t)r2Idx];
+            if (c1 == run2.cid || hasPair(c1, run2.cid)) continue;
+            if (hasContactSoA(cxPtr, cyPtr, czPtr, bk.start, bk.start + bk.count, run2.start, run2.end, r2, e)) {
+              recordPair(c1, run2.cid);
+            }
+          }
+        } else if (!nbMulti) {
+          const int c2 = nb.firstCid;
+          if (useMask64 && (needMask[(size_t)c2] & bk.chainMask) == 0ull) continue;
+          for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) {
+            const auto& run1 = voxelRuns[(size_t)r1];
+            if (run1.cid == c2 || hasPair(run1.cid, c2)) continue;
+            if (hasContactSoA(cxPtr, cyPtr, czPtr, run1.start, run1.end, nb.start, nb.start + nb.count, r2, e)) {
+              recordPair(run1.cid, c2);
+            }
+          }
+        } else {
+          for (int r1 = bk.runStart; r1 < bk.runEnd; ++r1) {
+            const auto& run1 = voxelRuns[(size_t)r1];
+            if (useMask64 && (needMask[(size_t)run1.cid] & nb.chainMask) == 0ull) continue;
+            for (int r2Idx = nb.runStart; r2Idx < nb.runEnd; ++r2Idx) {
+              const auto& run2 = voxelRuns[(size_t)r2Idx];
+              if (run1.cid == run2.cid || hasPair(run1.cid, run2.cid)) continue;
+              if (hasContactSoA(cxPtr, cyPtr, czPtr, run1.start, run1.end, run2.start, run2.end, r2, e)) {
+                recordPair(run1.cid, run2.cid);
+              }
+            }
+          }
+        }
+      }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
   }
-
-  const double *cxPtr = cellX.data(), *cyPtr = cellY.data(), *czPtr = cellZ.data();
-  const size_t nBuckets = buckets.size();
 
   for (size_t bIdx = 0; bIdx < nBuckets; ++bIdx) {
     if (remainingPotentialPairs == 0) break;
@@ -644,21 +1931,17 @@ inline std::vector<std::pair<int, int>> interfacesCore(const double* px, const d
     // 13 positive half-space neighbor voxels.
     for (int d = 0; d < 13; ++d) {
       int nbIdx = -1;
-      if (useDenseGrid) {
-        nbIdx = denseGrid[(size_t)(bk.key + denseOffs[d])];
-      } else {
-        const int64_t nk = keyOf(bk.a + HALF_OFFS[d][0], bk.b + HALF_OFFS[d][1], bk.c + HALF_OFFS[d][2]);
-        if (nk == bk.key) continue;
-        size_t pos = (size_t)mix64((uint64_t)nk) & hmask;
-        while (true) {
-          const uint32_t slot = htab[pos];
-          if (slot == 0u) break;
-          if (buckets[(size_t)(slot - 1u)].key == nk) {
-            nbIdx = (int)(slot - 1u);
-            break;
-          }
-          pos = (pos + 1) & hmask;
+      const int64_t nk = keyOf(bk.a + HALF_OFFS[d][0], bk.b + HALF_OFFS[d][1], bk.c + HALF_OFFS[d][2]);
+      if (nk == bk.key) continue;
+      size_t pos = (size_t)mix64((uint64_t)nk) & hmask;
+      while (true) {
+        const uint32_t slot = htab[pos];
+        if (slot == 0u) break;
+        if (buckets[(size_t)(slot - 1u)].key == nk) {
+          nbIdx = (int)(slot - 1u);
+          break;
         }
+        pos = (pos + 1) & hmask;
       }
       if (nbIdx < 0) continue;
       const auto& nb = buckets[(size_t)nbIdx];
@@ -791,10 +2074,26 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
 
   constexpr double CUTOFF = 5.0;
   constexpr double SAFE_LIM = CUTOFF * 0.999e15;
-  const size_t estAtoms = (size_t)n * (size_t)std::max(1, std::min(dense, 8));
-  std::vector<double> px, py, pz;
-  std::vector<int> pcid;
-  px.reserve(estAtoms); py.reserve(estAtoms); pz.reserve(estAtoms); pcid.reserve(estAtoms);
+  const size_t totalSlots = (dense > 0) ? (size_t)n * (size_t)dense : 0u;
+  const bool useFlatBuf = (dense > 0 && dense <= 16);
+  std::unique_ptr<double[]> pxBuf, pyBuf, pzBuf;
+  std::unique_ptr<int[]> pcidBuf;
+  std::vector<double> pxVec, pyVec, pzVec;
+  std::vector<int> pcidVec;
+  size_t nFin = 0;
+  if (useFlatBuf) {
+    pxBuf.reset(new double[totalSlots]);
+    pyBuf.reset(new double[totalSlots]);
+    pzBuf.reset(new double[totalSlots]);
+    pcidBuf.reset(new int[totalSlots]);
+  } else {
+    const size_t estAtoms = (size_t)n * (size_t)std::max(1, std::min(dense, 8));
+    pxVec.reserve(estAtoms); pyVec.reserve(estAtoms); pzVec.reserve(estAtoms); pcidVec.reserve(estAtoms);
+  }
+  double *pxPtr = useFlatBuf ? pxBuf.get() : nullptr;
+  double *pyPtr = useFlatBuf ? pyBuf.get() : nullptr;
+  double *pzPtr = useFlatBuf ? pzBuf.get() : nullptr;
+  int *pcidPtr = useFlatBuf ? pcidBuf.get() : nullptr;
 
   detail::FlatIntMap seenChains;
   seenChains.init(64);
@@ -837,30 +2136,45 @@ inline Entry entry(int n, int dense, const int* asym, const int* res, const std:
       k.resolved = gmData[(size_t)c] > 0;
     }
     const size_t base = (size_t)t * (size_t)dense;
+    const char* exRow = exData + base;
+    const double* gmRow = gmData + base;
+    const double* xtRow = xtData + base * 3;
+    int atoms = 0;
     for (int s = 0; s < dense; ++s) {
-      const size_t i = base + (size_t)s;
-      if (!exData[i]) continue;
-      ++k.atoms;
-      if (gmData[i] > 0) {
-        const size_t i3 = i * 3;
-        const double x0 = xtData[i3], x1 = xtData[i3 + 1], x2 = xtData[i3 + 2];
+      if (!exRow[s]) continue;
+      ++atoms;
+      if (gmRow[s] > 0) {
+        const size_t s3 = (size_t)s * 3;
+        const double x0 = xtRow[s3], x1 = xtRow[s3 + 1], x2 = xtRow[s3 + 2];
         const double ax = std::fabs(x0), ay = std::fabs(x1), az = std::fabs(x2);
         const bool fin = (ax < SAFE_LIM && ay < SAFE_LIM && az < SAFE_LIM) ||
                          (std::isfinite(x0) && std::isfinite(x1) && std::isfinite(x2) &&
                           std::fabs(x0 / CUTOFF) < 1e15 && std::fabs(x1 / CUTOFF) < 1e15 &&
                           std::fabs(x2 / CUTOFF) < 1e15);
         if (fin) {
-          px.push_back(x0);
-          py.push_back(x1);
-          pz.push_back(x2);
-          pcid.push_back(cid);
+          if (useFlatBuf) {
+            pxPtr[nFin] = x0;
+            pyPtr[nFin] = x1;
+            pzPtr[nFin] = x2;
+            pcidPtr[nFin] = cid;
+            ++nFin;
+          } else {
+            pxVec.push_back(x0);
+            pyVec.push_back(x1);
+            pzVec.push_back(x2);
+            pcidVec.push_back(cid);
+          }
         }
       }
     }
+    k.atoms = atoms;
     E.tok[(size_t)t] = k;
   }
 
-  E.ifaces = detail::interfacesCore(px.data(), py.data(), pz.data(), pcid.data(), px.size(), E.chains, CUTOFF, 0, 25.0);
+  E.ifaces = useFlatBuf
+                 ? detail::interfacesCore(pxPtr, pyPtr, pzPtr, pcidPtr, nFin, E.chains, CUTOFF, 0, 25.0)
+                 : detail::interfacesCore(pxVec.data(), pyVec.data(), pzVec.data(), pcidVec.data(), pxVec.size(),
+                                          E.chains, CUTOFF, 0, 25.0);
   return E;
 }
 
@@ -1031,8 +2345,7 @@ inline std::vector<int> crop(const Entry& E,
       const int64_t nz = (cMaxZ >= cMinZ && (uint64_t)(cMaxZ - cMinZ) < 1024ull) ? (cMaxZ - cMinZ + 3) : 0;
       const bool useDenseB = (nx > 0 && ny > 0 && nz > 0 && nx * ny <= 65536 && nx * ny * nz <= 65536);
 
-      struct BVox { int64_t cx, cy, cz; int start, count; };
-      std::vector<BVox> buckets;
+      std::vector<detail::PickVoxel> buckets;
       buckets.reserve(nb);
       std::vector<int> bBid(nb, -1);
       std::vector<int> denseB;
@@ -1046,15 +2359,30 @@ inline std::vector<int> crop(const Entry& E,
                              (uint64_t)z * 0x94d049bb133111ebull);
       };
 
+      std::unique_ptr<int64_t[]> bCx(new int64_t[nb]), bCy(new int64_t[nb]), bCz(new int64_t[nb]);
+#if B2CROP_X86_RUNTIME_SIMD
+      const int pickSimdMode = detail::simdDispatchMode();
+      if (pickSimdMode == 2 || pickSimdMode == 4) {
+        detail::floorMulTokensAvx512(tok.data(), b.data(), nb, INV_CELL, bCx.get(), bCy.get(), bCz.get());
+      } else if (pickSimdMode == 1 || pickSimdMode == 3) {
+        detail::floorMulTokensAvx2(tok.data(), b.data(), nb, INV_CELL, bCx.get(), bCy.get(), bCz.get());
+      } else
+#endif
+      {
+        for (size_t jb = 0; jb < nb; ++jb) {
+          const auto& p = tok[(size_t)b[jb]].c;
+          bCx[jb] = (int64_t)std::floor(p[0] * INV_CELL);
+          bCy[jb] = (int64_t)std::floor(p[1] * INV_CELL);
+          bCz[jb] = (int64_t)std::floor(p[2] * INV_CELL);
+        }
+      }
+
       if (useDenseB) {
         sy = nz;
         sx = ny * nz;
         denseB.assign((size_t)(nx * ny * nz), -1);
         for (size_t jb = 0; jb < nb; ++jb) {
-          const auto& p = tok[(size_t)b[jb]].c;
-          const int64_t cx = (int64_t)std::floor(p[0] * INV_CELL);
-          const int64_t cy = (int64_t)std::floor(p[1] * INV_CELL);
-          const int64_t cz = (int64_t)std::floor(p[2] * INV_CELL);
+          const int64_t cx = bCx[jb], cy = bCy[jb], cz = bCz[jb];
           const size_t gp = (size_t)((cx - cMinX + 1) * sx + (cy - cMinY + 1) * sy + (cz - cMinZ + 1));
           int bid = denseB[gp];
           if (bid < 0) {
@@ -1072,10 +2400,7 @@ inline std::vector<int> crop(const Entry& E,
         hmask = hcap - 1;
         htab.assign(hcap, 0u);
         for (size_t jb = 0; jb < nb; ++jb) {
-          const auto& p = tok[(size_t)b[jb]].c;
-          const int64_t cx = (int64_t)std::floor(p[0] * INV_CELL);
-          const int64_t cy = (int64_t)std::floor(p[1] * INV_CELL);
-          const int64_t cz = (int64_t)std::floor(p[2] * INV_CELL);
+          const int64_t cx = bCx[jb], cy = bCy[jb], cz = bCz[jb];
           size_t pos = (size_t)hCell(cx, cy, cz) & hmask;
           while (true) {
             const uint32_t slot = htab[pos];
@@ -1105,8 +2430,12 @@ inline std::vector<int> crop(const Entry& E,
         off += buckets[bi].count;
         buckets[bi].count = 0;
       }
-      std::vector<size_t> cellB(nb);
-      std::vector<double> bx(nb), by(nb), bz(nb);
+      std::unique_ptr<size_t[]> cellB(new size_t[nb + 8]);
+      std::unique_ptr<double[]> bx(new double[nb + 8]), by(new double[nb + 8]), bz(new double[nb + 8]);
+      for (size_t p = 0; p < 8; ++p) {
+        cellB[nb + p] = 0;
+        bx[nb + p] = 0.0; by[nb + p] = 0.0; bz[nb + p] = 0.0;
+      }
       for (size_t jb = 0; jb < nb; ++jb) {
         auto& bk = buckets[(size_t)bBid[jb]];
         const int dst = bk.start + bk.count++;
@@ -1120,6 +2449,36 @@ inline std::vector<int> crop(const Entry& E,
         const auto& bk = buckets[(size_t)bid];
         const int end = bk.start + bk.count;
         int& rem = bkRem15[(size_t)bid];
+#if B2CROP_X86_RUNTIME_SIMD
+        if (bk.count >= 2) {
+          if (pickSimdMode == 2) {
+            detail::checkBucketPaddedAvx512NoFma(ia, pa[0], pa[1], pa[2], bk.start, end, cellB.get(), bx.get(),
+                                                 by.get(), bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                                 hit20B.data(), any15, any20, rem);
+            return;
+          }
+          if (pickSimdMode == 1 && bk.count >= 4) {
+            detail::checkBucketPaddedAvx2NoFma(ia, pa[0], pa[1], pa[2], bk.start, end, cellB.get(), bx.get(),
+                                               by.get(), bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                               hit20B.data(), any15, any20, rem);
+            return;
+          }
+#if defined(__FMA__) || defined(__AVX512F__)
+          if (pickSimdMode == 4) {
+            detail::checkBucketPaddedAvx512Fma(ia, pa[0], pa[1], pa[2], bk.start, end, cellB.get(), bx.get(),
+                                               by.get(), bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                               hit20B.data(), any15, any20, rem);
+            return;
+          }
+          if (pickSimdMode == 3 && bk.count >= 4) {
+            detail::checkBucketPaddedAvx2Fma(ia, pa[0], pa[1], pa[2], bk.start, end, cellB.get(), bx.get(),
+                                             by.get(), bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                             hit20B.data(), any15, any20, rem);
+            return;
+          }
+#endif
+        }
+#endif
         for (int p = bk.start; p < end; ++p) {
           const size_t jb = cellB[(size_t)p];
           if (hit15A[ia] && hit15B[jb]) continue;
@@ -1130,6 +2489,38 @@ inline std::vector<int> crop(const Entry& E,
         }
       };
 
+#if B2CROP_X86_RUNTIME_SIMD
+      if (useDenseB && pickSimdMode != 0) {
+        if (pickSimdMode == 2) {
+          detail::pickInterfaceScanDenseAvx512NoFma(tok.data(), a.data(), na, bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                                                    cMinX, cMinY, cMinZ, nx, ny, nz, sx, sy, denseB.data(),
+                                                    buckets.data(), bkRem15.data(), cellB.get(), bx.get(), by.get(),
+                                                    bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                                    hit20B.data(), any15, any20);
+        } else if (pickSimdMode == 1) {
+          detail::pickInterfaceScanDenseAvx2NoFma(tok.data(), a.data(), na, bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                                                  cMinX, cMinY, cMinZ, nx, ny, nz, sx, sy, denseB.data(),
+                                                  buckets.data(), bkRem15.data(), cellB.get(), bx.get(), by.get(),
+                                                  bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                                  hit20B.data(), any15, any20);
+        }
+#if defined(__FMA__) || defined(__AVX512F__)
+        else if (pickSimdMode == 4) {
+          detail::pickInterfaceScanDenseAvx512Fma(tok.data(), a.data(), na, bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                                                 cMinX, cMinY, cMinZ, nx, ny, nz, sx, sy, denseB.data(),
+                                                 buckets.data(), bkRem15.data(), cellB.get(), bx.get(), by.get(),
+                                                 bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                                 hit20B.data(), any15, any20);
+        } else if (pickSimdMode == 3) {
+          detail::pickInterfaceScanDenseAvx2Fma(tok.data(), a.data(), na, bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ,
+                                               cMinX, cMinY, cMinZ, nx, ny, nz, sx, sy, denseB.data(),
+                                               buckets.data(), bkRem15.data(), cellB.get(), bx.get(), by.get(),
+                                               bz.get(), hit15A.data(), hit15B.data(), hit20A.data(),
+                                               hit20B.data(), any15, any20);
+        }
+#endif
+      } else
+#endif
       for (size_t ia = 0; ia < na; ++ia) {
         const auto& pa = tok[(size_t)a[ia]].c;
         if (pa[0] < bMinX - 20.0625 || pa[0] > bMaxX + 20.0625 ||
@@ -1238,94 +2629,51 @@ inline std::vector<int> crop(const Entry& E,
 
   // Resolved tokens ordered by distance from query (exact IEEE-754 SIMD sqrt on fast range, scalar fallback otherwise).
   const size_t nValid = valid.size();
-  std::vector<std::pair<double, int>> order(nValid);
+  std::unique_ptr<detail::DistTok[]> orderBuf(new detail::DistTok[nValid]);
+  detail::DistTok* orderPtr = orderBuf.get();
   const auto& qc = tok[(size_t)query].c;
   const double qx = qc[0], qy = qc[1], qz = qc[2];
+  (void)qx; (void)qy; (void)qz;
   const int* vPtr = valid.data();
   const Token* tPtr = tok.data();
   size_t vi = 0;
-#if !defined(__CUDACC__) && defined(__AVX512F__)
+#if B2CROP_X86_RUNTIME_SIMD
   {
-    const __m512d vqx = _mm512_set1_pd(qx), vqy = _mm512_set1_pd(qy), vqz = _mm512_set1_pd(qz);
-    const __m512d vLo = _mm512_set1_pd(0x1p-511), vHi = _mm512_set1_pd(0x1p510), vZero = _mm512_setzero_pd();
-    const __m512i vAbsMask = _mm512_set1_epi64(0x7fffffffffffffffll);
-    for (; vi + 8 <= nValid; vi += 8) {
-      const int t0 = vPtr[vi], t1 = vPtr[vi + 1], t2 = vPtr[vi + 2], t3 = vPtr[vi + 3];
-      const int t4 = vPtr[vi + 4], t5 = vPtr[vi + 5], t6 = vPtr[vi + 6], t7 = vPtr[vi + 7];
-      const __m512d vx = _mm512_set_pd(tPtr[t7].c[0], tPtr[t6].c[0], tPtr[t5].c[0], tPtr[t4].c[0],
-                                       tPtr[t3].c[0], tPtr[t2].c[0], tPtr[t1].c[0], tPtr[t0].c[0]);
-      const __m512d vy = _mm512_set_pd(tPtr[t7].c[1], tPtr[t6].c[1], tPtr[t5].c[1], tPtr[t4].c[1],
-                                       tPtr[t3].c[1], tPtr[t2].c[1], tPtr[t1].c[1], tPtr[t0].c[1]);
-      const __m512d vz = _mm512_set_pd(tPtr[t7].c[2], tPtr[t6].c[2], tPtr[t5].c[2], tPtr[t4].c[2],
-                                       tPtr[t3].c[2], tPtr[t2].c[2], tPtr[t1].c[2], tPtr[t0].c[2]);
-      const __m512d dx = _mm512_sub_pd(vx, vqx), dy = _mm512_sub_pd(vy, vqy), dz = _mm512_sub_pd(vz, vqz);
-      const __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dx), vAbsMask));
-      const __m512d ay = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dy), vAbsMask));
-      const __m512d az = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dz), vAbsMask));
-      const __m512d lg = _mm512_max_pd(ax, _mm512_max_pd(ay, az));
-      const __mmask8 okZero = _mm512_cmp_pd_mask(lg, vZero, _CMP_EQ_OQ);
-      const __mmask8 okRange = _mm512_cmp_pd_mask(lg, vLo, _CMP_GE_OQ) & _mm512_cmp_pd_mask(lg, vHi, _CMP_LE_OQ);
-      const __mmask8 nanM = _mm512_cmp_pd_mask(dx, dx, _CMP_UNORD_Q) | _mm512_cmp_pd_mask(dy, dy, _CMP_UNORD_Q) |
-                            _mm512_cmp_pd_mask(dz, dz, _CMP_UNORD_Q);
-      if (((okZero | okRange) & ~nanM) == 0xff) {
-#if defined(__GNUC__) || defined(__clang__)
-        using v8d = double __attribute__((vector_size(64)));
-        const __m512d d2 = (__m512d)((v8d)dx * (v8d)dx + (v8d)dy * (v8d)dy + (v8d)dz * (v8d)dz);
+    const int mode = detail::simdDispatchMode();
+    if (mode == 2 || mode == 4) {
+      while (vi + 8 <= nValid) {
+        vi = (mode == 2)
+                 ? detail::cropDistRunAvx512NoFma(tPtr, vPtr, vi, nValid, qx, qy, qz, orderPtr)
+#if defined(__FMA__) || defined(__AVX512F__)
+                 : detail::cropDistRunAvx512Fma(tPtr, vPtr, vi, nValid, qx, qy, qz, orderPtr);
 #else
-        const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
-                                         _mm512_mul_pd(dz, dz));
+                 : vi;
 #endif
-        const __m512d vd = _mm512_sqrt_pd(d2);
-        alignas(64) double ds[8];
-        _mm512_store_pd(ds, vd);
-        for (int k = 0; k < 8; ++k) order[vi + (size_t)k] = {ds[k], vPtr[vi + (size_t)k]};
-      } else {
-        for (int k = 0; k < 8; ++k) {
-          const int t = vPtr[vi + (size_t)k];
-          const double d = dist(tPtr[t].c, qc);
-          if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
-          order[vi + (size_t)k] = {d, t};
+        if (vi + 8 <= nValid) {
+          for (int k = 0; k < 8; ++k, ++vi) {
+            const int t = vPtr[vi];
+            const double d = dist(tPtr[t].c, qc);
+            if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
+            orderPtr[vi] = {d, t};
+          }
         }
       }
-    }
-  }
-#elif !defined(__CUDACC__) && defined(__AVX2__)
-  {
-    const __m256d vqx = _mm256_set1_pd(qx), vqy = _mm256_set1_pd(qy), vqz = _mm256_set1_pd(qz);
-    const __m256d vLo = _mm256_set1_pd(0x1p-511), vHi = _mm256_set1_pd(0x1p510), vZero = _mm256_setzero_pd();
-    const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffll));
-    for (; vi + 4 <= nValid; vi += 4) {
-      const int t0 = vPtr[vi], t1 = vPtr[vi + 1], t2 = vPtr[vi + 2], t3 = vPtr[vi + 3];
-      const __m256d vx = _mm256_set_pd(tPtr[t3].c[0], tPtr[t2].c[0], tPtr[t1].c[0], tPtr[t0].c[0]);
-      const __m256d vy = _mm256_set_pd(tPtr[t3].c[1], tPtr[t2].c[1], tPtr[t1].c[1], tPtr[t0].c[1]);
-      const __m256d vz = _mm256_set_pd(tPtr[t3].c[2], tPtr[t2].c[2], tPtr[t1].c[2], tPtr[t0].c[2]);
-      const __m256d dx = _mm256_sub_pd(vx, vqx), dy = _mm256_sub_pd(vy, vqy), dz = _mm256_sub_pd(vz, vqz);
-      const __m256d ax = _mm256_and_pd(dx, vAbsMask), ay = _mm256_and_pd(dy, vAbsMask), az = _mm256_and_pd(dz, vAbsMask);
-      const __m256d lg = _mm256_max_pd(ax, _mm256_max_pd(ay, az));
-      const int okZero = _mm256_movemask_pd(_mm256_cmp_pd(lg, vZero, _CMP_EQ_OQ));
-      const int okRange = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(lg, vLo, _CMP_GE_OQ),
-                                                           _mm256_cmp_pd(lg, vHi, _CMP_LE_OQ)));
-      const int nanM = _mm256_movemask_pd(_mm256_cmp_pd(dx, dx, _CMP_UNORD_Q)) |
-                       _mm256_movemask_pd(_mm256_cmp_pd(dy, dy, _CMP_UNORD_Q)) |
-                       _mm256_movemask_pd(_mm256_cmp_pd(dz, dz, _CMP_UNORD_Q));
-      if (((okZero | okRange) & ~nanM) == 0xf) {
-#if defined(__GNUC__) || defined(__clang__)
-        using v4d = double __attribute__((vector_size(32)));
-        const __m256d d2 = (__m256d)((v4d)dx * (v4d)dx + (v4d)dy * (v4d)dy + (v4d)dz * (v4d)dz);
+    } else if (mode == 1 || mode == 3) {
+      while (vi + 4 <= nValid) {
+        vi = (mode == 1)
+                 ? detail::cropDistRunAvx2NoFma(tPtr, vPtr, vi, nValid, qx, qy, qz, orderPtr)
+#if defined(__FMA__) || defined(__AVX512F__)
+                 : detail::cropDistRunAvx2Fma(tPtr, vPtr, vi, nValid, qx, qy, qz, orderPtr);
 #else
-        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
-                                         _mm256_mul_pd(dz, dz));
+                 : vi;
 #endif
-        const __m256d vd = _mm256_sqrt_pd(d2);
-        alignas(32) double ds[4];
-        _mm256_store_pd(ds, vd);
-        for (int k = 0; k < 4; ++k) order[vi + (size_t)k] = {ds[k], vPtr[vi + (size_t)k]};
-      } else {
-        for (int k = 0; k < 4; ++k) {
-          const int t = vPtr[vi + (size_t)k];
-          const double d = dist(tPtr[t].c, qc);
-          if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
-          order[vi + (size_t)k] = {d, t};
+        if (vi + 4 <= nValid) {
+          for (int k = 0; k < 4; ++k, ++vi) {
+            const int t = vPtr[vi];
+            const double d = dist(tPtr[t].c, qc);
+            if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
+            orderPtr[vi] = {d, t};
+          }
         }
       }
     }
@@ -1356,14 +2704,14 @@ inline std::vector<int> crop(const Entry& E,
         const float64x2_t d2 = vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
 #endif
         const float64x2_t vd = vsqrtq_f64(d2);
-        order[vi] = {vgetq_lane_f64(vd, 0), t0};
-        order[vi + 1] = {vgetq_lane_f64(vd, 1), t1};
+        orderPtr[vi] = {vgetq_lane_f64(vd, 0), t0};
+        orderPtr[vi + 1] = {vgetq_lane_f64(vd, 1), t1};
       } else {
         for (int k = 0; k < 2; ++k) {
           const int t = vPtr[vi + (size_t)k];
           const double d = dist(tPtr[t].c, qc);
           if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
-          order[vi + (size_t)k] = {d, t};
+          orderPtr[vi + (size_t)k] = {d, t};
         }
       }
     }
@@ -1373,21 +2721,20 @@ inline std::vector<int> crop(const Entry& E,
     const int t = vPtr[vi];
     const double d = dist(tPtr[t].c, qc);
     if (!std::isfinite(d)) throw std::runtime_error("Non-finite token coordinate");
-    order[vi] = {d, t};
+    orderPtr[vi] = {d, t};
   }
 
-  auto orderCmp = [](const std::pair<double, int>& p, const std::pair<double, int>& q) {
-    return (p.first < q.first) || (p.first == q.first && p.second < q.second);
+  auto orderCmp = [](const detail::DistTok& p, const detail::DistTok& q) {
+    return (p.d < q.d) || (p.d == q.d && p.t < q.t);
   };
   const size_t kOrder = (neighbourhood >= 0)
-                            ? std::min(order.size(), (size_t)std::max(0, maxTokens) + 1u)
-                            : order.size();
-  if (kOrder < order.size()) {
-    std::nth_element(order.begin(), order.begin() + (ptrdiff_t)kOrder, order.end(), orderCmp);
-    std::sort(order.begin(), order.begin() + (ptrdiff_t)kOrder, orderCmp);
-    order.resize(kOrder);
+                            ? std::min(nValid, (size_t)std::max(0, maxTokens) + 1u)
+                            : nValid;
+  if (kOrder < nValid) {
+    std::nth_element(orderPtr, orderPtr + (ptrdiff_t)kOrder, orderPtr + (ptrdiff_t)nValid, orderCmp);
+    std::sort(orderPtr, orderPtr + (ptrdiff_t)kOrder, orderCmp);
   } else {
-    std::sort(order.begin(), order.end(), orderCmp);
+    std::sort(orderPtr, orderPtr + (ptrdiff_t)nValid, orderCmp);
   }
 
   // Compact bitset for cropped membership + direct push into result (sorted at end) avoids scanning all n tokens.
@@ -1402,8 +2749,8 @@ inline std::vector<int> crop(const Entry& E,
     std::vector<std::vector<detail::ResTok>> lazySorted(runs.size());
     int lastRid = -1;
 
-    for (const auto& [d, t] : order) {
-      (void)d;
+    for (size_t oi = 0; oi < kOrder; ++oi) {
+      const int t = orderPtr[oi].t;
       int rid = lastRid;
       if (rid < 0 || t < runs[(size_t)rid].start || t >= runs[(size_t)rid].end) {
         rid = runAsymMap.find(tok[(size_t)t].asym);
@@ -1585,8 +2932,8 @@ inline std::vector<int> crop(const Entry& E,
       }
     }
 
-    for (const auto& [d, t] : order) {
-      (void)d;
+    for (size_t oi = 0; oi < kOrder; ++oi) {
+      const int t = orderPtr[oi].t;
       const int cid = tokCid[(size_t)t];
       const int cStart = chainStart[(size_t)cid];
       const int cLen = chainCount[(size_t)cid];
