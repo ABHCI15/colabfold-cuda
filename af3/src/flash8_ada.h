@@ -13,6 +13,14 @@
 #ifndef LF_FLASH8_ADA_BFW_SMS
 #define LF_FLASH8_ADA_BFW_SMS 128      // (RTX 4090 128 SMs / 72 MB L2 timed; <128 SMs still to be timed)
 #endif
+// At 140 SMs and above the two accumulation modes use independent
+// thresholds for an odd number of 64-query tiles. Even counts are unchanged.
+#ifndef LF_FLASH8_ADA_BFW_ODD_140
+#define LF_FLASH8_ADA_BFW_ODD_140 800
+#endif
+#ifndef LF_FLASH8_ADA_BFW_H16_ODD_140
+#define LF_FLASH8_ADA_BFW_H16_ODD_140 800
+#endif
 #ifndef LF_FLASH8_ADA_BFW_ODD_128
 #define LF_FLASH8_ADA_BFW_ODD_128 896  // FP32 odd-q64 floor on 128..139 SMs (832 regresses +0.44% vs 72 MB L2)
 #endif

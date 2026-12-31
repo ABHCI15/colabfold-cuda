@@ -4723,7 +4723,7 @@ inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8
 #endif
   const int q64 = (n + 63) >> 6;
   const int minN = sms >= 128 ? 768 : LF_FLASH8_ADA_BFW_MIN_LT128;
-  const int oddMin = sms >= 140 ? 800 : sms >= 128 ? LF_FLASH8_ADA_BFW_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
+  const int oddMin = sms >= 140 ? LF_FLASH8_ADA_BFW_ODD_140 : sms >= 128 ? LF_FLASH8_ADA_BFW_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
   if (n < minN || ((q64 & 1) && n < oddMin)) return false;
   if ((stride & 7) != 0 || (NK & 63) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
@@ -5410,7 +5410,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
   if (ccOf() == 89 && bfwSmsHOk && q8 && !qBias && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;
     const int minN = bfwSmsH >= 140 ? 768 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_MIN_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
-    const int oddMin = bfwSmsH >= 140 ? 800 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
+    const int oddMin = bfwSmsH >= 140 ? LF_FLASH8_ADA_BFW_H16_ODD_140 : bfwSmsH >= 128 ? LF_FLASH8_ADA_BFW_H16_ODD_128 : LF_FLASH8_ADA_BFW_MIN_LT128;
     if (n >= minN && ((q64 & 1) == 0 || n >= oddMin) &&
         (((rows + flash8_ada::RR_H16 - 1) / flash8_ada::RR_H16) * (size_t)heads <= 65535)) {
       static LF_TLS int stateH = -1;
