@@ -96,7 +96,8 @@ nvidia-smi -i "$gpu" --query-gpu=name,memory.total,driver_version --format=csv,n
 git log --oneline -1 2>/dev/null
 nccl_inc=(); nccl_lib=()
 if [ ! -e /usr/include/nccl.h ]; then
-  NCCL=$("$py" -c "import nvidia.nccl, os; print(os.path.dirname(nvidia.nccl.__file__))" 2>/dev/null || true)
+  # nvidia-nccl-cu12 ships as a namespace package (no __init__.py, so __file__ is None): __path__ finds both layouts
+  NCCL=$("$py" -c "import nvidia.nccl as m, os; print(os.path.dirname(m.__file__) if m.__file__ else m.__path__[0])" 2>/dev/null || true)
   [ -n "$NCCL" ] || { echo "no NCCL: install libnccl-dev, or pip install nvidia-nccl-cu12" >&2; exit 1; }
   nccl_inc=("-I$NCCL/include")
   nccl_lib=("-L$NCCL/lib" "-Xlinker" "-rpath=$NCCL/lib")
