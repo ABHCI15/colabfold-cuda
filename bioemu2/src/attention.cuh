@@ -193,6 +193,40 @@ windowAttention4K(const float* __restrict__ qkvg, const float* __restrict__ qBia
 #ifndef LF_BE2_WINDOW_BIAS_SMEM
 #define LF_BE2_WINDOW_BIAS_SMEM 1
 #endif
+// Additional targets by compute capability: 1=80, 2=86/87, 4=89, 8=100, 16=120, 32=121.
+#ifndef LF_BE2_WINDOW_BIAS_SMEM_EXT
+#define LF_BE2_WINDOW_BIAS_SMEM_EXT 0
+#endif
+#if (LF_BE2_WINDOW_BIAS_SMEM_EXT) < 0 || (LF_BE2_WINDOW_BIAS_SMEM_EXT) > 63
+#error "LF_BE2_WINDOW_BIAS_SMEM_EXT must be a mask in 0..63"
+#elif (LF_BE2_WINDOW_BIAS_SMEM_EXT) == 0
+// Check both ends of the zero token. Undefined names also evaluate to zero in #if.
+#define LF_BE2_ZERO_0U 1
+#define LF_BE2_ZERO_I(x) LF_BE2_ZERO_##x##U
+#define LF_BE2_ZERO(x) LF_BE2_ZERO_I(x)
+#if !(LF_BE2_ZERO(LF_BE2_WINDOW_BIAS_SMEM_EXT))
+#error "LF_BE2_WINDOW_BIAS_SMEM_EXT must be a mask in 0..63"
+#endif
+#undef LF_BE2_ZERO
+#undef LF_BE2_ZERO_I
+#undef LF_BE2_ZERO_0U
+#endif
+// Resolve every name in the complete expression, including expressions that evaluate to zero.
+static_assert((LF_BE2_WINDOW_BIAS_SMEM_EXT) >= 0 && (LF_BE2_WINDOW_BIAS_SMEM_EXT) <= 63,
+              "LF_BE2_WINDOW_BIAS_SMEM_EXT must be a mask in 0..63");
+
+#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && ( \
+    __CUDA_ARCH__ == 900 || \
+    (__CUDA_ARCH__ == 800 && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 1)) || \
+    ((__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870) && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 2)) || \
+    (__CUDA_ARCH__ == 890 && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 4)) || \
+    (__CUDA_ARCH__ == 1000 && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 8)) || \
+    (__CUDA_ARCH__ == 1200 && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 16)) || \
+    (__CUDA_ARCH__ == 1210 && ((LF_BE2_WINDOW_BIAS_SMEM_EXT) & 32)))
+#define LF_BE2_STAGE_WINDOW_BIAS 1
+#else
+#define LF_BE2_STAGE_WINDOW_BIAS 0
+#endif
 __global__ void __launch_bounds__(64, 6)
 windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBias,
                     const float* __restrict__ bias, const int* __restrict__ pad,
@@ -202,12 +236,20 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
   constexpr int LD = 32;
   __shared__ __align__(16) half Ks[WK * LD];
   __shared__ __align__(16) half Vs[WK * LD];
-#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-  // Keep the bias in FP32. XOR the eight-float column groups by row so the
-  // four-lane query quads read float2s at the two-pass minimum for 64-bit loads.
+#if LF_BE2_STAGE_WINDOW_BIAS
+  // Stage a prefix of each FP32 row. Keep room for five CTAs in 100 KiB
+  // and six in 164 or 228 KiB, including the per-block reservation.
+  constexpr int BC = (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000) ? WK : 16;
   static_assert(WQ == 32 && WK == 128 && (CTX & 1) == 0, "windowAttentionMMAK bias SMEM layout");
-  __shared__ __align__(16) float Bs[WQ * WK];
+  __shared__ __align__(16) float Bs[WQ * BC];
+#if __CUDA_ARCH__ == 900
+  using MaskPair = int2;
   __shared__ __align__(16) int keyLive[WK];
+#else
+  // Store the nonzero predicate, including for pad values with a zero low byte.
+  using MaskPair = uchar2;
+  __shared__ __align__(16) uint8_t keyLive[WK];
+#endif
 #endif
   const int wg = blockIdx.x, h = blockIdx.y, D = H * 32;
   const unsigned NW = (unsigned)(N / WQ), smp = (unsigned)wg / NW, w = (unsigned)wg - smp * NW;
@@ -221,21 +263,31 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     int key = i * 16 + (threadIdx.x >> 2), c = (threadIdx.x & 3) * 8, cs = c ^ ((key & 3) * 8);
     int ka = kaBase + key;
     bool live = ((unsigned)ka < (unsigned)N && __ldg(pad + ka) != 0);
-#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_BE2_STAGE_WINDOW_BIAS
     if (c == 0) keyLive[key] = live;
 #endif
     const half* kv = qkvg + (base + (live ? ka : 0)) * 4 * D + h * 32 + c;
     cpAsync16(Ks + key * LD + cs, kv + D, live);
     cpAsync16(Vs + key * LD + cs, kv + 2 * D, live);
   }
-#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-  // A warp copies one contiguous bias row per iteration: 16-byte copies
-  // replace the QK loop's scattered 8-byte global reads. Reuse the K/V wait.
+#if LF_BE2_STAGE_WINDOW_BIAS
+  // With 16 columns, row parity already selects the upper or lower 16 banks.
+  auto biasXor = [](int row) { return BC == 16 ? (row & 2) * 4 : (row & 3) * 8; };
   const float* biasTile = bias + ((size_t)w * H + h) * WQ * WK;
-  #pragma unroll
-  for (int p = threadIdx.x; p < WQ * (WK / 4); p += 64) {
-    const int row = p / (WK / 4), col = (p % (WK / 4)) * 4;
-    cpAsync16(Bs + row * WK + (col ^ ((row & 3) * 8)), biasTile + row * WK + col, true);
+  if constexpr (BC == WK) {
+    #pragma unroll
+    for (int p = threadIdx.x; p < WQ * (WK / 4); p += 64) {
+      const int row = p / (WK / 4), col = (p % (WK / 4)) * 4;
+      cpAsync16(Bs + row * WK + (col ^ biasXor(row)), biasTile + row * WK + col, true);
+    }
+  } else {
+    // Four lanes per row, two aligned copies per thread.
+    #pragma unroll
+    for (int i = 0; i < WQ * (BC / 4) / 64; ++i) {
+      const int p = i * 64 + threadIdx.x;
+      const int row = p / (BC / 4), col = (p % (BC / 4)) * 4;
+      cpAsync16(Bs + row * BC + (col ^ biasXor(row)), biasTile + row * WK + col, true);
+    }
   }
 #endif
   cpCommit();
@@ -257,15 +309,15 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     qa[ks][2] = packCl2((q01.x + qb1.x) * qs, (q01.y + qb1.y) * qs);
     qa[ks][3] = packCl2((q11.x + qb1.x) * qs, (q11.y + qb1.y) * qs);
   }
-#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#if LF_BE2_STAGE_WINDOW_BIAS
   cpWait<0>();
   __syncthreads();
-  const float* pl0 = Bs + r0 * WK;
-  const float* pl1 = Bs + r1 * WK;
-  const int biasXor = (g & 3) * 8;  // r0 and r1 have the same low two bits
-  float2 b0 = *reinterpret_cast<const float2*>(pl0 + ((tig * 2) ^ biasXor));
-  float2 b1 = *reinterpret_cast<const float2*>(pl1 + ((tig * 2) ^ biasXor));
-  int2 pm = *reinterpret_cast<const int2*>(keyLive + tig * 2);
+  const float* pl0 = Bs + r0 * BC;
+  const float* pl1 = Bs + r1 * BC;
+  const int bx = biasXor(g);  // r0 and r1 have the same low two bits
+  float2 b0 = *reinterpret_cast<const float2*>(pl0 + ((tig * 2) ^ bx));
+  float2 b1 = *reinterpret_cast<const float2*>(pl1 + ((tig * 2) ^ bx));
+  MaskPair pm = *reinterpret_cast<const MaskPair*>(keyLive + tig * 2);
 #else
   const float* pl0 = bias + (((size_t)w * H + h) * WQ + r0) * WK;
   const float* pl1 = bias + (((size_t)w * H + h) * WQ + r1) * WK;
@@ -290,10 +342,16 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
     if (nt + 1 < WK / 8) {
       ldsm4(kb[cur ^ 1], Ks + ((nt + 1) * 8 + (lane & 7)) * LD + ((lane >> 3) ^ (lane & 3)) * 8);
       int nkNext = (nt + 1) * 8 + tig * 2;
-#if LF_BE2_WINDOW_BIAS_SMEM && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-      b0 = *reinterpret_cast<const float2*>(pl0 + (nkNext ^ biasXor));
-      b1 = *reinterpret_cast<const float2*>(pl1 + (nkNext ^ biasXor));
-      pm = *reinterpret_cast<const int2*>(keyLive + nkNext);
+#if LF_BE2_STAGE_WINDOW_BIAS
+      // The unrolled key group selects the address space for both rows.
+      if ((nt + 1) * 8 < BC) {
+        b0 = *reinterpret_cast<const float2*>(pl0 + (nkNext ^ bx));
+        b1 = *reinterpret_cast<const float2*>(pl1 + (nkNext ^ bx));
+      } else {
+        b0 = __ldg(reinterpret_cast<const float2*>(biasTile + r0 * WK + nkNext));
+        b1 = __ldg(reinterpret_cast<const float2*>(biasTile + r1 * WK + nkNext));
+      }
+      pm = *reinterpret_cast<const MaskPair*>(keyLive + nkNext);
 #else
       b0 = __ldg(reinterpret_cast<const float2*>(pl0 + nkNext));
       b1 = __ldg(reinterpret_cast<const float2*>(pl1 + nkNext));
@@ -365,6 +423,8 @@ windowAttentionMMAK(const half* __restrict__ qkvg, const float* __restrict__ qBi
 #else
 ;
 #endif
+
+#undef LF_BE2_STAGE_WINDOW_BIAS
 
 #ifndef LF_BE2_KV64
 #define LF_BE2_KV64 1
