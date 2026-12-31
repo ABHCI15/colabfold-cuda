@@ -17,6 +17,8 @@ the final backbone as a quaternion affine, which it never differentiates, so it 
 import os
 import sys
 
+from _nan_guard import read_f64_bin
+
 import jax
 import jax.numpy as jnp
 import ml_collections
@@ -29,7 +31,7 @@ from alphafold.common import residue_constants as rc  # noqa: E402
 from alphafold.model import all_atom, folding, modules, r3  # noqa: E402
 
 D = sys.argv[1] + "/"
-rd = lambda n: np.fromfile(D + n + ".bin", dtype=np.float64)
+rd = lambda n: read_f64_bin(D + n + ".bin", np)
 L, NL, S, resolution, clamped = rd("meta")
 L, NL, S = int(L), int(NL), int(S)
 aatype = rd("aatype").astype(np.int32)
@@ -225,19 +227,24 @@ ok &= held("alt_naming_is_better", rd("t_alt_better"), alt, 0)
 print("values")
 names = ["bb fape (mean)", "bb fape (last)", "sc fape", "chi", "angle norm", "violation", "distogram", "masked msa",
          "plddt", "resolved", "pae", "structure", "total"]
+itemsize = np.dtype(np.float64).itemsize
 values_bytes = os.path.getsize(D + "values.bin")
-expected_bytes = len(names) * np.dtype(np.float64).itemsize
-vals = rd("values")
+expected_bytes = len(names) * itemsize
 # find_structural_violations casts its atom mask to float32 itself, and the 1e-6 its means add to a mask's sum is lost
 # there (199 + 1e-6 is 199 in float32): the violation, and what it reaches, differ by that epsilon over the count
 loose = {"violation": 1e-8, "structure": 1e-8, "total": 1e-8}
 parts_arr = np.asarray(parts, np.float64).reshape(-1)
-if values_bytes != expected_bytes or len(vals) != len(names) or len(parts_arr) != len(names):
-    print(f"  {'values':28s} BAD size {values_bytes} B / count {len(vals)} (expected {expected_bytes} B / {len(names)}, ref {len(parts_arr)})")
+if values_bytes != expected_bytes or len(parts_arr) != len(names):
+    print(f"  {'values':28s} BAD size {values_bytes} B / count {values_bytes // itemsize} (expected {expected_bytes} B / {len(names)}, ref {len(parts_arr)})")
     ok = False
 else:
-    for i, n in enumerate(names):
-        ok &= held(n, vals[i], parts_arr[i], loose.get(n, 1e-10))
+    vals = rd("values")
+    if len(vals) != len(names):
+        print(f"  {'values':28s} BAD size {values_bytes} B / count {len(vals)} (expected {expected_bytes} B / {len(names)}, ref {len(parts_arr)})")
+        ok = False
+    else:
+        for i, n in enumerate(names):
+            ok &= held(n, vals[i], parts_arr[i], loose.get(n, 1e-10))
 print("gradients")
 for k, f in [("traj", "g_traj"), ("sc_frames", "g_sc_frames"), ("pos14", "g_pos14"), ("angles", "g_angles"),
              ("unnorm", "g_unnorm"), ("distogram", "g_distogram"), ("masked_msa", "g_masked_msa"), ("plddt", "g_plddt"),

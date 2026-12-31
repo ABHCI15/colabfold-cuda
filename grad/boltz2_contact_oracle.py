@@ -15,6 +15,8 @@ import os
 import sys
 import types
 
+from _nan_guard import read_f64_bin
+
 import numpy as np
 import torch
 
@@ -24,7 +26,7 @@ from boltz.data.types import Chain, Connection, TokenBondV2, TokenV2
 
 D = sys.argv[1]
 CKPT = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser("~/.boltz/boltz2_conf.ckpt")
-rd = lambda path: np.fromfile(path, dtype=np.float64)
+rd = lambda path: read_f64_bin(path, np)
 tk = rd(f"{D}/tokens.bin").reshape(-1, 5)     # asym, res, mol, resolved, atoms
 at = rd(f"{D}/atoms.bin").reshape(-1, 4)      # x, y, z, present - each token's existing atoms, in token order
 N = len(tk)

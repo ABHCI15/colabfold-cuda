@@ -14,7 +14,7 @@ the same way.
 """
 import sys
 
-from _nan_guard import nan_first_key
+from _nan_guard import nan_first_key, read_f64_bin
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +27,7 @@ from alphafold.model import config as af_config, folding, prng, quat_affine, r3 
 from alphafold.common import residue_constants as rc  # noqa: E402
 
 D = sys.argv[1] + "/"
-rd = lambda n: np.fromfile(D + n + ".bin", dtype=np.float64)
+rd = lambda n: read_f64_bin(D + n + ".bin", np)
 L, N = (int(v) for v in rd("meta"))
 aatype = rd("aatype").astype(np.int32)
 single = jnp.asarray(rd("single").reshape(L, 384))

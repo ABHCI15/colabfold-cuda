@@ -11,13 +11,15 @@ import importlib.util
 import sys
 import types
 
+from _nan_guard import read_f64_bin
+
 import numpy as np
 
 from boltz.data.crop.boltz import BoltzCropper
 from boltz.data.types import Chain, Interface, TokenV2
 
 D, CP = sys.argv[1], sys.argv[2]
-rd = lambda path: np.fromfile(path, dtype=np.float64)
+rd = lambda path: read_f64_bin(path, np)
 tk = rd(f"{D}/tokens.bin").reshape(-1, 7)
 at = rd(f"{D}/atoms.bin").reshape(-1, 5)
 ours = [tuple(int(v) for v in p) for p in rd(f"{D}/ours_ifaces.bin").reshape(-1, 2)]

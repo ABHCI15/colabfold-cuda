@@ -18,7 +18,7 @@ imported and called - not a transcription - with autograd for every gradient, ag
 import os
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import numpy as np
 import torch
@@ -26,7 +26,7 @@ from rf3.loss.af3_losses import DiffusionLoss, distogram_loss
 
 torch.set_default_dtype(torch.float64)
 D = sys.argv[1]
-rd = lambda name: np.fromfile(f"{D}/{name}.bin", dtype=np.float64)
+rd = lambda name: read_f64_bin(f"{D}/{name}.bin", np)
 vals, rv = rd("values"), rd("rf3Values")
 n, dense = int(vals[10]), int(vals[11])
 sigma = vals[9]
@@ -220,7 +220,7 @@ if os.path.exists(f"{D}/symX.bin"):
     entity_path = f"{D}/entity.bin"
     if not os.path.exists(entity_path):
         raise FileNotFoundError(f"{entity_path}: required for symmetry resolution when symX.bin is present")
-    entity = np.fromfile(entity_path, dtype=np.float64).astype(int)
+    entity = rd("entity").astype(int)
     if len(entity) != n:
         raise ValueError(f"{entity_path}: expected {n} entries, got {len(entity)}")
     mol_iid = torch.tensor(tok[:, 4].astype(int))[tok_of]

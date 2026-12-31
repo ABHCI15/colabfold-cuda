@@ -13,7 +13,7 @@ the distogram target as it bins it. The atoms are the case's existing slots in t
 """
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import numpy as np
 import torch
@@ -27,7 +27,7 @@ from boltz.model.modules.diffusionv2 import AtomDiffusion
 
 torch.set_default_dtype(torch.float64)
 D = sys.argv[1]
-rd = lambda name: np.fromfile(f"{D}/{name}.bin", dtype=np.float64)
+rd = lambda name: read_f64_bin(f"{D}/{name}.bin", np)
 vals = rd("values")
 n, dense = int(vals[10]), int(vals[11])
 sigma = vals[9]

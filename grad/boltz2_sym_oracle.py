@@ -9,7 +9,7 @@ minimum_lddt_symmetry_coords choosing among them - against the truth the C++ cho
 import os
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import numpy as np
 import torch
@@ -18,7 +18,7 @@ from boltz.data import const
 from boltz.data.mol import get_chain_symmetries, minimum_lddt_symmetry_coords
 
 D = sys.argv[1]
-rd = lambda path: np.fromfile(path, dtype=np.float64)
+rd = lambda path: read_f64_bin(path, np)
 n, dense = (int(v) for v in rd(f"{D}/dims.bin"))
 tok = rd(f"{D}/tok.bin").reshape(n, 5)
 asym, ent, ri, lig = tok[:, 0].astype(int), tok[:, 1].astype(int), tok[:, 2].astype(int), tok[:, 3] > 0

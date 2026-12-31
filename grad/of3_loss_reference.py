@@ -10,7 +10,7 @@ mask zero; an atomised token is its one atom. Residue types map by name: the bat
 """
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import numpy as np
 import torch
@@ -23,7 +23,7 @@ from openfold3.core.loss.distogram import all_atom_distogram_loss
 
 torch.set_default_dtype(torch.float64)
 D = sys.argv[1]
-rd = lambda name: np.fromfile(f"{D}/{name}.bin", dtype=np.float64)
+rd = lambda name: read_f64_bin(f"{D}/{name}.bin", np)
 vals = rd("values")
 n, dense = int(vals[10]), int(vals[11])
 t_noise = vals[9]

@@ -14,7 +14,7 @@ over the frames Protenix's own Featurizer.get_token_frame builds from the case's
 """
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import biotite.structure as struc
 import numpy as np
@@ -29,7 +29,7 @@ from protenix.model.loss import (BondLoss, DistogramLoss, ExperimentallyResolved
 
 torch.set_default_dtype(torch.float64)
 D = sys.argv[1]
-rd = lambda name: np.fromfile(f"{D}/{name}.bin", dtype=np.float64)
+rd = lambda name: read_f64_bin(f"{D}/{name}.bin", np)
 vals, vals0 = rd("values"), rd("values0")
 n, dense = int(vals[10]), int(vals[11])
 sigma = vals[9]
@@ -131,8 +131,8 @@ l.backward()
 print(f"  ({len(pairs)} ligand-polymer bonds)")
 check("bond (x w(sigma))", pv[1], l.item(), 1e-9); grad_check("d bond / d x", flat(rd("gPxBond"), 3), xv.grad.numpy(), 1e-9)
 # (the frames: Protenix's tokenizer on the case's atoms, its get_token_frame on the case's reference conformer)
-arr.element = np.array([get_all_elems()[z - 1] for z in flat(np.fromfile(f"{D}/element.bin", dtype=np.float64), 1)[:, 0].astype(int)])
-arr.set_annotation("ref_space_uid", flat(np.fromfile(f"{D}/uid.bin", dtype=np.float64), 1)[:, 0].astype(int))
+arr.element = np.array([get_all_elems()[z - 1] for z in flat(rd("element"), 1)[:, 0].astype(int)])
+arr.set_annotation("ref_space_uid", flat(rd("uid"), 1)[:, 0].astype(int))
 ref_pos = flat(rd("refPos"), 3); ref_mask = flat(rd("refMask"), 1)[:, 0]
 tokens = AtomArrayTokenizer(arr).get_token_array()
 assert len(tokens) == n, f"{len(tokens)} Protenix tokens for {n}"
