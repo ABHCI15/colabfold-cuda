@@ -6398,7 +6398,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
       launchPdl4Bal(k, dim3((unsigned)g), dim3(640), smG, p, bal, st, stream, pdlUse);
     };
     auto goG = [&]() {
-      if constexpr ((!E5 || LF_MOL1_PV8_E5) && (E5 || LF_FL8_PV8_E5 != 1)) {
+      if constexpr ((!E5 || LF_MOL1_PV8_E5 || LF_P2_PV8_E5) && (E5 || LF_FL8_PV8_E5 != 1)) {
         static thread_local bool r6 = false, r7 = false, r8 = false;
         if (useV8tPack) {     // (the packed keys and e4m3 values: OpenBind-0's kernel body, its gates read as before)
           constexpr bool F1 = LF_FL8_4X4_OPT ? true : (LAST == 16 || LAST == 48);
@@ -6427,7 +6427,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
         }
       } else {
         if (useV8tPack) {
-          fprintf(stderr, "flash90_4x4: gated E5 requires LF_MOL1_PV8_E5=1\n");
+          fprintf(stderr, "flash90_4x4: gated E5 requires LF_MOL1_PV8_E5=1 or LF_P2_PV8_E5=1\n");
           exit(1);
         }
       }

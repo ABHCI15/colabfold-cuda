@@ -54,6 +54,9 @@ inline LF_TLS bool E8_BUF_ONLY = false;      // (LF_ROWCOL8: out buffer is E8-si
 #endif
 inline LF_TLS bool PV8_E5_MODEL = false;     // Set for each model, including changes in a long-lived process.
 inline LF_TLS int PV8_E5_FROM = 0;           // ...and the token count it starts at (Mol-1: slower below)
+#if LF_P2_PV8_E5
+inline LF_TLS bool PV8_E5_P2_DENSE = false;
+#endif
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
 inline unsigned*& pvOvfSlot() {
@@ -3696,7 +3699,13 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           else
             p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg + at * n * 4 * W, dims8, strides8, { 32, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, l2pEnum(0));
         }
-        launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, PV8_E5_MODEL && p.n >= PV8_E5_FROM);
+        bool pv8E5 = PV8_E5_MODEL && p.n >= PV8_E5_FROM;
+#if LF_P2_PV8_E5
+        // No mask, including prebuilt masks. The dispatcher also requires
+        // packed values before it selects a gated E5 specialization.
+        pv8E5 |= PV8_E5_P2_DENSE && p.approx && p.spBuf == nullptr;
+#endif
+        launchStreamRows8_4x4TU(p, sms, (n - 1) % BK + 1, useRh, 2, 0, STREAM, (trunkPdlMask() & (1 << 3)) != 0, pv8E5);
         continue;
       }
 #if LF_FLASH90_GATED_SHORT

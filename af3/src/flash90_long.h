@@ -38,6 +38,7 @@
 #ifndef LF_STREAM_PACK_MIN
 #define LF_STREAM_PACK_MIN 577
 #endif
+#include "p2_pv8_e5.h"
 #ifndef LF_MOL1_PV8_E5
 #define LF_MOL1_PV8_E5 0
 #endif
