@@ -89,10 +89,11 @@ layerNormSlowK(const float* in, float* out, size_t rows, int C,
     int c = threadIdx.x & 15;
     const float* x = in + row * 16;
     float* y = out + row * 16;
+    const unsigned halfMask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
     float xv = x[c], s = xv;
-    for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(halfMask, s, o);
     float mean = s / 16, d = xv - mean, v = d * d;
-    for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+    for (int o = 8; o; o >>= 1) v += __shfl_xor_sync(halfMask, v, o);
     float inv = rsqrtf(v / 16 + 1e-5f);
     y[c] = d * inv * (scale ? __ldg(scale + c) : 1.f) + (offset ? __ldg(offset + c) : 0.f);
     return;

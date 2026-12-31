@@ -432,12 +432,13 @@ __global__ void rowStatsFastK(const __nv_bfloat16* __restrict__ x, float2* __res
     ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3,
          fmaf(a4, a4, fmaf(a5, a5, fmaf(a6, a6, fmaf(a7, a7, ss))))))));
   }
-  sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-  ss  += __shfl_xor_sync(0xffffffffu, ss,  4);
-  ss  += __shfl_xor_sync(0xffffffffu, ss,  2);
-  ss  += __shfl_xor_sync(0xffffffffu, ss,  1);
+  const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+  sum += __shfl_xor_sync(mask8, sum, 4);
+  sum += __shfl_xor_sync(mask8, sum, 2);
+  sum += __shfl_xor_sync(mask8, sum, 1);
+  ss  += __shfl_xor_sync(mask8, ss,  4);
+  ss  += __shfl_xor_sync(mask8, ss,  2);
+  ss  += __shfl_xor_sync(mask8, ss,  1);
   if (lane8 == 0) {
     const float invC = 1.f / (float)C;
     const float mean = sum * invC;
