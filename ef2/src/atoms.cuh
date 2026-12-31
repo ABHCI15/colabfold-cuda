@@ -17,6 +17,7 @@
 
 constexpr int ATOM_FEATURES = 3 + 1 + 1 + 128 + 4 * 64;   // 389
 constexpr float RMS_EPS = 1.1920928955078125e-7f;
+#include "tc5ef2atomffn.cuh"
 // the module narrows q, k, v to bfloat16 whatever the model's dtype; false is the control arm, held to
 // an oracle written with oracle.py --float32-attention (the rope table stays bfloat16 either way) - set by ef2.cu
 // for an --exact oracle check, and by grad's tests
@@ -824,9 +825,17 @@ struct AtomCtx { int A, C, heads, hidden; const float* mask; const float* cosT; 
                  const int* tokenStart; const int* tokenAtoms;  // each token's valid atoms (CSR)
                };
 
+// Keep the conditional outside the signature so the short kernel parts
+// see a declaration of swaBlock in both modes.
+#if LF_TC5_EF2_ATOM_FFN_HERE
+#define LF_AFFN_PLAN , const tc5ef2atomffn::Params* tc5 = nullptr
+#else
+#define LF_AFFN_PLAN
+#endif
 inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::string& B, int halfWindow,
                      const float* preMod = nullptr, const float* preSilu = nullptr,
-                     const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true, bool modHalf = false, int S = 1) {
+                     const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true, bool modHalf = false, int S = 1
+                     LF_AFFN_PLAN) {
   const size_t A1 = a.A, A = (size_t)S * A1; int C = a.C;
   const int A0 = S > 1 ? (int)A1 : 0;
   size_t acVec = (C & 3) == 0 ? A * (size_t)(C >> 2) : A * C;
@@ -941,6 +950,9 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
       return;
     }
 #endif
+#if LF_TC5_EF2_ATOM_FFN_HERE
+    if (tc5 && dH && !fuseOut && tc5ef2atomffn::launch(*tc5, ctxh)) return;
+#endif
     half* xmh = scratch<half>("atom.xmh", A * C);
     if (dH) {
       ltGemm(ctxh, Fh(B + "attnOut"), att, true, A, C, C, nullptr, false, 0.f);
@@ -1004,6 +1016,8 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
   gemm(g, F(B + "ffnDown"), att, A, a.hidden, C);
   if (!fuseOut) gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5, A0);
 }
+#undef LF_AFFN_PLAN
+
 inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::string& prefix, int blocksN, int halfWindow,
                      const float* preModStack = nullptr, bool modHalf = false, int S = 1) {
   const float* sc = nullptr;
@@ -1028,11 +1042,25 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
 #if defined(LF_EF2_MAIN_TU) && LF_EF2_ATOMFUSE
   useAffn90 = useAffn90 || (GEMM16 && modHalf && preModStack && dnatomHost::useFfn(a.C, a.hidden, a.A, S));
 #endif
+#if LF_TC5_EF2_ATOM_FFN_HERE
+  const float* pending = nullptr;
+#endif
   for (int b = 0; b < blocksN; ++b) {
     const float* curMod = modAt(b);
+#if LF_TC5_EF2_ATOM_FFN_HERE
+    const auto block = prefix + "/blocks/" + std::to_string(b) + "/";
+    tc5ef2atomffn::Params plan{};
+    const bool ready = !useAffn90 && GEMM16 && modHalf && tc5ef2atomffn::prepare(plan, x, curMod, block, a.C, a.hidden, a.A, S);
+    // Only carry an add actually deferred by the previous block. If the
+    // context fails the final alignment check, !defer still runs gatedAddK.
+    const bool defer = canFuse && !useAffn90 && !ready && b + 1 < blocksN;
+    swaBlock(a, x, cond, block, halfWindow, curMod, sc, pending, defer, b == 0, modHalf, S, ready ? &plan : nullptr);
+    pending = defer ? curMod : nullptr;
+#else
     const float* prevMod = (canFuse && !useAffn90 && b > 0) ? modAt(b - 1) : nullptr;
     swaBlock(a, x, cond, prefix + "/blocks/" + std::to_string(b) + "/", halfWindow,
              curMod, sc, prevMod, canFuse && !useAffn90 && (b + 1 < blocksN), b == 0, modHalf, S);
+#endif
   }
 }
 
