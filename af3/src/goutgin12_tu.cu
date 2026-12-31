@@ -792,7 +792,7 @@ goutGin12StripK(const half* __restrict__ gathered, const half* __restrict__ Wout
         if (e + 2 < len) dst[2] = src[2];
       }
     }
-  } else if (h < heads && G < n && iGlobal0 < n) {
+  } else if (h < heads && G < n && iGlobal0 < n && e < len) {
     half* dst = bias2 + ((size_t)h * n + iGlobal0 + e) * stride + G;
 #pragma unroll
     for (int k = 0; k < 4; ++k)

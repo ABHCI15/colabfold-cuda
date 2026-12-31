@@ -607,25 +607,42 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   return true;
 }
 
-#if LF_GRID_STRIP12 && LF_GRID_IN_P12_Q16
+#if defined(LF_GRID_STRIP12) && LF_GRID_STRIP12 && LF_GRID_IN_P12_Q16
 inline bool biasRowsReady() {
-  if (ccMajor() != 12 || !fitsSmem(SMEM)) return false;
-  static LF_TLS int ptx16 = -1;
-  if (ptx16 < 0) {
-    if (capturingNow()) return false;
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K<false, false>)); ptx16 = a.ptxVersion;
-    if (ptx16 == 120 || ptx16 == 121) smemAttr((gridInP16K<false, false>), SMEM);
+  if (ccOf() != 120 || !fitsSmem(SMEM)) return false;
+  static LF_TLS int readyDev = -1;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (readyDev == dev) return true;
+  if (capturingNow()) return false;
+  cudaFuncAttributes a{};
+  if (cudaFuncGetAttributes(&a, gridInP16K<false, false>) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return ptx16 == 120 || ptx16 == 121;
+  if (a.binaryVersion != 120 || a.ptxVersion < 120 || a.numRegs <= 4 ||
+      !fitsSmem(SMEM + a.sharedSizeBytes)) return false;
+  if ((size_t)a.maxDynamicSharedSizeBytes < SMEM &&
+      cudaFuncSetAttribute(gridInP16K<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  readyDev = dev;
+  return true;
 }
 inline bool runBiasRows(const float* pair, const float* lnScale, const float* lnOffset,
                         int n, size_t q0, size_t rows, bool tr,
                         const half* Wb, half* bias, int heads, int stride, bool swap) {
-  if (!bias || !Wb || heads <= 0 || heads > 8 || (stride & 7) != 0 || rows == 0 || (rows % (size_t)n) != 0) return false;
+  if (!pair || !lnScale || !lnOffset || !bias || !Wb || heads <= 0 || heads > 8 ||
+      n <= 0 || stride < n || (stride & 7) != 0 || !rows || q0 % (size_t)n || rows % (size_t)n) return false;
+  const size_t pairs = (size_t)n * n;
+  if (q0 >= pairs || rows > pairs - q0) return false;
   if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wb | (uintptr_t)bias) & 15) return false;
   if (!biasRowsReady()) return false;
   const unsigned g = (unsigned)(rows / (size_t)n);
-  const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
+  const size_t tiles = (size_t)g * (((unsigned)n + 15u) / 16u);
+  if (tiles > 0xffffffffu) return false;  // kernel computes the tile count in unsigned
+  const unsigned grid = (unsigned)((tiles + WARPS - 1) / WARPS);
   gridInP16K<false, false><<<grid, 32 * WARPS, SMEM, STREAM>>>(
       reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, nullptr,
       nullptr, nullptr, nullptr, n, (int)(q0 / (size_t)n), (int)g, 0, tr, Wb, bias, heads, stride, swap);

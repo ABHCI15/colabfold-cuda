@@ -91,7 +91,7 @@ inline bool tryRun(const half* gathered, const half* Wout, const half* WqRow,
 }
 
 
-#if LF_GRID_STRIP12
+#if LF_GRID_STRIP12_HOST
 struct GridStripPlan {
   bool active = false;
   bool fuseBias2 = false;
@@ -134,9 +134,12 @@ inline bool canArmStrip(int n, int C, int heads, int D, int stride, bool f8, boo
     return false;
   if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
   if (ccOf() != 120 || gemm16Sms() < LF_GOUT_GIN_SM12_SMS || n < 2049) return false;
-  if (((unsigned)n + 15u) / 16u > 65535u) return false;
-  if (n < gp12::minTokens(n) || !fitsSmem(SMEM)) return false;
-  return readyStripDev();
+  const size_t per = ((size_t)n + 15u) / 16u;
+  if (stride < n || per > 65535u || n < gp12::minTokens(n) || !fitsSmem(SMEM)) return false;
+  if (!readyStripDev()) return false;
+  // Non-lean rows need bias before the first strip. Prepare outside capture,
+  // before a successful memory decision commits us to the compact layout.
+  return shortPair((size_t)n * n, C) || (per * n <= 0xffffffffu && gp12::biasRowsReady());
 }
 
 inline bool tryRunStrip(const GridStripPlan& plan, const half* gathered, const half* Wout, const half* WqRow,

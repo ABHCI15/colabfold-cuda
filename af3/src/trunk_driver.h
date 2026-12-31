@@ -35,7 +35,7 @@
 #else
 #define LF_TD_MPFA
 #endif
-#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#if LF_GRID_STRIP12_HOST
 #define LF_TD_STRIP12 , goutgin12::GridStripPlan*
 #else
 #define LF_TD_STRIP12
