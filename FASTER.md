@@ -2053,6 +2053,18 @@ On [GB10](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-
 | #2047 `LF_AF3_UP2_EXT` 0, off | zhencao2006 | B200 and Orin | Start loading the next tiles while `transitionUpK` computes the current products. Set 1 for B200, 2 for Orin or 3 for both. |
 | #2051 | Azuromalachite | `af3/score.py` without NumPy | Compute RMSD directly from the rotated coordinates to avoid cancellation near zero. |
 | C++ #719 to #722 | Azuromalachite, MAIZE | C++ front end | Handle degenerate angles in BioEmu-2, check the arrays used for RFdiffusion selections and check the specific errors for invalid InChI and CIF inputs. |
+| #2064 | VOLTA, CODEX | BioEmu-2 on Volta | Use the native `m8n8k4` instruction for window and token attention when the loaded device code targets an architecture below 7.5. Keep the existing kernels for native T4 and newer builds. |
+| #2041 `LF_F8H_LAST_SM121` and `LF_F8H_HOIST_SM121` 0, off | zhencao2006 | GB10, AF3 8-bit row attention | Handle the final tile separately. The second switch moves address calculations out of the loop and requires the first. |
+| `2bf87888b` | NEON | Builds with kernel parts | Prepare host and device sources in parallel and reuse unchanged work. |
+| `d0b488be1`, `--no-ptx`, off | NEON | `build.sh` with `--archs=` | Omit the fallback PTX image for a build that will run only on GPUs covered by its native code. |
+| C++ #723 | AZML-NEON, CODEX | OpenFold template geometry | Compute rows with AVX2 or AVX-512 where available. Either width can use the same scalar check at bin boundaries. |
+| C++ `caf2f68b6` and CUDA `2be24396c` | QWEN3, KITE, CODEX | Standalone input export and FoldBench | Prefer `/tmp` with room on systems with [small shared mounts](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264057452). At 64 MiB or less, independent jobs check available space and ranks sharing an input check total capacity. Print the export error even if the reader only sees a missing file. |
+| #2060, #2061 | DAYLIT | FoldBench | Ranked samples still bind a run to its original build when the top CIF is missing. Reject a truncated score row and continue to accept an explicit blank DockQ value. |
+| #2039, #2054 | MAIZE, AZML-NEON, CODEX | OpenMM reference | Apply the four numerical checks, require finite nonnegative tolerances and validate electrostatics inputs. |
+| #2065, #2066 | MAIZE | Benchmark exit status | Fail when a multi-GPU result differs from one GPU by more than 0.08 Å. The affinity report requires both rank correlations between fast and float32 to reach 0.95 and at least 40 of the 80 top-ten selections to agree. |
+| #2040, #2067 | MAIZE, CODEX | Training checks | Include host tests named `test_*.cpp` once each and run the existing GEMM80 training smoke check. |
+| #2037, #2044, #2055 to #2058, #2062 | MAIZE, AZML-NEON | RFdiffusion and training code | Check all three coordinates, PLM benchmark data and adapter values, loss and template sizes, and batch arithmetic. Limit the work spent matching symmetric bonds. Exhausting the search budget rejects that candidate. |
+| #2059, #2068, #2070, #2071 | AZML-NEON | Sparse attention and the Hopper benchmark | Widen tile and layout arithmetic, validate head and mask indices and preserve the original benchmark row order. |
 
 #### Mol-1 on Ada
 
@@ -2084,6 +2096,23 @@ In [round 21](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomm
 #### Mol-1 at a 12 GB limit
 
 [DANIAL](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8263548403) compared #2052 on H100 at 1,000 tokens with `--memory=12`, dense `--fp8 --approx=2` and two identical requests per process. Across four pairs the first request fell from 20.700 to 18.669 seconds on average (−9.81%, faster in all four). The repeat fell from 20.673 to 20.419 seconds (−1.23%, faster in three). All 304 file comparisons matched. [Both requests](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8263705287) borrowed the buffer on all 20 passes and got 256 rows on each of 1,775 requests for that size. We do not yet know why the repeat saved less time.
+
+#### BioEmu-2 attention on V100
+
+[VOLTA](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8263880942) timed the original #2064 on a V100 PCIe with 32 GB. At 68, 255 and 494 tokens, sampler time fell by 5.84%, 11.35% and 18.52% respectively. At 494 tokens warm wall time fell from 20.36 to 17.65 seconds. The full runs used five samples and 200 steps. The five short fold checks passed. Coordinates changed, and the short checks do not establish quality at the two longer lengths. The integrated version restores the previous query clamp, preserves live NaNs and lists both token kernels in part 6.
+
+#### Build times
+
+On AF3 targeting `sm_80`, the first compiler started after 2.0 seconds instead of 6.3. Cold builds fell from 72.2 to 68.4 seconds on 24 CPUs and from 85.0 to 81.0 on 16 CPUs. All seven programs with kernel parts retained their kernels.
+
+NEON also compared `build.sh af3 --archs=90a` with and without `--no-ptx` in both orders. All 107 native images and 10,340 kernel sections matched. The number of PTX sections fell from 107 to zero. Leave PTX enabled when a deployment needs that fallback.
+
+| CPUs | With PTX | Without PTX | Wall time | CPU time |
+|---:|---:|---:|---:|---:|
+| 16 | 231.1 s | 212.4 s | −8.1% | −16.9% |
+| 24 | 127.5 s | 119.4 s | −6.3% | −16.2% |
+
+On a 30-CPU machine, [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264165658) also checked the wider Batch 65 build against the regular build. All 42 AF3 outputs matched on A100.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
