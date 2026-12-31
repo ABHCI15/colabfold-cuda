@@ -13,6 +13,10 @@
 // Reuses existing f8m::weight(...) and f8p::triTiles8(...) (zero new persistent weights, zero custom weight packers,
 // zero roomFor()/capturingNow() fallbacks, and skips Pairformer fatt.qkvg allocation by packing Q8+K8 into fatt.kv8).
 #pragma once
+#if defined(LF_BUILD_NO_SM89) && LF_BUILD_NO_SM89
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_AF2_PAIR_ADA
 #define LF_AF2_PAIR_ADA 0
@@ -90,6 +94,27 @@ struct OutTransParams {
 };
 
 // Runtime sm_89 capability probe + SMEM attribute setup (uses RelaxedCaptureGuard; primed outside capture).
+#if defined(LF_BUILD_NO_SM89) && LF_BUILD_NO_SM89
+inline bool ready() { return false; }
+inline void launchTriOut(const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
+                  const half* Wout, const __nv_fp8_e4m3* t2, __nv_bfloat16* pair,
+                  int L, int Lp, const float* ob, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void launchTriOutTin(const TriOutTinParams& p, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void launchGridIn(const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
+                  const __nv_fp8_e4m3* W8, float alpha, uint8_t* q8, uint8_t* k8, uint8_t* vt8,
+                  int n, int row0, int nRows, bool tr,
+                  const __nv_fp8_e4m3* Wb8, float alphaB, half* bias, int heads, int stride, bool swap,
+                  float q8s, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void launchFlash(const uint8_t* q8, const uint8_t* k8, const uint8_t* vt8,
+                 const half* bias, int biasStride, half* out,
+                 int n, int NK, int heads, size_t rows, int sw,
+                 unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void launchGridOutG(const half* gathered, const half* Wout, const __nv_fp8_e4m3* Wg8, float alphaG,
+                    const float* lnScale, const float* lnOffset, const float* qb, const float* ob,
+                    __nv_bfloat16* pair, int n, size_t q0, size_t rows, bool tr,
+                    unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void launchGridOutGTrans(const OutTransParams& p, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+#else
 bool ready();
 
 // 1) Standalone 4-CTA/SM VST triangleOut (F8 gate, exact FP16 Wout).
@@ -121,6 +146,7 @@ void launchGridOutG(const half* gathered, const half* Wout, const __nv_fp8_e4m3*
 
 // 6) 2-CTA/SM 49 KB SMEM fused Ending GridOutG + Pair Transition (C=128, I=512, tr=true).
 void launchGridOutGTrans(const OutTransParams& p, cudaStream_t stream);
+#endif
 
 }  // namespace af2_pair_ada
 #endif

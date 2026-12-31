@@ -26,6 +26,13 @@ struct PackedW {
 };
 
 // Runtime probe: checks sm_120a / sm_121a SASS via 32-thread launch-bound probe, resolves TMA encoder, raises MX_SMEM.
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool ready() { return false; }
+inline bool packWOut(const half* wOut, uint8_t* w8, uint32_t* sfW, PackedW& out, unsigned* ovf, cudaStream_t stream) { return false; }
+inline bool run(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
+         const PackedW& pw, const float* bias, const float* norm, float* pair,
+         int n, int S, unsigned* ovf, cudaStream_t stream) { return false; }
+#else
 bool ready();
 
 // Zero-sync async W_out [1024][128] f16 -> MXFP8 packer + TMA map encoder.
@@ -38,6 +45,7 @@ bool packWOut(const half* wOut, uint8_t* w8, uint32_t* sfW, PackedW& out, unsign
 bool run(bool pair16, const half* L, const half* R, uint8_t* lrBuf, uint32_t* sfBuf,
          const PackedW& pw, const float* bias, const float* norm, float* pair,
          int n, int S, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace af2opm12
 #endif

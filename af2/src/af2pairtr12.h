@@ -6,6 +6,10 @@
 //     kernel then writes the offset alone) a warp-uniform 0x1p-72f pass gives the normalised row instead (KITE's reading). NaN preserved.
 // Set -DLF_AF2_PAIRTR12=0 for 0-diff opt-out.
 #pragma once
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+#include <cstdio>
+#include <cstdlib>
+#endif
 #ifndef LF_AF2_PAIRTR12
 #define LF_AF2_PAIRTR12 1
 #endif
@@ -27,11 +31,20 @@ struct Maps {
   CUtensorMap w2;
 };
 
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool ready() { return false; }
+inline bool encodeMaps(const uint8_t* w1t, const uint8_t* w2t, int I, Maps& out) { return false; }
+inline void launch(const Maps& m, __nv_bfloat16* x,
+            const float* lnScale, const float* lnOffset,
+            const float* b1, const float* b2,
+            float s1, float s2, size_t rows, int I, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#else
 bool ready();
 bool encodeMaps(const uint8_t* w1t, const uint8_t* w2t, int I, Maps& out);
 void launch(const Maps& m, __nv_bfloat16* x,
             const float* lnScale, const float* lnOffset,
             const float* b1, const float* b2,
             float s1, float s2, size_t rows, int I, cudaStream_t stream);
+#endif
 #endif
 }  // namespace af2pairtr12

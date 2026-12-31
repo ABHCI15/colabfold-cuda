@@ -215,6 +215,28 @@ targets() {
   test_archs="120a"
   run "$r" af3
   want "sm120a keeps flash8+gout_trans8h" "$(grep -Ec ' (flash8_ada_tu|gout_trans8h_ada_tu)$' "$r/bin/calls")" 2
+  # AF2 port arch-specific TUs (24 units)
+  for f in colattn90_tu colfp8_90_tu msa_attn90_tu msa_colpack90_tu msa_rowqkvg90_tu msatr90_3wg_tu opm90_af2_tu qkvg90_tu rowfp8_90_tu            tc5af2attn_tu tc5af2grid_tu tc5af2opm_tu tc5af2tr_tu tc5af2tri_tu            af2fp8gemm12_tu af2msatr12_tu af2opm12_tu af2pairtr12_tu            af2_msa_ada_tu af2_opm_ada_tu af2flash8_12_tu af2grid12_tu            af2_attn89_tu af2_pair_ada_tu; do
+    echo "// $f" > "$r/af2/src/$f.cu"
+  done
+  test_archs="80"
+  run "$r" af2
+  if grep -Eq ' (colattn90|colfp8_90|msa_attn90|msa_colpack90|msa_rowqkvg90|msatr90_3wg|opm90_af2|qkvg90|rowfp8_90|tc5af2attn|tc5af2grid|tc5af2opm|tc5af2tr|tc5af2tri|af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12|af2_attn89|af2_pair_ada)_tu$' "$r/bin/calls"; then return 1; fi
+  test_archs="90a"
+  run "$r" af2
+  want "af2 sm90a keeps Hopper" "$(grep -Ec ' (colattn90|colfp8_90|msa_attn90|msa_colpack90|msa_rowqkvg90|msatr90_3wg|opm90_af2|qkvg90|rowfp8_90)_tu$' "$r/bin/calls")" 9
+  test_archs="100a"
+  run "$r" af2
+  want "af2 sm100a keeps tc5" "$(grep -Ec ' (tc5af2attn|tc5af2grid|tc5af2opm|tc5af2tr|tc5af2tri)_tu$' "$r/bin/calls")" 5
+  test_archs="89"
+  run "$r" af2
+  want "af2 sm89 keeps ada+shared" "$(grep -Ec ' (af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12|af2_attn89|af2_pair_ada)_tu$' "$r/bin/calls")" 6
+  test_archs="120a"
+  run "$r" af2
+  want "af2 sm120a keeps sm12+shared" "$(grep -Ec ' (af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12)_tu$' "$r/bin/calls")" 8
+  test_archs="130"
+  run "$r" af2
+  want "af2 sm130 keeps >=120" "$(grep -Ec ' (af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12)_tu$' "$r/bin/calls")" 8
 }
 shard_retry() {
   local r scenario expected links status

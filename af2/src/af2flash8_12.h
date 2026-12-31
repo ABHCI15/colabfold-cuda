@@ -6,6 +6,10 @@
 //   - 0-ULP bit-exact to stock flash8<2, 64, 2, 3, SPEC=true, NOGATE=true> (Q8=true, vtDone=true).
 // Set -DLF_AF2_FLASH8_12=0 for 0-diff opt-out.
 #pragma once
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 #ifndef LF_AF2_FLASH8_12
 #define LF_AF2_FLASH8_12 1
 #endif
@@ -22,9 +26,16 @@ constexpr int RR      = 4;
 constexpr size_t SMEM = (size_t)2 * (BQ * BK * 2 + RR * (BK * D_HEAD + D_HEAD * BK));  // 49,152 B (2 CTAs/SM in 100 KB)
 
 #if LF_AF2_FLASH8_12
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready(int cc) { return false; }
+inline void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+            const half* bias, int biasStride, half* out,
+            int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#else
 bool ready(int cc);
 void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);
+#endif
 #endif
 }  // namespace af2flash8

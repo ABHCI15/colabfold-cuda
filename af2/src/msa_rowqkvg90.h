@@ -12,6 +12,10 @@
 // Opt-out: -DLF_AF2_ROWQKVG90=0.
 // Adapted from msa_attn90_tu.cu and msa_colpack90_tu.cu (Beer-Ware License Rev. 42).
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -55,9 +59,18 @@ struct PackParams {
   int full, parts;
 };
 #endif
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline bool ready() { return false; }
+inline void launch(Params* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 bool ready();
 void launch(Params* p, int sms, cudaStream_t stream);
+#endif
 #if LF_AF2_ROWPACK
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void launchPack(PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void launchPack(PackParams* p, int sms, cudaStream_t stream);
+#endif
 #endif
 }  // namespace rowqkvg90

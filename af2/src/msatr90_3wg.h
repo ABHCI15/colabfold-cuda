@@ -6,6 +6,10 @@
 // Opt-out: -DLF_AF2_MSATR3WG=0.
 // Adapted from af2/src/{msatr90.cuh, msatr90_fp8.cuh} (Beer-Ware License Rev. 42).
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -57,8 +61,13 @@ struct ParamsE8 {
   int full, units;      // tiles in whole rounds, 64-row units in all (set by the launcher)
 };
 
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_launchF16(const ParamsF16* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchE8(const ParamsE8* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void tu_launchF16(const ParamsF16* p, int sms, cudaStream_t stream);
 void tu_launchE8(const ParamsE8* p, int sms, cudaStream_t stream);
+#endif
 
 #if !defined(LF_MSATR3WG_TU)
 

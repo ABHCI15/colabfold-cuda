@@ -11,6 +11,10 @@
 //   - LF_AF2_ATTN89=1 : enabled on sm_89 strictly behind lfmath::allowApprox() (--approx)
 // Adapted from af3/src/flash.cuh, af3/src/fp8kern.cuh, and af3/src/gin8h12_tu.cu (THE BEER-WARE LICENSE, Revision 42).
 #pragma once
+#if defined(LF_BUILD_NO_SM89) && LF_BUILD_NO_SM89
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -31,6 +35,28 @@ constexpr float O8_SCALE   = 4.f;  // attention output scale into e4m3 (covers |
 constexpr float XN_SCALE_H = 8.f;  // 2x finer LN scale for af2GridIn8hK
 
 #if LF_AF2_ATTN89
+#if defined(LF_BUILD_NO_SM89) && LF_BUILD_NO_SM89
+inline bool tu_ready() { return false; }
+inline void tu_quantW8h(const half* W, __nv_fp8_e4m3* W8, int K, int N, int nQuarters,
+                 const float* scales, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void tu_gridIn8hTri(bool pairBf16, const float* pair,
+                    const float* lnScale, const float* lnOffset,
+                    const __nv_fp8_e4m3* W8, const float* qb,
+                    float invQ, float invK, float invV, float invG,
+                    const __nv_fp8_e4m3* Wb8, float alphaB,
+                    uint8_t* Q8, uint8_t* K8, uint8_t* Vt8, uint8_t* G8,
+                    half* bias, int n, int NK, int heads, int stride, bool tr, bool swap,
+                    unsigned* pvOvf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline bool tu_flash8hMsa(bool noBias,
+                   const uint8_t* Q8, const uint8_t* K8, const uint8_t* Vt8, const uint8_t* G8,
+                   const half* bias, int biasStride,
+                   uint8_t* out8,
+                   int n, int NK, int heads, size_t rows,
+                   unsigned* pvOvf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+inline void tu_gridOut8h(bool pairBf16, const uint8_t* O8, const __nv_fp8_e4m3* Wout8h, float alpha,
+                  const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
+                  unsigned* pvOvf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); std::exit(1); }
+#else
 bool tu_ready();
 
 void tu_quantW8h(const half* W, __nv_fp8_e4m3* W8, int K, int N, int nQuarters,
@@ -55,6 +81,7 @@ bool tu_flash8hMsa(bool noBias,
 void tu_gridOut8h(bool pairBf16, const uint8_t* O8, const __nv_fp8_e4m3* Wout8h, float alpha,
                   const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
                   unsigned* pvOvf, cudaStream_t stream);
+#endif
 
 #if !defined(LF_ATTN89_TU)
 inline bool on() {

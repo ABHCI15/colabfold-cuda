@@ -16,6 +16,43 @@
 
 namespace tc5af2attn {
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool ready() { return false; }
+inline bool launchRowBf16(const CUtensorMap& mapB, const CUtensorMap& mapKV,
+                   const half* qkvg, __nv_bfloat16* out,
+                   int n, int heads, int rows, float scale,
+                   size_t outRowStride, size_t outPosStride,
+                   int sms, cudaStream_t stream) { return false; }
+inline bool launchRowF16(const CUtensorMap& mapB, const CUtensorMap& mapKV,
+                  const half* qkvg, half* out,
+                  int n, int heads, int rows, float scale,
+                  size_t outRowStride, size_t outPosStride,
+                  int sms, cudaStream_t stream) { return false; }
+inline bool launchColStreamBf16(const CUtensorMap& mapKV,
+                         const half* qkvg, __nv_bfloat16* out,
+                         int n, int heads, int rows, float scale,
+                         size_t inRowStride, size_t inPosStride,
+                         size_t outRowStride, size_t outPosStride,
+                         int sms, cudaStream_t stream) { return false; }
+inline bool launchColStreamF16(const CUtensorMap& mapKV,
+                        const half* qkvg, half* out,
+                        int n, int heads, int rows, float scale,
+                        size_t inRowStride, size_t inPosStride,
+                        size_t outRowStride, size_t outPosStride,
+                        int sms, cudaStream_t stream) { return false; }
+inline bool launchColResKvBf16(const CUtensorMap& mapKV,
+                        const half* qkvg, __nv_bfloat16* out,
+                        int n, int heads, int rows, float scale,
+                        size_t inRowStride, size_t inPosStride,
+                        size_t outRowStride, size_t outPosStride,
+                        int sms, cudaStream_t stream) { return false; }
+inline bool launchColResKvF16(const CUtensorMap& mapKV,
+                       const half* qkvg, half* out,
+                       int n, int heads, int rows, float scale,
+                       size_t inRowStride, size_t inPosStride,
+                       size_t outRowStride, size_t outPosStride,
+                       int sms, cudaStream_t stream) { return false; }
+#else
 bool ready();
 
 bool launchRowBf16(const CUtensorMap& mapB, const CUtensorMap& mapKV,
@@ -57,5 +94,6 @@ bool launchColResKvF16(const CUtensorMap& mapKV,
                        size_t inRowStride, size_t inPosStride,
                        size_t outRowStride, size_t outPosStride,
                        int sms, cudaStream_t stream);
+#endif
 
 }  // namespace tc5af2attn

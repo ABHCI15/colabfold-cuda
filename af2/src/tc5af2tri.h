@@ -36,11 +36,19 @@ inline bool probeOk(cudaError_t e) {
   return false;
 }
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool probe(int dev, Device& d) { return false; }
+inline cudaError_t pack(const half* pg, const half* wl, const half* wo, half* dst, cudaStream_t stream) { return cudaErrorNotSupported; }
+inline bool maps(const Device& d, Params& in, Params& out, const half* w, B16* pair,
+          B16* a, B16* b, half* gate, B16* prod, int n, int np) { return false; }
+inline cudaError_t launch(bool output, const Params& p, int sms, cudaStream_t stream) { return cudaErrorNotSupported; }
+#else
 bool probe(int dev, Device& d);
 cudaError_t pack(const half* pg, const half* wl, const half* wo, half* dst, cudaStream_t stream);
 bool maps(const Device& d, Params& in, Params& out, const half* w, B16* pair,
           B16* a, B16* b, half* gate, B16* prod, int n, int np);
 cudaError_t launch(bool output, const Params& p, int sms, cudaStream_t stream);
+#endif
 
 #if defined(LF_FLASH90_LINKED)
 inline bool aligned(const void* p) { return p && !(reinterpret_cast<uintptr_t>(p) & 15u); }

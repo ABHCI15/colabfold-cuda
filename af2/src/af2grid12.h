@@ -6,6 +6,10 @@
 //                        hidden behind pair + gathered loads (0 extra DRAM), applies sigmoid(half(gate)) in registers, exact FP16 Wout.
 // Set -DLF_AF2_GRID12=0 for 0-diff opt-out.
 #pragma once
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 #ifndef LF_AF2_GRID12
 #define LF_AF2_GRID12 1
 #endif
@@ -70,6 +74,16 @@ inline bool configure89(K kernel, int bytes, int limit, bool rr4 = false) {
 #endif
 
 #if LF_AF2_GRID12
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready(int cc, int& sms) { return false; }
+inline void launchIn(bool f8, bool q8, const void* pairBf16, const float* lnScale, const float* lnOffset,
+              const __nv_fp8_e4m3* W8, float alpha, half* out, int n, int row0, int nRows, bool tr,
+              const __nv_fp8_e4m3* Wb8, float alphaB, half* bias, int heads, int stride, bool swap,
+              uint8_t* kv8, uint8_t* vt8, float q8s, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchOutG(const half* gathered, const half* Wout, const __nv_fp8_e4m3* Wg8, float alphaG,
+                const float* lnScale, const float* lnOffset, const float* qb, const float* ob,
+                void* pairBf16, int n, size_t q0, size_t rows, bool tr, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#else
 bool ready(int cc, int& sms);
 
 void launchIn(bool f8, bool q8, const void* pairBf16, const float* lnScale, const float* lnOffset,
@@ -80,5 +94,6 @@ void launchIn(bool f8, bool q8, const void* pairBf16, const float* lnScale, cons
 void launchOutG(const half* gathered, const half* Wout, const __nv_fp8_e4m3* Wg8, float alphaG,
                 const float* lnScale, const float* lnOffset, const float* qb, const float* ob,
                 void* pairBf16, int n, size_t q0, size_t rows, bool tr, int sms, cudaStream_t stream);
+#endif
 #endif
 }  // namespace af2grid12

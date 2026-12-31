@@ -10,6 +10,10 @@
 // Opt-out: -DLF_AF2_MSA90=0.
 // Adapted from af3/src/{flash90_kern.cuh, gout90.cuh} & af2/src/outln90.cuh (Beer-Ware License Rev. 42).
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -95,11 +99,19 @@ struct ColFlashParams {
 };
 
 // Separate TU launch entrypoints (af2/src/msa_attn90_tu.cu).
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_launchMsaQkvgE8(bool doLn, bool rowLayout, const QkvgE8Params* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchMsaQkvgE8Pack(const QkvgE8PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchOutLnE8(int transMode, const OutLnE8Params* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColFlashF16(const ColFlashParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColFlashE8(const ColFlashParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void tu_launchMsaQkvgE8(bool doLn, bool rowLayout, const QkvgE8Params* p, int sms, cudaStream_t stream);
 void tu_launchMsaQkvgE8Pack(const QkvgE8PackParams* p, int sms, cudaStream_t stream);
 void tu_launchOutLnE8(int transMode, const OutLnE8Params* p, int sms, cudaStream_t stream);
 void tu_launchColFlashF16(const ColFlashParams* p, int sms, cudaStream_t stream);
 void tu_launchColFlashE8(const ColFlashParams* p, int sms, cudaStream_t stream);
+#endif
 
 #if !defined(LF_MSA90_TU)
 

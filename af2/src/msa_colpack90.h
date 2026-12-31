@@ -19,6 +19,10 @@
 // stuff is worth it, you can buy the original authors a beer in return.
 // ----------------------------------------------------------------------------
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -100,10 +104,17 @@ struct ColFlashF16PackParams {
   bool outHalf;
 };
 
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_launchColQkvgE8Pack(const ColQkvgE8PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColFlashE8Pack(bool approx, const ColFlashE8PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColQkvgF16Pack(const ColQkvgF16PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int sms, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void tu_launchColQkvgE8Pack(const ColQkvgE8PackParams* p, int sms, cudaStream_t stream);
 void tu_launchColFlashE8Pack(bool approx, const ColFlashE8PackParams* p, int sms, cudaStream_t stream);
 void tu_launchColQkvgF16Pack(const ColQkvgF16PackParams* p, int sms, cudaStream_t stream);
 void tu_launchColFlashF16Pack(bool approx, const ColFlashF16PackParams* p, int sms, cudaStream_t stream);
+#endif
 
 #if !defined(LF_COLPACK90_TU)
 

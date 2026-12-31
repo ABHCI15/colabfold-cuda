@@ -3,6 +3,10 @@
 //   - Pair Transition (C=128, I=512,  ReLU+bias): af2Pair1PBothResK (1-pass 0-scratch, W1 & W2 100%-resident)
 // Compiled as a dedicated TU (af2/src/tc5af2tr_tu.cu); opt-out via -DLF_TC5_AF2_TRANS=0.
 #pragma once
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
@@ -16,6 +20,18 @@
 
 namespace tc5af2tr {
 
+#if defined(LF_BUILD_NO_SM100) && LF_BUILD_NO_SM100
+inline bool ready() { return false; }
+inline void packW1Msa256Launch(const half* w1, half* out, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline void packW1Pair128Launch(const half* w1, half* out, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline void packW2Pair128Launch(const half* w2, half* out, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_100a image\n", __func__); std::exit(1); }
+inline bool launchMsaUp(const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtensorMap& mapH,
+                 const float* lnScale, const float* lnOffset, const float* b1,
+                 int rows, bool doLn, int sms, cudaStream_t stream) { return false; }
+inline bool launchPair1P(const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtensorMap& mapW2,
+                  __nv_bfloat16* x, const float* lnScale, const float* lnOffset,
+                  const float* b1, const float* b2, int rows, int sms, cudaStream_t stream) { return false; }
+#else
 bool ready();
 
 void packW1Msa256Launch(const half* w1, half* out, cudaStream_t stream);
@@ -29,5 +45,6 @@ bool launchMsaUp(const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtens
 bool launchPair1P(const CUtensorMap& mapX, const CUtensorMap& mapW1, const CUtensorMap& mapW2,
                   __nv_bfloat16* x, const float* lnScale, const float* lnOffset,
                   const float* b1, const float* b2, int rows, int sms, cudaStream_t stream);
+#endif
 
 }  // namespace tc5af2tr

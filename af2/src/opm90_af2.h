@@ -11,6 +11,10 @@
 // Opt-out: -DLF_AF2_OPM90=0.
 // Adapted from af3/src/opmfused90_tu.cu & af2/src/fast.cuh (Beer-Ware License Rev. 42).
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -52,6 +56,30 @@ struct Opm3WgParams {
 };
 
 // Separate TU entrypoints (af2/src/opm90_af2_tu.cu).
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline void tu_runOpm8_3WgP8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
+                      const float* bias, const float* norm, float* pair,
+                      int n, int Sp, float down, float up,
+                      cudaStream_t stream, unsigned* pvOvf,
+                      const float* bLnS = nullptr, const float* bLnO = nullptr,
+                      const half* bW16 = nullptr, half* biasOut = nullptr, int biasStride = 0) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_runOpm16_3WgAf2(const half* Lt16, const half* Rt16, const half* wKMajor,
+                        const float* bias, const float* norm, float* pair,
+                        int n, int Sp, float down, float up,
+                        cudaStream_t stream, unsigned* pvOvf,
+                        const float* bLnS = nullptr, const float* bLnO = nullptr,
+                        const half* bW16 = nullptr, half* biasOut = nullptr, int biasStride = 0) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_runOpmInBf16_256(const __nv_bfloat16* msa, const float* lnS, const float* lnO,
+                         const half* wl, const half* wr, const float* bl, const float* br,
+                         const float* mask, void* Lt, void* Rt,
+                         int S, int Sp, int L, int Lp, bool outE8, float scL, float scR,
+                         cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_runOpmIn64(const void* msa, bool msaBf16, const float* lnS, const float* lnO,
+                   const half* wl, const half* wr, const float* bl, const float* br,
+                   const float* mask, void* Lt, void* Rt,
+                   int S, int Sp, int L, int Lp, bool outE8, float scL, float scR,
+                   cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 void tu_runOpm8_3WgP8(const uint8_t* Lt8, const uint8_t* Rt8, const uint8_t* w8KMajor,
                       const float* bias, const float* norm, float* pair,
                       int n, int Sp, float down, float up,
@@ -77,6 +105,7 @@ void tu_runOpmIn64(const void* msa, bool msaBf16, const float* lnS, const float*
                    const float* mask, void* Lt, void* Rt,
                    int S, int Sp, int L, int Lp, bool outE8, float scL, float scR,
                    cudaStream_t stream);
+#endif
 
 #if !defined(LF_OPM90AF2_TU)
 inline LF_TLS OpmBiasFuse FUSE_BIAS{};

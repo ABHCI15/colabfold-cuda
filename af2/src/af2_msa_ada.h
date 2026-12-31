@@ -19,6 +19,10 @@
 //   - Requires f8m::on() (excludes --no-fp8 and --f32) and no pvOvf retry. Row attention also excludes
 //     dropout keep, masked MSA, and rows <= 2048.
 #pragma once
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_AF2_MSA_ADA
 #define LF_AF2_MSA_ADA 2
@@ -73,7 +77,11 @@ inline size_t colPackBytes(int L, int N) {
 }
 
 // Runtime capability probe (checks sm_89 ptxVersion == 89 and opt-in SMEM; never call during graph capture).
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready() { return false; }
+#else
 bool ready();
+#endif
 
 #if LF_AF2_MSA_ADA_SM12
 // Call with a clean error slot. Leave asynchronous and unrelated errors for the caller.
@@ -85,10 +93,39 @@ inline bool probeOk(cudaError_t status) {
     (void)cudaGetLastError();
   return false;
 }
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool readySm12(int dev, int cc) { return false; }
+#else
 bool readySm12(int dev, int cc);
+#endif
 #endif
 
 // 1) Row QKVG: xn8 [N, L, 256] @ wq8 [1024, 256]^T -> Q8 [N,L,256], K8 [N,L,256], G8 [N,L,256], V8T [N,8,32,NK].
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline void launchRowQkvg(const __nv_fp8_e4m3* xn8, const __nv_fp8_e4m3* wq8, const float* gateBias,
+                   uint8_t* q8, uint8_t* k8, uint8_t* v8t, uint8_t* g8,
+                   int N, int L, float baseScale, float attnScale, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchRowFlash(const uint8_t* q8, const uint8_t* k8, const uint8_t* v8t, const uint8_t* g8,
+                    const half* bias, int biasStride, uint8_t* o8,
+                    int N, int L, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchOutLn(const uint8_t* o8, const __nv_fp8_e4m3* wo8, const float* bias,
+                 __nv_bfloat16* msa, const float* lnS, const float* lnO, __nv_fp8_e4m3* xn2,
+                 float outScale, int N, int L, bool transCol, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchColQkvgPack(const __nv_fp8_e4m3* xn8, const __nv_fp8_e4m3* wq8, const float* gateBias,
+                       uint8_t* colPack, int L, int N, float baseScale, float attnScale,
+                       unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchColFlash(const uint8_t* colPack, uint8_t* o8, int L, int N, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchColOutTrans(const uint8_t* o8, const __nv_fp8_e4m3* wo8, const float* bO, float sO,
+                       __nv_bfloat16* msa, const float* lnS, const float* lnO,
+                       const __nv_fp8_e4m3* w1t, const __nv_fp8_e4m3* w2t,
+                       const float* b1, const float* b2, float s1, float s2,
+                       size_t rows, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+inline void launchMsaTrans(const __nv_fp8_e4m3* xn8, __nv_bfloat16* msa,
+                    const float* lnS, const float* lnO,
+                    const __nv_fp8_e4m3* w1t, const __nv_fp8_e4m3* w2t,
+                    const float* b1, const float* b2, float s1, float s2,
+                    size_t rows, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#else
 void launchRowQkvg(const __nv_fp8_e4m3* xn8, const __nv_fp8_e4m3* wq8, const float* gateBias,
                    uint8_t* q8, uint8_t* k8, uint8_t* v8t, uint8_t* g8,
                    int N, int L, float baseScale, float attnScale, unsigned* ovf, cudaStream_t stream);
@@ -124,6 +161,7 @@ void launchMsaTrans(const __nv_fp8_e4m3* xn8, __nv_bfloat16* msa,
                     const __nv_fp8_e4m3* w1t, const __nv_fp8_e4m3* w2t,
                     const float* b1, const float* b2, float s1, float s2,
                     size_t rows, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace af2_msa_ada
 #endif

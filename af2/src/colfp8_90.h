@@ -9,6 +9,10 @@
 //   3. Output + residual + LN reuses rowfp8_90::outLn90E8F32K<0> (FP32-accum E4M3 -> exact 2-pass LN -> F8_TR_LN).
 // Default 1 (opt-out via --define=LF_AF2_COL_FP8=0); composable with LF_AF2_ROW_FP8=0 or 1; --fp8 (non-approx) only.
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include "rowfp8_90.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -53,9 +57,15 @@ struct ColFlashE8Params {
   int itemBytes;           // 3 * secBytes + vSecBytes
 };
 
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline bool tu_ready(cudaStream_t stream) { return false; }
+inline void tu_launchColQkvgE8F32(const ColQkvgE8F32Params* p, int grid, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchColFlashE8(bool hacc, bool approx, const ColFlashE8Params* p, int grid, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 bool tu_ready(cudaStream_t stream);
 void tu_launchColQkvgE8F32(const ColQkvgE8F32Params* p, int grid, cudaStream_t stream);
 void tu_launchColFlashE8(bool hacc, bool approx, const ColFlashE8Params* p, int grid, cudaStream_t stream);
+#endif
 
 #if !defined(LF_COLFP8_90_TU)
 

@@ -52,9 +52,17 @@ struct PackedW {
 
 // Runtime probe: returns true iff this binary carries sm_89 SASS (verified via 32-thread launch-bound probe)
 // and configures dynamic SMEM (ADA_SMEM) for both BF16 and FP32 pair instantiations.
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready() { return false; }
+#else
 bool ready();
+#endif
 #if LF_AF2_OPM_ADA_SM12
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool readySm12(int cc, int dev) { return false; }
+#else
 bool readySm12(int cc, int dev);
+#endif
 
 // Only consume a matching error from an optional probe with a clean entry.
 inline bool probeOk(cudaError_t e) {
@@ -69,6 +77,13 @@ inline bool probeOk(cudaError_t e) {
 // Zero-sync async W_out [1024][128] FP16 -> slab-major E4M3 w8[16][128][64] + per-(cb, col) scW[4][128].
 // Checks elementwise !isfinite strictly before fmaxf reduction; sets *ovf=1 and poisons w8=0x7F + scW=NaN
 // so cached resident weights propagate NaN on every reuse even with zero activations.
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool packWOut(const half* wOut, uint8_t* w8, float* scW, PackedW& out, unsigned* ovf, cudaStream_t stream) { return false; }
+inline bool run(bool pair16, const half* L, const half* R,
+         uint8_t* Lt8, uint8_t* Rt8, float* scL, float* scR,
+         const PackedW& pw, const float* bias, const float* norm, float* pair,
+         int n, int S, unsigned* ovf, cudaStream_t stream) { return false; }
+#else
 bool packWOut(const half* wOut, uint8_t* w8, float* scW, PackedW& out, unsigned* ovf, cudaStream_t stream);
 
 // Single-kernel fused FP8 OPM (split Lt8/Rt8 and scL/scR buffers so shared scratch reuses existing slots):
@@ -80,6 +95,7 @@ bool run(bool pair16, const half* L, const half* R,
          uint8_t* Lt8, uint8_t* Rt8, float* scL, float* scR,
          const PackedW& pw, const float* bias, const float* norm, float* pair,
          int n, int S, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace af2opm89
 #endif

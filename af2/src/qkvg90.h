@@ -1,5 +1,9 @@
 // Plain, already-normalized MSA Q/K/V/gate projection on Hopper (sm_90a).
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -11,6 +15,12 @@
 namespace qkvg90 {
 // Also checks the compiled kernel and its opt-in SMEM limit. A cold capability
 // cache during graph capture returns false, without changing CUDA state.
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline bool available(size_t rows, int in, int out, bool fp8, cudaStream_t stream) { return false; }
+inline void prepareWeight(const half* w, half* wk, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline bool run(const void* x, const void* wk, const half* bias, half* y,
+         size_t rows, int in, int out, bool fp8, float alpha, cudaStream_t stream) { return false; }
+#else
 bool available(size_t rows, int in, int out, bool fp8, cudaStream_t stream);
 
 // One-time, bit-preserving [256 K][1024 N] -> [1024 N][256 K] FP16 transpose.
@@ -24,4 +34,5 @@ void prepareWeight(const half* w, half* wk, cudaStream_t stream);
 // False means no projection was launched: use the original cuBLASLt path.
 bool run(const void* x, const void* wk, const half* bias, half* y,
          size_t rows, int in, int out, bool fp8, float alpha, cudaStream_t stream);
+#endif
 }  // namespace qkvg90

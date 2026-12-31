@@ -6,6 +6,10 @@
 // On since its score (81 complexes, two seeds: the same share acceptable, DockQ -0.0016 [-0.0048, +0.0014]); --define=LF_AF2_ROW_FP8=0 takes it
 // out. Under --fp8 without --approx only.
 #pragma once
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -57,10 +61,17 @@ struct OutLnParams {
   int transMode;         // 0 = row-major, 1 = [N, L] -> [L, N]
 };
 
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BUILD_NO_H90_ATTN
+inline bool tu_ready(cudaStream_t stream) { return false; }
+inline bool tu_outLnReady(cudaStream_t stream) { return false; }
+inline void tu_launchRowQkvgE8F32(const QkvgParams* p, int grid, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+inline void tu_launchOutLn90E8F32(const OutLnParams* p, int grid, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_90a image\n", __func__); std::exit(1); }
+#else
 bool tu_ready(cudaStream_t stream);
 bool tu_outLnReady(cudaStream_t stream);
 void tu_launchRowQkvgE8F32(const QkvgParams* p, int grid, cudaStream_t stream);
 void tu_launchOutLn90E8F32(const OutLnParams* p, int grid, cudaStream_t stream);
+#endif
 
 #if !defined(LF_ROWFP8_90_TU)
 

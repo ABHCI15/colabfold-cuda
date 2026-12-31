@@ -145,7 +145,7 @@ if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_90
   omit_h90_attn=1
 fi
 omit_sm120=""
-if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_12* && "$archflags" != *compute_12* ]]; then
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_1[2-9]* && "$archflags" != *compute_1[2-9]* && "$archflags" != *sm_[2-9][0-9][0-9]* && "$archflags" != *compute_[2-9][0-9][0-9]* ]]; then
   omit_sm120=1
 fi
 omit_sm100=""
@@ -153,7 +153,7 @@ if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_10
   omit_sm100=1
 fi
 omit_sm89_120=""
-if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_89* && "$archflags" != *compute_89* && "$archflags" != *sm_12* && "$archflags" != *compute_12* ]]; then
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_89* && "$archflags" != *compute_89* && "$archflags" != *sm_1[2-9]* && "$archflags" != *compute_1[2-9]* && "$archflags" != *sm_[2-9][0-9][0-9]* && "$archflags" != *compute_[2-9][0-9][0-9]* ]]; then
   omit_sm89_120=1
 fi
 omit_sm90plus=""
@@ -999,18 +999,23 @@ for port in "${ports[@]}"; do
         af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu|\
         af[23]:opmfused90_tu.cu|af3:chai_triout90_tu.cu|af3:denoisegemm90_tu.cu|af3:denoisegemm90_b_tu.cu|\
-        af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu)
+        af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
+        af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
+        af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
         af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
         af3:mx8wide12_tu.cu|\
         af3:dtf16_12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
-        af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu)
+        af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|\
+        af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
-        af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu)
+        af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
+        af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;
-        af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu)
+        af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu|\
+        af2:af2_attn89_tu.cu|af2:af2_pair_ada_tu.cu)
           [ -z "$omit_sm89" ] || continue ;;
         af3:fg2r64_ada_tu.cu)
           [ -z "$omit_fg2r64_ada" ] || continue ;;
@@ -1020,7 +1025,8 @@ for port in "${ports[@]}"; do
           [ -z "$omit_sm90plus" ] || continue ;;
         af3:tc5atom_tu.cu|af3:tc5attn2_tu.cu|af3:tc5diff16_tu.cu|af3:tc5diffup_tu.cu|\
         af3:tc5f16_tu.cu|af3:tc5fp8_tu.cu|af3:tc5glu_tu.cu|af3:tc5grid128_tu.cu|\
-        af3:tc5gridwide_tu.cu|af3:tc5msa_tu.cu|af3:tc5wide_tu.cu)
+        af3:tc5gridwide_tu.cu|af3:tc5msa_tu.cu|af3:tc5wide_tu.cu|\
+        af2:tc5af2attn_tu.cu|af2:tc5af2grid_tu.cu|af2:tc5af2opm_tu.cu|af2:tc5af2tr_tu.cu|af2:tc5af2tri_tu.cu)
           [ -z "$omit_sm100" ] || continue ;;
       esac
       case "$port:$(basename "$x")" in

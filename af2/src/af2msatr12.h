@@ -2,6 +2,10 @@
 // Stock-identical E4M3 quantization (consumes f8m::weight layouts directly, 0 B extra weight/scratch VRAM).
 // Set -DLF_AF2_MSATR12=0 for 0-diff opt-out.
 #pragma once
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+#include <cstdio>
+#include <cstdlib>
+#endif
 #ifndef LF_AF2_MSATR12
 #define LF_AF2_MSATR12 1
 #endif
@@ -24,6 +28,14 @@ struct Maps {
 };
 
 #if LF_AF2_MSATR12
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool ready() { return false; }
+inline bool encodeMaps(const uint8_t* w1, const uint8_t* w2, int I, Maps& out) { return false; }
+inline void launch(const Maps& m, const __nv_fp8_e4m3* xn8, __nv_bfloat16* x,
+            const float* lnScale, const float* lnOffset,
+            const float* b1, const float* b2,
+            float s1, float s2, size_t rows, unsigned* ovf, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#else
 bool ready();
 // Encodes SWIZZLE_64B TMA maps directly over f8m::weight's existing [I][256] (w1) and [256][I] (w2) E4M3 buffers.
 bool encodeMaps(const uint8_t* w1, const uint8_t* w2, int I, Maps& out);
@@ -31,5 +43,6 @@ void launch(const Maps& m, const __nv_fp8_e4m3* xn8, __nv_bfloat16* x,
             const float* lnScale, const float* lnOffset,
             const float* b1, const float* b2,
             float s1, float s2, size_t rows, unsigned* ovf, cudaStream_t stream);
+#endif
 #endif
 }  // namespace af2tr12
