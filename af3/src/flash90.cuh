@@ -69,20 +69,23 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER16 != 0))
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER_ON))
 // The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
 // Allocate once before this trunk's first pass, never inside a captured graph.
-inline bool prepareSeer16(int n) {
+inline bool prepareSeer16(int n, bool af2Eight = false) {
   auto& m = seer::metaDev16();
   if (capturingNow() || m.qMean || n < 1 || n > seer::MAX_N16) return false;
   const size_t blockElems = seer::meanMetaElems(n, (n + 63) / 64);
   constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
-  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES;
-  if (!roomFor(bytes)) return false;
+  // The AF2 eight-bit opt-in reserves its ticket before graph capture. A busy
+  // card must not silently change this selector into a dense pass.
+  const size_t bytes = 2 * blockElems * sizeof(half) + scores * sizeof(float) + seer::SP_BUF64_BYTES +
+                       (af2Eight ? sizeof(uint32_t) : 0);
+  if (!af2Eight && !roomFor(bytes)) return false;
   half* q = nullptr;
   ++MEM_GEN;
   const auto err = lfMalloc(&q, bytes);
-  if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
+  if (!af2Eight && err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
   auto* b = reinterpret_cast<float*>(q + 2 * blockElems);
   m = {q, q + blockElems, b, reinterpret_cast<uint32_t*>(b + scores)};
@@ -2487,7 +2490,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     // A rejected selector must leave this launch dense.
                     p.spBuf = nullptr;
                     p.spPrebuilt = false;
-                    if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                    if (GATE_OUT.sparseOk && p.approx && (p.pv8t || (LF_AF2_SEER8_ON && seer::af2V16(PV8T_REFUSED))) && p.pv8tPack && p.outSc >= 16.f &&
                         p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT
@@ -2530,6 +2533,11 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     p.spBuf = spBufDev();
                   }
 #endif
+#endif
+#if LF_AF2_SEER8_ON
+                  if (p.spBuf && p.spBuf == seer::af2Mask8) {
+                    CK(cudaMemsetAsync(seer::af2Ticket8(), 0, sizeof(uint32_t), STREAM));
+                  }
 #endif
                   if ((LF_FL_SEER_L2 & 1) && p.spBuf && n <= 1024)
                     p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },

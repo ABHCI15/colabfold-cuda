@@ -3865,7 +3865,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     fl90::GATE_OUT.want = gateOutOn && !f8 && PAIR16 && C == 128 && Wp == 128 && H == 4 && !mask && dst == pair && L >= h90Min() &&
                           L >= 64;
     if (fl90::GATE_OUT.want) fl90::GATE_OUT.qs = scale * LOG2E;
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_AF2_SEER_ON
     if (fl90::GATE_OUT.want && fl90::SPARSE_PASS) {
       if (fusedRowGin) { fl90::GATE_OUT.sparseOk = tout90::FUSE_GIN.sparseOk; }
       else if (fusedColGin) { fl90::GATE_OUT.sparseOk = gout90::FUSE_GIN.sparseOk; }
@@ -4252,7 +4252,7 @@ inline void warmStackWeights(bool extraZeros = false, bool multimer = false, boo
 // extra stacks (and multimer templates) do the reverse. Transitions have rate 0.
 inline void triangleUpdates(float* pair, const float* mask, int L, int C, const std::string& S, int blk,
                             bool ones, bool attentionFirst, const unsigned char* keep
-#if LF_AF2_SEER16 != 0
+#if LF_AF2_SEER_ON
                             , bool sparseOk = false
 #endif
                             ) {
@@ -4341,7 +4341,7 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
         const float qs0 = (q8 || (!k8 && fl90::q16PreWant(L, w0.H, 32, false))) ? (scale0 * LOG2E) : 0.f;
         tout90::FUSE_GIN = { true, false, k8, q8, false, P(A0 + "/query_norm/scale", blk), P(A0 + "/query_norm/offset", blk),
                              w0.qkvg, Wb0, tgQkvg, tgBias, w0.H, stride, qs0 };
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_AF2_SEER_ON
         tout90::FUSE_GIN.sparseOk = sparseOk;
 #endif
       }
@@ -4394,7 +4394,7 @@ inline void triangleUpdates(float* pair, const float* mask, int L, int C, const 
         gout90::FUSE_GIN.WqCol = w1.qkvg;
         gout90::FUSE_GIN.WbCol = paddedFeat2dWeight(P(A1 + "/feat_2d_weights", blk), 128, w1.H);
         gout90::FUSE_GIN.qs = (1.f / sqrtf((float)w1.D)) * LOG2E;
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_AF2_SEER_ON
         gout90::FUSE_GIN.sparseOk = sparseOk;
         gout90::FUSE_GIN.heads = w1.H;
 #endif
@@ -4488,7 +4488,7 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk, const unsigned ch
                                  PH(trT + "/transition1/weights", blk), P(trT + "/transition1/bias", blk),
                                  PH(trT + "/transition2/weights", blk), P(trT + "/transition2/bias", blk), trIAda };
 #endif
-#if LF_AF2_SEER16 != 0
+#if LF_AF2_SEER_ON
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep, !extraStack && !keep && fl90::SPARSE_PASS);
 #else
   triangleUpdates(t.pair, t.pairMask, t.L, 128, S, blk, t.pairOnes, false, keep);

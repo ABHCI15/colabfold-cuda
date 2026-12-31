@@ -1238,36 +1238,58 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     bool active;
     ~PassGuard() noexcept { if (active) try { TAP().shrink(); } catch (...) {} }
   } passGuard{tapPasses};
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+#if LF_AF2_SEER_ON
   fl90::SPARSE_PASS = false;
   fl90::SEER_READY = false;
   seer::FL16_CHAIN_FLOOR_MASK = 0;
+#if LF_AF2_SEER16_ON
   const bool seerAf216 = !fp8TriHopper() && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
       L >= std::max(LF_FL16_SEER_MIN_N, 961) && L <= seer::MAX_N16 &&
       fl90::kv16PackWillConsume(L, 4, 32);
-  const bool seerAf216Want = FAST && AF2_P16 && !AF2_TIGHT && hopperKernels() && !warm &&
+#else
+  constexpr bool seerAf216 = false;
+#endif
+#if LF_AF2_SEER8_ON
+  const bool seerAf28 = fp8TriHopper() && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
+      L >= std::max(LF_FL8_SEER_4K_MIN_N, 961) && L <= seer::MAX_N16 &&
+      (multimer ? fl90::pv8tWillConsume(L, 4, 32) : fl90::kv816PackWillConsume(L, 4, 32));
+#else
+  constexpr bool seerAf28 = false;
+#endif
+  const bool seerAf2Want = FAST && AF2_P16 && !AF2_TIGHT && hopperKernels() && !warm &&
       oracle.empty() && !writeFrames && !saveEmbeddings && !dropout.enabled &&
       TOLERANCE <= 0 && passes >= 2 && LF_AF2_PAIR_FUSE &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       M.has("asym_id") && M.len("asym_id") == (size_t)L &&
-      seerAf216;
-  const bool seerAf216Job = seerAf216Want && fl90::prepareSeer16(L);
+      (seerAf216 || seerAf28);
+  const bool seerAf2Job = seerAf2Want && fl90::prepareSeer16(L, seerAf28);
+#if LF_AF2_SEER8_ON
+  seer::af2Mask8 = seerAf2Job && seerAf28 ? seer::metaDev16().spBuf64 : nullptr;
+#endif
   // Match AF3's exclusive pass limit. A negative count keeps only the last
   // pass dense. A positive count may switch to dense earlier (KITE, #1673).
   const int sparseEnd = LF_FL_SP_PASSES < 0 ? passes - 1 : std::min(LF_FL_SP_PASSES, passes - 1);
-  struct Af2Seer16Guard {
+  struct Af2SeerGuard {
     bool active;
     cudaGraphExec_t& graph;
-    ~Af2Seer16Guard() {
+    ~Af2SeerGuard() noexcept(false) {
       if (!active) return;
-      if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
-      CK(lfDeviceSynchronize());
-      fl90::releaseSeer16();
+      const auto graphErr = graph ? cudaGraphExecDestroy(graph) : cudaSuccess;
+      if (graph) { graph = nullptr; SLOT_CAPTURED.clear(); }
+      const auto syncErr = lfDeviceSynchronize();
+      auto& m = seer::metaDev16();
+      const auto freeErr = lfFree(m.qMean);
+      ++MEM_GEN;
+      m = {};
+#if LF_AF2_SEER8_ON
+      seer::af2Mask8 = nullptr;
+#endif
       fl90::SEER_READY = fl90::SPARSE_PASS = false;
       seer::FL16_CHAIN_FLOOR_MASK = 0;
+      if (!std::uncaught_exceptions()) { CK(graphErr); CK(syncErr); CK(freeErr); }
     }
-  } af2Seer16Guard{seerAf216Job, graph};
-  if (seerAf216Job) {
+  } af2SeerGuard{seerAf2Job, graph};
+  if (seerAf2Job) {
     const int* asym = M.i("asym_id");
     struct ChainTiles { uint64_t mask = 0; bool full = false; };
     std::map<int, ChainTiles> chains;
@@ -1288,12 +1310,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
-    const bool wantSp16 = seerAf216Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && pass < sparseEnd;
-    if (graph && fl90::SPARSE_PASS != wantSp16) {
+#if LF_AF2_SEER_ON
+    const bool wantSpAf2 = seerAf2Job && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && pass < sparseEnd;
+    if (graph && fl90::SPARSE_PASS != wantSpAf2) {
       CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
     }
-    fl90::SPARSE_PASS = wantSp16;
+    fl90::SPARSE_PASS = wantSpAf2;
     fl90::SEER_READY = false;
 #endif
     bool check = pass == 0 && !oracle.empty();
@@ -1309,15 +1331,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
-#if LF_AF2_SEER16 != 0
+#if LF_AF2_SEER_ON
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds || !graph) {
 #else
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
 #endif
       rest(check, pass);
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
-#if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
-      const int graphEnd = wantSp16 ? sparseEnd : std::max(passes, 2);
+#if LF_AF2_SEER_ON
+      const int graphEnd = wantSpAf2 ? sparseEnd : std::max(passes, 2);
       if (graphs && !tight && pass == capturePass && pass + 1 < graphEnd && !graph) capture();   // (while the GPU runs it)
 #else
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
@@ -1343,7 +1365,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (tapPasses) TAP().drain();
     fprintf(stderr, "warning: the attention's half-precision accumulators overflowed; folding again with f32 accumulators\n");
     fl90::PV_HACC_OFF = again = true;
-#if LF_AF2_SEER16 != 0
+#if LF_AF2_SEER_ON
     fl90::SPARSE_PASS = false;
 #if LF_FL_SP_SEER != 0
     fl90::SEER_READY = false;

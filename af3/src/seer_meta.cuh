@@ -25,6 +25,14 @@
 #ifndef LF_FL8_SP_SEER_4K
 #define LF_FL8_SP_SEER_4K 1   // --approx=2 in 8 bits; FoldBench, twelve seeds, DockQ x100: OpenBind-0 +0.44 [-0.07, +1.17], Boltz-2 +0.04, RoseTTAFold3 -0.01
 #endif
+// AF2 eight-bit pair attention is opt-in and uses the 64-bit mean selector only.
+// Keep its enable independent of the sixteen-bit consumer.
+#ifndef LF_AF2_SEER
+#define LF_AF2_SEER 0
+#endif
+#define LF_AF2_SEER8_ON (LF_AF2_SEER != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
+#define LF_AF2_SEER16_ON (LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0)
+#define LF_AF2_SEER_ON (LF_AF2_SEER8_ON || LF_AF2_SEER16_ON)
 #ifndef LF_FL8_SEER_4K_MIN_N
 #define LF_FL8_SEER_4K_MIN_N 900
 #endif
@@ -286,6 +294,11 @@
 #endif
 
 namespace seer {
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+// Share the mask address with the launcher in the 4x4 tail units, without
+// changing the device parameter layout. Its final allocation also holds one ticket.
+inline thread_local uint32_t* af2Mask8 = nullptr;
+#endif
 
 // The job gate checks the model before allocating the mean buffers. Both
 // producers and the selector must then admit the same interval.
@@ -327,7 +340,19 @@ static constexpr int MAX_N16     = 4096;
 static constexpr int MAX_TILES16 = 64;
 static constexpr int MAX_RG4_16  = 1024;
 static constexpr size_t SP_BUF64_BYTES = 16u * sizeof(uint32_t) + (size_t)MAX_RG4_16 * SELECTOR_HEADS * MAX_TILES16 * sizeof(uint64_t); // 2,097,216 B
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+inline uint32_t* af2Ticket8() { return af2Mask8 + SP_BUF64_BYTES / sizeof(uint32_t); }
 #endif
+#endif
+// The monomer stores packed K8 with V16. Other jobs retain the V8T-only test.
+inline bool af2V16(bool v8tRefused) {
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+  return v8tRefused && af2Mask8 != nullptr;
+#else
+  (void)v8tRefused;
+  return false;
+#endif
+}
 
 // Q/K E4M3 scale contract matching tout90.cuh & goutggin90.cuh (#949 LF_QK_BALANCE):
 //   LF_QK_BALANCE==0: Q scaled by 0.25*qs, K scaled by 4.0 -> product 1.0*qs.
