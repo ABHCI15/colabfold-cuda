@@ -49,6 +49,34 @@ search). See the [top README](../README.md#what-you-need).
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
+### Boltz-2 method conditioning
+
+`--model=boltz2 --method=md` selects Boltz-2's MD-conditioned structural ensemble.
+Without `--method`, predictions keep the X-ray diffraction default. Names are
+case-insensitive and follow Boltz-2's categories, including `x-ray diffraction`,
+`solution nmr` and `electron microscopy`. Other models refuse this input option.
+
+```
+./cf-af3 --model=boltz2 --method=md --sequence=YOUR_PROTEIN_SEQUENCE --a3m=protein.a3m \
+         --recycles=3 --steps=200 --samples=5 \
+         --update=euler --schedule=karras --out=md.pdb
+```
+
+These are diffusion samples conditioned on MD-derived structures, with no physical
+time intervals between samples. Each `--batch` line or `--server` request can choose
+its own method; it does not change the server's next input. The featuriser writes
+the existing `batch.method` metadata (MD 0, X-ray 1). Boltz-2's optional affinity
+refold retains its required `other` conditioning independently of the first pass.
+
+The native CLI refusal gate runs without weights or a GPU. Its GPU arm also checks
+that explicit X-ray matches the default, MD changes coordinates, and a resident
+MD request followed by a default request matches the corresponding cold folds.
+
+```sh
+python af3/test_boltz_method.py --binary=./cf-af3 --out=/tmp/method-cli --cpu-only
+python af3/test_boltz_method.py --binary=./cf-af3 --out=/tmp/method-gpu --weights=/path/to/boltz2
+```
+
 ## Input
 
 ### A job file
