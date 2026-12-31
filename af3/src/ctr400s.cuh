@@ -198,11 +198,20 @@ struct ParamsPb8 {
   const float* dScale;
   unsigned* pvOvf;
 };
+struct ParamsPb8Tail {
+  CUtensorMap ma, mat, mb, mp;
+  int tiles, trig;
+  float alpha;
+  const float* dScale;
+  unsigned* pvOvf;
+};
 constexpr int STG_PB8 = BM * BN;
 constexpr int OFF_C_PB8 = NST * STAGE, OFF_BAR_PB8 = OFF_C_PB8 + STG_PB8;
 constexpr int SMEM_PB8 = OFF_BAR_PB8 + (2 * NST) * 8 + 1024;
 static_assert(SMEM_PB8 <= 232448, "ctr4s pb8 shared memory");
 
+constexpr int TL_SMEM = NST * (144 * 128 + B_T) + STG_PB8 + 64 * BN + 2 * NST * 8 + 1024;
+static_assert(TL_SMEM <= 232448, "contractPb8TailK shared memory");
 inline bool pb8Applies(int np, int L) {
   if (!hopperKernels()) return false;
   return L >= 384 && L <= 3 * BN && (np % 16) == 0 && L <= np;
@@ -387,6 +396,140 @@ __global__ void __launch_bounds__(384, 1) contract4sPb8K(const __grid_constant__
   if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
 }
 
+// (AF3_PB8_TAIL=0: the tiles as before) L = 385..400: the 1..16 rows past 384 ride on the row tile 256..383, whose y tile is in shared memory anyway, so a
+// channel is 6 tiles, not 8, and y is read three times, not four. One warpgroup (they take turns) adds the tail as its transpose:
+// y rows as M in four 64-row blocks (0, 64, 128, 144), the 16 x rows as N = 16. Same k order. (role swap: ChatGPT)
+constexpr int TL_A = 144 * 128, TL_STAGE = TL_A + B_T, TL_OC = NST * TL_STAGE, TL_OT = TL_OC + STG_PB8, TL_OBAR = TL_OT + 64 * BN;
+CTR_DEVI void smma16(bool first, float* d, uint64_t da, uint64_t db) {
+  asm volatile("{\n.reg .pred p;\nsetp.ne.b32 p, %10, 0;\nwgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 {%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, p, 1, 1, 0, 0;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+    : "l"(da), "l"(db), "r"(first ? 0 : 1));
+}
+template <int PAIR>
+__global__ void __launch_bounds__(384, 1) contractPb8TailK(const __grid_constant__ ParamsPb8Tail p) {
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + TL_OBAR);
+  uint64_t* empty = full + NST;
+  const int tid = threadIdx.x, wg = __shfl_sync(~0u, tid >> 7, 0), wiw = (tid >> 5) & 3, lane = tid & 31;
+  if (tid == 0) {
+    pfTmaps(&p.ma, &p.mat, &p.mb, &p.mp);
+    for (int i = 0; i < NST; ++i) { barInit(full + i, 1); barInit(empty + i, 2); }
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  __syncthreads();
+  PDL_WAIT();
+  if (p.trig == 1) { PDL_TRIGGER(); }
+  constexpr int KT = 7;
+  // (rotated by the channel: 132 blocks are 22 channels, so a block meets the longer tile once in three)
+  auto decodeTile = [&](int t, int& c, int& mt, int& nt) __attribute__((always_inline)) {
+    c = t / 6;
+    const int r = t - c * 6;
+    nt = r >= 3;
+    mt = (r - 3 * nt + c) % 3;
+  };
+  if (wg == 2) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
+    if (tid == 256) {
+      int slot = 0, lap = 0, cnt = 0;
+      for (int t = blockIdx.x; t < p.tiles; t += gridDim.x) {
+        int c, mt, nt;
+        decodeTile(t, c, mt, nt);
+        for (int kt = 0; kt < KT; ++kt) {
+          if (cnt >= NST) barWait(empty + slot, (uint32_t)((lap - 1) & 1));
+          const uint32_t st = su(smem) + (uint32_t)(slot * TL_STAGE);
+          barExpect(full + slot, (uint32_t)((mt == 2 ? TL_A : A_T) + B_T));
+          tma3(st, mt == 2 ? &p.mat : &p.ma, full + slot, kt * 64, mt * BM, c);
+          tma3(st + TL_A, &p.mb, full + slot, kt * 64, nt * BN, c);
+          ++cnt; slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
+        }
+      }
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  const int w = wg, g = lane >> 2, q = lane & 3;
+  const bool lead = wiw == 0 && lane == 0;
+  uint8_t* stg = smem + TL_OC + w * (64 * BN);
+  uint8_t* stT = smem + TL_OT;
+  const float al = p.alpha * (p.dScale ? *p.dScale : 1.f);
+  int slot = 0, lap = 0, pass = 0;
+  // Both warpgroups stage the tail in stT. They may take turns only where a block's tails are three tiles apart (a stride of 6 m tiles,
+  // m no multiple of 3: 132 and 114 blocks); elsewhere warpgroup 0 keeps it, and its own read wait covers the reuse. (found by ChatGPT)
+  const bool turns = gridDim.x % 6 == 0 && gridDim.x % 18 != 0;
+  bool stored = false;
+  float mx0 = 0.f, mx1 = 0.f, mx2 = 0.f, mx3 = 0.f;
+  auto tile = [&]<bool TAIL>(int c, int mt, int nt) __attribute__((always_inline)) {
+    float d[BN / 2], e[TAIL ? 32 : 1];
+    for (int kt = 0; kt < KT; ++kt) {
+      barWait(full + slot, (uint32_t)(lap & 1));
+      asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+      const uint32_t s0 = su(smem) + (uint32_t)(slot * TL_STAGE), a0 = s0 + (uint32_t)(w * 64 * 128), b0 = s0 + TL_A, x0 = s0 + A_T;
+      auto step = [&](int ks) __attribute__((always_inline)) {
+        smmaN<BN>(kt == 0 && ks == 0, d, desc128(a0 + ks * 32), desc128(b0 + ks * 32));
+        if constexpr (TAIL) {
+#pragma unroll
+          for (int b = 0; b < 4; ++b) smma16(kt == 0 && ks == 0, e + 8 * b, desc128(b0 + (b == 3 ? 144 : 64 * b) * 128 + ks * 32), desc128(x0 + ks * 32));
+        }
+      };
+      step(0);
+      if (kt < KT - 1) { step(1); step(2); step(3); }
+      asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+      if (kt >= 1) {
+        asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+        if (lead) barArrive(empty + (slot == 0 ? NST - 1 : slot - 1));
+      }
+      slot = (slot + 1 == NST) ? 0 : slot + 1; lap += (slot == 0);
+    }
+    asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+    if (lead) barArrive(empty + (slot == 0 ? NST - 1 : slot - 1));
+#pragma unroll
+    for (int i = 0; i < BN / 2; ++i) { asm volatile("" : "+f"(d[i]) :: "memory"); }
+    if constexpr (TAIL) {
+#pragma unroll
+      for (int i = 0; i < 32; ++i) { asm volatile("" : "+f"(e[i]) :: "memory"); }
+    }
+    if (stored && lead) { asm volatile("cp.async.bulk.wait_group.read 0;\n" ::: "memory"); }
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+    const bool oddQ = (q & 1) != 0;
+    uint32_t* row32 = reinterpret_cast<uint32_t*>(stg + (16 * wiw + g + (oddQ ? 8 : 0)) * BN + ((q >> 1) * 4));
+    storePb8<BN, PAIR == 0 ? 1 : PAIR>(row32, oddQ, al, d, mx0, mx1, mx2, mx3);
+    if constexpr (TAIL) {
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        if (b == 3 && wiw != 3) break;                  // (columns 144..191 are block 2's)
+        const int col = (b == 3 ? 144 : 64 * b) + 16 * wiw + g;
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {                   // z: n half (8 rows), then the m row g or g + 8
+          const float v0 = al * e[8 * b + 2 * z], v1 = al * e[8 * b + 2 * z + 1];
+          mx0 = fmaxNan(mx0, fabsf(v0)); mx1 = fmaxNan(mx1, fabsf(v1));
+          const uint16_t h = packE4x2(v0, v1);
+          uint8_t* o = stT + (8 * (z >> 1) + 2 * q) * BN + col + 8 * (z & 1);
+          o[0] = (uint8_t)h; o[BN] = (uint8_t)(h >> 8);
+        }
+      }
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    asm volatile("barrier.cta.sync %0, 128;\n" :: "r"(1 + w) : "memory");
+    if (lead) {
+      asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                   :: "l"(&p.mp), "r"(su(stg)), "r"(nt * BN), "r"(mt * BM + 64 * w), "r"(c) : "memory");
+      if constexpr (TAIL) asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%2, %3, %4}], [%1];\n"
+                   :: "l"(&p.mp), "r"(su(stT)), "r"(nt * BN), "r"(384), "r"(c) : "memory");
+      asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+    }
+    stored = true;
+  };
+  for (int t = blockIdx.x; t < p.tiles; t += gridDim.x, ++pass) {
+    int c, mt, nt;
+    decodeTile(t, c, mt, nt);
+    if (mt == 2 && w == (turns ? ((pass / 3) & 1) : 0)) tile.template operator()<true>(c, mt, nt);
+    else tile.template operator()<false>(c, mt, nt);
+  }
+  const float tileMx = fmaxNan(fmaxNan(mx0, mx1), fmaxNan(mx2, mx3));
+  if (!(tileMx <= 448.f) && p.pvOvf) atomicOr(p.pvOvf, 1u);
+  if (lead) { asm volatile("cp.async.bulk.wait_group 0;\n" ::: "memory"); }
+}
+
 template <int BN_G, int NST_G, int LAST_KS, int PAIR = 0>
 __global__ void __launch_bounds__(384, 1) ctrPb8GeneralK(const __grid_constant__ ParamsPb8 p) {
   static_assert(LAST_KS >= 1 && LAST_KS <= 4 && (BN_G % 16) == 0, "ctrPb8GeneralK shape");
@@ -520,6 +663,8 @@ template <int LAST_KS = 1, int PAIR = 0>
 __global__ void contract4sPb8K(const __grid_constant__ ParamsPb8 p) {}
 template <int BN_G, int NST_G, int LAST_KS, int PAIR = 0>
 __global__ void ctrPb8GeneralK(const __grid_constant__ ParamsPb8 p) {}
+template <int PAIR>
+__global__ void contractPb8TailK(const __grid_constant__ ParamsPb8Tail p) {}
 #endif
 
 template <int BN_G, int LAST_KS, int PAIR>
@@ -538,6 +683,19 @@ inline bool contractPb8Impl(int np, int L, size_t cs, int C, float alpha, const 
   const std::array<uint64_t, 2> str16 = { (uint64_t)np * 2, (uint64_t)cs * 2 };
   const std::array<uint64_t, 2> str8  = { (uint64_t)np, (uint64_t)cs };
   const int lastKs = ((L - 1) % 64) / 16 + 1;
+  static const bool tailOn = !(getenv("AF3_PB8_TAIL") && !atoi(getenv("AF3_PB8_TAIL")));
+  if (tailOn && L > 384 && L <= 400) {
+    ParamsPb8Tail z{};
+    z.ma  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, dims, str16, { 64, (uint32_t)BM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    z.mat = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, dims, str16, { 64, 144, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    z.mb  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, y, dims, str16, { 64, (uint32_t)BN, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
+    z.mp  = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, p, dims, str8, { (uint32_t)BN, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+    z.tiles = 6 * C; z.trig = trig; z.alpha = alpha; z.dScale = dScale; z.pvOvf = pvOvf;
+    static LF_TLS bool attrTl = false;
+    if (!attrTl) { smemAttrNamed(contractPb8TailK<PAIR>, (size_t)TL_SMEM, "ctr4s::contractPb8TailK"); attrTl = true; }
+    pdlLaunch(contractPb8TailK<PAIR>, dim3((unsigned)std::min(z.tiles, sms)), dim3(384), (size_t)TL_SMEM, z);
+    return true;
+  }
   if ((np == 400 || np == 416) && L > 384 && L <= 416) {
     ParamsPb8 q{};
     q.ma = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, dims, str16, { 64, (uint32_t)BM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
