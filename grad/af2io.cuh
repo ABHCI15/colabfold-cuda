@@ -166,7 +166,7 @@ inline void af2IoLinBwdBf(Linear& l, const float* xF, const bf* xBf, const float
 }
 __global__ void af2IoReluToBfK(const float* __restrict__ h, bf* __restrict__ r, size_t n) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) r[t] = __float2bfloat16(h[t] > 0.f ? h[t] : 0.f);
+  if (t < n) r[t] = __float2bfloat16(reluNan(h[t]));
 }
 __global__ void af2IoReluBwdBfK(bf* __restrict__ d, const bf* __restrict__ r, size_t n) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

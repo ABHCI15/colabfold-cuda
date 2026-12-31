@@ -143,6 +143,13 @@ __global__ void centerK(const float* x, const float* prev, const float* bias, fl
 ;
 #endif
 
+// Propagate NaN through SAE ReLU and clear its sign bit so CUB's descending radix
+// sort (TwiddleIn) ranks both +NaN and -NaN above +Inf (within top-k) rather than
+// dropping -NaN below +0.0f at the bottom of the tile or row.
+__device__ __forceinline__ float saeRelu(float v) {
+  return v <= 0.f ? 0.f : fabsf(v);
+}
+
 // Each block keeps the best k entries of a contiguous tile. A dropped entry
 // already has k predecessors in its own tile, so it cannot enter the row's top k.
 // Stable passes in tile order preserve the lowest feature IDs for equal keys.
@@ -161,7 +168,7 @@ __global__ void reduceK(const float* in, const int* ids, float* out, int* order,
     int col = blockIdx.x * tile + threadIdx.x * (tile / 256) + j;
     int i = row * width + col;
     // Padding follows real zeros, including when the last tile has fewer than k entries.
-    keys[j] = col < width ? fmaxf(0.f, in[i]) : 0.f;
+    keys[j] = col < width ? saeRelu(in[i]) : 0.f;
     indices[j] = col < width ? (ids ? ids[i] : col) : 0;
   }
   Sort(storage).SortDescendingBlockedToStriped(keys, indices);
@@ -186,7 +193,7 @@ __global__ void reluK(float* scores, int* ids, int* offsets, int rows, int D)
   unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i <= rows) offsets[i] = i * D;
   if (i < rows * D) {
-    scores[i] = fmaxf(0.f, scores[i]);
+    scores[i] = saeRelu(scores[i]);
     ids[i] = i % D;
   }
 }

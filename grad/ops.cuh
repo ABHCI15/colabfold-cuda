@@ -775,9 +775,16 @@ __global__ void rowMaskK(real* x, const real* mask, size_t rows, int C) {   // x
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] *= mask[t / C];
 }
+// Rule-1 NaN-propagating ReLU and clamp helpers (IEEE-754 fmax/fmin return the finite operand on NaN).
+template <class T> __device__ __forceinline__ T reluNan(T v) {
+  return v <= (T)0 ? (T)0 : v;
+}
+template <class T> __device__ __forceinline__ T clampNan(T v, T lo, T hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
 __global__ void reluK(real* y, const real* x, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] = fmax(x[t], (real)0);
+  if (t < n) y[t] = reluNan(x[t]);
 }
 __global__ void reluBwdK(real* d, const real* pre, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1049,14 +1056,14 @@ __global__ void softmaxBiasK(real* __restrict__ S, Sdpa a, int b0, int nb) {
     if (m) v += 1e9f * (m[k] - 1.f);
     if (n0) v += n0[k];
     if (n1) v += n1[k];
-    if (a.clip) v = fmin(fmax(v, (real)-1e8), (real)1e8);
+    if (a.clip) v = clampNan(v, (real)-1e8, (real)1e8);
     s[k] = v; mx = fmax(mx, v);
   }
   for (int o = 16; o; o >>= 1) mx = fmax(mx, __shfl_xor_sync(~0u, mx, o));
   real sum = 0;
   for (int k = lane; k < K; k += 32) { real e = s[k] == -INFINITY ? (real)0 : exp(s[k] - mx); s[k] = e; sum += e; }
   for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-  real inv = sum > 0 ? (real)1 / sum : (real)0;
+  real inv = !(sum <= (real)0) ? (real)1 / sum : (real)0;
   for (int k = lane; k < K; k += 32) s[k] *= inv;
 }
 // dS = P (dP - sum_k dP P), in place on dP; every bias with a grad gets dS accumulated
@@ -2112,7 +2119,7 @@ struct TransSave { LnSave ln; real* xn; real* h; size_t rows; bool bf = false; }
 #ifndef GRAD_F64
 __global__ void reluBwdBfK(bf* d, const bf* h, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n && !(__bfloat162float(h[t]) > 0.f)) d[t] = __float2bfloat16(0.f);
+  if (t < n && __bfloat162float(h[t]) <= 0.f) d[t] = __float2bfloat16(0.f);
 }
 // the relu's backward with the first layer's bias gradient in the same pass: d[r, c] = 0 where h <= 0, and g[c] +=
 // sum over rows of the masked d (colSumBfK's layout: two columns a thread, 8 row lanes)
@@ -2125,7 +2132,7 @@ __global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float*
       const size_t i = r * C2 + c;
       const float2 hv = __bfloat1622float2(h[i]);
       float2 v = __bfloat1622float2(d[i]);
-      v.x = hv.x > 0.f ? v.x : 0.f; v.y = hv.y > 0.f ? v.y : 0.f;
+      v.x = hv.x <= 0.f ? 0.f : v.x; v.y = hv.y <= 0.f ? 0.f : v.y;
       d[i] = __floats2bfloat162_rn(v.x, v.y);
       s.x += __bfloat162float(__float2bfloat16(v.x)); s.y += __bfloat162float(__float2bfloat16(v.y));
     }
@@ -2153,8 +2160,8 @@ reluBwdSumBf8K(uint4* __restrict__ d, const uint4* __restrict__ h, float* __rest
       for (int k = 0; k < 4; ++k) {
         const float2 hf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(hw + k));
         const float2 df = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dw + k));
-        const float vx = hf.x > 0.f ? df.x : 0.f;
-        const float vy = hf.y > 0.f ? df.y : 0.f;
+        const float vx = hf.x <= 0.f ? 0.f : df.x;
+        const float vy = hf.y <= 0.f ? 0.f : df.y;
         const __nv_bfloat162 out2 = __floats2bfloat162_rn(vx, vy);
         ow[k] = *reinterpret_cast<const uint32_t*>(&out2);
         s[2 * k]     += vx;

@@ -31,7 +31,7 @@ __global__ void meanReluK(const real* h, const int* start, real* out, int T, int
   if (t >= (size_t)T * C) return;
   int i = t / C, c = t % C;
   real s = 0; int a0 = start[i], a1 = start[i + 1];
-  for (int a = a0; a < a1; ++a) s += fmax(h[(size_t)a * C + c], (real)0);
+  for (int a = a0; a < a1; ++a) s += reluNan(h[(size_t)a * C + c]);
   out[(size_t)i * ld + c] = s / ((real)(a1 - a0) + (real)1e-6);
 }
 __global__ void meanReluBK(const real* d, const real* h, const int* start, real* dh, int T, int C, int ld) {
@@ -40,7 +40,7 @@ __global__ void meanReluBK(const real* d, const real* h, const int* start, real*
   int i = t / C, c = t % C;
   int a0 = start[i], a1 = start[i + 1];
   real g = d[(size_t)i * ld + c] / ((real)(a1 - a0) + (real)1e-6);
-  for (int a = a0; a < a1; ++a) if (h[(size_t)a * C + c] > 0) dh[(size_t)a * C + c] += g;
+  for (int a = a0; a < a1; ++a) if (!(h[(size_t)a * C + c] <= (real)0)) dh[(size_t)a * C + c] += g;
 }
 __global__ void sInputsTailK(real* s, const int* resType, const real* profile, const real* delMean, const int* pocket, int T, int C0, int ld) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

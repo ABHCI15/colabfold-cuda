@@ -113,7 +113,7 @@ inline void confPairInitBwdW(const real* d, const int* bin, const real* sq, cons
 }
 __global__ void clampFwdK(const real* x, real* y, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] = fmin(fmax(x[t], -lim), lim);
+  if (t < n) y[t] = clampNan(x[t], -lim, lim);
 }
 __global__ void clampBwdK(const real* x, real* d, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

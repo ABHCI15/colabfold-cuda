@@ -1002,7 +1002,7 @@ __global__ void atomPairMlpFwd16K(const real* __restrict__ row, const real* __re
   if constexpr (CHAI) {
     real h1 = 0;
     for (int k = 0; k < 16; ++k) h1 += __shfl_sync(hmask, p0, base | k) * sW1[k][c];
-    const real r1 = fmax(h1, (real)0);
+    const real r1 = reluNan(h1);
     real y2 = 0;
     for (int k = 0; k < 16; ++k) y2 += __shfl_sync(hmask, r1, base | k) * sW2[k][c];
     if (r < rows) {
@@ -1011,13 +1011,13 @@ __global__ void atomPairMlpFwd16K(const real* __restrict__ row, const real* __re
       pair[r * 16 + c] = p0 + y2;
     }
   } else {
-    const real r0 = fmax(p0, (real)0);
+    const real r0 = reluNan(p0);
     real h1 = 0;
     for (int k = 0; k < 16; ++k) h1 += __shfl_sync(hmask, r0, base | k) * sW1[k][c];
-    const real r1 = fmax(h1, (real)0);
+    const real r1 = reluNan(h1);
     real h2 = 0;
     for (int k = 0; k < 16; ++k) h2 += __shfl_sync(hmask, r1, base | k) * sW2[k][c];
-    const real r2 = fmax(h2, (real)0);
+    const real r2 = reluNan(h2);
     real y3 = 0;
     for (int k = 0; k < 16; ++k) y3 += __shfl_sync(hmask, r2, base | k) * sW3[k][c];
     if (r < rows) {
@@ -1057,7 +1057,7 @@ __global__ void pairMlpBwd16K(real* __restrict__ dpair, const real* __restrict__
       }
       real dr1 = 0;
       for (int j = 0; j < 16; ++j) dr1 += __shfl_sync(hmask, dy, base | j) * sW2[c][j];
-      const real dh1 = v1 > (real)0 ? dr1 : (real)0;
+      const real dh1 = v1 <= (real)0 ? (real)0 : dr1;
       if (part1) {
         for (int k = 0; k < 16; ++k) dw1[k] += __shfl_sync(hmask, v0, base | k) * dh1;
       }
@@ -1071,19 +1071,19 @@ __global__ void pairMlpBwd16K(real* __restrict__ dpair, const real* __restrict__
       }
       real dr2 = 0;
       for (int j = 0; j < 16; ++j) dr2 += __shfl_sync(hmask, dy, base | j) * sW3[c][j];
-      const real dh2 = v2 > (real)0 ? dr2 : (real)0;
+      const real dh2 = v2 <= (real)0 ? (real)0 : dr2;
       if (part2) {
         for (int k = 0; k < 16; ++k) dw2[k] += __shfl_sync(hmask, v1, base | k) * dh2;
       }
       real dr1 = 0;
       for (int j = 0; j < 16; ++j) dr1 += __shfl_sync(hmask, dh2, base | j) * sW2[c][j];
-      const real dh1 = v1 > (real)0 ? dr1 : (real)0;
+      const real dh1 = v1 <= (real)0 ? (real)0 : dr1;
       if (part1) {
         for (int k = 0; k < 16; ++k) dw1[k] += __shfl_sync(hmask, v0, base | k) * dh1;
       }
       real dr0 = 0;
       for (int j = 0; j < 16; ++j) dr0 += __shfl_sync(hmask, dh1, base | j) * sW1[c][j];
-      dpair[r * 16 + c] = dy + (v0 > (real)0 ? dr0 : (real)0);
+      dpair[r * 16 + c] = dy + (v0 <= (real)0 ? (real)0 : dr0);
     }
   }
   auto flush = [&](const real (&dw)[16], real* part) {

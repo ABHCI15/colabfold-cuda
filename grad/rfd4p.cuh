@@ -302,7 +302,7 @@ __global__ void hadamardBwdK(const real* d, const real* pij, const real* pm, rea
 }
 __global__ void reluBiasK(real* h, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) h[t] = fmax(h[t], (real)0);
+  if (t < n) h[t] = reluNan(h[t]);
 }
 inline PuSave puForward(PairUpdate& u, const real* s, const real* z, const real* mask, const real* pm, real* zOut, int n) {
   const int D = u.D, P = u.P; const size_t nn = (size_t)n * n;

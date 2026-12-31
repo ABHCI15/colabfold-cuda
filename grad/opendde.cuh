@@ -318,7 +318,7 @@ __global__ void ddeSymK(const real* x, real* out, int n, int C) {
 }
 __global__ void clampK(const real* x, real* y, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] = fmin(fmax(x[t], -lim), lim);
+  if (t < n) y[t] = clampNan(x[t], -lim, lim);
 }
 __global__ void clampBK(const real* x, real* d, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
