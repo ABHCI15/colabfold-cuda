@@ -1491,6 +1491,10 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
     const uint32_t outRowQPack = P8 ? __shfl_sync(~0u, (uint32_t)((row0 + ((isPair && wg >= 2) ? 4 : 0)) << 16) | (uint32_t)(q0 + bIdx * BQ), 0) : 0u;
     const uint32_t kvSub = P8 ? __shfl_sync(~0u, (isPair && wg >= 2) ? (uint32_t)(KV0 - 2 * BIAS_B) : 0u, 0) : 0u;
     const int rowW = P8 ? (int)(outRowQPack >> 16) : row0;
+#ifndef LF_FL8_LEAN
+#define LF_FL8_LEAN 1   // (fable: lean once-an-item code of the BS8 items, byte-identical; 0 = the old code)
+#endif
+    uint8_t* oB8 = nullptr; size_t oRs = 0, oPs8 = 0; (void)oB8; (void)oRs; (void)oPs8;   // (LF_FL8_LEAN: an item's output base, row and side steps)
     auto writeOut = [&](int qOff, const PVAcc<true>& acc, uint32_t ovfBad = 0u, int rw = -1) __attribute__((always_inline)) {
       const int rr = rw < 0 ? wg : rw;   // (BS8: the row is the loop index r, the warpgroup owns the query tile)
       const bool live = rowW + rr < p.rows;
@@ -1511,6 +1515,14 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           const uint32_t B = (uint32_t)b[2] | ((uint32_t)b[3] << 16);
           const uint32_t K = (tig & 1) ? B : A;
           const uint32_t S = __shfl_xor_sync(0xffffffffu, (tig & 1) ? A : B, 1);
+          if (LF_FL8_LEAN && rw >= 0) {   // (BS8 items: one predicated store at base + uniform offset, the overflow word masked instead of branched)
+            const bool ok = live && i < n;
+            const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
+            uint32_t bd = expCarry2(acc.sideSum(r, side));
+            if constexpr (EF == 24) bd |= (ovfBad & (side ? 0x80000000u : 0x00008000u)) ? 0x80008000u : 0u;
+            if (ok) *reinterpret_cast<uint2*>(oB8 + ((size_t)rw * oRs + (side ? oPs8 : (size_t)0))) = out8;
+            bad |= ok ? bd : 0u;
+          } else
           if (live && i < n) {
             const uint2 out8 = (tig & 1) ? make_uint2(S, K) : make_uint2(K, S);
             const int off8 = ((tig & 1) * 2 + (tig >> 1)) * 8;
@@ -1846,7 +1858,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
       const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
       const uint32_t v8 = v8BS(s, r);
-      acc.fence();
+      acc.fence();   // (keep fence on IS_FIRST too: cures CUDA 13.0 C7512 on 326<64, BT=0> while preserving scale-d=0)
 #pragma unroll
       for (int i = 0; i < 2 * (N / 8); ++i) S[i] = pv8Code<PV8_E5>(S[i], (i & 1) ? b1 : b0);
       {
@@ -1863,7 +1875,19 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       fenceR(S); fenceR(Snext); wgFence();
       {
         const uint64_t v8d = (uint64_t)((v8 >> 4) & 0x3fffu) | v8DescHi;
-        mmaOLH8<PV8_E5>(acc.l, acc.o, S, v8d);
+        if constexpr (LF_FL8_LEAN && IS_FIRST) {   // (scale-d = 0: D = P V, where the old form added to forty zeroed registers an item)
+          if constexpr (PV8_E5) {
+            asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e5m2.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 0, 1, 1;\n"
+                         : "=r"(acc.o[0]), "=r"(acc.o[1]), "=r"(acc.o[2]), "=r"(acc.o[3]), "=r"(acc.o[4]), "=r"(acc.o[5]), "=r"(acc.o[6]), "=r"(acc.o[7]), "=r"(acc.l[0]), "=r"(acc.l[1])
+                         : "r"(S[0]), "r"(S[1]), "r"(S[2]), "r"(S[3]), "l"(v8d));
+          } else {
+            asm volatile("wgmma.mma_async.sync.aligned.m64n40k32.f16.e4m3.e4m3 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9}, {%10,%11,%12,%13}, %14, 0, 1, 1;\n"
+                         : "=r"(acc.o[0]), "=r"(acc.o[1]), "=r"(acc.o[2]), "=r"(acc.o[3]), "=r"(acc.o[4]), "=r"(acc.o[5]), "=r"(acc.o[6]), "=r"(acc.o[7]), "=r"(acc.l[0]), "=r"(acc.l[1])
+                         : "r"(S[0]), "r"(S[1]), "r"(S[2]), "r"(S[3]), "l"(v8d));
+          }
+        } else {
+          mmaOLH8<PV8_E5>(acc.l, acc.o, S, v8d);
+        }
         if constexpr (N >= 48) mmaOLH8<PV8_E5>(acc.l, acc.o, S + 4, v8d + 2ull);
       }
       {
@@ -2085,6 +2109,11 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         runStep4BS(tiles - 1, tiles, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
       }
       const int qw = P8 ? (int)(outRowQPack & 0xffffu) : (q0 + wg * BQ);
+      if constexpr (LF_FL8_LEAN) {
+        oRs = p.outRowStride; oPs8 = (size_t)8 * p.outPosStride;
+        oB8 = reinterpret_cast<uint8_t*>(p.out) + (size_t)rowW * p.outRowStride + (size_t)(qw + warp * 16 + g) * p.outPosStride
+              + h * D + ((tig & 1) * 2 + (tig >> 1)) * 8;
+      }
       writeOut(qw, a0, ovfAll & 0x80008000u, 0); writeOut(qw, a1, (ovfAll << 1) & 0x80008000u, 1); writeOut(qw, a2, (ovfAll << 2) & 0x80008000u, 2); writeOut(qw, a3, (ovfAll << 3) & 0x80008000u, 3);
     } else {
       PVAcc<true> a0{}, a1{}, a2{}, a3{};
