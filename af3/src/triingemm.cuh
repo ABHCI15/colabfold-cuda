@@ -50,6 +50,12 @@ inline bool eligible(const std::string& pre, int n) {
 #undef LF_WIDE_H16_SM89
 #define LF_WIDE_H16_SM89 0      // (transUpGemm80K does not check its FP16 output there - CODEX)
 #endif
+// (kshard.h: the cards tgH16Acquire() refuses)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1200 && __CUDA_ARCH__ != 1210 && !(LF_WIDE_H16_SM89 && __CUDA_ARCH__ == 890)
+#define LF_NEVER_TG_H16 1
+#else
+#define LF_NEVER_TG_H16 0
+#endif
 #if LF_TG_H16_SM12 && defined(LF_AF3_MAIN_TU)
 namespace f8a { inline unsigned* pvHaccAcquire(); }
 #endif
@@ -413,7 +419,7 @@ inline bool tgH16KernReady() {
     if (capturingNow()) return false;
     cudaFuncAttributes a{};
     if (cudaFuncGetAttributes(&a, Fn) != cudaSuccess) { cudaGetLastError(); ready = 0; }
-    else ready = (a.ptxVersion >= 80) ? 1 : 0;
+    else ready = (a.ptxVersion >= 120 || (LF_WIDE_H16_SM89 && a.ptxVersion == 89)) ? 1 : 0;      // (the code that holds these bodies: LF_NEVER_TG_H16)
   }
   return ready == 1;
 }
@@ -430,6 +436,7 @@ __global__ void __launch_bounds__(128) triInGemmK(const half* __restrict__ X, co
     half* __restrict__ t2, int n, int np, size_t cs, int liveAb = C / 32, unsigned* pvOvf = nullptr)
 #if LF_OWN(2)
 {
+  if constexpr (HACC && LF_NEVER_TG_H16) LF_TRAP      // (tgH16Acquire())
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif

@@ -37,6 +37,12 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
          half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C)
 #if LF_OWN(4)
 {
+  // (int8Asked(); the e4m3 planes also under pairtrack.cuh's adaInt8Eligible(): an RTX 40 or L40S)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+  if constexpr (sizeof(TA) == 2) LF_TRAP
+#else
+  if constexpr (LF_NEVER_INT8) LF_TRAP
+#endif
     constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, LDT = Sz<C, WARPS>::LDT, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(CH * R / 8 == NTH, "eight elements of each plane per thread");

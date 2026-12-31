@@ -8,6 +8,23 @@
 #else
 #define LF_OWN(n) 1
 #endif
+// WHICH CARDS' CODE A KERNEL STANDS IN. Every card's program is built from the same kernels, so one for a Hopper card also
+// compiled the kernels that an Ampere card alone is given: a third of the shared parts. A kernel that the host never picks on the
+// card being compiled for says so in its first line, `if constexpr (LF_NEVER_...) LF_TRAP`, and the rest of its body is dropped. It
+// traps: were it picked after all, the job stops, where an empty body would leave its output unwritten. A rule here must follow from
+// the host's own test, named beside it. (An older card's code may run on a newer card, so an arch BELOW a card is no proof for it;
+// sm_90a's code runs on compute capability 9.0 alone.)
+#define LF_TRAP { __trap(); return; }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 890)
+#define LF_NEVER_INT8 1       // int8Asked(): compute capability 8.0 to 8.8, and code of sm_80 or newer
+#else
+#define LF_NEVER_INT8 0
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || defined(__CUDA_ARCH_FEAT_SM90_ALL))
+#define LF_NEVER_80UP_BUT_90 1      // bf16Kernels() && !hopperKernels(), and every test that asks for cards 8.0 on by name without 9.0
+#else
+#define LF_NEVER_80UP_BUT_90 0
+#endif
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
 #else

@@ -630,6 +630,9 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
              PT* __restrict__ pair, int L, int Lp, RectMap rm, int K)
 #if LF_OWN(3)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  if constexpr (FIXED == 0 && LF_TRIOUT80_F16_EXT == 0) LF_TRAP      // (eligibleF16Card(); runCompact()'s FIXED forms run on every card)
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WIDTH = FIXED ? FIXED : C;
   using Cfg = F16Cfg<WIDTH, WARPS, STAGES>;

@@ -254,6 +254,7 @@ transUpGemm80K(const half* __restrict__ X, const half* __restrict__ Wg, OT* __re
                unsigned* pvOvf = nullptr)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (eligibleCard())
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #endif
@@ -644,6 +645,7 @@ triInBlockedGemm80K(const half* __restrict__ X, const float* __restrict__ mask, 
                     unsigned* pvOvf = nullptr)
 #if LF_OWN(2)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90 || (HACC && LF_NEVER_TG_H16)) LF_TRAP      // (eligibleCard(); tgH16Acquire())
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
   return;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890

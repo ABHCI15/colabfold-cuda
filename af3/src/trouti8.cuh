@@ -29,6 +29,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
           const unsigned char* __restrict__ Wq, const T2* __restrict__ t2, PT* __restrict__ pair, int L, int Lp, RectMap rm, int K = C)
 #if LF_OWN(1)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (run(), below)
   constexpr int LDW = Sz<C>::LDW;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(sizeof(PT) == 2, "a 16-bit pair");

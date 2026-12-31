@@ -443,6 +443,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     bool m8tile = false)
 #if LF_OWN(3)
 {   // ob: AF2's output bias; K: live output columns (LIVE only, else C; LF_TRI_LIVE_PROD_SM89 packs prodLim+1 in high 16 bits); m8tile: Woutt is laid [col][k] by tileRowsM8
+  if constexpr (VST && LF_NEVER_80UP_BUT_90) LF_TRAP      // (triangleOutRun() picks the VST forms by the card: 8.x, 10.0, 12.x)
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
   // PADDED pair space, so eight consecutive rows are 16 contiguous, aligned bytes of a channel and the tile

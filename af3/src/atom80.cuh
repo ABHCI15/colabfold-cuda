@@ -332,6 +332,7 @@ atomFfnLn80K(float* __restrict__ act, const half* __restrict__ y,
              int A, int q1, int I, int roundOut)
 #if LF_OWN(1)
 {
+  if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (onThisCard())
   static_assert(!(SACT && NO_RES), "SACT only for !NO_RES");
   constexpr int NC = UP ? 16 : 32;
   constexpr int WORK_OFF = SACT ? 32768 : ((NO_RES && HAS_TR2) ? 16384 : 0);

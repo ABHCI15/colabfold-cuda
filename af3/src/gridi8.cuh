@@ -26,6 +26,7 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
         unsigned q0, unsigned count, unsigned w0, unsigned w1, int N)
 #if LF_OWN(5)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // (pairtrack.cuh: i8In)
   constexpr int LDX = Sz<C>::LDX, LDW = Sz<C>::LDW, R = Sz<C, WARPS>::R, NTH = Sz<C, WARPS>::NTH, XR = Sz<C, WARPS>::XR;
   constexpr size_t TILE = Sz<C>::TILE, TSM = Sz<C>::TSM, STAGE = Sz<C>::STAGE;
   static_assert(C % 32 == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole k32 steps; whole 16-byte pieces");
