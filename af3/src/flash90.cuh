@@ -576,9 +576,23 @@ inline LF_TLS bool Q_BYTES = false;      // (q16bytes.h)
 #ifndef LF_FL8_QPACKED_961
 #define LF_FL8_QPACKED_961 1
 #endif
+#ifndef LF_FL8_QPACKED_ODD
+#define LF_FL8_QPACKED_ODD 0
+#endif
 static inline bool qPackedOn(int n) {
   const int lo = (LF_FL8_QPACKED_961 && pv8ApproxOn()) ? 961 : 1152;
-  if (!(lo > 0 && n >= lo && n <= 4096 && (n & 7) == 0)) return false;
+  if (n < lo || n > 4096) return false;
+  if (n & 7) {
+#if LF_FL8_QPACKED_ODD && defined(LF_AF3_MAIN_TU) && !defined(LF_FLASH90_TU)
+    // Both Q8 writers store [head][row][query][32] without row padding.
+    // Extra rows in the last four-row load can cross heads. writeOut4x4
+    // excludes them from stores and overflow. Keep --spatt jobs unchanged.
+    if (n > 1408 || proc().approx != 2 || sparseAllowed() || SPARSE_PASS) return false;
+    return (((n + 63) / 64) & 3) != 1 && (n & 63) > 32;
+#else
+    return false;
+#endif
+  }
   if (LF_FL8_QPACKED_961 && n < 1152) {
     const int qt1 = (n + 63) / 64;
     if ((qt1 & 3) == 1) return false;
