@@ -8,6 +8,12 @@
 #endif
 #include "pair16.h"
 #include "goutgin12.h"
+#ifndef LF_GOUTGIN_COALBIAS_SM12
+#define LF_GOUTGIN_COALBIAS_SM12 0
+#endif
+#if LF_GOUTGIN_COALBIAS_SM12 != 0 && LF_GOUTGIN_COALBIAS_SM12 != 1
+#error "LF_GOUTGIN_COALBIAS_SM12 must be 0 or 1"
+#endif
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && !LF_PAIR_FP16
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -111,7 +117,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   // ==================== PHASE 1: GridRow Out ====================
   issueW64(WqRow, NQ, 3 * C + 0, 0);
   {
-    const int j0 = (int)blockIdx.x * 16, i0 = (int)blockIdx.y * 16;
+    const int j0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.y : (int)blockIdx.x) * 16, i0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.x : (int)blockIdx.y) * 16;
     const int iW = i0 + warp;
     const bool iLive = (iW < n);
     const int lenJ = iLive ? ((j0 + 16 > n) ? (n - j0) : 16) : 0;
@@ -237,7 +243,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
           mma16816(acc[2 * n2], la[ks], f[cur][0], f[cur][1]);
           mma16816(acc[2 * n2 + 1], la[ks], f[cur][2], f[cur][3]);
         }
-      const int j0h = (int)blockIdx.x * 16, iWh = (int)blockIdx.y * 16 + warp;
+      const int j0h = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.y : (int)blockIdx.x) * 16, iWh = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.x : (int)blockIdx.y) * 16 + warp;
       const bool iLiveH = (iWh < n);
       const int lenJh = iLiveH ? ((j0h + 16 > n) ? (n - j0h) : 16) : 0;
       const size_t rowBaseH = iLiveH ? ((size_t)iWh * (size_t)n + (size_t)j0h) : 0;
@@ -284,7 +290,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
 
   // Coalesced 256-byte streaming flush of updated pair rows from sBuf -> global pair
   {
-    const int j0 = (int)blockIdx.x * 16, i0 = (int)blockIdx.y * 16;
+    const int j0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.y : (int)blockIdx.x) * 16, i0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.x : (int)blockIdx.y) * 16;
     const int iW = i0 + warp;
     if (iW < n) {
       const int lenJ = (j0 + 16 > n) ? (n - j0) : 16;
@@ -305,7 +311,7 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
   // ==================== PHASE 2: GridCol In (exact gp12::gridInPK, LF_GRID_LINES=1) ====================
   // Match zOff(warp, r, c) == warp * 4096 + xAt2(r, c) so each lane's in-place LN emit overwrites ONLY
   // its own already-read bytes (0 intra-warp SMEM race, 0 bank conflicts on ldsm4).
-  const int j0 = (int)blockIdx.x * 16, i0 = (int)blockIdx.y * 16;
+  const int j0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.y : (int)blockIdx.x) * 16, i0 = (LF_GOUTGIN_COALBIAS_SM12 && !SWAP ? (int)blockIdx.x : (int)blockIdx.y) * 16;
   const int G = j0 + warp;
   const bool live = (G < n) && (i0 < n);
   const int len = live ? ((i0 + 16 > n) ? (n - i0) : 16) : 0;
@@ -448,6 +454,41 @@ goutGin12K(const half* __restrict__ gathered, const half* __restrict__ Wout, con
         if (e + 1 < len) dst[1] = src[1];
         if (e + 2 < len) dst[2] = src[2];
       }
+    }
+  } else if constexpr (LF_GOUTGIN_COALBIAS_SM12) {
+    static_assert(2 * STAGE >= 8 * 16 * 16 * sizeof(half), "bias stage fits in dead W STAGE buffers");
+    __syncthreads();
+    half* const bStage = reinterpret_cast<half*>(smem);
+    if (h < heads && G < n) {
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        if (e + k < len) bStage[(h * 16 + e + k) * 16 + warp] = Bs[h * 20 + e + k];
+    }
+    __syncthreads();
+    const int nRows = heads * 16;
+    const int fullG = (j0 + 16 <= n) ? 16 : (n > j0 ? n - j0 : 0);
+    if (fullG == 16 && ((stride & 7) == 0) && (((uintptr_t)bias & 15u) == 0u) && heads <= 8) {
+      const int gl = (tid & 1) * 8, row0 = tid >> 1;
+      for (int rr = row0; rr < nRows; rr += 256) {
+        const int hh = rr >> 4, il = rr & 15;
+        if (i0 + il < n) {
+          stCsU4(&bias[((size_t)hh * n + i0 + il) * stride + j0 + gl],
+                 *reinterpret_cast<const uint4*>(&bStage[rr * 16 + gl]));
+        }
+      }
+    } else if (heads <= 8) {
+      const int gl = tid & 15, row0 = tid >> 4;
+      for (int rr = row0; rr < nRows; rr += 32) {
+        const int hh = rr >> 4, il = rr & 15;
+        if (i0 + il < n && gl < fullG) {
+          bias[((size_t)hh * n + i0 + il) * stride + j0 + gl] = bStage[rr * 16 + gl];
+        }
+      }
+    } else if (h < heads && G < n) {
+      half* dst = bias + ((size_t)h * n + i0 + e) * stride + G;
+#pragma unroll
+      for (int k = 0; k < 4; ++k)
+        if (e + k < len) dst[(size_t)k * stride] = Bs[h * 20 + e + k];
     }
   } else if (h < heads && G < n) {
     half* dst = bias + ((size_t)h * n + i0 + e) * stride + G;
