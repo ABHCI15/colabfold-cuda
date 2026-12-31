@@ -135,5 +135,31 @@ class ModuleParseBoundsAndEofTests(unittest.TestCase):
             ck.Module(ir)
 
 
+
+    def test_llvm_used_bracket_in_section_tail(self):
+        ir = (
+            b'@llvm.used = appending global [2 x i8*] '
+            b'[i8* bitcast (void ()* @k1 to i8*), i8* bitcast (void ()* @k2 to i8*)], '
+            b'section "llvm.metadata[0]"\n'
+            b'define void @k1() {\n  ret void\n}\n'
+            b'define void @k2() {\n  ret void\n}\n'
+        )
+        m = ck.Module(ir)
+        self.assertEqual(m.unames, [b'k1', b'k2'])
+        self.assertEqual(m.utail, b'], section "llvm.metadata[0]"\n')
+        cut = m.cut_text(b'k1')
+        self.assertIn(b'@llvm.used = appending global [1 x i8*] [i8* bitcast (void ()* @k1 to i8*)], section "llvm.metadata[0]"\n', cut)
+        m2 = ck.Module(cut)
+        self.assertEqual(m2.unames, [b'k1'])
+
+    def test_llvm_used_malformed_list_refused(self):
+        for bad in (
+            b'@llvm.used = appending global [1 x i8*] [i8* bitcast (void ()* @k1 to i8*)\ndefine void @k1() {\n  ret void\n}\n',
+            b'@llvm.used = appending global [1 x i8*] [i8* bitcast (void ()* @"k1 to i8*)]\ndefine void @k1() {\n  ret void\n}\n',
+        ):
+            with self.assertRaises(ck.Refuse):
+                ck.Module(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
