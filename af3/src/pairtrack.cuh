@@ -765,6 +765,10 @@ constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always
 #include "../../ef2/src/trii8.cuh"
 #include "triin80.cuh"
 #include "triin128_i8.cuh"
+#include "triin16_reg80.h"
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+#include "triin16_reg80_host.cuh"
+#endif
 #if LF_TRI8_WIDE_SM89 && defined(LF_AF3_MAIN_TU)
 #include <cuda_fp8.h>
 namespace tri8_sm89 {
@@ -2359,6 +2363,15 @@ inline bool triangleWhole(float* pair, int n, int C, int np
 #if LF_WIDEGEMM80
     if (C == 448 && PAIR16 && widegemm80::eligibleCard()) needsLn = true;
 #endif
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+    if (needsLn && PAIR16 && triin16_reg80::willRun(
+#if LF_TRI_WHOLE_FIT_FIX
+            pre
+#else
+            std::string{}
+#endif
+            , C, n, np)) needsLn = false;
+#endif
     if (needsLn) {
       const size_t bytes = (size_t)np * np * C * sizeof(half);
       return leverForScratch("tri.whole", { {"tri.abf", bytes}, {"tri.bbf", bytes}, {"tri.pbf", bytes},
@@ -3347,6 +3360,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                               Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"),
                                               ab, bb, t2, n, np, cs, K, false))
               i8In = true;
+#endif
+#if LF_TRIIN16_REG80 && defined(LF_AF3_MAIN_TU)
+          if constexpr (CC == 384 || CC == 448 || CC == 512) {
+            if (!i8In && C == CC && PAIR16 &&
+                triin16_reg80::run<CC>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                       pre, ab, bb, t2, n, np, cs, products)) {
+              i8In = true;
+            }
+          }
 #endif
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
