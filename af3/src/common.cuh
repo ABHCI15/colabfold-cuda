@@ -2491,7 +2491,11 @@ inline bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {}) {
   static LF_TLS size_t f = 0, t = 0;
   static LF_TLS uint64_t gen = 0;
   if (gen != MEM_GEN) { deviceMemInfo(&f, &t); gen = MEM_GEN; }
-  const bool yes = f > bytes + spareKept(t, 8) + LEVER_FLOOR;
+  // the sum is size_t: a request within `keep` of SIZE_MAX would wrap and read as room (mpfaWholeRowsFit
+  // guards the same sum, mx8grid12host.cuh). Every caller that subtracts guards its own underflow today,
+  // so this is the ceiling holding rather than a reachable path
+  const size_t keep = spareKept(t, 8) + LEVER_FLOOR;
+  const bool yes = bytes <= SIZE_MAX - keep && f > bytes + keep;
   if (proc().mem && !ROOM_ANSWERED.count(asked))
     fprintf(stderr, "  memory room %s %.3f GB: %s (%.2f GB free)\n", asked.second.c_str(), bytes / 1e9, yes ? "yes" : "no", f / 1e9);
   return ROOM_ANSWERED[asked] = yes;
