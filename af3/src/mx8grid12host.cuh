@@ -180,7 +180,7 @@ inline bool can1P256(size_t prs) {
 // Require >= 3 full 1-CTA/SM waves so short 2-wave grids stay on 2-pass:
 //   C=320, 384 (BM=192): n >= 329 on 188 SMs (ceil(329^2/192) = 564 == 3*188).
 //   C=448, 512 (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
-inline bool can1PBig(size_t prs, int C) {
+inline bool can1PBig(size_t prs, int C, bool ignoreWave = false) {
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   if (ccOf() != 120 && ccOf() != 121) return false;
 #if LF_MXFP8_GRID_1PBIG_448_SM12
@@ -194,6 +194,7 @@ inline bool can1PBig(size_t prs, int C) {
 #endif
   const int sms = gemm16Sms();
   if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
+  if (ignoreWave) return true;
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const size_t bm = (C == 448 || C == 512) ? 128u : 192u;
 #else
@@ -249,6 +250,22 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if (!p) return false;
 
   const int N = 4 * Wd;
+#if LF_MOL1_F8L128_SM12
+  // An FP8 request must never return success from a half-output producer.
+  // A short final chunk still uses the same format as the first one.
+  if (f8Opt) {
+#if LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+    if (!can1PBig(prs, C, true)) return false;
+    CK(cudaGetLastError());
+    if (!launchGridInPair1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                 *f8Opt, n, r0, rows, N, Wd, ovf, STREAM)) return false;
+    fl90::PV_HACC_USED = true;
+    return true;
+#else
+    return false;
+#endif
+  }
+#endif
 #if LF_MXFP8_GRID_1P256_SM12
   if (C == 256 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
@@ -265,15 +282,6 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
 #endif
     CK(cudaGetLastError());
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
-    if (f8Opt && C == 448 && launchGridInPair1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
-                                                     *f8Opt,
-                                                     n, r0, rows, N, Wd, ovf, STREAM)) {
-      fl90::PV_HACC_USED = true;
-      return true;
-    }
-    if (f8Opt) return false;
-#endif
     if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
@@ -299,9 +307,6 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if ((((uintptr_t)x8) & 15u) != 0) return false;
 
-#if LF_MOL1_F8L128_SM12
-  if (f8Opt) return false;
-#endif
   const bool ok = launchGridInPair(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                    x8, sfX, n, r0, rows, N, Wd, rChunk, ovf, STREAM);
   if (ok) fl90::PV_HACC_USED = true;

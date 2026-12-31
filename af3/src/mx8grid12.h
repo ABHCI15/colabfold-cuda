@@ -203,11 +203,9 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
 #endif
 #endif
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
-#if LF_MXFP8_GRID_1PBIG_448_SM12
 bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                              const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
                              int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream);
-#endif
 #if LF_MXFP8_GRID_BIAS_SM12
 bool launchGridInPairBias1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                  const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,

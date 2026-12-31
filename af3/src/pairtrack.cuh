@@ -6590,11 +6590,38 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   bool mpfaFuseBias = false;
 #endif
 #if LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+  bool mol1F8Static = false;
+#endif
   if constexpr (std::is_same_v<T, half>) {
     if (mx8PairIn) {
+#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+      {
+        // Decide the packing format once per job shape, before free memory
+        // can affect bias fusion or the number of rows in a chunk.
+        const bool cOk = (C == 320) || (LF_MXFP8_GRID_1PBIG_448_SM12 && C == 448);
+        const float f8Scale = 1.f / sqrtf((float)D);
+        mol1F8Static = cOk && ccOf() == 120 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
+                       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !wideE8Attn(n, C) && PAIR16 &&
+                       std::isfinite(f8Scale) && f8Scale > 0.f &&
+                       D == 32 && Wd == heads * D && heads >= 9 && heads <= 16 && (C != 320 || heads <= 12) &&
+                       n >= 400 && n <= INT_MAX - 63 && !hasW(pre + ".outputProjectionBias") && (MASK_ALL_ONES || !mask) &&
+                       !GRID_JOIN.want && !FLASH_QHI && !FLASH_QLO &&
+                       bias && (((uintptr_t)bias) & 15u) == 0 && stride >= n && (stride & 7) == 0 &&
+                       (Wd & 31) == 0 && (size_t)Wd * 65u <= 49152u &&
+                       (!tr || RESIDUAL_UNTRANSPOSED || LF_GRID_DIRECT);
+      }
+#endif
 #if LF_MXFP8_GRID_BIAS_SM12
       // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
+#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+      mx8FuseBias = !mol1F8Static && !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+#else
       mx8FuseBias = !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+#endif
 #if LF_MPFA12_SM12
       if (allowMpfa && !mx8FuseBias && LF_GRID_DIRECT && approxAllowed(2) && lfmath::allowApprox() &&
           mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
@@ -6619,6 +6646,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
       if (!biasFused) {
         mx8PairIn = false;
+#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+        mol1F8Static = false;
+#endif
         if (!streamNorm) norm = scratch<T>("grid.norm", pairs * C);
       }
     }
@@ -7253,10 +7284,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (fl90::GATE_OUT.vScale != 1.f && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
       fl90::GATE_OUT = fl90::GateOut{};
     };
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && \
-    !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
-    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
-    (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
     mx8g12::F8Out mol1F8{}; uint8_t* mol1Vt8 = nullptr; int mol1NK = 0; bool mol1F8Ok = false;
 #endif
     if (!made) {
@@ -7337,21 +7367,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (!mpfaMade)
 #endif
           {
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && \
-    !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
-    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
-    (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
           auto tryArmMol1F8 = [&]() -> bool {
-            // The packed overlay has no half-QKVG fallback. Require the direct
-            // consumer before letting its producer change the buffer layout.
+            if (!mol1F8Static) return false;
             if (wide8 || !PAIR16 || (tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !trOutChunk)) return false;
-            if (ccOf() != 120 || !fp8Tensor() || !approxAllowed(2) || !lfmath::allowApprox()) return false;
-            if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !std::isfinite(scale) || scale <= 0.f) return false;
-            if (D != 32 || Wd != heads * D || heads < 9 || heads > 16 || (C == 320 && heads > 12)) return false;
-            if ((C != 320 && C != 448) || n < 400 || n > INT_MAX - 63 || outBias || !(MASK_ALL_ONES || !mask)) return false;
-            if (GRID_JOIN.want || FLASH_QHI || FLASH_QLO || !bias || (((uintptr_t)bias) & 15u) != 0) return false;
-            if (stride < n || (stride & 7) != 0 || !qkvgOut || (((uintptr_t)qkvgOut) & 15u) != 0) return false;
-            if ((Wd & 31) != 0 || rows == 0 || rows > 65535 || prs > (size_t)UINT32_MAX || (size_t)Wd * 65u > 49152u) return false;
+            if (!qkvgOut || (((uintptr_t)qkvgOut) & 15u) != 0) return false;
+            if (rows == 0 || rows > 65535 || prs > (size_t)UINT32_MAX) return false;
             const int nk = (n + 63) & ~63;
             auto aln = [](size_t x) -> size_t { return x > SIZE_MAX - 255u ? SIZE_MAX : ((x + 255u) & ~(size_t)255u); };
             if (prs > SIZE_MAX / ((size_t)4 * (size_t)Wd * sizeof(half))) return false;
@@ -7376,17 +7399,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_MXFP8_GRID_BIAS_SM12
           if (mx8FuseBias && r0 == 0) {
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && \
-    !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
-    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_BIAS_SM12
-            if (C == 320 && rows == (size_t)n && tryArmMol1F8()) {
-              made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
-                                               Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
-                                               heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr, &mol1F8);
-              mol1F8Ok = made;
-            }
-            if (!made)
-#endif
             made = mx8g12::runGridInPairBias(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
                                              Wh(qkvg), gateBias, qkvgOut, Wh(pre + ".pairBiasProjection"), bias,
                                              heads, stride, tr && swapBias, LOG2E, n, rows, C, Wd, tr);
@@ -7397,10 +7409,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           } else
 #endif
           {
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && \
-    !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
-    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
-            if (C == 448 && tryArmMol1F8()) {
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+            if (tryArmMol1F8()) {
               made = mx8g12::runGridInPair(pre, pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
                                            Wh(qkvg), gateBias, qkvgOut, n, r0, rows, C, Wd, tr, &mol1F8);
               mol1F8Ok = made;
@@ -7765,10 +7777,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
                                             D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, (int)r0);
 #endif
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && \
-    !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
-    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
-    (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+    LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
             if (mol1F8Ok) {
               if (m || FLASH_QHI || FLASH_QLO || !g16 || (((uintptr_t)g16) & 15u) != 0) {
                 fprintf(stderr, "grid attention: f8l128 buffer contract violated\n");
