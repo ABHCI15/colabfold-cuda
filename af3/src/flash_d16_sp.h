@@ -102,9 +102,11 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 
 #if LF_FLASH_D16_SP_ENV != 0
@@ -230,8 +232,12 @@ inline const Policy& policy() {
   return p;
 }
 
-inline constexpr int tilesFor(int n) { return (n + TILE_K - 1) / TILE_K; }
-inline constexpr int subTilesFor(int n) { return (n + SUB_BK - 1) / SUB_BK; }
+inline constexpr int tilesFor(int n) {
+  return n <= 0 ? 0 : (int)(((int64_t)n + TILE_K - 1) / TILE_K);
+}
+inline constexpr int subTilesFor(int n) {
+  return n <= 0 ? 0 : (int)(((int64_t)n + SUB_BK - 1) / SUB_BK);
+}
 
 // Matches trunk.template.blocks.<k>. (idx >= tmplSkipB, default 0 for 2-block template stacks),
 // trunk.msaBlocks.<k>. (idx >= skipB, default 2), and trunk.pairformerBlocks.<k>. (idx >= skipB, default 2),
@@ -266,8 +272,10 @@ inline bool isEligibleBlock(const char* pre, int skipB = policy().skipB,
   }
   if (*p < '0' || *p > '9') return false;
   int idx = 0;
+  constexpr int kMax = std::numeric_limits<int>::max();
   while (*p >= '0' && *p <= '9') {
-    idx = idx * 10 + (*p - '0');
+    const int digit = *p - '0';
+    idx = (idx > (kMax - digit) / 10) ? kMax : (idx * 10 + digit);
     ++p;
   }
   return (*p == '\0' || *p == '.') && idx >= minIdx;
@@ -287,7 +295,7 @@ inline bool passIsSparse(int pass, int lastPass, int passesCfg = policy().passes
 // SHORT=128 chain floor: any chain with total tokens < shortChain OR without any complete unmixed
 // 64-token tile has all of its touched TILE_K=64 key tiles pinned in the returned uint64_t mask.
 inline uint64_t computeChainFloorMask(const int* asymId, int n, int shortChain = policy().shortChain) {
-  if (!asymId || n <= 0) return 0ull;
+  if (!asymId || n <= 0 || n > MAX_N) return 0ull;
   const int tiles = tilesFor(n);
   if (tiles > MAX_TILES) return 0ull;
   struct ChainInfo {
@@ -358,6 +366,7 @@ inline constexpr size_t bMaxBytes() {
 }
 
 inline constexpr size_t spBufWords(int rows, int heads) {
+  if (rows <= 0 || heads <= 0) return HEADER_U32;
   return HEADER_U32 + (size_t)rows * (size_t)heads * (size_t)MAX_TILES * 2u;
 }
 
@@ -428,8 +437,9 @@ struct PerfEstimate {
 
 inline PerfEstimate estimatePerf(int n, int heads, double avgActiveTiles64) {
   PerfEstimate e{};
+  if (n <= 0 || n > MAX_N || heads <= 0 || !std::isfinite(avgActiveTiles64)) return e;
   const int tiles = tilesFor(n);
-  if (n <= 0 || heads <= 0 || tiles <= 0) return e;
+  if (tiles <= 0) return e;
   const double active = std::max(3.0, std::min((double)tiles, avgActiveTiles64));
   e.keepFrac = active / (double)tiles;
   const double nqBlocks = (double)((n + BQ - 1) / BQ);
