@@ -4,7 +4,7 @@
 //   - WM=2, WN=4, MT=2, BM=64, NC=32, SMEM=49,152 B -> 2 CTAs/SM, 0 spills.
 //   - Fused W1a+W1b K-loop (1 ldmatrix.x4 loads both halves; 2x A/B reuse across MT=2).
 //   - Direct FP32 W2 accumulation (0 inner-loop rescaling fmaf, 3 CTA barriers/chunk).
-//   - Per-row dynamic E4M3 LN(x) + per-channel W1 + per-column W2 (strictly finer than stock per-tensor ef2 --fp8).
+//   - Per-row dynamic E4M3 LN(x) + per-channel FP32-packed W1 + per-column FP32-packed W2.
 //   - Zero [rows, I] intermediate HBM traffic, zero scratch VRAM.
 #include "ef2trans89pc.h"
 #if LF_EF2_TRANS89_PC
@@ -42,11 +42,36 @@ __device__ __forceinline__ uint32_t cvtE4x2(float a, float b) {
   return (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 }
 
+__device__ __forceinline__ float finiteOrNan(float x, bool& ovfFlag) {
+  const bool ok = isfinite(x);
+  ovfFlag |= !ok;
+  return ok ? x : __int_as_float(0x7FC00000);
+}
+
 __device__ __forceinline__ bool bf16x2NonFinite(uint32_t u) {
   return ((u & 0x7F80u) == 0x7F80u) || (((u >> 16) & 0x7F80u) == 0x7F80u);
 }
 
 #if EF2TR89PC_DEV
+constexpr float QMAX_E4M3 = 448.0f;
+// For 0 < am <= 448 * 2^-126 (0x1.cp-118f, strictly covering <= 0x1.cp-120f),
+// am / 448 would be subnormal or flush to 0 and 448 / am can overflow to +Inf.
+// Use exact normal power-of-2 scale 2^126 / inv 2^-126 so |v * sc| <= 448
+// and both inv and sc remain normal finite FP32 values.
+__device__ __forceinline__ void makeE4Scale(float am, float& inv, float& sc) {
+  constexpr float TINY_AM = 0x1.cp-118f;
+  if (!(am > 0.f)) {
+    inv = 0.f;
+    sc  = 0.f;
+  } else if (am <= TINY_AM) {
+    inv = 0x1.0p-126f;
+    sc  = 0x1.0p+126f;
+  } else {
+    inv = am * (1.f / QMAX_E4M3);
+    sc  = 1.f / inv;
+  }
+}
+
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src) {
   const uint32_t a = (uint32_t)__cvta_generic_to_shared(dst);
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(a), "l"(src) : "memory");
@@ -70,8 +95,8 @@ __device__ __forceinline__ void mma8f(float (&c)[4], const uint32_t (&a)[4], uin
 #endif
 
 static __global__ void __launch_bounds__(256)
-packW1PcK(const half* __restrict__ W1, uint8_t* __restrict__ w1_8, float* __restrict__ w1Inv,
-          int I, float target, unsigned* __restrict__ ovf) {
+packW1PcK(const float* __restrict__ W1, uint8_t* __restrict__ w1_8, float* __restrict__ w1Inv,
+          int I, unsigned* __restrict__ ovf) {
 #if EF2TR89PC_DEV
   constexpr int C = C_WIDTH, KC = C / 64;
   const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
@@ -86,42 +111,40 @@ packW1PcK(const half* __restrict__ W1, uint8_t* __restrict__ w1_8, float* __rest
   const int srcCol = ab * I + h;
 
   bool nf = false;
-  for (int k = 0; k < C; ++k) nf |= !isfinite(__half2float(W1[(size_t)k * (size_t)(2 * I) + srcCol]));
-  if (nf) {
+  float am = 0.f;
+  for (int k = 0; k < C; ++k) {
+    const float v = W1[(size_t)k * (size_t)(2 * I) + srcCol];
+    nf |= !isfinite(v);
+    am = fmaxf(am, fabsf(v));
+  }
+  if (nf || !isfinite(am)) {
     if (ovf) atomicExch(ovf, 1u);
-    w1Inv[idx] = NAN;
+    w1Inv[idx] = __int_as_float(0x7FC00000);
     for (int kc = 0; kc < KC; ++kc) {
       uint8_t* dst = w1_8 + ((size_t)ch * 4u + (size_t)kc) * 4096u + (size_t)r64 * 64u;
-      for (int k64 = 0; k64 < 64; ++k64) {
-        const float v = __half2float(W1[(size_t)(kc * 64 + k64) * (size_t)(2 * I) + srcCol]);
-        dst[k64] = !isfinite(v) ? uint8_t(0x7Fu) : uint8_t(0);
-      }
+      for (int k64 = 0; k64 < 64; ++k64) dst[k64] = uint8_t(0x7Fu);
     }
     return;
   }
 
-  float am = 0.f;
-  for (int k = 0; k < C; ++k) am = fmaxf(am, fabsf(__half2float(W1[(size_t)k * (size_t)(2 * I) + srcCol])));
-  const float invRaw = (am > 0.f) ? (am / target) : 0.f;
-  const float scRaw  = (invRaw > 0.f) ? (1.f / invRaw) : 0.f;
-  const bool scOk    = (scRaw > 0.f && isfinite(scRaw));
-  const float sc     = scOk ? scRaw : 0.f;
-  w1Inv[idx] = scOk ? invRaw : 0.f;
+  float inv = 0.f, sc = 0.f;
+  makeE4Scale(am, inv, sc);
+  w1Inv[idx] = inv;
   for (int kc = 0; kc < KC; ++kc) {
     uint8_t* dst = w1_8 + ((size_t)ch * 4u + (size_t)kc) * 4096u + (size_t)r64 * 64u;
     for (int k64 = 0; k64 < 64; ++k64) {
-      const float v = __half2float(W1[(size_t)(kc * 64 + k64) * (size_t)(2 * I) + srcCol]);
+      const float v = W1[(size_t)(kc * 64 + k64) * (size_t)(2 * I) + srcCol];
       dst[k64] = (uint8_t)__nv_cvt_float_to_fp8(v * sc, __NV_SATFINITE, __NV_E4M3);
     }
   }
 #else
-  (void)W1; (void)w1_8; (void)w1Inv; (void)I; (void)target; (void)ovf;
+  (void)W1; (void)w1_8; (void)w1Inv; (void)I; (void)ovf;
 #endif
 }
 
 static __global__ void __launch_bounds__(256)
-packW2PcK(const half* __restrict__ W2, uint8_t* __restrict__ w2_8, float* __restrict__ w2Inv,
-          int I, float target, unsigned* __restrict__ ovf) {
+packW2PcK(const float* __restrict__ W2, uint8_t* __restrict__ w2_8, float* __restrict__ w2Inv,
+          int I, unsigned* __restrict__ ovf) {
 #if EF2TR89PC_DEV
   constexpr int C = C_WIDTH;
   const int col = (int)blockIdx.x;
@@ -130,7 +153,7 @@ packW2PcK(const half* __restrict__ W2, uint8_t* __restrict__ w2_8, float* __rest
   bool bad = false;
   float am = 0.f;
   for (int r = tid; r < I; r += 256) {
-    const float v = __half2float(W2[(size_t)r * (size_t)C + col]);
+    const float v = W2[(size_t)r * (size_t)C + col];
     bad |= !isfinite(v);
     am = fmaxf(am, fabsf(v));
   }
@@ -154,24 +177,22 @@ packW2PcK(const half* __restrict__ W2, uint8_t* __restrict__ w2_8, float* __rest
   }
   __syncthreads();
 
-  const bool colBad = (sBad != 0u);
-  if (colBad && tid == 0 && ovf) atomicExch(ovf, 1u);
   const float mx = sAm[0];
-  const float invRaw = (mx > 0.f) ? (mx / target) : 0.f;
-  const float scRaw  = (invRaw > 0.f) ? (1.f / invRaw) : 0.f;
-  const bool scOk    = (scRaw > 0.f && isfinite(scRaw));
-  const float sc     = scOk ? scRaw : 0.f;
-  if (tid == 0) w2Inv[col] = colBad ? NAN : (scOk ? invRaw : 0.f);
+  const bool colBad = (sBad != 0u) || !isfinite(mx);
+  if (colBad && tid == 0 && ovf) atomicExch(ovf, 1u);
+  float inv = 0.f, sc = 0.f;
+  if (!colBad) makeE4Scale(mx, inv, sc);
+  if (tid == 0) w2Inv[col] = colBad ? __int_as_float(0x7FC00000) : inv;
 
   for (int r = tid; r < I; r += 256) {
     const int ch = r >> 5, b = r & 31;
-    const float v = __half2float(W2[(size_t)r * (size_t)C + col]);
+    const float v = W2[(size_t)r * (size_t)C + col];
     w2_8[((size_t)ch * (size_t)C + (size_t)col) * 32u + (size_t)b] =
         (colBad || !isfinite(v)) ? (uint8_t)0x7Fu
                                  : (uint8_t)__nv_cvt_float_to_fp8(v * sc, __NV_SATFINITE, __NV_E4M3);
   }
 #else
-  (void)W2; (void)w2_8; (void)w2Inv; (void)I; (void)target; (void)ovf;
+  (void)W2; (void)w2_8; (void)w2Inv; (void)I; (void)ovf;
 #endif
 }
 
@@ -185,7 +206,6 @@ trans89PcK(B16* pair,
   constexpr int C = 256, NTH = 256, KC = 4, MT = 2, WN_COLS = 64, NTO = WN_COLS / 8;
   constexpr size_t W1_BYTES = 16384u;
   constexpr size_t W2_BYTES = 8192u;
-  constexpr float Y_TARGET = 448.f;
 
   extern __shared__ __align__(16) unsigned char smem[];
   uint8_t* Y_sm = smem;                   // [4][64][64] = 16,384 B
@@ -206,18 +226,22 @@ trans89PcK(B16* pair,
   // 1. Exact 2-pass FP32 LayerNorm + per-row dynamic E4M3 quantization into Y_sm[4][64][64].
   {
     float sc0[8], of0[8];
+    bool nfLn = false;
     const int cBase = lane * 8;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       sc0[e] = __ldg(lnScale + cBase + e);
       of0[e] = __ldg(lnOffset + cBase + e);
+      nfLn |= !isfinite(sc0[e]) | !isfinite(of0[e]);
     }
+    const bool badLn = __any_sync(0xffffffffu, nfLn);
 
 #pragma unroll 1
     for (int i = 0; i < 8; ++i) {
       const int r = warp * 8 + i;
       const size_t row = m0 + (size_t)r;
       const bool live = row < rows;
+      bool nfIn = badLn;
       float v0[8];
       float s = 0.f;
       if (live) {
@@ -226,7 +250,7 @@ trans89PcK(B16* pair,
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
           const float2 f = __bfloat1622float2(*reinterpret_cast<const B162*>(&ws[e]));
-          ovfFlag |= !isfinite(f.x) | !isfinite(f.y);
+          nfIn |= !isfinite(f.x) | !isfinite(f.y);
           v0[2 * e] = f.x; v0[2 * e + 1] = f.y;
           s += f.x + f.y;
         }
@@ -242,30 +266,35 @@ trans89PcK(B16* pair,
 #pragma unroll
       for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(0xffffffffu, qv, o);
       const float rstd = (qv == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qv * (1.f / (float)C) + 1e-5f);
-      ovfFlag |= live && (!isfinite(mean) | !isfinite(qv));
+      bool nfRow = nfIn || !isfinite(mean) || !isfinite(qv);
       float rm = 0.f;
       if (live) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
           const float yv = fmaf(v0[e] * rstd, sc0[e], of0[e]);
-          ovfFlag |= !isfinite(yv);
+          nfRow |= !isfinite(yv);
           v0[e] = yv;
           rm = fmaxf(rm, fabsf(yv));
         }
       }
 #pragma unroll
       for (int o = 16; o; o >>= 1) rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, o));
-      const float yInvRaw = (live && rm > 0.f) ? (rm * (1.f / Y_TARGET)) : 0.f;
-      const float yScRaw  = (yInvRaw > 0.f) ? (1.f / yInvRaw) : 0.f;
-      const bool yOk      = (yScRaw > 0.f && isfinite(yScRaw));
-      const float ySc     = yOk ? yScRaw : 0.f;
-      const float yInv    = yOk ? yInvRaw : 0.f;
+      const bool badRow = live && __any_sync(0xffffffffu, nfRow);
+      ovfFlag |= badRow;
+      float yInv = 0.f, ySc = 0.f;
+      if (badRow) {
+        yInv = __int_as_float(0x7FC00000);
+      } else if (live) {
+        makeE4Scale(rm, yInv, ySc);
+      }
       if (lane == 0) rowInv[r] = yInv;
       const int kc = lane >> 3;
       const int c16 = (lane >> 1) & 3;
       const int sub8 = (lane & 1) * 8;
       uint2 q = make_uint2(0u, 0u);
-      if (live) {
+      if (badRow) {
+        q = make_uint2(0x7F7F7F7Fu, 0x7F7F7F7Fu);
+      } else if (live) {
         q.x = cvtE4x2(v0[0] * ySc, v0[1] * ySc) | (cvtE4x2(v0[2] * ySc, v0[3] * ySc) << 16);
         q.y = cvtE4x2(v0[4] * ySc, v0[5] * ySc) | (cvtE4x2(v0[6] * ySc, v0[7] * ySc) << 16);
       }
@@ -349,23 +378,22 @@ trans89PcK(B16* pair,
     const float2 wa = __ldg(w1aInv2 + (col0 >> 1));
     const float2 wb = __ldg(w1bInv2 + (col0 >> 1));
 
-    const float h00 = siluFast(fa[0][0] * yInv00 * wa.x) * (fb[0][0] * yInv00 * wb.x);
-    const float h01 = siluFast(fa[0][1] * yInv00 * wa.y) * (fb[0][1] * yInv00 * wb.y);
-    const float h02 = siluFast(fa[0][2] * yInv01 * wa.x) * (fb[0][2] * yInv01 * wb.x);
-    const float h03 = siluFast(fa[0][3] * yInv01 * wa.y) * (fb[0][3] * yInv01 * wb.y);
-
-    const float h10 = siluFast(fa[1][0] * yInv10 * wa.x) * (fb[1][0] * yInv10 * wb.x);
-    const float h11 = siluFast(fa[1][1] * yInv10 * wa.y) * (fb[1][1] * yInv10 * wb.y);
-    const float h12 = siluFast(fa[1][2] * yInv11 * wa.x) * (fb[1][2] * yInv11 * wb.x);
-    const float h13 = siluFast(fa[1][3] * yInv11 * wa.y) * (fb[1][3] * yInv11 * wb.y);
-
-    ovfFlag |= !isfinite(h00) | !isfinite(h01) | !isfinite(h02) | !isfinite(h03) |
-               !isfinite(h10) | !isfinite(h11) | !isfinite(h12) | !isfinite(h13);
-
-    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + g,      hC16) + hOff) = (uint16_t)cvtE4x2(h00, h01);
-    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + g + 8,  hC16) + hOff) = (uint16_t)cvtE4x2(h02, h03);
-    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + 16 + g, hC16) + hOff) = (uint16_t)cvtE4x2(h10, h11);
-    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + 24 + g, hC16) + hOff) = (uint16_t)cvtE4x2(h12, h13);
+    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + g,      hC16) + hOff) =
+        (uint16_t)cvtE4x2(
+            finiteOrNan(siluFast(fa[0][0] * yInv00 * wa.x) * (fb[0][0] * yInv00 * wb.x), ovfFlag),
+            finiteOrNan(siluFast(fa[0][1] * yInv00 * wa.y) * (fb[0][1] * yInv00 * wb.y), ovfFlag));
+    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + g + 8,  hC16) + hOff) =
+        (uint16_t)cvtE4x2(
+            finiteOrNan(siluFast(fa[0][2] * yInv01 * wa.x) * (fb[0][2] * yInv01 * wb.x), ovfFlag),
+            finiteOrNan(siluFast(fa[0][3] * yInv01 * wa.y) * (fb[0][3] * yInv01 * wb.y), ovfFlag));
+    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + 16 + g, hC16) + hOff) =
+        (uint16_t)cvtE4x2(
+            finiteOrNan(siluFast(fa[1][0] * yInv10 * wa.x) * (fb[1][0] * yInv10 * wb.x), ovfFlag),
+            finiteOrNan(siluFast(fa[1][1] * yInv10 * wa.y) * (fb[1][1] * yInv10 * wb.y), ovfFlag));
+    *reinterpret_cast<uint16_t*>(H_sm + swz32_1b(myRow0 + 24 + g, hC16) + hOff) =
+        (uint16_t)cvtE4x2(
+            finiteOrNan(siluFast(fa[1][2] * yInv11 * wa.x) * (fb[1][2] * yInv11 * wb.x), ovfFlag),
+            finiteOrNan(siluFast(fa[1][3] * yInv11 * wa.y) * (fb[1][3] * yInv11 * wb.y), ovfFlag));
 
     cpWait<0>();
     __syncthreads();
@@ -465,12 +493,12 @@ bool ready() {
   return true;
 }
 
-void packWeights(const half* W1, const half* W2,
+void packWeights(const float* W1, const float* W2,
                  uint8_t* w1_8, float* w1Inv, uint8_t* w2_8, float* w2Inv,
                  int I, unsigned* ovf, cudaStream_t stream) {
-  packW1PcK<<<(unsigned)((2 * I + 255) / 256), 256, 0, stream>>>(W1, w1_8, w1Inv, I, 448.f, ovf);
+  packW1PcK<<<(unsigned)((2 * I + 255) / 256), 256, 0, stream>>>(W1, w1_8, w1Inv, I, ovf);
   if (cudaPeekAtLastError() != cudaSuccess) return;
-  packW2PcK<<<(unsigned)C_WIDTH, 256, 0, stream>>>(W2, w2_8, w2Inv, I, 448.f, ovf);
+  packW2PcK<<<(unsigned)C_WIDTH, 256, 0, stream>>>(W2, w2_8, w2Inv, I, ovf);
 }
 
 bool launch(B16* pair,

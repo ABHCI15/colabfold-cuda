@@ -9,6 +9,7 @@
 namespace ef2triout89 {
 
 inline LF_TLS bool OVF_OFF = false;
+inline LF_TLS bool OVF_HOLD = false;
 inline LF_TLS bool OVF_USED = false;
 
 inline constexpr size_t alignUp256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -16,6 +17,7 @@ inline constexpr size_t alignUp256(size_t n) { return (n + 255u) & ~size_t(255u)
 inline unsigned*& ovfSlot() {
   static LF_TLS unsigned* d = nullptr;
   static LF_TLS bool hooked = false;
+  if (capturingNow()) return d;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       if (d) { CK(lfFree(d)); d = nullptr; }
@@ -29,11 +31,13 @@ inline unsigned* ovfDev() {
   unsigned*& d = ovfSlot();
   if (!d) {
     if (capturingNow()) return nullptr;
+    CK(cudaGetLastError());
     const cudaError_t err = keptMalloc(&d, sizeof(unsigned));
-    if (err != cudaSuccess) {
-      if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    if (err == cudaErrorMemoryAllocation) {
+      if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
       return nullptr;
     }
+    CK(err);
     CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
   }
   return d;
@@ -41,6 +45,7 @@ inline unsigned* ovfDev() {
 
 inline void resetJobOvf() {
   OVF_OFF = false;
+  OVF_HOLD = false;
   OVF_USED = false;
   if (unsigned* d = ovfSlot()) {
     if (!capturingNow()) CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
@@ -59,63 +64,86 @@ inline bool overflowed() {
   return v != 0u;
 }
 
+inline const float* f32WeightIfResident(const std::string& k) {
+  const std::string fk = "f/" + k;
+  if (!hasW(fk)) return nullptr;
+  if (M.has(fk) && !WF.count(fk) && !CONCAT.count(fk)) {
+    const Entry& e = M.at(fk);
+    if (e.kind != 't' || e.devOffset == Model::DROPPED) return nullptr;
+  }
+  return F(k);
+}
+
 struct PackedOut {
   uint8_t* slab = nullptr;
   uint8_t* w8 = nullptr;
   float*   colInv = nullptr;
-  const half* wout = nullptr;
+  const float* wout = nullptr;
+  bool oom = false;
 };
 
 inline bool ensureReady() {
   static LF_TLS int cachedDev = -1, st = -1;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
   if (dev != cachedDev || st < 0) {
     if (capturingNow()) return false;
+    CK(cudaGetLastError());
     cachedDev = dev;
     st = ready() ? 1 : 0;
   }
   return st == 1;
 }
 
-inline const PackedOut* cachedOut(const std::string& Tn, const half* Wout) {
+inline const PackedOut* cachedOut(const std::string& Tn) {
   static LF_TLS std::map<std::string, PackedOut> cache;
-  static LF_TLS bool declined = false;
   static LF_TLS bool hooked = false;
+  if (capturingNow()) {
+    auto it = cache.find(Tn);
+    return (it != cache.end() && !it->second.oom && it->second.slab) ? &it->second : nullptr;
+  }
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& kv : cache) {
         if (kv.second.slab) CK(lfFree(kv.second.slab));
       }
       cache.clear();
-      declined = false;
     });
     hooked = true;
   }
-  if (declined || !Wout) return nullptr;
+  const float* Wout = f32WeightIfResident(Tn + "outputProjection");
+  if (!Wout) return nullptr;
+
   auto it = cache.find(Tn);
   if (it != cache.end()) {
-    if (it->second.wout == Wout) return &it->second;
+    if (it->second.wout == Wout) return it->second.oom ? nullptr : &it->second;
     if (it->second.slab) CK(lfFree(it->second.slab));
     cache.erase(it);
   }
-  if (capturingNow()) return nullptr;
 
   constexpr size_t wBytes = alignUp256((size_t)C_WIDTH * (size_t)C_WIDTH);
   constexpr size_t scBytes = alignUp256((size_t)C_WIDTH * sizeof(float));
+  CK(cudaGetLastError());
   uint8_t* slab = nullptr;
   const cudaError_t err = keptMalloc(&slab, wBytes + scBytes);
-  if (err != cudaSuccess) {
-    if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
-    declined = true;
+  if (err == cudaErrorMemoryAllocation) {
+    if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+    // Cache per-block OOM miss until FORGET_HOOKS so already-cached blocks stay consistent
+    // and OOM blocks stay on fallback with zero slab leaks.
+    PackedOut miss{};
+    miss.wout = Wout;
+    miss.oom = true;
+    cache[Tn] = miss;
     return nullptr;
   }
+  CK(err);
 
   PackedOut p{};
   p.slab = slab;
   p.w8 = slab;
   p.colInv = reinterpret_cast<float*>(slab + wBytes);
   p.wout = Wout;
+  p.oom = false;
   // Pass nullptr for ovf at pack time: non-finite weights poison colInv=NaN & w8=0x7F
   // so every job reading that block reliably trips *ovf inside triOut89K.
   packWout(Wout, p.w8, p.colInv, nullptr, STREAM);
@@ -125,11 +153,11 @@ inline const PackedOut* cachedOut(const std::string& Tn, const half* Wout) {
 
 inline bool run(const std::string& Tn,
                 const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,
-                const half* Wout, const __nv_fp8_e4m3* t2, float* pair,
+                const __nv_fp8_e4m3* t2, float* pair,
                 int L, int Lp, int C, RectMap rm = {}) {
-  if (OVF_OFF || !PAIR16 || ccOf() != 89 || !fp8Tensor() || C != C_WIDTH) return false;
+  if (OVF_OFF || OVF_HOLD || !PAIR16 || ccOf() != 89 || !fp8Tensor() || C != C_WIDTH) return false;
   if (!Tn.compare(0, 11, "confidence/")) return false;  // confidence head runs after trunk overflow-retry boundary
-  if (!prod || !cnScale || !cnOffset || !Wout || !t2 || !pair) return false;
+  if (!prod || !cnScale || !cnOffset || !t2 || !pair) return false;
   if (L <= 0 || Lp <= 0 || rm.T || rm.J < 0 || rm.i0 < 0 || rm.j0 < 0) return false;
   const size_t plane = rm.J ? rm.size : (size_t)Lp * (size_t)Lp;
   const size_t stride = (rm.J && rm.stride) ? rm.stride : plane;
@@ -139,7 +167,7 @@ inline bool run(const std::string& Tn,
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
   unsigned* ovf = ovfDev();
   if (!ovf) return false;
-  const PackedOut* p = cachedOut(Tn, Wout);
+  const PackedOut* p = cachedOut(Tn);
   if (!p) return false;
 
   const RectDesc rd{rm.i0, rm.J, rm.j0, rm.size, rm.stride};

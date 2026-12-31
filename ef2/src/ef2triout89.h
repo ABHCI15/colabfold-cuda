@@ -10,7 +10,6 @@
 
 #if LF_EF2_TRIOUT89
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -30,7 +29,7 @@ struct RectDesc {
 };
 
 bool ready();
-void packWout(const half* Wout, uint8_t* w8, float* colInv,
+void packWout(const float* Wout, uint8_t* w8, float* colInv,
               unsigned* ovf, cudaStream_t stream);
 bool launch(const uint8_t* w8, const float* colInv,
             const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset,

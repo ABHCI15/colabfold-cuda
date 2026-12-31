@@ -9,11 +9,13 @@
 namespace ef2tr89pc {
 
 inline LF_TLS bool OVF_OFF = false;
+inline LF_TLS bool OVF_HOLD = false;
 inline LF_TLS bool OVF_USED = false;
 
 inline unsigned*& ovfSlot() {
   static LF_TLS unsigned* d = nullptr;
   static LF_TLS bool hooked = false;
+  if (capturingNow()) return d;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       if (d) { CK(lfFree(d)); d = nullptr; }
@@ -27,11 +29,13 @@ inline unsigned* ovfDev() {
   unsigned*& d = ovfSlot();
   if (!d) {
     if (capturingNow()) return nullptr;
+    CK(cudaGetLastError());
     const cudaError_t err = keptMalloc(&d, sizeof(unsigned));
-    if (err != cudaSuccess) {
-      if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+    if (err == cudaErrorMemoryAllocation) {
+      if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
       return nullptr;
     }
+    CK(err);
     CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
   }
   return d;
@@ -39,6 +43,7 @@ inline unsigned* ovfDev() {
 
 inline void resetJobOvf() {
   OVF_OFF = false;
+  OVF_HOLD = false;
   OVF_USED = false;
   if (unsigned* d = ovfSlot()) {
     if (!capturingNow()) CK(cudaMemsetAsync(d, 0, sizeof(unsigned), STREAM));
@@ -59,14 +64,25 @@ inline bool overflowed() {
 
 inline bool ensureReady() {
   static LF_TLS int cachedDev = -1, st = -1;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
   if (dev != cachedDev || st < 0) {
     if (capturingNow()) return false;
+    CK(cudaGetLastError());
     cachedDev = dev;
     st = ready() ? 1 : 0;
   }
   return st == 1;
+}
+
+inline const float* f32WeightIfResident(const std::string& k) {
+  const std::string fk = "f/" + k;
+  if (!hasW(fk)) return nullptr;
+  if (M.has(fk) && !WF.count(fk) && !CONCAT.count(fk)) {
+    const Entry& e = M.at(fk);
+    if (e.kind != 't' || e.devOffset == Model::DROPPED) return nullptr;
+  }
+  return F(k);
 }
 
 struct Packed {
@@ -75,39 +91,49 @@ struct Packed {
   float*   w1Inv = nullptr;
   uint8_t* w2_8 = nullptr;
   float*   w2Inv = nullptr;
-  const half* w1 = nullptr;
-  const half* w2 = nullptr;
+  const float* w1 = nullptr;
+  const float* w2 = nullptr;
+  const float* lnS = nullptr;
+  const float* lnO = nullptr;
   int I = 0;
+  bool oom = false;
 };
 
 inline constexpr size_t alignUp256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 inline const Packed* cachedWeights(const std::string& Tn, int I) {
   static LF_TLS std::map<std::string, Packed> cache;
-  static LF_TLS bool declined = false;
   static LF_TLS bool hooked = false;
+  if (capturingNow()) {
+    auto it = cache.find(Tn);
+    return (it != cache.end() && !it->second.oom && it->second.slab &&
+            it->second.lnS && it->second.lnO && it->second.I == I)
+               ? &it->second
+               : nullptr;
+  }
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
       for (auto& kv : cache) {
         if (kv.second.slab) CK(lfFree(kv.second.slab));
       }
       cache.clear();
-      declined = false;
     });
     hooked = true;
   }
-  if (declined) return nullptr;
-  const half* dW1 = Fh(Tn + "transition1");
-  const half* dW2 = Fh(Tn + "transition2");
-  if (!dW1 || !dW2) return nullptr;
+  const float* dW1 = f32WeightIfResident(Tn + "transition1");
+  const float* dW2 = f32WeightIfResident(Tn + "transition2");
+  const float* lnS = f32WeightIfResident(Tn + "inputLayerNormScale");
+  const float* lnO = f32WeightIfResident(Tn + "inputLayerNormOffset");
+  if (!dW1 || !dW2 || !lnS || !lnO) return nullptr;
 
   auto it = cache.find(Tn);
   if (it != cache.end()) {
-    if (it->second.w1 == dW1 && it->second.w2 == dW2 && it->second.I == I) return &it->second;
+    if (it->second.w1 == dW1 && it->second.w2 == dW2 &&
+        it->second.lnS == lnS && it->second.lnO == lnO && it->second.I == I)
+      return it->second.oom ? nullptr : &it->second;
     if (it->second.slab) CK(lfFree(it->second.slab));
     cache.erase(it);
   }
-  if (capturingNow()) return nullptr;
 
   const size_t o1 = 0;
   const size_t o2 = alignUp256(w1Bytes(I));
@@ -115,13 +141,24 @@ inline const Packed* cachedWeights(const std::string& Tn, int I) {
   const size_t o4 = o3 + alignUp256(w2Bytes(I));
   const size_t total = o4 + alignUp256(w2InvCount() * sizeof(float));
 
+  CK(cudaGetLastError());
   uint8_t* slab = nullptr;
   const cudaError_t err = keptMalloc(&slab, total);
-  if (err != cudaSuccess) {
-    if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
-    declined = true;
+  if (err == cudaErrorMemoryAllocation) {
+    if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) (void)cudaGetLastError();
+    // Cache per-block OOM miss until FORGET_HOOKS so already-cached blocks stay consistent
+    // and OOM blocks stay on fallback with zero slab leaks.
+    Packed miss{};
+    miss.w1 = dW1;
+    miss.w2 = dW2;
+    miss.lnS = lnS;
+    miss.lnO = lnO;
+    miss.I  = I;
+    miss.oom = true;
+    cache[Tn] = miss;
     return nullptr;
   }
+  CK(err);
 
   Packed p{};
   p.slab  = slab;
@@ -131,27 +168,27 @@ inline const Packed* cachedWeights(const std::string& Tn, int I) {
   p.w2Inv = reinterpret_cast<float*>(slab + o4);
   p.w1 = dW1;
   p.w2 = dW2;
+  p.lnS = lnS;
+  p.lnO = lnO;
   p.I  = I;
+  p.oom = false;
   packWeights(dW1, dW2, p.w1_8, p.w1Inv, p.w2_8, p.w2Inv, I, nullptr, STREAM);
   CK(cudaGetLastError());
   return &cache.emplace(Tn, p).first->second;
 }
 
 inline bool run(float* pair, size_t P, int C, int I, const std::string& Tn) {
-  if (OVF_OFF || ccOf() != 89 || !PAIR16 || !fp8Tensor()) return false;
+  if (OVF_OFF || OVF_HOLD || ccOf() != 89 || !PAIR16 || !fp8Tensor()) return false;
   if (!Tn.compare(0, 11, "confidence/")) return false;  // confidence head runs after trunk overflow-retry boundary
   if (C != C_WIDTH || I <= 0 || (I & 31) != 0 || P == 0 || !pair) return false;
   if (((uintptr_t)pair & 15u) != 0) return false;
   CK(cudaGetLastError());
   if (!fitsSmem(SMEM) || !ensureReady()) return false;
-  const float* lnS = F(Tn + "inputLayerNormScale");
-  const float* lnO = F(Tn + "inputLayerNormOffset");
-  if (!lnS || !lnO) return false;
   unsigned* ovf = ovfDev();
   if (!ovf) return false;
   const Packed* p = cachedWeights(Tn, I);
   if (!p) return false;
-  const bool ok = launch(reinterpret_cast<__nv_bfloat16*>(pair), lnS, lnO,
+  const bool ok = launch(reinterpret_cast<__nv_bfloat16*>(pair), p->lnS, p->lnO,
                          p->w1_8, p->w1Inv, p->w2_8, p->w2Inv, P, I, ovf, STREAM);
   if (ok) {
     CK(cudaGetLastError());

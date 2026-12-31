@@ -269,11 +269,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 #endif
 #if LF_EF2_TRANS89_PC
   ef2tr89pc::resetJobOvf();
-  ef2tr89pc::OVF_OFF = check;
+  ef2tr89pc::OVF_HOLD = check;
 #endif
 #if LF_EF2_TRIOUT89
   ef2triout89::resetJobOvf();
-  ef2triout89::OVF_OFF = check;
+  ef2triout89::OVF_HOLD = check;
 #endif
 #if LF_EF2_TRANS12 || LF_EF2_TRANS89_PC || LF_EF2_TRIOUT89
   // Drain every path before deciding. A retry can reach a lower-priority

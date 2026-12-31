@@ -782,7 +782,7 @@ inline bool triangle256As(float* pair, const float* mask, int L, int C, const st
       // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. dev/ef2.md)
 #if LF_EF2_TRIOUT89 && defined(LF_EF2_MAIN_TU)
-      if (ef2triout89::run(Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp, C))
+      if (ef2triout89::run(Tn, prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), t2q, pair, L, Lp, C))
         return false;
 #endif
 #if defined(LF_EF2_MAIN_TU) && LF_TC5_EF2_TRI

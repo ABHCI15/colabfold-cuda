@@ -3,7 +3,7 @@
 // Replaces FP16-MMA triangleOutK<256> on sm_89 when ef2's FP8 triangle path runs:
 //   - Exact FP32-accum mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (CUDA >= 12.4, sm_89).
 //   - 4 warps (128 threads), 32,768 B SMEM -> 3 CTAs/SM, 0 B stack / 0 register spills.
-//   - Per-row dynamic E4M3 centerNorm(prod) + per-column FP32 Wout scales, consuming ef2's E4M3 t2q gate directly.
+//   - Per-row dynamic E4M3 centerNorm(prod) + per-column FP32-packed Wout scales, consuming ef2's E4M3 t2q gate directly.
 //   - Pre-fmaxf !isfinite traps on weights, prod, centerNorm, and BF16 residual outputs -> *ovf.
 #include "ef2triout89.h"
 #if LF_EF2_TRIOUT89
@@ -51,6 +51,24 @@ __device__ __forceinline__ bool packedBf162NonFinite(uint32_t w) {
 
 #if EF2TO89_DEV
 constexpr float QMAX_E4M3 = 448.0f;
+// For 0 < am <= 448 * 2^-126 (0x1.cp-118f, strictly covering <= 0x1.cp-120f),
+// am / 448 would be subnormal or flush to 0 and 448 / am can overflow to +Inf.
+// Use exact normal power-of-2 scale 2^126 / inv 2^-126 so |v * sc| <= 448
+// and both inv and sc remain normal finite FP32 values.
+__device__ __forceinline__ void makeE4Scale(float am, float& inv, float& sc) {
+  constexpr float TINY_AM = 0x1.cp-118f;
+  if (!(am > 0.f)) {
+    inv = 0.f;
+    sc  = 0.f;
+  } else if (am <= TINY_AM) {
+    inv = 0x1.0p-126f;
+    sc  = 0x1.0p+126f;
+  } else {
+    inv = am * (1.f / QMAX_E4M3);
+    sc  = 1.f / inv;
+  }
+}
+
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ float sigmH(float x) {
@@ -107,10 +125,10 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
 }
 #endif
 
-// One-time weight packer: Wout[256, 256] FP16 -> tile-major w8[4, 4, 64, 64] E4M3 (kperm on K, nperm32 on N)
+// One-time weight packer: Wout[256, 256] FP32 -> tile-major w8[4, 4, 64, 64] E4M3 (kperm on K, nperm32 on N)
 // + colInv[256] FP32 in canonical output column order. Elementwise !isfinite checked strictly before fmaxf.
 static __global__ void __launch_bounds__(256)
-packWout89K(const half* __restrict__ Wout, uint8_t* __restrict__ w8, float* __restrict__ colInv,
+packWout89K(const float* __restrict__ Wout, uint8_t* __restrict__ w8, float* __restrict__ colInv,
             unsigned* __restrict__ ovf) {
 #if EF2TO89_DEV
   constexpr int C = C_WIDTH, kbTot = C >> 6;
@@ -119,7 +137,7 @@ packWout89K(const half* __restrict__ Wout, uint8_t* __restrict__ w8, float* __re
   const int nb = n_mma >> 6, n_loc = n_mma & 63;
   const int tid = (int)threadIdx.x;
 
-  const float v = __half2float(Wout[(size_t)kperm(tid) * (size_t)C + n_canon]);
+  const float v = Wout[(size_t)kperm(tid) * (size_t)C + n_canon];
   const bool bad = !isfinite(v);
   float am = fabsf(v);
 
@@ -142,14 +160,11 @@ packWout89K(const half* __restrict__ Wout, uint8_t* __restrict__ w8, float* __re
   }
   __syncthreads();
 
-  const bool colBad = (sBad != 0u);
-  if (colBad && tid == 0 && ovf) atomicExch(ovf, 1u);
   const float mx = sAm[0];
-  const float invRaw = (mx > 0.f) ? (mx * (1.f / QMAX_E4M3)) : 0.f;
-  const float scRaw  = (invRaw > 0.f) ? (1.f / invRaw) : 0.f;
-  const bool scOk    = (scRaw > 0.f && isfinite(scRaw));
-  const float inv    = scOk ? invRaw : 0.f;
-  const float sc     = scOk ? scRaw : 0.f;
+  const bool colBad = (sBad != 0u) || !isfinite(mx);
+  if (colBad && tid == 0 && ovf) atomicExch(ovf, 1u);
+  float inv = 0.f, sc = 0.f;
+  if (!colBad) makeE4Scale(mx, inv, sc);
   if (tid == 0) colInv[n_canon] = colBad ? __int_as_float(0x7FC00000) : inv;
 
   const int kb = tid >> 6, k_loc = tid & 63;
@@ -291,16 +306,10 @@ triOut89K(const uint8_t* __restrict__ w8, const float* __restrict__ colInv,
     bB |= __shfl_xor_sync(~0u, bB, 1); bB |= __shfl_xor_sync(~0u, bB, 2);
     if (__any_sync(~0u, (bA | bB) != 0u) && lane == 0 && ovf) atomicExch(ovf, 1u);
 
-    const float iARaw = (liveA && amA > 0.f) ? (amA * (1.f / QMAX_E4M3)) : 0.f;
-    const float iBRaw = (liveB && amB > 0.f) ? (amB * (1.f / QMAX_E4M3)) : 0.f;
-    const float sARaw = (iARaw > 0.f) ? (1.f / iARaw) : 0.f;
-    const float sBRaw = (iBRaw > 0.f) ? (1.f / iBRaw) : 0.f;
-    const bool okA = (sARaw > 0.f && isfinite(sARaw));
-    const bool okB = (sBRaw > 0.f && isfinite(sBRaw));
-    const float iA = okA ? iARaw : 0.f;
-    const float iB = okB ? iBRaw : 0.f;
-    const float sA = okA ? sARaw : 0.f;
-    const float sB = okB ? sBRaw : 0.f;
+    float iA = 0.f, sA = 0.f;
+    float iB = 0.f, sB = 0.f;
+    if (liveA && !bA) makeE4Scale(amA, iA, sA);
+    if (liveB && !bB) makeE4Scale(amB, iB, sB);
     rowInvA = bA ? __int_as_float(0x7FC00000) : iA;
     rowInvB = bB ? __int_as_float(0x7FC00000) : iB;
 
@@ -422,8 +431,8 @@ triOut89K(const uint8_t* __restrict__ w8, const float* __restrict__ colInv,
       for (int k = 0; k < 4; ++k) {
         const float2 g2 = e4x2ToF2(gs[k]);
         const float2 v  = bf2f(ps[k]);
-        const float r0 = fmaf(acc[qBase + k][sub]     * (rInv * cw[2 * k]),     sigmH(g2.x), v.x);
-        const float r1 = fmaf(acc[qBase + k][sub + 1] * (rInv * cw[2 * k + 1]), sigmH(g2.y), v.y);
+        const float r0 = fmaf((acc[qBase + k][sub]     * rInv) * cw[2 * k],     sigmH(g2.x), v.x);
+        const float r1 = fmaf((acc[qBase + k][sub + 1] * rInv) * cw[2 * k + 1], sigmH(g2.y), v.y);
         o[k] = packBf162(r0, r1);
         badOut |= packedBf162NonFinite(o[k]);
       }
@@ -466,7 +475,7 @@ bool ready() {
   return true;
 }
 
-void packWout(const half* Wout, uint8_t* w8, float* colInv, unsigned* ovf, cudaStream_t stream) {
+void packWout(const float* Wout, uint8_t* w8, float* colInv, unsigned* ovf, cudaStream_t stream) {
   packWout89K<<<(unsigned)C_WIDTH, 256, 0, stream>>>(Wout, w8, colInv, ovf);
 }
 
