@@ -21,7 +21,7 @@ def load_module(name, path):
 
 
 @contextmanager
-def fake_openmm_env():
+def fake_openmm_env(num_particles=10, num_constraints=0):
     """Minimal pure-CPU stub of openmm, openmm.unit, systems, and omm_openmm for testing validate.main()."""
     events = {"plugin_nb": 0, "plugin_int": [], "stock_int": [], "barostat": 0, "contexts": 0}
 
@@ -74,10 +74,10 @@ def fake_openmm_env():
             self._forces.pop(idx)
 
         def getNumParticles(self):
-            return 10
+            return num_particles
 
         def getNumConstraints(self):
-            return 0
+            return num_constraints
 
         def getParticleMass(self, _i):
             return Quantity(12.0)
@@ -356,6 +356,85 @@ class OmmValidateAndRefTests(unittest.TestCase):
         self.assertTrue(np.isfinite(E))
         self.assertTrue(np.all(np.isfinite(F)))
         self.assertEqual(npairs, 1)
+
+    def test_validate_rejects_nonpositive_dof_in_ommmd_and_openmm(self):
+        val = load_module("omm_validate_under_test", TOOLS_DIR / "validate.py")
+
+        for dof_val in (0, -3):
+            with self.subTest(ommmd_dof=dof_val):
+                bad_stdout = (
+                    f"{dof_val} degrees of freedom\n"
+                    "t 1.0 ps  potential -100.0 kJ/mol  temperature 300.0 K  total -50.0\n"
+                    "t 2.0 ps  potential -99.5 kJ/mol  temperature 300.5 K  total -49.5\n"
+                )
+                with self.assertRaisesRegex(ValueError, "degrees of freedom"):
+                    val.parse_ommmd_output(bad_stdout, equil_ps=0.5)
+
+                bad_proc = mock.Mock(returncode=0, stdout=bad_stdout, stderr="")
+                with mock.patch.object(val.subprocess, "run", return_value=bad_proc):
+                    with self.assertRaises(SystemExit) as cm:
+                        val.main(["nve", "--arms=omm-md", "--ps=2", "--equil-ps=0.5", "--sample-ps=1"])
+                    self.assertIn("degrees of freedom", str(cm.exception))
+
+        for label, n_part, n_cons, what in (
+            ("zero_dof_nve", 1, 0, "nve"),
+            ("negative_dof_nvt", 2, 4, "nvt"),
+        ):
+            with self.subTest(openmm_case=label):
+                with fake_openmm_env(num_particles=n_part, num_constraints=n_cons) as events:
+                    with self.assertRaises(SystemExit) as cm:
+                        val.main([what, "--arms=stock", "--ps=4", "--equil-ps=1", "--sample-ps=1"])
+                    self.assertIn("degrees of freedom", str(cm.exception))
+                    self.assertEqual(events["contexts"], 0)
+
+    def test_validate_nve_rejects_duplicate_timestamps_and_nonfinite_drift_and_fits_once(self):
+        val = load_module("omm_validate_under_test", TOOLS_DIR / "validate.py")
+
+        dup_proc = mock.Mock(
+            returncode=0,
+            stdout=(
+                "120 degrees of freedom\n"
+                "t 1.0 ps  potential -100.0 kJ/mol  temperature 300.0 K  total -50.0\n"
+                "t 1.0 ps  potential -99.5 kJ/mol  temperature 300.5 K  total -49.5\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(val.subprocess, "run", return_value=dup_proc):
+            with self.assertRaises(SystemExit) as cm:
+                val.main(["nve", "--arms=omm-md", "--ps=2", "--equil-ps=0.5", "--sample-ps=1"])
+            self.assertIn("distinct timestamps", str(cm.exception))
+
+        overflow_proc = mock.Mock(
+            returncode=0,
+            stdout=(
+                "120 degrees of freedom\n"
+                "t 1.0 ps  potential -100.0 kJ/mol  temperature 300.0 K  total -1e306\n"
+                "t 2.0 ps  potential -99.5 kJ/mol  temperature 300.5 K  total 1e306\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(val.subprocess, "run", return_value=overflow_proc):
+            with self.assertRaises(SystemExit) as cm:
+                val.main(["nve", "--arms=omm-md", "--ps=2", "--equil-ps=0.5", "--sample-ps=1"])
+            self.assertIn("non-finite NVE drift", str(cm.exception))
+
+        ok_proc = mock.Mock(
+            returncode=0,
+            stdout=(
+                "120 degrees of freedom\n"
+                "t 1.0 ps  potential -100.0 kJ/mol  temperature 300.0 K  total -50.0\n"
+                "t 2.0 ps  potential -99.5 kJ/mol  temperature 300.5 K  total -49.5\n"
+                "t 3.0 ps  potential -99.0 kJ/mol  temperature 301.0 K  total -49.0\n"
+            ),
+            stderr="",
+        )
+        buf = io.StringIO()
+        with mock.patch.object(val.subprocess, "run", return_value=ok_proc), \
+             mock.patch.object(val.np, "polyfit", wraps=val.np.polyfit) as polyfit_mock, \
+             redirect_stdout(buf):
+            val.main(["nve", "--arms=omm-md", "--ps=3", "--equil-ps=0.5", "--sample-ps=1"])
+        self.assertEqual(polyfit_mock.call_count, 1)
+        self.assertIn("dhfr omm-md NVE", buf.getvalue())
 
 
 if __name__ == "__main__":
