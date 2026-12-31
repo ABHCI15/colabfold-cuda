@@ -46,6 +46,15 @@ class CheckKshardTest(unittest.TestCase):
                 "__global__ void okNestedOwnedK(float* x) { x[0] = 2.0f; }\n"
                 "#endif\n"
                 "#endif\n"
+                "__global__ void okRoutedK(float* x)\n"
+                "#if LF_OWN2(2, 7)\n"
+                "{ x[0] = 3.0f; }\n"
+                "#else\n"
+                ";\n"
+                "#endif\n"
+                "#if FEATURE && (LF_OWN2( 3 , 8 ))\n"
+                "__global__ void okRoutedOuterK(float* x) { x[0] = 4.0f; }\n"
+                "#endif\n"
                 "#if LF_OWN_DIFF\n"
                 "__global__ void okDiffK(float* x) { x[0] = LF_DT_OFF[0]; }\n"
                 "#endif\n"
@@ -57,6 +66,10 @@ class CheckKshardTest(unittest.TestCase):
 
     def test_rejects_negated_disjunction_and_defined_owner_exprs(self):
         cases = [
+            ("negated_pair", "#if !LF_OWN2(2, 7)\n__global__ void negRouteK() {}\n#endif\n", "negRouteK"),
+            ("or_pair", "#if LF_OWN2(2, 7) || FEATURE\n__global__ void orRouteK() {}\n#endif\n", "orRouteK"),
+            ("bad_pair", "#if LF_OWN2(2)\n__global__ void shortRouteK() {}\n#endif\n", "shortRouteK"),
+            ("typo", "#if LF_DIFF_OWN\n__global__ void badSpellingK() {}\n#endif\n", "badSpellingK"),
             ("negated", "#if !LF_OWN(2)\n__global__ void badNegK(float* x) { x[0] = 1; }\n#endif\n", "badNegK"),
             ("disjunction", "#if LF_OWN(2) || SOME_FEATURE\n__global__ void badOrK(float* x) { x[0] = 1; }\n#endif\n", "badOrK"),
             ("defined_diff", "#if defined(LF_OWN_DIFF)\n__global__ void badDefDiffK(float* x) { x[0] = 1; }\n#endif\n", "badDefDiffK"),

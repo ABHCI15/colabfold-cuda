@@ -12,7 +12,8 @@ A new kernel in a shared header is written as
     ;
     #endif
 with any n from 1 to 5; 0 for the driver itself (a sixth part where LF_ZERO_PART
-is defined). A kernel that reads LF_DT_OFF, which the driver sets on the card, takes `#if LF_OWN_DIFF`."""
+is defined). LF_OWN2(n, m) selects m in ESMFold2 and n elsewhere.
+A kernel that reads LF_DT_OFF, which the driver sets on the card, takes `#if LF_OWN_DIFF`."""
 import os, re, sys
 
 DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p", "plm", "msap")]
@@ -20,7 +21,8 @@ DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p", 
 DRIVERS.append("af3/src/diffusion_driver_tu.cu")
 
 OWNER_ATOM = re.compile(
-    r"^(?:LF_OWN\s*\(\s*\d+\s*\)|LF_OWN_DIFF|LF_DIFF_OWN|LF_KSHARD\s*==\s*\d+|\d+\s*==\s*LF_KSHARD)$"
+    r"^(?:LF_OWN\s*\(\s*\d+\s*\)|LF_OWN2\s*\(\s*\d+\s*,\s*\d+\s*\)"
+    r"|LF_OWN_DIFF|LF_KSHARD\s*==\s*\d+|\d+\s*==\s*LF_KSHARD)$"
 )
 DIFF_OWNER_ATOM = re.compile(r"^LF_OWN_DIFF$")
 
