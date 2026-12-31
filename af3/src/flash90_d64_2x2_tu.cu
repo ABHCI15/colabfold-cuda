@@ -13,6 +13,9 @@ __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r;
 }
 #include "flash90_kern.cuh"
+#if LF_FL64_SEER_H8
+#include "seer_d64_h8.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -260,6 +263,20 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 
   const int qt = (n + BQ - 1) / BQ, nq = (qt + 1) / 2, rg = (p.rows + 1) / 2;
   const int total = rg * heads * nq, G = (int)gridDim.x;
+#if LF_FL64_SEER_H8
+  constexpr bool DYN_T = SPARSE;
+  const bool dynOn = DYN_T && (p.spTicket != nullptr);
+  int dynItem = 0;
+  auto itemAt = [&](int k, int& q0, int& row0, int& h, int& kind) -> bool {
+    const int item = dynOn ? dynItem : ((int)blockIdx.x + k * G);
+    return seer_d64::itemCoords(item, total, nq, heads, qt, ROT, q0, row0, h, kind);
+  };
+  auto getItemMask = [&](int q0, int row0, int h, int kind) -> uint64_t {
+    if constexpr (!SPARSE) { return ~0ull; }
+    return seer_d64::decodeItemMask(p.spBuf, n, p.rows, heads, tiles, qt, q0, row0, h, kind,
+                                    LF_FL64_SEER_JOINT != 0);
+  };
+#else
   auto itemAt = [&](int k, int& q0, int& row0, int& h, int& kind) -> bool {
     const int item = (int)blockIdx.x + k * G;
     if (item >= total) return false;
@@ -316,6 +333,7 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
     return m;
   };
+#endif
 
   if (wg == 4) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 32;\n" ::: "memory");
@@ -323,7 +341,28 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
       int s = 0; uint32_t ph = 0u; bool wrapped = false;
       int q0, row0, h, kind;
       const int W = heads * 64;
+#if LF_FL64_SEER_H8
+      auto prodNext = [&](int k) -> bool {
+        if constexpr (DYN_T) {
+          if (dynOn) {
+            const uint32_t claimed = atomicAdd(p.spTicket, 1u);
+            if (total > 0 && claimed < (uint32_t)total) {
+              dynItem = (int)claimed;
+              return itemAt(k, q0, row0, h, kind);
+            }
+            if (k >= 1) barWait(qEmpty, (uint32_t)(k - 1) & 1u);
+            *reinterpret_cast<volatile uint32_t*>(spMeta + 1) = seer_d64::DYN_SENTINEL;
+            __threadfence_block();
+            barExpect(qFull, 0u);
+            return false;
+          }
+        }
+        return itemAt(k, q0, row0, h, kind);
+      };
+      for (int k = 0; prodNext(k); ++k) {
+#else
       for (int k = 0; itemAt(k, q0, row0, h, kind); ++k) {
+#endif
         if (k >= 1) barWait(qEmpty, (uint32_t)(k - 1) & 1u);
         uint64_t spRem = 0ull;
         int nAct = tiles;
@@ -331,6 +370,11 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
           spRem = getItemMask(q0, row0, h, kind);
           nAct = (int)__popcll(spRem);
           *reinterpret_cast<volatile uint32_t*>(spMeta) = (uint32_t)nAct;
+#if LF_FL64_SEER_H8
+          if constexpr (DYN_T) {
+            if (dynOn) { *reinterpret_cast<volatile uint32_t*>(spMeta + 1) = (uint32_t)dynItem; }
+          }
+#endif
           __threadfence_block();
         }
         const uint32_t qd = su(smem) + O_Q, gd = su(smem) + O_G;
@@ -405,8 +449,27 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
   const float qs = p.scale * LOG2E;
   int s = 0; uint32_t ph = 0u;
   int q0, row0, h, kind;
+#if LF_FL64_SEER_H8
+  auto consNext = [&](int k) -> bool {
+    if constexpr (DYN_T) {
+      if (dynOn) {
+        barWait(qFull, (uint32_t)k & 1u);
+        dynItem = (int)(*reinterpret_cast<volatile uint32_t*>(spMeta + 1));
+        if (dynItem == (int)seer_d64::DYN_SENTINEL) { return false; }
+      }
+    }
+    return itemAt(k, q0, row0, h, kind);
+  };
+  for (int k = 0; consNext(k); ++k) {
+    if constexpr (DYN_T) {
+      if (!dynOn) { barWait(qFull, (uint32_t)k & 1u); }
+    } else {
+      barWait(qFull, (uint32_t)k & 1u);
+    }
+#else
   for (int k = 0; itemAt(k, q0, row0, h, kind); ++k) {
     barWait(qFull, (uint32_t)k & 1u);
+#endif
     const int nAct = SPARSE ? (int)(*reinterpret_cast<volatile uint32_t*>(spMeta)) : tiles;
     if (wq >= kind) {
       // every lane past its wait first: at three key tiles or fewer nothing else keeps the loader from the next query, and a lane
@@ -657,6 +720,102 @@ __global__ void __launch_bounds__(640, 1) stream64x2x2K(const __grid_constant__ 
 #endif
 }
 
+#if LF_FL64_SEER_H8
+#if LF_BILINEAR_QK_D32 != 0
+template <bool F8, bool HACCQ, int LAST, bool ROT, bool SPARSE = false, bool QK32 = false>
+static cudaError_t launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x2x2K<F8, HACCQ, LAST, ROT, SPARSE, QK32>;
+  constexpr size_t SM = Lay<F8, QK32>::BYTES;
+#else
+template <bool F8, bool HACCQ, int LAST, bool ROT, bool SPARSE = false>
+static cudaError_t launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
+  auto kernel = stream64x2x2K<F8, HACCQ, LAST, ROT, SPARSE>;
+  constexpr size_t SM = Lay<F8>::BYTES;
+#endif
+  static thread_local int readyDev = -1;
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) return err;
+  if (readyDev != dev) {
+    err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM);
+    if (err != cudaSuccess) return err;
+    readyDev = dev;
+  }
+  if (usePdl) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(grid); cfg.blockDim = dim3(640); cfg.dynamicSmemBytes = SM; cfg.stream = stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, kernel, p);
+  }
+  kernel<<<grid, 640, SM, stream>>>(p);
+  return cudaGetLastError();
+}
+
+static inline int gcdInt(int a, int b) {
+  while (b) { int t = a % b; a = b; b = t; }
+  return a;
+}
+
+template <bool F8, bool HACCQ, int LAST>
+static cudaError_t launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
+  const int qt = (p.n + BQ - 1) / BQ, nq = (qt + 1) / 2, rg = (p.rows + 1) / 2;
+  const unsigned grid = (unsigned)std::min(rg * p.heads * nq, sms);
+  const bool rot = LF_FL64_2X2_ROT && ((qt & 1) != 0) && (gcdInt((int)grid, nq) > 1);
+#if LF_FL64_SEER != 0
+  if (p.spBuf) {
+    bool spPdl = usePdl;
+    if (p.spTicket != nullptr) {
+      const cudaError_t mErr = cudaMemsetAsync(p.spTicket, 0, sizeof(uint32_t), stream);
+      if (mErr != cudaSuccess) return mErr;
+      spPdl = false;
+    }
+#if LF_BILINEAR_QK_D32 != 0
+    if constexpr (!F8 && HACCQ) {
+      if (p.qk32) {
+        if (rot) return launchOne<false, HACCQ, LAST, true, true, true>(p, grid, stream, spPdl);
+        return launchOne<false, HACCQ, LAST, false, true, true>(p, grid, stream, spPdl);
+      }
+    }
+#endif
+    if (rot) return launchOne<F8, HACCQ, LAST, true, true>(p, grid, stream, spPdl);
+    return launchOne<F8, HACCQ, LAST, false, true>(p, grid, stream, spPdl);
+  }
+#endif
+#if LF_BILINEAR_QK_D32 != 0
+  if constexpr (!F8) {
+    if (p.qk32) {
+      if (rot) return launchOne<false, HACCQ, LAST, true, false, true>(p, grid, stream, usePdl);
+      return launchOne<false, HACCQ, LAST, false, false, true>(p, grid, stream, usePdl);
+    }
+  }
+#endif
+  if (rot) return launchOne<F8, HACCQ, LAST, true>(p, grid, stream, usePdl);
+  return launchOne<F8, HACCQ, LAST, false>(p, grid, stream, usePdl);
+}
+
+}  // namespace d64_2x2
+
+cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl) {
+  const int last = (p.n - 1) % BK + 1;
+  auto go = [&](auto lTag) -> cudaError_t {
+    constexpr int L = decltype(lTag)::value;
+    if (f8) {
+      if (haccq) return d64_2x2::launch<true, true, L>(p, sms, stream, usePdl);
+      return d64_2x2::launch<true, false, L>(p, sms, stream, usePdl);
+    } else {
+      if (haccq) return d64_2x2::launch<false, true, L>(p, sms, stream, usePdl);
+      return d64_2x2::launch<false, false, L>(p, sms, stream, usePdl);
+    }
+  };
+  if (last <= 16)      return go(std::integral_constant<int, 16>{});
+  else if (last <= 32) return go(std::integral_constant<int, 32>{});
+  else if (last <= 48) return go(std::integral_constant<int, 48>{});
+  else                 return go(std::integral_constant<int, 64>{});
+}
+#else
 #if LF_BILINEAR_QK_D32 != 0
 template <bool F8, bool HACCQ, int LAST, bool ROT, bool SPARSE = false, bool QK32 = false>
 static void launchOne(const Params& p, unsigned grid, cudaStream_t stream, bool usePdl) {
@@ -744,5 +903,6 @@ void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStr
   else if (last <= 48) go(std::integral_constant<int, 48>{});
   else                 go(std::integral_constant<int, 64>{});
 }
+#endif
 
 }  // namespace fl90

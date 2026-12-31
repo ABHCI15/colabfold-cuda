@@ -11,6 +11,9 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
   uint32_t r; asm("ex2.approx.f16x2 %0, %1;\n" : "=r"(r) : "r"(x)); return r;
 }
 #include "flash90_kern.cuh"
+#if LF_FL64_SEER_H8
+#include "seer_d64_h8.h"
+#endif
 #ifndef LF_FL64_SEER8
 #define LF_FL64_SEER8 1
 #endif
@@ -443,6 +446,9 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
   auto getItemMask = [&](int q0, int row0, int h, int kind) -> uint64_t {
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
     if constexpr (!SPARSE) { return ~0ull; }
+#if LF_FL64_SEER_H8
+    return seer_d64::decodePack8ItemMask(p.spBuf, n, p.rows, heads, tiles, q0, row0, h, kind, PAIR);
+#else
     const uint32_t* buf = p.spBuf;
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
     if (!buf || heads != 4 || tiles > 64 || (unsigned)row0 >= (unsigned)p.rows ||
@@ -457,6 +463,7 @@ __global__ void __launch_bounds__(640, 1) stream64x4x2K(const __grid_constant__ 
     if ((n & 63) != 0) m |= (1ull << (tiles - 1));
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
     return m;
+#endif
 #else
     (void)q0; (void)row0; (void)h; (void)kind;
     return ~0ull;

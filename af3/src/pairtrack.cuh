@@ -6770,6 +6770,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
   // (asked once for the two: the second reuses the buffers the first took, which the free memory no longer shows)
   const size_t baseSpare = spareKept(cardBytes(), 16) + spWideFixed;
+#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
+  const bool spD64H8Align = std::is_same_v<T, half> && D == 64 && heads == 8 && hopperKernels() &&
+                            fl90::SPARSE_PASS && lfmath::allowApprox() &&
+                            fl90::pairformerSparseEligible(pre.c_str()) &&
+                            seer::metaDevD64().maxH >= 8;
+#endif
 #if LF_GRIDIN16_TC5
   if (wide16.rows) R = wide16.rows;  // already budgeted before committing to the producer
   else
@@ -6806,6 +6812,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_SPARSE_GRID80_D64 && defined(LF_AF3_MAIN_TU)
     if (spD64 && R < (size_t)n && R > (size_t)sparsegrid80_d64::D64_RB) R -= R % sparsegrid80_d64::D64_RB;
+#endif
+#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
+    if (spD64H8Align) R = seer_d64::alignChunkRowsDown(R, n);
 #endif
 #if LF_FLASH64_V8T_LONG
     // Only the whole pair takes the packed D=64 route. Keep the original row budget for chunks,
@@ -6893,7 +6902,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   const size_t pairR = R / 2 * 2;
   const bool paired = ada64 && gridTotal >= 16 * ((gridTotal - 1) / pairR + 1) + 3 * (gridTotal & 1);
   auto chunkRows = [&](size_t left) -> size_t {
+#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
+    if (keep64) {
+      const size_t take = std::min(R, left - 64 * ((left - 1) / R));
+      return (spD64H8Align && left > R) ? seer_d64::alignKeep64Take(take) : take;
+    }
+#else
     if (keep64) return std::min(R, left - 64 * ((left - 1) / R));
+#endif
     if (adaWide) return adaWideChunkRows(left, evenR);
     if (ada64) {
       const size_t cap = paired ? pairR : R;
@@ -7079,8 +7095,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           sparseBlock = n == wide.n && C == 448 && D == 32 && pre.compare(0, sizeof(prefix) - 1, prefix) == 0;
         }
 #endif
+#if LF_FL64_SEER_H8
+        fl90::GATE_OUT.sparseOk = sparseBlock && lfmath::allowApprox() &&
+                                  !fl90::PV_HACC_HOLD &&
+                                  (!fl90::PV_HACC_OFF || (D == 64 && heads == 8 && fl90::PV_HACC_REFUSED));
+#else
         fl90::GATE_OUT.sparseOk = sparseBlock && lfmath::allowApprox() &&
                                   !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+#endif
         fl90::GATE_OUT.row0 = (int)r0;
 #endif
         if (g256K8) { fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true; }

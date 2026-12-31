@@ -263,6 +263,9 @@ struct Params {
   float e8Sc = 1.f;                 // (gated 4 x 4: the e4m3 output's scale)
   unsigned* pvOvf = nullptr; // (sticky device overflow flag for FP16-accumulating P*V kernels)
   uint32_t* spBuf = nullptr; // (block-sparse 8-bit pair attention tile mask / score scratch buffer)
+#if LF_FL64_SEER_H8
+  uint32_t* spTicket = nullptr; // (pre-allocated dynamic atomic ticket for sparse stream64x2x2K)
+#endif
   const float* vCorr = nullptr; // (V-Smooth: [heads*32] slice-invariant static b_V - vShift restored in writeOut4x4)
 #if LF_FL_SP_SEER != 0
   bool spPrebuilt = false;   // (true when seer::launchSelector already populated spBuf with buf[0]==2)

@@ -899,6 +899,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
   bool seerD64Model = false;
+#if LF_FL64_SEER_H8
+  bool seerD64H8Model = false;
+#endif
 #endif
 #endif
   {
@@ -963,7 +966,12 @@ static int foldMain(int argc, char** argv) {
     seer16WideModel = (LF_FL16_SEER_WIDE_MODELS & wideBit) != 0;
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8
+    seerD64H8Model = (m == "intellifold2") && seer_d64::h8Enabled();
+    seerD64Model = (m == "chai1") || seerD64H8Model;
+#else
     seerD64Model = (m == "chai1");
+#endif
 #endif
 #endif
     MXFP8_MODEL = m == "openbind0" || m == "boltz2" || m == "rosettafold3";
@@ -1958,6 +1966,31 @@ static int foldMain(int argc, char** argv) {
     constexpr bool seer16WideJob = false;
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8
+    const bool seerD64H8Job = seerD64H8Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
+        hopperKernels() && flSpLimit > 0 && t.C == 512 &&
+        t.n >= LF_FL64_SEER_MIN_N && t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        (!fl90::PV_HACC_OFF || (fl90::PV_HACC_REFUSED && !pvRedo)) &&
+        gemm16Sms() >= 114 && LF_FL64_2X2 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.heads") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") == 8 &&
+        M.has("trunk.pairformerBlocks.0.pairAttention1.dimension") &&
+        (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") == 64;
+    // A packed 8-bit experiment also enables SPARSE_PASS. Keep Chai-1's 16-bit
+    // fallback dense unless the user explicitly requested LF_FL64_SEER.
+    const bool d64PackedOnly = seerD64H8Job ? false : (LF_FL64_SEER_AUTO && fp8Asked90());
+    const bool seerD64H4Job = seerD64Model && !seerD64H8Model && fast && approxAllowed(2) && lfmath::allowApprox() &&
+        hopperKernels() && flSpLimit > 0 && t.C == 256 &&
+        t.n <= seer::MAX_N16 && !sharded(t) && recycleTolerance <= 0 &&
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
+        gemm16Sms() >= 114 &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
+        ((LF_FL64_SEER != 0 && !d64PackedOnly && t.n >= LF_FL64_SEER_MIN_N && LF_FL64_2X2 && LF_FLASH64_PVHACC) ||
+         (LF_FL64_SEER8 != 0 && t.n >= LF_FL64_SEER8_MIN_N && fp8Asked90()));
+    const bool seerD64Job = seerD64H4Job || seerD64H8Job;
+#else
     // A packed 8-bit experiment also enables SPARSE_PASS. Keep its 16-bit
     // fallback dense unless the user explicitly requested LF_FL64_SEER.
     const bool d64PackedOnly = LF_FL64_SEER_AUTO && fp8Asked90();
@@ -1969,6 +2002,7 @@ static int foldMain(int argc, char** argv) {
         M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n &&
         ((LF_FL64_SEER != 0 && !d64PackedOnly && t.n >= LF_FL64_SEER_MIN_N && LF_FL64_2X2 && LF_FLASH64_PVHACC) ||
          (LF_FL64_SEER8 != 0 && t.n >= LF_FL64_SEER8_MIN_N && fp8Asked90()));
+#endif
 #else
     constexpr bool seerD64Job = false;
 #endif
@@ -2051,10 +2085,14 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FL64_SEER || LF_FL64_SEER8
     if (seerD64Job) {
+#if LF_FL64_SEER_H8
+      fl90::prepareSeerD64Exact(t.n, seerD64H8Job ? 8 : 4, d64PackedOnly);
+#else
       auto& md = seer::metaDevD64();
       md.pendingN = t.n;
       md.prepare = fl90::prepareSeerD64;
       md.packedOnly = d64PackedOnly;
+#endif
     }
 #endif
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
