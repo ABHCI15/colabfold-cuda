@@ -28,6 +28,20 @@ constexpr size_t triIn8Smem() {
 #ifndef LF_TRIOUT_G8_SM89
 #define LF_TRIOUT_G8_SM89 1
 #endif
+// Opt in to triOutG8 on sm_121 independently of LN8. LF_TRIOUT_G8 must also be on.
+#ifndef LF_TRIOUT_G8_SM121
+#define LF_TRIOUT_G8_SM121 0
+#endif
+#if LF_TRIOUT_G8_SM121 != 0 && LF_TRIOUT_G8_SM121 != 1
+#error "LF_TRIOUT_G8_SM121 must be 0 or 1"
+#endif
+// The fused outgoing/incoming path also requires LF_TRIOUT_G8_SM121 and LF_TOUT_TIN_G8.
+#ifndef LF_TOUT_TIN_G8_SM121
+#define LF_TOUT_TIN_G8_SM121 0
+#endif
+#if LF_TOUT_TIN_G8_SM121 != 0 && LF_TOUT_TIN_G8_SM121 != 1
+#error "LF_TOUT_TIN_G8_SM121 must be 0 or 1"
+#endif
 #ifndef LF_TRIOUT_G8_HI_SM12
 #define LF_TRIOUT_G8_HI_SM12 1  // 1: enable triOutG8 on high-SM sm_120 (sms >= 170) once triangle working set exceeds L2
 #endif
