@@ -27,7 +27,7 @@ except ModuleNotFoundError:
 
 def _centre(v):
     n = len(v)
-    c = [sum(r[k] for r in v) / n for k in range(3)]
+    c = [sum(r[k] / n for r in v) for k in range(3)]
     return [[r[k] - c[k] for k in range(3)] for r in v]
 
 
@@ -195,27 +195,57 @@ def kabsch_rmsd(p, q):
         q = np.asarray(q, dtype=float)
         if not (np.isfinite(p).all() and np.isfinite(q).all()):
             raise ValueError("non-finite coordinates")
-        p = p - p.mean(0)
-        q = q - q.mean(0)
-        u, s, vt = np.linalg.svd(p.T @ q)
-        d = np.sign(np.linalg.det(u @ vt))
-        r = u @ np.diag([1, 1, d]) @ vt
-        return float(np.sqrt(((p @ r - q) ** 2).sum(1).mean()))
+        p = p - (p / len(p)).sum(0)
+        q = q - (q / len(q)).sum(0)
+        if not (np.isfinite(p).all() and np.isfinite(q).all()):
+            raise ValueError("non-finite RMSD")
+        scale = float(max(np.abs(p).max(), np.abs(q).max()))
+        if scale == 0.0:
+            return 0.0
+        p = p / scale
+        q = q / scale
+        h = p.T @ q
+        h_scale = float(np.abs(h).max())
+        if h_scale > 0.0:
+            u, _, vt = np.linalg.svd(h / h_scale)
+            d = -1.0 if np.linalg.det(u @ vt) < 0.0 else 1.0
+            r = u @ np.diag([1.0, 1.0, d]) @ vt
+        else:
+            r = np.eye(3)
+        rmsd = float(np.sqrt(((p @ r - q) ** 2).sum(1).mean())) * scale
+        if not math.isfinite(rmsd):
+            raise ValueError("non-finite RMSD")
+        return rmsd
     # 🔴 THE SINGULAR VALUES ALONE, because the rotation cancels out of the residual:
     # `N rmsd^2 = sum|p|^2 + sum|q|^2 - 2 (s1 + s2 + sign(det H) s3)` for `H = p^T q`.
     if not (all(math.isfinite(v) for row in p for v in row) and all(math.isfinite(v) for row in q for v in row)):
         raise ValueError("non-finite coordinates")
     p, q = _centre(p), _centre(q)
+    if not (all(math.isfinite(v) for row in p for v in row) and all(math.isfinite(v) for row in q for v in row)):
+        raise ValueError("non-finite RMSD")
+    scale = max(max(abs(v) for r in p for v in r), max(abs(v) for r in q for v in r))
+    if scale == 0.0:
+        return 0.0
+    p = [[v / scale for v in r] for r in p]
+    q = [[v / scale for v in r] for r in q]
     n = len(p)
     h = [[sum(p[t][i] * q[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
-    sv = _singular_values(h)
-    if _det3(h) < 0:
-        sv[2] = -sv[2]
+    h_scale = max(abs(v) for row in h for v in row)
+    if h_scale > 0.0:
+        hn = [[v / h_scale for v in row] for row in h]
+        sv = [v * h_scale for v in _singular_values(hn)]
+        if _det3(hn) < 0.0:
+            sv[2] = -sv[2]
+    else:
+        sv = [0.0, 0.0, 0.0]
     sq = sum(v * v for r in p for v in r) + sum(v * v for r in q for v in r)
-    val = (sq - 2 * sum(sv)) / n
+    val = (sq - 2.0 * sum(sv)) / n
     if not math.isfinite(val):
         raise ValueError("non-finite RMSD")
-    return math.sqrt(max(0.0, val))
+    rmsd = math.sqrt(max(0.0, val)) * scale
+    if not math.isfinite(rmsd):
+        raise ValueError("non-finite RMSD")
+    return rmsd
 
 
 def main():
