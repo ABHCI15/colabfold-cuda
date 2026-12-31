@@ -485,6 +485,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
         project(2, tail);
       } else
 #endif
+      {
 #pragma unroll 1
       for (int b = 0; b < KC; ++b) {
         float acc[64];
@@ -497,6 +498,7 @@ __global__ void __launch_bounds__(LayMany<C, NW, K8Q8 && PACK, JOIN>::NTH, 1) gi
         });
         fence_regs(acc);
         addResidual(b, acc);
+      }
       }
       if constexpr (STATSIN) {
 #pragma unroll
