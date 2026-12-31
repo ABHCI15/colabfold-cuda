@@ -140,16 +140,25 @@ class Module:
             if g.startswith(b'llvm.') and g != b'llvm.used': raise Refuse('the global ' + g.decode('latin-1') + ', which is not read here')
         if self.used_i is not None:
             ut = self.text(self.used_i)
-            try: a = ut.index(b'] [') + 3; b = ut.rindex(b']')
+            try: a = ut.index(b'] [') + 3
             except ValueError: raise Refuse('@llvm.used is not a list')
-            body = ut[a:b]; depth = 0; st = 0; q = False
-            for i, ch in enumerate(body):
+            # The section name after the array can contain its own brackets.
+            depth = 0; st = a; q = False
+            for i in range(a, len(ut)):
+                ch = ut[i]
                 if ch == 34: q = not q                                   # (a quoted name)
                 elif q: pass
                 elif ch in b'([{<': depth += 1
-                elif ch in b')]}>': depth -= 1
-                elif ch == 44 and depth == 0: self.uelems.append(body[st:i].strip()); st = i + 1
-            self.uelems.append(body[st:].strip()); self.utail = ut[b:]
+                elif ch == 93 and depth == 0:
+                    self.uelems.append(ut[st:i].strip())
+                    self.utail = ut[i:]
+                    break
+                elif ch in b')]}>':
+                    depth -= 1
+                    if depth < 0: raise Refuse('@llvm.used is not a list')
+                elif ch == 44 and depth == 0: self.uelems.append(ut[st:i].strip()); st = i + 1
+            else:
+                raise Refuse('@llvm.used is not a list')
             for el in self.uelems:
                 m = GREF.search(el)
                 if not m or (m.group(1) not in self.F and m.group(1) not in self.G): raise Refuse('an entry of @llvm.used that is not defined in the unit')
