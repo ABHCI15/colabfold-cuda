@@ -33,8 +33,10 @@ template <int WARPS>
 void transitionUp(const float* x, const float* sc, const float* of, const half* W1, half* gated, size_t rows, int I) {
   constexpr int C = 256, R = 16 * WARPS;
   size_t smem = transitionUpSmem<C, WARPS>();   // 66 KB: two blocks an SM
-  static bool attr = false;
-  if (!attr) { smemAttr((transitionUpK<C, WARPS>), (int)smem); attr = true; }
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  static thread_local std::set<int> attrDevs;
+  if (!attrDevs.count(dev)) { smemAttr((transitionUpK<C, WARPS>), (int)smem); attrDevs.insert(dev); }
   transitionUpK<C, WARPS><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, sc, of, W1, gated, rows, I);
 }
 template <int WARPS, class TP, class T2 = half, int NC = 16>
@@ -44,13 +46,20 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
   // (triOutWK, af3's fused256.cuh) - the trunk at 68 / 80 tokens 26.3 -> 25.1, 27.3 -> 26.0 ms. (Four sets 26.3 / 26.9;
   // 128-row blocks of two sets at 96 / 112 tokens 34.9 / 39.7 against 34.3 / 36.6.)
   if constexpr (std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
-    static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+    int dev = -1;
+    CK(cudaGetDevice(&dev));
+    static thread_local int lastDev = -1;
+    static thread_local int sms = 0;
+    if (lastDev != dev) {
+      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      lastDev = dev;
+    }
     const size_t plane = (size_t)Lp * Lp, smem = triOutWSmem<256, 4, 2, TP>();
     if (smallSetsCard() && !rm.J && !rm.T && (plane + 63) / 64 <= (size_t)sms && fitsSmem(smem)) {
       const half* wt = triangleOutTiles(Wout, 256, 16);
       WITH_PAIR_T(
-        static bool attr = false;
-        if (!attr) { smemAttr((triOutWK<256, 4, 2, TP, PT>), (int)smem); attr = true; }
+        static thread_local std::set<int> attrDevs;
+        if (!attrDevs.count(dev)) { smemAttr((triOutWK<256, 4, 2, TP, PT>), (int)smem); attrDevs.insert(dev); }
         triOutWK<256, 4, 2, TP, PT><<<(unsigned)((plane + 63) / 64), 256, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, plane));
       return;
     }
@@ -65,9 +74,10 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
           cudaFuncAttributes a{};
           CK(cudaFuncGetAttributes(&a, kern));
           ptx = a.ptxVersion;
-          if (ptx >= 80) smemAttrNamed(kern, bytes, "triangleOutK<VST>");
         }
         if (ptx >= 80) {
+          static thread_local std::set<int> vstDevs;
+          if (!vstDevs.count(dev)) { smemAttrNamed(kern, bytes, "triangleOutK<VST>"); vstDevs.insert(dev); }
           kern<<<(unsigned)((plane + 63) / 64), 128, bytes, STREAM>>>(prod, sc, of, triangleOutTiles(Wout, 256, 32), t2, pair, L, Lp, nullptr, rm, 256, false);
           return;
         }
@@ -92,8 +102,8 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
                              : triIn256Smem<TA>(C, WARPS, XROUNDS, MT);
   std::string pg = concatColumns("f/" + Tn + "projectionGate~", C, {{"f/" + Tn + "projection", 2 * C, false},
                                                                    {"f/" + Tn + "gate", 2 * C, false}});
-  static std::map<std::string, half*> wtCache;
-  static const bool wtHook = (FORGET_HOOKS.push_back([] { wtCache.clear(); }), true);
+  static LF_TLS std::map<std::string, half*> wtCache;
+  static LF_TLS const bool wtHook = (FORGET_HOOKS.push_back([] { wtCache.clear(); }), true);
   (void)wtHook;
   half* wt = nullptr;
   auto it = wtCache.find(Tn);
@@ -110,7 +120,14 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   // a small pair, every block an SM to itself: the kernel in two warp sets (triInSK, af3's fused256.cuh) - 128-row
   // blocks of 16 warps, each warp one row tile and half the weight's steps where it had two tiles and all of them
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
-    static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+    int dev = -1;
+    CK(cudaGetDevice(&dev));
+    static thread_local int lastDev = -1;
+    static thread_local int sms = 0;
+    if (lastDev != dev) {
+      CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+      lastDev = dev;
+    }
     const size_t s8 = triInSSmem<256, 8, 2, TA>(), s4 = triInSSmem<256, 4, 2, TA>();
     const float* scSk = PAIR16 ? F(Tn + "leftNormInputScale") : nullptr;
     const float* ofSk = PAIR16 ? F(Tn + "leftNormInputOffset") : nullptr;
@@ -118,8 +135,8 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
     if (smallSetsCard() && vec16Aligned && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
       if ((pp + 63) / 64 <= (size_t)sms && fitsSmem(s4)) {
         WITH_PAIR_T(
-          static bool attr4 = false;
-          if (!attr4) { smemAttr((triInSK<256, 4, 2, TA, PT>), (int)s4); attr4 = true; }
+          static thread_local std::set<int> attr4Devs;
+          if (!attr4Devs.count(dev)) { smemAttr((triInSK<256, 4, 2, TA, PT>), (int)s4); attr4Devs.insert(dev); }
           triInSK<256, 4, 2, TA, PT><<<(unsigned)((pp + 63) / 64), 256, s4, STREAM>>>(
             pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
 #ifdef LF_EF2_TEST_COUNTERS
@@ -130,8 +147,8 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
       }
       if ((pp + 127) / 128 <= (size_t)sms && fitsSmem(s8)) {
         WITH_PAIR_T(
-          static bool attr8 = false;
-          if (!attr8) { smemAttr((triInSK<256, 8, 2, TA, PT>), (int)s8); attr8 = true; }
+          static thread_local std::set<int> attr8Devs;
+          if (!attr8Devs.count(dev)) { smemAttr((triInSK<256, 8, 2, TA, PT>), (int)s8); attr8Devs.insert(dev); }
           triInSK<256, 8, 2, TA, PT><<<(unsigned)((pp + 127) / 128), 512, s8, STREAM>>>(
             pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
 #ifdef LF_EF2_TEST_COUNTERS
@@ -143,14 +160,17 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
     }
     // --fp8 on an Ampere card (int8Fast) whose SM holds four of its blocks (an A100): the plain form on the INT8 tensor cores
     // (trii8.cuh) - the kernel 0.90 -> 0.65 ms at 512 residues, 3.50 -> 2.49 at 1,024; a, b and t2 within 8e-3 of the f16 form's
-    static const bool four = [] {
-      int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+    static thread_local int fourDev = -1;
+    static thread_local bool four = false;
+    if (fourDev != dev) {
+      int perSm = 0;
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-      return (size_t)perSm >= 4 * (tri8::smem() + 1024);
-    }();
+      four = (size_t)perSm >= 4 * (tri8::smem() + 1024);
+      fourDev = dev;
+    }
     if (int8Fast() && four && vec16Aligned && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && (!rm.J || !rm.stride || rm.stride == rm.size) && (a || b)) {
-      static std::map<std::string, const unsigned char*> wqCache;
-      static const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
+      static LF_TLS std::map<std::string, const unsigned char*> wqCache;
+      static LF_TLS const bool wqHook = (FORGET_HOOKS.push_back([] { wqCache.clear(); }), true);
       (void)wqHook;
       auto qit = wqCache.find(Tn);
       if (qit == wqCache.end()) {
@@ -180,12 +200,12 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
     }
   }
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
-    static LF_TLS int attrDev = -1;
+    static thread_local std::set<int> attrDevs;
     constexpr int MB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
                      : ((C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ||
                         (C == 256 && WARPS == 4 && XROUNDS == 2 && MT == 2)) ? 2 : 1;      // (the kernel's own default)
     int curDev = 0; CK(cudaGetDevice(&curDev));
-    if (attrDev != curDev) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attrDev = curDev; }
+    if (!attrDevs.count(curDev)) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attrDevs.insert(curDev); }
     triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, rm));
 #ifdef LF_EF2_TEST_COUNTERS
@@ -238,11 +258,15 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
 }
 
 inline int fused256MinTokens() {
-  static const int t = [] {
-    int dev, sms = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+  int dev = -1; CK(cudaGetDevice(&dev));
+  static thread_local int cachedDev = -1;
+  static thread_local int t = 80;
+  if (cachedDev != dev) {
+    int sms = 0; CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     const bool sets = smallSetsCard() && sms >= 100 && fitsSmem(triInSSmem<256, 4, 2, __nv_bfloat16>()) &&
                       fitsSmem(triOutWSmem<256, 4, 2, __nv_bfloat16>()) && fitsSmem(transitionUpSSmem<256, 4, 2>());
-    return sets ? 60 : 80;
-  }();
+    t = sets ? 60 : 80;
+    cachedDev = dev;
+  }
   return t;
 }
