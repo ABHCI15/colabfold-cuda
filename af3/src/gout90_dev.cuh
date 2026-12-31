@@ -158,6 +158,16 @@ struct ParamsTTin8E : ParamsTTin8 {
   CUtensorMap mxEdge, mpEdge, maEdge, mbEdge;
   int bodyTiles = 0, er = 4, esub = 1;
 };
+struct ParamsTTin16 : ParamsT {
+  CUtensorMap mwtin, ma, mb;
+  const float* mask = nullptr;
+  const uint4* lnhW = nullptr;
+  float* lnhOut = nullptr;
+  long long lnhStride = 0;
+  int lnhHalf = 0, Lp = 0;
+  uint8_t ptrimBits = 0;
+  uint8_t _pad16[3] = {};
+};
 // edge tile e: its first row (relative to a0) and first column. esub 3: e = 3 x (4-row group) + subtile, columns 16 x subtile on.
 template <class P>
 __device__ __forceinline__ void edgeAt(const P& p, int e, int& ar, int& b0) {
