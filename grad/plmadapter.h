@@ -1,7 +1,9 @@
 // The train-plm LoRA options and PEFT adapter directory. Keep the base weights
 // separate from both the adapter and its restart.
 #pragma once
+#ifndef GRAD_PLM_ADAPTER_HOST_TEST
 #include "plmio.h"
+#endif
 #include <iomanip>
 #include <sstream>
 
@@ -103,19 +105,23 @@ struct Adapter {
       require(s.isString() && !s.s.empty() && names.insert(s.s).second, "invalid LoRA target module");
     }
     std::set<int> only;
+    bool filterLayers = false;
     auto layer = [&](const lf::Json& x) {
       require(x.isNumber() && x.n >= 0 && x.n < c.layers && x.n == std::floor(x.n), "invalid adapter layer");
       only.insert((int)x.n);
     };
     if (auto* ls = cfg.get("layers_to_transform"); !lf::Json::absent(ls)) {
-      if (ls->isArray()) for (auto& x : ls->a) layer(x);
-      else layer(*ls);
+      filterLayers = true;
+      if (ls->isArray()) {
+        require(!ls->a.empty(), "invalid adapter layer");
+        for (auto& x : ls->a) layer(x);
+      } else layer(*ls);
     }
     std::set<string> found;
     int first = c.layers;
     for (int i = 0; i < c.layers; ++i) {
       std::set<string> row;
-      if (only.empty() || only.count(i)) {
+      if (!filterLayers || only.count(i)) {
         for (auto& t : targets) {
           if (c.tied && !t.esm2) continue;
           string key = module(c, i, t);
