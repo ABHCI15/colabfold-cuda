@@ -71,6 +71,15 @@
 #warning "LF_OFOLD_PWA_LN_BIAS_TC requires LF_OFOLD_PAIRFUSE80_V3=1"
 #endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
+#ifndef LF_OFOLD_COMBINE_CS_ILP
+#define LF_OFOLD_COMBINE_CS_ILP 0
+#endif
+#if LF_OFOLD_COMBINE_CS_ILP < 0 || LF_OFOLD_COMBINE_CS_ILP > 1
+#error "LF_OFOLD_COMBINE_CS_ILP must be 0 or 1"
+#elif LF_OFOLD_COMBINE_CS_ILP == 1 && !LF_OFOLD_PAIRFUSE80_V3
+#warning "LF_OFOLD_COMBINE_CS_ILP requires LF_OFOLD_PAIRFUSE80_V3=1"
+#endif
+
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
 #endif
@@ -3317,6 +3326,57 @@ combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sha
   const int tid = (int)threadIdx.x, sl = tid & 31, lp = tid >> 5;
   const size_t r = (size_t)blockIdx.x * 4u + (size_t)lp;
   if (r >= rows || (valid && valid[r] == 0.f)) return;
+#if LF_OFOLD_COMBINE_CS_ILP
+  if constexpr (OP_BF16) {
+    const int sLane = (sl < TOPK) ? __ldg(posSlot + r * (size_t)TOPK + (size_t)sl) : -1;
+    const float wLane = (sl < TOPK) ? __ldg(wsel + r * (size_t)TOPK + (size_t)sl) : 0.f;
+    const uint4* y16 = reinterpret_cast<const uint4*>(Yq);
+    const int kb = sl >> 1;
+    uint4 raws[TOPK];
+    float ws[TOPK];
+#pragma unroll
+    for (int e = 0; e < TOPK; ++e) {
+      const int s = __shfl_sync(0xffffffffu, sLane, e);
+      const float we = __shfl_sync(0xffffffffu, wLane, e);
+      if (s >= 0) {
+        ws[e] = we * moe120::ue8m0DecM((uint32_t)__ldg(Ysc + (size_t)s * 16u + (size_t)kb));
+        raws[e] = __ldcs(y16 + (size_t)s * 32u + (size_t)sl);
+      } else {
+        ws[e] = 0.f;
+        raws[e] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    uint4* z4 = reinterpret_cast<uint4*>(z + (outRowOff + r) * 512u);
+    const uint4* sB = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(sharedO) + r * 512u);
+    const uint4 z0 = z4[sl * 2 + 0], z1 = z4[sl * 2 + 1];
+    const uint4 o0 = __ldcs(&sB[sl * 2 + 0]), o1 = __ldcs(&sB[sl * 2 + 1]);
+    float a[16] = {};
+#pragma unroll
+    for (int e = 0; e < TOPK; ++e) {
+      const uint32_t w[4] = {raws[e].x, raws[e].y, raws[e].z, raws[e].w};
+      const float wse = ws[e];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[i] & 0xffffu), __NV_E4M3);
+        const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[i] >> 16), __NV_E4M3);
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h1));
+        a[i * 4 + 0] += wse * f0.x; a[i * 4 + 1] += wse * f0.y;
+        a[i * 4 + 2] += wse * f1.x; a[i * 4 + 3] += wse * f1.y;
+      }
+    }
+    float zv[8], ov[8];
+    unpackBf16x8(z0, zv); unpackBf16x8(o0, ov);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) zv[q] += ov[q] + a[q];
+    z4[sl * 2 + 0] = packBf16x8(zv);
+    unpackBf16x8(z1, zv); unpackBf16x8(o1, ov);
+#pragma unroll
+    for (int q = 0; q < 8; ++q) zv[q] += ov[q] + a[8 + q];
+    z4[sl * 2 + 1] = packBf16x8(zv);
+    return;
+  }
+#endif
   const int sLane = (sl < TOPK) ? posSlot[r * (size_t)TOPK + (size_t)sl] : -1;
   const float wLane = (sl < TOPK) ? wsel[r * (size_t)TOPK + (size_t)sl] : 0.f;
   const uint4* y16 = reinterpret_cast<const uint4*>(Yq);
