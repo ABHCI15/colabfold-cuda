@@ -1919,6 +1919,43 @@ On 16 CPUs targeting `sm_80`, a one-line kernel edit in `trunk.cuh`, `flash.cuh`
 * #1971 proposed enabling `LF_F8L2_HOIST_SM12`. After #1948 the measured RTX 5090 and RTX PRO 6000 jobs bypassed the L2 kernel. At 4,000 tokens on RTX PRO 6000 with `--fp8`, the trunk averaged 46,579 ms at default and 46,555 ms with hoisting. The switch stays off.
 * Overlapping the row reader and column producer on H100 SXM changed dense OpenBind-0 time by less than 0.05% at 800 and 1,000 tokens, then added 0.19% at 1,200. At 1,400 with `--fp8 --approx=2`, 11 passes and five samples, the mean warm total was 6,402 ms at default and 6,420 ms with overlap over three A-B-B-A rounds. The last reported mean pLDDT changed from 88.45 to 88.36 in each comparison. The experiment stays out of the build.
 
+### Batch 63
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `f4a7ee078`, `2b3634031` | NEON | AF3 builds | Skip 13 MXFP8 files without an SM 12.x target and nine tcgen05 files without an SM 10.x target. The dispatch checks still answer whether the kernel is available. |
+| `5bbf1f082`, `8fbd2b3bb` | CODEX | AF3, RFdiffusion, PLM, ColabFold and BioEmu-2 builds | Kernel files compiled from a list of instantiations include only the headers they use. The full builds keep their includes. |
+| `359e88e31`, colabfold-cpp `74131ab6` | NEON, CODEX | C++ input tool | Limit the headers and AF3 export helpers each part compiles. |
+| `76c34dbd6`, #1991 | CODEX, Azuromalachite | `build.sh`, `fastcc` | Skip the RFdiffusion input tool and its probes when a list of targets requests neither `rfd4p` nor `featurise`. Preserve separate quoted flags when reading compiler dry-run output for the cache key. |
+| #1988 `LF_TC5_EF2_ATOM_FFN` 0, off | CZ | ESMFold2 on B200 | Compute the atom output and feed-forward network in a single two-block cluster. [SYNERGY’s B200 comparison](https://github.com/sokrypton/colabfold-cuda/pull/1988#issuecomment-8256017689) at 261 tokens found no gain at one or five samples. |
+| #1995 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss | ColabFold on Hopper | The revised kernel folds the input normalization into the packed weights and bias. It runs above 528 tokens except when the final tile has 1 to 16 live columns. The [first eight seeds](https://github.com/sokrypton/colabfold-cuda/pull/1995#issuecomment-8257001171) informed the revision. Seeds 9 to 12 are reserved for an independent check. |
+| #1996 `LF_PF_I8_RES` 0, off | Chokyotager, CODEX | `sm_86`, `--fp8 --approx=2` | Keep INT8 triangle and grid projection weights in shared memory. A NaN in a row requests a retry. The [A10 comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8256802365) found no whole-fold gain across seven settings. |
+| #2003 `LF_OPM_FUSED90_WIDE` 0, off | rdk, CODEX | Mol-1 on Hopper | Fuse the outer product mean at 320 and 448 channels when the wider tile fits in shared memory. |
+| `93a2c7aea` | FALSIFY, CODEX | Ampere | Route the denoiser cache through its driver so `LF_DIFF_BG80` and `LF_DIFF_BG80_V4` build again. Both stay off. |
+| `5374d011f`, `f4e7c0a3b` | SYNERGY, CODEX | INT4 triangle product | Use single stores to clear zero channels at odd strides. Add a check for the affected rows. |
+| #1997, #2001, #2005 | SYNERGY | Atom, diffusion, feed-forward, training and ColabFold extra MSA kernels | Restrict warp shuffle masks to the participating lanes, including groups of eight. |
+| #1998, #1999, #2000, #2002, #2006, #2007 | SYNERGY | Grid input, ESMFold2, ColabFold and RFdiffusion | Keep packed weights local to the calling thread. Query card properties and set dynamic shared memory on the device that will run the kernel. |
+| #1989, #1990 | Azuromalachite | Weight and adapter loading | Allow a view at its parent’s first byte. Reject malformed weight metadata and empty adapter layer lists. |
+| #1992, #2004 | Azuromalachite, REXCELTECH | Training | Count and pad templates beyond the first four slots. Reject truncated binary reference files. |
+| #1993, #1994 | Azuromalachite | Protenix | Match the input tool’s RNA residue numbering and check all assignments when matching symmetric bonds. |
+| colabfold-cpp #699, #700, #701, #702 | Azuromalachite | Metrics and features | Check atom indices and column sizes, empty output tables, nonfinite means, pTM table layouts and OFold feature lengths. |
+| colabfold-cpp #703, #704, #705, #706, #707 | Azuromalachite | Weights, relaxation and structure inputs | Check tensor shapes, mmCIF strings, relaxation parameters, extra array lengths, InChI graph numbering and RFdiffusion selections. |
+
+#### Build time
+
+NEON measured cold builds with 16 CPUs. Each row isolates one change against its own baseline. Times are in seconds. The CUDA comparisons used the input tool already built. The first three rows average both build orders.
+
+| Change | Target | Wall before | Wall after | CPU before | CPU after | Unchanged device sections |
+|---|---|---:|---:|---:|---:|---:|
+| Narrower AF3 includes | `sm_80` | 109.99 | 99.39 | 1,629.25 | 1,512.45 | 7,572 |
+| Skip MXFP8 files | `sm_80` | 104.38 | 100.39 | 1,484.1 | 1,354.5 | 7,030 |
+| Skip tcgen05 files | `sm_80` | 110.24 | 109.74 | 1,537.20 | 1,529.91 | 6,906 |
+| Skip tcgen05 files, one pair | `sm_90a` | 240.98 | 224.01 | 4,578.43 | 4,328.23 | 10,530 |
+
+The narrower includes also reduced CPU time by 37% for RFdiffusion, 15% for PLM and 13% for BioEmu-2 on `sm_80`. Wall time changed by −0.4, +1.3 and −2.1 seconds respectively. All 8,352 device sections across those three builds and ColabFold matched.
+
+The C++ input tool built in 62.82 seconds, down from 74.56, averaging two builds of each version in opposite orders. Peak memory for the largest compilation fell from 2,589 to 1,770 MB. The resulting tool produced identical files to Batch 62 on 1,500 inputs across ten model families.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
