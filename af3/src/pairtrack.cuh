@@ -3554,6 +3554,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
+#if defined(LF_PF_I8_RES) && LF_PF_I8_RES && !LF_REG_STAGES && !LF_PAIR_FP16
+            if (!(CC == 128 && C == 128 && HW == C &&
+                  pf_i8_res::tryRunTriIn(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                                         pre, ab, bb, t2, n, np, cs)))
+#endif
 #if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
             if (!(CC == 128 && C == 128 && HW == C &&
                   pairh16_sm86_host::tryRunTriIn(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
@@ -4401,6 +4406,24 @@ inline unsigned* goutTransH16Acquire() {
   return ovf;
 }
 }  // namespace pairfuse80
+#endif
+#if defined(LF_PF_I8_RES) && LF_PF_I8_RES && !LF_REG_STAGES && !LF_PAIR_FP16
+namespace pf_i8_res {
+inline bool pfI8ResWanted() {
+  return ccOf() >= 80 && ccOf() < 89 && PAIR16 && bf16Tensor() &&
+         approxAllowed(2) && int8Asked() &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+}
+inline unsigned* pfI8ResAcquire() {
+  static LF_TLS unsigned* ovf = nullptr;
+  if (!ovf) {
+    if (capturingNow()) return nullptr;
+    ovf = fl90::pvOvfDev();
+  }
+  fl90::PV_HACC_USED = true;
+  return ovf;
+}
+}  // namespace pf_i8_res
 #endif
 
 // act[r][j] = norm[j][r] for the column direction, 16 bytes a thread (C * elem a multiple of 16)
