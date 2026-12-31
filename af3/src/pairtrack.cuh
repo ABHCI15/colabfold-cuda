@@ -5366,6 +5366,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
       if (fusedGin) {
         // toutGin90K already wrote bias with inline zero-padding to stride
+#if LF_GRID_LEAN_DIRECT4_SM89 && !LF_PAIR_FP16
+      } else if (lean && heads == 4 && PAIR16 && mg::WORLD == 1 && ccOf() == 89 && stride - n <= n) {
+        // Same projection and chunk boundaries without the 16-column FP32 scratch.
+        constexpr size_t smem = 128 * (128 + 8) * 2 + 128 * (16 + 8) * 2;
+        const size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
+        for (size_t r0 = 0; r0 < pairs; r0 += per) {
+          size_t r = std::min(per, pairs - r0);
+          lnHeadsK<128, 16, 8, P16, true><<<(unsigned)((r + 127) / 128), 256, smem, STREAM>>>(
+            pairRow(pair, r0, C), W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(wb),
+            nullptr, r, bias, n, heads, stride, tr && swapBias, r0);
+        }
+#endif
       } else if (lean) {
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
