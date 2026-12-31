@@ -1718,6 +1718,10 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1878 `LF_GOUTGIN_COALBIAS_SM12` 0, off | rdk, AZML-NEON | Blackwell SM120 | Group adjacent bias stores in the non-transposed kernel. One warm RTX 5090 comparison at 1,000 tokens gave identical output bytes and saved 8.50 ms total on OpenBind-0 and 10.45 ms on RoseTTAFold3. |
 | #1879, on | kierandidi | OMM mesh | Wrap the first z index at either end of a tile, send tiles wider than the shared buffer to the fallback and handle negative indices across multiple box widths. |
 | #1898, on within `LF_BILINEAR_QK_D32_8` (off) | daylight-00, sacdallago | Hopper paired 8-bit attention | Place the row-sum constants between the fourth bias tile and the first key and value block. Check the layout at compile time. |
+| 18120caf9 and 62f1e5764, on | ours, CODEX | ESMFold2 build on Hopper | Eight kernel files instead of six, and 289 AF3 attention kernels left out that ESMFold2 never launches. A cold build with 16 CPUs took 130 to 149 s, before 199 to 216 s. `--define=LF_EF2_ONLY=0` restores the kernels. |
+| b95ea8959, 30473edd0, 7433a81be, 168b2f999, 09bc292aa, on | ours, NEON, CODEX | Every program except PLM and MiniFold | The driver holds no kernel and has no device pass, and AF3's trunk has a file of its own. The driver itself compiles in about half the time, a whole build gains 0 to 7 s. `dev/check_host_drivers.py` fails if a kernel body is left in such a file. |
+| 267059edd and 50df3aa25, on | CODEX | Builds without a Hopper card | Leave out 45 files of Hopper attention. AF3 has 970 kernels fewer and ColabFold 389, all of that family. |
+| 53fed6155, on | NEON | 4x4 Hopper attention | 173 forms that no switch at its default reaches are not compiled. A request for one stops with its name. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
