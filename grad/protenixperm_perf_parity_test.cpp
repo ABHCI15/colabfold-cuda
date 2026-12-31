@@ -264,7 +264,7 @@ inline pxperm::Report permuteTruth(const of3::PermInput& P, const std::vector<in
           for (int g : labelEntAsyms.at(pdEntOf[a2]))
             if (std::count(free.begin(), free.end(), g) && bonds.compatible(a2, g, matched)) cands.push_back(g);
           if (cands.empty()) break;
-          double bestErr = std::numeric_limits<double>::infinity(); int bg = -1;
+          double bestErr = std::numeric_limits<double>::infinity(); int bg = -1; bool haveBg = false;
           for (int g : cands) {
             const auto gt = sel(g, a2);
             double gc[3] = {0, 0, 0}, pc[3] = {0, 0, 0}; int c = 0;
@@ -276,9 +276,9 @@ inline pxperm::Report permuteTruth(const of3::PermInput& P, const std::vector<in
             if (c == 0) continue;
             double s = 0; for (int q = 0; q < 3; ++q) { const double v = gc[q] / c - pc[q] / c; s += v * v; }
             const double delta = std::sqrt(s);
-            if (delta < bestErr) { bestErr = delta; bg = g; }
+            if (delta < bestErr) { bestErr = delta; bg = g; haveBg = true; }
           }
-          if (bg < 0) bg = cands[0];
+          if (!haveBg) bg = cands[0];
           matched[a2] = bg; free.erase(std::find(free.begin(), free.end(), bg));
         }
         if (matched.size() != pdEntOf.size() || (!P.bonds.empty() && !bonds.preserves(matched))) continue;
