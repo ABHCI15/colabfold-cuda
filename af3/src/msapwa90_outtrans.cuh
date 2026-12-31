@@ -5,7 +5,7 @@
 #pragma once
 
 #ifndef LF_MPWA_OUT_TRANS64
-#define LF_MPWA_OUT_TRANS64 0
+#define LF_MPWA_OUT_TRANS64 1
 #endif
 
 #if LF_MPWA_OUT_TRANS64 != 0 && LF_MPWA_OUT_TRANS64 != 1
