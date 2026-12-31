@@ -1,6 +1,7 @@
 // Standalone verification test for ef2triout89 (LF_EF2_TRIOUT89=1).
 // Checks: FP32 reference accuracy across odd/aligned sizes, OOB canaries, subnormal scale guards,
-// non-finite/overflow traps, and clean teardown for compute-sanitizer memcheck (--leak-check full) & racecheck.
+// FP32 subnormal 1e-38 & |w| > 65504 weight packing, finite-input variance overflow -> NaN propagation,
+// non-finite/overflow traps, and clean teardown for compute-sanitizer memcheck & racecheck.
 #define LF_EF2_TRIOUT89 1
 #include "src/ef2triout89.h"
 #include <cuda_fp8.h>
@@ -27,9 +28,8 @@ static void testTriOut(int L, uint32_t seed) {
   std::normal_distribution<float> nd(0.f, 0.5f);
   std::uniform_real_distribution<float> ud(0.5f, 1.5f);
 
-  std::vector<half> hWout(C * C);
-  std::vector<float> hWoutF(C * C), hSc(C), hOf(C);
-  for (int i = 0; i < C * C; ++i) { float v = nd(rng) * 0.1f; hWout[i] = __float2half(v); hWoutF[i] = __half2float(hWout[i]); }
+  std::vector<float> hWout(C * C), hSc(C), hOf(C);
+  for (int i = 0; i < C * C; ++i) hWout[i] = nd(rng) * 0.1f;
   for (int c = 0; c < C; ++c) { hSc[c] = ud(rng); hOf[c] = nd(rng) * 0.1f; }
 
   std::vector<__nv_bfloat16> hProd((size_t)C * plane), hPair(pairs * C + guard);
@@ -41,9 +41,10 @@ static void testTriOut(int L, uint32_t seed) {
   const __nv_bfloat16 canary = __float2bfloat16(77.5f);
   for (size_t i = 0; i < guard; ++i) hPair[pairs * C + i] = canary;
 
-  half* dWout = nullptr; uint8_t* dW8 = nullptr; float *dColInv = nullptr, *dSc = nullptr, *dOf = nullptr;
+  float *dWout = nullptr, *dColInv = nullptr, *dSc = nullptr, *dOf = nullptr;
+  uint8_t* dW8 = nullptr;
   __nv_bfloat16 *dProd = nullptr, *dPair = nullptr; __nv_fp8_e4m3* dT2 = nullptr; unsigned* dOvf = nullptr;
-  CK(cudaMalloc(&dWout, C * C * sizeof(half)));
+  CK(cudaMalloc(&dWout, C * C * sizeof(float)));
   CK(cudaMalloc(&dW8, C * C));
   CK(cudaMalloc(&dColInv, C * sizeof(float)));
   CK(cudaMalloc(&dSc, C * sizeof(float)));
@@ -53,7 +54,7 @@ static void testTriOut(int L, uint32_t seed) {
   CK(cudaMalloc(&dPair, (pairs * C + guard) * sizeof(__nv_bfloat16)));
   CK(cudaMalloc(&dOvf, sizeof(unsigned)));
 
-  CK(cudaMemcpy(dWout, hWout.data(), C * C * sizeof(half), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dWout, hWout.data(), C * C * sizeof(float), cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dSc, hSc.data(), C * sizeof(float), cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dOf, hOf.data(), C * sizeof(float), cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dProd, hProd.data(), (size_t)C * plane * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -94,7 +95,7 @@ static void testTriOut(int L, uint32_t seed) {
       for (int c = 0; c < C; ++c) cn[c] = ((hProdF[(size_t)c * plane + row] - (float)mean) * inv) * hSc[c] + hOf[c];
       for (int n = 0; n < C; ++n) {
         float acc = 0.f;
-        for (int c = 0; c < C; ++c) acc += cn[c] * hWoutF[c * C + n];
+        for (int c = 0; c < C; ++c) acc += cn[c] * hWout[c * C + n];
         float g = float(hT2[row * C + n]);
         float ref = hPair0[pe * C + n] + acc * sigmRef(g);
         float got = __bfloat162float(hOut[pe * C + n]);
@@ -108,13 +109,13 @@ static void testTriOut(int L, uint32_t seed) {
   printf("triOut89 L=%d (Lp=%d): relL2=%.5f ovf=%u guard=OK\n", L, Lp, relL2, hOvf);
   if (relL2 > 0.04) { fprintf(stderr, "triOut89 relL2 too high: %.5f\n", relL2); exit(1); }
 
-  // Subnormal scale-inversion guard test (1e-40f activations / tiny subnormal weights must not produce 0 * Inf = NaN)
+  // Subnormal FP32 1e-38f Wout & 1e-40f cnScale guard test (must stay finite, ovf=0, non-zero colInv)
   {
     std::vector<float> tinySc(C, 1e-40f), zeroOf(C, 0.f);
-    std::vector<half> tinyW(C * C, __ushort_as_half(0x0001));
+    std::vector<float> tinyW(C * C, 1e-38f);
     CK(cudaMemcpy(dSc, tinySc.data(), C * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dOf, zeroOf.data(), C * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dWout, tinyW.data(), C * C * sizeof(half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dWout, tinyW.data(), C * C * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CK(cudaMemset(dOvf, 0, sizeof(unsigned)));
     ef2triout89::packWout(dWout, dW8, dColInv, dOvf, 0);
@@ -122,17 +123,76 @@ static void testTriOut(int L, uint32_t seed) {
     CK(cudaDeviceSynchronize());
     CK(cudaMemcpy(&hOvf, dOvf, sizeof(unsigned), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hOut.data(), dPair, pairs * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    std::vector<float> hColInv(C);
+    CK(cudaMemcpy(hColInv.data(), dColInv, C * sizeof(float), cudaMemcpyDeviceToHost));
     if (hOvf != 0) { fprintf(stderr, "triOut89 subnormal guard unexpectedly set ovf=%u\n", hOvf); exit(1); }
+    for (int c = 0; c < C; ++c) {
+      if (!(hColInv[c] > 0.f && std::isfinite(hColInv[c]))) {
+        fprintf(stderr, "triOut89 FP32 subnormal 1e-38 colInv invalid at c=%d: %g\n", c, hColInv[c]); exit(1);
+      }
+    }
     for (size_t i = 0; i < pairs * C; ++i) {
       if (!std::isfinite(__bfloat162float(hOut[i]))) {
         fprintf(stderr, "triOut89 subnormal guard produced non-finite output at idx=%zu\n", i); exit(1);
       }
     }
+  }
+
+  // |w| > 65504 FP32 Wout packing test (previously overflowed FP16 Fh() to +Inf and falsely tripped ovf)
+  {
+    std::vector<float> bigW = hWout;
+    bigW[0] = 100000.f;
+    bigW[(C - 1) * C + (C - 1)] = -120000.f;
     CK(cudaMemcpy(dSc, hSc.data(), C * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dOf, hOf.data(), C * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dWout, hWout.data(), C * C * sizeof(half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dWout, bigW.data(), C * C * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemset(dOvf, 0, sizeof(unsigned)));
+    ef2triout89::packWout(dWout, dW8, dColInv, dOvf, 0);
+    ef2triout89::launch(dW8, dColInv, dProd, dSc, dOf, dT2, dPair, L, Lp, rd, dOvf, 0);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&hOvf, dOvf, sizeof(unsigned), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hOut.data(), dPair, pairs * C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    std::vector<float> hColInv(C);
+    CK(cudaMemcpy(hColInv.data(), dColInv, C * sizeof(float), cudaMemcpyDeviceToHost));
+    if (hOvf != 0) { fprintf(stderr, "triOut89 |w|>65504 FP32 Wout unexpectedly set ovf=%u\n", hOvf); exit(1); }
+    if (!std::isfinite(hColInv[0]) || fabsf(hColInv[0] - 100000.f / 448.f) > 1e-2f) {
+      fprintf(stderr, "triOut89 |w|>65504 colInv[0] mismatch: %g\n", hColInv[0]); exit(1);
+    }
+    if (!std::isfinite(hColInv[C - 1]) || fabsf(hColInv[C - 1] - 120000.f / 448.f) > 1e-2f) {
+      fprintf(stderr, "triOut89 |w|>65504 colInv[C-1] mismatch: %g\n", hColInv[C - 1]); exit(1);
+    }
+    for (size_t i = 0; i < pairs * C; ++i) {
+      if (!std::isfinite(__bfloat162float(hOut[i]))) {
+        fprintf(stderr, "triOut89 |w|>65504 produced non-finite output at idx=%zu\n", i); exit(1);
+      }
+    }
+    CK(cudaMemcpy(dWout, hWout.data(), C * C * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     ef2triout89::packWout(dWout, dW8, dColInv, nullptr, 0);
+  }
+
+  // Finite-input centerNorm variance overflow trap: prod(row=0) = [+1e20, -1e20, 0, ...] -> var=+Inf must write NaN & ovf=1
+  {
+    std::vector<__nv_bfloat16> prodOvf = hProd;
+    for (int c = 0; c < C; ++c) prodOvf[(size_t)c * plane + 0] = __float2bfloat16(0.f);
+    prodOvf[(size_t)0 * plane + 0] = __float2bfloat16(1e20f);
+    prodOvf[(size_t)1 * plane + 0] = __float2bfloat16(-1e20f);
+    CK(cudaMemcpy(dProd, prodOvf.data(), (size_t)C * plane * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemset(dOvf, 0, sizeof(unsigned)));
+    ef2triout89::launch(dW8, dColInv, dProd, dSc, dOf, dT2, dPair, L, Lp, rd, dOvf, 0);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&hOvf, dOvf, sizeof(unsigned), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hOut.data(), dPair, C * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    if (!hOvf) { fprintf(stderr, "triOut89 trap(finite var=+Inf) failed to set ovf\n"); exit(1); }
+    for (int c = 0; c < C; ++c) {
+      if (!std::isnan(__bfloat162float(hOut[c]))) {
+        fprintf(stderr, "triOut89 trap(finite var=+Inf) wrote non-NaN %g at c=%d\n", __bfloat162float(hOut[c]), c); exit(1);
+      }
+    }
+    CK(cudaMemcpy(dProd, hProd.data(), (size_t)C * plane * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   }
 
   // Safety traps: (1) prod NaN, (2) Wout NaN via poisoned colInv
@@ -148,8 +208,8 @@ static void testTriOut(int L, uint32_t seed) {
     CK(cudaMemcpy(dPair, hPair.data(), pairs * C * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   }
   {
-    half nanH = __float2half(NAN);
-    CK(cudaMemcpy(dWout, &nanH, sizeof(nanH), cudaMemcpyHostToDevice));
+    float nanF = NAN;
+    CK(cudaMemcpy(dWout, &nanF, sizeof(nanF), cudaMemcpyHostToDevice));
     CK(cudaMemset(dOvf, 0, sizeof(unsigned)));
     ef2triout89::packWout(dWout, dW8, dColInv, nullptr, 0);
     ef2triout89::launch(dW8, dColInv, dProd, dSc, dOf, dT2, dPair, L, Lp, rd, dOvf, 0);

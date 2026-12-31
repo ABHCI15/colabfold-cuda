@@ -10,7 +10,6 @@
 
 #if LF_EF2_TRANS89_PC
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +27,7 @@ inline constexpr size_t w2Bytes(int I)    { return (size_t)I * (size_t)C_WIDTH; 
 inline constexpr size_t w2InvCount()      { return (size_t)C_WIDTH; }
 
 bool ready();
-void packWeights(const half* W1, const half* W2,
+void packWeights(const float* W1, const float* W2,
                  uint8_t* w1_8, float* w1Inv, uint8_t* w2_8, float* w2Inv,
                  int I, unsigned* ovf, cudaStream_t stream);
 bool launch(__nv_bfloat16* pair,
