@@ -5,9 +5,10 @@
 // cores wait for the stores. Here both read all 128 normalised rows, and take 128-column blocks alternately: one's products run
 // while the other stores. (Not at 256 channels, Chai-1's and Protenix-2's: gin256F16W128K in turns is 2-5% faster alone, and no fold was.)
 #pragma once
-// Separate Q/K/V from gate tiles in the 384-wide, single-CTA half-accumulation form.
+// Separate Q/K/V from gate tiles in the 384-wide, single-CTA half-accumulation form: same bytes. H100 SXM, OpenDDE
+// --no-fp8 --approx=2, warm, both orders twice: trunk -0.7, -0.7, -0.6, -0.5% at 400, 600, 1,000, 1,400 tokens.
 #ifndef LF_GINW16_RS_OPT
-#define LF_GINW16_RS_OPT 0
+#define LF_GINW16_RS_OPT 1
 #endif
 #if LF_GINW16_RS_OPT != 0 && LF_GINW16_RS_OPT != 1
 #error "LF_GINW16_RS_OPT must be 0 or 1"
