@@ -3,6 +3,11 @@
 // warpgroups and a weight producer: a third fewer waves on a card of 132 or more SMs. WARP's toutgTin90K16_3WG (opus-55-opt-h100, 75856ede and
 // 5acbae33), with this tree's rounding of the planes under --approx. Included by tout90_tu.cu alone; inside namespace tout90.
 
+// WARP C389, 391992ce8. Only the order of tiles in the three-consumer 16-bit kernel.
+#ifndef LF_TT16_3WG_ADJACENT
+#define LF_TT16_3WG_ADJACENT 0
+#endif
+
 #define TT3_X2 "bf16x2"
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
 namespace tt3 {      // (the pair's stored format, bf16)
@@ -145,8 +150,20 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
   PDL_WAIT();
   PDL_TRIGGER();
 
+#if LF_TT16_3WG_ADJACENT
+  // Keep each block's R tiles together. Within the last round block b owns
+  // [base(b), base(b+1)), where base(b) = b * remBase + min(b, remExtra).
+  // As before, idle consumers still release all eight weights per round.
+  const int G = (int)gridDim.x, b = (int)blockIdx.x, stride = G * R;
+  const int qTiles = p.tiles / G, remExtra = p.tiles - qTiles * G;
+  const int fullRounds = qTiles / R, remBase = qTiles - R * fullRounds;
+  const int lastCount = remBase + (b < remExtra ? 1 : 0);
+  const int lastT0 = fullRounds * stride + b * remBase + min(b, remExtra);
+  const int maxIter = fullRounds + (lastCount > 0 ? 1 : 0);
+#else
   const int stride = (int)gridDim.x * R, first0 = (int)blockIdx.x, first = first0 + wg * (int)gridDim.x;
   const int maxIter = first0 < p.tiles ? (p.tiles - first0 + stride - 1) / stride : 0;
+#endif
   if (wg == R) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
     if (wiw == 0 && lane == 0) {
@@ -161,19 +178,27 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
     return;
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 160;\n" ::: "memory");
+#if LF_TT16_3WG_ADJACENT
+  const int nIter = fullRounds + (wg < lastCount ? 1 : 0);
+  auto tileAt = [&](int k) __attribute__((always_inline)) -> int {
+    return k < fullRounds ? k * stride + b * R + wg : lastT0 + wg;
+  };
+#else
   const int nIter   = first  < p.tiles ? (p.tiles - first  + stride - 1) / stride : 0;
+  auto tileAt = [&](int k) __attribute__((always_inline)) -> int { return first + k * stride; };
+#endif
   const bool issuer = wiw == 0 && lane == 0;
   const uint32_t uP  = su(smem + SP_O  + wg * 16384);
   const uint32_t uXY = su(smem + SXY_O + wg * 16384);
 
   auto issueP = [&](int k) {
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = tileAt(k), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     barExpect(fullP + wg, 16384);
     load3(uP,        &p.mp, fullP + wg, 0,  i, j0);
     load3(uP + 8192, &p.mp, fullP + wg, 64, i, j0);
   };
   auto issueProd = [&](int k) {
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = tileAt(k), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     barExpect(fullProd + wg, 16384);
     load3(uXY, &p.mprod, fullProd + wg, j0, i, 0);
   };
@@ -188,7 +213,7 @@ __global__ void __launch_bounds__(LayTT16_3::NTHR, 1) toutgTin90K16_3WG(const __
 
   for (int k = 0; k < maxIter; ++k) {
     const bool active = k < nIter;
-    const int t = first + k * stride, i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
+    const int t = tileAt(k), i = t / p.tilesRow, j0 = (t % p.tilesRow) * 64;
     const int wBase = 8 * k;
     if (active) {
       uint32_t pOrig[KS][4];
