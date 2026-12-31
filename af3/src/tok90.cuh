@@ -2219,8 +2219,6 @@ template <bool E8> struct KR400 { static auto k() { return r400::tok90R400_128ct
 TOK90_HOT_DECLARE(TOK90_HOT_R400)
 template <int NTILES = 9>
 inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  using L = LayR3W;
-  static_assert(L::BYTES * 2 <= 232448, "tok90R3OneWave shared memory");
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   Params p{};
@@ -2239,62 +2237,47 @@ inline void runR3OneWave(const half* qkvg, const half* bias, int stride, half* o
   static const bool biasPre = true;
   p.biasPre = biasPre && TOK90_BIASPRE;
   const dim3 grid((unsigned)heads, (unsigned)rows, 3u);
-  static const bool r3t = true;
-  if (r3t || NTILES == 7) {
-    R2TailParams pt{};
-    static_cast<Params&>(pt) = p;
-    pt.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
-    pt.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokKvL2p(n));
-    pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
-                          { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
-    static constexpr bool r3n3 = true;
-    if constexpr (NTILES == 7) if (LF_TOK_R400 && TOK90_V512) {
-      if (!p.approx || !p.pvOvf || n <= 384 || n > 400 || heads != 16 || rows != 5) { fprintf(stderr, "tok90: V at 1/512 at %d tokens\n", n); lfExit(1); }
-      pt.mq48  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
-      pt.mq48T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
-      auto launch400 = [&](auto e8Tag) {
-        tokLaunchForm<KR400<decltype(e8Tag)::value>>(dim3(16u, 8u, 1u), dim3(r400::LayR400_128::THREADS),
-                                                     (size_t)r400::LayR400_128::BYTES, pt, TOK90_STREAM_PDL);
-      };
-      if (p.e8 > 0.f) launch400(std::true_type{}); else launch400(std::false_type{});
-      return;
+  // run() sends 385-400 to run2x2 unless the R400 form is selected.
+  // The nine-tile path always uses the extra tail maps and three stages.
+  static_assert(NTILES == 7 || NTILES == 9, "tok90: unexpected R3 tile count");
+  R2TailParams pt{};
+  static_cast<Params&>(pt) = p;
+  pt.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 32, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_64B, tokKvL2p(n));
+  pt.mqT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 16, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokKvL2p(n));
+  pt.mbT   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads },
+                        { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 16, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B, tokBL2p(n));
+  if constexpr (NTILES == 7) {
+    if (!LF_TOK_R400 || !TOK90_V512 || !p.approx || !p.pvOvf || n <= 384 || n > 400 || heads != 16 || rows != 5) {
+      fprintf(stderr, "tok90: seven-tile R3 requires R400 and V at 1/512 at %d tokens\n", n);
+      lfExit(1);
     }
-    auto launchT = [&](auto e8Tag, auto n3Tag, auto apTag) {
-      constexpr bool e8 = decltype(e8Tag)::value, n3 = decltype(n3Tag)::value, ap = decltype(apTag)::value;
-      using LT = std::conditional_t<n3, LayR3W3, LayR3W>;
+    pt.mq48  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+    pt.mq48T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48u, 16u, 1u }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
+    auto launch400 = [&](auto e8Tag) {
+      tokLaunchForm<KR400<decltype(e8Tag)::value>>(dim3(16u, 8u, 1u), dim3(r400::LayR400_128::THREADS),
+                                                   (size_t)r400::LayR400_128::BYTES, pt, TOK90_STREAM_PDL);
+    };
+    if (p.e8 > 0.f) launch400(std::true_type{}); else launch400(std::false_type{});
+  } else {
+    auto launchT = [&](auto e8Tag, auto apTag) {
+      constexpr bool e8 = decltype(e8Tag)::value, ap = decltype(apTag)::value;
+      using LT = LayR3W3;
       static_assert(LT::BYTES * 2 <= 232448, "tok90R3OneWave shared memory");
-      auto k = tok90R3OneWaveK<e8, R2TailParams, n3, NTILES, ap>;
+      auto k = tok90R3OneWaveK<e8, R2TailParams, true, NTILES, ap>;
       static LF_TLS bool readyT = false;
       if (!readyT) {
         CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LT::BYTES));
-        if constexpr (n3) CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         readyT = true;
       }
       pdlLaunch(k, grid, dim3(LT::THREADS), (size_t)LT::BYTES, pt);
     };
-    auto goT = [&](auto e8Tag, auto n3Tag) {
-      if (p.approx) launchT(e8Tag, n3Tag, std::true_type{});
-      else          launchT(e8Tag, n3Tag, std::false_type{});
+    auto goT = [&](auto e8Tag) {
+      if (p.approx) launchT(e8Tag, std::true_type{});
+      else          launchT(e8Tag, std::false_type{});
     };
-    if constexpr (NTILES == 7) {
-      if (p.e8 > 0.f) goT(std::true_type{}, std::true_type{});
-      else            goT(std::false_type{}, std::true_type{});
-    } else {
-      if (p.e8 > 0.f) { if constexpr (r3n3) { goT(std::true_type{}, std::true_type{}); } else { goT(std::true_type{}, std::false_type{}); } }
-      else            { if constexpr (r3n3) { goT(std::false_type{}, std::true_type{}); } else { goT(std::false_type{}, std::false_type{}); } }
-    }
-    return;
-  }
-  if constexpr (NTILES == 9) {
-    auto launchP = [&](auto e8Tag, auto apTag) {
-      constexpr bool e8 = decltype(e8Tag)::value, ap = decltype(apTag)::value;
-      auto k = tok90R3OneWaveK<e8, Params, false, 9, ap>;
-      static LF_TLS bool ready = false;
-      if (!ready) { CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
-      pdlLaunch(k, grid, dim3(L::THREADS), (size_t)L::BYTES, p);
-    };
-    if (p.e8 > 0.f) { if (p.approx) launchP(std::true_type{}, std::true_type{}); else launchP(std::true_type{}, std::false_type{}); }
-    else            { if (p.approx) launchP(std::false_type{}, std::true_type{}); else launchP(std::false_type{}, std::false_type{}); }
+    if (p.e8 > 0.f) goT(std::true_type{});
+    else            goT(std::false_type{});
   }
 }
 
@@ -3325,9 +3308,13 @@ __global__ void __launch_bounds__(384, 1) tok90L112K(const __grid_constant__ R2T
 template <bool E8, bool HA, bool AP, bool FT> struct KL112 { static auto k() { return tok90L112K<E8, HA, AP, FT>; } };
 TOK90_HOT_DECLARE(TOK90_HOT_L112)
 #if !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8) && !defined(LF_TOK90_HOT_UNIT)
-inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
-  using L = LayR4W;
-  static_assert(L::BYTES <= 232448, "tok90R4OneWave shared memory");
+inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias, int sms) {
+  // Only run()'s five-row, sixteen-head path (at least 114 SMs) calls this.
+  // Use its SM count for the 112-block grid instead of caching a second one.
+  if (rows != 5 || heads != 16 || sms < heads * 7) {
+    fprintf(stderr, "tok90: no L112 form for rows=%zu heads=%d sms=%d\n", rows, heads, sms);
+    lfExit(1);
+  }
   const size_t W = (size_t)heads * D;
   if (stride % 8) { fprintf(stderr, "tok90: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   R2TailParams pt{};
@@ -3362,32 +3349,17 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
   pt.splitRel = false;
   static const bool biasPre = true;
   pt.biasPre = biasPre && TOK90_BIASPRE;
-  static const bool l112Env = true;
-  static const bool l112E8Env = true;
-  static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
-  const bool useL112 = l112Env && (pt.e8 == 0.f || l112E8Env) && rows == 5 && heads == 16 && (heads * 7 <= sms);
-  const dim3 grid((unsigned)heads, (unsigned)rows, 1u);
   auto go = [&](auto e8Tag, auto haTag, auto apTag) {
     constexpr bool E8 = decltype(e8Tag)::value, HA = decltype(haTag)::value, AP = decltype(apTag)::value;
-    if (useL112 && n > 208) {
+    if (n > 208) {
       static_assert(LayL112T<true>::BYTES <= 232448, "tok90L112K shared memory, the last key tile whole");
       tokLaunchForm<KL112<E8, HA, AP, true>>(dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS),
                                              (size_t)LayL112T<true>::BYTES, pt, TOK90_STREAM_PDL);
       return;
     }
-    if (useL112) {
-      static_assert(LayL112::BYTES <= 232448, "tok90L112K shared memory");
-      tokLaunchForm<KL112<E8, HA, AP, false>>(dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS),
-                                              (size_t)LayL112::BYTES, pt, TOK90_STREAM_PDL);
-      return;
-    }
-    auto k = tok90R4OneWaveK<E8, HA, AP>;
-    static LF_TLS bool ready = false;
-    if (!ready) {
-      CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES));
-      ready = true;
-    }
-    pdlLaunch(k, grid, dim3(L::THREADS), (size_t)L::BYTES, pt);
+    static_assert(LayL112::BYTES <= 232448, "tok90L112K shared memory");
+    tokLaunchForm<KL112<E8, HA, AP, false>>(dim3((unsigned)(heads * 7), 1u, 1u), dim3(LayL112::THREADS),
+                                            (size_t)LayL112::BYTES, pt, TOK90_STREAM_PDL);
   };
   const bool useApH = usePvHacc && pt.approx && TOK90_V512;
   const bool useApF = !usePvHacc && tokApprox04f4();
@@ -3462,12 +3434,28 @@ inline void runR2Single(const half* qkvg, const half* bias, int stride, half* ou
     if (n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
     else go(std::false_type{});
   };
-  if (p.e8 > 0.f) { if (p.approx) launch(std::true_type{}, std::true_type{}); else launch(std::true_type{}, std::false_type{}); }
-  else            { if (p.approx) launch(std::false_type{}, std::true_type{}); else launch(std::false_type{}, std::false_type{}); }
+  auto goE8 = [&](auto e8Tag) {
+    if (p.approx) launch(e8Tag, std::true_type{});
+    else          launch(e8Tag, std::false_type{});
+  };
+  if constexpr (SWZ) {
+    // run() picks two stages for E8, three for half. The unswizzled path uses both.
+    static_assert(NST == 2 || NST == 3, "tok90: unexpected swizzled stage count");
+    if ((p.e8 > 0.f) != (NST == 2)) {
+      fprintf(stderr, "tok90: no swizzled R2 form for NST=%d e8=%g\n", NST, (double)p.e8);
+      lfExit(1);
+    }
+    goE8(std::bool_constant<NST == 2>{});
+  } else if (p.e8 > 0.f) goE8(std::true_type{});
+  else                   goE8(std::false_type{});
 }
 
 template <int R, int NST, int MB, bool QKV = false>
 void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale, const float* qBias) {
+  if (TOK90_BIAS_E8) {
+    fprintf(stderr, "tok90: E4M3 bias reached runR (n=%d qkv=%d)\n", n, (int)QKV);
+    lfExit(1);
+  }
   constexpr bool SINGLE = MB >= 3;
   using L = Lay<R, NST, QKV, SINGLE>;
   static_assert(L::BYTES * MB <= 232448, "tok90 shared memory");
@@ -3500,21 +3488,14 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
   p.headOuter = headOuter && !SINGLE && rows > 1;
   auto launch = [&](auto e8Tag, auto pipeTag) {
     constexpr bool E8 = decltype(e8Tag)::value, PIPE = decltype(pipeTag)::value;
-    auto go = [&](auto tail, auto be8Tag) {
-      constexpr bool BE8 = decltype(be8Tag)::value;
-      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, BE8>;
+    auto go = [&](auto tail) {
+      auto kernel = tok90K<R, NST, MB, E8, QKV, PIPE, decltype(tail)::value, false>;
       static LF_TLS bool ready = false;
       if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L::BYTES)); ready = true; }
       pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
     };
-    auto goTail = [&](auto be8Tag) {
-      if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{}, be8Tag);
-      else go(std::false_type{}, be8Tag);
-    };
-    if constexpr (!SINGLE) {
-      if (TOK90_BIAS_E8) { goTail(std::true_type{}); return; }
-    }
-    goTail(std::false_type{});
+    if (sms >= 114 && n >= 128 && (n - 1) % BK < 16) go(std::true_type{});
+    else go(std::false_type{});
   };
   if constexpr (R == 2 && !QKV) {
     static const bool pipeLong = true;
@@ -3523,8 +3504,12 @@ void runR(const half* qkvg, const half* bias, int stride, half* out, int n, int 
       if (p.e8 <= 0.f && heads == 16 && n >= 385) return launch(std::false_type{}, std::true_type{});
     }
   }
-  if (p.e8 > 0.f) launch(std::true_type{}, std::false_type{});
-  else launch(std::false_type{}, std::false_type{});
+  if constexpr (!QKV && R == 1 && NST == 2 && MB == 4) {
+    // In this band run() dispatches E8 to runR2Single before the fallback.
+    if (p.e8 > 0.f) { fprintf(stderr, "tok90: E8 reached half-only R1 fallback at n=%d\n", n); lfExit(1); }
+    launch(std::false_type{}, std::false_type{});
+  } else if (p.e8 > 0.f) launch(std::true_type{}, std::false_type{});
+  else                   launch(std::false_type{}, std::false_type{});
 }
 // the shipped forms, by test_tok90 on a GH200 (us a call over 24 back to back, against flashGridHalf's 64-key form; one sample):
 // one query tile a block and two blocks an SM - 256 tokens 6.0 / 9.1, 384 7.5 / 11.7, 512 8.8 / 13.9, 768 13.8 / 23.8,
@@ -10342,7 +10327,7 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
         return runR3Full(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
       static const bool tokR4_200 = true;
       if (tokR4_200 && sms >= 114 && n >= 193 && n <= (LF_TOK_L112_FULL ? 256 : 208))
-        return runR4OneWave(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+        return runR4OneWave(qkvg, bias, stride, out, n, heads, rows, scale, qBias, sms);
       if (tokR2 && n >= 193 && n <= 576) {
         const int items = ((n + BQ - 1) / BQ + 1) / 2 * heads * (int)rows;
         if (sms >= 132 || TOK90_E8 > 0.f || n > 384 || items <= sms * 2) {
@@ -10353,7 +10338,12 @@ inline void run(const half* qkvg, const half* bias, int stride, half* out, int n
       }
     }
     if (n >= 193 && n <= 384) return runR<1, 2, 4, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-    if (n >= 513 && n <= 576) return runR<1, 3, 3, QKV>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    if (n >= 513 && n <= 576) {
+      if constexpr (QKV) return runR<1, 3, 3, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      // With tokR2 on, n > 384 alone suffices for runR2Single above.
+      fprintf(stderr, "tok90: unexpected non-QKV R1 fallback at n=%d\n", n);
+      lfExit(1);
+    }
   }
 #if LF_TOK90_SINGLE_SW128
   if constexpr (!QKV) {
