@@ -85,6 +85,8 @@ template __global__ void tok90R4_128ctaK<false, 2, true, false, false>(const __g
 template __global__ void tok90R4_128ctaK<false, 2, true, false, true>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<false, 2, true, true, false>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<false, 3, true, true, false>(const __grid_constant__ R2TailParams p);
+template __global__ void tok90R4_128ctaK<false, 3, true, false, true>(const __grid_constant__ R2TailParams p);
+template __global__ void tok90R4_128ctaK<true, 3, true, false, true>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<true, 0, false, false, false>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<true, 0, false, false, true>(const __grid_constant__ R2TailParams p);
 template __global__ void tok90R4_128ctaK<true, 0, true, false, false>(const __grid_constant__ R2TailParams p);

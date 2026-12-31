@@ -92,14 +92,17 @@ inline bool tokR4E8On() {
   static const bool v = getenv("AF3_TOK_R4_E8") && atoi(getenv("AF3_TOK_R4_E8")) != 0 && !getenv("AF3_QKVG8_TILE");
   return v;
 }
-// (#1608: the dense 193..208-token one-wave kernel with the 8-bit bias plane and f16 Q / K / V. Level-2 8-bit mode only. Default on, AF3_TOK_R4_B8=0 rollback.)
-inline bool tokR4B8On() { static const bool v = !(getenv("AF3_TOK_R4_B8") && atoi(getenv("AF3_TOK_R4_B8")) <= 0); return v; }
+// (#1608: 193..256-token one-wave kernel with 8-bit bias plane, bitmask: 1=193..208, 2=209..256, 3=both (default ON), 0=off)
+inline int tokR4B8Bits() { static const int v = getenv("AF3_TOK_R4_B8") ? atoi(getenv("AF3_TOK_R4_B8")) : 3; return v > 0 ? v : 0; }
+inline bool tokR4B8On() { return (tokR4B8Bits() & 1) != 0; }
+inline bool tokR4B8LongOn() { return (tokR4B8Bits() & 2) != 0; }
 inline bool tokB8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
   return false;
 #else
   if (heads == 16 && n >= 193 && n <= 208 && (tokR4E8On() || tokR4B8On()) && tokDeviceSms() >= 128) return true;
+  if (heads == 16 && n >= 209 && n <= 256 && tokR4B8LongOn() && tokDeviceSms() >= 128) return true;
   if (heads != 16 || n < 385 || n > tokMaxN()) return false;
   const int qt = (n + BQ - 1) / BQ, last = n - (qt - 1) * BQ;
   if ((n <= 400) || qt == 10 || qt == 13 || qt == 16 || qt == 19 || qt == 22) return true;
@@ -112,14 +115,17 @@ inline bool tokB8Takes(int n, int heads) {
 #endif
 }
 inline bool tok16B8Env() { static const bool v = !(getenv("AF3_TOK16_B8") && !atoi(getenv("AF3_TOK16_B8"))); return v; }
-// (#1291: the 16-bit level-2 twin of AF3_TOK_R4_B8: the 8-bit bias plane at 193..208 tokens, products f16 as before. Default on, AF3_TOK16_B8_200=0 rollback.)
-inline bool tok16R4B8On() { static const bool v = !(getenv("AF3_TOK16_B8_200") && atoi(getenv("AF3_TOK16_B8_200")) <= 0); return v; }
+// (#1291: 16-bit level-2 twin of AF3_TOK_R4_B8, bitmask: 1=193..208, 2=209..256, 3=both (default ON), 0=off)
+inline int tok16R4B8Bits() { static const int v = getenv("AF3_TOK16_B8_200") ? atoi(getenv("AF3_TOK16_B8_200")) : 3; return v > 0 ? v : 0; }
+inline bool tok16R4B8On() { return (tok16R4B8Bits() & 1) != 0; }
+inline bool tok16R4B8LongOn() { return (tok16R4B8Bits() & 2) != 0; }
 inline bool tok16B8Takes(int n, int heads) {
 #ifdef LF_EF2_BUILD
   (void)n; (void)heads;
   return false;
 #else
   if (heads == 16 && n >= 193 && n <= 208 && tok16B8Env() && tok16R4B8On() && tokDeviceSms() >= 128) return true;
+  if (heads == 16 && n >= 209 && n <= 256 && tok16B8Env() && tok16R4B8LongOn() && tokDeviceSms() >= 128) return true;
   if (!tok16B8Env() || heads != 16 || n < 385 || n > tokMaxN() || tokDeviceSms() < 128) return false;
   if (n <= 400) return true;
   const int qt = (n + BQ - 1) / BQ;
@@ -712,6 +718,24 @@ inline void runR4OneWave(const half* qkvg, const half* bias, int stride, half* o
       pw.mq32  = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       pw.mq32T = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 16, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
       if (tokR4LongTail(n)) {   // (fable #824: more than 16 keys in the last tile -> the full-tail one-box instance)
+        if constexpr (AP == 2) {
+          const bool useB8L = (fp8TriHopper() ? tokR4B8LongOn() : (tok16B8Env() && tok16R4B8LongOn())) && (TOK90_BIAS8 != nullptr)
+                              && TOK90_BIAS8_STRIDE >= stride && (TOK90_BIAS8_STRIDE & 63) == 0
+                              && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+          if (useB8L) {
+            static_assert((int)LayR4_128T<true, true, true>::BYTES <= (int)LayR4_128T<true, true>::BYTES, "tok90R4_128ctaK full-tail 8-bit bias launch smem");
+            R2TailParams pb = pw;
+            const uint64_t s8 = (uint64_t)TOK90_BIAS8_STRIDE;
+            pb.mb = tokMap3(CU_TENSOR_MAP_DATA_TYPE_UINT8, TOK90_BIAS8, { s8, (uint64_t)n, (uint64_t)heads },
+                            { s8, (uint64_t)n * s8 }, { 64u, 64u, 1u }, CU_TENSOR_MAP_SWIZZLE_64B, tokBL2p(n));
+            pb.mbT = pb.mb;
+            auto kfb = tok90R4_128ctaK<E8, 3, true, false, true>;
+            static LF_TLS bool readyWFB = false;
+            if (!readyWFB) { CK(cudaFuncSetAttribute(kfb, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayR4_128T<true, true>::BYTES)); readyWFB = true; }
+            pdlLaunch(kfb, grid128, dim3(LayR4_128::THREADS), (size_t)LayR4_128T<true, true>::BYTES, pb);
+            return;
+          }
+        }
         auto kf = tok90R4_128ctaK<E8, AP, true, false, true>;
         static LF_TLS bool readyWF = false;
         if (!readyWF) { CK(cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)LayR4_128T<true, true>::BYTES)); readyWF = true; }

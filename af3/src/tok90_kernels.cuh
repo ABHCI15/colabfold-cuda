@@ -3720,7 +3720,7 @@ __global__ void __launch_bounds__(LayR4_128::THREADS, 1) tok90R4_128ctaK(const _
   constexpr bool B8 = (AP_MODE == 3);
 #if LF_FL90
   static_assert(!W128 || AP_MODE == 0 || AP_MODE >= 2, "tok90R4_128ctaK: the one-box K / V form is built for the plain and the S192 + ONES paths");
-  static_assert(AP_MODE >= 0 && AP_MODE <= 3 && (!B8 || (W128 && T80)), "tok90R4_128ctaK: the 8-bit bias form is the one-box 80-key level-2 kernel");
+  static_assert(AP_MODE >= 0 && AP_MODE <= 3 && (!B8 || (W128 && (T80 || FT))), "tok90R4_128ctaK: the 8-bit bias form is a one-box level-2 kernel (80-key or full last stage)");
   using L = LayR4_128T<W128, FT, B8>;
   constexpr int BB = L::BIAS_S;   // bytes of a 64 x 64 bias tile in shared memory
   constexpr int Wd = 16 * D;
