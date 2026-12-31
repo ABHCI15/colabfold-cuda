@@ -20,11 +20,15 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 #ifndef LF_OPM_RHAD64_I4
 #define LF_OPM_RHAD64_I4 0
+#endif
+#if LF_OPM_RHAD64_I4 != 0 && LF_OPM_RHAD64_I4 != 1
+#error "LF_OPM_RHAD64_I4 must be 0 or 1"
 #endif
 
 #ifndef LF_OPM_RHAD64_I4_MIN_S
@@ -412,30 +416,36 @@ inline bool probeOk(cudaError_t st) {
 inline bool ready() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-  static int cached[64] = {};
-  if (cached[dev] != 0) return cached[dev] > 0;
+  static std::atomic<int> cached[64]{};
+  const int v = cached[dev].load(std::memory_order_relaxed);
+  if (v != 0) return v > 0;
+#ifndef LF_OPM_RHAD64_I4_STANDALONE
+  if (capturingNow()) return false;
+#endif
   int maxOpt = 0;
   if (!probeOk(cudaDeviceGetAttribute(&maxOpt, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) ||
       maxOpt < (int)SMEM_BYTES) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
-  cudaFuncAttributes attr{};
-  if (!probeOk(cudaFuncGetAttributes(&attr, opmI4_128x128_3st_128K))) {
-    cached[dev] = -1;
+  cudaFuncAttributes attr{}, qAttr{};
+  if (!probeOk(cudaFuncGetAttributes(&attr, opmI4_128x128_3st_128K)) ||
+      !probeOk(cudaFuncGetAttributes(&qAttr, quantOpmI4_128K))) {
+    cached[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
   const int eff = (attr.ptxVersion > 0) ? attr.ptxVersion : attr.binaryVersion;
-  if (eff < 80 || attr.numRegs < 32) {
-    cached[dev] = -1;
+  const int qEff = (qAttr.ptxVersion > 0) ? qAttr.ptxVersion : qAttr.binaryVersion;
+  if (eff < 80 || eff >= 89 || attr.numRegs < 32 || qEff < 80 || qEff >= 89 || qAttr.numRegs <= 4) {
+    cached[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
   if (!probeOk(cudaFuncSetAttribute(opmI4_128x128_3st_128K, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)SMEM_BYTES))) {
-    cached[dev] = -1;
+    cached[dev].store(-1, std::memory_order_relaxed);
     return false;
   }
-  cached[dev] = 1;
+  cached[dev].store(1, std::memory_order_relaxed);
   return true;
 }
 

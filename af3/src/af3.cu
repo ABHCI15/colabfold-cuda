@@ -1146,6 +1146,11 @@ static int foldMain(int argc, char** argv) {
     pair_mla::MODEL_ON = LF_PAIR_MLA_ALL || m == "openbind0";
 #endif
     triin128_i8::warm();        // (prime ptxVersion, smemAttr & packed slab outside any capture)
+#if LF_OPM_RHAD64_I4
+    if (ccOf() >= 80 && ccOf() < 89 && int8Asked() && lfmath::allowApprox() && opm_rhad64_i4::ready()) {
+      (void)fl90::pvOvfDev();   // (prime opt-in SMEM attr & overflow slot outside any capture)
+    }
+#endif
 #if LF_MX8TRI12 && defined(LF_AF3_MAIN_TU)
     mx8tri12::warm();           // (prime sm_120a probe & opt-in SMEM attrs outside any capture)
 #endif
