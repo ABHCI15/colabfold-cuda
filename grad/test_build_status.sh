@@ -5,6 +5,11 @@ runner="$(dirname "$0")/run_gates.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/grad"
+# check.sh includes the real archive setup. Keep this test independent of CUDA.
+cat > "$tmp/grad/port_archive.sh" <<'MOCK_ARCHIVE'
+[[ $1 == af2 || $1 == af3 ]] && [[ $3 == 80 && $4 == 2 ]] || exit 2
+: > "$2"
+MOCK_ARCHIVE
 {
   sed '/^build grad\//,$d' "$runner"
   echo 'build grad/test-af3diff -O1 grad/test_af3diff.cu'

@@ -6,9 +6,10 @@
 //   2. -DGRAD_F64: the backward against central differences through all three, the refiner and the head one block
 //      each.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-opendde grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
+//   bash grad/port_archive.sh af3 grad/af3-gate.a 80 16
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-opendde grad/test_opendde.cu grad/af3-gate.a -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-opendde [--bundle=model-opendde-full-f32] [--input=grad/data/af3-in-opendde]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-opendde-f64 grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-opendde-f64 grad/test_opendde.cu af3/src/fp8pair.cu -lcublas -lcublasLt -ldl -lcurand
 #include "cli.h"
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"

@@ -2,6 +2,8 @@ data/
 test-af2-block
 bench-af2-block
 *.o
+af[23]-gate.a
+af[23]-gate.a.tmp.*/
 train-af2-smoke
 train-plm
 test-af2-block-f64

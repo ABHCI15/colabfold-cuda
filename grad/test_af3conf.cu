@@ -7,7 +7,8 @@
 //   3. --self-test / --deterministic (or GRAD_DETERMINISTIC=1): BF16 against FP32 across unaligned N={73,129,256,384},
 //      bitwise repeatability under DETERMINISTIC, and selective frozen-parameter zero-grad safety.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3conf grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
+//   bash grad/port_archive.sh af3 grad/af3-gate.a 80 16
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3conf grad/test_af3conf.cu grad/af3-gate.a -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af3conf [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-in-af3] [--deterministic] [--self-test]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3conf-f64 grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"

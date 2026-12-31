@@ -457,7 +457,30 @@ AF2's 48-block stack at L 256, forward then backward, in ms:
 bash grad/run_gates.sh [--sm=80] [--jobs=16]      # from the repository root; hours
 ```
 
-It builds every test and training program (`--jobs` builds at a time), then runs each component's two checks, each
+The runner builds a temporary static library for AF2 and another for AF3. The float32 checks that call
+the port's separate launchers link the members they use. The checks already compile the kernels defined
+in their headers, so the libraries exclude the drivers and their numbered parts. They use the gate's
+architecture, defines and math settings. AF2 uses the default CUDA stream and AF3 uses per-thread streams.
+
+This example builds the float32 AF3 confidence check alone on an A100. Run it from the repository root.
+
+```sh
+(
+  set -e
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  bash grad/port_archive.sh af3 "$work/af3.a" 80 16
+  nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread grad/test_af3conf.cu "$work/af3.a" \
+    -o grad/test-af3conf -lcublas -lcublasLt -ldl -lcurand
+)
+```
+
+The two numbers passed to `port_archive.sh` are the compute capability and number of parallel builds.
+Pass any extra `-D` flags to both commands. Rebuild the library after a source, architecture or flag change.
+The regular `cf-af3` objects may omit Hopper launchers on other cards and use fast math. The float64
+central-difference checks and the trainer commands above keep their existing build lines.
+
+The full runner builds every test and training program (`--jobs` builds at a time), then runs each component's two checks, each
 recipe's losses against its reference, the whole-step and bf16 checks, and a smoke run per recipe on 6MRR; it ends
 with `ALL GATES PASS` or `SOME GATE FAILED`. It needs the weight bundles under the repository root, AF2 data prepared
 by the development scripts, and several Python environments for the references (JAX, PyTorch with OpenFold3, Boltz,

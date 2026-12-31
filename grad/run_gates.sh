@@ -58,6 +58,16 @@ built() {   # every build finished, its errors printed
   done
   rm -rf "$BL"
 }
+# The float32 reference forwards call launchers from other source files.
+# Compile them once per port with the same flags as their callers. Link only
+# the members a gate references. Float64 checks keep their existing inputs.
+for port in af2 af3; do
+  if ! bash grad/port_archive.sh "$port" "$BL/$port.a" "$SM" "$J" ${DEFS[@]+"${DEFS[@]}"}; then
+    echo "FAILED to build $port gradient library" >&2
+    rm -rf "$BL"
+    exit 1
+  fi
+done
 build grad/test-flash -O1 grad/test_flash.cu
 build grad/test-flash80 -O2 -ULF_GRAD_FLASH80 -DLF_GRAD_FLASH80=1 grad/test_flash80.cu
 build grad/test-fuse80 -O2 -ULF_GRAD_FUSE80 -DLF_GRAD_FUSE80=1 grad/test_fuse80.cu
@@ -68,12 +78,12 @@ build grad/test-af2-frozen -O2 grad/test_af2_frozen.cu
 build grad/test-dropout-f64 -O2 -DGRAD_F64 grad/test_dropout.cu
 build grad/test-af2-block -O2 grad/test_af2_block.cu
 build grad/test-af2-block-f64 -O2 -DGRAD_F64 grad/test_af2_block.cu
-build grad/test-af2sm -O1 grad/test_af2sm.cu af2/src/ipa90_tu.cu
+build grad/test-af2sm -O1 grad/test_af2sm.cu "$BL/af2.a"
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
 build grad/test-af2loss -O2 grad/test_af2loss.cu
-build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu af2/src/fp8pair.cu
+build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu "$BL/af2.a"
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
@@ -129,11 +139,11 @@ build grad/test-af3denoise -O1 --default-stream per-thread grad/test_af3denoise.
 build grad/test-af3denoise-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3denoise.cu
 build grad/test-af3embed -O1 --default-stream per-thread grad/test_af3embed.cu
 build grad/test-af3embed-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3embed.cu
-build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu af3/src/fp8pair.cu
+build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu "$BL/af3.a"
 build grad/test-af3tmpl -O1 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3tmpl-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3conf-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3conf.cu
-build grad/test-opendde -O1 --default-stream per-thread grad/test_opendde.cu af3/src/fp8pair.cu
+build grad/test-opendde -O1 --default-stream per-thread grad/test_opendde.cu "$BL/af3.a"
 build grad/test-opendde-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_opendde.cu af3/src/fp8pair.cu
 build grad/test-rfd4p -O1 grad/test_rfd4p.cu
 build grad/test-rfd4p-f64 -O2 -DGRAD_F64 grad/test_rfd4p.cu

@@ -10,7 +10,8 @@
 //      output a cotangent, without and with the dropout (a fixed seed: the same function both ways); with
 //      stopRotGradient it only runs (the stop is not the forward's derivative: (2) is its check).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
+//   bash grad/port_archive.sh af2 grad/af2-gate.a 80 16
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu grad/af2-gate.a -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59] [--dump=<dir>] [--save-attention]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2sm-f64 grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
 #include <fstream>

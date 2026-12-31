@@ -4,7 +4,8 @@
 //   2. -DGRAD_F64: the backward against central differences on the same weights, the template and a second one (the
 //      same chain moved by noise, so the monomer's softmax over templates is not trivial), a random pair.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2tmpl grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+//   bash grad/port_archive.sh af2 grad/af2-gate.a 80 16
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2tmpl grad/test_af2tmpl.cu grad/af2-gate.a -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af2tmpl [--weights=af2/weights-model_1_multimer_v3] [--input=af2/data-1brs-t]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2tmpl-f64 grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
 #include "cli.h"
