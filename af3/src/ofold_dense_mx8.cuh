@@ -465,7 +465,7 @@ struct State {
       if (bOk) {
         cublasLtMatmulPreference_t pref = nullptr;
         if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-          const size_t ws = 0;  // ws=0 matches ws=32MB in F0a and is 100% CUDA Graph safe.
+          const size_t ws = 0;  // ws=0 matches ws=32MB in F0a, is CUDA Graph safe, and excludes split-K so the beta-agnostic plan cache stays safe for in-place beta!=0 (recheck or key beta!=0 if raising ws).
           cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
           if (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.lc, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS) {
@@ -506,6 +506,7 @@ struct State {
 };
 inline State& st() { static LF_TLS State s; return s; }
 
+// When beta != 0.f, C is read in-place and must be initialized prior to launch.
 inline cublasStatus_t runGemmStatus(int m, int n, int kp, int batch, const uint8_t* A, const uint8_t* sA,
                                     const uint8_t* B, const uint8_t* sB, void* C, cudaDataType dt, float beta = 0.f) {
   auto& s = st();
@@ -526,6 +527,7 @@ inline bool runGemm(int m, int n, int kp, int batch, const uint8_t* A, const uin
   return runGemmStatus(m, n, kp, batch, A, sA, B, sB, C, dt, beta) == CUBLAS_STATUS_SUCCESS;
 }
 
+// When beta != 0.f, Y is read in-place and must be initialized prior to launch.
 inline bool gemmPreQuantX(const uint8_t* xQ, const uint8_t* xSc, const half* wH, void* Y,
                           size_t rows, int in, int out, cudaDataType dtOut, float beta = 0.f) {
   if (EXACT || skip() || rows < 256 || rows > (size_t)INT_MAX || (in & 31) != 0 || (out & 15) != 0) return false;
