@@ -6868,7 +6868,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (fl90::GATE_OUT.vScale != 1.f && !fl90::GATE_OUT.att) { fprintf(stderr, "grid attention: scaled V was not read by the kernel it was scaled for\n"); lfExit(1); }
       fl90::GATE_OUT = fl90::GateOut{};
     };
-#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
     (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
     mx8g12::F8Out mol1F8{}; uint8_t* mol1Vt8 = nullptr; int mol1NK = 0; bool mol1F8Ok = false;
@@ -6948,12 +6949,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           if (!mpfaMade)
 #endif
           {
-#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
     (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
           auto tryArmMol1F8 = [&]() -> bool {
             if (ccOf() != 120 || !fp8Tensor() || !approxAllowed(2) || !lfmath::allowApprox()) return false;
             if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !std::isfinite(scale) || scale <= 0.f) return false;
+            if (wide8 || !PAIR16 || (tr && !RESIDUAL_UNTRANSPOSED && !trOutWhole && !trOutChunk)) return false;
             if (D != 32 || Wd != heads * D || heads < 9 || heads > 16 || (C == 320 && heads > 12)) return false;
             if ((C != 320 && C != 448) || n < 400 || n > INT_MAX - 63 || outBias || !(MASK_ALL_ONES || !mask)) return false;
             if (GRID_JOIN.want || FLASH_QHI || FLASH_QLO || !bias || (((uintptr_t)bias) & 15u) != 0) return false;
@@ -7370,7 +7373,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             seer_sm89::Scope seerSm89Arm16(seer_sm89::SPARSE_PASS && fl90::pairformerSparseEligible(pre.c_str()) && lfmath::allowApprox() &&
                                             D == 32 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && !m && !FLASH_QHI && !FLASH_QLO, (int)r0);
 #endif
-#if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_SM12 && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && \
+    LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && \
     (LF_MXFP8_GRID_BIAS_SM12 || LF_MXFP8_GRID_1PBIG_448_SM12)
             if (mol1F8Ok) {
