@@ -53,6 +53,14 @@
 #if LF_OFOLD_PAIRFUSE80_MX8 && !PF80_HAS_MX8
 #warning "LF_OFOLD_PAIRFUSE80_MX8=1 requires LF_OFOLD_PAIRFUSE80_V3=1, LF_OFOLD_FLASH80_V2=1, LF_OFOLD_DENSE_MX8=1, LF_OFOLD_DENSE_MX8_TRI=1, LF_OFOLD_LIN80=1, and CUDA >= 12.8; MX8 pair path disabled"
 #endif
+#ifndef LF_OFOLD_TOKBIAS_ALL24
+#define LF_OFOLD_TOKBIAS_ALL24 0
+#endif
+#if LF_OFOLD_TOKBIAS_ALL24 < 0 || LF_OFOLD_TOKBIAS_ALL24 > 1
+#error "LF_OFOLD_TOKBIAS_ALL24 must be 0 or 1"
+#elif LF_OFOLD_TOKBIAS_ALL24 == 1 && !(LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2)
+#warning "LF_OFOLD_TOKBIAS_ALL24 requires LF_OFOLD_PAIRFUSE80_V3=1 and LF_OFOLD_FLASH80_V2=1"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -3583,6 +3591,153 @@ inline bool ready80() {
 }
 
 #endif  // LF_OFOLD_PAIRFUSE80_V3
+
+#if LF_OFOLD_TOKBIAS_ALL24 && LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2
+// Build wEff[b, h, k] = lnW[b, k] * proj[b, h, k] * log2(e) in FP32, rounded once to FP16.
+// Valid because token_encoder/pair_norms has no bias term.
+__global__ void __launch_bounds__(256)
+buildTokBiasEffWK(half* __restrict__ wEff, const float* __restrict__ lnW,
+                  const half* __restrict__ projH, const float* __restrict__ projF,
+                  int nBlk, int H, float scale) {
+  const size_t total = (size_t)nBlk * (size_t)H * 512u;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int k = (int)(idx & 511u);
+  const int b = (int)(idx / ((size_t)H * 512u));
+  const float lw = lnW ? lnW[(size_t)b * 512u + (size_t)k] : 1.f;
+  const float pw = projH ? __half2float(projH[idx]) : projF[idx];
+  wEff[idx] = __float2half_rn(lw * pw * scale);
+}
+
+// Single-pass all-nBlk LN(z BF16 [T*T, 512], no bias) + proj(H=16) + log2(e) + transpose -> biasTH [nBlk, 16, T, Tpad].
+// Uses BM=32 contiguous j-cols per CTA so 8 warps process 8 blocks in parallel with zero CTA syncs in Phase 2.
+template <int BM>
+__global__ void __launch_bounds__(256)
+tokBiasAllBlkTc512K(const __nv_bfloat16* __restrict__ z, const half* __restrict__ wEff,
+                    half* __restrict__ biasTH, int nBlk, int T, int Tpad, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  __shared__ __align__(16) uint8_t sA[32][BM * 32];
+  __shared__ __align__(16) uint8_t sB[8][16 * 32];
+  __shared__ __align__(16) __half sOut[8][16][BM + 1];
+  const int jBase = (int)blockIdx.x * BM;
+  const int iRow = (int)blockIdx.y;
+  if (jBase >= T) return;
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const size_t rowBase = (size_t)iRow * (size_t)T;
+  constexpr int R_PER_W = BM / 8;
+  for (int s = 0; s < R_PER_W; ++s) {
+    const int lr = warp + s * 8;
+    const int j = jBase + lr;
+    if (j >= T) {
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int c16 = k * 32 + lane;
+        *reinterpret_cast<uint4*>(sA[c16 >> 1] + pf80_sw32(lr, c16 & 1)) = make_uint4(0u, 0u, 0u, 0u);
+      }
+      continue;
+    }
+    const uint4* zr = reinterpret_cast<const uint4*>(z + (rowBase + (size_t)j) * 512u);
+    float v[16];
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      unpackBf16x8(__ldcs(&zr[k * 32 + lane]), v + k * 8);
+      const float* vs = v + k * 8;
+      sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+    }
+    const float mu = warpSum32(sum) * (1.f / 512.f);
+    float var = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { float d = v[i] - mu; v[i] = d; var += d * d; }
+    const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] *= inv;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int c16 = k * 32 + lane;
+      *reinterpret_cast<uint4*>(sA[c16 >> 1] + pf80_sw32(lr, c16 & 1)) = packHalfx8(v + k * 8);
+    }
+  }
+  __syncthreads();
+
+  constexpr int MI = BM / 16;
+  const int hRow = lane >> 1, wSub = lane & 1;
+  const uint32_t sBW = pf80_su32(sB[warp]);
+  const uint32_t wStoreOff = (uint32_t)pf80_sw32(hRow, wSub);
+  const uint32_t aSwOff = (uint32_t)pf80_sw32(lane & 15, lane >> 4);
+  const uint32_t bSwOff = (uint32_t)pf80_sw32((lane & 7) + ((lane >> 4) << 3), (lane >> 3) & 1);
+  const size_t headStride = (size_t)T * (size_t)Tpad;
+  const size_t blkStride = 16u * headStride;
+  const int r0 = lane >> 2, c0 = (lane & 3) * 2;
+
+  for (int b = warp; b < nBlk; b += 8) {
+    float acc0[MI][4], acc1[MI][4];
+#pragma unroll
+    for (int m = 0; m < MI; ++m) {
+      acc0[m][0] = acc0[m][1] = acc0[m][2] = acc0[m][3] = 0.f;
+      acc1[m][0] = acc1[m][1] = acc1[m][2] = acc1[m][3] = 0.f;
+    }
+    const half* wRowPtr = wEff + ((size_t)b * 16u + (size_t)hRow) * 512u;
+#pragma unroll
+    for (int kt = 0; kt < 32; ++kt) {
+      const uint4 wU = __ldg(reinterpret_cast<const uint4*>(wRowPtr + (size_t)(kt * 16 + (wSub << 3))));
+      *reinterpret_cast<uint4*>(sB[warp] + wStoreOff) = wU;
+      __syncwarp();
+      uint32_t bF[4];
+      pf80_ldsm4(bF, sBW + bSwOff);
+#pragma unroll
+      for (int m = 0; m < MI; ++m) {
+        uint32_t aF[4];
+        pf80_ldsm4(aF, pf80_su32(sA[kt]) + aSwOff + (uint32_t)(m * 16 * 32));
+        pf80_mmaF16(acc0[m], aF, bF[0], bF[1]);
+        pf80_mmaF16(acc1[m], aF, bF[2], bF[3]);
+      }
+      __syncwarp();
+    }
+#pragma unroll
+    for (int m = 0; m < MI; ++m) {
+      const int mr = m * 16 + r0;
+      sOut[warp][c0][mr] = __float2half_rn(acc0[m][0]);
+      sOut[warp][c0 + 1][mr] = __float2half_rn(acc0[m][1]);
+      sOut[warp][c0][mr + 8] = __float2half_rn(acc0[m][2]);
+      sOut[warp][c0 + 1][mr + 8] = __float2half_rn(acc0[m][3]);
+      sOut[warp][c0 + 8][mr] = __float2half_rn(acc1[m][0]);
+      sOut[warp][c0 + 9][mr] = __float2half_rn(acc1[m][1]);
+      sOut[warp][c0 + 8][mr + 8] = __float2half_rn(acc1[m][2]);
+      sOut[warp][c0 + 9][mr + 8] = __float2half_rn(acc1[m][3]);
+    }
+    __syncwarp();
+    const size_t bBase = (size_t)b * blkStride + (size_t)iRow * (size_t)Tpad + (size_t)jBase;
+    for (int idx = lane; idx < 16 * BM; idx += 32) {
+      const int hh = idx / BM, jj = idx - hh * BM;
+      const int ojOut = jBase + jj;
+      if (ojOut < Tpad) {
+        biasTH[bBase + (size_t)hh * headStride + (size_t)jj] = (ojOut < T) ? sOut[warp][hh][jj] : __float2half_rn(0.f);
+      }
+    }
+    __syncwarp();
+  }
+#else
+  (void)z; (void)wEff; (void)biasTH; (void)nBlk; (void)T; (void)Tpad; (void)eps; __trap();
+#endif
+}
+
+inline bool tryTokBiasAllBlk512(const __nv_bfloat16* z, half* biasTH,
+                                const float* lnW, const half* projH, const float* projF,
+                                int nBlk, int T, int Tpad, int H, int C, float eps = 1e-5f) {
+  if (EXACT || !ready80() || C != 512 || H != 16 || nBlk <= 0 || T <= 0 || T > 65535 || Tpad < T ||
+      !z || !biasTH || (!projH && !projF) || (((uintptr_t)z) & 15u) != 0) return false;
+  // The final tile writes through the end of the padded row.
+  if (Tpad > ((T + 31) & ~31)) return false;
+  half* wEff = tmp<half>((size_t)nBlk * 16u * 512u, true);
+  if (!wEff) return false;
+  buildTokBiasEffWK<<<blocks((size_t)nBlk * 16u * 512u), 256, 0, STREAM>>>(
+      wEff, lnW, projH, projF, nBlk, 16, 1.4426950408889634f);
+  tokBiasAllBlkTc512K<32><<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(z, wEff, biasTH, nBlk, T, Tpad, eps);
+  fr(wEff);
+  return true;
+}
+#endif
 
 // ---------------------------------------------------------------- host launch wrappers
 inline void launchLnBf16ToHalf512(const __nv_bfloat16* x, half* y, size_t rows,
