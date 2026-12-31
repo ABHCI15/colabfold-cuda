@@ -87,6 +87,8 @@ def is_owner_cond(op, expr, atom_re=OWNER_ATOM):
     s = _strip_outer_parens(expr)
     if not s:
         return False
+    # colabfold-cpp's form for headers that programs without parts read too: every such program, and one part of a split one.
+    s = re.sub(r"^!\s*defined\s*\(\s*LF_KSHARD\s*\)\s*\|\|\s*(?=LF_KSHARD\s*==\s*\d+$)", "", s)
     # Any top-level disjunction can expose a kernel to multiple shards.
     if len(_split_top_level(s, "||")) > 1:
         return False
