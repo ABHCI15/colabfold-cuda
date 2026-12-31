@@ -28,6 +28,7 @@
 #endif
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -50,7 +51,7 @@ inline size_t align256(size_t x) { return (x + 255u) & ~size_t(255u); }
 inline size_t scratchBytes(int np, int C) {
   return align256((size_t)C * 8u * (size_t)np * sizeof(float)) +
          align256((size_t)C * sizeof(float)) +
-         align256((size_t)C) +
+         align256((size_t)C * sizeof(unsigned)) +
          256u; // dDead[C] padded to 256 B
 }
 
@@ -58,7 +59,7 @@ inline size_t scratchBytes(int np, int C) {
 // 100% coalesced along j for A @ B^T.
 __global__ void __launch_bounds__(256)
 jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
-              uint8_t* __restrict__ nfOut, int np, int ms)
+              unsigned* __restrict__ nfOut, int np, int ms)
 #if LF_OWN(0)
 {
   const int c = (int)blockIdx.y;
@@ -77,7 +78,7 @@ jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
   const size_t uBase = ((size_t)c * 8u) * (size_t)np + j;
   #pragma unroll
   for (int r = 0; r < 8; ++r) uOut[uBase + (size_t)r * np] = acc[r];
-  if (nf) nfOut[c] = 1u;
+  if (nf) atomicExch(&nfOut[c], 1u);
 }
 #else
 ;
@@ -88,7 +89,7 @@ jlM0Step1OutK(const __nv_bfloat16* __restrict__ B, float* __restrict__ uOut,
 // stride-16B coalesced reads across consecutive ks.
 __global__ void __launch_bounds__(256)
 jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
-             uint8_t* __restrict__ nfOut, int np, int ms)
+             unsigned* __restrict__ nfOut, int np, int ms)
 #if LF_OWN(0)
 {
   const int c = (int)blockIdx.y;
@@ -117,7 +118,7 @@ jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
     const size_t uBase = ((size_t)c * 8u) * (size_t)np + j;
     #pragma unroll
     for (int r = 0; r < 8; ++r) uOut[uBase + (size_t)r * np] = acc[r];
-    if (nf) nfOut[c] = 1u;
+    if (nf) atomicExch(&nfOut[c], 1u);
   }
 }
 #else
@@ -127,7 +128,7 @@ jlM0Step1InK(const __nv_bfloat16* __restrict__ A, float* __restrict__ uOut,
 // Step 2 (outgoing): v[c, r, is] = sum_j A[c, is*8, j] * u[c, r, j] -> e[c] = sum v^2
 __global__ void __launch_bounds__(256)
 jlM0Step2OutK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
-              float* __restrict__ eOut, uint8_t* __restrict__ nfOut, int np, int ms)
+              float* __restrict__ eOut, unsigned* __restrict__ nfOut, int np, int ms)
 #if LF_OWN(0)
 {
   const int c = (int)blockIdx.x;
@@ -165,7 +166,7 @@ jlM0Step2OutK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn
     #pragma unroll
     for (int w = 0; w < 8; ++w) { tE += smE[w]; tNF |= smNF[w]; }
     eOut[c] = (tNF || !isfinite(tE)) ? -1.0f : (float)tE;
-    nfOut[c] = (uint8_t)tNF;
+    nfOut[c] = (unsigned)tNF;
   }
 }
 #else
@@ -175,7 +176,7 @@ jlM0Step2OutK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn
 // Step 2 (incoming): v[c, r, is] = sum_j A[c, j, is*8] * u[c, r, j] (broadcast u across threads!)
 __global__ void __launch_bounds__(256)
 jlM0Step2InK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
-             float* __restrict__ eOut, uint8_t* __restrict__ nfOut, int np, int ms)
+             float* __restrict__ eOut, unsigned* __restrict__ nfOut, int np, int ms)
 #if LF_OWN(0)
 {
   const int c = (int)blockIdx.x;
@@ -212,7 +213,7 @@ jlM0Step2InK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
     const double tE = smE[0];
     const int tNF = smNF[0] | (nfOut[c] ? 1 : 0);
     eOut[c] = (tNF || !isfinite(tE)) ? -1.0f : (float)tE;
-    nfOut[c] = (uint8_t)tNF;
+    nfOut[c] = (unsigned)tNF;
   }
 }
 #else
@@ -222,21 +223,21 @@ jlM0Step2InK(const __nv_bfloat16* __restrict__ A, const float* __restrict__ uIn,
 // Step 3: Exact cumulative-energy marker <<<1, 128>>> (C <= 128).
 // Also clears nfOut[tid] = 0 for the next call (zero per-call cudaMemsetAsync!).
 __global__ void __launch_bounds__(128)
-jlM0MarkCumK(const float* __restrict__ eIn, uint8_t* __restrict__ nfInOut,
+jlM0MarkCumK(const float* __restrict__ eIn, unsigned* __restrict__ nfInOut,
              uint8_t* __restrict__ deadOut, int C, float eps2)
 #if LF_OWN(0)
 {
   __shared__ float smE[128];
   __shared__ int smIdx[128];
   const int tid = (int)threadIdx.x;
-  float ev = (tid < C) ? eIn[tid] : 1e38f;
+  float ev = (tid < C) ? eIn[tid] : INFINITY;
   int bad = (tid < C) ? (nfInOut[tid] || !isfinite(ev) || ev < 0.f) : 0;
   if (tid < C) nfInOut[tid] = 0u;
   if (__syncthreads_or(bad)) {
     if (tid < C) deadOut[tid] = 0u;
     return;
   }
-  smE[tid] = (tid < C) ? ev : 1e38f;
+  smE[tid] = (tid < C) ? ev : INFINITY;
   smIdx[tid] = tid;
   __syncthreads();
   for (int k = 2; k <= 128; k <<= 1) {
@@ -277,21 +278,21 @@ jlM0MarkCumK(const float* __restrict__ eIn, uint8_t* __restrict__ nfInOut,
 ;
 #endif
 
-// Returns pointer to dDead[C] inside ws (CUDA-Graph safe, zero memset after first init).
+// Returns pointer to dDead[C] inside ws (CUDA-Graph safe, zero host sync).
 inline uint8_t* run(cudaStream_t stream, bool outgoing, int np, int C,
                     const __nv_bfloat16* a, const __nv_bfloat16* b,
                     unsigned char* ws) {
   if (C <= 0 || C > 128 || np <= 0) return nullptr;
   const int ms = (np + STRIDE - 1) / STRIDE;
   size_t off = 0;
-  float* dU    = reinterpret_cast<float*>(ws + off);   off += align256((size_t)C * 8u * (size_t)np * sizeof(float));
-  float* dE    = reinterpret_cast<float*>(ws + off);   off += align256((size_t)C * sizeof(float));
-  uint8_t* dNF = reinterpret_cast<uint8_t*>(ws + off); off += align256((size_t)C);
+  float* dU     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * 8u * (size_t)np * sizeof(float));
+  float* dE     = reinterpret_cast<float*>(ws + off);    off += align256((size_t)C * sizeof(float));
+  unsigned* dNF = reinterpret_cast<unsigned*>(ws + off); off += align256((size_t)C * sizeof(unsigned));
   uint8_t* dDead = reinterpret_cast<uint8_t*>(ws + off);
   const __nv_bfloat16* srcA = outgoing ? a : b;
   const __nv_bfloat16* srcB = outgoing ? b : a;
   const float eps = (float)LF_TRI_JLM0_EPS_MILLI * 0.001f;
-  cudaMemsetAsync(dNF, 0, (size_t)C, stream);
+  cudaMemsetAsync(dNF, 0, (size_t)C * sizeof(unsigned), stream);
   if (outgoing) {
     jlM0Step1OutK<<<dim3((unsigned)((np + 255) / 256), (unsigned)C), 256, 0, stream>>>(srcB, dU, dNF, np, ms);
     jlM0Step2OutK<<<(unsigned)C, 256, 0, stream>>>(srcA, dU, dE, dNF, np, ms);

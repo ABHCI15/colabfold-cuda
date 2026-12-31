@@ -570,7 +570,7 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
                          __nv_bfloat16* __restrict__ Y,
                          unsigned* __restrict__ ovf,
                          int C, int N, int strideY, int Npad, int Kpad, float alpha
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_M0 || (defined(LF_TRI_JLM0) && LF_TRI_JLM0)
                          , const uint8_t* __restrict__ deadCh
 #endif
                          , const uint8_t* __restrict__ skipIf = nullptr
@@ -596,7 +596,7 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
   // Both epilogues write pairs at even columns. Odd strides can put the next row between aligned pairs.
   const bool vecAligned = (((uintptr_t)yHead & 3u) == 0u) && ((strideY & 1) == 0);
 
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_M0 || (defined(LF_TRI_JLM0) && LF_TRI_JLM0)
   if (deadCh && deadCh[c]) {
 #pragma unroll
     for (int m = 0; m < 2; ++m) {
@@ -760,7 +760,7 @@ triMxI4_128x128_2st_256K(const uint32_t* __restrict__ A,
 #else
   (void)A; (void)B; (void)sA; (void)sB; (void)Y; (void)ovf;
   (void)C; (void)N; (void)strideY; (void)Npad; (void)Kpad; (void)alpha;
-#if LF_TRI_MX_I4_M0
+#if LF_TRI_MX_I4_M0 || (defined(LF_TRI_JLM0) && LF_TRI_JLM0)
   (void)deadCh;
 #endif
   (void)skipIf;
@@ -945,6 +945,9 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
         useM0 ? dDead : nullptr,
 #endif
         skipIf);
+#elif defined(LF_TRI_JLM0) && LF_TRI_JLM0
+    triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, dc, skipIf);
 #else
     triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, skipIf);
