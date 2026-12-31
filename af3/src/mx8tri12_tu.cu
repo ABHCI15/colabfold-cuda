@@ -431,7 +431,14 @@ bool launch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha
     return true;
   }
 #endif
-  if (np > 640 && (mask & READY_72K)) {
+#if LF_MX8TRI12_ODD128_SM12
+  // For odd m = ceil(np/128) in [7, 11] (640 < np <= 1536), BN=256 wastes one 128-wide half-tile;
+  // route to the already-compiled 128x128x64 (2 CTAs/SM, READY_48K, 0-BYTE BK=64) when available.
+  const bool prefer128 = np <= 1536 && (ldA & 31) == 0 && ((((np + 127) / 128) & 1) != 0) && (mask & READY_48K);
+#else
+  constexpr bool prefer128 = false;
+#endif
+  if (np > 640 && !prefer128 && (mask & READY_72K)) {
     const int gridX = ((np + 127) / 128) * ((np + 255) / 256);
     mx8Tri12K<128, 256, 2, 4, 3, 1><<<dim3((unsigned)gridX, 1, (unsigned)C), 256, SMEM_72K, stream>>>(
         A, B, p, np, ldA, ldC, csA, csC, alpha, unit);
