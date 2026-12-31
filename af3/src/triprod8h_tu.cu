@@ -143,15 +143,28 @@ __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf
 // sc[0, C): a's 2^-s, sc[C, 2C): b's, sc[2C, 3C): 2^(s_a + s_b). One warp per projection column (2c: a, 2c+1: b).
 __global__ void scalesK(const float* __restrict__ lnS, const float* __restrict__ lnO, const half* __restrict__ Wp,
                         int C, float* __restrict__ sc, int* __restrict__ sh) {
-  const int col = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)), lane = (int)threadIdx.x & 31;
-  if (col >= 2 * C) return;
+  // Load 16 adjacent half weights per row, then give one column to
+  // each warp. Preserve the old lane sums, reduction order and sqrtf.
+  __shared__ float tile[32][17];
+  const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int first = (int)blockIdx.x * 16;
+  const int col = first + warp;
   float ss = 0.f, ob = 0.f;
-  for (int k = lane; k < C; k += 32) {
-    const float w = __half2float(Wp[(size_t)k * 2 * C + col]);
-    const float gw = lnS[k] * w;
-    ss = fmaf(gw, gw, ss);
-    ob += fabsf(lnO[k] * w);
+  for (int base = 0; base < C; base += 32) {
+    const int row = tid >> 4, j = tid & 15;
+    tile[row][j] = base + row < C && first + j < 2 * C
+                     ? __half2float(Wp[(size_t)(base + row) * 2 * C + first + j]) : 0.f;
+    __syncthreads();
+    const int k = base + lane;
+    if (k < C) {
+      const float w = tile[lane][warp];
+      const float gw = lnS[k] * w;
+      ss = fmaf(gw, gw, ss);
+      ob += fabsf(lnO[k] * w);
+    }
+    __syncthreads();
   }
+  if (col >= 2 * C) return;
 #pragma unroll
   for (int o = 16; o; o >>= 1) {
     ss += __shfl_xor_sync(~0u, ss, o);
@@ -509,7 +522,7 @@ bool ready(int cc) {
 }
 
 void computeScales(const float* lnS, const float* lnO, const half* Wp, int C, float* sc, int* sh, cudaStream_t stream) {
-  scalesK<<<(unsigned)((2 * C + 7) / 8), 256, 0, stream>>>(lnS, lnO, Wp, C, sc, sh);
+  scalesK<<<(unsigned)((2 * C + 15) / 16), 512, 0, stream>>>(lnS, lnO, Wp, C, sc, sh);
   scalesJoinK<<<(unsigned)((C + 127) / 128), 128, 0, stream>>>(sh, C, sc);
 }
 
