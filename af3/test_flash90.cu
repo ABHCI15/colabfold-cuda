@@ -6,6 +6,7 @@
 #include "src/flash.cuh"
 #include "bench_reference_query.h"
 #include "bench_timing.h"
+#include "bench_hopper_sample.h"
 
 int main(int argc, char** argv) {
   const int n = argc > 1 ? atoi(argv[1]) : 512, heads = 4, D = getenv("D16") ? 16 : 32, W = heads * D, stride = (n + 7) / 8 * 8;   // (D16=1: the template stack's 16-wide heads)
@@ -51,17 +52,18 @@ int main(int argc, char** argv) {
     const size_t r = (size_t)(t * 2654435761u) % rows;
     const int i = t < 64 ? n - 1 - t % std::min(n, 64) : bench::referenceQuery(t, n), h = t % heads;
     std::vector<double> sc(n); double mx = -1e30;
+    const auto [row, head] = t < 64 ? std::pair{r, h} : bench::hopperSweepRowHead(t, n, heads, rows);
     for (int j = 0; j < n; ++j) {
       double acc = 0;
-      for (int d = 0; d < D; ++d) acc += (double)__half2float(hq[(r * n + i) * 4 * W + h * D + d]) * __half2float(hq[(r * n + j) * 4 * W + W + h * D + d]);
-      sc[j] = acc * scale + (double)__half2float(hb[((size_t)h * n + i) * stride + j]) / LOG2E;
+      for (int d = 0; d < D; ++d) acc += (double)__half2float(hq[(row * n + i) * 4 * W + head * D + d]) * __half2float(hq[(row * n + j) * 4 * W + W + head * D + d]);
+      sc[j] = acc * scale + (double)__half2float(hb[((size_t)head * n + i) * stride + j]) / LOG2E;
       mx = std::max(mx, sc[j]);
     }
     double sum = 0; for (int j = 0; j < n; ++j) { sc[j] = exp(sc[j] - mx); sum += sc[j]; }
     for (int d = 0; d < D; ++d) {
-      double o = 0; for (int j = 0; j < n; ++j) o += sc[j] * __half2float(hq[(r * n + j) * 4 * W + 2 * W + h * D + d]);
-      o /= sum * (1 + exp(-(double)__half2float(hq[(r * n + i) * 4 * W + 3 * W + h * D + d])));
-      const size_t k = (r * n + i) * W + h * D + d;
+      double o = 0; for (int j = 0; j < n; ++j) o += sc[j] * __half2float(hq[(row * n + j) * 4 * W + 2 * W + head * D + d]);
+      o /= sum * (1 + exp(-(double)__half2float(hq[(row * n + i) * 4 * W + 3 * W + head * D + d])));
+      const size_t k = (row * n + i) * W + head * D + d;
       const double x = __half2float(a[k]), y = __half2float(b[k]);
       n1 += (x - o) * (x - o); n2 += (y - o) * (y - o); d12 += (x - y) * (x - y); den += o * o;
     }
