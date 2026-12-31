@@ -556,20 +556,29 @@ struct BondGraph {
     return compatibleNodes(nodeOf(a), nodeOf(g), mTo, mFrom);
   }
 
+  // Cap DFS backtracking work in preservesFast() so adversarial or highly symmetric bond graphs
+  // always terminate quickly; exceeding the budget conservatively rejects the non-identity candidate.
+  static constexpr int kDefaultMaxDfsNodes = 4096;
+  static constexpr int64_t kMaxEdgeWorkPerDfsNode = 256;
+
   // Complete only the touched components, including chains missing from the crop.
   bool preservesFast(const std::vector<int>& predAsyms, const std::vector<int>& matchedTruth,
-                     std::vector<int>& mTo, std::vector<int>& mFrom, std::vector<int>& todo) const {
+                     std::vector<int>& mTo, std::vector<int>& mFrom, std::vector<int>& todo,
+                     int maxDfsNodes = kDefaultMaxDfsNodes) const {
     if (numNodes == 0) return true;
+    if (predAsyms.size() != matchedTruth.size()) return false;
     mTo.assign((size_t)numNodes, -1);
     mFrom.assign((size_t)numNodes, -1);
     todo.clear();
     const size_t np = predAsyms.size();
+    bool allIdentity = true;
     for (size_t i = 0; i < np; ++i) {
       const int na = nodeOf(predAsyms[i]);
       const int ng = nodeOf(matchedTruth[i]);
       if (na >= 0) {
         if (ng < 0) return false;
         if (mTo[na] != -1 || mFrom[ng] != -1) return false;
+        if (na != ng) allIdentity = false;
         mTo[na] = ng;
         mFrom[ng] = na;
         todo.push_back(na);
@@ -577,6 +586,8 @@ struct BondGraph {
         return false;
       }
     }
+    // Every touched bonded chain maps to itself, so the global identity extends mTo trivially.
+    if (allIdentity) return true;
     for (int na : todo) {
       const int ng = mTo[na];
       if (sigId[na] != sigId[ng] || selfLink[na] != selfLink[ng]) return false;
@@ -589,7 +600,17 @@ struct BondGraph {
         if (b != -1 && (b < 0 || linkBetween(na, b) != lid)) return false;
       }
     }
+    if (maxDfsNodes <= 0) return false;
+    int dfsNodes = 0;
+    int64_t edgeWork = 0;
+    const int64_t maxEdgeWork = (int64_t)maxDfsNodes * kMaxEdgeWorkPerDfsNode;
+    bool exhausted = false;
     auto dfs = [&](auto& self, size_t pos) -> bool {
+      if (dfsNodes >= maxDfsNodes) {
+        exhausted = true;
+        return false;
+      }
+      ++dfsNodes;
       const size_t baseTodo = todo.size();
       auto rollback = [&]() {
         while (todo.size() > baseTodo) {
@@ -602,10 +623,22 @@ struct BondGraph {
       };
       while (pos < todo.size()) {
         const int na = todo[pos], ng = mTo[na];
+        edgeWork += (int64_t)nbrs[na].size() + 1;
+        if (edgeWork > maxEdgeWork) {
+          exhausted = true;
+          rollback();
+          return false;
+        }
         int bestNb = -1, bestLid = 0, bestFirstCand = -1;
         int bestCount = std::numeric_limits<int>::max();
         for (const auto& [nb, lid] : nbrs[na]) {
           if (mTo[nb] != -1) continue;
+          edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[ng].size() + 1;
+          if (edgeWork > maxEdgeWork) {
+            exhausted = true;
+            rollback();
+            return false;
+          }
           bool hasUnmappedNbr = false;
           for (const auto& [nb2, _] : nbrs[nb]) {
             if (nb2 != nb && mTo[nb2] == -1) { hasUnmappedNbr = true; break; }
@@ -613,6 +646,12 @@ struct BondGraph {
           int firstCand = -1, candCount = 0;
           for (const auto& [nh, otherLid] : nbrs[ng]) {
             if (mFrom[nh] != -1 || lid != otherLid) continue;
+            edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[nh].size() + 1;
+            if (edgeWork > maxEdgeWork) {
+              exhausted = true;
+              rollback();
+              return false;
+            }
             if (!compatibleNodes(nb, nh, mTo.data(), mFrom.data())) continue;
             if (candCount == 0) firstCand = nh;
             ++candCount;
@@ -643,8 +682,20 @@ struct BondGraph {
           todo.push_back(bestNb);
           continue;
         }
+        edgeWork += (int64_t)nbrs[ng].size() + 1;
+        if (edgeWork > maxEdgeWork) {
+          exhausted = true;
+          rollback();
+          return false;
+        }
         for (const auto& [nh, otherLid] : nbrs[ng]) {
           if (mFrom[nh] != -1 || bestLid != otherLid) continue;
+          edgeWork += (int64_t)nbrs[bestNb].size() + (int64_t)nbrs[nh].size() + 1;
+          if (edgeWork > maxEdgeWork) {
+            exhausted = true;
+            rollback();
+            return false;
+          }
           if (!compatibleNodes(bestNb, nh, mTo.data(), mFrom.data())) continue;
           mTo[bestNb] = nh;
           mFrom[nh] = bestNb;
@@ -653,6 +704,10 @@ struct BondGraph {
           todo.pop_back();
           mTo[bestNb] = -1;
           mFrom[nh] = -1;
+          if (exhausted) {
+            rollback();
+            return false;
+          }
         }
         rollback();
         return false;
