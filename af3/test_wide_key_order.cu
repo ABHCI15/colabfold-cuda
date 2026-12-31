@@ -31,10 +31,14 @@ template<class T> T* allocate(size_t n) {
 int biasShift(int key, int q, int h) {
   constexpr int quarter[8][2] = {{6, 7}, {1, 2}, {2, 3}, {3, 4},
                                   {4, 5}, {5, 6}, {7, 1}, {1, 3}};
+  constexpr int alternate[8][2] = {{1, 4}, {1, 5}, {1, 6}, {2, 4},
+                                    {2, 5}, {2, 6}, {2, 7}, {3, 5}};
   const int offset = (key - q - h) & 7;
   const int group = ((q >> 3) ^ (q >> 6) ^ (q >> 9)) & 7;
   if (offset == 0) return 0;
-  return offset == quarter[group][0] || offset == quarter[group][1] ? 2 : 1;
+  const bool descending = ((q >> 3) & 7) > ((q >> 6) & 7);
+  const auto& pair = descending ? alternate[group] : quarter[group];
+  return offset == pair[0] || offset == pair[1] ? 2 : 1;
 }
 
 template<class T> void test(int n, bool transpose) {
