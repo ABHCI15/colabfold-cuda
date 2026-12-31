@@ -679,16 +679,21 @@ inline bool useQkv(int C, size_t A) {
 
 inline void runQkv(const float* x, const half* mod, const float* cosT, const float* sinT,
                    const half* wqkvg, uint16_t* qkv16, half* gate, int A, int S = 1) {
-  static std::map<const half*, half*> packedQkv;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packedQkv.clear(); }), true);
+  static LF_TLS std::map<const half*, half*> packedQkv;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packedQkv.clear(); }), true);
   (void)hook;
   half*& pw = packedQkv[wqkvg];
   if (!pw) {
     pw = wpool<half>((size_t)4 * 128 * 128);
     packAtomQkvWK<<<(unsigned)(((size_t)4 * 128 * 128 + 255) / 256), 256, 0, STREAM>>>(wqkvg, pw);
   }
-  static bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(atomQkv90K, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4_SMEM)); attr = true; }
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  static thread_local std::set<int> attrDevs;
+  if (!attrDevs.count(dev)) {
+    CK(cudaFuncSetAttribute(atomQkv90K, cudaFuncAttributeMaxDynamicSharedMemorySize, Q4_SMEM));
+    attrDevs.insert(dev);
+  }
   QkvParams p;
   p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.x = x; p.mod = mod; p.cosT = cosT; p.sinT = sinT; p.qkv16 = qkv16; p.gate = gate; p.A = A;
@@ -696,8 +701,8 @@ inline void runQkv(const float* x, const half* mod, const float* cosT, const flo
 }
 
 inline void run(float* x, const half* ctxh, const half* mod, const half* wao, const half* wup, const half* wdn, int A, int H, int S = 1) {
-  static std::map<const half*, std::pair<half*, half*>> packed;
-  static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
+  static LF_TLS std::map<const half*, std::pair<half*, half*>> packed;
+  static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
   const int nChunks = H / 64;
   auto& pk = packed[wup];
@@ -707,8 +712,13 @@ inline void run(float* x, const half* ctxh, const half* mod, const half* wao, co
     packAtomFfnWAttUpK<<<(unsigned)(((size_t)(2 * H + 128) * 128 + 255) / 256), 256, 0, STREAM>>>(wao, wup, pk.first, H);
     packAtomFfnWDnK<<<(unsigned)(((size_t)H * 128 + 255) / 256), 256, 0, STREAM>>>(wdn, pk.second, H);
   }
-  static bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(atomFfn90K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B)); attr = true; }
+  int dev = -1;
+  CK(cudaGetDevice(&dev));
+  static thread_local std::set<int> attrDevs;
+  if (!attrDevs.count(dev)) {
+    CK(cudaFuncSetAttribute(atomFfn90K, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_B));
+    attrDevs.insert(dev);
+  }
   Params p;
   p.tm_up = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.first, {128, 128, (uint64_t)(nChunks + 1)}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_dn = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pk.second, {64, 128, (uint64_t)nChunks}, {128, 16384}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
