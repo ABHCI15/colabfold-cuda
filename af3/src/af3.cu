@@ -760,6 +760,10 @@ static int foldMain(int argc, char** argv) {
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
     flash_d16_sp::resetJobState();
 #endif
+#if LF_FL_SP_128TILE != 0
+    fl90::SP128_ALLOWED = false;
+    fl90::sp128::meta().resetJobFlags();
+#endif
     diffdrv::resetInputBg80();
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
@@ -2187,6 +2191,44 @@ static int foldMain(int argc, char** argv) {
     }
 #endif
 #endif
+#if LF_FL_SP_128TILE != 0
+    int sp128H = M.has("trunk.pairformerBlocks.0.pairAttention1.heads")
+        ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.heads") : (t.C / 32);
+    if (M.has("trunk.pairformerBlocks.0.pairAttention2.heads")) {
+      const int h2 = (int)M.meta("trunk.pairformerBlocks.0.pairAttention2.heads");
+      if (h2 > sp128H) sp128H = h2;
+    }
+    const int sp128D = M.has("trunk.pairformerBlocks.0.pairAttention1.dimension")
+        ? (int)M.meta("trunk.pairformerBlocks.0.pairAttention1.dimension") : 32;
+    const bool sp128Gate = sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
+                           fl90::sp128::configuredN(t.n);
+    const bool sp128PvOk = sp128Gate && ((sp128H == 4)
+        ? [&] {
+            const auto pl = fl90::pvHaccPlan(t.n, 4, sp128D, fp8Asked90(), fp8Asked90());
+            return pl.use4x4 && pl.mode == 2 && pl.vScaleK > 0;
+          }()
+        : (fl90::gated4x4VScale(t.n, sp128H, sp128D) != 1.f));
+    const bool sp128Job = sp128Gate && fl90::sp128::eligibleJob(
+        t.n, sp128H, sp128D, fast && t.p16, hopperKernels(),
+        sparseAllowed(), approxAllowed(2), lfmath::allowApprox(),
+        flSpLimit > 0, !sharded(t), recycleTolerance <= 0,
+        !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED) && sp128PvOk &&
+        fl90::sp128::readyTU();
+    // Strictly noexcept RAII guard: resets TLS flags without cudaDeviceSynchronize() or CK() during unwinding
+    // (trunkGraph is destroyed noexcept by trunkGraphGuard; device buffers are released after sync).
+    fl90::sp128::Sp128JobGuard sp128Guard{
+        sp128Job, fl90::sp128::meta(), fl90::SP128_ALLOWED, fl90::SPARSE_PASS};
+    if (sp128Job) {
+      fl90::releaseSp128();
+      auto& m128 = fl90::sp128::meta();
+      m128.pendingN = t.n;
+      m128.pendingH = sp128H;
+      if (M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+        m128.chainFloor = fl90::sp128::buildChainFloor128(M.i("batch.asymId"), t.n, fl90::sp128::sp128ShortLen());
+      }
+      fl90::prepareSp128(t.n, sp128H);
+    }
+#endif
 #endif
 #if LF_SEER_SM89
     void* seerSm89Buf = nullptr;
@@ -2381,6 +2423,19 @@ static int foldMain(int argc, char** argv) {
       }
 #endif
 #if LF_FL_SP_PASSES != 0
+#if LF_FL_SP_128TILE != 0
+      if (sp128Job) {
+        fl90::sp128::meta().resetBias();
+      }
+      const bool sp128PassOn = sp128Job && (pass == 0 || fl90::sp128::meta().used);
+      const bool sp128Want = sp128PassOn && pass < fl90::sp128::sp128PassLimit(flSpLimit);
+      // An independent sparse path can keep SPARSE_PASS true across this transition.
+      // Never replay a graph that captured the other mask policy.
+      if (sp128Want != fl90::sp128::meta().passActive) {
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        fl90::sp128::meta().passActive = sp128Want;
+      }
+#endif
 #if LF_FL_SP_SEER != 0
       // Pass zero runs eagerly. A whole Chai grid can use packed 4x2
       // while a smaller chunk at the same n uses 2x2. Ask the actual
@@ -2398,13 +2453,27 @@ static int foldMain(int argc, char** argv) {
 #if LF_FL8_SP_SEER_SM100 || LF_FL8_SP_SEER_SM12
       if (seerBwJob && (pass == 0 || BW_SELECTOR.used)) seerJob = true;
 #endif
+#if LF_FL_SP_128TILE != 0
+      const bool wantFlSp = (seerJob && pass < flSpLimit) || sp128Want;
+#else
       const bool wantFlSp = seerJob && pass < flSpLimit;
+#endif
 #elif LF_FL_SP_QK
+#if LF_FL_SP_128TILE != 0
+      const bool wantFlSp = sp128Want;
+#else
       const bool wantFlSp = false;
+#endif
+#else
+#if LF_FL_SP_128TILE != 0
+      const bool wantFlSp = (fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
+                            recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                            lfmath::allowApprox() && (pass < flSpLimit)) || sp128Want;
 #else
       const bool wantFlSp = fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && !sharded(t) &&
                             recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             lfmath::allowApprox() && (pass < flSpLimit);
+#endif
 #endif
 #if LF_FL_SP_QK
       // SPARSE_PASS stays false during QK selection, so neither fused writer emits SEER metadata.
@@ -2492,7 +2561,13 @@ static int foldMain(int argc, char** argv) {
           (triquad::ST.foldOn && !trunkGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
 #endif
 #if LF_FL_SP_SEER != 0 && LF_FL_SP_PASSES != 0
+#if LF_FL_SP_128TILE != 0
+          ((seerJob || sp128PassOn) && !trunkGraph && pass == lastPass) ||
+#else
           (seerJob && !trunkGraph && pass == lastPass) ||
+#endif
+#elif LF_FL_SP_128TILE != 0 && LF_FL_SP_PASSES != 0
+          (sp128PassOn && !trunkGraph && pass == lastPass) ||
 #else
           (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
 #endif
@@ -2565,6 +2640,9 @@ static int foldMain(int argc, char** argv) {
       ++MEM_GEN;
       seerSm89Buf = nullptr;
     }
+#endif
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
+    if (sp128Job) { fl90::releaseSp128(); sp128Guard.active = false; }
 #endif
     SLOT_CAPTURED.clear();      // (no graph holds them now: OpenDDE's structural stage could not give back 1.9 GB after a smaller job - CODEX)
     if (M.has("batch.rnaTemplates")) releaseScratchStream({ "nucleo." });     // (a replayed graph kept them: 1 to 2 GB at 1,440 tokens - CODEX)
@@ -3932,6 +4010,9 @@ static int foldMain(int argc, char** argv) {
       if (code) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
         fl90::resetJobPvHacc();
+#if LF_FL_SP_128TILE != 0
+        fl90::releaseSp128();
+#endif
         fl90::PV_HACC_HOLD = false;
         FRAME_HOOK = nullptr;
         // A throw inside a pair update skips the normal resets. A later template

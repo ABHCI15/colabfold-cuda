@@ -26,6 +26,7 @@ void run8_4x4L64E1(const Params&, int, cudaStream_t, bool) { noE5(); }
 #endif
 // 8-bit Hopper 4x4 PV_HACC triangle attention kernels.
 #include "flash90_4x4_common.cuh"
+#include "flash90_sp_128.h"
 // Only the device helpers and layout constants are needed in this unit.
 #define LF_SEER_KERNEL_TU 1
 #include "seer_meta.cuh"
@@ -4839,6 +4840,18 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
     return m;
   };
+#if LF_FL_SP_128TILE != 0
+  auto getItemMask128 = [&](int q0, int row0, int h, bool isTrip, bool isPair) -> sp128::Mask128 {
+    if constexpr (!SPARSE) { return sp128::Mask128{~0ull, ~0ull}; }
+    const uint32_t* buf = p.spBuf;
+    const int qt0 = q0 >> 6;
+    if (tiles >= sp128::MIN_TILES && tiles <= sp128::MAX_TILES) {
+      const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
+      return sp128::readConsumerMask(buf, n, p.rows, heads, tiles, qt0, qt1, nq, row0, h, PAIR8 && isPair);
+    }
+    return sp128::Mask128{(uint64_t)getItemMask(q0, row0, h, isTrip, isPair), 0ull};
+  };
+#endif
   // LF_FL16_SEER_EARLY adapted for two query slots. Read the mask at
   // 1 and also send its first tile at 2. The slot metadata stays behind
   // qEmpty in both cases. The packed V implementation sets kvFirst to 0.
@@ -5013,6 +5026,72 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int t = 0; t < tStart; ++t) issueKV(t);
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
+#if LF_FL_SP_128TILE != 0
+        sp128::Mask128 spRem{};
+        if constexpr (EARLY_MASK) {
+          spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+          if constexpr (EARLY_KV) {
+            if constexpr (LAST < 64) { sp128::setTileBit(spRem, tiles - 1); }
+            if (k >= QSLOTS) {
+              if (spRem.lo) issueKV(__ffsll((long long)spRem.lo) - 1);
+              else if (spRem.hi) issueKV(64 + (__ffsll((long long)spRem.hi) - 1));
+            }
+          }
+        }
+        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
+        if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
+        if constexpr (SPARSE) {
+          if constexpr (!EARLY_MASK) { spRem = getItemMask128(q0, row0, h, isTrip, isPair); }
+          if constexpr (LAST < 64) {
+            if constexpr (!EARLY_KV) { sp128::setTileBit(spRem, tiles - 1); }
+            spMeta[qs] = (uint32_t)(__popcll((unsigned long long)spRem.lo) + __popcll((unsigned long long)spRem.hi));
+          } else {
+            const uint32_t cnt = (uint32_t)(__popcll((unsigned long long)spRem.lo) + __popcll((unsigned long long)spRem.hi));
+            const uint32_t lastBit = sp128::testTile(spRem, tiles - 1) ? 1u : 0u;
+            spMeta[qs] = (cnt << 1) | lastBit;
+          }
+          // Count the full mask before removing the tile already issued.
+          if constexpr (EARLY_KV) {
+            if (k >= QSLOTS) {
+              if (spRem.lo) spRem.lo &= spRem.lo - 1ull;
+              else if (spRem.hi) spRem.hi &= spRem.hi - 1ull;
+            }
+          }
+        }
+        const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
+        const int qHp = fixedP8 ? 0 : p.qHp;
+        const int qC0 = qHp ? 0 : (h * D), qR0 = row0 + h * qHp;
+        barExpect(qFull + qs, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, qC0, q0,          qR0);
+        tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, qC0, q0 + BQ,     qR0);
+        if constexpr (PAIR8) {
+          if (isPair) {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0,      qR0 + 4);
+            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + BQ, qR0 + 4);
+          } else {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+            if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+          }
+        } else {
+          tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+          if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+        }
+        if constexpr (SPARSE) {
+#pragma unroll 1
+          for (uint64_t rem = spRem.lo; rem != 0; rem &= (rem - 1)) {
+            issueKV(__ffsll((long long)rem) - 1);
+          }
+#pragma unroll 1
+          for (uint64_t rem = spRem.hi; rem != 0; rem &= (rem - 1)) {
+            issueKV(64 + (__ffsll((long long)rem) - 1));
+          }
+        } else {
+#pragma unroll 1
+          for (int t = tStart; t < tiles; ++t) {
+            issueKV(t);
+          }
+        }
+#else
         SpMaskT spRem = 0;
         if constexpr (EARLY_MASK) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
@@ -5067,6 +5146,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             issueKV(t);
           }
         }
+#endif
       }
     }
 #else
@@ -5146,6 +5226,74 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         for (int t = 0; t < tStart; ++t) issueKV(t);
         const int qs = (QSLOTS == 2) ? (k & 1) : 0;
         const uint32_t qPh = (QSLOTS == 2) ? ((uint32_t)(k >> 1) & 1u) : ((uint32_t)k & 1u);
+#if LF_FL_SP_128TILE != 0
+        sp128::Mask128 spRem{};
+        if constexpr (EARLY_MASK) {
+          spRem = getItemMask128(q0, row0, h, isTrip, isPair);
+          if constexpr (EARLY_KV) {
+            if constexpr (LAST < 64) { sp128::setTileBit(spRem, tiles - 1); }
+            if (k >= QSLOTS) {
+              if (spRem.lo) issueKV(__ffsll((long long)spRem.lo) - 1);
+              else if (spRem.hi) issueKV(64 + (__ffsll((long long)spRem.hi) - 1));
+            }
+          }
+        }
+        if (k >= QSLOTS) barWait(qEmpty + qs, qPh ^ 1u);
+        if constexpr (DYN_T) { if (dynOn) spMeta[2 + qs] = (uint32_t)dynItem; }
+        if constexpr (SPARSE) {
+          if constexpr (!EARLY_MASK) { spRem = getItemMask128(q0, row0, h, isTrip, isPair); }
+          if constexpr (LAST < 64) {
+            // Pinning the partial physical last tile keeps LAST < 64 on one dense-shaped consumer loop (eliminates
+            // branch duplication & stack spills while beating the old two-path consumer even with the extra tail tile).
+            if constexpr (!EARLY_KV) { sp128::setTileBit(spRem, tiles - 1); }
+            spMeta[qs] = (uint32_t)(__popcll((unsigned long long)spRem.lo) + __popcll((unsigned long long)spRem.hi));
+          } else {
+            const uint32_t cnt = (uint32_t)(__popcll((unsigned long long)spRem.lo) + __popcll((unsigned long long)spRem.hi));
+            const uint32_t lastBit = sp128::testTile(spRem, tiles - 1) ? 1u : 0u;
+            spMeta[qs] = (cnt << 1) | lastBit;
+          }
+          // Count the full mask before removing the tile already issued.
+          if constexpr (EARLY_KV) {
+            if (k >= QSLOTS) {
+              if (spRem.lo) spRem.lo &= spRem.lo - 1ull;
+              else if (spRem.hi) spRem.hi &= spRem.hi - 1ull;
+            }
+          }
+        }
+        const uint32_t qDst = su(smem) + O_Q + (uint32_t)qs * Q_QUAD;
+        const int qHp = fixedP8 ? 0 : p.qHp;
+        const int qC0 = qHp ? 0 : (h * D), qR0 = row0 + h * qHp;
+        barExpect(qFull + qs, isTrip ? (uint32_t)(3 * Q_TILE) : (uint32_t)Q_QUAD);
+        tma3H(hintQ, polQ, qDst,              &p.mq8, qFull + qs, qC0, q0,          qR0);
+        tma3H(hintQ, polQ, qDst + Q_TILE,     &p.mq8, qFull + qs, qC0, q0 + BQ,     qR0);
+        if constexpr (PAIR8) {
+          if (isPair) {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0,      qR0 + 4);
+            tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + BQ, qR0 + 4);
+          } else {
+            tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+            if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+          }
+        } else {
+          tma3H(hintQ, polQ, qDst + 2 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 2 * BQ, qR0);
+          if (!isTrip) tma3H(hintQ, polQ, qDst + 3 * Q_TILE, &p.mq8, qFull + qs, qC0, q0 + 3 * BQ, qR0);
+        }
+        if constexpr (SPARSE) {
+#pragma unroll 1
+          for (uint64_t rem = spRem.lo; rem != 0; rem &= (rem - 1)) {
+            issueKV(__ffsll((long long)rem) - 1);
+          }
+#pragma unroll 1
+          for (uint64_t rem = spRem.hi; rem != 0; rem &= (rem - 1)) {
+            issueKV(64 + (__ffsll((long long)rem) - 1));
+          }
+        } else {
+#pragma unroll 1
+          for (int t = tStart; t < tiles; ++t) {
+            issueKV(t);
+          }
+        }
+#else
         SpMaskT spRem = 0;
         if constexpr (EARLY_MASK) {
           spRem = getItemMask(q0, row0, h, isTrip, isPair);
@@ -5202,6 +5350,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
             issueKV(t);
           }
         }
+#endif
       }
     };
     if constexpr (COMPILE_3W) {
@@ -5645,7 +5794,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0)
+#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || LF_FL_SP_128TILE != 0
       if constexpr (SPARSE && LAST == 64) {
         const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
         const int spMid = (int)(spM >> 1) - 2;
@@ -6005,7 +6154,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
-#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0)
+#if LF_AF2_SEER8_ON || (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || LF_FL_SP_128TILE != 0
       if constexpr (SPARSE && LAST == 64) {
         const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
         const int spMid = (int)(spM >> 1) - 2;
@@ -6155,7 +6304,14 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
 #if !LF_FL8_3W
   if (bal.kvFirst == 3) { fprintf(stderr, "flash90_4x4: bal.kvFirst==3 requires LF_FL8_3W=1\n"); exit(1); }
 #endif
+#if LF_FL_SP_128TILE != 0
+  // (the gated kernel's sparse form has no split tail: with a tile choice made, the whole items win)
+  const bool spWide =
 #if LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
+      (p.gate8 != nullptr && p.spBuf != nullptr && p.spPrebuilt && useV8tPack) ||
+#endif
+      (p.n >= sp128::MIN_N && p.n <= sp128::MAX_N && p.spBuf != nullptr && p.spPrebuilt && useApprox);
+#elif LF_FL_SP_SEER != 0 && LF_FL8_SEER_WIDE
   // (the gated kernel's sparse form has no split tail: with a tile choice made, the whole items win)
   const bool spWide = p.gate8 != nullptr && p.spBuf != nullptr && p.spPrebuilt && useV8tPack;
 #else
@@ -6221,7 +6377,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
 #endif
   };
   auto launchSp = [&](auto btTag, auto k, int g, size_t sm, bool& ready) {
-#if LF_FL_SP_SEER != 0
+#if LF_FL_SP_SEER != 0 || LF_FL_SP_128TILE != 0
     if (!p.spPrebuilt) launchSpSel(btTag);
 #else
     launchSpSel(btTag);
@@ -6277,9 +6433,19 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
       }
       if constexpr (!E5) {
         static thread_local bool r0 = false, r2 = false, r4 = false;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
+        if (useApprox) {
+          if (p.spBuf != nullptr && p.spPrebuilt && !st.on &&
+              p.n >= sp128::MIN_N && p.n <= sp128::MAX_N) {
+            static thread_local bool sReady128G = false;
+            launchSp(std::false_type{}, fl8HotK<F8x4<LAST, false, true, 0, false, false, false, 0, true, true>>(), grid, SMEM + GLUT_B, sReady128G);
+            return;
+          }
+        }
+#endif
 #if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
         if (useApprox) {
-          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6) {
+          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6 && (!LF_FL_SP_128TILE || p.n <= 4096)) {
             auto k = streamRows8_4x4K<LAST, false, true, 0, false, false, false, 0, true, true>;
             static thread_local bool sReady = false;
             BalSched balSp = bal;
@@ -6493,6 +6659,17 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
       else         goBt0(std::false_type{});
       return;
     } else {
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
+      if constexpr (V8T_M == 0 && AP) {
+        if (!st.on && p.spBuf != nullptr && p.spPrebuilt &&
+            p.n >= sp128::MIN_N && p.n <= sp128::MAX_N) {
+          static thread_local bool sReady128F = false, sReady128T = false;
+          if (p.biasT) launchSp(std::true_type{},  fl8HotK<F8x4<LAST, false, true, 0, false, false, true, 0, false, true>>(), grid, SM, sReady128T);
+          else         launchSp(std::false_type{}, fl8HotK<F8x4<LAST, false, true, 0, false, false, false, 0, false, true>>(), grid, SM, sReady128F);
+          return;
+        }
+      }
+#endif
 #if LF_AF2_SEER8_ON
       if constexpr (V8T_M == 0 && AP) {
         if (p.spBuf && p.spBuf == seer::af2Mask8 && p.spPrebuilt && p.pv8tPack && !p.biasT) {
@@ -6511,7 +6688,7 @@ static void run8_4x4Impl(const Params& p, int sms, cudaStream_t stream, bool use
       } else {
 #if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
         if constexpr (V8T_M == 0 && AP) {
-          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6) {
+          if (p.spPrebuilt && p.spBuf && p.spBuf == seer::af2SoftMask && qt1 >= 6 && (!LF_FL_SP_128TILE || p.n <= 4096)) {
             auto launchSpV0 = [&](auto btTag) {
               auto k = streamRows8_4x4K<LAST, false, true, 0, false, false, decltype(btTag)::value, 0, false, true>;
               static thread_local bool sReady = false;
