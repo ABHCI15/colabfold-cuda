@@ -40,13 +40,15 @@ for line in open(f"{D}/perms.txt"):
     perms_in[(a, r)] = [alt.split() for alt in alts]
 
 PROTEIN = "ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL UNK".split()
-NUC = {21: "A", 22: "G", 23: "C", 24: "U", 26: "DA", 27: "DG", 28: "DC", 29: "DT"}   # (the featuriser's restype order)
+NUC = {22: "A", 23: "G", 24: "C", 25: "U", 26: "DA", 27: "DG", 28: "DC", 29: "DT"}   # (the featuriser's restype order; 21 is GAP, 30 is N/DN)
 
 
 def res_name(t):
     if lig[t]:
         return "GOL"   # (the job's only ligand)
     if dna[t] or rna[t]:
+        if aat[t] == 30:
+            return "DN" if dna[t] else "N"
         return NUC[aat[t]]
     return PROTEIN[aat[t]]
 
