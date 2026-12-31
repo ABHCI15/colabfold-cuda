@@ -1516,7 +1516,98 @@ template <class T> T* wpool(size_t n) {
 #endif
 #include "../../ef2/src/pair90.cuh"
 #include "gin256.cuh"      // (Hopper: the grid attention's input projection at 256 channels)
-#include "ginw90.cuh"      // (Hopper: the grid attention's input projection at 384 / 512 channels)
+#include "ginw90.cuh"
+#if LF_BILINEAR_QK_D16 && defined(LF_AF3_MAIN_TU)
+#include "bilin_qk16.h"
+#include <thread>
+namespace bilin_qk16 {
+inline std::map<const half*, const half*>& cacheMap() {
+  static LF_TLS std::map<const half*, const half*> c;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { c.clear(); }); hooked = true; }
+  return c;
+}
+inline void prepareModel() {
+  if (capturingNow() || fp8TriHopper() || !hopperKernels() || tri90::smCount() < 114 || !lfmath::allowApprox() || !approxAllowed(2) || sparseAllowed()) { return; }
+  auto& cache = cacheMap();
+  struct Item { const half* Wq; int C, heads; std::vector<half> hIn, hOut; bool ok = false; };
+  std::vector<Item> todo;
+  const std::string suffix = ".qProjection";
+  for (const auto& [name, e] : M.index) {
+    if (e.kind != 't' || name.size() <= suffix.size()) { continue; }
+    if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) { continue; }
+    const std::string pre = name.substr(0, name.size() - suffix.size());
+    if (!hasW(pre + ".qProjection") || !hasW(pre + ".actNormScale") || !hasW(pre + ".pairBiasProjection") || !hasW(pre + ".kProjection") || !hasW(pre + ".vProjection") || !hasW(pre + ".gatingQuery")) { continue; }
+    const int C = (int)lenW(pre + ".actNormScale");
+    const size_t bpLen = lenW(pre + ".pairBiasProjection");
+    if (C <= 0 || bpLen % (size_t)C != 0) { continue; }
+    const int heads = (int)(bpLen / (size_t)C);
+    if (heads * 32 != C || (C != 256 && C != 320 && C != 384)) { continue; }
+    if (C != 256 && ginw90::mode16() < 2) { continue; }
+    if (hasW(pre + ".qBias")) { continue; }
+    if (lenW(pre + ".qProjection") != (size_t)C * C || lenW(pre + ".kProjection") != (size_t)C * C) { continue; }
+    if (isDeadGridAttention(pre)) { continue; }
+    const std::string qkvg = qkvgWeight(pre, C, C, true);
+    const half* Wq = Wh(qkvg);
+    if (cache.find(Wq) != cache.end()) { continue; }
+    Item it;
+    it.Wq = Wq; it.C = C; it.heads = heads;
+    it.hIn.resize((size_t)C * 4 * C);
+    it.hOut.resize((size_t)C * 3 * C);
+    todo.push_back(std::move(it));
+  }
+  if (todo.empty()) { return; }
+  for (auto& it : todo) {
+    CK(cudaMemcpyAsync(it.hIn.data(), it.Wq, it.hIn.size() * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+  }
+  CK(cudaStreamSynchronize(STREAM));
+  const unsigned hw = std::thread::hardware_concurrency();
+  const unsigned nThr = std::max(1u, std::min<unsigned>((unsigned)todo.size(), std::min(16u, hw ? hw : 4u)));
+  std::vector<std::thread> workers;
+  workers.reserve(nThr);
+  for (unsigned t = 0; t < nThr; ++t) {
+    workers.emplace_back([&, t, nThr]() {
+      for (size_t i = t; i < todo.size(); i += nThr) {
+        todo[i].ok = compressHost(todo[i].hIn.data(), todo[i].C, todo[i].heads, todo[i].hOut.data());
+      }
+    });
+  }
+  for (auto& w : workers) { w.join(); }
+  bool anyUploaded = false;
+  for (auto& it : todo) {
+    if (it.ok) {
+      half* dev = wpool<half>(it.hOut.size());
+      CK(cudaMemcpyAsync(dev, it.hOut.data(), it.hOut.size() * sizeof(half), cudaMemcpyHostToDevice, STREAM));
+      cache[it.Wq] = dev;
+      anyUploaded = true;
+    } else {
+      cache[it.Wq] = nullptr;
+    }
+  }
+  if (anyUploaded) { CK(cudaStreamSynchronize(STREAM)); }
+}
+inline const half* maybeCompress(const half* Wq, int C, int heads) {
+  if ((C != 256 && C != 320 && C != 384) || heads * 32 != C) { return nullptr; }
+  auto& cache = cacheMap();
+  auto it = cache.find(Wq);
+  if (it != cache.end()) { return it->second; }
+  if (capturingNow()) { return nullptr; }
+  const size_t n4 = (size_t)C * 4 * C, n3 = (size_t)C * 3 * C;
+  std::vector<half> hIn(n4), hOut(n3);
+  CK(cudaMemcpyAsync(hIn.data(), Wq, n4 * sizeof(half), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  const half* res = nullptr;
+  if (compressHost(hIn.data(), C, heads, hOut.data())) {
+    half* dev = wpool<half>(n3);
+    CK(cudaMemcpyAsync(dev, hOut.data(), n3 * sizeof(half), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+    res = dev;
+  }
+  cache[Wq] = res;
+  return res;
+}
+}  // namespace bilin_qk16
+#endif      // (Hopper: the grid attention's input projection at 384 / 512 channels)
 #include "pairfuse80.cuh"  // (Ampere sm_80..sm_87: C=128 cross-module pairformer fusion)
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
 #include "pair_mla_host.cuh"
@@ -7373,7 +7464,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         ginPacked = kvPack && !g256 && (C <= 384 || n >= 700);      // (ginw90ManyK's packing form reads this pass, and will read the column pass)
         const bool first = r0 == 0;
         const std::string bp = pre + ".pairBiasProjection";
-        const float q8s = LF_Q16_BYTES && bytes16::active() && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox() ? scale * LOG2E : 0.f;
+        const half* wqQk16 = nullptr;
+#if LF_BILINEAR_QK_D16 && defined(LF_AF3_MAIN_TU)
+        if (gated16 && !wide8 && !g256K8 && vs != 1.f && D == 32 && Wd == C &&
+            lfmath::allowApprox() && approxAllowed(2) &&
+            !sparseAllowed() &&
+            !hasW(pre + ".qBias") && (C == 256 || C == 320 || C == 384) && heads * 32 == C) {
+          wqQk16 = bilin_qk16::maybeCompress(Wh(qkvg), C, heads);
+          if (wqQk16) {
+            fl90::GATE_OUT.qk16 = true;
+            fl90::GATE_OUT.sparseOk = false;  // Both selectors expect 4*C, not the packed 3*C.
+          }
+        }
+#endif
+        const int nqProj = wqQk16 ? (3 * Wd) : (4 * Wd);
+        const float q8s = (!wqQk16 && LF_Q16_BYTES && bytes16::active() && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox()) ? scale * LOG2E : 0.f;
 #if LF_BILINEAR_QK_D32_ANY
         fl90::QK32_ATTN = false;
 #endif
@@ -7391,13 +7496,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               false;
 #endif
           const bool qk32Pack8 = (LF_BILINEAR_QK_D32_8 != 0) && qk32Layer && g256K8 && kvPack != nullptr && std::is_same_v<T, half> && !seer8Want;
-          made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
+          made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqQk16 ? wqQk16 : Wh(qkvg), nqProj, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
                                   tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack, q8s,
                                   g256K8 ? qk32Pack8 : qk32Pack16);
           fl90::QK32_ATTN = tri90::QK32_WRITTEN;
 #else
-          made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), 4 * Wd, gateBias, qkvgOut, n,
+          made = tri90::gridIn256(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqQk16 ? wqQk16 : Wh(qkvg), nqProj, gateBias, qkvgOut, n,
                                   first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(wbn), first ? bias : nullptr, heads, stride,
                                   tr && swapBias, first ? prs : SIZE_MAX, g256K8 || (D == 64 && vs != 1.f) ? (scale * LOG2E) : 0.f, vs, kvPack, q8s);
 #endif
@@ -7406,7 +7511,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           if (!made) { fprintf(stderr, "grid attention: gin256 refused a chunk it had taken\n"); lfExit(1); }
         } else {
-          const half* wqUse = Wh(qkvg);
+          const half* wqUse = wqQk16 ? wqQk16 : Wh(qkvg);
 #if LF_VSMOOTH_WIDE_PLUS
           if (fl90::vsmoothWideOn() && !fl90::pv8ApproxOn() && C == 384 && g256K8 && gated8 && !wide8 &&
               fp8Asked90() && prs <= (size_t)INT_MAX && (!tr || RESIDUAL_UNTRANSPOSED || trOut8Ok) &&
@@ -7430,7 +7535,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             if (bridge->row16.g16 && (!first || rows != (size_t)n || fp8Asked90() || fp8TriHopper() ||
                 ginw90::mode16() < 2 || !haccAllowed() || !approxAllowed(2) || !fl90::trunkHacc16() ||
                 mg::WORLD > 1 || !tr90::wideHaccFlag() || (C != 320 && C != 384) ||
-                Wd != C || heads > ginw90::MAX_HEADS || kvPack || vBias16))
+                Wd != C || heads > ginw90::MAX_HEADS || kvPack || vBias16 || wqQk16))
               bridge->finish(pair, C);
 #endif
           }
@@ -7472,7 +7577,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             short320.trOut = trOutWhole;
           }
 #endif
-          made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, 4 * Wd, gateBias, qkvgOut, n,
+          made = ginw90::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), wqUse, C, nqProj, gateBias, qkvgOut, n,
                              first ? 0 : r0 * n, first ? pairs : prs, tr, Wh(bp), first ? bias : nullptr, heads, stride,
                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f, vs, kvPack, q8s, vBias16
 #if LF_MOL1_SHORT320 && defined(LF_AF3_MAIN_TU)

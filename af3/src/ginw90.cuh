@@ -7,6 +7,7 @@
 #include "h90_api.h"
 #include "toutw16_384.h"
 #include "kshard.h"
+#include "bilin_qk16_flags.h"
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
@@ -2436,6 +2437,9 @@ LF_H90_LAUNCH(cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Para
 LF_H90_LAUNCH(void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t stream));
 LF_H90_LAUNCH(cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream));
 #endif
+#if LF_BILINEAR_QK_D16
+LF_H90_LAUNCH(cudaError_t launchF16RS128TU_QK16(int C, bool hacc, int sms, const Params& p, cudaStream_t stream));
+#endif
 LF_H90_LAUNCH(void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStream_t stream));          // (ginw90many.cuh)
 #if LF_GOUTW_LN90
 LF_H90_LAUNCH(void launchE4_ColumnTU(int C, unsigned grid, const Params& p, cudaStream_t stream));
@@ -2511,7 +2515,7 @@ inline bool use(int C, int NQ, size_t rows, int heads) {
   const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
   const bool ok16 = (m16 >= 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||
                     (m16 == 1 && (C == 320 || C == 448 || (C == 384 && rows <= 100000)));
-  return (ok8 || ok16) && PAIR16 && NQ == 4 * C &&
+  return (ok8 || ok16) && PAIR16 && (NQ == 4 * C || (LF_BILINEAR_QK_D16 && !on8 && m16 >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) &&
          rows >= (size_t)h90Min() * h90Min() && heads > 0 && heads <= MAX_HEADS && !(rows >> 32);
 }
 
@@ -2574,7 +2578,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
     flushTout16();
   };
-  if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || NQ != 4 * C || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
+  if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
   const int CP = (C + 127) & ~127;
   const int NQp = 4 * CP;
   const size_t wRows = whi < rows ? whi : rows;
@@ -2588,16 +2592,23 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       static std::map<std::pair<const half*, const half*>, half*> packed256[2];      // ([1]: for queries stored as bytes)
       static const bool hook256 = (FORGET_HOOKS.push_back([] { packed256[0].clear(); packed256[1].clear(); }), true);
       (void)hook256;
+#if LF_BILINEAR_QK_D16
+      const bool qk16 = (NQ == 3 * C) && (C == 320 || C == 384);
+      const int nqPack = qk16 ? ((NQ + 127) / 128 * 128) : NQ;
+#else
+      constexpr bool qk16 = false;
+      const int nqPack = NQ;
+#endif
       half*& w16 = packed256[q8s != 0.f][{Wq, Wb}];
-      const size_t eQ = (size_t)NQ * C, eB = (size_t)heads * C;
+      const size_t eQ = (size_t)nqPack * C, eB = (size_t)heads * C;
       if (!w16) {
         w16 = wpool<half>(eQ + (size_t)16 * C);
-        CK(cudaMemsetAsync(w16 + eQ, 0, (size_t)16 * C * sizeof(half), STREAM));
+        CK(cudaMemsetAsync(w16 + (size_t)NQ * C, 0, (eQ - (size_t)NQ * C + (size_t)16 * C) * sizeof(half), STREAM));
         launchPackF16TU(Wq, Wb, w16, C, NQ, heads, q8s != 0.f ? -1 : 0, eQ, STREAM);
       }
       Params p{};
-      p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
-                          {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+      p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)nqPack, 1},
+                          {(uint64_t)C * 2, (uint64_t)nqPack * C * 2}, {64, 256, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.tm_o8 = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16 + eQ, {(uint64_t)C, 16ULL, 1},
                            {(uint64_t)C * 2, (uint64_t)16 * C * 2}, {64, 16, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
       p.tm_o = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, out, {(uint64_t)NQ, wRows, 1},
@@ -2643,7 +2654,11 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
       }
 #endif
 #if LF_TOUTW16_GIN16
+#if LF_BILINEAR_QK_D16
+      if (fromTout16 && fromTout16->done && !qk16) {
+#else
       if (fromTout16 && fromTout16->done) {
+#endif
         if (!hacc || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() ||
             mg::WORLD != 1 || (C != 320 && !((LF_TOUTW16_384 & 2) && C == 384)) || tr || q0 != 0 ||
             rows != (size_t)n * n || wRows != rows || kvPack || vBias16 || !fromTout16->pvOvf) {
@@ -2687,6 +2702,15 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
           rows == (size_t)n * n && bias && !gateBias && !kvPack && !vBias16 && vs == 1.f && q8s == 0.f &&
           launchShort320TU(p, grid, w16, out, *sh, STREAM, capturingNow())) {
         sh->done = true;
+        return true;
+      }
+#endif
+#if LF_BILINEAR_QK_D16
+      if (qk16) {
+        flushTout16();
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)nqPack, 1},
+                            {(uint64_t)C * 2, (uint64_t)nqPack * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        CK(launchF16RS128TU_QK16(C, hacc, tri90::smCount(), p, STREAM));
         return true;
       }
 #endif

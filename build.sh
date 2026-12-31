@@ -836,6 +836,15 @@ for port in "${ports[@]}"; do
   if [ ${#others[@]} -gt 1 ]; then
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
+      # The optional D16 unit is empty by default. Keep it with the other
+      # shared Hopper objects only in builds requesting the switch.
+      if [ "${x##*/}" = flash90_4x4_16_qk16_tu.cu ]; then
+        [ -z "$omit_h90_attn" ] || continue
+        case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+          *LF_BILINEAR_QK_D16*) ;;
+          *) continue ;;
+        esac
+      fi
       # Keep the 8-bit dispatcher and the hot unit with Blackwell selectors,
       # and all three ada384 units (real sm_89 kernels, optionally sm_12x).
       # Match individual filenames. A new split must first cover any extra

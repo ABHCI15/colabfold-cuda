@@ -1,4 +1,5 @@
 #pragma once
+#include "bilin_qk16_flags.h"
 #ifndef LF_FL16_4X4_TH
 #define LF_FL16_4X4_TH 7.f
 #endif
@@ -800,17 +801,34 @@ FL90_DEVI void copyBias4x4(const uint32_t (&B)[16], uint32_t (&S)[16]) {
   for (int i = 0; i < N / 4; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(S[i]) : "r"(B[i]));
 }
 
+#if LF_BILINEAR_QK_D16
+template <int N, int STG, int DQK = 32>
+#else
 template <int N, int STG>
+#endif
 FL90_DEVI void issueQK16_4x4(int s, uint32_t kdRowLo, uint32_t qRowAddr, uint32_t (&S)[16]) {
+#if !LF_BILINEAR_QK_D16
+  constexpr int DQK = 32;
+#endif
   fenceR(S); wgFence();
-  constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+  constexpr uint64_t KD_HI = (DQK == 16)
+      ? (((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62))
+      : (((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62));
   const uint32_t kdLo = kdRowLo + (uint32_t)s * (STG >> 4);
-  const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = kd0 + 2ull;
-  const uint64_t qa0 = desc64(qRowAddr), qa1 = qa0 + 2ull;
-  if constexpr (N == 16)      { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
-  else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
-  else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0);   mmaS48_SS(S, qa1, kd1); }
-  else                        { mmaS_SS(S, qa0, kd0);     mmaS_SS(S, qa1, kd1); }
+  const uint64_t kd0 = KD_HI | (uint64_t)kdLo;
+  const uint64_t qa0 = (DQK == 16) ? desc32(qRowAddr) : desc64(qRowAddr);
+  if constexpr (DQK == 16) {
+    if constexpr (N == 16)      { mmaSTail_SS(S, qa0, kd0); }
+    else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); }
+    else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); }
+    else                        { mmaS_SS(S, qa0, kd0); }
+  } else {
+    const uint64_t kd1 = kd0 + 2ull, qa1 = qa0 + 2ull;
+    if constexpr (N == 16)      { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
+    else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
+    else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0);   mmaS48_SS(S, qa1, kd1); }
+    else                        { mmaS_SS(S, qa0, kd0);     mmaS_SS(S, qa1, kd1); }
+  }
   wgCommit();
 }
 
@@ -1039,7 +1057,11 @@ FL90_DEVI void issueQK8_4x4(int s, uint32_t kdRowLo, uint32_t qRowAddr, uint32_t
   wgCommit();
 }
 
+#if LF_BILINEAR_QK_D16
+template <bool IS_FIRST, bool APPROX, int STG, bool BIAS_T = false, int P_SH = 4, int DQK = 32>
+#else
 template <bool IS_FIRST, bool APPROX, int STG, bool BIAS_T = false, int P_SH = 4>
+#endif
 FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
                                uint64_t vdLast, uint32_t kdRowLo, uint32_t qBAddr,
                                uint32_t (&S)[16], uint32_t (&C)[16], PVAcc4x4& accPrev, PVAcc4x4& acc,
@@ -1137,15 +1159,29 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
   fenceR(C); wgFence();
   acc.mma(S + 8,  vdLast + 1ull * 0x003fffc0ull);
   acc.mma(S + 12, vdLast);
-  constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+#if !LF_BILINEAR_QK_D16
+  constexpr int DQK = 32;
+#endif
+  constexpr uint64_t KD_HI = (DQK == 16)
+      ? (((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62))
+      : (((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62));
   const uint32_t kdLo = kdRowLo + (uint32_t)s * (STG >> 4);
-  const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = kd0 + 2ull;
-  const uint64_t qa0 = desc64(qBAddr), qa1 = qa0 + 2ull;
-  mmaS_SS(C, qa0, kd0); mmaS_SS(C, qa1, kd1);
+  const uint64_t kd0 = KD_HI | (uint64_t)kdLo;
+  const uint64_t qa0 = (DQK == 16) ? desc32(qBAddr) : desc64(qBAddr);
+  if constexpr (DQK == 16) {
+    mmaS_SS(C, qa0, kd0);
+  } else {
+    const uint64_t kd1 = kd0 + 2ull, qa1 = qa0 + 2ull;
+    mmaS_SS(C, qa0, kd0); mmaS_SS(C, qa1, kd1);
+  }
   wgCommit();
 }
 
+#if LF_BILINEAR_QK_D16
+template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false, int DQK = 32>
+#else
 template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false>
+#endif
 FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
                             uint64_t* full, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                             uint32_t kd0Lo, uint64_t qa0, uint64_t qa1, uint32_t (&S)[16]) {
@@ -1164,14 +1200,28 @@ FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
       }
     }
   }
+#if !LF_BILINEAR_QK_D16
+  constexpr int DQK = 32;
+#endif
   fenceR(S); wgFence();
-  constexpr uint64_t KD_HI = ((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62);
+  constexpr uint64_t KD_HI = (DQK == 16)
+      ? (((uint64_t)(256 >> 4) << 32) | ((uint64_t)3 << 62))
+      : (((uint64_t)(512 >> 4) << 32) | ((uint64_t)2 << 62));
   const uint32_t kdLo = kd0Lo + (uint32_t)s * (STG >> 4);
-  const uint64_t kd0 = KD_HI | (uint64_t)kdLo, kd1 = kd0 + 2ull;
-  if constexpr (N == 16) { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
-  else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
-  else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
-  else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
+  const uint64_t kd0 = KD_HI | (uint64_t)kdLo;
+  if constexpr (DQK == 16) {
+    (void)qa1;
+    if constexpr (N == 16) { mmaSTail_SS(S, qa0, kd0); }
+    else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); }
+    else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); }
+    else { mmaS_SS(S, qa0, kd0); }
+  } else {
+    const uint64_t kd1 = kd0 + 2ull;
+    if constexpr (N == 16) { mmaSTail_SS(S, qa0, kd0); mmaSTail_SS(S, qa1, kd1); }
+    else if constexpr (N == 32) { mmaSHalf_SS(S, qa0, kd0); mmaSHalf_SS(S, qa1, kd1); }
+    else if constexpr (N == 48) { mmaS48_SS(S, qa0, kd0); mmaS48_SS(S, qa1, kd1); }
+    else { mmaS_SS(S, qa0, kd0); mmaS_SS(S, qa1, kd1); }
+  }
   wgCommit();
 }
 
@@ -1305,7 +1355,11 @@ FL90_DEVI VCorr4x4 vcorrPre4x4(const Params& p, int h, int tig) {
   }
   return r;
 }
+#if LF_BILINEAR_QK_D16
+template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false, int DQK = 32>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+#else
 template <bool APPROX, bool VSUB = false, bool GATHER_E8 = false, int GATED = 0, bool PIN_OVF = false, bool HAS_GLUT = false>   // (GATED: 1 e4m3 out and gates, 2 bf16 out and f16 gates)
+#endif
 FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
                            int warp, int g, int tig, const PVAcc4x4& acc, uint32_t ovfMask, uint32_t ovfBitLo,
                            const float* gateLut = nullptr, const GPre4x4* gp = nullptr, const VCorr4x4* vcPre = nullptr
@@ -1377,9 +1431,16 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
             r[et] = *reinterpret_cast<const uint32_t*>(&b);
           }
         } else {
+#if LF_BILINEAR_QK_D16
+          constexpr size_t G_ROW_MUL = (DQK == 16) ? 3u : 4u;
+          constexpr size_t G_OFF_MUL = (DQK == 16) ? 2u : 3u;
+#else
+          constexpr size_t G_ROW_MUL = 4u;
+          constexpr size_t G_OFF_MUL = 3u;
+#endif
           uint32_t gw[4] = {0u, 0u, 0u, 0u};
           if (on) {
-            const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
+            const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * G_ROW_MUL * W2 + G_OFF_MUL * W2 + h * 32 + tig * 8);
             gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
           }
           lanes4x4w(tig, gw);
@@ -1391,9 +1452,16 @@ FL90_DEVI void writeOut4x4(const Params& p, int row0, int wg, int h, int qOff,
           }
         }
       } else {
+#if LF_BILINEAR_QK_D16
+        constexpr size_t G_ROW_MUL = (DQK == 16) ? 3u : 4u;
+        constexpr size_t G_OFF_MUL = (DQK == 16) ? 2u : 3u;
+#else
+        constexpr size_t G_ROW_MUL = 4u;
+        constexpr size_t G_OFF_MUL = 3u;
+#endif
         uint32_t gw[4] = {0u, 0u, 0u, 0u};
         if (on) {
-          const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * 4 * W2 + 3 * W2 + h * 32 + tig * 8);
+          const uint4 v = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(p.gate8) + ((size_t)(row0 + wg) * p.n + i) * G_ROW_MUL * W2 + G_OFF_MUL * W2 + h * 32 + tig * 8);
           gw[0] = v.x; gw[1] = v.y; gw[2] = v.z; gw[3] = v.w;
         }
         lanes4x4w(tig, gw);

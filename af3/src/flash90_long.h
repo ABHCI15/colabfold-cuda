@@ -1,4 +1,5 @@
 #pragma once
+#include "bilin_qk16_flags.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -57,6 +58,10 @@ bool launchStreamRows16_4x2BsTU(const Params& p, int sms, int last, bool rowHead
 #endif
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl);
+#if LF_BILINEAR_QK_D16
+void launchStreamRows16_4x4Qk16TU(const Params& p, int sms, int last, bool rowHeads,
+                                  cudaStream_t stream, bool usePdl);
+#endif
 void launchStreamRows8TU(const Params& p, int sms, int last, int prefix, bool useQq, bool rowHeads,
                          cudaStream_t stream, bool usePdl);
 bool launchStreamRows8_4x2TU(const Params& p, int sms, int last, bool rowHeads, bool oddSolo,

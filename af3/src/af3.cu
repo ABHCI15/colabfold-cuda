@@ -614,6 +614,9 @@ static int foldMain(int argc, char** argv) {
 #if LF_GLU256_80
   if (haveWeights && fast) glu256_80::prepare();
 #endif
+#if LF_BILINEAR_QK_D16 && defined(LF_AF3_MAIN_TU)
+  if (haveWeights && fast) { bilin_qk16::prepareModel(); }
+#endif
 #if LF_TRI_WIDE_ADA && defined(LF_AF3_MAIN_TU)
   if (haveWeights && fast) triwa::prepareModel();
 #endif
@@ -812,6 +815,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_TRANS_WIDE_ADA && defined(LF_AF3_MAIN_TU)
     trans_wide_ada::prepareModel();
+#endif
+#if LF_BILINEAR_QK_D16 && defined(LF_AF3_MAIN_TU)
+    bilin_qk16::prepareModel();
 #endif
 #if LF_GRIDIN_WIDE_ADA && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
     gridwa::prepareModel();
