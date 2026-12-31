@@ -405,6 +405,8 @@ done
 rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
 # The stamp covers the featuriser, both probes and their headers. After compiling by hand, rm <binary>.stamp.
 rf_src=("$here"/cpp/rfd4p/featurise/{featurise,assign-probe,superpose-probe}.cpp)
+rf_main="$here/cpp/rfd4p/featurise/tool_main.cpp"       # (older cpp checkouts have none: there the tool compiles from featurise.cpp itself)
+[ ! -f "$rf_main" ] || rf_src+=("$rf_main")
 mapfile -t host_files < <(includes "${rf_src[@]}")
 rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "${rf_src[@]}" "$here"/cpp/rfd4p/featurise/*.h \
   "$here"/cpp/rfd4p/featurise/*.inc \
@@ -425,11 +427,11 @@ if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
     && run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
-    && run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
-      >> "$log" 2>&1 \
-    && run_build_job 4608 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
+    && run_build_job 2048 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
          -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
          >> "$log" 2>&1 \
+    && { if [ -f "$rf_main" ]; then tool=(-x c++ "$rf_main" -x none "$rfobj.building"); else tool=("$here/cpp/rfd4p/featurise/featurise.cpp"); fi
+         run_build_job 2048 g++ -std=c++17 -O2 -ffp-contract=off -pthread "${tool[@]}" -ldl -o "$rfbin.building" >> "$log" 2>&1; } \
     && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
     && echo "built rfd4p-featurise" >> "$log" \
     || { echo "FAILED rfd4p-featurise" >> "$log"; echo failed > "$rfbin.stamp"; exit 1; } ) &

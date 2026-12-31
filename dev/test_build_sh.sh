@@ -194,14 +194,16 @@ src=link; out=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift ;;
-    *.cu|*.cpp) src="${1##*/}" ;;
+    *.cu|*.cpp) src="${1##*/}"; [[ $1 != */rfd4p/featurise/featurise.cpp ]] || src=rfd4p.cpp ;;
   esac
   shift
 done
 [ -n "$out" ] || exit 1
 case "$src" in
-  af3.cu|ef2.cu|kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
-  flash90_4x4*) mib=2048 ;;
+  rfd4p.cpp) mib=2048 ;;
+  kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
+  af3.cu|ef2.cu) mib=2560 ;;             # (their kernels stand in kshard files)
+  flash90_4x4*) mib=2560 ;;
   *) mib=1024 ;;
 esac
 # Keep each trace event a single append, including g++ and the final links.
