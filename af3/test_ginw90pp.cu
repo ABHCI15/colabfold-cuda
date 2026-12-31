@@ -2,6 +2,7 @@
 //   nvcc -std=c++17 -arch=sm_90a -O2 --default-stream per-thread af3/test_ginw90pp.cu -o test-ginw90pp -ldl ; ./test-ginw90pp [n ...]
 #include <vector>
 #include "src/ginw90_tu.cu"
+#include "src/ginw90pp.cuh"  // The standalone test needs both writers in this translation unit.
 
 int main(int argc, char** argv) {
   int dev, sms, bad = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
