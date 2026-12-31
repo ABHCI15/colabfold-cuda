@@ -106,15 +106,26 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                      float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
                      const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
-                     int n, int np, cudaStream_t stream) {
+                     int n, int np, cudaStream_t stream
+#if LF_TRIPROD8H
+                     , const float* inSc
+#endif
+                     ) {
 #if LF_TRIOUT_G8 && LF_TOUT_TIN_G8
   const unsigned tiles = ((unsigned)n + 15) / 16 * (unsigned)n, blocks = (tiles + TOG_WARPS - 1) / TOG_WARPS;
   toutTinG8K<<<blocks, 32 * TOG_WARPS, toutTinG8Smem(), stream>>>(
       prodT, cnScale, cnOffset, Wo, lnScale, lnOffset, Wg8, alphaOut, reinterpret_cast<__nv_bfloat16*>(pair),
-      mask, inLnScale, inLnOffset, WtIn8, alphaIn, aIn, bIn, n, np);
+      mask, inLnScale, inLnOffset, WtIn8, alphaIn, aIn, bIn, n, np
+#if LF_TRIPROD8H
+      , inSc
+#endif
+      );
 #else
   (void)prodT; (void)cnScale; (void)cnOffset; (void)Wo; (void)lnScale; (void)lnOffset; (void)Wg8; (void)alphaOut;
   (void)pair; (void)mask; (void)inLnScale; (void)inLnOffset; (void)WtIn8; (void)alphaIn; (void)aIn; (void)bIn;
+#if LF_TRIPROD8H
+  (void)inSc;
+#endif
   (void)n; (void)np; (void)stream;
 #endif
 }

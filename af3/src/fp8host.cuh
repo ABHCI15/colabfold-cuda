@@ -212,6 +212,11 @@ struct FuseTinG8 {
   F8* a8 = nullptr;
   F8* b8 = nullptr;
   int n = 0, np = 0;
+#if LF_TRIPROD8H
+  const half* inWp = nullptr;
+  const float* inSc = nullptr;
+  unsigned* inOvf = nullptr;
+#endif
 };
 inline LF_TLS FuseTinG8 FUSE_TIN_G8;
 inline bool toutTinG8SizeOk(int n) {
@@ -239,7 +244,11 @@ inline void toutTinG8(const std::string& pre, const half* wt, const __nv_bfloat1
   launchToutTinG8(prodT, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), 128, 32),
                   W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt + 4 * 128 * 128, w.inv / XN_SCALE,
                   pair, FUSE_TIN_G8.mask, FUSE_TIN_G8.inLnScale, FUSE_TIN_G8.inLnOffset, FUSE_TIN_G8.WtIn8, FUSE_TIN_G8.alphaIn,
-                  a8, b8, n, np, STREAM);
+                  a8, b8, n, np, STREAM
+#if LF_TRIPROD8H
+                  , FUSE_TIN_G8.inSc
+#endif
+                  );
   FUSE_TIN_G8.a8 = a8;
   FUSE_TIN_G8.b8 = b8;
   FUSE_TIN_G8.done = true;

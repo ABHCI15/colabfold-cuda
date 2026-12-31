@@ -2928,6 +2928,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         const bool skipTinG8 = !outgoing && outG8 && C == 128 && f8a::FUSE_TIN_G8.done &&
                                f8a::FUSE_TIN_G8.a8 == a8 && f8a::FUSE_TIN_G8.b8 == b8 &&
                                f8a::FUSE_TIN_G8.n == n && f8a::FUSE_TIN_G8.np == np8;
+#if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
+        const float* fusedTp8Sc = skipTinG8 ? f8a::FUSE_TIN_G8.inSc : nullptr;
+        unsigned* fusedTp8Ovf = skipTinG8 ? f8a::FUSE_TIN_G8.inOvf : nullptr;
+#endif
         if (skipTinG8) f8a::FUSE_TIN_G8 = {};
 #if LF_TOUTW90_GIN8
         bool privOutT2 = false;
@@ -3002,18 +3006,26 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool t28 = !skipTinG8 && !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
-          unsigned* tp8Ovf = nullptr;
+          unsigned* tp8Ovf = fusedTp8Ovf;
           const float* tp8Sc = (t28 && C == 128)
               ? triprod8h::plan(np8, cs8, C, K, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                 Wh(pre + ".projection"), a8, b8, pb, &tp8Ovf)
-              : nullptr;
+              : fusedTp8Sc;
           const bool in8 = skipTinG8 || (t28 && (tp8Sc
               ? triprod8h::runIn(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
                                  pair, mask, (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C, tp8Sc)
               : f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16),
                             pair, mask, (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C)));
-          const bool fuseTinG8 = outgoing && outG8 && in8 && !tp8Sc && f8a::toutTinG8Takes(pb, pair, a8, b8, n, np8);
-          const bool fuseGinG8 = !outgoing && outG8 && in8 && !tp8Sc && f8a::toutGinP16Takes(pb, pair, n);
+          bool fuseTinG8 = outgoing && outG8 && in8 && f8a::toutTinG8Takes(pb, pair, a8, b8, n, np8);
+          if (fuseTinG8 && tp8Sc) {
+            // Plan for the incoming weights only after the real buffers are
+            // known. A declined plan must keep the outgoing product untransposed.
+            auto& f = f8a::FUSE_TIN_G8;
+            if (K == C && cs8 == (size_t)np8 * np8 && f.inWp)
+              f.inSc = triprod8h::plan(np8, cs8, C, K, f.inLnScale, f.inLnOffset, f.inWp, a8, b8, pb, &f.inOvf);
+            fuseTinG8 = f.inSc != nullptr;
+          }
+          const bool fuseGinG8 = !outgoing && outG8 && in8 && f8a::toutGinP16Takes(pb, pair, n);
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
           const bool fuseGin8h12 = !outgoing && outG8 && in8 && !tp8Sc && !fuseGinG8 && toutgin8h12::takes(pb, pair, n, np8);
 #else
@@ -3211,7 +3223,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
 #if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
           if (tp8Sc && in8)
-            triprod8h::runProd(np8, cs8, K, alpha, outgoing ? a8 : b8, outgoing ? b8 : a8, pb, tp8Sc + 2 * C, tp8Ovf);
+            triprod8h::runProd(np8, cs8, K, alpha, outgoing && !fuseTinG8 ? a8 : b8, outgoing && !fuseTinG8 ? b8 : a8,
+                               pb, tp8Sc + 2 * C, tp8Ovf);
           else if (outgoing && !fuseTinG8 && !fuseMx12 && !fuseTinW8) triContractTN(np8, cs8, K, alpha, a8, b8, pb, f8, 0, prodLim);
           else triContractTN(np8, cs8, K, alpha, b8, a8, pb, f8, 0, prodLim);
 #else
@@ -8986,6 +8999,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         f8a::FUSE_TIN_G8 = { true, false, MASK_ALL_ONES ? nullptr : mask,
                              W(inPre + ".leftNormInputScale"), W(inPre + ".leftNormInputOffset"),
                              wIn.wt, wIn.inv / f8a::XN_SCALE, nullptr, nullptr, n, np8Tri };
+#if LF_TRIPROD8H && defined(LF_AF3_MAIN_TU)
+        f8a::FUSE_TIN_G8.inWp = Wh(inPre + ".projection");
+#endif
       }
     }
 #if LF_MXFP8_TOUT_TIN_SM12 && LF_MXFP8_TRIOUT_SM12 && LF_MXFP8_TRIIN_SM12 && LF_MXFP8_TRIIN_1PWIDE_SM12 && defined(LF_AF3_MAIN_TU)

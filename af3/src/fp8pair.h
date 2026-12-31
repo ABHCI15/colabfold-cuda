@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include "grid_qg_pack.h"
+#include "triprod8h.h"
 #include "vsmooth_sm89.h"
 namespace f8a {
 struct Rect { int i0 = 0, J = 0, j0 = 0; size_t size = 0; bool T = false; int ab0 = 0, ab1 = -1; };
@@ -60,7 +61,11 @@ void launchToutTinG8(const __nv_bfloat16* prodT, const float* cnScale, const flo
                      const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wg8, float alphaOut,
                      float* pair, const float* mask, const float* inLnScale, const float* inLnOffset,
                      const __nv_fp8_e4m3* WtIn8, float alphaIn, __nv_fp8_e4m3* aIn, __nv_fp8_e4m3* bIn,
-                     int n, int np, cudaStream_t stream);
+                     int n, int np, cudaStream_t stream
+#if LF_TRIPROD8H
+                     , const float* inSc = nullptr
+#endif
+                     );
 // sm_89: fuse incoming triOutG8K with row gp12::gridInP16K<true, true, H> (toutGinP16K, bit-exact). Off: -DLF_TOUT_GIN_P16=0
 #ifndef LF_TOUT_GIN_P16
 #define LF_TOUT_GIN_P16 1
