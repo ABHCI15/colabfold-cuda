@@ -1943,12 +1943,27 @@ mx8GridIn1PBigK(const __grid_constant__ CUtensorMap tmW,
   (void)wbT; (void)biasOut; (void)heads; (void)biasStride; (void)biasSwap; (void)biasScale;
 #endif
 
-  uint32_t sA[NK64][MT];
+#if LF_MOL1_F8L128_SM12
+  constexpr bool PACK_SA = F8OUT && C == 320 && HMAX == 0;
+#else
+  constexpr bool PACK_SA = false;
+#endif
+  uint32_t sA[NK64][PACK_SA ? (MT + 1) / 2 : MT];
   const int rA0 = wm * WM + g + ((lane & 1) << 3);
 #pragma unroll
-  for (int kb = 0; kb < NK64; ++kb)
+  for (int kb = 0; kb < NK64; ++kb) {
+    if constexpr (PACK_SA) {
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) sA[kb][mt] = (uint32_t)sSfX[kb * BM + rA0 + mt * 16];
+      for (int mp = 0; mp < (MT + 1) / 2; ++mp) {
+        const uint32_t lo = (uint32_t)sSfX[kb * BM + rA0 + (mp * 2) * 16];
+        const uint32_t hi = (mp * 2 + 1 < MT) ? (uint32_t)sSfX[kb * BM + rA0 + (mp * 2 + 1) * 16] : 0u;
+        sA[kb][mp] = lo | (hi << 16);
+      }
+    } else {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt) sA[kb][mt] = (uint32_t)sSfX[kb * BM + rA0 + mt * 16];
+    }
+  }
   fence_async_smem();
   __syncthreads();
 
@@ -2017,10 +2032,13 @@ mx8GridIn1PBigK(const __grid_constant__ CUtensorMap tmW,
         for (int mt = 0; mt < MT; ++mt) {
           const int cur = mt & 1, nxt = cur ^ 1;
           if (mt + 1 < MT) ldsm4(aReg[nxt], sXbase + offA(kb, mt + 1, kk));
+          uint32_t sAmt;
+          if constexpr (PACK_SA) sAmt = (mt & 1) ? (sA[kb][mt >> 1] >> 16) : (sA[kb][mt >> 1] & 0xFFFFu);
+          else                   sAmt = sA[kb][mt];
 #pragma unroll
           for (int nt = 0; nt < NT; ++nt) {
-            if (kk == 0) mx8<0>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sBReg[nt]);
-            else         mx8<1>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sA[kb][mt], sBReg[nt]);
+            if (kk == 0) mx8<0>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sAmt, sBReg[nt]);
+            else         mx8<1>(af[mt][nt], aReg[cur], bReg[nt][0], bReg[nt][1], sAmt, sBReg[nt]);
           }
         }
       }
@@ -2417,6 +2435,7 @@ bool ready() {
 #if LF_MXFP8_GRID_1PBIG_448_SM12
       if (prep1PBigExtPair<448, 0, 128, SMEM_1PBIG_448_128, true>(targetBin, maxSm)) ready1PBigF8Mask |= (1 << 1);
 #endif
+      if (prep1PBigExtPair<320, 0, 0, SMEM_1PBIG_320, true>(targetBin, maxSm)) ready1PBigF8Mask |= (1 << 2);
 #endif
     } else {
       (void)cudaGetLastError();
@@ -3001,11 +3020,15 @@ bool launchGridInPairBias1PBig(int C, bool tr, const void* pairP16, const float*
 #endif
 #include "mx8grid12_mpfa.inc"
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
-#if LF_MXFP8_GRID_1PBIG_448_SM12
 bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                              const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,
                              int n, size_t r0, size_t rows, int N, int Wd, unsigned* ovf, cudaStream_t stream) {
-  if (C != 448 || !tmW || !pairP16 || !lnScale || !lnOffset || !sfW || !f8.q8 || !f8.k8 || !f8.v8 || !f8.g16) return false;
+#if LF_MXFP8_GRID_1PBIG_448_SM12
+  if (C != 320 && C != 448) return false;
+#else
+  if (C != 320) return false;
+#endif
+  if (!tmW || !pairP16 || !lnScale || !lnOffset || !sfW || !f8.q8 || !f8.k8 || !f8.v8 || !f8.g16) return false;
   if (!std::isfinite(f8.qScale8) || f8.qScale8 <= 0.f) return false;
   if (n <= 0 || Wd <= 0 || N <= 0 || 4 * Wd != N || (Wd & 31) != 0) return false;
   if ((((uintptr_t)pairP16 | (uintptr_t)f8.q8 | (uintptr_t)f8.k8 | (uintptr_t)f8.v8 | (uintptr_t)f8.g16) & 15u) != 0) return false;
@@ -3014,8 +3037,10 @@ bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* l
   if (rows == 0) return true;
   if (rows > (size_t)UINT32_MAX / (size_t)n) return false;
   const size_t prs = rows * (size_t)n;
-  if (!(ready1PBigF8Mask & (1 << 1))) return false;
-  const size_t gridSz = (prs + 127u) / 128u;
+  const bool is320 = (C == 320);
+  if (!(ready1PBigF8Mask & (is320 ? (1 << 2) : (1 << 1)))) return false;
+  const size_t bm = is320 ? 192u : 128u;
+  const size_t gridSz = (prs + bm - 1u) / bm;
   if (gridSz > (size_t)UINT32_MAX) return false;
   if (r0 > SIZE_MAX / (size_t)n || r0 * (size_t)n > SIZE_MAX - prs) return false;
   if (tr && ((size_t)n > SIZE_MAX / (size_t)n || r0 > (size_t)n || rows > (size_t)n - r0)) return false;
@@ -3030,15 +3055,25 @@ bool launchGridInPair1PBigF8(int C, bool tr, const void* pairP16, const float* l
       rangesOverlap(pairP16, pairBytes, f8.g16, gBytes)) return false;
   const P16* pair = reinterpret_cast<const P16*>(pairP16);
   const unsigned grid = (unsigned)gridSz;
-  if (tr) mx8GridIn1PBigK<448, true,  0, 128, true><<<grid, 16 * 32, SMEM_1PBIG_448_128, stream>>>(
-      *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
-      f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
-  else    mx8GridIn1PBigK<448, false, 0, 128, true><<<grid, 16 * 32, SMEM_1PBIG_448_128, stream>>>(
-      *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
-      f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
+  if (is320) {
+    if (tr) mx8GridIn1PBigK<320, true,  0, 0, true><<<grid, 12 * 32, SMEM_1PBIG_320, stream>>>(
+        *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
+        f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
+    else    mx8GridIn1PBigK<320, false, 0, 0, true><<<grid, 12 * 32, SMEM_1PBIG_320, stream>>>(
+        *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
+        f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
+  } else {
+#if LF_MXFP8_GRID_1PBIG_448_SM12
+    if (tr) mx8GridIn1PBigK<448, true,  0, 128, true><<<grid, 16 * 32, SMEM_1PBIG_448_128, stream>>>(
+        *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
+        f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
+    else    mx8GridIn1PBigK<448, false, 0, 128, true><<<grid, 16 * 32, SMEM_1PBIG_448_128, stream>>>(
+        *tmW, pair, lnScale, lnOffset, sfW, gateBias, nullptr, nullptr, nullptr, 0, n, 0, false, 0.f, r0, prs, N, Wd, ovf,
+        f8.q8, f8.k8, f8.v8, f8.g16, f8.qScale8);
+#endif
+  }
   return check1PLaunch(stream);
 }
-#endif
 #if LF_MXFP8_GRID_BIAS_SM12
 bool launchGridInPairBias1PBigF8(int C, bool tr, const void* pairP16, const float* lnScale, const float* lnOffset,
                                  const CUtensorMap* tmW, const uint16_t* sfW, const float* gateBias, const F8Out& f8,

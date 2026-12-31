@@ -180,7 +180,7 @@ inline bool can1P256(size_t prs) {
 // Require >= 3 full 1-CTA/SM waves so short 2-wave grids stay on 2-pass:
 //   C=320, 384 (BM=192): n >= 329 on 188 SMs (ceil(329^2/192) = 564 == 3*188).
 //   C=448, 512 (BM=128): n >= 269 on 188 SMs (ceil(269^2/128) = 566 >= 3*188).
-inline bool can1PBig(size_t prs, int C) {
+inline bool can1PBig(size_t prs, int C, bool ignoreWave = false) {
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12
   if (ccOf() != 120 && ccOf() != 121) return false;
 #if LF_MXFP8_GRID_1PBIG_448_SM12
@@ -194,6 +194,7 @@ inline bool can1PBig(size_t prs, int C) {
 #endif
   const int sms = gemm16Sms();
   if (sms <= 0 || !fitsSmem(smem1PBig(C))) return false;
+  if (ignoreWave) return true;
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   const size_t bm = (C == 448 || C == 512) ? 128u : 192u;
 #else
@@ -247,7 +248,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 
   const int N = 4 * Wd;
 #if LF_MXFP8_GRID_1P256_SM12
-  if (C == 256 && p->hasTmW64 && can1P256(prs)) {
+  if (!f8Opt && C == 256 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPair1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
@@ -257,21 +258,26 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
 #endif
 #if LF_MXFP8_GRID_1PBIG_SM12
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
-  if ((C == 320 || C == 384 || C == 448 || C == 512) && can1PBig(prs, C)) {
+  if ((C == 320 || C == 384 || C == 448 || C == 512) && can1PBig(prs, C, f8Opt != nullptr)) {
 #else
-  if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C)) {
+  if ((C == 320 || C == 384 || C == 512) && can1PBig(prs, C, f8Opt != nullptr)) {
 #endif
     CK(cudaGetLastError());
-#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
-    if (f8Opt && C == 448 && launchGridInPair1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
-                                                     *reinterpret_cast<const F8Out*>(f8Opt),
-                                                     n, r0, rows, N, Wd, ovf, STREAM)) {
+#if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
+#if LF_MXFP8_GRID_1PBIG_448_SM12
+    const bool f8COk = (C == 320 || C == 448);
+#else
+    const bool f8COk = (C == 320);
+#endif
+    if (f8Opt && f8COk && launchGridInPair1PBigF8(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias,
+                                                  *reinterpret_cast<const F8Out*>(f8Opt),
+                                                  n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
     }
     if (f8Opt) return false;
 #endif
-    if (launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
+    if (!f8Opt && launchGridInPair1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                               n, r0, rows, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
       return true;
@@ -280,7 +286,7 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
-  if ((C == 320 || C == 384) && p->hasTmW64 && can1PWide(prs, C, N)) {
+  if (!f8Opt && (C == 320 || C == 384) && p->hasTmW64 && can1PWide(prs, C, N)) {
     CK(cudaGetLastError());
     if (launchGridInPair1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                n, r0, rows, N, Wd, ovf, STREAM)) {
@@ -290,15 +296,15 @@ inline bool runGridInPair(const std::string& pre, const float* pair,
     CK(cudaGetLastError());
   }
 #endif
+#if LF_MOL1_F8L128_SM12
+  if (f8Opt) return false;
+#endif
   const int rChunk = chunkRows(prs, C, N, false);
   const int allocPad = (rChunk + 127) & ~127;
   uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if ((((uintptr_t)x8) & 15u) != 0) return false;
 
-#if LF_MOL1_F8L128_SM12
-  if (f8Opt) return false;
-#endif
   const bool ok = launchGridInPair(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                    x8, sfX, n, r0, rows, N, Wd, rChunk, ovf, STREAM);
   if (ok) fl90::PV_HACC_USED = true;
@@ -443,7 +449,7 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
 
   const int N = 4 * Wd;
 #if LF_MXFP8_GRID_1P256_SM12
-  if (C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)) {
+  if (!f8Opt && C == 256 && heads <= 8 && p->hasTmW64 && can1P256(prs)) {
     if (launchGridInPairBias1P256(tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
@@ -457,13 +463,13 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   const bool extHeadOk = (C == 384) ? (heads <= 12) : (heads <= 16);
 #if LF_MXFP8_GRID_1PBIG_448_SM12
   const bool extLenOk = (heads <= 8) || (C == 448 || C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
-  if ((C == 320 || C == 384 || C == 448 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+  if ((C == 320 || C == 384 || C == 448 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C, f8Opt != nullptr)) {
 #else
   const bool extLenOk = (heads <= 8) || (C == 512) || (n >= LF_MXFP8_GRID_1PBIG_H12_MIN_N);
-  if ((C == 320 || C == 384 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C)) {
+  if ((C == 320 || C == 384 || C == 512) && extHeadOk && extLenOk && can1PBig(prs, C, f8Opt != nullptr)) {
 #endif
 #else
-  if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C)) {
+  if ((C == 320 || C == 384 || C == 512) && heads <= 8 && can1PBig(prs, C, f8Opt != nullptr)) {
 #endif
     CK(cudaGetLastError());
 #if LF_MOL1_F8L128_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_BIAS_SM12
@@ -476,7 +482,7 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
     }
     if (f8Opt) return false;
 #endif
-    if (launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
+    if (!f8Opt && launchGridInPairBias1PBig(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                   pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                   n, N, Wd, ovf, STREAM)) {
       fl90::PV_HACC_USED = true;
@@ -486,7 +492,7 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
   }
 #endif
 #if LF_MXFP8_GRID_1PWIDE_SM12
-  if ((C == 320 || C == 384) && heads <= 8 && p->hasTmW64 && can1PWide(prs, C, N)) {
+  if (!f8Opt && (C == 320 || C == 384) && heads <= 8 && p->hasTmW64 && can1PWide(prs, C, N)) {
     CK(cudaGetLastError());
     if (launchGridInPairBias1PWide(C, tr, pair, lnScale, lnOffset, &p->tmW64, p->sfW, gateBias, qkvgOut,
                                    pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
@@ -497,15 +503,15 @@ inline bool runGridInPairBias(const std::string& pre, const float* pair,
     CK(cudaGetLastError());
   }
 #endif
+#if LF_MOL1_F8L128_SM12
+  if (f8Opt) return false;
+#endif
   const int rChunk = chunkRows(prs, C, N, false);
   const int allocPad = (rChunk + 127) & ~127;
   uint8_t* x8 = scratch<uint8_t>("grid.mx8x", (size_t)allocPad * (size_t)C);
   uint16_t* sfX = scratch<uint16_t>("grid.mx8sfx", (size_t)(C >> 6) * (size_t)allocPad);
   if ((((uintptr_t)x8) & 15u) != 0) return false;
 
-#if LF_MOL1_F8L128_SM12
-  if (f8Opt) return false;
-#endif
   const bool ok = launchGridInPairBias(C, tr, pair, lnScale, lnOffset, &p->tmW, p->sfW, gateBias, qkvgOut,
                                        pb->wbT, biasOut, heads, biasStride, biasSwap, biasScale,
                                        x8, sfX, n, N, Wd, rChunk, ovf, STREAM);
