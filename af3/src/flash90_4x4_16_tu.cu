@@ -46,6 +46,14 @@
 #ifndef LF_FL16_DENSE_ROT11
 #define LF_FL16_DENSE_ROT11 0
 #endif
+// KITE: spread the doubled tail of dense PAIR8 groups across adjacent CTAs.
+// 0 disables it, 1 enables it, 2 also logs the first eligible host dispatch.
+#ifndef LF_FL16_DENSE_SWAP3
+#define LF_FL16_DENSE_SWAP3 0
+#endif
+#if LF_FL16_DENSE_SWAP3 < 0 || LF_FL16_DENSE_SWAP3 > 2
+#error "LF_FL16_DENSE_SWAP3 must be in 0..2"
+#endif
 // WARP C367 (41b857bc), partial eight-row groups. Try the dense,
 // four-head form with two query tiles left and separate row dimensions.
 #ifndef LF_FL16_PAIR8_ROWS
@@ -259,6 +267,23 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         const int sp = rg8 * perSgP8;
         h = item / sp; const int rem = item - h * sp;
         sg = rem / perSgP8; qi = rem - sg * perSgP8;
+      }
+#endif
+#if LF_FL16_DENSE_SWAP3
+      if constexpr (!SPARSE) {
+        // PAIR8 excludes SPLIT. The host puts G/3 in the otherwise unused S.
+        // Choose by group, never by wave k: a group can straddle two waves.
+        if (st.S) {
+#if LF_FL_FASTDIV
+          const int r = st.fdG.rem(grp, G);
+#else
+          const int group = ROW_HEADS ? sg * heads + h : h * rg8 + sg;
+          const int r = group % G;
+#endif
+          const int last = perSgP8 - 1;
+          const int other = last - (r >= st.S) - (r >= 2 * st.S);
+          qi = qi == last ? other : (qi == other ? last : qi);
+        }
       }
 #endif
       h = rotateHead(h, sg);
@@ -1550,6 +1575,17 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = ((rg4 + (LF_FL16_PAIR8_ROWS != 0)) >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
+#if LF_FL16_DENSE_SWAP3
+  // With gcd(P,G)=3 the last item always lands on the same residue mod 3.
+  // Every G/3 groups visit the entire residue class once. Swap the last
+  // slot with its left neighbour or the one before that on passes 2 and 3.
+  // All three slots are in the same wave, even on a partial last wave.
+  if (usePair8 && p8Rem2 && !p.spBuf && gridP8 > 0) {
+    const int period = 2 * perRowP8 + 1;
+    if (gcdHost(period, gridP8) == 3 && totalItemsP8 / period > gridP8 / 3)
+      st.S = gridP8 / 3;
+  }
+#endif
   // (DANIAL: at 1,345 to 1,408 tokens the paired form is faster head by head than row by row: OpenBind-0 -1.1%, Boltz-2 -0.9% of the
   // trunk at 1,400, same bytes; level or slower at 600 to 1,200, in the unpaired and the 8-bit form, and without --approx)
 #ifndef LF_FL16_HEADMAJOR_22
@@ -1571,6 +1607,16 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
     constexpr bool BT = decltype(btTag)::value;
     constexpr size_t SMEM = Fl16SmemCfg<false, AP, GATED>::SMEM_B;
     constexpr size_t SMEM_P8 = Fl16SmemCfg<true, AP, GATED>::SMEM_B;
+#if LF_FL16_DENSE_SWAP3 == 2
+    if (usePair8 && !SP && st.S) {
+      static thread_local bool logged = false;
+      if (!logged) {
+        fprintf(stderr, "flash90_4x4: dense swap3 n=%d rows=%d heads=%d last=%d rh=%d approx=%d gated=%d P=%d G=%d\n",
+                p.n, p.rows, p.heads, LAST, (int)RH, (int)AP, (int)GATED, 2 * perRowP8 + 1, gridP8);
+        logged = true;
+      }
+    }
+#endif
     if constexpr (AP) {
       if (useBs3) {
 #if LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0)
