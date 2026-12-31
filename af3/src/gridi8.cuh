@@ -68,17 +68,21 @@ rowsI8K(const float* __restrict__ pair, const float* __restrict__ lnScale, const
     __syncthreads();
     const half* ra = Xs + (warp * 16 + g) * LDX;
     const half* rb = ra + 8 * LDX;
-    float ma = 0.f, mb = 0.f;
+    uint32_t uma = 0u, umb = 0u;
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
       int k = ks * 32 + tig * 4;
-      ma = fmaxf(ma, fmaxf(ti8::absMax4(ra + k), ti8::absMax4(ra + k + 16)));
-      mb = fmaxf(mb, fmaxf(ti8::absMax4(rb + k), ti8::absMax4(rb + k + 16)));
+      uma = max(uma, max(ti8::absMax4U(ra + k), ti8::absMax4U(ra + k + 16)));
+      umb = max(umb, max(ti8::absMax4U(rb + k), ti8::absMax4U(rb + k + 16)));
     }
-    ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-    mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+    uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+    umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+    const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+    const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+    const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
     const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-    invR[mt][0] = ma * (1.f / 127.f); invR[mt][1] = mb * (1.f / 127.f);
+    invR[mt][0] = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+    invR[mt][1] = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
       int k = ks * 32 + tig * 4;
@@ -168,20 +172,23 @@ __global__ void packK(const half* __restrict__ W, int N, const half* __restrict_
 #if LF_OWN(5)
 {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x, wTiles = N / NC;
-  __shared__ float mx_[C];
+  __shared__ uint32_t mx_[C];
   const float w = T < wTiles ? __half2float(W[(size_t)k * N + col]) : (T == wTiles && Wb) ? __half2float(Wb[(size_t)k * NC + nn]) : 0.f;
-  mx_[k] = fabsf(w);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
   for (int len = C; len > 1;) {       // (any width: 384 is not a power of two)
     const int s = (len + 1) / 2;
-    if (k + s < len) mx_[k] = fmaxf(mx_[k], mx_[k + s]);
+    if (k + s < len) mx_[k] = max(mx_[k], mx_[k + s]);
     __syncthreads();
     len = s;
   }
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
+  t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __uint_as_float(0x7fc00000u) : (valid ? mx / 127.f : 0.f);
 }
 #else
 ;

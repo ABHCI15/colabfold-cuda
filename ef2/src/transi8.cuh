@@ -64,17 +64,21 @@ transitionUpI8K(const float* __restrict__ x, const float* __restrict__ lnScale, 
     if (warp * 16 / XR == rd) {
       const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
       const half* rb = ra + 8 * LDX;
-      float ma = 0.f, mb = 0.f;
+      uint32_t uma = 0u, umb = 0u;
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
-        ma = fmaxf(ma, fmaxf(absMax4(ra + k), absMax4(ra + k + 16)));
-        mb = fmaxf(mb, fmaxf(absMax4(rb + k), absMax4(rb + k + 16)));
+        uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
+        umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
       }
-      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+      uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+      umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+      const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+      const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+      const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+      invA = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+      invB = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
@@ -163,7 +167,7 @@ inline void quantiseW1(const half* w1h, unsigned char* q, int I) {
 // ti8's widening at the supported multiples of 32 (including 320, 384, 448 and IntelliFold-2's 512). The kernel uses WARPS warps
 // of 16 rows, chunks of NC hidden columns, the rows normed XR a round into the second stage's room
 namespace ti8w {
-using ti8::absMax4; using ti8::s8x4; using ti8::mmaS8;
+using ti8::absMax4U; using ti8::s8x4; using ti8::mmaS8;
 template <int CW, int WARPS, int NC> struct Geo {
   static constexpr int R = 16 * WARPS, XR = 32, ROUNDS = R / XR, LDX = CW + 8, LDW = CW + 16;
   static constexpr size_t XS = (size_t)XR * LDX * 2, WBYTES = (size_t)2 * NC * LDW, STAGE = WBYTES + (size_t)2 * NC * 4;
@@ -216,17 +220,21 @@ transitionUpI8WK(const float* __restrict__ x, const float* __restrict__ lnScale,
     if (warp * 16 / XR == rd) {
       const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
       const half* rb = ra + 8 * LDX;
-      float ma = 0.f, mb = 0.f;
+      uint32_t uma = 0u, umb = 0u;
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
-        ma = fmaxf(ma, fmaxf(absMax4(ra + k), absMax4(ra + k + 16)));
-        mb = fmaxf(mb, fmaxf(absMax4(rb + k), absMax4(rb + k + 16)));
+        uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
+        umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
       }
-      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+      uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+      umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+      const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+      const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+      const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+      invA = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+      invB = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
@@ -419,18 +427,12 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
     if (warp * 16 / XR == rd) {
       const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
       const half* rb = ra + 8 * LDX;
-#if LF_TI8F_SM89
-      auto absMax4U = [](const half* p) -> uint32_t {
-        uint2 v = *reinterpret_cast<const uint2*>(p);
-        uint32_t a = v.x & 0x7fff7fffu, b = v.y & 0x7fff7fffu;
-        return max(max(a & 0xffffu, a >> 16), max(b & 0xffffu, b >> 16));
-      };
       uint32_t uma = 0u, umb = 0u;
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
-        uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
-        umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
+        uma = max(uma, max(ti8::absMax4U(ra + k), ti8::absMax4U(ra + k + 16)));
+        umb = max(umb, max(ti8::absMax4U(rb + k), ti8::absMax4U(rb + k + 16)));
       }
       uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
       umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
@@ -438,21 +440,8 @@ transitionI8K(const float* x, float* dst, const float* __restrict__ lnScale, con
       const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
       const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-      invA = badA ? __int_as_float(0x7fc00000) : ma * (1.f / 127.f);
-      invB = badB ? __int_as_float(0x7fc00000) : mb * (1.f / 127.f);
-#else
-      float ma = 0.f, mb = 0.f;
-#pragma unroll
-      for (int ks = 0; ks < C / 32; ++ks) {
-        int k = ks * 32 + tig * 4;
-        ma = fmaxf(ma, fmaxf(ti8::absMax4(ra + k), ti8::absMax4(ra + k + 16)));
-        mb = fmaxf(mb, fmaxf(ti8::absMax4(rb + k), ti8::absMax4(rb + k + 16)));
-      }
-      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
-      const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
-#endif
+      invA = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+      invB = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
@@ -674,17 +663,21 @@ transitionReluI8K(__nv_bfloat16* x, const float* __restrict__ lnScale, const flo
     if (warp * 16 / XR == rd) {
       const half* ra = Xs + (warp * 16 - rd * XR + g) * LDX;
       const half* rb = ra + 8 * LDX;
-      float ma = 0.f, mb = 0.f;
+      uint32_t uma = 0u, umb = 0u;
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
-        ma = fmaxf(ma, fmaxf(ti8::absMax4(ra + k), ti8::absMax4(ra + k + 16)));
-        mb = fmaxf(mb, fmaxf(ti8::absMax4(rb + k), ti8::absMax4(rb + k + 16)));
+        uma = max(uma, max(ti8::absMax4U(ra + k), ti8::absMax4U(ra + k + 16)));
+        umb = max(umb, max(ti8::absMax4U(rb + k), ti8::absMax4U(rb + k + 16)));
       }
-      ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-      mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
+      uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
+      umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
+      const bool badA = uma >= 0x7c00u, badB = umb >= 0x7c00u;
+      const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
+      const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
       const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-      invA = ma * (1.f / 127.f); invB = mb * (1.f / 127.f);
+      invA = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+      invB = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
       for (int ks = 0; ks < C / 32; ++ks) {
         int k = ks * 32 + tig * 4;
@@ -730,8 +723,9 @@ transitionReluI8K(__nv_bfloat16* x, const float* __restrict__ lnScale, const flo
       const float2 ia = *reinterpret_cast<const float2*>(inv + cn), ib = *reinterpret_cast<const float2*>(inv + NC + cn);
       const float2 ba = *reinterpret_cast<const float2*>(b1 + j * NC + cn), bb = *reinterpret_cast<const float2*>(b1 + Ih + j * NC + cn);
       auto fi = [](int n) { return __uint_as_float((uint32_t)(n + 0x400000) | 0x4B000000u) - 12582912.f; };
-      auto ra_ = [&](int e) { const float ri = e < 2 ? invA : invB; return fmaxf(fi(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)) + ((e & 1) ? ba.y : ba.x), 0.f); };
-      auto rb_ = [&](int e) { const float ri = e < 2 ? invA : invB; return fmaxf(fi(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x)) + ((e & 1) ? bb.y : bb.x), 0.f); };
+      auto relu = [](float v) { return !(v <= 0.f) ? v : 0.f; };
+      auto ra_ = [&](int e) { const float ri = e < 2 ? invA : invB; return relu(fi(ha[nt][e]) * (ri * ((e & 1) ? ia.y : ia.x)) + ((e & 1) ? ba.y : ba.x)); };
+      auto rb_ = [&](int e) { const float ri = e < 2 ? invA : invB; return relu(fi(hb[nt][e]) * (ri * ((e & 1) ? ib.y : ib.x)) + ((e & 1) ? bb.y : bb.x)); };
       gA[(nt & 1) * 2] = pack2(ra_(0), ra_(1)); gA[(nt & 1) * 2 + 1] = pack2(ra_(2), ra_(3));
       gB[(nt & 1) * 2] = pack2(rb_(0), rb_(1)); gB[(nt & 1) * 2 + 1] = pack2(rb_(2), rb_(3));
     }

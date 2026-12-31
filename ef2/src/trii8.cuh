@@ -95,18 +95,12 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     __syncthreads();
     const half* ra = Xs + (warp * 16 + g) * LDX;
     const half* rb = ra + 8 * LDX;
-#if LF_TRI8_WIDE_SM89
-    auto absMax4U = [](const half* p) -> uint32_t {
-      uint2 v = *reinterpret_cast<const uint2*>(p);
-      uint32_t a = v.x & 0x7fff7fffu, b = v.y & 0x7fff7fffu;
-      return max(max(a & 0xffffu, a >> 16), max(b & 0xffffu, b >> 16));
-    };
     uint32_t uma = 0u, umb = 0u;
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
       int k = ks * 32 + tig * 4;
-      uma = max(uma, max(absMax4U(ra + k), absMax4U(ra + k + 16)));
-      umb = max(umb, max(absMax4U(rb + k), absMax4U(rb + k + 16)));
+      uma = max(uma, max(ti8::absMax4U(ra + k), ti8::absMax4U(ra + k + 16)));
+      umb = max(umb, max(ti8::absMax4U(rb + k), ti8::absMax4U(rb + k + 16)));
     }
     uma = max(uma, __shfl_xor_sync(~0u, uma, 1)); uma = max(uma, __shfl_xor_sync(~0u, uma, 2));
     umb = max(umb, __shfl_xor_sync(~0u, umb, 1)); umb = max(umb, __shfl_xor_sync(~0u, umb, 2));
@@ -114,21 +108,8 @@ triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const f
     const float ma = badA ? 0.f : __half2float(__ushort_as_half((unsigned short)uma));
     const float mb = badB ? 0.f : __half2float(__ushort_as_half((unsigned short)umb));
     const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-    invR[mt][0] = badA ? __int_as_float(0x7fc00000) : ma * (1.f / 127.f);
-    invR[mt][1] = badB ? __int_as_float(0x7fc00000) : mb * (1.f / 127.f);
-#else
-    float ma = 0.f, mb = 0.f;
-#pragma unroll
-    for (int ks = 0; ks < C / 32; ++ks) {
-      int k = ks * 32 + tig * 4;
-      ma = fmaxf(ma, fmaxf(ti8::absMax4(ra + k), ti8::absMax4(ra + k + 16)));
-      mb = fmaxf(mb, fmaxf(ti8::absMax4(rb + k), ti8::absMax4(rb + k + 16)));
-    }
-    ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 1)); ma = fmaxf(ma, __shfl_xor_sync(~0u, ma, 2));
-    mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 1)); mb = fmaxf(mb, __shfl_xor_sync(~0u, mb, 2));
-    const float sa = ma > 0.f ? 127.f / ma : 0.f, sb = mb > 0.f ? 127.f / mb : 0.f;
-    invR[mt][0] = ma * (1.f / 127.f); invR[mt][1] = mb * (1.f / 127.f);
-#endif
+    invR[mt][0] = badA ? __uint_as_float(0x7fc00000u) : ma * (1.f / 127.f);
+    invR[mt][1] = badB ? __uint_as_float(0x7fc00000u) : mb * (1.f / 127.f);
 #pragma unroll
     for (int ks = 0; ks < C / 32; ++ks) {
       int k = ks * 32 + tig * 4;

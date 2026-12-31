@@ -128,7 +128,7 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
         for (int k = nvLim; k < NV; ++k) {
           q[0] = fmaf(mean[0], mean[0], q[0]); q[1] = fmaf(mean[1], mean[1], q[1]);
         }
-        float inv[2], mx[2] = {0.f, 0.f};
+        float inv[2]; uint32_t umx[2] = {0u, 0u};
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           float qs = q[e];
@@ -139,14 +139,16 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
           const int ch = c0 + GW * k;
           uint32_t w = *reinterpret_cast<const uint32_t*>(Ps + ch * LDP + r);
           const float scv = nsc[ch], ofv = nsc[C + ch];
-          mx[0] = fmaxf(mx[0], fabsf(((float)reinterpret_cast<const B16*>(&w)[0] - mean[0]) * inv[0] * scv + ofv));
-          mx[1] = fmaxf(mx[1], fabsf(((float)reinterpret_cast<const B16*>(&w)[1] - mean[1]) * inv[1] * scv + ofv));
+          const float y0 = ((float)reinterpret_cast<const B16*>(&w)[0] - mean[0]) * inv[0] * scv + ofv;
+          const float y1 = ((float)reinterpret_cast<const B16*>(&w)[1] - mean[1]) * inv[1] * scv + ofv;
+          umx[0] = max(umx[0], __float_as_uint(y0) & 0x7fffffffu);
+          umx[1] = max(umx[1], __float_as_uint(y1) & 0x7fffffffu);
         }
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-          float mv = mx[e];
-          for (int o = GW / 2; o; o >>= 1) mv = fmaxf(mv, __shfl_xor_sync(~0u, mv, o));
-          if (c0 == 0) { stat[r + e] = mean[e]; stat[XR + r + e] = inv[e]; stat[2 * XR + r + e] = mv; }
+          uint32_t mv = umx[e];
+          for (int o = GW / 2; o; o >>= 1) mv = max(mv, __shfl_xor_sync(~0u, mv, o));
+          if (c0 == 0) { stat[r + e] = mean[e]; stat[XR + r + e] = inv[e]; reinterpret_cast<uint32_t*>(stat + 2 * XR)[r + e] = mv; }
         }
       }
     } else {
@@ -167,18 +169,27 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
 #pragma unroll
           for (int k = 0; k < NV; ++k) { float d = v[e][k] - mean; q += d * d; }
           for (int o = GW / 2; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
-          float inv = rsqrtf(q / C + 1e-5f), mx = 0.f;
+          float inv = rsqrtf(q / C + 1e-5f);
+          uint32_t umx = 0u;
 #pragma unroll
-          for (int k = 0; k < NV; ++k) mx = fmaxf(mx, fabsf((v[e][k] - mean) * inv * nsc[c0 + GW * k] + nsc[C + c0 + GW * k]));
-          for (int o = GW / 2; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-          if (c0 == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; stat[2 * XR + r + e] = mx; }
+          for (int k = 0; k < NV; ++k) {
+            const float y = (v[e][k] - mean) * inv * nsc[c0 + GW * k] + nsc[C + c0 + GW * k];
+            umx = max(umx, __float_as_uint(y) & 0x7fffffffu);
+          }
+          for (int o = GW / 2; o; o >>= 1) umx = max(umx, __shfl_xor_sync(~0u, umx, o));
+          if (c0 == 0) { stat[r + e] = mean; stat[XR + r + e] = inv; reinterpret_cast<uint32_t*>(stat + 2 * XR)[r + e] = umx; }
         }
       }
     }
     __syncthreads();
-    const float ma = stat[ra], ia = stat[XR + ra], xa_ = stat[2 * XR + ra], mb = stat[rb], ib = stat[XR + rb], xb_ = stat[2 * XR + rb];
-    const float sa = xa_ > 0.f ? 127.f / xa_ : 0.f, sb = xb_ > 0.f ? 127.f / xb_ : 0.f;
-    invR[mt][0] = xa_ * (1.f / 127.f); invR[mt][1] = xb_ * (1.f / 127.f);
+    const float ma = stat[ra], ia = stat[XR + ra], mb = stat[rb], ib = stat[XR + rb];
+    const uint32_t uxa = reinterpret_cast<const uint32_t*>(stat + 2 * XR)[ra], uxb = reinterpret_cast<const uint32_t*>(stat + 2 * XR)[rb];
+    const bool badA = uxa >= 0x7f800000u, badB = uxb >= 0x7f800000u;
+    const bool okA = !badA && uxa > 0x0d800000u, okB = !badB && uxb > 0x0d800000u;
+    const float xa_ = okA ? __uint_as_float(uxa) : 0.f, xb_ = okB ? __uint_as_float(uxb) : 0.f;
+    const float sa = okA ? 127.f / xa_ : 0.f, sb = okB ? 127.f / xb_ : 0.f;
+    invR[mt][0] = badA ? __uint_as_float(0x7fc00000u) : (okA ? xa_ * (1.f / 127.f) : 0.f);
+    invR[mt][1] = badB ? __uint_as_float(0x7fc00000u) : (okB ? xb_ * (1.f / 127.f) : 0.f);
     auto q4 = [&](int r, float mean, float inv, float s, int k) {
       uint32_t o = 0;
 #pragma unroll
@@ -278,20 +289,23 @@ __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
 #if LF_OWN(5)
 {
   const int col = blockIdx.x, T = col / NC, nn = col % NC, k = threadIdx.x;
-  __shared__ float mx_[C];
+  __shared__ uint32_t mx_[C];
   const float w = __half2float(W[(size_t)k * C + col]);
-  mx_[k] = fabsf(w);
+  mx_[k] = __float_as_uint(w) & 0x7fffffffu;
   __syncthreads();
   for (int len = C; len > 1;) {
     const int s = (len + 1) / 2;
-    if (k + s < len) mx_[k] = fmaxf(mx_[k], mx_[k + s]);
+    if (k + s < len) mx_[k] = max(mx_[k], mx_[k + s]);
     __syncthreads();
     len = s;
   }
-  const float mx = mx_[0], sc = mx > 0.f ? 127.f / mx : 0.f;
+  const bool nonFinite = mx_[0] >= 0x7f800000u;
+  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
+  const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
-  t[(size_t)nn * C + k] = (unsigned char)(signed char)__float2int_rn(w * sc);
-  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = mx / 127.f;
+  t[(size_t)nn * C + k] = valid ? (unsigned char)(signed char)__float2int_rn(w * sc) : 0;
+  if (k == 0) reinterpret_cast<float*>(t + (size_t)NC * C)[nn] = nonFinite ? __uint_as_float(0x7fc00000u) : (valid ? mx / 127.f : 0.f);
 }
 #else
 ;
