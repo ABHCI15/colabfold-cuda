@@ -1660,9 +1660,11 @@ struct Model {
     }
     for (size_t si = (size_t)seg; si < segs.size(); ++si) {
       Segment& s = segs[si];
-      if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
+      if (s.device) { CK(lfDeviceSynchronize()); CK(lfFree(s.device)); s.device = nullptr; ++MEM_GEN; }
       if (s.resident) { CK(lfDeviceSynchronize()); CK(lfFree(s.resident)); s.resident = nullptr; ++MEM_GEN; }
-      for (auto& [g, h] : s.halfMirrors) lfFree(h);
+      for (auto& [g, h] : s.halfMirrors) if (h) {
+        CK(lfFree(h)); h = nullptr; ++MEM_GEN;
+      }
       s.halfMirrors.clear();
       if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
       if (s.fd >= 0) { close(s.fd); s.fd = -1; }
