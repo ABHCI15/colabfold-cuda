@@ -396,6 +396,9 @@ inline void perm4(float* dst, const float* src, long long d0, long long d1, long
 #if LF_OFOLD_PWA_MODE < 0 || LF_OFOLD_PWA_MODE > 2
 #error "LF_OFOLD_PWA_MODE must be 0, 1, or 2"
 #endif
+#if LF_OFOLD_PWA_MODE == 2 && !LF_OFOLD_DENSE_MX8
+#warning "LF_OFOLD_PWA_MODE=2 has no effect without LF_OFOLD_DENSE_MX8=1"
+#endif
 
 #if LF_OFOLD_PWA_MODE == 1 && LF_OFOLD_LIN80
 // Pad [H, T, T] -> [H, Tp, Tp] (zero out padded tail) for align8 s16816 Tensor Core bgemm16.
@@ -676,29 +679,33 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
             dmx8::st().ensurePlan(Np, Tp, Tp, H, CUDA_R_16F)) {
           const size_t sWs = (size_t)H * dmx8::sfSize(Tp, Tp);
           const size_t sVs = (size_t)H * dmx8::sfSize(Np, Tp);
-          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp);
-          dmx8::TmpGuard<uint8_t> wSc(sWs);
-          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp);
-          dmx8::TmpGuard<uint8_t> vSc(sVs);
-          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np);
-          if (wQ && wSc && vQ && vSc && ohH) {
-            quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
-            CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
-            perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), ns, T, Tp, H, hs, Np);
-            if (dmx8::runGemm(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F)) {
-              fr(v);
-              wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
-              if (s0 + ns >= S) { fr(wH); wFreed = true; }
-              float* g = tmpf(Rn * (size_t)inner);
-              lin(xH, wG, g, Rn, Cm, inner);
-              fr(xH);
-              half* vH = tmp<half>(Rn * (size_t)inner);
-              pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, ns, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
-              ohH.reset(); fr(g);
-              lin(vH, wO, ms, Rn, inner, Cm, nullptr, 1.f);
-              fr(vH);
-              continue;
-            }
+          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> wSc(sWs, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> vSc(sVs, /*allowFail=*/false);
+          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np, /*allowFail=*/false);
+          if (!wQ || !wSc || !vQ || !vSc || !ohH) lfFailJob("ofold: pwa mx8 buffer alloc failed");
+          quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
+          CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
+          perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), ns, T, Tp, H, hs, Np);
+          const cublasStatus_t stPwa = dmx8::runGemmStatus(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F);
+          if (stPwa == CUBLAS_STATUS_NOT_SUPPORTED) {
+            // Unsupported config falls through cleanly to FP16 below.
+          } else if (stPwa != CUBLAS_STATUS_SUCCESS) {
+            lfFailJob("ofold: dmx8 pwa bgemm failed");
+          } else {
+            fr(v);
+            wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
+            if (s0 + ns >= S) { fr(wH); wFreed = true; }
+            float* g = tmpf(Rn * (size_t)inner);
+            lin(xH, wG, g, Rn, Cm, inner);
+            fr(xH);
+            half* vH = tmp<half>(Rn * (size_t)inner);
+            pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, ns, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
+            ohH.reset(); fr(g);
+            lin(vH, wO, ms, Rn, inner, Cm, nullptr, 1.f);
+            fr(vH);
+            continue;
           }
         }
       }
@@ -792,29 +799,33 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
             dmx8::st().ensurePlan(Np, Tp, Tp, H, CUDA_R_16F)) {
           const size_t sWs = (size_t)H * dmx8::sfSize(Tp, Tp);
           const size_t sVs = (size_t)H * dmx8::sfSize(Np, Tp);
-          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp);
-          dmx8::TmpGuard<uint8_t> wSc(sWs);
-          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp);
-          dmx8::TmpGuard<uint8_t> vSc(sVs);
-          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np);
-          if (wQ && wSc && vQ && vSc && ohH) {
-            quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
-            CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
-            perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), S, T, Tp, H, hs, Np);
-            if (dmx8::runGemm(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F)) {
-              fr(v);
-              wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
-              fr(wH);
-              float* g = tmpf(R * (size_t)inner);
-              lin(xH, wG, g, R, Cm, inner);
-              fr(xH);
-              half* vH = tmp<half>(R * (size_t)inner);
-              pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, S, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
-              ohH.reset(); fr(g);
-              lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
-              fr(vH);
-              return;
-            }
+          dmx8::TmpGuard<uint8_t> wQ((size_t)H * (size_t)Tp * (size_t)Tp, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> wSc(sWs, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> vQ((size_t)H * (size_t)Np * (size_t)Tp, /*allowFail=*/false);
+          dmx8::TmpGuard<uint8_t> vSc(sVs, /*allowFail=*/false);
+          dmx8::TmpGuard<half> ohH((size_t)H * (size_t)Tp * (size_t)Np, /*allowFail=*/false);
+          if (!wQ || !wSc || !vQ || !vSc || !ohH) lfFailJob("ofold: pwa mx8 buffer alloc failed");
+          quantPwaWToMx8K<<<dim3(((Tp + 127) & ~127) / 8, H), 256, 0, STREAM>>>(wH, wQ.get(), wSc.get(), H, T, Tp);
+          CK(cudaMemsetAsync(vSc.get(), 0, sVs, STREAM));
+          perm4VToMx8K<<<dim3(Tp / 32, (Np + 31) / 32, H), 256, 0, STREAM>>>(v, vQ.get(), vSc.get(), S, T, Tp, H, hs, Np);
+          const cublasStatus_t stPwa = dmx8::runGemmStatus(Np, Tp, Tp, H, vQ.get(), vSc.get(), wQ.get(), wSc.get(), ohH.get(), CUDA_R_16F);
+          if (stPwa == CUBLAS_STATUS_NOT_SUPPORTED) {
+            // Unsupported config falls through cleanly to FP16 below.
+          } else if (stPwa != CUBLAS_STATUS_SUCCESS) {
+            lfFailJob("ofold: dmx8 pwa bgemm failed");
+          } else {
+            fr(v);
+            wQ.reset(); wSc.reset(); vQ.reset(); vSc.reset();
+            fr(wH);
+            float* g = tmpf(R * (size_t)inner);
+            lin(xH, wG, g, R, Cm, inner);
+            fr(xH);
+            half* vH = tmp<half>(R * (size_t)inner);
+            pairHead4HalfInPadK<<<blocks(n4), 256, 0, STREAM>>>(vH, ohH.get(), g, (unsigned)n4, S, T, Tp, (unsigned)(Np / 4), inner / 4, hs / 4);
+            ohH.reset(); fr(g);
+            lin(vH, wO, m, R, inner, Cm, nullptr, 1.f);
+            fr(vH);
+            return;
           }
         }
       }
