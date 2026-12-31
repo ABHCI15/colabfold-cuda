@@ -229,6 +229,15 @@ static Tables hostFromDump(const lf::Json& host) {
   checkQuadIdx(t.chiral, "chiral_atom_index");
   checkQuadIdx(t.stereo, "stereo_bond_index");
   checkQuadIdx(t.planarImp, "planar_improper_index");
+  const int nChains = (int)t.chainSizes.size();
+  for (size_t i = 0; i < t.pairA.size(); ++i) {
+    if (t.pairA[i] < 0 || t.pairA[i] >= nChains || t.pairB[i] < 0 || t.pairB[i] >= nChains)
+      throw std::runtime_error("symmetric_chain_pairs chain index out of range [0, chain_sizes.size())");
+  }
+  for (int a = 0; a < t.nPad; ++a) {
+    if (t.pad[a] != 0 && (t.chain[a] < 0 || t.chain[a] >= nChains))
+      throw std::runtime_error("active atom_chain_id out of range [0, chain_sizes.size())");
+  }
   exclusions(t);
   return t;
 }
@@ -348,7 +357,8 @@ int main(int argc0, char** argv0) {
       Tables t = hostFromDump(reqObj(reqObj(topo, "steer"), "host"));
       std::vector<double> mask(t.pad.begin(), t.pad.end());
       const double pNum = reqNum(dump, "particles"), sNum = reqNum(dump, "steps");
-      if (!(pNum >= 1.0 && pNum <= (double)INT_MAX) || !(sNum >= 1.0 && sNum <= (double)INT_MAX))
+      if (!(pNum >= 1.0 && pNum <= (double)INT_MAX) || std::trunc(pNum) != pNum ||
+          !(sNum >= 1.0 && sNum <= (double)INT_MAX) || std::trunc(sNum) != sNum)
         throw std::runtime_error("particles and steps must be positive integers");
       const int P = (int)pNum, steps = (int)sNum;
       const lf::Json* gd = dump.get("gd_steps");
@@ -363,12 +373,18 @@ int main(int argc0, char** argv0) {
       const lf::Json& epsArr = reqArr(D, "eps");
       const lf::Json& uniArr = reqArr(D, "uniform");
       Draws draws;
+      std::vector<size_t> x0Sizes;
+      size_t maxX0Size = (size_t)t.nPad * 3;
       draws.x0 = [&] {
         Particles x;
+        x0Sizes.clear();
+        maxX0Size = (size_t)t.nPad * 3;
         for (auto& p : x0Arr.a) {
           auto v = flat(p);
           if (v.size() > ref.size() || v.size() < (size_t)t.nPad * 3)
             throw std::runtime_error("draws.x0 particle length mismatch");
+          x0Sizes.push_back(v.size());
+          maxX0Size = std::max(maxX0Size, v.size());
           x.push_back(std::move(v));
         }
         if ((int)x.size() != P) throw std::runtime_error("draws.x0 particle count mismatch");
@@ -396,9 +412,10 @@ int main(int argc0, char** argv0) {
             throw std::runtime_error("draws.trans entry must have 3 elements, got " + std::to_string(v.size()));
           trans.push_back({v[0], v[1], v[2]});
         }
-        for (auto& e : epsArr.a[(size_t)k].a) {
-          auto v = flat(e);
-          if (v.size() < (size_t)t.nPad * 3) throw std::runtime_error("draws.eps entry shorter than 3 * nPad");
+        for (size_t pi = 0; pi < epsArr.a[(size_t)k].a.size(); ++pi) {
+          auto v = flat(epsArr.a[(size_t)k].a[pi]);
+          const size_t minEps = (pi < x0Sizes.size()) ? std::max(x0Sizes[pi], maxX0Size) : maxX0Size;
+          if (v.size() < minEps) throw std::runtime_error("draws.eps entry shorter than draws.x0");
           eps.push_back(std::move(v));
         }
         if ((int)rot.size() != P || (int)trans.size() != P || (int)eps.size() != P)
