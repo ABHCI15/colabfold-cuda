@@ -10,6 +10,15 @@
 #ifndef LF_SPEC_RISE16
 #define LF_SPEC_RISE16 4.f
 #endif
+#ifndef LF_FG2R_PVSKIP
+#define LF_FG2R_PVSKIP 0
+#endif
+#ifndef LF_FG2R_PVSKIP_TAU_MILLI
+#define LF_FG2R_PVSKIP_TAU_MILLI 5000
+#endif
+#if LF_FG2R_PVSKIP != 0 && LF_FG2R_PVSKIP != 1
+#error "LF_FG2R_PVSKIP must be 0 or 1"
+#endif
 
 namespace fg2r86 {
 static_assert(SMEM == 24576, "2-stage SMEM is exact 24 KB");
@@ -171,8 +180,38 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
   };
 
   const int tiles = (n + BK - 1) / BK;
+#if LF_FG2R_PVSKIP
+  const int startTile = min((int)qt * (BQ / BK), tiles - 1);
+  auto pickTile = [&](int idx) -> int {
+    const int t = startTile + idx;
+    return (t < tiles) ? t : (t - tiles);
+  };
+  auto issueTileIdx = [&](int tIdx, int st) {
+    const int j0 = tIdx * BK;
+    const bool fast = (j0 + BK <= n);
+    const uint32_t stOff = st ? (uint32_t)STAGE : 0u;
+    const half* kvP = base + (size_t)(j0 + kvRow0) * posStride + Wd + kvCol0;
+    const half* bP  = biasHead + (size_t)(q0 + bQi0 < n ? q0 + bQi0 : 0) * biasStride + j0 + bC8_0 * 8;
+#pragma unroll
+    for (int k = 0; k < KV_PER; ++k) {
+      const bool ok = fast || (j0 + kvRow0 + k * KV_ROW_STEP < n);
+      const half* src = ok ? (kvP + (size_t)k * kvStepK) : base;
+      const uint32_t dst = kvSm0 + stOff + (uint32_t)(k * KV_ROW_STEP * 32 * 2);
+      cp16u(dst, src, ok);
+      cp16u(dst + (uint32_t)(BK * LDK * 2), src + Wd, ok);
+    }
+#pragma unroll
+    for (int k = 0; k < B_PER; ++k) {
+      const bool ok = ((q0 + bQi0 + k * B_ROW_STEP) < n) && (fast || (j0 + bC8_0 * 8 < n));
+      cp16u(bSm0 + stOff + (uint32_t)(k * B_ROW_STEP * 64), ok ? (bP + (size_t)k * bStepK) : biasHead, ok);
+    }
+    cpCommit();
+  };
+  issueTileIdx(pickTile(0), 0);
+#else
   if (n >= BK) issueFast(0);
   else issueLast(0, 0);
+#endif
 
   const bool warpLive = q0 + warp * 32 < n;
   uint32_t qa[MT][2][4];
@@ -227,6 +266,9 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     hm0[mt] = hm1[mt] = 0xFBFFFBFFu;
   }
   const __half2 h4 = __float2half2_rn(LF_SPEC_RISE16), h8 = __float2half2_rn(8.f);
+#if LF_FG2R_PVSKIP
+  const __half2 hNegTau = __float2half2_rn(-(float)LF_FG2R_PVSKIP_TAU_MILLI * 0.001f);
+#endif
 
   auto computeTile = [&](int st, bool isFirst, bool isLast, int j0) {
     const uint32_t stBase = smBase + (st ? (uint32_t)STAGE : 0u);
@@ -273,10 +315,10 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
           }
         }
     }
-    uint32_t vb[2][4];
-    ldsm4tu(vb[0], V + (uint32_t)(fa2Kv32(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
-
     uint32_t bm[MT], overBits = 0u;
+#if LF_FG2R_PVSKIP
+    uint32_t keepBits = 0u;
+#endif
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       __half2 x0 = asH2(sh[mt][0][0]), x1 = asH2(sh[mt][0][1]);
@@ -288,7 +330,17 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       bm[mt] = asU32(__hmax2_nan(asH2(__byte_perm(asU32(x0), asU32(x1), 0x5410u)),
                                  asH2(__byte_perm(asU32(x0), asU32(x1), 0x7632u))));
       overBits |= asU32(__hgtu2(__hsub2(asH2(bm[mt]), mxh[mt]), h4));
+#if LF_FG2R_PVSKIP
+      // __hgeu2 returns true on NaN/unordered, so NaN/Inf tiles are never skipped and
+      // still reach the epilogue's exact FP32 fallback check.
+      keepBits |= asU32(__hgeu2(__hsub2(asH2(bm[mt]), mxh[mt]), hNegTau));
+#endif
     }
+#if LF_FG2R_PVSKIP
+    if (!isFirst && !__any_sync(0xffffffffu, keepBits != 0u)) return;
+#endif
+    uint32_t vb[2][4];
+    ldsm4tu(vb[0], V + (uint32_t)(fa2Kv32(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8) * 2));
     if (isFirst || __any_sync(~0u, overBits != 0u)) {
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -357,6 +409,25 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     }
   };
 
+#if LF_FG2R_PVSKIP
+  for (int tile = 0; tile < tiles - 1; ++tile) {
+    const int st = tile & 1;
+    const int tCur = pickTile(tile);
+    const int tNxt = pickTile(tile + 1);
+    cpWait<0>();
+    __syncthreads();
+    issueTileIdx(tNxt, st ^ 1);
+    if (warpLive) computeTile(st, tile == 0, (tCur * BK + BK > n), tCur * BK);
+  }
+  {
+    const int last = tiles - 1, st = last & 1;
+    const int tCur = pickTile(last);
+    cpWait<0>();
+    __syncthreads();
+    issueGate(st ^ 1);
+    if (warpLive) computeTile(st, last == 0, (tCur * BK + BK > n), tCur * BK);
+  }
+#else
   for (int tile = 0; tile < tiles - 1; ++tile) {
     const int st = tile & 1;
     cpWait<0>();
@@ -372,6 +443,7 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
     issueGate(st ^ 1);
     if (warpLive) computeTile(st, last == 0, (tiles * BK > n), last * BK);
   }
+#endif
 
   cpWait<0>();
   __syncthreads();
