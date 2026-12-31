@@ -651,7 +651,8 @@ goutMx8Trans12K(const half* __restrict__ gathered, const half* __restrict__ Wout
     };
     half* Ls = reinterpret_cast<half*>(smem);
     issueGate16(0, 0);
-#if LN8_DEVICE
+// Keep sm_121 on the scalar gate-LN path: LN8_DEVICE adds a local-memory reload in the W1/W2 loop at 128 regs.
+#if LN8_DEVICE && __CUDA_ARCH__ != 1210
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int r = warp * 16 + g + 8 * h;
