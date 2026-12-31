@@ -28,8 +28,10 @@
 #if LF_MX8TRI12_ODD128_SM12 != 0 && LF_MX8TRI12_ODD128_SM12 != 1
 #error "LF_MX8TRI12_ODD128_SM12 must be 0 or 1"
 #endif
-#if LF_MX8TRI12_ODD128_SM12 == 1 && (!LF_MX8TRI12 || LF_MX8TRI12_BK128)
-#warning "LF_MX8TRI12_ODD128_SM12=1 only affects the BK=64 path (requires LF_MX8TRI12!=0 and LF_MX8TRI12_BK128=0)"
+#if LF_MX8TRI12_ODD128_SM12 == 1 && !LF_MX8TRI12
+#warning "LF_MX8TRI12_ODD128_SM12=1 has no effect when LF_MX8TRI12=0"
+#elif LF_MX8TRI12_ODD128_SM12 == 1 && LF_MX8TRI12_BK128
+#warning "LF_MX8TRI12_ODD128_SM12=1 only applies on the BK=64 path; LF_MX8TRI12_BK128=1 takes precedence when READY_96K is set"
 #endif
 
 namespace mx8tri12 {
