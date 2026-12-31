@@ -158,6 +158,26 @@ int main() {
     expectInvalidArg([&] { (void)R.cropTokens(e3, L3, 16, gen, strat); }, "cropTokens short atomized");
   }
 
+    // 5. dense > 1 short-uid regression (base.uid is per-atom n * dense, not per-token n)
+  {
+    Example base;
+    base.n = 2; base.dense = 24;
+    base.asym = {0, 0};
+    base.uid.assign(2, 0);  // too short: needs 2 * 24 = 48
+    of3::Layout L;
+    L.atomized.assign(2, 0); L.start = {0, 24}; L.lddtRep = {0, 24};
+    L.exists.assign(48, 1);
+    base.xt.assign(48 * 3, 0.0); base.gm.assign(48, 1.0);
+    std::string strat;
+    expectInvalidArg([&] { (void)R.cropTokens(base, L, 2, gen, strat); }, "cropTokens dense=24 short uid");
+    base.dense = -1;
+    expectInvalidArg([&] { (void)R.cropTokens(base, L, 2, gen, strat); }, "cropTokens negative dense");
+    base.dense = 24;
+    base.uid.assign(48, 0);
+    L.lddtRep = {0, 48};  // out-of-range centre index
+    expectInvalidArg([&] { (void)R.cropTokens(base, L, 2, gen, strat); }, "cropTokens OOB centre");
+  }
+
   std::printf("recipe_protenix_safety_test: ok\n");
   return 0;
 }
