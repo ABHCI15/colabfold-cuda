@@ -4476,6 +4476,9 @@ inline float diffLow16AutoLevel(const std::string& m, int cc, bool bf16Ok = true
 // Some non-Hopper routes, including Lt, deliberately ignore DENOISER16.
 // Keep that policy for ordinary folds, including Chai-1.
 inline LF_TLS bool DIFF_LOW16_ACTIVE = false;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+inline LF_TLS bool DIFF_MIXED_DOWN_I8 = false;
+#endif
 inline bool diffStep16() { return diffLow16Level() > 0 && DIFF_LOW16_ACTIVE; }
 
 // (--approx on an FP8 card that is not a Hopper: the denoiser's query/key/value/gate, up and down projections e4m3 through cuBLASLt, as --fp8 has them
@@ -7430,6 +7433,15 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                       !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF;
   unsigned* const actF16Ovf = wantActF16 ? fl90::pvOvfDev() : nullptr;      // (allocated at the model's load: af3.cu)
   const bool actF16 = actF16Ovf != nullptr;
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  // With direct scratch a high-noise E4M3 plan skips both INT8 transition
+  // weights. On the low steps a cache hit must not enable a path the same
+  // job cannot take cold. Use eligibility here since diffE8Lt() is now off.
+  const bool lowDown = DIFF_MIXED_DOWN_I8 && DENOISER16 && diffStep16() &&
+                       !(SCRATCH_DIRECT && !noResidual && C == 768 && ccOf() == 89 && diffE8LtEligible());
+#else
+  constexpr bool lowDown = false;
+#endif
   const diffi8::AdaShape i8Shape{tc.nblocks, perSuper, C, Wd, I, prows,
       SCRATCH_DIRECT && !noResidual && C == 768 && diffE8Lt()};
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
@@ -7445,10 +7457,11 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   float*  rhtXSc = useRht64 ? scratch<float>("dt.rht.xsc", rhtScales(rhtXWidth)) : nullptr;
   int8_t* rhtT8  = (useRht64 && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * rhtTWidth) : rhtX8;
   float*  rhtTSc = (useRht64 && noResidual) ? scratch<float>("dt.rht.tsc", rhtScales(rhtTWidth)) : rhtXSc;
-  const bool useDiffI8 = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+  const bool useDiffI8G = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape, lowDown);
 #else
-  const bool useDiffI8 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape);
+  const bool useDiffI8G = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape, lowDown);
 #endif
+  const bool useDiffI8 = useDiffI8G && !lowDown;
   const bool useDiffI8Qkv = useDiffI8 && diffi8::qkvEnabled();
   int8_t* i8Q   = useDiffI8Qkv ? scratch<int8_t>("dt.i8q", prows * C) : nullptr;
   float*  i8QSc = useDiffI8Qkv ? scratch<float>("dt.i8qsc", prows + 16) : nullptr;
@@ -7456,8 +7469,8 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   float*  i8OSc = useDiffI8 ? scratch<float>("dt.i8osc", prows + 16) : nullptr;
   int8_t* i8T   = useDiffI8 ? scratch<int8_t>("dt.i8t", prows * C) : nullptr;
   float*  i8TSc = useDiffI8 ? scratch<float>("dt.i8tsc", prows + 16) : nullptr;
-  int8_t* i8G   = useDiffI8 ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
-  float*  i8GSc = useDiffI8 ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
+  int8_t* i8G   = useDiffI8G ? scratch<int8_t>("dt.i8g", prows * I) : nullptr;
+  float*  i8GSc = useDiffI8G ? scratch<float>("dt.i8gsc", prows + 16) : nullptr;
 #if LF_DIFF16_ANY_SM80
   bool useDiff16W8 = false, useDiff16GaW8 = false, useDiff16Ga = false, useDiff16Qkv = false;
   bool useDiff16UpW8 = false, useDiff16HybQkW8 = false, useDiff16HybQk = false;
@@ -8855,8 +8868,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             wUpI8 = diffi8::prepareUpSwiglu(Wh(w1), krows, C, I, at(tn, C), i8T, at(gated, I));
           }
         }
-        wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C));
       }
+      if (useDiffI8G && (!blk16 || lowDown) && !up8 && grows)
+        wDownI8 = diffi8::prepareLinear(Wh(B + ".ffwTransition2"), krows, I, C, at(gated, I), i8G, at(proj, C), lowDown);
     }
 #if LF_DIFF16_ANY_SM80
     if (krows && !noResidual && !up8 && !oAdaFused) {
@@ -9853,10 +9867,16 @@ __global__ void denoiseOutK(const float* __restrict__ x, const float* __restrict
 struct ScopedDenoiser16 {
   const bool saved = DENOISER16;
   const bool wasLow = diffStep16();
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+  const bool savedDown = DIFF_MIXED_DOWN_I8;
+#endif
 #if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
   const bool savedMixed = DIFF_BLK16_MIXED_SM89;
 #endif
   explicit ScopedDenoiser16(DiffLow16 mode) {
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+    DIFF_MIXED_DOWN_I8 = mode == DiffLow16::Mixed && !saved && !wasLow;
+#endif
 #if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
     DIFF_BLK16_MIXED_SM89 = mode == DiffLow16::Mixed;
 #endif
@@ -9867,6 +9887,9 @@ struct ScopedDenoiser16 {
     if (diffLow16Level() > 0) DIFF_LOW16_ACTIVE = wasLow || low;
   }
   ~ScopedDenoiser16() {
+#if LF_DIFF_LOW16_KEEP_DOWN_I8
+    DIFF_MIXED_DOWN_I8 = savedDown;
+#endif
 #if LF_DIFF_BLK16_TAIL_SM89 && !LF_DIFF_BLK16_SM89
     DIFF_BLK16_MIXED_SM89 = savedMixed;
 #endif

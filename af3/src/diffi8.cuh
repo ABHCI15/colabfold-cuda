@@ -14,7 +14,7 @@
 //     precomputed SMEM base addresses with constant +1024 B immediate ldmatrix strides, cross-k32 ldsm4 overlap,
 //     exact int32 accumulation with int32 -> float dequantization (float cast exact up to 2^24, i.e. K <= 1040; rare sums > 2^24 at K=1536 round in the cast), and coalesced 16-byte uint4 stores.
 //   - Straggler-aware SM wave selector across 128x128 (8w), 128x64 (4w), and 64x64 (4w) tiles.
-//   - Strict safety: active ONLY when int8Asked() && !DENOISER16 && !SCRATCH_DIRECT && ccOf() >= 80 && ccOf() < 89;
+//   - See eligibleForFold and active for the Ampere and Ada gates, including direct scratch.
 //     Boltz-2 (anyUp) keeps QKVg in exact FP16 (matching Hopper/Blackwell). Opt-out: --define=LF_DIFF_I8_SM80=0.
 #pragma once
 #include "kshard.h"
@@ -42,6 +42,14 @@
 // while staying faster than LF_DIFF_ADA_FP8. Set LF_DIFF_I8_SM89_QKV=1 to restore QKVg/VG INT8.
 #ifndef LF_DIFF_I8_SM89_QKV
 #define LF_DIFF_I8_SM89_QKV 0
+#endif
+// Optional mixed-schedule exception for ffwTransition2 alone. On Ada,
+// also request LF_DIFF_LOW16_SM89=1 or set a positive LF_DIFF_LOW16_LEVEL.
+#ifndef LF_DIFF_LOW16_KEEP_DOWN_I8
+#define LF_DIFF_LOW16_KEEP_DOWN_I8 0
+#endif
+#if LF_DIFF_LOW16_KEEP_DOWN_I8 != 0 && LF_DIFF_LOW16_KEEP_DOWN_I8 != 1
+#error "LF_DIFF_LOW16_KEEP_DOWN_I8 must be 0 or 1"
 #endif
 #define LF_DIFF_I8_ARCH_OK (__CUDA_ARCH__ >= 800 && (__CUDA_ARCH__ < 890 || (LF_DIFF_I8_SM89 && __CUDA_ARCH__ == 890)))
 // (Boltz-2 keeps Q and K in FP16 and runs V/G/Out/SwiGLU/Down in INT8 IMMA on sm_80..sm_88 --fp8, and passed FoldBench so. OpenBind-0's whole-INT8
@@ -1080,7 +1088,7 @@ inline bool openddeV2HybSelected(const std::string& m, int cc, bool int8On, bool
 #endif
 }
 
-inline bool eligibleForFold() {
+inline bool eligibleForFold(bool lowDown = false) {
 #if LF_DIFF_I8_SM80
   const bool sm80Ok = ccOf() >= 80 && ccOf() < 89 && int8Asked();
 #if defined(LF_FL90)
@@ -1089,15 +1097,16 @@ inline bool eligibleForFold() {
   const bool pvSafe = false;
 #endif
   const bool sm89Ok = LF_DIFF_I8_SM89 && DIFF_I8_ADA_MODEL && ccOf() == 89 && fp8Tensor() && (!lfmath::allowApprox() || DIFF_I8_ADA_APPROX);
-  return pvSafe && DIFF_I8_MODEL && bf16Kernels() && !DENOISER16 && (sm80Ok || sm89Ok);
+  const bool precisionOK = !DENOISER16 || (LF_DIFF_LOW16_KEEP_DOWN_I8 && lowDown);
+  return pvSafe && DIFF_I8_MODEL && bf16Kernels() && precisionOK && (sm80Ok || sm89Ok);
 #else
   return false;
 #endif
 }
 
-inline bool active(const AdaShape* shape = nullptr) {
+inline bool active(const AdaShape* shape = nullptr, bool lowDown = false) {
 #if LF_DIFF_I8_SM80
-  if (!eligibleForFold()) return false;
+  if (!eligibleForFold(lowDown)) return false;
 #if LF_DIFF_I8_ROOM
   if (!SCRATCH_DIRECT) return true;
   if (ccOf() == 89 && !qkvEnabled()) {
@@ -1256,8 +1265,9 @@ inline bool ensureAttrs(bool bigSmem) {
 
 // Prepare (validate + ensure SMEM attrs + lazily pack weights outside capture) BEFORE AdaLN so fused INT8 AdaLN
 // is armed only when the subsequent INT8 IMMA kernel is guaranteed to run.
-inline const PackedW* prepareLinear(const half* wPtr, int rows, int K, int N, const void* x16, const void* x8, const void* out) {
-  if (!active() || rows < 64 || K <= 0 || (K & 63) != 0 || N <= 0 || (N & 127) != 0) return nullptr;
+inline const PackedW* prepareLinear(const half* wPtr, int rows, int K, int N, const void* x16, const void* x8, const void* out,
+                                     bool lowDown = false) {
+  if (!active(nullptr, lowDown) || rows < 64 || K <= 0 || (K & 63) != 0 || N <= 0 || (N & 127) != 0) return nullptr;
   if (!wPtr || !x16 || !x8 || !out || (((uintptr_t)x16 | (uintptr_t)x8 | (uintptr_t)out) & 15) != 0) return nullptr;
   const bool bigSmem = smHolds(2, (size_t)4 * 256 * 64);
   if (!bigSmem && !smHolds(2, (size_t)3 * 256 * 64)) return nullptr;
