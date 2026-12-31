@@ -59,13 +59,23 @@ static_assert(LONG_NK_KEEP >= LONG_BLKS_PER_SLAB && LONG_NK_KEEP <= 32 &&
               "LONG_NK_KEEP must be a multiple of 4 in [4, 32]");
 
 inline constexpr size_t longAlign16(size_t bytes) { return (bytes + 15u) & ~size_t(15u); }
-inline constexpr int longNqBlk(int n) { return (n + LONG_QB - 1) / LONG_QB; }
-inline constexpr int longNkBlk(int n) { return (n + LONG_BK - 1) / LONG_BK; }
+inline constexpr int longNqBlk(int n) {
+  return n <= 0 ? 0 : (int)(((int64_t)n + LONG_QB - 1) / LONG_QB);
+}
+inline constexpr int longNkBlk(int n) {
+  return n <= 0 ? 0 : (int)(((int64_t)n + LONG_BK - 1) / LONG_BK);
+}
 // gridBiasStride(n) on non-Hopper aligns to 8 halfs (16 B). Every live 8-key sub-block with
 // sub_k0 = kb * 16 + sub8 * 8 < n satisfies sub_k0 + 8 <= longMinBiasStride(n) <= stride.
-inline constexpr int longMinBiasStride(int n) { return ((n + 7) / 8) * 8; }
+inline constexpr int64_t longMinBiasStride64(int n) {
+  return n <= 0 ? 0 : (((int64_t)n + 7) / 8) * 8;
+}
+inline constexpr int longMinBiasStride(int n) {
+  const int64_t s = longMinBiasStride64(n);
+  return s > (int64_t)std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : (int)s;
+}
 inline constexpr bool longStrideOk(int n, int stride) {
-  return n > 0 && (stride & 7) == 0 && stride >= longMinBiasStride(n);
+  return n > 0 && stride > 0 && (stride & 7) == 0 && (int64_t)stride >= longMinBiasStride64(n);
 }
 inline constexpr bool longIsNInRange(int n) { return n >= LONG_MIN_N && n <= LONG_MAX_N; }
 inline constexpr bool longIsKeyLive(int kb, int localK, int n) { return (kb * LONG_BK + localK) < n; }
@@ -109,8 +119,10 @@ inline bool isLongEarlyBlock(const char* pre, int skipBlocks) {
   p += 6;
   if (*p < '0' || *p > '9') return false;
   int idx = 0;
+  constexpr int kMax = std::numeric_limits<int>::max();
   while (*p >= '0' && *p <= '9') {
-    idx = idx * 10 + (*p - '0');
+    const int digit = *p - '0';
+    idx = (idx > (kMax - digit) / 10) ? kMax : (idx * 10 + digit);
     ++p;
   }
   return *p == '.' && idx < skipBlocks;
@@ -138,41 +150,73 @@ inline bool eligibleWideLongState(bool longOn, bool adaptOn, bool skipConf, int 
 #endif
 }
 
+inline bool longAddAlignedBytes(size_t& cur, size_t a, size_t b, size_t c, size_t elemBytes) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max() - 15u;
+  if (a == 0 || b == 0 || c == 0 || elemBytes == 0) return true;
+  if (a > kMax / b) return false;
+  size_t n = a * b;
+  if (n > kMax / c) return false;
+  n *= c;
+  if (n > kMax / elemBytes) return false;
+  const size_t bytes = n * elemBytes;
+  if (bytes > kMax - cur) return false;
+  cur = longAlign16(cur + bytes);
+  return true;
+}
+
 inline MetaLayout layoutWideLongFor(int n, size_t rows, int heads, int nkKeep) {
-  const size_t G = (rows + LONG_RB - 1) / LONG_RB;
+  MetaLayout m{};
+  if (n <= 0 || heads <= 0 || nkKeep < 0) return m;
+  const size_t G = rows == 0 ? 0 : ((rows - 1) / (size_t)LONG_RB + 1);
   const size_t H = (size_t)heads;
   const size_t nqBlk = (size_t)longNqBlk(n);
   const size_t nkBlk = (size_t)longNkBlk(n);
-  MetaLayout m{};
   size_t cur = 0;
-  m.offQblk  = cur; cur = longAlign16(cur + G * H * nqBlk * LONG_D_HEAD * sizeof(float));
-  m.offQrad  = cur; cur = longAlign16(cur + G * H * nqBlk * sizeof(float));
-  m.offKblk  = cur; cur = longAlign16(cur + G * H * nkBlk * LONG_D_HEAD * sizeof(float));
-  m.offKrad  = cur; cur = longAlign16(cur + G * H * nkBlk * sizeof(float));
-  m.offBlse  = cur; cur = longAlign16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBmean = cur; cur = longAlign16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBpm   = cur; cur = longAlign16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBidx  = cur; cur = longAlign16(cur + G * H * nqBlk * (size_t)nkKeep * sizeof(int32_t));
+  m.offQblk = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, (size_t)LONG_D_HEAD * sizeof(float))) return MetaLayout{};
+  m.offQrad = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, sizeof(float))) return MetaLayout{};
+  m.offKblk = cur;
+  if (!longAddAlignedBytes(cur, G, H, nkBlk, (size_t)LONG_D_HEAD * sizeof(float))) return MetaLayout{};
+  m.offKrad = cur;
+  if (!longAddAlignedBytes(cur, G, H, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBlse = cur;
+  if (!longAddAlignedBytes(cur, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBmean = cur;
+  if (!longAddAlignedBytes(cur, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBpm = cur;
+  if (!longAddAlignedBytes(cur, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBidx = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, (size_t)nkKeep * sizeof(int32_t))) return MetaLayout{};
   m.totalBytes = cur;
   return m;
 }
 
 inline MetaLayout layoutWideAdaptLong(int n, size_t rows, int heads) {
-  const size_t G = (rows + LONG_RB - 1) / LONG_RB;
+  MetaLayout m{};
+  if (n <= 0 || heads <= 0) return m;
+  const size_t G = rows == 0 ? 0 : ((rows - 1) / (size_t)LONG_RB + 1);
   const size_t H = (size_t)heads;
   const size_t nqBlk = (size_t)longNqBlk(n);
   const size_t nkBlk = (size_t)longNkBlk(n);
-  MetaLayout m{};
   size_t cur = 0;
   // 32 half means + 32 half stds = 64 halfs (sizeof(uint16_t) == sizeof(half) == 2).
-  m.offQblk  = cur; cur = longAlign16(cur + G * H * nqBlk * (2 * LONG_D_HEAD) * sizeof(uint16_t));
-  m.offQrad  = cur; cur = longAlign16(cur + G * H * nqBlk * sizeof(uint8_t));
-  m.offKblk  = cur; cur = longAlign16(cur + G * H * nkBlk * (2 * LONG_D_HEAD) * sizeof(uint16_t));
-  m.offKrad  = cur; cur = longAlign16(cur + G * H * nkBlk * sizeof(uint8_t));
-  m.offBlse  = cur; cur = longAlign16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBmean = cur; cur = longAlign16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBpm   = cur; cur = longAlign16(cur + G * H * nqBlk * sizeof(uint8_t));
-  m.offBidx  = cur; cur = longAlign16(cur + G * H * nqBlk * (size_t)LONG_ADAPT_MAX_NK * sizeof(int32_t));
+  m.offQblk = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, (size_t)(2 * LONG_D_HEAD) * sizeof(uint16_t))) return MetaLayout{};
+  m.offQrad = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, sizeof(uint8_t))) return MetaLayout{};
+  m.offKblk = cur;
+  if (!longAddAlignedBytes(cur, G, H, nkBlk, (size_t)(2 * LONG_D_HEAD) * sizeof(uint16_t))) return MetaLayout{};
+  m.offKrad = cur;
+  if (!longAddAlignedBytes(cur, G, H, nkBlk, sizeof(uint8_t))) return MetaLayout{};
+  m.offBlse = cur;
+  if (!longAddAlignedBytes(cur, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBmean = cur;
+  if (!longAddAlignedBytes(cur, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBpm = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, sizeof(uint8_t))) return MetaLayout{};
+  m.offBidx = cur;
+  if (!longAddAlignedBytes(cur, G, H, nqBlk, (size_t)LONG_ADAPT_MAX_NK * sizeof(int32_t))) return MetaLayout{};
   m.totalBytes = cur;
   return m;
 }
