@@ -96,10 +96,19 @@ __global__ void __launch_bounds__(256)
 quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
                     int8_t* __restrict__ Q,
                     float* __restrict__ S,
-                    int C, int N, int strideN, int Npad, int Kpad)
+                    int C, int N, int strideN, int Npad, int Kpad
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+                    , const uint8_t* __restrict__ onlyIf = nullptr
+#endif
+                    )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  if (onlyIf && !onlyIf[0]) {
+    return;
+  }
+#endif
   const int row = (int)blockIdx.x * 32 + (int)(threadIdx.x >> 3);
   const int sub = (int)(threadIdx.x & 7);
   const int kb  = (int)blockIdx.y;
@@ -202,6 +211,9 @@ quantOutRHad64_128K(const __nv_bfloat16* __restrict__ X,
   }
 #else
   (void)X; (void)Q; (void)S; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad;
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  (void)onlyIf;
+#endif
 #endif
 }
 #else
@@ -215,10 +227,19 @@ __global__ void __launch_bounds__(256)
 quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
                    int8_t* __restrict__ Q,
                    float* __restrict__ S,
-                   int C, int N, int strideN, int Npad, int Kpad)
+                   int C, int N, int strideN, int Npad, int Kpad
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+                   , const uint8_t* __restrict__ onlyIf = nullptr
+#endif
+                   )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  if (onlyIf && !onlyIf[0]) {
+    return;
+  }
+#endif
   const int cBase = (int)blockIdx.x * 32;
   const int kb    = (int)blockIdx.y;
   const int c     = (int)blockIdx.z;
@@ -353,6 +374,9 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
   }
 #else
   (void)X; (void)Q; (void)S; (void)C; (void)N; (void)strideN; (void)Npad; (void)Kpad;
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  (void)onlyIf;
+#endif
 #endif
 }
 #else
@@ -372,9 +396,18 @@ quantInRHad64_128K(const __nv_bfloat16* __restrict__ X,
 // for 32 < C <= 128, classification runs up to np <= 1536.
 __global__ void __launch_bounds__(256)
 scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
-                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha)
+                 float* __restrict__ mOut, uint8_t* __restrict__ nfOut, int lenPerC, float alpha
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+                 , const uint8_t* __restrict__ onlyIf = nullptr
+#endif
+                 )
 #if LF_OWN(0)
 {
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  if (onlyIf && !onlyIf[0]) {
+    return;
+  }
+#endif
   const int c = (int)blockIdx.x;
   const float* pa = sA + (size_t)c * (size_t)lenPerC;
   const float* pb = sB + (size_t)c * (size_t)lenPerC;
@@ -421,9 +454,18 @@ scaleNormReduceK(const float* __restrict__ sA, const float* __restrict__ sB,
 
 __global__ void __launch_bounds__(256)
 scaleNormMarkK(const float* __restrict__ mIn, const uint8_t* __restrict__ nfIn,
-               uint8_t* __restrict__ deadCh, int C, float thr)
+               uint8_t* __restrict__ deadCh, int C, float thr
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+               , const uint8_t* __restrict__ onlyIf = nullptr
+#endif
+               )
 #if LF_OWN(0)
 {
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  if (onlyIf && !onlyIf[0]) {
+    return;
+  }
+#endif
   __shared__ float smM[256];
   const int c = (int)threadIdx.x;
   const float m = (c < C && !nfIn[c] && isfinite(mIn[c])) ? mIn[c] : 0.f;
@@ -453,10 +495,18 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 #if LF_TRI_MX_M0
                       , const uint8_t* __restrict__ deadCh = nullptr
 #endif
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+                      , const uint8_t* __restrict__ onlyIf = nullptr
+#endif
                       )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  if (onlyIf && !onlyIf[0]) {
+    return;
+  }
+#endif
   extern __shared__ __align__(16) uint8_t smem[];
   const uint32_t sb = sptr(smem);
 
@@ -662,6 +712,9 @@ triMx128x128_3st_128K(const int8_t* __restrict__ A,
 #else
   (void)A; (void)B; (void)sA; (void)sB; (void)Y;
   (void)C; (void)N; (void)strideY; (void)Npad; (void)Kpad; (void)alpha;
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+  (void)onlyIf;
+#endif
 #endif
 }
 #else
@@ -747,7 +800,11 @@ inline size_t scratchBytes(int np, int C) {
 }
 
 inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
-                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned char* ws) {
+                const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, unsigned char* ws
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+                , const uint8_t* onlyIf = nullptr
+#endif
+                ) {
   const int cChunk = chunkOf(C, np);
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 63) & ~63;
@@ -775,6 +832,28 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   for (int c0 = 0; c0 < C; c0 += cChunk) {
     const int cc = (c0 + cChunk <= C) ? cChunk : (C - c0);
     const dim3 qGrid((unsigned)(nPad / 32), (unsigned)nk, (unsigned)cc);
+#if defined(LF_TRI_MX_I4) && LF_TRI_MX_I4
+    if (outgoing) {
+      quantOutRHad64_128K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, cc, np, np, nPad, kPad, onlyIf);
+      quantOutRHad64_128K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, cc, np, np, nPad, kPad, onlyIf);
+    } else {
+      quantInRHad64_128K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, cc, np, np, nPad, kPad, onlyIf);
+      quantInRHad64_128K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, cc, np, np, nPad, kPad, onlyIf);
+    }
+#if LF_TRI_MX_M0
+    if (useM0) {
+      scaleNormReduceK<<<(unsigned)cc, 256, 0, stream>>>(dSA, dSB, dNorm, dNF, nk * nPad, alpha, onlyIf);
+      scaleNormMarkK<<<1, (unsigned)cc, 0, stream>>>(dNorm, dNF, dDead, cc, m0Thr, onlyIf);
+    }
+    const dim3 gGrid(nTile * nTile, (unsigned)cc);
+    triMx128x128_3st_128K<<<gGrid, 256, SMEM_BYTES, stream>>>(
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha, useM0 ? dDead : nullptr, onlyIf);
+#else
+    const dim3 gGrid(nTile * nTile, (unsigned)cc);
+    triMx128x128_3st_128K<<<gGrid, 256, SMEM_BYTES, stream>>>(
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha, onlyIf);
+#endif
+#else
     if (outgoing) {
       quantOutRHad64_128K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, cc, np, np, nPad, kPad);
       quantOutRHad64_128K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, cc, np, np, nPad, kPad);
@@ -794,6 +873,7 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
     const dim3 gGrid(nTile * nTile, (unsigned)cc);
     triMx128x128_3st_128K<<<gGrid, 256, SMEM_BYTES, stream>>>(
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, cc, np, np, nPad, kPad, alpha);
+#endif
 #endif
   }
 }

@@ -9,6 +9,7 @@
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
 #include "trimul_mx_rhad64.cuh"
+#include "trimul_mx_rhad64_i4.cuh"
 #include "trimul_pure32_i8.h"
 #include "tri_quad.h"
 #include "mx8tri12host.cuh"
@@ -971,6 +972,55 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
     fl90::PV_HACC_USED = true;
     CK(trimul_pure32_i8::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, p32Buf, fl90::pvOvfSlot()));
     return;
+  }
+#endif
+#if LF_TRI_MX_I4 && defined(LF_AF3_MAIN_TU)
+  if (bf16ab && lfmath::allowApprox() && int8Asked() &&
+      !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+      trimul_mx_rhad64_i4::eligible(ccOf(), np, cs, C)) {
+    static LF_TLS int i4Ready = -1;
+    if (i4Ready < 0) {
+      CaptureRelaxed scope;
+      i4Ready = trimul_mx_rhad64_i4::ready() ? 1 : 0;
+    }
+    if (i4Ready > 0) {
+      if (!capturingNow()) {
+        (void)fl90::pvOvfDev();
+      }
+      unsigned* ovf = fl90::pvOvfSlot();
+      if (ovf) {
+        const size_t i4Bytes = trimul_mx_rhad64_i4::scratchBytes(np, C);
+#if LF_TRI_MX_RHAD64_I8 && LF_TRI_MX_I4_RHO_MILLI > 0
+        static LF_TLS int mxRhoReady = -1;
+        if (mxRhoReady < 0) {
+          CaptureRelaxed scope;
+          mxRhoReady = trimul_mx_rhad64::ready() ? 1 : 0;
+        }
+        const bool useRho = (mxRhoReady > 0) && trimul_mx_rhad64::eligible(ccOf(), np, cs, C);
+        const size_t i8Bytes = useRho ? trimul_mx_rhad64::scratchBytes(np, C) : 0u;
+        const size_t totalBytes = (useRho ? 256u : 0u) + (i4Bytes > i8Bytes ? i4Bytes : i8Bytes);
+        if (unsigned char* ws = scratch<unsigned char>("tri.mxi4", totalBytes, false)) {
+          fl90::PV_HACC_USED = true;
+          if (useRho) {
+            uint8_t* dUseI8 = ws;
+            unsigned char* subWs = ws + 256u;
+            trimul_mx_rhad64_i4::probeRho(STREAM, outgoing, np, C, a16, b16, dUseI8);
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, subWs, ovf, dUseI8);
+            trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, subWs, dUseI8);
+          } else {
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf);
+          }
+          return;
+        }
+#else
+        if (unsigned char* i4Buf = scratch<unsigned char>("tri.mxi4", i4Bytes, false)) {
+          fl90::PV_HACC_USED = true;
+          trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, i4Buf, ovf);
+          return;
+        }
+#endif
+      }
+    }
   }
 #endif
 #if LF_TRI_MX_RHAD64_I8 && defined(LF_AF3_MAIN_TU)
