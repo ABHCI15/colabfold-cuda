@@ -191,14 +191,44 @@ inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, con
   ca0 /= sw; ca1 /= sw; ca2 /= sw;
   cb0 /= sw; cb1 /= sw; cb2 /= sw;
   double s00 = 0, s01 = 0, s02 = 0, s10 = 0, s11 = 0, s12 = 0, s20 = 0, s21 = 0, s22 = 0;
+  double maxA = 0, maxB = 0, maxW = 0;
   for (size_t i = 0; i < n; ++i) {
     const double wi = wp[i];
     if (!(wi > 0)) continue;
-    const double wa0 = wi * (ap[i][0] - ca0), wa1 = wi * (ap[i][1] - ca1), wa2 = wi * (ap[i][2] - ca2);
+    if (wi > maxW) maxW = wi;
+    const double da0 = ap[i][0] - ca0, da1 = ap[i][1] - ca1, da2 = ap[i][2] - ca2;
     const double db0 = bp[i][0] - cb0, db1 = bp[i][1] - cb1, db2 = bp[i][2] - cb2;
+    const double ma = std::max(std::fabs(da0), std::max(std::fabs(da1), std::fabs(da2)));
+    const double mb = std::max(std::fabs(db0), std::max(std::fabs(db1), std::fabs(db2)));
+    if (ma > maxA) maxA = ma;
+    if (mb > maxB) maxB = mb;
+    const double wa0 = wi * da0, wa1 = wi * da1, wa2 = wi * da2;
     s00 += wa0 * db0; s01 += wa0 * db1; s02 += wa0 * db2;
     s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
     s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
+  }
+  const bool extreme = maxA > 0 && maxB > 0 && maxW > 0 &&
+      (maxA > 1e60 || maxA < 1e-60 || maxB > 1e60 || maxB < 1e-60 || maxW > 1e60 || maxW < 1e-60 ||
+       !std::isfinite(s00) || !std::isfinite(s01) || !std::isfinite(s02) ||
+       !std::isfinite(s10) || !std::isfinite(s11) || !std::isfinite(s12) ||
+       !std::isfinite(s20) || !std::isfinite(s21) || !std::isfinite(s22));
+  if (extreme && std::isfinite(maxA) && std::isfinite(maxB) && std::isfinite(maxW)) {
+    const int ea = -std::ilogb(maxA), eb = -std::ilogb(maxB), ew = -std::ilogb(maxW);
+    s00 = s01 = s02 = s10 = s11 = s12 = s20 = s21 = s22 = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const double wi = wp[i];
+      if (!(wi > 0)) continue;
+      const double ws = std::ldexp(wi, ew);
+      const double wa0 = ws * std::ldexp(ap[i][0] - ca0, ea);
+      const double wa1 = ws * std::ldexp(ap[i][1] - ca1, ea);
+      const double wa2 = ws * std::ldexp(ap[i][2] - ca2, ea);
+      const double db0 = std::ldexp(bp[i][0] - cb0, eb);
+      const double db1 = std::ldexp(bp[i][1] - cb1, eb);
+      const double db2 = std::ldexp(bp[i][2] - cb2, eb);
+      s00 += wa0 * db0; s01 += wa0 * db1; s02 += wa0 * db2;
+      s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
+      s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
+    }
   }
   double A[4][4] = {{s00 + s11 + s22, s12 - s21, s20 - s02, s01 - s10},
                     {s12 - s21, s00 - s11 - s22, s01 + s10, s20 + s02},
@@ -273,14 +303,44 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
     ca0 /= swPos; ca1 /= swPos; ca2 /= swPos;
     cb0 /= swPos; cb1 /= swPos; cb2 /= swPos;
     double s00 = 0, s01 = 0, s02 = 0, s10 = 0, s11 = 0, s12 = 0, s20 = 0, s21 = 0, s22 = 0;
+    double maxA = 0, maxB = 0, maxW = 0;
     for (size_t i = 0; i < n; ++i) {
       const double wi = mp[i];
       if (!(wi > 0)) continue;
-      const double wa0 = wi * (ap[i][0] - ca0), wa1 = wi * (ap[i][1] - ca1), wa2 = wi * (ap[i][2] - ca2);
+      if (wi > maxW) maxW = wi;
+      const double da0 = ap[i][0] - ca0, da1 = ap[i][1] - ca1, da2 = ap[i][2] - ca2;
       const double db0 = bp[i][0] - cb0, db1 = bp[i][1] - cb1, db2 = bp[i][2] - cb2;
+      const double ma = std::max(std::fabs(da0), std::max(std::fabs(da1), std::fabs(da2)));
+      const double mb = std::max(std::fabs(db0), std::max(std::fabs(db1), std::fabs(db2)));
+      if (ma > maxA) maxA = ma;
+      if (mb > maxB) maxB = mb;
+      const double wa0 = wi * da0, wa1 = wi * da1, wa2 = wi * da2;
       s00 += wa0 * db0; s01 += wa0 * db1; s02 += wa0 * db2;
       s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
       s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
+    }
+    const bool extreme = maxA > 0 && maxB > 0 && maxW > 0 &&
+        (maxA > 1e60 || maxA < 1e-60 || maxB > 1e60 || maxB < 1e-60 || maxW > 1e60 || maxW < 1e-60 ||
+         !std::isfinite(s00) || !std::isfinite(s01) || !std::isfinite(s02) ||
+         !std::isfinite(s10) || !std::isfinite(s11) || !std::isfinite(s12) ||
+         !std::isfinite(s20) || !std::isfinite(s21) || !std::isfinite(s22));
+    if (extreme && std::isfinite(maxA) && std::isfinite(maxB) && std::isfinite(maxW)) {
+      const int ea = -std::ilogb(maxA), eb = -std::ilogb(maxB), ew = -std::ilogb(maxW);
+      s00 = s01 = s02 = s10 = s11 = s12 = s20 = s21 = s22 = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const double wi = mp[i];
+        if (!(wi > 0)) continue;
+        const double ws = std::ldexp(wi, ew);
+        const double wa0 = ws * std::ldexp(ap[i][0] - ca0, ea);
+        const double wa1 = ws * std::ldexp(ap[i][1] - ca1, ea);
+        const double wa2 = ws * std::ldexp(ap[i][2] - ca2, ea);
+        const double db0 = std::ldexp(bp[i][0] - cb0, eb);
+        const double db1 = std::ldexp(bp[i][1] - cb1, eb);
+        const double db2 = std::ldexp(bp[i][2] - cb2, eb);
+        s00 += wa0 * db0; s01 += wa0 * db1; s02 += wa0 * db2;
+        s10 += wa1 * db0; s11 += wa1 * db1; s12 += wa1 * db2;
+        s20 += wa2 * db0; s21 += wa2 * db1; s22 += wa2 * db2;
+      }
     }
     double A[4][4] = {{s00 + s11 + s22, s12 - s21, s20 - s02, s01 - s10},
                       {s12 - s21, s00 - s11 - s22, s01 + s10, s20 + s02},
@@ -325,7 +385,31 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
     double dd = 0; dd += dx * dx; dd += dy * dy; dd += dz * dz;
     s += mi * dd;
   }
-  return std::sqrt(s / sw + eps);
+  if (std::isfinite(s)) return std::sqrt(s / sw + eps);
+  double maxD = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double mi = mp[i];
+    if (!(mi > 0)) continue;
+    const double px = ap[i][0], py = ap[i][1], pz = ap[i][2];
+    const double dx = (t0 + r00 * px + r01 * py + r02 * pz) - bp[i][0];
+    const double dy = (t1 + r10 * px + r11 * py + r12 * pz) - bp[i][1];
+    const double dz = (t2 + r20 * px + r21 * py + r22 * pz) - bp[i][2];
+    const double md = std::max(std::fabs(dx), std::max(std::fabs(dy), std::fabs(dz)));
+    if (md > maxD) maxD = md;
+  }
+  if (!(maxD > 0) || !std::isfinite(maxD)) return std::sqrt(s / sw + eps);
+  const int ed = -std::ilogb(maxD);
+  double ss = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double mi = mp[i];
+    if (!(mi > 0)) continue;
+    const double px = ap[i][0], py = ap[i][1], pz = ap[i][2];
+    const double dx = std::ldexp((t0 + r00 * px + r01 * py + r02 * pz) - bp[i][0], ed);
+    const double dy = std::ldexp((t1 + r10 * px + r11 * py + r12 * pz) - bp[i][1], ed);
+    const double dz = std::ldexp((t2 + r20 * px + r21 * py + r22 * pz) - bp[i][2], ed);
+    ss += (mi / sw) * (dx * dx + dy * dy + dz * dz);
+  }
+  return std::ldexp(std::sqrt(ss + std::ldexp(eps, 2 * ed)), -ed);
 }
 inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask, double eps) {
   if (pd.size() != gt.size() || pd.size() != mask.size()) {

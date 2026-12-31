@@ -1,0 +1,34 @@
+// Regression test for pxperm::kabsch / alignedRmsd extreme finite coordinate scales.
+#include "protenixperm.h"
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <vector>
+
+int main() {
+  // 4 non-coplanar points rotated +90 deg about Z: (x, y, z) -> (-y, x, z)
+  const std::vector<pxperm::V3> base = {{1.0, 0.0, 0.0}, {0.0, 2.0, 0.0}, {0.0, 0.0, 3.0}, {1.0, 1.0, 1.0}};
+  const double Rtrue[3][3] = {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}};
+  const std::vector<double> w(4, 1.0);
+
+  for (double sc : {1e155, 1e-160}) {
+    std::vector<pxperm::V3> a(4), b(4);
+    for (size_t i = 0; i < 4; ++i) {
+      a[i] = {base[i][0] * sc, base[i][1] * sc, base[i][2] * sc};
+      b[i] = {-a[i][1], a[i][0], a[i][2]};
+    }
+    const auto r = pxperm::kabsch(a, b, w);
+    for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) {
+      if (!std::isfinite(r.R[p][q]) || std::fabs(r.R[p][q] - Rtrue[p][q]) > 1e-12)
+        throw std::runtime_error("kabsch failed to recover exact 90-deg rotation at extreme scale");
+    }
+    const double rmsd = pxperm::alignedRmsd(a, b, w, 1e-8);
+    if (!std::isfinite(rmsd)) throw std::runtime_error("alignedRmsd returned non-finite");
+    if (sc < 1.0 && std::fabs(rmsd - 1e-4) > 1e-12)
+      throw std::runtime_error("alignedRmsd failed to align at small scale");
+    if (sc > 1.0 && rmsd > 1e-12 * sc + 1e-3)
+      throw std::runtime_error("alignedRmsd residual too large at large scale");
+  }
+  std::puts("protenixperm_scale_robustness_test: ok");
+  return 0;
+}
