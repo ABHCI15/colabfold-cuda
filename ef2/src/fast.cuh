@@ -131,7 +131,8 @@ inline void triangleFusedIn(float* pair, const float* mask, int L, int C, const 
 inline void triangleFast(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   size_t P = (size_t)L * L;
   // (its 4-warp form takes 64 rows and two weight stages - over a T4's 64 KB a block: the plain path there)
-  if (C == 256 && L >= FUSED_MIN_TOKENS && fitsSmem((size_t)64 * (256 + 8) * 2 + 2 * tiStage(256))) {
+  // triInFused passes a plain weight. The m8 kernel requires a tiled copy.
+  if (C == 256 && L >= FUSED_MIN_TOKENS && fitsSmem((size_t)64 * (256 + 8) * 2 + 2 * tiStage(256)) && !m8Runnable()) {
     triangleFusedIn(pair, mask, L, C, Tn, outgoing); return;
   }
   half* xn = scratch<half>("ftri.xn", P * C);
@@ -226,10 +227,8 @@ void triInFused(const float* pair, const float* mask, const std::string& Tn, hal
                 size_t cs) {
   // (on a Volta triInK reads its weight in the m8 tile layout - triInTilesT's copy of it, af3/src/fusedtriangle.cuh:
   // [step][chunk][TI_NC n][C k], which m8n8k4's B fragment lands in - and this launcher passes the plain Wpg, the
-  // tiled one being af3's own triangle256 path's. Unreachable on a V100 today, not by luck: triangleFast wants
-  // L >= FUSED_MIN_TOKENS (80) and trunkBlock gives any L >= fused256MinTokens (60 or 80) at this width to
-  // triangle256 first, whose big form fits a 96 KB Volta; so this is a trip for the edit that makes it reachable
-  // rather than a fold read as tiles.)
+  // tiled one being af3's own triangle256 path's. triangleFast rejects m8 at dispatch, including the
+  // BioEmu2 caller. Keep this check in case a future caller bypasses that dispatch.)
   if (m8Runnable()) { fprintf(stderr, "ef2: the triangle's fused input kernel has no tiled weight on a V100\n"); lfExit(1); }
   constexpr int CW = 256, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
