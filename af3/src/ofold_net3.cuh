@@ -300,6 +300,16 @@ inline void tokenBiasesT(const Ctx& c, DenoiseCtx& d) {
     return;
   }
 #endif
+#if LF_OFOLD_TOKBIAS_ALL24 && LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2
+  if constexpr (std::is_same_v<PT, bf16>) {
+    if (useV2Bias && pairfuse80::tryTokBiasAllBlk512(
+            (const bf16*)d.pair, d.tokBiasH, te("pair_norms/weight"),
+            te("bias_projections/weight").h, te("bias_projections/weight").f,
+            d.nTok, c.T, Tpad, d.Htok, d.Cz, 1e-5f)) {
+      return;
+    }
+  }
+#endif
   XT* zn = tmp<XT>(P * d.Cz);
   float* bf = narrow ? tmpf(P * d.Htok) : nullptr;
   for (int b = 0; b < d.nTok; ++b) {
