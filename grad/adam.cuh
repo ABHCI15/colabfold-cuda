@@ -49,26 +49,47 @@ struct AdamW {
     }
     if (!norm) GK(cudaMalloc(&norm, sizeof(double)));
   }
-  // the global norm of the gradients (before clipping)
-  double gradNorm(const Params& ps) {
+  // Ranges let train-plm step one block at a time and reuse its gradient storage.
+  void beginNorm() {
     if (!norm) GK(cudaMalloc(&norm, sizeof(double)));
     GK(cudaMemsetAsync(norm, 0, sizeof(double), STREAM));
-    for (auto* p : ps.all) if (p->n) { sqSumK<<<(unsigned)std::min<size_t>(blocks(p->n), 1024), 256, 0, STREAM>>>(p->g, p->n, norm); GK(cudaGetLastError()); }
+  }
+  void addNorm(const Params& ps, size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      auto* p = ps.all[i];
+      if (!p->n) continue;
+      sqSumK<<<(unsigned)std::min<size_t>(blocks(p->n), 1024), 256, 0, STREAM>>>(p->g, p->n, norm);
+      GK(cudaGetLastError());
+    }
+  }
+  double readNorm() {
     double h; GK(cudaMemcpyAsync(&h, norm, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
     GK(cudaStreamSynchronize(STREAM));
     return std::sqrt(h);
   }
-  void update(Params& ps) {
+  // the global norm of the gradients (before clipping)
+  double gradNorm(const Params& ps) {
+    beginNorm();
+    addNorm(ps, 0, ps.all.size());
+    return readNorm();
+  }
+  void beginStep(const Params& ps) {
     if (step < 0 || step == LONG_MAX) {
       fprintf(stderr, "optimizer step limit reached\n");
       exit(1);
     }
     if (m.empty() && !ps.all.empty()) init(ps);
     ++step;
+  }
+  void update(Params& ps) {
+    beginStep(ps);
     real scale = 1.f;
     if (clip > 0) { lastNorm = gradNorm(ps); if (lastNorm > clip) scale = (real)(clip / lastNorm); }
+    apply(ps, 0, ps.all.size(), scale);
+  }
+  void apply(const Params& ps, size_t begin, size_t end, real scale) {
     real c1 = 1.f - pow(b1, (real)step), c2 = 1.f - pow(b2, (real)step);
-    for (size_t i = 0; i < ps.all.size(); ++i) {
+    for (size_t i = begin; i < end; ++i) {
       Param* p = ps.all[i];
       if (!p->n) continue;
       adamwK<<<blocks(p->n), 256, 0, STREAM>>>(p->w, p->g, m[i], v[i], p->n, lr, b1, b2, eps, wd, c1, c2, scale);

@@ -71,7 +71,8 @@ __global__ void lnFwdK(const X* __restrict__ x, const real* __restrict__ g, cons
 // dx = rstd (dxhat - mean(dxhat) - xhat mean(dxhat xhat)), dxhat = dy g; dg += dy xhat, db += dy (atomics a block)
 // (FX, DETERMINISTIC: the block's partials summed in fixed point, then added through fg / fb)
 // The z-normalization parameter-only backward reuses dy as dx. Each lane owns its outputs.
-template <bool FX = false>
+// Direct skips block partials for frozen norms and for sums wider than the shared memory budget.
+template <bool FX = false, bool Direct = false>
 __global__ void lnBwdK(const real* __restrict__ x, const real* dy, const real* __restrict__ g,
                        const real* __restrict__ mean, const real* __restrict__ rstd, real* dx,
                        real* __restrict__ dg, real* __restrict__ db, size_t rows, int C, bool accumulate,
@@ -79,8 +80,10 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* dy, const real* _
   extern __shared__ __align__(8) unsigned char shRaw[];   // [2 C] block partials of dg, db
   real* sh = reinterpret_cast<real*>(shRaw);
   unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
-  for (int c = threadIdx.x; c < 2 * C; c += blockDim.x) { if (FX) shF[c] = 0; else sh[c] = 0; }
-  __syncthreads();
+  if constexpr (!Direct) {
+    for (int c = threadIdx.x; c < 2 * C; c += blockDim.x) { if (FX) shF[c] = 0; else sh[c] = 0; }
+    __syncthreads();
+  }
   int warps = blockDim.x / 32, lane = threadIdx.x & 31;
   for (size_t r = (size_t)blockIdx.x * warps + threadIdx.x / 32; r < rows; r += (size_t)gridDim.x * warps) {
     const real *xr = x + r * C, *dr = dy + r * C;
@@ -88,7 +91,10 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* dy, const real* _
     for (int c = lane; c < C; c += 32) {
       real xh = (xr[c] - mu) * rs, dh = dr[c] * (g ? g[c] : (real)1);
       s1 += dh; s2 += dh * xh;
-      if (FX) {
+      if constexpr (Direct) {
+        if (dg) addFx(dg + c, fg ? fg + c : nullptr, dr[c] * xh);
+        if (db) addFx(db + c, fb ? fb + c : nullptr, dr[c]);
+      } else if (FX) {
         atomicAdd(&shF[c], (unsigned long long)__double2ll_rn((double)(dr[c] * xh) * FIXED_GRAD));
         atomicAdd(&shF[C + c], (unsigned long long)__double2ll_rn((double)dr[c] * FIXED_GRAD));
       } else {
@@ -103,6 +109,7 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* dy, const real* _
       dx[r * C + c] = accumulate ? dx[r * C + c] + v : v;
     }
   }
+  if constexpr (Direct) return;
   __syncthreads();
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     if (FX) {   // (the block's exact fixed-point sums added on: integers, in any order)
@@ -573,17 +580,14 @@ inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx,
                  fg.finish(); fb.finish(); return;
   if (ln.C % 32 == 0 && sh <= 48 * 1024) switch (ln.C / 32) { LNREG(1) LNREG(2) LNREG(3) LNREG(4) LNREG(5) LNREG(6) LNREG(7) LNREG(8) LNREG(10) LNREG(12) LNREG(14) default: break; }
 #undef LNREG
-  if (DETERMINISTIC) {
-    // (a missing gradient needs no sum: a frozen LayerNorm takes the sums into a scratch pair that is never read)
-    unsigned long long *g8 = fg.fx(), *b8 = fb.fx();
-    if (!g8) { g8 = reinterpret_cast<unsigned long long*>(ARENA.get(2 * (size_t)ln.C)); GK(cudaMemsetAsync(g8, 0, 8 * (size_t)ln.C, STREAM)); }
-    if (!b8) { b8 = reinterpret_cast<unsigned long long*>(ARENA.get(2 * (size_t)ln.C)); GK(cudaMemsetAsync(b8, 0, 8 * (size_t)ln.C, STREAM)); }
-    lnBwdK<true><<<gr, 256, 2 * ln.C * sizeof(unsigned long long), STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows,
-                                                                            ln.C, accumulate, g8, b8);
-    fg.finish(); fb.finish();
-    return;
-  }
-  lnBwdK<<<gr, 256, 2 * ln.C * sizeof(real), STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, ln.C, accumulate);
+  const size_t bytes = 2 * (size_t)ln.C * (DETERMINISTIC ? sizeof(unsigned long long) : sizeof(real));
+  if ((!ln.g.g && !ln.b.g) || bytes > 48 * 1024)
+    lnBwdK<false, true><<<gr, 256, 0, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, ln.C, accumulate, fg.fx(), fb.fx());
+  else if (DETERMINISTIC)
+    lnBwdK<true><<<gr, 256, bytes, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, ln.C, accumulate, fg.fx(), fb.fx());
+  else
+    lnBwdK<<<gr, 256, bytes, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, ln.C, accumulate);
+  fg.finish(); fb.finish();
 }
 
 // dw += the rows of part [parts, n]: a block 32 columns, its warps splitting the rows
@@ -1828,13 +1832,13 @@ inline void rope(real* x, int rows, int heads, int D, int ld, const int* pos = n
 }
 __device__ inline real siluR(real a) { return a / (1 + exp(-a)); }
 // g[r, f] = silu(h[r, f]) h[r, F + f]   (the first half gated)
-__global__ void swigluK(const real* h, real* g, size_t rows, int F) {
+template<class Y> __global__ void swigluK(const real* h, Y* g, size_t rows, int F) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * F) return;
   size_t r = t / F; int f = t % F;
   g[t] = siluR(h[r * 2 * F + f]) * h[r * 2 * F + F + f];
 }
-__global__ void swigluBwdK(const real* h, const real* dg, real* dh, size_t rows, int F) {
+template<class Y> __global__ void swigluBwdK(const real* h, const real* dg, Y* dh, size_t rows, int F) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * F) return;
   size_t r = t / F; int f = t % F;
@@ -2065,15 +2069,16 @@ inline void bmmBf(bool ta, bool tb, int M, int N, int K, const bf* A, long long 
 }
 #endif
 // the exact (erf) GELU
-__global__ void geluK(real* y, const real* x, size_t n) {
+template<class Y> __global__ void geluK(Y* y, const real* x, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n) y[t] = (real)0.5 * x[t] * (1 + erf(x[t] * (real)0.70710678118654752));
 }
-__global__ void geluBwdK(real* d, const real* x, size_t n) {       // d *= gelu'(x)
+template<class Y = real> __global__ void geluBwdK(real* d, const real* x, size_t n, Y* out = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n) return;
   real v = x[t];
-  d[t] *= (real)0.5 * (1 + erf(v * (real)0.70710678118654752)) + v * exp(-(real)0.5 * v * v) * (real)0.3989422804014327;
+  real y = d[t] * ((real)0.5 * (1 + erf(v * (real)0.70710678118654752)) + v * exp(-(real)0.5 * v * v) * (real)0.3989422804014327);
+  if (out) out[t] = y; else d[t] = y;
 }
 __global__ void scaleK(real* x, real a, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

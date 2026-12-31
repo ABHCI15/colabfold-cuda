@@ -4,13 +4,15 @@
 //   ESM-C:  h = LN(x; attn_norm) qkv;  q, k = LN(q; q_norm), LN(k; k_norm) over the full width, scale only;
 //           RoPE (split halves, head 64, position = row); attention within a chain; x += h_attn Wout / r;
 //           x += swiglu(LN(x; ffn_norm) W1) W2 / r   (r = sqrt(layers / 36)); out = LN(x; final_norm), scale only
-//   ESM2:   biases on every Linear, no q/k norms, x = embed * 0.88, exact GELU, final LN with offset
+//   ESM2:   biases on every Linear, no q/k norms, x = embed * 0.88 for unmasked inputs (train_plm.cu
+//           accounts for the observed mask fraction), exact GELU, final LN with offset
 //
-// The sequence head (ESM-C's: Linear, GELU, LayerNorm, Linear to the vocabulary) and a masked-LM cross entropy
+// The sequence head (Linear, GELU, LayerNorm, Linear to the vocabulary) and a masked-LM cross entropy
 // close it into a loss. Rematerialised per block like grad/af2.cuh's stack: each block's input kept, its
 // forward replayed before its backward.
 #pragma once
 #include "pair.cuh"
+#include "plmlora.cuh"
 
 namespace grad {
 namespace plm {
@@ -21,13 +23,23 @@ struct Config {
   real residual = 1;      // the residual branch's multiplier, 1 / sqrt(layers / 36) for ESM-C
   real embedScale = 1;    // ESM2: 1 - 0.15 * 0.8
   double ropeBase = 10000;
+  bool trans = false, tied = false;   // published (out, in) matrices; ESM2 shares the decoder with the embedding
+  real* angles = nullptr;
+  unsigned long long loraSeed = 0;   // per microbatch, reused on replay, zero in evaluation
 };
 
+struct BlockLinear : Linear {
+  Lora lora;
+  bool needsInput() const { return w.g || lora.count; }
+#ifndef GRAD_F64
+  const bf* frozen = nullptr;   // optional rounded copy of a frozen weight
+#endif
+};
 struct Block {
   LayerNorm ln1, qn, kn, ln2;
-  Linear qkv, out, fc1, fc2;
+  BlockLinear qkv, out, fc1, fc2;
 };
-struct Head {             // ESM-C's sequence head
+struct Head {
   Linear dense, out;
   LayerNorm ln;
   bool present = false;
@@ -41,14 +53,22 @@ struct Tower {
   Params params;
 };
 
-// every parameter, by the bundle's name (plm's), with its size
+template<class F>
+inline void forEachLora(Tower& t, F f) {
+  for (auto& b : t.blocks)
+    for (auto* l : {&b.qkv, &b.out, &b.fc1, &b.fc2})
+      if (l->lora.count) f(*l, l->lora);
+}
+
+// every base parameter, by the bundle's name (plm's), with its size
 inline void forEachParam(Tower& t, const std::function<void(const std::string&, Param&, size_t)>& f) {
   const Config& c = t.cfg;
   auto ln = [&](const std::string& n, LayerNorm& l, int C, bool offset) {
     l.C = C; f(n + "/scale", l.g, C); if (offset) f(n + "/offset", l.b, C);
   };
   auto lin = [&](const std::string& n, Linear& l, int K, int N, bool bias) {
-    l.K = K; l.N = N; l.hasBias = bias; f(n + "/weights", l.w, (size_t)K * N); if (bias) f(n + "/bias", l.b, N);
+    l.K = K; l.N = N; l.hasBias = bias; l.trans = c.trans;
+    f(n + "/weights", l.w, (size_t)K * N); if (bias) f(n + "/bias", l.b, N);
   };
   f("embed/weights", t.embed, (size_t)c.vocab * c.C);
   t.blocks.resize(c.layers);
@@ -67,7 +87,12 @@ inline void forEachParam(Tower& t, const std::function<void(const std::string&, 
   if (t.head.present) {
     lin("head/dense", t.head.dense, c.C, c.C, true);
     ln("head/norm", t.head.ln, c.C, true);
-    lin("head/out", t.head.out, c.C, c.vocab, true);
+    if (c.tied) {
+      Linear& out = t.head.out;
+      out.K = c.C; out.N = c.vocab; out.hasBias = out.trans = true;
+      out.w = t.embed;   // both gradients accumulate into one Param, stepped once
+      f("head/out/bias", out.b, c.vocab);
+    } else lin("head/out", t.head.out, c.C, c.vocab, true);
   }
 }
 inline void allocTower(Tower& t) {
@@ -761,7 +786,89 @@ inline void plmLnBackward(LayerNorm& ln, const LnSave& s, const DY* dy, const re
   }
 }
 
+// The batch length changes frequently. Use cuBLAS's heuristic for each BF16 product,
+// keeping the rounded inputs for the two backward products. The results, including
+// all accumulated weight gradients, stay float32.
+struct Projection {
+  LoraSave lora;
+  real* input = nullptr;
+#ifndef GRAD_F64
+  bf* x = nullptr;
+  const bf* w = nullptr;
+#endif
+  // Write the input in the type the GEMM will read, also kept for its weight gradient.
+  void prepare(const BlockLinear& l, size_t rows, real* src = nullptr) {
+    // Keep the low-rank intermediate for backward, even for a frozen base.
+    if (l.lora.count) lora.z = ARENA.get(rows * l.lora.rank * l.lora.count);
+#ifndef GRAD_F64
+    if (BF16 && l.trans) {
+      // A large frozen tower may not fit a second full set of weights.
+      // In that case round one projection at a time on the two passes.
+      w = l.w.g ? toBf(l.w.w, l.w.n) : l.frozen;
+      x = src ? toBf(src, rows * l.K) : bfGet(rows * l.K);
+      return;
+    }
+#endif
+    input = src ? src : ARENA.get(rows * l.K);
+  }
+  LnSave normalize(const BlockLinear& l, const LayerNorm& ln, const real* src, size_t rows, bool save) {
+    prepare(l, rows);
+#ifndef GRAD_F64
+    if (x) return lnForward(ln, src, x, rows);
+#endif
+    return plmLnForward(ln, src, input, rows, save);
+  }
+  void activate(const BlockLinear& l, const real* h, size_t rows, bool swiglu) {
+    prepare(l, rows);
+#ifndef GRAD_F64
+    if (x) {
+      if (swiglu) grad::swigluK<<<blocks(rows * l.K), 256, 0, STREAM>>>(h, x, rows, l.K);
+      else grad::geluK<<<blocks(rows * l.K), 256, 0, STREAM>>>(x, h, rows * l.K);
+      return;
+    }
+#endif
+    if (swiglu) plmSwiglu(h, input, rows, l.K);
+    else plmGelu(input, h, rows * l.K);
+  }
+#ifndef GRAD_F64
+  void inputGrad(const BlockLinear& l, const bf* d, real* dx, int rows) const {
+    product(CUBLAS_OP_N, CUBLAS_OP_N, l.K, rows, l.N, w ? w : toBf(l.w.w, l.w.n), l.K, d, l.N, dx);
+  }
+#endif
+  void forward(const BlockLinear& l, real* out, int rows, unsigned long long seed, bool bias = true) {
+#ifndef GRAD_F64
+    if (BF16 && l.trans) {
+      Scratch scratch;
+      product(CUBLAS_OP_T, CUBLAS_OP_N, l.N, rows, l.K, w ? w : toBf(l.w.w, l.w.n), l.K, x, l.K, out);
+      if (bias && l.hasBias) biasK<<<blocks((size_t)rows * l.N), 256, 0, STREAM>>>(out, l.b.w, rows, l.N);
+      if (l.lora.count) lora.forward(l.lora, x, out, rows, l.K, l.N, seed);
+      return;
+    }
+#endif
+    if (bias) l.forward(input, out, rows);
+    else if (l.trans) mmBT(input, l.w.w, out, rows, l.N, l.K);
+    else mm(input, l.w.w, out, rows, l.K, l.N);
+    if (l.lora.count) lora.forward(l.lora, input, out, rows, l.K, l.N, seed);
+  }
+  void backward(BlockLinear& l, const real* dy, real* dx, int rows) const {
+#ifndef GRAD_F64
+    if (BF16 && l.trans) {
+      Scratch scratch;
+      const bf* d = toBf(dy, (size_t)rows * l.N);
+      if (l.w.g) product(CUBLAS_OP_N, CUBLAS_OP_T, l.K, l.N, rows, x, l.K, d, l.N, l.w.g, 1);
+      if (l.hasBias) colSum(l.b.g, dy, rows, l.N);
+      inputGrad(l, d, dx, rows);
+      if (l.lora.count) lora.backward(l.lora, x, dy, dx, rows, l.K, l.N);
+      return;
+    }
+#endif
+    l.backward(input, dy, dx, rows);
+    if (l.lora.count) lora.backward(l.lora, input, dy, dx, rows, l.K, l.N);
+  }
+};
+
 struct BlockSave {
+  Projection qkvProj, outProj, up, down;
   const real* x0;
   LnSave l1, lq, lk, l2;
   real *xn1, *qkv, *qraw, *kraw, *q, *k, *ctx, *x1, *xn2, *h, *g;
@@ -946,22 +1053,18 @@ inline void blockBackwardBf(const Config& c, Block& b, const BlockSave& s, const
 }
 #endif
 
-// x0 [R, C] -> x2 [R, C] (x2 null: rematerialisation before blockBackward, skips the dead fc2 projection)
-inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x2, size_t R, const int* seq,
-                              const int* pos, const real* csIn = nullptr, bool save = true) {
-#ifndef GRAD_F64
-  if (BF16) return blockForwardBf(c, b, x0, x2, R, seq, pos, csIn, save);
-#endif
+// The FASTA trainer supplies its padded attention mask and checkpoint-specific RoPE table.
+// Its BF16 products write float32 activations, including the sums with the adapter outputs.
+inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x2, size_t R, const Sdpa& sd,
+                              const real* cs, bool save = true) {
   const int C = c.C, F = c.F, F1 = c.swiglu ? 2 * F : F;
   BlockSave s{};
   s.x0 = x0;
   if (!R) return s;
-  const real* cs = csIn ? csIn : ropeTable(R, c.D, pos, c.ropeBase);
   s.cs = cs;
-  s.xn1 = ARENA.get(R * C);
-  s.l1 = plmLnForward(b.ln1, x0, s.xn1, R, save);
+  s.l1 = s.qkvProj.normalize(b.qkv, b.ln1, x0, R, save);
   s.qkv = ARENA.get(R * 3 * C);
-  b.qkv.forward(s.xn1, s.qkv, R);
+  s.qkvProj.forward(b.qkv, s.qkv, R, c.loraSeed);
   int ldqk = 3 * C;
   if (c.qkNorm) {
     s.q = ARENA.get(R * C); s.k = ARENA.get(R * C); ldqk = C;
@@ -978,47 +1081,48 @@ inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x
     ropeApply2K<<<blocks(R * c.H * (c.D / 2)), 256, 0, STREAM>>>(s.qkv, s.qkv + C, cs, R, c.H, c.D, 3 * C, (real)1);
   }
   s.ctx = ARENA.get(R * C);
-  {
-    const Sdpa sd_ = towerSdpa(c, (int)R, seq);
-    s.lse = ARENA.get((size_t)2 * sd_.B * sd_.H * sd_.Q);
-    sdpaForward(sd_, s.q, ldqk, s.k, ldqk, s.qkv + 2 * C, 3 * C, s.ctx, C, s.lse);
-  }
+  s.lse = ARENA.get((size_t)2 * sd.B * sd.H * sd.Q);
+  sdpaForward(sd, s.q, ldqk, s.k, ldqk, s.qkv + 2 * C, 3 * C, s.ctx, C, s.lse);
   s.x1 = (x2 || save) ? ARENA.get(R * C) : nullptr;
-  s.xn2 = ARENA.get(R * C);
+  s.up.prepare(b.fc1, R);
   real *mean2 = save ? ARENA.get(R) : nullptr, *rstd2 = save ? ARENA.get(R) : nullptr;
   {
-    Scratch scratch;
+    auto mark = ARENA.mark();
+    s.outProj.prepare(b.out, R, s.ctx);
+    Scratch scratch{b.out.needsInput() ? ARENA.mark() : mark};
     real* u = ARENA.get(R * C);
-    if (b.out.trans) mmBT(s.ctx, b.out.w.w, u, (int)R, C, C);
-    else mm(s.ctx, b.out.w.w, u, (int)R, C, C);
-    s.l2 = resBiasLnForward(b.ln2, x0, u, b.out.hasBias ? b.out.b.w : nullptr, c.residual, s.x1, s.xn2, R, save,
-                            (real*)nullptr, mean2, rstd2);
+    s.outProj.forward(b.out, u, R, c.loraSeed, false);
+    auto normalize = [&](auto* y) {
+      return resBiasLnForward(b.ln2, x0, u, b.out.hasBias ? b.out.b.w : nullptr, c.residual, s.x1, y, R, save,
+                              (real*)nullptr, mean2, rstd2);
+    };
+#ifndef GRAD_F64
+    if (s.up.x) s.l2 = normalize(s.up.x);
+    else
+#endif
+      s.l2 = normalize(s.up.input);
   }
   s.h = ARENA.get(R * F1);
-  b.fc1.forward(s.xn2, s.h, R);
-  s.g = ARENA.get(R * F);
-  if (c.swiglu) plmSwiglu(s.h, s.g, R, F);
-  else plmGelu(s.g, s.h, R * F);
-  if (x2) {
-    Scratch scratch;
+  s.up.forward(b.fc1, s.h, R, c.loraSeed);
+  auto mark = ARENA.mark();
+  s.down.activate(b.fc2, s.h, R, c.swiglu);
+  Scratch scratch{b.fc2.needsInput() ? ARENA.mark() : mark};
+  // Replay can skip the last product unless an adapter needs its intermediate.
+  if (x2 || b.fc2.lora.count) {
     real* u = ARENA.get(R * C);
-    if (b.fc2.trans) mmBT(s.g, b.fc2.w.w, u, (int)R, C, F);
-    else mm(s.g, b.fc2.w.w, u, (int)R, F, C);
-    addScaledBias(x2, s.x1, u, b.fc2.hasBias ? b.fc2.b.w : nullptr, c.residual, R, C);
+    s.down.forward(b.fc2, u, R, c.loraSeed, false);
+    if (x2) addScaledBias(x2, s.x1, u, b.fc2.hasBias ? b.fc2.b.w : nullptr, c.residual, R, C);
   }
   return s;
 }
 
 // dx2 -> dx0 (written; may alias dx2)
 inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const real* dx2, real* dx0, size_t R,
-                          const int* seq, const int* pos) {
-#ifndef GRAD_F64
-  if (s.bf) { blockBackwardBf(c, b, s, dx2, dx0, R, seq, pos); return; }
-#endif
+                          const Sdpa& sd) {
   if (!R) return;
   Scratch scratch;
   const int C = c.C, F = c.F, F1 = c.swiglu ? 2 * F : F;
-  const real* cs = s.cs ? s.cs : ropeTable(R, c.D, pos, c.ropeBase);
+  const real* cs = s.cs;
   const bool unit = c.residual == (real)1;
   real* duBuf = unit ? nullptr : ARENA.get(R * C);
   const real* du = unit ? dx2 : duBuf;
@@ -1027,30 +1131,35 @@ inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const r
   // the feed-forward: u = act(h) W2 + b2
   {
     Scratch sc;
-    real* g = s.g;
-    if (!g) {
-      g = ARENA.get(R * F);
-      if (c.swiglu) plmSwiglu(s.h, g, R, F);
-      else plmGelu(g, s.h, R * F);
-    }
     real* dg = ARENA.get(R * F);
-    b.fc2.backward(g, du, dg, R);
-    real* dh = ARENA.get(R * F1);
-    if (c.swiglu) plmSwigluBwd(s.h, dg, dh, R, F);
-    else { GK(cudaMemcpyAsync(dh, dg, R * F * sizeof(real), cudaMemcpyDeviceToDevice, STREAM)); plmGeluBwd(dh, s.h, R * F); }
+    s.down.backward(b.fc2, du, dg, R);
     real* dxn2 = ARENA.get(R * C);
-    b.fc1.backward(s.xn2, dh, dxn2, R);
+#ifndef GRAD_F64
+    // A trainable bias still needs the float32 column sum even if the weight is frozen.
+    if (s.up.x && !b.fc1.needsInput() && !(b.fc1.hasBias && b.fc1.b.g)) {
+      bf* dh = bfGet(R * F1);
+      if (c.swiglu) swigluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(s.h, dg, dh, R, F);
+      else geluBwdK<<<blocks(R * F), 256, 0, STREAM>>>(dg, s.h, R * F, dh);
+      s.up.inputGrad(b.fc1, dh, dxn2, R);
+    } else
+#endif
+    {
+      real* dh = c.swiglu ? ARENA.get(R * F1) : dg;
+      if (c.swiglu) plmSwigluBwd(s.h, dg, dh, R, F);
+      else plmGeluBwd(dh, s.h, R * F);
+      s.up.backward(b.fc1, dh, dxn2, R);
+    }
     plmLnBackward(b.ln2, s.l2, dxn2, dx2, dx1, R, duBuf, c.residual);
   }
   // the attention: u = ctx Wout + b
   du = unit ? dx1 : duBuf;
   real* dctx = ARENA.get(R * C);
-  b.out.backward(s.ctx, du, dctx, R);
+  s.outProj.backward(b.out, du, dctx, R);
   real* dqkv = ARENA.get(R * 3 * C);
   if (c.qkNorm) {
     Scratch sc;
     real *dq = ARENA.get(R * C), *dk = ARENA.get(R * C);
-    sdpaBackward(towerSdpa(c, (int)R, seq), s.q, C, s.k, C, s.qkv + 2 * C, 3 * C, dctx, C,
+    sdpaBackward(sd, s.q, C, s.k, C, s.qkv + 2 * C, 3 * C, dctx, C,
                  dq, C, dk, C, dqkv + 2 * C, 3 * C, false, false, false, s.ctx, C, s.lse);
     if (!qkNormRopeBwd(c, b, s.qkv, dq, dk, s.lq, s.lk, cs, dqkv, R)) {
       ropeApply2K<<<blocks(R * c.H * (c.D / 2)), 256, 0, STREAM>>>(dq, dk, cs, R, c.H, c.D, C, (real)-1);
@@ -1061,13 +1170,31 @@ inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const r
       copyCols(dkr, C, dqkv + C, 3 * C, R, C);
     }
   } else {
-    sdpaBackward(towerSdpa(c, (int)R, seq), s.qkv, 3 * C, s.qkv + C, 3 * C, s.qkv + 2 * C, 3 * C, dctx, C,
+    sdpaBackward(sd, s.qkv, 3 * C, s.qkv + C, 3 * C, s.qkv + 2 * C, 3 * C, dctx, C,
                  dqkv, 3 * C, dqkv + C, 3 * C, dqkv + 2 * C, 3 * C, false, false, false, s.ctx, C, s.lse);
     ropeApply2K<<<blocks(R * c.H * (c.D / 2)), 256, 0, STREAM>>>(dqkv, dqkv + C, cs, R, c.H, c.D, 3 * C, (real)-1);
   }
   real* dxn1 = ARENA.get(R * C);
-  b.qkv.backward(s.xn1, dqkv, dxn1, R);
+  s.qkvProj.backward(b.qkv, dqkv, dxn1, R);
   plmLnBackward(b.ln1, s.l1, dxn1, dx1, dx0, R);
+}
+
+// Preserve the compact BF16 path for the unadapted tower.
+inline BlockSave blockForward(const Config& c, Block& b, const real* x0, real* x2, size_t R, const int* seq,
+                              const int* pos, const real* csIn = nullptr, bool save = true) {
+#ifndef GRAD_F64
+  if (BF16 && !b.qkv.lora.count && !b.out.lora.count && !b.fc1.lora.count && !b.fc2.lora.count)
+    return blockForwardBf(c, b, x0, x2, R, seq, pos, csIn, save);
+#endif
+  const real* cs = csIn ? csIn : ropeTable(R, c.D, pos, c.ropeBase);
+  return blockForward(c, b, x0, x2, R, towerSdpa(c, (int)R, seq), cs, save);
+}
+inline void blockBackward(const Config& c, Block& b, const BlockSave& s, const real* dx2, real* dx0, size_t R,
+                          const int* seq, const int* pos) {
+#ifndef GRAD_F64
+  if (s.bf) return blockBackwardBf(c, b, s, dx2, dx0, R, seq, pos);
+#endif
+  blockBackward(c, b, s, dx2, dx0, R, towerSdpa(c, (int)R, seq));
 }
 
 // ---------------------------------------------------------------- the whole tower, rematerialised
