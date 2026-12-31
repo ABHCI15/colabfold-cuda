@@ -2178,6 +2178,40 @@ Batch 66 and Batch 67 folded the same inputs, and the output files were compared
 
 Warm folds on H100 and B200, old and new in both orders, showed no repeatable slowdown. A few H100 readings of up to 9% came from single slow folds and did not come back in a second run.
 
+### Batch 68
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2030 and C++ #711 `--max-parallel-samples=N` | HOMIE, CODEX | AF3 models, including OFold | Limit the number of samples in each diffusion batch while reusing the trunk. For example, a cap of 5 divides 17 samples into 5, 5, 5 and 2. The cap can vary by job. Omit it to keep automatic batching. |
+| #2031 and C++ #712 `--method=` | HOMIE, CODEX | Boltz-2 | Choose the experiment type for a prediction, including MD, solution NMR and electron microscopy. X-ray diffraction remains the default. |
+| #2087 `--recycle-tolerance` | RDK | AF3 models | A NaN or infinity in the change between passes prevents early stopping. The check also works with fast math. |
+| #2087 `--native-sampler` | RDK | Batch and resident jobs | A job asking for the native sampler keeps the update rule, schedule and MSA draw explicitly set when the server started. |
+| #2088 `LF_ALGO_PHI_TAPER` 0, off | RDK | `cf-af3` command line | Try other weights for the previous prediction in a multistep update, drop that term near the final step, or taper the added noise. |
+| #2090 `LF_DIFF_LOW16_SM12` 0, off | RDK | RTX 50 series and RTX PRO 6000, `sm_120` | Switch the denoiser to 16 bits at low noise using a threshold for each model. An explicit threshold still takes precedence. |
+| #2093 `LF_TRIOUT80_COMPACT_SM86` 0, off | bpkwee | Mol-1 on `sm_86` and `sm_87` | At widths 320 and 448, skip the zero planes of the triangle product and restore their zeros before normalization. |
+| #2076, #2078 and `LF_GRAD_CROP_HOST=1` | Azuromalachite, CODEX | Protenix and Boltz-2 training | Add AVX2 and AVX-512 versions of the CPU crop code. Set the environment variable to compile the crops as C++ in `grad/run_gates.sh`. It is off by default. |
+| #2046 | Azuromalachite, CODEX | OpenFold3 training | Use AVX2 or AVX-512 for the CPU lDDT, diffusion and pLDDT grids. Check the old and new calculations in each rounding mode. |
+| C++ #718 and #742 | Azuromalachite, CODEX | BioEmu-2 | Use AVX2 or AVX-512 for clash search, pair terms and smoothing the steering bounds. The smoothing code uses at most 16 MiB of scratch space. |
+| C++ #736 and #737 | Azuromalachite | RFdiffusion | Use AVX2 or AVX-512 for the symmetry permutation search and predicted TM scores. |
+| C++ #725–729, #732–735 and #738–740 | Azuromalachite | Input and output | Check dimensions and indices for alignments, templates, chemical components, bonds and output numbering. |
+| C++ #743 | kierandidi | RoseTTAFold3 | Skip copies, fills and searches on empty alignment buffers. |
+| #2082 `--fold-timeout SECONDS` | DAYLIT, ORBIT, CODEX | `dev/tools/check-multigpu.py` | Let the caller stop a stalled fold after a time limit. A slow `nvidia-smi` can miss a reading without stopping the report. The fold time is unlimited by default. |
+| #2086 | HOMIE, CODEX | V100 | Document the two switches needed for DiffLSE16 v2 and the fallback on other cards. |
+| #2089 | HOMIE | `dev/af3.md` | Show how to check whether a GPU, model and input can use a kernel, and how to verify a change that removes a copy. |
+
+Batch 67 and Batch 68 folded the same inputs, and the output files were compared. Only one kernel differs between the two builds, so an H100 and an A100 were enough. Only pairs where both builds succeeded count.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 84 folds | 84 | 0 | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: the `--memory` limit is too small for the model |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+| A100, RFdiffusion designs, five of them with `--metrics` | 10 | 0 | none |
+| Input files written by the front end | 1,500 | 0 | none |
+| Input files from real alignments and templates | 485 | 0 | 15, refused with the same message |
+
+In the first H100 run three `--spatt` rows read slower. Warm folds, old and new in both orders, showed no repeatable slowdown there or in the matching dense rows.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
