@@ -1230,7 +1230,8 @@ static int foldMain(int argc, char** argv) {
           cublasLtMatrixLayoutCreate(&lc, yt, 256, 512, 256) == CUBLAS_STATUS_SUCCESS &&
           cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS;
       cublasLtMatmulHeuristicResult_t res; int got = 0;
-      if (made && cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got && !res.workspaceSize)
+      if (made && cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS &&
+          got > 0 && res.state == CUBLAS_STATUS_SUCCESS && res.workspaceSize == 0)
         cublasLtMatmul(lt, op, &one, b, la, b + (1 << 20), lb, &zero, b + (2 << 20), lc, b + (2 << 20), lc, &res.algo, nullptr, 0, s);
       if (pref) cublasLtMatmulPreferenceDestroy(pref);
       for (auto l : {la, lb, lc}) if (l) cublasLtMatrixLayoutDestroy(l);

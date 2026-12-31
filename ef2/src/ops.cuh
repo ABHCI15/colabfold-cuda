@@ -115,7 +115,11 @@ inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t ro
       lfExit(1);
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); lfExit(1); }
+    if (got <= 0 || res[0].state != CUBLAS_STATUS_SUCCESS || res[0].workspaceSize != 0) {
+      fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d (cuBLASLt %zu, offers %d, first state %d)\n",
+              rows, in, out, cublasLtGetVersion(), got, got > 0 ? (int)res[0].state : -1);
+      lfExit(1);
+    }
     p.algo = res[0].algo; p.ok = true;
     it = plans.emplace(key, p).first;
   }
