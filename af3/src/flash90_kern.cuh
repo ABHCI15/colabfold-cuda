@@ -265,6 +265,7 @@ struct Params {
   bool pv8tPack = false;     // (--approx AF3_PV8>=6: p.mg holds packed 16 KiB [K8 SW32 | V8T SW64] per (rg4, t, h))
   bool biasT = false;        // (goutgGin90K wrote bias[h][k][q] contiguously with p.swap=false; consumer swaps TMA coords + ldmatrix.trans)
   bool rowHeads = false;     // (4x4 item order: true = row-major over heads, false = head-major over rows)
+  bool gatherE8 = false;     // (8b streamRows8_4x4K: true = write E4M3 permuted gathered tile for gout90)
   uint8_t bHint = 0;         // (16b streamRows16_4x4K: 1 = bias L2 evict_last)
   uint8_t qHint = 0;         // (8b streamRows8_4x4K: 1 = Q L2 evict_first, 2 = + bias L2 evict_last)
   bool qBytes = false;       // (LF_Q16_BYTES: 16b Q stored as prescaled e4m3 SW32; wide GATED also stores gate x16 as e4m3)

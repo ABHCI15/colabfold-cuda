@@ -5,32 +5,28 @@
 // Use the same compile-time options for the owning unit and all four callers.
 #if LF_FL8_PV8_E5 == 0 || LF_FL8_PV8_E5 == 2
 #define FL8_4X4_HOT_GATED(X) \
-  X(16, false, true, false, 2, true, true, false, false, 0, true, false) \
-  X(32, false, true, false, 2, true, true, false, false, 2, true, false) \
-  X(48, false, true, false, 2, true, true, false, false, 0, true, false) \
-  X(48, false, true, true, 2, true, true, false, false, 0, true, false) \
-  X(64, false, true, false, 2, true, true, false, false, 1, true, false)
+  X(16, false, true, false, 2, true, true, false, 0, true, false) \
+  X(32, false, true, false, 2, true, true, false, 2, true, false) \
+  X(48, false, true, false, 2, true, true, false, 0, true, false) \
+  X(48, false, true, true, 2, true, true, false, 0, true, false) \
+  X(64, false, true, false, 2, true, true, false, 1, true, false)
 #else
 #define FL8_4X4_HOT_GATED(X)
 #endif
 
 #if LF_FL8_PV8_E5 != 0
 #define FL8_4X4_HOT_E5(X) \
-  X(16, true, true, false, 2, true, true, false, true, 0, false, false) \
-  X(16, true, true, false, 2, true, true, true, false, 0, false, false) \
-  X(16, true, true, false, 2, true, true, true, true, 0, false, false) \
-  X(32, true, true, false, 2, true, true, false, true, 2, false, false) \
-  X(32, true, true, false, 2, true, true, true, false, 2, false, false) \
-  X(32, true, true, false, 2, true, true, true, true, 2, false, false) \
-  X(48, true, true, false, 2, true, true, false, true, 0, false, false) \
-  X(48, true, true, false, 2, true, true, true, false, 0, false, false) \
-  X(48, true, true, false, 2, true, true, true, true, 0, false, false) \
-  X(48, true, true, true, 2, true, true, false, true, 0, false, false) \
-  X(48, true, true, true, 2, true, true, true, false, 0, false, false) \
-  X(48, true, true, true, 2, true, true, true, true, 0, false, false) \
-  X(64, true, true, false, 2, true, true, false, true, 1, false, false) \
-  X(64, true, true, false, 2, true, true, true, false, 1, false, false) \
-  X(64, true, true, false, 2, true, true, true, true, 1, false, false)
+  X(16, true, true, false, 2, true, true, false, 0, false, false, 1) \
+  X(16, true, true, false, 2, true, true, true, 0, false, false, 0) \
+  X(16, true, true, false, 2, true, true, true, 0, false, false, 1) \
+  X(32, true, true, false, 2, true, true, false, 2, false, false) \
+  X(32, true, true, false, 2, true, true, true, 2, false, false) \
+  X(48, true, true, false, 2, true, true, false, 0, false, false) \
+  X(48, true, true, false, 2, true, true, true, 0, false, false) \
+  X(48, true, true, true, 2, true, true, false, 0, false, false) \
+  X(48, true, true, true, 2, true, true, true, 0, false, false) \
+  X(64, true, true, false, 2, true, true, false, 1, false, false) \
+  X(64, true, true, false, 2, true, true, true, 1, false, false)
 #else
 #define FL8_4X4_HOT_E5(X)
 #endif
@@ -38,21 +34,18 @@
 // The remainder-two path can omit the triple body. Remainder one still needs PAIR8=2.
 #if LF_FL8_PV8_E5 != 0 && LF_FL8_EPILOGUE_OPT && LF_FL8_4X4_OPT
 #define FL8_4X4_HOT_PAIR(X) \
-  X(32, true, true, false, 2, true, true, false, true, 1, false, false) \
-  X(32, true, true, false, 2, true, true, true, false, 1, false, false) \
-  X(32, true, true, false, 2, true, true, true, true, 1, false, false)
+  X(32, true, true, false, 2, true, true, false, 1, false, false) \
+  X(32, true, true, false, 2, true, true, true, 1, false, false)
 #else
 #define FL8_4X4_HOT_PAIR(X)
 #endif
 
 #if LF_FL8_PV8_E5 != 0 && LF_FL_SP_PASSES != 0
 #define FL8_4X4_HOT_SPARSE(X) \
-  X(48, true, true, false, 2, true, true, false, true, 0, false, true) \
-  X(48, true, true, false, 2, true, true, true, false, 0, false, true) \
-  X(48, true, true, false, 2, true, true, true, true, 0, false, true) \
-  X(64, true, true, false, 2, true, true, false, true, 1, false, true) \
-  X(64, true, true, false, 2, true, true, true, false, 1, false, true) \
-  X(64, true, true, false, 2, true, true, true, true, 1, false, true)
+  X(48, true, true, false, 2, true, true, false, 0, false, true) \
+  X(48, true, true, false, 2, true, true, true, 0, false, true) \
+  X(64, true, true, false, 2, true, true, false, 1, false, true) \
+  X(64, true, true, false, 2, true, true, true, 1, false, true)
 #else
 #define FL8_4X4_HOT_SPARSE(X)
 #endif
