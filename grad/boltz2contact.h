@@ -30,7 +30,7 @@
 #include <random>
 #include <stdexcept>
 #include <vector>
-#if (defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)) && !defined(__CUDACC__)
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)) && !defined(__CUDACC__)
 #include <immintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
@@ -273,6 +273,101 @@ static inline bool atomWithin32Exact(float ax, float ay, float az, float bx, flo
   return (double)dist32({ax, ay, az}, {bx, by, bz}) < E.cutoff;
 }
 
+#if defined(__x86_64__) && !defined(__CUDACC__) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define B2C_X86_RUNTIME_SIMD 1
+static inline int b2cSimdLevel() noexcept {
+  static const int level = []() noexcept -> int {
+    // The eight-lane remainder uses FMA even in the AVX-512 version.
+#if defined(__AVX512F__) && defined(__FMA__)
+    return 2;
+#else
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma")) return 2;
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return 1;
+    return 0;
+#endif
+  }();
+  return level;
+}
+
+__attribute__((target("avx512f,fma")))
+static inline bool within32FiniteSoAAvx512(const float* __restrict__ pax, const float* __restrict__ pay, const float* __restrict__ paz,
+                                          int lenA, const float* __restrict__ pbx, const float* __restrict__ pby, const float* __restrict__ pbz,
+                                          int padB, const CutEnv& E) noexcept {
+  const __m512 vLo16 = _mm512_set1_ps(E.envLo32), vHi16 = _mm512_set1_ps(E.envHi32);
+  const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
+  for (int i = 0; i < lenA; ++i) {
+    const float xi = pax[i], yi = pay[i], zi = paz[i];
+    int j = 0;
+    if (padB >= 16) {
+      const __m512 vx = _mm512_set1_ps(xi), vy = _mm512_set1_ps(yi), vz = _mm512_set1_ps(zi);
+      for (; j + 16 <= padB; j += 16) {
+        const __m512 dx = _mm512_sub_ps(vx, _mm512_loadu_ps(pbx + j));
+        const __m512 dy = _mm512_sub_ps(vy, _mm512_loadu_ps(pby + j));
+        const __m512 dz = _mm512_sub_ps(vz, _mm512_loadu_ps(pbz + j));
+        const __m512 s = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
+        __mmask16 cand = _mm512_cmp_ps_mask(s, vHi16, _CMP_LE_OQ);
+        if (B2C_UNLIKELY(cand != 0)) {
+          if (_mm512_cmp_ps_mask(s, vLo16, _CMP_LT_OQ) != 0) return true;
+          while (cand) {
+            const int lane = b2cCtz32((unsigned)cand);
+            cand &= (cand - 1);
+            if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
+          }
+        }
+      }
+    }
+    if (j < padB) {
+      const __m256 vx = _mm256_set1_ps(xi), vy = _mm256_set1_ps(yi), vz = _mm256_set1_ps(zi);
+      const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
+      const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
+      const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+      const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+      int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
+      if (B2C_UNLIKELY(cand != 0)) {
+        if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
+        while (cand) {
+          const int lane = b2cCtz32((unsigned)cand);
+          cand &= (cand - 1);
+          if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx2,fma")))
+static inline bool within32FiniteSoAAvx2(const float* __restrict__ pax, const float* __restrict__ pay, const float* __restrict__ paz,
+                                        int lenA, const float* __restrict__ pbx, const float* __restrict__ pby, const float* __restrict__ pbz,
+                                        int padB, const CutEnv& E) noexcept {
+  const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
+  for (int i = 0; i < lenA; ++i) {
+    const float xi = pax[i], yi = pay[i], zi = paz[i];
+    const __m256 vx = _mm256_set1_ps(xi), vy = _mm256_set1_ps(yi), vz = _mm256_set1_ps(zi);
+    for (int j = 0; j < padB; j += 8) {
+      const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
+      const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
+      const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+      const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+      int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
+      if (B2C_UNLIKELY(cand != 0)) {
+        if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
+        while (cand) {
+          const int lane = b2cCtz32((unsigned)cand);
+          cand &= (cand - 1);
+          if (atomWithin32Exact(xi, yi, zi, pbx[j + lane], pby[j + lane], pbz[j + lane], E)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+#else
+#define B2C_X86_RUNTIME_SIMD 0
+#endif
+
 // SIMD + flat padded-SoA exact atom-pair check for float32 distance < cutoff (all atoms finite, non-empty).
 // padB is a multiple of 8 (padded with repeats of token B's last finite atom -> zero scalar tail, 0-ULP identical!).
 static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* __restrict__ ay, const float* __restrict__ az,
@@ -289,7 +384,17 @@ static inline bool within32FiniteSoA(const float* __restrict__ ax, const float* 
   if (atomWithin32Exact(pax[0], pay[0], paz[0], pbx[0], pby[0], pbz[0], E)) return true;
   if (lenA == 1 && lenB == 1) return false;
 
-#if defined(__AVX512F__) && !defined(__CUDACC__)
+#if B2C_X86_RUNTIME_SIMD
+  const int simd = b2cSimdLevel();
+  if (simd >= 2) return within32FiniteSoAAvx512(pax, pay, paz, lenA, pbx, pby, pbz, padB, E);
+  if (simd >= 1) return within32FiniteSoAAvx2(pax, pay, paz, lenA, pbx, pby, pbz, padB, E);
+  for (int i = 0; i < lenA; ++i) {
+    const float xi = pax[i], yi = pay[i], zi = paz[i];
+    for (int j = 0; j < lenB; ++j) {
+      if (atomWithin32Exact(xi, yi, zi, pbx[j], pby[j], pbz[j], E)) return true;
+    }
+  }
+#elif defined(__AVX512F__) && !defined(__CUDACC__)
   const __m512 vLo16 = _mm512_set1_ps(E.envLo32), vHi16 = _mm512_set1_ps(E.envHi32);
   const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
   for (int i = 0; i < lenA; ++i) {
@@ -402,6 +507,85 @@ static inline bool atomWithin64Exact(double ax, double ay, double az, double bx,
   return sqrtNonNeg64(s) < E.cutoff;
 }
 
+#if B2C_X86_RUNTIME_SIMD
+__attribute__((target("avx512f,fma")))
+static inline bool within64FiniteSoAAvx512(const float* __restrict__ pax, const float* __restrict__ pay, const float* __restrict__ paz,
+                                          int lenA, const float* __restrict__ pbx, const float* __restrict__ pby, const float* __restrict__ pbz,
+                                          int padB, const CutEnv& E) noexcept {
+  const __m512 vLo16 = _mm512_set1_ps(E.envLo32), vHi16 = _mm512_set1_ps(E.envHi32);
+  const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
+  for (int i = 0; i < lenA; ++i) {
+    const float xi = pax[i], yi = pay[i], zi = paz[i];
+    int j = 0;
+    if (padB >= 16) {
+      const __m512 vx = _mm512_set1_ps(xi), vy = _mm512_set1_ps(yi), vz = _mm512_set1_ps(zi);
+      for (; j + 16 <= padB; j += 16) {
+        const __m512 dx = _mm512_sub_ps(vx, _mm512_loadu_ps(pbx + j));
+        const __m512 dy = _mm512_sub_ps(vy, _mm512_loadu_ps(pby + j));
+        const __m512 dz = _mm512_sub_ps(vz, _mm512_loadu_ps(pbz + j));
+        const __m512 s = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
+        __mmask16 cand = _mm512_cmp_ps_mask(s, vHi16, _CMP_LE_OQ);
+        if (B2C_UNLIKELY(cand != 0)) {
+          if (_mm512_cmp_ps_mask(s, vLo16, _CMP_LT_OQ) != 0) return true;
+          while (cand) {
+            const int lane = b2cCtz32((unsigned)cand);
+            cand &= (cand - 1);
+            if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
+                                  (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
+          }
+        }
+      }
+    }
+    if (j < padB) {
+      const __m256 vx = _mm256_set1_ps(xi), vy = _mm256_set1_ps(yi), vz = _mm256_set1_ps(zi);
+      const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
+      const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
+      const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+      const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+      int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
+      if (B2C_UNLIKELY(cand != 0)) {
+        if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
+        while (cand) {
+          const int lane = b2cCtz32((unsigned)cand);
+          cand &= (cand - 1);
+          if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
+                                (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx2,fma")))
+static inline bool within64FiniteSoAAvx2(const float* __restrict__ pax, const float* __restrict__ pay, const float* __restrict__ paz,
+                                        int lenA, const float* __restrict__ pbx, const float* __restrict__ pby, const float* __restrict__ pbz,
+                                        int padB, const CutEnv& E) noexcept {
+  const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
+  for (int i = 0; i < lenA; ++i) {
+    const float xi = pax[i], yi = pay[i], zi = paz[i];
+    const __m256 vx = _mm256_set1_ps(xi), vy = _mm256_set1_ps(yi), vz = _mm256_set1_ps(zi);
+    for (int j = 0; j < padB; j += 8) {
+      const __m256 dx = _mm256_sub_ps(vx, _mm256_loadu_ps(pbx + j));
+      const __m256 dy = _mm256_sub_ps(vy, _mm256_loadu_ps(pby + j));
+      const __m256 dz = _mm256_sub_ps(vz, _mm256_loadu_ps(pbz + j));
+      const __m256 s = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+      int cand = _mm256_movemask_ps(_mm256_cmp_ps(s, vHi8, _CMP_LE_OQ));
+      if (B2C_UNLIKELY(cand != 0)) {
+        if (_mm256_movemask_ps(_mm256_cmp_ps(s, vLo8, _CMP_LT_OQ)) != 0) return true;
+        while (cand) {
+          const int lane = b2cCtz32((unsigned)cand);
+          cand &= (cand - 1);
+          if (atomWithin64Exact((double)xi, (double)yi, (double)zi,
+                                (double)pbx[j + lane], (double)pby[j + lane], (double)pbz[j + lane], E)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+#endif
+
 // SIMD + flat padded-SoA exact atom-pair check for float64 distance < cutoff (all atoms finite, non-empty).
 // Uses 16-wide (AVX-512) / 8-wide (AVX2, NEON-2x4) FP32 envelope pre-filter (1e-4 margin) + exact FP64 boundary check.
 static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* __restrict__ ay, const float* __restrict__ az,
@@ -419,7 +603,17 @@ static inline bool within64FiniteSoA(const float* __restrict__ ax, const float* 
                         (double)pbx[0], (double)pby[0], (double)pbz[0], E)) return true;
   if (lenA == 1 && lenB == 1) return false;
 
-#if defined(__AVX512F__) && !defined(__CUDACC__)
+#if B2C_X86_RUNTIME_SIMD
+  const int simd = b2cSimdLevel();
+  if (simd >= 2) return within64FiniteSoAAvx512(pax, pay, paz, lenA, pbx, pby, pbz, padB, E);
+  if (simd >= 1) return within64FiniteSoAAvx2(pax, pay, paz, lenA, pbx, pby, pbz, padB, E);
+  for (int i = 0; i < lenA; ++i) {
+    const double xid = (double)pax[i], yid = (double)pay[i], zid = (double)paz[i];
+    for (int j = 0; j < lenB; ++j) {
+      if (atomWithin64Exact(xid, yid, zid, (double)pbx[j], (double)pby[j], (double)pbz[j], E)) return true;
+    }
+  }
+#elif defined(__AVX512F__) && !defined(__CUDACC__)
   const __m512 vLo16 = _mm512_set1_ps(E.envLo32), vHi16 = _mm512_set1_ps(E.envHi32);
   const __m256 vLo8 = _mm256_set1_ps(E.envLo32), vHi8 = _mm256_set1_ps(E.envHi32);
   for (int i = 0; i < lenA; ++i) {
@@ -555,6 +749,78 @@ struct SoaBoxes {
 // calls onInside(j) when ||repA - repB||^2 < envLo32 (guaranteed touch via real atom pair, 0 atom loops!),
 // calls onShell(j) when boxMin <= envHi32 && ||repA - repB||^2 >= envLo32 (needs atom check).
 // Stops early if either callback returns false.
+#if B2C_X86_RUNTIME_SIMD
+__attribute__((target("avx512f,fma")))
+static inline size_t sweepFindHitAvx512(float alx, float aly, float alz, float ahx, float ahy, float ahz,
+                                        float arx, float ary, float arz,
+                                        const float* __restrict__ blx, const float* __restrict__ bly, const float* __restrict__ blz,
+                                        const float* __restrict__ bhx, const float* __restrict__ bhy, const float* __restrict__ bhz,
+                                        const float* __restrict__ brx, const float* __restrict__ bry, const float* __restrict__ brz,
+                                        size_t j, size_t end, float envLo32, float envHi32,
+                                        unsigned& outNear, unsigned& outIn) noexcept {
+  const __m512 vAlx = _mm512_set1_ps(alx), vAly = _mm512_set1_ps(aly), vAlz = _mm512_set1_ps(alz);
+  const __m512 vAhx = _mm512_set1_ps(ahx), vAhy = _mm512_set1_ps(ahy), vAhz = _mm512_set1_ps(ahz);
+  const __m512 vZero = _mm512_setzero_ps();
+  const __m512 vHi = _mm512_set1_ps(envHi32);
+  for (; j + 16 <= end; j += 16) {
+    const __m512 lx = _mm512_loadu_ps(blx + j), hx = _mm512_loadu_ps(bhx + j);
+    const __m512 ly = _mm512_loadu_ps(bly + j), hy = _mm512_loadu_ps(bhy + j);
+    const __m512 lz = _mm512_loadu_ps(blz + j), hz = _mm512_loadu_ps(bhz + j);
+    const __m512 dx = _mm512_max_ps(vZero, _mm512_max_ps(_mm512_sub_ps(vAlx, hx), _mm512_sub_ps(lx, vAhx)));
+    const __m512 dy = _mm512_max_ps(vZero, _mm512_max_ps(_mm512_sub_ps(vAly, hy), _mm512_sub_ps(ly, vAhy)));
+    const __m512 dz = _mm512_max_ps(vZero, _mm512_max_ps(_mm512_sub_ps(vAlz, hz), _mm512_sub_ps(lz, vAhz)));
+    const __m512 sMin = _mm512_fmadd_ps(dz, dz, _mm512_fmadd_ps(dy, dy, _mm512_mul_ps(dx, dx)));
+    const __mmask16 nearM = _mm512_cmp_ps_mask(sMin, vHi, _CMP_LE_OQ);
+    if (!nearM) continue;
+    const __m512 rdx = _mm512_sub_ps(_mm512_set1_ps(arx), _mm512_loadu_ps(brx + j));
+    const __m512 rdy = _mm512_sub_ps(_mm512_set1_ps(ary), _mm512_loadu_ps(bry + j));
+    const __m512 rdz = _mm512_sub_ps(_mm512_set1_ps(arz), _mm512_loadu_ps(brz + j));
+    const __m512 sRep = _mm512_fmadd_ps(rdz, rdz, _mm512_fmadd_ps(rdy, rdy, _mm512_mul_ps(rdx, rdx)));
+    outNear = (unsigned)nearM;
+    outIn = (unsigned)(nearM & _mm512_cmp_ps_mask(sRep, _mm512_set1_ps(envLo32), _CMP_LT_OQ));
+    return j;
+  }
+  outNear = 0u;
+  outIn = 0u;
+  return j;
+}
+
+__attribute__((target("avx2,fma")))
+static inline size_t sweepFindHitAvx2(float alx, float aly, float alz, float ahx, float ahy, float ahz,
+                                      float arx, float ary, float arz,
+                                      const float* __restrict__ blx, const float* __restrict__ bly, const float* __restrict__ blz,
+                                      const float* __restrict__ bhx, const float* __restrict__ bhy, const float* __restrict__ bhz,
+                                      const float* __restrict__ brx, const float* __restrict__ bry, const float* __restrict__ brz,
+                                      size_t j, size_t end, float envLo32, float envHi32,
+                                      unsigned& outNear, unsigned& outIn) noexcept {
+  const __m256 vAlx = _mm256_set1_ps(alx), vAly = _mm256_set1_ps(aly), vAlz = _mm256_set1_ps(alz);
+  const __m256 vAhx = _mm256_set1_ps(ahx), vAhy = _mm256_set1_ps(ahy), vAhz = _mm256_set1_ps(ahz);
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vHi = _mm256_set1_ps(envHi32);
+  for (; j + 8 <= end; j += 8) {
+    const __m256 lx = _mm256_loadu_ps(blx + j), hx = _mm256_loadu_ps(bhx + j);
+    const __m256 ly = _mm256_loadu_ps(bly + j), hy = _mm256_loadu_ps(bhy + j);
+    const __m256 lz = _mm256_loadu_ps(blz + j), hz = _mm256_loadu_ps(bhz + j);
+    const __m256 dx = _mm256_max_ps(vZero, _mm256_max_ps(_mm256_sub_ps(vAlx, hx), _mm256_sub_ps(lx, vAhx)));
+    const __m256 dy = _mm256_max_ps(vZero, _mm256_max_ps(_mm256_sub_ps(vAly, hy), _mm256_sub_ps(ly, vAhy)));
+    const __m256 dz = _mm256_max_ps(vZero, _mm256_max_ps(_mm256_sub_ps(vAlz, hz), _mm256_sub_ps(lz, vAhz)));
+    const __m256 sMin = _mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx)));
+    const int nearM = _mm256_movemask_ps(_mm256_cmp_ps(sMin, vHi, _CMP_LE_OQ));
+    if (!nearM) continue;
+    const __m256 rdx = _mm256_sub_ps(_mm256_set1_ps(arx), _mm256_loadu_ps(brx + j));
+    const __m256 rdy = _mm256_sub_ps(_mm256_set1_ps(ary), _mm256_loadu_ps(bry + j));
+    const __m256 rdz = _mm256_sub_ps(_mm256_set1_ps(arz), _mm256_loadu_ps(brz + j));
+    const __m256 sRep = _mm256_fmadd_ps(rdz, rdz, _mm256_fmadd_ps(rdy, rdy, _mm256_mul_ps(rdx, rdx)));
+    outNear = (unsigned)nearM;
+    outIn = (unsigned)(nearM & _mm256_movemask_ps(_mm256_cmp_ps(sRep, _mm256_set1_ps(envLo32), _CMP_LT_OQ)));
+    return j;
+  }
+  outNear = 0u;
+  outIn = 0u;
+  return j;
+}
+#endif
+
 template <typename OnInside, typename OnShell>
 static inline bool sweepSoaBoxes(const BoxF32& A, const SoaBoxes& B, size_t beg, size_t end, const CutEnv& E,
                                  OnInside&& onInside, OnShell&& onShell) {
@@ -571,7 +837,48 @@ static inline bool sweepSoaBoxes(const BoxF32& A, const SoaBoxes& B, size_t beg,
   const float* __restrict__ bry = B.ry.data();
   const float* __restrict__ brz = B.rz.data();
   size_t j = beg;
-#if defined(__AVX512F__) && !defined(__CUDACC__)
+#if B2C_X86_RUNTIME_SIMD
+  {
+    const int simd = b2cSimdLevel();
+    if (simd >= 2) {
+      while (j + 16 <= end) {
+        unsigned uNear = 0u, inM = 0u;
+        j = sweepFindHitAvx512(alx, aly, alz, ahx, ahy, ahz, arx, ary, arz,
+                               blx, bly, blz, bhx, bhy, bhz, brx, bry, brz,
+                               j, end, E.envLo32, E.envHi32, uNear, inM);
+        if (!uNear) break;
+        while (uNear) {
+          const int lane = b2cCtz32(uNear);
+          uNear &= (uNear - 1u);
+          if (inM & (1u << lane)) {
+            if (!onInside(j + (size_t)lane)) return false;
+          } else {
+            if (!onShell(j + (size_t)lane)) return false;
+          }
+        }
+        j += 16;
+      }
+    } else if (simd >= 1) {
+      while (j + 8 <= end) {
+        unsigned uNear = 0u, inM = 0u;
+        j = sweepFindHitAvx2(alx, aly, alz, ahx, ahy, ahz, arx, ary, arz,
+                             blx, bly, blz, bhx, bhy, bhz, brx, bry, brz,
+                             j, end, E.envLo32, E.envHi32, uNear, inM);
+        if (!uNear) break;
+        while (uNear) {
+          const int lane = b2cCtz32(uNear);
+          uNear &= (uNear - 1u);
+          if (inM & (1u << lane)) {
+            if (!onInside(j + (size_t)lane)) return false;
+          } else {
+            if (!onShell(j + (size_t)lane)) return false;
+          }
+        }
+        j += 8;
+      }
+    }
+  }
+#elif defined(__AVX512F__) && !defined(__CUDACC__)
   {
     const __m512 vAlx = _mm512_set1_ps(alx), vAly = _mm512_set1_ps(aly), vAlz = _mm512_set1_ps(alz);
     const __m512 vAhx = _mm512_set1_ps(ahx), vAhy = _mm512_set1_ps(ahy), vAhz = _mm512_set1_ps(ahz);
