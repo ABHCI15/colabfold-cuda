@@ -59,6 +59,10 @@ inline LF_TLS bool PV8_E5_P2_DENSE = false;
 #endif
 // The half-precision sums refused for a model whose folds overflow them as a rule: af3.cu sets it.
 inline bool PV_HACC_REFUSED = false;
+#if LF_FL64_SEER_H8
+inline LF_TLS cudaError_t D64_LAST_ERR = cudaSuccess;
+inline LF_TLS const char* D64_LAST_WHERE = nullptr;
+#endif
 inline unsigned*& pvOvfSlot() {
   static LF_TLS unsigned* d = nullptr;
   return d;
@@ -173,6 +177,49 @@ inline bool prepareSeer16Wide(int n) {
 }
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8 && defined(LF_AF3_MAIN_TU)
+inline void prepareSeerD64Exact(int n, int heads, bool packedOnly) {
+  auto& m = seer::metaDevD64();
+  if (capturingNow()) {
+    lfFailJob("flash90: cannot pre-allocate D=64 SeerAttention scratch during CUDA graph capture");
+  }
+  if (n < 1 || n > seer::MAX_N16 || !seer_d64::headsValid(heads)) {
+    lfFailJob("flash90: invalid D=64 SeerAttention dimensions (n=" + std::to_string(n) +
+              ", heads=" + std::to_string(heads) + ")");
+  }
+  if (m.bMax) {
+    const cudaError_t ferr = lfFree(m.bMax);
+    m = {};
+    ++MEM_GEN;
+    if (ferr != cudaSuccess) {
+      (void)cudaGetLastError();
+      lfFailJob("flash90: failed to release previous D=64 SeerAttention scratch: " +
+                std::string(cudaGetErrorString(ferr)));
+    }
+  }
+  const int maxRg4 = (n + 3) / 4;
+  const size_t scores = seer_d64::bMaxElems(heads);
+  const size_t bytes = seer_d64::metaTotalBytes(maxRg4, heads);
+  float* b = nullptr;
+  const cudaError_t err = lfMalloc(&b, bytes);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    lfFailJob("flash90: failed to allocate D=64 SeerAttention scratch (" +
+              std::to_string(bytes) + " B, heads=" + std::to_string(heads) + "): " +
+              std::string(cudaGetErrorString(err)));
+  }
+  ++MEM_GEN;
+  m = {};
+  m.bMax = b;
+  m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
+  m.maxRg4 = maxRg4;
+  m.maxH = heads;
+  m.packedOnly = packedOnly;
+  if (seer_d64::dynTicketEnabled())
+    m.spTicket = reinterpret_cast<uint32_t*>(reinterpret_cast<unsigned char*>(b) +
+                                             seer_d64::ticketOffset(maxRg4, heads));
+}
+#endif
 inline bool prepareSeerD64(int n) {
   auto& m = seer::metaDevD64();
   if (capturingNow() || m.bMax || n < 1 || n > seer::MAX_N16) return false;
@@ -190,6 +237,9 @@ inline bool prepareSeerD64(int n) {
   m.bMax = b;
   m.spBuf64 = reinterpret_cast<uint32_t*>(b + scores);
   m.maxRg4 = maxRg4;
+#if LF_FL64_SEER_H8
+  m.maxH = seer::SELECTOR_HEADS;
+#endif
   return true;
 }
 #endif
@@ -637,7 +687,11 @@ static inline float gated4x4VScale(int n, int heads, int D) {
 #ifndef LF_FL64_2X2_ROT
 #define LF_FL64_2X2_ROT 1
 #endif
+#if LF_FL64_SEER_H8
+cudaError_t launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
+#else
 void launchStream64x2x2TU(const Params& p, bool f8, bool haccq, int sms, cudaStream_t stream, bool usePdl);
+#endif
 #if !defined(LF_FLASH90_TU)     // (the writer's side alone: approxExpAllowed() is another function in the units of their own)
 #ifndef LF_FLASH64_V8T_LONG
 #define LF_FLASH64_V8T_LONG 0  // Lift Chai-1 d64v8 past 2047 (up to 4094, 2^-5 V/ones + g256 perRow budget)
@@ -3244,6 +3298,32 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
 #endif
           const bool haccq = LF_FLASH64_PVHACC && q.approx && q.pvOvf != nullptr;
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+#if LF_FL64_SEER_H8
+          const bool d64SeerOk = (heads == 4 && haccq) || (heads == 8 && (haccq || (PV_HACC_REFUSED && !PV_HACC_HOLD)));
+          if (d64SeerOk && SPARSE_PASS && GATE_OUT.sparseOk && rowS == (size_t)n * 4 * W) {
+            cudaError_t spErr = cudaSuccess;
+            const bool spBuilt =
+#if LF_BILINEAR_QK_D32 != 0
+                seer::launchD64MeanSelector(qkvg + at * (q.qk32 ? (size_t)n * 3 * W : rowS), bias, n, (int)r, GATE_OUT.row0 + (int)at,
+                                            stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM,
+                                            LF_FL64_SEER_MIN_N, LF_FL64_SEER_K, q.qk32, &spErr);
+#else
+                seer::launchD64MeanSelector(qkvg + at * rowS, bias, n, (int)r, GATE_OUT.row0 + (int)at,
+                                            stride, heads, false, q.qPre ? 1.f : (scale * LOG2E), STREAM,
+                                            LF_FL64_SEER_MIN_N, LF_FL64_SEER_K, &spErr);
+#endif
+            if (spErr != cudaSuccess) {
+              D64_LAST_ERR = spErr;
+              D64_LAST_WHERE = "launchD64MeanSelector(16b)";
+              return;
+            }
+            if (spBuilt) {
+              q.spBuf = seer::metaDevD64().spBuf64;
+              q.spPrebuilt = true;
+              q.spTicket = seer_d64::dynTicketEnabled() ? seer::metaDevD64().spTicket : nullptr;
+            }
+          }
+#else
           if (haccq && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
               rowS == (size_t)n * 4 * W &&
 #if LF_BILINEAR_QK_D32 != 0
@@ -3259,7 +3339,19 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             q.spPrebuilt = true;
           }
 #endif
+#endif
+#if LF_FL64_SEER_H8
+          {
+            const cudaError_t kErr = launchStream64x2x2TU(q, false, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+            if (kErr != cudaSuccess) {
+              D64_LAST_ERR = kErr;
+              D64_LAST_WHERE = "launchStream64x2x2TU(16b)";
+              return;
+            }
+          }
+#else
           launchStream64x2x2TU(q, false, haccq, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+#endif
           continue;
         }
       }
@@ -3871,6 +3963,27 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8
+        if (p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4
+#if LF_BILINEAR_QK_D32_8 != 0
+            && !qk32Attn
+#endif
+        ) {
+          cudaError_t spErr = cudaSuccess;
+          const bool spBuilt = seer::launchD64Pack8JointSelector(
+              reinterpret_cast<const uint8_t*>(qkvg), GATE_OUT.kvPack, bias, n, stride, heads,
+              seer::QK_LOGIT_CORR, STREAM, LF_FL64_SEER8_MIN_N, &spErr);
+          if (spErr != cudaSuccess) {
+            D64_LAST_ERR = spErr;
+            D64_LAST_WHERE = "launchD64Pack8JointSelector";
+            return;
+          }
+          if (spBuilt) {
+            p.spBuf = seer::metaDevD64().spBuf64;
+            p.spPrebuilt = true;
+          }
+        }
+#else
         if (p.approx && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
 #if LF_BILINEAR_QK_D32_8 != 0
             !qk32Attn &&
@@ -3880,6 +3993,7 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           p.spBuf = seer::metaDevD64().spBuf64;
           p.spPrebuilt = true;
         }
+#endif
 #endif
 #if LF_BILINEAR_QK_D32_ANY
         p.qk32 = qk32Attn;
@@ -3914,6 +4028,30 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         if (pvOvf2x2) PV_HACC_USED = true;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL64_SEER != 0
+#if LF_FL64_SEER_H8
+        const bool d64SeerOk = (heads == 4 && canHaccq2x2) || (heads == 8 && (canHaccq2x2 || (PV_HACC_REFUSED && !PV_HACC_HOLD)));
+        if (d64SeerOk && SPARSE_PASS && GATE_OUT.sparseOk) {
+          cudaError_t spErr = cudaSuccess;
+          const bool spBuilt = seer::launchD64MeanSelector(
+              qkvg + at * n * 4 * W, bias, n, (int)r, GATE_OUT.row0 + (int)at,
+              stride, heads, true, seer::QK_LOGIT_CORR, STREAM,
+              LF_FL64_SEER_MIN_N, LF_FL64_SEER_K
+#if LF_BILINEAR_QK_D32 != 0
+              , false
+#endif
+              , &spErr);
+          if (spErr != cudaSuccess) {
+            D64_LAST_ERR = spErr;
+            D64_LAST_WHERE = "launchD64MeanSelector(8b)";
+            return;
+          }
+          if (spBuilt) {
+            q.spBuf = seer::metaDevD64().spBuf64;
+            q.spPrebuilt = true;
+            q.spTicket = seer_d64::dynTicketEnabled() ? seer::metaDevD64().spTicket : nullptr;
+          }
+        }
+#else
         if (canHaccq2x2 && SPARSE_PASS && GATE_OUT.sparseOk && heads == 4 &&
             seer::launchD64MeanSelector(qkvg + at * n * 4 * W, bias, n, (int)r, GATE_OUT.row0 + (int)at,
                                         stride, heads, true, seer::QK_LOGIT_CORR, STREAM)) {
@@ -3921,7 +4059,19 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           q.spPrebuilt = true;
         }
 #endif
+#endif
+#if LF_FL64_SEER_H8
+        {
+          const cudaError_t kErr = launchStream64x2x2TU(q, true, canHaccq2x2, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+          if (kErr != cudaSuccess) {
+            D64_LAST_ERR = kErr;
+            D64_LAST_WHERE = "launchStream64x2x2TU(8b)";
+            return;
+          }
+        }
+#else
         launchStream64x2x2TU(q, true, canHaccq2x2, sms, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+#endif
         continue;
       }
       static const bool m64 = true;
@@ -3987,10 +4137,28 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
   }
 }
 #if !defined(LF_FLASH90_TU)
+#if LF_FL64_SEER_H8
+inline void checkD64LastErr() {
+  if (D64_LAST_ERR != cudaSuccess) {
+    const cudaError_t err = D64_LAST_ERR;
+    const char* where = D64_LAST_WHERE ? D64_LAST_WHERE : "flash90_d64";
+    D64_LAST_ERR = cudaSuccess;
+    D64_LAST_WHERE = nullptr;
+    (void)cudaGetLastError();
+    lfFailJob(std::string("flash90: ") + where + " failed: " + cudaGetErrorString(err));
+  }
+}
+#endif
 template <class OT, int D = 32>
 inline void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
          size_t ors, size_t ops) {
+#if LF_FL64_SEER_H8
+  if constexpr (D == 64) { D64_LAST_ERR = cudaSuccess; D64_LAST_WHERE = nullptr; }
+#endif
   runImpl<OT, D>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops);
+#if LF_FL64_SEER_H8
+  if constexpr (D == 64) { checkD64LastErr(); }
+#endif
 }
 template <class OT>
 inline void runStrided(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, size_t ors, size_t ops,
@@ -4000,10 +4168,28 @@ inline void runStrided(const half* qkvg, const half* bias, int stride, OT* out, 
 template <int D>
 inline void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int n, int heads, size_t rows, float scale,
                size_t ors, size_t ops, float outSc) {
+#if LF_FL64_SEER_H8
+  if constexpr (D == 64) { D64_LAST_ERR = cudaSuccess; D64_LAST_WHERE = nullptr; }
+#endif
   runGated8Impl<D>(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc);
+#if LF_FL64_SEER_H8
+  if constexpr (D == 64) { checkD64LastErr(); }
+#endif
 }
 #endif
 #else
+#if LF_FL64_SEER_H8
+inline void checkD64LastErr() {
+  if (D64_LAST_ERR != cudaSuccess) {
+    const cudaError_t err = D64_LAST_ERR;
+    const char* where = D64_LAST_WHERE ? D64_LAST_WHERE : "flash90_d64";
+    D64_LAST_ERR = cudaSuccess;
+    D64_LAST_WHERE = nullptr;
+    (void)cudaGetLastError();
+    lfFailJob(std::string("flash90: ") + where + " failed: " + cudaGetErrorString(err));
+  }
+}
+#endif
 void tu_run32(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
               const float* qBias, size_t ors, size_t ops, cudaStream_t stream, bool usePdl3, bool approx, size_t irs = 0, size_t ips = 0, unsigned* pvOvf = nullptr);
 void tu_run16(bool bf16Out, const half* qkvg, const half* bias, int stride, void* out, int n, int heads, size_t rows, float scale,
@@ -4041,7 +4227,13 @@ void run(const half* qkvg, const half* bias, int stride, OT* out, int n, int hea
   } else {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
+#if LF_FL64_SEER_H8
+    D64_LAST_ERR = cudaSuccess; D64_LAST_WHERE = nullptr;
+#endif
     tu_run64(bf16, qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops, STREAM, usePdl3, ap, ovf);
+#if LF_FL64_SEER_H8
+    checkD64LastErr();
+#endif
   }
 }
 
@@ -4082,7 +4274,13 @@ void runGated8(const half* qkvg, const half* bias, int stride, uint8_t* out, int
   else {
     unsigned* ovf = (ap && !PV_HACC_OFF && !PV_HACC_HOLD) ? pvOvfDev() : nullptr;
     if (ovf) PV_HACC_USED = true;
+#if LF_FL64_SEER_H8
+    D64_LAST_ERR = cudaSuccess; D64_LAST_WHERE = nullptr;
+#endif
     tu_runGated8_64(qkvg, bias, stride, out, n, heads, rows, scale, ors, ops, outSc, STREAM, usePdl3, ap, ovf);
+#if LF_FL64_SEER_H8
+    checkD64LastErr();
+#endif
   }
 }
 #endif

@@ -103,6 +103,9 @@
 #define LF_FL16_SEER_WIDE_STRIDE 4
 #endif
 #include "seer_d64.h"
+#if LF_FL64_SEER_H8
+#include "seer_d64_h8.h"
+#endif
 #ifndef LF_FL64_SEER_MIN_N
 #define LF_FL64_SEER_MIN_N 961
 #endif
@@ -783,6 +786,15 @@ void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int r
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
 #if LF_FL64_SEER != 0
+#if LF_FL64_SEER_H8
+cudaError_t launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                    int stride, int heads, int topK, uint64_t chainFloor,
+                                    bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream
+#if LF_BILINEAR_QK_D32 != 0
+                                    , bool qk32 = false
+#endif
+                                    );
+#else
 void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                              int stride, int heads, int topK, uint64_t chainFloor,
                              bool f8, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream
@@ -791,10 +803,17 @@ void launchD64MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows
 #endif
                              );
 #endif
+#endif
 #if LF_FL64_SEER8 != 0
+#if LF_FL64_SEER_H8
+cudaError_t launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
+                                          int n, int stride, int heads, uint64_t chainFloor,
+                                          float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#else
 void launchD64Pack8JointSelectorTU(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
                                    int n, int stride, int heads, uint64_t chainFloor,
                                    float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 #endif
 
@@ -1037,9 +1056,13 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
 #endif
 #if LF_FL64_SEER != 0 || LF_FL64_SEER8 != 0
 struct MetaBufD64 {
-  float*    bMax    = nullptr; // [4][MAX_TILES16][MAX_TILES16] FP32 (64 KiB)
-  uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4][MAX_TILES16] u64 (<= 2.1 MiB)
+  float*    bMax    = nullptr; // [4 or 8][MAX_TILES16][MAX_TILES16] FP32 (64 or 128 KiB)
+  uint32_t* spBuf64 = nullptr; // 16 u32 header + [maxRg4][4 or 8][MAX_TILES16] u64
   int       maxRg4  = 0;
+#if LF_FL64_SEER_H8
+  int       maxH    = 0;       // pre-allocated head count (4 or 8)
+  uint32_t* spTicket = nullptr; // per-device dynamic atomic ticket for stream64x2x2K
+#endif
   int       pendingN = 0;      // one allocation attempt, at the first eligible eager launch
   bool      (*prepare)(int) = nullptr;
   bool      biasReady = false; // chunk zero of this grid produced bMax
@@ -1057,8 +1080,36 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
 #if LF_BILINEAR_QK_D32 != 0
                                   , bool qk32 = false
 #endif
+#if LF_FL64_SEER_H8
+                                  , cudaError_t* errOut = nullptr
+#endif
                                   ) {
   auto& m = metaDevD64();
+#if LF_FL64_SEER_H8
+  if (errOut) *errOut = cudaSuccess;
+  if (heads == 4 && LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
+  if (heads == 8 && !seer_d64::h8Enabled()) return false;
+#if LF_BILINEAR_QK_D32 != 0
+  const bool isQk32 = qk32;
+#else
+  constexpr bool isQk32 = false;
+#endif
+  if (!qkvg || !bias || !m.spBuf64 || !m.bMax) return false;
+  if (!seer_d64::chunkArgsValid(n, rows, chunkRow0, stride, heads, minN, m.maxRg4, m.maxH, m.biasReady, isQk32))
+    return false;
+  const cudaError_t err = launchD64MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK,
+                                                  FL16_CHAIN_FLOOR_MASK, f8, qScale, m.bMax, m.spBuf64, stream
+#if LF_BILINEAR_QK_D32 != 0
+                                                  , qk32
+#endif
+                                                  );
+  if (err != cudaSuccess) {
+    if (errOut) *errOut = err;
+    return false;
+  }
+  m.biasReady = m.used = true;
+  return true;
+#else
   if (LF_FL64_SEER_AUTO && (f8 || m.packedOnly)) return false;
   const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads != SELECTOR_HEADS ||
@@ -1073,13 +1124,33 @@ inline bool launchD64MeanSelector(const half* qkvg, const half* bias, int n, int
                           );
   m.biasReady = m.used = true;
   return true;
+#endif
 }
 #endif
 #if LF_FL64_SEER8 != 0
 inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack, const half* bias,
                                         int n, int stride, int heads, float qScale, cudaStream_t stream,
+#if LF_FL64_SEER_H8
+                                        int minN = LF_FL64_SEER8_MIN_N, cudaError_t* errOut = nullptr) {
+#else
                                         int minN = LF_FL64_SEER8_MIN_N) {
+#endif
   auto& m = metaDevD64();
+#if LF_FL64_SEER_H8
+  if (errOut) *errOut = cudaSuccess;
+  if (heads == 8 && !seer_d64::h8Enabled()) return false;
+  if (!q8 || !kvPack || !bias || !m.spBuf64 || !m.bMax) return false;
+  if (!seer_d64::chunkArgsValid(n, n, 0, stride, heads, minN, m.maxRg4, m.maxH, false, false))
+    return false;
+  const cudaError_t err = launchD64Pack8JointSelectorTU(q8, kvPack, bias, n, stride, heads, FL16_CHAIN_FLOOR_MASK,
+                                                        qScale, m.bMax, m.spBuf64, stream);
+  if (err != cudaSuccess) {
+    if (errOut) *errOut = err;
+    return false;
+  }
+  m.biasReady = m.used = true;
+  return true;
+#else
   const int rg4 = (n + 3) / 4;
   if (!q8 || !kvPack || !bias || heads != SELECTOR_HEADS ||
       n < minN || n > MAX_N16 || stride < n || (n + 63) / 64 < 4) return false;
@@ -1088,6 +1159,7 @@ inline bool launchD64Pack8JointSelector(const uint8_t* q8, const uint8_t* kvPack
                                 qScale, m.bMax, m.spBuf64, stream);
   m.biasReady = m.used = true;
   return true;
+#endif
 }
 #endif
 #endif
