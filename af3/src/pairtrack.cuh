@@ -2128,7 +2128,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s);
+                         int L, int Lp, int sms, cudaStream_t s, int live);
 }
 #define AF3_OUTIN16 1
 struct OutIn16 { bool armed = false, done = false; std::string inPre; const void* ab = nullptr; int n = 0, np = 0; };
@@ -2163,7 +2163,6 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
     const int le = (n + 7) / 8 * 8;
     if (np == n) triContractBf16(true, np, plane, K, alpha, a, b, prod);
     else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, a, np, plane, b, np, plane, prod, np, plane, K);
-    toutw90::zeroPlanes(prod, plane, K, C);
     if (np > n) {   // (the kernel writes rows [0, n) of the incoming planes; the padded contraction reads zeros below)
       const size_t rowB = (size_t)np * sizeof(__nv_bfloat16);
       CK(cudaMemset2DAsync(reinterpret_cast<uint8_t*>(a) + (size_t)n * rowB, plane * sizeof(__nv_bfloat16), 0,
@@ -2176,7 +2175,7 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
                                TRI90_F(oN + "leftNormInputScale"), TRI90_F(oN + "leftNormInputOffset"),
                                TRI90_F(oN + "centerNormScale"), TRI90_F(oN + "centerNormOffset"),
                                TRI90_F(iN + "leftNormInputScale"), TRI90_F(iN + "leftNormInputOffset"),
-                               n, np, tri90::smCount(), STREAM);
+                               n, np, tri90::smCount(), STREAM, K);   // (planes [K, C): zeros from the TMA bound, no memset)
     OUTIN16.done = true; OUTIN16.ab = a; OUTIN16.n = n; OUTIN16.np = np;
     return;
   }
@@ -2190,8 +2189,7 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
     bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, le, le, le, alpha, transpose ? a : b, np, plane,
               transpose ? b : a, np, plane, prod, np, plane, K);
   }
-  toutw90::zeroPlanes(prod, plane, K, C);
-  tri90::triOutGated(prod, pair, n, np, pre + ".", residual, output);
+  tri90::triOutGated(prod, pair, n, np, pre + ".", residual, output, 16.f, nullptr, K);   // (planes [K, C): zeros from the TMA bound)
 }
 
 // For the first update of a parallel block, read the residual from the input
@@ -2205,13 +2203,14 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   const size_t csA = (size_t)np8 * ld8, csC = (size_t)np8 * np8;
   const int K = live::planes(pre, C);
   uint8_t* ab8 = scratch<uint8_t>("tri.ab90f8", 2 * csA * C);
-  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8);
-  e8Sat("trunk: triangle planes, 256 channels", ab8, 2 * csA * C, csA, (size_t)ld8, (size_t)n);
+  tri90::triIn(pair, MASK_ALL_ONES ? nullptr : mask, pre + ".", ab8, nullptr, n, np8, !outgoing, true, ld8, 16.f, 0, K);   // (planes [K, C) not made)
+  e8Sat("trunk: triangle planes, 256 channels", ab8, csA * K, csA, (size_t)ld8, (size_t)n);            // (a's live planes)
+  e8Sat("trunk: triangle planes, 256 channels", ab8 + csA * C, csA * K, csA, (size_t)ld8, (size_t)n);   // (b's)
   const int mC = triangleWideContractM(n, np8);
   if (outgoing) triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8, ab8 + csA * C, pb, true);
   else triContractTN(mC, ld8, csA, np8, csC, K, 1.f, ab8 + csA * C, ab8, pb, true);
-  toutw90::zeroPlanes(pb, csC, K, C);
-  tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output);
+  // (planes [K, C) were not contracted: the output kernel's TMA reads them as zeros past its plane bound, so they need no memset)
+  tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output, 16.f, nullptr, K);
 }
 #include "chai_triout90_host.cuh"
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
