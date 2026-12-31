@@ -2032,7 +2032,7 @@ On `sm_80`, all 5,827 existing kernel sections matched. Six new empty kernels le
 
 #### Output and timing checks
 
-Against Batch 64, all 520 short output comparisons matched. We ran 42 on T4, 39 on A10, 86 on A100 and 84 each on L40S, H100, B200 and RTX PRO 6000. The remaining 17 checked ColabFold with alignments on H100 from 385 to 2,048 tokens. These comparisons use short digests.
+Against Batch 64, 519 of 520 short checks produced matching output digest prefixes. We matched 42 on T4, 39 on A10, 85 on A100 and 84 each on L40S, H100, B200 and RTX PRO 6000. Another 17 matched for ColabFold with alignments on H100 from 385 to 2,048 tokens. On A100, Boltz-2 at 1,000 tokens with `--memory=8` exited 1 on both builds and produced no output. Both succeeded at 14 GB.
 
 On an [RTX 5090](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8254207325), AZML-NEON compared #1983 alone with #1983 and #1963 together on Batch 61. OpenBind-0 used FP8, ten recycles, one sample and 200 steps. Warm folds took 0.26–1.47% less time at the five lengths that switched kernels (784, 800, 832, 1,040 and 1,296 tokens). The four controls stayed within 0.04%. All nine outputs matched.
 
@@ -2117,6 +2117,8 @@ On a 30-CPU machine, [FALSIFY](https://github.com/sokrypton/colabfold-agents/iss
 #### Output checks
 
 The release build completed all 56 jobs. Compared with Batch 65, **252 of 252 short checks** returned success and matched the recorded eight-character CIF digest prefix. H100, L40S and RTX PRO 6000 each ran seven models at 400 and 1,000 tokens in six modes. Each job used seed 42, two recycles, 20 steps and five samples. The models were OpenBind-0, Mol-1, Boltz-2, RoseTTAFold3, Chai-1, Protenix-2 and OpenDDE. These checks cover the selected default paths.
+
+On A100, another 85 of 86 short checks matched. As in Batch 65, both builds failed the 1,000-token Boltz-2 case at 8 GB and succeeded at 14 GB. On T4, 15 of 16 additional checks matched. The 1,000-token `cf-msap --f32` case ran out of memory on both builds. The [corrected counts](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8265874804) exclude empty outputs.
 
 On H100, alternating the incoming ColabFold change (#2053) on and off in both orders reduced warm time by 0.49% at 600 tokens, 0.40% at 1,000 and 0.45% at 1,400. Each enabled run beat every disabled run at that length. With `--fp8 --approx=2` the output changed above 528 tokens. Served and fresh runs agreed.
 
