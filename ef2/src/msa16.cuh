@@ -7,6 +7,7 @@
 #include "opm90.cuh"
 #if defined(LF_EF2_MAIN_TU)
 #include "tc5ef2opm.cuh"
+#include "tc5ef2pwa.cuh"
 #endif
 #ifndef LF_EF2_OPM_DIRECT80
 #define LF_EF2_OPM_DIRECT80 0
@@ -374,7 +375,7 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
 #else
   constexpr bool hopper = false;
 #endif
-#if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+#if (LF_TC5_EF2_PWA_HERE || LF_EF2_PWA_VG_FUSE) && defined(LF_EF2_MAIN_TU)
   if (S <= 0 || T <= 0) return;
 #else
 #line 282
@@ -420,12 +421,22 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
   half* vg = scratch<half>("msa.hvg", (size_t)Sc * T * 2 * Wd);
   B16* v = scratch<B16>("msa.hv", (size_t)Sc * T * Wd);
   const half* Wvg = Wh(concatColumns("f/" + Bn + "valueGate~", Cm, {{"f/" + Bn + "value", Wd, false}, {"f/" + Bn + "gate", Wd, false}}));
-#if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
+#if (LF_TC5_EF2_PWA_HERE || LF_EF2_PWA_VG_FUSE) && defined(LF_EF2_MAIN_TU)
   // Decide once with the actual buffers and the largest chunk, before any residual updates to m.
   const float *scale = F(Bn + "normScale"), *offset = F(Bn + "normOffset");
-  const unsigned vgCap = pwa_vg::gridCap(hopper, S, T, Cm, Wd, (size_t)Sc * T, m, scale, offset, Wvg, vg);
+#if LF_TC5_EF2_PWA_HERE
+  const tc5ef2pwa::Buffers buffers{m, scale, offset, Wvg, vg};
+  const unsigned clusters = tc5ef2pwa::prepare(buffers, hopper, S, T, Sc, Cm, Wd, heads, d, STREAM);
+#else
+  constexpr unsigned clusters = 0;
+#endif
+#if LF_EF2_PWA_VG_FUSE
+  const unsigned vgCap = clusters ? 0 : pwa_vg::gridCap(hopper, S, T, Cm, Wd, (size_t)Sc * T, m, scale, offset, Wvg, vg);
+#else
+  constexpr unsigned vgCap = 0;
+#endif
   half* lnh = nullptr;
-  if (!vgCap) {
+  if (!clusters && !vgCap) {
     lnh = scratch<half>("msa.lnh", rows * Cm);
     layerNormVK<128, B16, half><<<(unsigned)((rows + 7) / 8), 256, 0, STREAM>>>(m, lnh, rows, scale, offset);
   }
@@ -434,6 +445,11 @@ inline void pairWeightedAveraging(B16* m, const B16* pair, int S, int T, int Cm,
   const float one = 1.f;
   for (int s0 = 0; s0 < S; s0 += Sc) {
     const int sc = std::min(Sc, S - s0); const size_t cr = (size_t)sc * T, at = (size_t)s0 * T * Cm;
+#if LF_TC5_EF2_PWA_HERE
+    if (clusters) {
+      CK(tc5ef2pwa::launch(buffers, at, (unsigned)cr, clusters, STREAM));
+    } else
+#endif
 #if LF_EF2_PWA_VG_FUSE && defined(LF_EF2_MAIN_TU)
     if (vgCap) {
       pwa_vg::run(m + at, scale, offset, Wvg, vg, (unsigned)cr, vgCap);
