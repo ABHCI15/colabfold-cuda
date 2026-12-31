@@ -83,10 +83,12 @@ def parse_ommmd_output(stdout, equil_ps):
         rows.append(vals)
     if not rows:
         raise ValueError('no omm-md sample lines found in output')
-    nd_m = re.search(r'(\d+) degrees of freedom', stdout)
+    nd_m = re.search(r'(-?\d+) degrees of freedom', stdout)
     if not nd_m:
         raise ValueError('degrees of freedom not found in omm-md output')
     nd = int(nd_m.group(1))
+    if nd <= 0:
+        raise ValueError(f'degrees of freedom must be positive, got {nd}')
     t = np.array([r[0] for r in rows])
     keep = t > equil_ps
     if not np.any(keep):
@@ -134,6 +136,9 @@ def main(argv=None):
 
     def run_openmm(arm):
         s, pos = build(arm, a.what == 'npt')
+        nd = dof(s); kB = 0.00831446261815324
+        if nd <= 0:
+            raise SystemExit(f'{a.system} {arm}: degrees of freedom must be positive, got {nd}')
         # NVE is LangevinMiddle at zero friction after an NVT equilibration: omm-md's algorithm, and OpenMM reports its kinetic
         # energy as omm-md does (from the half-step velocities)
         integ = mm.LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, dt * u.picoseconds)
@@ -150,7 +155,6 @@ def main(argv=None):
             else: integ.setFriction(0)
         mass = sum(s.getParticleMass(i).value_in_unit(u.dalton) for i in range(s.getNumParticles()))
         t, E, PE, T, rho = [], [], [], [], []
-        nd = dof(s); kB = 0.00831446261815324
         for k in range(steps // sample):
             integ.step(sample)
             st = c.getState(getEnergy=True)
@@ -180,11 +184,20 @@ def main(argv=None):
                                and np.all(np.isfinite(PE)) and np.all(np.isfinite(T))):
             raise SystemExit(f'{a.system} {arm}: empty or non-finite trajectory statistics')
         if a.what == 'nve':
-            if len(t) < 2:
-                raise SystemExit(f'{a.system} {arm}: need at least 2 samples to fit NVE drift')
-            slope = np.polyfit(t, E, 1)[0] * 1000   # kJ/mol per ns
-            print(f'{a.system} {arm} NVE {a.ps:g} ps at {a.dt:g} fs: drift {slope:+.2f} kJ/mol/ns ({slope / nd:+.2e} per degree of freedom), '
-                  f'fluctuation {np.std(E - np.polyval(np.polyfit(t, E, 1), t)):.1f} kJ/mol, temperature {np.mean(T):.1f} K', flush=True)
+            if nd <= 0:
+                raise SystemExit(f'{a.system} {arm}: degrees of freedom must be positive, got {nd}')
+            if len(t) < 2 or not (np.ptp(t) > 0):
+                raise SystemExit(f'{a.system} {arm}: need at least 2 samples with distinct timestamps to fit NVE drift')
+            coeffs = np.polyfit(t, E, 1)
+            slope = float(coeffs[0]) * 1000   # kJ/mol per ns
+            drift_per_dof = slope / nd
+            if not (math.isfinite(slope) and math.isfinite(drift_per_dof)):
+                raise SystemExit(f'{a.system} {arm}: non-finite NVE drift')
+            fluct = float(np.std(E - np.polyval(coeffs, t)))
+            if not math.isfinite(fluct):
+                raise SystemExit(f'{a.system} {arm}: non-finite NVE fluctuation')
+            print(f'{a.system} {arm} NVE {a.ps:g} ps at {a.dt:g} fs: drift {slope:+.2f} kJ/mol/ns ({drift_per_dof:+.2e} per degree of freedom), '
+                  f'fluctuation {fluct:.1f} kJ/mol, temperature {np.mean(T):.1f} K', flush=True)
         elif a.what == 'nvt':
             print(f'{a.system} {arm} NVT {a.ps:g} ps: potential {np.mean(PE):.0f} +- {np.std(PE) / np.sqrt(len(PE)):.0f} kJ/mol (sd {np.std(PE):.0f}), '
                   f'temperature {np.mean(T):.2f} K', flush=True)
