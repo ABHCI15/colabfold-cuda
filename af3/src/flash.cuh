@@ -30,12 +30,19 @@ inline LF_TLS bool VOLTA_R6_MODEL = false;
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM)) return false;
-  static LF_TLS int state = -1;
-  if (state < 0) {
-    if (capturingNow()) return false;
-    state = f8l128::ready() ? 1 : 0;
+  // Readiness is device-local. A cold device first seen during capture
+  // cannot borrow the prepared kernels of a different ordinal.
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return state == 1;
+  static LF_TLS int8_t state[64] = {};
+  if (state[dev] == 0) {
+    if (capturingNow()) return false;
+    state[dev] = f8l128::ready() ? 1 : -1;
+  }
+  return state[dev] > 0;
 }
 #if LF_F8L128_RR4_SM12
 inline bool flash8L128RR4Sm12Ready() {
