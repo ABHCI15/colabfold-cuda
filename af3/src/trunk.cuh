@@ -5965,13 +5965,13 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
 // Mol-1 draws a different number of MSA rows on each pass. Capture only the
 // fixed-width part between the two adapters. Keep the draw, MSA and mixer eager.
 #ifndef LF_MOL1_NARROW_GRAPH
-#define LF_MOL1_NARROW_GRAPH 0
+#define LF_MOL1_NARROW_GRAPH 1
 #endif
 #if LF_MOL1_NARROW_GRAPH
 struct Mol1NarrowGraph {
   cudaGraphExec_t exec = nullptr;
   bool refused = false;
-  int launches = 0;
+  int launches = 0, recaptures = 0;
   std::map<std::string, size_t> warm;
   std::map<std::string, std::pair<void*, size_t>> held;
   std::set<int> prevSlots;
@@ -6005,9 +6005,16 @@ struct Mol1NarrowGraph {
 
   template<class Body> void run(const Trunk& t, const float* in, Body body) {
     if (exec && !valid(t, in)) {
-      if (proc().mem) fprintf(stderr, "  Mol-1 narrow graph: changed storage, continuing eagerly\n");
+      // (a drawn MSA can grow a shared scratch slot on a later pass; scratch only grows, so warm and capture
+      // again, a few times at most. Without this Protenix-2's graph replayed twice and then ran eagerly.)
       drop();
-      refused = true;
+      if (++recaptures > 4) {
+        if (proc().mem) fprintf(stderr, "  narrow graph: changed storage, continuing eagerly\n");
+        refused = true;
+      } else {
+        if (proc().mem) fprintf(stderr, "  narrow graph: changed storage, capturing again (%d)\n", recaptures);
+        warm.clear(); held.clear();
+      }
     }
     if (refused) { body(); return; }
     // Complete any outstanding single-track work from the eager mixer
@@ -6252,6 +6259,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       singleTrackJoin();
     }
   }
+#if LF_MOL1_NARROW_GRAPH
+  // (Protenix-2: the drawn MSA and MC dropout keep its full pass out of a graph, but every pairformer block has
+  // fixed shapes, so the 48 blocks replay as one graph, as Mol-1's narrow blocks do above)
+  auto pfBlocks = [&] {
+#endif
 #if LF_ADA384_ON
   ada384::loopStart();
   for (; k < blocks_; ++k) {
@@ -6293,6 +6305,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
+#if LF_MOL1_NARROW_GRAPH
+  };
+  if (narrowGraph && k == 0 && !tight && !TIGHT_STACK && !capturingNow()) narrowGraph->run(t, t.pair, pfBlocks);
+  else pfBlocks();
+#endif
   PAIR16 = false;
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
