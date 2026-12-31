@@ -101,7 +101,33 @@ void checkMeans(int n, int rows, bool q8, float qScale, const std::vector<half>&
   check(nonzeroQ && nonzeroK, "degenerate reference means");
 }
 
-void checkValues(int n, int rows, const std::vector<uint8_t>& values) {
+int valueInputChannel(int c) { return (53 * c + 19) % channels; }
+
+uint8_t valueCode(int c) { return 0x38u + (13 * c) % 31; }
+
+bool valueInputNegative(size_t token, int channel) {
+  uint64_t word = (static_cast<uint64_t>(token) << 6) | static_cast<unsigned>(channel / 2);
+  word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ull;
+  word = (word ^ (word >> 27)) * 0x94d049bb133111ebull;
+  return bool(word >> 63) != bool(channel & 1);
+}
+
+void initPackedVInputs(std::vector<P16>& pair, std::vector<half>& weights) {
+  // Equal and opposite BF16 pairs normalize to exactly +/-1 after FP16 rounding.
+  for (size_t token = 0; token < pair.size() / channels; ++token) {
+    for (int c = 0; c < channels; ++c)
+      pair[token * channels + c] = f1p(valueInputNegative(token, c) ? -0.5f : 0.5f);
+  }
+  // A one-hot V column copies an exact signed E4M3 value from the projection.
+  for (int input = 0; input < channels; ++input) {
+    for (int c = 0; c < channels; ++c) {
+      weights[input * outChannels + 2 * channels + c] =
+          __float2half_rn(input == valueInputChannel(c) ? decodeE4M3(valueCode(c)) : 0.f);
+    }
+  }
+}
+
+void checkValues(int n, int rows, const std::vector<uint8_t>& values, bool exactV, size_t inputStart) {
   const int padded = (n + 63) / 64 * 64;
   bool tailSignal = false;
   for (int channel = 0; channel < rows * channels; ++channel) {
@@ -112,6 +138,16 @@ void checkValues(int n, int rows, const std::vector<uint8_t>& values) {
       if (key < n) {
         const float decoded = decodeE4M3(value);
         if (key >= n - 2) tailSignal |= decoded != 0.f;
+        if (exactV) {
+          const int c = channel % channels, row = channel / channels;
+          const size_t token = inputStart + size_t(row) * n + key;
+          const uint8_t want = valueCode(c) | (valueInputNegative(token, valueInputChannel(c)) ? 0x80u : 0u);
+          if (value != want) {
+            std::fprintf(stderr, "packed V mismatch row=%d key=%d channel=%d got=%u want=%u\n",
+                         row, key, c, unsigned(value), unsigned(want));
+            std::exit(1);
+          }
+        }
       } else check(value == 0, "packed V padding is nonzero");
     }
   }
@@ -120,7 +156,7 @@ void checkValues(int n, int rows, const std::vector<uint8_t>& values) {
   if (n % 16 == 4) check(tailSignal, "degenerate packed V tail");
 }
 
-void run(int n, bool q8) {
+void run(int n, bool q8, bool exactV = false) {
   constexpr int rows = 5, window = 3, windowStart = 1;
   constexpr bool pairBf16 = true;
   constexpr float qScale = 0.25f;
@@ -136,6 +172,7 @@ void run(int n, bool q8) {
       weights[i * outChannels + j] = __float2half_rn(float((i * 17 + j * 7 + ((i ^ j) & 15)) % 19 - 9) / 128);
     }
   }
+  if (exactV) initPackedVInputs(pair, weights);
   Buffer<P16> devicePair(pair.size());
   Buffer<half> wq(weights.size()), qkvg(windowCount * outChannels + guardBytes / sizeof(half));
   Buffer<float> scale(channels), offset(channels);
@@ -181,8 +218,13 @@ void run(int n, bool q8) {
   const auto actualK = kMean.get();
   guard(actualQ); guard(actualK);
   checkMeans(n, window, q8, qScale, ordinaryQ, ordinaryK, actualQ, actualK);
-  checkValues(n, window, ordinaryV);
-  std::printf("N=%d Q8=%d exact %zu Q and K means\n", n, q8, meanCount);
+  checkValues(n, window, ordinaryV, exactV, q0 + windowStart * size_t(n));
+  if (exactV) {
+    std::printf("N=%d Q8=%d exact %zu Q and K means and %d packed V bytes\n",
+                n, q8, meanCount, window * channels * tiles * 64);
+  } else {
+    std::printf("N=%d Q8=%d exact %zu Q and K means\n", n, q8, meanCount);
+  }
 }
 
 } // namespace
@@ -199,4 +241,6 @@ int main() {
     run(n, false);
     run(n, true);
   }
+  run(1028, false, true);
+  run(1028, true, true);
 }
