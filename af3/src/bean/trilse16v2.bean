@@ -1,4 +1,4 @@
-// trilse16v2.bean - Formal CuBeans Specification of TriLSE16 v2 (Entropy-Adaptive 3-Term Static Bias)
+// trilse16v2.bean - CuBeans threshold reference for TriLSE16 v2 (Entropy-Adaptive 3-Term Static Bias)
 //
 // Discovered by 12,000-eval PTEMCSurrogateOptimizer (Adaptive Parallel Tempering + CMA-ME)
 // on real 1,384t/896t OpenBind-0 TriAttn dumps (train=p0/p1, held-out unseen=16 p2/p3 row+col dumps):
@@ -22,6 +22,10 @@
 //   8aui (  896t):  42.02s OFF -> 37.02s v2 -> 29.13s v2+TM16s6 (1.44x whole fold, 0/5 clashes)
 //   8jgg (1,384t):  95.81s v2 -> 66.13s v2+TM16s6 (0/5 clashes, pLDDT 78.99, pTM 0.56, ipTM 0.53)
 
+// Threshold for one query group, in the CUDA selector's base-2 score units.
+// Supply inv_tau = 1/tau. The VM uses natural exp and log. Convert on
+// both sides of the reduction. The CUDA kernel also merges group masks
+// and adds mandatory tiles, which are outside this scalar reference.
 bean trilse16v2_select(
     B_lse:   f32[H, NB, NB],
     B_mean:  f32[H, NB, NB],
@@ -46,9 +50,9 @@ bean trilse16v2_select(
       let lse_sum = tile_fold kb in 0..NB using Sum {
         let s = w_lse * B_lse[h, qw, kb] + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
           + S_qk[h, qw, kb]
-        exp((s - mx) * inv_tau)
+        exp(max((s - mx) * inv_tau, -60.0) * 0.6931471805599453)
       }
-      let lse_off = tau * log(max(lse_sum, 1.0e-12))
+      let lse_off = tau * (log(max(lse_sum, 1.0e-12)) * 1.4426950408889634)
       let thr = mx + lse_off - (delta + c_ent * lse_off)
       par kb in 0..NB {
         let s = w_lse * B_lse[h, qw, kb] + w_mean * B_mean[h, qw, kb] + w_std * B_std[h, qw, kb]
