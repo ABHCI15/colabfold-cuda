@@ -29,6 +29,9 @@
 #include "opm90_af2.h"     // (Hopper: fused ExtraMSA opmIn64 + 3-WG --approx OPM, LF_AF2_OPM90)
 #include "msatr90_3wg.h"   // (Hopper --approx: 3-WG F16/FP8 Main MSA Transition, LF_AF2_MSATR3WG)
 #include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
+#if defined(LF_AF2_SP) && LF_AF2_SP != 0
+#include "af2_sp_sel.h"
+#endif
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
 #include "colfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 packed contiguous Main MSA Column Attention, LF_AF2_COL_FP8)
@@ -931,8 +934,21 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           fl90::GATE_OUT = fl90::GateOut{};
           fl90::GATE_OUT.k8 = true; fl90::GATE_OUT.q8 = true;
           fl90::GATE_OUT.qs = scale * LOG2E; fl90::GATE_OUT.vScale = vs;
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+          af2sp::SpReq af2MsaReq{};
+          if (af2sp::foldActive() && af2sp::msaEnabled() && af2sp::msaEligible(S, blk) &&
+              L >= af2sp::minN(true, true) && L <= af2sp::maxN() && rowsN <= af2sp::MAX_SP_N) {
+            af2MsaReq = { true, L, rowsN, 0 };
+            fl90::AF2_SP_FN = &af2sp::spSelectHook;
+            fl90::AF2_SP_CTX = &af2MsaReq;
+          }
+#endif
           fl90::runGated8<32>(reinterpret_cast<const half*>(qkvg8), bias, stride, o8, L, w.H, rowsN,
                               scale, (size_t)L * Wp, (size_t)Wp, msa90::OUT_E8_SCALE);
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+          fl90::AF2_SP_FN = nullptr;
+          fl90::AF2_SP_CTX = nullptr;
+#endif
           fl90::GATE_OUT = fl90::GateOut{};
           const bool transCol = (rowsN >= 64) && (!t.msaLive || t.msaLive > 2048);
           F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
@@ -3776,6 +3792,15 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // memory and the fold went 63.7 -> 104.4 s
   int triLp = (C == 128 && triPlane16(L)) ? (L + 15) / 16 * 16 : (L + 7) / 8 * 8;
   size_t triPlane = (size_t)triLp * triLp;
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+  const bool af2SpPairWant =
+      af2sp::foldActive() &&
+      !(af2sp::SEER16_ACTIVE && !fp8TriHopper()) &&
+      !f8 && PAIR16 && C == 128 && Wp == 128 && H == 4 && w.Dp == 32 &&
+      !mask && dst == pair && !FLASH_QHI &&
+      L >= af2sp::minN(false, fp8TriHopper()) && L <= af2sp::maxN() &&
+      af2sp::pairEligible(A, blk, starting);
+#endif
   if (fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 ||
       roomFor(((pairs + 128) * 4 * Wp + pairs * Wp) * 2 + pairs * f8Row + 5 * triPlane * C * 2,
               {"tg.qkvg", "tg.bias", "fatt.qkvg", "fatt.o", "fatt.kv8", "attn.vt8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf", "ftriab.abf", "ftriab.bbf"})) {
@@ -3923,7 +3948,21 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
       af2Flash80Run<false>(qkvg, bias, stride, o, L, H, L, scale);
     }
 #endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    else {
+      af2sp::SpReq af2PairReq{};
+      if (af2SpPairWant) {
+        af2PairReq = { false, L, L, 0 };
+        fl90::AF2_SP_FN = &af2sp::spSelectHook;
+        fl90::AF2_SP_CTX = &af2PairReq;
+      }
+      flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
+      fl90::AF2_SP_FN = nullptr;
+      fl90::AF2_SP_CTX = nullptr;
+    }
+#else
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
+#endif
     if (gout90::FUSE_GIN.want) {
       if (!tr && fl90::GATE_OUT.want && fl90::GATE_OUT.att && !f8 && PAIR16 && gridbias90::enabled()) {
         gout90::FUSE_GIN.out = qkvg;
@@ -3977,6 +4016,14 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     }
   }
   size_t R = std::max<size_t>(1, std::min<size_t>(L, AF2_CHUNK / ((size_t)L * 4 * Wp)));
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+  const bool af2SpPairChunk = af2SpPairWant;
+  if (af2SpPairChunk) {
+    gout90::FUSE_GIN.want = false;
+    gout90::FUSE_TRANS.want = false;
+    R = af2sp::alignChunkSize((size_t)L, R);
+  }
+#endif
   half* qkvg = scratch<half>("fatt.qkvg", (R * L + 128) * 4 * Wp);
   half* o = scratch<half>("fatt.o", R * L * Wp);
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
@@ -3989,11 +4036,24 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   if (!vt8Base && f8 && useAf2Grid12)
     vt8Base = scratch<uint8_t>("attn.vt8", R * (size_t)Wp * ((L + 63) / 64 * 64));
 #endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+  for (size_t b0 = 0, bc = 0; b0 < (size_t)L; b0 += bc) {
+    bc = af2SpPairChunk ? af2sp::nextChunkRows((size_t)L - b0, R) : std::min(R, (size_t)L - b0);
+    size_t rows = bc * L;
+#else
   for (size_t b0 = 0; b0 < (size_t)L; b0 += R) {
     size_t bc = std::min(R, (size_t)L - b0), rows = bc * L;
+#endif
     uint8_t* vt8 = nullptr;
     bool usedQ8 = false;
     bool handledIn = false;
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    if (af2SpPairChunk) {
+      fl90::GATE_OUT = fl90::GateOut{};
+      fl90::GATE_OUT.want = true;
+      fl90::GATE_OUT.qs = scale * LOG2E;
+    }
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     go12::GATE_OUT12 = go12::GateOut12{};
     af2grid12::STATE = af2grid12::GateState{};
@@ -4035,7 +4095,21 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #if LF_AF2_FLASH16_12
     else if (af2flash16::runPair(qkvg, bias, stride, mask, o, L, H, w.Dp, bc, scale)) {}
 #endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    else {
+      af2sp::SpReq af2PairReq{};
+      if (af2SpPairChunk) {
+        af2PairReq = { false, L, (int)bc, (int)b0 };
+        fl90::AF2_SP_FN = &af2sp::spSelectHook;
+        fl90::AF2_SP_CTX = &af2PairReq;
+      }
+      flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
+      fl90::AF2_SP_FN = nullptr;
+      fl90::AF2_SP_CTX = nullptr;
+    }
+#else
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
+#endif
 #if LF_AF2_PAIRFUSE80
     if (C == 128 && tr && dst == pair && af2pf80::FUSE_TRANS.want &&
         af2pf80::runGoutTrans(o, w.out, ob, dst,
@@ -4049,6 +4123,15 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
 #endif
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, dst + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
     else gridOutRaw<C>(o, w.out, ob, dst, L, b0 * L, rows, tr, true, true);
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    if (af2SpPairChunk) {
+      if (fl90::GATE_OUT.in && !fl90::GATE_OUT.out) {
+        fprintf(stderr, "af2 triangle attention: chunk gin90 wrote no gate and no kernel after it made one\n");
+        lfExit(1);
+      }
+      fl90::GATE_OUT = fl90::GateOut{};
+    }
+#endif
 #if LF_AF2_GRID12 && LF_GATE_OUT_SM12
     if (go12::GATE_OUT12.in && (!go12::GATE_OUT12.att || !go12::GATE_OUT12.out)) {
       fprintf(stderr, "af2 triangle attention: chunk go12 wrote no gate and %s\n", go12::GATE_OUT12.att ? "gridOut did not make it" : "the attention read one");

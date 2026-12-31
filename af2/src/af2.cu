@@ -25,6 +25,9 @@
 #ifndef LF_AF2_TOUT_TIN8
 #define LF_AF2_TOUT_TIN8 1     // (build.sh af2 --define=LF_AF2_TOUT_TIN8=0: 2-WG tin90 + unfused --fp8 outgoing tout/incoming tin)
 #endif
+#ifndef LF_AF2_SP
+#define LF_AF2_SP 0
+#endif
 #define LF_PAIR90_TU_SPLIT 1   // (af3's tout90_tu.cu and gout90_tu.cu are linked in - build.sh)
 #include <cstdio>
 #include <cstdlib>
@@ -709,6 +712,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // residues, --fp8 --approx, eight seeds, mean pLDDT -7.4 against --fp8 [-10.2, -4.7]. Their values stay f16. The multimer
   // models did not lose there (+0.5), and were scored on 81 complexes with the form on.
   fl90::PV8T_REFUSED = !LF_AF2_PV8T && !multimer;
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+  fl90::AF2_SP_FN = nullptr;
+  fl90::AF2_SP_CTX = nullptr;
+  af2sp::clearFoldState();
+#endif
   if (dropout.enabled && multimer) {
     fprintf(stderr, "--use-dropout is supported only for AF2 monomers\n");
     return 1;
@@ -1061,6 +1069,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
       g = lfCaptureJobGraph(STREAM, [&] {
         graphKinds = maskKinds();
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+        af2sp::DENSE_THIS_PASS = false;
+#endif
         rest(false, 1);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
         replayEndsIn = SCRIBBLE_LAST;
@@ -1279,6 +1290,66 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
   }
 #endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+#if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+  af2sp::SEER16_ACTIVE = seerAf216Job;
+#else
+  af2sp::SEER16_ACTIVE = false;
+#endif
+  const bool spFoldWant = af2sp::computeFoldActive({
+      af2sp::enabled(),
+      FAST, AF2_P16, AF2_TIGHT, dropout.enabled,
+      TOLERANCE, passes,
+      sparseAllowed(), approxAllowed(2), lfmath::allowApprox(),
+      hopperKernels(), warm,
+      !oracle.empty(), writeFrames, saveEmbeddings,
+      fl90::PV_HACC_OFF, fl90::PV_HACC_HOLD,
+      L, af2sp::minActiveN(), af2sp::maxN(),
+      af2sp::SEER16_ACTIVE, fp8TriHopper(), af2sp::msaEnabled(), f8m::on()
+  });
+  const bool spFoldActive = spFoldWant && af2sp::sm90Ready();
+  void* spWorkPtr = nullptr;
+  if (spFoldActive) {
+    const int msaTotalRows = t.N + t.T;
+    const int spMsaRows = (af2sp::msaEnabled() && msaTotalRows > 0 && msaTotalRows <= af2sp::MAX_SP_N) ? msaTotalRows : 0;
+    const int spMsaH = (spMsaRows > 0 && M.has("w/evoformer/evoformer_iteration/msa_row_attention_with_pair_bias/attention/query_w"))
+        ? std::min(16, (int)dimW("evoformer/evoformer_iteration/msa_row_attention_with_pair_bias/attention/query_w", 2))
+        : 4;
+    const int spMaxH = std::max(4, spMsaH);
+    const af2sp::WorkspaceLayout spLay = af2sp::computeWorkspaceLayout(L, spMsaRows, spMaxH);
+    if (spLay.totalBytes == 0) {
+      fprintf(stderr, "af2sp: invalid workspace layout (L=%d, msaRows=%d, maxH=%d)\n", L, spMsaRows, spMaxH);
+      lfExit(1);
+    }
+    CK(devMalloc(&spWorkPtr, spLay.totalBytes));
+    af2sp::bindFoldWorkspace(spWorkPtr, spLay);
+    af2sp::FOLD_ACTIVE = true;
+    af2sp::DENSE_THIS_PASS = false;
+  }
+  struct Af2SpGuard {
+    void*& work;
+    cudaGraphExec_t& graph;
+    ~Af2SpGuard() {
+      fl90::AF2_SP_FN = nullptr;
+      fl90::AF2_SP_CTX = nullptr;
+      af2sp::clearFoldState();
+      if (!work) return;
+      const bool unwinding = std::uncaught_exceptions() > 0;
+      if (graph) {
+        const cudaError_t ge = cudaGraphExecDestroy(graph);
+        graph = nullptr;
+        SLOT_CAPTURED.clear();
+        if (!unwinding) CK(ge);
+      }
+      if (unwinding) cudaStreamSynchronize(STREAM);
+      else CK(cudaStreamSynchronize(STREAM));
+      const cudaError_t fe = lfFree(work);
+      work = nullptr;
+      ++MEM_GEN;
+      if (!unwinding) CK(fe);
+    }
+  } af2SpGuard{spWorkPtr, graph};
+#endif
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
@@ -1289,6 +1360,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
     fl90::SPARSE_PASS = wantSp16;
     fl90::SEER_READY = false;
+#endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    const bool spDenseLast = af2sp::FOLD_ACTIVE && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                             af2sp::denseLastEnabled() && passes >= 2 && (pass == passes - 1);
+    if (spDenseLast && graph) {
+      CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear();
+    }
 #endif
     bool check = pass == 0 && !oracle.empty();
     // The graph captures mask addresses, never RNG state. Refill on the
@@ -1303,14 +1381,28 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (the embedding's own buffers, on a card short of room - not its two masks, which the stacks read)
     if (tight) releaseScratch({ "emb.dgram", "emb.dgl", "emb.prevln", "emb.rel", "emb.rell", "emb.tmp", "emb.extraFeat" });
     if (graphKinds >= 0 && maskKinds() != graphKinds) graphKinds = -2;     // (never equal again: every later pass is eager)
-#if LF_AF2_SEER16 != 0
+#if LF_AF2_SEER16 != 0 || (defined(LF_AF2_SP_ON) && LF_AF2_SP_ON)
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds || !graph) {
 #else
     if (!graphs || tight || pass <= capturePass || maskKinds() != graphKinds) {
 #endif
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+      af2sp::DENSE_THIS_PASS = spDenseLast;
+#endif
       rest(check, pass);
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+      af2sp::DENSE_THIS_PASS = false;
+#endif
       if (embeddingsOnly && !warm && pass + 1 == passes) break;
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+      int graphEnd = std::max(passes, 2);
 #if LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
+      if (wantSp16) graphEnd = std::min(graphEnd, sparseEnd);
+#endif
+      if (af2sp::FOLD_ACTIVE && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && af2sp::denseLastEnabled() && passes >= 2)
+        graphEnd = std::min(graphEnd, passes - 1);
+      if (graphs && !tight && pass == capturePass && pass + 1 < graphEnd && !graph) capture();   // (while the GPU runs it)
+#elif LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0
       const int graphEnd = wantSp16 ? sparseEnd : std::max(passes, 2);
       if (graphs && !tight && pass == capturePass && pass + 1 < graphEnd && !graph) capture();   // (while the GPU runs it)
 #else
@@ -1344,6 +1436,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #endif
 #endif
     if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+    fl90::AF2_SP_FN = nullptr;
+    fl90::AF2_SP_CTX = nullptr;
+    af2sp::FOLD_ACTIVE = false;
+    af2sp::DENSE_THIS_PASS = false;
+#endif
     CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
     CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
     previous37.clear(); lastPassPos->clear(); converged = -1; ran = passes;
@@ -1757,6 +1855,11 @@ static int foldMain(int argc, char** argv) {
         fl90::PV_HACC_HOLD = false;
         PAIR16 = AF2_P16 = MSA16 = false;
         fl90::GATE_OUT = {};
+#if defined(LF_AF2_SP_ON) && LF_AF2_SP_ON
+        fl90::AF2_SP_FN = nullptr;
+        fl90::AF2_SP_CTX = nullptr;
+        af2sp::clearFoldState();
+#endif
         tout90::FUSE_GIN = {};
         gout90::FUSE_GIN = {};
         gout90::FUSE_TRANS = {};

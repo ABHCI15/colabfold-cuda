@@ -13,6 +13,9 @@
 #define LF_SEER_KERNEL_TU 1
 #include "seer_meta.cuh"
 #undef LF_SEER_KERNEL_TU
+#ifndef LF_AF2_SP
+#define LF_AF2_SP 0
+#endif
 
 // Experimental dense LAST=64 schedule. Bit 0 selects 9 items per group,
 // bit 1 selects 15. Leave the existing 11-item schedule unchanged.
@@ -3607,7 +3610,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       return true;
     }
   };
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
   using SpMaskT = uint64_t;
 #else
   using SpMaskT = uint32_t;
@@ -3634,7 +3637,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
 #endif
     const int nq = (PAIR8 && isPair) ? 2 : (isTrip ? 3 : 4);
     SpMaskT m = 0;
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
     if (buf[0] == 3u) {
       const uint32_t g = (uint32_t)(row0 >> 2);
       const uint64_t* buf64 = reinterpret_cast<const uint64_t*>(buf + 16);
@@ -3686,7 +3689,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
         }
       }
     }
-#if LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0
+#if (LF_AF2_SP != 0 && LF_FL_SP_SEER != 0) || (LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
     const uint64_t fullM = (tiles >= 64) ? ~0ull : ((1ull << tiles) - 1ull);
     m &= fullM;
     if (__popcll(m) < 3) m = (m | 7ull) & fullM;
@@ -4465,6 +4468,39 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+      if constexpr (SPARSE && LAST == 64) {
+        const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+        const int spMid = (int)(spM >> 1) - 2;
+        u += (spM >> 1);
+        STEP3_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spMid; ++it) {
+          STEP3_8(it, false, 64, false, true, 64, false);
+        }
+        const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+        STEP3_8(tEnd - 1, false, 64, false, true, LAST, true);
+        STEP3_8(tEnd,     false, LAST, true, false, LAST, true);
+      } else if constexpr (SPARSE) {
+        const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+        u += (uint32_t)spSteps;
+        STEP3_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spSteps - 2; ++it) {
+          STEP3_8(it, false, 64, false, true, 64, false);
+        }
+        STEP3_8(tiles - 2, false, 64, false, true, LAST, true);
+        STEP3_8(tiles - 1, false, LAST, true, false, LAST, true);
+      } else {
+        STEP3_8(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP3_8(t, false, 64, false, true, 64, false);
+        }
+        STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+      }
+#else
       STEP3_8(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
       for (int t = 1; t < tiles - 2; ++t, ++u) {
@@ -4472,6 +4508,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       STEP3_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP3_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+#endif
 #undef STEP3_8
       const GPre4x4 gpre3_0 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0, warp, g, tig);
       const GPre4x4 gpre3_1 = gatePre4x4<(V8T == 2), GATED>(p, row0, wg, h, q0 + BQ, warp, g, tig);
@@ -4774,6 +4811,39 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
           asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
         } \
       } while (0)
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+      if constexpr (SPARSE && LAST == 64) {
+        const uint32_t spM = __shfl_sync(~0u, rdSpMeta(qs), 0);
+        const int spMid = (int)(spM >> 1) - 2;
+        u += (spM >> 1);
+        STEP4_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spMid; ++it) {
+          STEP4_8(it, false, 64, false, true, 64, false);
+        }
+        const int tEnd = (spM & 1u) ? (tiles - 1) : 0;
+        STEP4_8(tEnd - 1, false, 64, false, true, LAST, true);
+        STEP4_8(tEnd,     false, LAST, true, false, LAST, true);
+      } else if constexpr (SPARSE) {
+        const int spSteps = __shfl_sync(~0u, (int)rdSpMeta(qs), 0);
+        u += (uint32_t)spSteps;
+        STEP4_8(0, true, 64, false, true, 64, false);
+#pragma unroll 1
+        for (int it = 1; it < spSteps - 2; ++it) {
+          STEP4_8(it, false, 64, false, true, 64, false);
+        }
+        STEP4_8(tiles - 2, false, 64, false, true, LAST, true);
+        STEP4_8(tiles - 1, false, LAST, true, false, LAST, true);
+      } else {
+        STEP4_8(0, true, 64, false, true, 64, false); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u) {
+          STEP4_8(t, false, 64, false, true, 64, false);
+        }
+        STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
+        STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+      }
+#else
       STEP4_8(0, true, 64, false, true, 64, false); ++u;
 #pragma unroll 1
       for (int t = 1; t < tiles - 2; ++t, ++u) {
@@ -4781,6 +4851,7 @@ __global__ void __launch_bounds__(640, 1) streamRows8_4x4K(const __grid_constant
       }
       STEP4_8(tiles - 2, false, 64, false, true, LAST, true); ++u;
       STEP4_8(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+#endif
 #undef STEP4_8
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
@@ -4892,8 +4963,14 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #else
   constexpr bool shortJoint = false;
 #endif
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+  const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) :
+                       (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448) ||
+                        (p.spPrebuilt && p.spBuf != nullptr && useV8tPack && p.n >= 577));
+#else
   const bool useQwg8 = fl8Qwg >= 0 ? (fl8Qwg != 0) :
                        (shortJoint || p.n >= fl8QwgMinN || (useV8tPack && p.n >= 385 && p.n <= 448));
+#endif
   const int qt1 = (p.n + BQ - 1) / BQ, rg4 = (p.rows + 3) / 4;
   const bool p8Rem2 = ((qt1 & 3) == 2) && qt1 >= 10;
   constexpr int r1Bit = LAST == 16 ? 1 : LAST == 48 ? 2 : LAST == 64 ? 4 : 0;
@@ -4982,8 +5059,28 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       }
       if constexpr (!E5) {
         static thread_local bool r0 = false, r1 = false, r2 = false, r3 = false, r4 = false;
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+        if (useApprox) {
+          if (p.spPrebuilt && p.spBuf != nullptr && qt1 >= 6) {
+            auto k = streamRows8_4x4K<LAST, false, RH, true, false, 0, false, false, false, false, 0, true, true>;
+            static thread_local bool sReady = false;
+            BalSched balSp = bal;
+            balSp.kvFirst = 0;
+            balSp.on = 0;
+            SplitTail stSp{};
+            const size_t smSp = SMEM + GLUT_B + 64;
+            setSmemOnce4(k, sReady, smSp);
+            lp4(k, dim3((unsigned)grid), dim3(640), smSp, p, balSp, stSp, stream, pdlUse);
+            return;
+          }
+          if (st.on) launch(fl8HotK<F8x4<LAST, false, RH, true, true, 0, false, false, false, false, 0, true>>(), grid, SMEM, r0);
+          else       launch(fl8HotK<F8x4<LAST, false, RH, true, false, 0, false, false, false, false, 0, true>>(), grid, SMEM, r1);
+          return;
+        }
+#else
         if (useApprox) { if (st.on) launch(fl8HotK<F8x4<LAST, false, RH, true, true, 0, false, false, false, false, 0, true>>(), grid, SMEM, r0);
                          else       launch(fl8HotK<F8x4<LAST, false, RH, true, false, 0, false, false, false, false, 0, true>>(), grid, SMEM, r1); return; }
+#endif
         if (usePair8_8d) {
           constexpr int P8_M = (LAST == 32) ? 2 : 1;
           launch(fl8HotK<F8x4<LAST, false, RH, false, false, 0, false, (LAST == 64 || LAST == 32), false, false, P8_M, true>>(), gridP8, SMEM8D_P8, r2);
@@ -5180,6 +5277,26 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       setSmemOnce4(k, ready, SM);
       launchPdl4Bal(k, dim3((unsigned)grid), dim3(640), SM, p, bal, st, stream, pdlUse);
     } else {
+#if LF_AF2_SP != 0 && LF_FL_SP_SEER != 0
+      if constexpr (V8T_M == 0 && decltype(apTag)::value) {
+        if (p.spPrebuilt && p.spBuf != nullptr && qt1 >= 6) {
+          auto launchSpV0 = [&](auto btTag) {
+            auto k = streamRows8_4x4K<LAST, false, decltype(rhTag)::value, true, false, 0, false, false, decltype(btTag)::value, false, 0, false, true>;
+            static thread_local bool sReady = false;
+            BalSched balSp = bal;
+            balSp.kvFirst = 0;
+            balSp.on = 0;
+            SplitTail stSp{};
+            const size_t smSp = SM + 64;
+            setSmemOnce4(k, sReady, smSp);
+            lp4(k, dim3((unsigned)grid), dim3(640), smSp, p, balSp, stSp, stream, pdlUse);
+          };
+          if (p.biasT) { launchSpV0(std::true_type{}); }
+          else         { launchSpV0(std::false_type{}); }
+          return;
+        }
+      }
+#endif
       auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, false, false>>();
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
