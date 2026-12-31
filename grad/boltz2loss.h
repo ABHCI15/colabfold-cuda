@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -920,14 +921,29 @@ struct Layout {
 };
 
 inline Layout makeLayout(const of3::Layout& L, const int* names, const int* aatype, const int* isModified) {
+  if (L.n < 0 || L.dense < 0)
+    throw std::invalid_argument("b2::makeLayout: negative token or dense slot count");
   Layout B; B.L = &L; B.n = L.n; B.dense = L.dense;
   const int n = L.n;
-  B.rep.assign((size_t)std::max(0, n), -1);
-  B.center.assign((size_t)std::max(0, n), -1);
-  B.polymer.assign((size_t)std::max(0, n), 0);
-  B.hasFrame.assign((size_t)std::max(0, n), 0);
-  B.frame.assign((size_t)std::max(0, n), {-1, -1, -1});
-  B.ligandChain.assign((size_t)std::max(0, n), -1);
+  size_t total = 0;
+  if (n > 0) {
+    if (L.start.size() < (size_t)n || L.ligand.size() < (size_t)n ||
+        L.asym.size() < (size_t)n || L.protein.size() < (size_t)n)
+      throw std::invalid_argument("b2::makeLayout: token metadata vector shorter than L.n");
+    if (L.dense > 0) {
+      if ((size_t)n > std::numeric_limits<size_t>::max() / (size_t)L.dense)
+        throw std::invalid_argument("b2::makeLayout: L.n * L.dense overflows size_t");
+      total = (size_t)n * (size_t)L.dense;
+      if (L.exists.size() < total)
+        throw std::invalid_argument("b2::makeLayout: exists shorter than L.n * L.dense");
+    }
+  }
+  B.rep.assign((size_t)n, -1);
+  B.center.assign((size_t)n, -1);
+  B.polymer.assign((size_t)n, 0);
+  B.hasFrame.assign((size_t)n, 0);
+  B.frame.assign((size_t)n, {-1, -1, -1});
+  B.ligandChain.assign((size_t)n, -1);
 
   detail::FlatIntMap ligAsymMap;
   ligAsymMap.init(32);
@@ -960,7 +976,13 @@ inline Layout makeLayout(const of3::Layout& L, const int* names, const int* aaty
       bool ins = false;
       const int cid = ligAsymMap.findOrInsert(L.asym[t], (int)byAsym.size(), ins);
       if (ins) byAsym.push_back({L.asym[t], {}});
-      if (first >= 0) byAsym[(size_t)cid].second.push_back(first);
+      if (first >= 0) {
+        if (L.dense <= 0)
+          throw std::invalid_argument("b2::makeLayout: ligand atom requires positive L.dense");
+        if ((size_t)first >= total)
+          throw std::out_of_range("b2::makeLayout: ligand atom index out of range");
+        byAsym[(size_t)cid].second.push_back(first);
+      }
       continue;
     }
 
@@ -973,6 +995,7 @@ inline Layout makeLayout(const of3::Layout& L, const int* names, const int* aaty
       for (int k = 0; k < L.dense; ++k) {
         const size_t i = (size_t)t * (size_t)L.dense + (size_t)k;
         if (!L.exists[i]) continue;
+        if (!names) throw std::invalid_argument("b2::makeLayout: null names for polymer atom");
         int len = 0;
         const uint32_t u = detail::packSlotName4(names + i * 4, len);
         if (len == 4) continue;
@@ -989,6 +1012,7 @@ inline Layout makeLayout(const of3::Layout& L, const int* names, const int* aaty
       for (int k = 0; k < L.dense; ++k) {
         const size_t i = (size_t)t * (size_t)L.dense + (size_t)k;
         if (!L.exists[i]) continue;
+        if (!names) throw std::invalid_argument("b2::makeLayout: null names for polymer atom");
         int len = 0;
         const uint32_t u = detail::packSlotName4(names + i * 4, len);
         if (len == 4) continue;
