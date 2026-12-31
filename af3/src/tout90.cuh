@@ -2491,10 +2491,18 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   const bool wantSeer16Whole = lm == 3 && !FUSE_GIN.k8 && !FUSE_GIN.q8 && fl90::SPARSE_PASS &&
       FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 && approxAllowed(2) && !fp8Asked90() &&
       L >= LF_FL16_SEER_MIN_N && L <= seer::MAX_N16 && fl90::kv16PackWillConsume(L, FUSE_GIN.heads, 32);
-  const bool useEdge = !(wantRowV8t && pv8 >= 6) && !wantSeer16Whole && edge16Ok && ((L % 64) >= 1 && (L % 64) <= 16);
 #else
-  const bool useEdge = !(wantRowV8t && pv8 >= 6) && edge16Ok && ((L % 64) >= 1 && (L % 64) <= 16);
+  constexpr bool wantSeer16Whole = false;
 #endif
+#if LF_AF2_SEER != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+  const bool wantSeer8Kv16Whole = lm == 3 && FUSE_GIN.k8 && FUSE_GIN.q8 &&
+      fl90::PV8T_REFUSED && fl90::SPARSE_PASS && FUSE_GIN.sparseOk && FUSE_GIN.heads == 4 &&
+      approxAllowed(2) && L >= LF_FL8_SEER_4K_MIN_N && L <= seer::MAX_N16 &&
+      fl90::kv816PackWillConsume(L, FUSE_GIN.heads, 32);
+#else
+  constexpr bool wantSeer8Kv16Whole = false;
+#endif
+  const bool useEdge = !(wantRowV8t && pv8 >= 6) && !wantSeer16Whole && !wantSeer8Kv16Whole && edge16Ok && ((L % 64) >= 1 && (L % 64) <= 16);
   Folded fo{ nullptr, nullptr }, fg{ nullptr, nullptr };
   if (lm >= 2) { fo = foldLn(Wout, gc, bc, ob); fg = foldLn(Wg, gi, bi, gb); }
   static const int tgE8Env = 1;
@@ -2673,7 +2681,7 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
   if (tgK136 && fl90::SPARSE_PASS && FUSE_GIN.sparseOk &&
       !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
       FUSE_GIN.heads == 4 && seer8Size && !useEdge &&
-      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && p.v8t) {
+      p.kvPack != nullptr && FUSE_GIN.k8 && FUSE_GIN.q8 && (p.v8t || (LF_AF2_SEER != 0 && fl90::PV8T_REFUSED))) {
 #if LF_FL8_SP_SEER_4K != 0
     if (mean8) {
       auto& sm = seer::metaDev16();

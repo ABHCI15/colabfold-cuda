@@ -69,7 +69,24 @@ inline uint32_t* spBufDev() {
 #endif
   return d;
 }
-#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && LF_AF2_SEER16 != 0))
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64 && (defined(LF_AF3_MAIN_TU) || (defined(LF_PAIR90_TU_SPLIT) && (LF_AF2_SEER16 != 0 || LF_AF2_SEER != 0)))
+#if LF_AF2_SEER != 0 && defined(LF_FLASH90_LINKED)
+void seedTicketDev4x4(uint32_t* p, int dev, cudaStream_t stream);
+inline void ensureTicketDev4x4() {
+  static LF_TLS uint32_t* seeded = nullptr;
+  if (seeded || capturingNow()) return;
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return;
+  uint32_t* fresh = nullptr;
+  const cudaError_t err = lfMalloc(&fresh, 256);
+  if (err == cudaSuccess) {
+    seeded = fresh;
+    seedTicketDev4x4(seeded, dev, STREAM);
+  } else if (err == cudaErrorMemoryAllocation && cudaPeekAtLastError() == err) {
+    (void)cudaGetLastError();
+  }
+}
+#endif
 // The means are [n][ceil(n/64)][128], the selector scratch uses fixed strides.
 // Allocate once before this trunk's first pass, never inside a captured graph.
 inline bool prepareSeer16(int n) {
@@ -84,6 +101,9 @@ inline bool prepareSeer16(int n) {
   const auto err = lfMalloc(&q, bytes);
   if (err == cudaErrorMemoryAllocation) { (void)cudaGetLastError(); return false; }
   CK(err);
+#if LF_AF2_SEER != 0 && defined(LF_FLASH90_LINKED)
+  ensureTicketDev4x4();
+#endif
   auto* b = reinterpret_cast<float*>(q + 2 * elems);
   m = {q, q + elems, b, reinterpret_cast<uint32_t*>(b + scores)};
   return true;
@@ -2479,7 +2499,7 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                     // A rejected selector must leave this launch dense.
                     p.spBuf = nullptr;
                     p.spPrebuilt = false;
-                    if (GATE_OUT.sparseOk && p.approx && p.pv8t && p.pv8tPack && p.outSc >= 16.f &&
+                    if (GATE_OUT.sparseOk && p.approx && (p.pv8t || (LF_AF2_SEER != 0 && PV8T_REFUSED)) && p.pv8tPack && p.outSc >= 16.f &&
                         p.rows == p.n && p.n >= seer::mean8MinN(p.n) && p.n <= seer::MAX_N16 && p.heads == 4 &&
                         !qBias && ((p.n + BQ - 1) / BQ) >= 4 && ((p.n + BQ - 1) / BQ) <= seer::MAX_TILES16 &&
 #if LF_FL_SEER_JOINT

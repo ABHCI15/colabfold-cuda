@@ -40,6 +40,9 @@
 #ifndef LF_FL8_SEER_4K_K
 #define LF_FL8_SEER_4K_K 6
 #endif
+#ifndef LF_AF2_SEER
+#define LF_AF2_SEER 0
+#endif
 // Wide gated pair attention. Bits 1 and 2 select the Mol-1 and OpenDDE
 // pairformers. Bit 4 selects Mol-1 MSA blocks' 14-head pair attention.
 // Bit 8 selects the Protenix-2 pairformer (eight heads).
