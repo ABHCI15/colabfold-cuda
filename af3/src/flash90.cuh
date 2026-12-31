@@ -2,6 +2,7 @@
 #include "kshard.h"
 #include "vsmooth_wide.h"
 #include "vsmooth_b2_rf3.h"
+#include "p2_pv8_e5.h"
 #include "flash90_kern.cuh"
 #include "seer_meta.cuh"
 #include "q16bytes.h"
