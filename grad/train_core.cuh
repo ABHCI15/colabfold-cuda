@@ -2321,7 +2321,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         else { sbSeen.per = timed[hi].bytes / timed[hi].S; sbSeen.shared = 0; }
       } else {   // (chunks all one size: the largest of their peaks)
         double most = 0; for (const auto& tm : timed) most = std::max(most, tm.bytes);
-        sbSeen.per = std::max(1.0, (most - sbSeen.shared) / timed[hi].S);
+        const grad::SbSplit sp = grad::sbSplitOneWidth(most, sbSeen.shared, timed[hi].S);
+        sbSeen.shared = sp.shared; sbSeen.per = sp.per;
       }
       if (timed[hi].S > timed[lo].S && sbSeen.replayMs >= 0) {
         auto own = [&](int i) {

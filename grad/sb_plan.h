@@ -36,6 +36,17 @@ inline double sbScaled(double v, size_t measuredAtoms, size_t atoms) {
   return measuredAtoms && atoms ? v * (double)atoms / (double)measuredAtoms : v;
 }
 
+// The two costs where every chunk was one width: the split holds only while the shared cost is below the step's
+// whole peak. A shared cost carried over from a larger input can exceed it, and charging what is left to the
+// samples then floors at a byte a sample, which reads as a sample costing nothing and plans every one of them at
+// once. Where the split cannot hold, drop it and charge the peak to the samples until two widths refit the two.
+struct SbSplit { double shared, per; };
+inline SbSplit sbSplitOneWidth(double most, double shared, int S) {
+  if (S <= 0) return {shared, 1.0};
+  if (shared >= most) return {0.0, most / S};
+  return {shared, std::max(1.0, (most - shared) / S)};
+}
+
 // The widest chunk to commit to without having measured one: twice the work a chunk has actually done, in the
 // samples that work is worth at this step's size. A fit is good inside the widths it was measured over and not
 // outside them, and a width that fitted at one input size does not licence the same width at a larger one.

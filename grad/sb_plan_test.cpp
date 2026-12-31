@@ -55,6 +55,49 @@ int main() {
   check("kite_480_both_keep", (sbKeepWins(48, nKstale, nN480, chunkMs, replayMs) &&
                                sbKeepWins(48, nKfixed, nN480, chunkMs, replayMs)) ? 1 : 0, 1);
 
+  // A shared cost carried over from a larger input, against a step where every chunk was one width. After a fit at
+  // 640 tokens the shared cost is 6.7657 GiB; inherited at 512 it is scaled by atoms to 5.41256, which is above the
+  // 5.0181 peak a width-8 replay chunk reaches there. Charging the difference to the samples floors at a byte a
+  // sample, and a sample that costs a byte lets the planner take every one of them at once.
+  {
+    const double GiB = 1073741824.0;   // the planner counts bytes, and the old floor was a byte a sample
+    const double inherited = 5.41256 * GiB, mostArena = 5.0181 * GiB, mostWithPool = 6.2680 * GiB;
+    const SbSplit bad = sbSplitOneWidth(mostArena, inherited, 8);
+    check("one_width_drops_the_split", bad.shared == 0.0 ? 1 : 0, 1);
+    check("one_width_charges_the_peak", (long)(bad.per / GiB * 10000), (long)(mostArena / 8 / GiB * 10000));
+    check("one_width_never_a_byte", bad.per > 1.0 ? 1 : 0, 1);
+    // where the split does hold, nothing changes
+    const SbSplit good = sbSplitOneWidth(mostWithPool, inherited, 8);
+    check("one_width_keeps_the_split", (long)(good.shared / GiB * 10000), (long)(inherited / GiB * 10000));
+    check("one_width_per_from_split", (long)(good.per / GiB * 10000), (long)((mostWithPool - inherited) / 8 / GiB * 10000));
+  }
+
+  // The guard only runs where every chunk in the step was one width, so the inequality above is necessary and not
+  // sufficient. Carrying the 4090's measured 640 endpoints to a 512-token step, with the bound set by one 4-wide
+  // chunk at 640: a tight step plans six equal chunks and reaches it, while the room that card actually had plans
+  // a first width that cannot divide what is left, so the step refits from two widths and never reaches it.
+  {
+    const double GiB = 1073741824.0;
+    const int A640 = 15360, A512 = 12288, samples = 48;
+    const double per = 0.0853 * GiB * A512 / A640, inherited = 8.3595 * GiB * A512 / A640;
+    const int cap = sbCapWidth((double)4 * A640, A512);
+    check("carried_cap_is_ten", cap, 10);
+    auto widthAt = [&](double roomGiB) {
+      const double room = roomGiB * GiB;
+      const double free = room > inherited ? room - inherited : 0.0;
+      return sbEven(samples, std::min(sbFitIn((size_t)free, (size_t)per, samples), cap));
+    };
+    check("tight_room_plans_eight", widthAt(7.25), 8);
+    check("tight_room_plans_eight_again", widthAt(7.33), 8);
+    check("eight_divides_fortyeight", samples % widthAt(7.25), 0);      // one width throughout: the guard runs
+    check("measured_room_plans_ten", widthAt(10.509), 10);
+    check("ten_does_not_divide_fortyeight", samples % widthAt(10.509) == 0 ? 1 : 0, 0);   // mixed: it does not
+    // and where it does run, the carried cost is above the width-8 peak, so the split is dropped
+    const SbSplit sp = sbSplitOneWidth(6.2680 * GiB, inherited, 8);
+    check("carried_cost_drops_split", sp.shared == 0.0 ? 1 : 0, 1);
+    check("carried_cost_charges_peak", (long)(sp.per / GiB * 10000), (long)(6.2680 / 8 * 10000));
+  }
+
   // Edges: nothing to keep, and a fit that cannot hold even one sample.
   check("keep_none", sbKeepWins(48, 0, 48, chunkMs, replayMs) ? 1 : 0, 0);
   check("fit_floor_is_one", sbFitIn(1, 1 << 30, 48), 1);
