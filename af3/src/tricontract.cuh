@@ -422,6 +422,19 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
 #endif
   if (LF_LT8_DIFF_TILE && cc == 120 && !e8 && m != n && (k == 768 || k == 1536) && gemm16Sms() < 150 &&
       ((m == 768 && n >= (k == 768 ? 1025 : 704) && n <= 1440) || (m == 3072 && n >= 736 && n <= 1024))) return 18;
+  // On 34-SM Ada (RTX 4060 Ti, sm_89, <= 48 SMs), tile 20 overrides cuBLASLt's faster offer on square bf16-output
+  // FP8 triangle contractions (PRNG bidirectional median-of-3, batch=128, ws<=1MB, sk=1, 2535 MHz):
+  // np=304: 15 (-3.6%), 400: 15 (-12.1%), 448: 15 (-2.6%), 496: 17 (-3.3%),
+  // 704: 15 (-7.6%), 800: 15 (-4.2%), 1024: 13 (-10.7%), 1408: 15 (-7.5%).
+  // Larger Ada GPUs (128/142 SMs) stay on tile 20.
+  if (cc == 89 && gemm16Sms() <= 48 && !e8 && m == n && n == k) {
+    switch (m) {
+      case 304: case 400: case 448: case 704: case 800: case 1408: return 15;
+      case 496: return 17;
+      case 1024: return 13;
+      default: break;
+    }
+  }
   if (cc != 90 && cc != 100) return 20;
   if (m != n || n != k) return 0;
 #ifndef LF_TRI_SXM_TILES
